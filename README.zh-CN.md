@@ -16,7 +16,7 @@
 
 ## 复制给本机 Agent 安装
 
-> 请帮我安装 https://github.com/Sword-New-New/Gemini-Bridge 的最新正式版。先看 Releases，确认我的操作系统和日常浏览器，再按对应版本的说明安装扩展和本机助手。让我选择一个测试目录，带我完成 Gemini 配对。把测试项目的读取设为允许、写入设为每次询问。最后用一个新文件验证：批准前文件不存在，点「允许一次」后才能读回预期内容。登录和授权确认由我自己完成。
+> 请帮我克隆并安装 https://github.com/a810865974/Gemini-Bridge-Plus 。确认我的操作系统（Windows 推荐使用带宽屏控制台的独立桌面审批伴侣 `-Desktop -Shortcut`，或按需构建浏览器扩展），帮我完成安装。让我选择一个测试目录，带我完成 Gemini 配对与连通性测试。把测试项目的读取设为允许、写入设为每次询问。最后用一个新文件验证：批准前文件不存在，点「允许一次」后才能读回预期内容。登录和授权确认由我自己完成。
 
 支持 **Linux 和 Windows**。网页预览可选安装，Godot 试玩与录制在 Linux 上验证。网页截图可保存并返回诊断信息；实测中 Gemini 网页有时无法识别 MCP 返回的图片内容，此时可以把保存的图片直接附到对话。
 
@@ -34,7 +34,11 @@
   - 「自动跳过网页权限确认」**默认关闭**（仅作用于当前本机连接，不影响其他云端应用；开启「完全放开」时会联动开启）。手动开启该开关或「完全放开」均需阅读风险提示并勾选确认。
 - **一码双端浏览器扩展**：同一份前端源码零依赖构建出 **Firefox** 与 **Chrome / Edge / Brave** 双端 MV3 扩展包（附备用侧栏），权限最小化（仅限 `https://gemini.google.com/*`、`nativeMessaging` 与扩展私有 `storage`），**零遥测、零数据收集**。
 - **插件化架构（通用核心 + 可选扩展）**：未安装领域插件时核心保持极简通用；安装如 `plugins/web`（本机无头 Chromium 网页截图与报错诊断）或 `plugins/godot` 等可选插件后，后端自动上报插件权限分组，前端「更多设置」动态呈现对应开关。
-- **独立桌面审批伴侣（支持官方桌面客户端）**：可选运行 `gemini-bridge app` 启动原生窗口与系统托盘（通过同进程桥接复用本机控制面、不额外暴露 HTTP 控制端口），支持界面内静默启停 `tunnel` / `serve`、Cloudflare Named Tunnel 固定域名、以及可选的 256 位私密网址直连模式（免外部浏览器 OAuth 跳转，兼容官方 Windows Gemini 桌面客户端直接绑定）。
+- **独立桌面审批伴侣（Plus 宽屏控制台 `desktop_ui_v2/`）**：运行 `gemini-bridge app` 启动原生窗口与系统托盘（通过同进程桥接复用本机控制面、不额外暴露 HTTP 控制端口），提供浅色 / 暖纸 / 深色三主题与 5 标签侧栏，支持界面内静默启停 `tunnel` / `serve`、Cloudflare Named Tunnel 固定域名、默认 256 位私密网址直连（免配对码与浏览器跳转）以及**一键端到端连通性测试**。
+- **Plus 扩展能力（移植自 GemBridge）**：
+  - **本地 `stdio` MCP 聚合中心（MCP Hub）**：自动扫描本机 Cursor / Claude / Codex / Antigravity / VS Code 的 MCP 配置，提供常用预设一键添加、目录/直出模式切换、异步长任务管理，并内置 Windows 无后缀 `npx` 兼容修复（防 `WinError 193`）。
+  - **改前自动快照与原子回滚（Checkpoints）**：每次通过补丁或写入修改代码前自动留存快照，可在控制台查看 Diff 或一键回滚。
+  - **测试/构建日志压缩**：支持 `pytest`、`unittest`、`go test`、`cargo`、`tsc/npm` 等框架输出智能摘要，节省上下文。
 
 ---
 
@@ -48,15 +52,19 @@
 │   ├── manifest.chromium.json
 │   └── build.mjs       # 构建 dist/firefox/、dist/chromium/ 及 zip 发布包
 ├── backend/            # 通用本机 MCP 服务、权限审批引擎、命令行运行器、CLI 与跨浏览器 Native Host
+│   └── gemini_bridge/
+│       └── gembridge_ext/ # 独立隔离的 GemBridge 扩展层（MCP Hub、改前快照、日志压缩、连通测试）
+├── desktop_ui_v2/      # Plus 宽屏 5 标签桌面控制台（浅色 / 暖纸 / 深色三主题）
 ├── plugins/
 │   ├── web/            # 可选插件包：本机回环 Web 预览、交互、截图与报错诊断（按需安装）
 │   └── godot/          # 可选插件包：Godot 试玩、录屏与运行时诊断（按需安装）
-├── scripts/            # Linux / Windows 安装脚本与统一验证脚本（check.py）
+├── scripts/            # Linux / Windows 安装脚本、独立测试启动脚本（launch_plus.ps1）与验证脚本
 ├── skills/
 │   └── gemini-bridge-local-code/
 │       └── SKILL.md    # 可选轻量 Skill 模板：帮助助手在新会话里更稳定触发本机代码 MCP
-└── docs/
-    └── PROTOCOL.md     # 前后端 Native Messaging v1 与插件扩展契约
+├── docs/
+│   └── PROTOCOL.md     # 前后端 Native Messaging v1 与插件扩展契约
+└── UPSTREAM_SYNC.md    # 上游同步清单与核心 Hook 说明
 ```
 
 ---
@@ -65,11 +73,11 @@
 
 ### 0. 获取本机助手
 
-需要 Python 3.11 或更新版本。在 [Releases](https://github.com/Sword-New-New/Gemini-Bridge/releases) 下载同一版本的源码包和浏览器附件，解压源码包后进入含有 `scripts` 的目录。参与开发也可克隆仓库：
+需要 Python 3.11 或更新版本，直接克隆本仓库：
 
 ```bash
-git clone https://github.com/Sword-New-New/Gemini-Bridge.git
-cd Gemini-Bridge
+git clone https://github.com/a810865974/Gemini-Bridge-Plus.git
+cd Gemini-Bridge-Plus
 ```
 
 ### 1. 安装浏览器扩展

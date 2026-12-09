@@ -18,7 +18,7 @@ Zero port-forwarding and zero VPS required: works out of the box with a free **C
 
 ## Paste to Your Local Agent to Install
 
-> Please install the latest official release of https://github.com/Sword-New-New/Gemini-Bridge. Check Releases first, confirm my OS and daily browser, and follow the matching instructions to install both the browser extension and local service. Let me pick a test folder and guide me through pairing with Gemini. Set read permissions to allow and write permissions to ask for the test project. Finally, verify with a new file: confirm it does not exist before approval, and can be read back with the expected content only after I click "Allow once". I will handle login and authorization confirmations myself.
+> Please clone and install https://github.com/a810865974/Gemini-Bridge-Plus. Confirm my OS (on Windows, prefer the standalone widescreen Desktop Companion via `-Desktop -Shortcut`, or build the browser extension if needed) and guide me through setup. Let me pick a test folder, pair with Gemini, and run the connectivity test. Set read permissions to allow and write permissions to ask for the test project. Finally, verify with a new file: confirm it does not exist before approval, and can be read back with the expected content only after I click "Allow once". I will handle login and authorization confirmations myself.
 
 Supports **Linux and Windows**. Optional headless web preview is available on both platforms, and Godot playtesting/recording is verified on Linux. Web screenshots are saved locally alongside console/network diagnostics; if Gemini Web occasionally fails to read an MCP image block directly, attach the saved screenshot file to the chat.
 
@@ -36,7 +36,11 @@ Supports **Linux and Windows**. Optional headless web preview is available on bo
   - *Auto-skip web consent* is **off by default** (scoped strictly to your local Bridge connection) and requires explicit confirmation before enabling.
 - **Single-Codebase MV3 Extension**: Zero-dependency build outputs packages for both **Firefox** (Mozilla AMO signed `.xpi` on Releases) and **Chrome / Edge / Brave** with minimal permissions (`https://gemini.google.com/*`, `nativeMessaging`, and local `storage`). **Zero telemetry, zero data collection.**
 - **Modular Plugin Architecture**: The core stays lean with no browser-engine or game-engine dependencies. Install optional plugins like `plugins/web` (local headless Chromium screenshots & console/network diagnostics) or `plugins/godot` as needed—permission switches appear automatically in *More Settings*.
-- **Standalone Desktop Companion (Windows)**: Run `gemini-bridge app` for a native window and system tray that shares the local control plane in-process (no extra HTTP control port). Start/stop `tunnel` or `serve`, configure a Cloudflare Named Tunnel, or enable 256-bit secret-URL mode for direct pairing with the official Windows Gemini desktop client without external browser OAuth redirects.
+- **Widescreen Desktop Companion (`desktop_ui_v2/`)**: Run `gemini-bridge app` for a native window and system tray that shares the local control plane in-process (no extra HTTP control port), featuring Light / Warm Paper / Dark themes, a 5-tab sidebar, `tunnel` / `serve` & Cloudflare Named Tunnel management, default 256-bit `secret-url` direct pairing, and a **one-click end-to-end connectivity probe**.
+- **Plus Extensions (from GemBridge)**:
+  - **Local `stdio` MCP Hub**: Auto-discovers MCP configs from Cursor / Claude / Codex / Antigravity / VS Code, offers 1-click presets, catalog/direct exposure modes, async long-running jobs, and a Windows extensionless `npx` shim fix (preventing `WinError 193`).
+  - **Automatic Pre-Mutation Checkpoints**: Captures file snapshots before edits with in-app Diff viewing and 1-click atomic rollback.
+  - **Framework-Aware Log Compaction**: Summarizes verbose `pytest`, `unittest`, `go test`, `cargo`, and `tsc/npm` outputs to save context.
 
 ---
 
@@ -50,15 +54,19 @@ Supports **Linux and Windows**. Optional headless web preview is available on bo
 │   ├── manifest.chromium.json
 │   └── build.mjs       # Builds dist/firefox/, dist/chromium/, and release ZIPs
 ├── backend/            # Local MCP server, approval engine, command runner, CLI & Native Host
+│   └── gemini_bridge/
+│       └── gembridge_ext/ # Isolated GemBridge extension layer (MCP Hub, Checkpoints, Compaction, Net Probe)
+├── desktop_ui_v2/      # Plus widescreen 5-tab Desktop Console (Light / Warm Paper / Dark themes)
 ├── plugins/
 │   ├── web/            # Optional plugin: loopback web preview, interaction, screenshots & diagnostics
 │   └── godot/          # Optional plugin: Godot playtesting, recording & runtime inspection
-├── scripts/            # Linux / Windows install scripts & unified verification (check.py)
+├── scripts/            # Linux / Windows install scripts, standalone launcher (launch_plus.ps1) & check.py
 ├── skills/
 │   └── gemini-bridge-local-code/
 │       └── SKILL.md    # Optional lightweight skill template for reliable local-code MCP routing
-└── docs/
-    └── PROTOCOL.md     # Native Messaging v1 & plugin extension contract
+├── docs/
+│   └── PROTOCOL.md     # Native Messaging v1 & plugin extension contract
+└── UPSTREAM_SYNC.md    # Upstream sync manifest & core hook inventory
 ```
 
 ---
@@ -67,11 +75,11 @@ Supports **Linux and Windows**. Optional headless web preview is available on bo
 
 ### 0. Get the Local Service
 
-Requires **Python 3.11+**. Download the matching source archive and browser extension asset from [Releases](https://github.com/Sword-New-New/Gemini-Bridge/releases), extract it, and enter the directory containing `scripts/`. For development, clone the repo:
+Requires **Python 3.11+**. Clone this repository:
 
 ```bash
-git clone https://github.com/Sword-New-New/Gemini-Bridge.git
-cd Gemini-Bridge
+git clone https://github.com/a810865974/Gemini-Bridge-Plus.git
+cd Gemini-Bridge-Plus
 ```
 
 ### 1. Install the Browser Extension
