@@ -163,13 +163,75 @@ class CheckpointStore:
             "changed": bool(diff_text),
         }
 
-    def restore_checkpoint(self, cp_id: str) -> dict[str, Any]:
+    def record_after_edit(self, cp_id: str | None) -> None:
+        """Record post-edit file hashes on a checkpoint for external-conflict detection."""
+        if not cp_id:
+            return
+        with _LOCK:
+            try:
+                rec = self._load(cp_id)
+            except Exception:
+                return
+            changed = False
+            for f in rec.get("files", []):
+                p = Path(f["path"])
+                if p.is_file():
+                    try:
+                        f["after_sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
+                        changed = True
+                    except OSError:
+                        pass
+                else:
+                    f["after_sha256"] = None
+                    changed = True
+            if changed:
+                path = self.root / f"{cp_id}.json"
+                tmp = self.root / f".{cp_id}.after.tmp"
+                tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, path)
+
+    def restore_checkpoint(self, cp_id: str, *, force: bool = False) -> dict[str, Any]:
         rec = self._load(cp_id)
+        files = rec.get("files", [])
+        if not force:
+            conflicted: list[str] = []
+            for f in files:
+                if "after_sha256" not in f:
+                    continue
+                expected_after = f.get("after_sha256")
+                p = Path(f["path"])
+                cur_hash = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+                if cur_hash != expected_after:
+                    conflicted.append(str(p))
+            if conflicted:
+                return {
+                    "id": rec["id"],
+                    "ok": False,
+                    "conflict": True,
+                    "conflicted_files": conflicted,
+                    "restored": [],
+                    "removed": [],
+                    "errors": [],
+                    "message": "检测到文件在快照后被外部修改；如需强制回滚请传 force=true（回滚前会自动生成防悔快照）。",
+                }
+
+        # Always capture a pre-restore safety checkpoint before mutating disk files.
+        undo_cp_id: str | None = None
+        if rec.get("action") != "pre-restore":
+            try:
+                undo_cp_id = self.capture(
+                    [f["path"] for f in files],
+                    action="pre-restore",
+                    project=str(rec.get("project") or ""),
+                )
+            except Exception:
+                undo_cp_id = None
+
         restored: list[str] = []
         removed: list[str] = []
         errors: list[dict[str, str]] = []
         with _LOCK:
-            for f in rec.get("files", []):
+            for f in files:
                 p = Path(f["path"])
                 try:
                     if f.get("existed"):
@@ -188,6 +250,7 @@ class CheckpointStore:
         return {
             "id": rec["id"],
             "ok": not errors,
+            "undo_checkpoint_id": undo_cp_id,
             "restored": restored,
             "removed": removed,
             "errors": errors,

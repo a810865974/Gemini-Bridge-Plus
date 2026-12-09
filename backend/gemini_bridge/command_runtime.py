@@ -49,6 +49,8 @@ class CommandResult(BaseModel):
     stderr_tail: str
     elapsed_seconds: float
     compacted: dict | None = None
+    full_log_path: str | None = None
+    full_log_lines: int | None = None
 
 
 @dataclass
@@ -73,16 +75,31 @@ class Job:
         out = self.stdout[-tail_bytes:].decode("utf-8", "replace")
         err = self.stderr[-tail_bytes:].decode("utf-8", "replace")
         compacted = None
-        if compact and self.done.is_set():
-            from .gembridge_ext.compact import compact_command_output
+        full_log_path = None
+        full_log_lines = None
+        if self.done.is_set():
+            if compact:
+                from .gembridge_ext.compact import compact_command_output
 
-            compacted = compact_command_output(out, err, exit_code=self.proc.returncode or 0)
+                compacted = compact_command_output(out, err, exit_code=self.proc.returncode or 0)
+            if len(self.stdout) + len(self.stderr) >= 4000:
+                from .gembridge_ext.compact import spill_long_output
+
+                spilled = spill_long_output(
+                    self.stdout.decode("utf-8", "replace"),
+                    self.stderr.decode("utf-8", "replace"),
+                )
+                if spilled:
+                    full_log_path = spilled["log_path"]
+                    full_log_lines = spilled["total_lines"]
         return CommandResult(
             job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
             exit_code=self.proc.returncode if self.done.is_set() else None,
             stdout_tail=out, stderr_tail=err,
             elapsed_seconds=round((self.finished or time.monotonic()) - self.started, 3),
             compacted=compacted,
+            full_log_path=full_log_path,
+            full_log_lines=full_log_lines,
         )
 
 

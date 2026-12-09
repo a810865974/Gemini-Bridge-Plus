@@ -602,6 +602,50 @@ function bindEvents() {
     }
   });
 
+  document.getElementById("btn-run-doctor").addEventListener("click", async () => {
+    const btn = document.getElementById("btn-run-doctor");
+    const list = document.getElementById("doctor-list");
+    const url = document.getElementById("ov-mcp-url").textContent.trim();
+    const desk = state.desktop || {};
+    const port = (state.dashboard && state.dashboard.service && state.dashboard.service.port)
+      || document.getElementById("cfg-port").value.trim()
+      || null;
+    btn.disabled = true;
+    btn.textContent = "体检中...";
+    list.classList.remove("hidden");
+    list.innerHTML = `<div class="empty-state">正在检测 Python、cloudflared、Node/npx、Git、MCP Hub 与公网隧道...</div>`;
+    try {
+      const res = await dispatch("net.doctor", {
+        endpoint: url.startsWith("http") ? url : "",
+        authMode: desk.authMode || document.getElementById("cfg-auth").value || "secret-url",
+        port,
+      });
+      if (!res.ok) {
+        const msg = res.error?.message || "环境自检失败";
+        list.innerHTML = `<div class="empty-state" style="color:var(--danger, #c62828)">✗ ${esc(msg)}</div>`;
+        return toast(msg, true);
+      }
+      const checks = (res.data && res.data.checks) || [];
+      list.innerHTML = checks
+        .map((c) => {
+          const icon = c.status === "ok" ? "✓" : c.status === "warn" ? "⚠" : "✗";
+          const color = c.status === "ok" ? "var(--ok, #1b7f4b)" : c.status === "warn" ? "#b26a00" : "var(--danger, #c62828)";
+          return `
+        <div class="row-item">
+          <div class="row-main">
+            <div class="row-title"><span style="color:${color};font-weight:700;">${icon}</span> ${esc(c.label)}</div>
+            <div class="row-sub">${esc(c.detail || "")}</div>
+          </div>
+        </div>`;
+        })
+        .join("");
+      toast(res.data && res.data.ok ? "环境自检完成：核心项均正常" : "环境自检发现异常项，请查看下方详情", !(res.data && res.data.ok));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "环境自检";
+    }
+  });
+
   document.getElementById("btn-rotate-secret").addEventListener("click", async () => {
     const res = await api().rotate_secret_url();
     toast(res.message || (res.ok ? "私密链接已重置" : "重置失败"), !res.ok);
@@ -845,7 +889,12 @@ function bindEvents() {
     if (cpRes) {
       const res = await dispatch("checkpoints.restore", { id: cpRes.dataset.cpRestore });
       if (!res.ok) return toast(res.error?.message || "回滚失败", true);
-      toast(`已回滚 ${(res.data.restored || []).length} 个文件`);
+      if (res.data && res.data.conflict) {
+        return toast(res.data.message || "检测到外部修改冲突，已中止回滚", true);
+      }
+      const cnt = (res.data.restored || []).length;
+      const undoNote = res.data.undo_checkpoint_id ? "（已自动留存防悔快照）" : "";
+      toast(`已回滚 ${cnt} 个文件${undoNote}`);
       return refreshCheckpointsAndActivity();
     }
   });

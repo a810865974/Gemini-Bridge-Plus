@@ -4,8 +4,13 @@ Zero external dependencies (Python 3.11+ stdlib only).
 """
 from __future__ import annotations
 
+from pathlib import Path
 import re
+import time
 from typing import Any
+import uuid
+
+from ..settings import state_dir
 
 MAX_COMPACT_OUTPUT_CHARS = 4000
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -213,3 +218,46 @@ def compact_command_output(
         "raw_chars": raw_chars,
         "compacted_chars": len(summary),
     }
+
+
+def spill_long_output(
+    stdout: str,
+    stderr: str,
+    *,
+    log_dir: Path | None = None,
+    threshold: int = 4000,
+    retention_hours: int = 24,
+) -> dict[str, Any] | None:
+    """Persist full stdout+stderr to a 24h-retained temp file when output exceeds threshold."""
+    out_s = stdout or ""
+    err_s = stderr or ""
+    total_chars = len(out_s) + len(err_s)
+    if total_chars < max(256, int(threshold)):
+        return None
+    target_dir = (log_dir if log_dir is not None else state_dir() / "cmd_logs").resolve()
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        cutoff = now - max(1, int(retention_hours)) * 3600
+        for old in target_dir.glob("cmd_*.log"):
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                pass
+        fname = f"cmd_{int(now * 1000)}_{uuid.uuid4().hex[:6]}.log"
+        log_path = target_dir / fname
+        parts: list[str] = []
+        if out_s:
+            parts.append("=== STDOUT ===\n" + out_s)
+        if err_s:
+            parts.append("=== STDERR ===\n" + err_s)
+        combined = "\n\n".join(parts)
+        log_path.write_text(combined, encoding="utf-8", errors="replace")
+        return {
+            "log_path": str(log_path),
+            "total_chars": total_chars,
+            "total_lines": combined.count("\n") + 1,
+        }
+    except OSError:
+        return None

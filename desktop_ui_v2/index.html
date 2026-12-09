@@ -83,9 +83,11 @@
             <code class="endpoint-url" id="ov-mcp-url">服务未运行</code>
             <button type="button" class="btn btn-primary btn-sm" id="btn-copy-mcp">复制地址</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-test-conn">测试连通性</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-run-doctor">环境自检</button>
             <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-rotate-secret">重置密钥</button>
           </div>
           <div class="small hidden" id="conn-probe-result" style="margin-top:8px;"></div>
+          <div class="list hidden" id="doctor-list" style="margin-top:10px;"></div>
           <label class="field-check" style="display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer;font-size:12.5px;">
             <input type="checkbox" id="chk-secret-url" />
             <span>兼容客户端授权（256 位私密网址，无需配对码，免浏览器跳转）</span>

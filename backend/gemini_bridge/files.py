@@ -53,8 +53,25 @@ def rename_without_overwriting(source, target):
         raise OSError(error, os.strerror(error), str(target))
 
 
+def _check_persistence_write_guard(p: Path) -> None:
+    """Block writes into Git persistence locations (.git/hooks, .git/config)."""
+    parts = [part.lower() for part in p.parts]
+    for i, part in enumerate(parts):
+        if part == ".git" and i + 1 < len(parts):
+            nxt = parts[i + 1]
+            if nxt in ("hooks", "config"):
+                raise PermissionError(
+                    f"Refused to write to protected Git persistence path: {p}"
+                )
+            if nxt == "modules" and "hooks" in parts[i + 2:]:
+                raise PermissionError(
+                    f"Refused to write to protected Git submodule hook path: {p}"
+                )
+
+
 def prepare_write_target(p: Path, overwrite: bool) -> tuple[bool, int]:
     """Validate destination path for writing and return (exists, file_mode)."""
+    _check_persistence_write_guard(p)
     if not p.parent.is_dir():
         raise FileNotFoundError(f"Parent directory does not exist: {p.parent}")
     mode = 0o600

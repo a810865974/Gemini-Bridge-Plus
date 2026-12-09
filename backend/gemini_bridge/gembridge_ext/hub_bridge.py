@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import ssl
+import sys
 import time
 from typing import Any
 import urllib.error
@@ -18,12 +21,15 @@ from mcp.types import ToolAnnotations
 from ..permission_scope import Scope
 from ..settings import state_dir
 from .checkpoints import CheckpointStore
+from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
+from .workspace_memory import WorkspaceMemoryStore
 
 HUB_PLUGIN_ID = "mcp_hub"
 HUB_PLUGIN_KEY = "mcp_hub"
 HUB_ACTIONS = {"mcp_hub_search", "mcp_hub_call"}
 CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
+MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
 
 _HUB_CACHE: dict[str, McpHub] = {}
 
@@ -55,6 +61,7 @@ def register_extensions(ctx, state: Path) -> None:
     """Register MCP Hub and Checkpoint tools on Gemini-Bridge's PluginContext."""
     hub = get_hub(state)
     cp_store = CheckpointStore(state / "checkpoints")
+    mem_store = WorkspaceMemoryStore(state / "workspace_memory")
     mcp = ctx.mcp
 
     def resolve_hub(resolver, cid, action, arguments):
@@ -76,6 +83,13 @@ def register_extensions(ctx, state: Path) -> None:
             return Scope(project_id, ("read",), [], "checkpoints_list")
         cp_id = str(arguments.get("checkpoint_id") or "").strip()
         return Scope(project_id, ("write",), [cp_id], f"checkpoints_restore · {cp_id}")
+
+    def resolve_memory(resolver, cid, action, arguments):
+        project_id, _, _ = resolver.projects.select(arguments.get("project"), None)
+        if action == "workspace_memory_read":
+            return Scope(project_id, ("read",), [], "workspace_memory_read")
+        sec = str(arguments.get("section") or "").strip()
+        return Scope(project_id, ("write",), [sec], f"workspace_memory_update · {sec}")
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def mcp_hub_search(query: str = "", server: str = "", include_schema: bool = False) -> dict[str, Any]:
@@ -101,12 +115,30 @@ def register_extensions(ctx, state: Path) -> None:
         return {"checkpoints": cp_store.list_checkpoints(limit=limit)}
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
-    def checkpoints_restore(checkpoint_id: str) -> dict[str, Any]:
-        """Atomically restore local files to a previously captured pre-mutation checkpoint."""
-        return cp_store.restore_checkpoint(checkpoint_id)
+    def checkpoints_restore(checkpoint_id: str, force: bool = False) -> dict[str, Any]:
+        """Atomically restore local files to a previously captured pre-mutation checkpoint (captures a pre-restore undo snapshot)."""
+        return cp_store.restore_checkpoint(checkpoint_id, force=force)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    def workspace_memory_read(project: str | None = None) -> dict[str, Any]:
+        """Read the per-workspace cross-session Markdown progress memory (stored outside the Git repository)."""
+        _, root, _ = ctx.projects.select(project, None)
+        return mem_store.read(root)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+    def workspace_memory_update(
+        section: str,
+        content: str,
+        mode: str = "replace",
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Update one section (目标/已定决策/已改文件/下一步/未决问题) of the per-workspace progress memory (rejects secrets)."""
+        _, root, _ = ctx.projects.select(project, None)
+        return mem_store.update(root, section, content, mode=mode)
 
     ctx.register_tools(HUB_ACTIONS, resolve_hub)
     ctx.register_tools(CHECKPOINT_ACTIONS, resolve_checkpoints)
+    ctx.register_tools(MEMORY_ACTIONS, resolve_memory)
     ctx.metadata.append({
         "id": HUB_PLUGIN_ID,
         "name": "本地 MCP 聚合 (MCP Hub)",
@@ -135,6 +167,7 @@ NATIVE_OPS = {
     "checkpoints.diff",
     "checkpoints.restore",
     "net.probe",
+    "net.doctor",
 }
 
 _SECRET_PATH_RE = re.compile(r"(/mcp/)[^/\s?#]+")
@@ -336,6 +369,86 @@ def probe_endpoint(
         }
 
 
+def run_doctor(
+    directory: Path,
+    *,
+    endpoint: str = "",
+    auth_mode: str = "secret-url",
+    local_port: int | None = None,
+) -> dict[str, Any]:
+    """Run local environment and tunnel diagnostics (Doctor)."""
+    checks: list[dict[str, Any]] = []
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    checks.append({
+        "id": "python",
+        "label": "Python 运行时",
+        "status": "ok" if sys.version_info >= (3, 11) else "warn",
+        "detail": f"Python {py_ver} ({sys.executable})",
+    })
+
+    cf = shutil.which("cloudflared")
+    checks.append({
+        "id": "cloudflared",
+        "label": "Cloudflare Tunnel (cloudflared)",
+        "status": "ok" if cf else "warn",
+        "detail": cf or "未在 PATH 中找到 cloudflared（仅自建反代模式可忽略）",
+    })
+
+    node = shutil.which("node")
+    npx_detail = ""
+    npx_ok = False
+    try:
+        argv = resolve_launch_argv("npx", ["--version"])
+        npx_ok = True
+        npx_detail = f"Node={node or 'ok'} · npx -> {Path(argv[0]).name}"
+    except Exception as exc:
+        npx_detail = f"npx 不可用：{exc}"
+    checks.append({
+        "id": "node",
+        "label": "Node.js / npx（本地 MCP 预设）",
+        "status": "ok" if (node and npx_ok) else "warn",
+        "detail": npx_detail,
+    })
+
+    git_bin = shutil.which("git")
+    checks.append({
+        "id": "git",
+        "label": "Git 工具",
+        "status": "ok" if git_bin else "warn",
+        "detail": git_bin or "未找到 git（Git 只读/提交工具不可用）",
+    })
+
+    hub = get_hub(directory)
+    hub._load_config()
+    snap = hub.get_ui_summary()
+    checks.append({
+        "id": "mcp_hub",
+        "label": "本地 MCP Hub",
+        "status": "ok",
+        "detail": f"已配置 {snap.get('total_servers', 0)} 个服务，启用 {snap.get('enabled_servers', 0)} 个，已缓存 {snap.get('total_cached_tools', 0)} 个工具",
+    })
+
+    if endpoint and endpoint.startswith(("http://", "https://")):
+        probe = probe_endpoint(endpoint, auth_mode=auth_mode, local_port=local_port, timeout=6.0)
+        checks.append({
+            "id": "endpoint",
+            "label": "公网隧道端到端握手",
+            "status": "ok" if probe.get("ok") else "error",
+            "detail": probe.get("message") or "",
+        })
+    else:
+        checks.append({
+            "id": "endpoint",
+            "label": "公网隧道端到端握手",
+            "status": "warn",
+            "detail": "服务尚未启动或无公网接入地址，已跳过在线握手检查",
+        })
+
+    ok_all = all(c["status"] != "error" for c in checks)
+    return {"ok": ok_all, "checks": checks}
+
+
 def _status_with_presets(hub: McpHub) -> dict[str, Any]:
     snap = hub.get_ui_summary()
     snap["presets"] = hub.list_presets()
@@ -352,10 +465,18 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         return CheckpointStore(directory / "checkpoints").diff_checkpoint(cp_id)
     if op == "checkpoints.restore":
         cp_id = str(request.get("id") or "").strip()
-        return CheckpointStore(directory / "checkpoints").restore_checkpoint(cp_id)
+        force = bool(request.get("force", False))
+        return CheckpointStore(directory / "checkpoints").restore_checkpoint(cp_id, force=force)
     if op == "net.probe":
         return probe_endpoint(
             str(request.get("endpoint") or ""),
+            auth_mode=str(request.get("authMode") or "secret-url"),
+            local_port=request.get("port"),
+        )
+    if op == "net.doctor":
+        return run_doctor(
+            directory,
+            endpoint=str(request.get("endpoint") or ""),
             auth_mode=str(request.get("authMode") or "secret-url"),
             local_port=request.get("port"),
         )

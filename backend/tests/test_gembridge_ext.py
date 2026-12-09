@@ -9,10 +9,11 @@ import tempfile
 import threading
 import unittest
 
-from gemini_bridge import desktop_ui, native_host
+from gemini_bridge import desktop_ui, files, native_host
 from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
-from gemini_bridge.gembridge_ext.compact import compact_command_output
+from gemini_bridge.gembridge_ext.compact import compact_command_output, spill_long_output
 from gemini_bridge.gembridge_ext.hub_bridge import handle_native_op
+from gemini_bridge.gembridge_ext.workspace_memory import WorkspaceMemoryStore
 
 
 class TestGemBridgeExt(unittest.TestCase):
@@ -164,6 +165,69 @@ class TestGemBridgeExt(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_workspace_memory_and_secret_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "my_project"
+            ws.mkdir()
+            store = WorkspaceMemoryStore(root / "mem")
+            empty = store.read(ws)
+            self.assertFalse(empty["exists"])
+
+            res = store.update(ws, "goals", "Build Gemini Bridge Plus")
+            self.assertTrue(res["ok"])
+            store.update(ws, "下一步", "- Run tests", mode="append")
+            loaded = store.read(ws)
+            self.assertTrue(loaded["exists"])
+            self.assertIn("Build Gemini Bridge Plus", loaded["sections"]["目标"])
+            self.assertIn("Run tests", loaded["sections"]["下一步"])
+
+            with self.assertRaises(ValueError):
+                store.update(ws, "goals", "token is ghp_1234567890abcdefghij123456")
+
+    def test_spill_long_output_and_checkpoint_undo_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertIsNone(spill_long_output("short", "", log_dir=root / "logs", threshold=4000))
+            spilled = spill_long_output("line\n" * 1200, "err", log_dir=root / "logs", threshold=4000)
+            self.assertIsNotNone(spilled)
+            self.assertTrue(Path(spilled["log_path"]).is_file())
+            self.assertGreater(spilled["total_lines"], 1000)
+
+            target = root / "demo.py"
+            target.write_text("v1\n", encoding="utf-8")
+            store = CheckpointStore(root / "cp")
+            cp_id = store.capture([target], action="apply_patch")
+            target.write_text("v2\n", encoding="utf-8")
+            store.record_after_edit(cp_id)
+
+            # External modification triggers conflict when force=False
+            target.write_text("v3_external\n", encoding="utf-8")
+            blocked = store.restore_checkpoint(cp_id, force=False)
+            self.assertFalse(blocked["ok"])
+            self.assertTrue(blocked["conflict"])
+
+            # Force restore succeeds and creates a pre-restore undo checkpoint
+            forced = store.restore_checkpoint(cp_id, force=True)
+            self.assertTrue(forced["ok"])
+            self.assertIsNotNone(forced["undo_checkpoint_id"])
+            self.assertEqual(target.read_text(encoding="utf-8"), "v1\n")
+
+    def test_persistence_write_guard_and_doctor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hooks = root / ".git" / "hooks"
+            hooks.mkdir(parents=True)
+            with self.assertRaises(PermissionError):
+                files.prepare_write_target(hooks / "pre-commit", overwrite=True)
+            with self.assertRaises(PermissionError):
+                files.prepare_write_target(root / ".git" / "config", overwrite=True)
+
+            doc = native_host.dispatch({"v": 1, "op": "net.doctor"}, directory=root / "state")
+            self.assertTrue(doc["ok"], doc)
+            ids = {c["id"] for c in doc["data"]["checks"]}
+            self.assertTrue({"python", "cloudflared", "node", "git", "mcp_hub", "endpoint"}.issubset(ids))
 
 
 if __name__ == "__main__":
