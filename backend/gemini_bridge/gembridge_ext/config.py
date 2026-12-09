@@ -1,0 +1,104 @@
+"""Minimal config shim for verbatim GemBridge mcp_hub.py & mcp_discovery.py."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+from ..settings import state_dir
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(r"\b(sk-[A-Za-z0-9_-]{16,})\b"),
+    re.compile(r"\b(ghp_[A-Za-z0-9]{20,})\b"),
+    re.compile(r"\b(AIza[0-9A-Za-z_-]{20,})\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+)
+
+
+def resolve_home() -> Path:
+    """Store GemBridge Hub config (mcp_hub.json) inside Gemini-Bridge state_dir."""
+    d = state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def is_link_or_junction(path: Path) -> bool:
+    """Detect POSIX symlinks and Windows symlinks / NTFS junctions."""
+    try:
+        if path.is_symlink():
+            return True
+        if os.name == "nt":
+            st = os.lstat(path)
+            reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            attrs = getattr(st, "st_file_attributes", 0)
+            return bool(attrs & reparse)
+    except OSError:
+        return False
+    return False
+
+
+_OWNER_ONLY_DIRS: set[str] = set()
+
+
+def get(key: str, default=None):
+    """Compatibility config getter for upstream GemBridge modules."""
+    return default
+
+
+def is_owner_only_dir_cached(path: Path) -> bool:
+    """Return True if path was already tightened in this process."""
+    try:
+        return str(path.resolve()) in _OWNER_ONLY_DIRS
+    except OSError:
+        return False
+
+
+def tighten_file_acl(
+    path: Path,
+    *,
+    is_dir: bool = False,
+    skip_if_parent_inherited: bool = False,
+) -> tuple[bool, str]:
+    """Restrict file/dir permissions to the current user (best-effort)."""
+    try:
+        if os.name != "nt":
+            os.chmod(path, 0o700 if is_dir else 0o600)
+            return True, ""
+        if skip_if_parent_inherited and not is_dir and is_owner_only_dir_cached(path.parent):
+            return True, ""
+        user = os.environ.get("USERNAME") or ""
+        if not user:
+            return True, ""
+        perm = f"{user}:(OI)(CI)F" if is_dir else f"{user}:F"
+        res = subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", perm],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode != 0:
+            return False, (res.stderr or "").strip()
+        if is_dir:
+            try:
+                _OWNER_ONLY_DIRS.add(str(path.resolve()))
+            except OSError:
+                pass
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def redact_secrets(text: str) -> str:
+    """Mask common bearer tokens, API keys, and PEM blocks."""
+    if not text:
+        return text
+    out = text
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub(lambda m: (m.group(1) + "[REDACTED]") if m.lastindex and m.group(1).lower().startswith("bearer") else "[REDACTED]", out)
+    return out

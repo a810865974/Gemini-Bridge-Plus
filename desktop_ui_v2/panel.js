@@ -1,0 +1,823 @@
+// Gemini-Bridge-Plus Widescreen Desktop Console (zero-dependency ES Module)
+
+const state = {
+  view: "overview",
+  theme: localStorage.getItem("gb_plus_theme") || "light",
+  lang: "zh-CN",
+  desktop: null,
+  dashboard: null,
+  approvals: [],
+  activity: [],
+  hub: null,
+  discovered: [],
+  checkpoints: [],
+  selectedProjectId: null,
+  selectedConnId: null,
+  prefsLoaded: false,
+  polling: null,
+};
+
+function api() {
+  return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
+}
+
+async function dispatch(op, extra = {}) {
+  const bridge = api();
+  if (!bridge) return { ok: false, error: { message: "Desktop bridge API unavailable" } };
+  return await bridge.dispatch({ v: 1, op, ...extra });
+}
+
+function toast(msg, isError = false) {
+  const wrap = document.getElementById("toast-wrap");
+  if (!wrap) return;
+  const el = document.createElement("div");
+  el.className = "toast" + (isError ? " err" : "");
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function applyTheme(theme) {
+  state.theme = ["light", "sage", "dark"].includes(theme) ? theme : "light";
+  localStorage.setItem("gb_plus_theme", state.theme);
+  if (state.theme === "light") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.setAttribute("data-theme", state.theme);
+  }
+  document.querySelectorAll(".theme-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.theme === state.theme);
+  });
+}
+
+function switchView(view) {
+  state.view = view;
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.view === view);
+  });
+  document.querySelectorAll(".view").forEach((sec) => {
+    sec.classList.toggle("active", sec.id === `view-${view}`);
+  });
+  if (view === "plugins") refreshHub();
+  if (view === "checkpoints") refreshCheckpointsAndActivity();
+}
+
+// Desktop callbacks invoked by Python desktop_ui.py
+window.__geminiBridgeDesktopFocusApprovals = () => {
+  switchView("approvals");
+  refreshAll();
+};
+window.__geminiBridgeDesktopSyncPin = (pinned) => {
+  const btn = document.getElementById("btn-pin");
+  if (btn) {
+    btn.classList.toggle("active-pin", !!pinned);
+    btn.textContent = pinned ? "已置顶" : "置顶";
+  }
+};
+
+async function refreshAll() {
+  const bridge = api();
+  if (!bridge) return;
+  try {
+    const [desk, dashRes, appRes] = await Promise.all([
+      bridge.get_desktop_info(),
+      dispatch("dashboard.get"),
+      dispatch("approvals.list"),
+    ]);
+    state.desktop = desk;
+    if (dashRes.ok) state.dashboard = dashRes.data;
+    if (appRes.ok) state.approvals = appRes.data.items || [];
+    renderRail();
+    renderOverview();
+    renderApprovals();
+    renderProjects();
+    renderBuiltinPlugins();
+    if (state.view === "plugins" && !state.hub) await refreshHub();
+    if (state.view === "checkpoints") await refreshCheckpointsAndActivity();
+  } catch (err) {
+    console.error("refreshAll failed", err);
+  }
+}
+
+async function refreshHub() {
+  const res = await dispatch("hub.status");
+  if (res.ok) {
+    state.hub = res.data;
+    renderHub();
+  }
+}
+
+async function refreshCheckpointsAndActivity() {
+  const [cpRes, actRes] = await Promise.all([
+    dispatch("checkpoints.list", { limit: 30 }),
+    dispatch("activity.list", { cursor: null }),
+  ]);
+  if (cpRes.ok) state.checkpoints = cpRes.data.items || [];
+  if (actRes.ok) state.activity = actRes.data.items || [];
+  renderCheckpoints();
+  renderActivity();
+}
+
+function renderRail() {
+  const desk = state.desktop || {};
+  const lc = desk.lifecycle || "stopped";
+  const dot = document.getElementById("rail-dot");
+  const txt = document.getElementById("rail-status-text");
+  dot.className = "dot " + (lc === "running" ? "ok" : lc === "starting" ? "warn" : lc === "error" ? "err" : "");
+  const labels = { running: "服务运行中", starting: "正在启动...", stopping: "正在停止...", stopped: "服务未运行", error: "启动失败" };
+  txt.textContent = labels[lc] || lc;
+
+  const badge = document.getElementById("nav-badge-approvals");
+  const pending = state.approvals.filter((x) => x.status === "pending").length;
+  badge.textContent = String(pending);
+  badge.classList.toggle("hidden", pending === 0);
+
+  if (state.hub) {
+    const hb = document.getElementById("nav-badge-hub");
+    hb.textContent = String(state.hub.enabled_servers || 0);
+    hb.classList.toggle("hidden", !state.hub.enabled_servers);
+  }
+  window.__geminiBridgeDesktopSyncPin(!!desk.alwaysOnTop);
+}
+
+function renderOverview() {
+  const desk = state.desktop || {};
+  const dash = state.dashboard || {};
+  const lc = desk.lifecycle || "stopped";
+  const running = lc === "running" || lc === "starting";
+
+  document.getElementById("btn-svc-start").disabled = running || !desk.canControlService;
+  document.getElementById("btn-svc-stop").disabled = !running || !desk.canControlService;
+  document.getElementById("btn-svc-restart").disabled = !desk.canControlService;
+
+  const errBox = document.getElementById("ov-error");
+  if (desk.startupError) {
+    errBox.textContent = desk.startupError;
+    errBox.classList.remove("hidden");
+  } else {
+    errBox.classList.add("hidden");
+  }
+
+  const endpoint = desk.mcpEndpoint || (dash.service && dash.service.origin ? `${dash.service.origin}/mcp` : "");
+  document.getElementById("ov-mcp-url").textContent = endpoint || "服务未运行，点击右上角「启动服务」";
+  document.getElementById("btn-copy-mcp").disabled = !endpoint;
+
+  const isSecret = desk.authMode === "secret-url";
+  const authBadge = document.getElementById("ov-auth-badge");
+  authBadge.textContent = isSecret ? "私密直连（免配对码）" : "OAuth 2.1";
+  authBadge.className = "pill " + (isSecret ? "ok" : "");
+  document.getElementById("btn-rotate-secret").classList.toggle("hidden", !isSecret);
+  document.getElementById("ov-pairing-row").classList.toggle("hidden", isSecret);
+  document.getElementById("chk-secret-url").checked = isSecret;
+
+  if (!state.prefsLoaded && desk.prefs) {
+    state.prefsLoaded = true;
+    document.getElementById("cfg-mode").value = desk.prefs.mode || "tunnel";
+    document.getElementById("cfg-auth").value = desk.prefs.authMode || "secret-url";
+    document.getElementById("cfg-origin").value = desk.prefs.origin || "";
+    document.getElementById("cfg-token").value = desk.prefs.tunnelToken || "";
+    document.getElementById("cfg-port").value = desk.prefs.port || "";
+  }
+
+  const meta = dash.service && dash.service.port ? `127.0.0.1:${dash.service.port} · v${dash.service.version || ""}` : "";
+  document.getElementById("ov-service-meta").textContent = meta;
+
+  const active = dash.activeCalls || [];
+  document.getElementById("ov-active-count").textContent = `${active.length} 项运行中`;
+  const activeEl = document.getElementById("ov-active-list");
+  if (!active.length) {
+    activeEl.innerHTML = `<div class="empty-state">当前没有运行中的本机工具调用</div>`;
+  } else {
+    activeEl.innerHTML = active
+      .map(
+        (c) => `
+      <div class="row-item">
+        <div class="row-main">
+          <div class="row-title">${esc(c.action)} <span class="pill">${esc(c.projectId || "")}</span></div>
+          <div class="row-sub">${esc(c.startedAt || "")}</div>
+        </div>
+        ${c.stoppable ? `<button type="button" class="btn btn-danger-soft btn-xs" data-stop-call="${esc(c.id)}">强制停止</button>` : ""}
+      </div>`
+      )
+      .join("");
+  }
+
+  const projects = (dash.projects || []).length;
+  const conns = (dash.connections || []).length;
+  const plugins = (dash.plugins || []).length;
+  document.getElementById("ov-stats").innerHTML = `
+    <div class="stat-box"><div class="stat-val">${projects}</div><div class="stat-lbl">已登记项目</div></div>
+    <div class="stat-box"><div class="stat-val">${conns}</div><div class="stat-lbl">已配对连接</div></div>
+    <div class="stat-box"><div class="stat-val">${plugins}</div><div class="stat-lbl">已加载插件</div></div>
+  `;
+}
+
+function renderApprovals() {
+  const el = document.getElementById("approvals-list");
+  const pending = state.approvals.filter((x) => x.status === "pending");
+  if (!pending.length) {
+    el.innerHTML = `<div class="empty-state">暂无待审批请求。当 Gemini 尝试写入、删除或执行命令时，会在此弹出确认卡片。</div>`;
+    return;
+  }
+  el.innerHTML = pending
+    .map((item) => {
+      const high = item.risk === "high";
+      const opts = (item.allowOptions || [])
+        .map(
+          (o) =>
+            `<button type="button" class="btn btn-secondary btn-sm" data-decide-id="${esc(item.id)}" data-decision="${esc(o.decision)}">${esc(o.label)}</button>`
+        )
+        .join("");
+      return `
+      <div class="approval-card ${high ? "high-risk" : ""}">
+        <div class="row-title">
+          <span>${esc(item.actionLabel || item.action)}</span>
+          <span class="pill ${high ? "danger" : ""}">${high ? "高危操作" : esc(item.projectId || "")}</span>
+          <span class="muted small">${esc(item.source || "")}</span>
+        </div>
+        ${item.impact ? `<div class="small muted">${esc(item.impact)}</div>` : ""}
+        ${item.command ? `<pre class="code-block">$ ${esc(item.command)}${item.cwd ? `\n# cwd: ${esc(item.cwd)}` : ""}</pre>` : ""}
+        ${item.targets && item.targets.length && !item.command ? `<div class="row-sub">${item.targets.map(esc).join(" · ")}</div>` : ""}
+        ${item.diff ? `<details><summary class="small muted" style="cursor:pointer;">展开改动 Diff</summary><pre class="code-block" style="margin-top:8px;">${esc(item.diff)}</pre></details>` : ""}
+        <div class="row-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-decide-id="${esc(item.id)}" data-decision="allow_once">允许一次</button>
+          ${opts}
+          <button type="button" class="btn btn-danger-soft btn-sm" data-decide-id="${esc(item.id)}" data-decision="deny">拒绝</button>
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+
+function renderProjects() {
+  const dash = state.dashboard || {};
+  const projects = dash.projects || [];
+  const conns = dash.connections || [];
+  document.getElementById("proj-count").textContent = `${projects.length} 个项目`;
+
+  if (!state.selectedProjectId && projects.length) {
+    state.selectedProjectId = (projects.find((p) => p.isDefault) || projects[0]).id;
+  }
+  if (!state.selectedConnId && conns.length) {
+    state.selectedConnId = conns[0].id;
+  }
+
+  const listEl = document.getElementById("projects-list");
+  if (!projects.length) {
+    listEl.innerHTML = `<div class="empty-state">尚未登记项目目录，点击右上角「添加工作区目录」选择本机代码文件夹。</div>`;
+  } else {
+    listEl.innerHTML = projects
+      .map(
+        (p) => `
+      <div class="row-item ${p.id === state.selectedProjectId ? "selected" : ""}" data-select-proj="${esc(p.id)}" style="cursor:pointer;">
+        <div class="row-main">
+          <div class="row-title">${esc(p.id)} ${p.isDefault ? `<span class="pill ok">默认</span>` : ""}</div>
+          <div class="row-sub">${esc(p.path)}</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs" data-remove-proj="${esc(p.id)}">移除</button>
+      </div>`
+      )
+      .join("");
+  }
+
+  const connSel = document.getElementById("perm-conn-select");
+  connSel.innerHTML = conns.length
+    ? conns.map((c) => `<option value="${esc(c.id)}" ${c.id === state.selectedConnId ? "selected" : ""}>${esc(c.label)}</option>`).join("")
+    : `<option value="">暂无已配对连接</option>`;
+
+  const permEl = document.getElementById("perm-panel");
+  if (!state.selectedProjectId || !state.selectedConnId) {
+    permEl.innerHTML = `<div class="empty-state">请先启动服务、登记项目并完成 Gemini 配对，即可在此配置权限。</div>`;
+    return;
+  }
+
+  const row = (dash.policies || []).find(
+    (r) => r.projectId === state.selectedProjectId && r.policy && r.policy.connectionId === state.selectedConnId
+  );
+  const policy = row
+    ? row.policy
+    : { connectionId: state.selectedConnId, read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} };
+  const revision = row ? row.revision : 0;
+
+  const coreKeys = [
+    ["read", "读取文件与搜索"],
+    ["write", "写入与补丁编辑"],
+    ["delete", "删除文件（进回收站）"],
+    ["command", "运行本机命令"],
+    ["push", "Git 推送（高危）"],
+  ];
+
+  const segHtml = (scope, key, val) => `
+    <div class="seg" data-perm-scope="${scope}" data-perm-key="${esc(key)}" data-rev="${revision}">
+      <button type="button" data-val="allow" class="${val === "allow" ? "active allow" : ""}">允许</button>
+      <button type="button" data-val="ask" class="${val === "ask" ? "active" : ""}">询问</button>
+      <button type="button" data-val="deny" class="${val === "deny" ? "active deny" : ""}">拒绝</button>
+    </div>`;
+
+  const plugins = dash.plugins || [];
+  const pluginRows = plugins
+    .map((pl) => {
+      const val = (policy.plugins && policy.plugins[pl.permissionKey]) || "ask";
+      return `<div class="perm-row"><div><div>${esc(pl.name)}</div><div class="small muted">${esc(pl.permissionKey)}</div></div>${segHtml("plugin", pl.permissionKey, val)}</div>`;
+    })
+    .join("");
+
+  permEl.innerHTML = `
+    <div class="row-actions" style="margin-bottom:4px;">
+      <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-ask">预设：安全审批</button>
+      <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-allow">预设：常用放开</button>
+    </div>
+    <div>
+      ${coreKeys.map(([k, lbl]) => `<div class="perm-row"><span>${lbl}</span>${segHtml("core", k, policy[k] || "ask")}</div>`).join("")}
+      ${pluginRows}
+    </div>
+  `;
+}
+
+function renderBuiltinPlugins() {
+  const dash = state.dashboard || {};
+  const plugins = dash.plugins || [];
+  document.getElementById("builtin-plugin-count").textContent = `${plugins.length} 个已加载`;
+  const el = document.getElementById("builtin-plugins-list");
+  if (!plugins.length) {
+    el.innerHTML = `<div class="empty-state">服务离线或暂未加载内置插件。启动服务后会自动显示 MCP Hub 及已安装插件（如 Web 预览）。</div>`;
+    return;
+  }
+  el.innerHTML = plugins
+    .map(
+      (pl) => `
+    <div class="preset-card">
+      <div class="row-title">${esc(pl.name)} <span class="pill ok">已加载</span></div>
+      <div class="preset-desc">${esc(pl.description || pl.permissionKey)}</div>
+      <div class="small muted">权限键：<code>${esc(pl.permissionKey)}</code>（可在「项目与权限」设置三态）</div>
+    </div>`
+    )
+    .join("");
+}
+
+function renderHub() {
+  const hub = state.hub || { servers: [], presets: [] };
+  const presets = hub.presets || [];
+  const servers = hub.servers || [];
+  document.getElementById("hub-summary-pill").textContent = `${hub.enabled_servers || 0} 启用 · ${hub.total_bridged_tools || 0} 工具`;
+
+  const presetsEl = document.getElementById("hub-presets-list");
+  presetsEl.innerHTML = presets
+    .map(
+      (p) => `
+    <div class="preset-card">
+      <div class="row-title">
+        <span>${esc(p.title || p.id)}</span>
+        ${p.already_configured ? `<span class="pill ok">已添加</span>` : ""}
+      </div>
+      <div class="preset-desc">${esc(p.description_zh || p.description || "")}</div>
+      <div class="row-actions">
+        <button type="button" class="btn btn-primary btn-xs" data-hub-add-preset="${esc(p.id)}" ${p.already_configured ? "disabled" : ""}>
+          ${p.already_configured ? "已在列表" : "+ 一键添加"}
+        </button>
+      </div>
+    </div>`
+    )
+    .join("");
+
+  const srvEl = document.getElementById("hub-servers-list");
+  if (!servers.length) {
+    srvEl.innerHTML = `<div class="empty-state">尚未添加任何本地 stdio MCP 服务。可点击上方「扫描本机 MCP」或一键添加常用预设。</div>`;
+  } else {
+    srvEl.innerHTML = servers
+      .map(
+        (s) => `
+      <div class="row-item">
+        <div class="row-main">
+          <div class="row-title">
+            <span>${esc(s.name)}</span>
+            <span class="pill ${s.enabled ? "ok" : ""}">${s.enabled ? "已启用" : "已停用"}</span>
+            <span class="pill">${s.mode === "direct" ? "直出" : "目录"}</span>
+            <span class="small muted">${(s.cached_tool_count ?? (s.cached_tools || []).length)} 工具</span>
+          </div>
+          <div class="row-sub">${esc(s.command)} ${(s.args || []).map(esc).join(" ")}</div>
+          ${s.last_error ? `<div class="row-sub" style="color:var(--danger, #c62828)">错误：${esc(s.last_error)}</div>` : ""}
+        </div>
+        <div class="row-actions">
+          <button type="button" class="btn btn-secondary btn-xs" data-hub-toggle="${esc(s.name)}" data-next-enabled="${s.enabled ? "0" : "1"}">${s.enabled ? "停用" : "启用"}</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-hub-mode="${esc(s.name)}" data-next-mode="${s.mode === "direct" ? "catalog" : "direct"}">切${s.mode === "direct" ? "目录" : "直出"}</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-hub-probe="${esc(s.name)}">探测工具</button>
+          <button type="button" class="btn btn-danger-soft btn-xs" data-hub-remove="${esc(s.name)}">删除</button>
+        </div>
+      </div>`
+      )
+      .join("");
+  }
+}
+
+function renderCheckpoints() {
+  const el = document.getElementById("cp-list");
+  document.getElementById("cp-count").textContent = `${state.checkpoints.length} 条记录`;
+  if (!state.checkpoints.length) {
+    el.innerHTML = `<div class="empty-state">暂无改前快照。后续每次通过 apply_patch / write_project_files 修改代码前都会自动留存。</div>`;
+    return;
+  }
+  el.innerHTML = state.checkpoints
+    .map(
+      (cp) => `
+    <div class="row-item">
+      <div class="row-main">
+        <div class="row-title">${esc(cp.action)} <span class="pill">${cp.fileCount} 文件</span> <span class="small muted">${esc(cp.createdAt)}</span></div>
+        <div class="row-sub">${(cp.files || []).map((f) => esc(f.path)).join(" · ")}</div>
+      </div>
+      <div class="row-actions">
+        <button type="button" class="btn btn-secondary btn-xs" data-cp-diff="${esc(cp.id)}">查看 Diff</button>
+        <button type="button" class="btn btn-danger-soft btn-xs" data-cp-restore="${esc(cp.id)}">一键回滚</button>
+      </div>
+    </div>`
+    )
+    .join("");
+}
+
+function renderActivity() {
+  const el = document.getElementById("activity-list");
+  if (!state.activity.length) {
+    el.innerHTML = `<div class="empty-state">暂无活动记录</div>`;
+    return;
+  }
+  el.innerHTML = state.activity
+    .slice(0, 25)
+    .map(
+      (a) => `
+    <div class="row-item">
+      <div class="row-main">
+        <div class="row-title">${esc(a.action || a.type || "event")} <span class="pill">${esc(a.status || a.decision || "")}</span></div>
+        <div class="row-sub">${esc(a.createdAt || "")} · ${esc(a.projectId || "")}</div>
+      </div>
+    </div>`
+    )
+    .join("");
+}
+
+function readServiceForm() {
+  const portRaw = document.getElementById("cfg-port").value.trim();
+  return {
+    mode: document.getElementById("cfg-mode").value,
+    authMode: document.getElementById("cfg-auth").value,
+    origin: document.getElementById("cfg-origin").value.trim(),
+    tunnelToken: document.getElementById("cfg-token").value.trim(),
+    port: portRaw ? Number(portRaw) : null,
+  };
+}
+
+async function savePolicyMutation(mutator) {
+  const dash = state.dashboard;
+  if (!dash || !state.selectedProjectId || !state.selectedConnId) return;
+  const row = (dash.policies || []).find(
+    (r) => r.projectId === state.selectedProjectId && r.policy && r.policy.connectionId === state.selectedConnId
+  );
+  const base = row
+    ? JSON.parse(JSON.stringify(row.policy))
+    : { connectionId: state.selectedConnId, read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} };
+  mutator(base);
+  const res = await dispatch("policy.save", {
+    projectId: state.selectedProjectId,
+    revision: row ? row.revision : 0,
+    policy: base,
+  });
+  if (!res.ok) {
+    toast(res.error?.message || "保存权限失败", true);
+    return;
+  }
+  toast("权限已更新");
+  await refreshAll();
+}
+
+function bindEvents() {
+  document.getElementById("main-nav").addEventListener("click", (e) => {
+    const btn = e.target.closest(".nav-item");
+    if (btn && btn.dataset.view) switchView(btn.dataset.view);
+  });
+
+  document.querySelectorAll(".theme-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applyTheme(btn.dataset.theme));
+  });
+
+  document.getElementById("btn-pin").addEventListener("click", async () => {
+    const bridge = api();
+    if (!bridge) return;
+    const next = !(state.desktop && state.desktop.alwaysOnTop);
+    const res = await bridge.set_always_on_top(next);
+    if (res.ok) {
+      if (state.desktop) state.desktop.alwaysOnTop = res.alwaysOnTop;
+      window.__geminiBridgeDesktopSyncPin(res.alwaysOnTop);
+    }
+  });
+
+  document.getElementById("btn-lang").addEventListener("click", async () => {
+    const next = state.lang === "zh-CN" ? "en" : "zh-CN";
+    const res = await dispatch("prefs.setLanguage", { lang: next });
+    if (res.ok) {
+      state.lang = next;
+      toast(`界面语言已切换为 ${next}`);
+    }
+  });
+
+  document.getElementById("btn-svc-start").addEventListener("click", async () => {
+    const res = await api().start_service(readServiceForm());
+    toast(res.ok ? "正在启动服务..." : res.error || "启动失败", !res.ok);
+    await refreshAll();
+  });
+
+  document.getElementById("btn-svc-stop").addEventListener("click", async () => {
+    const res = await api().stop_service();
+    toast(res.ok ? "服务已停止" : res.error || "停止失败", !res.ok);
+    await refreshAll();
+  });
+
+  const restartFn = async () => {
+    const res = await api().restart_service(readServiceForm());
+    toast(res.ok ? "配置已保存，正在重启服务..." : res.error || "重启失败", !res.ok);
+    await refreshAll();
+  };
+  document.getElementById("btn-svc-restart").addEventListener("click", restartFn);
+  document.getElementById("btn-save-restart").addEventListener("click", restartFn);
+
+  document.getElementById("btn-copy-mcp").addEventListener("click", async () => {
+    const url = document.getElementById("ov-mcp-url").textContent.trim();
+    if (!url || !url.startsWith("http")) return;
+    const res = await api().copy_text(url);
+    toast(res.ok ? "已复制 MCP 地址到剪贴板" : "复制失败", !res.ok);
+  });
+
+  document.getElementById("btn-rotate-secret").addEventListener("click", async () => {
+    const res = await api().rotate_secret_url();
+    toast(res.message || (res.ok ? "私密链接已重置" : "重置失败"), !res.ok);
+    await refreshAll();
+  });
+
+  document.getElementById("chk-secret-url").addEventListener("change", async (e) => {
+    const nextAuth = e.target.checked ? "secret-url" : "oauth";
+    document.getElementById("cfg-auth").value = nextAuth;
+    const desk = state.desktop || {};
+    const running = desk.lifecycle === "running" || desk.lifecycle === "starting";
+    if (running && desk.canControlService) {
+      const res = await api().restart_service(readServiceForm());
+      toast(res.ok ? `已切换为${nextAuth === "secret-url" ? "私密直连（免配对码）" : "OAuth 2.1"}并重启服务` : res.error || "切换失败", !res.ok);
+      await refreshAll();
+    }
+  });
+
+  document.getElementById("btn-approve-link").addEventListener("click", async () => {
+    const input = document.getElementById("input-pairing-code");
+    const res = await api().approve_link(input.value);
+    toast(res.message || res.error || (res.ok ? "配对已确认" : "配对失败"), !res.ok);
+    if (res.ok) input.value = "";
+    await refreshAll();
+  });
+
+  document.getElementById("btn-open-skill").addEventListener("click", async () => {
+    const res = await api().open_skill_folder();
+    if (!res.ok) toast(res.error || "打开失败", true);
+  });
+
+  document.getElementById("btn-pick-folder").addEventListener("click", async () => {
+    const res = await api().pick_folder_and_add();
+    if (res.cancelled) return;
+    toast(res.ok ? `已添加工作区：${res.projectId}` : res.error || "添加失败", !res.ok);
+    await refreshAll();
+  });
+
+  document.getElementById("perm-conn-select").addEventListener("change", (e) => {
+    state.selectedConnId = e.target.value;
+    renderProjects();
+  });
+
+  document.getElementById("btn-refresh-approvals").addEventListener("click", refreshAll);
+  document.getElementById("btn-hub-refresh").addEventListener("click", refreshHub);
+  document.getElementById("btn-refresh-cp").addEventListener("click", refreshCheckpointsAndActivity);
+  document.getElementById("btn-close-diff").addEventListener("click", () => {
+    document.getElementById("cp-diff-card").classList.add("hidden");
+  });
+  document.getElementById("btn-close-discover").addEventListener("click", () => {
+    document.getElementById("hub-discover-card").classList.add("hidden");
+  });
+
+  document.getElementById("btn-hub-discover").addEventListener("click", async () => {
+    toast("正在扫描本机编辑器 MCP 配置...");
+    const res = await dispatch("hub.discover");
+    if (!res.ok) return toast(res.error?.message || "扫描失败", true);
+    const items = res.data.discovered || [];
+    const card = document.getElementById("hub-discover-card");
+    const list = document.getElementById("hub-discover-list");
+    card.classList.remove("hidden");
+    if (!items.length) {
+      list.innerHTML = `<div class="empty-state">未在 Cursor / Claude / Codex / Antigravity / VS Code 中发现可导入的 stdio MCP。</div>`;
+      return;
+    }
+    list.innerHTML = items
+      .map((src) => {
+        const srvs = src.servers || [];
+        const srvNames = srvs
+          .map((s) => `${esc(s.name || s.suggested_name || "")}${s.already_added ? " (已导入)" : ""}`)
+          .filter(Boolean)
+          .join(" · ");
+        return `
+      <div class="row-item">
+        <div class="row-main">
+          <div class="row-title">${esc(src.source || src.client || src.source_label || "本地配置")} <span class="pill">${srvs.length} 个服务</span></div>
+          ${srvNames ? `<div class="row-sub">包含服务：${srvNames}</div>` : ""}
+          <div class="row-sub">${esc(src.path || "")}</div>
+        </div>
+        <button type="button" class="btn btn-primary btn-xs" data-hub-import="${esc(src.path || "")}">一键导入</button>
+      </div>`;
+      })
+      .join("");
+  });
+
+  document.getElementById("btn-hub-add-submit").addEventListener("click", async () => {
+    const name = document.getElementById("hub-add-name").value.trim();
+    const command = document.getElementById("hub-add-cmd").value.trim();
+    const argsRaw = document.getElementById("hub-add-args").value.trim();
+    const mode = document.getElementById("hub-add-mode").value;
+    if (!name || !command) return toast("请填写服务名称和启动命令", true);
+    const res = await dispatch("hub.upsert", {
+      server: { name, command, args: argsRaw ? argsRaw.split(/\s+/) : [], mode, enabled: true },
+    });
+    if (!res.ok) return toast(res.error?.message || "添加失败", true);
+    state.hub = res.data.status;
+    renderHub();
+    document.getElementById("hub-add-name").value = "";
+    document.getElementById("hub-add-cmd").value = "";
+    document.getElementById("hub-add-args").value = "";
+    toast(`已添加 MCP 服务：${name}`);
+  });
+
+  // Delegated clicks
+  document.body.addEventListener("click", async (e) => {
+    const stopBtn = e.target.closest("[data-stop-call]");
+    if (stopBtn) {
+      const res = await dispatch("calls.stop", { id: stopBtn.dataset.stopCall });
+      toast(res.ok ? "已发送停止信号" : res.error?.message || "停止失败", !res.ok);
+      return refreshAll();
+    }
+
+    const decBtn = e.target.closest("[data-decide-id]");
+    if (decBtn) {
+      const res = await dispatch("approvals.decide", { id: decBtn.dataset.decideId, decision: decBtn.dataset.decision });
+      toast(res.ok ? "已处理审批" : res.error?.message || "审批失败", !res.ok);
+      return refreshAll();
+    }
+
+    const remProj = e.target.closest("[data-remove-proj]");
+    if (remProj) {
+      e.stopPropagation();
+      const pid = remProj.dataset.removeProj;
+      const res = await api().remove_project(pid);
+      toast(res.ok ? `已移除工作区：${pid}` : res.error || "移除失败", !res.ok);
+      if (state.selectedProjectId === pid) state.selectedProjectId = null;
+      return refreshAll();
+    }
+
+    const selProj = e.target.closest("[data-select-proj]");
+    if (selProj) {
+      state.selectedProjectId = selProj.dataset.selectProj;
+      return renderProjects();
+    }
+
+    const segBtn = e.target.closest(".seg button");
+    if (segBtn) {
+      const seg = segBtn.closest(".seg");
+      const scope = seg.dataset.permScope;
+      const key = seg.dataset.permKey;
+      const val = segBtn.dataset.val;
+      return savePolicyMutation((p) => {
+        if (scope === "plugin") {
+          p.plugins = p.plugins || {};
+          p.plugins[key] = val;
+        } else {
+          p[key] = val;
+        }
+      });
+    }
+
+    if (e.target.id === "btn-preset-ask") {
+      return savePolicyMutation((p) => {
+        p.read = "allow"; p.write = "ask"; p.delete = "ask"; p.command = "ask"; p.push = "deny";
+      });
+    }
+    if (e.target.id === "btn-preset-allow") {
+      return savePolicyMutation((p) => {
+        p.read = "allow"; p.write = "allow"; p.delete = "ask"; p.command = "allow"; p.push = "ask";
+      });
+    }
+
+    const presetBtn = e.target.closest("[data-hub-add-preset]");
+    if (presetBtn) {
+      const pid = presetBtn.dataset.hubAddPreset;
+      const res = await dispatch("hub.upsert", { server: { preset: pid, enabled: true, mode: "catalog" } });
+      if (!res.ok) return toast(res.error?.message || "添加预设失败", true);
+      state.hub = res.data.status;
+      renderHub();
+      toast(`已添加预设：${pid}`);
+      return;
+    }
+
+    const impBtn = e.target.closest("[data-hub-import]");
+    if (impBtn) {
+      const res = await dispatch("hub.import", { sourcePath: impBtn.dataset.hubImport, mode: "catalog" });
+      if (!res.ok) return toast(res.error?.message || "导入失败", true);
+      state.hub = res.data.status;
+      renderHub();
+      toast("已导入本地 MCP 服务");
+      return;
+    }
+
+    const togBtn = e.target.closest("[data-hub-toggle]");
+    if (togBtn) {
+      const res = await dispatch("hub.toggle", { name: togBtn.dataset.hubToggle, enabled: togBtn.dataset.nextEnabled === "1" });
+      if (!res.ok) return toast(res.error?.message || "切换失败", true);
+      state.hub = res.data.status;
+      renderHub();
+      return;
+    }
+
+    const modeBtn = e.target.closest("[data-hub-mode]");
+    if (modeBtn) {
+      const res = await dispatch("hub.toggle", { name: modeBtn.dataset.hubMode, mode: modeBtn.dataset.nextMode });
+      if (!res.ok) return toast(res.error?.message || "切换模式失败", true);
+      state.hub = res.data.status;
+      renderHub();
+      return;
+    }
+
+    const probeBtn = e.target.closest("[data-hub-probe]");
+    if (probeBtn) {
+      const targetName = probeBtn.dataset.hubProbe;
+      toast(`正在探测 ${targetName}...`);
+      const res = await dispatch("hub.probe", { name: targetName });
+      if (!res.ok) return toast(res.error?.message || "探测失败", true);
+      state.hub = res.data.status;
+      renderHub();
+      const probe = res.data.probe || {};
+      if (probe.ok === false) {
+        toast(`探测失败（${targetName}）：${probe.error || "请检查启动命令与本机环境"}`, true);
+      } else {
+        const cnt = probe.tool_count ?? (probe.tools || []).length ?? 0;
+        toast(`探测完成：${targetName}（发现 ${cnt} 个工具）`);
+      }
+      return;
+    }
+
+    const remHub = e.target.closest("[data-hub-remove]");
+    if (remHub) {
+      const res = await dispatch("hub.remove", { name: remHub.dataset.hubRemove });
+      if (!res.ok) return toast(res.error?.message || "删除失败", true);
+      state.hub = res.data.status;
+      renderHub();
+      toast(`已移除 ${remHub.dataset.hubRemove}`);
+      return;
+    }
+
+    const cpDiff = e.target.closest("[data-cp-diff]");
+    if (cpDiff) {
+      const res = await dispatch("checkpoints.diff", { id: cpDiff.dataset.cpDiff });
+      if (!res.ok) return toast(res.error?.message || "读取差异失败", true);
+      document.getElementById("cp-diff-title").textContent = `快照差异 · ${res.data.id}`;
+      document.getElementById("cp-diff-body").textContent = res.data.diff || "当前磁盘内容与快照完全一致，无差异。";
+      document.getElementById("cp-diff-card").classList.remove("hidden");
+      return;
+    }
+
+    const cpRes = e.target.closest("[data-cp-restore]");
+    if (cpRes) {
+      const res = await dispatch("checkpoints.restore", { id: cpRes.dataset.cpRestore });
+      if (!res.ok) return toast(res.error?.message || "回滚失败", true);
+      toast(`已回滚 ${(res.data.restored || []).length} 个文件`);
+      return refreshCheckpointsAndActivity();
+    }
+  });
+}
+
+function boot() {
+  applyTheme(state.theme);
+  bindEvents();
+  const startPolling = () => {
+    refreshAll();
+    if (!state.polling) {
+      state.polling = setInterval(() => {
+        if (!document.hidden) refreshAll();
+      }, 2000);
+    }
+  };
+  if (api()) {
+    startPolling();
+  } else {
+    window.addEventListener("pywebviewready", startPolling, { once: true });
+  }
+}
+
+document.addEventListener("DOMContentLoaded", boot);

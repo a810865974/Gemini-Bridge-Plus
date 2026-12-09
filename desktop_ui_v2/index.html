@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Gemini Bridge Plus</title>
+  <link rel="icon" href="icons/icon-32.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="rail">
+      <div class="brand">
+        <img class="brand-icon" src="icons/icon-48.png" alt="Gemini Bridge" />
+        <div class="brand-text">
+          <div class="brand-name">Gemini Bridge Plus</div>
+          <div class="brand-sub">Desktop Console</div>
+        </div>
+      </div>
+
+      <div class="status-pill" id="rail-status">
+        <span class="dot" id="rail-dot"></span>
+        <span id="rail-status-text">检查服务状态...</span>
+      </div>
+
+      <nav class="nav" id="main-nav">
+        <button type="button" class="nav-item active" data-view="overview">
+          <span class="nav-label" data-i18n="nav.overview">总览</span>
+        </button>
+        <button type="button" class="nav-item" data-view="approvals">
+          <span class="nav-label" data-i18n="nav.approvals">审批队列</span>
+          <span class="badge hidden" id="nav-badge-approvals">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="projects">
+          <span class="nav-label" data-i18n="nav.projects">项目与权限</span>
+        </button>
+        <button type="button" class="nav-item" data-view="plugins">
+          <span class="nav-label" data-i18n="nav.plugins">插件与 MCP</span>
+          <span class="badge badge-muted hidden" id="nav-badge-hub">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="checkpoints">
+          <span class="nav-label" data-i18n="nav.checkpoints">快照与活动</span>
+        </button>
+      </nav>
+
+      <div class="rail-footer desktop-bar">
+        <div class="theme-row" role="group" aria-label="Theme">
+          <button type="button" class="theme-btn" data-theme="light" title="浅色">浅色</button>
+          <button type="button" class="theme-btn" data-theme="sage" title="暖纸">暖纸</button>
+          <button type="button" class="theme-btn" data-theme="dark" title="深色">深色</button>
+        </div>
+        <div class="rail-actions">
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-pin">置顶</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-lang">中 / EN</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="canvas">
+      <!-- OVERVIEW -->
+      <section class="view active" id="view-overview">
+        <header class="view-head">
+          <div>
+            <h1 data-i18n="overview.title">连接与服务总览</h1>
+            <p class="muted" data-i18n="overview.sub">管理本地 MCP 服务、Cloudflare 隧道、私密直连与实时任务</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn btn-primary" id="btn-svc-start">启动服务</button>
+            <button type="button" class="btn btn-secondary" id="btn-svc-restart">重启</button>
+            <button type="button" class="btn btn-danger-soft" id="btn-svc-stop">停止</button>
+          </div>
+        </header>
+
+        <div class="alert alert-danger hidden" id="ov-error"></div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="overview.endpoint">MCP 接入地址</h2>
+            <span class="pill" id="ov-auth-badge">OAuth</span>
+          </div>
+          <div class="endpoint-box">
+            <code class="endpoint-url" id="ov-mcp-url">服务未运行</code>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-mcp">复制地址</button>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-rotate-secret">重置密钥</button>
+          </div>
+          <label class="field-check" style="display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer;font-size:12.5px;">
+            <input type="checkbox" id="chk-secret-url" />
+            <span>兼容客户端授权（256 位私密网址，无需配对码，免浏览器跳转）</span>
+          </label>
+          <div class="pairing-row" id="ov-pairing-row">
+            <input type="text" class="input" id="input-pairing-code" placeholder="粘贴浏览器配对码或 /owner/... 链接以确认配对" />
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-approve-link">确认配对</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>隧道与认证配置</h2>
+              <span class="muted small" id="ov-service-meta"></span>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>运行模式</span>
+                <select class="input" id="cfg-mode">
+                  <option value="tunnel">Cloudflare Tunnel（公网 HTTPS）</option>
+                  <option value="serve">本地监听 / 自建反代（serve）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>认证方式</span>
+                <select class="input" id="cfg-auth">
+                  <option value="oauth">标准 OAuth 2.1（浏览器配对）</option>
+                  <option value="secret-url">私密网址直连（适配官方桌面端）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>固定公网域名（Named Tunnel / 反代选填）</span>
+                <input type="text" class="input" id="cfg-origin" placeholder="https://bridge.example.com" />
+              </label>
+              <label class="field">
+                <span>Cloudflare Tunnel Token（选填，留空则用临时隧道）</span>
+                <input type="password" class="input" id="cfg-token" placeholder="eyJhIjoi..." />
+              </label>
+              <label class="field">
+                <span>监听端口（选填，默认 47645）</span>
+                <input type="number" class="input" id="cfg-port" placeholder="47645" min="1024" max="65535" />
+              </label>
+            </div>
+            <div class="card-foot">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-save-restart">保存并重启服务</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-open-skill">打开 Skill 模板目录</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>运行中的工具调用</h2>
+              <span class="pill" id="ov-active-count">0 项运行中</span>
+            </div>
+            <div id="ov-active-list" class="stack"></div>
+            <div class="divider"></div>
+            <div class="mini-stats" id="ov-stats"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- APPROVALS -->
+      <section class="view" id="view-approvals">
+        <header class="view-head">
+          <div>
+            <h1>审批队列</h1>
+            <p class="muted">高危写入、删除与本地命令执行前在此逐条确认</p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-approvals">刷新</button>
+        </header>
+        <div id="approvals-list" class="stack"></div>
+      </section>
+
+      <!-- PROJECTS & PERMISSIONS -->
+      <section class="view" id="view-projects">
+        <header class="view-head">
+          <div>
+            <h1>项目与权限</h1>
+            <p class="muted">登记允许 Gemini 访问的本机目录，并按项目配置三态权限</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-pick-folder">+ 添加工作区目录</button>
+          </div>
+        </header>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>已登记工作区</h2>
+              <span class="muted small" id="proj-count">0 个项目</span>
+            </div>
+            <div id="projects-list" class="stack"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>权限策略</h2>
+              <select class="input input-sm" id="perm-conn-select"></select>
+            </div>
+            <div id="perm-panel" class="stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PLUGINS & MCP HUB -->
+      <section class="view" id="view-plugins">
+        <header class="view-head">
+          <div>
+            <h1>插件与本地 MCP 聚合</h1>
+            <p class="muted">统一管理 Gemini-Bridge 内置插件与 GemBridge 本地 stdio MCP 聚合服务</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-hub-discover">扫描本机 MCP</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-hub-refresh">刷新状态</button>
+          </div>
+        </header>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>内置插件（Gemini-Bridge）</h2>
+            <span class="muted small" id="builtin-plugin-count">0 个已加载</span>
+          </div>
+          <div id="builtin-plugins-list" class="plugin-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>一键添加常用 MCP 预设</h2>
+            <span class="muted small">点击即可加入本地 MCP 聚合（自动接入当前 Gemini 连接）</span>
+          </div>
+          <div id="hub-presets-list" class="preset-grid"></div>
+        </div>
+
+        <div class="card hidden" id="hub-discover-card">
+          <div class="card-head">
+            <h2>本机发现的 MCP 配置</h2>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-close-discover">收起</button>
+          </div>
+          <div id="hub-discover-list" class="stack"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>已聚合的本地 MCP 服务</h2>
+            <span class="pill" id="hub-summary-pill">0 启用 · 0 工具</span>
+          </div>
+          <div id="hub-servers-list" class="stack"></div>
+
+          <details class="manual-add">
+            <summary>+ 手动添加自定义 stdio MCP 服务</summary>
+            <div class="form-grid" style="margin-top: 12px;">
+              <label class="field">
+                <span>服务名称（字母/数字/下划线）</span>
+                <input type="text" class="input" id="hub-add-name" placeholder="my_mcp" />
+              </label>
+              <label class="field">
+                <span>启动命令（command）</span>
+                <input type="text" class="input" id="hub-add-cmd" placeholder="npx / uvx / python" />
+              </label>
+              <label class="field">
+                <span>参数（空格分隔）</span>
+                <input type="text" class="input" id="hub-add-args" placeholder="-y @modelcontextprotocol/server-memory" />
+              </label>
+              <label class="field">
+                <span>暴露模式</span>
+                <select class="input" id="hub-add-mode">
+                  <option value="catalog">目录模式（推荐，按需检索省上下文）</option>
+                  <option value="direct">直出模式（直接注入工具列表）</option>
+                </select>
+              </label>
+            </div>
+            <div class="card-foot">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-hub-add-submit">添加服务</button>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- CHECKPOINTS & ACTIVITY -->
+      <section class="view" id="view-checkpoints">
+        <header class="view-head">
+          <div>
+            <h1>快照回滚与活动日志</h1>
+            <p class="muted">每次代码修改前自动留存快照，支持查看 Diff 与一键恢复</p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-cp">刷新</button>
+        </header>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>改前自动快照（Checkpoints）</h2>
+            <span class="muted small" id="cp-count">0 条记录</span>
+          </div>
+          <div id="cp-list" class="stack"></div>
+        </div>
+
+        <div class="card hidden" id="cp-diff-card">
+          <div class="card-head">
+            <h2 id="cp-diff-title">快照差异</h2>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-close-diff">关闭</button>
+          </div>
+          <pre class="code-block" id="cp-diff-body"></pre>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>最近工具调用活动</h2>
+          </div>
+          <div id="activity-list" class="stack"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast-wrap" id="toast-wrap"></div>
+  <script type="module" src="panel.js"></script>
+</body>
+</html>

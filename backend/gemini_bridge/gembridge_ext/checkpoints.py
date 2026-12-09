@@ -1,0 +1,209 @@
+"""Pre-mutation file snapshot and atomic rollback store (GemBridge-inspired)."""
+from __future__ import annotations
+
+import base64
+import difflib
+import hashlib
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any, Iterable
+import uuid
+
+from ..settings import state_dir
+
+MAX_CHECKPOINTS = 80
+MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB per file snapshot
+_LOCK = threading.Lock()
+
+
+class CheckpointStore:
+    """Lightweight pre-mutation snapshot store under <state_dir>/checkpoints/."""
+
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = (root if root is not None else state_dir() / "checkpoints").resolve()
+
+    def _ensure_dir(self) -> Path:
+        self.root.mkdir(parents=True, exist_ok=True)
+        return self.root
+
+    def capture(
+        self,
+        paths: Iterable[Path | str],
+        *,
+        action: str = "edit",
+        project: str = "",
+    ) -> str | None:
+        """Capture current contents of target files before mutation. Returns checkpoint ID."""
+        files_meta: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw in paths:
+            try:
+                p = Path(raw).resolve()
+            except OSError:
+                continue
+            key = str(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            if p.is_file():
+                try:
+                    data = p.read_bytes()
+                except OSError:
+                    continue
+                if len(data) > MAX_FILE_BYTES:
+                    continue
+                files_meta.append({
+                    "path": key,
+                    "existed": True,
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "size": len(data),
+                    "content_b64": base64.b64encode(data).decode("ascii"),
+                })
+            else:
+                files_meta.append({
+                    "path": key,
+                    "existed": False,
+                    "sha256": None,
+                    "size": 0,
+                    "content_b64": "",
+                })
+        if not files_meta:
+            return None
+
+        cp_id = f"cp_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+        record = {
+            "id": cp_id,
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "ts": time.time(),
+            "action": action,
+            "project": project,
+            "files": files_meta,
+        }
+        with _LOCK:
+            d = self._ensure_dir()
+            target = d / f"{cp_id}.json"
+            tmp = d / f".{cp_id}.tmp"
+            tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, target)
+            self._prune_locked(d)
+        return cp_id
+
+    def _prune_locked(self, d: Path) -> None:
+        items = sorted(d.glob("cp_*.json"), key=lambda p: p.name)
+        for old in items[:-MAX_CHECKPOINTS]:
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _load(self, cp_id: str) -> dict[str, Any]:
+        if not cp_id or "/" in cp_id or "\\" in cp_id or ".." in cp_id:
+            raise ValueError("Invalid checkpoint ID.")
+        path = self.root / f"{cp_id}.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"Checkpoint not found: {cp_id}")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def list_checkpoints(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        if not self.root.is_dir():
+            return []
+        files = sorted(self.root.glob("cp_*.json"), key=lambda p: p.name, reverse=True)[: max(1, min(limit, MAX_CHECKPOINTS))]
+        out: list[dict[str, Any]] = []
+        for p in files:
+            try:
+                rec = json.loads(p.read_text(encoding="utf-8"))
+                out.append({
+                    "id": rec["id"],
+                    "createdAt": rec.get("createdAt", ""),
+                    "action": rec.get("action", "edit"),
+                    "project": rec.get("project", ""),
+                    "fileCount": len(rec.get("files", [])),
+                    "files": [
+                        {
+                            "path": f["path"],
+                            "existed": bool(f.get("existed", True)),
+                            "size": int(f.get("size", 0)),
+                        }
+                        for f in rec.get("files", [])
+                    ],
+                })
+            except Exception:
+                continue
+        return out
+
+    def diff_checkpoint(self, cp_id: str, *, max_chars: int = 32_000) -> dict[str, Any]:
+        rec = self._load(cp_id)
+        chunks: list[str] = []
+        for f in rec.get("files", []):
+            p = Path(f["path"])
+            before_bytes = base64.b64decode(f["content_b64"]) if f.get("existed") and f.get("content_b64") else b""
+            after_bytes = p.read_bytes() if p.is_file() else b""
+            before_text = before_bytes.decode("utf-8", "replace").splitlines(keepends=True)
+            after_text = after_bytes.decode("utf-8", "replace").splitlines(keepends=True)
+            diff_lines = list(difflib.unified_diff(
+                before_text,
+                after_text,
+                fromfile=f"snapshot/{p.name}",
+                tofile=f"current/{p.name}",
+                n=3,
+            ))
+            if diff_lines:
+                chunks.append("".join(diff_lines))
+        diff_text = "\n".join(chunks)
+        return {
+            "id": rec["id"],
+            "createdAt": rec.get("createdAt", ""),
+            "action": rec.get("action", "edit"),
+            "project": rec.get("project", ""),
+            "diff": diff_text[:max_chars],
+            "truncated": len(diff_text) > max_chars,
+            "changed": bool(diff_text),
+        }
+
+    def restore_checkpoint(self, cp_id: str) -> dict[str, Any]:
+        rec = self._load(cp_id)
+        restored: list[str] = []
+        removed: list[str] = []
+        errors: list[dict[str, str]] = []
+        with _LOCK:
+            for f in rec.get("files", []):
+                p = Path(f["path"])
+                try:
+                    if f.get("existed"):
+                        data = base64.b64decode(f["content_b64"]) if f.get("content_b64") else b""
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = p.parent / f".{p.name}.gb_restore_{uuid.uuid4().hex[:6]}.tmp"
+                        tmp.write_bytes(data)
+                        os.replace(tmp, p)
+                        restored.append(str(p))
+                    else:
+                        if p.is_file():
+                            p.unlink()
+                            removed.append(str(p))
+                except OSError as exc:
+                    errors.append({"path": str(p), "error": str(exc)})
+        return {
+            "id": rec["id"],
+            "ok": not errors,
+            "restored": restored,
+            "removed": removed,
+            "errors": errors,
+        }
+
+
+def record_before_edit(
+    paths: Iterable[Path | str],
+    *,
+    action: str = "edit",
+    project: str = "",
+    directory: Path | None = None,
+) -> str | None:
+    """Best-effort pre-mutation hook safe to call from project_edit.py."""
+    try:
+        root = (directory / "checkpoints") if directory is not None else None
+        return CheckpointStore(root).capture(paths, action=action, project=project)
+    except Exception:
+        return None
