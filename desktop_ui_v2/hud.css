@@ -43,6 +43,53 @@
   flex-wrap: nowrap;
 }
 
+.hud-width-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--subtle-bg);
+  flex-shrink: 0;
+}
+
+.hud-width-toggle .width-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  line-height: 1.3;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.hud-width-toggle .width-chip.active {
+  background: var(--card-bg);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.hud-min-row {
+  margin-top: -2px;
+}
+
+.hud-min-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.hud-min-opt input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .hud-target {
   flex: 1;
   min-width: 0;

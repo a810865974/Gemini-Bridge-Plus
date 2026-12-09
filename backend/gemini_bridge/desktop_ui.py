@@ -611,6 +611,10 @@ class DesktopBridgeApi:
         fn = self._hud_hooks.get("set_dock")
         return fn(bool(enabled)) if callable(fn) else {"ok": False, "supported": False, "enabled": False}
 
+    def hud_set_follow_minimize(self, enabled: bool) -> dict:
+        fn = self._hud_hooks.get("set_follow_minimize")
+        return fn(bool(enabled)) if callable(fn) else {"ok": False, "followMinimize": False}
+
     def hud_arrange_3_1(self) -> dict:
         fn = self._hud_hooks.get("arrange_3_1")
         return fn() if callable(fn) else {"ok": False, "error": "当前环境不支持 3:1 排版"}
@@ -1162,12 +1166,12 @@ def run_desktop_companion(
                 except Exception:
                     hud_holder["window"] = None
             hw = webview.create_window(
-                title="Gemini Bridge Plus · 伴随侧窗",
+                title="Gemini Bridge Plus · Sidecar HUD",
                 url=assets.hud_url,
                 js_api=api,
-                width=420,
-                height=760,
-                min_size=(340, 480),
+                width=340,
+                height=740,
+                min_size=(300, 480),
                 resizable=True,
             )
 
@@ -1200,8 +1204,8 @@ def run_desktop_companion(
         if hw is None:
             return {"ok": False}
         try:
-            w = max(340, min(960, int(width)))
-            hw.resize(w, hw.height or 760)
+            w = max(300, min(960, int(width)))
+            hw.resize(w, hw.height or 740)
             return {"ok": True, "width": w}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1210,6 +1214,7 @@ def run_desktop_companion(
         "open": open_hud_window,
         "close": close_hud_window,
         "set_dock": dock_follower.set_enabled,
+        "set_follow_minimize": dock_follower.set_follow_minimize,
         "arrange_3_1": dock_follower.arrange_3_to_1,
         "dock_status": dock_follower.status,
         "resize": resize_hud_window,

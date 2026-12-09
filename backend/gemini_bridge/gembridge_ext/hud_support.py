@@ -555,6 +555,8 @@ class Win32DockFollower:
         self._get_hud_hwnd = get_hud_hwnd
         self._get_exclude_hwnds = get_exclude_hwnds
         self._enabled = threading.Event()
+        self._follow_minimize = threading.Event()
+        self._minimized_by_target: bool = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._vsync_thread: threading.Thread | None = None
@@ -578,11 +580,20 @@ class Win32DockFollower:
         return {
             "supported": _win32_ready(),
             "enabled": self._enabled.is_set(),
+            "followMinimize": self._follow_minimize.is_set(),
             "target": {
                 "title": tgt["title"],
                 "process": tgt["process"],
             } if tgt else None,
         }
+
+    def set_follow_minimize(self, enabled: bool) -> dict[str, Any]:
+        if enabled:
+            self._follow_minimize.set()
+        else:
+            self._follow_minimize.clear()
+            self._minimized_by_target = False
+        return {"ok": True, **self.status()}
 
     def _post_quit_to_hook_thread(self) -> None:
         if not _win32_ready():
@@ -614,6 +625,7 @@ class Win32DockFollower:
             self.sync_once()
         else:
             self._enabled.clear()
+            self._minimized_by_target = False
             self._last_hud_outer = None
             self._dirty_event.set()
             self._post_quit_to_hook_thread()
@@ -782,6 +794,9 @@ class Win32DockFollower:
         SWP_NOMOVE = 0x0002
         SWP_NOACTIVATE = 0x0010
         SWP_ASYNCWINDOWPOS = 0x4000
+        SW_SHOWNOACTIVATE = 4
+        SW_MINIMIZE = 6
+        SW_RESTORE = 9
         WM_TIMER = 0x0113
 
         with self._lock:
@@ -817,15 +832,42 @@ class Win32DockFollower:
             if not self._enabled.is_set() or self._stop.is_set():
                 return
             ih = int(hwnd or 0)
+            def _restore_if_minimized_by_target() -> None:
+                if not self._minimized_by_target:
+                    return
+                self._minimized_by_target = False
+                hud_hwnd = self._get_hud_hwnd()
+                if hud_hwnd and user32.IsWindow(wintypes.HWND(hud_hwnd)):
+                    user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_SHOWNOACTIVATE)
+                    if user32.IsIconic(wintypes.HWND(hud_hwnd)):
+                        user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_RESTORE)
+
             if event == EVENT_OBJECT_LOCATIONCHANGE:
                 if ih != target_hwnd or id_object != OBJID_WINDOW or id_child != 0:
                     return
                 self._schedule_vsync_align(target_hwnd, force=False)
-            elif event in (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZEEND):
+            elif event == EVENT_SYSTEM_MINIMIZESTART:
+                if ih == target_hwnd and self._follow_minimize.is_set():
+                    hud_hwnd = self._get_hud_hwnd()
+                    if (
+                        hud_hwnd
+                        and user32.IsWindow(wintypes.HWND(hud_hwnd))
+                        and user32.IsWindowVisible(wintypes.HWND(hud_hwnd))
+                        and not user32.IsIconic(wintypes.HWND(hud_hwnd))
+                    ):
+                        self._minimized_by_target = True
+                        user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_MINIMIZE)
+            elif event == EVENT_SYSTEM_MINIMIZEEND:
+                if ih == target_hwnd:
+                    _restore_if_minimized_by_target()
+                    self._schedule_vsync_align(target_hwnd, force=True)
+            elif event in (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND):
                 if ih == target_hwnd:
                     self._schedule_vsync_align(target_hwnd, force=True)
             elif event == EVENT_SYSTEM_FOREGROUND:
                 if ih == target_hwnd:
+                    if not user32.IsIconic(wintypes.HWND(target_hwnd)):
+                        _restore_if_minimized_by_target()
                     hud_hwnd = self._get_hud_hwnd()
                     if hud_hwnd:
                         user32.SetWindowPos(

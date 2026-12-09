@@ -93,8 +93,8 @@
             <div class="diag-bar" id="diag-bar">
               <div class="diag-summary" id="diag-summary" role="button" tabindex="0" title="点击展开或收起环境自检详情"></div>
               <div class="diag-actions">
-                <button type="button" class="btn btn-ghost btn-xs" id="btn-diag-toggle" aria-expanded="false">详情 ▾</button>
-                <button type="button" class="btn btn-ghost btn-xs" id="btn-diag-rerun" title="重新检测">重测</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-diag-toggle" aria-expanded="false" data-i18n="diag.details">详情 ▾</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-diag-rerun" data-i18n="diag.rerun" title="重新检测">重测</button>
                 <button type="button" class="btn btn-ghost btn-xs" id="btn-diag-close" title="关闭">×</button>
               </div>
             </div>
@@ -105,7 +105,7 @@
             <span data-i18n="overview.secretUrlLabel">兼容客户端授权（256 位私密网址，无需配对码，免浏览器跳转）</span>
           </label>
           <div class="pairing-row" id="ov-pairing-row">
-            <input type="text" class="input" id="input-pairing-code" placeholder="粘贴浏览器配对码或 /owner/... 链接以确认配对" />
+            <input type="text" class="input" id="input-pairing-code" data-i18n-placeholder="overview.pairingPlaceholder" placeholder="粘贴浏览器配对码或 /owner/... 链接以确认配对" />
             <button type="button" class="btn btn-secondary btn-sm" id="btn-approve-link" data-i18n="overview.approveLink">确认配对</button>
           </div>
         </div>
@@ -120,27 +120,27 @@
               <label class="field">
                 <span data-i18n="cfg.mode">运行模式</span>
                 <select class="input" id="cfg-mode">
-                  <option value="tunnel">Cloudflare Tunnel（公网 HTTPS）</option>
-                  <option value="serve">本地监听 / 自建反代（serve）</option>
+                  <option value="tunnel" data-i18n="cfg.modeTunnel">Cloudflare Tunnel（公网 HTTPS）</option>
+                  <option value="serve" data-i18n="cfg.modeServe">本地监听 / 自建反代（serve）</option>
                 </select>
               </label>
               <label class="field">
-                <span>认证方式</span>
+                <span data-i18n="cfg.auth">认证方式</span>
                 <select class="input" id="cfg-auth">
-                  <option value="oauth">标准 OAuth 2.1（浏览器配对）</option>
-                  <option value="secret-url">私密网址直连（适配官方桌面端）</option>
+                  <option value="oauth" data-i18n="cfg.authOauth">标准 OAuth 2.1（浏览器配对）</option>
+                  <option value="secret-url" data-i18n="cfg.authSecret">私密网址直连（适配官方桌面端）</option>
                 </select>
               </label>
               <label class="field">
-                <span>固定公网域名（Named Tunnel / 反代选填）</span>
+                <span data-i18n="cfg.origin">固定公网域名（Named Tunnel / 反代选填）</span>
                 <input type="text" class="input" id="cfg-origin" placeholder="https://bridge.example.com" />
               </label>
               <label class="field">
-                <span>Cloudflare Tunnel Token（选填，留空则用临时隧道）</span>
+                <span data-i18n="cfg.token">Cloudflare Tunnel Token（选填，留空则用临时隧道）</span>
                 <input type="password" class="input" id="cfg-token" placeholder="eyJhIjoi..." />
               </label>
               <label class="field">
-                <span>监听端口（选填，默认 47645）</span>
+                <span data-i18n="cfg.port">监听端口（选填，默认 47645）</span>
                 <input type="number" class="input" id="cfg-port" placeholder="47645" min="1024" max="65535" />
               </label>
             </div>
@@ -220,7 +220,7 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>内置插件（Gemini-Bridge）</h2>
+            <h2 data-i18n="plugins.builtinTitle">内置插件（Gemini-Bridge）</h2>
             <span class="muted small" id="builtin-plugin-count">0 个已加载</span>
           </div>
           <div id="builtin-plugins-list" class="plugin-grid"></div>
@@ -228,52 +228,52 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>一键添加常用 MCP 预设</h2>
-            <span class="muted small">点击即可加入本地 MCP 聚合（自动接入当前 Gemini 连接）</span>
+            <h2 data-i18n="plugins.presetsTitle">一键添加常用 MCP 预设</h2>
+            <span class="muted small" data-i18n="plugins.presetsSub">点击即可加入本地 MCP 聚合（自动接入当前 Gemini 连接）</span>
           </div>
           <div id="hub-presets-list" class="preset-grid"></div>
         </div>
 
         <div class="card hidden" id="hub-discover-card">
           <div class="card-head">
-            <h2>本机发现的 MCP 配置</h2>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-close-discover">收起</button>
+            <h2 data-i18n="plugins.discoverTitle">本机发现的 MCP 配置</h2>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-close-discover" data-i18n="common.collapse">收起</button>
           </div>
           <div id="hub-discover-list" class="stack"></div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <h2>已聚合的本地 MCP 服务</h2>
+            <h2 data-i18n="plugins.serversTitle">已聚合的本地 MCP 服务</h2>
             <span class="pill" id="hub-summary-pill">0 启用 · 0 工具</span>
           </div>
           <div id="hub-servers-list" class="stack"></div>
 
           <details class="manual-add">
-            <summary>+ 手动添加自定义 stdio MCP 服务</summary>
+            <summary data-i18n="plugins.manualAdd">+ 手动添加自定义 stdio MCP 服务</summary>
             <div class="form-grid" style="margin-top: 12px;">
               <label class="field">
-                <span>服务名称（字母/数字/下划线）</span>
+                <span data-i18n="plugins.addName">服务名称（字母/数字/下划线）</span>
                 <input type="text" class="input" id="hub-add-name" placeholder="my_mcp" />
               </label>
               <label class="field">
-                <span>启动命令（command）</span>
+                <span data-i18n="plugins.addCmd">启动命令（command）</span>
                 <input type="text" class="input" id="hub-add-cmd" placeholder="npx / uvx / python" />
               </label>
               <label class="field">
-                <span>参数（空格分隔）</span>
+                <span data-i18n="plugins.addArgs">参数（空格分隔）</span>
                 <input type="text" class="input" id="hub-add-args" placeholder="-y @modelcontextprotocol/server-memory" />
               </label>
               <label class="field">
-                <span>暴露模式</span>
+                <span data-i18n="plugins.addMode">暴露模式</span>
                 <select class="input" id="hub-add-mode">
-                  <option value="catalog">目录模式（推荐，按需检索省上下文）</option>
-                  <option value="direct">直出模式（直接注入工具列表）</option>
+                  <option value="catalog" data-i18n="plugins.modeCatalog">目录模式（推荐，按需检索省上下文）</option>
+                  <option value="direct" data-i18n="plugins.modeDirect">直出模式（直接注入工具列表）</option>
                 </select>
               </label>
             </div>
             <div class="card-foot">
-              <button type="button" class="btn btn-primary btn-sm" id="btn-hub-add-submit">添加服务</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-hub-add-submit" data-i18n="plugins.addSubmit">添加服务</button>
             </div>
           </details>
         </div>

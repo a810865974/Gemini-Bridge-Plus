@@ -21,34 +21,119 @@ const I18N = {
     "overview.rotateSecret": "重置密钥",
     "overview.secretUrlLabel": "兼容客户端授权（256 位私密网址，无需配对码，免浏览器跳转）",
     "overview.approveLink": "确认配对",
+    "overview.pairingPlaceholder": "粘贴浏览器配对码或 /owner/... 链接以确认配对",
     "overview.tunnelCfg": "隧道与认证配置",
     "overview.activeCalls": "运行中的工具调用",
+    "overview.noEndpoint": "服务未运行，点击右上角「启动服务」",
+    "overview.secretBadge": "私密直连（免配对码）",
+    "overview.activeCount": "{n} 项运行中",
+    "overview.noActiveCalls": "当前没有运行中的本机工具调用",
+    "overview.forceStop": "强制停止",
+    "overview.statProjects": "已登记项目",
+    "overview.statConns": "已配对连接",
+    "overview.statPlugins": "已加载插件",
+    "diag.details": "详情 ▾",
+    "diag.collapse": "收起 ▴",
+    "diag.rerun": "重测",
+    "diag.probing": "检测中...",
+    "diag.probingSummary": "正在检测公网隧道握手与本机运行环境...",
     "svc.start": "启动服务",
     "svc.running": "● 服务已启动",
     "svc.starting": "◌ 启动中...",
     "svc.restart": "重启",
     "svc.stop": "停止",
     "cfg.mode": "运行模式",
+    "cfg.modeTunnel": "Cloudflare Tunnel（公网 HTTPS）",
+    "cfg.modeServe": "本地监听 / 自建反代（serve）",
+    "cfg.auth": "认证方式",
+    "cfg.authOauth": "标准 OAuth 2.1（浏览器配对）",
+    "cfg.authSecret": "私密网址直连（适配官方桌面端）",
+    "cfg.origin": "固定公网域名（Named Tunnel / 反代选填）",
+    "cfg.token": "Cloudflare Tunnel Token（选填，留空则用临时隧道）",
+    "cfg.port": "监听端口（选填，默认 47645）",
     "cfg.saveRestart": "保存并重启服务",
     "cfg.openSkill": "打开 Skill 模板目录",
     "approvals.title": "审批队列",
     "approvals.sub": "高危写入、删除与本地命令执行前在此逐条确认",
+    "approvals.empty": "暂无待审批请求。当 Gemini 尝试写入、删除或执行命令时，会在此弹出确认卡片。",
+    "approvals.highRisk": "高危操作",
+    "approvals.expandDiff": "展开改动 Diff",
+    "approvals.allowOnce": "允许一次",
+    "approvals.deny": "拒绝",
     "projects.title": "项目与权限",
     "projects.sub": "登记允许 Gemini 访问的本机目录，并按项目配置三态权限",
     "projects.add": "+ 添加工作区目录",
     "projects.list": "已登记工作区",
+    "projects.count": "{n} 个项目",
+    "projects.empty": "尚未登记项目目录，点击右上角「添加工作区目录」选择本机代码文件夹。",
+    "projects.default": "默认",
+    "projects.remove": "移除",
+    "projects.noConns": "暂无已配对连接",
+    "projects.needSetup": "请先启动服务、登记项目并完成 Gemini 配对，即可在此配置权限。",
     "projects.policy": "权限策略",
+    "perm.read": "读取文件与搜索",
+    "perm.write": "写入与补丁编辑",
+    "perm.delete": "删除文件（进回收站）",
+    "perm.command": "运行本机命令",
+    "perm.push": "Git 推送（高危）",
+    "perm.allow": "允许",
+    "perm.ask": "询问",
+    "perm.deny": "拒绝",
+    "perm.presetAsk": "预设：安全审批",
+    "perm.presetAllow": "预设：常用放开",
     "plugins.title": "插件与本地 MCP 聚合",
     "plugins.sub": "统一管理 Gemini-Bridge 内置插件与 GemBridge 本地 stdio MCP 聚合服务",
     "plugins.discover": "扫描本机 MCP",
     "plugins.refresh": "刷新状态",
+    "plugins.builtinTitle": "内置插件（Gemini-Bridge）",
+    "plugins.loadedCount": "{n} 个已加载",
+    "plugins.builtinEmpty": "服务离线或暂未加载内置插件。启动服务后会自动显示 MCP Hub 及已安装插件（如 Web 预览）。",
+    "plugins.loaded": "已加载",
+    "plugins.permKey": "权限键：",
+    "plugins.permHint": "（可在「项目与权限」设置三态）",
+    "plugins.presetsTitle": "一键添加常用 MCP 预设",
+    "plugins.presetsSub": "点击即可加入本地 MCP 聚合（自动接入当前 Gemini 连接）",
+    "plugins.added": "已添加",
+    "plugins.inList": "已在列表",
+    "plugins.quickAdd": "+ 一键添加",
+    "plugins.discoverTitle": "本机发现的 MCP 配置",
+    "plugins.serversTitle": "已聚合的本地 MCP 服务",
+    "plugins.hubSummary": "{enabled} 启用 · {tools} 工具",
+    "plugins.serversEmpty": "尚未添加任何本地 stdio MCP 服务。可点击上方「扫描本机 MCP」或一键添加常用预设。",
+    "plugins.enabled": "已启用",
+    "plugins.disabled": "已停用",
+    "plugins.modeDirectShort": "直出",
+    "plugins.modeCatalogShort": "目录",
+    "plugins.toolsCount": "{n} 工具",
+    "plugins.errorPrefix": "错误：",
+    "plugins.disableBtn": "停用",
+    "plugins.enableBtn": "启用",
+    "plugins.toCatalog": "切目录",
+    "plugins.toDirect": "切直出",
+    "plugins.probeBtn": "探测工具",
+    "plugins.deleteBtn": "删除",
+    "plugins.manualAdd": "+ 手动添加自定义 stdio MCP 服务",
+    "plugins.addName": "服务名称（字母/数字/下划线）",
+    "plugins.addCmd": "启动命令（command）",
+    "plugins.addArgs": "参数（空格分隔）",
+    "plugins.addMode": "暴露模式",
+    "plugins.modeCatalog": "目录模式（推荐，按需检索省上下文）",
+    "plugins.modeDirect": "直出模式（直接注入工具列表）",
+    "plugins.addSubmit": "添加服务",
     "cp.title": "快照回滚与活动日志",
     "cp.sub": "每次代码修改前自动留存快照，支持查看 Diff 与一键恢复",
     "cp.list": "改前自动快照（Checkpoints）",
+    "cp.count": "{n} 条记录",
+    "cp.empty": "暂无改前快照。后续每次通过 apply_patch / write_project_files 修改代码前都会自动留存。",
+    "cp.filesCount": "{n} 文件",
+    "cp.viewDiff": "查看 Diff",
+    "cp.restore": "一键回滚",
     "cp.diff": "快照差异",
     "cp.activity": "最近工具调用活动",
+    "cp.activityEmpty": "暂无活动记录",
     "common.refresh": "刷新",
     "common.close": "关闭",
+    "common.collapse": "收起",
     "status.running": "服务运行中",
     "status.starting": "正在启动...",
     "status.stopping": "正在停止...",
@@ -75,34 +160,119 @@ const I18N = {
     "overview.rotateSecret": "Rotate Secret",
     "overview.secretUrlLabel": "Client-compatible auth (256-bit secret URL, no pairing code or browser redirect)",
     "overview.approveLink": "Approve Pairing",
+    "overview.pairingPlaceholder": "Paste browser pairing code or /owner/... link",
     "overview.tunnelCfg": "Tunnel & Auth Config",
     "overview.activeCalls": "Running Tool Calls",
+    "overview.noEndpoint": "Service stopped — click Start Service above",
+    "overview.secretBadge": "Secret URL (No Pairing)",
+    "overview.activeCount": "{n} running",
+    "overview.noActiveCalls": "No active local tool calls",
+    "overview.forceStop": "Force Stop",
+    "overview.statProjects": "Workspaces",
+    "overview.statConns": "Connections",
+    "overview.statPlugins": "Plugins",
+    "diag.details": "Details ▾",
+    "diag.collapse": "Hide ▴",
+    "diag.rerun": "Rerun",
+    "diag.probing": "Testing...",
+    "diag.probingSummary": "Checking public tunnel handshake and local environment...",
     "svc.start": "Start Service",
     "svc.running": "● Running",
     "svc.starting": "◌ Starting...",
     "svc.restart": "Restart",
     "svc.stop": "Stop",
     "cfg.mode": "Run Mode",
+    "cfg.modeTunnel": "Cloudflare Tunnel (Public HTTPS)",
+    "cfg.modeServe": "Local Listen / Reverse Proxy (serve)",
+    "cfg.auth": "Auth Mode",
+    "cfg.authOauth": "Standard OAuth 2.1 (Browser Pairing)",
+    "cfg.authSecret": "Secret URL Direct (Desktop App)",
+    "cfg.origin": "Fixed Public Domain (Named Tunnel / Proxy, optional)",
+    "cfg.token": "Cloudflare Tunnel Token (optional; blank = quick tunnel)",
+    "cfg.port": "Listen Port (optional, default 47645)",
     "cfg.saveRestart": "Save & Restart",
     "cfg.openSkill": "Open Skill Folder",
     "approvals.title": "Approval Queue",
     "approvals.sub": "Review and approve high-risk writes, deletes, and local commands",
+    "approvals.empty": "No pending approvals. High-risk file writes, deletes, or shell commands will appear here.",
+    "approvals.highRisk": "High Risk",
+    "approvals.expandDiff": "Show Diff",
+    "approvals.allowOnce": "Allow Once",
+    "approvals.deny": "Deny",
     "projects.title": "Projects & Permissions",
     "projects.sub": "Register local folders and configure per-project permission policies",
     "projects.add": "+ Add Workspace",
     "projects.list": "Registered Workspaces",
+    "projects.count": "{n} projects",
+    "projects.empty": "No workspace registered yet. Click '+ Add Workspace' to add a local folder.",
+    "projects.default": "Default",
+    "projects.remove": "Remove",
+    "projects.noConns": "No paired connections",
+    "projects.needSetup": "Start the service, register a workspace, and pair Gemini to configure permissions.",
     "projects.policy": "Permission Policy",
+    "perm.read": "Read files & search",
+    "perm.write": "Write & patch files",
+    "perm.delete": "Delete files (to Trash)",
+    "perm.command": "Run local commands",
+    "perm.push": "Git push (high risk)",
+    "perm.allow": "Allow",
+    "perm.ask": "Ask",
+    "perm.deny": "Deny",
+    "perm.presetAsk": "Preset: Safe Ask",
+    "perm.presetAllow": "Preset: Dev Friendly",
     "plugins.title": "Plugins & Local MCP Hub",
     "plugins.sub": "Manage built-in Gemini-Bridge plugins and local stdio MCP servers",
     "plugins.discover": "Scan Local MCP",
     "plugins.refresh": "Refresh",
+    "plugins.builtinTitle": "Built-in Plugins (Gemini-Bridge)",
+    "plugins.loadedCount": "{n} loaded",
+    "plugins.builtinEmpty": "Service offline or no built-in plugins loaded. Start the service to see MCP Hub & plugins.",
+    "plugins.loaded": "Loaded",
+    "plugins.permKey": "Permission key: ",
+    "plugins.permHint": " (configure in Projects & Perms)",
+    "plugins.presetsTitle": "Quick-Add Popular MCP Presets",
+    "plugins.presetsSub": "Click to add to local MCP Hub (auto-bridged to active Gemini connections)",
+    "plugins.added": "Added",
+    "plugins.inList": "Configured",
+    "plugins.quickAdd": "+ Quick Add",
+    "plugins.discoverTitle": "Discovered Local MCP Configs",
+    "plugins.serversTitle": "Aggregated Local MCP Servers",
+    "plugins.hubSummary": "{enabled} enabled · {tools} tools",
+    "plugins.serversEmpty": "No local stdio MCP servers configured yet. Click 'Scan Local MCP' or add a preset above.",
+    "plugins.enabled": "Enabled",
+    "plugins.disabled": "Disabled",
+    "plugins.modeDirectShort": "Direct",
+    "plugins.modeCatalogShort": "Catalog",
+    "plugins.toolsCount": "{n} tools",
+    "plugins.errorPrefix": "Error: ",
+    "plugins.disableBtn": "Disable",
+    "plugins.enableBtn": "Enable",
+    "plugins.toCatalog": "To Catalog",
+    "plugins.toDirect": "To Direct",
+    "plugins.probeBtn": "Probe Tools",
+    "plugins.deleteBtn": "Delete",
+    "plugins.manualAdd": "+ Manually Add Custom stdio MCP Server",
+    "plugins.addName": "Server Name (letters/digits/underscore)",
+    "plugins.addCmd": "Command",
+    "plugins.addArgs": "Arguments (space-separated)",
+    "plugins.addMode": "Exposure Mode",
+    "plugins.modeCatalog": "Catalog Mode (recommended, saves context)",
+    "plugins.modeDirect": "Direct Mode (expose tools directly)",
+    "plugins.addSubmit": "Add Server",
     "cp.title": "Checkpoints & Activity",
     "cp.sub": "Automatic pre-edit snapshots with diff inspection and safe rollback",
     "cp.list": "Pre-Edit Checkpoints",
+    "cp.count": "{n} records",
+    "cp.empty": "No pre-edit snapshots yet. Snapshots are saved automatically before code edits.",
+    "cp.filesCount": "{n} files",
+    "cp.viewDiff": "View Diff",
+    "cp.restore": "Rollback",
     "cp.diff": "Snapshot Diff",
     "cp.activity": "Recent Activity",
+    "cp.activityEmpty": "No recent activity",
     "common.refresh": "Refresh",
     "common.close": "Close",
+    "common.collapse": "Hide",
     "status.running": "Service Running",
     "status.starting": "Starting...",
     "status.stopping": "Stopping...",
@@ -111,9 +281,13 @@ const I18N = {
   },
 };
 
-function t(key) {
+function t(key, vars = {}) {
   const dict = I18N[state.lang] || I18N["zh-CN"];
-  return dict[key] || I18N["zh-CN"][key] || key;
+  let str = dict[key] || I18N["zh-CN"][key] || key;
+  for (const [k, v] of Object.entries(vars)) {
+    str = str.replaceAll(`{${k}}`, String(v ?? ""));
+  }
+  return str;
 }
 
 function formatLocalTime(iso) {
@@ -132,11 +306,21 @@ function applyLanguage(lang) {
     const key = el.getAttribute("data-i18n");
     if (key) el.textContent = t(key);
   });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+    const key = el.getAttribute("data-i18n-placeholder");
+    if (key) el.setAttribute("placeholder", t(key));
+  });
   document.querySelectorAll("[data-lang-chip]").forEach((chip) => {
     chip.classList.toggle("active", chip.dataset.langChip === state.lang);
   });
   renderRail();
   renderOverview();
+  renderApprovals();
+  renderProjects();
+  renderBuiltinPlugins();
+  if (state.hub) renderHub();
+  renderCheckpoints();
+  renderActivity();
 }
 
 const state = {
@@ -218,7 +402,7 @@ window.__geminiBridgeDesktopSyncPin = (pinned) => {
   const btn = document.getElementById("btn-pin");
   if (btn) {
     btn.classList.toggle("active-pin", !!pinned);
-    btn.textContent = pinned ? "已置顶" : "置顶";
+    btn.textContent = pinned ? t("rail.pinned") : t("rail.pin");
   }
 };
 
@@ -324,14 +508,14 @@ function renderOverview() {
   }
 
   const endpoint = desk.mcpEndpoint || (dash.service && dash.service.origin ? `${dash.service.origin}/mcp` : "");
-  document.getElementById("ov-mcp-url").textContent = endpoint || "服务未运行，点击右上角「启动服务」";
+  document.getElementById("ov-mcp-url").textContent = endpoint || t("overview.noEndpoint");
   document.getElementById("btn-copy-mcp").disabled = !endpoint;
   const testBtn = document.getElementById("btn-test-conn");
   if (testBtn && !testBtn.dataset.probing) testBtn.disabled = false;
 
   const isSecret = desk.authMode === "secret-url";
   const authBadge = document.getElementById("ov-auth-badge");
-  authBadge.textContent = isSecret ? "私密直连（免配对码）" : "OAuth 2.1";
+  authBadge.textContent = isSecret ? t("overview.secretBadge") : "OAuth 2.1";
   authBadge.className = "pill " + (isSecret ? "ok" : "");
   document.getElementById("btn-rotate-secret").classList.toggle("hidden", !isSecret);
   document.getElementById("ov-pairing-row").classList.toggle("hidden", isSecret);
@@ -350,10 +534,10 @@ function renderOverview() {
   document.getElementById("ov-service-meta").textContent = meta;
 
   const active = dash.activeCalls || [];
-  document.getElementById("ov-active-count").textContent = `${active.length} 项运行中`;
+  document.getElementById("ov-active-count").textContent = t("overview.activeCount", { n: active.length });
   const activeEl = document.getElementById("ov-active-list");
   if (!active.length) {
-    activeEl.innerHTML = `<div class="empty-state">当前没有运行中的本机工具调用</div>`;
+    activeEl.innerHTML = `<div class="empty-state">${esc(t("overview.noActiveCalls"))}</div>`;
   } else {
     activeEl.innerHTML = active
       .map(
@@ -363,7 +547,7 @@ function renderOverview() {
           <div class="row-title">${esc(c.action)} <span class="pill">${esc(c.projectId || "")}</span></div>
           <div class="row-sub">${esc(formatLocalTime(c.startedAt))}</div>
         </div>
-        ${c.stoppable ? `<button type="button" class="btn btn-danger-soft btn-xs" data-stop-call="${esc(c.id)}">强制停止</button>` : ""}
+        ${c.stoppable ? `<button type="button" class="btn btn-danger-soft btn-xs" data-stop-call="${esc(c.id)}">${esc(t("overview.forceStop"))}</button>` : ""}
       </div>`
       )
       .join("");
@@ -373,9 +557,9 @@ function renderOverview() {
   const conns = (dash.connections || []).length;
   const plugins = (dash.plugins || []).length;
   document.getElementById("ov-stats").innerHTML = `
-    <div class="stat-box"><div class="stat-val">${projects}</div><div class="stat-lbl">已登记项目</div></div>
-    <div class="stat-box"><div class="stat-val">${conns}</div><div class="stat-lbl">已配对连接</div></div>
-    <div class="stat-box"><div class="stat-val">${plugins}</div><div class="stat-lbl">已加载插件</div></div>
+    <div class="stat-box"><div class="stat-val">${projects}</div><div class="stat-lbl">${esc(t("overview.statProjects"))}</div></div>
+    <div class="stat-box"><div class="stat-val">${conns}</div><div class="stat-lbl">${esc(t("overview.statConns"))}</div></div>
+    <div class="stat-box"><div class="stat-val">${plugins}</div><div class="stat-lbl">${esc(t("overview.statPlugins"))}</div></div>
   `;
 }
 
@@ -383,7 +567,7 @@ function renderApprovals() {
   const el = document.getElementById("approvals-list");
   const pending = state.approvals.filter((x) => x.status === "pending");
   if (!pending.length) {
-    el.innerHTML = `<div class="empty-state">暂无待审批请求。当 Gemini 尝试写入、删除或执行命令时，会在此弹出确认卡片。</div>`;
+    el.innerHTML = `<div class="empty-state">${esc(t("approvals.empty"))}</div>`;
     return;
   }
   el.innerHTML = pending
@@ -399,17 +583,17 @@ function renderApprovals() {
       <div class="approval-card ${high ? "high-risk" : ""}">
         <div class="row-title">
           <span>${esc(item.actionLabel || item.action)}</span>
-          <span class="pill ${high ? "danger" : ""}">${high ? "高危操作" : esc(item.projectId || "")}</span>
+          <span class="pill ${high ? "danger" : ""}">${high ? esc(t("approvals.highRisk")) : esc(item.projectId || "")}</span>
           <span class="muted small">${esc(item.source || "")}</span>
         </div>
         ${item.impact ? `<div class="small muted">${esc(item.impact)}</div>` : ""}
         ${item.command ? `<pre class="code-block">$ ${esc(item.command)}${item.cwd ? `\n# cwd: ${esc(item.cwd)}` : ""}</pre>` : ""}
         ${item.targets && item.targets.length && !item.command ? `<div class="row-sub">${item.targets.map(esc).join(" · ")}</div>` : ""}
-        ${item.diff ? `<details><summary class="small muted" style="cursor:pointer;">展开改动 Diff</summary><pre class="code-block" style="margin-top:8px;">${esc(item.diff)}</pre></details>` : ""}
+        ${item.diff ? `<details><summary class="small muted" style="cursor:pointer;">${esc(t("approvals.expandDiff"))}</summary><pre class="code-block" style="margin-top:8px;">${esc(item.diff)}</pre></details>` : ""}
         <div class="row-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-decide-id="${esc(item.id)}" data-decision="allow_once">允许一次</button>
+          <button type="button" class="btn btn-primary btn-sm" data-decide-id="${esc(item.id)}" data-decision="allow_once">${esc(t("approvals.allowOnce"))}</button>
           ${opts}
-          <button type="button" class="btn btn-danger-soft btn-sm" data-decide-id="${esc(item.id)}" data-decision="deny">拒绝</button>
+          <button type="button" class="btn btn-danger-soft btn-sm" data-decide-id="${esc(item.id)}" data-decision="deny">${esc(t("approvals.deny"))}</button>
         </div>
       </div>`;
     })
@@ -420,7 +604,7 @@ function renderProjects() {
   const dash = state.dashboard || {};
   const projects = dash.projects || [];
   const conns = dash.connections || [];
-  document.getElementById("proj-count").textContent = `${projects.length} 个项目`;
+  document.getElementById("proj-count").textContent = t("projects.count", { n: projects.length });
 
   if (!state.selectedProjectId && projects.length) {
     state.selectedProjectId = (projects.find((p) => p.isDefault) || projects[0]).id;
@@ -431,17 +615,17 @@ function renderProjects() {
 
   const listEl = document.getElementById("projects-list");
   if (!projects.length) {
-    listEl.innerHTML = `<div class="empty-state">尚未登记项目目录，点击右上角「添加工作区目录」选择本机代码文件夹。</div>`;
+    listEl.innerHTML = `<div class="empty-state">${esc(t("projects.empty"))}</div>`;
   } else {
     listEl.innerHTML = projects
       .map(
         (p) => `
       <div class="row-item ${p.id === state.selectedProjectId ? "selected" : ""}" data-select-proj="${esc(p.id)}" style="cursor:pointer;">
         <div class="row-main">
-          <div class="row-title">${esc(p.id)} ${p.isDefault ? `<span class="pill ok">默认</span>` : ""}</div>
+          <div class="row-title">${esc(p.id)} ${p.isDefault ? `<span class="pill ok">${esc(t("projects.default"))}</span>` : ""}</div>
           <div class="row-sub">${esc(p.path)}</div>
         </div>
-        <button type="button" class="btn btn-ghost btn-xs" data-remove-proj="${esc(p.id)}">移除</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-remove-proj="${esc(p.id)}">${esc(t("projects.remove"))}</button>
       </div>`
       )
       .join("");
@@ -450,11 +634,11 @@ function renderProjects() {
   const connSel = document.getElementById("perm-conn-select");
   connSel.innerHTML = conns.length
     ? conns.map((c) => `<option value="${esc(c.id)}" ${c.id === state.selectedConnId ? "selected" : ""}>${esc(c.label)}</option>`).join("")
-    : `<option value="">暂无已配对连接</option>`;
+    : `<option value="">${esc(t("projects.noConns"))}</option>`;
 
   const permEl = document.getElementById("perm-panel");
   if (!state.selectedProjectId || !state.selectedConnId) {
-    permEl.innerHTML = `<div class="empty-state">请先启动服务、登记项目并完成 Gemini 配对，即可在此配置权限。</div>`;
+    permEl.innerHTML = `<div class="empty-state">${esc(t("projects.needSetup"))}</div>`;
     return;
   }
 
@@ -467,18 +651,18 @@ function renderProjects() {
   const revision = row ? row.revision : 0;
 
   const coreKeys = [
-    ["read", "读取文件与搜索"],
-    ["write", "写入与补丁编辑"],
-    ["delete", "删除文件（进回收站）"],
-    ["command", "运行本机命令"],
-    ["push", "Git 推送（高危）"],
+    ["read", t("perm.read")],
+    ["write", t("perm.write")],
+    ["delete", t("perm.delete")],
+    ["command", t("perm.command")],
+    ["push", t("perm.push")],
   ];
 
   const segHtml = (scope, key, val) => `
     <div class="seg" data-perm-scope="${scope}" data-perm-key="${esc(key)}" data-rev="${revision}">
-      <button type="button" data-val="allow" class="${val === "allow" ? "active allow" : ""}">允许</button>
-      <button type="button" data-val="ask" class="${val === "ask" ? "active" : ""}">询问</button>
-      <button type="button" data-val="deny" class="${val === "deny" ? "active deny" : ""}">拒绝</button>
+      <button type="button" data-val="allow" class="${val === "allow" ? "active allow" : ""}">${esc(t("perm.allow"))}</button>
+      <button type="button" data-val="ask" class="${val === "ask" ? "active" : ""}">${esc(t("perm.ask"))}</button>
+      <button type="button" data-val="deny" class="${val === "deny" ? "active deny" : ""}">${esc(t("perm.deny"))}</button>
     </div>`;
 
   const plugins = dash.plugins || [];
@@ -491,11 +675,11 @@ function renderProjects() {
 
   permEl.innerHTML = `
     <div class="row-actions" style="margin-bottom:4px;">
-      <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-ask">预设：安全审批</button>
-      <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-allow">预设：常用放开</button>
+      <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-ask">${esc(t("perm.presetAsk"))}</button>
+      <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-allow">${esc(t("perm.presetAllow"))}</button>
     </div>
     <div>
-      ${coreKeys.map(([k, lbl]) => `<div class="perm-row"><span>${lbl}</span>${segHtml("core", k, policy[k] || "ask")}</div>`).join("")}
+      ${coreKeys.map(([k, lbl]) => `<div class="perm-row"><span>${esc(lbl)}</span>${segHtml("core", k, policy[k] || "ask")}</div>`).join("")}
       ${pluginRows}
     </div>
   `;
@@ -504,19 +688,19 @@ function renderProjects() {
 function renderBuiltinPlugins() {
   const dash = state.dashboard || {};
   const plugins = dash.plugins || [];
-  document.getElementById("builtin-plugin-count").textContent = `${plugins.length} 个已加载`;
+  document.getElementById("builtin-plugin-count").textContent = t("plugins.loadedCount", { n: plugins.length });
   const el = document.getElementById("builtin-plugins-list");
   if (!plugins.length) {
-    el.innerHTML = `<div class="empty-state">服务离线或暂未加载内置插件。启动服务后会自动显示 MCP Hub 及已安装插件（如 Web 预览）。</div>`;
+    el.innerHTML = `<div class="empty-state">${esc(t("plugins.builtinEmpty"))}</div>`;
     return;
   }
   el.innerHTML = plugins
     .map(
       (pl) => `
     <div class="preset-card">
-      <div class="row-title">${esc(pl.name)} <span class="pill ok">已加载</span></div>
+      <div class="row-title">${esc(pl.name)} <span class="pill ok">${esc(t("plugins.loaded"))}</span></div>
       <div class="preset-desc">${esc(pl.description || pl.permissionKey)}</div>
-      <div class="small muted">权限键：<code>${esc(pl.permissionKey)}</code>（可在「项目与权限」设置三态）</div>
+      <div class="small muted">${esc(t("plugins.permKey"))}<code>${esc(pl.permissionKey)}</code>${esc(t("plugins.permHint"))}</div>
     </div>`
     )
     .join("");
@@ -526,7 +710,10 @@ function renderHub() {
   const hub = state.hub || { servers: [], presets: [] };
   const presets = hub.presets || [];
   const servers = hub.servers || [];
-  document.getElementById("hub-summary-pill").textContent = `${hub.enabled_servers || 0} 启用 · ${hub.total_bridged_tools || 0} 工具`;
+  document.getElementById("hub-summary-pill").textContent = t("plugins.hubSummary", {
+    enabled: hub.enabled_servers || 0,
+    tools: hub.total_bridged_tools || 0,
+  });
 
   const presetsEl = document.getElementById("hub-presets-list");
   presetsEl.innerHTML = presets
@@ -535,12 +722,12 @@ function renderHub() {
     <div class="preset-card">
       <div class="row-title">
         <span>${esc(p.title || p.id)}</span>
-        ${p.already_configured ? `<span class="pill ok">已添加</span>` : ""}
+        ${p.already_configured ? `<span class="pill ok">${esc(t("plugins.added"))}</span>` : ""}
       </div>
-      <div class="preset-desc">${esc(p.description_zh || p.description || "")}</div>
+      <div class="preset-desc">${esc(state.lang === "en" ? (p.description || p.description_zh || "") : (p.description_zh || p.description || ""))}</div>
       <div class="row-actions">
         <button type="button" class="btn btn-primary btn-xs" data-hub-add-preset="${esc(p.id)}" ${p.already_configured ? "disabled" : ""}>
-          ${p.already_configured ? "已在列表" : "+ 一键添加"}
+          ${esc(p.already_configured ? t("plugins.inList") : t("plugins.quickAdd"))}
         </button>
       </div>
     </div>`
@@ -549,7 +736,7 @@ function renderHub() {
 
   const srvEl = document.getElementById("hub-servers-list");
   if (!servers.length) {
-    srvEl.innerHTML = `<div class="empty-state">尚未添加任何本地 stdio MCP 服务。可点击上方「扫描本机 MCP」或一键添加常用预设。</div>`;
+    srvEl.innerHTML = `<div class="empty-state">${esc(t("plugins.serversEmpty"))}</div>`;
   } else {
     srvEl.innerHTML = servers
       .map(
@@ -558,18 +745,18 @@ function renderHub() {
         <div class="row-main">
           <div class="row-title">
             <span>${esc(s.name)}</span>
-            <span class="pill ${s.enabled ? "ok" : ""}">${s.enabled ? "已启用" : "已停用"}</span>
-            <span class="pill">${s.mode === "direct" ? "直出" : "目录"}</span>
-            <span class="small muted">${(s.cached_tool_count ?? (s.cached_tools || []).length)} 工具</span>
+            <span class="pill ${s.enabled ? "ok" : ""}">${esc(s.enabled ? t("plugins.enabled") : t("plugins.disabled"))}</span>
+            <span class="pill">${esc(s.mode === "direct" ? t("plugins.modeDirectShort") : t("plugins.modeCatalogShort"))}</span>
+            <span class="small muted">${esc(t("plugins.toolsCount", { n: s.cached_tool_count ?? (s.cached_tools || []).length }))}</span>
           </div>
           <div class="row-sub">${esc(s.command)} ${(s.args || []).map(esc).join(" ")}</div>
-          ${s.last_error ? `<div class="row-sub" style="color:var(--danger, #c62828)">错误：${esc(s.last_error)}</div>` : ""}
+          ${s.last_error ? `<div class="row-sub" style="color:var(--danger, #c62828)">${esc(t("plugins.errorPrefix"))}${esc(s.last_error)}</div>` : ""}
         </div>
         <div class="row-actions">
-          <button type="button" class="btn btn-secondary btn-xs" data-hub-toggle="${esc(s.name)}" data-next-enabled="${s.enabled ? "0" : "1"}">${s.enabled ? "停用" : "启用"}</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-hub-mode="${esc(s.name)}" data-next-mode="${s.mode === "direct" ? "catalog" : "direct"}">切${s.mode === "direct" ? "目录" : "直出"}</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-hub-probe="${esc(s.name)}">探测工具</button>
-          <button type="button" class="btn btn-danger-soft btn-xs" data-hub-remove="${esc(s.name)}">删除</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-hub-toggle="${esc(s.name)}" data-next-enabled="${s.enabled ? "0" : "1"}">${esc(s.enabled ? t("plugins.disableBtn") : t("plugins.enableBtn"))}</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-hub-mode="${esc(s.name)}" data-next-mode="${s.mode === "direct" ? "catalog" : "direct"}">${esc(s.mode === "direct" ? t("plugins.toCatalog") : t("plugins.toDirect"))}</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-hub-probe="${esc(s.name)}">${esc(t("plugins.probeBtn"))}</button>
+          <button type="button" class="btn btn-danger-soft btn-xs" data-hub-remove="${esc(s.name)}">${esc(t("plugins.deleteBtn"))}</button>
         </div>
       </div>`
       )
@@ -579,9 +766,9 @@ function renderHub() {
 
 function renderCheckpoints() {
   const el = document.getElementById("cp-list");
-  document.getElementById("cp-count").textContent = `${state.checkpoints.length} 条记录`;
+  document.getElementById("cp-count").textContent = t("cp.count", { n: state.checkpoints.length });
   if (!state.checkpoints.length) {
-    el.innerHTML = `<div class="empty-state">暂无改前快照。后续每次通过 apply_patch / write_project_files 修改代码前都会自动留存。</div>`;
+    el.innerHTML = `<div class="empty-state">${esc(t("cp.empty"))}</div>`;
     return;
   }
   el.innerHTML = state.checkpoints
@@ -589,12 +776,12 @@ function renderCheckpoints() {
       (cp) => `
     <div class="row-item">
       <div class="row-main">
-        <div class="row-title">${esc(cp.action)} <span class="pill">${cp.fileCount} 文件</span> <span class="small muted">${esc(formatLocalTime(cp.createdAt))}</span></div>
+        <div class="row-title">${esc(cp.action)} <span class="pill">${esc(t("cp.filesCount", { n: cp.fileCount }))}</span> <span class="small muted">${esc(formatLocalTime(cp.createdAt))}</span></div>
         <div class="row-sub">${(cp.files || []).map((f) => esc(f.path)).join(" · ")}</div>
       </div>
       <div class="row-actions">
-        <button type="button" class="btn btn-secondary btn-xs" data-cp-diff="${esc(cp.id)}">查看 Diff</button>
-        <button type="button" class="btn btn-danger-soft btn-xs" data-cp-restore="${esc(cp.id)}">一键回滚</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-cp-diff="${esc(cp.id)}">${esc(t("cp.viewDiff"))}</button>
+        <button type="button" class="btn btn-danger-soft btn-xs" data-cp-restore="${esc(cp.id)}">${esc(t("cp.restore"))}</button>
       </div>
     </div>`
     )
@@ -604,7 +791,7 @@ function renderCheckpoints() {
 function renderActivity() {
   const el = document.getElementById("activity-list");
   if (!state.activity.length) {
-    el.innerHTML = `<div class="empty-state">暂无活动记录</div>`;
+    el.innerHTML = `<div class="empty-state">${esc(t("cp.activityEmpty"))}</div>`;
     return;
   }
   el.innerHTML = state.activity
@@ -730,7 +917,7 @@ function bindEvents() {
     if (!grid || !toggle) return;
     grid.classList.toggle("hidden", !expanded);
     toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
-    toggle.textContent = expanded ? "收起 ▴" : "详情 ▾";
+    toggle.textContent = expanded ? t("diag.collapse") : t("diag.details");
   };
 
   const runDiagnostics = async () => {
@@ -748,11 +935,11 @@ function bindEvents() {
 
     btn.dataset.probing = "1";
     btn.disabled = true;
-    btn.textContent = "检测中...";
+    btn.textContent = t("diag.probing");
     if (rerunBtn) rerunBtn.disabled = true;
     card.classList.remove("hidden", "ok", "warn", "err");
     summary.style.color = "var(--muted, #666)";
-    summary.textContent = "正在检测公网隧道握手与本机运行环境...";
+    summary.textContent = t("diag.probingSummary");
 
     try {
       const res = await dispatch("net.doctor", {
@@ -813,7 +1000,7 @@ function bindEvents() {
     } finally {
       delete btn.dataset.probing;
       btn.disabled = false;
-      btn.textContent = "测试连通性";
+      btn.textContent = t("overview.testConn");
       if (rerunBtn) rerunBtn.disabled = false;
     }
   };

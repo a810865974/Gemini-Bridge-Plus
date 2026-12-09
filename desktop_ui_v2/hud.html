@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="light dark" />
-  <title>Gemini Bridge Plus · 伴随侧窗</title>
+  <title>Gemini Bridge Plus · Sidecar HUD</title>
   <link rel="icon" href="icons/icon-32.png" />
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="hud.css" />
@@ -13,58 +13,67 @@
   <div class="hud-shell">
     <header class="hud-header">
       <div class="hud-row">
-        <select class="input hud-proj-select" id="hud-proj" title="选择工作区项目">
-          <option value="">加载项目中...</option>
+        <select class="input hud-proj-select" id="hud-proj" data-i18n-title="hud.selectProjTitle" title="选择工作区项目">
+          <option value="" data-i18n="hud.loadingProj">加载项目中...</option>
         </select>
-        <button type="button" class="btn btn-ghost btn-xs" id="btn-hud-wide" title="切换侧窗宽度（窄窗 / 宽屏双栏 Diff）">⬌ 宽</button>
+        <button type="button" class="btn btn-ghost btn-xs hud-width-toggle" id="btn-hud-wide" data-i18n-title="hud.widthToggleTitle" title="切换侧窗宽度（窄窗 / 宽屏双栏 Diff）">
+          <span class="width-chip active" data-width-mode="narrow" data-i18n="hud.narrow">窄</span>
+          <span class="width-chip" data-width-mode="wide" data-i18n="hud.wide">宽</span>
+        </button>
       </div>
       <div class="hud-row hud-dock-row">
-        <button type="button" class="btn btn-secondary btn-xs" id="btn-hud-dock" title="开启后自动吸附到 Gemini.exe 或 Gemini 浏览器右侧">磁吸伴随：关</button>
-        <button type="button" class="btn btn-secondary btn-xs" id="btn-hud-31" title="将 Gemini 排到左 75%、侧窗排到右 25%">3:1 排版</button>
-        <span class="hud-target muted" id="hud-target-hint">未开启磁吸</span>
+        <button type="button" class="btn btn-secondary btn-xs" id="btn-hud-dock" data-i18n-title="hud.dockTitle" title="开启后自动吸附到 Gemini.exe 或 Gemini 浏览器右侧" data-i18n="hud.dockOff">磁吸伴随：关</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="btn-hud-31" data-i18n-title="hud.layout31Title" title="将 Gemini 排到左 75%、侧窗排到右 25%" data-i18n="hud.layout31">3:1 排版</button>
+        <span class="hud-target muted" id="hud-target-hint" data-i18n="hud.dockIdle">未开启磁吸</span>
+      </div>
+      <div class="hud-row hud-min-row">
+        <label class="hud-min-opt" data-i18n-title="hud.followMinTitle" title="开启磁吸后，主窗口最小化时自动最小化侧窗，恢复时自动跟随恢复">
+          <input type="checkbox" id="chk-follow-min" />
+          <span data-i18n="hud.followMin">随主窗最小化</span>
+        </label>
       </div>
     </header>
 
     <section class="hud-approvals hidden" id="hud-approvals"></section>
 
     <nav class="hud-tabs">
-      <button type="button" class="hud-tab active" data-hud-tab="tree">工作台文件树</button>
-      <button type="button" class="hud-tab" data-hud-tab="timemachine">时光机 & Diff <span class="badge badge-muted hidden" id="hud-cp-count">0</span></button>
+      <button type="button" class="hud-tab active" data-hud-tab="tree"><span data-i18n="hud.tabTree">工作台文件树</span></button>
+      <button type="button" class="hud-tab" data-hud-tab="timemachine"><span data-i18n="hud.tabTm">时光机 & Diff</span> <span class="badge badge-muted hidden" id="hud-cp-count">0</span></button>
     </nav>
 
     <!-- TAB 1: WORKBENCH FILE TREE & CONTEXT ASSEMBLER -->
     <section class="hud-pane active" id="hud-pane-tree">
       <div class="hud-toolbar">
-        <input type="text" class="input hud-filter" id="hud-filter" placeholder="筛选文件名或路径..." />
-        <button type="button" class="btn btn-ghost btn-xs" id="btn-tree-clear">清空</button>
-        <button type="button" class="btn btn-ghost btn-xs" id="btn-tree-refresh">刷新</button>
+        <input type="text" class="input hud-filter" id="hud-filter" data-i18n-placeholder="hud.filterPlaceholder" placeholder="筛选文件名或路径..." />
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-tree-clear" data-i18n="hud.clear">清空</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-tree-refresh" data-i18n="hud.refresh">刷新</button>
       </div>
       <div class="hud-tree-wrap" id="hud-tree">
-        <div class="empty-state">正在扫描项目文件树...</div>
+        <div class="empty-state" data-i18n="hud.scanningTree">正在扫描项目文件树...</div>
       </div>
       <footer class="hud-footer">
         <div class="hud-stats">
           <span id="hud-sel-stats">已选 0 个文件 · 约 0 tokens</span>
-          <label class="hud-opt"><input type="checkbox" id="chk-line-nums" checked /> 行号</label>
+          <label class="hud-opt"><input type="checkbox" id="chk-line-nums" checked /> <span data-i18n="hud.lineNums">行号</span></label>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-copy-ctx" disabled>一键复制上下文</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-copy-ctx" disabled data-i18n="hud.copyCtx">一键复制上下文</button>
       </footer>
     </section>
 
     <!-- TAB 2: TIME MACHINE & SIDE-BY-SIDE DIFF -->
     <section class="hud-pane" id="hud-pane-timemachine">
       <div class="hud-toolbar">
-        <span class="muted small" style="flex:1;">改前快照时间轴（支持冲突检测与撤销快照）</span>
-        <button type="button" class="btn btn-ghost btn-xs" id="btn-tm-refresh">刷新</button>
+        <span class="muted small" style="flex:1;" data-i18n="hud.tmSubtitle">改前快照时间轴（支持冲突检测与撤销快照）</span>
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-tm-refresh" data-i18n="hud.refresh">刷新</button>
       </div>
       <div class="hud-tm-list" id="hud-tm-list">
-        <div class="empty-state">暂无快照记录</div>
+        <div class="empty-state" data-i18n="hud.noSnapshots">暂无快照记录</div>
       </div>
       <div class="hud-diff-panel hidden" id="hud-diff-panel">
         <div class="hud-diff-head">
-          <strong id="hud-diff-title">双栏 Diff</strong>
+          <strong id="hud-diff-title" data-i18n="hud.sbsDiff">双栏 Diff</strong>
           <div style="display:flex;gap:4px;">
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-diff-widen">宽屏双栏</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-diff-widen" data-i18n="hud.widenDiff">宽屏双栏</button>
             <button type="button" class="btn btn-ghost btn-xs" id="btn-diff-close">×</button>
           </div>
         </div>
