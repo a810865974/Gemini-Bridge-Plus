@@ -494,12 +494,12 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         proj_path = ""
         if isinstance(raw_projs, dict):
             if proj_id and proj_id in raw_projs and isinstance(raw_projs[proj_id], dict):
-                proj_path = str(raw_projs[proj_id].get("path") or "")
+                proj_path = str(raw_projs[proj_id].get("root") or raw_projs[proj_id].get("path") or "")
             elif not proj_id and raw_projs:
                 default_id = str(cfg.get("default") or "")
                 picked = raw_projs.get(default_id) or next(iter(raw_projs.values()))
                 if isinstance(picked, dict):
-                    proj_path = str(picked.get("path") or "")
+                    proj_path = str(picked.get("root") or picked.get("path") or "")
         if not proj_path:
             raise ValueError("未找到已登记的项目目录，请先在「项目与权限」中添加工作区。")
         root = Path(proj_path)

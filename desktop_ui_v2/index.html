@@ -46,14 +46,16 @@
 
       <div class="rail-footer desktop-bar">
         <div class="theme-row" role="group" aria-label="Theme">
-          <button type="button" class="theme-btn" data-theme="light" title="浅色">浅色</button>
-          <button type="button" class="theme-btn" data-theme="sage" title="暖纸">暖纸</button>
-          <button type="button" class="theme-btn" data-theme="dark" title="深色">深色</button>
+          <button type="button" class="theme-btn" data-theme="light" data-i18n="theme.light" title="浅色">浅色</button>
+          <button type="button" class="theme-btn" data-theme="sage" data-i18n="theme.sage" title="暖纸">暖纸</button>
+          <button type="button" class="theme-btn" data-theme="dark" data-i18n="theme.dark" title="深色">深色</button>
+        </div>
+        <div class="lang-row" role="group" aria-label="Language">
+          <button type="button" class="lang-btn active" id="btn-lang-zh" data-lang="zh-CN">中文</button>
+          <button type="button" class="lang-btn" id="btn-lang-en" data-lang="en">EN</button>
         </div>
         <div class="rail-actions">
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-open-hud" title="打开独立磁吸伴随侧窗 (HUD)">伴随侧窗</button>
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-pin">置顶</button>
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-lang">中 / EN</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-pin" data-i18n="rail.pin">置顶窗口</button>
         </div>
       </div>
     </aside>
@@ -67,9 +69,10 @@
             <p class="muted" data-i18n="overview.sub">管理本地 MCP 服务、Cloudflare 隧道、私密直连与实时任务</p>
           </div>
           <div class="head-actions">
-            <button type="button" class="btn btn-primary" id="btn-svc-start">启动服务</button>
-            <button type="button" class="btn btn-secondary" id="btn-svc-restart">重启</button>
-            <button type="button" class="btn btn-danger-soft" id="btn-svc-stop">停止</button>
+            <button type="button" class="btn btn-secondary" id="btn-open-hud" data-i18n="overview.openHud" title="打开独立磁吸伴随侧窗 (HUD)">伴随侧窗</button>
+            <button type="button" class="btn btn-primary" id="btn-svc-start" data-i18n="svc.start">启动服务</button>
+            <button type="button" class="btn btn-secondary" id="btn-svc-restart" data-i18n="svc.restart">重启</button>
+            <button type="button" class="btn btn-danger-soft" id="btn-svc-stop" data-i18n="svc.stop">停止</button>
           </div>
         </header>
 
@@ -82,9 +85,9 @@
           </div>
           <div class="endpoint-box">
             <code class="endpoint-url" id="ov-mcp-url">服务未运行</code>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-mcp">复制地址</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-test-conn">测试连通性</button>
-            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-rotate-secret">重置密钥</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-copy-mcp" data-i18n="overview.copyUrl">复制地址</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-test-conn" data-i18n="overview.testConn">测试连通性</button>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-rotate-secret" data-i18n="overview.rotateSecret">重置密钥</button>
           </div>
           <div class="diag-card hidden" id="diag-card">
             <div class="diag-bar" id="diag-bar">
@@ -99,23 +102,23 @@
           </div>
           <label class="field-check" style="display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer;font-size:12.5px;">
             <input type="checkbox" id="chk-secret-url" />
-            <span>兼容客户端授权（256 位私密网址，无需配对码，免浏览器跳转）</span>
+            <span data-i18n="overview.secretUrlLabel">兼容客户端授权（256 位私密网址，无需配对码，免浏览器跳转）</span>
           </label>
           <div class="pairing-row" id="ov-pairing-row">
             <input type="text" class="input" id="input-pairing-code" placeholder="粘贴浏览器配对码或 /owner/... 链接以确认配对" />
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-approve-link">确认配对</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-approve-link" data-i18n="overview.approveLink">确认配对</button>
           </div>
         </div>
 
         <div class="grid-2">
           <div class="card">
             <div class="card-head">
-              <h2>隧道与认证配置</h2>
+              <h2 data-i18n="overview.tunnelCfg">隧道与认证配置</h2>
               <span class="muted small" id="ov-service-meta"></span>
             </div>
             <div class="form-grid">
               <label class="field">
-                <span>运行模式</span>
+                <span data-i18n="cfg.mode">运行模式</span>
                 <select class="input" id="cfg-mode">
                   <option value="tunnel">Cloudflare Tunnel（公网 HTTPS）</option>
                   <option value="serve">本地监听 / 自建反代（serve）</option>
@@ -142,14 +145,14 @@
               </label>
             </div>
             <div class="card-foot">
-              <button type="button" class="btn btn-primary btn-sm" id="btn-save-restart">保存并重启服务</button>
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-open-skill">打开 Skill 模板目录</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-save-restart" data-i18n="cfg.saveRestart">保存并重启服务</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-open-skill" data-i18n="cfg.openSkill">打开 Skill 模板目录</button>
             </div>
           </div>
 
           <div class="card">
             <div class="card-head">
-              <h2>运行中的工具调用</h2>
+              <h2 data-i18n="overview.activeCalls">运行中的工具调用</h2>
               <span class="pill" id="ov-active-count">0 项运行中</span>
             </div>
             <div id="ov-active-list" class="stack"></div>
@@ -163,10 +166,10 @@
       <section class="view" id="view-approvals">
         <header class="view-head">
           <div>
-            <h1>审批队列</h1>
-            <p class="muted">高危写入、删除与本地命令执行前在此逐条确认</p>
+            <h1 data-i18n="approvals.title">审批队列</h1>
+            <p class="muted" data-i18n="approvals.sub">高危写入、删除与本地命令执行前在此逐条确认</p>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-approvals">刷新</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-approvals" data-i18n="common.refresh">刷新</button>
         </header>
         <div id="approvals-list" class="stack"></div>
       </section>
@@ -175,18 +178,18 @@
       <section class="view" id="view-projects">
         <header class="view-head">
           <div>
-            <h1>项目与权限</h1>
-            <p class="muted">登记允许 Gemini 访问的本机目录，并按项目配置三态权限</p>
+            <h1 data-i18n="projects.title">项目与权限</h1>
+            <p class="muted" data-i18n="projects.sub">登记允许 Gemini 访问的本机目录，并按项目配置三态权限</p>
           </div>
           <div class="head-actions">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-pick-folder">+ 添加工作区目录</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-pick-folder" data-i18n="projects.add">+ 添加工作区目录</button>
           </div>
         </header>
 
         <div class="grid-2">
           <div class="card">
             <div class="card-head">
-              <h2>已登记工作区</h2>
+              <h2 data-i18n="projects.list">已登记工作区</h2>
               <span class="muted small" id="proj-count">0 个项目</span>
             </div>
             <div id="projects-list" class="stack"></div>
@@ -194,7 +197,7 @@
 
           <div class="card">
             <div class="card-head">
-              <h2>权限策略</h2>
+              <h2 data-i18n="projects.policy">权限策略</h2>
               <select class="input input-sm" id="perm-conn-select"></select>
             </div>
             <div id="perm-panel" class="stack"></div>
@@ -206,12 +209,12 @@
       <section class="view" id="view-plugins">
         <header class="view-head">
           <div>
-            <h1>插件与本地 MCP 聚合</h1>
-            <p class="muted">统一管理 Gemini-Bridge 内置插件与 GemBridge 本地 stdio MCP 聚合服务</p>
+            <h1 data-i18n="plugins.title">插件与本地 MCP 聚合</h1>
+            <p class="muted" data-i18n="plugins.sub">统一管理 Gemini-Bridge 内置插件与 GemBridge 本地 stdio MCP 聚合服务</p>
           </div>
           <div class="head-actions">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-hub-discover">扫描本机 MCP</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-hub-refresh">刷新状态</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-hub-discover" data-i18n="plugins.discover">扫描本机 MCP</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-hub-refresh" data-i18n="plugins.refresh">刷新状态</button>
           </div>
         </header>
 
@@ -280,15 +283,15 @@
       <section class="view" id="view-checkpoints">
         <header class="view-head">
           <div>
-            <h1>快照回滚与活动日志</h1>
-            <p class="muted">每次代码修改前自动留存快照，支持查看 Diff 与一键恢复</p>
+            <h1 data-i18n="cp.title">快照回滚与活动日志</h1>
+            <p class="muted" data-i18n="cp.sub">每次代码修改前自动留存快照，支持查看 Diff 与一键恢复</p>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-cp">刷新</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-cp" data-i18n="common.refresh">刷新</button>
         </header>
 
         <div class="card">
           <div class="card-head">
-            <h2>改前自动快照（Checkpoints）</h2>
+            <h2 data-i18n="cp.list">改前自动快照（Checkpoints）</h2>
             <span class="muted small" id="cp-count">0 条记录</span>
           </div>
           <div id="cp-list" class="stack"></div>
@@ -296,15 +299,15 @@
 
         <div class="card hidden" id="cp-diff-card">
           <div class="card-head">
-            <h2 id="cp-diff-title">快照差异</h2>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-close-diff">关闭</button>
+            <h2 id="cp-diff-title" data-i18n="cp.diff">快照差异</h2>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-close-diff" data-i18n="common.close">关闭</button>
           </div>
           <pre class="code-block" id="cp-diff-body"></pre>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <h2>最近工具调用活动</h2>
+            <h2 data-i18n="cp.activity">最近工具调用活动</h2>
           </div>
           <div id="activity-list" class="stack"></div>
         </div>

@@ -53,8 +53,9 @@
 
   function applyThemeFromStorage() {
     try {
-      const saved = localStorage.getItem("gb_theme") || "light";
-      document.documentElement.dataset.theme = saved;
+      const saved = localStorage.getItem("gb_plus_theme") || "light";
+      if (saved === "light") document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.dataset.theme = saved;
     } catch (_) {}
   }
 
@@ -364,8 +365,15 @@
       renderTree();
     });
 
-    document.getElementById("btn-tree-refresh").addEventListener("click", loadTree);
-    document.getElementById("btn-tm-refresh").addEventListener("click", loadTimeMachine);
+    document.getElementById("btn-tree-refresh").addEventListener("click", async () => {
+      await loadProjects();
+      await loadTree();
+      toast(`文件树已刷新（共 ${state.fileIndex.size} 个文件）`);
+    });
+    document.getElementById("btn-tm-refresh").addEventListener("click", async () => {
+      await loadTimeMachine();
+      toast(`时光机已刷新（共 ${state.checkpoints.length} 条快照）`);
+    });
 
     document.getElementById("btn-copy-ctx").addEventListener("click", async () => {
       const paths = Array.from(state.selectedPaths);

@@ -1,9 +1,140 @@
 // Gemini-Bridge-Plus Widescreen Desktop Console (zero-dependency ES Module)
 
+const I18N = {
+  "zh-CN": {
+    "nav.overview": "总览",
+    "nav.approvals": "审批队列",
+    "nav.projects": "项目与权限",
+    "nav.plugins": "插件与 MCP",
+    "nav.checkpoints": "快照与活动",
+    "theme.light": "浅色",
+    "theme.sage": "暖纸",
+    "theme.dark": "深色",
+    "rail.pin": "置顶窗口",
+    "rail.pinned": "已置顶",
+    "overview.title": "连接与服务总览",
+    "overview.sub": "管理本地 MCP 服务、Cloudflare 隧道、私密直连与实时任务",
+    "overview.openHud": "伴随侧窗",
+    "overview.endpoint": "MCP 接入地址",
+    "overview.copyUrl": "复制地址",
+    "overview.testConn": "测试连通性",
+    "overview.rotateSecret": "重置密钥",
+    "overview.secretUrlLabel": "兼容客户端授权（256 位私密网址，无需配对码，免浏览器跳转）",
+    "overview.approveLink": "确认配对",
+    "overview.tunnelCfg": "隧道与认证配置",
+    "overview.activeCalls": "运行中的工具调用",
+    "svc.start": "启动服务",
+    "svc.running": "● 服务已启动",
+    "svc.starting": "◌ 启动中...",
+    "svc.restart": "重启",
+    "svc.stop": "停止",
+    "cfg.mode": "运行模式",
+    "cfg.saveRestart": "保存并重启服务",
+    "cfg.openSkill": "打开 Skill 模板目录",
+    "approvals.title": "审批队列",
+    "approvals.sub": "高危写入、删除与本地命令执行前在此逐条确认",
+    "projects.title": "项目与权限",
+    "projects.sub": "登记允许 Gemini 访问的本机目录，并按项目配置三态权限",
+    "projects.add": "+ 添加工作区目录",
+    "projects.list": "已登记工作区",
+    "projects.policy": "权限策略",
+    "plugins.title": "插件与本地 MCP 聚合",
+    "plugins.sub": "统一管理 Gemini-Bridge 内置插件与 GemBridge 本地 stdio MCP 聚合服务",
+    "plugins.discover": "扫描本机 MCP",
+    "plugins.refresh": "刷新状态",
+    "cp.title": "快照回滚与活动日志",
+    "cp.sub": "每次代码修改前自动留存快照，支持查看 Diff 与一键恢复",
+    "cp.list": "改前自动快照（Checkpoints）",
+    "cp.diff": "快照差异",
+    "cp.activity": "最近工具调用活动",
+    "common.refresh": "刷新",
+    "common.close": "关闭",
+    "status.running": "服务运行中",
+    "status.starting": "正在启动...",
+    "status.stopping": "正在停止...",
+    "status.stopped": "服务未运行",
+    "status.error": "启动失败",
+  },
+  en: {
+    "nav.overview": "Overview",
+    "nav.approvals": "Approvals",
+    "nav.projects": "Projects & Perms",
+    "nav.plugins": "Plugins & MCP",
+    "nav.checkpoints": "Checkpoints",
+    "theme.light": "Light",
+    "theme.sage": "Paper",
+    "theme.dark": "Dark",
+    "rail.pin": "Pin Window",
+    "rail.pinned": "Pinned",
+    "overview.title": "Connection & Service Overview",
+    "overview.sub": "Manage local MCP service, Cloudflare Tunnel, secret-URL pairing & live tasks",
+    "overview.openHud": "Sidecar HUD",
+    "overview.endpoint": "MCP Endpoint",
+    "overview.copyUrl": "Copy URL",
+    "overview.testConn": "Test Connection",
+    "overview.rotateSecret": "Rotate Secret",
+    "overview.secretUrlLabel": "Client-compatible auth (256-bit secret URL, no pairing code or browser redirect)",
+    "overview.approveLink": "Approve Pairing",
+    "overview.tunnelCfg": "Tunnel & Auth Config",
+    "overview.activeCalls": "Running Tool Calls",
+    "svc.start": "Start Service",
+    "svc.running": "● Running",
+    "svc.starting": "◌ Starting...",
+    "svc.restart": "Restart",
+    "svc.stop": "Stop",
+    "cfg.mode": "Run Mode",
+    "cfg.saveRestart": "Save & Restart",
+    "cfg.openSkill": "Open Skill Folder",
+    "approvals.title": "Approval Queue",
+    "approvals.sub": "Review and approve high-risk writes, deletes, and local commands",
+    "projects.title": "Projects & Permissions",
+    "projects.sub": "Register local folders and configure per-project permission policies",
+    "projects.add": "+ Add Workspace",
+    "projects.list": "Registered Workspaces",
+    "projects.policy": "Permission Policy",
+    "plugins.title": "Plugins & Local MCP Hub",
+    "plugins.sub": "Manage built-in Gemini-Bridge plugins and local stdio MCP servers",
+    "plugins.discover": "Scan Local MCP",
+    "plugins.refresh": "Refresh",
+    "cp.title": "Checkpoints & Activity",
+    "cp.sub": "Automatic pre-edit snapshots with diff inspection and safe rollback",
+    "cp.list": "Pre-Edit Checkpoints",
+    "cp.diff": "Snapshot Diff",
+    "cp.activity": "Recent Activity",
+    "common.refresh": "Refresh",
+    "common.close": "Close",
+    "status.running": "Service Running",
+    "status.starting": "Starting...",
+    "status.stopping": "Stopping...",
+    "status.stopped": "Service Stopped",
+    "status.error": "Startup Failed",
+  },
+};
+
+function t(key) {
+  const dict = I18N[state.lang] || I18N["zh-CN"];
+  return dict[key] || I18N["zh-CN"][key] || key;
+}
+
+function applyLanguage(lang) {
+  state.lang = lang === "en" ? "en" : "zh-CN";
+  localStorage.setItem("gb_plus_lang", state.lang);
+  document.documentElement.lang = state.lang;
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    const key = el.getAttribute("data-i18n");
+    if (key) el.textContent = t(key);
+  });
+  document.querySelectorAll(".lang-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.lang === state.lang);
+  });
+  renderRail();
+  renderOverview();
+}
+
 const state = {
   view: "overview",
   theme: localStorage.getItem("gb_plus_theme") || "light",
-  lang: "zh-CN",
+  lang: localStorage.getItem("gb_plus_lang") || "zh-CN",
   desktop: null,
   dashboard: null,
   approvals: [],
@@ -132,7 +263,13 @@ function renderRail() {
   const dot = document.getElementById("rail-dot");
   const txt = document.getElementById("rail-status-text");
   dot.className = "dot " + (lc === "running" ? "ok" : lc === "starting" ? "warn" : lc === "error" ? "err" : "");
-  const labels = { running: "服务运行中", starting: "正在启动...", stopping: "正在停止...", stopped: "服务未运行", error: "启动失败" };
+  const labels = {
+    running: t("status.running"),
+    starting: t("status.starting"),
+    stopping: t("status.stopping"),
+    stopped: t("status.stopped"),
+    error: t("status.error"),
+  };
   txt.textContent = labels[lc] || lc;
 
   const badge = document.getElementById("nav-badge-approvals");
@@ -154,7 +291,19 @@ function renderOverview() {
   const lc = desk.lifecycle || "stopped";
   const running = lc === "running" || lc === "starting";
 
-  document.getElementById("btn-svc-start").disabled = running || !desk.canControlService;
+  const startBtn = document.getElementById("btn-svc-start");
+  startBtn.disabled = running || !desk.canControlService;
+  startBtn.classList.remove("btn-primary", "btn-running", "btn-starting");
+  if (lc === "running") {
+    startBtn.classList.add("btn-running");
+    startBtn.textContent = t("svc.running");
+  } else if (lc === "starting") {
+    startBtn.classList.add("btn-starting");
+    startBtn.textContent = t("svc.starting");
+  } else {
+    startBtn.classList.add("btn-primary");
+    startBtn.textContent = t("svc.start");
+  }
   document.getElementById("btn-svc-stop").disabled = !running || !desk.canControlService;
   document.getElementById("btn-svc-restart").disabled = !desk.canControlService;
 
@@ -529,13 +678,15 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("btn-lang").addEventListener("click", async () => {
-    const next = state.lang === "zh-CN" ? "en" : "zh-CN";
-    const res = await dispatch("prefs.setLanguage", { lang: next });
-    if (res.ok) {
-      state.lang = next;
-      toast(`界面语言已切换为 ${next}`);
-    }
+  document.querySelectorAll(".lang-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const next = btn.dataset.lang === "en" ? "en" : "zh-CN";
+      applyLanguage(next);
+      const res = await dispatch("prefs.setLanguage", { lang: next });
+      if (res.ok) {
+        toast(next === "en" ? "Language switched to English" : "界面语言已切换为简体中文");
+      }
+    });
   });
 
   document.getElementById("btn-svc-start").addEventListener("click", async () => {
@@ -930,6 +1081,7 @@ function bindEvents() {
 
 function boot() {
   applyTheme(state.theme);
+  applyLanguage(state.lang);
   bindEvents();
   const startPolling = () => {
     refreshAll();
