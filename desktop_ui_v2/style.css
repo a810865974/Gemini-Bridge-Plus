@@ -309,3 +309,72 @@ html, body {
   border-radius: var(--radius-md); font-size: 12.5px; box-shadow: 0 8px 24px rgba(0,0,0,0.22);
 }
 .toast.err { background: var(--danger-text); color: #fff; }
+
+/* Collapsible Connectivity & Doctor Diagnostics */
+.diag-card {
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--subtle-bg);
+  overflow: hidden;
+}
+.diag-card.ok { border-color: rgba(27, 127, 75, 0.35); }
+.diag-card.warn { border-color: rgba(178, 106, 0, 0.4); }
+.diag-card.err { border-color: var(--danger-border, rgba(198, 40, 40, 0.45)); }
+.diag-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+}
+.diag-summary {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  user-select: none;
+}
+.diag-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.diag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--card-bg);
+}
+@media (max-width: 640px) {
+  .diag-grid { grid-template-columns: 1fr; }
+}
+.diag-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--subtle-bg);
+  padding: 7px 9px;
+  min-width: 0;
+}
+.diag-item-title {
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.diag-item-detail {
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  margin-top: 3px;
+  word-break: break-all;
+  line-height: 1.35;
+}

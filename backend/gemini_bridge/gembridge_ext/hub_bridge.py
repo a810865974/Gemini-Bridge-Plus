@@ -422,11 +422,14 @@ def run_doctor(
     hub = get_hub(directory)
     hub._load_config()
     snap = hub.get_ui_summary()
+    total_servers = len(snap.get("servers") or [])
+    enabled_servers = int(snap.get("enabled_servers", 0))
+    cached_tools = int(snap.get("total_bridged_tools", 0))
     checks.append({
         "id": "mcp_hub",
         "label": "本地 MCP Hub",
         "status": "ok",
-        "detail": f"已配置 {snap.get('total_servers', 0)} 个服务，启用 {snap.get('enabled_servers', 0)} 个，已缓存 {snap.get('total_cached_tools', 0)} 个工具",
+        "detail": f"已配置 {total_servers} 个服务，启用 {enabled_servers} 个，已缓存 {cached_tools} 个工具",
     })
 
     if endpoint and endpoint.startswith(("http://", "https://")):
@@ -436,6 +439,7 @@ def run_doctor(
             "label": "公网隧道端到端握手",
             "status": "ok" if probe.get("ok") else "error",
             "detail": probe.get("message") or "",
+            "latencyMs": probe.get("latencyMs"),
         })
     else:
         checks.append({

@@ -170,7 +170,7 @@ function renderOverview() {
   document.getElementById("ov-mcp-url").textContent = endpoint || "服务未运行，点击右上角「启动服务」";
   document.getElementById("btn-copy-mcp").disabled = !endpoint;
   const testBtn = document.getElementById("btn-test-conn");
-  if (testBtn && !testBtn.dataset.probing) testBtn.disabled = !endpoint;
+  if (testBtn && !testBtn.dataset.probing) testBtn.disabled = false;
 
   const isSecret = desk.authMode === "secret-url";
   const authBadge = document.getElementById("ov-auth-badge");
@@ -555,95 +555,113 @@ function bindEvents() {
     toast(res.ok ? "已复制 MCP 地址到剪贴板" : "复制失败", !res.ok);
   });
 
-  document.getElementById("btn-test-conn").addEventListener("click", async () => {
+  const setDiagExpanded = (expanded) => {
+    const grid = document.getElementById("diag-grid");
+    const toggle = document.getElementById("btn-diag-toggle");
+    if (!grid || !toggle) return;
+    grid.classList.toggle("hidden", !expanded);
+    toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    toggle.textContent = expanded ? "收起 ▴" : "详情 ▾";
+  };
+
+  const runDiagnostics = async () => {
     const btn = document.getElementById("btn-test-conn");
-    const box = document.getElementById("conn-probe-result");
+    const rerunBtn = document.getElementById("btn-diag-rerun");
+    const card = document.getElementById("diag-card");
+    const summary = document.getElementById("diag-summary");
+    const grid = document.getElementById("diag-grid");
     const url = document.getElementById("ov-mcp-url").textContent.trim();
-    if (!url || !url.startsWith("http")) {
-      return toast("服务尚未生成公网接入地址，请先启动服务", true);
-    }
     const desk = state.desktop || {};
     const port = (state.dashboard && state.dashboard.service && state.dashboard.service.port)
       || document.getElementById("cfg-port").value.trim()
       || null;
+    const wasExpanded = grid && !grid.classList.contains("hidden");
+
     btn.dataset.probing = "1";
     btn.disabled = true;
-    btn.textContent = "测试中...";
-    box.classList.remove("hidden");
-    box.style.color = "var(--muted, #666)";
-    box.textContent = "正在执行本机端口与公网端到端 MCP 握手检测...";
-    try {
-      const res = await dispatch("net.probe", {
-        endpoint: url,
-        authMode: desk.authMode || document.getElementById("cfg-auth").value || "secret-url",
-        port,
-      });
-      if (!res.ok) {
-        const msg = res.error?.message || "连通测试调用失败";
-        box.style.color = "var(--danger, #c62828)";
-        box.textContent = `✗ ${msg}`;
-        toast(msg, true);
-        return;
-      }
-      const probe = res.data || {};
-      if (probe.ok) {
-        box.style.color = "var(--ok, #1b7f4b)";
-        box.textContent = `✓ ${probe.message || "公网连通正常"}`;
-        toast(probe.message || "公网连通正常");
-      } else {
-        box.style.color = "var(--danger, #c62828)";
-        box.textContent = `✗ ${probe.message || "公网无法连通"}`;
-        toast(probe.message || "公网无法连通", true);
-      }
-    } finally {
-      delete btn.dataset.probing;
-      btn.textContent = "测试连通性";
-      btn.disabled = !document.getElementById("ov-mcp-url").textContent.trim().startsWith("http");
-    }
-  });
+    btn.textContent = "检测中...";
+    if (rerunBtn) rerunBtn.disabled = true;
+    card.classList.remove("hidden", "ok", "warn", "err");
+    summary.style.color = "var(--muted, #666)";
+    summary.textContent = "正在检测公网隧道握手与本机运行环境...";
 
-  document.getElementById("btn-run-doctor").addEventListener("click", async () => {
-    const btn = document.getElementById("btn-run-doctor");
-    const list = document.getElementById("doctor-list");
-    const url = document.getElementById("ov-mcp-url").textContent.trim();
-    const desk = state.desktop || {};
-    const port = (state.dashboard && state.dashboard.service && state.dashboard.service.port)
-      || document.getElementById("cfg-port").value.trim()
-      || null;
-    btn.disabled = true;
-    btn.textContent = "体检中...";
-    list.classList.remove("hidden");
-    list.innerHTML = `<div class="empty-state">正在检测 Python、cloudflared、Node/npx、Git、MCP Hub 与公网隧道...</div>`;
     try {
       const res = await dispatch("net.doctor", {
         endpoint: url.startsWith("http") ? url : "",
         authMode: desk.authMode || document.getElementById("cfg-auth").value || "secret-url",
         port,
       });
+      const ts = new Date().toLocaleTimeString([], { hour12: false });
       if (!res.ok) {
-        const msg = res.error?.message || "环境自检失败";
-        list.innerHTML = `<div class="empty-state" style="color:var(--danger, #c62828)">✗ ${esc(msg)}</div>`;
-        return toast(msg, true);
+        const msg = res.error?.message || "连通与环境自检调用失败";
+        card.classList.add("err");
+        summary.style.color = "var(--danger, #c62828)";
+        summary.textContent = `✗ ${msg} · ${ts}`;
+        grid.innerHTML = "";
+        setDiagExpanded(false);
+        toast(msg, true);
+        return;
       }
+
       const checks = (res.data && res.data.checks) || [];
-      list.innerHTML = checks
+      const okCount = checks.filter((c) => c.status === "ok").length;
+      const errItem = checks.find((c) => c.status === "error");
+      const warnItem = checks.find((c) => c.status === "warn");
+      const epCheck = checks.find((c) => c.id === "endpoint");
+      const latencyText = epCheck && typeof epCheck.latencyMs === "number" ? `公网握手 ${epCheck.latencyMs} ms` : "";
+
+      if (errItem) {
+        card.classList.add("err");
+        summary.style.color = "var(--danger, #c62828)";
+        summary.textContent = `✗ ${okCount}/${checks.length} 正常 · ${errItem.label}异常 · ${ts}`;
+      } else if (warnItem) {
+        card.classList.add("warn");
+        summary.style.color = "#b26a00";
+        summary.textContent = `⚠ ${okCount}/${checks.length} 正常 · ${latencyText || warnItem.label + "提示"} · ${ts}`;
+      } else {
+        card.classList.add("ok");
+        summary.style.color = "var(--ok, #1b7f4b)";
+        summary.textContent = `✓ ${okCount}/${checks.length} 全部正常${latencyText ? ` · ${latencyText}` : ""} · ${ts}`;
+      }
+
+      grid.innerHTML = checks
         .map((c) => {
           const icon = c.status === "ok" ? "✓" : c.status === "warn" ? "⚠" : "✗";
           const color = c.status === "ok" ? "var(--ok, #1b7f4b)" : c.status === "warn" ? "#b26a00" : "var(--danger, #c62828)";
           return `
-        <div class="row-item">
-          <div class="row-main">
-            <div class="row-title"><span style="color:${color};font-weight:700;">${icon}</span> ${esc(c.label)}</div>
-            <div class="row-sub">${esc(c.detail || "")}</div>
-          </div>
+        <div class="diag-item">
+          <div class="diag-item-title"><span style="color:${color};font-weight:700;">${icon}</span> ${esc(c.label)}</div>
+          <div class="diag-item-detail">${esc(c.detail || "")}</div>
         </div>`;
         })
         .join("");
-      toast(res.data && res.data.ok ? "环境自检完成：核心项均正常" : "环境自检发现异常项，请查看下方详情", !(res.data && res.data.ok));
+
+      setDiagExpanded(Boolean(errItem) || wasExpanded);
+      toast(
+        errItem ? `${errItem.label}异常，已展开详情` : (latencyText ? `公网连通正常（${latencyText}）` : "环境自检完成"),
+        Boolean(errItem),
+      );
     } finally {
+      delete btn.dataset.probing;
       btn.disabled = false;
-      btn.textContent = "环境自检";
+      btn.textContent = "测试连通性";
+      if (rerunBtn) rerunBtn.disabled = false;
     }
+  };
+
+  document.getElementById("btn-test-conn").addEventListener("click", runDiagnostics);
+  document.getElementById("btn-diag-rerun").addEventListener("click", runDiagnostics);
+  document.getElementById("btn-diag-toggle").addEventListener("click", () => {
+    const grid = document.getElementById("diag-grid");
+    setDiagExpanded(grid.classList.contains("hidden"));
+  });
+  document.getElementById("diag-summary").addEventListener("click", () => {
+    const grid = document.getElementById("diag-grid");
+    setDiagExpanded(grid.classList.contains("hidden"));
+  });
+  document.getElementById("btn-diag-close").addEventListener("click", () => {
+    document.getElementById("diag-card").classList.add("hidden");
+    setDiagExpanded(false);
   });
 
   document.getElementById("btn-rotate-secret").addEventListener("click", async () => {
