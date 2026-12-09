@@ -449,6 +449,7 @@ def find_gemini_target_hwnd(exclude_hwnds: set[int] | None = None) -> dict[str, 
             priority,
             {
                 "hwnd": ih,
+                "pid": int(pid.value),
                 "title": title,
                 "process": proc or "unknown",
                 "rect": rect,
@@ -464,8 +465,29 @@ def find_gemini_target_hwnd(exclude_hwnds: set[int] | None = None) -> dict[str, 
     return matches[0][1]
 
 
+def _get_shadow_insets(hwnd: int) -> tuple[int, int, int, int]:
+    """Return invisible DWM shadow border insets (left, top, right, bottom)."""
+    if not _win32_ready() or not hwnd:
+        return (0, 0, 0, 0)
+    import ctypes
+    from ctypes import wintypes
+
+    outer = wintypes.RECT()
+    if not ctypes.windll.user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(outer)):
+        return (0, 0, 0, 0)
+    vis = get_window_rect(hwnd)
+    if not vis:
+        return (0, 0, 0, 0)
+    return (
+        max(0, vis[0] - outer.left),
+        max(0, vis[1] - outer.top),
+        max(0, outer.right - vis[2]),
+        max(0, outer.bottom - vis[3]),
+    )
+
+
 def apply_3_to_1_layout(target_hwnd: int, hud_hwnd: int) -> dict[str, Any]:
-    """Arrange target Gemini window (left ~75%) and HUD window (right ~25%)."""
+    """Arrange target Gemini window (left ~75%) and HUD window (right ~25%) with DWM border compensation."""
     if not _win32_ready():
         return {"ok": False, "error": "Win32 排版仅支持 Windows。"}
     if not target_hwnd or not hud_hwnd:
@@ -478,6 +500,7 @@ def apply_3_to_1_layout(target_hwnd: int, hud_hwnd: int) -> dict[str, Any]:
     SW_RESTORE = 9
     SWP_NOZORDER = 0x0004
     SWP_NOACTIVATE = 0x0010
+    SWP_ASYNCWINDOWPOS = 0x4000
 
     if user32.IsZoomed(wintypes.HWND(target_hwnd)) or user32.IsIconic(wintypes.HWND(target_hwnd)):
         user32.ShowWindow(wintypes.HWND(target_hwnd), SW_RESTORE)
@@ -490,11 +513,26 @@ def apply_3_to_1_layout(target_hwnd: int, hud_hwnd: int) -> dict[str, Any]:
     hud_w = max(350, min(500, int(work_w * 0.25)))
     target_w = max(450, work_w - hud_w)
 
+    tl_in, tt_in, tr_in, tb_in = _get_shadow_insets(target_hwnd)
+    hl_in, ht_in, hr_in, hb_in = _get_shadow_insets(hud_hwnd)
+
     user32.SetWindowPos(
-        wintypes.HWND(target_hwnd), 0, wl, wt, target_w, work_h, SWP_NOZORDER | SWP_NOACTIVATE
+        wintypes.HWND(target_hwnd),
+        0,
+        wl - tl_in,
+        wt - tt_in,
+        target_w + tl_in + tr_in,
+        work_h + tt_in + tb_in,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
     )
     user32.SetWindowPos(
-        wintypes.HWND(hud_hwnd), 0, wl + target_w, wt, hud_w, work_h, SWP_NOZORDER | SWP_NOACTIVATE
+        wintypes.HWND(hud_hwnd),
+        0,
+        wl + target_w - hl_in,
+        wt - ht_in,
+        hud_w + hl_in + hr_in,
+        work_h + ht_in + hb_in,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
     )
     return {
         "ok": True,
@@ -505,7 +543,7 @@ def apply_3_to_1_layout(target_hwnd: int, hud_hwnd: int) -> dict[str, Any]:
 
 
 class Win32DockFollower:
-    """Lightweight background follower that docks the HUD window beside Gemini."""
+    """Event-driven Win32 magnetic dock using SetWinEventHook (zero idle CPU, silky smooth drag)."""
 
     def __init__(
         self,
@@ -516,13 +554,15 @@ class Win32DockFollower:
     ) -> None:
         self._get_hud_hwnd = get_hud_hwnd
         self._get_exclude_hwnds = get_exclude_hwnds
-        self._poll_interval = poll_interval
         self._enabled = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._win_tid: int = 0
         self._lock = threading.Lock()
         self._last_target: dict[str, Any] | None = None
-        self._last_hud_rect: tuple[int, int, int, int] | None = None
+        self._last_hud_outer: tuple[int, int, int, int] | None = None
+        self._last_sync_ts: float = 0.0
+        self._shadow_insets: tuple[int, int, int, int] = (0, 0, 0, 0)
 
     @property
     def enabled(self) -> bool:
@@ -540,26 +580,41 @@ class Win32DockFollower:
             } if tgt else None,
         }
 
+    def _post_quit_to_hook_thread(self) -> None:
+        if not _win32_ready():
+            return
+        with self._lock:
+            tid = self._win_tid
+        if tid:
+            try:
+                import ctypes
+                WM_QUIT = 0x0012
+                ctypes.windll.user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+
     def set_enabled(self, enabled: bool) -> dict[str, Any]:
         if not _win32_ready():
             return {"ok": False, "supported": False, "enabled": False, "error": "仅支持 Windows"}
         if enabled:
             self._enabled.set()
             self._stop.clear()
-            self._last_hud_rect = None
+            self._last_hud_outer = None
             with self._lock:
                 if self._thread is None or not self._thread.is_alive():
-                    self._thread = threading.Thread(target=self._loop, daemon=True)
+                    self._thread = threading.Thread(target=self._hook_pump_loop, daemon=True)
                     self._thread.start()
             self.sync_once()
         else:
             self._enabled.clear()
-            self._last_hud_rect = None
+            self._last_hud_outer = None
+            self._post_quit_to_hook_thread()
         return {"ok": True, **self.status()}
 
     def stop(self) -> None:
         self._enabled.clear()
         self._stop.set()
+        self._post_quit_to_hook_thread()
 
     def arrange_3_to_1(self) -> dict[str, Any]:
         if not _win32_ready():
@@ -573,9 +628,77 @@ class Win32DockFollower:
             self._last_target = target
         res = apply_3_to_1_layout(target["hwnd"], hud_hwnd)
         if res.get("ok"):
-            self._last_hud_rect = None
+            self._last_hud_outer = None
             res["target"] = {"title": target["title"], "process": target["process"]}
         return res
+
+    def _align_to_target_hwnd(self, target_hwnd: int, *, force: bool = False) -> bool:
+        """O(1) fast path: align HUD to target_hwnd without EnumWindows."""
+        if not _win32_ready() or not self._enabled.is_set():
+            return False
+        now = time.perf_counter()
+        if not force and (now - self._last_sync_ts) < 0.008:
+            return True
+
+        hud_hwnd = self._get_hud_hwnd()
+        if not hud_hwnd or not target_hwnd:
+            return False
+
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        if not user32.IsWindow(wintypes.HWND(target_hwnd)) or not user32.IsWindowVisible(wintypes.HWND(target_hwnd)):
+            return False
+        if user32.IsIconic(wintypes.HWND(target_hwnd)):
+            return False
+
+        t_rect = get_window_rect(target_hwnd)
+        if not t_rect:
+            return False
+
+        tl, tt, tr, tb = t_rect
+        hud_vis = get_window_rect(hud_hwnd)
+        hud_w = (hud_vis[2] - hud_vis[0]) if hud_vis else 420
+        hud_w = max(340, min(560, hud_w))
+        hud_h = max(480, tb - tt)
+
+        wl, wt, wr, wb = get_monitor_work_area(target_hwnd)
+        if tr + hud_w <= wr + 8:
+            vis_x = tr
+        elif tl - hud_w >= wl - 8:
+            vis_x = tl - hud_w
+        else:
+            vis_x = max(wl, wr - hud_w)
+        vis_y = max(wt, min(tt, wb - 200))
+        vis_h = min(hud_h, wb - vis_y)
+
+        if self._shadow_insets == (0, 0, 0, 0):
+            self._shadow_insets = _get_shadow_insets(hud_hwnd)
+        hl_in, ht_in, hr_in, hb_in = self._shadow_insets
+
+        ox = int(vis_x - hl_in)
+        oy = int(vis_y - ht_in)
+        ow = int(hud_w + hl_in + hr_in)
+        oh = int(vis_h + ht_in + hb_in)
+        desired = (ox, oy, ow, oh)
+        if not force and desired == self._last_hud_outer:
+            return True
+
+        SWP_NOSIZE = 0x0001
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        SWP_ASYNCWINDOWPOS = 0x4000
+
+        flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        # Pure translation fast path: skip WebView2 DOM re-layout when size is unchanged.
+        if self._last_hud_outer is not None and self._last_hud_outer[2] == ow and self._last_hud_outer[3] == oh:
+            flags |= SWP_NOSIZE
+
+        user32.SetWindowPos(wintypes.HWND(hud_hwnd), 0, ox, oy, ow, oh, flags)
+        self._last_hud_outer = desired
+        self._last_sync_ts = now
+        return True
 
     def sync_once(self) -> bool:
         if not _win32_ready() or not self._enabled.is_set():
@@ -589,53 +712,137 @@ class Win32DockFollower:
             self._last_target = target
         if not target:
             return False
+        return self._align_to_target_hwnd(target["hwnd"], force=True)
 
+    def _hook_pump_loop(self) -> None:
+        """Win32 SetWinEventHook message pump: ~0% idle CPU, instant drag tracking."""
         import ctypes
         from ctypes import wintypes
 
         user32 = ctypes.windll.user32
-        SWP_NOZORDER = 0x0004
+        kernel32 = ctypes.windll.kernel32
+
+        EVENT_SYSTEM_FOREGROUND = 0x0003
+        EVENT_SYSTEM_MOVESIZESTART = 0x000A
+        EVENT_SYSTEM_MOVESIZEEND = 0x000B
+        EVENT_SYSTEM_MINIMIZESTART = 0x0016
+        EVENT_SYSTEM_MINIMIZEEND = 0x0017
+        EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+        OBJID_WINDOW = 0
+        WINEVENT_OUTOFCONTEXT = 0x0000
+        WINEVENT_SKIPOWNPROCESS = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
         SWP_NOACTIVATE = 0x0010
+        SWP_ASYNCWINDOWPOS = 0x4000
+        WM_TIMER = 0x0113
 
-        if target.get("minimized"):
-            return False
+        with self._lock:
+            self._win_tid = int(kernel32.GetCurrentThreadId())
 
-        tl, tt, tr, tb = target["rect"]
-        hud_rect = get_window_rect(hud_hwnd)
-        hud_w = (hud_rect[2] - hud_rect[0]) if hud_rect else 400
-        hud_w = max(340, min(560, hud_w))
-        hud_h = max(480, tb - tt)
-
-        wl, wt, wr, wb = get_monitor_work_area(target["hwnd"])
-        if tr + hud_w <= wr + 8:
-            nx = tr
-        elif tl - hud_w >= wl - 8:
-            nx = tl - hud_w
-        else:
-            nx = max(wl, wr - hud_w)
-        ny = max(wt, min(tt, wb - 200))
-        nh = min(hud_h, wb - ny)
-
-        desired = (int(nx), int(ny), int(hud_w), int(nh))
-        if desired == self._last_hud_rect:
-            return True
-        user32.SetWindowPos(
-            wintypes.HWND(hud_hwnd),
-            0,
-            desired[0],
-            desired[1],
-            desired[2],
-            desired[3],
-            SWP_NOZORDER | SWP_NOACTIVATE,
+        WinEventProcType = ctypes.WINFUNCTYPE(
+            None,
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.HWND,
+            wintypes.LONG,
+            wintypes.LONG,
+            wintypes.DWORD,
+            wintypes.DWORD,
         )
-        self._last_hud_rect = desired
-        return True
 
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            if self._enabled.is_set():
+        hooks: list[int] = []
+        hooked_pid = 0
+        target_hwnd = 0
+
+        def _unhook_all() -> None:
+            nonlocal hooks, hooked_pid
+            for h in hooks:
+                if h:
+                    try:
+                        user32.UnhookWinEvent(wintypes.HANDLE(h))
+                    except Exception:
+                        pass
+            hooks = []
+            hooked_pid = 0
+
+        def _on_event(_hook, event, hwnd, id_object, id_child, _ev_tid, _ev_time):
+            if not self._enabled.is_set() or self._stop.is_set():
+                return
+            ih = int(hwnd or 0)
+            if event == EVENT_OBJECT_LOCATIONCHANGE:
+                if ih != target_hwnd or id_object != OBJID_WINDOW or id_child != 0:
+                    return
+                self._align_to_target_hwnd(target_hwnd, force=False)
+            elif event in (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZEEND):
+                if ih == target_hwnd:
+                    self._align_to_target_hwnd(target_hwnd, force=True)
+            elif event == EVENT_SYSTEM_FOREGROUND:
+                if ih == target_hwnd:
+                    hud_hwnd = self._get_hud_hwnd()
+                    if hud_hwnd:
+                        user32.SetWindowPos(
+                            wintypes.HWND(hud_hwnd),
+                            wintypes.HWND(target_hwnd),
+                            0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                        )
+                    self._align_to_target_hwnd(target_hwnd, force=True)
+
+        cb_ref = WinEventProcType(_on_event)
+
+        def _ensure_hooks() -> None:
+            nonlocal target_hwnd, hooked_pid, hooks
+            if not self._enabled.is_set():
+                return
+            if target_hwnd and user32.IsWindow(wintypes.HWND(target_hwnd)):
+                return
+            hud_hwnd = self._get_hud_hwnd()
+            excludes = set(self._get_exclude_hwnds()) | ({hud_hwnd} if hud_hwnd else set())
+            found = find_gemini_target_hwnd(excludes)
+            with self._lock:
+                self._last_target = found
+            if not found:
+                target_hwnd = 0
+                _unhook_all()
+                return
+            target_hwnd = int(found["hwnd"])
+            pid = int(found.get("pid") or 0)
+            if pid != hooked_pid or not hooks:
+                _unhook_all()
+                flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+                h1 = user32.SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, 0, cb_ref, pid, 0, flags
+                )
+                h2 = user32.SetWinEventHook(
+                    EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MINIMIZEEND, 0, cb_ref, pid, 0, flags
+                )
+                h3 = user32.SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, cb_ref, 0, 0, flags
+                )
+                hooks = [int(h) for h in (h1, h2, h3) if h]
+                hooked_pid = pid
+            self._align_to_target_hwnd(target_hwnd, force=True)
+
+        timer_id = user32.SetTimer(None, 0, 1500, None)
+        _ensure_hooks()
+
+        msg = wintypes.MSG()
+        try:
+            while self._enabled.is_set() and not self._stop.is_set():
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret <= 0:
+                    break
+                if msg.message == WM_TIMER:
+                    _ensure_hooks()
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            if timer_id:
                 try:
-                    self.sync_once()
+                    user32.KillTimer(None, timer_id)
                 except Exception:
                     pass
-            time.sleep(self._poll_interval)
+            _unhook_all()
+            with self._lock:
+                self._win_tid = 0
