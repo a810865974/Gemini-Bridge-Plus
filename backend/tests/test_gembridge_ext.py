@@ -1,9 +1,12 @@
 """Unit tests for GemBridge modular extensions integrated into Gemini-Bridge-Plus."""
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from gemini_bridge import desktop_ui, native_host
@@ -107,6 +110,60 @@ class TestGemBridgeExt(unittest.TestCase):
                 os.environ["GEMINI_BRIDGE_UI_LEGACY"] = prev_legacy
             else:
                 os.environ.pop("GEMINI_BRIDGE_UI_LEGACY", None)
+
+    def test_net_probe_secret_url_and_error_classification(self):
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/mcp/secret-ok":
+                    body = json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": "gemini-bridge"}},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/mcp/bad-gw":
+                    self.send_response(502)
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *_args):
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                ok = native_host.dispatch(
+                    {"v": 1, "op": "net.probe", "endpoint": f"http://127.0.0.1:{port}/mcp/secret-ok", "authMode": "secret-url", "port": port},
+                    directory=state,
+                )
+                self.assertTrue(ok["ok"], ok)
+                self.assertTrue(ok["data"]["ok"], ok)
+                self.assertEqual(ok["data"]["status"], 200)
+
+                bad = native_host.dispatch(
+                    {"v": 1, "op": "net.probe", "endpoint": f"http://127.0.0.1:{port}/mcp/bad-gw", "authMode": "secret-url", "port": port},
+                    directory=state,
+                )
+                self.assertTrue(bad["ok"], bad)
+                self.assertFalse(bad["data"]["ok"], bad)
+                self.assertEqual(bad["data"]["status"], 502)
+                self.assertIn("502", bad["data"]["message"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

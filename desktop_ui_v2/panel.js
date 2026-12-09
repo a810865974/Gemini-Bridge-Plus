@@ -169,6 +169,8 @@ function renderOverview() {
   const endpoint = desk.mcpEndpoint || (dash.service && dash.service.origin ? `${dash.service.origin}/mcp` : "");
   document.getElementById("ov-mcp-url").textContent = endpoint || "服务未运行，点击右上角「启动服务」";
   document.getElementById("btn-copy-mcp").disabled = !endpoint;
+  const testBtn = document.getElementById("btn-test-conn");
+  if (testBtn && !testBtn.dataset.probing) testBtn.disabled = !endpoint;
 
   const isSecret = desk.authMode === "secret-url";
   const authBadge = document.getElementById("ov-auth-badge");
@@ -551,6 +553,53 @@ function bindEvents() {
     if (!url || !url.startsWith("http")) return;
     const res = await api().copy_text(url);
     toast(res.ok ? "已复制 MCP 地址到剪贴板" : "复制失败", !res.ok);
+  });
+
+  document.getElementById("btn-test-conn").addEventListener("click", async () => {
+    const btn = document.getElementById("btn-test-conn");
+    const box = document.getElementById("conn-probe-result");
+    const url = document.getElementById("ov-mcp-url").textContent.trim();
+    if (!url || !url.startsWith("http")) {
+      return toast("服务尚未生成公网接入地址，请先启动服务", true);
+    }
+    const desk = state.desktop || {};
+    const port = (state.dashboard && state.dashboard.service && state.dashboard.service.port)
+      || document.getElementById("cfg-port").value.trim()
+      || null;
+    btn.dataset.probing = "1";
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+    box.classList.remove("hidden");
+    box.style.color = "var(--muted, #666)";
+    box.textContent = "正在执行本机端口与公网端到端 MCP 握手检测...";
+    try {
+      const res = await dispatch("net.probe", {
+        endpoint: url,
+        authMode: desk.authMode || document.getElementById("cfg-auth").value || "secret-url",
+        port,
+      });
+      if (!res.ok) {
+        const msg = res.error?.message || "连通测试调用失败";
+        box.style.color = "var(--danger, #c62828)";
+        box.textContent = `✗ ${msg}`;
+        toast(msg, true);
+        return;
+      }
+      const probe = res.data || {};
+      if (probe.ok) {
+        box.style.color = "var(--ok, #1b7f4b)";
+        box.textContent = `✓ ${probe.message || "公网连通正常"}`;
+        toast(probe.message || "公网连通正常");
+      } else {
+        box.style.color = "var(--danger, #c62828)";
+        box.textContent = `✗ ${probe.message || "公网无法连通"}`;
+        toast(probe.message || "公网无法连通", true);
+      }
+    } finally {
+      delete btn.dataset.probing;
+      btn.textContent = "测试连通性";
+      btn.disabled = !document.getElementById("ov-mcp-url").textContent.trim().startsWith("http");
+    }
   });
 
   document.getElementById("btn-rotate-secret").addEventListener("click", async () => {
