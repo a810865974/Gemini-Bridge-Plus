@@ -51,6 +51,14 @@
     return String(n);
   }
 
+  function formatLocalTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
   function applyThemeFromStorage() {
     try {
       const saved = localStorage.getItem("gb_plus_theme") || "light";
@@ -224,12 +232,12 @@
       .map((cp) => {
         const files = (cp.files || []).map((f) => f.path || f).slice(0, 3).join(", ");
         const extra = (cp.files || []).length > 3 ? ` 等 ${(cp.files || []).length} 个` : "";
-        const isUndo = cp.tool === "pre-restore";
+        const isUndo = (cp.action || cp.tool) === "pre-restore";
         return `
       <div class="tm-card">
         <div class="tm-card-top">
-          <span>${esc(cp.id)} ${isUndo ? '<span class="pill ok">撤销快照</span>' : `<span class="pill">${esc(cp.tool || "edit")}</span>`}</span>
-          <span class="muted" style="font-size:10.5px;">${esc((cp.created_at || "").replace("T", " ").slice(0, 19))}</span>
+          <span>${esc(cp.id)} ${isUndo ? '<span class="pill ok">撤销快照</span>' : `<span class="pill">${esc(cp.action || cp.tool || "edit")}</span>`}</span>
+          <span class="muted" style="font-size:10.5px;">${esc(formatLocalTime(cp.createdAt || cp.created_at || ""))}</span>
         </div>
         <div class="tm-card-meta">${esc(files + extra || cp.reason || "")}</div>
         <div class="tm-card-actions">

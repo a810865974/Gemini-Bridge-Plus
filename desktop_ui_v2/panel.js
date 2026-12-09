@@ -10,7 +10,7 @@ const I18N = {
     "theme.light": "浅色",
     "theme.sage": "暖纸",
     "theme.dark": "深色",
-    "rail.pin": "置顶窗口",
+    "rail.pin": "置顶",
     "rail.pinned": "已置顶",
     "overview.title": "连接与服务总览",
     "overview.sub": "管理本地 MCP 服务、Cloudflare 隧道、私密直连与实时任务",
@@ -64,7 +64,7 @@ const I18N = {
     "theme.light": "Light",
     "theme.sage": "Paper",
     "theme.dark": "Dark",
-    "rail.pin": "Pin Window",
+    "rail.pin": "Pin",
     "rail.pinned": "Pinned",
     "overview.title": "Connection & Service Overview",
     "overview.sub": "Manage local MCP service, Cloudflare Tunnel, secret-URL pairing & live tasks",
@@ -116,6 +116,14 @@ function t(key) {
   return dict[key] || I18N["zh-CN"][key] || key;
 }
 
+function formatLocalTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 function applyLanguage(lang) {
   state.lang = lang === "en" ? "en" : "zh-CN";
   localStorage.setItem("gb_plus_lang", state.lang);
@@ -124,8 +132,8 @@ function applyLanguage(lang) {
     const key = el.getAttribute("data-i18n");
     if (key) el.textContent = t(key);
   });
-  document.querySelectorAll(".lang-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.lang === state.lang);
+  document.querySelectorAll("[data-lang-chip]").forEach((chip) => {
+    chip.classList.toggle("active", chip.dataset.langChip === state.lang);
   });
   renderRail();
   renderOverview();
@@ -353,7 +361,7 @@ function renderOverview() {
       <div class="row-item">
         <div class="row-main">
           <div class="row-title">${esc(c.action)} <span class="pill">${esc(c.projectId || "")}</span></div>
-          <div class="row-sub">${esc(c.startedAt || "")}</div>
+          <div class="row-sub">${esc(formatLocalTime(c.startedAt))}</div>
         </div>
         ${c.stoppable ? `<button type="button" class="btn btn-danger-soft btn-xs" data-stop-call="${esc(c.id)}">强制停止</button>` : ""}
       </div>`
@@ -581,7 +589,7 @@ function renderCheckpoints() {
       (cp) => `
     <div class="row-item">
       <div class="row-main">
-        <div class="row-title">${esc(cp.action)} <span class="pill">${cp.fileCount} 文件</span> <span class="small muted">${esc(cp.createdAt)}</span></div>
+        <div class="row-title">${esc(cp.action)} <span class="pill">${cp.fileCount} 文件</span> <span class="small muted">${esc(formatLocalTime(cp.createdAt))}</span></div>
         <div class="row-sub">${(cp.files || []).map((f) => esc(f.path)).join(" · ")}</div>
       </div>
       <div class="row-actions">
@@ -606,7 +614,7 @@ function renderActivity() {
     <div class="row-item">
       <div class="row-main">
         <div class="row-title">${esc(a.action || a.type || "event")} <span class="pill">${esc(a.status || a.decision || "")}</span></div>
-        <div class="row-sub">${esc(a.createdAt || "")} · ${esc(a.projectId || "")}</div>
+        <div class="row-sub">${esc(formatLocalTime(a.createdAt))} · ${esc(a.projectId || "")}</div>
       </div>
     </div>`
     )
@@ -678,15 +686,15 @@ function bindEvents() {
     }
   });
 
-  document.querySelectorAll(".lang-btn").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const next = btn.dataset.lang === "en" ? "en" : "zh-CN";
-      applyLanguage(next);
-      const res = await dispatch("prefs.setLanguage", { lang: next });
-      if (res.ok) {
-        toast(next === "en" ? "Language switched to English" : "界面语言已切换为简体中文");
-      }
-    });
+  document.getElementById("btn-lang").addEventListener("click", async (e) => {
+    const chip = e.target.closest("[data-lang-chip]");
+    const next = chip ? (chip.dataset.langChip === "en" ? "en" : "zh-CN") : (state.lang === "zh-CN" ? "en" : "zh-CN");
+    if (next === state.lang && chip) return;
+    applyLanguage(next);
+    const res = await dispatch("prefs.setLanguage", { lang: next });
+    if (res.ok) {
+      toast(next === "en" ? "Language switched to English" : "界面语言已切换为简体中文");
+    }
   });
 
   document.getElementById("btn-svc-start").addEventListener("click", async () => {
