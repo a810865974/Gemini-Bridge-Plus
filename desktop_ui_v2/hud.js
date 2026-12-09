@@ -7,7 +7,7 @@
     tree: [],
     fileIndex: new Map(),
     selectedPaths: new Set(),
-    collapsedDirs: new Set(),
+    expandedDirs: new Set(),
     filter: "",
     checkpoints: [],
     dockEnabled: false,
@@ -149,7 +149,7 @@
     return (nodes || [])
       .map((n) => {
         if (n.type === "dir") {
-          const collapsed = !state.filter && state.collapsedDirs.has(n.relPath);
+          const collapsed = !state.filter && !state.expandedDirs.has(n.relPath);
           const dirFiles = collectDirFiles(n);
           const allSel = dirFiles.length > 0 && dirFiles.every((p) => state.selectedPaths.has(p));
           return `
@@ -360,6 +360,7 @@
     document.getElementById("hud-proj").addEventListener("change", (e) => {
       state.selectedProjectId = e.target.value;
       state.selectedPaths.clear();
+      state.expandedDirs.clear();
       loadTree();
     });
 
@@ -464,8 +465,8 @@
       const dirHead = e.target.closest("[data-toggle-dir]");
       if (dirHead) {
         const p = dirHead.dataset.toggleDir;
-        if (state.collapsedDirs.has(p)) state.collapsedDirs.delete(p);
-        else state.collapsedDirs.add(p);
+        if (state.expandedDirs.has(p)) state.expandedDirs.delete(p);
+        else state.expandedDirs.add(p);
         renderTree();
         return;
       }

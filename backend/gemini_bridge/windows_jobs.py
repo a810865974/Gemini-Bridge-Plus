@@ -55,7 +55,7 @@ def powershell_job(command):
         ". ([ScriptBlock]::Create($source))\n"
         "if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
     )
-    argv = [binary, "-NoProfile", "-NonInteractive", "-Command", script]
+    argv = [binary, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script]
     if os.path.basename(binary).casefold() == "pwsh.exe":
         # A Store shell can start in a different job hierarchy from its launcher.
         # Assign the shell at creation and keep its descendants in that tree.
@@ -127,4 +127,10 @@ if __name__ == "__main__":
     handle = win32job.OpenJobObject(win32job.JOB_OBJECT_ASSIGN_PROCESS, False, sys.argv[1])
     win32job.AssignProcessToJobObject(handle, win32api.GetCurrentProcess())
     handle.Close()
-    sys.exit(subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL))
+    sys.exit(
+        subprocess.call(
+            sys.argv[2:],
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    )

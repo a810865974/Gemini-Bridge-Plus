@@ -543,7 +543,7 @@ def apply_3_to_1_layout(target_hwnd: int, hud_hwnd: int) -> dict[str, Any]:
 
 
 class Win32DockFollower:
-    """Event-driven Win32 magnetic dock using SetWinEventHook (zero idle CPU, silky smooth drag)."""
+    """Event-driven Win32 magnetic dock using SetWinEventHook + DwmFlush VSync pacing."""
 
     def __init__(
         self,
@@ -557,6 +557,10 @@ class Win32DockFollower:
         self._enabled = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._vsync_thread: threading.Thread | None = None
+        self._dirty_event = threading.Event()
+        self._pending_hwnd: int = 0
+        self._pending_force: bool = False
         self._win_tid: int = 0
         self._lock = threading.Lock()
         self._last_target: dict[str, Any] | None = None
@@ -604,17 +608,63 @@ class Win32DockFollower:
                 if self._thread is None or not self._thread.is_alive():
                     self._thread = threading.Thread(target=self._hook_pump_loop, daemon=True)
                     self._thread.start()
+                if self._vsync_thread is None or not self._vsync_thread.is_alive():
+                    self._vsync_thread = threading.Thread(target=self._vsync_loop, daemon=True)
+                    self._vsync_thread.start()
             self.sync_once()
         else:
             self._enabled.clear()
             self._last_hud_outer = None
+            self._dirty_event.set()
             self._post_quit_to_hook_thread()
         return {"ok": True, **self.status()}
 
     def stop(self) -> None:
         self._enabled.clear()
         self._stop.set()
+        self._dirty_event.set()
         self._post_quit_to_hook_thread()
+
+    def _schedule_vsync_align(self, target_hwnd: int, *, force: bool = False) -> None:
+        """Coalesce burst LOCATIONCHANGE events into 1 DWM-VSync-aligned update per frame."""
+        if not target_hwnd:
+            return
+        with self._lock:
+            self._pending_hwnd = target_hwnd
+            if force:
+                self._pending_force = True
+        self._dirty_event.set()
+
+    def _vsync_loop(self) -> None:
+        """Sleep at 0% CPU when idle; on drag, pace SetWindowPos to exact DwmFlush() VBlank."""
+        dwmapi = None
+        if _win32_ready():
+            try:
+                import ctypes
+                dwmapi = ctypes.windll.dwmapi
+            except Exception:
+                dwmapi = None
+
+        while self._enabled.is_set() and not self._stop.is_set():
+            if not self._dirty_event.wait(timeout=0.5):
+                continue
+            if not self._enabled.is_set() or self._stop.is_set():
+                break
+            if dwmapi is not None:
+                try:
+                    dwmapi.DwmFlush()
+                except Exception:
+                    pass
+            self._dirty_event.clear()
+            with self._lock:
+                hwnd = self._pending_hwnd
+                force = self._pending_force
+                self._pending_force = False
+            if hwnd:
+                try:
+                    self._align_to_target_hwnd(hwnd, force=force)
+                except Exception:
+                    pass
 
     def arrange_3_to_1(self) -> dict[str, Any]:
         if not _win32_ready():
@@ -637,9 +687,6 @@ class Win32DockFollower:
         if not _win32_ready() or not self._enabled.is_set():
             return False
         now = time.perf_counter()
-        if not force and (now - self._last_sync_ts) < 0.008:
-            return True
-
         hud_hwnd = self._get_hud_hwnd()
         if not hud_hwnd or not target_hwnd:
             return False
@@ -773,10 +820,10 @@ class Win32DockFollower:
             if event == EVENT_OBJECT_LOCATIONCHANGE:
                 if ih != target_hwnd or id_object != OBJID_WINDOW or id_child != 0:
                     return
-                self._align_to_target_hwnd(target_hwnd, force=False)
+                self._schedule_vsync_align(target_hwnd, force=False)
             elif event in (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZEEND):
                 if ih == target_hwnd:
-                    self._align_to_target_hwnd(target_hwnd, force=True)
+                    self._schedule_vsync_align(target_hwnd, force=True)
             elif event == EVENT_SYSTEM_FOREGROUND:
                 if ih == target_hwnd:
                     hud_hwnd = self._get_hud_hwnd()
