@@ -19,8 +19,9 @@ import urllib.request
 from mcp.types import ToolAnnotations
 
 from ..permission_scope import Scope
-from ..settings import state_dir
+from ..settings import read_json, state_dir
 from .checkpoints import CheckpointStore
+from .hud_support import assemble_context_markdown, list_project_tree
 from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
 from .workspace_memory import WorkspaceMemoryStore
@@ -168,6 +169,8 @@ NATIVE_OPS = {
     "checkpoints.restore",
     "net.probe",
     "net.doctor",
+    "hud.tree",
+    "hud.assemble",
 }
 
 _SECRET_PATH_RE = re.compile(r"(/mcp/)[^/\s?#]+")
@@ -483,6 +486,33 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
             endpoint=str(request.get("endpoint") or ""),
             auth_mode=str(request.get("authMode") or "secret-url"),
             local_port=request.get("port"),
+        )
+    if op in ("hud.tree", "hud.assemble"):
+        cfg = read_json(directory / "projects.json", {})
+        raw_projs = cfg.get("projects") if isinstance(cfg, dict) else {}
+        proj_id = str(request.get("projectId") or "").strip()
+        proj_path = ""
+        if isinstance(raw_projs, dict):
+            if proj_id and proj_id in raw_projs and isinstance(raw_projs[proj_id], dict):
+                proj_path = str(raw_projs[proj_id].get("path") or "")
+            elif not proj_id and raw_projs:
+                default_id = str(cfg.get("default") or "")
+                picked = raw_projs.get(default_id) or next(iter(raw_projs.values()))
+                if isinstance(picked, dict):
+                    proj_path = str(picked.get("path") or "")
+        if not proj_path:
+            raise ValueError("未找到已登记的项目目录，请先在「项目与权限」中添加工作区。")
+        root = Path(proj_path)
+        if op == "hud.tree":
+            return list_project_tree(
+                root,
+                max_files=int(request.get("maxFiles") or 800),
+                max_depth=int(request.get("maxDepth") or 6),
+            )
+        return assemble_context_markdown(
+            root,
+            list(request.get("paths") or []),
+            include_line_numbers=bool(request.get("includeLineNumbers", True)),
         )
 
     hub = get_hub(directory)

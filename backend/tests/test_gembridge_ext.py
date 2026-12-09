@@ -229,6 +229,45 @@ class TestGemBridgeExt(unittest.TestCase):
             ids = {c["id"] for c in doc["data"]["checks"]}
             self.assertTrue({"python", "cloudflared", "node", "git", "mcp_hub", "endpoint"}.issubset(ids))
 
+    def test_hud_tree_and_context_assembler(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "proj"
+            (proj / "src").mkdir(parents=True)
+            (proj / ".git").mkdir(parents=True)
+            (proj / "src" / "app.py").write_text("def hello():\n    return 42\n", encoding="utf-8")
+            (proj / "README.md").write_text("# Demo\n", encoding="utf-8")
+            (proj / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+            (proj / "logo.png").write_bytes(b"\x89PNG\r\n")
+
+            state = root / "state"
+            state.mkdir(parents=True)
+            (state / "projects.json").write_text(
+                json.dumps({"default": "demo", "projects": {"demo": {"path": str(proj)}}}),
+                encoding="utf-8",
+            )
+
+            tree_res = native_host.dispatch({"v": 1, "op": "hud.tree", "projectId": "demo"}, directory=state)
+            self.assertTrue(tree_res["ok"], tree_res)
+            self.assertEqual(tree_res["data"]["totalFiles"], 2)
+
+            asm_res = native_host.dispatch(
+                {
+                    "v": 1,
+                    "op": "hud.assemble",
+                    "projectId": "demo",
+                    "paths": ["src/app.py", "../outside.txt"],
+                    "includeLineNumbers": True,
+                },
+                directory=state,
+            )
+            self.assertTrue(asm_res["ok"], asm_res)
+            self.assertEqual(asm_res["data"]["fileCount"], 1)
+            self.assertIn("1: def hello():", asm_res["data"]["markdown"])
+            self.assertTrue(any(s["reason"] == "outside_project" for s in asm_res["data"]["skipped"]))
+
 
 if __name__ == "__main__":
     unittest.main()

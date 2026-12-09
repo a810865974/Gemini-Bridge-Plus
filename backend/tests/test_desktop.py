@@ -71,7 +71,7 @@ class DesktopUiTests(unittest.TestCase):
                 refresh = watcher.call_args.kwargs["on_tick"]
                 labels = [call.args[0] for call in tray.MenuItem.call_args_list]
                 self.assertEqual([label(None) for label in labels], [
-                    "打开控制台", "复制 MCP 网址", "启动本机服务", "窗口始终置顶", "退出 Gemini Bridge",
+                    "打开控制台", "打开伴随侧窗 (HUD)", "复制 MCP 网址", "启动本机服务", "窗口始终置顶", "退出 Gemini Bridge",
                 ])
                 self.assertEqual(webview.create_window.call_args.kwargs["title"], "Gemini Bridge Plus · 本机审批伴侣")
                 refresh()
@@ -81,7 +81,7 @@ class DesktopUiTests(unittest.TestCase):
                 self.assertTrue(reply["ok"], reply)
                 refresh()
                 self.assertEqual([label(None) for label in labels], [
-                    "Open Console", "Copy MCP URL", "Start Local Service", "Always on Top", "Quit Gemini Bridge",
+                    "Open Console", "Open Sidecar HUD", "Copy MCP URL", "Start Local Service", "Always on Top", "Quit Gemini Bridge",
                 ])
                 self.assertEqual(webview.create_window.return_value.title, "Gemini Bridge Plus · Local Approval Companion")
                 refresh()

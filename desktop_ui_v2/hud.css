@@ -1,0 +1,366 @@
+/* Independent Sidecar HUD Styles (reuses theme tokens from style.css) */
+.hud-body {
+  margin: 0;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.hud-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.hud-header {
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.hud-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hud-proj-select {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 2px 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.hud-dock-row {
+  flex-wrap: nowrap;
+}
+
+.hud-target {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+}
+
+#btn-hud-dock.dock-on {
+  background: rgba(27, 127, 75, 0.14);
+  color: var(--ok-text, #1b7f4b);
+  border-color: rgba(27, 127, 75, 0.45);
+}
+
+/* Sticky pending approval strip */
+.hud-approvals {
+  background: var(--danger-bg, rgba(198, 40, 40, 0.08));
+  border-bottom: 1px solid var(--danger-border, rgba(198, 40, 40, 0.35));
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 170px;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+
+.hud-appr-item {
+  background: var(--card-bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm, 6px);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hud-appr-title {
+  font-size: 12px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.hud-appr-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+/* Tabs */
+.hud-tabs {
+  display: flex;
+  background: var(--card-bg);
+  border-bottom: 1px solid var(--border);
+  padding: 0 10px;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.hud-tab {
+  flex: 1;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 8px 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.hud-tab.active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+}
+
+.hud-pane {
+  display: none;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.hud-pane.active {
+  display: flex;
+}
+
+.hud-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--subtle-bg);
+  flex-shrink: 0;
+}
+
+.hud-filter {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+/* File tree */
+.hud-tree-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 8px;
+}
+
+.tree-dir-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 5px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.tree-dir-head:hover, .tree-file:hover {
+  background: var(--subtle-bg);
+}
+
+.tree-caret {
+  width: 12px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.tree-children {
+  padding-left: 14px;
+}
+
+.tree-children.collapsed {
+  display: none;
+}
+
+.tree-file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3.5px 5px;
+  border-radius: 5px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tree-file-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.tree-file-tok {
+  font-size: 10.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+/* Footer context bar */
+.hud-footer {
+  border-top: 1px solid var(--border);
+  background: var(--card-bg);
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.hud-stats {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.hud-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+/* Time Machine & Side-by-Side Diff */
+.hud-tm-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.tm-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card-bg);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tm-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.tm-card-meta {
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
+.tm-card-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.hud-diff-panel {
+  border-top: 2px solid var(--border-strong);
+  background: var(--card-bg);
+  height: 56%;
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+.hud-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.hud-diff-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.sbs-file-title {
+  font-weight: 700;
+  font-size: 11.5px;
+  padding: 4px 6px;
+  margin: 6px 0 4px;
+  background: var(--subtle-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.sbs-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  margin-bottom: 10px;
+}
+
+.sbs-table td {
+  vertical-align: top;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.sbs-ln {
+  width: 30px;
+  color: var(--muted);
+  text-align: right;
+  user-select: none;
+  background: var(--subtle-bg);
+}
+
+.sbs-del {
+  background: rgba(220, 38, 38, 0.12);
+}
+
+.sbs-add {
+  background: rgba(22, 163, 74, 0.13);
+}
+
+.sbs-hunk {
+  background: var(--subtle-bg);
+  color: var(--muted);
+  font-weight: 600;
+}

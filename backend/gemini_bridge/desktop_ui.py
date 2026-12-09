@@ -206,6 +206,10 @@ class LocalStaticAssetServer:
     def index_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/index.html?desktop=1"
 
+    @property
+    def hud_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/hud.html?desktop=1"
+
     def start(self) -> None:
         self._thread.start()
 
@@ -587,9 +591,37 @@ class DesktopBridgeApi:
         self._skill_dir = skill_dir if skill_dir is not None else resolve_skill_dir()
         self._window = None
         self._user_pinned = False
+        self._hud_hooks: dict = {}
 
     def attach_window(self, window) -> None:
         self._window = window
+
+    def attach_hud_hooks(self, hooks: dict) -> None:
+        self._hud_hooks = dict(hooks or {})
+
+    def open_hud(self) -> dict:
+        fn = self._hud_hooks.get("open")
+        return fn() if callable(fn) else {"ok": False, "error": "伴随侧窗未初始化"}
+
+    def close_hud(self) -> dict:
+        fn = self._hud_hooks.get("close")
+        return fn() if callable(fn) else {"ok": True}
+
+    def hud_set_dock(self, enabled: bool) -> dict:
+        fn = self._hud_hooks.get("set_dock")
+        return fn(bool(enabled)) if callable(fn) else {"ok": False, "supported": False, "enabled": False}
+
+    def hud_arrange_3_1(self) -> dict:
+        fn = self._hud_hooks.get("arrange_3_1")
+        return fn() if callable(fn) else {"ok": False, "error": "当前环境不支持 3:1 排版"}
+
+    def hud_dock_status(self) -> dict:
+        fn = self._hud_hooks.get("dock_status")
+        return fn() if callable(fn) else {"supported": False, "enabled": False, "target": None}
+
+    def hud_resize(self, width: int) -> dict:
+        fn = self._hud_hooks.get("resize")
+        return fn(int(width)) if callable(fn) else {"ok": False}
 
     @property
     def directory(self) -> Path:
@@ -1108,6 +1140,81 @@ def run_desktop_companion(
     )
     api.attach_window(window)
 
+    from .gembridge_ext.hud_support import Win32DockFollower, get_pywebview_hwnd
+
+    hud_holder: dict = {"window": None}
+    hud_lock = threading.Lock()
+    dock_follower = Win32DockFollower(
+        get_hud_hwnd=lambda: get_pywebview_hwnd(hud_holder["window"]),
+        get_exclude_hwnds=lambda: {h for h in (get_pywebview_hwnd(window),) if h},
+    )
+
+    def open_hud_window() -> dict:
+        if not is_v2_ui:
+            return {"ok": False, "error": "仅宽屏 Plus 控制台支持伴随侧窗"}
+        with hud_lock:
+            hw = hud_holder["window"]
+            if hw is not None:
+                try:
+                    hw.show()
+                    hw.restore()
+                    return {"ok": True, "created": False}
+                except Exception:
+                    hud_holder["window"] = None
+            hw = webview.create_window(
+                title="Gemini Bridge Plus · 伴随侧窗",
+                url=assets.hud_url,
+                js_api=api,
+                width=420,
+                height=760,
+                min_size=(340, 480),
+                resizable=True,
+            )
+
+            def _on_hud_closing():
+                dock_follower.set_enabled(False)
+                if not exiting.is_set():
+                    try:
+                        hw.hide()
+                    except Exception:
+                        pass
+                    return False
+                return True
+
+            hw.events.closing += _on_hud_closing
+            hud_holder["window"] = hw
+            return {"ok": True, "created": True}
+
+    def close_hud_window() -> dict:
+        dock_follower.set_enabled(False)
+        hw = hud_holder["window"]
+        if hw is not None:
+            try:
+                hw.hide()
+            except Exception:
+                pass
+        return {"ok": True}
+
+    def resize_hud_window(width: int) -> dict:
+        hw = hud_holder["window"]
+        if hw is None:
+            return {"ok": False}
+        try:
+            w = max(340, min(960, int(width)))
+            hw.resize(w, hw.height or 760)
+            return {"ok": True, "width": w}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    api.attach_hud_hooks({
+        "open": open_hud_window,
+        "close": close_hud_window,
+        "set_dock": dock_follower.set_enabled,
+        "arrange_3_1": dock_follower.arrange_3_to_1,
+        "dock_status": dock_follower.status,
+        "resize": resize_hud_window,
+    })
+
     def show_window(*, focus_approvals: bool = False, force_top: bool = False):
         try:
             window.show()
@@ -1132,6 +1239,7 @@ def run_desktop_companion(
         if exiting.is_set():
             return
         exiting.set()
+        dock_follower.stop()
         watcher.stop()
         if tray_holder["icon"] is not None:
             try:
@@ -1141,6 +1249,11 @@ def run_desktop_companion(
         if on_shutdown is not None:
             try:
                 on_shutdown()
+            except Exception:
+                pass
+        if hud_holder["window"] is not None:
+            try:
+                hud_holder["window"].destroy()
             except Exception:
                 pass
         try:
@@ -1226,8 +1339,15 @@ def run_desktop_companion(
 
         items = [
             pystray.MenuItem(label("desktop.tray_open_console"), lambda _i, _m: show_window(), default=True),
-            pystray.MenuItem(label("desktop.tray_copy_mcp_url"), copy_endpoint_action),
         ]
+        if is_v2_ui:
+            items.append(
+                pystray.MenuItem(
+                    lambda _item: "打开伴随侧窗 (HUD)" if lang == "zh-CN" else "Open Sidecar HUD",
+                    lambda _i, _m: open_hud_window(),
+                )
+            )
+        items.append(pystray.MenuItem(label("desktop.tray_copy_mcp_url"), copy_endpoint_action))
         if controller is not None:
             items.append(pystray.MenuItem(service_label, toggle_service_action))
         items.extend([
@@ -1258,6 +1378,7 @@ def run_desktop_companion(
         )
     finally:
         exiting.set()
+        dock_follower.stop()
         watcher.stop()
         if tray_holder["icon"] is not None:
             try:

@@ -508,6 +508,16 @@ function bindEvents() {
     btn.addEventListener("click", () => applyTheme(btn.dataset.theme));
   });
 
+  const openHudBtn = document.getElementById("btn-open-hud");
+  if (openHudBtn) {
+    openHudBtn.addEventListener("click", async () => {
+      const bridge = api();
+      if (!bridge || !bridge.open_hud) return toast("当前模式不支持伴随侧窗", true);
+      const res = await bridge.open_hud();
+      if (!res.ok) toast(res.error || "打开伴随侧窗失败", true);
+    });
+  }
+
   document.getElementById("btn-pin").addEventListener("click", async () => {
     const bridge = api();
     if (!bridge) return;
