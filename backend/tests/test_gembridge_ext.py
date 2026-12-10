@@ -1093,6 +1093,58 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.assertEqual(call.kwargs["project_root"], proj_dir)
                     self.assertIsInstance(call.kwargs["project_root"], Path)
 
+    def test_codex_rpc_crash_wakes_listener_and_replies_server_request(self) -> None:
+        import asyncio
+        from gemini_bridge.gembridge_ext.multi_engine import CodexRpcClient, MultiEngineManager
+
+        async def _run() -> None:
+            client = CodexRpcClient()
+            sent: list[dict[str, Any]] = []
+
+            async def _fake_send(payload: dict[str, Any]) -> None:
+                sent.append(payload)
+
+            client._send_json = _fake_send  # type: ignore[method-assign]
+
+            lines = [
+                json.dumps({"jsonrpc": "2.0", "id": 99, "method": "item/commandExecution/requestApproval", "params": {}}).encode() + b"\n",
+                b"",
+            ]
+
+            class _FakeStream:
+                async def readline(self) -> bytes:
+                    return lines.pop(0) if lines else b""
+
+            class _FakeProc:
+                stdout = _FakeStream()
+                stderr = None
+                returncode = 1
+
+            proc = _FakeProc()
+            client._proc = proc  # type: ignore[assignment]
+            client._stderr_tail = ["fatal: pipe closed"]
+
+            events: list[tuple[str, dict[str, Any]]] = []
+            client._listeners.add(lambda m, p: events.append((m, p)))
+
+            await client._read_loop(proc)  # type: ignore[arg-type]
+            await asyncio.sleep(0)
+
+            self.assertTrue(any(m == "turn/completed" and p.get("turn", {}).get("status") == "failed" for m, p in events))
+            self.assertTrue(any(p.get("id") == 99 and "result" in p for p in sent))
+
+        asyncio.run(_run())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            log_file = st / "cmd_sample.log"
+            log_file.write_text("line1\nline2\nFINAL_TAIL\n", encoding="utf-8")
+            mgr = MultiEngineManager(st)
+            mgr._jobs["job_1"] = {"jobId": "job_1", "status": "completed", "fullLogPath": str(log_file)}
+            res = mgr.get_job("job_1", include_log_tail=True, tail_chars=200)
+            self.assertIsNotNone(res)
+            self.assertIn("FINAL_TAIL", res["logTail"])
+
 
 if __name__ == "__main__":
     unittest.main()

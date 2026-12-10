@@ -431,9 +431,34 @@ class CodexRpcClient:
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._listeners: set[Any] = set()
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail: list[str] = []
         self._initialized = False
         self._last_used = 0.0
         self._loop: asyncio.AbstractEventLoop | None = None
+
+    @staticmethod
+    def _kill_tree(pid: int | None) -> None:
+        if not pid or pid <= 0:
+            return
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True,
+                    timeout=5.0,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                os.killpg(os.getpgid(pid), 9)
+            except Exception:
+                try:
+                    os.kill(pid, 9)
+                except Exception:
+                    pass
 
     def _is_alive(self) -> bool:
         try:
@@ -467,7 +492,9 @@ class CodexRpcClient:
             if os.name == "nt":
                 kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
             self._proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+            self._stderr_tail = []
             self._reader_task = asyncio.create_task(self._read_loop(self._proc))
+            self._stderr_task = asyncio.create_task(self._stderr_drain_loop(self._proc))
             try:
                 await self._request(
                     "initialize",
@@ -481,6 +508,37 @@ class CodexRpcClient:
             except Exception:
                 await self._close_locked()
                 raise
+
+    async def _stderr_drain_loop(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                raw_line = await proc.stderr.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line:
+                    self._stderr_tail.append(line)
+                    if len(self._stderr_tail) > 40:
+                        del self._stderr_tail[:-40]
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _reply_server_request(self, req_id: Any, method: str) -> None:
+        try:
+            if "approval" in method.lower():
+                await self._send_json({"jsonrpc": "2.0", "id": req_id, "result": {"decision": "decline"}})
+            else:
+                await self._send_json({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Unsupported client method: {method}"},
+                })
+        except Exception:
+            pass
 
     async def _read_loop(self, proc: asyncio.subprocess.Process) -> None:
         assert proc.stdout is not None
@@ -499,7 +557,18 @@ class CodexRpcClient:
                 if not isinstance(msg, dict):
                     continue
                 msg_id = msg.get("id")
-                if isinstance(msg_id, int) and msg_id in self._pending:
+                has_method = isinstance(msg.get("method"), str) and bool(msg.get("method"))
+                if msg_id is not None and has_method:
+                    # Server-initiated JSON-RPC request: reply immediately so peer never hangs
+                    method = str(msg["method"])
+                    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                    for cb in list(self._listeners):
+                        try:
+                            cb(method, params)
+                        except Exception:
+                            pass
+                    asyncio.create_task(self._reply_server_request(msg_id, method))
+                elif isinstance(msg_id, int) and msg_id in self._pending:
                     fut = self._pending.pop(msg_id)
                     if not fut.done():
                         if "error" in msg and msg["error"] is not None:
@@ -508,7 +577,7 @@ class CodexRpcClient:
                             fut.set_exception(RuntimeError(f"Codex RPC error: {err_msg}"))
                         else:
                             fut.set_result(msg.get("result"))
-                elif msg.get("method"):
+                elif has_method:
                     method = str(msg["method"])
                     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                     for cb in list(self._listeners):
@@ -519,10 +588,18 @@ class CodexRpcClient:
         finally:
             if self._proc is proc:
                 self._initialized = False
+                tail_hint = " | ".join(self._stderr_tail[-3:]) if self._stderr_tail else ""
+                exit_err = f"Codex app-server exited unexpectedly{(': ' + tail_hint[:240]) if tail_hint else ''}"
                 for fut in list(self._pending.values()):
                     if not fut.done():
-                        fut.set_exception(RuntimeError("Codex app-server exited unexpectedly"))
+                        fut.set_exception(RuntimeError(exit_err))
                 self._pending.clear()
+                # Immediately wake any waiting run_turn() listeners instead of hanging until timeout_sec
+                for cb in list(self._listeners):
+                    try:
+                        cb("turn/completed", {"turn": {"status": "failed", "error": {"message": exit_err}}})
+                    except Exception:
+                        pass
 
     async def _send_json(self, payload: dict[str, Any]) -> None:
         if self._proc is None or self._proc.stdin is None:
@@ -759,6 +836,9 @@ class CodexRpcClient:
         if self._reader_task is not None:
             self._reader_task.cancel()
             self._reader_task = None
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            self._stderr_task = None
         proc = self._proc
         self._proc = None
         if proc is not None and proc.returncode is None:
@@ -767,9 +847,13 @@ class CodexRpcClient:
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except asyncio.TimeoutError:
-                    proc.kill()
+                    self._kill_tree(proc.pid)
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except Exception:
+                        pass
             except Exception:
-                pass
+                self._kill_tree(proc.pid)
 
     async def close(self) -> None:
         async with self._lock:
@@ -893,6 +977,11 @@ async def run_agy_headless(
     if not agy_bin:
         raise RuntimeError("未找到本机 agy 命令，请先安装并登录官方 Antigravity CLI。")
 
+    session_settings = (
+        {"permissions": {"allow": ["mcp(*)"]}}
+        if readonly
+        else {"permissions": {"allow": ["mcp(*)", "command(*)"]}}
+    )
     args: list[str] = [
         "-p",
         prompt,
@@ -902,6 +991,8 @@ async def run_agy_headless(
         f"{int(timeout_sec)}s",
         "--mode",
         "plan" if readonly else "accept-edits",
+        "--settings",
+        json.dumps(session_settings, separators=(",", ":")),
     ]
     if model:
         args.extend(["--model", model])
@@ -930,6 +1021,8 @@ async def run_agy_headless(
     proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
     raw_lines: list[str] = []
     text_chunks: list[str] = []
+    denied_actions: list[str] = []
+    tool_errors: list[str] = []
     final_result_text = ""
     detected_conv_id = conversation_id
     token_usage: Any = None
@@ -944,9 +1037,13 @@ async def run_agy_headless(
             try:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except asyncio.TimeoutError:
-                proc.kill()
+                CodexRpcClient._kill_tree(proc.pid)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    pass
         except Exception:
-            pass
+            CodexRpcClient._kill_tree(proc.pid)
 
     async def _read_stdout() -> None:
         nonlocal final_result_text, detected_conv_id, token_usage
@@ -996,11 +1093,27 @@ async def run_agy_headless(
                 )
                 if isinstance(res_txt, str) and res_txt.strip():
                     final_result_text = res_txt.strip()
+                raw_denied = (nested_res.get("denied_actions") if nested_res else None) or ev.get("denied_actions")
+                if isinstance(raw_denied, list):
+                    for d in raw_denied:
+                        if isinstance(d, dict):
+                            lbl = str(d.get("display_name") or d.get("action") or "").strip()
+                            if lbl:
+                                denied_actions.append(lbl)
+                        elif isinstance(d, str) and d.strip():
+                            denied_actions.append(d.strip())
             elif etype == "step_update" and nested_step is not None:
                 st_type = str(nested_step.get("step_type") or "").lower()
+                st_state = str(nested_step.get("state") or "").upper()
                 delta = nested_step.get("text_delta") or nested_step.get("text")
                 if st_type == "agent_response" and isinstance(delta, str) and delta:
                     text_chunks.append(delta)
+                elif st_state == "ERROR":
+                    tinfo = nested_step.get("tool_info") if isinstance(nested_step.get("tool_info"), dict) else {}
+                    terr = tinfo.get("error") if isinstance(tinfo.get("error"), dict) else {}
+                    tmsg = str(terr.get("message") or "").strip()
+                    if tmsg:
+                        tool_errors.append(tmsg.splitlines()[0][:180])
                 elif st_type not in ("", "user_input", "system_message", "agent_response") and callable(on_progress):
                     tname = str(nested_step.get("tool_name") or nested_step.get("name") or st_type)
                     on_progress(f"AGY: {tname[:80]}")
@@ -1057,6 +1170,16 @@ async def run_agy_headless(
     elif proc.returncode != 0:
         status = "failed"
         err_msg = stderr_text[:400] or f"agy exited with code {proc.returncode}"
+    elif not assistant_text and (denied_actions or tool_errors or stderr_text):
+        status = "failed"
+        detail_parts: list[str] = []
+        if denied_actions:
+            detail_parts.append("headless permission denied: " + ", ".join(denied_actions[:5]))
+        if tool_errors:
+            detail_parts.append(tool_errors[-1])
+        if stderr_text:
+            detail_parts.append(stderr_text[:300])
+        err_msg = " | ".join(detail_parts)[:500]
 
     return {
         "engine": "agy",
@@ -1322,11 +1445,30 @@ class MultiEngineManager:
             for j in items[:limit]
         ]
 
-    def get_job(self, job_id: str) -> dict[str, Any] | None:
+    def get_job(
+        self,
+        job_id: str,
+        *,
+        include_log_tail: bool = False,
+        tail_chars: int = 4000,
+    ) -> dict[str, Any] | None:
         j = self._jobs.get(str(job_id or "").strip())
         if not j:
             return None
-        return dict(j)
+        out = dict(j)
+        if include_log_tail:
+            lp = str(out.get("fullLogPath") or "").strip()
+            cap = max(200, min(16000, int(tail_chars or 4000)))
+            if lp and Path(lp).is_file():
+                try:
+                    raw = Path(lp).read_text(encoding="utf-8", errors="replace")
+                    out["logTail"] = raw[-cap:]
+                    out["logTruncated"] = len(raw) > cap
+                except Exception as exc:
+                    out["logTail"] = f"[Failed to read log: {exc}]"
+            else:
+                out["logTail"] = ""
+        return out
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         jid = str(job_id or "").strip()

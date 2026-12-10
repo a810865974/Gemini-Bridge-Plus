@@ -415,10 +415,15 @@ def register_extensions(ctx, state: Path) -> None:
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    def agent_job_status(job_id: str = "", limit: int = 10) -> dict[str, Any]:
-        """Check status and retrieve L0 digest of a Codex/AGY collaboration job, or list recent jobs if job_id is omitted."""
+    def agent_job_status(
+        job_id: str = "",
+        limit: int = 10,
+        include_log_tail: bool = False,
+        tail_chars: int = 4000,
+    ) -> dict[str, Any]:
+        """Check status and retrieve L0 digest of a Codex/AGY collaboration job (set include_log_tail=true to read full log tail), or list recent jobs if job_id is omitted."""
         if job_id.strip():
-            item = me_mgr.get_job(job_id)
+            item = me_mgr.get_job(job_id, include_log_tail=include_log_tail, tail_chars=tail_chars)
             if item is None:
                 return {"ok": False, "error": f"未找到任务: {job_id}"}
             return {"ok": True, "job": item}

@@ -2000,7 +2000,12 @@
     await loadTimeline();
     await loadTree();
     await pollLoop();
-    setInterval(pollLoop, 3000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) pollLoop();
+    });
+    setInterval(() => {
+      if (!document.hidden) pollLoop();
+    }, 3000);
   }
 
   if (window.pywebview) {
