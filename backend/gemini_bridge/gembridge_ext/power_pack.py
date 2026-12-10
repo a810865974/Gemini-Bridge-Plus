@@ -1,0 +1,1060 @@
+"""Zero-overlap power tools for Gemini Bridge Plus (MIT):
+- project_inspect: 1-step compound read-only probe (dirs + filename search + grep + read slices)
+- project_pipeline: 1-step atomic multi-file edit (with Checkpoint snapshot) + bounded shell commands
+- parse_doc: local Office & PDF document text extraction (.pdf, .docx, .xlsx, .pptx)
+- web_audit: pure-stdlib Chrome/Edge CDP frontend auditor (console/network errors, blank screen, overflow, broken images)
+"""
+from __future__ import annotations
+
+import base64
+import difflib
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+
+from .hud_support import BINARY_EXTS, IGNORED_DIRS
+
+MAX_DOC_BYTES = 64 * 1024 * 1024  # 64 MiB
+SUPPORTED_DOC_EXTS = frozenset({".pdf", ".docx", ".xlsx", ".pptx"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _safe_resolve_in_root(root: Path, rel_or_abs: str) -> Path:
+    base = Path(root).resolve()
+    raw = str(rel_or_abs or "").strip()
+    if not raw:
+        raise ValueError("Path cannot be empty.")
+    p = Path(raw)
+    target = (p if p.is_absolute() else (base / p)).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise PermissionError(f"Path escapes project root: {raw}") from exc
+    return target
+
+
+def _is_blocked_path(target: Path, blocked_roots: tuple[Path, ...]) -> bool:
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    for root in blocked_roots:
+        try:
+            resolved.relative_to(root.resolve())
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 1. project_inspect: 1-step compound read-only exploration
+# ---------------------------------------------------------------------------
+
+def _iter_project_files(base: Path, *, max_files: int = 4000):
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in IGNORED_DIRS and not d.endswith(".egg-info")
+        )
+        for fn in sorted(filenames):
+            if count >= max_files:
+                return
+            p = Path(dirpath) / fn
+            count += 1
+            yield p
+
+
+def _grep_with_rg(base: Path, query: str, *, regex: bool, max_matches: int) -> list[dict[str, Any]] | None:
+    rg = shutil.which("rg")
+    if not rg:
+        return None
+    cmd = [rg, "--json", "--max-count", "8", "--max-filesize", "2M", "-n"]
+    if not regex:
+        cmd.append("-F")
+    cmd.extend(["-i", query, str(base)])
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except Exception:
+        return None
+    matches: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        if len(matches) >= max_matches:
+            break
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("type") != "match":
+            continue
+        data = ev.get("data") or {}
+        fpath = (data.get("path") or {}).get("text") or ""
+        try:
+            rel = str(Path(fpath).resolve().relative_to(base)).replace("\\", "/")
+        except Exception:
+            rel = fpath
+        matches.append({
+            "path": rel,
+            "line": int(data.get("line_number") or 0),
+            "text": ((data.get("lines") or {}).get("text") or "").rstrip("\r\n")[:240],
+        })
+    return matches
+
+
+def _grep_python(base: Path, query: str, *, regex: bool, max_matches: int) -> list[dict[str, Any]]:
+    pattern = re.compile(query, re.IGNORECASE) if regex else None
+    q_low = query.casefold()
+    matches: list[dict[str, Any]] = []
+    for p in _iter_project_files(base):
+        if len(matches) >= max_matches:
+            break
+        if p.suffix.casefold() in BINARY_EXTS:
+            continue
+        try:
+            if p.stat().st_size > 2 * 1024 * 1024:
+                continue
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rel = str(p.relative_to(base)).replace("\\", "/")
+        file_hits = 0
+        for idx, line in enumerate(text.splitlines(), 1):
+            hit = bool(pattern.search(line)) if pattern else (q_low in line.casefold())
+            if hit:
+                matches.append({"path": rel, "line": idx, "text": line[:240]})
+                file_hits += 1
+                if len(matches) >= max_matches or file_hits >= 8:
+                    break
+    return matches
+
+
+def project_inspect_impl(
+    root: Path,
+    *,
+    list_dirs: list[str] | None = None,
+    search_query: str | None = None,
+    grep_queries: list[str] | None = None,
+    grep_regex: bool = False,
+    read_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    base = Path(root).resolve()
+    result: dict[str, Any] = {"ok": True, "root": str(base)}
+
+    if list_dirs:
+        dirs_out: dict[str, Any] = {}
+        for raw in list_dirs[:8]:
+            rel_key = str(raw or ".").strip() or "."
+            try:
+                d = _safe_resolve_in_root(base, rel_key)
+                if not d.is_dir():
+                    dirs_out[rel_key] = {"error": "not_a_directory"}
+                    continue
+                entries = []
+                for ent in sorted(os.scandir(d), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower())):
+                    if ent.name in IGNORED_DIRS:
+                        continue
+                    is_d = ent.is_dir(follow_symlinks=False)
+                    entries.append(ent.name + ("/" if is_d else ""))
+                    if len(entries) >= 120:
+                        break
+                dirs_out[rel_key] = entries
+            except Exception as exc:
+                dirs_out[rel_key] = {"error": str(exc)}
+        result["dirs"] = dirs_out
+
+    if search_query and str(search_query).strip():
+        q = str(search_query).strip()
+        q_low = q.casefold()
+        use_glob = any(ch in q for ch in "*?[")
+        hits: list[str] = []
+        for p in _iter_project_files(base):
+            rel = str(p.relative_to(base)).replace("\\", "/")
+            matched = (
+                fnmatch.fnmatch(rel.casefold(), q_low) or fnmatch.fnmatch(p.name.casefold(), q_low)
+                if use_glob
+                else (q_low in rel.casefold())
+            )
+            if matched:
+                hits.append(rel)
+                if len(hits) >= 60:
+                    break
+        result["search_hits"] = hits
+
+    if grep_queries:
+        grep_out: dict[str, list[dict[str, Any]]] = {}
+        for raw_q in grep_queries[:6]:
+            q = str(raw_q or "").strip()
+            if not q:
+                continue
+            rg_res = _grep_with_rg(base, q, regex=grep_regex, max_matches=30)
+            grep_out[q] = rg_res if rg_res is not None else _grep_python(base, q, regex=grep_regex, max_matches=30)
+        result["grep"] = grep_out
+
+    if read_items:
+        reads_out: list[dict[str, Any]] = []
+        for item in read_items[:8]:
+            rel = str(item.get("path") or "").strip()
+            start_line = max(1, int(item.get("start_line") or 1))
+            max_lines = max(1, min(300, int(item.get("max_lines") or 120)))
+            try:
+                p = _safe_resolve_in_root(base, rel)
+                if not p.is_file():
+                    reads_out.append({"path": rel, "error": "not_found"})
+                    continue
+                if p.suffix.casefold() in BINARY_EXTS:
+                    reads_out.append({"path": rel, "error": "binary_file"})
+                    continue
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                end_idx = min(len(lines), start_line - 1 + max_lines)
+                numbered = "\n".join(
+                    f"{i}: {lines[i - 1]}" for i in range(start_line, end_idx + 1)
+                )
+                reads_out.append({
+                    "path": str(p.relative_to(base)).replace("\\", "/"),
+                    "total_lines": len(lines),
+                    "start_line": start_line,
+                    "end_line": end_idx,
+                    "content": numbered[:18_000],
+                })
+            except Exception as exc:
+                reads_out.append({"path": rel, "error": str(exc)})
+        result["reads"] = reads_out
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 2. project_pipeline: atomic multi-file edit + checkpoint + bounded commands
+# ---------------------------------------------------------------------------
+
+def _closest_snippet(text: str, needle: str, *, context: int = 3) -> str:
+    lines = text.splitlines()
+    first = (needle.splitlines()[0] if needle.splitlines() else needle).strip()
+    if not first or not lines:
+        return ""
+    best_idx = 0
+    best_score = 0.0
+    for idx, line in enumerate(lines):
+        score = difflib.SequenceMatcher(None, first.casefold(), line.strip().casefold()).ratio()
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    if best_score < 0.35:
+        return ""
+    lo = max(0, best_idx - context)
+    hi = min(len(lines), best_idx + context + 1)
+    return "\n".join(f"{i + 1}: {lines[i]}" for i in range(lo, hi))
+
+
+def project_pipeline_impl(
+    root: Path,
+    *,
+    edits: list[dict[str, Any]] | None = None,
+    commands: list[dict[str, Any]] | None = None,
+    stop_on_error: bool = True,
+    cp_store: Any = None,
+    task_store: Any = None,
+    project_id: str = "",
+) -> dict[str, Any]:
+    base = Path(root).resolve()
+    edit_list = list(edits or [])[:16]
+    cmd_list = list(commands or [])[:4]
+    if not edit_list and not cmd_list:
+        raise ValueError("Provide at least one item in edits or commands.")
+
+    # Phase 1: Atomic in-memory preflight for all edits
+    staged: dict[Path, str] = {}
+    edit_summary: list[dict[str, Any]] = []
+    for idx, ed in enumerate(edit_list):
+        rel = str(ed.get("path") or "").strip()
+        old_text = str(ed.get("old_text") or "")
+        new_text = str(ed.get("new_text") or "")
+        replace_all = bool(ed.get("replace_all", False))
+        if not old_text:
+            return {"ok": False, "stage": "preflight", "error": f"Edit #{idx + 1} has empty old_text."}
+        target = _safe_resolve_in_root(base, rel)
+        if not target.is_file():
+            return {"ok": False, "stage": "preflight", "error": f"File not found: {rel}"}
+        current = staged.get(target)
+        if current is None:
+            current = target.read_text(encoding="utf-8")
+        count = current.count(old_text)
+        if count == 0:
+            return {
+                "ok": False,
+                "stage": "preflight",
+                "error": f"old_text not found in {rel} (zero files written).",
+                "closest_context": _closest_snippet(current, old_text),
+            }
+        if count > 1 and not replace_all:
+            return {
+                "ok": False,
+                "stage": "preflight",
+                "error": f"old_text matched {count} times in {rel}; set replace_all=true or provide more context (zero files written).",
+            }
+        staged[target] = current.replace(old_text, new_text) if replace_all else current.replace(old_text, new_text, 1)
+        edit_summary.append({
+            "path": str(target.relative_to(base)).replace("\\", "/"),
+            "replacements": count if replace_all else 1,
+        })
+
+    # Phase 2: Capture pre-mutation Checkpoint and commit atomically
+    cp_id: str | None = None
+    if staged:
+        if cp_store is not None:
+            try:
+                cp_id = cp_store.capture(
+                    list(staged.keys()),
+                    action="project_pipeline",
+                    project=project_id,
+                )
+            except Exception:
+                cp_id = None
+        for path_obj, content in staged.items():
+            path_obj.write_text(content, encoding="utf-8")
+        if cp_store is not None and cp_id:
+            try:
+                cp_store.record_after_edit(cp_id)
+            except Exception:
+                pass
+
+    # Phase 3: Run bounded verification/build commands (capped at 25s each)
+    cmd_results: list[dict[str, Any]] = []
+    all_cmd_ok = True
+    for item in cmd_list:
+        cmd_str = str(item.get("command") or "").strip()
+        if not cmd_str or "\0" in cmd_str:
+            raise ValueError("Pipeline command must be non-empty without NUL characters.")
+        sub_cwd = _safe_resolve_in_root(base, item["cwd"]) if item.get("cwd") else base
+        if not sub_cwd.is_dir():
+            raise ValueError(f"Command cwd does not exist: {sub_cwd}")
+        timeout_s = max(2.0, min(25.0, float(item.get("timeout_seconds") or 20.0)))
+        name = str(item.get("name") or cmd_str[:48])
+        t0 = time.monotonic()
+        try:
+            if sys.platform == "win32":
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd_str],
+                    cwd=str(sub_cwd),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                )
+            else:
+                proc = subprocess.run(
+                    cmd_str,
+                    shell=True,
+                    cwd=str(sub_cwd),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                )
+            rc = int(proc.returncode)
+            out_tail = (proc.stdout or "")[-4000:]
+            err_tail = (proc.stderr or "")[-4000:]
+            timed_out = False
+        except subprocess.TimeoutExpired as exc:
+            rc = -1
+            out_tail = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))[-4000:]
+            err_tail = f"Timed out after {timeout_s:.1f}s"
+            timed_out = True
+        elapsed = round(time.monotonic() - t0, 2)
+        cmd_results.append({
+            "name": name,
+            "exit_code": rc,
+            "timed_out": timed_out,
+            "elapsed_seconds": elapsed,
+            "stdout_tail": out_tail,
+            "stderr_tail": err_tail,
+        })
+        if rc != 0:
+            all_cmd_ok = False
+            if stop_on_error:
+                break
+
+    if task_store is not None:
+        try:
+            msg = f"project_pipeline: 修改 {len(staged)} 个文件，执行 {len(cmd_results)} 条命令"
+            task_store.report_progress(msg, phase="pipeline", project=project_id)
+        except Exception:
+            pass
+
+    return {
+        "ok": all_cmd_ok,
+        "checkpoint_id": cp_id,
+        "edited_files": edit_summary,
+        "commands": cmd_results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. parse_doc: local Office & PDF text extraction (.pdf/.docx/.xlsx/.pptx)
+# ---------------------------------------------------------------------------
+
+def _extract_pdf(path: Path, max_pages: int) -> tuple[str, dict[str, Any]]:
+    try:
+        from pypdf import PdfReader
+    except Exception as exc:
+        raise RuntimeError(
+            f"PDF 解析需要 pypdf（当前环境未安装）：{exc}。可在虚拟环境执行 pip install pypdf。"
+        ) from exc
+    reader = PdfReader(str(path))
+    total = len(reader.pages)
+    limit = min(total, max(1, max_pages))
+    parts: list[str] = []
+    for i in range(limit):
+        try:
+            txt = (reader.pages[i].extract_text() or "").strip()
+        except Exception:
+            txt = ""
+        if txt:
+            parts.append(f"--- Page {i + 1}/{total} ---\n{txt}")
+    return "\n\n".join(parts), {"doc_type": "pdf", "total_pages": total, "parsed_pages": limit}
+
+
+def _extract_docx(path: Path) -> tuple[str, dict[str, Any]]:
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    blocks: list[str] = []
+    para_count = 0
+    table_count = 0
+    with zipfile.ZipFile(path, "r") as zf:
+        if "word/document.xml" not in zf.namelist():
+            raise ValueError("Invalid .docx archive: missing word/document.xml")
+        root = ET.fromstring(zf.read("word/document.xml"))
+    body = root.find(f"{w_ns}body")
+    if body is None:
+        return "", {"doc_type": "docx", "paragraphs": 0, "tables": 0}
+
+    def _collect(elem: ET.Element) -> str:
+        out: list[str] = []
+        for node in elem.iter():
+            if node.tag == f"{w_ns}t" and node.text:
+                out.append(node.text)
+            elif node.tag == f"{w_ns}tab":
+                out.append("\t")
+            elif node.tag in (f"{w_ns}br", f"{w_ns}cr"):
+                out.append("\n")
+        return "".join(out).strip()
+
+    for child in body:
+        if child.tag == f"{w_ns}p":
+            txt = _collect(child)
+            if txt:
+                para_count += 1
+                blocks.append(txt)
+        elif child.tag == f"{w_ns}tbl":
+            table_count += 1
+            rows_md: list[str] = []
+            for r_idx, tr in enumerate(child.findall(f"{w_ns}tr")):
+                cells = [" ".join(_collect(tc).split()).replace("|", "\\|") for tc in tr.findall(f"{w_ns}tc")]
+                if cells:
+                    rows_md.append("| " + " | ".join(cells) + " |")
+                    if r_idx == 0:
+                        rows_md.append("| " + " | ".join("---" for _ in cells) + " |")
+            if rows_md:
+                blocks.append("\n".join(rows_md))
+    return "\n\n".join(blocks), {"doc_type": "docx", "paragraphs": para_count, "tables": table_count}
+
+
+def _col_letters_to_idx(ref: str) -> int:
+    m = re.match(r"^([A-Za-z]+)", ref or "")
+    if not m:
+        return 0
+    idx = 0
+    for ch in m.group(1).upper():
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _extract_xlsx(path: Path, max_sheets: int = 12, max_rows: int = 300) -> tuple[str, dict[str, Any]]:
+    s_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    r_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            sst = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in sst.findall(f"{s_ns}si"):
+                shared.append("".join(t.text or "" for t in si.iter(f"{s_ns}t")))
+        rel_map: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            for rel in ET.fromstring(zf.read("xl/_rels/workbook.xml.rels")):
+                rid = rel.attrib.get("Id", "")
+                tgt = rel.attrib.get("Target", "").lstrip("/")
+                if rid and tgt:
+                    rel_map[rid] = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+        sheets: list[tuple[str, str]] = []
+        if "xl/workbook.xml" in names:
+            for sh in ET.fromstring(zf.read("xl/workbook.xml")).iter(f"{s_ns}sheet"):
+                title = sh.attrib.get("name", "Sheet")
+                target = rel_map.get(sh.attrib.get(f"{r_ns}id", ""), "")
+                if target in names:
+                    sheets.append((title, target))
+        if not sheets:
+            for nm in sorted(names):
+                if re.match(r"^xl/worksheets/sheet\d+\.xml$", nm):
+                    sheets.append((Path(nm).stem, nm))
+        sections: list[str] = []
+        for title, target in sheets[:max_sheets]:
+            root = ET.fromstring(zf.read(target))
+            rows_lines: list[str] = []
+            for r_num, row in enumerate(root.iter(f"{s_ns}row"), 1):
+                if r_num > max_rows:
+                    rows_lines.append(f"…（仅展示前 {max_rows} 行）")
+                    break
+                cells: dict[int, str] = {}
+                max_col = -1
+                for c in row.findall(f"{s_ns}c"):
+                    col_i = _col_letters_to_idx(c.attrib.get("r", ""))
+                    ctype = c.attrib.get("t", "")
+                    val = ""
+                    if ctype == "s":
+                        v = c.find(f"{s_ns}v")
+                        if v is not None and v.text is not None:
+                            try:
+                                val = shared[int(v.text)]
+                            except (ValueError, IndexError):
+                                val = v.text
+                    elif ctype == "inlineStr":
+                        val = "".join(t.text or "" for t in c.iter(f"{s_ns}t"))
+                    else:
+                        v = c.find(f"{s_ns}v")
+                        if v is not None and v.text is not None:
+                            val = v.text
+                    val = " ".join(val.split()).replace("|", "\\|")
+                    if val:
+                        cells[col_i] = val
+                        if col_i > max_col:
+                            max_col = col_i
+                if max_col >= 0:
+                    w = min(max_col + 1, 24)
+                    rows_lines.append("| " + " | ".join(cells.get(i, "") for i in range(w)) + " |")
+                    if len(rows_lines) == 1:
+                        rows_lines.append("| " + " | ".join("---" for _ in range(w)) + " |")
+            if rows_lines:
+                sections.append(f"### Sheet: {title}\n" + "\n".join(rows_lines))
+    return "\n\n".join(sections), {
+        "doc_type": "xlsx",
+        "total_sheets": len(sheets),
+        "parsed_sheets": min(len(sheets), max_sheets),
+    }
+
+
+def _extract_pptx(path: Path, max_slides: int = 80) -> tuple[str, dict[str, Any]]:
+    a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    with zipfile.ZipFile(path, "r") as zf:
+        slides = []
+        for nm in zf.namelist():
+            m = re.match(r"^ppt/slides/slide(\d+)\.xml$", nm)
+            if m:
+                slides.append((int(m.group(1)), nm))
+        slides.sort(key=lambda x: x[0])
+        parts: list[str] = []
+        for idx, nm in slides[:max_slides]:
+            root = ET.fromstring(zf.read(nm))
+            paras = [
+                "".join(t.text or "" for t in p.iter(f"{a_ns}t")).strip()
+                for p in root.iter(f"{a_ns}p")
+            ]
+            paras = [p for p in paras if p]
+            if paras:
+                parts.append(f"--- Slide {idx}/{len(slides)} ---\n" + "\n".join(paras))
+    return "\n\n".join(parts), {
+        "doc_type": "pptx",
+        "total_slides": len(slides),
+        "parsed_slides": min(len(slides), max_slides),
+    }
+
+
+def parse_doc_impl(
+    raw_path: str,
+    *,
+    project_root: Path | None = None,
+    blocked_roots: tuple[Path, ...] = (),
+    start_char: int = 0,
+    max_chars: int = 24_000,
+    max_pages: int = 40,
+) -> dict[str, Any]:
+    raw = str(raw_path or "").strip()
+    if not raw:
+        raise ValueError("Document path cannot be empty.")
+    p = Path(os.path.expandvars(raw)).expanduser()
+    target = (p if p.is_absolute() else ((Path(project_root) / p) if project_root else p)).resolve()
+    if _is_blocked_path(target, blocked_roots):
+        raise PermissionError("Refused: cannot read documents inside Gemini Bridge internal state directory.")
+    if not target.is_file():
+        raise FileNotFoundError(f"Document not found: {target}")
+    ext = target.suffix.casefold()
+    if ext not in SUPPORTED_DOC_EXTS:
+        raise ValueError(
+            f"Unsupported document format {ext!r}. Supported: {', '.join(sorted(SUPPORTED_DOC_EXTS))}."
+        )
+    fsize = target.stat().st_size
+    if fsize > MAX_DOC_BYTES:
+        raise ValueError(f"Document exceeds {MAX_DOC_BYTES // (1024 * 1024)} MiB limit.")
+
+    if ext == ".pdf":
+        full_text, meta = _extract_pdf(target, max_pages=max_pages)
+    elif ext == ".docx":
+        full_text, meta = _extract_docx(target)
+    elif ext == ".xlsx":
+        full_text, meta = _extract_xlsx(target)
+    else:
+        full_text, meta = _extract_pptx(target, max_slides=max_pages)
+
+    offset = max(0, int(start_char))
+    limit = max(1000, min(int(max_chars), 60_000))
+    chunk = full_text[offset : offset + limit]
+    has_more = (offset + len(chunk)) < len(full_text)
+    return {
+        "ok": True,
+        "path": str(target),
+        "bytes": fsize,
+        **meta,
+        "total_chars": len(full_text),
+        "start_char": offset,
+        "returned_chars": len(chunk),
+        "next_char": (offset + len(chunk)) if has_more else None,
+        "content": chunk,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. web_audit: zero-dependency Chrome/Edge CDP local frontend auditor
+# ---------------------------------------------------------------------------
+
+def _find_local_browser() -> str | None:
+    env_bin = os.environ.get("GEMINI_BRIDGE_WEB_BROWSER_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        candidates.extend([
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ])
+    else:
+        for name in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+    for c in candidates:
+        if Path(c).is_file():
+            return c
+    return None
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class _MiniCdpClient:
+    """Minimal pure-stdlib RFC 6455 WebSocket client for local Chrome DevTools Protocol."""
+
+    def __init__(self, ws_url: str, timeout: float = 10.0) -> None:
+        parsed = urllib.parse.urlsplit(ws_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(req.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("CDP WebSocket handshake closed unexpectedly.")
+            buf += chunk
+        header_end = buf.index(b"\r\n\r\n") + 4
+        status_line = buf[:header_end].split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+        if "101" not in status_line:
+            raise RuntimeError(f"CDP WebSocket handshake failed: {status_line}")
+        self._buf = bytearray(buf[header_end:])
+        self._next_id = 1
+        self.events: list[dict[str, Any]] = []
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise EOFError("CDP WebSocket closed.")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_text(self, payload: str) -> None:
+        data = payload.encode("utf-8")
+        mask = os.urandom(4)
+        length = len(data)
+        header = bytearray([0x81])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        self._sock.sendall(bytes(header) + masked)
+
+    def _recv_message(self) -> dict[str, Any] | None:
+        fragments: list[bytes] = []
+        while True:
+            b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else b""
+            data = self._read_exact(length)
+            if masked:
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            if opcode == 0x8:  # close
+                return None
+            if opcode == 0x9:  # ping -> pong
+                self._sock.sendall(b"\x8a\x80" + os.urandom(4))
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            fragments.append(data)
+            if fin:
+                raw = b"".join(fragments).decode("utf-8", errors="replace")
+                return json.loads(raw)
+
+    def call(self, method: str, params: dict[str, Any] | None = None, *, timeout: float = 10.0) -> dict[str, Any]:
+        cid = self._next_id
+        self._next_id += 1
+        self._send_text(json.dumps({"id": cid, "method": method, "params": params or {}}))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._sock.settimeout(max(0.2, deadline - time.monotonic()))
+            msg = self._recv_message()
+            if msg is None:
+                break
+            if msg.get("id") == cid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} error: {msg['error']}")
+                return msg.get("result") or {}
+            if "method" in msg:
+                self.events.append(msg)
+        raise TimeoutError(f"CDP call {method} timed out.")
+
+    def drain_events(self, duration_seconds: float) -> None:
+        deadline = time.monotonic() + max(0.05, duration_seconds)
+        while time.monotonic() < deadline:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            self._sock.settimeout(min(0.25, rem))
+            try:
+                msg = self._recv_message()
+                if msg is None:
+                    break
+                if "method" in msg:
+                    self.events.append(msg)
+            except socket.timeout:
+                continue
+
+
+_DOM_AUDIT_JS = r"""(() => {
+  const vw = window.innerWidth || 0;
+  const vh = window.innerHeight || 0;
+  const docEl = document.documentElement;
+  const body = document.body;
+  const rawText = (body && body.innerText ? body.innerText : '').trim();
+  const overflowing = [];
+  const brokenImages = [];
+  const headings = [];
+  const controls = [];
+  let visibleCount = 0;
+
+  for (const el of document.querySelectorAll('body *')) {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) continue;
+    visibleCount++;
+    if (overflowing.length < 12 && (rect.right > vw + 2 || rect.left < -2)) {
+      overflowing.push({
+        tag: el.tagName.toLowerCase(),
+        id: el.id || null,
+        cls: typeof el.className === 'string' ? el.className.trim().slice(0, 80) : '',
+        text: (el.innerText || '').trim().slice(0, 60),
+        left: Math.round(rect.left),
+        right: Math.round(rect.right),
+        width: Math.round(rect.width),
+      });
+    }
+  }
+
+  for (const img of document.querySelectorAll('img')) {
+    if (brokenImages.length >= 16) break;
+    if (!img.getAttribute('src') || (img.complete && img.naturalWidth === 0)) {
+      brokenImages.push({
+        src: (img.getAttribute('src') || '').slice(0, 200),
+        alt: (img.getAttribute('alt') || '').slice(0, 80),
+      });
+    }
+  }
+
+  for (const h of document.querySelectorAll('h1, h2, h3')) {
+    if (headings.length >= 16) break;
+    const txt = (h.innerText || '').trim();
+    if (txt) headings.push({ tag: h.tagName.toLowerCase(), text: txt.slice(0, 120) });
+  }
+
+  const sel = 'a, button, input, textarea, select, [role="button"], [role="tab"], [role="link"]';
+  for (const el of document.querySelectorAll(sel)) {
+    if (controls.length >= 30) break;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    controls.push({
+      tag: el.tagName.toLowerCase(),
+      id: el.id || null,
+      text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').trim().slice(0, 60),
+      disabled: Boolean(el.disabled),
+    });
+  }
+
+  return {
+    title: (document.title || '').slice(0, 240),
+    final_url: window.location.href,
+    viewport_inner: { width: vw, height: vh },
+    scroll_size: { width: docEl ? docEl.scrollWidth : 0, height: docEl ? docEl.scrollHeight : 0 },
+    horizontal_overflow_px: Math.max(0, (docEl ? docEl.scrollWidth : 0) - vw),
+    visible_element_count: visibleCount,
+    body_text_length: rawText.length,
+    is_likely_blank: visibleCount === 0 || (rawText.length === 0 && document.querySelectorAll('canvas, svg, img, video').length === 0),
+    body_text_preview: rawText.slice(0, 1200),
+    headings,
+    broken_images: brokenImages,
+    overflowing_elements: overflowing,
+    interactive_controls_count: controls.length,
+    interactive_controls: controls,
+  };
+})()"""
+
+
+def web_audit_impl(
+    url: str,
+    *,
+    width: int = 1280,
+    height: int = 800,
+    wait_ms: int = 900,
+    capture_screenshot: bool = False,
+    screenshot_dir: Path | None = None,
+) -> dict[str, Any]:
+    raw_url = str(url or "").strip()
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("web_audit only accepts http:// or https:// URLs.")
+    host = (parsed.hostname or "").casefold()
+    if host not in _LOOPBACK_HOSTS:
+        raise PermissionError(
+            f"web_audit only audits local loopback servers (localhost / 127.0.0.1 / ::1), got {host!r}."
+        )
+
+    browser_bin = _find_local_browser()
+    if not browser_bin:
+        raise RuntimeError(
+            "未检测到本机 Chrome 或 Edge 浏览器。可通过环境变量 GEMINI_BRIDGE_WEB_BROWSER_BIN 指定路径。"
+        )
+
+    w = max(320, min(2560, int(width)))
+    h = max(320, min(2000, int(height)))
+    wait_s = max(0.2, min(8.0, int(wait_ms) / 1000.0))
+    debug_port = _pick_free_port()
+    profile_dir = Path(tempfile.mkdtemp(prefix="gbp_audit_"))
+    proc: subprocess.Popen[Any] | None = None
+    client: _MiniCdpClient | None = None
+
+    try:
+        args = [
+            browser_bin,
+            "--headless=new",
+            f"--remote-debugging-port={debug_port}",
+            f"--user-data-dir={profile_dir}",
+            f"--window-size={w},{h}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--remote-allow-origins=*",
+            "about:blank",
+        ]
+        creationflags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+        proc = subprocess.Popen(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+
+        # Wait for CDP HTTP endpoint
+        ws_url = ""
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{debug_port}/json/list", timeout=1.0) as resp:
+                    targets = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    for t in targets:
+                        if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                            ws_url = str(t["webSocketDebuggerUrl"])
+                            break
+                if ws_url:
+                    break
+            except Exception:
+                time.sleep(0.15)
+        if not ws_url:
+            raise RuntimeError("Headless Chrome/Edge failed to expose DevTools port in time.")
+
+        client = _MiniCdpClient(ws_url, timeout=10.0)
+        client.call("Page.enable")
+        client.call("Runtime.enable")
+        client.call("Log.enable")
+        client.call("Network.enable")
+        client.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False},
+        )
+        client.call("Page.navigate", {"url": raw_url})
+        client.drain_events(wait_s)
+
+        eval_res = client.call(
+            "Runtime.evaluate",
+            {"expression": _DOM_AUDIT_JS, "returnByValue": True},
+            timeout=8.0,
+        )
+        dom_audit = ((eval_res.get("result") or {}).get("value")) or {}
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_requests: list[dict[str, Any]] = []
+        main_status: int | None = None
+
+        for ev in client.events:
+            m = ev.get("method")
+            p = ev.get("params") or {}
+            if m == "Runtime.consoleAPICalled" and p.get("type") == "error":
+                parts = [str(a.get("value", a.get("description", ""))) for a in (p.get("args") or [])]
+                console_errors.append(" ".join(parts)[:400])
+            elif m == "Runtime.exceptionThrown":
+                det = p.get("exceptionDetails") or {}
+                exc_obj = det.get("exception") or {}
+                txt = str(exc_obj.get("description") or det.get("text") or "Uncaught exception")
+                page_errors.append(txt[:400])
+            elif m == "Log.entryAdded":
+                entry = p.get("entry") or {}
+                if entry.get("level") == "error":
+                    console_errors.append(str(entry.get("text") or "")[:400])
+            elif m == "Network.responseReceived":
+                resp_obj = p.get("response") or {}
+                st = int(resp_obj.get("status") or 0)
+                if p.get("type") == "Document" and main_status is None:
+                    main_status = st
+                if st >= 400:
+                    failed_requests.append({
+                        "url": str(resp_obj.get("url") or "")[:300],
+                        "status": st,
+                    })
+            elif m == "Network.loadingFailed":
+                if not p.get("canceled"):
+                    failed_requests.append({
+                        "url": str(p.get("blockedReason") or p.get("requestId") or ""),
+                        "error": str(p.get("errorText") or "loading_failed")[:200],
+                    })
+
+        screenshot_path: str | None = None
+        if capture_screenshot:
+            shot = client.call("Page.captureScreenshot", {"format": "png"}, timeout=8.0)
+            b64 = shot.get("data") or ""
+            if b64:
+                out_dir = screenshot_dir if screenshot_dir is not None else Path(tempfile.gettempdir())
+                out_dir.mkdir(parents=True, exist_ok=True)
+                shot_file = out_dir / f"web_audit_{int(time.time() * 1000)}.png"
+                shot_file.write_bytes(base64.b64decode(b64))
+                screenshot_path = str(shot_file)
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "browser": Path(browser_bin).name,
+            "status": main_status,
+            "title": dom_audit.get("title", ""),
+            "final_url": dom_audit.get("final_url", raw_url),
+            "viewport": {"width": w, "height": h},
+            "console_errors": console_errors[:24],
+            "page_errors": page_errors[:24],
+            "failed_requests": failed_requests[:24],
+            "dom_audit": dom_audit,
+        }
+        if screenshot_path:
+            out["screenshot_path"] = screenshot_path
+        return out
+    finally:
+        if client is not None:
+            client.close()
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        shutil.rmtree(profile_dir, ignore_errors=True)

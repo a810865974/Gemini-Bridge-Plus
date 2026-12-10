@@ -54,7 +54,9 @@ def server_instructions(platform: str | None = None) -> str:
         "instruction files, and available tasks. "
         "Use `search_files`, `list_directory`, `read_lines`, `read_project_files`, and `read_file` to read local code; "
         "prefer `apply_patch` for targeted edits or `write_file` to create/replace files; "
-        "for multiple files, prefer `patch_project_files` or `write_project_files` to reduce tool calls (多文件改动优先批量处理); "
+        "for multiple files, prefer `patch_project_files`, `write_project_files`, `project_inspect` (1-step compound read), "
+        "or `project_pipeline` (1-step atomic multi-file edit + Checkpoint + bounded verification commands) to reduce tool calls (多文件探索与改动优先使用复合批量工具); "
+        "use `parse_doc` for local `.pdf`/`.docx`/`.xlsx`/`.pptx` documents and `web_audit` to inspect local frontend dev servers; "
         "use `git_read` / `git_exec` for local Git repositories; and use `run_command` / `run_task` for local commands. "
         "If a call returns `status=\"pending\"`, ask the user to confirm in the local Gemini Bridge approval card. "
         "After the user confirms, check `approval_status` with the returned request ID. "
@@ -76,6 +78,25 @@ def server_instructions(platform: str | None = None) -> str:
 
 
 SERVER_INSTRUCTIONS = server_instructions()
+
+
+class _StatelessGetRejectMiddleware:
+    """按 MCP Streamable HTTP 规范：无状态端点不提供 GET SSE 推送流，0ms 立即返回 405，避免 300s 幽灵挂起连接。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope.get("method") == "GET":
+            path = scope.get("path", "")
+            if path == "/mcp" or path.startswith("/mcp/"):
+                resp = PlainTextResponse(
+                    "Method Not Allowed: stateless MCP endpoint does not offer a GET SSE stream.",
+                    status_code=405,
+                    headers={"Allow": "POST, DELETE", "Cache-Control": "no-store"},
+                )
+                return await resp(scope, receive, send)
+        return await self.app(scope, receive, send)
 
 
 class _SecretUrlAuthMiddleware(BaseHTTPMiddleware):
@@ -207,6 +228,8 @@ def build_app(
         })
 
     app = mcp.streamable_http_app()
+    # Add _StatelessGetRejectMiddleware BEFORE _SecretUrlAuthMiddleware so secret-url 404 auth still runs first.
+    app.add_middleware(_StatelessGetRejectMiddleware)
     if auth_mode == "secret-url" and active_secret and secret_cid:
         app.add_middleware(_SecretUrlAuthMiddleware, secret=active_secret, connection_id=secret_cid)
     permissions.attach(app)

@@ -25,6 +25,7 @@ from .checkpoints import CheckpointStore
 from .hud_support import assemble_context_markdown, list_project_tree
 from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
+from .power_pack import parse_doc_impl, project_inspect_impl, project_pipeline_impl, web_audit_impl
 from .task_progress import TaskProgressStore, build_unified_timeline
 from .workspace_memory import WorkspaceMemoryStore
 
@@ -34,6 +35,7 @@ HUB_ACTIONS = {"mcp_hub_search", "mcp_hub_call"}
 CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
 MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
+POWER_PACK_ACTIONS = {"project_inspect", "project_pipeline", "parse_doc", "web_audit"}
 
 _HUB_CACHE: dict[str, McpHub] = {}
 
@@ -99,6 +101,33 @@ def register_extensions(ctx, state: Path) -> None:
     def resolve_tasks(resolver, cid, action, arguments):
         project_id, _, _ = resolver.projects.select(arguments.get("project"), None)
         return Scope(project_id, (), [], action)
+
+    def resolve_power_pack(resolver, cid, action, arguments):
+        project_id, _, _ = resolver.projects.select(arguments.get("project"), None)
+        if action == "project_inspect":
+            parts = []
+            if arguments.get("list_dirs"):
+                parts.append(f"dirs×{len(arguments['list_dirs'])}")
+            if arguments.get("search_query"):
+                parts.append(f"search:{str(arguments['search_query'])[:30]}")
+            if arguments.get("grep_queries"):
+                parts.append(f"grep×{len(arguments['grep_queries'])}")
+            if arguments.get("read_items"):
+                parts.append(f"read×{len(arguments['read_items'])}")
+            return Scope(project_id, ("read",), [], f"project_inspect · {' + '.join(parts) or 'probe'}"[:240])
+        if action == "parse_doc":
+            raw_p = str(arguments.get("path") or "").strip()
+            return Scope(project_id, ("read",), [raw_p] if raw_p else [], f"parse_doc · {raw_p}"[:240])
+        if action == "web_audit":
+            url = str(arguments.get("url") or "").strip()
+            return Scope(project_id, ("read",), [url] if url else [], f"web_audit · {url}"[:240])
+        # project_pipeline
+        edits = arguments.get("edits") or []
+        cmds = arguments.get("commands") or []
+        rights = tuple(r for r, flag in (("write", bool(edits)), ("command", bool(cmds))) if flag) or ("write",)
+        targets = [str(e.get("path") or "") for e in edits[:6] if e.get("path")]
+        summary = f"project_pipeline · edit×{len(edits)} + cmd×{len(cmds)}"
+        return Scope(project_id, rights, targets, summary[:240])
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def mcp_hub_search(query: str = "", server: str = "", include_schema: bool = False) -> dict[str, Any]:
@@ -166,10 +195,88 @@ def register_extensions(ctx, state: Path) -> None:
         """Report current execution progress or milestone (with optional task title) to the Sidecar HUD and Overview."""
         return task_store.report_progress(message, phase=phase, progress=progress, title=title, project=project or "")
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    def project_inspect(
+        list_dirs: list[str] | None = None,
+        search_query: str | None = None,
+        grep_queries: list[str] | None = None,
+        grep_regex: bool = False,
+        read_items: list[dict[str, Any]] | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """1-step compound read-only project probe: list directories, search filenames, grep content (up to 6 queries), and read numbered file slices in a single call."""
+        _, root, _ = ctx.projects.select(project, None)
+        return project_inspect_impl(
+            root,
+            list_dirs=list_dirs,
+            search_query=search_query,
+            grep_queries=grep_queries,
+            grep_regex=grep_regex,
+            read_items=read_items,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+    def project_pipeline(
+        edits: list[dict[str, Any]] | None = None,
+        commands: list[dict[str, Any]] | None = None,
+        stop_on_error: bool = True,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """1-step atomic multi-file edit (preflights in memory, captures a pre-mutation Checkpoint snapshot, and writes atomically) followed by bounded verification/build commands (capped at 25s each)."""
+        project_id, root, _ = ctx.projects.select(project, None)
+        return project_pipeline_impl(
+            root,
+            edits=edits,
+            commands=commands,
+            stop_on_error=stop_on_error,
+            cp_store=cp_store,
+            task_store=task_store,
+            project_id=project_id,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    def parse_doc(
+        path: str,
+        start_char: int = 0,
+        max_chars: int = 24_000,
+        max_pages: int = 40,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Extract structured text and Markdown tables from local Office/PDF documents (.pdf, .docx, .xlsx, .pptx) without manual upload."""
+        _, root, _ = ctx.projects.select(project, None)
+        return parse_doc_impl(
+            path,
+            project_root=root,
+            blocked_roots=(state.resolve(),),
+            start_char=start_char,
+            max_chars=max_chars,
+            max_pages=max_pages,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    def web_audit(
+        url: str,
+        width: int = 1280,
+        height: int = 800,
+        wait_ms: int = 900,
+        capture_screenshot: bool = False,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Audit a local loopback frontend URL (http://localhost or 127.0.0.1) via local headless Chrome/Edge CDP: checks blank screen, console/page errors, failed network requests, broken images, horizontal overflow, and interactive controls."""
+        return web_audit_impl(
+            url,
+            width=width,
+            height=height,
+            wait_ms=wait_ms,
+            capture_screenshot=capture_screenshot,
+            screenshot_dir=state / ".runs" / "web_audit",
+        )
+
     ctx.register_tools(HUB_ACTIONS, resolve_hub)
     ctx.register_tools(CHECKPOINT_ACTIONS, resolve_checkpoints)
     ctx.register_tools(MEMORY_ACTIONS, resolve_memory)
     ctx.register_tools(TASK_ACTIONS, resolve_tasks)
+    ctx.register_tools(POWER_PACK_ACTIONS, resolve_power_pack)
     ctx.metadata.append({
         "id": HUB_PLUGIN_ID,
         "name": "本地 MCP 聚合 (MCP Hub)",

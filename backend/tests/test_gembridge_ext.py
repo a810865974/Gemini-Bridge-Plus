@@ -434,6 +434,103 @@ class TestGemBridgeExt(unittest.TestCase):
             cleared = native_host.dispatch({"v": 1, "op": "tasks.clear", "completedOnly": True}, directory=state)
             self.assertTrue(cleared["ok"], cleared)
 
+    def test_power_pack_inspect_pipeline_doc_and_web_audit(self) -> None:
+        import zipfile
+        from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
+        from gemini_bridge.gembridge_ext.power_pack import (
+            parse_doc_impl,
+            project_inspect_impl,
+            project_pipeline_impl,
+            web_audit_impl,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            (root / "src").mkdir(parents=True)
+            f1 = root / "src" / "app.py"
+            f2 = root / "src" / "util.py"
+            f1.write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+            f2.write_text("VALUE = 42\n", encoding="utf-8")
+
+            # 1. project_inspect 1-step compound probe
+            insp = project_inspect_impl(
+                root,
+                list_dirs=[".", "src"],
+                search_query="app",
+                grep_queries=["greet", "VALUE"],
+                read_items=[{"path": "src/app.py", "start_line": 1, "max_lines": 10}],
+            )
+            self.assertTrue(insp["ok"])
+            self.assertIn("src/", insp["dirs"]["."])
+            self.assertIn("src/app.py", insp["search_hits"])
+            self.assertTrue(insp["grep"]["greet"])
+            self.assertIn("1: def greet():", insp["reads"][0]["content"])
+
+            # 2. project_pipeline atomic preflight failure writes ZERO files
+            cp_store = CheckpointStore(Path(tmp) / "cps")
+            bad = project_pipeline_impl(
+                root,
+                edits=[
+                    {"path": "src/app.py", "old_text": "hello", "new_text": "world"},
+                    {"path": "src/util.py", "old_text": "NONEXISTENT", "new_text": "99"},
+                ],
+                cp_store=cp_store,
+                project_id="proj",
+            )
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["stage"], "preflight")
+            self.assertIn("'hello'", f1.read_text(encoding="utf-8"))
+
+            # 3. project_pipeline atomic success + checkpoint capture + command
+            good = project_pipeline_impl(
+                root,
+                edits=[
+                    {"path": "src/app.py", "old_text": "hello", "new_text": "world"},
+                    {"path": "src/util.py", "old_text": "42", "new_text": "100"},
+                ],
+                commands=[{"name": "echo", "command": "Write-Output 'ok'" if os.name == "nt" else "echo ok"}],
+                cp_store=cp_store,
+                project_id="proj",
+            )
+            self.assertTrue(good["ok"], good)
+            self.assertIsNotNone(good["checkpoint_id"])
+            self.assertIn("'world'", f1.read_text(encoding="utf-8"))
+            self.assertEqual(good["commands"][0]["exit_code"], 0)
+            # Restoring the captured checkpoint rolls both files back
+            cp_store.restore_checkpoint(good["checkpoint_id"])
+            self.assertIn("'hello'", f1.read_text(encoding="utf-8"))
+            self.assertIn("42", f2.read_text(encoding="utf-8"))
+
+            # 4. parse_doc on synthetic .docx & .pptx (pure stdlib)
+            docx_path = root / "sample.docx"
+            with zipfile.ZipFile(docx_path, "w") as zf:
+                zf.writestr(
+                    "word/document.xml",
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    "<w:body><w:p><w:r><w:t>Hello Docx</w:t></w:r></w:p></w:body></w:document>",
+                )
+            doc_res = parse_doc_impl("sample.docx", project_root=root)
+            self.assertTrue(doc_res["ok"])
+            self.assertEqual(doc_res["doc_type"], "docx")
+            self.assertIn("Hello Docx", doc_res["content"])
+
+            pptx_path = root / "deck.pptx"
+            with zipfile.ZipFile(pptx_path, "w") as zf:
+                zf.writestr(
+                    "ppt/slides/slide1.xml",
+                    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide Title</a:t></a:r></a:p>"
+                    "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+                )
+            ppt_res = parse_doc_impl(str(pptx_path), project_root=root)
+            self.assertTrue(ppt_res["ok"])
+            self.assertIn("Slide Title", ppt_res["content"])
+
+            # 5. web_audit rejects non-loopback URLs
+            with self.assertRaises(PermissionError):
+                web_audit_impl("https://example.com/")
+
 
 if __name__ == "__main__":
     unittest.main()
