@@ -427,7 +427,7 @@
         return `
       <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ops-toggle="${esc(g.id)}" data-ops-active="${active ? "1" : "0"}">
         <div class="tl-card-head">
-          <span class="tl-card-chevron" aria-hidden="true">▸</span>
+          <span class="tl-card-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="tl-card-title" title="${esc(g.title)}">${esc(g.title)}</div>
           <span class="tl-card-time">${esc(formatLocalTime(g.updatedAt))}</span>
         </div>
@@ -830,7 +830,7 @@
         return `
       <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-tl-toggle="${esc(card.id)}" data-tl-active="${active ? "1" : "0"}">
         <div class="tl-card-head">
-          <span class="tl-card-chevron" aria-hidden="true">▸</span>
+          <span class="tl-card-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="tl-card-title" title="${esc(card.title || "")}">${esc(card.title || "")}</div>
           <span class="tl-card-time">${esc(formatLocalTime(card.updatedAt || card.createdAt || ""))}</span>
         </div>
