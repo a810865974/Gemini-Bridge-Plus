@@ -1,0 +1,136 @@
+/* Shared rounded floating tooltip for Sidecar HUD, Archive Viewer, and Task Detail.
+ * Replaces sharp-cornered native OS `title` tooltips with a theme-aware rounded popover. */
+(() => {
+  if (window.__gbRoundedTooltipInstalled) return;
+  window.__gbRoundedTooltipInstalled = true;
+
+  let tipEl = null;
+  let activeTarget = null;
+  let showTimer = null;
+  let lastX = 0;
+  let lastY = 0;
+
+  function ensureEl() {
+    if (tipEl && tipEl.isConnected) return tipEl;
+    tipEl = document.createElement("div");
+    tipEl.className = "gb-tooltip";
+    tipEl.setAttribute("role", "tooltip");
+    document.body.appendChild(tipEl);
+    return tipEl;
+  }
+
+  function findTipTarget(node) {
+    let cur = node && node.nodeType === 1 ? node : node && node.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const rawTitle = cur.getAttribute("title");
+      if (rawTitle && rawTitle.trim()) {
+        cur.setAttribute("data-gb-tip", rawTitle);
+        cur.removeAttribute("title");
+        return cur;
+      }
+      const saved = cur.getAttribute("data-gb-tip");
+      if (saved && saved.trim()) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function positionTip(el, target, x, y) {
+    const pad = 8;
+    const gap = 10;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 360;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 600;
+    const rect = el.getBoundingClientRect();
+    const tw = rect.width || 180;
+    const th = rect.height || 32;
+
+    let left = x + 10;
+    let top = y + gap + 6;
+
+    // Prefer anchoring near target vertically if pointer is inside it
+    if (target && target.getBoundingClientRect) {
+      const tr = target.getBoundingClientRect();
+      if (top + th > vh - pad) {
+        top = tr.top - th - gap;
+      }
+      if (top < pad) {
+        top = Math.min(vh - th - pad, tr.bottom + gap);
+      }
+    } else if (top + th > vh - pad) {
+      top = y - th - gap;
+    }
+
+    if (left + tw > vw - pad) {
+      left = vw - tw - pad;
+    }
+    if (left < pad) left = pad;
+    if (top < pad) top = pad;
+
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+  }
+
+  function hideTip() {
+    if (showTimer) {
+      clearTimeout(showTimer);
+      showTimer = null;
+    }
+    activeTarget = null;
+    if (tipEl) {
+      tipEl.classList.remove("visible");
+    }
+  }
+
+  function scheduleShow(target, x, y) {
+    if (showTimer) clearTimeout(showTimer);
+    activeTarget = target;
+    lastX = x;
+    lastY = y;
+    const text = (target.getAttribute("data-gb-tip") || "").trim();
+    if (!text) {
+      hideTip();
+      return;
+    }
+    showTimer = setTimeout(() => {
+      if (activeTarget !== target || !target.isConnected) return;
+      const el = ensureEl();
+      el.textContent = text;
+      el.style.left = "-9999px";
+      el.style.top = "-9999px";
+      el.classList.add("visible");
+      positionTip(el, target, lastX, lastY);
+    }, 240);
+  }
+
+  document.addEventListener("mouseover", (ev) => {
+    const target = findTipTarget(ev.target);
+    if (!target) {
+      hideTip();
+      return;
+    }
+    if (target === activeTarget) return;
+    scheduleShow(target, ev.clientX, ev.clientY);
+  });
+
+  document.addEventListener("mousemove", (ev) => {
+    lastX = ev.clientX;
+    lastY = ev.clientY;
+    if (activeTarget && tipEl && tipEl.classList.contains("visible")) {
+      positionTip(tipEl, activeTarget, lastX, lastY);
+    }
+  });
+
+  document.addEventListener("mouseout", (ev) => {
+    if (!activeTarget) return;
+    const rel = ev.relatedTarget;
+    if (rel && activeTarget.contains(rel)) return;
+    hideTip();
+  });
+
+  document.addEventListener("mousedown", hideTip, true);
+  document.addEventListener("scroll", hideTip, true);
+  document.addEventListener("keydown", hideTip, true);
+  window.addEventListener("blur", hideTip);
+})();

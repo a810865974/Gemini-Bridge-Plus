@@ -168,7 +168,7 @@
   function renderSideBySideTable(entry) {
     const raw = entry.diff || "";
     if (!raw.trim()) {
-      return `<div class="td-empty" style="padding:20px;">${state.lang === "en" ? "No text diff" : "无文本差异"}</div>`;
+      return `<div class="td-empty">${state.lang === "en" ? "No text diff" : "当前磁盘与任务开始前一致，无文本差异。"}</div>`;
     }
     const lines = raw.split(/\r?\n/);
     let leftNo = 0;
@@ -185,9 +185,9 @@
         rows.push(
           `<tr>` +
             `<td class="sbs-ln">${l ? l.ln : ""}</td>` +
-            `<td class="${l ? "sbs-del" : "sbs-empty"}">${l ? esc(l.text) : ""}</td>` +
+            `<td class="sbs-code ${l ? "sbs-del" : ""}">${l ? esc(l.text) : ""}</td>` +
             `<td class="sbs-ln">${r ? r.ln : ""}</td>` +
-            `<td class="${r ? "sbs-add" : "sbs-empty"}">${r ? esc(r.text) : ""}</td>` +
+            `<td class="sbs-code ${r ? "sbs-add" : ""}">${r ? esc(r.text) : ""}</td>` +
           `</tr>`
         );
       }
@@ -197,37 +197,32 @@
 
     for (const line of lines) {
       if (line.startsWith("---") || line.startsWith("+++")) continue;
-      if (line.startsWith("@@")) {
+      const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (hunk) {
         flushBuf();
-        const m = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-        if (m) {
-          leftNo = parseInt(m[1], 10);
-          rightNo = parseInt(m[2], 10);
-        }
-        rows.push(`<tr class="sbs-hunk"><td colspan="4">${esc(line)}</td></tr>`);
-      } else if (line.startsWith("-")) {
+        leftNo = parseInt(hunk[1], 10);
+        rightNo = parseInt(hunk[2], 10);
+        rows.push(`<tr><td colspan="4" class="sbs-hunk">${esc(line)}</td></tr>`);
+        continue;
+      }
+      if (line.startsWith("-")) {
         delBuf.push({ ln: leftNo++, text: line.slice(1) });
       } else if (line.startsWith("+")) {
         addBuf.push({ ln: rightNo++, text: line.slice(1) });
-      } else {
+      } else if (line.startsWith(" ")) {
         flushBuf();
-        const txt = line.startsWith(" ") ? line.slice(1) : line;
-        if (leftNo > 0 || rightNo > 0) {
-          rows.push(
-            `<tr>` +
-              `<td class="sbs-ln">${leftNo++}</td>` +
-              `<td>${esc(txt)}</td>` +
-              `<td class="sbs-ln">${rightNo++}</td>` +
-              `<td>${esc(txt)}</td>` +
-            `</tr>`
-          );
-        }
+        rows.push(
+          `<tr>` +
+            `<td class="sbs-ln">${leftNo++}</td><td class="sbs-code">${esc(line.slice(1))}</td>` +
+            `<td class="sbs-ln">${rightNo++}</td><td class="sbs-code">${esc(line.slice(1))}</td>` +
+          `</tr>`
+        );
       }
     }
     flushBuf();
 
     return `
-      <table class="td-diff-table">
+      <table class="sbs-table">
         <thead>
           <tr>
             <th class="sbs-ln">${state.lang === "en" ? "Old" : "旧"}</th>
@@ -236,8 +231,11 @@
             <th>${state.lang === "en" ? "Current Disk" : "当前磁盘"}</th>
           </tr>
         </thead>
-        <tbody>${rows.join("")}</tbody>
+        <tbody>
+          ${rows.join("") || `<tr><td colspan="4" class="muted">${state.lang === "en" ? "No text diff" : "无文本差异"}</td></tr>`}
+        </tbody>
       </table>
+      ${entry.truncated ? `<div class="muted" style="padding:8px 12px;font-size:11.5px;">${state.lang === "en" ? "Diff truncated for large file." : "文件较大，Diff 已截断显示。"}</div>` : ""}
     `;
   }
 
@@ -403,15 +401,20 @@
           </div>
           ${expanded ? `
           <div class="av-chat-turns">
-            ${b.turns.map((it) => `
-              <button type="button" class="av-turn-btn${it.key === state.selectedKey ? " active" : ""}" data-select-key="${esc(it.key)}">
+            ${b.turns.map((it) => {
+              const tipParts = [it.title];
+              if (it.turnPrompt && it.turnPrompt !== it.title) tipParts.push(it.turnPrompt);
+              tipParts.push(`${it.project || "—"} · ${it.steps.length} 步 · ${it.files.length} 个文件 · ${fmtFullTime(it.updatedAt)}`);
+              const tipText = tipParts.join("\n");
+              return `
+              <button type="button" class="av-turn-btn${it.key === state.selectedKey ? " active" : ""}" data-select-key="${esc(it.key)}" title="${esc(tipText)}">
                 <div class="av-turn-top">
-                  <span class="av-turn-title" title="${esc(it.turnPrompt || it.title)}">${esc(it.title)}</span>
+                  <span class="av-turn-title">${esc(it.title)}</span>
                   <span class="av-turn-time">${esc(fmtTime(it.updatedAt))}</span>
                 </div>
                 <div class="av-turn-sub">${esc(it.project || "—")} · ${it.steps.length} 步 · ${it.files.length} 个文件</div>
-              </button>
-            `).join("")}
+              </button>`;
+            }).join("")}
           </div>` : ""}
         </div>`;
       })
@@ -485,7 +488,7 @@
       <div class="av-detail-head">
         <div style="min-width:0;">
           <div class="av-detail-title-row">
-            <h2 class="av-detail-title">${esc(item.title)}</h2>
+            <h2 class="av-detail-title" title="${esc(item.turnPrompt || item.title)}">${esc(item.title)}</h2>
             <span class="pill ${statusPillCls}">${esc(statusPillText)}</span>
           </div>
           <div class="td-meta">${esc(item.chatTitleFull || item.chatTitle || "历史 / 未归属对话")} · ${esc(item.project || "—")} · ${esc(fmtFullTime(item.updatedAt))}</div>
@@ -556,10 +559,11 @@
       } else {
         sec.innerHTML = diffs.map((entry) => {
           const { added, removed } = countDiffLines(entry.diff);
+          const fullPath = entry.path || entry.name || "";
           return `
-            <div class="td-section-card" style="padding:0;overflow:hidden;">
-              <div class="td-diff-head" style="padding:10px 14px;border-bottom:1px solid var(--border);">
-                <div class="td-diff-path">${esc(entry.path || entry.name || "")}</div>
+            <div style="margin-bottom:14px;">
+              <div class="td-diff-head">
+                <div class="td-diff-path" title="${esc(fullPath)}">${esc(fullPath)}</div>
                 <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
                   <span class="pill">${esc(statusFileLabel(entry.status))}</span>
                   <span class="td-diff-stats">
