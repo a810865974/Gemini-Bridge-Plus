@@ -345,8 +345,7 @@
   }
 
   function renderOpsGroups() {
-    const groups = buildOpsGroups(state.activeCalls, state.recentActivity);
-    state.opsGroups = groups;
+    const groups = state.opsGroups || [];
 
     const badge = document.getElementById("hud-ops-count");
     if (badge) {
@@ -372,13 +371,20 @@
           : g.hasError
             ? `<span class="pill warn">${esc(t("hud.opsFailed"))}</span>`
             : `<span class="pill ok">${esc(t("hud.statusDone"))}</span>`;
-        const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: g.steps.length }))}</span>`;
+        const steps = g.steps || [];
+        const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: steps.length }))}</span>`;
+        const filesPill = g.fileCount
+          ? `<span class="pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
+          : "";
         const projPill = g.projectId ? `<span class="pill">${esc(g.projectId)}</span>` : "";
+        const chatPill = g.chatTitle
+          ? `<span class="pill" title="${esc(g.chatId ? `Chat ${g.chatId}` : g.chatTitle)}">💬 ${esc(g.chatTitle)}</span>`
+          : "";
 
         const expandedBody = expanded
-          ? `<div class="tl-active-steps">${g.steps
+          ? `<div class="tl-active-steps">${steps
               .map((st, idx) => {
-                const icon = st.running ? "🔄" : /err|fail|deny|denied|cancel/i.test(st.status) ? "⚠️" : "✅";
+                const icon = st.running ? "🔄" : /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status) ? "⚠️" : "✅";
                 const brief = st.summary ? ` · ${st.summary.slice(0, 60)}` : "";
                 return `
                 <div class="ops-step-row" title="${esc(st.summary || st.action)}">
@@ -391,9 +397,9 @@
               .join("")}</div>`
           : "";
 
-        const collapsedPreview = !expanded && g.steps.length
+        const collapsedPreview = !expanded && steps.length
           ? `<div class="tl-card-files">${esc(
-              g.steps
+              steps
                 .slice(-3)
                 .map((s) => formatActionLabel(s.action))
                 .join(" → ")
@@ -410,7 +416,9 @@
         <div class="tl-card-badges">
           ${statusPill}
           ${countPill}
+          ${filesPill}
           ${projPill}
+          ${chatPill}
         </div>
         ${expandedBody}
         ${collapsedPreview}
@@ -423,34 +431,17 @@
       .join("");
   }
 
-  function openOpsDetail(groupId) {
-    const g = (state.opsGroups || []).find((x) => x.id === groupId);
-    if (!g) return;
-    const panel = document.getElementById("hud-ops-detail-panel");
-    const titleEl = document.getElementById("hud-ops-detail-title");
-    const bodyEl = document.getElementById("hud-ops-detail-body");
-    if (!panel || !titleEl || !bodyEl) return;
-    titleEl.textContent = g.title || t("hud.opsDetail");
-    bodyEl.innerHTML = g.steps
-      .map((st, idx) => {
-        const icon = st.running ? "🔄" : /err|fail|deny|denied|cancel/i.test(st.status) ? "⚠️" : "✅";
-        return `
-      <div class="ops-detail-step">
-        <div class="ops-detail-head">
-          <span>${idx + 1}. ${icon} ${esc(formatActionLabel(st.action))} <code>${esc(st.action)}</code></span>
-          <span class="pill ${st.running ? "warn" : "ok"}">${esc(st.status || "ok")}</span>
-        </div>
-        <div class="ops-detail-meta">
-          <span>${esc(formatLocalTime(st.createdAt))}</span>
-          ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
-          ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
-        </div>
-        ${st.summary ? `<div class="ops-detail-summary">${esc(st.summary)}</div>` : ""}
-        ${st.log ? `<div class="ops-detail-summary">${esc(st.log)}</div>` : ""}
-      </div>`;
-      })
-      .join("");
-    panel.classList.remove("hidden");
+  async function openOpsDetail(groupId) {
+    const bridge = api();
+    if (bridge && bridge.open_task_detail) {
+      try {
+        const res = await bridge.open_task_detail(groupId);
+        if (res && res.ok) return;
+        if (res && res.error) toast(res.error, true);
+      } catch (err) {
+        toast(String(err), true);
+      }
+    }
   }
 
   function t(key, vars = {}) {
@@ -1221,7 +1212,7 @@
       const opsDetailBtn = e.target.closest("[data-ops-detail]");
       if (opsDetailBtn) {
         e.stopPropagation();
-        openOpsDetail(opsDetailBtn.dataset.opsDetail);
+        await openOpsDetail(opsDetailBtn.dataset.opsDetail);
         return;
       }
 
@@ -1330,17 +1321,17 @@
   }
 
   async function pollLoop() {
-    const [res, appRes, tlRes, actRes] = await Promise.all([
+    const [res, appRes, tlRes, opsRes] = await Promise.all([
       dispatch("dashboard.get"),
       dispatch("approvals.list"),
       dispatch("timeline.get", { limit: 40 }),
-      dispatch("activity.list", { cursor: null }),
+      dispatch("ops.groups", { limit: 40, lang: state.lang }),
     ]);
     if (res.ok && res.data) {
       state.activeCalls = res.data.activeCalls || [];
     }
-    if (actRes.ok && actRes.data) {
-      state.recentActivity = actRes.data.items || [];
+    if (opsRes.ok && opsRes.data) {
+      state.opsGroups = opsRes.data.items || [];
     }
     renderOpsGroups();
     if (appRes.ok && appRes.data) {

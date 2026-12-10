@@ -15,9 +15,14 @@
       "td.noReports": "暂无进度播报记录。",
       "td.statusRunning": "执行中",
       "td.statusDone": "已完成",
+      "td.statusFailed": "含异常",
       "td.undoBadge": "撤销快照",
       "td.stepsTitle": "任务执行步骤",
       "td.reportsTitle": "进度播报时间线",
+      "td.opsStepsNav": "执行步骤与日志",
+      "td.opsStepsTitle": "本地工具执行流水",
+      "td.opsStepCount": "{count} 步",
+      "td.opsNoSteps": "暂无执行步骤记录。",
       "td.diffOld": "旧",
       "td.diffBefore": "任务开始前",
       "td.diffNew": "新",
@@ -54,9 +59,14 @@
       "td.noReports": "No progress reports recorded.",
       "td.statusRunning": "Running",
       "td.statusDone": "Done",
+      "td.statusFailed": "Has errors",
       "td.undoBadge": "Undo",
       "td.stepsTitle": "Execution Steps",
       "td.reportsTitle": "Progress Timeline",
+      "td.opsStepsNav": "Steps & Logs",
+      "td.opsStepsTitle": "Local Tool Execution Log",
+      "td.opsStepCount": "{count} steps",
+      "td.opsNoSteps": "No execution steps recorded.",
       "td.diffOld": "Old",
       "td.diffBefore": "Before Task",
       "td.diffNew": "New",
@@ -308,16 +318,26 @@
     document.title = `${c.title || "Task Details"} · Gemini Bridge Plus`;
 
     const isActive = c.status === "in_progress";
+    const isFailed = c.status === "failed" || Boolean(c.hasError);
     const isUndo = c.kind === "undo";
     statusEl.style.display = "inline-flex";
-    statusEl.className = "pill " + (isActive ? "info" : "ok");
-    statusEl.textContent = isActive ? t("td.statusRunning") : isUndo ? t("td.undoBadge") : t("td.statusDone");
+    statusEl.className = "pill " + (isActive ? "info" : isFailed ? "warn" : "ok");
+    statusEl.textContent = isActive
+      ? t("td.statusRunning")
+      : isUndo
+        ? t("td.undoBadge")
+        : isFailed
+          ? t("td.statusFailed")
+          : t("td.statusDone");
 
     const metaParts = [];
-    if (c.project) metaParts.push(`<span>${esc(c.project)}</span>`);
+    if (c.project || c.projectId) metaParts.push(`<span>${esc(c.project || c.projectId)}</span>`);
+    if (c.chatTitle) metaParts.push(`<span title="${esc(c.chatId ? `Chat ${c.chatId}` : c.chatTitle)}">💬 ${esc(c.chatTitle)}</span>`);
     const ts = formatLocalTime(c.updatedAt || c.createdAt || "");
     if (ts) metaParts.push(`<span>${esc(ts)}</span>`);
-    if (c.stats && c.stats.total) {
+    if (c.kind === "ops") {
+      metaParts.push(`<span>${esc(t("td.opsStepCount", { count: (c.steps || []).length }))}</span>`);
+    } else if (c.stats && c.stats.total) {
       metaParts.push(`<span>${c.stats.completed}/${c.stats.total}</span>`);
     }
     metaEl.innerHTML = metaParts.join("<span>·</span>");
@@ -336,7 +356,12 @@
     const listEl = document.getElementById("td-file-list");
 
     ovBtn.classList.toggle("active", state.selectedView === "overview");
-    if (state.card) {
+    const ovName = ovBtn.querySelector(".td-nav-name");
+    if (state.card && state.card.kind === "ops") {
+      if (ovName) ovName.textContent = t("td.opsStepsNav");
+      ovSub.textContent = t("td.opsStepCount", { count: (state.card.steps || []).length });
+    } else if (state.card) {
+      if (ovName) ovName.textContent = t("td.stepsAndReports");
       const st = state.card.stats || { completed: 0, total: 0 };
       const rCount = (state.card.reports || []).length;
       ovSub.textContent = `${st.completed}/${st.total} · ${rCount}`;
@@ -406,8 +431,51 @@
       }
     }
 
-    // Overview: steps + reports
+    // Overview: ops execution steps OR timeline steps + reports
     const c = state.card;
+    if (c.kind === "ops") {
+      const steps = c.steps || [];
+      const stepsHtml = steps.length
+        ? `<div class="td-ops-list">${steps
+            .map((st, idx) => {
+              const isErr = /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status || "");
+              const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
+              const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
+              return `
+                <div class="td-ops-step">
+                  <div class="td-ops-head">
+                    <div class="td-ops-head-left">
+                      <span class="td-ops-idx">#${idx + 1}</span>
+                      <span>${icon}</span>
+                      <strong>${esc(st.action || "tool")}</strong>
+                    </div>
+                    <span class="pill ${pillCls}">${esc(st.status || "ok")}</span>
+                  </div>
+                  <div class="td-ops-meta">
+                    <span>${esc(formatLocalTime(st.createdAt || ""))}</span>
+                    ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
+                    ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
+                  </div>
+                  ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
+                  ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
+                </div>
+              `;
+            })
+            .join("")}</div>`
+        : `<div class="muted" style="font-size:12.5px;">${esc(t("td.opsNoSteps"))}</div>`;
+
+      mainEl.innerHTML = `
+        <div class="td-section-card td-ops-card">
+          <div class="td-section-title">
+            <span>${esc(t("td.opsStepsTitle"))}</span>
+            <span class="pill">${esc(t("td.opsStepCount", { count: steps.length }))}</span>
+          </div>
+          ${stepsHtml}
+        </div>
+      `;
+      return;
+    }
+
     const todos = c.todos || [];
     const reports = c.reports || [];
     const stats = c.stats || { total: 0, completed: 0, percent: 0 };
@@ -475,6 +543,21 @@
 
   async function loadTask(taskId, { keepSelection = false } = {}) {
     if (taskId) state.taskId = taskId;
+    const isOps = String(state.taskId || "").startsWith("ops_");
+    if (isOps) {
+      const opsRes = await dispatch("ops.detail", { groupId: state.taskId, lang: state.lang });
+      state.card = (opsRes.ok && opsRes.data && opsRes.data.card) || null;
+      state.diffs = (opsRes.ok && opsRes.data && opsRes.data.diffs) || [];
+      if (!keepSelection) {
+        state.selectedView = "overview";
+      } else if (state.selectedView.startsWith("file:")) {
+        const idx = parseInt(state.selectedView.slice(5), 10);
+        if (!state.diffs[idx]) state.selectedView = "overview";
+      }
+      renderAll();
+      return;
+    }
+
     const tlRes = await dispatch("timeline.get", { limit: 60 });
     const items = (tlRes.ok && tlRes.data && tlRes.data.items) || [];
     const found = items.find((c) => c.id === state.taskId) || items[0] || null;

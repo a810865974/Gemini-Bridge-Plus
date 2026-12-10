@@ -25,6 +25,7 @@ from .checkpoints import CheckpointStore
 from .hud_support import assemble_context_markdown, estimate_tokens, list_project_tree
 from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
+from .ops_groups import build_ops_groups
 from .power_pack import parse_doc_impl, project_inspect_impl, project_pipeline_impl, web_audit_impl
 from .task_progress import TaskProgressStore, build_unified_timeline
 from .workspace_memory import WorkspaceMemoryStore
@@ -406,6 +407,8 @@ NATIVE_OPS = {
     "timeline.get",
     "timeline.diff",
     "timeline.restore",
+    "ops.groups",
+    "ops.detail",
     "plugins.toggles.get",
     "plugins.toggle",
 }
@@ -738,6 +741,41 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         cp_ids = [str(x).strip() for x in (request.get("checkpointIds") or []) if str(x).strip()]
         force = bool(request.get("force", False))
         return CheckpointStore(directory / "checkpoints").restore_checkpoints_batch(cp_ids, force=force)
+    if op in ("ops.groups", "ops.detail"):
+        from ..control_store import Store
+        from ..native_host import health
+
+        active_calls: list[dict[str, Any]] = []
+        recent_activity: list[dict[str, Any]] = []
+        ctrl_path = directory / "control.sqlite3"
+        if ctrl_path.is_file():
+            instance, _service = health(directory)
+            store = Store(ctrl_path, note_instance=instance or "")
+            if instance:
+                try:
+                    active_calls = store.dashboard(instance).get("activeCalls") or []
+                except Exception:
+                    active_calls = []
+            try:
+                recent_activity = store.activity(None, limit=120).get("items") or []
+            except Exception:
+                recent_activity = []
+        cps = CheckpointStore(directory / "checkpoints").list_checkpoints(limit=100)
+        lang = str(request.get("lang") or "zh-CN")
+        if op == "ops.groups":
+            limit = int(request.get("limit") or 40)
+            return build_ops_groups(active_calls, recent_activity, checkpoints=cps, limit=limit, lang=lang)
+        group_id = str(request.get("groupId") or "").strip()
+        grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, limit=80, lang=lang)
+        items = grouped.get("items") or []
+        card = next((x for x in items if x.get("id") == group_id), None)
+        if card is None and items and not group_id:
+            card = items[0]
+        diffs: list[dict[str, Any]] = []
+        if card and card.get("checkpointIds"):
+            diff_res = CheckpointStore(directory / "checkpoints").diff_checkpoints_batch(card["checkpointIds"])
+            diffs = (diff_res.get("diffs") or []) if isinstance(diff_res, dict) else []
+        return {"card": card, "diffs": diffs}
     if op == "checkpoints.list":
         limit = int(request.get("limit") or 30)
         return {"items": CheckpointStore(directory / "checkpoints").list_checkpoints(limit=limit)}

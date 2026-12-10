@@ -601,6 +601,126 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIn("完成插件页优化", handoff["markdown"])
             self.assertGreater(handoff["estimatedTokens"], 0)
 
+    def test_gemini_chat_probe_parsing(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_chat_probe import (
+            clean_gemini_chat_title,
+            parse_gemini_chat_url,
+        )
+
+        self.assertEqual(
+            parse_gemini_chat_url("https://gemini.google.com/app/1804569edbad1297"),
+            "1804569edbad1297",
+        )
+        self.assertEqual(
+            parse_gemini_chat_url("https://gemini.google.com/u/1/app/abcDEF_123-9"),
+            "abcDEF_123-9",
+        )
+        self.assertEqual(parse_gemini_chat_url("/app/xyz98765"), "xyz98765")
+        self.assertEqual(parse_gemini_chat_url("https://gemini.google.com/app"), "")
+        self.assertEqual(clean_gemini_chat_title("Google Gemini"), "")
+        self.assertEqual(
+            clean_gemini_chat_title("@Gemini Bridge 修复 `hud.js` 弹窗 - Google Gemini"),
+            "修复 hud.js 弹窗",
+        )
+
+    def test_ops_groups_scheme_a_and_native_detail(self) -> None:
+        from gemini_bridge import native_host
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        # 1. Hard split across different chatIds even 3 seconds apart
+        acts = [
+            {
+                "id": "1",
+                "action": "read_lines",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": "2026-12-10T10:00:00Z",
+                "summary": "read a.py",
+                "chatId": "chat_aaa",
+                "chatTitle": "对话 A",
+            },
+            {
+                "id": "2",
+                "action": "apply_patch",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": "2026-12-10T10:00:03Z",
+                "summary": "patch b.py",
+                "chatId": "chat_bbb",
+                "chatTitle": "对话 B",
+            },
+            # 2. Same chatId chains within 10m, then soft-seals on git commit
+            {
+                "id": "3",
+                "action": "git_exec",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": "2026-12-10T10:06:00Z",
+                "summary": "git commit -m fix",
+                "chatId": "chat_bbb",
+                "chatTitle": "对话 B",
+            },
+            # 3. 120s (>90s post-seal) later in same chatId -> splits into new task card
+            {
+                "id": "4",
+                "action": "read_file",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": "2026-12-10T10:08:00Z",
+                "summary": "read c.py",
+                "chatId": "chat_bbb",
+                "chatTitle": "对话 B",
+            },
+        ]
+        grouped = build_ops_groups([], acts, limit=20)
+        self.assertEqual(grouped["count"], 3)
+        items = grouped["items"]
+        # Newest first: ops_4 (new task after seal), ops_2 (chat_bbb first task), ops_1 (chat_aaa)
+        self.assertEqual([g["id"] for g in items], ["ops_4", "ops_2", "ops_1"])
+        self.assertEqual(len(items[1]["steps"]), 2)
+        self.assertEqual(items[1]["chatId"], "chat_bbb")
+        self.assertEqual(items[2]["chatId"], "chat_aaa")
+
+        # 4. End-to-end native_host dispatch for ops.groups and ops.detail with checkpoints
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            proj = Path(tmp) / "proj"
+            state.mkdir()
+            proj.mkdir()
+            target = proj / "demo.py"
+            target.write_text("x = 1\n", encoding="utf-8")
+
+            store = Store(state / "control.sqlite3")
+            with store.tx() as db:
+                db.execute("INSERT OR REPLACE INTO connections(id,label) VALUES (?,?)", ("c1", "Gemini"))
+                store.event(
+                    db, None, "c1", "demo", "apply_patch", "succeeded",
+                    "Updated demo.py", "ok", chat_id="chat_xyz", chat_title="修复详情弹窗",
+                )
+
+            cp_store = CheckpointStore(state / "checkpoints")
+            cp_store.capture([target], action="apply_patch", project="demo")
+            target.write_text("x = 2\n", encoding="utf-8")
+
+            res = native_host.dispatch({"v": 1, "op": "ops.groups", "limit": 20}, directory=state)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["data"]["count"], 1)
+            gid = res["data"]["items"][0]["id"]
+            self.assertEqual(res["data"]["items"][0]["chatId"], "chat_xyz")
+            self.assertEqual(res["data"]["items"][0]["chatTitle"], "修复详情弹窗")
+
+            det = native_host.dispatch({"v": 1, "op": "ops.detail", "groupId": gid}, directory=state)
+            self.assertTrue(det["ok"], det)
+            self.assertEqual(det["data"]["card"]["id"], gid)
+            self.assertEqual(len(det["data"]["diffs"]), 1)
+            self.assertIn("+x = 2", det["data"]["diffs"][0]["diff"])
+
 
 if __name__ == "__main__":
     unittest.main()

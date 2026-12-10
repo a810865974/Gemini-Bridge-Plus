@@ -77,6 +77,11 @@ class Store(NoteRouting):
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN summary TEXT")
                 if "chat_path" not in tcols:
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN chat_path TEXT")
+            acols = {row["name"] for row in db.execute("PRAGMA table_info(activity)").fetchall()}
+            if "chat_id" not in acols:
+                db.execute("ALTER TABLE activity ADD COLUMN chat_id TEXT")
+            if "chat_title" not in acols:
+                db.execute("ALTER TABLE activity ADD COLUMN chat_title TEXT")
 
     @contextmanager
     def tx(self):
@@ -336,10 +341,20 @@ class Store(NoteRouting):
             self.finish(db, row, "stale", self._text("approval.policy_changed"))
 
     @staticmethod
-    def event(db, aid, cid, project, action, status, summary, log=None):
+    def event(db, aid, cid, project, action, status, summary, log=None, *, chat_id=None, chat_title=None):
+        if chat_id is None and chat_title is None:
+            try:
+                from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat
+
+                ctx = get_active_gemini_chat()
+                chat_id = ctx.get("chatId") or None
+                chat_title = ctx.get("chatTitle") or None
+            except Exception:
+                chat_id = None
+                chat_title = None
         db.execute(
-            "INSERT INTO activity(aid,cid,project,action,status,created,summary,log) VALUES (?,?,?,?,?,?,?,?)",
-            (aid, cid, project, action, status, time.time(), summary, log),
+            "INSERT INTO activity(aid,cid,project,action,status,created,summary,log,chat_id,chat_title) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (aid, cid, project, action, status, time.time(), summary, log, chat_id, chat_title),
         )
 
     def finish(self, db, row, status, summary, result=None, log=None):
@@ -564,6 +579,15 @@ class Store(NoteRouting):
 
     @staticmethod
     def start_tool_call(db, instance, project, action, summary=None, *, chat_path=None):
+        if chat_path is None:
+            try:
+                from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat
+
+                cid = get_active_gemini_chat().get("chatId") or ""
+                if cid:
+                    chat_path = f"/app/{cid}"
+            except Exception:
+                pass
         call_id = uuid.uuid4().hex
         db.execute(
             "INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path) VALUES (?,?,?,?,?,?,?)",
@@ -722,13 +746,14 @@ class Store(NoteRouting):
             raise Problem("invalid_cursor", t("activity.invalid_cursor", directory=directory))
         return int(cursor) if cursor else 2**63 - 1
 
-    def activity(self, cursor):
+    def activity(self, cursor, limit=30):
         bound = self.cursor_bound(cursor, directory=self.directory)
+        page_size = max(1, min(200, int(limit or 30)))
         with self.tx() as db:
             rows = db.execute(
                 """SELECT a.*,c.label FROM activity a JOIN connections c ON c.id=a.cid
-                WHERE seq<? ORDER BY seq DESC LIMIT 31""",
-                (bound,),
+                WHERE seq<? ORDER BY seq DESC LIMIT ?""",
+                (bound, page_size + 1),
             ).fetchall()
         return {
             "items": [
@@ -743,8 +768,10 @@ class Store(NoteRouting):
                     "createdAt": stamp(r["created"]),
                     "summary": r["summary"],
                     "log": r["log"],
+                    **({"chatId": r["chat_id"]} if "chat_id" in r.keys() and r["chat_id"] else {}),
+                    **({"chatTitle": r["chat_title"]} if "chat_title" in r.keys() and r["chat_title"] else {}),
                 }
-                for r in rows[:30]
+                for r in rows[:page_size]
             ],
-            "nextCursor": str(rows[29]["seq"]) if len(rows) > 30 else None,
+            "nextCursor": str(rows[page_size - 1]["seq"]) if len(rows) > page_size else None,
         }
