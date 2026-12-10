@@ -20,7 +20,13 @@ import time
 from datetime import datetime
 from typing import Any
 
-from .gemini_chat_probe import clean_gemini_chat_title, parse_gemini_chat_url
+from .gemini_chat_probe import (
+    clean_gemini_chat_title,
+    clean_turn_prompt,
+    compute_turn_id,
+    parse_gemini_chat_url,
+    summarize_turn_prompt,
+)
 
 OPS_IDLE_GAP_SECONDS = 600.0
 SEALED_IDLE_GAP_SECONDS = 90.0
@@ -147,7 +153,10 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
     chat_id = str(raw.get("chatId") or "").strip()
     if not chat_id:
         chat_id = parse_gemini_chat_url(raw.get("sessionPath"))
-    chat_title = clean_gemini_chat_title(raw.get("chatTitle"))
+    chat_title = clean_gemini_chat_title(raw.get("chatTitle"), max_len=16)
+    chat_title_full = clean_gemini_chat_title(raw.get("chatTitle"), max_len=80)
+    turn_prompt = clean_turn_prompt(raw.get("turnPrompt"))
+    turn_id = str(raw.get("turnId") or "").strip() or compute_turn_id(chat_id, turn_prompt)
     raw_id = str(raw.get("id") or "")
     return {
         "id": f"live_{raw_id}" if running else raw_id,
@@ -165,6 +174,9 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
         "stoppable": bool(raw.get("stoppable")) if running else False,
         "chatId": chat_id,
         "chatTitle": chat_title,
+        "chatTitleFull": chat_title_full,
+        "turnId": turn_id,
+        "turnPrompt": turn_prompt,
     }
 
 
@@ -208,9 +220,14 @@ def build_ops_groups(
             if same_proj and same_conn:
                 cur_cid = cur["chatId"]
                 item_cid = item["chatId"]
+                cur_tid = cur["turnId"]
+                item_tid = item["turnId"]
                 if cur_cid and item_cid and cur_cid != item_cid:
-                    # Hard boundary: different Gemini conversations never merge
+                    # Hard boundary 1: different Gemini conversations never merge
                     can_join = False
+                elif cur_tid and item_tid:
+                    # Hard boundary 2: different turns (replies) never merge; same turn always merges
+                    can_join = cur_tid == item_tid
                 else:
                     gap = max(0.0, item["ts"] - cur["_newestTs"])
                     if cur["isActive"] or item["running"]:
@@ -234,6 +251,12 @@ def build_ops_groups(
                 cur["chatId"] = item["chatId"]
             if item["chatTitle"] and not cur["chatTitle"]:
                 cur["chatTitle"] = item["chatTitle"]
+            if item["chatTitleFull"] and not cur["chatTitleFull"]:
+                cur["chatTitleFull"] = item["chatTitleFull"]
+            if item["turnId"] and not cur["turnId"] and (item["ts"] - cur["_oldestTs"]) <= CHAT_PROPAGATE_BURST_SECONDS:
+                cur["turnId"] = item["turnId"]
+            if item["turnPrompt"] and not cur["turnPrompt"]:
+                cur["turnPrompt"] = item["turnPrompt"]
             if item["action"] in MUTATING_OR_EXEC_ACTIONS:
                 cur["_hasSubstantive"] = True
                 cur["_softSealed"] = False
@@ -248,6 +271,9 @@ def build_ops_groups(
                 "connectionId": item["connectionId"],
                 "chatId": item["chatId"],
                 "chatTitle": item["chatTitle"],
+                "chatTitleFull": item["chatTitleFull"],
+                "turnId": item["turnId"],
+                "turnPrompt": item["turnPrompt"],
                 "isActive": bool(item["running"]),
                 "steps": [item],
                 "checkpoints": [],
@@ -275,7 +301,8 @@ def build_ops_groups(
         g["createdAt"] = g["steps"][0]["createdAt"]
         g["updatedAt"] = g["steps"][-1]["createdAt"]
         g["stepCount"] = len(g["steps"])
-        g["title"] = derive_ops_title(g["steps"], lang=lang)
+        turn_title = summarize_turn_prompt(g.get("turnPrompt") or "", max_len=12)
+        g["title"] = turn_title or derive_ops_title(g["steps"], lang=lang)
         g["hasError"] = any(_ERR_RE.search(str(s.get("status") or "")) for s in g["steps"])
         g["status"] = "in_progress" if g["isActive"] else ("failed" if g["hasError"] else "completed")
         g["softSealed"] = bool(g["_softSealed"])

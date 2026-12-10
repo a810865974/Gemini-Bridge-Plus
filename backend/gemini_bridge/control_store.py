@@ -82,6 +82,10 @@ class Store(NoteRouting):
                 db.execute("ALTER TABLE activity ADD COLUMN chat_id TEXT")
             if "chat_title" not in acols:
                 db.execute("ALTER TABLE activity ADD COLUMN chat_title TEXT")
+            if "turn_id" not in acols:
+                db.execute("ALTER TABLE activity ADD COLUMN turn_id TEXT")
+            if "turn_prompt" not in acols:
+                db.execute("ALTER TABLE activity ADD COLUMN turn_prompt TEXT")
 
     @contextmanager
     def tx(self):
@@ -341,20 +345,38 @@ class Store(NoteRouting):
             self.finish(db, row, "stale", self._text("approval.policy_changed"))
 
     @staticmethod
-    def event(db, aid, cid, project, action, status, summary, log=None, *, chat_id=None, chat_title=None):
-        if chat_id is None and chat_title is None:
+    def event(
+        db,
+        aid,
+        cid,
+        project,
+        action,
+        status,
+        summary,
+        log=None,
+        *,
+        chat_id=None,
+        chat_title=None,
+        turn_id=None,
+        turn_prompt=None,
+    ):
+        if chat_id is None and chat_title is None and turn_id is None and turn_prompt is None:
             try:
                 from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat
 
                 ctx = get_active_gemini_chat()
                 chat_id = ctx.get("chatId") or None
                 chat_title = ctx.get("chatTitle") or None
+                turn_id = ctx.get("turnId") or None
+                turn_prompt = ctx.get("turnPrompt") or None
             except Exception:
                 chat_id = None
                 chat_title = None
+                turn_id = None
+                turn_prompt = None
         db.execute(
-            "INSERT INTO activity(aid,cid,project,action,status,created,summary,log,chat_id,chat_title) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (aid, cid, project, action, status, time.time(), summary, log, chat_id, chat_title),
+            "INSERT INTO activity(aid,cid,project,action,status,created,summary,log,chat_id,chat_title,turn_id,turn_prompt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (aid, cid, project, action, status, time.time(), summary, log, chat_id, chat_title, turn_id, turn_prompt),
         )
 
     def finish(self, db, row, status, summary, result=None, log=None):
@@ -770,6 +792,8 @@ class Store(NoteRouting):
                     "log": r["log"],
                     **({"chatId": r["chat_id"]} if "chat_id" in r.keys() and r["chat_id"] else {}),
                     **({"chatTitle": r["chat_title"]} if "chat_title" in r.keys() and r["chat_title"] else {}),
+                    **({"turnId": r["turn_id"]} if "turn_id" in r.keys() and r["turn_id"] else {}),
+                    **({"turnPrompt": r["turn_prompt"]} if "turn_prompt" in r.keys() and r["turn_prompt"] else {}),
                 }
                 for r in rows[:page_size]
             ],

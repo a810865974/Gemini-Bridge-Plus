@@ -34,6 +34,8 @@
       "hud.opsDetail": "执行详情",
       "hud.opsCountBadge": "{count} 次操作",
       "hud.opsFailed": "含异常",
+      "hud.turnsBadge": "{count} 轮",
+      "hud.otherChatGroup": "历史 / 未归属对话",
       "hud.tlSubtitle": "按任务聚合进度与改动，支持一键回滚",
       "hud.noTimeline": "暂无任务或改动记录。执行任务或修改文件后会自动生成聚合卡片。",
       "hud.tlRefreshed": "任务与时光机已刷新（共 {count} 条）",
@@ -128,6 +130,8 @@
       "hud.opsDetail": "Operation Details",
       "hud.opsCountBadge": "{count} ops",
       "hud.opsFailed": "Has errors",
+      "hud.turnsBadge": "{count} turns",
+      "hud.otherChatGroup": "Other Activity",
       "hud.tlSubtitle": "Task-grouped progress & atomic rollback",
       "hud.noTimeline": "No tasks or edits yet. Tasks and grouped file edits appear here automatically.",
       "hud.tlRefreshed": "Timeline refreshed ({count} items)",
@@ -213,6 +217,8 @@
     opsGroups: [],
     expandedOpsIds: new Set(),
     collapsedActiveOpsIds: new Set(),
+    expandedChatKeys: new Set(),
+    collapsedChatKeys: new Set(),
     lastLatestActivityKey: "",
   };
 
@@ -379,63 +385,86 @@
       return;
     }
 
-    list.innerHTML = groups
-      .map((g) => {
-        const active = Boolean(g.isActive);
-        const expanded = active
-          ? !state.collapsedActiveOpsIds.has(g.id)
-          : state.expandedOpsIds.has(g.id);
-        const statusPill = active
-          ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
-          : g.hasError
-            ? `<span class="pill warn">${esc(t("hud.opsFailed"))}</span>`
-            : `<span class="pill ok">${esc(t("hud.statusDone"))}</span>`;
-        const steps = g.steps || [];
-        const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: steps.length }))}</span>`;
-        const filesPill = g.fileCount
-          ? `<span class="pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
-          : "";
-        const chatPill = g.chatTitle
-          ? `<span class="pill" title="${esc(g.chatId ? `Chat ${g.chatId}` : g.chatTitle)}">💬 ${esc(g.chatTitle)}</span>`
-          : "";
+    const buckets = [];
+    const bucketMap = new Map();
+    for (const g of groups) {
+      const key = g.chatId || (g.chatTitle ? `title:${g.chatTitle}` : "legacy");
+      let b = bucketMap.get(key);
+      if (!b) {
+        b = {
+          key,
+          chatId: g.chatId || "",
+          chatTitle: g.chatTitle || "",
+          chatTitleFull: g.chatTitleFull || g.chatTitle || "",
+          updatedAt: g.updatedAt || "",
+          hasActive: Boolean(g.isActive),
+          turns: [],
+        };
+        bucketMap.set(key, b);
+        buckets.push(b);
+      }
+      if (g.isActive) b.hasActive = true;
+      if (!b.chatTitle && g.chatTitle) b.chatTitle = g.chatTitle;
+      if (!b.chatTitleFull && (g.chatTitleFull || g.chatTitle)) {
+        b.chatTitleFull = g.chatTitleFull || g.chatTitle;
+      }
+      b.turns.push(g);
+    }
 
-        const expandedBody = expanded
-          ? `<div class="tl-active-steps">${steps
-              .map((st, idx) => {
-                const icon = st.running ? "🔄" : /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status) ? "⚠️" : "✅";
-                const brief = st.summary ? ` · ${st.summary.slice(0, 60)}` : "";
-                return `
-                <div class="ops-step-row" title="${esc(st.summary || st.action)}">
-                  <span class="ops-step-idx">${idx + 1}.</span>
-                  <span>${icon}</span>
-                  <span class="ops-step-name">${esc(formatActionLabel(st.action))}${esc(brief)}</span>
-                  <span class="ops-step-time">${esc(formatLocalTime(st.createdAt).slice(11, 16))}</span>
-                </div>`;
-              })
-              .join("")}</div>`
-          : "";
+    const renderTurnCard = (g) => {
+      const active = Boolean(g.isActive);
+      const expanded = active
+        ? !state.collapsedActiveOpsIds.has(g.id)
+        : state.expandedOpsIds.has(g.id);
+      const statusPill = active
+        ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
+        : g.hasError
+          ? `<span class="pill warn">${esc(t("hud.opsFailed"))}</span>`
+          : `<span class="pill ok">${esc(t("hud.statusDone"))}</span>`;
+      const steps = g.steps || [];
+      const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: steps.length }))}</span>`;
+      const filesPill = g.fileCount
+        ? `<span class="pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
+        : "";
 
-        const collapsedPreview = !expanded && steps.length
-          ? `<div class="tl-card-files">${esc(
-              steps
-                .slice(-3)
-                .map((s) => formatActionLabel(s.action))
-                .join(" → ")
-            )}</div>`
-          : "";
+      const expandedBody = expanded
+        ? `<div class="tl-active-steps">${steps
+            .map((st, idx) => {
+              const icon = st.running ? "🔄" : /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status) ? "⚠️" : "✅";
+              const brief = st.summary ? ` · ${st.summary.slice(0, 60)}` : "";
+              return `
+              <div class="ops-step-row" title="${esc(st.summary || st.action)}">
+                <span class="ops-step-idx">${idx + 1}.</span>
+                <span>${icon}</span>
+                <span class="ops-step-name">${esc(formatActionLabel(st.action))}${esc(brief)}</span>
+                <span class="ops-step-time">${esc(formatLocalTime(st.createdAt).slice(11, 16))}</span>
+              </div>`;
+            })
+            .join("")}</div>`
+        : "";
 
-        return `
+      const collapsedPreview = !expanded && steps.length
+        ? `<div class="tl-card-files">${esc(
+            steps
+              .slice(-3)
+              .map((s) => formatActionLabel(s.action))
+              .join(" → ")
+          )}</div>`
+        : "";
+
+      const titleTooltip = g.turnPrompt || g.title;
+
+      return `
       <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ops-toggle="${esc(g.id)}" data-ops-active="${active ? "1" : "0"}">
         <div class="tl-card-head">
           <span class="tl-card-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
-          <div class="tl-card-title" title="${esc(g.title)}">${esc(g.title)}</div>
+          <div class="tl-card-title" title="${esc(titleTooltip)}">${esc(g.title)}</div>
           <span class="tl-card-time">${esc(formatLocalTime(g.updatedAt))}</span>
         </div>
         <div class="tl-card-badges">
           ${statusPill}
           ${countPill}
           ${filesPill}
-          ${chatPill}
           <span class="tl-card-inline-actions">
             ${g.stoppableCall ? `<button type="button" class="btn btn-danger-soft btn-xs" data-hud-stop-call="${esc(g.stoppableCall.callId)}">${state.lang === "en" ? "Stop" : "停止"}</button>` : ""}
             <button type="button" class="btn btn-secondary btn-xs" data-ops-detail="${esc(g.id)}">${esc(t("hud.detailShort"))}</button>
@@ -443,6 +472,26 @@
         </div>
         ${expandedBody}
         ${collapsedPreview}
+      </div>`;
+    };
+
+    list.innerHTML = buckets
+      .map((b, idx) => {
+        const defaultOpen = idx === 0 || b.hasActive;
+        const chatExpanded = defaultOpen
+          ? !state.collapsedChatKeys.has(b.key)
+          : state.expandedChatKeys.has(b.key);
+        const displayTitle = b.chatTitle || t("hud.otherChatGroup");
+        const fullTitle = b.chatTitleFull || displayTitle;
+        const metaText = `${t("hud.turnsBadge", { count: b.turns.length })} · ${formatLocalTime(b.updatedAt)}`;
+        return `
+      <div class="ops-chat-group${chatExpanded ? " is-expanded" : ""}${b.hasActive ? " is-active" : ""}">
+        <div class="ops-chat-head" data-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}">
+          <span class="ops-chat-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
+          <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>
+          <span class="ops-chat-meta">${esc(metaText)}</span>
+        </div>
+        ${chatExpanded ? `<div class="ops-chat-body">${b.turns.map(renderTurnCard).join("")}</div>` : ""}
       </div>`;
       })
       .join("");
@@ -1228,6 +1277,21 @@
         if (state.expandedDirs.has(p)) state.expandedDirs.delete(p);
         else state.expandedDirs.add(p);
         renderTree();
+        return;
+      }
+
+      const chatToggle = e.target.closest("[data-chat-toggle]");
+      if (chatToggle) {
+        const key = chatToggle.dataset.chatToggle;
+        const defaultOpen = chatToggle.dataset.chatDefaultOpen === "1";
+        if (defaultOpen) {
+          if (state.collapsedChatKeys.has(key)) state.collapsedChatKeys.delete(key);
+          else state.collapsedChatKeys.add(key);
+        } else {
+          if (state.expandedChatKeys.has(key)) state.expandedChatKeys.delete(key);
+          else state.expandedChatKeys.add(key);
+        }
+        renderOpsGroups();
         return;
       }
 

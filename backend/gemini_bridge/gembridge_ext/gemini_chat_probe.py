@@ -6,6 +6,7 @@ through ``ctypes``. Zero external packages, zero subprocesses, zero console flas
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
@@ -17,11 +18,25 @@ _CHAT_URL_RE = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/([A-Za-z0-9_-]{4,
 _CHAT_PATH_RE = re.compile(r"/(?:u/\d+/)?app/([A-Za-z0-9_-]{4,160})", re.IGNORECASE)
 _SUFFIX_RE = re.compile(r"\s*[-–—]\s*Google\s+Gemini\s*$", re.IGNORECASE)
 _MENTION_RE = re.compile(r"^\s*@Gemini\s+Bridge(?:\s+Plus)?\s*", re.IGNORECASE)
+_YOU_SAID_RE = re.compile(r"^\s*(?:你说|You\s+said)\s*[:：]?\s*", re.IGNORECASE)
+_FILLER_PREFIX_RE = re.compile(
+    r"^(?:(?:等下|等一下|先别改|先帮我|帮我|请帮我|请问|请|能不能把|能不能|能否把|能否|我希望的是|我想要的是|我想|嗯|好的|好吧|还有|另外|顺便|现在|这个|就是|再帮我|再)\s*[，,：:、\s]*)+",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[，。？！；,\.\?!;\n]+")
 _WS_RE = re.compile(r"\s+")
 
+_EMPTY_CHAT: dict[str, str] = {
+    "chatId": "",
+    "chatTitle": "",
+    "turnId": "",
+    "turnPrompt": "",
+    "turnTitle": "",
+    "url": "",
+}
 _CACHE_LOCK = threading.Lock()
 _CACHE_TS: float = 0.0
-_CACHE_VALUE: dict[str, str] = {"chatId": "", "chatTitle": "", "url": ""}
+_CACHE_VALUE: dict[str, str] = dict(_EMPTY_CHAT)
 
 
 def parse_gemini_chat_url(url_or_path: str | None) -> str:
@@ -38,8 +53,8 @@ def parse_gemini_chat_url(url_or_path: str | None) -> str:
     return ""
 
 
-def clean_gemini_chat_title(raw_title: str | None, *, max_len: int = 44) -> str:
-    """Normalize a Gemini Document/window name into a clean short card badge."""
+def clean_gemini_chat_title(raw_title: str | None, *, max_len: int = 16) -> str:
+    """Normalize a Gemini Document/window name into a clean short level-1 heading."""
     s = str(raw_title or "").strip()
     if not s:
         return ""
@@ -50,9 +65,51 @@ def clean_gemini_chat_title(raw_title: str | None, *, max_len: int = 44) -> str:
     low = s.lower()
     if not s or low in ("gemini", "google gemini", "new chat", "新对话"):
         return ""
+    if max_len > 0 and len(s) > max_len:
+        return s[: max_len - 1].rstrip("，。、 ·-:") + "…"
+    return s
+
+
+def clean_turn_prompt(raw_prompt: str | None, *, max_len: int = 240) -> str:
+    """Strip '你说 '/'You said ' and '@Gemini Bridge' prefix, keeping full prompt text for tooltips."""
+    s = str(raw_prompt or "").strip()
+    if not s:
+        return ""
+    s = _YOU_SAID_RE.sub("", s).strip()
+    s = _MENTION_RE.sub("", s).strip()
+    s = _WS_RE.sub(" ", s).strip()
     if len(s) > max_len:
         return s[: max_len - 1].rstrip() + "…"
     return s
+
+
+def summarize_turn_prompt(raw_prompt: str | None, *, max_len: int = 12) -> str:
+    """Compress a user turn prompt into a concise ~10-12 char level-2 card title without LLM."""
+    s = clean_turn_prompt(raw_prompt, max_len=240)
+    if not s:
+        return ""
+    s = s.replace("`", "").replace("**", "").strip()
+    trimmed = _FILLER_PREFIX_RE.sub("", s).strip()
+    if len(trimmed) >= 3:
+        s = trimmed
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(s) if c.strip()]
+    if clauses:
+        pick = clauses[0]
+        if len(pick) < 4 and len(clauses) > 1:
+            pick = f"{pick}·{clauses[1]}"
+        s = pick
+    if max_len > 0 and len(s) > max_len:
+        return s[: max_len - 1].rstrip("，。、 ·-:") + "…"
+    return s
+
+
+def compute_turn_id(chat_id: str | None, raw_prompt: str | None) -> str:
+    """Deterministic per-turn fingerprint from chatId + cleaned prompt text."""
+    p = clean_turn_prompt(raw_prompt, max_len=240)
+    if not p:
+        return ""
+    c = str(chat_id or "").strip()
+    return hashlib.sha1(f"{c}\n{p}".encode("utf-8")).hexdigest()[:12]
 
 
 def _is_test_or_disabled() -> bool:
@@ -64,8 +121,8 @@ def _is_test_or_disabled() -> bool:
 
 
 def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
-    """Read active Gemini conversation URL & title via Windows UIA COM (pure ctypes)."""
-    empty = {"chatId": "", "chatTitle": "", "url": ""}
+    """Read active Gemini conversation URL, title & latest turn prompt via Windows UIA COM (pure ctypes)."""
+    empty = dict(_EMPTY_CHAT)
     if sys.platform != "win32":
         return empty
     try:
@@ -177,6 +234,51 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
             count = ctypes.c_int(0)
             _vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(count))
 
+            def _extract_latest_turn_prompt(doc_el: ctypes.c_void_p) -> str:
+                """Fast reverse tail walk from the end of Document to read ONLY the latest user prompt."""
+                walker = ctypes.c_void_p()
+                try:
+                    # IUIAutomation::get_RawViewWalker (vtable 14)
+                    hr_w = _vt(uia, 14, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                        uia, ctypes.byref(walker)
+                    )
+                    if hr_w != 0 or not walker.value:
+                        return ""
+                    get_last = _vt(walker, 5, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+                    get_prev = _vt(walker, 7, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+
+                    owned: list[ctypes.c_void_p] = []
+                    stack: list[ctypes.c_void_p] = [doc_el]
+                    visited = 0
+                    found_raw = ""
+                    try:
+                        while stack and visited < 160 and not found_raw:
+                            cur = stack.pop()
+                            visited += 1
+                            nm = _bstr_prop(cur, 30005).strip()
+                            if nm.startswith("你说 ") or nm.startswith("You said ") or nm.startswith("你说:") or nm.startswith("你说："):
+                                found_raw = nm
+                                break
+                            ch = ctypes.c_void_p()
+                            get_last(walker, cur, ctypes.byref(ch))
+                            kids: list[ctypes.c_void_p] = []
+                            while ch and ch.value and len(kids) < 32:
+                                kids.append(ch)
+                                owned.append(ch)
+                                nxt = ctypes.c_void_p()
+                                get_prev(walker, ch, ctypes.byref(nxt))
+                                ch = nxt
+                            for k in reversed(kids):
+                                stack.append(k)
+                    finally:
+                        for p in owned:
+                            _release(p)
+                    return clean_turn_prompt(found_raw)
+                except Exception:
+                    return ""
+                finally:
+                    _release(walker)
+
             fallback = empty
             for idx in range(min(int(count.value), 8)):
                 el = ctypes.c_void_p()
@@ -191,9 +293,20 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
                     if "gemini.google.com" in url.lower():
                         cid = parse_gemini_chat_url(url)
                         title = clean_gemini_chat_title(name)
+                        turn_prompt = _extract_latest_turn_prompt(el)
+                        turn_id = compute_turn_id(cid, turn_prompt)
+                        turn_title = summarize_turn_prompt(turn_prompt)
+                        res = {
+                            "chatId": cid,
+                            "chatTitle": title,
+                            "turnId": turn_id,
+                            "turnPrompt": turn_prompt,
+                            "turnTitle": turn_title,
+                            "url": url,
+                        }
                         if cid:
-                            return {"chatId": cid, "chatTitle": title, "url": url}
-                        fallback = {"chatId": "", "chatTitle": title, "url": url}
+                            return res
+                        fallback = res
                 finally:
                     _release(el)
             return fallback
@@ -209,13 +322,26 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
         return empty
 
 
-def set_cached_gemini_chat(chat_id: str = "", chat_title: str = "", url: str = "") -> None:
+def set_cached_gemini_chat(
+    chat_id: str = "",
+    chat_title: str = "",
+    url: str = "",
+    *,
+    turn_id: str = "",
+    turn_prompt: str = "",
+) -> None:
     global _CACHE_TS, _CACHE_VALUE
+    cid = str(chat_id or "").strip()
+    tp = clean_turn_prompt(turn_prompt)
+    tid = str(turn_id or "").strip() or compute_turn_id(cid, tp)
     with _CACHE_LOCK:
         _CACHE_TS = time.monotonic()
         _CACHE_VALUE = {
-            "chatId": str(chat_id or "").strip(),
+            "chatId": cid,
             "chatTitle": clean_gemini_chat_title(chat_title),
+            "turnId": tid,
+            "turnPrompt": tp,
+            "turnTitle": summarize_turn_prompt(tp),
             "url": str(url or "").strip(),
         }
 
@@ -224,7 +350,7 @@ def clear_cached_gemini_chat() -> None:
     global _CACHE_TS, _CACHE_VALUE
     with _CACHE_LOCK:
         _CACHE_TS = 0.0
-        _CACHE_VALUE = {"chatId": "", "chatTitle": "", "url": ""}
+        _CACHE_VALUE = dict(_EMPTY_CHAT)
 
 
 def get_active_gemini_chat(*, max_age: float = 2.0, force: bool = False) -> dict[str, str]:
@@ -234,7 +360,7 @@ def get_active_gemini_chat(*, max_age: float = 2.0, force: bool = False) -> dict
         with _CACHE_LOCK:
             if _CACHE_TS > 0:
                 return dict(_CACHE_VALUE)
-        return {"chatId": "", "chatTitle": "", "url": ""}
+        return dict(_EMPTY_CHAT)
 
     now = time.monotonic()
     with _CACHE_LOCK:

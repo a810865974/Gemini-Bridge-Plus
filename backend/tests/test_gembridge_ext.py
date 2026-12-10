@@ -774,6 +774,76 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertFalse(_is_gemini_browser_title("dicseek/gemlatch: turn gemini web into a desktop app"))
         self.assertFalse(_is_gemini_browser_title(""))
 
+    def test_turn_prompt_summary_and_per_reply_splitting(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_chat_probe import (
+            clean_gemini_chat_title,
+            compute_turn_id,
+            summarize_turn_prompt,
+        )
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        # Level-1 title length cap (<= 16 chars)
+        short_chat = clean_gemini_chat_title("这是一个非常非常长的伴随侧窗功能测试对话主题名称 - Google Gemini", max_len=16)
+        self.assertLessEqual(len(short_chat), 16)
+        self.assertTrue(short_chat.endswith("…"))
+
+        # Level-2 title compression (<= 12 chars, trims filler prefixes)
+        s1 = summarize_turn_prompt("你说 好的，帮我把磁吸窗口关闭后再次打开吸附的问题修复一下", max_len=12)
+        self.assertLessEqual(len(s1), 12)
+        self.assertNotIn("好的", s1)
+        self.assertNotIn("你说", s1)
+
+        t1 = compute_turn_id("chat_a", "你说 修复磁吸窗口吸附问题")
+        t2 = compute_turn_id("chat_a", "你说 调整卡片胶囊高度")
+        self.assertTrue(t1 and t2 and t1 != t2)
+        self.assertEqual(t1, compute_turn_id("chat_a", "你说 修复磁吸窗口吸附问题"))
+
+        # Same chatId, only 2 seconds apart, but distinct turnId -> split into 2 reply cards
+        acts = [
+            {
+                "id": "a1",
+                "action": "read_file",
+                "projectId": "demo",
+                "status": "succeeded",
+                "createdAt": "2026-12-10T10:00:00Z",
+                "chatId": "chat_a",
+                "chatTitle": "伴随侧窗功能测试",
+                "turnId": t1,
+                "turnPrompt": "修复磁吸窗口吸附问题",
+            },
+            {
+                "id": "a2",
+                "action": "apply_patch",
+                "projectId": "demo",
+                "status": "succeeded",
+                "createdAt": "2026-12-10T10:00:01Z",
+                "chatId": "chat_a",
+                "chatTitle": "伴随侧窗功能测试",
+                "turnId": t1,
+                "turnPrompt": "修复磁吸窗口吸附问题",
+            },
+            {
+                "id": "a3",
+                "action": "apply_patch",
+                "projectId": "demo",
+                "status": "succeeded",
+                "createdAt": "2026-12-10T10:00:03Z",
+                "chatId": "chat_a",
+                "chatTitle": "伴随侧窗功能测试",
+                "turnId": t2,
+                "turnPrompt": "调整卡片胶囊高度",
+            },
+        ]
+        grouped = build_ops_groups([], acts, limit=20)
+        self.assertEqual(grouped["count"], 2)
+        # Newest first: t2 then t1
+        self.assertEqual(grouped["items"][0]["turnId"], t2)
+        self.assertEqual(grouped["items"][0]["title"], "调整卡片胶囊高度")
+        self.assertEqual(grouped["items"][0]["stepCount"], 1)
+        self.assertEqual(grouped["items"][1]["turnId"], t1)
+        self.assertEqual(grouped["items"][1]["title"], "修复磁吸窗口吸附问题")
+        self.assertEqual(grouped["items"][1]["stepCount"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
