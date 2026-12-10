@@ -840,7 +840,7 @@ function renderProjects() {
     </select>`;
   };
 
-  const plugins = dash.plugins || [];
+  const plugins = (dash.plugins || []).filter((pl) => !pl.builtinCore);
   const pluginRows = plugins
     .map((pl) => {
       const val = (policy.plugins && policy.plugins[pl.permissionKey]) || "ask";
@@ -876,7 +876,11 @@ function renderBuiltinPlugins() {
     <div class="preset-card">
       <div class="row-title">${esc(pl.name)} <span class="pill ok">${esc(t("plugins.loaded"))}</span></div>
       <div class="preset-desc">${esc(pl.description || pl.permissionKey)}</div>
-      <div class="small muted">${esc(t("plugins.permKey"))}<code>${esc(pl.permissionKey)}</code>${esc(t("plugins.permHint"))}</div>
+      <div class="small muted">${
+        pl.builtinCore
+          ? esc(pl.permissionLabel || pl.permissionKey)
+          : `${esc(t("plugins.permKey"))}<code>${esc(pl.permissionKey)}</code>${esc(t("plugins.permHint"))}`
+      }</div>
     </div>`
     )
     .join("");
