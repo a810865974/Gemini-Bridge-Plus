@@ -26,9 +26,14 @@
       "hud.followMinTitle": "开启磁吸后，主窗口最小化时自动最小化侧窗，恢复时自动跟随恢复",
       "hud.followMinOn": "已开启随主窗最小化",
       "hud.followMinOff": "已关闭随主窗最小化",
-      "hud.refreshAllTitle": "刷新任务时间线、文件树与上下文状态",
-      "hud.tabTimeline": "任务与时光机",
+      "hud.refreshAllTitle": "刷新执行动态、文件改动与文件树",
+      "hud.tabOps": "执行动态",
+      "hud.tabTimeline": "文件改动",
       "hud.tabTree": "文件树",
+      "hud.noOps": "暂无本地操作记录。Gemini 调用本地工具后会自动按任务归组显示。",
+      "hud.opsDetail": "执行详情",
+      "hud.opsCountBadge": "{count} 次操作",
+      "hud.opsFailed": "含异常",
       "hud.tlSubtitle": "按任务聚合进度与改动，支持一键回滚",
       "hud.noTimeline": "暂无任务或改动记录。执行任务或修改文件后会自动生成聚合卡片。",
       "hud.tlRefreshed": "任务与时光机已刷新（共 {count} 条）",
@@ -114,9 +119,14 @@
       "hud.followMinTitle": "Minimize HUD automatically when Gemini minimizes, and restore together",
       "hud.followMinOn": "Minimize sync enabled",
       "hud.followMinOff": "Minimize sync disabled",
-      "hud.refreshAllTitle": "Refresh timeline, file tree, and context stats",
-      "hud.tabTimeline": "Tasks & Timeline",
+      "hud.refreshAllTitle": "Refresh operations, file changes, and tree",
+      "hud.tabOps": "Activity",
+      "hud.tabTimeline": "Changes",
       "hud.tabTree": "Files",
+      "hud.noOps": "No local tool operations yet. Calls are grouped by task automatically.",
+      "hud.opsDetail": "Operation Details",
+      "hud.opsCountBadge": "{count} ops",
+      "hud.opsFailed": "Has errors",
       "hud.tlSubtitle": "Task-grouped progress & atomic rollback",
       "hud.noTimeline": "No tasks or edits yet. Tasks and grouped file edits appear here automatically.",
       "hud.tlRefreshed": "Timeline refreshed ({count} items)",
@@ -198,8 +208,12 @@
     lastApprovals: [],
     activeCalls: [],
     recentActivity: [],
-    liveExpanded: true,
+    opsGroups: [],
+    expandedOpsIds: new Set(),
+    collapsedActiveOpsIds: new Set(),
   };
+
+  const OPS_IDLE_GAP_MS = 10 * 60 * 1000; // 10 min chain-idle gap between adjacent steps
 
   const ACTION_ZH = {
     file_access_scope: "查看项目范围",
@@ -235,54 +249,208 @@
   function formatActionLabel(act) {
     const key = String(act || "").trim();
     if (state.lang === "en") return key || "tool";
-    return ACTION_ZH[key] ? `${ACTION_ZH[key]} (${key})` : (key || "操作");
+    return ACTION_ZH[key] ? `${ACTION_ZH[key]}` : (key || "本地操作");
   }
 
-  function renderLiveActivity() {
-    const box = document.getElementById("hud-live-box");
-    if (!box) return;
-    const active = state.activeCalls || [];
-    const recent = (state.recentActivity || []).slice(0, 6);
-    if (!active.length && !recent.length) {
-      box.classList.add("hidden");
+  function parseTsMs(iso) {
+    const t = Date.parse(iso || "");
+    return Number.isFinite(t) ? t : 0;
+  }
+
+  function deriveOpsTitle(steps) {
+    const actions = steps.map((s) => String(s.action || ""));
+    const uniqLabels = [];
+    for (const a of actions) {
+      const lbl = formatActionLabel(a);
+      if (lbl && !uniqLabels.includes(lbl)) uniqLabels.push(lbl);
+    }
+    if (!uniqLabels.length) return state.lang === "en" ? "Local Task" : "本地操作任务";
+    if (uniqLabels.length === 1) return uniqLabels[0];
+    return `${uniqLabels[0]} · ${uniqLabels[1]}${uniqLabels.length > 2 ? (state.lang === "en" ? ` +${uniqLabels.length - 2}` : ` 等 ${uniqLabels.length} 项`) : ""}`;
+  }
+
+  function buildOpsGroups(activeCalls, recentActivity) {
+    // Normalize active calls + completed activity into unified chronological groups
+    // Chain-idle rule: adjacent steps within 10 min on same project+connection stay in the same card regardless of total duration.
+    const completed = (recentActivity || []).map((a) => ({
+      id: String(a.id || ""),
+      action: String(a.action || a.type || ""),
+      projectId: String(a.projectId || ""),
+      connectionId: String(a.connectionId || ""),
+      source: String(a.source || ""),
+      status: String(a.status || a.decision || "ok"),
+      createdAt: String(a.createdAt || ""),
+      ts: parseTsMs(a.createdAt),
+      summary: String(a.summary || ""),
+      log: String(a.log || ""),
+      running: false,
+      stoppable: false,
+    }));
+    const running = (activeCalls || []).map((c) => ({
+      id: `live_${c.id}`,
+      callId: String(c.id || ""),
+      action: String(c.action || ""),
+      projectId: String(c.projectId || ""),
+      connectionId: String(c.connectionId || ""),
+      source: String(c.source || ""),
+      status: "running",
+      createdAt: String(c.startedAt || new Date().toISOString()),
+      ts: parseTsMs(c.startedAt) || Date.now(),
+      summary: String(c.summary || ""),
+      log: "",
+      running: true,
+      stoppable: Boolean(c.stoppable),
+    }));
+
+    // Merge newest-first
+    const all = [...running, ...completed].sort((a, b) => b.ts - a.ts);
+    const groups = [];
+    for (const item of all) {
+      const prev = groups.length ? groups[groups.length - 1] : null;
+      const sameScope =
+        prev &&
+        prev.projectId === item.projectId &&
+        (!prev.connectionId || !item.connectionId || prev.connectionId === item.connectionId);
+      const withinChainGap =
+        prev &&
+        (prev.isActive || Math.abs(prev.oldestTs - item.ts) <= OPS_IDLE_GAP_MS);
+      if (sameScope && withinChainGap) {
+        prev.steps.push(item);
+        prev.oldestTs = Math.min(prev.oldestTs, item.ts);
+        prev.newestTs = Math.max(prev.newestTs, item.ts);
+        if (item.running) prev.isActive = true;
+      } else {
+        groups.push({
+          id: `ops_${item.id || item.ts}`,
+          projectId: item.projectId,
+          connectionId: item.connectionId,
+          isActive: item.running,
+          oldestTs: item.ts,
+          newestTs: item.ts,
+          updatedAt: item.createdAt,
+          steps: [item],
+        });
+      }
+    }
+
+    for (const g of groups) {
+      // Order steps chronologically (oldest -> newest) inside each card
+      g.steps.sort((a, b) => a.ts - b.ts);
+      g.updatedAt = g.steps[g.steps.length - 1]?.createdAt || g.updatedAt;
+      g.title = deriveOpsTitle(g.steps);
+      g.hasError = g.steps.some((s) => /err|fail|deny|denied|cancel/i.test(s.status));
+      g.stoppableCall = g.steps.find((s) => s.running && s.stoppable) || null;
+    }
+    return groups;
+  }
+
+  function renderOpsGroups() {
+    const groups = buildOpsGroups(state.activeCalls, state.recentActivity);
+    state.opsGroups = groups;
+
+    const badge = document.getElementById("hud-ops-count");
+    if (badge) {
+      badge.textContent = String(groups.length);
+      badge.classList.toggle("hidden", groups.length === 0);
+    }
+
+    const list = document.getElementById("hud-ops-list");
+    if (!list) return;
+    if (!groups.length) {
+      list.innerHTML = `<div class="empty-state">${esc(t("hud.noOps"))}</div>`;
       return;
     }
-    box.classList.remove("hidden");
-    const isRunning = active.length > 0;
-    const headTitle = isRunning
-      ? (state.lang === "en" ? `Running (${active.length})` : `实时执行中 (${active.length})`)
-      : (state.lang === "en" ? `Recent Operations (${recent.length})` : `最近本地操作 (${recent.length})`);
-    const bodyRows = [
-      ...active.map(
-        (c) => `
-        <div class="hud-live-item">
-          <span class="hud-live-dot running"></span>
-          <span class="hud-live-action" title="${esc(c.action || "")}">${esc(formatActionLabel(c.action))}</span>
-          ${c.stoppable ? `<button type="button" class="btn btn-danger-soft btn-xs" data-hud-stop-call="${esc(c.id)}">${state.lang === "en" ? "Stop" : "停止"}</button>` : `<span class="hud-live-time">${state.lang === "en" ? "running" : "执行中"}</span>`}
-        </div>`
-      ),
-      ...recent.map((a) => {
-        const ts = formatLocalTime(a.createdAt || "").slice(5);
-        const st = String(a.status || a.decision || "");
+
+    list.innerHTML = groups
+      .map((g) => {
+        const active = Boolean(g.isActive);
+        const expanded = active
+          ? !state.collapsedActiveOpsIds.has(g.id)
+          : state.expandedOpsIds.has(g.id);
+        const statusPill = active
+          ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
+          : g.hasError
+            ? `<span class="pill warn">${esc(t("hud.opsFailed"))}</span>`
+            : `<span class="pill ok">${esc(t("hud.statusDone"))}</span>`;
+        const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: g.steps.length }))}</span>`;
+        const projPill = g.projectId ? `<span class="pill">${esc(g.projectId)}</span>` : "";
+
+        const expandedBody = expanded
+          ? `<div class="tl-active-steps">${g.steps
+              .map((st, idx) => {
+                const icon = st.running ? "🔄" : /err|fail|deny|denied|cancel/i.test(st.status) ? "⚠️" : "✅";
+                const brief = st.summary ? ` · ${st.summary.slice(0, 60)}` : "";
+                return `
+                <div class="ops-step-row" title="${esc(st.summary || st.action)}">
+                  <span class="ops-step-idx">${idx + 1}.</span>
+                  <span>${icon}</span>
+                  <span class="ops-step-name">${esc(formatActionLabel(st.action))}${esc(brief)}</span>
+                  <span class="ops-step-time">${esc(formatLocalTime(st.createdAt).slice(11, 16))}</span>
+                </div>`;
+              })
+              .join("")}</div>`
+          : "";
+
+        const collapsedPreview = !expanded && g.steps.length
+          ? `<div class="tl-card-files">${esc(
+              g.steps
+                .slice(-3)
+                .map((s) => formatActionLabel(s.action))
+                .join(" → ")
+            )}</div>`
+          : "";
+
         return `
-        <div class="hud-live-item">
-          <span class="hud-live-dot"></span>
-          <span class="hud-live-action" title="${esc(a.action || a.type || "")}">${esc(formatActionLabel(a.action || a.type))}</span>
-          ${st ? `<span class="badge badge-muted">${esc(st)}</span>` : ""}
-          <span class="hud-live-time">${esc(ts)}</span>
-        </div>`;
-      }),
-    ].join("");
-    box.innerHTML = `
-      <div class="hud-live-head" data-hud-live-toggle="1">
-        <span class="hud-live-head-left">
-          <span class="hud-live-dot ${isRunning ? "running" : ""}"></span>
-          <span>${esc(headTitle)}</span>
-        </span>
-        <span class="muted">${state.liveExpanded ? "▾" : "▸"}</span>
-      </div>
-      ${state.liveExpanded ? `<div class="hud-live-list">${bodyRows}</div>` : ""}
-    `;
+      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ops-toggle="${esc(g.id)}" data-ops-active="${active ? "1" : "0"}">
+        <div class="tl-card-head">
+          <span class="tl-card-chevron" aria-hidden="true">▸</span>
+          <div class="tl-card-title" title="${esc(g.title)}">${esc(g.title)}</div>
+          <span class="tl-card-time">${esc(formatLocalTime(g.updatedAt))}</span>
+        </div>
+        <div class="tl-card-badges">
+          ${statusPill}
+          ${countPill}
+          ${projPill}
+        </div>
+        ${expandedBody}
+        ${collapsedPreview}
+        <div class="tl-card-actions">
+          <button type="button" class="btn btn-secondary btn-xs" data-ops-detail="${esc(g.id)}">${esc(t("hud.taskDetail"))}</button>
+          ${g.stoppableCall ? `<button type="button" class="btn btn-danger-soft btn-xs" data-hud-stop-call="${esc(g.stoppableCall.callId)}">${state.lang === "en" ? "Stop" : "停止"}</button>` : ""}
+        </div>
+      </div>`;
+      })
+      .join("");
+  }
+
+  function openOpsDetail(groupId) {
+    const g = (state.opsGroups || []).find((x) => x.id === groupId);
+    if (!g) return;
+    const panel = document.getElementById("hud-ops-detail-panel");
+    const titleEl = document.getElementById("hud-ops-detail-title");
+    const bodyEl = document.getElementById("hud-ops-detail-body");
+    if (!panel || !titleEl || !bodyEl) return;
+    titleEl.textContent = g.title || t("hud.opsDetail");
+    bodyEl.innerHTML = g.steps
+      .map((st, idx) => {
+        const icon = st.running ? "🔄" : /err|fail|deny|denied|cancel/i.test(st.status) ? "⚠️" : "✅";
+        return `
+      <div class="ops-detail-step">
+        <div class="ops-detail-head">
+          <span>${idx + 1}. ${icon} ${esc(formatActionLabel(st.action))} <code>${esc(st.action)}</code></span>
+          <span class="pill ${st.running ? "warn" : "ok"}">${esc(st.status || "ok")}</span>
+        </div>
+        <div class="ops-detail-meta">
+          <span>${esc(formatLocalTime(st.createdAt))}</span>
+          ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
+          ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
+        </div>
+        ${st.summary ? `<div class="ops-detail-summary">${esc(st.summary)}</div>` : ""}
+        ${st.log ? `<div class="ops-detail-summary">${esc(st.log)}</div>` : ""}
+      </div>`;
+      })
+      .join("");
+    panel.classList.remove("hidden");
   }
 
   function t(key, vars = {}) {
@@ -924,6 +1092,13 @@
       toast(t("hud.treeRefreshed", { count: state.fileIndex.size }));
     });
 
+    const opsDetailClose = document.getElementById("btn-ops-detail-close");
+    if (opsDetailClose) {
+      opsDetailClose.addEventListener("click", () => {
+        document.getElementById("hud-ops-detail-panel")?.classList.add("hidden");
+      });
+    }
+
     const refreshAllBtn = document.getElementById("btn-hud-refresh");
     if (refreshAllBtn) {
       refreshAllBtn.addEventListener("click", async () => {
@@ -1043,10 +1218,25 @@
         return;
       }
 
-      const liveToggle = e.target.closest("[data-hud-live-toggle]");
-      if (liveToggle) {
-        state.liveExpanded = !state.liveExpanded;
-        renderLiveActivity();
+      const opsDetailBtn = e.target.closest("[data-ops-detail]");
+      if (opsDetailBtn) {
+        e.stopPropagation();
+        openOpsDetail(opsDetailBtn.dataset.opsDetail);
+        return;
+      }
+
+      const opsCardEl = e.target.closest("[data-ops-toggle]");
+      if (opsCardEl && !e.target.closest("button")) {
+        const gid = opsCardEl.dataset.opsToggle;
+        const isActive = opsCardEl.dataset.opsActive === "1";
+        if (isActive) {
+          if (state.collapsedActiveOpsIds.has(gid)) state.collapsedActiveOpsIds.delete(gid);
+          else state.collapsedActiveOpsIds.add(gid);
+        } else {
+          if (state.expandedOpsIds.has(gid)) state.expandedOpsIds.delete(gid);
+          else state.expandedOpsIds.add(gid);
+        }
+        renderOpsGroups();
         return;
       }
 
@@ -1152,7 +1342,7 @@
     if (actRes.ok && actRes.data) {
       state.recentActivity = actRes.data.items || [];
     }
-    renderLiveActivity();
+    renderOpsGroups();
     if (appRes.ok && appRes.data) {
       renderApprovals(appRes.data.items || []);
     } else if (res.ok && res.data) {

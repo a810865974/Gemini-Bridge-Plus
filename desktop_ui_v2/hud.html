@@ -35,13 +35,29 @@
     <section class="hud-approvals hidden" id="hud-approvals"></section>
 
     <nav class="hud-tabs">
-      <button type="button" class="hud-tab active" data-hud-tab="timeline"><span data-i18n="hud.tabTimeline">任务与时光机</span> <span class="badge badge-muted hidden" id="hud-tl-count">0</span></button>
+      <button type="button" class="hud-tab active" data-hud-tab="ops"><span data-i18n="hud.tabOps">执行动态</span> <span class="badge badge-muted hidden" id="hud-ops-count">0</span></button>
+      <button type="button" class="hud-tab" data-hud-tab="timeline"><span data-i18n="hud.tabTimeline">文件改动</span> <span class="badge badge-muted hidden" id="hud-tl-count">0</span></button>
       <button type="button" class="hud-tab" data-hud-tab="tree"><span data-i18n="hud.tabTree">文件树</span></button>
     </nav>
 
-    <!-- TAB 1 (LEFT / DEFAULT): UNIFIED TASKS & TIME MACHINE -->
-    <section class="hud-pane active" id="hud-pane-timeline">
-      <div class="hud-live-box hidden" id="hud-live-box"></div>
+    <!-- TAB 1 (DEFAULT): GROUPED LIVE & RECENT LOCAL OPERATIONS -->
+    <section class="hud-pane active" id="hud-pane-ops">
+      <div class="hud-tm-list" id="hud-ops-list">
+        <div class="empty-state" data-i18n="hud.noOps">暂无本地操作记录。Gemini 调用本地工具后会自动按任务归组显示。</div>
+      </div>
+      <div class="hud-diff-panel hidden" id="hud-ops-detail-panel">
+        <div class="hud-diff-head">
+          <strong id="hud-ops-detail-title" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-i18n="hud.opsDetail">执行详情</strong>
+          <div style="display:flex;gap:4px;flex-shrink:0;">
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-ops-detail-close">×</button>
+          </div>
+        </div>
+        <div class="hud-diff-body" id="hud-ops-detail-body"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: FILE CHANGES & ROLLBACK -->
+    <section class="hud-pane" id="hud-pane-timeline">
       <div class="hud-tm-list" id="hud-tl-list">
         <div class="empty-state" data-i18n="hud.noTimeline">暂无任务或改动记录。执行任务或修改文件后会自动生成聚合卡片。</div>
       </div>
