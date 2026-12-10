@@ -560,6 +560,7 @@ class Win32DockFollower:
         self._follow_minimize = threading.Event()
         self._follow_minimize.set()  # Default ON
         self._minimized_by_target: bool = False
+        self._minimized_by_target_ts: float = 0.0
         self._target_in_movesize: bool = False
         self._target_movesize_end_ts: float = 0.0
         self._stop = threading.Event()
@@ -798,9 +799,15 @@ class Win32DockFollower:
                         threading.Thread(target=follower.arrange_3_to_1, daemon=True).start()
                         return 0
                     if cmd == SC_RESTORE:
-                        threading.Thread(target=follower.restore_target_if_minimized, daemon=True).start()
+                        if follower._minimized_by_target and (time.perf_counter() - follower._minimized_by_target_ts) > 0.5:
+                            threading.Thread(target=follower.restore_target_if_minimized, daemon=True).start()
                 elif msg == WM_ACTIVATE:
-                    if (int(wparam) & 0xFFFF) != 0 and follower._minimized_by_target:
+                    # Guard against OS focus handoff to HUD right as Gemini minimizes.
+                    if (
+                        (int(wparam) & 0xFFFF) != 0
+                        and follower._minimized_by_target
+                        and (time.perf_counter() - follower._minimized_by_target_ts) > 0.5
+                    ):
                         threading.Thread(target=follower.restore_target_if_minimized, daemon=True).start()
                 elif msg == WM_NCDESTROY:
                     comctl32.RemoveWindowSubclass(hwnd, cb_ref, uid)
@@ -1049,7 +1056,8 @@ class Win32DockFollower:
         if target.get("minimized") or user32.IsIconic(wintypes.HWND(th)):
             if self._follow_minimize.is_set() and not user32.IsIconic(wintypes.HWND(hud_hwnd)):
                 self._minimized_by_target = True
-                user32.ShowWindow(wintypes.HWND(hud_hwnd), 6)  # SW_MINIMIZE
+                self._minimized_by_target_ts = time.perf_counter()
+                user32.ShowWindow(wintypes.HWND(hud_hwnd), 7)  # SW_SHOWMINNOACTIVE
             return True
         ok = self._align_to_target_hwnd(th, force=True)
         if ok:
@@ -1079,6 +1087,7 @@ class Win32DockFollower:
         SWP_ASYNCWINDOWPOS = 0x4000
         SW_SHOWNOACTIVATE = 4
         SW_MINIMIZE = 6
+        SW_SHOWMINNOACTIVE = 7
         SW_RESTORE = 9
         WM_TIMER = 0x0113
 
@@ -1139,7 +1148,8 @@ class Win32DockFollower:
                         and not user32.IsIconic(wintypes.HWND(hud_hwnd))
                     ):
                         self._minimized_by_target = True
-                        user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_MINIMIZE)
+                        self._minimized_by_target_ts = time.perf_counter()
+                        user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_SHOWMINNOACTIVE)
             elif event == EVENT_SYSTEM_MINIMIZEEND:
                 if ih == target_hwnd:
                     _restore_if_minimized_by_target()
@@ -1206,7 +1216,8 @@ class Win32DockFollower:
             if found.get("minimized") or user32.IsIconic(wintypes.HWND(target_hwnd)):
                 if self._follow_minimize.is_set() and hud_hwnd and not user32.IsIconic(wintypes.HWND(hud_hwnd)):
                     self._minimized_by_target = True
-                    user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_MINIMIZE)
+                    self._minimized_by_target_ts = time.perf_counter()
+                    user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_SHOWMINNOACTIVE)
             else:
                 self._align_to_target_hwnd(target_hwnd, force=True)
                 if hud_hwnd:
