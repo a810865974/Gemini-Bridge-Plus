@@ -41,6 +41,16 @@
 
 .hud-dock-row {
   flex-wrap: nowrap;
+  gap: 5px;
+}
+
+.hud-pill-btn {
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .hud-width-toggle {
@@ -88,12 +98,11 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-align: right;
 }
 
 .hud-handoff-btn {
   flex-shrink: 0;
-  font-size: 11px;
-  padding: 2px 8px;
 }
 
 .hud-min-opt {
@@ -122,7 +131,8 @@
   text-align: right;
 }
 
-#btn-hud-dock.dock-on {
+#btn-hud-dock.dock-on,
+#btn-hud-follow-min.dock-on {
   background: rgba(27, 127, 75, 0.14);
   color: var(--ok-text, #1b7f4b);
   border-color: rgba(27, 127, 75, 0.45);

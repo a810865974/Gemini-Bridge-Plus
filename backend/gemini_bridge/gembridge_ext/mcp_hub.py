@@ -600,7 +600,7 @@ class McpHub:
                 )
                 if is_direct
                 else "",
-                "description": str(t.get("description", ""))[:200],
+                "description": str(t.get("description", ""))[:2000],
                 "read_only": _is_bridged_tool_readonly(entry, t),
             }
             for t in cached_tools

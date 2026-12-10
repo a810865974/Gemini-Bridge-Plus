@@ -11,8 +11,8 @@
       "hud.narrow": "窄",
       "hud.wide": "宽",
       "hud.dockTitle": "开启后自动吸附到 Gemini.exe 或 Gemini 浏览器右侧",
-      "hud.dockOn": "磁吸伴随：开",
-      "hud.dockOff": "磁吸伴随：关",
+      "hud.dockOn": "磁吸：开",
+      "hud.dockOff": "磁吸：关",
       "hud.dockIdle": "未开启磁吸",
       "hud.dockWaiting": "等待 Gemini 窗口...",
       "hud.dockAttached": "已吸附 {proc}",
@@ -21,9 +21,12 @@
       "hud.layout31Ok": "已完成 3:1 排版（{proc} 左 75% · 侧窗右 25%）",
       "hud.layout31Fail": "3:1 排版失败",
       "hud.followMin": "随主窗最小化",
+      "hud.followMinOnBtn": "随主窗最小化：开",
+      "hud.followMinOffBtn": "随主窗最小化：关",
       "hud.followMinTitle": "开启磁吸后，主窗口最小化时自动最小化侧窗，恢复时自动跟随恢复",
       "hud.followMinOn": "已开启随主窗最小化",
       "hud.followMinOff": "已关闭随主窗最小化",
+      "hud.refreshAllTitle": "刷新任务时间线、文件树与上下文状态",
       "hud.tabTimeline": "任务与时光机",
       "hud.tabTree": "文件树",
       "hud.tlSubtitle": "按任务聚合进度与改动，支持一键回滚",
@@ -106,9 +109,12 @@
       "hud.layout31Ok": "3:1 split applied ({proc} 75% left · HUD 25% right)",
       "hud.layout31Fail": "3:1 split failed",
       "hud.followMin": "Sync minimize with host",
+      "hud.followMinOnBtn": "Sync Min: ON",
+      "hud.followMinOffBtn": "Sync Min: OFF",
       "hud.followMinTitle": "Minimize HUD automatically when Gemini minimizes, and restore together",
       "hud.followMinOn": "Minimize sync enabled",
       "hud.followMinOff": "Minimize sync disabled",
+      "hud.refreshAllTitle": "Refresh timeline, file tree, and context stats",
       "hud.tabTimeline": "Tasks & Timeline",
       "hud.tabTree": "Files",
       "hud.tlSubtitle": "Task-grouped progress & atomic rollback",
@@ -744,21 +750,24 @@
     const st = await bridge.hud_dock_status();
     state.dockEnabled = Boolean(st && st.enabled);
     const btn = document.getElementById("btn-hud-dock");
-    const hint = document.getElementById("hud-target-hint");
-    btn.classList.toggle("dock-on", state.dockEnabled);
-    btn.textContent = state.dockEnabled ? t("hud.dockOn") : t("hud.dockOff");
-    if (!state.dockEnabled) {
-      hint.textContent = t("hud.dockIdle");
-    } else if (st.target) {
-      hint.textContent = t("hud.dockAttached", { proc: st.target.process });
-      hint.title = st.target.title || "";
-    } else {
-      hint.textContent = t("hud.dockWaiting");
+    if (btn) {
+      btn.classList.toggle("dock-on", state.dockEnabled);
+      btn.textContent = state.dockEnabled ? t("hud.dockOn") : t("hud.dockOff");
+      if (!state.dockEnabled) {
+        btn.title = t("hud.dockIdle");
+      } else if (st.target) {
+        btn.title = `${t("hud.dockAttached", { proc: st.target.process })}${st.target.title ? ` · ${st.target.title}` : ""}`;
+      } else {
+        btn.title = t("hud.dockWaiting");
+      }
     }
-    const minChk = document.getElementById("chk-follow-min");
-    if (minChk && typeof st?.followMinimize === "boolean") {
+    const minBtn = document.getElementById("btn-hud-follow-min");
+    if (typeof st?.followMinimize === "boolean") {
       state.followMinimize = st.followMinimize;
-      minChk.checked = state.followMinimize;
+    }
+    if (minBtn) {
+      minBtn.classList.toggle("dock-on", state.followMinimize);
+      minBtn.textContent = state.followMinimize ? t("hud.followMinOnBtn") : t("hud.followMinOffBtn");
     }
   }
 
@@ -828,10 +837,13 @@
       toast(t("hud.treeRefreshed", { count: state.fileIndex.size }));
     });
 
-    document.getElementById("btn-tl-refresh").addEventListener("click", async () => {
-      await loadTimeline();
-      toast(t("hud.tlRefreshed", { count: state.timeline.length }));
-    });
+    const refreshAllBtn = document.getElementById("btn-hud-refresh");
+    if (refreshAllBtn) {
+      refreshAllBtn.addEventListener("click", async () => {
+        await Promise.all([loadTimeline(), loadContextStats(), loadTree()]);
+        toast(t("hud.tlRefreshed", { count: state.timeline.length }));
+      });
+    }
 
     document.getElementById("btn-copy-ctx").addEventListener("click", async () => {
       const paths = Array.from(state.selectedPaths);
@@ -859,15 +871,19 @@
       await syncDockStatus();
     });
 
-    document.getElementById("chk-follow-min").addEventListener("change", async (e) => {
-      const next = Boolean(e.target.checked);
-      state.followMinimize = next;
-      const bridge = api();
-      if (bridge && bridge.hud_set_follow_minimize) {
-        await bridge.hud_set_follow_minimize(next);
-      }
-      toast(next ? t("hud.followMinOn") : t("hud.followMinOff"));
-    });
+    const minBtn = document.getElementById("btn-hud-follow-min");
+    if (minBtn) {
+      minBtn.addEventListener("click", async () => {
+        const next = !state.followMinimize;
+        state.followMinimize = next;
+        const bridge = api();
+        if (bridge && bridge.hud_set_follow_minimize) {
+          await bridge.hud_set_follow_minimize(next);
+        }
+        await syncDockStatus();
+        toast(next ? t("hud.followMinOn") : t("hud.followMinOff"));
+      });
+    }
 
     const btn31 = document.getElementById("btn-hud-31");
     if (btn31) {

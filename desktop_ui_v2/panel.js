@@ -401,6 +401,7 @@ const state = {
   desktopNotify: true,
   armedApprovalIds: new Set(),
   expandedHubServers: new Set(),
+  expandedToolDetails: new Set(),
   selectedProjectId: null,
   selectedConnId: null,
   prefsLoaded: false,
@@ -874,21 +875,73 @@ const PRESET_ZH_I18N = {
   },
   playwright: {
     title: "Playwright 浏览器自动化 (playwright)",
-    desc: "基于无障碍树快照的无头/有头浏览器自动化与端到端页面交互测试（@playwright/mcp）。",
+    desc: "基于无障碍树快照的无头/有头浏览器自动化与端到端页面交互测试。",
   },
   context7: {
     title: "Context7 最新官方文档 (context7)",
-    desc: "实时检索主流开源库与框架的最新版本官方文档与代码示例，避免写代码时 API 过时（@upstash/context7-mcp）。",
+    desc: "实时检索主流开源库与框架的最新版本官方文档与代码示例，避免写代码时 API 过时。",
   },
   memory: {
     title: "本地知识图谱记忆 (memory)",
-    desc: "跨会话持久化本地知识图谱，记录项目实体、依赖关系与历史观察（@modelcontextprotocol/server-memory）。",
+    desc: "跨会话持久化本地知识图谱，记录项目实体、依赖关系与历史观察。",
   },
   "sequential-thinking": {
     title: "结构化分步推理 (sequential-thinking)",
-    desc: "支持复杂问题的多步骤拆解、假设修正与反思推理（@modelcontextprotocol/server-sequential-thinking）。",
+    desc: "支持复杂问题的多步骤拆解、假设修正与反思推理。",
   },
 };
+
+const TOOL_ZH_I18N = {
+  // memory
+  create_entities: "新建知识图谱实体（如项目、模块、服务或人物）",
+  create_relations: "建立实体之间的有向关联关系（如依赖、归属）",
+  add_observations: "为已有实体追加新的观察记录、结论或配置细节",
+  delete_entities: "删除指定实体及其关联的全部关系与记录",
+  delete_observations: "删除指定实体下的特定几条观察记录",
+  delete_relations: "删除实体之间指定的关系连线",
+  read_graph: "读取整张本地知识图谱的全部实体与关系",
+  search_nodes: "按关键词检索知识图谱中的节点、类型与记录",
+  open_nodes: "按精确名称打开并查看指定节点的详细信息",
+  // sequential-thinking
+  sequentialthinking: "执行动态多步拆解、假设验证与自我修正的深度推理",
+  // context7
+  "resolve-library-id": "将开源库或框架名称解析为 Context7 官方文档 ID",
+  "get-library-docs": "按库 ID 拉取指定主题的最新官方文档与代码示例",
+  "query-docs": "在 Context7 文档库中检索最新 API 说明与用法示例",
+  // playwright
+  browser_navigate: "打开并导航到指定网页 URL",
+  browser_snapshot: "获取当前页面的无障碍树结构快照（供精准定位元素）",
+  browser_click: "点击页面上的指定元素",
+  browser_type: "在输入框中键入文本内容",
+  browser_take_screenshot: "截取当前页面或指定元素的屏幕截图",
+  browser_console_messages: "读取页面控制台的日志与报错信息",
+  browser_network_requests: "查看页面发出的网络请求与响应状态",
+  browser_close: "关闭当前浏览器页面",
+  // chrome-devtools
+  list_pages: "列出当前 Chrome 中已打开的全部标签页",
+  select_page: "切换到指定编号的 Chrome 标签页",
+  navigate_page: "在当前 Chrome 标签页中打开指定网址",
+  take_snapshot: "抓取当前页面的 DOM / 无障碍快照",
+  take_screenshot: "对当前 Chrome 页面进行截图",
+  list_console_messages: "读取当前标签页的 Console 日志与报错",
+  list_network_requests: "查看当前标签页的网络请求列表",
+  evaluate_script: "在当前页面上下文中执行一段 JavaScript",
+};
+
+function renderPermCapsule(pl) {
+  const key = String(pl.permissionKey || "").toLowerCase();
+  const lbl = String(pl.permissionLabel || "");
+  if (key === "read" || (lbl.includes("读取") && !lbl.includes("写入"))) {
+    return `<span class="pill pill-perm-read">读取</span>`;
+  }
+  if (key === "write" || key === "command" || lbl.includes("写入") || lbl.includes("命令")) {
+    return `<span class="pill pill-perm-write">写入 / 命令</span>`;
+  }
+  if (key === "delete" || key === "push" || lbl.includes("删除")) {
+    return `<span class="pill pill-perm-danger">${esc(pl.permissionLabel || pl.permissionKey)}</span>`;
+  }
+  return `<span class="pill pill-muted">${esc(pl.permissionLabel || pl.permissionKey)}</span>`;
+}
 
 function getDisabledBuiltinSet() {
   const arr = (state.hub && state.hub.disabled_builtin_plugins) || [];
@@ -925,16 +978,13 @@ function renderBuiltinPlugins() {
   el.innerHTML = corePlugins
     .map((pl) => {
       const isOn = !disabledSet.has(pl.id);
-      const permInfo = pl.builtinCore
-        ? esc(pl.permissionLabel || pl.permissionKey)
-        : `${esc(t("plugins.permKey"))}<code>${esc(pl.permissionKey)}</code>`;
       return `
     <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
       <div class="row-main">
         <div class="row-title">
           <span>${esc(pl.name)}</span>
           <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
-          <span class="pill pill-muted">${permInfo}</span>
+          ${renderPermCapsule(pl)}
         </div>
         <div class="row-desc">${esc(pl.description || pl.permissionKey)}</div>
       </div>
@@ -1010,14 +1060,31 @@ function renderHub() {
               ${
                 tools.length
                   ? tools
-                      .map(
-                        (tool) => `
-                  <div class="hub-tool-item">
-                    <span class="hub-tool-name">${esc(tool.name)}</span>
-                    <span class="pill ${tool.read_only ? "ok" : "pill-muted"}">${tool.read_only ? "只读" : "读写"}</span>
-                    <span class="hub-tool-desc">${esc(tool.description || "无说明")}</span>
-                  </div>`
-                      )
+                      .map((tool) => {
+                        const detailKey = `${s.name}::${tool.name}`;
+                        const detailOpen = state.expandedToolDetails.has(detailKey);
+                        const zhDesc = state.lang === "en" ? "" : (TOOL_ZH_I18N[tool.name] || "");
+                        const shortDesc = zhDesc || tool.description || "无说明";
+                        const hasFull = Boolean(tool.description && tool.description.trim());
+                        return `
+                  <div class="hub-tool-row">
+                    <div class="hub-tool-head">
+                      <span class="hub-tool-name">${esc(tool.name)}</span>
+                      <span class="pill hub-tool-badge ${tool.read_only ? "pill-perm-read" : "pill-perm-write"}">${tool.read_only ? "只读" : "读写"}</span>
+                      <span class="hub-tool-desc" title="${esc(shortDesc)}">${esc(shortDesc)}</span>
+                      ${
+                        hasFull
+                          ? `<button type="button" class="hub-tool-detail-btn" data-hub-tool-detail="${esc(detailKey)}">${detailOpen ? "收起" : "详情"}</button>`
+                          : ""
+                      }
+                    </div>
+                    ${
+                      detailOpen && hasFull
+                        ? `<div class="hub-tool-detail-box">${esc(tool.description)}</div>`
+                        : ""
+                    }
+                  </div>`;
+                      })
                       .join("")
                   : `<div class="small muted">尚未探测到子工具，点击右侧「探测工具」即可拉取完整清单。</div>`
               }
@@ -1025,7 +1092,7 @@ function renderHub() {
           : "";
         return `
       <div class="hub-server-card">
-        <div class="row-item">
+        <div class="row-item plugin-row">
           <div class="row-main">
             <div class="row-title">
               <span>${esc(title)}</span>
@@ -1677,6 +1744,18 @@ function bindEvents() {
       const res = await dispatch("hub.toggle", { name: modeBtn.dataset.hubMode, mode: modeBtn.dataset.nextMode });
       if (!res.ok) return toast(res.error?.message || "切换模式失败", true);
       state.hub = res.data.status;
+      renderHub();
+      return;
+    }
+
+    const toolDetailBtn = e.target.closest("[data-hub-tool-detail]");
+    if (toolDetailBtn) {
+      const key = toolDetailBtn.dataset.hubToolDetail;
+      if (state.expandedToolDetails.has(key)) {
+        state.expandedToolDetails.delete(key);
+      } else {
+        state.expandedToolDetails.add(key);
+      }
       renderHub();
       return;
     }
