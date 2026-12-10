@@ -90,6 +90,7 @@ def _grep_with_rg(base: Path, query: str, *, regex: bool, max_matches: int) -> l
         cmd.append("-F")
     cmd.extend(["-i", query, str(base)])
     try:
+        extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -97,6 +98,7 @@ def _grep_with_rg(base: Path, query: str, *, regex: bool, max_matches: int) -> l
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            **extra,
         )
     except Exception:
         return None
@@ -364,6 +366,7 @@ def project_pipeline_impl(
                     encoding="utf-8",
                     errors="replace",
                     timeout=timeout_s,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             else:
                 proc = subprocess.run(

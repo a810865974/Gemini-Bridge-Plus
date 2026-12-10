@@ -196,7 +196,94 @@
     followMinimize: true,
     wideMode: false,
     lastApprovals: [],
+    activeCalls: [],
+    recentActivity: [],
+    liveExpanded: true,
   };
+
+  const ACTION_ZH = {
+    file_access_scope: "查看项目范围",
+    list_directory: "列出项目目录",
+    search_files: "搜索项目文件",
+    read_file: "读取本地文件",
+    read_lines: "按行读取代码",
+    read_project_files: "批量读取代码",
+    apply_patch: "精准修改文件",
+    patch_project_files: "批量修改文件",
+    write_file: "写入本地文件",
+    write_project_files: "批量写入文件",
+    delete_file: "删除文件到回收站",
+    move_file: "移动/重命名文件",
+    git_read: "查看 Git 状态",
+    git_exec: "执行 Git 操作",
+    run_command: "运行本地命令",
+    run_task: "运行项目任务",
+    project_inspect: "复合项目探针",
+    project_pipeline: "原子编辑流水线",
+    parse_doc: "解析本地文档",
+    web_audit: "本地前端自检",
+    mcp_hub_search: "检索本地 MCP",
+    mcp_hub_call: "调用本地 MCP",
+    workspace_memory_read: "读取工作区记忆",
+    workspace_memory_update: "更新工作区记忆",
+    ctl_todo: "更新任务清单",
+    ctl_report: "上报任务进度",
+    checkpoints_list: "查看时光机快照",
+    checkpoints_restore: "回滚时光机快照",
+  };
+
+  function formatActionLabel(act) {
+    const key = String(act || "").trim();
+    if (state.lang === "en") return key || "tool";
+    return ACTION_ZH[key] ? `${ACTION_ZH[key]} (${key})` : (key || "操作");
+  }
+
+  function renderLiveActivity() {
+    const box = document.getElementById("hud-live-box");
+    if (!box) return;
+    const active = state.activeCalls || [];
+    const recent = (state.recentActivity || []).slice(0, 6);
+    if (!active.length && !recent.length) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    const isRunning = active.length > 0;
+    const headTitle = isRunning
+      ? (state.lang === "en" ? `Running (${active.length})` : `实时执行中 (${active.length})`)
+      : (state.lang === "en" ? `Recent Operations (${recent.length})` : `最近本地操作 (${recent.length})`);
+    const bodyRows = [
+      ...active.map(
+        (c) => `
+        <div class="hud-live-item">
+          <span class="hud-live-dot running"></span>
+          <span class="hud-live-action" title="${esc(c.action || "")}">${esc(formatActionLabel(c.action))}</span>
+          ${c.stoppable ? `<button type="button" class="btn btn-danger-soft btn-xs" data-hud-stop-call="${esc(c.id)}">${state.lang === "en" ? "Stop" : "停止"}</button>` : `<span class="hud-live-time">${state.lang === "en" ? "running" : "执行中"}</span>`}
+        </div>`
+      ),
+      ...recent.map((a) => {
+        const ts = formatLocalTime(a.createdAt || "").slice(5);
+        const st = String(a.status || a.decision || "");
+        return `
+        <div class="hud-live-item">
+          <span class="hud-live-dot"></span>
+          <span class="hud-live-action" title="${esc(a.action || a.type || "")}">${esc(formatActionLabel(a.action || a.type))}</span>
+          ${st ? `<span class="badge badge-muted">${esc(st)}</span>` : ""}
+          <span class="hud-live-time">${esc(ts)}</span>
+        </div>`;
+      }),
+    ].join("");
+    box.innerHTML = `
+      <div class="hud-live-head" data-hud-live-toggle="1">
+        <span class="hud-live-head-left">
+          <span class="hud-live-dot ${isRunning ? "running" : ""}"></span>
+          <span>${esc(headTitle)}</span>
+        </span>
+        <span class="muted">${state.liveExpanded ? "▾" : "▸"}</span>
+      </div>
+      ${state.liveExpanded ? `<div class="hud-live-list">${bodyRows}</div>` : ""}
+    `;
+  }
 
   function t(key, vars = {}) {
     const dict = HUD_I18N[state.lang] || HUD_I18N["zh-CN"];
@@ -840,7 +927,7 @@
     const refreshAllBtn = document.getElementById("btn-hud-refresh");
     if (refreshAllBtn) {
       refreshAllBtn.addEventListener("click", async () => {
-        await Promise.all([loadTimeline(), loadContextStats(), loadTree()]);
+        await Promise.all([loadTimeline(), loadContextStats(), loadTree(), pollLoop()]);
         toast(t("hud.tlRefreshed", { count: state.timeline.length }));
       });
     }
@@ -956,6 +1043,22 @@
         return;
       }
 
+      const liveToggle = e.target.closest("[data-hud-live-toggle]");
+      if (liveToggle) {
+        state.liveExpanded = !state.liveExpanded;
+        renderLiveActivity();
+        return;
+      }
+
+      const stopCallBtn = e.target.closest("[data-hud-stop-call]");
+      if (stopCallBtn) {
+        e.stopPropagation();
+        const res = await dispatch("calls.stop", { id: stopCallBtn.dataset.hudStopCall });
+        toast(res.ok ? (state.lang === "en" ? "Stop signal sent" : "已发送停止信号") : (res.error?.message || "停止失败"), !res.ok);
+        await pollLoop();
+        return;
+      }
+
       const decBtn = e.target.closest("[data-hud-decide]");
       if (decBtn) {
         const res = await dispatch("approvals.decide", {
@@ -1037,11 +1140,19 @@
   }
 
   async function pollLoop() {
-    const [res, appRes, tlRes] = await Promise.all([
+    const [res, appRes, tlRes, actRes] = await Promise.all([
       dispatch("dashboard.get"),
       dispatch("approvals.list"),
       dispatch("timeline.get", { limit: 40 }),
+      dispatch("activity.list", { cursor: null }),
     ]);
+    if (res.ok && res.data) {
+      state.activeCalls = res.data.activeCalls || [];
+    }
+    if (actRes.ok && actRes.data) {
+      state.recentActivity = actRes.data.items || [];
+    }
+    renderLiveActivity();
     if (appRes.ok && appRes.data) {
       renderApprovals(appRes.data.items || []);
     } else if (res.ok && res.data) {
@@ -1067,7 +1178,7 @@
     await loadTimeline();
     await loadTree();
     await loadContextStats();
-    await syncDockStatus();
+    await pollLoop();
     setInterval(pollLoop, 3000);
   }
 
