@@ -129,6 +129,14 @@
     hideTip();
   });
 
+  document.addEventListener("click", (ev) => {
+    const cell = ev.target && ev.target.closest ? ev.target.closest(".sbs-line-text.sbs-long") : null;
+    if (!cell) return;
+    if (window.getSelection && String(window.getSelection()).trim()) return;
+    cell.classList.toggle("is-expanded");
+    hideTip();
+  });
+
   document.addEventListener("mousedown", hideTip, true);
   document.addEventListener("scroll", hideTip, true);
   document.addEventListener("keydown", hideTip, true);

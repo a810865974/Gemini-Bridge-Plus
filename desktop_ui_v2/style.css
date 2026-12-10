@@ -623,8 +623,10 @@ html, body {
   position: fixed;
   z-index: 9999;
   pointer-events: none;
-  max-width: min(320px, calc(100vw - 16px));
-  padding: 7px 11px;
+  max-width: min(520px, calc(100vw - 16px));
+  max-height: min(380px, calc(100vh - 20px));
+  overflow: hidden;
+  padding: 8px 12px;
   border-radius: 10px;
   background: var(--card-bg, #ffffff);
   color: var(--text, #1f2328);

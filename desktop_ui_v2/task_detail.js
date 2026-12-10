@@ -320,6 +320,16 @@
     let delBuf = [];
     let addBuf = [];
 
+    const renderCodeCell = (item, kind) => {
+      if (!item) return `<td class="sbs-code"></td>`;
+      const txt = String(item.text ?? "");
+      const isLong = txt.length > 90;
+      const cls = kind === "del" ? "sbs-del" : kind === "add" ? "sbs-add" : "";
+      const sign = kind === "del" ? `<span class="sbs-sign sbs-sign-del">-</span>` : kind === "add" ? `<span class="sbs-sign sbs-sign-add">+</span>` : `<span class="sbs-sign"></span>`;
+      const tipAttr = isLong ? ` title="${esc(txt)}"` : "";
+      return `<td class="sbs-code ${cls}"${tipAttr}><div class="sbs-line-inner">${sign}<span class="sbs-line-text${isLong ? " sbs-long" : ""}">${esc(txt)}</span></div></td>`;
+    };
+
     const flushBuf = () => {
       const maxLen = Math.max(delBuf.length, addBuf.length);
       for (let i = 0; i < maxLen; i++) {
@@ -327,10 +337,10 @@
         const r = addBuf[i];
         rows.push(
           `<tr>` +
-            `<td class="sbs-ln">${l ? l.ln : ""}</td>` +
-            `<td class="sbs-code ${l ? "sbs-del" : ""}">${l ? esc(l.text) : ""}</td>` +
-            `<td class="sbs-ln">${r ? r.ln : ""}</td>` +
-            `<td class="sbs-code ${r ? "sbs-add" : ""}">${r ? esc(r.text) : ""}</td>` +
+            `<td class="sbs-ln${l ? " sbs-ln-del" : ""}">${l ? l.ln : ""}</td>` +
+            renderCodeCell(l, "del") +
+            `<td class="sbs-ln${r ? " sbs-ln-add" : ""}">${r ? r.ln : ""}</td>` +
+            renderCodeCell(r, "add") +
           `</tr>`
         );
       }
@@ -354,10 +364,11 @@
         addBuf.push({ ln: rightNo++, text: line.slice(1) });
       } else if (line.startsWith(" ")) {
         flushBuf();
+        const ctx = { text: line.slice(1) };
         rows.push(
           `<tr>` +
-            `<td class="sbs-ln">${leftNo++}</td><td class="sbs-code">${esc(line.slice(1))}</td>` +
-            `<td class="sbs-ln">${rightNo++}</td><td class="sbs-code">${esc(line.slice(1))}</td>` +
+            `<td class="sbs-ln">${leftNo++}</td>${renderCodeCell(ctx, "ctx")}` +
+            `<td class="sbs-ln">${rightNo++}</td>${renderCodeCell(ctx, "ctx")}` +
           `</tr>`
         );
       }
