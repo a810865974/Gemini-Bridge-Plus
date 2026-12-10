@@ -534,6 +534,285 @@ function renderHudButton() {
   }
 }
 
+const ME_EFFORT_LABELS = {
+  auto: "自动分级",
+  low: "low（低）",
+  medium: "medium（中）",
+  high: "high（高）",
+  xhigh: "xhigh（超高）",
+  max: "max（极限）",
+  ultra: "ultra（终极）",
+};
+
+const GB_CHEVRON_SVG = `<svg class="gb-chevron-svg" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>`;
+
+let _meEnvText = "检测本机 CLI 中...";
+let _meFlashTimer = null;
+let _lastBuiltinSig = "";
+
+function _setRoundedTip(el, text) {
+  if (!el) return;
+  if (text) {
+    el.setAttribute("data-gb-tip", text);
+    el.removeAttribute("title");
+  } else {
+    el.removeAttribute("data-gb-tip");
+    el.removeAttribute("title");
+  }
+}
+
+function _meFlashStatus(msg) {
+  const el = document.getElementById("me-env-status");
+  if (!el) return;
+  if (_meFlashTimer) clearTimeout(_meFlashTimer);
+  el.textContent = msg;
+  el.classList.add("me-saved-flash");
+  _meFlashTimer = setTimeout(() => {
+    el.classList.remove("me-saved-flash");
+    el.textContent = _meEnvText;
+  }, 1600);
+}
+
+function _formatNewModelsTip(newModels) {
+  if (!Array.isArray(newModels) || !newModels.length) return "";
+  const lines = newModels.map((m) => `• [${m.engine || ""}] ${m.displayName || m.id}`);
+  return `发现 ${newModels.length} 个新模型（查看后 24 小时自动消失）：\n${lines.join("\n")}`;
+}
+
+function updateMeNewBadge() {
+  const badge = document.getElementById("me-new-model-badge");
+  if (!badge) return;
+  const list = (state.meModels && state.meModels.newModels) || [];
+  if (!list.length) {
+    badge.classList.add("hidden");
+    _setRoundedTip(badge, "");
+    return;
+  }
+  badge.classList.remove("hidden");
+  _setRoundedTip(badge, _formatNewModelsTip(list));
+}
+
+function updateMultiEngineSummaryPill() {
+  const pill = document.getElementById("me-summary-pill");
+  const cfg = state.meConfig || {};
+  const mode = document.getElementById("me-mode")?.value || cfg.mode || "auto";
+  const cEl = document.getElementById("me-codex-enabled");
+  const aEl = document.getElementById("me-agy-enabled");
+  const cOn = cEl ? Boolean(cEl.checked) : cfg.codexEnabled !== false;
+  const aOn = aEl ? Boolean(aEl.checked) : (cfg.agyEnabled !== undefined ? cfg.agyEnabled : cfg.allowAgyInAuto) !== false;
+  document.getElementById("me-row-codex")?.classList.toggle("me-row-disabled", !cOn);
+  document.getElementById("me-row-agy")?.classList.toggle("me-row-disabled", !aOn);
+  if (!pill) return;
+  if (mode === "off") {
+    pill.textContent = "关闭 · 仅显式调用";
+    pill.className = "pill";
+    return;
+  }
+  const active = [];
+  if (cOn) active.push("Codex");
+  if (aOn) active.push("AGY");
+  pill.textContent = active.length ? `自动 · ${active.join(" + ")}` : "自动 · 引擎均停用";
+  pill.className = active.length ? "pill ok" : "pill";
+}
+
+function syncCodexEffortOptions(preferred) {
+  const modelSel = document.getElementById("me-codex-model");
+  const effSel = document.getElementById("me-codex-effort");
+  if (!effSel) return;
+  const curModel = modelSel ? modelSel.value : "";
+  const curVal = preferred !== undefined ? preferred : effSel.value || "auto";
+  const models = (state.meModels && state.meModels.codexModels) || [];
+  const matched = models.find((m) => m.id === curModel);
+  const efforts = (matched && Array.isArray(matched.efforts) && matched.efforts.length)
+    ? matched.efforts
+    : ["low", "medium", "high", "xhigh"];
+  const opts = [`<option value="auto">${esc(ME_EFFORT_LABELS.auto)}</option>`];
+  for (const e of efforts) {
+    opts.push(`<option value="${esc(e)}">${esc(ME_EFFORT_LABELS[e] || e)}</option>`);
+  }
+  effSel.innerHTML = opts.join("");
+  effSel.value = efforts.includes(curVal) || curVal === "auto" ? curVal : "auto";
+}
+
+function syncAgyEffortOptions(preferred) {
+  const modelSel = document.getElementById("me-agy-model");
+  const effSel = document.getElementById("me-agy-effort");
+  if (!effSel) return;
+  const curModel = modelSel ? modelSel.value : "";
+  const curVal = preferred !== undefined ? preferred : effSel.value || "auto";
+  const models = (state.meModels && state.meModels.agyModels) || [];
+  const matched = models.find((m) => m.id === curModel);
+  const isOrch = Boolean(
+    (matched && matched.isOrchestrator) ||
+    curModel.toLowerCase().includes("orchestrator")
+  );
+  if (isOrch) {
+    effSel.innerHTML = `<option value="auto">由 Orchestrator 预设</option>`;
+    effSel.value = "auto";
+    effSel.disabled = true;
+    return;
+  }
+  effSel.disabled = false;
+  const efforts = (matched && Array.isArray(matched.efforts) && matched.efforts.length)
+    ? matched.efforts
+    : ["low", "medium", "high", "xhigh"];
+  const opts = [`<option value="auto">自动</option>`];
+  for (const e of efforts) {
+    opts.push(`<option value="${esc(e)}">${esc(ME_EFFORT_LABELS[e] || e)}</option>`);
+  }
+  effSel.innerHTML = opts.join("");
+  effSel.value = efforts.includes(curVal) || curVal === "auto" ? curVal : "auto";
+}
+
+function populateMultiEngineModelSelects() {
+  const cfg = state.meConfig || {};
+  const data = state.meModels || {};
+  const modeEl = document.getElementById("me-mode");
+  if (modeEl) modeEl.value = cfg.mode || "auto";
+  const cEn = document.getElementById("me-codex-enabled");
+  if (cEn) cEn.checked = cfg.codexEnabled !== false;
+  const aEn = document.getElementById("me-agy-enabled");
+  if (aEn) aEn.checked = (cfg.agyEnabled !== undefined ? cfg.agyEnabled : cfg.allowAgyInAuto) !== false;
+
+  const codexSel = document.getElementById("me-codex-model");
+  const agySel = document.getElementById("me-agy-model");
+
+  if (codexSel) {
+    const saved = cfg.codexModel || "";
+    const list = Array.isArray(data.codexModels) ? data.codexModels : [];
+    const opts = [`<option value="">跟随 CLI 默认</option>`];
+    const seen = new Set([""]);
+    for (const m of list) {
+      if (!m || !m.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      const tag = m.isDefault ? " (默认)" : "";
+      opts.push(`<option value="${esc(m.id)}">${esc(m.displayName || m.id)}${tag}</option>`);
+    }
+    if (saved && !seen.has(saved)) {
+      opts.push(`<option value="${esc(saved)}">${esc(saved)}</option>`);
+    }
+    codexSel.innerHTML = opts.join("");
+    codexSel.value = saved;
+  }
+
+  if (agySel) {
+    const saved = cfg.agyModel || "";
+    const list = Array.isArray(data.agyModels) ? data.agyModels : [];
+    const opts = [`<option value="">跟随 CLI 默认</option>`];
+    const seen = new Set([""]);
+    for (const m of list) {
+      if (!m || !m.id || seen.has(m.id)) continue;
+      seen.add(m.id);
+      opts.push(`<option value="${esc(m.id)}">${esc(m.displayName || m.id)}</option>`);
+    }
+    if (saved && !seen.has(saved)) {
+      opts.push(`<option value="${esc(saved)}">${esc(saved)}</option>`);
+    }
+    agySel.innerHTML = opts.join("");
+    agySel.value = saved;
+  }
+
+  syncCodexEffortOptions(cfg.codexEffortPolicy || "auto");
+  syncAgyEffortOptions(cfg.agyEffortPolicy || "auto");
+  updateMultiEngineSummaryPill();
+  updateMeNewBadge();
+  const envEl = document.getElementById("me-env-status");
+  if (envEl && !envEl.classList.contains("me-saved-flash")) {
+    envEl.textContent = _meEnvText;
+  }
+}
+
+async function loadMultiEngineModels(force = false) {
+  const btn = document.getElementById("btn-me-refresh-models");
+  if (btn) btn.disabled = true;
+  const envEl = document.getElementById("me-env-status");
+  if (envEl && force) envEl.textContent = "拉取模型列表中...";
+  try {
+    const res = await dispatch("multi_engine.models.list", { force });
+    if (!res.ok || !res.data) {
+      if (force) toast(res.error?.message || "拉取模型列表失败", true);
+      return;
+    }
+    state.meModels = res.data;
+    state.meModelsLoaded = true;
+    populateMultiEngineModelSelects();
+    if (state.meExpanded && Array.isArray(res.data.newModels) && res.data.newModels.length) {
+      dispatch("multi_engine.models.seen");
+    }
+    if (force) {
+      const cCnt = (res.data.codexModels || []).length;
+      const aCnt = (res.data.agyModels || []).length;
+      _meFlashStatus(`已同步 Codex(${cCnt}) · AGY(${aCnt})`);
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+    if (envEl && !envEl.classList.contains("me-saved-flash")) {
+      envEl.textContent = _meEnvText;
+    }
+  }
+}
+
+async function loadMultiEngineConfig() {
+  const res = await dispatch("multi_engine.config.get");
+  if (!res.ok || !res.data) return;
+  const d = res.data;
+  state.meConfig = d;
+  if (d.env) {
+    const cOk = d.env.codexAvailable ? "Codex ✓" : "Codex 未安装";
+    const aOk = d.env.agyAvailable ? "AGY ✓" : "AGY 未安装";
+    _meEnvText = `${cOk} · ${aOk}`;
+  }
+  populateMultiEngineModelSelects();
+}
+
+async function autoSaveMultiEngineConfig() {
+  const payload = {
+    mode: document.getElementById("me-mode")?.value || "auto",
+    codexEnabled: Boolean(document.getElementById("me-codex-enabled")?.checked),
+    codexModel: document.getElementById("me-codex-model")?.value || "",
+    codexEffortPolicy: document.getElementById("me-codex-effort")?.value || "auto",
+    agyEnabled: Boolean(document.getElementById("me-agy-enabled")?.checked),
+    agyModel: document.getElementById("me-agy-model")?.value || "",
+    agyEffortPolicy: document.getElementById("me-agy-effort")?.value || "auto",
+  };
+  state.meConfig = { ...(state.meConfig || {}), ...payload };
+  updateMultiEngineSummaryPill();
+  const res = await dispatch("multi_engine.config.save", { config: payload });
+  if (!res.ok) {
+    toast(res.error?.message || "自动保存双引擎配置失败", true);
+    return;
+  }
+  if (res.data) state.meConfig = res.data;
+  _meFlashStatus("已自动保存 ✓");
+}
+
+async function runMultiEngineTest(engine, btnEl) {
+  const box = document.getElementById("me-test-result");
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "测试中";
+  }
+  if (box) {
+    box.className = "me-test-result";
+    box.textContent = `正在检测 ${engine === "codex" ? "Codex" : "AGY"} 本机服务与连接...`;
+  }
+  try {
+    const res = await dispatch("multi_engine.engine.test", { engine });
+    const data = (res.ok && res.data) ? res.data : { ok: false, message: res.error?.message || "测试调用失败" };
+    if (box) {
+      box.className = `me-test-result ${data.ok ? "ok" : "err"}`;
+      const pathHint = data.binary ? ` · ${data.binary}` : "";
+      box.textContent = `${data.ok ? "✓" : "✗"} ${data.message || ""}${pathHint}`;
+    }
+    toast(data.message || (data.ok ? "连接正常" : "连接失败"), !data.ok);
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = "测试";
+    }
+  }
+}
+
 async function loadAiConfig() {
   const res = await dispatch("review.config.get");
   if (!res.ok || !res.data) return;
@@ -972,12 +1251,100 @@ function renderBuiltinPlugins() {
 
   const el = document.getElementById("builtin-plugins-list");
   if (!corePlugins.length) {
+    _lastBuiltinSig = "";
     el.innerHTML = `<div class="empty-state">${esc(t("plugins.builtinEmpty"))}</div>`;
     return;
   }
+  const sig = JSON.stringify({
+    lang: state.lang,
+    expanded: Boolean(state.meExpanded),
+    items: corePlugins.map((pl) => [pl.id, !disabledSet.has(pl.id)]),
+  });
+  if (sig === _lastBuiltinSig) {
+    return;
+  }
+  _lastBuiltinSig = sig;
   el.innerHTML = corePlugins
     .map((pl) => {
       const isOn = !disabledSet.has(pl.id);
+      if (pl.id === "builtin_multi_engine") {
+        const exp = Boolean(state.meExpanded);
+        return `
+    <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="multi-engine-card">
+      <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
+        <div class="row-main" data-me-toggle-expand="1" style="cursor:pointer;">
+          <div class="row-title">
+            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" data-me-toggle-expand="1" title="${esc(exp ? "收起双引擎配置" : "展开双引擎配置")}">${GB_CHEVRON_SVG}</button>
+            <span>${esc(pl.name)}</span>
+            <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
+            ${renderPermCapsule(pl)}
+            <span class="pill" id="me-summary-pill">自动 · Codex + AGY</span>
+          </div>
+          <div class="row-desc">${esc(pl.description || pl.permissionKey)}</div>
+        </div>
+        <div class="row-actions">
+          <label class="toggle-switch" title="${esc(isOn ? "关闭此能力" : "开启此能力")}">
+            <input type="checkbox" data-builtin-toggle="${esc(pl.id)}" ${isOn ? "checked" : ""} />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+      ${
+        exp
+          ? `<div class="me-drawer" id="me-drawer">
+              <div class="me-drawer-head">
+                <span class="muted small">修改即自动保存 · 开启插件前也可先点击右侧测试</span>
+                <div class="me-drawer-head-right">
+                  <span class="muted small" id="me-env-status">${esc(_meEnvText)}</span>
+                  <button type="button" class="btn btn-ghost btn-xs me-refresh-btn" id="btn-me-refresh-models" title="重新从本机 Codex / AGY CLI 拉取模型列表">↻</button>
+                  <span class="me-new-badge hidden" id="me-new-model-badge">新</span>
+                </div>
+              </div>
+              <div class="me-mode-row">
+                <span class="me-row-label">协同模式</span>
+                <select class="input input-sm" id="me-mode">
+                  <option value="auto">自动（Auto · 按启用引擎智能调度）</option>
+                  <option value="off">关闭（Off · 仅对话中显式点名时调用）</option>
+                </select>
+              </div>
+              <div class="me-engine-grid" id="me-row-codex">
+                <label class="me-engine-toggle" title="启用或停用 Codex 引擎">
+                  <span class="toggle-switch toggle-switch-sm">
+                    <input type="checkbox" id="me-codex-enabled" checked />
+                    <span class="toggle-slider"></span>
+                  </span>
+                  <span class="me-engine-name">Codex</span>
+                </label>
+                <select class="input input-sm" id="me-codex-model" title="Codex 模型列表（读取自本机 codex）">
+                  <option value="">跟随 CLI 默认</option>
+                </select>
+                <select class="input input-sm" id="me-codex-effort" title="Codex 思考强度">
+                  <option value="auto">自动分级</option>
+                </select>
+                <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="codex" title="检测本机 Codex CLI 安装与登录连通状态">测试</button>
+              </div>
+              <div class="me-engine-grid" id="me-row-agy">
+                <label class="me-engine-toggle" title="启用或停用 AGY 引擎">
+                  <span class="toggle-switch toggle-switch-sm">
+                    <input type="checkbox" id="me-agy-enabled" checked />
+                    <span class="toggle-slider"></span>
+                  </span>
+                  <span class="me-engine-name">AGY</span>
+                </label>
+                <select class="input input-sm" id="me-agy-model" title="AGY 模型列表（读取自本机 agy models）">
+                  <option value="">跟随 CLI 默认</option>
+                </select>
+                <select class="input input-sm" id="me-agy-effort" title="AGY 思考强度">
+                  <option value="auto">自动</option>
+                </select>
+                <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="agy" title="检测本机 AGY CLI 安装与登录连通状态">测试</button>
+              </div>
+              <div class="me-test-result hidden" id="me-test-result"></div>
+            </div>`
+          : ""
+      }
+    </div>`;
+      }
       return `
     <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
       <div class="row-main">
@@ -997,6 +1364,7 @@ function renderBuiltinPlugins() {
     </div>`;
     })
     .join("");
+  populateMultiEngineModelSelects();
 }
 
 function renderHub() {
@@ -1097,7 +1465,7 @@ function renderHub() {
             <div class="row-title">
               <span>${esc(title)}</span>
               <span class="pill ${s.enabled ? "ok" : ""}">${esc(s.enabled ? t("plugins.enabled") : t("plugins.disabled"))}</span>
-              <button type="button" class="tool-count-btn" data-hub-tools-toggle="${esc(s.name)}" title="点击展开或收起子工具清单">${isExpanded ? "▾" : "▸"} ${esc(t("plugins.toolsCount", { n: toolCount }))}</button>
+              <button type="button" class="tool-count-btn${isExpanded ? " is-expanded" : ""}" data-hub-tools-toggle="${esc(s.name)}" title="点击展开或收起子工具清单">${GB_CHEVRON_SVG}<span>${esc(t("plugins.toolsCount", { n: toolCount }))}</span></button>
             </div>
             ${desc ? `<div class="row-desc">${esc(desc)}</div>` : ""}
             <div class="row-sub">${esc(s.command)} ${(s.args || []).map(esc).join(" ")}</div>
@@ -1473,6 +1841,33 @@ function bindEvents() {
     apiKey: document.getElementById("ai-api-key")?.value.trim() || "",
   });
 
+  document.body.addEventListener("mouseover", (e) => {
+    const newBadge = e.target.closest("#me-new-model-badge");
+    if (newBadge && !newBadge.classList.contains("hidden")) {
+      if (state.meModels && Array.isArray(state.meModels.newModels) && state.meModels.newModels.length && !state.meModels.newModelsSeenAt) {
+        state.meModels.newModelsSeenAt = Date.now() / 1000;
+        dispatch("multi_engine.models.seen");
+      }
+    }
+  });
+
+  document.body.addEventListener("change", (e) => {
+    const id = e.target && e.target.id;
+    if (id === "me-codex-model") {
+      syncCodexEffortOptions();
+      autoSaveMultiEngineConfig();
+      return;
+    }
+    if (id === "me-agy-model") {
+      syncAgyEffortOptions();
+      autoSaveMultiEngineConfig();
+      return;
+    }
+    if (id === "me-mode" || id === "me-codex-enabled" || id === "me-codex-effort" || id === "me-agy-enabled" || id === "me-agy-effort") {
+      autoSaveMultiEngineConfig();
+    }
+  });
+
   document.getElementById("btn-ai-save")?.addEventListener("click", async () => {
     const res = await dispatch("review.config.save", { config: readAiForm() });
     if (!res.ok) return toast(res.error?.message || "保存 AI 模型配置失败", true);
@@ -1655,6 +2050,37 @@ function bindEvents() {
 
   // Delegated clicks
   document.body.addEventListener("click", async (e) => {
+    const meRefreshBtn = e.target.closest("#btn-me-refresh-models");
+    if (meRefreshBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      loadMultiEngineModels(true);
+      return;
+    }
+
+    const meTestBtn = e.target.closest("[data-me-test]");
+    if (meTestBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      runMultiEngineTest(meTestBtn.dataset.meTest, meTestBtn);
+      return;
+    }
+
+    const meExpandTarget = e.target.closest("[data-me-toggle-expand]");
+    if (meExpandTarget) {
+      e.preventDefault();
+      state.meExpanded = !state.meExpanded;
+      renderBuiltinPlugins();
+      if (state.meExpanded) {
+        if (!state.meModelsLoaded) {
+          loadMultiEngineModels(false);
+        } else if (state.meModels && Array.isArray(state.meModels.newModels) && state.meModels.newModels.length) {
+          dispatch("multi_engine.models.seen");
+        }
+      }
+      return;
+    }
+
     const stopBtn = e.target.closest("[data-stop-call]");
     if (stopBtn) {
       const res = await dispatch("calls.stop", { id: stopBtn.dataset.stopCall });
@@ -1834,6 +2260,7 @@ function boot() {
   bindEvents();
   const startPolling = () => {
     refreshAll();
+    loadMultiEngineConfig();
     if (!state.polling) {
       state.polling = setInterval(() => {
         if (!document.hidden) refreshAll();

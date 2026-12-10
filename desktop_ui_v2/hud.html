@@ -25,10 +25,24 @@
         <button type="button" class="btn btn-secondary btn-xs hud-pill-btn dock-on" id="btn-hud-dock" data-i18n-title="hud.dockTitle" title="开启后自动吸附到 Gemini.exe 或 Gemini 浏览器右侧" data-i18n="hud.dockOn">磁吸：开</button>
         <button type="button" class="btn btn-secondary btn-xs hud-pill-btn dock-on" id="btn-hud-follow-min" data-i18n-title="hud.followMinTitle" title="开启磁吸后，主窗口最小化时自动最小化侧窗，恢复时自动跟随恢复" data-i18n="hud.followMinOnBtn">随主窗最小化：开</button>
         <button type="button" class="btn btn-secondary btn-xs hud-pill-btn" id="btn-hud-refresh" data-i18n-title="hud.refreshAllTitle" title="刷新任务时间线、文件树与上下文状态" data-i18n="hud.refresh">刷新</button>
+        <span class="hud-new-badge hidden" id="hud-new-model-badge">新</span>
       </div>
-      <div class="hud-row hud-ctx-strip">
-        <button type="button" class="btn btn-secondary btn-xs hud-pill-btn hud-handoff-btn" id="btn-hud-handoff" data-i18n-title="hud.handoffTitle" title="把当前工作区记忆、任务进度和最近改动文件打包成精简摘要，粘贴到新对话即可无缝继续" data-i18n="hud.handoffBtn">复制交接摘要</button>
-        <span class="hud-ctx-stats muted" id="hud-ctx-stats" data-i18n-title="hud.ctxStatsTitle" title="本地工作区记忆体积与 24 小时内超长命令输出自动截断保护次数">记忆 0 tok · 截断 0 次</span>
+      <div class="hud-row hud-quota-strip hidden" id="hud-quota-strip" title="官方 Codex / AGY 剩余额度（点击刷新）">
+        <div class="hud-q-item" data-q-slot="agy5h">
+          <svg class="hud-q-ring" viewBox="0 0 24 24" aria-hidden="true"></svg>
+          <span class="hud-q-pct">--%</span>
+          <span class="hud-q-tags"><span class="hud-q-sup">5h</span><span class="hud-q-sub">AGY</span></span>
+        </div>
+        <div class="hud-q-item" data-q-slot="agy7d">
+          <svg class="hud-q-ring" viewBox="0 0 24 24" aria-hidden="true"></svg>
+          <span class="hud-q-pct">--%</span>
+          <span class="hud-q-tags"><span class="hud-q-sup">7d</span><span class="hud-q-sub">AGY</span></span>
+        </div>
+        <div class="hud-q-item" data-q-slot="gpt7d">
+          <svg class="hud-q-ring" viewBox="0 0 24 24" aria-hidden="true"></svg>
+          <span class="hud-q-pct">--%</span>
+          <span class="hud-q-tags"><span class="hud-q-sup">7d</span><span class="hud-q-sub">GPT</span></span>
+        </div>
       </div>
     </header>
 

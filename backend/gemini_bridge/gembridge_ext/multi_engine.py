@@ -1,0 +1,1909 @@
+"""Built-in Multi-Engine Collaboration Module (Codex + AGY, official CLI only).
+
+Zero third-party dependencies (Python 3.11+ stdlib only).
+Provides:
+- Official `codex app-server --stdio` JSON-RPC 2.0 client (persistent lazy spawn,
+  `account/rateLimits/read` zero-token quota read, `thread/start`, `turn/start`,
+  `turn/interrupt`).
+- Official `agy -p ... --output-format stream-json` headless runner (`--model`,
+  `--effort`, `--mode plan` / `--mode accept-edits`, `--conversation` reuse to
+  avoid cold-cache penalty, and `agy -p /usage --output-format json` quota read).
+- Local environment probe (`rg`, `git`, `pwsh`, `codex`, `agy`) to prevent wasted
+  tool retries and Windows PowerShell UTF-8 mojibake.
+- Zero-intrusion Git diff (`GIT_INDEX_FILE` + `git write-tree`) integrated with
+  `CheckpointStore` so every file changed by Codex or AGY appears in the Sidecar
+  HUD timeline with side-by-side Diff and one-click rollback.
+- Per-project write mutex preventing concurrent workspace mutations.
+- Bounded async job tracking with sync grace wait + L0 digest card + log spill.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any
+import uuid
+
+from ..settings import read_json, state_dir, write_json
+from .checkpoints import CheckpointStore
+from .compact import MAX_COMPACT_OUTPUT_CHARS, compact_command_output, spill_long_output
+from .mcp_discovery import resolve_launch_argv
+
+log = logging.getLogger("gembridge.multi_engine")
+
+CONFIG_FILENAME = "multi_engine_config.json"
+MODELS_CACHE_FILENAME = "multi_engine_models_cache.json"
+MODELS_CACHE_TTL_SEC = 86400.0
+NEW_MODELS_SEEN_TTL_SEC = 86400.0
+VALID_MODES = {"auto", "off"}
+VALID_ENGINES = {"codex", "agy"}
+VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra"}
+VALID_EFFORT_POLICIES = {"auto", "low", "medium", "high", "xhigh", "max", "ultra"}
+AGY_EFFORT_ORDER = ("low", "medium", "high", "xhigh")
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "mode": "auto",
+    "codexEnabled": True,
+    "codexModel": "",
+    "codexEffortPolicy": "auto",
+    "agyEnabled": True,
+    "agyModel": "",
+    "agyEffortPolicy": "auto",
+    "allowAgyInAuto": True,
+    "agyDailyModel": "gemini-4-neon-medium",
+    "agyOrchestratorModel": "gemini-pro-orchestrator-neon",
+    "agyHeavyModel": "gemini-4-carbon-high",
+    "defaultTimeoutSec": 300,
+    "syncGraceSec": 35,
+    "quotaCacheTtlSec": 150,
+}
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+MAX_JOBS = 60
+MAX_L0_CHARS = 3000
+MAX_DIFF_CHARS = 1800
+IDLE_REAP_SEC = 600.0
+
+_CFG_LOCK = threading.RLock()
+_WRITE_LOCKS_GUARD = threading.Lock()
+_WRITE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _utf8_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("LANG", "C.UTF-8")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _get_write_lock(project_root: Path) -> threading.Lock:
+    key = str(project_root.resolve()).lower() if os.name == "nt" else str(project_root.resolve())
+    with _WRITE_LOCKS_GUARD:
+        lk = _WRITE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _WRITE_LOCKS[key] = lk
+        return lk
+
+
+# ---------------------------------------------------------------------------
+# Configuration Persistence
+# ---------------------------------------------------------------------------
+
+def _config_path(directory: Path | None) -> Path:
+    base = (directory if directory is not None else state_dir()).resolve()
+    return base / CONFIG_FILENAME
+
+
+def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    prev = existing if isinstance(existing, dict) else {}
+
+    def _pick(key: str, default: Any) -> Any:
+        if key in src:
+            return src[key]
+        if key in prev:
+            return prev[key]
+        return default
+
+    mode = str(_pick("mode", DEFAULT_CONFIG["mode"]) or "auto").strip().lower()
+    if mode not in VALID_MODES:
+        mode = "auto"
+
+    codex_enabled = bool(_pick("codexEnabled", DEFAULT_CONFIG["codexEnabled"]))
+
+    if "agyEnabled" in src:
+        agy_enabled = bool(src["agyEnabled"])
+    elif "allowAgyInAuto" in src:
+        agy_enabled = bool(src["allowAgyInAuto"])
+    elif "agyEnabled" in prev:
+        agy_enabled = bool(prev["agyEnabled"])
+    else:
+        agy_enabled = bool(_pick("allowAgyInAuto", DEFAULT_CONFIG["agyEnabled"]))
+
+    effort_policy = str(_pick("codexEffortPolicy", DEFAULT_CONFIG["codexEffortPolicy"]) or "auto").strip().lower()
+    if effort_policy not in VALID_EFFORT_POLICIES:
+        effort_policy = "auto"
+
+    agy_effort_policy = str(_pick("agyEffortPolicy", DEFAULT_CONFIG["agyEffortPolicy"]) or "auto").strip().lower()
+    if agy_effort_policy not in VALID_EFFORT_POLICIES:
+        agy_effort_policy = "auto"
+
+    def _clean_model(val: Any, fallback: str) -> str:
+        s = str(val if val is not None else fallback).strip()
+        return s[:120]
+
+    try:
+        timeout_sec = int(_pick("defaultTimeoutSec", DEFAULT_CONFIG["defaultTimeoutSec"]))
+    except (TypeError, ValueError):
+        timeout_sec = 300
+    timeout_sec = max(30, min(600, timeout_sec))
+
+    try:
+        grace_sec = int(_pick("syncGraceSec", DEFAULT_CONFIG["syncGraceSec"]))
+    except (TypeError, ValueError):
+        grace_sec = 35
+    grace_sec = max(5, min(45, grace_sec))
+
+    try:
+        quota_ttl = int(_pick("quotaCacheTtlSec", DEFAULT_CONFIG["quotaCacheTtlSec"]))
+    except (TypeError, ValueError):
+        quota_ttl = 150
+    quota_ttl = max(30, min(900, quota_ttl))
+
+    return {
+        "mode": mode,
+        "codexEnabled": codex_enabled,
+        "codexModel": _clean_model(_pick("codexModel", ""), ""),
+        "codexEffortPolicy": effort_policy,
+        "agyEnabled": agy_enabled,
+        "agyModel": _clean_model(_pick("agyModel", ""), ""),
+        "agyEffortPolicy": agy_effort_policy,
+        "allowAgyInAuto": agy_enabled,
+        "agyDailyModel": _clean_model(_pick("agyDailyModel", DEFAULT_CONFIG["agyDailyModel"]), DEFAULT_CONFIG["agyDailyModel"]),
+        "agyOrchestratorModel": _clean_model(_pick("agyOrchestratorModel", DEFAULT_CONFIG["agyOrchestratorModel"]), DEFAULT_CONFIG["agyOrchestratorModel"]),
+        "agyHeavyModel": _clean_model(_pick("agyHeavyModel", DEFAULT_CONFIG["agyHeavyModel"]), DEFAULT_CONFIG["agyHeavyModel"]),
+        "defaultTimeoutSec": timeout_sec,
+        "syncGraceSec": grace_sec,
+        "quotaCacheTtlSec": quota_ttl,
+    }
+
+
+def get_multi_engine_config(directory: Path | None = None) -> dict[str, Any]:
+    with _CFG_LOCK:
+        raw = read_json(_config_path(directory), {})
+        cfg = _sanitize_config(raw)
+        cfg["env"] = probe_local_env()
+        return cfg
+
+
+def save_multi_engine_config(directory: Path | None, patch: dict[str, Any]) -> dict[str, Any]:
+    with _CFG_LOCK:
+        p = _config_path(directory)
+        existing = read_json(p, {})
+        merged = _sanitize_config(patch, existing=existing if isinstance(existing, dict) else {})
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_json(p, merged)
+        out = dict(merged)
+        out["env"] = probe_local_env()
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Local Environment Probe & Prompt Hygiene
+# ---------------------------------------------------------------------------
+
+_ENV_CACHE: tuple[float, dict[str, Any]] | None = None
+
+
+def _resolve_cli_binary(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.name == "nt":
+        for ext in (".exe", ".cmd", ".bat"):
+            cand = shutil.which(name + ext)
+            if cand:
+                return cand
+        # Check common user-local Antigravity / Codex Desktop / npm global paths on Windows
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        appdata = os.environ.get("APPDATA", "")
+        home = Path.home()
+        candidates: list[Path] = []
+        if name == "agy":
+            if local_app:
+                candidates.append(Path(local_app) / "agy" / "bin" / "agy.exe")
+                candidates.append(Path(local_app) / "Programs" / "antigravity" / "bin" / "agy.exe")
+            candidates.append(home / ".local" / "bin" / "agy.exe")
+        if name == "codex":
+            if local_app:
+                # Official Codex Desktop unpacked binary: %LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe (newest by mtime)
+                codex_bin_root = Path(local_app) / "OpenAI" / "Codex" / "bin"
+                if codex_bin_root.is_dir():
+                    found_exes = sorted(
+                        (p for p in codex_bin_root.glob("*/codex.exe") if p.is_file()),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    candidates.extend(found_exes)
+            for ext_dir_name in (".antigravity", ".vscode"):
+                ext_root = home / ext_dir_name / "extensions"
+                if ext_root.is_dir():
+                    found_ext = sorted(
+                        (p for p in ext_root.glob("openai.chatgpt-*/bin/*/codex.exe") if p.is_file()),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    candidates.extend(found_ext)
+            if appdata:
+                candidates.append(Path(appdata) / "npm" / "codex.cmd")
+                candidates.append(Path(appdata) / "npm" / "codex.exe")
+        for c in candidates:
+            if c.is_file():
+                return str(c)
+    else:
+        home = Path.home()
+        for c in (home / ".local" / "bin" / name, Path("/usr/local/bin") / name):
+            if c.is_file():
+                return str(c)
+    return None
+
+
+def probe_local_env(*, force: bool = False) -> dict[str, Any]:
+    global _ENV_CACHE
+    now = time.monotonic()
+    if not force and _ENV_CACHE is not None and (now - _ENV_CACHE[0]) < 120.0:
+        return dict(_ENV_CACHE[1])
+
+    codex_bin = _resolve_cli_binary("codex")
+    agy_bin = _resolve_cli_binary("agy")
+    git_bin = shutil.which("git")
+    rg_bin = shutil.which("rg")
+    pwsh_bin = shutil.which("pwsh")
+    py_bin = shutil.which("python") or shutil.which("python3")
+
+    missing_tools = []
+    if not rg_bin:
+        missing_tools.append("rg")
+    if not pwsh_bin and os.name == "nt":
+        missing_tools.append("pwsh")
+
+    info = {
+        "codexAvailable": bool(codex_bin),
+        "codexPath": codex_bin or "",
+        "agyAvailable": bool(agy_bin),
+        "agyPath": agy_bin or "",
+        "gitAvailable": bool(git_bin),
+        "rgAvailable": bool(rg_bin),
+        "pwshAvailable": bool(pwsh_bin),
+        "pythonAvailable": bool(py_bin),
+        "missingTools": missing_tools,
+        "platform": os.name,
+    }
+    _ENV_CACHE = (now, info)
+    return dict(info)
+
+
+def build_hygiene_prefix(
+    *,
+    readonly: bool,
+    has_verify_cmd: bool,
+    target_files: list[str] | None = None,
+) -> str:
+    env_info = probe_local_env()
+    lines = ["[Bridge Execution Constraints]"]
+    if env_info.get("platform") == "nt":
+        lines.append("- Environment: Windows. Always use UTF-8 encoding when reading/writing files.")
+    if not env_info.get("rgAvailable"):
+        lines.append("- `rg` (ripgrep) is NOT installed. Do NOT run `rg`; use `git grep`, Python, or PowerShell `Select-String` instead.")
+    if readonly:
+        lines.append("- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files. Focus on concrete findings, edge cases, risks, and actionable recommendations.")
+    else:
+        lines.append("- Mode: Workspace edit. Keep changes minimal, focused, and clean.")
+        if has_verify_cmd:
+            lines.append("- Verification will be run externally by the Bridge after you finish. Do NOT run the full test/build suite repeatedly inside your turn.")
+    if target_files:
+        scoped = ", ".join(str(f).strip() for f in target_files[:12] if str(f).strip())
+        if scoped:
+            lines.append(f"- Focus files: {scoped}")
+    return "\n".join(lines) + "\n\n"
+
+
+# ---------------------------------------------------------------------------
+# Zero-Intrusion Git Baseline & Diff + Checkpoint Capture
+# ---------------------------------------------------------------------------
+
+def _run_git(cwd: Path, args: list[str], *, env_extra: dict[str, str] | None = None, timeout: float = 20.0) -> tuple[int, str, str]:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return 127, "", "git not found"
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "env": _utf8_env(env_extra),
+        "timeout": timeout,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+    try:
+        proc = subprocess.run([git_bin, "--no-optional-locks", *args], **kwargs)
+        return (
+            proc.returncode,
+            proc.stdout.decode("utf-8", errors="replace"),
+            proc.stderr.decode("utf-8", errors="replace"),
+        )
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def _capture_git_baseline(cwd: Path) -> str | None:
+    """Capture current working-tree snapshot via temporary GIT_INDEX_FILE (zero intrusion)."""
+    rc, top, _ = _run_git(cwd, ["rev-parse", "--show-toplevel"])
+    if rc != 0 or not top.strip():
+        return None
+    tmp_dir = Path(tempfile.mkdtemp(prefix="gbp_idx_"))
+    tmp_idx = tmp_dir / "index"
+    try:
+        env_extra = {"GIT_INDEX_FILE": str(tmp_idx)}
+        rc_read, _, _ = _run_git(cwd, ["read-tree", "HEAD"], env_extra=env_extra)
+        if rc_read != 0:
+            # Repo may have no commits yet; ignore read-tree failure
+            pass
+        _run_git(cwd, ["add", "-A", "."], env_extra=env_extra)
+        rc_wt, tree_hash, _ = _run_git(cwd, ["write-tree"], env_extra=env_extra)
+        if rc_wt == 0 and tree_hash.strip():
+            return tree_hash.strip()
+        return None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _compute_git_diff_since_baseline(cwd: Path, baseline_tree: str | None) -> dict[str, Any]:
+    """Compute changed files and bounded unified diff against baseline tree without touching user's index."""
+    if not baseline_tree:
+        return {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
+    tmp_dir = Path(tempfile.mkdtemp(prefix="gbp_idx_"))
+    tmp_idx = tmp_dir / "index"
+    try:
+        env_extra = {"GIT_INDEX_FILE": str(tmp_idx)}
+        _run_git(cwd, ["read-tree", baseline_tree], env_extra=env_extra)
+        _run_git(cwd, ["add", "-A", "."], env_extra=env_extra)
+        rc_wt, after_tree, _ = _run_git(cwd, ["write-tree"], env_extra=env_extra)
+        if rc_wt != 0 or not after_tree.strip():
+            return {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
+        after = after_tree.strip()
+        if after == baseline_tree:
+            return {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
+
+        rc_ns, ns_out, _ = _run_git(cwd, ["diff-tree", "-r", "--name-status", "--no-commit-id", baseline_tree, after])
+        changed_files: list[str] = []
+        if rc_ns == 0:
+            for ln in ns_out.splitlines():
+                parts = ln.split("\t")
+                if len(parts) >= 2:
+                    changed_files.append(parts[-1].strip())
+
+        rc_df, df_out, _ = _run_git(cwd, ["diff-tree", "-p", "--no-commit-id", "-U2", baseline_tree, after])
+        diff_text = df_out if rc_df == 0 else ""
+        truncated = len(diff_text) > MAX_DIFF_CHARS
+        if truncated:
+            diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... [diff truncated]"
+        return {
+            "changedFiles": changed_files,
+            "diffSummary": diff_text,
+            "diffTruncated": truncated,
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Official Codex JSON-RPC 2.0 Client (`codex app-server --stdio`)
+# ---------------------------------------------------------------------------
+
+class CodexRpcClient:
+    """Lazy persistent JSON-RPC 2.0 client over official `codex app-server --stdio`."""
+
+    def __init__(self) -> None:
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
+        self._next_id = 1
+        self._pending: dict[int, asyncio.Future[Any]] = {}
+        self._listeners: set[Any] = set()
+        self._initialized = False
+        self._last_used = 0.0
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _is_alive(self) -> bool:
+        try:
+            cur_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            cur_loop = None
+        return (
+            self._proc is not None
+            and self._proc.returncode is None
+            and self._initialized
+            and self._loop is cur_loop
+        )
+
+    async def ensure_initialized(self) -> None:
+        async with self._lock:
+            if self._is_alive():
+                self._last_used = time.monotonic()
+                return
+            await self._close_locked()
+            codex_bin = _resolve_cli_binary("codex")
+            if not codex_bin:
+                raise RuntimeError("未找到本机 codex 命令，请先安装并登录官方 Codex CLI。")
+            argv = resolve_launch_argv(codex_bin, ["app-server", "--stdio"])
+            kwargs: dict[str, Any] = {
+                "stdin": asyncio.subprocess.PIPE,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+                "env": _utf8_env(),
+                "limit": 8 * 1024 * 1024,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+            self._proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+            self._reader_task = asyncio.create_task(self._read_loop(self._proc))
+            try:
+                await self._request(
+                    "initialize",
+                    {"clientInfo": {"name": "gemini-bridge-plus", "version": "1.0.0"}},
+                    timeout=20.0,
+                )
+                await self._notify("initialized", {})
+                self._initialized = True
+                self._loop = asyncio.get_running_loop()
+                self._last_used = time.monotonic()
+            except Exception:
+                await self._close_locked()
+                raise
+
+    async def _read_loop(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stdout is not None
+        try:
+            while True:
+                raw_line = await proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("{"):
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                msg_id = msg.get("id")
+                if isinstance(msg_id, int) and msg_id in self._pending:
+                    fut = self._pending.pop(msg_id)
+                    if not fut.done():
+                        if "error" in msg and msg["error"] is not None:
+                            err = msg["error"]
+                            err_msg = err.get("message") if isinstance(err, dict) else str(err)
+                            fut.set_exception(RuntimeError(f"Codex RPC error: {err_msg}"))
+                        else:
+                            fut.set_result(msg.get("result"))
+                elif msg.get("method"):
+                    method = str(msg["method"])
+                    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                    for cb in list(self._listeners):
+                        try:
+                            cb(method, params)
+                        except Exception:
+                            pass
+        finally:
+            if self._proc is proc:
+                self._initialized = False
+                for fut in list(self._pending.values()):
+                    if not fut.done():
+                        fut.set_exception(RuntimeError("Codex app-server exited unexpectedly"))
+                self._pending.clear()
+
+    async def _send_json(self, payload: dict[str, Any]) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            raise RuntimeError("Codex app-server is not running")
+        line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        async with self._write_lock:
+            self._proc.stdin.write(line)
+            await self._proc.stdin.drain()
+
+    async def _request(self, method: str, params: dict[str, Any], *, timeout: float = 30.0) -> Any:
+        req_id = self._next_id
+        self._next_id += 1
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        self._pending[req_id] = fut
+        try:
+            await self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except Exception:
+            self._pending.pop(req_id, None)
+            raise
+
+    async def _notify(self, method: str, params: dict[str, Any]) -> None:
+        await self._send_json({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def read_rate_limits(self) -> dict[str, Any]:
+        await self.ensure_initialized()
+        res = await self._request("account/rateLimits/read", {}, timeout=15.0)
+        return res if isinstance(res, dict) else {}
+
+    async def list_models(self) -> list[dict[str, Any]]:
+        await self.ensure_initialized()
+        res = await self._request("model/list", {}, timeout=15.0)
+        raw_items = (res or {}).get("data") if isinstance(res, dict) else []
+        models: list[dict[str, Any]] = []
+        if not isinstance(raw_items, list):
+            return models
+        for item in raw_items:
+            if not isinstance(item, dict) or item.get("hidden"):
+                continue
+            mid = str(item.get("id") or item.get("model") or "").strip()
+            if not mid:
+                continue
+            display = str(item.get("displayName") or mid).strip()
+            efforts: list[str] = []
+            for e in item.get("supportedReasoningEfforts") or []:
+                if isinstance(e, dict):
+                    ev = str(e.get("reasoningEffort") or "").strip().lower()
+                    if ev and ev not in efforts:
+                        efforts.append(ev)
+                elif isinstance(e, str) and e.strip():
+                    ev = e.strip().lower()
+                    if ev not in efforts:
+                        efforts.append(ev)
+            models.append({
+                "id": mid,
+                "displayName": display,
+                "efforts": efforts,
+                "defaultEffort": str(item.get("defaultReasoningEffort") or "medium").strip().lower(),
+                "isDefault": bool(item.get("isDefault")),
+            })
+        return models
+
+    async def interrupt_turn(self, thread_id: str, turn_id: str) -> None:
+        if not self._is_alive() or not thread_id or not turn_id:
+            return
+        try:
+            await self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=8.0)
+        except Exception:
+            pass
+
+    async def run_turn(
+        self,
+        *,
+        cwd: Path,
+        prompt: str,
+        readonly: bool,
+        effort: str = "medium",
+        model: str = "",
+        thread_id: str = "",
+        timeout_sec: int = 300,
+        cancel_event: asyncio.Event | None = None,
+        on_progress: Any = None,
+    ) -> dict[str, Any]:
+        await self.ensure_initialized()
+        cwd_str = str(cwd.resolve())
+        sandbox = "read-only" if readonly else "workspace-write"
+
+        tid = str(thread_id or "").strip()
+        if not tid:
+            start_params: dict[str, Any] = {
+                "cwd": cwd_str,
+                "approvalPolicy": "never",
+                "sandbox": sandbox,
+            }
+            if model:
+                start_params["model"] = model
+            t_res = await self._request("thread/start", start_params, timeout=30.0)
+            tid = str(((t_res or {}).get("thread") or {}).get("id") or "")
+            if not tid:
+                raise RuntimeError("Codex thread/start returned empty thread id")
+
+        done_event = asyncio.Event()
+        state_box: dict[str, Any] = {
+            "turn_id": "",
+            "status": "completed",
+            "error": "",
+            "delta_text": [],
+            "messages": [],
+            "cmd_outputs": [],
+            "raw_logs": [],
+            "token_usage": None,
+        }
+
+        def _listener(method: str, params: dict[str, Any]) -> None:
+            if params.get("threadId") != tid:
+                return
+            active_turn = state_box["turn_id"]
+            if active_turn and isinstance(params.get("turnId"), str) and params["turnId"] != active_turn:
+                return
+            if method == "thread/tokenUsage/updated":
+                tu = params.get("tokenUsage")
+                if isinstance(tu, dict):
+                    state_box["token_usage"] = tu.get("total") or tu.get("last")
+            elif method == "item/agentMessage/delta":
+                delta = params.get("delta")
+                if isinstance(delta, str):
+                    state_box["delta_text"].append(delta)
+            elif method == "item/commandExecution/outputDelta":
+                delta = params.get("delta")
+                if isinstance(delta, str):
+                    state_box["cmd_outputs"].append(delta)
+                    state_box["raw_logs"].append(delta)
+            elif method in ("item/started", "item/updated"):
+                item = params.get("item")
+                if isinstance(item, dict) and callable(on_progress):
+                    itype = str(item.get("type") or "")
+                    if itype == "commandExecution":
+                        cmd = item.get("command")
+                        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd or "")
+                        on_progress(f"运行命令: {cmd_str[:100]}")
+                    elif itype == "fileChange":
+                        on_progress("正在编辑工作区文件")
+                    elif itype == "reasoning":
+                        on_progress("正在深度推理")
+            elif method == "item/completed":
+                item = params.get("item")
+                if isinstance(item, dict):
+                    if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                        state_box["messages"].append(item["text"])
+                        state_box["raw_logs"].append(f"[assistant] {item['text']}")
+                    else:
+                        state_box["raw_logs"].append(f"[item:{item.get('type', 'unknown')}]")
+            elif method == "turn/completed":
+                turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+                if active_turn and turn.get("id") and turn["id"] != active_turn:
+                    return
+                state_box["status"] = str(turn.get("status") or "completed")
+                err = turn.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    state_box["error"] = str(err["message"])
+                done_event.set()
+
+        self._listeners.add(_listener)
+        try:
+            sandbox_policy: dict[str, Any] = (
+                {"type": "readOnly", "networkAccess": False}
+                if readonly
+                else {
+                    "type": "workspaceWrite",
+                    "writableRoots": [cwd_str],
+                    "networkAccess": False,
+                    "excludeTmpdirEnvVar": False,
+                    "excludeSlashTmp": False,
+                }
+            )
+            eff = effort if effort in VALID_EFFORTS else "medium"
+            turn_res = await self._request(
+                "turn/start",
+                {
+                    "threadId": tid,
+                    "input": [{"type": "text", "text": prompt, "text_elements": []}],
+                    "cwd": cwd_str,
+                    "approvalPolicy": "never",
+                    "sandboxPolicy": sandbox_policy,
+                    "effort": eff,
+                },
+                timeout=30.0,
+            )
+            if isinstance(turn_res, dict) and isinstance(turn_res.get("turn"), dict):
+                state_box["turn_id"] = str(turn_res["turn"].get("id") or "")
+
+            wait_tasks = [asyncio.create_task(done_event.wait())]
+            if cancel_event is not None:
+                wait_tasks.append(asyncio.create_task(cancel_event.wait()))
+            try:
+                done_set, pending_set = await asyncio.wait(
+                    wait_tasks,
+                    timeout=float(timeout_sec),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending_set:
+                    p.cancel()
+                if not done_set:
+                    state_box["status"] = "failed"
+                    state_box["error"] = f"Codex turn timed out after {timeout_sec}s"
+                    await self.interrupt_turn(tid, state_box["turn_id"])
+                elif cancel_event is not None and cancel_event.is_set() and not done_event.is_set():
+                    state_box["status"] = "interrupted"
+                    state_box["error"] = "Cancelled by user"
+                    await self.interrupt_turn(tid, state_box["turn_id"])
+            finally:
+                for t in wait_tasks:
+                    if not t.done():
+                        t.cancel()
+        finally:
+            self._listeners.discard(_listener)
+            self._last_used = time.monotonic()
+
+        assistant_text = "\n\n".join(state_box["messages"]).strip() or "".join(state_box["delta_text"]).strip()
+        return {
+            "engine": "codex",
+            "threadId": tid,
+            "turnId": state_box["turn_id"],
+            "status": state_box["status"],
+            "assistantText": assistant_text,
+            "error": state_box["error"],
+            "rawLog": "\n".join(state_box["raw_logs"]),
+            "tokenUsage": state_box["token_usage"],
+        }
+
+    async def _close_locked(self) -> None:
+        self._initialized = False
+        if self._reader_task is not None:
+            self._reader_task.cancel()
+            self._reader_task = None
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._close_locked()
+
+
+# ---------------------------------------------------------------------------
+# Official AGY Headless Runner (`agy -p ... --output-format stream-json`)
+# ---------------------------------------------------------------------------
+
+def _is_orchestrator_model(model: str) -> bool:
+    return "orchestrator" in str(model or "").strip().lower()
+
+
+_AGY_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh)$", re.IGNORECASE)
+_AGY_LABEL_EFFORT_RE = re.compile(r"\s*\((Low|Medium|High|XHigh)\)\s*$", re.IGNORECASE)
+
+
+def _parse_agy_models_output(raw_text: str) -> list[dict[str, Any]]:
+    """Group official `agy models` lines into model families + supported efforts."""
+    families: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for raw_line in (raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith("fetching"):
+            continue
+        if "\t" in line:
+            mid, label = line.split("\t", 1)
+        else:
+            parts = line.split(None, 1)
+            mid = parts[0]
+            label = parts[1] if len(parts) > 1 else parts[0]
+        mid = mid.strip()
+        label = label.strip() or mid
+        if not mid or mid.startswith("-"):
+            continue
+
+        m = _AGY_EFFORT_SUFFIX_RE.search(mid)
+        if m and not _is_orchestrator_model(mid) and not _is_orchestrator_model(label):
+            eff = m.group(1).lower()
+            base_id = mid[: m.start()]
+            base_label = _AGY_LABEL_EFFORT_RE.sub("", label).strip() or base_id
+            fam = families.get(base_id)
+            if fam is None:
+                fam = {
+                    "id": base_id,
+                    "displayName": base_label,
+                    "efforts": [],
+                    "effortIds": {},
+                    "isOrchestrator": False,
+                }
+                families[base_id] = fam
+                order.append(base_id)
+            if eff not in fam["efforts"]:
+                fam["efforts"].append(eff)
+            fam["effortIds"][eff] = mid
+        else:
+            if mid not in families:
+                families[mid] = {
+                    "id": mid,
+                    "displayName": label,
+                    "efforts": [],
+                    "effortIds": {},
+                    "isOrchestrator": _is_orchestrator_model(mid) or _is_orchestrator_model(label),
+                }
+                order.append(mid)
+
+    out: list[dict[str, Any]] = []
+    for fid in order:
+        fam = families[fid]
+        if fam["efforts"]:
+            fam["efforts"] = sorted(
+                fam["efforts"],
+                key=lambda x: AGY_EFFORT_ORDER.index(x) if x in AGY_EFFORT_ORDER else 99,
+            )
+        out.append(fam)
+    return out
+
+
+async def _fetch_agy_models_official() -> dict[str, Any]:
+    agy_bin = _resolve_cli_binary("agy")
+    if not agy_bin:
+        return {"ok": False, "models": [], "error": "agy CLI 未安装"}
+    argv = resolve_launch_argv(agy_bin, ["models"])
+    kwargs: dict[str, Any] = {
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "env": _utf8_env({"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}),
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    try:
+        proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+        out_text = stdout_b.decode("utf-8", errors="replace")
+        err_text = stderr_b.decode("utf-8", errors="replace").strip()
+        models = _parse_agy_models_output(out_text)
+        if proc.returncode != 0 and not models:
+            return {"ok": False, "models": [], "error": err_text or f"agy models exit {proc.returncode}"}
+        return {"ok": True, "models": models, "error": ""}
+    except asyncio.TimeoutError:
+        return {"ok": False, "models": [], "error": "agy models 超时"}
+    except Exception as exc:
+        return {"ok": False, "models": [], "error": str(exc)}
+
+
+async def run_agy_headless(
+    *,
+    cwd: Path,
+    prompt: str,
+    readonly: bool,
+    model: str = "",
+    effort: str = "",
+    conversation_id: str = "",
+    timeout_sec: int = 300,
+    cancel_event: asyncio.Event | None = None,
+    on_progress: Any = None,
+) -> dict[str, Any]:
+    agy_bin = _resolve_cli_binary("agy")
+    if not agy_bin:
+        raise RuntimeError("未找到本机 agy 命令，请先安装并登录官方 Antigravity CLI。")
+
+    args: list[str] = [
+        "-p",
+        prompt,
+        "--output-format",
+        "stream-json",
+        "--print-timeout",
+        f"{int(timeout_sec)}s",
+        "--mode",
+        "plan" if readonly else "accept-edits",
+    ]
+    if model:
+        args.extend(["--model", model])
+    if (
+        effort
+        and effort in VALID_EFFORTS
+        and not _is_orchestrator_model(model)
+        and not _AGY_EFFORT_SUFFIX_RE.search(model or "")
+    ):
+        args.extend(["--effort", effort])
+    if conversation_id:
+        args.extend(["--conversation", conversation_id])
+
+    argv = resolve_launch_argv(agy_bin, args)
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd.resolve()),
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "env": _utf8_env({"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}),
+        "limit": 8 * 1024 * 1024,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+
+    proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+    raw_lines: list[str] = []
+    text_chunks: list[str] = []
+    final_result_text = ""
+    detected_conv_id = conversation_id
+    token_usage: Any = None
+    cancelled = False
+    timed_out = False
+
+    async def _kill_proc() -> None:
+        if proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+        except Exception:
+            pass
+
+    async def _read_stdout() -> None:
+        nonlocal final_result_text, detected_conv_id, token_usage
+        assert proc.stdout is not None
+        while True:
+            line_b = await proc.stdout.readline()
+            if not line_b:
+                break
+            line = line_b.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            raw_lines.append(line)
+            if not line.startswith("{"):
+                text_chunks.append(line)
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                text_chunks.append(line)
+                continue
+            if not isinstance(ev, dict):
+                continue
+            cid = ev.get("conversation_id") or ev.get("conversationId") or ev.get("session_id")
+            if isinstance(cid, str) and cid.strip():
+                detected_conv_id = cid.strip()
+            if isinstance(ev.get("usage"), dict):
+                token_usage = ev["usage"]
+            etype = str(ev.get("type") or "").lower()
+            if etype in ("result", "final", "turn_completed"):
+                res_txt = ev.get("result") or ev.get("response") or ev.get("text")
+                if isinstance(res_txt, str) and res_txt.strip():
+                    final_result_text = res_txt.strip()
+            elif etype in ("assistant", "message", "delta", "text"):
+                piece = ev.get("delta") or ev.get("text") or ev.get("content")
+                if isinstance(piece, str):
+                    text_chunks.append(piece)
+                elif isinstance(piece, list):
+                    for part in piece:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            text_chunks.append(part["text"])
+            elif etype in ("tool_use", "tool_call", "tool") and callable(on_progress):
+                tname = str(ev.get("name") or ev.get("tool") or "tool")
+                on_progress(f"AGY 调用: {tname[:80]}")
+
+    read_task = asyncio.create_task(_read_stdout())
+    stderr_task = asyncio.create_task(proc.stderr.read() if proc.stderr is not None else asyncio.sleep(0, result=b""))
+    wait_list: list[asyncio.Task[Any]] = [read_task]
+    if cancel_event is not None:
+        wait_list.append(asyncio.create_task(cancel_event.wait()))
+
+    try:
+        done_set, pending_set = await asyncio.wait(
+            wait_list,
+            timeout=float(timeout_sec) + 10.0,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done_set:
+            timed_out = True
+            await _kill_proc()
+        elif cancel_event is not None and cancel_event.is_set() and not read_task.done():
+            cancelled = True
+            await _kill_proc()
+        for p in pending_set:
+            p.cancel()
+        if not read_task.done():
+            read_task.cancel()
+        await proc.wait()
+        stderr_bytes = await stderr_task if not stderr_task.done() else stderr_task.result()
+    except Exception:
+        await _kill_proc()
+        raise
+
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip() if isinstance(stderr_bytes, (bytes, bytearray)) else ""
+    assistant_text = final_result_text or "\n".join(text_chunks).strip()
+    status = "completed"
+    err_msg = ""
+    if cancelled:
+        status = "interrupted"
+        err_msg = "Cancelled by user"
+    elif timed_out:
+        status = "failed"
+        err_msg = f"AGY timed out after {timeout_sec}s"
+    elif proc.returncode != 0:
+        status = "failed"
+        err_msg = stderr_text[:400] or f"agy exited with code {proc.returncode}"
+
+    return {
+        "engine": "agy",
+        "threadId": detected_conv_id,
+        "turnId": "",
+        "status": status,
+        "assistantText": assistant_text,
+        "error": err_msg,
+        "rawLog": "\n".join(raw_lines) + (f"\n[stderr]\n{stderr_text}" if stderr_text else ""),
+        "tokenUsage": token_usage,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Official Dual-Model Quota Reader (3-Ring HUD Data: AGY 5h, AGY 7d, GPT 7d)
+# ---------------------------------------------------------------------------
+
+def _parse_codex_quota_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    bucket = payload.get("rateLimits")
+    if not isinstance(bucket, dict):
+        by_id = payload.get("rateLimitsByLimitId")
+        if isinstance(by_id, dict):
+            bucket = by_id.get("codex")
+    if not isinstance(bucket, dict):
+        return {"ok": False, "error": "Missing rateLimits bucket"}
+
+    windows: list[dict[str, Any]] = []
+    for slot in ("primary", "secondary"):
+        win = bucket.get(slot)
+        if not isinstance(win, dict):
+            continue
+        used = win.get("usedPercent")
+        dur = win.get("windowDurationMins")
+        if not isinstance(used, (int, float)):
+            continue
+        rem = max(0, min(100, int(round(100 - float(used)))))
+        dur_mins = int(dur) if isinstance(dur, (int, float)) else 0
+        windows.append({
+            "slot": slot,
+            "remaining": rem,
+            "used": int(round(float(used))),
+            "windowMins": dur_mins,
+            "resetsAt": win.get("resetsAt"),
+        })
+
+    # Prefer weekly (>= 7200m) for the 7d GPT ring; fallback to single primary window
+    gpt_7d = None
+    gpt_5h = None
+    for w in windows:
+        if w["windowMins"] >= 7200:
+            gpt_7d = w
+        elif 0 < w["windowMins"] <= 360:
+            gpt_5h = w
+    if gpt_7d is None and windows:
+        gpt_7d = windows[0]
+
+    return {
+        "ok": gpt_7d is not None,
+        "gpt7d": {
+            "remaining": gpt_7d["remaining"],
+            "resetsAt": gpt_7d.get("resetsAt"),
+            "windowMins": gpt_7d.get("windowMins"),
+        } if gpt_7d else None,
+        "gpt5h": {
+            "remaining": gpt_5h["remaining"],
+            "resetsAt": gpt_5h.get("resetsAt"),
+        } if gpt_5h else None,
+        "planType": bucket.get("planType"),
+    }
+
+
+def _extract_agy_usage_buckets(data: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Extract Gemini 5h and 7d remaining percentages from official `agy -p /usage --output-format json`.
+
+    Strictly prioritizes the `Gemini Models` group (`gemini-5h`, `gemini-weekly`) so
+    third-party (`Claude and GPT models` / `3p-*`) buckets never overwrite Gemini quota.
+    """
+    gemini_5h: dict[str, Any] | None = None
+    gemini_7d: dict[str, Any] | None = None
+    fallback_5h: list[dict[str, Any]] = []
+    fallback_7d: list[dict[str, Any]] = []
+
+    def _pct_from_node(node: dict[str, Any]) -> int | None:
+        if isinstance(node.get("remainingPercent"), (int, float)):
+            return max(0, min(100, int(round(float(node["remainingPercent"])))))
+        if isinstance(node.get("remaining_percent"), (int, float)):
+            return max(0, min(100, int(round(float(node["remaining_percent"])))))
+        if isinstance(node.get("remainingFraction"), (int, float)):
+            f = float(node["remainingFraction"])
+            return max(0, min(100, int(round(f * 100 if f <= 1.0 else f))))
+        if isinstance(node.get("remaining_fraction"), (int, float)):
+            f = float(node["remaining_fraction"])
+            return max(0, min(100, int(round(f * 100 if f <= 1.0 else f))))
+        if isinstance(node.get("usedPercent"), (int, float)):
+            return max(0, min(100, int(round(100 - float(node["usedPercent"])))))
+        if isinstance(node.get("used_percent"), (int, float)):
+            return max(0, min(100, int(round(100 - float(node["used_percent"])))))
+        return None
+
+    # 1. Exact structured parse for `command.data.groups` (official `agy -p /usage --output-format json`)
+    groups = None
+    if isinstance(data, dict):
+        cmd = data.get("command")
+        if isinstance(cmd, dict) and isinstance(cmd.get("data"), dict):
+            groups = cmd["data"].get("groups")
+        elif isinstance(data.get("groups"), list):
+            groups = data.get("groups")
+    if isinstance(groups, list):
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            gname = str(grp.get("name") or "").lower()
+            is_gemini_group = "gemini" in gname and "claude" not in gname and "gpt" not in gname
+            for b in grp.get("buckets") or []:
+                if not isinstance(b, dict):
+                    continue
+                bid = str(b.get("id") or "").lower()
+                bwin = str(b.get("window") or b.get("name") or "").lower()
+                rem = _pct_from_node(b)
+                if rem is None:
+                    continue
+                reset_at = b.get("reset_time") or b.get("resetsAt") or b.get("resetAt") or b.get("resets_at")
+                entry = {"remaining": rem, "resetsAt": reset_at, "label": bid or bwin, "group": grp.get("name") or ""}
+                is_5h = "5h" in bid or "5h" in bwin or "five" in bwin or "5-hour" in bwin
+                is_7d = "week" in bid or "week" in bwin or "7d" in bid or "7d" in bwin
+                if bid == "gemini-5h" or (is_gemini_group and is_5h):
+                    gemini_5h = entry
+                elif bid == "gemini-weekly" or (is_gemini_group and is_7d):
+                    gemini_7d = entry
+                elif is_5h:
+                    fallback_5h.append(entry)
+                elif is_7d:
+                    fallback_7d.append(entry)
+
+    if gemini_5h is not None or gemini_7d is not None:
+        return gemini_5h, gemini_7d
+
+    # 2. Fallback recursive scan for older or alternative JSON formats
+    def _visit(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _visit(item)
+            return
+        if not isinstance(node, dict):
+            return
+        bid = str(node.get("id") or "").lower()
+        label = str(
+            node.get("window")
+            or node.get("period")
+            or node.get("label")
+            or node.get("name")
+            or bid
+            or ""
+        ).lower()
+        rem = _pct_from_node(node)
+        reset_at = node.get("resetsAt") or node.get("resetAt") or node.get("resets_at") or node.get("reset_time")
+        if rem is not None:
+            entry = {"remaining": rem, "resetsAt": reset_at, "label": bid or label}
+            if any(k in label for k in ("5h", "5-hour", "5 hour", "five", "300")):
+                fallback_5h.append(entry)
+            elif any(k in label for k in ("7d", "week", "7-day", "7 day", "10080")):
+                fallback_7d.append(entry)
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                _visit(v)
+
+    _visit(data)
+
+    if not fallback_5h and not fallback_7d:
+        blob = json.dumps(data, ensure_ascii=False) if not isinstance(data, str) else data
+        m5 = re.search(r"Gemini[^\n]{0,40}(?:5h|Five Hour)[^\n%]{0,30}(\d{1,3})\s*%", blob, re.I)
+        m7 = re.search(r"Gemini[^\n]{0,40}(?:7d|Weekly)[^\n%]{0,30}(\d{1,3})\s*%", blob, re.I)
+        if m5:
+            fallback_5h.append({"remaining": max(0, min(100, int(m5.group(1)))), "resetsAt": None})
+        if m7:
+            fallback_7d.append({"remaining": max(0, min(100, int(m7.group(1)))), "resetsAt": None})
+
+    best_5h = fallback_5h[0] if fallback_5h else None
+    best_7d = fallback_7d[0] if fallback_7d else None
+    return best_5h, best_7d
+
+
+async def _fetch_agy_quota_official() -> dict[str, Any]:
+    agy_bin = _resolve_cli_binary("agy")
+    if not agy_bin:
+        return {"ok": False, "error": "agy CLI 未安装"}
+    argv = resolve_launch_argv(agy_bin, ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"])
+    kwargs: dict[str, Any] = {
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "env": _utf8_env({"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}),
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    try:
+        proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=24.0)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    raw = stdout_b.decode("utf-8", errors="replace").strip()
+    if not raw:
+        err = stderr_b.decode("utf-8", errors="replace").strip()
+        return {"ok": False, "error": err[:200] or "empty /usage output"}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = raw
+    b5, b7 = _extract_agy_usage_buckets(parsed)
+    return {
+        "ok": bool(b5 or b7),
+        "agy5h": b5,
+        "agy7d": b7,
+        "error": "" if (b5 or b7) else "无法从 agy /usage 解析额度桶",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Unified Multi-Engine Orchestrator & Job Manager
+# ---------------------------------------------------------------------------
+
+class MultiEngineManager:
+    """Manages Codex RPC client, AGY headless jobs, quota cache, and L0 digests."""
+
+    def __init__(self, state: Path) -> None:
+        self.state = state.resolve()
+        self.codex = CodexRpcClient()
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._cancel_events: dict[str, asyncio.Event] = {}
+        self._quota_cache: tuple[float, dict[str, Any]] | None = None
+        self._quota_lock = asyncio.Lock()
+        self._models_cache: tuple[float, dict[str, Any]] | None = None
+        self._models_lock = asyncio.Lock()
+
+    def _prune_jobs(self) -> None:
+        if len(self._jobs) <= MAX_JOBS:
+            return
+        ordered = sorted(self._jobs.values(), key=lambda j: j.get("createdTs", 0.0))
+        for old in ordered[:-MAX_JOBS]:
+            jid = str(old.get("jobId") or "")
+            if old.get("status") != "running":
+                self._jobs.pop(jid, None)
+                self._cancel_events.pop(jid, None)
+
+    def list_jobs(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        items = sorted(self._jobs.values(), key=lambda j: j.get("createdTs", 0.0), reverse=True)
+        return [
+            {
+                "jobId": j["jobId"],
+                "engine": j["engine"],
+                "model": j.get("model") or "",
+                "effort": j.get("effort") or "",
+                "readonly": bool(j.get("readonly")),
+                "status": j["status"],
+                "badge": j.get("badge") or "",
+                "progress": j.get("progress") or "",
+                "projectId": j.get("projectId") or "",
+                "createdAt": j.get("createdAt") or "",
+                "finishedAt": j.get("finishedAt") or "",
+                "changedFiles": j.get("changedFiles") or [],
+                "checkpointId": j.get("checkpointId") or "",
+            }
+            for j in items[:limit]
+        ]
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        j = self._jobs.get(str(job_id or "").strip())
+        if not j:
+            return None
+        return dict(j)
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        jid = str(job_id or "").strip()
+        j = self._jobs.get(jid)
+        if not j:
+            return {"ok": False, "error": f"未找到任务: {jid}"}
+        ev = self._cancel_events.get(jid)
+        if ev is not None:
+            ev.set()
+        if j.get("status") == "running":
+            j["progress"] = "正在中止..."
+        return {"ok": True, "jobId": jid, "status": j.get("status")}
+
+    async def get_dual_quota(self, *, force: bool = False) -> dict[str, Any]:
+        cfg = get_multi_engine_config(self.state)
+        ttl = float(cfg.get("quotaCacheTtlSec") or 150)
+        now = time.monotonic()
+        if not force and self._quota_cache is not None and (now - self._quota_cache[0]) < ttl:
+            return dict(self._quota_cache[1])
+
+        async with self._quota_lock:
+            now2 = time.monotonic()
+            if not force and self._quota_cache is not None and (now2 - self._quota_cache[0]) < ttl:
+                return dict(self._quota_cache[1])
+
+            async def _read_codex() -> dict[str, Any]:
+                was_alive = self.codex._is_alive()
+                try:
+                    payload = await self.codex.read_rate_limits()
+                    return _parse_codex_quota_payload(payload)
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
+                finally:
+                    # If spawned inside an ephemeral sync-wrapper loop, close cleanly to avoid Proactor pipe warnings
+                    if not was_alive:
+                        await self.codex.close()
+
+            codex_res, agy_res = await asyncio.gather(_read_codex(), _fetch_agy_quota_official())
+            snap = {
+                "fetchedAt": _now_iso(),
+                "agy5h": agy_res.get("agy5h"),
+                "agy7d": agy_res.get("agy7d"),
+                "gpt7d": codex_res.get("gpt7d"),
+                "gpt5h": codex_res.get("gpt5h"),
+                "codexOk": bool(codex_res.get("ok")),
+                "codexError": str(codex_res.get("error") or ""),
+                "agyOk": bool(agy_res.get("ok")),
+                "agyError": str(agy_res.get("error") or ""),
+                "mode": cfg.get("mode", "auto"),
+                "allowAgyInAuto": bool(cfg.get("allowAgyInAuto", True)),
+            }
+            self._quota_cache = (time.monotonic(), snap)
+            return dict(snap)
+
+    def _models_cache_path(self) -> Path:
+        return self.state / MODELS_CACHE_FILENAME
+
+    def _load_models_disk_cache(self) -> dict[str, Any] | None:
+        raw = read_json(self._models_cache_path(), None)
+        if not isinstance(raw, dict):
+            return None
+        # Auto-expire seen newModels 24h after first viewed
+        seen_at = raw.get("newModelsSeenAt")
+        if isinstance(seen_at, (int, float)) and seen_at > 0:
+            if (time.time() - float(seen_at)) >= NEW_MODELS_SEEN_TTL_SEC:
+                if raw.get("newModels"):
+                    raw["newModels"] = []
+                    raw["newModelsSeenAt"] = None
+                    try:
+                        write_json(self._models_cache_path(), raw)
+                    except Exception:
+                        pass
+        return raw
+
+    def get_new_models_status(self) -> dict[str, Any]:
+        cached = self._load_models_disk_cache() or {}
+        new_models = cached.get("newModels") if isinstance(cached.get("newModels"), list) else []
+        seen_at = cached.get("newModelsSeenAt")
+        fetched_ts = cached.get("fetchedTs")
+        stale = not isinstance(fetched_ts, (int, float)) or (time.time() - float(fetched_ts)) >= MODELS_CACHE_TTL_SEC
+        return {
+            "newModels": new_models,
+            "newModelsSeenAt": seen_at,
+            "stale": stale,
+        }
+
+    def mark_new_models_seen(self) -> dict[str, Any]:
+        cached = self._load_models_disk_cache()
+        if not isinstance(cached, dict):
+            return {"ok": True, "newModels": [], "newModelsSeenAt": None}
+        new_models = cached.get("newModels") if isinstance(cached.get("newModels"), list) else []
+        if new_models and not cached.get("newModelsSeenAt"):
+            cached["newModelsSeenAt"] = time.time()
+            try:
+                self._models_cache_path().parent.mkdir(parents=True, exist_ok=True)
+                write_json(self._models_cache_path(), cached)
+            except Exception:
+                pass
+            if self._models_cache is not None:
+                self._models_cache = (self._models_cache[0], dict(cached))
+        return {
+            "ok": True,
+            "newModels": new_models,
+            "newModelsSeenAt": cached.get("newModelsSeenAt"),
+        }
+
+    async def list_available_models(self, *, force: bool = False) -> dict[str, Any]:
+        now_wall = time.time()
+        if not force:
+            disk = self._load_models_disk_cache()
+            if disk and isinstance(disk.get("fetchedTs"), (int, float)):
+                if (now_wall - float(disk["fetchedTs"])) < MODELS_CACHE_TTL_SEC:
+                    self._models_cache = (time.monotonic(), dict(disk))
+                    return dict(disk)
+
+        async with self._models_lock:
+            now_wall2 = time.time()
+            prev_disk = self._load_models_disk_cache()
+            if not force and prev_disk and isinstance(prev_disk.get("fetchedTs"), (int, float)):
+                if (now_wall2 - float(prev_disk["fetchedTs"])) < MODELS_CACHE_TTL_SEC:
+                    self._models_cache = (time.monotonic(), dict(prev_disk))
+                    return dict(prev_disk)
+
+            async def _read_codex_models() -> dict[str, Any]:
+                was_alive = self.codex._is_alive()
+                try:
+                    items = await self.codex.list_models()
+                    return {"ok": True, "models": items, "error": ""}
+                except Exception as exc:
+                    return {"ok": False, "models": [], "error": str(exc)}
+                finally:
+                    if not was_alive:
+                        await self.codex.close()
+
+            codex_res, agy_res = await asyncio.gather(_read_codex_models(), _fetch_agy_models_official())
+            codex_models = codex_res.get("models") or []
+            agy_models = agy_res.get("models") or []
+
+            # Diff against previous baseline to detect genuinely new models (skip on very first fetch)
+            new_models: list[dict[str, str]] = []
+            seen_at = prev_disk.get("newModelsSeenAt") if isinstance(prev_disk, dict) else None
+            if isinstance(prev_disk, dict):
+                prev_new = prev_disk.get("newModels") if isinstance(prev_disk.get("newModels"), list) else []
+                new_models = [x for x in prev_new if isinstance(x, dict)]
+                prev_c_ids = {str(m.get("id")) for m in (prev_disk.get("codexModels") or []) if isinstance(m, dict) and m.get("id")}
+                prev_a_ids = {str(m.get("id")) for m in (prev_disk.get("agyModels") or []) if isinstance(m, dict) and m.get("id")}
+                existing_new_keys = {(str(x.get("engine")), str(x.get("id"))) for x in new_models}
+                added_any = False
+                if prev_c_ids and codex_res.get("ok"):
+                    for m in codex_models:
+                        mid = str(m.get("id") or "")
+                        if mid and mid not in prev_c_ids and ("codex", mid) not in existing_new_keys:
+                            new_models.append({"engine": "Codex", "id": mid, "displayName": str(m.get("displayName") or mid)})
+                            existing_new_keys.add(("codex", mid))
+                            added_any = True
+                if prev_a_ids and agy_res.get("ok"):
+                    for m in agy_models:
+                        mid = str(m.get("id") or "")
+                        if mid and mid not in prev_a_ids and ("agy", mid) not in existing_new_keys:
+                            new_models.append({"engine": "AGY", "id": mid, "displayName": str(m.get("displayName") or mid)})
+                            existing_new_keys.add(("agy", mid))
+                            added_any = True
+                if added_any:
+                    seen_at = None
+
+            snap = {
+                "fetchedAt": _now_iso(),
+                "fetchedTs": time.time(),
+                "codexOk": bool(codex_res.get("ok")),
+                "codexError": str(codex_res.get("error") or ""),
+                "codexModels": codex_models,
+                "agyOk": bool(agy_res.get("ok")),
+                "agyError": str(agy_res.get("error") or ""),
+                "agyModels": agy_models,
+                "newModels": new_models,
+                "newModelsSeenAt": seen_at,
+            }
+            if snap["codexOk"] or snap["agyOk"]:
+                try:
+                    self._models_cache_path().parent.mkdir(parents=True, exist_ok=True)
+                    write_json(self._models_cache_path(), snap)
+                except Exception:
+                    pass
+            self._models_cache = (time.monotonic(), dict(snap))
+            return dict(snap)
+
+    async def test_engine(self, engine: str) -> dict[str, Any]:
+        """Diagnostic connectivity test for Codex or AGY (works even when plugin is disabled)."""
+        eng = str(engine or "").strip().lower()
+        t0 = time.monotonic()
+        if eng == "codex":
+            bin_path = _resolve_cli_binary("codex")
+            if not bin_path:
+                return {
+                    "ok": False,
+                    "engine": "codex",
+                    "binary": "",
+                    "message": "未找到本机 codex CLI（请安装 Codex Desktop 或 npm i -g @openai/codex 并登录）",
+                }
+            was_alive = self.codex._is_alive()
+            try:
+                payload = await self.codex.read_rate_limits()
+                parsed = _parse_codex_quota_payload(payload)
+                ms = int((time.monotonic() - t0) * 1000)
+                if parsed.get("ok"):
+                    rem = (parsed.get("gpt7d") or {}).get("remaining")
+                    rem_str = f"，周额度剩余 {rem}%" if isinstance(rem, int) else ""
+                    return {
+                        "ok": True,
+                        "engine": "codex",
+                        "binary": bin_path,
+                        "latencyMs": ms,
+                        "message": f"Codex 连接正常（{ms}ms{rem_str}）",
+                    }
+                return {
+                    "ok": False,
+                    "engine": "codex",
+                    "binary": bin_path,
+                    "latencyMs": ms,
+                    "message": f"Codex 已安装但读取额度失败：{parsed.get('error') or '请确认已登录 Codex 账号'}",
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "engine": "codex",
+                    "binary": bin_path,
+                    "message": f"Codex 连接失败：{exc}",
+                }
+            finally:
+                if not was_alive:
+                    await self.codex.close()
+
+        if eng == "agy":
+            bin_path = _resolve_cli_binary("agy")
+            if not bin_path:
+                return {
+                    "ok": False,
+                    "engine": "agy",
+                    "binary": "",
+                    "message": "未找到本机 agy CLI（请安装官方 Antigravity CLI 并在终端执行 agy 完成登录）",
+                }
+            res = await _fetch_agy_quota_official()
+            ms = int((time.monotonic() - t0) * 1000)
+            if res.get("ok"):
+                r5 = (res.get("agy5h") or {}).get("remaining")
+                r7 = (res.get("agy7d") or {}).get("remaining")
+                parts = []
+                if isinstance(r5, int):
+                    parts.append(f"Gemini 5h 剩余 {r5}%")
+                if isinstance(r7, int):
+                    parts.append(f"7d 剩余 {r7}%")
+                extra = f"，{' · '.join(parts)}" if parts else ""
+                return {
+                    "ok": True,
+                    "engine": "agy",
+                    "binary": bin_path,
+                    "latencyMs": ms,
+                    "message": f"AGY 连接正常（{ms}ms{extra}）",
+                }
+            return {
+                "ok": False,
+                "engine": "agy",
+                "binary": bin_path,
+                "latencyMs": ms,
+                "message": f"AGY 已安装但连通测试失败：{res.get('error') or '请确认已在终端登录 agy 账号'}",
+            }
+
+        return {"ok": False, "engine": eng, "binary": "", "message": f"未知引擎：{eng}"}
+
+    def _resolve_params(
+        self,
+        *,
+        engine: str,
+        readonly: bool,
+        effort: str,
+        model: str,
+        explicit_override: bool,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        cfg = get_multi_engine_config(self.state)
+        if cfg["mode"] == "off" and not explicit_override:
+            raise RuntimeError("双引擎协同当前处于「关闭」档位。如需本次强制调用，请在调用时标明用户显式要求（explicit_override=True）或在控制台切换为「自动」。")
+
+        codex_on = bool(cfg.get("codexEnabled", True))
+        agy_on = bool(cfg.get("agyEnabled", cfg.get("allowAgyInAuto", True)))
+
+        eng = str(engine or "codex").strip().lower()
+        if eng not in VALID_ENGINES:
+            eng = "codex"
+        if not explicit_override:
+            if not codex_on and not agy_on:
+                raise RuntimeError("Codex 与 AGY 开关均已关闭，请在控制台启用至少一个引擎，或在对话中显式点名调用。")
+            if eng == "agy" and not agy_on:
+                eng = "codex"
+            elif eng == "codex" and not codex_on:
+                eng = "agy"
+
+        eff = str(effort or "").strip().lower()
+        if eng == "codex":
+            pol = cfg["codexEffortPolicy"]
+            if pol != "auto" and not explicit_override:
+                eff = pol
+            elif eff not in VALID_EFFORTS:
+                eff = "low" if readonly else "medium"
+            mdl = str(model or cfg["codexModel"] or "").strip()
+        else:
+            agy_pol = str(cfg.get("agyEffortPolicy") or "auto").strip().lower()
+            if agy_pol != "auto" and not explicit_override:
+                eff = agy_pol
+            elif eff not in VALID_EFFORTS:
+                eff = "medium"
+            mdl = str(model or cfg.get("agyModel") or "").strip()
+            if mdl and not _is_orchestrator_model(mdl) and not _AGY_EFFORT_SUFFIX_RE.search(mdl):
+                if eff in AGY_EFFORT_ORDER:
+                    mdl = f"{mdl}-{eff}"
+        return eng, mdl, eff, cfg
+
+    def _format_badge(self, engine: str, model: str, effort: str) -> str:
+        if engine == "codex":
+            return f"Codex · {effort}"
+        short_model = model or "AGY"
+        for prefix in ("gemini-4-", "gemini-3.8-", "gemini-3."):
+            if short_model.lower().startswith(prefix):
+                short_model = short_model[len(prefix):]
+                break
+        if _is_orchestrator_model(model):
+            return f"AGY · {short_model}"
+        return f"AGY · {short_model} ({effort})"
+
+    async def start_job(
+        self,
+        *,
+        project_id: str,
+        project_root: Path,
+        prompt: str,
+        engine: str = "codex",
+        readonly: bool = True,
+        effort: str = "",
+        model: str = "",
+        conversation_id: str = "",
+        target_files: list[str] | None = None,
+        verify_cmd: str = "",
+        timeout_sec: int | None = None,
+        wait_sec: int | None = None,
+        explicit_override: bool = False,
+        cp_store: CheckpointStore | None = None,
+    ) -> dict[str, Any]:
+        eng, mdl, eff, cfg = self._resolve_params(
+            engine=engine,
+            readonly=readonly,
+            effort=effort,
+            model=model,
+            explicit_override=explicit_override,
+        )
+        t_sec = max(30, min(600, int(timeout_sec or cfg["defaultTimeoutSec"])))
+        grace = max(5, min(45, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
+        badge = self._format_badge(eng, mdl, eff)
+        job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+        cancel_ev = asyncio.Event()
+        done_ev = asyncio.Event()
+
+        job: dict[str, Any] = {
+            "jobId": job_id,
+            "engine": eng,
+            "model": mdl,
+            "effort": eff,
+            "readonly": readonly,
+            "badge": badge,
+            "projectId": project_id,
+            "status": "running",
+            "progress": f"[{badge}] 启动中...",
+            "createdAt": _now_iso(),
+            "createdTs": time.time(),
+            "finishedAt": "",
+            "threadId": conversation_id,
+            "changedFiles": [],
+            "checkpointId": "",
+            "digest": "",
+            "fullLogPath": "",
+            "verifyExitCode": None,
+            "error": "",
+        }
+        self._jobs[job_id] = job
+        self._cancel_events[job_id] = cancel_ev
+        self._prune_jobs()
+
+        full_prompt = build_hygiene_prefix(
+            readonly=readonly,
+            has_verify_cmd=bool(verify_cmd and not readonly),
+            target_files=target_files,
+        ) + str(prompt or "").strip()
+
+        def _on_progress(msg: str) -> None:
+            job["progress"] = f"[{badge}] {msg}"
+
+        async def _worker() -> None:
+            write_lock = _get_write_lock(project_root) if not readonly else None
+            acquired = False
+            baseline_tree: str | None = None
+            cp_id: str | None = None
+            try:
+                if write_lock is not None:
+                    acquired = write_lock.acquire(blocking=False)
+                    if not acquired:
+                        raise RuntimeError("当前工作区已有另一个写盘引擎正在执行，已拦截并发写盘以防文件互相覆盖。请等待上一任务完成或改用只读协同。")
+                    # Capture pre-edit checkpoint for focus files & baseline git tree
+                    baseline_tree = await asyncio.to_thread(_capture_git_baseline, project_root)
+                    if cp_store is not None and target_files:
+                        resolved_targets = [
+                            (project_root / f).resolve()
+                            for f in target_files
+                            if str(f).strip()
+                        ]
+                        cp_id = cp_store.capture(
+                            resolved_targets,
+                            action=f"{eng}_delegate",
+                            project=project_id,
+                        )
+                        if cp_id:
+                            job["checkpointId"] = cp_id
+
+                _on_progress("执行中...")
+                if eng == "codex":
+                    res = await self.codex.run_turn(
+                        cwd=project_root,
+                        prompt=full_prompt,
+                        readonly=readonly,
+                        effort=eff,
+                        model=mdl,
+                        thread_id=conversation_id,
+                        timeout_sec=t_sec,
+                        cancel_event=cancel_ev,
+                        on_progress=_on_progress,
+                    )
+                else:
+                    res = await run_agy_headless(
+                        cwd=project_root,
+                        prompt=full_prompt,
+                        readonly=readonly,
+                        model=mdl,
+                        effort=eff,
+                        conversation_id=conversation_id,
+                        timeout_sec=t_sec,
+                        cancel_event=cancel_ev,
+                        on_progress=_on_progress,
+                    )
+
+                job["threadId"] = str(res.get("threadId") or conversation_id)
+                job["status"] = str(res.get("status") or "completed")
+                job["error"] = str(res.get("error") or "")
+
+                diff_info = {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
+                if not readonly and baseline_tree:
+                    diff_info = await asyncio.to_thread(_compute_git_diff_since_baseline, project_root, baseline_tree)
+                    job["changedFiles"] = diff_info["changedFiles"]
+                    # If files were changed and no checkpoint existed yet, record post-hoc baseline notice
+                    if cp_store is not None and not cp_id and diff_info["changedFiles"]:
+                        # Reconstruct pre-edit contents from git baseline_tree if possible
+                        pre_paths: list[Path] = []
+                        for rel in diff_info["changedFiles"][:24]:
+                            p = (project_root / rel).resolve()
+                            if p.exists():
+                                pre_paths.append(p)
+                        if pre_paths:
+                            # Note: current disk is post-edit; we only auto-capture pre-edit when target_files provided
+                            pass
+
+                # Optional local verification command (single run, compacted via compact.py)
+                verify_summary = ""
+                if verify_cmd and not readonly and job["status"] == "completed":
+                    _on_progress(f"本地验证: {verify_cmd[:60]}")
+                    v_rc, v_out = await self._run_verify_cmd(project_root, verify_cmd)
+                    job["verifyExitCode"] = v_rc
+                    compacted = compact_command_output(v_out, "", exit_code=v_rc, max_chars=1200)
+                    verify_summary = str(compacted.get("summary") or "") if isinstance(compacted, dict) else str(compacted or "")
+
+                # Spill full raw log if lengthy
+                raw_log = str(res.get("rawLog") or "")
+                if len(raw_log) > MAX_COMPACT_OUTPUT_CHARS:
+                    spilled = spill_long_output(raw_log, "", log_dir=self.state / "cmd_logs")
+                    if isinstance(spilled, dict) and spilled.get("log_path"):
+                        job["fullLogPath"] = str(spilled["log_path"])
+
+                # Build L0 concise digest
+                job["digest"] = self._build_l0_digest(
+                    job=job,
+                    assistant_text=str(res.get("assistantText") or ""),
+                    diff_info=diff_info,
+                    verify_summary=verify_summary,
+                )
+                job["progress"] = f"[{badge}] {job['status']}"
+                # Invalidate quota cache after a completed run so HUD picks up fresh usage lazily
+                self._quota_cache = None
+            except Exception as exc:
+                job["status"] = "failed"
+                job["error"] = str(exc)
+                job["progress"] = f"[{badge}] 失败: {str(exc)[:100]}"
+                job["digest"] = f"[{badge}] 执行失败: {exc}"
+            finally:
+                if acquired and write_lock is not None:
+                    write_lock.release()
+                job["finishedAt"] = _now_iso()
+                done_ev.set()
+
+        asyncio.create_task(_worker())
+
+        try:
+            await asyncio.wait_for(done_ev.wait(), timeout=float(grace))
+        except asyncio.TimeoutError:
+            return {
+                "jobId": job_id,
+                "status": "running",
+                "badge": badge,
+                "engine": eng,
+                "model": mdl,
+                "effort": eff,
+                "progress": job["progress"],
+                "message": f"[{badge}] 任务仍在后台运行（已等待 {grace}s），请稍后调用 agent_job_status 查询结果或 agent_job_cancel 中止。",
+            }
+
+        return {
+            "jobId": job_id,
+            "status": job["status"],
+            "badge": badge,
+            "engine": eng,
+            "model": mdl,
+            "effort": eff,
+            "threadId": job["threadId"],
+            "changedFiles": job["changedFiles"],
+            "checkpointId": job["checkpointId"],
+            "verifyExitCode": job["verifyExitCode"],
+            "fullLogPath": job["fullLogPath"],
+            "error": job["error"],
+            "digest": job["digest"],
+        }
+
+    async def _run_verify_cmd(self, cwd: Path, cmd: str) -> tuple[int, str]:
+        kwargs: dict[str, Any] = {
+            "cwd": str(cwd.resolve()),
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.STDOUT,
+            "env": _utf8_env(),
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        try:
+            proc = await asyncio.create_subprocess_shell(cmd, **kwargs)
+            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+            return int(proc.returncode or 0), out_b.decode("utf-8", errors="replace")
+        except asyncio.TimeoutError:
+            return 124, "verify_cmd timed out after 60s"
+        except Exception as exc:
+            return 1, str(exc)
+
+    def _build_l0_digest(
+        self,
+        *,
+        job: dict[str, Any],
+        assistant_text: str,
+        diff_info: dict[str, Any],
+        verify_summary: str,
+    ) -> str:
+        parts: list[str] = [f"[{job['badge']}] status={job['status']}"]
+        if job.get("threadId"):
+            parts.append(f"session={job['threadId']}")
+        if job.get("checkpointId"):
+            parts.append(f"checkpoint={job['checkpointId']}")
+        header = " | ".join(parts)
+
+        sections = [header]
+        if job.get("error"):
+            sections.append(f"Error: {job['error']}")
+        if assistant_text:
+            sections.append(assistant_text[:1600])
+        changed = diff_info.get("changedFiles") or []
+        if changed:
+            sections.append("Changed files: " + ", ".join(changed[:20]))
+        if diff_info.get("diffSummary"):
+            sections.append("Diff:\n" + diff_info["diffSummary"][:900])
+        if verify_summary:
+            sections.append(f"Verify (exit={job.get('verifyExitCode')}):\n{verify_summary[:600]}")
+        if job.get("fullLogPath"):
+            sections.append(f"Full log: {job['fullLogPath']}")
+
+        joined = "\n\n".join(sections)
+        if len(joined) > MAX_L0_CHARS:
+            joined = joined[: MAX_L0_CHARS - 24] + "\n... [L0 digest capped]"
+        return joined
+
+    async def close(self) -> None:
+        for ev in list(self._cancel_events.values()):
+            ev.set()
+        await self.codex.close()
+
+
+_MANAGER_CACHE: dict[str, MultiEngineManager] = {}
+
+
+def get_multi_engine_manager(directory: Path | None = None) -> MultiEngineManager:
+    base = (directory if directory is not None else state_dir()).resolve()
+    key = str(base)
+    mgr = _MANAGER_CACHE.get(key)
+    if mgr is None:
+        mgr = MultiEngineManager(base)
+        _MANAGER_CACHE[key] = mgr
+    return mgr

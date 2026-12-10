@@ -105,6 +105,110 @@
   flex-shrink: 0;
 }
 
+.hud-new-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgba(229, 72, 77, 0.14);
+  color: #e5484d;
+  border: 1px solid rgba(229, 72, 77, 0.34);
+  cursor: default;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+/* 3-Ring Official Dual-Model Quota Strip */
+.hud-quota-strip {
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.hud-quota-strip.is-loading {
+  opacity: 0.65;
+}
+
+.hud-q-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 1px 4px;
+  border-radius: 6px;
+  transition: background 0.14s ease;
+}
+
+.hud-q-item:hover {
+  background: var(--subtle-bg);
+}
+
+.hud-q-ring {
+  width: 19px;
+  height: 19px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.hud-q-pct {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  line-height: 1;
+}
+
+.hud-q-tags {
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: center;
+  line-height: 1.02;
+  gap: 1px;
+}
+
+.hud-q-sup {
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.hud-q-sub {
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  opacity: 0.88;
+}
+
+.ops-engine-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  margin-right: 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.45;
+  vertical-align: middle;
+}
+
+.ops-engine-tag.eng-codex {
+  background: rgba(16, 163, 127, 0.14);
+  color: #0f8a6a;
+}
+
+.ops-engine-tag.eng-agy {
+  background: rgba(59, 130, 246, 0.14);
+  color: #2563eb;
+}
+
 .hud-min-opt {
   display: inline-flex;
   align-items: center;

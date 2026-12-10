@@ -26,6 +26,11 @@ from .hud_org import apply_hud_org, load_hud_org, mark_hud_deleted, rename_hud_i
 from .hud_support import assemble_context_markdown, estimate_tokens, list_project_tree
 from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
+from .multi_engine import (
+    get_multi_engine_config,
+    get_multi_engine_manager,
+    save_multi_engine_config,
+)
 from .ops_groups import build_ops_groups
 from .power_pack import parse_doc_impl, project_inspect_impl, project_pipeline_impl, web_audit_impl
 from .task_progress import TaskProgressStore, build_unified_timeline
@@ -38,6 +43,7 @@ CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
 MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
 POWER_PACK_ACTIONS = {"project_inspect", "project_pipeline", "parse_doc", "web_audit"}
+MULTI_ENGINE_ACTIONS = {"agent_consult", "agent_delegate", "agent_job_status", "agent_job_cancel"}
 
 BUILTIN_PLUGIN_TOOL_MAP: dict[str, tuple[str, set[str]]] = {
     HUB_PLUGIN_ID: ("本地 MCP 聚合 (MCP Hub)", set(HUB_ACTIONS)),
@@ -45,6 +51,7 @@ BUILTIN_PLUGIN_TOOL_MAP: dict[str, tuple[str, set[str]]] = {
     "builtin_project_pipeline": ("原子编辑流水线 (project_pipeline)", {"project_pipeline"}),
     "builtin_parse_doc": ("本地办公文档直读 (parse_doc)", {"parse_doc"}),
     "builtin_web_audit": ("本地前端自检 (web_audit)", {"web_audit"}),
+    "builtin_multi_engine": ("双引擎协同 (Codex + AGY)", set(MULTI_ENGINE_ACTIONS)),
 }
 
 
@@ -121,6 +128,7 @@ def register_extensions(ctx, state: Path) -> None:
     cp_store = CheckpointStore(state / "checkpoints")
     mem_store = WorkspaceMemoryStore(state / "workspace_memory")
     task_store = TaskProgressStore(state)
+    me_mgr = get_multi_engine_manager(state)
     mcp = ctx.mcp
 
     def resolve_hub(resolver, cid, action, arguments):
@@ -180,6 +188,24 @@ def register_extensions(ctx, state: Path) -> None:
         targets = [str(e.get("path") or "") for e in edits[:6] if e.get("path")]
         summary = f"project_pipeline · edit×{len(edits)} + cmd×{len(cmds)}"
         return Scope(project_id, rights, targets, summary[:240])
+
+    def resolve_multi_engine(resolver, cid, action, arguments):
+        project_id, _, _ = resolver.projects.select(arguments.get("project"), None)
+        eng = str(arguments.get("engine") or "codex").strip().lower()
+        eff = str(arguments.get("effort") or "").strip().lower()
+        mdl = str(arguments.get("model") or "").strip()
+        tag_eng = "Codex" if eng == "codex" else "AGY"
+        tag_detail = mdl or eff or "auto"
+        badge = f"[{tag_eng} · {tag_detail}]"
+        if action == "agent_consult":
+            return Scope(project_id, ("read",), [], f"{badge} 只读协同分析"[:240])
+        if action == "agent_delegate":
+            tfiles = [str(x) for x in (arguments.get("target_files") or [])[:6] if str(x).strip()]
+            return Scope(project_id, ("write", "command"), tfiles, f"{badge} 代码执行与验证"[:240])
+        jid = str(arguments.get("job_id") or "").strip()
+        if action == "agent_job_status":
+            return Scope(project_id, ("read",), [], f"查询协同任务 {jid}".strip()[:240])
+        return Scope(project_id, ("command",), [], f"中止协同任务 {jid}".strip()[:240])
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def mcp_hub_search(query: str = "", server: str = "", include_schema: bool = False) -> dict[str, Any]:
@@ -324,11 +350,91 @@ def register_extensions(ctx, state: Path) -> None:
             screenshot_dir=state / ".runs" / "web_audit",
         )
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    async def agent_consult(
+        prompt: str,
+        engine: str = "codex",
+        effort: str = "",
+        model: str = "",
+        conversation_id: str = "",
+        target_files: list[str] | None = None,
+        timeout_sec: int | None = None,
+        wait_sec: int | None = None,
+        explicit_override: bool = False,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via official local Codex or AGY CLI (no workspace edits)."""
+        project_id, root, _ = ctx.projects.select(project, None)
+        return await me_mgr.start_job(
+            project_id=project_id,
+            project_root=root,
+            prompt=prompt,
+            engine=engine,
+            readonly=True,
+            effort=effort,
+            model=model,
+            conversation_id=conversation_id,
+            target_files=target_files,
+            timeout_sec=timeout_sec,
+            wait_sec=wait_sec,
+            explicit_override=explicit_override,
+            cp_store=None,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+    async def agent_delegate(
+        prompt: str,
+        engine: str = "codex",
+        effort: str = "",
+        model: str = "",
+        conversation_id: str = "",
+        target_files: list[str] | None = None,
+        verify_cmd: str = "",
+        timeout_sec: int | None = None,
+        wait_sec: int | None = None,
+        explicit_override: bool = False,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Delegate workspace code editing/refactoring to official local Codex or AGY CLI with write-mutex protection, pre-edit Checkpoint snapshot, zero-intrusion Git diff, optional local verification, and L0 digest return."""
+        project_id, root, _ = ctx.projects.select(project, None)
+        return await me_mgr.start_job(
+            project_id=project_id,
+            project_root=root,
+            prompt=prompt,
+            engine=engine,
+            readonly=False,
+            effort=effort,
+            model=model,
+            conversation_id=conversation_id,
+            target_files=target_files,
+            verify_cmd=verify_cmd,
+            timeout_sec=timeout_sec,
+            wait_sec=wait_sec,
+            explicit_override=explicit_override,
+            cp_store=cp_store,
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    def agent_job_status(job_id: str = "", limit: int = 10) -> dict[str, Any]:
+        """Check status and retrieve L0 digest of a Codex/AGY collaboration job, or list recent jobs if job_id is omitted."""
+        if job_id.strip():
+            item = me_mgr.get_job(job_id)
+            if item is None:
+                return {"ok": False, "error": f"未找到任务: {job_id}"}
+            return {"ok": True, "job": item}
+        return {"ok": True, "jobs": me_mgr.list_jobs(limit=limit)}
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+    def agent_job_cancel(job_id: str) -> dict[str, Any]:
+        """Cancel/interrupt a running local Codex or AGY collaboration job."""
+        return me_mgr.cancel_job(job_id)
+
     ctx.register_tools(HUB_ACTIONS, resolve_hub)
     ctx.register_tools(CHECKPOINT_ACTIONS, resolve_checkpoints)
     ctx.register_tools(MEMORY_ACTIONS, resolve_memory)
     ctx.register_tools(TASK_ACTIONS, resolve_tasks)
     ctx.register_tools(POWER_PACK_ACTIONS, resolve_power_pack)
+    ctx.register_tools(MULTI_ENGINE_ACTIONS, resolve_multi_engine)
     ctx.metadata.extend([
         {
             "id": HUB_PLUGIN_ID,
@@ -373,12 +479,22 @@ def register_extensions(ctx, state: Path) -> None:
             "builtinCore": True,
             "risk": "normal",
         },
+        {
+            "id": "builtin_multi_engine",
+            "name": "双引擎协同 (Codex + AGY)",
+            "description": "通过本机官方 Codex / AGY CLI 实现只读协同、代码委派、写盘互斥、改前快照联动与 L0 摘要回传（自动 / 关闭两档）。",
+            "permissionKey": "write / command",
+            "permissionLabel": "复用基础「读取 / 写入 / 命令」权限",
+            "builtinCore": True,
+            "risk": "high",
+        },
     ])
     ctx.capabilities["mcpHub"] = True
     ctx.capabilities["checkpoints"] = True
 
     async def _shutdown_hub():
         await hub.close_all()
+        await me_mgr.close()
 
     ctx.shutdown.append(_shutdown_hub)
 
@@ -417,6 +533,14 @@ NATIVE_OPS = {
     "hud.open_project_folder",
     "plugins.toggles.get",
     "plugins.toggle",
+    "multi_engine.config.get",
+    "multi_engine.config.save",
+    "multi_engine.quota.get",
+    "multi_engine.models.list",
+    "multi_engine.models.seen",
+    "multi_engine.engine.test",
+    "multi_engine.jobs.list",
+    "multi_engine.jobs.cancel",
 }
 
 _SECRET_PATH_RE = re.compile(r"(/mcp/)[^/\s?#]+")
@@ -732,6 +856,43 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
     if op == "review.config.test":
         cfg = request.get("config") if isinstance(request.get("config"), dict) else None
         return test_review_connection(directory, override=cfg)
+    if op == "multi_engine.config.get":
+        return get_multi_engine_config(directory)
+    if op == "multi_engine.config.save":
+        cfg = request.get("config") if isinstance(request.get("config"), dict) else request
+        return save_multi_engine_config(directory, cfg)
+    if op == "multi_engine.quota.get":
+        disabled = get_disabled_builtin_plugins(directory)
+        if "builtin_multi_engine" in disabled:
+            return {"pluginEnabled": False, "newModels": []}
+        force = bool(request.get("force", False))
+        mgr = get_multi_engine_manager(directory)
+        snap = _run_coro_sync(mgr.get_dual_quota(force=force))
+        nm_status = mgr.get_new_models_status()
+        if nm_status.get("stale"):
+            try:
+                _run_coro_sync(mgr.list_available_models(force=False))
+                nm_status = mgr.get_new_models_status()
+            except Exception:
+                pass
+        snap["pluginEnabled"] = True
+        snap["newModels"] = nm_status.get("newModels") or []
+        snap["newModelsSeenAt"] = nm_status.get("newModelsSeenAt")
+        return snap
+    if op == "multi_engine.models.list":
+        force = bool(request.get("force", False))
+        return _run_coro_sync(get_multi_engine_manager(directory).list_available_models(force=force))
+    if op == "multi_engine.models.seen":
+        return get_multi_engine_manager(directory).mark_new_models_seen()
+    if op == "multi_engine.engine.test":
+        eng = str(request.get("engine") or "").strip().lower()
+        return _run_coro_sync(get_multi_engine_manager(directory).test_engine(eng))
+    if op == "multi_engine.jobs.list":
+        limit = int(request.get("limit") or 20)
+        return {"items": get_multi_engine_manager(directory).list_jobs(limit=limit)}
+    if op == "multi_engine.jobs.cancel":
+        jid = str(request.get("jobId") or request.get("job_id") or "").strip()
+        return get_multi_engine_manager(directory).cancel_job(jid)
     if op == "tasks.get":
         return TaskProgressStore(directory).get_state()
     if op == "tasks.clear":
