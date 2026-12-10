@@ -646,29 +646,108 @@ class Win32DockFollower:
         self._post_quit_to_hook_thread()
         self.uninstall_hud_subclass()
 
-    def _should_block_aero_shake(self) -> bool:
-        """True while target Gemini window is being dragged and is NOT minimized."""
-        if not _win32_ready() or not self._enabled.is_set():
-            return False
-        if not self._target_in_movesize and (time.perf_counter() - self._target_movesize_end_ts) > 0.35:
-            return False
-        with self._lock:
-            tgt = self._last_target
-        th = int(tgt.get("hwnd") or 0) if tgt else 0
-        if not th:
-            return False
+    def _set_hud_minimize_box(self, enabled: bool) -> None:
+        """Temporarily clear WS_MINIMIZEBOX during target drag so Aero Shake skips HUD without corrupting WebView2."""
+        if not _win32_ready():
+            return
+        hud_hwnd = self._get_hud_hwnd()
+        if not hud_hwnd:
+            return
         try:
             import ctypes
             from ctypes import wintypes
+
             user32 = ctypes.windll.user32
-            if not user32.IsWindow(wintypes.HWND(th)) or user32.IsIconic(wintypes.HWND(th)):
-                return False
-            return True
+            GWL_STYLE = -16
+            WS_MINIMIZEBOX = 0x00020000
+            get_wl = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+            set_wl = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+            get_wl.argtypes = [wintypes.HWND, ctypes.c_int]
+            get_wl.restype = ctypes.c_ssize_t
+            set_wl.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            set_wl.restype = ctypes.c_ssize_t
+
+            style = int(get_wl(wintypes.HWND(hud_hwnd), GWL_STYLE))
+            new_style = (style | WS_MINIMIZEBOX) if enabled else (style & ~WS_MINIMIZEBOX)
+            if new_style != style:
+                set_wl(wintypes.HWND(hud_hwnd), GWL_STYLE, new_style)
         except Exception:
-            return False
+            pass
+
+    def _start_drag_tracker(self, target_hwnd: int) -> None:
+        """High-frequency (~300Hz, <4ms latency) drag-only tracker using live GetWindowRect + sync SetWindowPos."""
+        if not _win32_ready() or not target_hwnd:
+            return
+        hud_hwnd = self._get_hud_hwnd()
+        if not hud_hwnd:
+            return
+
+        def _drag_loop() -> None:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            winmm = None
+            try:
+                winmm = ctypes.windll.winmm
+                winmm.timeBeginPeriod(1)
+            except Exception:
+                winmm = None
+
+            SWP_NOSIZE = 0x0001
+            SWP_NOZORDER = 0x0004
+            SWP_NOACTIVATE = 0x0010
+            flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+
+            th_w = wintypes.HWND(target_hwnd)
+            hh_w = wintypes.HWND(hud_hwnd)
+            t_rect = wintypes.RECT()
+            h_rect = wintypes.RECT()
+
+            # Snapshot static metrics ONCE at drag start (zero DWM latency inside hot loop)
+            tl_in, tt_in, tr_in, _tb_in = _get_shadow_insets(target_hwnd)
+            hl_in, ht_in, hr_in, _hb_in = _get_shadow_insets(hud_hwnd)
+            self._shadow_insets = (hl_in, ht_in, hr_in, _hb_in)
+            wl, wt, wr, wb = get_monitor_work_area(target_hwnd)
+
+            hud_w = 340
+            if user32.GetWindowRect(hh_w, ctypes.byref(h_rect)):
+                hud_w = max(300, min(560, (h_rect.right - h_rect.left) - hl_in - hr_in))
+
+            gap = 2
+            last_pos: tuple[int, int] | None = None
+            try:
+                while self._target_in_movesize and self._enabled.is_set() and not self._stop.is_set():
+                    if not user32.GetWindowRect(th_w, ctypes.byref(t_rect)):
+                        break
+                    # Live visual edges (0-frame lag vs DwmGetWindowAttribute)
+                    tr = t_rect.right - tr_in
+                    tt = t_rect.top + tt_in
+                    if tr + gap + hud_w <= wr + 8:
+                        vis_x = tr + gap
+                    else:
+                        vis_x = max(wl, wr - hud_w)
+                    vis_y = max(wt, min(tt, wb - 200))
+                    ox = int(vis_x - hl_in)
+                    oy = int(vis_y - ht_in)
+                    pos = (ox, oy)
+                    if pos != last_pos:
+                        user32.SetWindowPos(hh_w, 0, ox, oy, 0, 0, flags)
+                        last_pos = pos
+                    time.sleep(0.003)
+            except Exception:
+                pass
+            finally:
+                if winmm is not None:
+                    try:
+                        winmm.timeEndPeriod(1)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_drag_loop, daemon=True).start()
 
     def install_hud_subclass(self, window: Any = None) -> bool:
-        """Install Win32 subclass on HUD window: zero-flicker Aero Shake guard, Maximize->3:1, two-way restore."""
+        """Install Win32 subclass on HUD window: Maximize->3:1 and two-way restore (never corrupts WebView2)."""
         if not _win32_ready():
             return False
         hud_hwnd = self._get_hud_hwnd()
@@ -681,25 +760,10 @@ class Win32DockFollower:
         from ctypes import wintypes
 
         WM_ACTIVATE = 0x0006
-        WM_WINDOWPOSCHANGING = 0x0046
         WM_NCDESTROY = 0x0082
         WM_SYSCOMMAND = 0x0112
-        SC_MINIMIZE = 0xF020
         SC_MAXIMIZE = 0xF030
         SC_RESTORE = 0xF120
-        SWP_NOSIZE = 0x0001
-        SWP_NOMOVE = 0x0002
-
-        class _WINDOWPOS(ctypes.Structure):
-            _fields_ = [
-                ("hwnd", wintypes.HWND),
-                ("hwndInsertAfter", wintypes.HWND),
-                ("x", ctypes.c_int),
-                ("y", ctypes.c_int),
-                ("cx", ctypes.c_int),
-                ("cy", ctypes.c_int),
-                ("flags", wintypes.UINT),
-            ]
 
         comctl32 = ctypes.windll.comctl32
         LRESULT = ctypes.c_ssize_t
@@ -728,18 +792,10 @@ class Win32DockFollower:
 
         def _proc(hwnd, msg, wparam, lparam, uid, _ref):
             try:
-                if msg == WM_WINDOWPOSCHANGING:
-                    if lparam and follower._should_block_aero_shake():
-                        pos = ctypes.cast(lparam, ctypes.POINTER(_WINDOWPOS)).contents
-                        if pos.x <= -20000 or pos.y <= -20000:
-                            pos.flags |= SWP_NOMOVE | SWP_NOSIZE
-                            return 0
-                elif msg == WM_SYSCOMMAND:
+                if msg == WM_SYSCOMMAND:
                     cmd = int(wparam) & 0xFFF0
                     if cmd == SC_MAXIMIZE:
                         threading.Thread(target=follower.arrange_3_to_1, daemon=True).start()
-                        return 0
-                    if cmd == SC_MINIMIZE and follower._should_block_aero_shake():
                         return 0
                     if cmd == SC_RESTORE:
                         threading.Thread(target=follower.restore_target_if_minimized, daemon=True).start()
@@ -872,26 +928,16 @@ class Win32DockFollower:
         self._dirty_event.set()
 
     def _vsync_loop(self) -> None:
-        """Sleep at 0% CPU when idle; on drag, pace SetWindowPos to exact DwmFlush() VBlank."""
-        dwmapi = None
-        if _win32_ready():
-            try:
-                import ctypes
-                dwmapi = ctypes.windll.dwmapi
-            except Exception:
-                dwmapi = None
-
+        """Sleep at 0% CPU when idle; immediately align on non-drag location/resize events (zero DwmFlush lag)."""
         while self._enabled.is_set() and not self._stop.is_set():
             if not self._dirty_event.wait(timeout=0.5):
                 continue
             if not self._enabled.is_set() or self._stop.is_set():
                 break
-            if dwmapi is not None:
-                try:
-                    dwmapi.DwmFlush()
-                except Exception:
-                    pass
             self._dirty_event.clear()
+            if self._target_in_movesize:
+                # High-frequency drag tracker handles live positioning during drag
+                continue
             with self._lock:
                 hwnd = self._pending_hwnd
                 force = self._pending_force
@@ -973,9 +1019,8 @@ class Win32DockFollower:
         SWP_NOSIZE = 0x0001
         SWP_NOZORDER = 0x0004
         SWP_NOACTIVATE = 0x0010
-        SWP_ASYNCWINDOWPOS = 0x4000
 
-        flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        flags = SWP_NOZORDER | SWP_NOACTIVATE
         # Pure translation fast path: skip WebView2 DOM re-layout when size is unchanged.
         if self._last_hud_outer is not None and self._last_hud_outer[2] == ow and self._last_hud_outer[3] == oh:
             flags |= SWP_NOSIZE
@@ -1102,12 +1147,20 @@ class Win32DockFollower:
             elif event == EVENT_SYSTEM_MOVESIZESTART:
                 if ih == target_hwnd:
                     self._target_in_movesize = True
-                    self._schedule_vsync_align(target_hwnd, force=True)
+                    self._set_hud_minimize_box(False)
+                    self._start_drag_tracker(target_hwnd)
             elif event == EVENT_SYSTEM_MOVESIZEEND:
                 if ih == target_hwnd:
                     self._target_in_movesize = False
                     self._target_movesize_end_ts = time.perf_counter()
+                    self._set_hud_minimize_box(True)
+                    hud_hwnd = self._get_hud_hwnd()
+                    if hud_hwnd and not user32.IsIconic(wintypes.HWND(target_hwnd)) and user32.IsIconic(wintypes.HWND(hud_hwnd)):
+                        user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_RESTORE)
+                    self._last_hud_outer = None
                     self._schedule_vsync_align(target_hwnd, force=True)
+                    if hud_hwnd:
+                        self._place_hud_above_target(hud_hwnd, target_hwnd)
             elif event == EVENT_SYSTEM_FOREGROUND:
                 if ih == target_hwnd:
                     if not user32.IsIconic(wintypes.HWND(target_hwnd)):
