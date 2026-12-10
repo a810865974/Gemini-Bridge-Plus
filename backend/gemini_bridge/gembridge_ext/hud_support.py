@@ -715,7 +715,7 @@ class Win32DockFollower:
             if user32.GetWindowRect(hh_w, ctypes.byref(h_rect)):
                 hud_w = max(300, min(560, (h_rect.right - h_rect.left) - hl_in - hr_in))
 
-            gap = 2
+            gap = 0
             last_pos: tuple[int, int] | None = None
             try:
                 while self._target_in_movesize and self._enabled.is_set() and not self._stop.is_set():
@@ -1002,7 +1002,7 @@ class Win32DockFollower:
         hud_h = max(480, tb - tt)
 
         wl, wt, wr, wb = get_monitor_work_area(target_hwnd)
-        gap = 2
+        gap = 0
         # Always dock on the RIGHT; if no room on the right, pin to right work-area edge (overlap allowed).
         if tr + gap + hud_w <= wr + 8:
             vis_x = tr + gap
