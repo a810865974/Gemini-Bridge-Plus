@@ -844,6 +844,113 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(grouped["items"][1]["title"], "修复磁吸窗口吸附问题")
         self.assertEqual(grouped["items"][1]["stepCount"], 2)
 
+    def test_timeline_two_level_and_hud_org_rename_archive_delete(self) -> None:
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
+        from gemini_bridge.gembridge_ext.task_progress import build_unified_timeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state = root / "state"
+            state.mkdir(parents=True)
+            src_a = root / "alpha.py"
+            src_b = root / "beta.py"
+            src_a.write_text("a = 1\n", encoding="utf-8")
+            src_b.write_text("b = 1\n", encoding="utf-8")
+
+            cp_store = CheckpointStore(state / "checkpoints")
+            cp1 = cp_store.capture(
+                [src_a],
+                action="apply_patch",
+                project="demo",
+                chat_id="chat_tl",
+                chat_title="文件改动两级树测试对话标题",
+                turn_id="turn_1",
+                turn_prompt="好的，帮我修改 alpha 文件逻辑",
+            )
+            src_a.write_text("a = 2\n", encoding="utf-8")
+            cp2 = cp_store.capture(
+                [src_b],
+                action="apply_patch",
+                project="demo",
+                chat_id="chat_tl",
+                chat_title="文件改动两级树测试对话标题",
+                turn_id="turn_2",
+                turn_prompt="再顺便调整 beta 参数",
+            )
+            src_b.write_text("b = 2\n", encoding="utf-8")
+
+            store = Store(state / "control.sqlite3", note_instance="")
+            with store.tx() as db:
+                db.execute("INSERT OR REPLACE INTO connections(id,label) VALUES (?,?)", ("c1", "Gemini"))
+                store.event(
+                    db, None, "c1", "demo", "apply_patch", "succeeded",
+                    "Edited alpha.py", "ok",
+                    chat_id="chat_tl", chat_title="文件改动两级树测试对话标题",
+                    turn_id="turn_1", turn_prompt="好的，帮我修改 alpha 文件逻辑",
+                )
+                store.event(
+                    db, None, "c1", "demo", "apply_patch", "succeeded",
+                    "Edited beta.py", "ok",
+                    chat_id="chat_tl", chat_title="文件改动两级树测试对话标题",
+                    turn_id="turn_2", turn_prompt="再顺便调整 beta 参数",
+                )
+
+            # 1. Timeline splits same-chat checkpoints by distinct turnId
+            tl = build_unified_timeline(state, cp_store, limit=20)
+            self.assertEqual(tl["count"], 2)
+            self.assertEqual(tl["items"][0]["chatId"], "chat_tl")
+            self.assertNotEqual(tl["items"][0]["turnId"], tl["items"][1]["turnId"])
+
+            # 2. Rename chat & card via native_host -> reflected in both ops.groups and timeline.get
+            r1 = native_host.dispatch({"v": 1, "op": "hud.org.rename", "scope": "chat", "key": "chat_tl", "title": "自定义对话名"}, directory=state)
+            self.assertTrue(r1["ok"], r1)
+            r2 = native_host.dispatch({"v": 1, "op": "hud.org.rename", "scope": "card", "key": "turn_1", "title": "自定义轮次名"}, directory=state)
+            self.assertTrue(r2["ok"], r2)
+
+            ops_res = native_host.dispatch({"v": 1, "op": "ops.groups", "limit": 20}, directory=state)
+            tl_res = native_host.dispatch({"v": 1, "op": "timeline.get", "limit": 20}, directory=state)
+            self.assertEqual(ops_res["data"]["items"][0]["chatTitle"], "自定义对话名")
+            self.assertEqual(tl_res["data"]["items"][0]["chatTitle"], "自定义对话名")
+            ops_t1 = next(x for x in ops_res["data"]["items"] if x["turnId"] == "turn_1")
+            tl_t1 = next(x for x in tl_res["data"]["items"] if x["turnId"] == "turn_1")
+            self.assertEqual(ops_t1["title"], "自定义轮次名")
+            self.assertEqual(tl_t1["title"], "自定义轮次名")
+
+            # 3. Archive turn_1 -> hidden from both tabs, visible in hud.archive.list
+            ar = native_host.dispatch({"v": 1, "op": "hud.org.archive", "scope": "card", "key": "turn_1", "archived": True}, directory=state)
+            self.assertTrue(ar["ok"], ar)
+            ops_after = native_host.dispatch({"v": 1, "op": "ops.groups", "limit": 20}, directory=state)
+            tl_after = native_host.dispatch({"v": 1, "op": "timeline.get", "limit": 20}, directory=state)
+            self.assertEqual(ops_after["data"]["count"], 1)
+            self.assertEqual(ops_after["data"]["archivedCount"], 1)
+            self.assertEqual(tl_after["data"]["count"], 1)
+            self.assertEqual(tl_after["data"]["archivedCount"], 1)
+
+            arch_list = native_host.dispatch({"v": 1, "op": "hud.archive.list"}, directory=state)
+            self.assertTrue(arch_list["ok"], arch_list)
+            self.assertEqual(len(arch_list["data"]["ops"]), 1)
+            self.assertEqual(len(arch_list["data"]["timeline"]), 1)
+
+            # 4. Delete turn_2 -> removes checkpoint JSON & activity row, source file untouched
+            dl = native_host.dispatch(
+                {
+                    "v": 1,
+                    "op": "hud.org.delete",
+                    "scope": "card",
+                    "key": "turn_2",
+                    "turnId": "turn_2",
+                    "checkpointIds": [cp2],
+                },
+                directory=state,
+            )
+            self.assertTrue(dl["ok"], dl)
+            self.assertGreaterEqual(dl["data"]["deletedActivity"], 1)
+            self.assertEqual(dl["data"]["deletedCheckpoints"], 1)
+            self.assertTrue(src_b.is_file())
+            self.assertEqual(src_b.read_text(encoding="utf-8"), "b = 2\n")
+            self.assertIsNotNone(cp1)
+
 
 if __name__ == "__main__":
     unittest.main()

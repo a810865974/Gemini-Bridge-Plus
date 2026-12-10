@@ -627,6 +627,79 @@
   display: none;
 }
 
+.hud-open-folder-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 9px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+}
+
+.hud-modal-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  font-size: 12.5px;
+  box-sizing: border-box;
+}
+
+.hud-modal-input.hidden {
+  display: none;
+}
+
+.hud-ctx-menu {
+  position: fixed;
+  z-index: 1400;
+  min-width: 148px;
+  padding: 4px;
+  background: var(--card-bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md, 8px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hud-ctx-menu.hidden {
+  display: none;
+}
+
+.hud-ctx-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  padding: 6px 10px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.hud-ctx-item:hover {
+  background: var(--subtle-bg);
+}
+
+.hud-ctx-item.danger {
+  color: var(--danger, #d93025);
+}
+
+.hud-ctx-item.danger:hover {
+  background: rgba(217, 48, 37, 0.1);
+}
+
+.hud-ctx-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--border);
+}
+
 .hud-modal-card {
   width: 100%;
   max-width: 310px;

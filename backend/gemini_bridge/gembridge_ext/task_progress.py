@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..settings import read_json, write_json
+from .gemini_chat_probe import clean_gemini_chat_title, clean_turn_prompt, summarize_turn_prompt
 
 STORE_FILENAME = "task_progress.json"
 VALID_STATUSES = {"pending", "in_progress", "completed"}
@@ -394,31 +395,56 @@ def build_unified_timeline(directory: Path, cp_store: Any, *, limit: int = 40) -
         if not attached:
             unmatched.append(cp)
 
-    # Auto-group consecutive unmatched checkpoints (within GROUP_WINDOW_SECONDS) into synthetic task cards
+    # Auto-group consecutive unmatched checkpoints into per-reply / time-window synthetic cards
     # checkpoints are newest-first; iterate newest-first and fold adjacent non-undo checkpoints
     synthetic_cards: list[dict[str, Any]] = []
     for cp in unmatched:
         cp_ts = _parse_iso_ts(cp.get("createdAt"))
         action = str(cp.get("action") or "edit")
         proj = str(cp.get("project") or "")
+        cp_chat_id = str(cp.get("chatId") or "").strip()
+        cp_chat_full = str(cp.get("chatTitle") or "").strip()
+        cp_chat_title = clean_gemini_chat_title(cp_chat_full, max_len=16) if cp_chat_full else ""
+        cp_turn_id = str(cp.get("turnId") or "").strip()
+        cp_turn_prompt = clean_turn_prompt(cp.get("turnPrompt") or "")
         is_undo = action == "pre-restore"
-        if (
-            not is_undo
-            and synthetic_cards
-            and synthetic_cards[-1]["status"] != "undo"
-            and synthetic_cards[-1]["project"] == proj
-            and abs(synthetic_cards[-1]["_oldestTs"] - cp_ts) <= GROUP_WINDOW_SECONDS
-        ):
+
+        can_merge = False
+        if not is_undo and synthetic_cards and synthetic_cards[-1]["status"] != "undo":
+            prev = synthetic_cards[-1]
+            same_proj = prev["project"] == proj
+            same_chat = not (cp_chat_id and prev.get("chatId") and cp_chat_id != prev.get("chatId"))
+            if same_proj and same_chat:
+                if cp_turn_id and prev.get("turnId"):
+                    can_merge = cp_turn_id == prev.get("turnId")
+                elif cp_turn_id or prev.get("turnId"):
+                    can_merge = False
+                else:
+                    can_merge = abs(prev["_oldestTs"] - cp_ts) <= GROUP_WINDOW_SECONDS
+
+        if can_merge:
             grp = synthetic_cards[-1]
             grp["checkpoints"].append(cp)
             grp["_oldestTs"] = min(grp["_oldestTs"], cp_ts)
             grp["createdAt"] = cp.get("createdAt") or grp["createdAt"]
+            if cp_chat_id and not grp.get("chatId"):
+                grp["chatId"] = cp_chat_id
+            if cp_chat_title and not grp.get("chatTitle"):
+                grp["chatTitle"] = cp_chat_title
+                grp["chatTitleFull"] = cp_chat_full
+            if cp_turn_prompt and not grp.get("turnPrompt"):
+                grp["turnPrompt"] = cp_turn_prompt
         else:
             synthetic_cards.append({
                 "id": f"grp_{cp['id']}",
                 "kind": "undo" if is_undo else "edit_group",
                 "title": "",
                 "project": proj,
+                "chatId": cp_chat_id,
+                "chatTitle": cp_chat_title,
+                "chatTitleFull": cp_chat_full,
+                "turnId": cp_turn_id,
+                "turnPrompt": cp_turn_prompt,
                 "status": "undo" if is_undo else "completed",
                 "isActive": False,
                 "todos": [],
@@ -437,17 +463,33 @@ def build_unified_timeline(directory: Path, cp_store: Any, *, limit: int = 40) -
     for card in [*task_cards, *synthetic_cards]:
         seen_files: list[str] = []
         for cp in card["checkpoints"]:
+            if not card.get("chatId") and cp.get("chatId"):
+                card["chatId"] = str(cp["chatId"]).strip()
+            if not card.get("chatTitle") and cp.get("chatTitle"):
+                full_t = str(cp["chatTitle"]).strip()
+                card["chatTitleFull"] = full_t
+                card["chatTitle"] = clean_gemini_chat_title(full_t, max_len=16)
+            if not card.get("turnId") and cp.get("turnId"):
+                card["turnId"] = str(cp["turnId"]).strip()
+            if not card.get("turnPrompt") and cp.get("turnPrompt"):
+                card["turnPrompt"] = clean_turn_prompt(cp["turnPrompt"])
             for f in cp.get("files") or []:
                 p = str(f.get("path") if isinstance(f, dict) else f)
                 if p and p not in seen_files:
                     seen_files.append(p)
+        card.setdefault("chatId", "")
+        card.setdefault("chatTitle", "")
+        card.setdefault("chatTitleFull", card.get("chatTitle") or "")
+        card.setdefault("turnId", "")
+        card.setdefault("turnPrompt", "")
         card["files"] = seen_files
         card["fileCount"] = len(seen_files)
         card["checkpointIds"] = [cp["id"] for cp in card["checkpoints"]]
         card["canRollback"] = bool(card["checkpointIds"])
         if not card["title"]:
             first_action = card["checkpoints"][0].get("action", "edit") if card["checkpoints"] else "edit"
-            card["title"] = _format_synthetic_title(seen_files, str(first_action))
+            prompt_title = summarize_turn_prompt(card.get("turnPrompt") or "", max_len=12) if first_action != "pre-restore" else ""
+            card["title"] = prompt_title or _format_synthetic_title(seen_files, str(first_action))
         sort_ts = _parse_iso_ts(card.get("updatedAt") or card.get("createdAt"))
         card["_sortTs"] = sort_ts
         card.pop("_startTs", None)

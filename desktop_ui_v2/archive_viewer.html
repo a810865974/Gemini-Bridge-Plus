@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Gemini Bridge Plus · 已归档记录</title>
+  <link rel="icon" href="icons/icon-32.png" />
+  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="task_detail.css" />
+  <link rel="stylesheet" href="archive_viewer.css" />
+</head>
+<body class="td-body av-body">
+  <header class="td-header av-header">
+    <div class="td-head-left">
+      <div class="td-title-row">
+        <h1 class="td-title" id="av-title">已归档记录</h1>
+        <span class="pill" id="av-count-pill">0</span>
+      </div>
+      <div class="td-meta" id="av-subtitle">可按对话查看历史归档，随时恢复到主列表或彻底删除记录（不会删除源码）</div>
+    </div>
+    <div class="av-toolbar">
+      <select class="input av-proj-select" id="av-proj-filter">
+        <option value="">全部项目</option>
+      </select>
+      <input type="text" class="input av-search" id="av-search" placeholder="搜索对话或轮次标题..." />
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-av-refresh">刷新</button>
+    </div>
+  </header>
+
+  <main class="td-workspace av-workspace">
+    <aside class="td-sidebar av-sidebar" id="av-sidebar">
+      <div class="td-side-empty">加载归档记录...</div>
+    </aside>
+    <section class="td-main av-main" id="av-main">
+      <div class="td-empty">在左侧选择一条已归档的对话或轮次查看详情</div>
+    </section>
+  </main>
+
+  <div id="av-modal" class="td-modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="td-modal-card">
+      <div class="td-modal-title" id="av-modal-title"></div>
+      <div class="td-modal-body" id="av-modal-body"></div>
+      <div class="td-modal-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="av-modal-cancel">取消</button>
+        <button type="button" class="btn btn-danger-soft btn-sm" id="av-modal-ok">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-wrap" id="toast-wrap"></div>
+  <script src="archive_viewer.js"></script>
+</body>
+</html>

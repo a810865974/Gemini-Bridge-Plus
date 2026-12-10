@@ -214,6 +214,10 @@ class LocalStaticAssetServer:
         q = f"&taskId={quote(str(task_id), safe='')}" if task_id else ""
         return f"http://127.0.0.1:{self.port}/task_detail.html?desktop=1{q}"
 
+    @property
+    def archive_viewer_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/archive_viewer.html?desktop=1"
+
     def start(self) -> None:
         self._thread.start()
 
@@ -644,6 +648,17 @@ class DesktopBridgeApi:
     def open_task_detail(self, task_id: str = "") -> dict:
         fn = self._hud_hooks.get("open_task_detail")
         return fn(str(task_id or "")) if callable(fn) else {"ok": False, "error": "任务详情窗口未初始化"}
+
+    def open_archive_viewer(self) -> dict:
+        fn = self._hud_hooks.get("open_archive_viewer")
+        return fn() if callable(fn) else {"ok": False, "error": "归档窗口未初始化"}
+
+    def open_project_folder(self, project_id: str = "") -> dict:
+        res = self.dispatch({"v": 1, "op": "hud.open_project_folder", "projectId": str(project_id or "")})
+        if res.get("ok"):
+            return {"ok": True, **(res.get("data") or {})}
+        err = res.get("error") or {}
+        return {"ok": False, "error": err.get("message") or "无法打开项目目录"}
 
     @property
     def directory(self) -> Path:
@@ -1176,6 +1191,7 @@ def run_desktop_companion(
 
     hud_holder: dict = {"window": None, "visible": False}
     detail_holder: dict = {"window": None}
+    archive_holder: dict = {"window": None}
     hud_lock = threading.Lock()
     dock_follower = Win32DockFollower(
         get_hud_hwnd=lambda: get_pywebview_hwnd(hud_holder["window"]),
@@ -1184,6 +1200,7 @@ def run_desktop_companion(
             for h in (
                 get_pywebview_hwnd(window),
                 get_pywebview_hwnd(detail_holder["window"]),
+                get_pywebview_hwnd(archive_holder["window"]),
             )
             if h
         },
@@ -1348,6 +1365,47 @@ def run_desktop_companion(
             detail_holder["window"] = dw
             return {"ok": True, "created": True}
 
+    def open_archive_viewer_window() -> dict:
+        if not is_v2_ui:
+            return {"ok": False, "error": "仅宽屏 Plus 控制台支持归档窗口"}
+        with hud_lock:
+            aw = archive_holder["window"]
+            if aw is not None:
+                try:
+                    aw.show()
+                    aw.restore()
+                    aw.evaluate_js("window.__gbRefreshArchive && window.__gbRefreshArchive()")
+                    return {"ok": True, "created": False}
+                except Exception:
+                    archive_holder["window"] = None
+            arch_title = (
+                "Gemini Bridge Plus · Archived Activity"
+                if lang == "en"
+                else "Gemini Bridge Plus · 已归档记录"
+            )
+            aw = webview.create_window(
+                title=arch_title,
+                url=assets.archive_viewer_url,
+                js_api=api,
+                width=940,
+                height=640,
+                min_size=(700, 460),
+                resizable=True,
+            )
+
+            def _on_archive_closing():
+                if not exiting.is_set():
+                    try:
+                        aw.hide()
+                    except Exception:
+                        pass
+                    return False
+                return True
+
+            aw.events.closing += _on_archive_closing
+            archive_holder["window"] = aw
+            return {"ok": True, "created": True}
+
     api.attach_hud_hooks({
         "open": open_hud_window,
         "close": close_hud_window,
@@ -1358,6 +1416,7 @@ def run_desktop_companion(
         "resize": resize_hud_window,
         "state": get_hud_state,
         "open_task_detail": open_task_detail_window,
+        "open_archive_viewer": open_archive_viewer_window,
     })
 
     def show_window(*, focus_approvals: bool = False, force_top: bool = False):

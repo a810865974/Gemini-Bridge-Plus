@@ -799,3 +799,26 @@ class Store(NoteRouting):
             ],
             "nextCursor": str(rows[page_size - 1]["seq"]) if len(rows) > page_size else None,
         }
+
+    def delete_activity(
+        self,
+        *,
+        ids: list[str] | None = None,
+        chat_id: str | None = None,
+        turn_id: str | None = None,
+    ) -> int:
+        """Delete matching rows from activity log (never touches local workspace files)."""
+        deleted = 0
+        with self.tx() as db:
+            if chat_id:
+                cur = db.execute("DELETE FROM activity WHERE chat_id=?", (str(chat_id),))
+                deleted += int(cur.rowcount or 0)
+            if turn_id:
+                cur = db.execute("DELETE FROM activity WHERE turn_id=?", (str(turn_id),))
+                deleted += int(cur.rowcount or 0)
+            clean_ids = [int(x) for x in (ids or []) if str(x).isdigit()]
+            if clean_ids:
+                placeholders = ",".join("?" for _ in clean_ids)
+                cur = db.execute(f"DELETE FROM activity WHERE seq IN ({placeholders})", clean_ids)
+                deleted += int(cur.rowcount or 0)
+        return deleted

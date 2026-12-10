@@ -35,6 +35,10 @@ class CheckpointStore:
         *,
         action: str = "edit",
         project: str = "",
+        chat_id: str | None = None,
+        chat_title: str | None = None,
+        turn_id: str | None = None,
+        turn_prompt: str | None = None,
     ) -> str | None:
         """Capture current contents of target files before mutation. Returns checkpoint ID."""
         files_meta: list[dict[str, Any]] = []
@@ -73,8 +77,21 @@ class CheckpointStore:
         if not files_meta:
             return None
 
+        if chat_id is None and chat_title is None and turn_id is None and turn_prompt is None:
+            try:
+                from .gemini_chat_probe import get_active_gemini_chat
+
+                active_chat = get_active_gemini_chat()
+                if active_chat:
+                    chat_id = active_chat.get("chatId") or None
+                    chat_title = active_chat.get("chatTitle") or None
+                    turn_id = active_chat.get("turnId") or None
+                    turn_prompt = active_chat.get("turnPrompt") or None
+            except Exception:
+                pass
+
         cp_id = f"cp_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
-        record = {
+        record: dict[str, Any] = {
             "id": cp_id,
             "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "ts": time.time(),
@@ -82,6 +99,14 @@ class CheckpointStore:
             "project": project,
             "files": files_meta,
         }
+        if chat_id:
+            record["chatId"] = str(chat_id)
+        if chat_title:
+            record["chatTitle"] = str(chat_title)
+        if turn_id:
+            record["turnId"] = str(turn_id)
+        if turn_prompt:
+            record["turnPrompt"] = str(turn_prompt)
         with _LOCK:
             d = self._ensure_dir()
             target = d / f"{cp_id}.json"
@@ -120,6 +145,10 @@ class CheckpointStore:
                     "createdAt": rec.get("createdAt", ""),
                     "action": rec.get("action", "edit"),
                     "project": rec.get("project", ""),
+                    **({"chatId": rec["chatId"]} if rec.get("chatId") else {}),
+                    **({"chatTitle": rec["chatTitle"]} if rec.get("chatTitle") else {}),
+                    **({"turnId": rec["turnId"]} if rec.get("turnId") else {}),
+                    **({"turnPrompt": rec["turnPrompt"]} if rec.get("turnPrompt") else {}),
                     "fileCount": len(rec.get("files", [])),
                     "files": [
                         {
@@ -133,6 +162,23 @@ class CheckpointStore:
             except Exception:
                 continue
         return out
+
+    def delete_checkpoints(self, cp_ids: Iterable[str]) -> int:
+        """Delete snapshot JSON files by ID (never touches project source files)."""
+        removed = 0
+        with _LOCK:
+            for raw_id in cp_ids:
+                cid = str(raw_id or "").strip()
+                if not cid or "/" in cid or "\\" in cid or ".." in cid:
+                    continue
+                target = self.root / f"{cid}.json"
+                try:
+                    if target.is_file():
+                        target.unlink()
+                        removed += 1
+                except OSError:
+                    continue
+        return removed
 
     def diff_checkpoint(self, cp_id: str, *, max_chars: int = 32_000) -> dict[str, Any]:
         rec = self._load(cp_id)

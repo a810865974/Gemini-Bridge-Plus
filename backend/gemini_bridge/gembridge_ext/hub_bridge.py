@@ -22,6 +22,7 @@ from ..permission_scope import Scope
 from ..settings import read_json, state_dir
 from .ai_reviewer import get_public_review_config, save_review_config, test_review_connection
 from .checkpoints import CheckpointStore
+from .hud_org import apply_hud_org, load_hud_org, mark_hud_deleted, rename_hud_item, set_hud_archived
 from .hud_support import assemble_context_markdown, estimate_tokens, list_project_tree
 from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
@@ -409,6 +410,11 @@ NATIVE_OPS = {
     "timeline.restore",
     "ops.groups",
     "ops.detail",
+    "hud.org.rename",
+    "hud.org.archive",
+    "hud.org.delete",
+    "hud.archive.list",
+    "hud.open_project_folder",
     "plugins.toggles.get",
     "plugins.toggle",
 }
@@ -733,7 +739,15 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         return TaskProgressStore(directory).clear(completed_only=completed_only)
     if op == "timeline.get":
         limit = int(request.get("limit") or 40)
-        return build_unified_timeline(directory, CheckpointStore(directory / "checkpoints"), limit=limit)
+        raw_tl = build_unified_timeline(directory, CheckpointStore(directory / "checkpoints"), limit=max(limit, 80))
+        org = load_hud_org(directory)
+        filtered, arch_count = apply_hud_org(raw_tl.get("items") or [], org, archived_only=False)
+        items = filtered[:limit]
+        raw_tl["items"] = items
+        raw_tl["count"] = len(items)
+        raw_tl["activeCount"] = sum(1 for c in items if c.get("isActive"))
+        raw_tl["archivedCount"] = arch_count
+        return raw_tl
     if op == "timeline.diff":
         cp_ids = [str(x).strip() for x in (request.get("checkpointIds") or []) if str(x).strip()]
         return CheckpointStore(directory / "checkpoints").diff_checkpoints_batch(cp_ids)
@@ -741,7 +755,82 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         cp_ids = [str(x).strip() for x in (request.get("checkpointIds") or []) if str(x).strip()]
         force = bool(request.get("force", False))
         return CheckpointStore(directory / "checkpoints").restore_checkpoints_batch(cp_ids, force=force)
-    if op in ("ops.groups", "ops.detail"):
+    if op == "hud.org.rename":
+        return rename_hud_item(
+            directory,
+            scope=str(request.get("scope") or ""),
+            key=str(request.get("key") or ""),
+            title=str(request.get("title") or ""),
+        )
+    if op == "hud.org.archive":
+        return set_hud_archived(
+            directory,
+            scope=str(request.get("scope") or ""),
+            key=str(request.get("key") or ""),
+            archived=bool(request.get("archived", True)),
+        )
+    if op == "hud.org.delete":
+        scope = str(request.get("scope") or "").strip().lower()
+        key = str(request.get("key") or "").strip()
+        chat_id = str(request.get("chatId") or "").strip() or None
+        turn_id = str(request.get("turnId") or "").strip() or None
+        act_ids = [str(x) for x in (request.get("activityIds") or []) if str(x).strip()]
+        cp_ids = [str(x) for x in (request.get("checkpointIds") or []) if str(x).strip()]
+        extra_keys = [str(x) for x in (request.get("extraCardKeys") or []) if str(x).strip()]
+
+        deleted_acts = 0
+        ctrl_path = directory / "control.sqlite3"
+        if ctrl_path.is_file() and (act_ids or chat_id or turn_id):
+            try:
+                from ..control_store import Store
+
+                store = Store(ctrl_path, note_instance="")
+                deleted_acts = store.delete_activity(
+                    ids=act_ids or None,
+                    chat_id=chat_id if scope == "chat" else None,
+                    turn_id=turn_id if scope == "card" else None,
+                )
+            except Exception:
+                deleted_acts = 0
+
+        cp_store = CheckpointStore(directory / "checkpoints")
+        if scope == "chat" and chat_id:
+            for cp in cp_store.list_checkpoints(limit=100):
+                if str(cp.get("chatId") or "") == chat_id and cp.get("id") not in cp_ids:
+                    cp_ids.append(str(cp["id"]))
+        elif scope == "card" and turn_id:
+            for cp in cp_store.list_checkpoints(limit=100):
+                if str(cp.get("turnId") or "") == turn_id and cp.get("id") not in cp_ids:
+                    cp_ids.append(str(cp["id"]))
+        deleted_cps = cp_store.delete_checkpoints(cp_ids) if cp_ids else 0
+
+        res = mark_hud_deleted(directory, scope=scope, key=key, extra_card_keys=extra_keys)
+        res["deletedActivity"] = deleted_acts
+        res["deletedCheckpoints"] = deleted_cps
+        return res
+    if op == "hud.open_project_folder":
+        cfg = read_json(directory / "projects.json", {})
+        raw_projs = cfg.get("projects") if isinstance(cfg, dict) else {}
+        proj_id = str(request.get("projectId") or "").strip()
+        proj_path = ""
+        if isinstance(raw_projs, dict):
+            if proj_id and proj_id in raw_projs and isinstance(raw_projs[proj_id], dict):
+                proj_path = str(raw_projs[proj_id].get("root") or raw_projs[proj_id].get("path") or "")
+            elif raw_projs:
+                default_id = str(cfg.get("default") or "")
+                picked = raw_projs.get(default_id) if default_id in raw_projs else next(iter(raw_projs.values()))
+                if isinstance(picked, dict):
+                    proj_path = str(picked.get("root") or picked.get("path") or "")
+        if not proj_path or not Path(proj_path).is_dir():
+            raise ValueError("未找到对应的本地项目目录")
+        target_dir = str(Path(proj_path).resolve())
+        if sys.platform == "win32":
+            os.startfile(target_dir)  # type: ignore[attr-defined]
+        else:
+            import subprocess
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", target_dir])
+        return {"ok": True, "path": target_dir}
+    if op in ("ops.groups", "ops.detail", "hud.archive.list"):
         from ..control_store import Store
         from ..native_host import health
 
@@ -757,23 +846,47 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
                 except Exception:
                     active_calls = []
             try:
-                recent_activity = store.activity(None, limit=120).get("items") or []
+                recent_activity = store.activity(None, limit=180).get("items") or []
             except Exception:
                 recent_activity = []
-        cps = CheckpointStore(directory / "checkpoints").list_checkpoints(limit=100)
+        cp_store = CheckpointStore(directory / "checkpoints")
+        cps = cp_store.list_checkpoints(limit=100)
         lang = str(request.get("lang") or "zh-CN")
+        org = load_hud_org(directory)
         if op == "ops.groups":
             limit = int(request.get("limit") or 40)
-            return build_ops_groups(active_calls, recent_activity, checkpoints=cps, limit=limit, lang=lang)
+            grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, limit=max(limit, 80), lang=lang)
+            filtered, arch_count = apply_hud_org(grouped.get("items") or [], org, archived_only=False)
+            capped = filtered[:limit]
+            return {
+                "items": capped,
+                "count": len(capped),
+                "activeCount": sum(1 for g in capped if g.get("isActive")),
+                "archivedCount": arch_count,
+            }
+        if op == "hud.archive.list":
+            grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, limit=120, lang=lang)
+            arch_ops, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)
+            raw_tl = build_unified_timeline(directory, cp_store, limit=120)
+            arch_tl, _ = apply_hud_org(raw_tl.get("items") or [], org, archived_only=True)
+            return {
+                "ops": arch_ops,
+                "timeline": arch_tl,
+                "archivedChats": org.get("archivedChats") or [],
+                "archivedCards": org.get("archivedCards") or [],
+            }
         group_id = str(request.get("groupId") or "").strip()
-        grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, limit=80, lang=lang)
-        items = grouped.get("items") or []
+        grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, limit=120, lang=lang)
+        # Allow viewing details for both active and archived items
+        active_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=False)
+        arch_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)
+        items = [*active_items, *arch_items]
         card = next((x for x in items if x.get("id") == group_id), None)
         if card is None and items and not group_id:
             card = items[0]
         diffs: list[dict[str, Any]] = []
         if card and card.get("checkpointIds"):
-            diff_res = CheckpointStore(directory / "checkpoints").diff_checkpoints_batch(card["checkpointIds"])
+            diff_res = cp_store.diff_checkpoints_batch(card["checkpointIds"])
             diffs = (diff_res.get("diffs") or []) if isinstance(diff_res, dict) else []
         return {"card": card, "diffs": diffs}
     if op == "checkpoints.list":

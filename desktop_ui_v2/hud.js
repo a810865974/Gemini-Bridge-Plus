@@ -31,6 +31,27 @@
       "hud.tabTimeline": "文件改动",
       "hud.tabTree": "文件树",
       "hud.noOps": "暂无本地操作记录。Gemini 调用本地工具后会自动按任务归组显示。",
+      "hud.openFolder": "打开目录",
+      "hud.openFolderTitle": "在资源管理器中打开当前项目文件夹",
+      "hud.openFolderFail": "无法打开项目文件夹",
+      "hud.ctxRenameCard": "重命名标题",
+      "hud.ctxArchiveCard": "归档此条",
+      "hud.ctxDeleteCard": "删除记录",
+      "hud.ctxRenameChat": "重命名对话",
+      "hud.ctxArchiveChat": "归档整个对话",
+      "hud.ctxDeleteChat": "删除整个对话",
+      "hud.ctxViewArchive": "查看归档…",
+      "hud.viewArchivedBtn": "查看已归档 ({count})",
+      "hud.renamePromptPlaceholder": "留空则恢复默认自动标题",
+      "hud.renameOk": "已更新标题",
+      "hud.save": "保存",
+      "hud.archiveOk": "已归档",
+      "hud.deleteCardTitle": "确认删除记录",
+      "hud.deleteCardBody": "确认删除「{title}」的活动记录与关联快照？\n\n仅删除 Bridge 历史记录，不会删除本地项目源代码。",
+      "hud.deleteChatTitle": "确认删除整个对话",
+      "hud.deleteChatBody": "确认删除对话「{title}」下的全部记录与快照？\n\n仅删除 Bridge 历史记录，不会删除本地项目源代码。",
+      "hud.deleteConfirm": "确认删除",
+      "hud.deleteOk": "已删除记录",
       "hud.opsDetail": "执行详情",
       "hud.opsCountBadge": "{count} 次操作",
       "hud.opsFailed": "含异常",
@@ -127,6 +148,27 @@
       "hud.tabTimeline": "Changes",
       "hud.tabTree": "Files",
       "hud.noOps": "No local tool operations yet. Calls are grouped by task automatically.",
+      "hud.openFolder": "Folder",
+      "hud.openFolderTitle": "Open current project folder in file explorer",
+      "hud.openFolderFail": "Failed to open project folder",
+      "hud.ctxRenameCard": "Rename Title",
+      "hud.ctxArchiveCard": "Archive Item",
+      "hud.ctxDeleteCard": "Delete Record",
+      "hud.ctxRenameChat": "Rename Conversation",
+      "hud.ctxArchiveChat": "Archive Conversation",
+      "hud.ctxDeleteChat": "Delete Conversation",
+      "hud.ctxViewArchive": "View Archive…",
+      "hud.viewArchivedBtn": "View Archived ({count})",
+      "hud.renamePromptPlaceholder": "Leave blank to restore auto title",
+      "hud.renameOk": "Title updated",
+      "hud.save": "Save",
+      "hud.archiveOk": "Archived",
+      "hud.deleteCardTitle": "Delete Record",
+      "hud.deleteCardBody": "Delete activity record and snapshots for \"{title}\"?\n\nOnly Bridge history is removed; your local source files are untouched.",
+      "hud.deleteChatTitle": "Delete Conversation",
+      "hud.deleteChatBody": "Delete all records and snapshots under \"{title}\"?\n\nOnly Bridge history is removed; your local source files are untouched.",
+      "hud.deleteConfirm": "Delete",
+      "hud.deleteOk": "Record deleted",
       "hud.opsDetail": "Operation Details",
       "hud.opsCountBadge": "{count} ops",
       "hud.opsFailed": "Has errors",
@@ -215,10 +257,14 @@
     activeCalls: [],
     recentActivity: [],
     opsGroups: [],
+    opsArchivedCount: 0,
+    tlArchivedCount: 0,
     expandedOpsIds: new Set(),
     collapsedActiveOpsIds: new Set(),
     expandedChatKeys: new Set(),
     collapsedChatKeys: new Set(),
+    expandedTlChatKeys: new Set(),
+    collapsedTlChatKeys: new Set(),
     lastLatestActivityKey: "",
   };
 
@@ -381,14 +427,17 @@
     const list = document.getElementById("hud-ops-list");
     if (!list) return;
     if (!groups.length) {
-      list.innerHTML = `<div class="empty-state">${esc(t("hud.noOps"))}</div>`;
+      const archBtn = state.opsArchivedCount > 0
+        ? `<div style="margin-top:8px;"><button type="button" class="btn btn-secondary btn-xs" data-open-archive="1">${esc(t("hud.viewArchivedBtn", { count: state.opsArchivedCount }))}</button></div>`
+        : "";
+      list.innerHTML = `<div class="empty-state">${esc(t("hud.noOps"))}${archBtn}</div>`;
       return;
     }
 
     const buckets = [];
     const bucketMap = new Map();
     for (const g of groups) {
-      const key = g.chatId || (g.chatTitle ? `title:${g.chatTitle}` : "legacy");
+      const key = g.chatKey || g.chatId || (g.chatTitle ? `title:${g.chatTitle}` : "legacy");
       let b = bucketMap.get(key);
       if (!b) {
         b = {
@@ -453,9 +502,12 @@
         : "";
 
       const titleTooltip = g.turnPrompt || g.title;
+      const orgKey = g.orgKey || g.turnId || g.id;
+      const actIds = steps.map((s) => s.id).filter(Boolean).join(",");
+      const cpIds = (g.checkpointIds || []).join(",");
 
       return `
-      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ops-toggle="${esc(g.id)}" data-ops-active="${active ? "1" : "0"}">
+      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ops-toggle="${esc(g.id)}" data-ops-active="${active ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(g.id)}" data-ctx-card-title="${esc(g.title)}" data-ctx-turn-id="${esc(g.turnId || "")}" data-ctx-chat-id="${esc(g.chatId || "")}" data-ctx-act-ids="${esc(actIds)}" data-ctx-cp-ids="${esc(cpIds)}">
         <div class="tl-card-head">
           <span class="tl-card-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="tl-card-title" title="${esc(titleTooltip)}">${esc(g.title)}</div>
@@ -484,9 +536,11 @@
         const displayTitle = b.chatTitle || t("hud.otherChatGroup");
         const fullTitle = b.chatTitleFull || displayTitle;
         const metaText = `${t("hud.turnsBadge", { count: b.turns.length })} · ${formatLocalTime(b.updatedAt)}`;
+        const allActIds = b.turns.flatMap((x) => (x.steps || []).map((s) => s.id).filter(Boolean)).join(",");
+        const allCpIds = b.turns.flatMap((x) => x.checkpointIds || []).join(",");
         return `
       <div class="ops-chat-group${chatExpanded ? " is-expanded" : ""}${b.hasActive ? " is-active" : ""}">
-        <div class="ops-chat-head" data-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}">
+        <div class="ops-chat-head" data-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}" data-ctx-chat-key="${esc(b.key)}" data-ctx-chat-id="${esc(b.chatId)}" data-ctx-chat-title="${esc(fullTitle)}" data-ctx-act-ids="${esc(allActIds)}" data-ctx-cp-ids="${esc(allCpIds)}">
           <span class="ops-chat-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>
           <span class="ops-chat-meta">${esc(metaText)}</span>
@@ -581,17 +635,34 @@
     setTimeout(() => el.remove(), 3200);
   }
 
+  async function openArchiveViewer() {
+    const bridge = api();
+    if (bridge && bridge.open_archive_viewer) {
+      try {
+        const res = await bridge.open_archive_viewer();
+        if (res && res.ok) return;
+        if (res && res.error) toast(res.error, true);
+      } catch (err) {
+        toast(String(err), true);
+      }
+    }
+  }
+
   function showConfirmModal({ title, body, okLabel, cancelLabel }) {
     return new Promise((resolve) => {
       const backdrop = document.getElementById("hud-modal");
       const titleEl = document.getElementById("hud-modal-title");
       const bodyEl = document.getElementById("hud-modal-body");
+      const inputEl = document.getElementById("hud-modal-input");
       const okBtn = document.getElementById("hud-modal-ok");
       const cancelBtn = document.getElementById("hud-modal-cancel");
       if (!backdrop || !titleEl || !bodyEl || !okBtn || !cancelBtn) {
         resolve(false);
         return;
       }
+      if (inputEl) inputEl.classList.add("hidden");
+      okBtn.classList.remove("btn-primary");
+      okBtn.classList.add("btn-danger-soft");
       titleEl.textContent = title || "";
       bodyEl.textContent = body || "";
       okBtn.textContent = okLabel || t("hud.confirm");
@@ -613,6 +684,63 @@
       okBtn.addEventListener("click", onOk);
       cancelBtn.addEventListener("click", onCancel);
       backdrop.addEventListener("click", onBackdrop);
+    });
+  }
+
+  function showPromptModal({ title, value, placeholder, okLabel }) {
+    return new Promise((resolve) => {
+      const backdrop = document.getElementById("hud-modal");
+      const titleEl = document.getElementById("hud-modal-title");
+      const bodyEl = document.getElementById("hud-modal-body");
+      const inputEl = document.getElementById("hud-modal-input");
+      const okBtn = document.getElementById("hud-modal-ok");
+      const cancelBtn = document.getElementById("hud-modal-cancel");
+      if (!backdrop || !titleEl || !bodyEl || !inputEl || !okBtn || !cancelBtn) {
+        resolve(null);
+        return;
+      }
+      titleEl.textContent = title || "";
+      bodyEl.textContent = "";
+      inputEl.value = value || "";
+      inputEl.placeholder = placeholder || "";
+      inputEl.classList.remove("hidden");
+      okBtn.classList.remove("btn-danger-soft");
+      okBtn.classList.add("btn-primary");
+      okBtn.textContent = okLabel || t("hud.save");
+      cancelBtn.textContent = t("hud.cancel");
+      backdrop.classList.remove("hidden");
+      setTimeout(() => {
+        inputEl.focus();
+        inputEl.select();
+      }, 20);
+
+      const cleanup = (result) => {
+        backdrop.classList.add("hidden");
+        inputEl.classList.add("hidden");
+        okBtn.removeEventListener("click", onOk);
+        cancelBtn.removeEventListener("click", onCancel);
+        backdrop.removeEventListener("click", onBackdrop);
+        inputEl.removeEventListener("keydown", onKey);
+        resolve(result);
+      };
+      const onOk = () => cleanup(inputEl.value.trim());
+      const onCancel = () => cleanup(null);
+      const onBackdrop = (ev) => {
+        if (ev.target === backdrop) cleanup(null);
+      };
+      const onKey = (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          onOk();
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          onCancel();
+        }
+      };
+      okBtn.addEventListener("click", onOk);
+      cancelBtn.addEventListener("click", onCancel);
+      backdrop.addEventListener("click", onBackdrop);
+      inputEl.addEventListener("keydown", onKey);
     });
   }
 
@@ -817,70 +945,104 @@
     const list = document.getElementById("hud-tl-list");
     if (!list) return;
     if (!items.length) {
-      list.innerHTML = `<div class="empty-state">${esc(t("hud.noTimeline"))}</div>`;
+      const archBtn = state.tlArchivedCount > 0
+        ? `<div style="margin-top:8px;"><button type="button" class="btn btn-secondary btn-xs" data-open-archive="1">${esc(t("hud.viewArchivedBtn", { count: state.tlArchivedCount }))}</button></div>`
+        : "";
+      list.innerHTML = `<div class="empty-state">${esc(t("hud.noTimeline"))}${archBtn}</div>`;
       return;
     }
 
+    const buckets = [];
+    const bucketMap = new Map();
+    for (const card of items) {
+      const key = card.chatKey || card.chatId || (card.chatTitle ? `title:${card.chatTitle}` : "legacy");
+      let b = bucketMap.get(key);
+      if (!b) {
+        b = {
+          key,
+          chatId: card.chatId || "",
+          chatTitle: card.chatTitle || "",
+          chatTitleFull: card.chatTitleFull || card.chatTitle || "",
+          updatedAt: card.updatedAt || card.createdAt || "",
+          hasActive: Boolean(card.isActive),
+          turns: [],
+          fileSet: new Set(),
+        };
+        bucketMap.set(key, b);
+        buckets.push(b);
+      }
+      if (card.isActive) b.hasActive = true;
+      if (!b.chatTitle && card.chatTitle) b.chatTitle = card.chatTitle;
+      if (!b.chatTitleFull && (card.chatTitleFull || card.chatTitle)) {
+        b.chatTitleFull = card.chatTitleFull || card.chatTitle;
+      }
+      for (const f of card.files || []) b.fileSet.add(f);
+      b.turns.push(card);
+    }
+
     const iconMap = { completed: "✅", in_progress: "🔄", pending: "⬜" };
-    list.innerHTML = items
-      .map((card) => {
-        const active = Boolean(card.isActive);
-        const isUndo = card.status === "undo";
-        const stats = card.stats || { total: 0, completed: 0, percent: 0 };
-        const todos = card.todos || [];
-        const reports = card.reports || [];
-        const files = card.files || [];
-        const fileSummary = summarizeFiles(files);
+    const renderTlCard = (card) => {
+      const active = Boolean(card.isActive);
+      const isUndo = card.status === "undo";
+      const stats = card.stats || { total: 0, completed: 0, percent: 0 };
+      const todos = card.todos || [];
+      const reports = card.reports || [];
+      const files = card.files || [];
+      const fileSummary = summarizeFiles(files);
 
-        const statusPill = active
-          ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
-          : isUndo
-            ? `<span class="pill ok">${esc(t("hud.undoBadge"))}</span>`
-            : `<span class="pill ok">${esc(t("hud.statusDone"))}</span>`;
+      const statusPill = active
+        ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
+        : isUndo
+          ? `<span class="pill ok">${esc(t("hud.undoBadge"))}</span>`
+          : `<span class="pill ok">${esc(t("hud.statusDone"))}</span>`;
 
-        const stepsPill = stats.total
-          ? `<span class="pill">${esc(t("hud.stepsBadge", { done: stats.completed, total: stats.total }))}</span>`
+      const stepsPill = stats.total
+        ? `<span class="pill">${esc(t("hud.stepsBadge", { done: stats.completed, total: stats.total }))}</span>`
+        : "";
+      const filesPill = files.length
+        ? `<span class="pill">${esc(t("hud.filesBadge", { count: files.length }))}</span>`
+        : "";
+
+      const expanded = active
+        ? !state.collapsedActiveIds.has(card.id)
+        : state.expandedCardIds.has(card.id);
+
+      let expandedBody = "";
+      if (expanded) {
+        const progHtml = stats.total
+          ? `<div class="progress-track"><div class="progress-fill" style="width:${stats.percent}%"></div></div>`
           : "";
-        const filesPill = files.length
-          ? `<span class="pill">${esc(t("hud.filesBadge", { count: files.length }))}</span>`
-          : "";
-
-        const expanded = active
-          ? !state.collapsedActiveIds.has(card.id)
-          : state.expandedCardIds.has(card.id);
-
-        let expandedBody = "";
-        if (expanded) {
-          const progHtml = stats.total
-            ? `<div class="progress-track"><div class="progress-fill" style="width:${stats.percent}%"></div></div>`
-            : "";
-          const stepsHtml = todos.length
-            ? `<div class="tl-active-steps">${todos
-                .map(
-                  (item) => `
+        const stepsHtml = todos.length
+          ? `<div class="tl-active-steps">${todos
+              .map(
+                (item) => `
                 <div class="hud-todo-item status-${esc(item.status || "pending")}">
                   <span class="hud-todo-icon">${iconMap[item.status] || "⬜"}</span>
                   <span class="hud-todo-text">${esc(item.content || "")}</span>
                 </div>`
-                )
-                .join("")}</div>`
-            : "";
-          const repHtml = reports.length
-            ? `<div class="tl-latest-report">${reports[0].phase ? `<strong>[${esc(reports[0].phase)}]</strong> ` : ""}${esc(reports[0].message || "")}</div>`
-            : "";
-          const filesDetailHtml = files.length
-            ? `<div class="tl-expanded-files">${files
-                .map((fp) => `<div class="tl-expanded-file-row" title="${esc(fp)}">${esc(shortFileName(fp))}</div>`)
-                .join("")}</div>`
-            : "";
-          expandedBody = `${progHtml}${stepsHtml}${repHtml}${filesDetailHtml}`;
-        }
+              )
+              .join("")}</div>`
+          : "";
+        const repHtml = reports.length
+          ? `<div class="tl-latest-report">${reports[0].phase ? `<strong>[${esc(reports[0].phase)}]</strong> ` : ""}${esc(reports[0].message || "")}</div>`
+          : "";
+        const filesDetailHtml = files.length
+          ? `<div class="tl-expanded-files">${files
+              .map((fp) => `<div class="tl-expanded-file-row" title="${esc(fp)}">${esc(shortFileName(fp))}</div>`)
+              .join("")}</div>`
+          : "";
+        expandedBody = `${progHtml}${stepsHtml}${repHtml}${filesDetailHtml}`;
+      }
 
-        return `
-      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-tl-toggle="${esc(card.id)}" data-tl-active="${active ? "1" : "0"}">
+      const orgKey = card.orgKey || card.turnId || card.id;
+      const cpIds = (card.checkpointIds || []).join(",");
+      const titleTooltip = card.turnPrompt || card.title || "";
+
+      return `
+      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-tl-toggle="${esc(card.id)}" data-tl-active="${active ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(card.id)}" data-ctx-card-title="${esc(card.title || "")}" data-ctx-turn-id="${esc(card.turnId || "")}" data-ctx-chat-id="${esc(card.chatId || "")}" data-ctx-cp-ids="${esc(cpIds)}">
         <div class="tl-card-head">
           <span class="tl-card-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
-          <div class="tl-card-title" title="${esc(card.title || "")}">${esc(card.title || "")}</div>
+          <div class="tl-card-title" title="${esc(titleTooltip)}">${esc(card.title || "")}</div>
           <span class="tl-card-time">${esc(formatLocalTime(card.updatedAt || card.createdAt || ""))}</span>
         </div>
         <div class="tl-card-badges">
@@ -895,6 +1057,30 @@
         ${expandedBody}
         ${!expanded && fileSummary ? `<div class="tl-card-files" title="${esc(files.join("\n"))}">${esc(fileSummary)}</div>` : ""}
       </div>`;
+    };
+
+    list.innerHTML = buckets
+      .map((b, idx) => {
+        const defaultOpen = idx === 0 || b.hasActive;
+        const chatExpanded = defaultOpen
+          ? !state.collapsedTlChatKeys.has(b.key)
+          : state.expandedTlChatKeys.has(b.key);
+        const displayTitle = b.chatTitle || t("hud.otherChatGroup");
+        const fullTitle = b.chatTitleFull || displayTitle;
+        const filesCount = b.fileSet.size;
+        const metaParts = [t("hud.turnsBadge", { count: b.turns.length })];
+        if (filesCount > 0) metaParts.push(t("hud.filesBadge", { count: filesCount }));
+        metaParts.push(formatLocalTime(b.updatedAt));
+        const allCpIds = b.turns.flatMap((x) => x.checkpointIds || []).join(",");
+        return `
+      <div class="ops-chat-group${chatExpanded ? " is-expanded" : ""}${b.hasActive ? " is-active" : ""}">
+        <div class="ops-chat-head" data-tl-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}" data-ctx-chat-key="${esc(b.key)}" data-ctx-chat-id="${esc(b.chatId)}" data-ctx-chat-title="${esc(fullTitle)}" data-ctx-cp-ids="${esc(allCpIds)}">
+          <span class="ops-chat-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
+          <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>
+          <span class="ops-chat-meta">${esc(metaParts.join(" · "))}</span>
+        </div>
+        ${chatExpanded ? `<div class="ops-chat-body">${b.turns.map(renderTlCard).join("")}</div>` : ""}
+      </div>`;
       })
       .join("");
   }
@@ -903,6 +1089,7 @@
     const res = await dispatch("timeline.get", { limit: 40 });
     if (res.ok && res.data) {
       state.timeline = res.data.items || [];
+      state.tlArchivedCount = Number(res.data.archivedCount || 0);
       renderTimeline();
     }
   }
@@ -1224,6 +1411,19 @@
       });
     }
 
+    const openFolderBtn = document.getElementById("btn-hud-open-folder");
+    if (openFolderBtn) {
+      openFolderBtn.addEventListener("click", async () => {
+        const bridge = api();
+        if (bridge && bridge.open_project_folder) {
+          const res = await bridge.open_project_folder(state.selectedProjectId || "");
+          if (!res || !res.ok) toast((res && res.error) || t("hud.openFolderFail"), true);
+        } else {
+          const res = await dispatch("hud.open_project_folder", { projectId: state.selectedProjectId || "" });
+          if (!res || !res.ok) toast(res?.error?.message || t("hud.openFolderFail"), true);
+        }
+      });
+    }
     const setWideMode = async (wide) => {
       const bridge = api();
       if (!bridge || !bridge.hud_resize) return;
@@ -1231,19 +1431,172 @@
       await bridge.hud_resize(state.wideMode ? 760 : 340);
       renderWidthToggle();
     };
-    document.getElementById("btn-hud-wide").addEventListener("click", (e) => {
-      const chip = e.target.closest("[data-width-mode]");
-      if (chip) {
-        const targetWide = chip.dataset.widthMode === "wide";
-        if (targetWide !== state.wideMode) setWideMode(targetWide);
+    const widenBtn = document.getElementById("btn-detail-widen");
+    if (widenBtn) widenBtn.addEventListener("click", () => setWideMode(!state.wideMode));
+    const closeDetBtn = document.getElementById("btn-detail-close");
+    if (closeDetBtn) {
+      closeDetBtn.addEventListener("click", () => {
+        document.getElementById("hud-detail-panel").classList.add("hidden");
+      });
+    }
+
+    // Custom right-click context menu for Level-1 chat headers, Level-2 cards, and empty list area
+    const ctxMenu = document.getElementById("hud-ctx-menu");
+    let ctxTarget = null;
+    const hideCtxMenu = () => {
+      if (ctxMenu) ctxMenu.classList.add("hidden");
+      ctxTarget = null;
+    };
+    const showCtxMenu = (x, y, itemsHtml) => {
+      if (!ctxMenu) return;
+      ctxMenu.innerHTML = itemsHtml;
+      ctxMenu.classList.remove("hidden");
+      const rect = ctxMenu.getBoundingClientRect();
+      const left = Math.max(6, Math.min(x, window.innerWidth - rect.width - 6));
+      const top = Math.max(6, Math.min(y, window.innerHeight - rect.height - 6));
+      ctxMenu.style.left = `${left}px`;
+      ctxMenu.style.top = `${top}px`;
+    };
+
+    document.addEventListener("contextmenu", (e) => {
+      const cardEl = e.target.closest("[data-ctx-card-key]");
+      const chatEl = !cardEl ? e.target.closest("[data-ctx-chat-key]") : null;
+      const listEl = !cardEl && !chatEl ? e.target.closest("#hud-ops-list, #hud-tl-list") : null;
+      if (!cardEl && !chatEl && !listEl) {
+        hideCtxMenu();
+        return;
+      }
+      e.preventDefault();
+      if (cardEl) {
+        ctxTarget = {
+          scope: "card",
+          key: cardEl.dataset.ctxCardKey || "",
+          cardId: cardEl.dataset.ctxCardId || "",
+          title: cardEl.dataset.ctxCardTitle || "",
+          turnId: cardEl.dataset.ctxTurnId || "",
+          chatId: cardEl.dataset.ctxChatId || "",
+          actIds: (cardEl.dataset.ctxActIds || "").split(",").filter(Boolean),
+          cpIds: (cardEl.dataset.ctxCpIds || "").split(",").filter(Boolean),
+        };
+        showCtxMenu(
+          e.clientX,
+          e.clientY,
+          `
+          <button type="button" class="hud-ctx-item" data-ctx-action="rename">${esc(t("hud.ctxRenameCard"))}</button>
+          <button type="button" class="hud-ctx-item" data-ctx-action="archive">${esc(t("hud.ctxArchiveCard"))}</button>
+          <button type="button" class="hud-ctx-item danger" data-ctx-action="delete">${esc(t("hud.ctxDeleteCard"))}</button>
+          <div class="hud-ctx-sep"></div>
+          <button type="button" class="hud-ctx-item" data-ctx-action="view-archive">${esc(t("hud.ctxViewArchive"))}</button>
+          `
+        );
+      } else if (chatEl) {
+        ctxTarget = {
+          scope: "chat",
+          key: chatEl.dataset.ctxChatKey || "",
+          chatId: chatEl.dataset.ctxChatId || "",
+          title: chatEl.dataset.ctxChatTitle || "",
+          actIds: (chatEl.dataset.ctxActIds || "").split(",").filter(Boolean),
+          cpIds: (chatEl.dataset.ctxCpIds || "").split(",").filter(Boolean),
+        };
+        showCtxMenu(
+          e.clientX,
+          e.clientY,
+          `
+          <button type="button" class="hud-ctx-item" data-ctx-action="rename">${esc(t("hud.ctxRenameChat"))}</button>
+          <button type="button" class="hud-ctx-item" data-ctx-action="archive">${esc(t("hud.ctxArchiveChat"))}</button>
+          <button type="button" class="hud-ctx-item danger" data-ctx-action="delete">${esc(t("hud.ctxDeleteChat"))}</button>
+          <div class="hud-ctx-sep"></div>
+          <button type="button" class="hud-ctx-item" data-ctx-action="view-archive">${esc(t("hud.ctxViewArchive"))}</button>
+          `
+        );
       } else {
-        setWideMode(!state.wideMode);
+        ctxTarget = { scope: "empty" };
+        showCtxMenu(
+          e.clientX,
+          e.clientY,
+          `<button type="button" class="hud-ctx-item" data-ctx-action="view-archive">${esc(t("hud.ctxViewArchive"))}</button>`
+        );
       }
     });
-    document.getElementById("btn-detail-widen").addEventListener("click", () => setWideMode(!state.wideMode));
-    document.getElementById("btn-detail-close").addEventListener("click", () => {
-      document.getElementById("hud-detail-panel").classList.add("hidden");
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") hideCtxMenu();
     });
+    window.addEventListener("blur", hideCtxMenu);
+    window.addEventListener("scroll", hideCtxMenu, true);
+
+    if (ctxMenu) {
+      ctxMenu.addEventListener("click", async (e) => {
+        const btn = e.target.closest("[data-ctx-action]");
+        if (!btn || !ctxTarget) return;
+        const action = btn.dataset.ctxAction;
+        const target = { ...ctxTarget };
+        hideCtxMenu();
+
+        if (action === "view-archive") {
+          await openArchiveViewer();
+          return;
+        }
+        if (action === "rename") {
+          const nextTitle = await showPromptModal({
+            title: target.scope === "chat" ? t("hud.ctxRenameChat") : t("hud.ctxRenameCard"),
+            value: target.title,
+            placeholder: t("hud.renamePromptPlaceholder"),
+            okLabel: t("hud.save"),
+          });
+          if (nextTitle === null) return;
+          const res = await dispatch("hud.org.rename", {
+            scope: target.scope,
+            key: target.key,
+            title: nextTitle,
+          });
+          if (res.ok) {
+            toast(t("hud.renameOk"));
+            await pollLoop();
+          } else {
+            toast(res.error?.message || "Failed", true);
+          }
+          return;
+        }
+        if (action === "archive") {
+          const res = await dispatch("hud.org.archive", {
+            scope: target.scope,
+            key: target.key,
+            archived: true,
+          });
+          if (res.ok) {
+            toast(t("hud.archiveOk"));
+            await pollLoop();
+          } else {
+            toast(res.error?.message || "Failed", true);
+          }
+          return;
+        }
+        if (action === "delete") {
+          const ok = await showConfirmModal({
+            title: target.scope === "chat" ? t("hud.deleteChatTitle") : t("hud.deleteCardTitle"),
+            body: t(target.scope === "chat" ? "hud.deleteChatBody" : "hud.deleteCardBody", { title: target.title || target.key }),
+            okLabel: t("hud.deleteConfirm"),
+          });
+          if (!ok) return;
+          const res = await dispatch("hud.org.delete", {
+            scope: target.scope,
+            key: target.key,
+            chatId: target.chatId || "",
+            turnId: target.turnId || "",
+            activityIds: target.actIds || [],
+            checkpointIds: target.cpIds || [],
+            extraCardKeys: target.cardId && target.cardId !== target.key ? [target.cardId] : [],
+          });
+          if (res.ok) {
+            toast(t("hud.deleteOk"));
+            await pollLoop();
+          } else {
+            toast(res.error?.message || "Failed", true);
+          }
+        }
+      });
+    }
 
     document.body.addEventListener("change", (e) => {
       const fChk = e.target.closest("[data-file-chk]");
@@ -1270,6 +1623,12 @@
     });
 
     document.body.addEventListener("click", async (e) => {
+      if (!e.target.closest("#hud-ctx-menu")) hideCtxMenu();
+      const openArchBtn = e.target.closest("[data-open-archive]");
+      if (openArchBtn) {
+        await openArchiveViewer();
+        return;
+      }
       if (e.target.matches("[data-dir-chk]")) return;
       const dirHead = e.target.closest("[data-toggle-dir]");
       if (dirHead) {
@@ -1277,6 +1636,21 @@
         if (state.expandedDirs.has(p)) state.expandedDirs.delete(p);
         else state.expandedDirs.add(p);
         renderTree();
+        return;
+      }
+
+      const tlChatToggle = e.target.closest("[data-tl-chat-toggle]");
+      if (tlChatToggle) {
+        const key = tlChatToggle.dataset.tlChatToggle;
+        const defaultOpen = tlChatToggle.dataset.chatDefaultOpen === "1";
+        if (defaultOpen) {
+          if (state.collapsedTlChatKeys.has(key)) state.collapsedTlChatKeys.delete(key);
+          else state.collapsedTlChatKeys.add(key);
+        } else {
+          if (state.expandedTlChatKeys.has(key)) state.expandedTlChatKeys.delete(key);
+          else state.expandedTlChatKeys.add(key);
+        }
+        renderTimeline();
         return;
       }
 
@@ -1445,6 +1819,7 @@
     }
     if (opsRes.ok && opsRes.data) {
       state.opsGroups = opsRes.data.items || [];
+      state.opsArchivedCount = Number(opsRes.data.archivedCount || 0);
     }
     maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
     renderOpsGroups();
@@ -1455,6 +1830,7 @@
     }
     if (tlRes.ok && tlRes.data) {
       state.timeline = tlRes.data.items || [];
+      state.tlArchivedCount = Number(tlRes.data.archivedCount || 0);
       renderTimeline();
     }
     await loadContextStats();
