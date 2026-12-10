@@ -312,6 +312,10 @@
     stop_command: "停止本地命令",
     task_status: "查看任务状态",
     cancel_task: "取消项目任务",
+    agent_consult: "双引擎只读协同",
+    agent_delegate: "双引擎代码执行",
+    agent_job_status: "查询协同任务",
+    agent_job_cancel: "中止协同任务",
   };
 
   function formatActionLabel(act) {
@@ -377,13 +381,14 @@
       const prev = groups.length ? groups[groups.length - 1] : null;
       const sameScope =
         prev &&
-        prev.projectId === item.projectId &&
+        (!prev.projectId || !item.projectId || prev.projectId === item.projectId) &&
         (!prev.connectionId || !item.connectionId || prev.connectionId === item.connectionId);
       const withinChainGap =
         prev &&
         (prev.isActive || Math.abs(prev.oldestTs - item.ts) <= OPS_IDLE_GAP_MS);
       if (sameScope && withinChainGap) {
         prev.steps.push(item);
+        if (item.projectId && !prev.projectId) prev.projectId = item.projectId;
         prev.oldestTs = Math.min(prev.oldestTs, item.ts);
         prev.newestTs = Math.max(prev.newestTs, item.ts);
         if (item.running) prev.isActive = true;

@@ -283,7 +283,7 @@ def register_extensions(ctx, state: Path) -> None:
         project: str | None = None,
     ) -> dict[str, Any]:
         """1-step compound read-only project probe: list directories, search filenames, grep content (up to 6 queries), and read numbered file slices in a single call."""
-        _, root, _ = ctx.projects.select(project, None)
+        _, _, root = ctx.projects.select(project, None)
         return project_inspect_impl(
             root,
             list_dirs=list_dirs,
@@ -301,7 +301,7 @@ def register_extensions(ctx, state: Path) -> None:
         project: str | None = None,
     ) -> dict[str, Any]:
         """1-step atomic multi-file edit (preflights in memory, captures a pre-mutation Checkpoint snapshot, and writes atomically) followed by bounded verification/build commands (capped at 25s each)."""
-        project_id, root, _ = ctx.projects.select(project, None)
+        project_id, _, root = ctx.projects.select(project, None)
         return project_pipeline_impl(
             root,
             edits=edits,
@@ -321,7 +321,7 @@ def register_extensions(ctx, state: Path) -> None:
         project: str | None = None,
     ) -> dict[str, Any]:
         """Extract structured text and Markdown tables from local Office/PDF documents (.pdf, .docx, .xlsx, .pptx) without manual upload."""
-        _, root, _ = ctx.projects.select(project, None)
+        _, _, root = ctx.projects.select(project, None)
         return parse_doc_impl(
             path,
             project_root=root,
@@ -364,7 +364,7 @@ def register_extensions(ctx, state: Path) -> None:
         project: str | None = None,
     ) -> dict[str, Any]:
         """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via official local Codex or AGY CLI (no workspace edits)."""
-        project_id, root, _ = ctx.projects.select(project, None)
+        project_id, _, root = ctx.projects.select(project, None)
         return await me_mgr.start_job(
             project_id=project_id,
             project_root=root,
@@ -396,7 +396,7 @@ def register_extensions(ctx, state: Path) -> None:
         project: str | None = None,
     ) -> dict[str, Any]:
         """Delegate workspace code editing/refactoring to official local Codex or AGY CLI with write-mutex protection, pre-edit Checkpoint snapshot, zero-intrusion Git diff, optional local verification, and L0 digest return."""
-        project_id, root, _ = ctx.projects.select(project, None)
+        project_id, _, root = ctx.projects.select(project, None)
         return await me_mgr.start_job(
             project_id=project_id,
             project_root=root,

@@ -360,7 +360,9 @@ class Resolver:
             checkout = self.projects.file_path(a["repo_path"])
             project_roots = self.project_roots(checkouts)
             project = self.owner(checkout, project_roots)
-            self.projects.select(project, str(checkout), checkouts=checkouts)
+            _, _, main_root = self.projects.select(project, None, checkouts=checkouts)
+            if not (checkout.is_relative_to(main_root) and checkout.is_dir()):
+                self.projects.select(project, str(checkout), checkouts=checkouts)
             rights, paths = scoped_git(a, checkout, self.projects, directory=self.store.directory)
             detail = json.dumps([a.get("action", a.get("subcommand")), *a["args"]], ensure_ascii=False)
             impact_args = {"args": detail}

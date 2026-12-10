@@ -323,7 +323,7 @@ def project_pipeline_impl(
             "replacements": count if replace_all else 1,
         })
 
-    # Phase 2: Capture pre-mutation Checkpoint and commit atomically
+    # Phase 2: Capture pre-mutation Checkpoint and commit atomically (temp file + os.replace + rollback on failure)
     cp_id: str | None = None
     if staged:
         if cp_store is not None:
@@ -335,8 +335,39 @@ def project_pipeline_impl(
                 )
             except Exception:
                 cp_id = None
-        for path_obj, content in staged.items():
-            path_obj.write_text(content, encoding="utf-8")
+        import tempfile
+        try:
+            for path_obj, content in staged.items():
+                tmp_path: str | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        newline="",
+                        dir=str(path_obj.parent),
+                        prefix=f".{path_obj.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as tf:
+                        tmp_path = tf.name
+                        tf.write(content)
+                        tf.flush()
+                        os.fsync(tf.fileno())
+                    os.replace(tmp_path, path_obj)
+                    tmp_path = None
+                finally:
+                    if tmp_path:
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+        except Exception as exc:
+            if cp_store is not None and cp_id:
+                try:
+                    cp_store.restore_checkpoint(cp_id, force=True)
+                except Exception:
+                    pass
+            raise RuntimeError(f"Atomic write failed and rolled back: {exc}") from exc
         if cp_store is not None and cp_id:
             try:
                 cp_store.record_after_edit(cp_id)
@@ -344,12 +375,18 @@ def project_pipeline_impl(
                 pass
 
     # Phase 3: Run bounded verification/build commands (capped at 25s each)
+    from ..command_policy import command_prefix
     cmd_results: list[dict[str, Any]] = []
     all_cmd_ok = True
     for item in cmd_list:
         cmd_str = str(item.get("command") or "").strip()
         if not cmd_str or "\0" in cmd_str:
             raise ValueError("Pipeline command must be non-empty without NUL characters.")
+        if command_prefix(cmd_str) is None:
+            raise PermissionError(
+                f"Pipeline command rejected by command policy (high-risk executable or shell metacharacters): {cmd_str[:80]}. "
+                "Use run_command with explicit approval for complex or privileged commands."
+            )
         sub_cwd = _safe_resolve_in_root(base, item["cwd"]) if item.get("cwd") else base
         if not sub_cwd.is_dir():
             raise ValueError(f"Command cwd does not exist: {sub_cwd}")

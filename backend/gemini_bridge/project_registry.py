@@ -74,9 +74,13 @@ class Projects:
 
     def checkouts(self, main):
         result = {}
-        if not find_git():
+        if not find_git() or not (Path(main) / ".git").exists():
             return result
-        for record in git(main, "worktree", "list", "--porcelain", "-z").split(b"\x00\x00"):
+        try:
+            raw = git(main, "worktree", "list", "--porcelain", "-z")
+        except Exception:
+            return result
+        for record in raw.split(b"\x00\x00"):
             parts = record.split(b"\0")
             if not parts[0].startswith(b"worktree ") or any(p.startswith(b"prunable") for p in parts):
                 continue

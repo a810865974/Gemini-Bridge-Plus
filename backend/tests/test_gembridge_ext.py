@@ -951,6 +951,148 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(src_b.read_text(encoding="utf-8"), "b = 2\n")
             self.assertIsNotNone(cp1)
 
+    def test_ops_groups_same_turn_merges_denied_empty_project(self) -> None:
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        acts = [
+            {
+                "id": "a1",
+                "action": "list_directory",
+                "projectId": "job",
+                "connectionId": "conn_1",
+                "status": "succeeded",
+                "createdAt": "2026-12-10T14:16:01Z",
+                "chatId": "chat_x",
+                "turnId": "turn_same",
+                "turnPrompt": "审查一下项目",
+            },
+            {
+                "id": "a2",
+                "action": "list_directory",
+                "projectId": "",
+                "connectionId": "conn_1",
+                "status": "denied",
+                "createdAt": "2026-12-10T14:16:28Z",
+                "chatId": "chat_x",
+                "turnId": "turn_same",
+                "turnPrompt": "审查一下项目",
+            },
+        ]
+        grouped = build_ops_groups([], acts, limit=20)
+        self.assertEqual(grouped["count"], 1)
+        self.assertEqual(grouped["items"][0]["stepCount"], 2)
+        self.assertTrue(grouped["items"][0]["hasError"])
+        self.assertEqual(grouped["items"][0]["projectId"], "job")
+
+    def test_project_pipeline_rejects_high_risk_command(self) -> None:
+        from gemini_bridge.gembridge_ext.power_pack import project_pipeline_impl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(PermissionError):
+                project_pipeline_impl(
+                    root,
+                    edits=[],
+                    commands=[{"command": "powershell -Command Get-Process"}],
+                )
+
+    def test_non_git_root_checkouts_returns_empty(self) -> None:
+        from gemini_bridge.project_registry import Projects
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj_dir = base / "workspace"
+            proj_dir.mkdir()
+            state_dir = base / "state"
+            state_dir.mkdir()
+            cfg = state_dir / "projects.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "default": "ws",
+                        "projects": {
+                            "ws": {
+                                "root": str(proj_dir),
+                                "instructions": [],
+                                "tasks": {},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            projects = Projects(cfg, base, state_dir)
+            self.assertEqual(projects.checkouts(proj_dir), {})
+
+    def test_hub_bridge_select_unpack_smoke(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.gembridge_ext import hub_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proj_dir = base / "proj"
+            proj_dir.mkdir()
+            (proj_dir / "hello.txt").write_text("hello world\n", encoding="utf-8")
+            state_dir = base / "state"
+            state_dir.mkdir()
+
+            registered: dict[str, Any] = {}
+
+            class _FakeMCP:
+                def tool(self, **_kwargs):
+                    def _deco(fn):
+                        registered[fn.__name__] = fn
+                        return fn
+                    return _deco
+
+            class _FakeProjects:
+                def select(self, project=None, worktree=None):
+                    return ("demo", {"root": str(proj_dir)}, proj_dir)
+
+            class _FakeCtx:
+                mcp = _FakeMCP()
+                projects = _FakeProjects()
+                metadata: list[dict[str, Any]] = []
+                capabilities: dict[str, Any] = {}
+                shutdown: list[Any] = []
+                def register_tools(self, *_args, **_kwargs):
+                    pass
+
+            hub_bridge.register_extensions(_FakeCtx(), state_dir)
+
+            res_inspect = registered["project_inspect"](list_dirs=["."])
+            self.assertTrue(res_inspect.get("ok"), res_inspect)
+
+            res_pipe = registered["project_pipeline"](
+                edits=[{"path": "hello.txt", "old_text": "world", "new_text": "bridge"}],
+                commands=[],
+            )
+            self.assertTrue(res_pipe.get("ok"), res_pipe)
+            self.assertEqual((proj_dir / "hello.txt").read_text(encoding="utf-8"), "hello bridge\n")
+
+            try:
+                res_doc = registered["parse_doc"](path="hello.txt")
+                self.assertIsInstance(res_doc, dict)
+            except ValueError as exc:
+                self.assertNotIn("dict", str(exc).lower())
+
+            from gemini_bridge.gembridge_ext.multi_engine import MultiEngineManager
+
+            with patch.object(
+                MultiEngineManager,
+                "start_job",
+                new_callable=AsyncMock,
+                return_value={"ok": True, "jobId": "smoke"},
+            ) as mock_start:
+                r_consult = asyncio.run(registered["agent_consult"](prompt="ping"))
+                r_delegate = asyncio.run(registered["agent_delegate"](prompt="ping"))
+                self.assertTrue(r_consult.get("ok"))
+                self.assertTrue(r_delegate.get("ok"))
+                for call in mock_start.call_args_list:
+                    self.assertEqual(call.kwargs["project_root"], proj_dir)
+                    self.assertIsInstance(call.kwargs["project_root"], Path)
+
 
 if __name__ == "__main__":
     unittest.main()

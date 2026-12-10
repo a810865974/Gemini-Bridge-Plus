@@ -216,23 +216,36 @@ def build_ops_groups(
         cur = groups[-1] if groups else None
         can_join = False
         if cur is not None:
-            same_proj = cur["projectId"] == item["projectId"]
+            same_proj = (
+                not cur["projectId"]
+                or not item["projectId"]
+                or cur["projectId"] == item["projectId"]
+            )
             same_conn = (
                 not cur["connectionId"]
                 or not item["connectionId"]
                 or cur["connectionId"] == item["connectionId"]
             )
-            if same_proj and same_conn:
-                cur_cid = cur["chatId"]
-                item_cid = item["chatId"]
-                cur_tid = cur["turnId"]
-                item_tid = item["turnId"]
+            cur_cid = cur["chatId"]
+            item_cid = item["chatId"]
+            cur_tid = cur["turnId"]
+            item_tid = item["turnId"]
+            same_turn = bool(
+                cur_tid
+                and item_tid
+                and cur_tid == item_tid
+                and (not cur_cid or not item_cid or cur_cid == item_cid)
+            )
+            if same_turn and same_conn:
+                # Same conversation reply always stays in one card even if a step had no project (e.g. scope-denied)
+                can_join = True
+            elif same_proj and same_conn:
                 if cur_cid and item_cid and cur_cid != item_cid:
                     # Hard boundary 1: different Gemini conversations never merge
                     can_join = False
                 elif cur_tid and item_tid:
-                    # Hard boundary 2: different turns (replies) never merge; same turn always merges
-                    can_join = cur_tid == item_tid
+                    # Hard boundary 2: different turns (replies) never merge; same turn handled above
+                    can_join = False
                 else:
                     gap = max(0.0, item["ts"] - cur["_newestTs"])
                     if cur["isActive"] or item["running"]:
@@ -250,6 +263,8 @@ def build_ops_groups(
         if can_join and cur is not None:
             cur["steps"].append(item)
             cur["_newestTs"] = max(cur["_newestTs"], item["ts"])
+            if item["projectId"] and not cur["projectId"]:
+                cur["projectId"] = item["projectId"]
             if item["running"]:
                 cur["isActive"] = True
             if item["chatId"] and not cur["chatId"] and (item["ts"] - cur["_oldestTs"]) <= CHAT_PROPAGATE_BURST_SECONDS:
