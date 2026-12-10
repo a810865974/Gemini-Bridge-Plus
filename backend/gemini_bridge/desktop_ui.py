@@ -1024,19 +1024,23 @@ class SingleInstanceGuard:
 
 
 class ApprovalWatcher:
-    """后台监测本地待审批队列与单实例唤醒信号，有新审批时自动唤起并临时置顶桌面伴侣窗口。"""
+    """后台监测本地待审批队列、状态变更与单实例唤醒信号，及时推送前端刷新并自动唤起待审批窗口。"""
 
     def __init__(self, directory: Path, on_new_pending, on_all_cleared, *,
-                 on_wakeup=None, on_tick=None, interval: float = 0.8):
+                 on_wakeup=None, on_tick=None, on_state_change=None, interval: float = 0.35):
         self.directory = directory
         self.on_new_pending = on_new_pending
         self.on_all_cleared = on_all_cleared
         self.on_wakeup = on_wakeup
         self.on_tick = on_tick
+        self.on_state_change = on_state_change
         self.interval = interval
         self._stop = threading.Event()
         self._seen_pending: set[str] = set()
         self._had_pending = False
+        self._last_state_sig: tuple | None = None
+        self._last_usage_id: int | None = None
+        self._last_tick_ts: float = 0.0
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
     def start(self) -> None:
@@ -1047,21 +1051,48 @@ class ApprovalWatcher:
 
     def poll_once(self) -> set[str]:
         db_path = self.directory / "control.sqlite3"
+        state_sig: tuple | None = None
+        usage_id: int = 0
         if not db_path.is_file():
             current: set[str] = set()
         else:
             try:
+                now_ts = time.time()
                 conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
                 try:
                     rows = conn.execute(
                         "SELECT id FROM approvals WHERE status='pending' AND expires>?",
-                        (time.time(),),
+                        (now_ts,),
                     ).fetchall()
+                    if self.on_state_change is not None:
+                        try:
+                            max_act = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM activity").fetchone()[0]
+                            act_cnt = conn.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0]
+                            max_last = conn.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0]
+                            try:
+                                usage_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM engine_usage_records").fetchone()[0] or 0)
+                            except sqlite3.Error:
+                                usage_id = 0
+                            state_sig = (int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3), len(rows), usage_id)
+                        except sqlite3.Error:
+                            state_sig = None
                 finally:
                     conn.close()
                 current = {row[0] for row in rows if row and row[0]}
             except (OSError, sqlite3.Error, KeyError, TypeError):
                 return set(self._seen_pending)
+        if state_sig is not None and self.on_state_change is not None:
+            if self._last_state_sig is None:
+                self._last_state_sig = state_sig
+                self._last_usage_id = usage_id
+            elif state_sig != self._last_state_sig:
+                usage_changed = self._last_usage_id is not None and usage_id != self._last_usage_id
+                self._last_state_sig = state_sig
+                self._last_usage_id = usage_id
+                try:
+                    self.on_state_change({"reason": "quota" if usage_changed else "state"})
+                except Exception:
+                    pass
         new_ids = current - self._seen_pending
         if new_ids:
             self._seen_pending |= new_ids
@@ -1092,7 +1123,10 @@ class ApprovalWatcher:
                 self._check_wakeup()
                 self.poll_once()
                 if self.on_tick is not None:
-                    self.on_tick()
+                    now = time.monotonic()
+                    if now - self._last_tick_ts >= 1.0:
+                        self._last_tick_ts = now
+                        self.on_tick()
             except Exception:
                 continue
 
@@ -1649,12 +1683,33 @@ def run_desktop_companion(
         except Exception:
             pass
 
+    def broadcast_state_change(payload: dict) -> None:
+        if exiting.is_set():
+            return
+        js = f"window.__gbOnStateChanged && window.__gbOnStateChanged({json.dumps(payload, ensure_ascii=False)})"
+        targets = []
+        if window is not None and main_visible_holder.get("visible", True):
+            targets.append(window)
+        with hud_lock:
+            hw = hud_holder.get("window")
+            if hw is not None and hud_holder.get("visible"):
+                targets.append(hw)
+            dw = detail_holder.get("window")
+            if dw is not None:
+                targets.append(dw)
+        for win in targets:
+            try:
+                win.evaluate_js(js)
+            except Exception:
+                pass
+
     watcher = ApprovalWatcher(
         directory,
         on_new_pending=notify_new_pending,
         on_all_cleared=clear_temp_top,
         on_wakeup=lambda: show_window(focus_approvals=False, force_top=False),
         on_tick=refresh_language,
+        on_state_change=broadcast_state_change,
     )
 
     def start_tray():

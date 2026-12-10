@@ -2065,12 +2065,30 @@
         state.tlArchivedCount = Number(tlRes.data.archivedCount || 0);
         renderTimeline();
       }
-      await loadDualQuota(false);
-      await syncDockStatus();
     } finally {
       _pollInFlight = false;
     }
+    loadDualQuota(false).catch(() => {});
+    syncDockStatus().catch(() => {});
   }
+
+  let _pushTimer = null;
+  let _pushNeedQuota = false;
+  window.__gbOnStateChanged = (payload) => {
+    if (payload && payload.reason === "quota") {
+      _pushNeedQuota = true;
+    }
+    if (_pushTimer) return;
+    _pushTimer = setTimeout(() => {
+      _pushTimer = null;
+      const forceQuota = _pushNeedQuota;
+      _pushNeedQuota = false;
+      if (!document.hidden) {
+        pollLoop();
+        if (forceQuota) loadDualQuota(true).catch(() => {});
+      }
+    }, 180);
+  };
 
   async function boot() {
     applyThemeFromStorage();
@@ -2104,7 +2122,7 @@
     });
     setInterval(() => {
       if (!document.hidden) pollLoop();
-    }, 3000);
+    }, 10000);
   }
 
   if (window.pywebview) {

@@ -1253,6 +1253,76 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(card["steps"][0]["tokenUsage"]["totalTokens"], 11600)
             self.assertEqual(card["steps"][1]["jobRef"]["jobId"], "me_1700000000000_abc123")
 
+    def test_quota_hygiene_inline_anchors_delta_usage_and_title_width(self) -> None:
+        import time
+
+        from gemini_bridge.gembridge_ext.gemini_chat_probe import summarize_turn_prompt
+        from gemini_bridge.gembridge_ext.multi_engine import (
+            MultiEngineManager,
+            _compact_raw_log,
+            _compute_agy_usage_delta,
+            _inline_anchor_slices,
+            _resolve_supported_effort,
+            build_hygiene_prefix,
+        )
+
+        # 1. Level-2 title width and spoken filler stripping
+        self.assertEqual(summarize_turn_prompt("好的，帮我修改"), "修改")
+        self.assertEqual(summarize_turn_prompt("修好了，p2暂时不管，继续审查"), "修好了")
+        t_long = summarize_turn_prompt("我就是说放到二级标题的圆角悬停提示框，百分比就不显示了")
+        self.assertNotIn("我就是说", t_long)
+        self.assertLessEqual(len(t_long), 10)
+
+        # 2. AGY cumulative -> single-turn delta usage
+        prev_u = {"inputTokens": 293605, "cachedInputTokens": 3184219, "outputTokens": 17617, "reasoningOutputTokens": 11024, "totalTokens": 311222}
+        curr_u = {"inputTokens": 296932, "cachedInputTokens": 3479039, "outputTokens": 18982, "reasoningOutputTokens": 11055, "totalTokens": 315914}
+        delta = _compute_agy_usage_delta(curr_u, prev_u)
+        self.assertIsNotNone(delta)
+        self.assertEqual(delta["inputTokens"], 3327)
+        self.assertEqual(delta["cachedInputTokens"], 294820)
+        self.assertEqual(delta["outputTokens"], 1365)
+        self.assertGreater(delta["cacheHitPct"], 98.0)
+
+        # 3. Effort snapping
+        models = [{"id": "gpt-test", "efforts": ["low", "medium", "high"], "isDefault": True}]
+        self.assertEqual(_resolve_supported_effort("ultra", "gpt-test", models), "high")
+        self.assertEqual(_resolve_supported_effort("low", "gpt-test", models), "low")
+
+        # 4. Compact raw log folding
+        noisy = "[item:commandExecution]\n" + "\n\n\n".join(f"line {i}" for i in range(260))
+        compacted = _compact_raw_log(noisy)
+        self.assertIn("lines folded", compacted)
+        self.assertNotIn("\n\n\n", compacted)
+
+        # 5. Inline anchor slices & two-tier hygiene prefix & cooldown persistence
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sample = root / "demo.py"
+            sample.write_text("\n".join(f"x = {i}" for i in range(1, 31)), encoding="utf-8")
+            inlined = _inline_anchor_slices(
+                "Review demo",
+                [{"path": "demo.py", "lines": "5-8"}],
+                root,
+            )
+            self.assertIn("demo.py#L5-8", inlined)
+            self.assertIn("5: x = 5", inlined)
+            self.assertIn("8: x = 8", inlined)
+
+            scoped_prefix = build_hygiene_prefix(readonly=True, has_verify_cmd=False, anchors=[{"path": "demo.py", "lines": "1-10"}])
+            full_prefix = build_hygiene_prefix(readonly=True, has_verify_cmd=False)
+            self.assertIn("Scoped read budget", scoped_prefix)
+            self.assertIn("Full-repo hygiene", full_prefix)
+
+            state = root / "state"
+            state.mkdir()
+            mgr = MultiEngineManager(state)
+            mgr._record_cooldown("codex", time.time() + 300, "gpt7d_exhausted")
+            # Re-instantiate to verify disk persistence across restart
+            mgr2 = MultiEngineManager(state)
+            cd_err = mgr2._check_cooldown("codex")
+            self.assertIsNotNone(cd_err)
+            self.assertIn("冷却期", cd_err)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,12 @@ log = logging.getLogger("gembridge.multi_engine")
 
 CONFIG_FILENAME = "multi_engine_config.json"
 MODELS_CACHE_FILENAME = "multi_engine_models_cache.json"
+SESSIONS_INDEX_FILENAME = "multi_engine_sessions.json"
+COOLDOWN_FILENAME = "multi_engine_cooldown.json"
+MAX_PERSISTED_SESSIONS = 40
+PROMPT_WARN_CHARS = 12000
+PROMPT_MAX_CHARS = 20000
+INLINE_ANCHOR_MAX_LINES = 100
 MODELS_CACHE_TTL_SEC = 86400.0
 NEW_MODELS_SEEN_TTL_SEC = 86400.0
 VALID_MODES = {"auto", "off"}
@@ -49,6 +55,16 @@ VALID_ENGINES = {"codex", "agy"}
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra"}
 VALID_EFFORT_POLICIES = {"auto", "low", "medium", "high", "xhigh", "max", "ultra"}
 AGY_EFFORT_ORDER = ("low", "medium", "high", "xhigh")
+_EFFORT_SCALE = ("low", "medium", "high", "xhigh", "max")
+_POWERSHELL_SYNTAX_RE = re.compile(
+    r"\$env:|\$LASTEXITCODE|\bGet-Content\b|\bSelect-Object\b|\bSelect-String\b|;",
+    re.IGNORECASE,
+)
+_CODEX_DISABLE_NON_CODE_PLUGINS = (
+    'plugins."browser@openai-bundled".enabled=false',
+    'plugins."computer-use@openai-bundled".enabled=false',
+    'plugins."unified-computer-use@openai-bundled".enabled=false',
+)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "auto",
@@ -467,29 +483,207 @@ def _summarize_codex_command(cmd_str: str) -> str:
     return s[:100]
 
 
+def _parse_anchor_range(lines_spec: str) -> tuple[int, int] | None:
+    s = str(lines_spec or "").strip().lstrip("L").lstrip("l")
+    if not s:
+        return None
+    m = re.match(r"^(\d+)(?:\s*[-–]\s*L?(\d+))?$", s, re.IGNORECASE)
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) else start
+    if start < 1 or end < start:
+        return None
+    return start, end
+
+
+def _inline_anchor_slices(
+    prompt: str,
+    anchors: list[dict[str, Any]] | None,
+    cwd: Path | None,
+    *,
+    max_total_lines: int = INLINE_ANCHOR_MAX_LINES,
+    max_chars: int = PROMPT_MAX_CHARS,
+) -> str:
+    """For small read-only anchors (<= 100 total lines), inline UTF-8 numbered excerpts directly into the prompt."""
+    if not anchors or cwd is None:
+        return prompt
+    root = cwd.resolve()
+    parsed: list[tuple[dict[str, Any], int, int]] = []
+    total_lines = 0
+    for a in anchors[:16]:
+        if not isinstance(a, dict):
+            continue
+        ap = str(a.get("path") or "").strip()
+        rng = _parse_anchor_range(str(a.get("lines") or ""))
+        if not ap or rng is None:
+            continue
+        start, end = rng
+        total_lines += (end - start + 1)
+        parsed.append((a, start, end))
+    if not parsed or total_lines > max_total_lines:
+        return prompt
+
+    result = prompt
+    sep = "\n\nAnchored file excerpts (source text with line numbers):\n\n"
+    for a, start, end in parsed:
+        ap = str(a.get("path") or "").strip()
+        try:
+            target = (root / ap).resolve()
+            if not target.is_relative_to(root) or not target.is_file():
+                continue
+            raw_lines = target.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff").splitlines()
+            chunk = raw_lines[start - 1 : end]
+            if not chunk:
+                continue
+            excerpt = "\n".join([f"{ap}#L{start}-{end}"] + [f"{start + i}: {ln}" for i, ln in enumerate(chunk)])
+            if len(result) + len(sep) + len(excerpt) > max_chars:
+                continue
+            result += sep + excerpt
+            sep = "\n\n"
+        except Exception:
+            continue
+    return result
+
+
+def _compact_raw_log(raw: str) -> str:
+    """Fold excessive blank lines and long monotonous command echo blocks before spilling raw logs."""
+    if not raw:
+        return ""
+    norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+    norm = re.sub(r"\n{3,}", "\n\n", norm)
+    lines = norm.split("\n")
+    out: list[str] = []
+    block: list[str] = []
+
+    def _flush() -> None:
+        if not block:
+            return
+        if len(block) > 200:
+            omitted = len(block) - 120
+            out.extend(block[:80])
+            out.append(f"... ({omitted} lines folded) ...")
+            out.extend(block[-40:])
+        else:
+            out.extend(block)
+        block.clear()
+
+    for ln in lines:
+        if ln.startswith("[") and (ln.startswith("[item:") or ln.startswith("[assistant]") or ln.startswith("===")):
+            _flush()
+            out.append(ln)
+        else:
+            block.append(ln)
+    _flush()
+    return "\n".join(out)
+
+
+def _resolve_supported_effort(requested: str, model_id: str, models: list[dict[str, Any]] | None) -> str:
+    """Snap a requested Codex effort to the closest effort supported by the target model."""
+    req = str(requested or "medium").strip().lower()
+    if req == "ultra":
+        req = "xhigh"
+    if not models:
+        return req if req in VALID_EFFORTS else "medium"
+    target = None
+    for m in models:
+        if not isinstance(m, dict):
+            continue
+        if model_id and str(m.get("id") or "") == model_id:
+            target = m
+            break
+        if not model_id and m.get("isDefault"):
+            target = m
+    if not target:
+        return req if req in VALID_EFFORTS else "medium"
+    supported = [str(e).strip().lower() for e in (target.get("efforts") or []) if str(e).strip()]
+    if not supported or req in supported:
+        return req if req in VALID_EFFORTS else "medium"
+    req_idx = _EFFORT_SCALE.index(req) if req in _EFFORT_SCALE else 1
+    best = supported[0]
+    best_dist = 999
+    for cand in supported:
+        c_idx = _EFFORT_SCALE.index(cand) if cand in _EFFORT_SCALE else 1
+        d = abs(c_idx - req_idx)
+        if d < best_dist:
+            best_dist = d
+            best = cand
+    return best
+
+
+def _compute_agy_usage_delta(
+    current: dict[str, Any] | None,
+    previous: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Convert AGY's conversation-cumulative usage into single-turn delta when reusing a conversation."""
+    if not isinstance(current, dict):
+        return current
+    if not isinstance(previous, dict):
+        return current
+    c_in = int(current.get("inputTokens") or 0)
+    p_in = int(previous.get("inputTokens") or 0)
+    c_cache = int(current.get("cachedInputTokens") or 0)
+    p_cache = int(previous.get("cachedInputTokens") or 0)
+    c_out = int(current.get("outputTokens") or 0)
+    p_out = int(previous.get("outputTokens") or 0)
+    c_reason = int(current.get("reasoningOutputTokens") or 0)
+    p_reason = int(previous.get("reasoningOutputTokens") or 0)
+    if c_in < p_in or c_out < p_out or c_cache < p_cache:
+        return current
+    d_in = max(0, c_in - p_in)
+    d_cache = max(0, c_cache - p_cache)
+    d_out = max(0, c_out - p_out)
+    d_reason = max(0, c_reason - p_reason)
+    d_total = d_in + d_out
+    denom = d_in + d_cache
+    pct = round((d_cache / denom) * 100.0, 1) if denom > 0 and d_cache > 0 else 0.0
+    out: dict[str, Any] = {
+        "inputTokens": d_in,
+        "cachedInputTokens": d_cache,
+        "outputTokens": d_out,
+        "totalTokens": d_total,
+        "cacheHitPct": pct,
+    }
+    if d_reason > 0:
+        out["reasoningOutputTokens"] = d_reason
+    return out
+
+
 def build_hygiene_prefix(
     *,
     readonly: bool,
     has_verify_cmd: bool,
     target_files: list[str] | None = None,
     anchors: list[dict[str, Any]] | None = None,
+    verify_cmds: list[str] | None = None,
 ) -> str:
     env_info = probe_local_env()
     lines = ["[Bridge Execution Constraints]"]
     if env_info.get("platform") == "nt":
         lines.append(
-            "- Environment: Windows. Always use UTF-8 encoding. In PowerShell, use `Get-Content -Encoding UTF8 <file> | Select-Object -Skip <N> -First <M>` for line slices and avoid slow full-repo scans."
+            "- Environment: Windows. Always use UTF-8 encoding. In PowerShell, use `Get-Content -Encoding UTF8 <file> | Select-Object -Skip <N> -First <M>` for line slices, and avoid PowerShell ConstrainedLanguage .NET static calls like `[Math]::Min`."
         )
     if not env_info.get("rgAvailable"):
         lines.append("- `rg` (ripgrep) is NOT installed. Do NOT run `rg`; use `git grep`, Python, or PowerShell `Select-String` instead.")
+    has_scope = bool(anchors or target_files)
     if readonly:
         lines.append(
-            "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files. Output high-density structured findings directly: group by severity (`P0` / `P1`), format each item as `file:line — root cause — concrete fix`, omit filler intros/outros and large verbatim code dumps, and keep the final report concise (~2500-3200 chars)."
+            "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files and do NOT run disk-writing build, typecheck, or test commands (avoids EPERM). Output high-density structured findings directly: group by severity (`P0` / `P1`), format each item as `file:line — root cause — concrete fix`, omit filler intros/outros and large verbatim code dumps, and keep the final report concise (~2500-3200 chars)."
         )
+        if has_scope:
+            lines.append(
+                "- Scoped read budget: Focus directly on the provided anchors/files; read only matched slices (<= 200 lines each) and keep total read-only tool calls within 8-10."
+            )
+        else:
+            lines.append(
+                "- Full-repo hygiene: Search symbols first and read only matched slices; do NOT sequentially dump entire 1000+ line files."
+            )
     else:
         lines.append("- Mode: Workspace edit. Keep changes minimal, focused, and clean.")
-        if has_verify_cmd:
-            lines.append("- Verification will be run externally by the Bridge after you finish. Do NOT run the full test/build suite repeatedly inside your turn.")
+        if has_verify_cmd or verify_cmds:
+            lines.append(
+                "- Verification will be executed locally by the Bridge at zero token cost right after your turn. Do NOT run the full test/build suite yourself; only run a targeted single-file check if strictly necessary."
+            )
     if target_files:
         scoped = ", ".join(str(f).strip() for f in target_files[:12] if str(f).strip())
         if scoped:
@@ -666,7 +860,11 @@ class CodexRpcClient:
             codex_bin = _resolve_cli_binary("codex")
             if not codex_bin:
                 raise RuntimeError("未找到本机 codex 命令，请先安装并登录官方 Codex CLI。")
-            argv = resolve_launch_argv(codex_bin, ["app-server", "--stdio"])
+            codex_args: list[str] = []
+            for ov in _CODEX_DISABLE_NON_CODE_PLUGINS:
+                codex_args.extend(["-c", ov])
+            codex_args.extend(["app-server", "--stdio"])
+            argv = resolve_launch_argv(codex_bin, codex_args)
             kwargs: dict[str, Any] = {
                 "stdin": asyncio.subprocess.PIPE,
                 "stdout": asyncio.subprocess.PIPE,
@@ -868,6 +1066,7 @@ class CodexRpcClient:
         timeout_sec: int = 300,
         cancel_event: asyncio.Event | None = None,
         on_progress: Any = None,
+        on_token_usage: Any = None,
     ) -> dict[str, Any]:
         await self.ensure_initialized()
         cwd_str = str(cwd.resolve())
@@ -927,7 +1126,13 @@ class CodexRpcClient:
             if method == "thread/tokenUsage/updated":
                 tu = params.get("tokenUsage")
                 if isinstance(tu, dict):
-                    state_box["token_usage"] = tu.get("total") or tu.get("last")
+                    raw_u = tu.get("total") or tu.get("last")
+                    state_box["token_usage"] = raw_u
+                    if callable(on_token_usage) and raw_u is not None:
+                        try:
+                            on_token_usage(raw_u)
+                        except Exception:
+                            pass
             elif method == "item/agentMessage/delta":
                 delta = params.get("delta")
                 if isinstance(delta, str):
@@ -1192,6 +1397,7 @@ async def run_agy_headless(
         prompt,
         "--output-format",
         "stream-json",
+        "--disable-slash-commands",
         "--print-timeout",
         f"{int(timeout_sec)}s",
         "--mode",
@@ -1619,6 +1825,83 @@ class MultiEngineManager:
         self._quota_lock = asyncio.Lock()
         self._models_cache: tuple[float, dict[str, Any]] | None = None
         self._models_lock = asyncio.Lock()
+        self._sessions_lock = threading.Lock()
+        self._sessions_index: dict[str, dict[str, Any]] = self._load_sessions_index()
+        self._cooldowns: dict[str, dict[str, Any]] = self._load_cooldowns()
+
+    def _sessions_path(self) -> Path:
+        return self.state / SESSIONS_INDEX_FILENAME
+
+    def _load_sessions_index(self) -> dict[str, dict[str, Any]]:
+        raw = read_json(self._sessions_path(), {})
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, dict):
+                out[k] = v
+        return out
+
+    def _save_session_entry(self, conv_id: str, entry: dict[str, Any]) -> None:
+        cid = str(conv_id or "").strip()
+        if not cid:
+            return
+        with self._sessions_lock:
+            self._sessions_index[cid] = entry
+            if len(self._sessions_index) > MAX_PERSISTED_SESSIONS:
+                ordered = sorted(
+                    self._sessions_index.items(),
+                    key=lambda kv: float(kv[1].get("updatedTs") or 0.0),
+                )
+                for old_k, _ in ordered[:-MAX_PERSISTED_SESSIONS]:
+                    self._sessions_index.pop(old_k, None)
+            try:
+                write_json(self._sessions_path(), self._sessions_index)
+            except Exception:
+                pass
+
+    def _get_session_entry(self, conv_id: str) -> dict[str, Any] | None:
+        cid = str(conv_id or "").strip()
+        if not cid:
+            return None
+        with self._sessions_lock:
+            item = self._sessions_index.get(cid)
+            return dict(item) if isinstance(item, dict) else None
+
+    def _cooldown_path(self) -> Path:
+        return self.state / COOLDOWN_FILENAME
+
+    def _load_cooldowns(self) -> dict[str, dict[str, Any]]:
+        raw = read_json(self._cooldown_path(), {})
+        return raw if isinstance(raw, dict) else {}
+
+    def _record_cooldown(self, engine: str, resets_at_ts: float, reason: str) -> None:
+        if resets_at_ts <= time.time():
+            return
+        with self._sessions_lock:
+            self._cooldowns[engine] = {"resetsAtTs": float(resets_at_ts), "reason": reason}
+            try:
+                write_json(self._cooldown_path(), self._cooldowns)
+            except Exception:
+                pass
+
+    def _check_cooldown(self, engine: str) -> str | None:
+        with self._sessions_lock:
+            entry = self._cooldowns.get(engine)
+            if not isinstance(entry, dict):
+                return None
+            until = float(entry.get("resetsAtTs") or 0.0)
+            now = time.time()
+            if until <= now:
+                self._cooldowns.pop(engine, None)
+                try:
+                    write_json(self._cooldown_path(), self._cooldowns)
+                except Exception:
+                    pass
+                return None
+            rem_min = max(1, int((until - now + 59) // 60))
+            reason = str(entry.get("reason") or "quota_exhausted")
+            return f"{engine} 当前处于限流冷却期（{reason}），预计约 {rem_min} 分钟后重置。如需强制尝试请显式设置 explicit_override=True。"
 
     def _prune_jobs(self) -> None:
         if len(self._jobs) <= MAX_JOBS:
@@ -2042,6 +2325,7 @@ class MultiEngineManager:
         target_files: list[str] | None = None,
         anchors: list[dict[str, Any]] | None = None,
         verify_cmd: str = "",
+        verify_cmds: list[str] | None = None,
         timeout_sec: int | None = None,
         wait_sec: int | None = None,
         explicit_override: bool = False,
@@ -2054,12 +2338,61 @@ class MultiEngineManager:
             model=model,
             explicit_override=explicit_override,
         )
+        if not explicit_override:
+            cd_msg = self._check_cooldown(eng)
+            if cd_msg:
+                raise RuntimeError(cd_msg)
+
+        if eng == "codex":
+            cached_codex_models: list[dict[str, Any]] = []
+            if self._models_cache is not None and isinstance(self._models_cache[1], dict):
+                cached_codex_models = list(self._models_cache[1].get("codexModels") or [])
+            eff = _resolve_supported_effort(eff, mdl, cached_codex_models)
+
+        # AGY cross-model cache-invalidation guard: never reuse conversation_id across different models
+        effective_conv_id = str(conversation_id or "").strip()
+        prev_agy_usage: dict[str, Any] | None = None
+        prompt_notes: list[str] = []
+        if eng == "agy" and effective_conv_id:
+            prev_sess = self._get_session_entry(effective_conv_id)
+            if prev_sess and prev_sess.get("engine") == "agy":
+                prev_model = str(prev_sess.get("model") or "").strip()
+                if prev_model and mdl and prev_model != mdl:
+                    effective_conv_id = ""
+                    prompt_notes.append(f"模型已从 {prev_model} 切换为 {mdl}，已自动新开 AGY 会话以避免全量缓存失效重算。")
+                else:
+                    raw_prev_u = prev_sess.get("lastUsage")
+                    if isinstance(raw_prev_u, dict):
+                        prev_agy_usage = raw_prev_u
+
+        norm_verify_cmds: list[str] = []
+        if verify_cmds:
+            norm_verify_cmds = [str(c).strip() for c in verify_cmds if str(c).strip()]
+        elif verify_cmd and str(verify_cmd).strip():
+            norm_verify_cmds = [str(verify_cmd).strip()]
+
         t_sec = max(30, min(600, int(timeout_sec or cfg["defaultTimeoutSec"])))
         grace = max(5, min(45, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
         badge = self._format_badge(eng, mdl, eff)
         job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
         cancel_ev = asyncio.Event()
         done_ev = asyncio.Event()
+
+        full_prompt = build_hygiene_prefix(
+            readonly=readonly,
+            has_verify_cmd=bool(norm_verify_cmds and not readonly),
+            target_files=target_files,
+            anchors=anchors,
+            verify_cmds=norm_verify_cmds if not readonly else None,
+        ) + str(prompt or "").strip()
+        if readonly and anchors and len(full_prompt) < PROMPT_MAX_CHARS:
+            full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root)
+        if len(full_prompt) > PROMPT_MAX_CHARS:
+            raise ValueError(
+                f"Prompt 长度（{len(full_prompt)} 字符）超过上限 {PROMPT_MAX_CHARS} 字符，已本地拦截；请精简描述并改传 anchors 文件行号。"
+            )
+        if len(full_prompt) > PROMPT_WARN_CHARS:
+            prompt_notes.append(f"本次 Prompt 较长（{len(full_prompt)} 字符），建议下次改传 anchors 以减少输入 Token。")
 
         job: dict[str, Any] = {
             "jobId": job_id,
@@ -2075,7 +2408,7 @@ class MultiEngineManager:
             "createdTs": time.time(),
             "finishedAt": "",
             "finishedTs": 0.0,
-            "threadId": conversation_id,
+            "threadId": effective_conv_id,
             "changedFiles": [],
             "checkpointId": "",
             "digest": "",
@@ -2084,21 +2417,20 @@ class MultiEngineManager:
             "tokenUsage": None,
             "quotaAfter": None,
             "error": "",
+            "notes": prompt_notes,
         }
         self._jobs[job_id] = job
         self._cancel_events[job_id] = cancel_ev
         self._done_events[job_id] = done_ev
         self._prune_jobs()
 
-        full_prompt = build_hygiene_prefix(
-            readonly=readonly,
-            has_verify_cmd=bool(verify_cmd and not readonly),
-            target_files=target_files,
-            anchors=anchors,
-        ) + str(prompt or "").strip()
-
         def _on_progress(msg: str) -> None:
             job["progress"] = f"[{badge}] {msg}"
+
+        def _on_token_usage(raw_usage: Any) -> None:
+            norm_u = _normalize_token_usage(raw_usage)
+            if norm_u:
+                job["tokenUsage"] = norm_u
 
         async def _worker() -> None:
             write_lock = _get_write_lock(project_root) if not readonly else None
@@ -2134,10 +2466,11 @@ class MultiEngineManager:
                         readonly=readonly,
                         effort=eff,
                         model=mdl,
-                        thread_id=conversation_id,
+                        thread_id=effective_conv_id,
                         timeout_sec=t_sec,
                         cancel_event=cancel_ev,
                         on_progress=_on_progress,
+                        on_token_usage=_on_token_usage,
                     )
                 else:
                     res = await run_agy_headless(
@@ -2146,44 +2479,50 @@ class MultiEngineManager:
                         readonly=readonly,
                         model=mdl,
                         effort=eff,
-                        conversation_id=conversation_id,
+                        conversation_id=effective_conv_id,
                         timeout_sec=t_sec,
                         cancel_event=cancel_ev,
                         on_progress=_on_progress,
                     )
 
-                job["threadId"] = str(res.get("threadId") or conversation_id)
+                final_tid = str(res.get("threadId") or effective_conv_id)
+                job["threadId"] = final_tid
                 job["status"] = str(res.get("status") or "completed")
                 job["error"] = str(res.get("error") or "")
-                job["tokenUsage"] = _normalize_token_usage(res.get("tokenUsage"))
+                raw_norm_usage = _normalize_token_usage(res.get("tokenUsage")) or job.get("tokenUsage")
+                if eng == "agy" and raw_norm_usage:
+                    job["tokenUsage"] = _compute_agy_usage_delta(raw_norm_usage, prev_agy_usage)
+                else:
+                    job["tokenUsage"] = raw_norm_usage
+
+                if final_tid:
+                    self._save_session_entry(
+                        final_tid,
+                        {
+                            "engine": eng,
+                            "model": mdl,
+                            "readonly": readonly,
+                            "lastUsage": raw_norm_usage,
+                            "updatedTs": time.time(),
+                        },
+                    )
 
                 diff_info = {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
                 if not readonly and baseline_tree:
                     diff_info = await asyncio.to_thread(_compute_git_diff_since_baseline, project_root, baseline_tree)
                     job["changedFiles"] = diff_info["changedFiles"]
-                    # If files were changed and no checkpoint existed yet, record post-hoc baseline notice
-                    if cp_store is not None and not cp_id and diff_info["changedFiles"]:
-                        # Reconstruct pre-edit contents from git baseline_tree if possible
-                        pre_paths: list[Path] = []
-                        for rel in diff_info["changedFiles"][:24]:
-                            p = (project_root / rel).resolve()
-                            if p.exists():
-                                pre_paths.append(p)
-                        if pre_paths:
-                            # Note: current disk is post-edit; we only auto-capture pre-edit when target_files provided
-                            pass
 
-                # Optional local verification command (single run, compacted via compact.py)
+                # Optional local verification command(s) (sequential, short-circuit on failure)
                 verify_summary = ""
-                if verify_cmd and not readonly and job["status"] == "completed":
-                    _on_progress(f"本地验证: {verify_cmd[:60]}")
-                    v_rc, v_out = await self._run_verify_cmd(project_root, verify_cmd)
+                if norm_verify_cmds and not readonly and job["status"] == "completed":
+                    _on_progress(f"本地验证: {norm_verify_cmds[0][:60]}")
+                    v_rc, v_out = await self._run_verify_cmds(project_root, norm_verify_cmds)
                     job["verifyExitCode"] = v_rc
                     compacted = compact_command_output(v_out, "", exit_code=v_rc, max_chars=1200)
                     verify_summary = str(compacted.get("summary") or "") if isinstance(compacted, dict) else str(compacted or "")
 
-                # Spill full raw log if lengthy
-                raw_log = str(res.get("rawLog") or "")
+                # Compact and spill full raw log if lengthy
+                raw_log = _compact_raw_log(str(res.get("rawLog") or ""))
                 if len(raw_log) > MAX_COMPACT_OUTPUT_CHARS:
                     spilled = spill_long_output(raw_log, "", log_dir=self.state / "cmd_logs")
                     if isinstance(spilled, dict) and spilled.get("log_path"):
@@ -2255,17 +2594,23 @@ class MultiEngineManager:
                 payload = await asyncio.wait_for(self.codex.read_rate_limits(), timeout=6.0)
                 parsed = _parse_codex_quota_payload(payload)
                 if parsed.get("ok"):
-                    if isinstance((parsed.get("gpt5h") or {}).get("remaining"), int):
-                        out["codex5h"] = int(parsed["gpt5h"]["remaining"])
-                    if isinstance((parsed.get("gpt7d") or {}).get("remaining"), int):
-                        out["codex7d"] = int(parsed["gpt7d"]["remaining"])
+                    for slot_key, out_key in (("gpt5h", "codex5h"), ("gpt7d", "codex7d")):
+                        info = parsed.get(slot_key) or {}
+                        rem = info.get("remaining")
+                        if isinstance(rem, int):
+                            out[out_key] = int(rem)
+                            if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
+                                self._record_cooldown("codex", float(info["resetsAt"]), f"{slot_key}_exhausted")
             elif engine == "agy":
                 parsed = await asyncio.wait_for(_fetch_agy_quota_official(), timeout=12.0)
                 if parsed.get("ok"):
-                    if isinstance((parsed.get("agy5h") or {}).get("remaining"), int):
-                        out["agy5h"] = int(parsed["agy5h"]["remaining"])
-                    if isinstance((parsed.get("agy7d") or {}).get("remaining"), int):
-                        out["agy7d"] = int(parsed["agy7d"]["remaining"])
+                    for slot_key, out_key in (("agy5h", "agy5h"), ("agy7d", "agy7d")):
+                        info = parsed.get(slot_key) or {}
+                        rem = info.get("remaining")
+                        if isinstance(rem, int):
+                            out[out_key] = int(rem)
+                            if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
+                                self._record_cooldown("agy", float(info["resetsAt"]), f"{slot_key}_exhausted")
         except Exception:
             pass
         if not out and self._quota_cache is not None:
@@ -2320,13 +2665,30 @@ class MultiEngineManager:
         if os.name == "nt":
             kwargs["creationflags"] = CREATE_NO_WINDOW
         try:
-            proc = await asyncio.create_subprocess_shell(cmd, **kwargs)
+            if os.name == "nt" and _POWERSHELL_SYNTAX_RE.search(cmd):
+                ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
+                proc = await asyncio.create_subprocess_exec(
+                    ps_bin, "-NoProfile", "-Command", cmd, **kwargs
+                )
+            else:
+                proc = await asyncio.create_subprocess_shell(cmd, **kwargs)
             out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=60.0)
             return int(proc.returncode or 0), out_b.decode("utf-8", errors="replace")
         except asyncio.TimeoutError:
             return 124, "verify_cmd timed out after 60s"
         except Exception as exc:
             return 1, str(exc)
+
+    async def _run_verify_cmds(self, cwd: Path, cmds: list[str]) -> tuple[int, str]:
+        if len(cmds) == 1:
+            return await self._run_verify_cmd(cwd, cmds[0])
+        chunks: list[str] = []
+        for idx, c in enumerate(cmds, 1):
+            rc, out = await self._run_verify_cmd(cwd, c)
+            chunks.append(f"[{idx}/{len(cmds)}] $ {c}\n{out.strip()}")
+            if rc != 0:
+                return rc, "\n\n".join(chunks)
+        return 0, "\n\n".join(chunks)
 
     def _build_l0_digest(
         self,
@@ -2346,13 +2708,17 @@ class MultiEngineManager:
         sections = [header]
         if job.get("error"):
             sections.append(f"Error: {job['error']}")
+        for note in (job.get("notes") or []):
+            if note:
+                sections.append(f"[note] {note}")
         was_distilled = False
         if assistant_text:
             if job.get("readonly"):
                 distilled, was_distilled = _distill_readonly_text(assistant_text, max_chars=MAX_READONLY_SUMMARY_CHARS)
                 sections.append(distilled)
             else:
-                sections.append(assistant_text[:1600])
+                write_cap = 500 if (job.get("status") == "completed" and job.get("verifyExitCode") == 0) else 1600
+                sections.append(assistant_text[:write_cap])
         changed = diff_info.get("changedFiles") or []
         if changed:
             sections.append("Changed files: " + ", ".join(changed[:20]))

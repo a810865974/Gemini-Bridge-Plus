@@ -706,43 +706,63 @@
     renderMain();
   }
 
+  let _tdLoadInFlight = false;
+  let _tdReloadQueued = false;
+
   async function loadTask(taskId, { keepSelection = false } = {}) {
     if (taskId) state.taskId = taskId;
-    const isOps = String(state.taskId || "").startsWith("ops_");
-    if (isOps) {
-      const opsRes = await dispatch("ops.detail", { groupId: state.taskId, lang: state.lang });
-      state.card = (opsRes.ok && opsRes.data && opsRes.data.card) || null;
-      state.diffs = (opsRes.ok && opsRes.data && opsRes.data.diffs) || [];
-      if (!keepSelection) {
-        state.selectedView = "overview";
-      } else if (state.selectedView.startsWith("file:")) {
-        const idx = parseInt(state.selectedView.slice(5), 10);
-        if (!state.diffs[idx]) state.selectedView = "overview";
-      }
-      renderAll();
+    if (_tdLoadInFlight) {
+      _tdReloadQueued = true;
       return;
     }
+    _tdLoadInFlight = true;
+    const mainEl = document.getElementById("td-main");
+    const prevScroll = keepSelection && mainEl ? mainEl.scrollTop : 0;
+    try {
+      const isOps = String(state.taskId || "").startsWith("ops_");
+      if (isOps) {
+        const opsRes = await dispatch("ops.detail", { groupId: state.taskId, lang: state.lang });
+        state.card = (opsRes.ok && opsRes.data && opsRes.data.card) || null;
+        state.diffs = (opsRes.ok && opsRes.data && opsRes.data.diffs) || [];
+        if (!keepSelection) {
+          state.selectedView = "overview";
+        } else if (state.selectedView.startsWith("file:")) {
+          const idx = parseInt(state.selectedView.slice(5), 10);
+          if (!state.diffs[idx]) state.selectedView = "overview";
+        }
+        renderAll();
+        if (keepSelection && mainEl) mainEl.scrollTop = prevScroll;
+        return;
+      }
 
-    const tlRes = await dispatch("timeline.get", { limit: 60 });
-    const items = (tlRes.ok && tlRes.data && tlRes.data.items) || [];
-    const found = items.find((c) => c.id === state.taskId) || items[0] || null;
-    state.card = found;
-    state.diffs = [];
+      const tlRes = await dispatch("timeline.get", { limit: 60 });
+      const items = (tlRes.ok && tlRes.data && tlRes.data.items) || [];
+      const found = items.find((c) => c.id === state.taskId) || items[0] || null;
+      state.card = found;
+      state.diffs = [];
 
-    if (found && found.checkpointIds && found.checkpointIds.length) {
-      const diffRes = await dispatch("timeline.diff", { checkpointIds: found.checkpointIds });
-      if (diffRes.ok && diffRes.data) {
-        state.diffs = diffRes.data.diffs || [];
+      if (found && found.checkpointIds && found.checkpointIds.length) {
+        const diffRes = await dispatch("timeline.diff", { checkpointIds: found.checkpointIds });
+        if (diffRes.ok && diffRes.data) {
+          state.diffs = diffRes.data.diffs || [];
+        }
+      }
+
+      if (!keepSelection) {
+        state.selectedView = state.diffs.length ? "file:0" : "overview";
+      } else if (state.selectedView.startsWith("file:")) {
+        const idx = parseInt(state.selectedView.slice(5), 10);
+        if (!state.diffs[idx]) state.selectedView = state.diffs.length ? "file:0" : "overview";
+      }
+      renderAll();
+      if (keepSelection && mainEl) mainEl.scrollTop = prevScroll;
+    } finally {
+      _tdLoadInFlight = false;
+      if (_tdReloadQueued) {
+        _tdReloadQueued = false;
+        loadTask(state.taskId, { keepSelection: true });
       }
     }
-
-    if (!keepSelection) {
-      state.selectedView = state.diffs.length ? "file:0" : "overview";
-    } else if (state.selectedView.startsWith("file:")) {
-      const idx = parseInt(state.selectedView.slice(5), 10);
-      if (!state.diffs[idx]) state.selectedView = state.diffs.length ? "file:0" : "overview";
-    }
-    renderAll();
   }
 
   async function handleRollback() {
@@ -798,6 +818,18 @@
     });
   }
 
+  let _tdPushTimer = null;
+  window.__gbOnStateChanged = () => {
+    if (!state.taskId || document.hidden) return;
+    if (_tdPushTimer) return;
+    _tdPushTimer = setTimeout(() => {
+      _tdPushTimer = null;
+      if (!document.hidden && state.taskId) {
+        loadTask(state.taskId, { keepSelection: true });
+      }
+    }, 220);
+  };
+
   window.__gbLoadTaskDetail = (taskId) => {
     loadTask(taskId, { keepSelection: false });
   };
@@ -807,6 +839,16 @@
     bindEvents();
     applyLanguage(state.lang);
     await loadTask(state.taskId, { keepSelection: false });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && state.taskId) {
+        loadTask(state.taskId, { keepSelection: true });
+      }
+    });
+    setInterval(() => {
+      if (!document.hidden && state.taskId) {
+        loadTask(state.taskId, { keepSelection: true });
+      }
+    }, 10000);
   }
 
   if (window.pywebview) {

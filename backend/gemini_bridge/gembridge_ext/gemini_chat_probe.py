@@ -20,11 +20,45 @@ _SUFFIX_RE = re.compile(r"\s*[-–—]\s*Google\s+Gemini\s*$", re.IGNORECASE)
 _MENTION_RE = re.compile(r"^\s*@Gemini\s+Bridge(?:\s+Plus)?\s*", re.IGNORECASE)
 _YOU_SAID_RE = re.compile(r"^\s*(?:你说|You\s+said)\s*[:：]?\s*", re.IGNORECASE)
 _FILLER_PREFIX_RE = re.compile(
-    r"^(?:(?:等下|等一下|先别改|先帮我|帮我|请帮我|请问|请|能不能把|能不能|能否把|能否|我希望的是|我想要的是|我想|嗯|好的|好吧|还有|另外|顺便|现在|这个|就是|再帮我|再)\s*[，,：:、\s]*)+",
+    r"^(?:(?:我就是说|不好意思发错了|不好意思|回答我几个问题|刚刚在这里|刚刚|麻烦帮我|麻烦|等下|等一下|先别改|先帮我|帮我看看|帮我查一下|帮我|请帮我|请问|请|能不能把|能不能|能否把|能否|我希望的是|我想要的是|我想|嗯|好的|好吧|还有|另外|顺便帮我|顺便|现在|这个|就是|再帮我|再)\s*[，,：:、\s]*)+",
     re.IGNORECASE,
 )
 _CLAUSE_SPLIT_RE = re.compile(r"[，。？！；,\.\?!;\n]+")
 _WS_RE = re.compile(r"\s+")
+
+
+def _char_display_width(ch: str) -> int:
+    code = ord(ch)
+    if (
+        0x1100 <= code <= 0x115F
+        or 0x2E80 <= code <= 0x9FFF
+        or 0xAC00 <= code <= 0xD7A3
+        or 0xF900 <= code <= 0xFAFF
+        or 0xFE10 <= code <= 0xFE6F
+        or 0xFF00 <= code <= 0xFF60
+        or 0xFFE0 <= code <= 0xFFE6
+    ):
+        return 2
+    return 1
+
+
+def _display_width(text: str) -> int:
+    return sum(_char_display_width(ch) for ch in text)
+
+
+def _truncate_display_width(text: str, max_width: int) -> str:
+    if max_width <= 0 or _display_width(text) <= max_width:
+        return text
+    out: list[str] = []
+    used = 0
+    budget = max(2, max_width - 1)
+    for ch in text:
+        w = _char_display_width(ch)
+        if used + w > budget:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out).rstrip("，。、 ·-:") + "…"
 
 _EMPTY_CHAT: dict[str, str] = {
     "chatId": "",
@@ -83,23 +117,26 @@ def clean_turn_prompt(raw_prompt: str | None, *, max_len: int = 240) -> str:
     return s
 
 
-def summarize_turn_prompt(raw_prompt: str | None, *, max_len: int = 12) -> str:
-    """Compress a user turn prompt into a concise ~10-12 char level-2 card title without LLM."""
+def summarize_turn_prompt(raw_prompt: str | None, *, max_len: int = 12, max_width: int = 20) -> str:
+    """Compress a user turn prompt into a concise level-2 card title (~10 CJK / 20 ASCII width) without LLM."""
     s = clean_turn_prompt(raw_prompt, max_len=240)
     if not s:
         return ""
     s = s.replace("`", "").replace("**", "").strip()
     trimmed = _FILLER_PREFIX_RE.sub("", s).strip()
-    if len(trimmed) >= 3:
+    if len(trimmed) >= 2:
         s = trimmed
     clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(s) if c.strip()]
     if clauses:
         pick = clauses[0]
-        if len(pick) < 4 and len(clauses) > 1:
-            pick = f"{pick}·{clauses[1]}"
+        if len(pick) < 3 and len(clauses) > 1:
+            combined = f"{pick}·{clauses[1]}"
+            pick = combined if _display_width(combined) <= max_width else clauses[1]
         s = pick
+    if max_width > 0 and _display_width(s) > max_width:
+        s = _truncate_display_width(s, max_width)
     if max_len > 0 and len(s) > max_len:
-        return s[: max_len - 1].rstrip("，。、 ·-:") + "…"
+        s = s[: max_len - 1].rstrip("，。、 ·-:") + "…"
     return s
 
 

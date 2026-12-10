@@ -2259,6 +2259,15 @@ function bindEvents() {
   });
 }
 
+let _panelPushTimer = null;
+window.__gbOnStateChanged = () => {
+  if (_panelPushTimer) return;
+  _panelPushTimer = setTimeout(() => {
+    _panelPushTimer = null;
+    if (!document.hidden) refreshAll();
+  }, 180);
+};
+
 function boot() {
   applyTheme(state.theme);
   applyLanguage(state.lang);
@@ -2269,7 +2278,7 @@ function boot() {
     if (!state.polling) {
       state.polling = setInterval(() => {
         if (!document.hidden) refreshAll();
-      }, 2000);
+      }, 10000);
     }
   };
   if (api()) {
