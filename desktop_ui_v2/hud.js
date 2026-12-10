@@ -44,6 +44,7 @@
       "hud.stepsBadge": "{done}/{total} 步",
       "hud.moreFiles": " 等 {count} 个文件",
       "hud.taskDetail": "任务详情",
+      "hud.detailShort": "详情",
       "hud.restore": "回滚",
       "hud.widenDiff": "宽屏对比",
       "hud.detailSteps": "任务执行步骤",
@@ -137,6 +138,7 @@
       "hud.stepsBadge": "{done}/{total} steps",
       "hud.moreFiles": " +{count} more",
       "hud.taskDetail": "Task Details",
+      "hud.detailShort": "Details",
       "hud.restore": "Rollback",
       "hud.widenDiff": "Wide Diff",
       "hud.detailSteps": "Execution Steps",
@@ -211,6 +213,7 @@
     opsGroups: [],
     expandedOpsIds: new Set(),
     collapsedActiveOpsIds: new Set(),
+    lastLatestActivityKey: "",
   };
 
   const OPS_IDLE_GAP_MS = 10 * 60 * 1000; // 10 min chain-idle gap between adjacent steps
@@ -244,6 +247,19 @@
     ctl_report: "上报任务进度",
     checkpoints_list: "查看时光机快照",
     checkpoints_restore: "回滚时光机快照",
+    list_windows: "列出桌面窗口",
+    window_screenshot: "截取窗口画面",
+    read_image: "查看本地图片",
+    create_directory: "创建本地目录",
+    create_download_url: "生成下载链接",
+    create_download_urls: "批量生成下载链接",
+    create_upload_url: "生成上传链接",
+    approval_status: "查询审批状态",
+    cancel_approval: "取消审批请求",
+    command_status: "查看命令状态",
+    stop_command: "停止本地命令",
+    task_status: "查看任务状态",
+    cancel_task: "取消项目任务",
   };
 
   function formatActionLabel(act) {
@@ -345,7 +361,10 @@
   }
 
   function renderOpsGroups() {
-    const groups = state.opsGroups || [];
+    const allGroups = state.opsGroups || [];
+    const groups = state.selectedProjectId
+      ? allGroups.filter((g) => !g.projectId || g.projectId === state.selectedProjectId)
+      : allGroups;
 
     const badge = document.getElementById("hud-ops-count");
     if (badge) {
@@ -376,7 +395,6 @@
         const filesPill = g.fileCount
           ? `<span class="pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
           : "";
-        const projPill = g.projectId ? `<span class="pill">${esc(g.projectId)}</span>` : "";
         const chatPill = g.chatTitle
           ? `<span class="pill" title="${esc(g.chatId ? `Chat ${g.chatId}` : g.chatTitle)}">💬 ${esc(g.chatTitle)}</span>`
           : "";
@@ -417,15 +435,14 @@
           ${statusPill}
           ${countPill}
           ${filesPill}
-          ${projPill}
           ${chatPill}
+          <span class="tl-card-inline-actions">
+            ${g.stoppableCall ? `<button type="button" class="btn btn-danger-soft btn-xs" data-hud-stop-call="${esc(g.stoppableCall.callId)}">${state.lang === "en" ? "Stop" : "停止"}</button>` : ""}
+            <button type="button" class="btn btn-secondary btn-xs" data-ops-detail="${esc(g.id)}">${esc(t("hud.detailShort"))}</button>
+          </span>
         </div>
         ${expandedBody}
         ${collapsedPreview}
-        <div class="tl-card-actions">
-          <button type="button" class="btn btn-secondary btn-xs" data-ops-detail="${esc(g.id)}">${esc(t("hud.taskDetail"))}</button>
-          ${g.stoppableCall ? `<button type="button" class="btn btn-danger-soft btn-xs" data-hud-stop-call="${esc(g.stoppableCall.callId)}">${state.lang === "en" ? "Stop" : "停止"}</button>` : ""}
-        </div>
       </div>`;
       })
       .join("");
@@ -738,7 +755,10 @@
   }
 
   function renderTimeline() {
-    const items = state.timeline || [];
+    const allItems = state.timeline || [];
+    const items = state.selectedProjectId
+      ? allItems.filter((c) => !c.project || c.project === state.selectedProjectId)
+      : allItems;
     const badge = document.getElementById("hud-tl-count");
     if (badge) {
       badge.textContent = String(items.length);
@@ -818,13 +838,13 @@
           ${statusPill}
           ${stepsPill}
           ${filesPill}
+          <span class="tl-card-inline-actions">
+            ${card.canRollback ? `<button type="button" class="btn btn-danger-soft btn-xs" data-tl-restore="${esc(card.id)}">${esc(t("hud.restore"))}</button>` : ""}
+            <button type="button" class="btn btn-secondary btn-xs" data-tl-detail="${esc(card.id)}">${esc(t("hud.detailShort"))}</button>
+          </span>
         </div>
         ${expandedBody}
         ${!expanded && fileSummary ? `<div class="tl-card-files" title="${esc(files.join("\n"))}">${esc(fileSummary)}</div>` : ""}
-        <div class="tl-card-actions">
-          <button type="button" class="btn btn-secondary btn-xs" data-tl-detail="${esc(card.id)}">${esc(t("hud.taskDetail"))}</button>
-          ${card.canRollback ? `<button type="button" class="btn btn-danger-soft btn-xs" data-tl-restore="${esc(card.id)}">${esc(t("hud.restore"))}</button>` : ""}
-        </div>
       </div>`;
       })
       .join("");
@@ -1042,6 +1062,8 @@
       state.selectedProjectId = e.target.value;
       state.selectedPaths.clear();
       state.expandedDirs.clear();
+      renderOpsGroups();
+      renderTimeline();
       loadTree();
       loadContextStats();
     });
@@ -1320,6 +1342,33 @@
       : t("hud.ctxStats", { mem, spill });
   }
 
+  function maybeAutoSwitchProject(activeCalls, opsGroups) {
+    let targetProj = "";
+    let key = "";
+    const live = (activeCalls || []).find((c) => c && c.projectId);
+    if (live) {
+      targetProj = String(live.projectId || "");
+      key = `live:${live.id || ""}:${targetProj}`;
+    } else if (opsGroups && opsGroups.length) {
+      const latest = opsGroups[0];
+      if (latest && latest.projectId) {
+        targetProj = String(latest.projectId || "");
+        key = `ops:${latest.id || ""}:${latest.updatedAt || ""}:${(latest.steps || []).length}`;
+      }
+    }
+    if (!key || key === state.lastLatestActivityKey) return false;
+    state.lastLatestActivityKey = key;
+    if (!targetProj || targetProj === state.selectedProjectId) return false;
+    if (!state.projects.some((p) => p.id === targetProj)) return false;
+    state.selectedProjectId = targetProj;
+    const sel = document.getElementById("hud-proj");
+    if (sel) sel.value = targetProj;
+    state.selectedPaths.clear();
+    state.expandedDirs.clear();
+    loadTree();
+    return true;
+  }
+
   async function pollLoop() {
     const [res, appRes, tlRes, opsRes] = await Promise.all([
       dispatch("dashboard.get"),
@@ -1333,6 +1382,7 @@
     if (opsRes.ok && opsRes.data) {
       state.opsGroups = opsRes.data.items || [];
     }
+    maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
     renderOpsGroups();
     if (appRes.ok && appRes.data) {
       renderApprovals(appRes.data.items || []);

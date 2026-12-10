@@ -451,6 +451,20 @@
   flex-wrap: wrap;
 }
 
+.tl-card-inline-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tl-card-badges .btn-xs {
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.3;
+}
+
 .tl-card-files {
   font-size: 11px;
   color: var(--muted);

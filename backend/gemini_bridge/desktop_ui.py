@@ -1187,6 +1187,7 @@ def run_desktop_companion(
             )
             if h
         },
+        get_hud_window=lambda: hud_holder["window"],
     )
 
     def _apply_saved_hud_prefs(hw=None) -> None:

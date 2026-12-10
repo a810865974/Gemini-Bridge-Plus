@@ -552,10 +552,12 @@ class Win32DockFollower:
         get_hud_hwnd: Callable[[], int],
         get_exclude_hwnds: Callable[[], set[int]],
         *,
+        get_hud_window: Callable[[], Any] | None = None,
         poll_interval: float = 0.25,
     ) -> None:
         self._get_hud_hwnd = get_hud_hwnd
         self._get_exclude_hwnds = get_exclude_hwnds
+        self._get_hud_window = get_hud_window
         self._enabled = threading.Event()
         self._follow_minimize = threading.Event()
         self._follow_minimize.set()  # Default ON
@@ -564,6 +566,7 @@ class Win32DockFollower:
         self._target_in_movesize: bool = False
         self._target_movesize_end_ts: float = 0.0
         self._stop = threading.Event()
+        self._gen: int = 0
         self._thread: threading.Thread | None = None
         self._vsync_thread: threading.Thread | None = None
         self._dirty_event = threading.Event()
@@ -625,14 +628,29 @@ class Win32DockFollower:
             self._stop.clear()
             self._last_hud_outer = None
             with self._lock:
-                if self._thread is None or not self._thread.is_alive():
-                    self._thread = threading.Thread(target=self._hook_pump_loop, daemon=True)
-                    self._thread.start()
-                if self._vsync_thread is None or not self._vsync_thread.is_alive():
-                    self._vsync_thread = threading.Thread(target=self._vsync_loop, daemon=True)
-                    self._vsync_thread.start()
+                self._gen += 1
+                my_gen = self._gen
+                prev_tid = self._win_tid
+                self._win_tid = 0
+            if prev_tid:
+                try:
+                    import ctypes
+                    ctypes.windll.user32.PostThreadMessageW(prev_tid, 0x0012, 0, 0)
+                except Exception:
+                    pass
+            with self._lock:
+                self._thread = threading.Thread(
+                    target=self._hook_pump_loop, args=(my_gen,), daemon=True
+                )
+                self._thread.start()
+                self._vsync_thread = threading.Thread(
+                    target=self._vsync_loop, args=(my_gen,), daemon=True
+                )
+                self._vsync_thread.start()
             self.sync_once()
         else:
+            with self._lock:
+                self._gen += 1
             self._enabled.clear()
             self._minimized_by_target = False
             self._last_hud_outer = None
@@ -641,6 +659,8 @@ class Win32DockFollower:
         return {"ok": True, **self.status()}
 
     def stop(self) -> None:
+        with self._lock:
+            self._gen += 1
         self._enabled.clear()
         self._stop.set()
         self._dirty_event.set()
@@ -875,7 +895,11 @@ class Win32DockFollower:
         with self._lock:
             tgt = self._last_target
         th = int(tgt.get("hwnd") or 0) if tgt else 0
-        if not th or not user32.IsWindow(wintypes.HWND(th)):
+        if (
+            not th
+            or not user32.IsWindow(wintypes.HWND(th))
+            or not user32.IsWindowVisible(wintypes.HWND(th))
+        ):
             hud_hwnd = self._get_hud_hwnd()
             excludes = set(self._get_exclude_hwnds()) | ({hud_hwnd} if hud_hwnd else set())
             found = find_gemini_target_hwnd(excludes)
@@ -934,12 +958,12 @@ class Win32DockFollower:
                 self._pending_force = True
         self._dirty_event.set()
 
-    def _vsync_loop(self) -> None:
+    def _vsync_loop(self, gen: int) -> None:
         """Sleep at 0% CPU when idle; immediately align on non-drag location/resize events (zero DwmFlush lag)."""
-        while self._enabled.is_set() and not self._stop.is_set():
+        while self._gen == gen and self._enabled.is_set() and not self._stop.is_set():
             if not self._dirty_event.wait(timeout=0.5):
                 continue
-            if not self._enabled.is_set() or self._stop.is_set():
+            if self._gen != gen or not self._enabled.is_set() or self._stop.is_set():
                 break
             self._dirty_event.clear()
             if self._target_in_movesize:
@@ -970,6 +994,63 @@ class Win32DockFollower:
             self._last_hud_outer = None
             res["target"] = {"title": target["title"], "process": target["process"]}
         return res
+
+    def _apply_hud_bounds_safe(
+        self,
+        hud_hwnd: int,
+        ox: int,
+        oy: int,
+        ow: int,
+        oh: int,
+        flags: int,
+        *,
+        size_changed: bool,
+    ) -> None:
+        """Move/resize HUD safely; run size changes on WinForms UI thread to prevent WebView2 corruption."""
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        SWP_FRAMECHANGED = 0x0020
+        RDW_INVALIDATE = 0x0001
+        RDW_UPDATENOW = 0x0100
+        RDW_ALLCHILDREN = 0x0080
+
+        def _do_pos(native_form: Any = None) -> None:
+            eff_flags = (flags | SWP_FRAMECHANGED) if size_changed else flags
+            user32.SetWindowPos(wintypes.HWND(hud_hwnd), 0, ox, oy, ow, oh, eff_flags)
+            if size_changed:
+                if native_form is not None:
+                    try:
+                        native_form.PerformLayout()
+                        native_form.Invalidate(True)
+                        native_form.Update()
+                    except Exception:
+                        pass
+                try:
+                    user32.RedrawWindow(
+                        wintypes.HWND(hud_hwnd),
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                    )
+                except Exception:
+                    pass
+
+        if size_changed and self._get_hud_window is not None:
+            try:
+                hw = self._get_hud_window()
+                native = getattr(hw, "native", None) if hw is not None else None
+                if native is not None and hasattr(native, "InvokeRequired") and native.InvokeRequired:
+                    import System  # type: ignore
+
+                    native.BeginInvoke(System.Action(lambda: _do_pos(native)))
+                    return
+                _do_pos(native)
+                return
+            except Exception:
+                pass
+        _do_pos(None)
 
     def _align_to_target_hwnd(self, target_hwnd: int, *, force: bool = False) -> bool:
         """O(1) fast path: align HUD to target_hwnd without EnumWindows."""
@@ -1029,10 +1110,12 @@ class Win32DockFollower:
 
         flags = SWP_NOZORDER | SWP_NOACTIVATE
         # Pure translation fast path: skip WebView2 DOM re-layout when size is unchanged.
+        size_changed = True
         if self._last_hud_outer is not None and self._last_hud_outer[2] == ow and self._last_hud_outer[3] == oh:
             flags |= SWP_NOSIZE
+            size_changed = False
 
-        user32.SetWindowPos(wintypes.HWND(hud_hwnd), 0, ox, oy, ow, oh, flags)
+        self._apply_hud_bounds_safe(hud_hwnd, ox, oy, ow, oh, flags, size_changed=size_changed)
         self._last_hud_outer = desired
         self._last_sync_ts = now
         return True
@@ -1064,7 +1147,7 @@ class Win32DockFollower:
             self._place_hud_above_target(hud_hwnd, th)
         return ok
 
-    def _hook_pump_loop(self) -> None:
+    def _hook_pump_loop(self, gen: int) -> None:
         """Win32 SetWinEventHook message pump: ~0% idle CPU, instant drag tracking."""
         import ctypes
         from ctypes import wintypes
@@ -1092,6 +1175,8 @@ class Win32DockFollower:
         WM_TIMER = 0x0113
 
         with self._lock:
+            if self._gen != gen:
+                return
             self._win_tid = int(kernel32.GetCurrentThreadId())
 
         WinEventProcType = ctypes.WINFUNCTYPE(
@@ -1179,14 +1264,24 @@ class Win32DockFollower:
                     if hud_hwnd:
                         self._place_hud_above_target(hud_hwnd, target_hwnd)
                     self._align_to_target_hwnd(target_hwnd, force=True)
+                elif (
+                    not target_hwnd
+                    or not user32.IsWindow(wintypes.HWND(target_hwnd))
+                    or not user32.IsWindowVisible(wintypes.HWND(target_hwnd))
+                ):
+                    _ensure_hooks()
 
         cb_ref = WinEventProcType(_on_event)
 
         def _ensure_hooks() -> None:
             nonlocal target_hwnd, hooked_pid, hooks
-            if not self._enabled.is_set():
+            if self._gen != gen or not self._enabled.is_set():
                 return
-            if target_hwnd and user32.IsWindow(wintypes.HWND(target_hwnd)):
+            if (
+                target_hwnd
+                and user32.IsWindow(wintypes.HWND(target_hwnd))
+                and user32.IsWindowVisible(wintypes.HWND(target_hwnd))
+            ):
                 return
             hud_hwnd = self._get_hud_hwnd()
             excludes = set(self._get_exclude_hwnds()) | ({hud_hwnd} if hud_hwnd else set())
@@ -1197,8 +1292,10 @@ class Win32DockFollower:
                 target_hwnd = 0
                 _unhook_all()
                 return
-            target_hwnd = int(found["hwnd"])
+            new_hwnd = int(found["hwnd"])
             pid = int(found.get("pid") or 0)
+            hwnd_changed = new_hwnd != target_hwnd
+            target_hwnd = new_hwnd
             if pid != hooked_pid or not hooks:
                 _unhook_all()
                 flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
@@ -1213,6 +1310,8 @@ class Win32DockFollower:
                 )
                 hooks = [int(h) for h in (h1, h2, h3) if h]
                 hooked_pid = pid
+            if hwnd_changed:
+                self._last_hud_outer = None
             if found.get("minimized") or user32.IsIconic(wintypes.HWND(target_hwnd)):
                 if self._follow_minimize.is_set() and hud_hwnd and not user32.IsIconic(wintypes.HWND(hud_hwnd)):
                     self._minimized_by_target = True
@@ -1228,7 +1327,7 @@ class Win32DockFollower:
 
         msg = wintypes.MSG()
         try:
-            while self._enabled.is_set() and not self._stop.is_set():
+            while self._gen == gen and self._enabled.is_set() and not self._stop.is_set():
                 ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if ret <= 0:
                     break
@@ -1244,4 +1343,5 @@ class Win32DockFollower:
                     pass
             _unhook_all()
             with self._lock:
-                self._win_tid = 0
+                if self._gen == gen:
+                    self._win_tid = 0

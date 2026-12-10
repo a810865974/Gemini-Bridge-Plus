@@ -4,6 +4,8 @@
   const TD_I18N = {
     "zh-CN": {
       "td.loading": "加载任务详情...",
+      "td.defaultTitle": "任务详情",
+      "td.reportUpdate": "进度更新",
       "td.notFound": "未找到该任务记录，可能已被清理。",
       "td.refresh": "刷新",
       "td.rollbackTask": "回滚整次任务",
@@ -48,6 +50,8 @@
     },
     en: {
       "td.loading": "Loading task details...",
+      "td.defaultTitle": "Task Details",
+      "td.reportUpdate": "Update",
       "td.notFound": "Task record not found or already cleared.",
       "td.refresh": "Refresh",
       "td.rollbackTask": "Rollback Task",
@@ -91,6 +95,86 @@
       "td.bridgeNotReady": "Desktop bridge unavailable",
     },
   };
+
+  const ACTION_ZH = {
+    file_access_scope: "查看项目范围",
+    list_directory: "列出项目目录",
+    search_files: "搜索项目文件",
+    read_file: "读取本地文件",
+    read_lines: "按行读取代码",
+    read_project_files: "批量读取代码",
+    apply_patch: "精准修改文件",
+    patch_project_files: "批量修改文件",
+    write_file: "写入本地文件",
+    write_project_files: "批量写入文件",
+    delete_file: "删除文件到回收站",
+    move_file: "移动/重命名文件",
+    git_read: "查看 Git 状态",
+    git_exec: "执行 Git 操作",
+    run_command: "运行本地命令",
+    run_task: "运行项目任务",
+    project_inspect: "复合项目探针",
+    project_pipeline: "原子编辑流水线",
+    parse_doc: "解析本地文档",
+    web_audit: "本地前端自检",
+    mcp_hub_search: "检索本地 MCP",
+    mcp_hub_call: "调用本地 MCP",
+    workspace_memory_read: "读取工作区记忆",
+    workspace_memory_update: "更新工作区记忆",
+    ctl_todo: "更新任务清单",
+    ctl_report: "上报任务进度",
+    checkpoints_list: "查看时光机快照",
+    checkpoints_restore: "回滚时光机快照",
+    list_windows: "列出桌面窗口",
+    window_screenshot: "截取窗口画面",
+    read_image: "查看本地图片",
+    create_directory: "创建本地目录",
+    create_download_url: "生成下载链接",
+    create_download_urls: "批量生成下载链接",
+    create_upload_url: "生成上传链接",
+    approval_status: "查询审批状态",
+    cancel_approval: "取消审批请求",
+    command_status: "查看命令状态",
+    stop_command: "停止本地命令",
+    task_status: "查看任务状态",
+    cancel_task: "取消项目任务",
+  };
+
+  const STEP_STATUS_ZH = {
+    succeeded: "成功",
+    success: "成功",
+    ok: "成功",
+    completed: "已完成",
+    done: "已完成",
+    failed: "失败",
+    error: "出错",
+    running: "执行中",
+    in_progress: "执行中",
+    pending: "等待审批",
+    approved: "已批准",
+    allow_once: "已允许",
+    allowed: "已允许",
+    denied: "已拒绝",
+    rejected: "已拒绝",
+    cancelled: "已取消",
+    canceled: "已取消",
+    timed_out: "已超时",
+    timeout: "已超时",
+    expired: "已过期",
+    interrupted: "已中断",
+  };
+
+  function formatActionLabel(act) {
+    const key = String(act || "").trim();
+    if (state.lang === "en") return key || "tool";
+    return ACTION_ZH[key] || key || "本地操作";
+  }
+
+  function formatStepStatus(st) {
+    const raw = String(st || "ok").trim();
+    if (state.lang === "en") return raw || "ok";
+    return STEP_STATUS_ZH[raw.toLowerCase()] || raw || "成功";
+  }
 
   const state = {
     lang: localStorage.getItem("gb_plus_lang") === "en" ? "en" : "zh-CN",
@@ -315,7 +399,7 @@
     const c = state.card;
     titleEl.textContent = c.title || c.id;
     titleEl.title = c.title || c.id;
-    document.title = `${c.title || "Task Details"} · Gemini Bridge Plus`;
+    document.title = `${c.title || t("td.defaultTitle")} · Gemini Bridge Plus`;
 
     const isActive = c.status === "in_progress";
     const isFailed = c.status === "failed" || Boolean(c.hasError);
@@ -447,9 +531,9 @@
                     <div class="td-ops-head-left">
                       <span class="td-ops-idx">#${idx + 1}</span>
                       <span>${icon}</span>
-                      <strong>${esc(st.action || "tool")}</strong>
+                      <strong title="${esc(st.action || "")}">${esc(formatActionLabel(st.action))}</strong>
                     </div>
-                    <span class="pill ${pillCls}">${esc(st.status || "ok")}</span>
+                    <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
                   </div>
                   <div class="td-ops-meta">
                     <span>${esc(formatLocalTime(st.createdAt || ""))}</span>
@@ -505,7 +589,7 @@
               (r) => `
             <div class="td-report-item">
               <div class="td-report-head">
-                <strong>${esc(r.phase || "Update")}</strong>
+                <strong>${esc(r.phase || t("td.reportUpdate"))}</strong>
                 <span class="muted" style="font-size:11px;">${esc(formatLocalTime(r.createdAt || ""))}</span>
               </div>
               <div>${esc(r.message || "")}</div>

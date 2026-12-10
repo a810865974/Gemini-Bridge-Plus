@@ -27,6 +27,7 @@ SEALED_IDLE_GAP_SECONDS = 90.0
 CHAT_PROPAGATE_BURST_SECONDS = 60.0
 
 CLOSURE_KEYWORDS = ("commit", "push", "merge", "rebase", "提交", "推送")
+HIDDEN_OPS_ACTIONS = {"policy.save", "policy.update", "policy.reset"}
 RESTART_ACTIONS = {"file_access_scope", "workspace_memory_read"}
 MUTATING_OR_EXEC_ACTIONS = {
     "apply_patch",
@@ -74,6 +75,16 @@ ACTION_ZH: dict[str, str] = {
     "list_windows": "列出桌面窗口",
     "window_screenshot": "截取窗口画面",
     "read_image": "查看本地图片",
+    "create_directory": "创建本地目录",
+    "create_download_url": "生成下载链接",
+    "create_download_urls": "批量生成下载链接",
+    "create_upload_url": "生成上传链接",
+    "approval_status": "查询审批状态",
+    "cancel_approval": "取消审批请求",
+    "command_status": "查看命令状态",
+    "stop_command": "停止本地命令",
+    "task_status": "查看任务状态",
+    "cancel_task": "取消项目任务",
 }
 
 
@@ -169,9 +180,15 @@ def build_ops_groups(
     steps: list[dict[str, Any]] = []
     for a in recent_activity or []:
         if isinstance(a, dict):
+            act = str(a.get("action") or a.get("type") or "").strip()
+            if act in HIDDEN_OPS_ACTIONS:
+                continue
             steps.append(_normalize_step(a, running=False))
     for c in active_calls or []:
         if isinstance(c, dict):
+            act = str(c.get("action") or c.get("type") or "").strip()
+            if act in HIDDEN_OPS_ACTIONS:
+                continue
             steps.append(_normalize_step(c, running=True))
 
     # Chronological oldest -> newest for forward state-machine grouping

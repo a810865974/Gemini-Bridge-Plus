@@ -211,7 +211,7 @@ def register_extensions(ctx, state: Path) -> None:
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def workspace_memory_read(project: str | None = None) -> dict[str, Any]:
         """Read the per-workspace cross-session Markdown progress memory (stored outside the Git repository)."""
-        _, root, _ = ctx.projects.select(project, None)
+        _, _, root = ctx.projects.select(project, None)
         return mem_store.read(root)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
@@ -222,7 +222,7 @@ def register_extensions(ctx, state: Path) -> None:
         project: str | None = None,
     ) -> dict[str, Any]:
         """Update one section (目标/已定决策/已改文件/下一步/未决问题) of the per-workspace progress memory (rejects secrets)."""
-        _, root, _ = ctx.projects.select(project, None)
+        _, _, root = ctx.projects.select(project, None)
         return mem_store.update(root, section, content, mode=mode)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))

@@ -721,6 +721,49 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(len(det["data"]["diffs"]), 1)
             self.assertIn("+x = 2", det["data"]["diffs"][0]["diff"])
 
+    def test_ops_groups_filters_policy_save_and_memory_select_unpack(self) -> None:
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+        from gemini_bridge.gembridge_ext.workspace_memory import WorkspaceMemoryStore
+        from gemini_bridge.project_registry import Projects
+
+        # 1. policy.save records are hidden from Execution Activity groups
+        acts = [
+            {"id": "p1", "action": "policy.save", "projectId": "job", "status": "succeeded", "createdAt": "2026-12-10T10:00:00Z"},
+            {"id": "r1", "action": "read_file", "projectId": "job", "status": "succeeded", "createdAt": "2026-12-10T10:00:05Z"},
+        ]
+        grouped = build_ops_groups([], acts, limit=20)
+        self.assertEqual(grouped["count"], 1)
+        self.assertEqual(grouped["items"][0]["steps"][0]["action"], "read_file")
+
+        # 2. Projects.select() returns (name, spec_dict, target_path) -> unpack 3rd item for memory store
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "proj"
+            root.mkdir()
+            bridge_dir = base / "bridge"
+            bridge_dir.mkdir()
+            cfg = base / "projects.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "default": "demo",
+                        "projects": {"demo": {"root": str(root), "instructions": [], "tasks": {}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            reg = Projects(cfg, base, bridge_dir)
+            reg.guard = lambda p: Path(p).resolve()
+            _, spec, selected_root = reg.select("demo", None)
+            self.assertIsInstance(spec, dict)
+            self.assertIsInstance(selected_root, Path)
+            mem = WorkspaceMemoryStore(base / "mem")
+            up = mem.update(selected_root, "目标", "验证解包修复")
+            self.assertTrue(up["ok"], up)
+            rd = mem.read(selected_root)
+            self.assertTrue(rd["exists"])
+            self.assertIn("验证解包修复", rd["markdown"])
+
 
 if __name__ == "__main__":
     unittest.main()
