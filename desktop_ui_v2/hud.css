@@ -74,6 +74,28 @@
   margin-top: -2px;
 }
 
+.hud-ctx-strip {
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hud-ctx-stats {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-handoff-btn {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
 .hud-min-opt {
   display: inline-flex;
   align-items: center;

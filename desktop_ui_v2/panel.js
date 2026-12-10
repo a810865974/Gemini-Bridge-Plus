@@ -400,6 +400,7 @@ const state = {
   aiConfigLoaded: false,
   desktopNotify: true,
   armedApprovalIds: new Set(),
+  expandedHubServers: new Set(),
   selectedProjectId: null,
   selectedConnId: null,
   prefsLoaded: false,
@@ -926,16 +927,16 @@ function renderBuiltinPlugins() {
       const isOn = !disabledSet.has(pl.id);
       const permInfo = pl.builtinCore
         ? esc(pl.permissionLabel || pl.permissionKey)
-        : `${esc(t("plugins.permKey"))}<code>${esc(pl.permissionKey)}</code>${esc(t("plugins.permHint"))}`;
+        : `${esc(t("plugins.permKey"))}<code>${esc(pl.permissionKey)}</code>`;
       return `
     <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
       <div class="row-main">
         <div class="row-title">
           <span>${esc(pl.name)}</span>
           <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
+          <span class="pill pill-muted">${permInfo}</span>
         </div>
         <div class="row-desc">${esc(pl.description || pl.permissionKey)}</div>
-        <div class="row-meta">${permInfo}</div>
       </div>
       <div class="row-actions">
         <label class="toggle-switch" title="${esc(isOn ? "关闭此能力" : "开启此能力")}">
@@ -997,27 +998,53 @@ function renderHub() {
     srvEl.innerHTML = `<div class="empty-state">${esc(t("plugins.serversEmpty"))}</div>`;
   } else {
     srvEl.innerHTML = servers
-      .map(
-        (s) => `
-      <div class="row-item">
-        <div class="row-main">
-          <div class="row-title">
-            <span>${esc(s.name)}</span>
-            <span class="pill ${s.enabled ? "ok" : ""}">${esc(s.enabled ? t("plugins.enabled") : t("plugins.disabled"))}</span>
-            <span class="pill">${esc(s.mode === "direct" ? t("plugins.modeDirectShort") : t("plugins.modeCatalogShort"))}</span>
-            <span class="small muted">${esc(t("plugins.toolsCount", { n: s.cached_tool_count ?? (s.cached_tools || []).length }))}</span>
+      .map((s) => {
+        const zh = PRESET_ZH_I18N[s.name] || PRESET_ZH_I18N[String(s.name || "").replace(/_/g, "-")];
+        const title = state.lang === "en" ? s.name : (zh ? zh.title : s.name);
+        const desc = state.lang === "en" ? "" : (zh ? zh.desc : "");
+        const tools = Array.isArray(s.tools) ? s.tools : [];
+        const toolCount = Number.isFinite(s.tool_count) ? s.tool_count : tools.length;
+        const isExpanded = state.expandedHubServers.has(s.name);
+        const toolsHtml = isExpanded
+          ? `<div class="hub-tools-drawer">
+              ${
+                tools.length
+                  ? tools
+                      .map(
+                        (tool) => `
+                  <div class="hub-tool-item">
+                    <span class="hub-tool-name">${esc(tool.name)}</span>
+                    <span class="pill ${tool.read_only ? "ok" : "pill-muted"}">${tool.read_only ? "只读" : "读写"}</span>
+                    <span class="hub-tool-desc">${esc(tool.description || "无说明")}</span>
+                  </div>`
+                      )
+                      .join("")
+                  : `<div class="small muted">尚未探测到子工具，点击右侧「探测工具」即可拉取完整清单。</div>`
+              }
+            </div>`
+          : "";
+        return `
+      <div class="hub-server-card">
+        <div class="row-item">
+          <div class="row-main">
+            <div class="row-title">
+              <span>${esc(title)}</span>
+              <span class="pill ${s.enabled ? "ok" : ""}">${esc(s.enabled ? t("plugins.enabled") : t("plugins.disabled"))}</span>
+              <button type="button" class="tool-count-btn" data-hub-tools-toggle="${esc(s.name)}" title="点击展开或收起子工具清单">${isExpanded ? "▾" : "▸"} ${esc(t("plugins.toolsCount", { n: toolCount }))}</button>
+            </div>
+            ${desc ? `<div class="row-desc">${esc(desc)}</div>` : ""}
+            <div class="row-sub">${esc(s.command)} ${(s.args || []).map(esc).join(" ")}</div>
+            ${s.last_error ? `<div class="row-sub" style="color:var(--danger, #c62828)">${esc(t("plugins.errorPrefix"))}${esc(s.last_error)}</div>` : ""}
           </div>
-          <div class="row-sub">${esc(s.command)} ${(s.args || []).map(esc).join(" ")}</div>
-          ${s.last_error ? `<div class="row-sub" style="color:var(--danger, #c62828)">${esc(t("plugins.errorPrefix"))}${esc(s.last_error)}</div>` : ""}
+          <div class="row-actions">
+            <button type="button" class="btn btn-secondary btn-xs" data-hub-toggle="${esc(s.name)}" data-next-enabled="${s.enabled ? "0" : "1"}">${esc(s.enabled ? t("plugins.disableBtn") : t("plugins.enableBtn"))}</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-hub-probe="${esc(s.name)}">${esc(t("plugins.probeBtn"))}</button>
+            <button type="button" class="btn btn-danger-soft btn-xs" data-hub-remove="${esc(s.name)}">${esc(t("plugins.deleteBtn"))}</button>
+          </div>
         </div>
-        <div class="row-actions">
-          <button type="button" class="btn btn-secondary btn-xs" data-hub-toggle="${esc(s.name)}" data-next-enabled="${s.enabled ? "0" : "1"}">${esc(s.enabled ? t("plugins.disableBtn") : t("plugins.enableBtn"))}</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-hub-mode="${esc(s.name)}" data-next-mode="${s.mode === "direct" ? "catalog" : "direct"}">${esc(s.mode === "direct" ? t("plugins.toCatalog") : t("plugins.toDirect"))}</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-hub-probe="${esc(s.name)}">${esc(t("plugins.probeBtn"))}</button>
-          <button type="button" class="btn btn-danger-soft btn-xs" data-hub-remove="${esc(s.name)}">${esc(t("plugins.deleteBtn"))}</button>
-        </div>
-      </div>`
-      )
+        ${toolsHtml}
+      </div>`;
+      })
       .join("");
   }
 }
@@ -1546,10 +1573,9 @@ function bindEvents() {
     const name = document.getElementById("hub-add-name").value.trim();
     const command = document.getElementById("hub-add-cmd").value.trim();
     const argsRaw = document.getElementById("hub-add-args").value.trim();
-    const mode = document.getElementById("hub-add-mode").value;
     if (!name || !command) return toast("请填写服务名称和启动命令", true);
     const res = await dispatch("hub.upsert", {
-      server: { name, command, args: argsRaw ? argsRaw.split(/\s+/) : [], mode, enabled: true },
+      server: { name, command, args: argsRaw ? argsRaw.split(/\s+/) : [], mode: "catalog", enabled: true },
     });
     if (!res.ok) return toast(res.error?.message || "添加失败", true);
     state.hub = res.data.status;
@@ -1655,6 +1681,18 @@ function bindEvents() {
       return;
     }
 
+    const toolsToggleBtn = e.target.closest("[data-hub-tools-toggle]");
+    if (toolsToggleBtn) {
+      const targetName = toolsToggleBtn.dataset.hubToolsToggle;
+      if (state.expandedHubServers.has(targetName)) {
+        state.expandedHubServers.delete(targetName);
+      } else {
+        state.expandedHubServers.add(targetName);
+      }
+      renderHub();
+      return;
+    }
+
     const probeBtn = e.target.closest("[data-hub-probe]");
     if (probeBtn) {
       const targetName = probeBtn.dataset.hubProbe;
@@ -1662,13 +1700,16 @@ function bindEvents() {
       const res = await dispatch("hub.probe", { name: targetName });
       if (!res.ok) return toast(res.error?.message || "探测失败", true);
       state.hub = res.data.status;
-      renderHub();
       const probe = res.data.probe || {};
+      const cnt = probe.tool_count ?? (probe.tools || []).length ?? 0;
+      if (probe.ok !== false && cnt > 0) {
+        state.expandedHubServers.add(targetName);
+      }
+      renderHub();
       if (probe.ok === false) {
         toast(`探测失败（${targetName}）：${probe.error || "请检查启动命令与本机环境"}`, true);
       } else {
-        const cnt = probe.tool_count ?? (probe.tools || []).length ?? 0;
-        toast(`探测完成：${targetName}（发现 ${cnt} 个工具）`);
+        toast(`探测完成：${targetName}（发现 ${cnt} 个工具，已展开清单）`);
       }
       return;
     }

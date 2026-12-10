@@ -31,6 +31,10 @@
           <span data-i18n="hud.followMin">随主窗最小化</span>
         </label>
       </div>
+      <div class="hud-row hud-ctx-strip">
+        <span class="hud-ctx-stats muted" id="hud-ctx-stats" data-i18n-title="hud.ctxStatsTitle" title="本地工作区记忆体积与 24 小时内超长命令输出自动截断保护次数">记忆 0 tok · 截断 0 次</span>
+        <button type="button" class="btn btn-secondary btn-xs hud-handoff-btn" id="btn-hud-handoff" data-i18n-title="hud.handoffTitle" title="把当前工作区记忆、任务进度和最近改动文件打包成精简摘要，粘贴到新对话即可无缝继续" data-i18n="hud.handoffBtn">复制交接摘要</button>
+      </div>
     </header>
 
     <section class="hud-approvals hidden" id="hud-approvals"></section>

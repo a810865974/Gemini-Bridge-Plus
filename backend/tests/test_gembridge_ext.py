@@ -574,6 +574,33 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIn("mcp_hub", res2["disabled_builtin_plugins"])
             self.assertNotIn("parse_doc", get_disabled_tool_map(state_dir))
 
+    def test_hud_context_stats_and_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            proj_dir = Path(tmp) / "proj"
+            state_dir.mkdir()
+            proj_dir.mkdir()
+            (state_dir / "projects.json").write_text(
+                json.dumps({"default": "demo", "projects": {"demo": {"root": str(proj_dir)}}}),
+                encoding="utf-8",
+            )
+            # Create a fake spill log and workspace memory
+            spill_dir = state_dir / "cmd_logs"
+            spill_dir.mkdir()
+            (spill_dir / "cmd_1.log").write_text("x" * 700, encoding="utf-8")
+            WorkspaceMemoryStore(state_dir / "workspace_memory").update(proj_dir, "目标", "完成插件页优化")
+
+            stats = handle_native_op("hud.context_stats", {"projectId": "demo"}, directory=state_dir)
+            self.assertEqual(stats["spillCount"], 1)
+            self.assertGreater(stats["spillSavedTokens"], 0)
+            self.assertGreater(stats["memoryTokens"], 0)
+
+            handoff = handle_native_op("hud.handoff", {"projectId": "demo"}, directory=state_dir)
+            self.assertTrue(handoff["ok"])
+            self.assertIn("新对话上下文交接摘要", handoff["markdown"])
+            self.assertIn("完成插件页优化", handoff["markdown"])
+            self.assertGreater(handoff["estimatedTokens"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

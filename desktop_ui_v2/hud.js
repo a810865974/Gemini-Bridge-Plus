@@ -79,6 +79,13 @@
       "hud.approvalDone": "已处理审批",
       "hud.approvalFail": "审批失败",
       "hud.bridgeNotReady": "桌面桥接未就绪",
+      "hud.ctxStatsTitle": "本地工作区记忆体积与 24 小时内超长命令输出自动截断保护次数",
+      "hud.ctxStats": "记忆 {mem} tok · 截断 {spill} 次",
+      "hud.ctxStatsSaved": "记忆 {mem} tok · 截断 {spill} 次(省 {saved})",
+      "hud.handoffBtn": "复制交接摘要",
+      "hud.handoffTitle": "把当前工作区记忆、任务进度和最近改动文件打包成精简摘要，粘贴到新对话即可无缝继续",
+      "hud.handoffOk": "已复制新对话交接摘要（约 {tokens} tokens），粘贴到新对话即可继续",
+      "hud.handoffFail": "生成交接摘要失败",
     },
     en: {
       "hud.selectProjTitle": "Select workspace project",
@@ -157,6 +164,13 @@
       "hud.approvalDone": "Approval processed",
       "hud.approvalFail": "Approval failed",
       "hud.bridgeNotReady": "Desktop bridge unavailable",
+      "hud.ctxStatsTitle": "Workspace memory size & 24h long-output auto-spill count",
+      "hud.ctxStats": "Mem {mem} tok · Spills {spill}",
+      "hud.ctxStatsSaved": "Mem {mem} tok · Spills {spill} (-{saved})",
+      "hud.handoffBtn": "Copy Handoff",
+      "hud.handoffTitle": "Pack workspace memory, task progress, and recent edited files into a compact handoff summary for a new chat",
+      "hud.handoffOk": "Copied new-chat handoff (~{tokens} tokens)",
+      "hud.handoffFail": "Failed to build handoff summary",
     },
   };
 
@@ -774,7 +788,29 @@
       state.selectedPaths.clear();
       state.expandedDirs.clear();
       loadTree();
+      loadContextStats();
     });
+
+    const handoffBtn = document.getElementById("btn-hud-handoff");
+    if (handoffBtn) {
+      handoffBtn.addEventListener("click", async () => {
+        handoffBtn.disabled = true;
+        try {
+          const res = await dispatch("hud.handoff", { projectId: state.selectedProjectId });
+          if (!res.ok || !res.data || !res.data.markdown) {
+            return toast(res.error?.message || t("hud.handoffFail"), true);
+          }
+          const copyRes = await api().copy_text(res.data.markdown);
+          if (copyRes && copyRes.ok) {
+            toast(t("hud.handoffOk", { tokens: fmtTok(res.data.estimatedTokens || 0) }));
+          } else {
+            toast(t("hud.copyFail"), true);
+          }
+        } finally {
+          handoffBtn.disabled = false;
+        }
+      });
+    }
 
     document.getElementById("hud-filter").addEventListener("input", (e) => {
       state.filter = e.target.value.trim();
@@ -971,6 +1007,19 @@
     });
   }
 
+  async function loadContextStats() {
+    const el = document.getElementById("hud-ctx-stats");
+    if (!el) return;
+    const res = await dispatch("hud.context_stats", { projectId: state.selectedProjectId });
+    if (!res.ok || !res.data) return;
+    const mem = fmtTok(res.data.memoryTokens || 0);
+    const spill = Number(res.data.spillCount || 0);
+    const saved = fmtTok(res.data.spillSavedTokens || 0);
+    el.textContent = spill > 0
+      ? t("hud.ctxStatsSaved", { mem, spill, saved })
+      : t("hud.ctxStats", { mem, spill });
+  }
+
   async function pollLoop() {
     const [res, appRes, tlRes] = await Promise.all([
       dispatch("dashboard.get"),
@@ -986,6 +1035,7 @@
       state.timeline = tlRes.data.items || [];
       renderTimeline();
     }
+    await loadContextStats();
     await syncDockStatus();
   }
 
@@ -1000,6 +1050,7 @@
     await loadProjects();
     await loadTimeline();
     await loadTree();
+    await loadContextStats();
     await syncDockStatus();
     setInterval(pollLoop, 3000);
   }

@@ -22,7 +22,7 @@ from ..permission_scope import Scope
 from ..settings import read_json, state_dir
 from .ai_reviewer import get_public_review_config, save_review_config, test_review_connection
 from .checkpoints import CheckpointStore
-from .hud_support import assemble_context_markdown, list_project_tree
+from .hud_support import assemble_context_markdown, estimate_tokens, list_project_tree
 from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
 from .power_pack import parse_doc_impl, project_inspect_impl, project_pipeline_impl, web_audit_impl
@@ -396,6 +396,8 @@ NATIVE_OPS = {
     "net.doctor",
     "hud.tree",
     "hud.assemble",
+    "hud.context_stats",
+    "hud.handoff",
     "review.config.get",
     "review.config.save",
     "review.config.test",
@@ -759,19 +761,113 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
             auth_mode=str(request.get("authMode") or "secret-url"),
             local_port=request.get("port"),
         )
-    if op in ("hud.tree", "hud.assemble"):
+    if op in ("hud.tree", "hud.assemble", "hud.context_stats", "hud.handoff"):
         cfg = read_json(directory / "projects.json", {})
         raw_projs = cfg.get("projects") if isinstance(cfg, dict) else {}
         proj_id = str(request.get("projectId") or "").strip()
         proj_path = ""
+        resolved_proj_id = proj_id
         if isinstance(raw_projs, dict):
             if proj_id and proj_id in raw_projs and isinstance(raw_projs[proj_id], dict):
                 proj_path = str(raw_projs[proj_id].get("root") or raw_projs[proj_id].get("path") or "")
             elif not proj_id and raw_projs:
                 default_id = str(cfg.get("default") or "")
-                picked = raw_projs.get(default_id) or next(iter(raw_projs.values()))
+                if default_id and default_id in raw_projs and isinstance(raw_projs[default_id], dict):
+                    resolved_proj_id = default_id
+                    picked = raw_projs[default_id]
+                else:
+                    resolved_proj_id, picked = next(iter(raw_projs.items()))
                 if isinstance(picked, dict):
                     proj_path = str(picked.get("root") or picked.get("path") or "")
+
+        if op == "hud.context_stats":
+            spill_count = 0
+            spill_bytes = 0
+            cmd_log_dir = directory / "cmd_logs"
+            if cmd_log_dir.is_dir():
+                for p in cmd_log_dir.glob("cmd_*.log"):
+                    try:
+                        spill_bytes += p.stat().st_size
+                        spill_count += 1
+                    except OSError:
+                        pass
+            mem_tokens = 0
+            if proj_path and Path(proj_path).is_dir():
+                try:
+                    mem_res = WorkspaceMemoryStore(directory / "workspace_memory").read(Path(proj_path))
+                    mem_text = str(mem_res.get("markdown") or "") if isinstance(mem_res, dict) else ""
+                    mem_tokens = estimate_tokens(len(mem_text))
+                except Exception:
+                    mem_tokens = 0
+            t_state = TaskProgressStore(directory).get_state()
+            todos = t_state.get("todos") if isinstance(t_state, dict) else []
+            done_todos = sum(1 for item in (todos or []) if isinstance(item, dict) and item.get("status") == "completed")
+            cps = CheckpointStore(directory / "checkpoints").list_checkpoints(limit=30)
+            return {
+                "projectId": resolved_proj_id,
+                "memoryTokens": mem_tokens,
+                "spillCount": spill_count,
+                "spillSavedTokens": estimate_tokens(spill_bytes),
+                "checkpointCount": len(cps),
+                "todoTotal": len(todos or []),
+                "todoDone": done_todos,
+            }
+
+        if op == "hud.handoff":
+            lines: list[str] = ["# 新对话上下文交接摘要"]
+            if resolved_proj_id or proj_path:
+                lines.append(f"- **工作区项目**：`{resolved_proj_id or Path(proj_path).name}`（`{proj_path}`）")
+            lines.append("")
+
+            if proj_path and Path(proj_path).is_dir():
+                try:
+                    mem_res = WorkspaceMemoryStore(directory / "workspace_memory").read(Path(proj_path))
+                    mem_text = str(mem_res.get("markdown") or "").strip() if isinstance(mem_res, dict) else ""
+                    if mem_text:
+                        lines.append("## 工作区记忆")
+                        lines.append(mem_text[:4000])
+                        lines.append("")
+                except Exception:
+                    pass
+
+            t_state = TaskProgressStore(directory).get_state()
+            todos = (t_state.get("todos") if isinstance(t_state, dict) else None) or []
+            task_title = str((t_state.get("title") if isinstance(t_state, dict) else "") or "").strip()
+            if todos:
+                lines.append(f"## 当前任务进度{f'（{task_title}）' if task_title else ''}")
+                for item in todos[:20]:
+                    if not isinstance(item, dict):
+                        continue
+                    st = str(item.get("status") or "pending")
+                    mark = "x" if st == "completed" else ("/" if st == "in_progress" else " ")
+                    txt = str(item.get("content") or item.get("text") or "").strip()
+                    if txt:
+                        lines.append(f"- [{mark}] {txt}")
+                lines.append("")
+
+            cps = CheckpointStore(directory / "checkpoints").list_checkpoints(limit=10)
+            seen_files: list[str] = []
+            for cp in cps:
+                for f in (cp.get("files") or []):
+                    fp = str(f.get("path") or "").strip()
+                    if fp and fp not in seen_files:
+                        seen_files.append(fp)
+            if seen_files:
+                lines.append("## 最近改动文件（时光机记录）")
+                for fp in seen_files[:15]:
+                    lines.append(f"- `{fp}`")
+                lines.append("")
+
+            lines.append("请基于以上上下文继续当前工作，如需查看最新代码细节请直接调用本地工具读取。")
+            md = "\n".join(lines).strip() + "\n"
+            return {
+                "ok": True,
+                "projectId": resolved_proj_id,
+                "markdown": md,
+                "estimatedTokens": estimate_tokens(len(md)),
+                "fileCount": len(seen_files),
+            }
+
         if not proj_path:
             raise ValueError("未找到已登记的项目目录，请先在「项目与权限」中添加工作区。")
         root = Path(proj_path)
