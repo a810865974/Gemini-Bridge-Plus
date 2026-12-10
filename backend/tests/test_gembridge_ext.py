@@ -531,6 +531,49 @@ class TestGemBridgeExt(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 web_audit_impl("https://example.com/")
 
+    def test_builtin_plugin_toggles_persistence(self) -> None:
+        from gemini_bridge.gembridge_ext.hub_bridge import (
+            get_disabled_builtin_plugins,
+            get_disabled_tool_map,
+            handle_native_op,
+            set_builtin_plugin_enabled,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            # Initially nothing is disabled
+            self.assertEqual(get_disabled_builtin_plugins(state_dir), set())
+            self.assertEqual(get_disabled_tool_map(state_dir), {})
+
+            # Disable builtin_parse_doc and mcp_hub via native op
+            res = handle_native_op(
+                "plugins.toggle",
+                {"pluginId": "builtin_parse_doc", "enabled": False},
+                directory=state_dir,
+            )
+            self.assertIn("builtin_parse_doc", res["disabled_builtin_plugins"])
+            set_builtin_plugin_enabled(state_dir, "mcp_hub", False)
+
+            tmap = get_disabled_tool_map(state_dir)
+            self.assertIn("parse_doc", tmap)
+            self.assertIn("mcp_hub_search", tmap)
+            self.assertIn("mcp_hub_call", tmap)
+
+            # hub.status includes disabled_builtin_plugins
+            status = handle_native_op("hub.status", {}, directory=state_dir)
+            self.assertIn("builtin_parse_doc", status["disabled_builtin_plugins"])
+            self.assertIn("mcp_hub", status["disabled_builtin_plugins"])
+
+            # Re-enable builtin_parse_doc
+            res2 = handle_native_op(
+                "plugins.toggle",
+                {"pluginId": "builtin_parse_doc", "enabled": True},
+                directory=state_dir,
+            )
+            self.assertNotIn("builtin_parse_doc", res2["disabled_builtin_plugins"])
+            self.assertIn("mcp_hub", res2["disabled_builtin_plugins"])
+            self.assertNotIn("parse_doc", get_disabled_tool_map(state_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

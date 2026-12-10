@@ -40,8 +40,20 @@ def resolve_approval_wait_seconds(explicit: float | None = None) -> float:
 
 
 class ProtectedMCP(FastMCP):
+    def _disabled_tools(self) -> dict[str, str]:
+        permissions = getattr(self, "permissions", None)
+        directory = permissions.store.directory if permissions is not None else None
+        try:
+            from .gembridge_ext.hub_bridge import get_disabled_tool_map
+            return get_disabled_tool_map(directory)
+        except Exception:
+            return {}
+
     async def list_tools(self):
         tools = await super().list_tools()
+        disabled_map = self._disabled_tools()
+        if disabled_map:
+            tools = [tool for tool in tools if tool.name not in disabled_map]
         receipt = {
             "type": "object",
             "required": ["id", "status", "next"],
@@ -76,6 +88,11 @@ class ProtectedMCP(FastMCP):
         return tools
 
     async def call_tool(self, name, arguments):
+        disabled_map = self._disabled_tools()
+        if name in disabled_map:
+            raise PermissionError(
+                f"内置插件「{disabled_map[name]}」已被用户在桌面控制台关闭，本次调用已拦截。"
+            )
         token = get_access_token()
         subject = token.subject if token else secret_url_subject.get()
         if not subject:

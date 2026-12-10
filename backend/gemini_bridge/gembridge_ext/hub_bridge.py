@@ -37,6 +37,56 @@ MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
 POWER_PACK_ACTIONS = {"project_inspect", "project_pipeline", "parse_doc", "web_audit"}
 
+BUILTIN_PLUGIN_TOOL_MAP: dict[str, tuple[str, set[str]]] = {
+    HUB_PLUGIN_ID: ("本地 MCP 聚合 (MCP Hub)", set(HUB_ACTIONS)),
+    "builtin_project_inspect": ("复合项目探针 (project_inspect)", {"project_inspect"}),
+    "builtin_project_pipeline": ("原子编辑流水线 (project_pipeline)", {"project_pipeline"}),
+    "builtin_parse_doc": ("本地办公文档直读 (parse_doc)", {"parse_doc"}),
+    "builtin_web_audit": ("本地前端自检 (web_audit)", {"web_audit"}),
+}
+
+
+def _builtin_toggles_path(directory: Path | None) -> Path:
+    base = (directory if directory is not None else state_dir()).resolve()
+    return base / "builtin_plugins.json"
+
+
+def get_disabled_builtin_plugins(directory: Path | None = None) -> set[str]:
+    data = read_json(_builtin_toggles_path(directory), {})
+    raw = data.get("disabled") if isinstance(data, dict) else []
+    if not isinstance(raw, list):
+        return set()
+    return {str(x) for x in raw if str(x) in BUILTIN_PLUGIN_TOOL_MAP}
+
+
+def set_builtin_plugin_enabled(directory: Path | None, plugin_id: str, enabled: bool) -> list[str]:
+    pid = str(plugin_id or "").strip()
+    if pid not in BUILTIN_PLUGIN_TOOL_MAP:
+        raise ValueError(f"Unknown built-in plugin: {pid!r}")
+    disabled = get_disabled_builtin_plugins(directory)
+    if enabled:
+        disabled.discard(pid)
+    else:
+        disabled.add(pid)
+    ordered = sorted(disabled)
+    p = _builtin_toggles_path(directory)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"disabled": ordered}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return ordered
+
+
+def get_disabled_tool_map(directory: Path | None = None) -> dict[str, str]:
+    """Return {tool_name: plugin_display_name} for all currently disabled built-in plugins."""
+    disabled = get_disabled_builtin_plugins(directory)
+    if not disabled:
+        return {}
+    out: dict[str, str] = {}
+    for pid in disabled:
+        label, tools = BUILTIN_PLUGIN_TOOL_MAP[pid]
+        for tool_name in tools:
+            out[tool_name] = label
+    return out
+
 _HUB_CACHE: dict[str, McpHub] = {}
 
 
@@ -354,6 +404,8 @@ NATIVE_OPS = {
     "timeline.get",
     "timeline.diff",
     "timeline.restore",
+    "plugins.toggles.get",
+    "plugins.toggle",
 }
 
 _SECRET_PATH_RE = re.compile(r"(/mcp/)[^/\s?#]+")
@@ -639,14 +691,28 @@ def run_doctor(
     return {"ok": ok_all, "checks": checks}
 
 
-def _status_with_presets(hub: McpHub) -> dict[str, Any]:
+def _status_with_presets(hub: McpHub, directory: Path | None = None) -> dict[str, Any]:
     snap = hub.get_ui_summary()
     snap["presets"] = hub.list_presets()
+    snap["disabled_builtin_plugins"] = sorted(get_disabled_builtin_plugins(directory))
     return snap
 
 
 def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[str, Any]:
     """Handle local control-plane operations for MCP Hub and Checkpoints."""
+    if op == "plugins.toggles.get":
+        disabled = sorted(get_disabled_builtin_plugins(directory))
+        return {"disabled": disabled, "disabled_builtin_plugins": disabled}
+    if op == "plugins.toggle":
+        pid = str(request.get("pluginId") or "").strip()
+        enabled = bool(request.get("enabled", True))
+        disabled = set_builtin_plugin_enabled(directory, pid, enabled)
+        return {
+            "disabled": disabled,
+            "disabled_builtin_plugins": disabled,
+            "pluginId": pid,
+            "enabled": enabled,
+        }
     if op == "review.config.get":
         return get_public_review_config(directory)
     if op == "review.config.save":
@@ -725,7 +791,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
     hub._load_config()
 
     if op == "hub.status":
-        return _status_with_presets(hub)
+        return _status_with_presets(hub, directory)
 
     if op == "hub.discover":
         found = hub.discover_local_configs()
@@ -738,7 +804,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         if not source_path:
             raise ValueError("sourcePath is required.")
         res = hub.import_from_source(source_path, server_names=server_names, mode=mode)
-        return {"result": res, "status": _status_with_presets(hub)}
+        return {"result": res, "status": _status_with_presets(hub, directory)}
 
     if op == "hub.upsert":
         payload = request.get("server") or {}
@@ -773,7 +839,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
                 mode=str(payload.get("mode") or "catalog"),
                 read_only=bool(payload.get("read_only", False)),
             )
-        return {"result": res, "status": _status_with_presets(hub)}
+        return {"result": res, "status": _status_with_presets(hub, directory)}
 
     if op == "hub.toggle":
         name = str(request.get("name") or "").strip()
@@ -785,20 +851,20 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
             mode=request.get("mode"),
             read_only=request.get("read_only"),
         )
-        return {"result": res, "status": _status_with_presets(hub)}
+        return {"result": res, "status": _status_with_presets(hub, directory)}
 
     if op == "hub.remove":
         name = str(request.get("name") or "").strip()
         if not name:
             raise ValueError("Server name is required.")
         res = _run_coro_sync(hub.delete_server(name))
-        return {"result": res, "status": _status_with_presets(hub)}
+        return {"result": res, "status": _status_with_presets(hub, directory)}
 
     if op == "hub.probe":
         name = str(request.get("name") or "").strip()
         if not name:
             raise ValueError("Server name is required.")
         res = _run_coro_sync(hub.probe_server(name))
-        return {"probe": res, "status": _status_with_presets(hub)}
+        return {"probe": res, "status": _status_with_presets(hub, directory)}
 
     raise ValueError(f"Unsupported extension op: {op}")

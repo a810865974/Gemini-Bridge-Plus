@@ -112,14 +112,19 @@ const I18N = {
     "plugins.sub": "统一管理 Gemini-Bridge 内置插件与 GemBridge 本地 stdio MCP 聚合服务",
     "plugins.discover": "扫描本机 MCP",
     "plugins.refresh": "刷新状态",
-    "plugins.builtinTitle": "内置插件（Gemini-Bridge）",
-    "plugins.loadedCount": "{n} 个已加载",
-    "plugins.builtinEmpty": "服务离线或暂未加载内置插件。启动服务后会自动显示 MCP Hub 及已安装插件（如 Web 预览）。",
-    "plugins.loaded": "已加载",
+    "plugins.builtinTitle": "内置核心能力（Gemini-Bridge）",
+    "plugins.builtinSub": "关闭后立即拦截调用，新对话自动隐藏工具（无需重启软件）",
+    "plugins.loadedCount": "{on}/{total} 个已启用",
+    "plugins.builtinEmpty": "服务离线或暂未加载内置能力。启动服务后会自动显示内置核心能力。",
+    "plugins.loaded": "已启用",
+    "plugins.closed": "已关闭",
+    "plugins.hubCardTitle": "本地 MCP 聚合（MCP Hub）",
+    "plugins.hubCardSub": "聚合本机 stdio MCP 服务到当前连接，总开关可一键启停全部外部服务",
+    "plugins.hubPausedMsg": "MCP Hub 总开关已关闭：已聚合的外部服务均处于暂停状态，开启后立即恢复。",
     "plugins.permKey": "权限键：",
     "plugins.permHint": "（可在「项目与权限」设置三态）",
     "plugins.presetsTitle": "一键添加常用 MCP 预设",
-    "plugins.presetsSub": "点击即可加入本地 MCP 聚合（自动接入当前 Gemini 连接）",
+    "plugins.presetsSub": "拨动开关即可自动添加并启用，关闭将暂停服务并保留配置",
     "plugins.added": "已添加",
     "plugins.inList": "已在列表",
     "plugins.quickAdd": "+ 一键添加",
@@ -861,28 +866,85 @@ function renderProjects() {
   `;
 }
 
+const PRESET_ZH_I18N = {
+  "chrome-devtools": {
+    title: "Chrome 开发者工具 (chrome-devtools)",
+    desc: "通过 Chrome DevTools 协议实时检查、调试、截图与自动化操作本机 Chrome（支持自动附着 127.0.0.1:9222 调试端口）。",
+  },
+  playwright: {
+    title: "Playwright 浏览器自动化 (playwright)",
+    desc: "基于无障碍树快照的无头/有头浏览器自动化与端到端页面交互测试（@playwright/mcp）。",
+  },
+  context7: {
+    title: "Context7 最新官方文档 (context7)",
+    desc: "实时检索主流开源库与框架的最新版本官方文档与代码示例，避免写代码时 API 过时（@upstash/context7-mcp）。",
+  },
+  memory: {
+    title: "本地知识图谱记忆 (memory)",
+    desc: "跨会话持久化本地知识图谱，记录项目实体、依赖关系与历史观察（@modelcontextprotocol/server-memory）。",
+  },
+  "sequential-thinking": {
+    title: "结构化分步推理 (sequential-thinking)",
+    desc: "支持复杂问题的多步骤拆解、假设修正与反思推理（@modelcontextprotocol/server-sequential-thinking）。",
+  },
+};
+
+function getDisabledBuiltinSet() {
+  const arr = (state.hub && state.hub.disabled_builtin_plugins) || [];
+  return new Set(arr);
+}
+
 function renderBuiltinPlugins() {
   const dash = state.dashboard || {};
-  const plugins = dash.plugins || [];
-  document.getElementById("builtin-plugin-count").textContent = t("plugins.loadedCount", { n: plugins.length });
+  const allPlugins = dash.plugins || [];
+  const disabledSet = getDisabledBuiltinSet();
+
+  // Sync MCP Hub master switch in Block 2
+  const hubEnabled = !disabledSet.has("mcp_hub");
+  const masterSwitch = document.getElementById("hub-master-switch");
+  if (masterSwitch) masterSwitch.checked = hubEnabled;
+  const pausedBanner = document.getElementById("hub-paused-banner");
+  if (pausedBanner) pausedBanner.classList.toggle("hidden", hubEnabled);
+  const srvWrap = document.getElementById("hub-servers-wrap");
+  if (srvWrap) srvWrap.classList.toggle("is-disabled", !hubEnabled);
+
+  // Block 1 lists all built-in plugins EXCEPT mcp_hub (which has its own dedicated Block 2 card)
+  const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub");
+  const enabledCount = corePlugins.filter((pl) => !disabledSet.has(pl.id)).length;
+  document.getElementById("builtin-plugin-count").textContent = t("plugins.loadedCount", {
+    on: enabledCount,
+    total: corePlugins.length,
+  });
+
   const el = document.getElementById("builtin-plugins-list");
-  if (!plugins.length) {
+  if (!corePlugins.length) {
     el.innerHTML = `<div class="empty-state">${esc(t("plugins.builtinEmpty"))}</div>`;
     return;
   }
-  el.innerHTML = plugins
-    .map(
-      (pl) => `
-    <div class="preset-card">
-      <div class="row-title">${esc(pl.name)} <span class="pill ok">${esc(t("plugins.loaded"))}</span></div>
-      <div class="preset-desc">${esc(pl.description || pl.permissionKey)}</div>
-      <div class="small muted">${
-        pl.builtinCore
-          ? esc(pl.permissionLabel || pl.permissionKey)
-          : `${esc(t("plugins.permKey"))}<code>${esc(pl.permissionKey)}</code>${esc(t("plugins.permHint"))}`
-      }</div>
-    </div>`
-    )
+  el.innerHTML = corePlugins
+    .map((pl) => {
+      const isOn = !disabledSet.has(pl.id);
+      const permInfo = pl.builtinCore
+        ? esc(pl.permissionLabel || pl.permissionKey)
+        : `${esc(t("plugins.permKey"))}<code>${esc(pl.permissionKey)}</code>${esc(t("plugins.permHint"))}`;
+      return `
+    <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
+      <div class="row-main">
+        <div class="row-title">
+          <span>${esc(pl.name)}</span>
+          <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
+        </div>
+        <div class="row-desc">${esc(pl.description || pl.permissionKey)}</div>
+        <div class="row-meta">${permInfo}</div>
+      </div>
+      <div class="row-actions">
+        <label class="toggle-switch" title="${esc(isOn ? "关闭此能力" : "开启此能力")}">
+          <input type="checkbox" data-builtin-toggle="${esc(pl.id)}" ${isOn ? "checked" : ""} />
+          <span class="toggle-slider"></span>
+        </label>
+      </div>
+    </div>`;
+    })
     .join("");
 }
 
@@ -890,6 +952,9 @@ function renderHub() {
   const hub = state.hub || { servers: [], presets: [] };
   const presets = hub.presets || [];
   const servers = hub.servers || [];
+  const serverByName = new Map(servers.map((s) => [s.name, s]));
+  renderBuiltinPlugins();
+
   document.getElementById("hub-summary-pill").textContent = t("plugins.hubSummary", {
     enabled: hub.enabled_servers || 0,
     tools: hub.total_bridged_tools || 0,
@@ -897,21 +962,34 @@ function renderHub() {
 
   const presetsEl = document.getElementById("hub-presets-list");
   presetsEl.innerHTML = presets
-    .map(
-      (p) => `
-    <div class="preset-card">
-      <div class="row-title">
-        <span>${esc(p.title || p.id)}</span>
-        ${p.already_configured ? `<span class="pill ok">${esc(t("plugins.added"))}</span>` : ""}
+    .map((p) => {
+      const zh = PRESET_ZH_I18N[p.id];
+      const title = state.lang === "en" ? (p.title || p.id) : (zh ? zh.title : (p.title || p.id));
+      const desc = state.lang === "en"
+        ? (p.description || (zh && zh.desc) || "")
+        : (p.description_zh || (zh && zh.desc) || p.description || "");
+      const matched = serverByName.get(p.id) || serverByName.get(p.id.replace(/-/g, "_"));
+      const isAdded = Boolean(p.already_configured || matched);
+      const isEnabled = matched ? Boolean(matched.enabled) : false;
+      const srvName = matched ? matched.name : p.id;
+      const pillText = isAdded ? (isEnabled ? t("plugins.enabled") : t("plugins.disabled")) : t("plugins.quickAdd");
+      return `
+    <div class="row-item plugin-row ${isAdded && !isEnabled ? "is-disabled" : ""}">
+      <div class="row-main">
+        <div class="row-title">
+          <span>${esc(title)}</span>
+          ${isAdded ? `<span class="pill ${isEnabled ? "ok" : ""}">${esc(pillText)}</span>` : ""}
+        </div>
+        <div class="row-desc">${esc(desc)}</div>
       </div>
-      <div class="preset-desc">${esc(state.lang === "en" ? (p.description || p.description_zh || "") : (p.description_zh || p.description || ""))}</div>
       <div class="row-actions">
-        <button type="button" class="btn btn-primary btn-xs" data-hub-add-preset="${esc(p.id)}" ${p.already_configured ? "disabled" : ""}>
-          ${esc(p.already_configured ? t("plugins.inList") : t("plugins.quickAdd"))}
-        </button>
+        <label class="toggle-switch" title="${esc(isEnabled ? "停用此预设" : (isAdded ? "启用此预设" : "一键添加并启用"))}">
+          <input type="checkbox" data-preset-toggle="${esc(p.id)}" data-preset-server="${esc(srvName)}" data-preset-added="${isAdded ? "1" : "0"}" ${isEnabled ? "checked" : ""} />
+          <span class="toggle-slider"></span>
+        </label>
       </div>
-    </div>`
-    )
+    </div>`;
+    })
     .join("");
 
   const srvEl = document.getElementById("hub-servers-list");
@@ -1336,7 +1414,79 @@ function bindEvents() {
     }
   });
 
-  document.body.addEventListener("change", (e) => {
+  document.body.addEventListener("change", async (e) => {
+    const builtinToggle = e.target.closest("[data-builtin-toggle]");
+    if (builtinToggle) {
+      const pluginId = builtinToggle.dataset.builtinToggle;
+      const enabled = Boolean(builtinToggle.checked);
+      builtinToggle.disabled = true;
+      try {
+        const res = await dispatch("plugins.toggle", { pluginId, enabled });
+        if (!res.ok) {
+          builtinToggle.checked = !enabled;
+          return toast(res.error?.message || "切换插件状态失败", true);
+        }
+        state.hub = state.hub || { servers: [], presets: [] };
+        state.hub.disabled_builtin_plugins = res.data.disabled_builtin_plugins || [];
+        renderBuiltinPlugins();
+        toast(enabled ? `已开启内置能力：${pluginId}` : `已关闭内置能力：${pluginId}（即时生效）`);
+      } finally {
+        builtinToggle.disabled = false;
+      }
+      return;
+    }
+
+    const masterSwitch = e.target.closest("#hub-master-switch");
+    if (masterSwitch) {
+      const enabled = Boolean(masterSwitch.checked);
+      masterSwitch.disabled = true;
+      try {
+        const res = await dispatch("plugins.toggle", { pluginId: "mcp_hub", enabled });
+        if (!res.ok) {
+          masterSwitch.checked = !enabled;
+          return toast(res.error?.message || "切换本地 MCP 聚合总开关失败", true);
+        }
+        state.hub = state.hub || { servers: [], presets: [] };
+        state.hub.disabled_builtin_plugins = res.data.disabled_builtin_plugins || [];
+        renderBuiltinPlugins();
+        toast(enabled ? "已开启本地 MCP 聚合（MCP Hub）" : "已关闭本地 MCP 聚合（MCP Hub），已暂停对外暴露");
+      } finally {
+        masterSwitch.disabled = false;
+      }
+      return;
+    }
+
+    const presetToggle = e.target.closest("[data-preset-toggle]");
+    if (presetToggle) {
+      const pid = presetToggle.dataset.presetToggle;
+      const srvName = presetToggle.dataset.presetServer || pid;
+      const isAdded = presetToggle.dataset.presetAdded === "1";
+      const enabled = Boolean(presetToggle.checked);
+      presetToggle.disabled = true;
+      try {
+        let res;
+        if (!isAdded && enabled) {
+          res = await dispatch("hub.upsert", { server: { preset: pid, enabled: true, mode: "catalog" } });
+        } else {
+          res = await dispatch("hub.toggle", { name: srvName, enabled });
+        }
+        if (!res.ok) {
+          presetToggle.checked = !enabled;
+          return toast(res.error?.message || "操作失败", true);
+        }
+        state.hub = res.data.status;
+        renderHub();
+        if (!isAdded && enabled) {
+          toast(`已添加并启用预设：${srvName}`);
+        } else {
+          toast(enabled ? `已启用预设：${srvName}` : `已停用预设：${srvName}（配置已保留）`);
+        }
+      } finally {
+        presetToggle.disabled = false;
+      }
+      return;
+    }
+
     const permSel = e.target.closest(".perm-select");
     if (!permSel) return;
     const scope = permSel.dataset.permScope;
