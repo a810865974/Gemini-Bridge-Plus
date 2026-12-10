@@ -49,6 +49,7 @@ MUTATING_OR_EXEC_ACTIONS = {
     "agent_delegate",
 }
 _ERR_RE = re.compile(r"err|fail|deny|denied|cancel|expired|interrupted", re.IGNORECASE)
+_JOB_ID_RE = re.compile(r"\b(me_\d+_[0-9a-f]{4,12})\b", re.IGNORECASE)
 
 ACTION_ZH: dict[str, str] = {
     "file_access_scope": "查看项目范围",
@@ -185,11 +186,170 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
     }
 
 
+def _attach_engine_usage(
+    groups: list[dict[str, Any]],
+    engine_usage: list[dict[str, Any]] | None,
+) -> None:
+    """Attach per-step tokenUsage / quotaAfter / jobRef and aggregate Level-2 turn usageSummary."""
+    records = [r for r in (engine_usage or []) if isinstance(r, dict) and r.get("jobId")]
+    if not records:
+        return
+    by_id: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        jid = str(rec["jobId"])
+        prev = by_id.get(jid)
+        if prev is None or (rec.get("tokenUsage") and not prev.get("tokenUsage")):
+            by_id[jid] = rec
+
+    all_recs = list(by_id.values())
+    claimed_ids: set[str] = set()
+
+    def _find_rec_for_step(step: dict[str, Any]) -> dict[str, Any] | None:
+        blob = f"{step.get('summary') or ''} {step.get('log') or ''}"
+        m = _JOB_ID_RE.search(blob)
+        if m:
+            found = by_id.get(m.group(1))
+            if found is not None:
+                return found
+        action = str(step.get("action") or "")
+        if action not in ("agent_consult", "agent_delegate"):
+            return None
+        want_ro = action == "agent_consult"
+        proj = str(step.get("projectId") or "")
+        ts = float(step.get("ts") or 0.0)
+        summary_low = str(step.get("summary") or "").lower()
+        want_eng = "codex" if "codex" in summary_low else ("agy" if "agy" in summary_low else "")
+
+        best: tuple[float, dict[str, Any]] | None = None
+        for rec in all_recs:
+            jid = str(rec["jobId"])
+            if jid in claimed_ids:
+                continue
+            if bool(rec.get("readonly", True)) != want_ro:
+                continue
+            r_proj = str(rec.get("projectId") or "")
+            if proj and r_proj and proj != r_proj:
+                continue
+            if want_eng and str(rec.get("engine") or "").lower() != want_eng:
+                continue
+            s_ts = float(rec.get("startedTs") or rec.get("createdTs") or 0.0)
+            f_ts = float(rec.get("finishedTs") or 0.0)
+            if s_ts <= 0.0:
+                continue
+            dist = min(abs(ts - s_ts), abs(ts - f_ts) if f_ts > 0.0 else abs(ts - s_ts))
+            if f_ts > 0.0 and (s_ts - 15.0) <= ts <= (f_ts + 25.0):
+                dist = min(dist, abs(ts - s_ts) * 0.25)
+            if dist <= 90.0 and (best is None or dist < best[0]):
+                best = (dist, rec)
+        if best is not None:
+            claimed_ids.add(str(best[1]["jobId"]))
+            return best[1]
+        return None
+
+    for g in groups:
+        turn_recs: dict[str, dict[str, Any]] = {}
+        for st in g.get("steps") or []:
+            act = str(st.get("action") or "")
+            if act in ("agent_consult", "agent_delegate"):
+                rec = _find_rec_for_step(st)
+                if rec is not None:
+                    st["jobId"] = rec["jobId"]
+                    st["engine"] = rec.get("engine") or ""
+                    st["model"] = rec.get("model") or ""
+                    st["effort"] = rec.get("effort") or ""
+                    if rec.get("tokenUsage"):
+                        st["tokenUsage"] = rec["tokenUsage"]
+                    if rec.get("quotaAfter"):
+                        st["quotaAfter"] = rec["quotaAfter"]
+                    turn_recs[str(rec["jobId"])] = rec
+            elif act == "agent_job_status":
+                rec = _find_rec_for_step(st)
+                if rec is not None:
+                    st["jobRef"] = {
+                        "jobId": rec["jobId"],
+                        "engine": rec.get("engine") or "",
+                        "model": rec.get("model") or "",
+                        "effort": rec.get("effort") or "",
+                        "status": rec.get("status") or "",
+                        "tokenUsage": rec.get("tokenUsage"),
+                        "quotaAfter": rec.get("quotaAfter"),
+                    }
+                    turn_recs[str(rec["jobId"])] = rec
+
+        if not turn_recs:
+            continue
+
+        # Aggregate per-turn usageSummary (unique jobIds only, no double-counting from status polls)
+        total_in = total_cached = total_out = total_reason = total_tok = 0
+        by_engine: dict[str, dict[str, Any]] = {}
+        latest_quota: dict[str, int] = {}
+        ordered_recs = sorted(
+            turn_recs.values(),
+            key=lambda r: float(r.get("finishedTs") or r.get("startedTs") or r.get("createdTs") or 0.0),
+        )
+        for rec in ordered_recs:
+            eng = str(rec.get("engine") or "unknown").lower()
+            eb = by_engine.setdefault(
+                eng,
+                {
+                    "runs": 0,
+                    "inputTokens": 0,
+                    "cachedInputTokens": 0,
+                    "outputTokens": 0,
+                    "reasoningTokens": 0,
+                    "totalTokens": 0,
+                    "cacheHitPct": None,
+                    "quotaAfter": None,
+                },
+            )
+            eb["runs"] += 1
+            tu = rec.get("tokenUsage") if isinstance(rec.get("tokenUsage"), dict) else None
+            if tu:
+                inp = int(tu.get("inputTokens") or 0)
+                cac = int(tu.get("cachedInputTokens") or 0)
+                out = int(tu.get("outputTokens") or 0)
+                rea = int(tu.get("reasoningTokens") or 0)
+                tot = int(tu.get("totalTokens") or 0)
+                total_in += inp
+                total_cached += cac
+                total_out += out
+                total_reason += rea
+                total_tok += tot
+                eb["inputTokens"] += inp
+                eb["cachedInputTokens"] += cac
+                eb["outputTokens"] += out
+                eb["reasoningTokens"] += rea
+                eb["totalTokens"] += tot
+            qa = rec.get("quotaAfter") if isinstance(rec.get("quotaAfter"), dict) else None
+            if qa:
+                eb["quotaAfter"] = dict(qa)
+                for k, v in qa.items():
+                    if isinstance(v, int):
+                        latest_quota[k] = v
+
+        for eb in by_engine.values():
+            if eb["inputTokens"] > 0:
+                eb["cacheHitPct"] = round((eb["cachedInputTokens"] / eb["inputTokens"]) * 100.0, 1)
+
+        g["usageSummary"] = {
+            "runs": len(ordered_recs),
+            "inputTokens": total_in,
+            "cachedInputTokens": total_cached,
+            "outputTokens": total_out,
+            "reasoningTokens": total_reason,
+            "totalTokens": total_tok,
+            "cacheHitPct": round((total_cached / total_in) * 100.0, 1) if total_in > 0 else None,
+            "byEngine": by_engine,
+            "quotaAfter": latest_quota or None,
+        }
+
+
 def build_ops_groups(
     active_calls: list[dict[str, Any]] | None,
     recent_activity: list[dict[str, Any]] | None,
     *,
     checkpoints: list[dict[str, Any]] | None = None,
+    engine_usage: list[dict[str, Any]] | None = None,
     limit: int = 40,
     lang: str = "zh-CN",
 ) -> dict[str, Any]:
@@ -337,6 +497,8 @@ def build_ops_groups(
         g["fileCount"] = len(seen_files)
         g["checkpointIds"] = [str(cp["id"]) for cp in g["checkpoints"] if cp.get("id")]
         g["canRollback"] = bool(g["checkpointIds"])
+
+    _attach_engine_usage(groups, engine_usage)
 
     # Active groups pinned on top, then newest first
     groups.sort(key=lambda g: (1 if g["isActive"] else 0, g["_newestTs"]), reverse=True)

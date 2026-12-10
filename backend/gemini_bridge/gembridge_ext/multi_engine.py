@@ -71,9 +71,15 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 MAX_JOBS = 60
-MAX_L0_CHARS = 3000
+MAX_L0_CHARS = 4800
+MAX_READONLY_SUMMARY_CHARS = 3600
 MAX_DIFF_CHARS = 1800
 IDLE_REAP_SEC = 600.0
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_FINDING_LINE_RE = re.compile(
+    r"(?:^\s*#{1,4}\s|\bP[012]\b|高危|阻塞|根因|修复|结论|风险|建议|漏洞|Bug|BUG|ERROR|FAIL|\S+\.[a-zA-Z0-9]+:\d+)",
+    re.IGNORECASE,
+)
 
 _CFG_LOCK = threading.RLock()
 _WRITE_LOCKS_GUARD = threading.Lock()
@@ -302,20 +308,184 @@ def probe_local_env(*, force: bool = False) -> dict[str, Any]:
     return dict(info)
 
 
+def _normalize_token_usage(raw: Any) -> dict[str, Any] | None:
+    """Normalize Codex (`inputTokens`, `cachedInputTokens`, ...) & AGY (`input_tokens`, `cache_read_tokens`, ...) usage."""
+    if not isinstance(raw, dict):
+        return None
+
+    def _int_of(*keys: str) -> int:
+        for k in keys:
+            v = raw.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return max(0, int(round(float(v))))
+        return 0
+
+    inp = _int_of("inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
+    cached = _int_of("cachedInputTokens", "cached_input_tokens", "cache_read_tokens", "cacheReadTokens")
+    out = _int_of("outputTokens", "output_tokens", "completionTokens", "completion_tokens")
+    reasoning = _int_of("reasoningOutputTokens", "reasoningTokens", "reasoning_tokens", "thinking_tokens", "thinkingTokens")
+    total = _int_of("totalTokens", "total_tokens")
+    if total == 0 and (inp or out or reasoning):
+        total = inp + out + reasoning
+    if not any((inp, cached, out, reasoning, total)):
+        return None
+    cache_hit_pct = round((cached / inp) * 100.0, 1) if inp > 0 else None
+    return {
+        "inputTokens": inp,
+        "cachedInputTokens": cached,
+        "outputTokens": out,
+        "reasoningTokens": reasoning,
+        "totalTokens": total,
+        "cacheHitPct": cache_hit_pct,
+    }
+
+
+def _distill_readonly_text(text: str, max_chars: int = MAX_READONLY_SUMMARY_CHARS) -> tuple[str, bool]:
+    """Zero-token structural distillation for read-only reports instead of blind prefix slicing.
+
+    1. Strips ANSI escapes and collapses consecutive duplicate lines.
+    2. If over budget, collapses long fenced code blocks (>10 lines) first.
+    3. If still over budget, prioritizes headings and P0/P1/finding/file:line bullets so
+       critical findings near the end of a review are preserved.
+    """
+    clean = _ANSI_RE.sub("", str(text or "")).replace("\r\n", "\n").strip()
+    if not clean:
+        return "", False
+
+    deduped: list[str] = []
+    blank_run = 0
+    prev_line: str | None = None
+    repeat_count = 0
+
+    def _flush_prev() -> None:
+        nonlocal prev_line, repeat_count
+        if prev_line is not None:
+            deduped.append(prev_line if repeat_count <= 1 else f"{prev_line} (x{repeat_count})")
+            prev_line = None
+            repeat_count = 0
+
+    for ln in clean.split("\n"):
+        if not ln.strip():
+            _flush_prev()
+            blank_run += 1
+            if blank_run <= 1:
+                deduped.append("")
+            continue
+        blank_run = 0
+        if ln == prev_line:
+            repeat_count += 1
+        else:
+            _flush_prev()
+            prev_line = ln
+            repeat_count = 1
+    _flush_prev()
+
+    stage1 = "\n".join(deduped).strip()
+    if len(stage1) <= max_chars:
+        return stage1, False
+
+    compacted_lines: list[str] = []
+    in_fence = False
+    fence_buf: list[str] = []
+    for ln in stage1.split("\n"):
+        if ln.strip().startswith("```"):
+            if not in_fence:
+                in_fence = True
+                fence_buf = [ln]
+            else:
+                fence_buf.append(ln)
+                if len(fence_buf) > 12:
+                    omitted = len(fence_buf) - 8
+                    compacted_lines.extend(fence_buf[:5])
+                    compacted_lines.append(f"... ({omitted} code lines omitted)")
+                    compacted_lines.extend(fence_buf[-3:])
+                else:
+                    compacted_lines.extend(fence_buf)
+                in_fence = False
+                fence_buf = []
+        elif in_fence:
+            fence_buf.append(ln)
+        else:
+            compacted_lines.append(ln)
+    if fence_buf:
+        compacted_lines.extend(fence_buf[:6])
+
+    stage2 = "\n".join(compacted_lines).strip()
+    if len(stage2) <= max_chars:
+        return stage2, True
+
+    lines = stage2.split("\n")
+    priority_idx: set[int] = set()
+    for idx, ln in enumerate(lines):
+        if _FINDING_LINE_RE.search(ln):
+            priority_idx.add(idx)
+            if idx + 1 < len(lines) and lines[idx + 1].strip():
+                priority_idx.add(idx + 1)
+
+    selected: list[tuple[int, str]] = []
+    used = 0
+    budget = max_chars - 64
+    for idx in sorted(priority_idx):
+        ln = lines[idx]
+        add_len = len(ln) + 1
+        if used + add_len > budget:
+            break
+        selected.append((idx, ln))
+        used += add_len
+
+    if len(selected) < 4:
+        head_budget = int(budget * 0.72)
+        tail_budget = budget - head_budget - 30
+        distilled = stage2[:head_budget].rstrip() + "\n\n... (middle omitted) ...\n\n" + stage2[-tail_budget:].lstrip()
+        return distilled.strip(), True
+
+    out_lines: list[str] = []
+    last_idx = -1
+    for idx, ln in selected:
+        if last_idx >= 0 and idx > last_idx + 1:
+            out_lines.append(f"... ({idx - last_idx - 1} lines omitted)")
+        out_lines.append(ln)
+        last_idx = idx
+    if last_idx < len(lines) - 1:
+        out_lines.append(f"... ({len(lines) - 1 - last_idx} trailing lines omitted)")
+    return "\n".join(out_lines).strip(), True
+
+
+def _summarize_codex_command(cmd_str: str) -> str:
+    """Extract readable action/target from verbose Windows PowerShell wrapper commands."""
+    s = str(cmd_str or "").strip()
+    if not s:
+        return ""
+    m_path = re.search(r"(?:Get-Content|gc|cat|type|Select-String)\s+(?:-[A-Za-z]+\s+\S+\s+)*['\"]?([^\s'\"|;]+)", s, re.IGNORECASE)
+    if m_path:
+        target = m_path.group(1).replace("\\", "/")
+        short = target.rsplit("/", 1)[-1] or target
+        return f"读取 {short}"
+    m_git = re.search(r"\bgit\s+(grep|diff|status|log|show)\b([^\n|;]{0,60})", s, re.IGNORECASE)
+    if m_git:
+        return f"git {m_git.group(1)}{m_git.group(2)}".strip()[:80]
+    return s[:100]
+
+
 def build_hygiene_prefix(
     *,
     readonly: bool,
     has_verify_cmd: bool,
     target_files: list[str] | None = None,
+    anchors: list[dict[str, Any]] | None = None,
 ) -> str:
     env_info = probe_local_env()
     lines = ["[Bridge Execution Constraints]"]
     if env_info.get("platform") == "nt":
-        lines.append("- Environment: Windows. Always use UTF-8 encoding when reading/writing files.")
+        lines.append(
+            "- Environment: Windows. Always use UTF-8 encoding. In PowerShell, use `Get-Content -Encoding UTF8 <file> | Select-Object -Skip <N> -First <M>` for line slices and avoid slow full-repo scans."
+        )
     if not env_info.get("rgAvailable"):
         lines.append("- `rg` (ripgrep) is NOT installed. Do NOT run `rg`; use `git grep`, Python, or PowerShell `Select-String` instead.")
     if readonly:
-        lines.append("- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files. Focus on concrete findings, edge cases, risks, and actionable recommendations.")
+        lines.append(
+            "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files. Output high-density structured findings directly: group by severity (`P0` / `P1`), format each item as `file:line — root cause — concrete fix`, omit filler intros/outros and large verbatim code dumps, and keep the final report concise (~2500-3200 chars)."
+        )
     else:
         lines.append("- Mode: Workspace edit. Keep changes minimal, focused, and clean.")
         if has_verify_cmd:
@@ -324,6 +494,20 @@ def build_hygiene_prefix(
         scoped = ", ".join(str(f).strip() for f in target_files[:12] if str(f).strip())
         if scoped:
             lines.append(f"- Focus files: {scoped}")
+    if anchors:
+        anchor_lines: list[str] = []
+        for a in anchors[:16]:
+            if not isinstance(a, dict):
+                continue
+            ap = str(a.get("path") or "").strip()
+            if not ap:
+                continue
+            al = str(a.get("lines") or "").strip()
+            an = str(a.get("note") or "").strip()
+            anchor_lines.append(f"  - {ap}{('#L' + al) if al else ''}{(': ' + an) if an else ''}")
+        if anchor_lines:
+            lines.append("- Target anchors (read these directly instead of rescanning):")
+            lines.extend(anchor_lines)
     return "\n".join(lines) + "\n\n"
 
 
@@ -436,6 +620,7 @@ class CodexRpcClient:
         self._initialized = False
         self._last_used = 0.0
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._active_threads: set[str] = set()
 
     @staticmethod
     def _kill_tree(pid: int | None) -> None:
@@ -701,6 +886,22 @@ class CodexRpcClient:
             tid = str(((t_res or {}).get("thread") or {}).get("id") or "")
             if not tid:
                 raise RuntimeError("Codex thread/start returned empty thread id")
+            self._active_threads.add(tid)
+        elif tid not in self._active_threads:
+            resume_params: dict[str, Any] = {
+                "threadId": tid,
+                "cwd": cwd_str,
+                "approvalPolicy": "never",
+                "sandbox": sandbox,
+            }
+            if model:
+                resume_params["model"] = model
+            try:
+                await self._request("thread/resume", resume_params, timeout=30.0)
+                self._active_threads.add(tid)
+            except Exception as exc:
+                log.warning("Codex thread/resume failed for %s: %s", tid, exc)
+                raise RuntimeError(f"Codex thread/resume failed for {tid}: {exc}") from exc
 
         done_event = asyncio.Event()
         state_box: dict[str, Any] = {
@@ -715,7 +916,10 @@ class CodexRpcClient:
         }
 
         def _listener(method: str, params: dict[str, Any]) -> None:
-            if params.get("threadId") != tid:
+            p_tid = params.get("threadId")
+            if p_tid is not None and p_tid != tid:
+                return
+            if p_tid is None and method != "turn/completed":
                 return
             active_turn = state_box["turn_id"]
             if active_turn and isinstance(params.get("turnId"), str) and params["turnId"] != active_turn:
@@ -740,7 +944,7 @@ class CodexRpcClient:
                     if itype == "commandExecution":
                         cmd = item.get("command")
                         cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd or "")
-                        on_progress(f"运行命令: {cmd_str[:100]}")
+                        on_progress(f"运行命令: {_summarize_codex_command(cmd_str)}")
                     elif itype == "fileChange":
                         on_progress("正在编辑工作区文件")
                     elif itype == "reasoning":
@@ -833,6 +1037,7 @@ class CodexRpcClient:
 
     async def _close_locked(self) -> None:
         self._initialized = False
+        self._active_threads.clear()
         if self._reader_task is not None:
             self._reader_task.cancel()
             self._reader_task = None
@@ -1409,6 +1614,7 @@ class MultiEngineManager:
         self.codex = CodexRpcClient()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
+        self._done_events: dict[str, asyncio.Event] = {}
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._quota_lock = asyncio.Lock()
         self._models_cache: tuple[float, dict[str, Any]] | None = None
@@ -1423,6 +1629,7 @@ class MultiEngineManager:
             if old.get("status") != "running":
                 self._jobs.pop(jid, None)
                 self._cancel_events.pop(jid, None)
+                self._done_events.pop(jid, None)
 
     def list_jobs(self, *, limit: int = 20) -> list[dict[str, Any]]:
         items = sorted(self._jobs.values(), key=lambda j: j.get("createdTs", 0.0), reverse=True)
@@ -1439,11 +1646,35 @@ class MultiEngineManager:
                 "projectId": j.get("projectId") or "",
                 "createdAt": j.get("createdAt") or "",
                 "finishedAt": j.get("finishedAt") or "",
+                "createdTs": j.get("createdTs") or 0.0,
+                "finishedTs": j.get("finishedTs") or 0.0,
                 "changedFiles": j.get("changedFiles") or [],
                 "checkpointId": j.get("checkpointId") or "",
+                "tokenUsage": j.get("tokenUsage"),
+                "quotaAfter": j.get("quotaAfter"),
             }
             for j in items[:limit]
         ]
+
+    async def wait_for_job(
+        self,
+        job_id: str,
+        *,
+        wait_sec: int = 0,
+        include_log_tail: bool = False,
+        tail_chars: int = 4000,
+    ) -> dict[str, Any] | None:
+        jid = str(job_id or "").strip()
+        if jid not in self._jobs:
+            return None
+        w = max(0, min(120, int(wait_sec or 0)))
+        ev = self._done_events.get(jid)
+        if w > 0 and ev is not None and not ev.is_set():
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=float(w))
+            except asyncio.TimeoutError:
+                pass
+        return self.get_job(jid, include_log_tail=include_log_tail, tail_chars=tail_chars)
 
     def get_job(
         self,
@@ -1809,6 +2040,7 @@ class MultiEngineManager:
         model: str = "",
         conversation_id: str = "",
         target_files: list[str] | None = None,
+        anchors: list[dict[str, Any]] | None = None,
         verify_cmd: str = "",
         timeout_sec: int | None = None,
         wait_sec: int | None = None,
@@ -1842,22 +2074,27 @@ class MultiEngineManager:
             "createdAt": _now_iso(),
             "createdTs": time.time(),
             "finishedAt": "",
+            "finishedTs": 0.0,
             "threadId": conversation_id,
             "changedFiles": [],
             "checkpointId": "",
             "digest": "",
             "fullLogPath": "",
             "verifyExitCode": None,
+            "tokenUsage": None,
+            "quotaAfter": None,
             "error": "",
         }
         self._jobs[job_id] = job
         self._cancel_events[job_id] = cancel_ev
+        self._done_events[job_id] = done_ev
         self._prune_jobs()
 
         full_prompt = build_hygiene_prefix(
             readonly=readonly,
             has_verify_cmd=bool(verify_cmd and not readonly),
             target_files=target_files,
+            anchors=anchors,
         ) + str(prompt or "").strip()
 
         def _on_progress(msg: str) -> None:
@@ -1918,6 +2155,7 @@ class MultiEngineManager:
                 job["threadId"] = str(res.get("threadId") or conversation_id)
                 job["status"] = str(res.get("status") or "completed")
                 job["error"] = str(res.get("error") or "")
+                job["tokenUsage"] = _normalize_token_usage(res.get("tokenUsage"))
 
                 diff_info = {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
                 if not readonly and baseline_tree:
@@ -1959,6 +2197,7 @@ class MultiEngineManager:
                     verify_summary=verify_summary,
                 )
                 job["progress"] = f"[{badge}] {job['status']}"
+                job["quotaAfter"] = await self._capture_post_run_quota(eng)
                 # Invalidate quota cache after a completed run so HUD picks up fresh usage lazily
                 self._quota_cache = None
             except Exception as exc:
@@ -1970,6 +2209,8 @@ class MultiEngineManager:
                 if acquired and write_lock is not None:
                     write_lock.release()
                 job["finishedAt"] = _now_iso()
+                job["finishedTs"] = time.time()
+                self._persist_usage_record(job)
                 done_ev.set()
 
         asyncio.create_task(_worker())
@@ -2000,9 +2241,74 @@ class MultiEngineManager:
             "checkpointId": job["checkpointId"],
             "verifyExitCode": job["verifyExitCode"],
             "fullLogPath": job["fullLogPath"],
+            "tokenUsage": job["tokenUsage"],
+            "quotaAfter": job["quotaAfter"],
             "error": job["error"],
             "digest": job["digest"],
         }
+
+    async def _capture_post_run_quota(self, engine: str) -> dict[str, Any] | None:
+        """Best-effort post-run remaining quota snapshot (never blocks or fails a job)."""
+        out: dict[str, Any] = {}
+        try:
+            if engine == "codex" and self.codex._is_alive():
+                payload = await asyncio.wait_for(self.codex.read_rate_limits(), timeout=6.0)
+                parsed = _parse_codex_quota_payload(payload)
+                if parsed.get("ok"):
+                    if isinstance((parsed.get("gpt5h") or {}).get("remaining"), int):
+                        out["codex5h"] = int(parsed["gpt5h"]["remaining"])
+                    if isinstance((parsed.get("gpt7d") or {}).get("remaining"), int):
+                        out["codex7d"] = int(parsed["gpt7d"]["remaining"])
+            elif engine == "agy":
+                parsed = await asyncio.wait_for(_fetch_agy_quota_official(), timeout=12.0)
+                if parsed.get("ok"):
+                    if isinstance((parsed.get("agy5h") or {}).get("remaining"), int):
+                        out["agy5h"] = int(parsed["agy5h"]["remaining"])
+                    if isinstance((parsed.get("agy7d") or {}).get("remaining"), int):
+                        out["agy7d"] = int(parsed["agy7d"]["remaining"])
+        except Exception:
+            pass
+        if not out and self._quota_cache is not None:
+            cached = self._quota_cache[1]
+            if engine == "codex":
+                if isinstance((cached.get("gpt5h") or {}).get("remaining"), int):
+                    out["codex5h"] = int(cached["gpt5h"]["remaining"])
+                if isinstance((cached.get("gpt7d") or {}).get("remaining"), int):
+                    out["codex7d"] = int(cached["gpt7d"]["remaining"])
+            elif engine == "agy":
+                if isinstance((cached.get("agy5h") or {}).get("remaining"), int):
+                    out["agy5h"] = int(cached["agy5h"]["remaining"])
+                if isinstance((cached.get("agy7d") or {}).get("remaining"), int):
+                    out["agy7d"] = int(cached["agy7d"]["remaining"])
+        return out or None
+
+    def _persist_usage_record(self, job: dict[str, Any]) -> None:
+        """Best-effort persistence of per-job token usage and remaining quota into control.sqlite3."""
+        try:
+            ctrl_path = self.state / "control.sqlite3"
+            if not ctrl_path.parent.is_dir():
+                return
+            from ..control_store import Store
+
+            Store(ctrl_path).record_engine_usage(
+                {
+                    "jobId": job.get("jobId"),
+                    "startedTs": job.get("createdTs") or time.time(),
+                    "finishedTs": job.get("finishedTs") or time.time(),
+                    "projectId": job.get("projectId") or "",
+                    "engine": job.get("engine") or "",
+                    "model": job.get("model") or "",
+                    "effort": job.get("effort") or "",
+                    "readonly": bool(job.get("readonly", True)),
+                    "status": job.get("status") or "completed",
+                    "tokenUsage": job.get("tokenUsage"),
+                    "quotaAfter": job.get("quotaAfter"),
+                    "threadId": job.get("threadId") or "",
+                    "summaryPreview": str(job.get("digest") or "")[:300],
+                }
+            )
+        except Exception:
+            pass
 
     async def _run_verify_cmd(self, cwd: Path, cmd: str) -> tuple[int, str]:
         kwargs: dict[str, Any] = {
@@ -2040,8 +2346,13 @@ class MultiEngineManager:
         sections = [header]
         if job.get("error"):
             sections.append(f"Error: {job['error']}")
+        was_distilled = False
         if assistant_text:
-            sections.append(assistant_text[:1600])
+            if job.get("readonly"):
+                distilled, was_distilled = _distill_readonly_text(assistant_text, max_chars=MAX_READONLY_SUMMARY_CHARS)
+                sections.append(distilled)
+            else:
+                sections.append(assistant_text[:1600])
         changed = diff_info.get("changedFiles") or []
         if changed:
             sections.append("Changed files: " + ", ".join(changed[:20]))
@@ -2050,7 +2361,12 @@ class MultiEngineManager:
         if verify_summary:
             sections.append(f"Verify (exit={job.get('verifyExitCode')}):\n{verify_summary[:600]}")
         if job.get("fullLogPath"):
-            sections.append(f"Full log: {job['fullLogPath']}")
+            if was_distilled:
+                sections.append(
+                    f"Full log (distilled above): {job['fullLogPath']} — call agent_job_status(job_id=\"{job['jobId']}\", include_log_tail=True) for full output."
+                )
+            else:
+                sections.append(f"Full log: {job['fullLogPath']}")
 
         joined = "\n\n".join(sections)
         if len(joined) > MAX_L0_CHARS:

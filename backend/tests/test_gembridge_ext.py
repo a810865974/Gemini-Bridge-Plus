@@ -1145,6 +1145,114 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIsNotNone(res)
             self.assertIn("FINAL_TAIL", res["logTail"])
 
+    def test_readonly_distill_and_usage_persistence_and_ops_aggregation(self) -> None:
+        import time
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext.multi_engine import (
+            _distill_readonly_text,
+            _normalize_token_usage,
+            _summarize_codex_command,
+        )
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        # 1. Token normalization for Codex & AGY
+        codex_tu = _normalize_token_usage({
+            "inputTokens": 10000,
+            "cachedInputTokens": 7500,
+            "outputTokens": 1200,
+            "reasoningOutputTokens": 400,
+            "totalTokens": 11600,
+        })
+        self.assertIsNotNone(codex_tu)
+        self.assertEqual(codex_tu["cacheHitPct"], 75.0)
+        self.assertEqual(codex_tu["reasoningTokens"], 400)
+
+        agy_tu = _normalize_token_usage({
+            "input_tokens": 8000,
+            "cache_read_tokens": 4000,
+            "output_tokens": 1000,
+            "thinking_tokens": 500,
+            "total_tokens": 9500,
+        })
+        self.assertIsNotNone(agy_tu)
+        self.assertEqual(agy_tu["cacheHitPct"], 50.0)
+        self.assertEqual(agy_tu["reasoningTokens"], 500)
+
+        # 2. Read-only distillation preserves P0/P1 findings and collapses long code blocks
+        long_code = "```python\n" + "\n".join(f"x = {i}" for i in range(40)) + "\n```"
+        filler = "\n".join(f"background prose line {i} " + ("a" * 80) for i in range(60))
+        report = f"# Review\n\n{long_code}\n\n{filler}\n\n## P0 Critical\n- app.py:42 — root cause — concrete fix\n"
+        distilled, was_distilled = _distill_readonly_text(report, max_chars=900)
+        self.assertTrue(was_distilled)
+        self.assertLessEqual(len(distilled), 900)
+        self.assertIn("app.py:42", distilled)
+
+        # 3. Command progress summary extracts target file
+        self.assertEqual(
+            _summarize_codex_command("powershell.exe -NoProfile -Command \"Get-Content -Encoding UTF8 'backend/foo.py' | Select-Object -First 20\""),
+            "读取 foo.py",
+        )
+
+        # 4. Persistence in control.sqlite3 + ops_groups Level-2/Level-3 aggregation
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "control.sqlite3")
+            now_ts = time.time()
+            store.record_engine_usage({
+                "jobId": "me_1700000000000_abc123",
+                "startedTs": now_ts - 20.0,
+                "finishedTs": now_ts - 5.0,
+                "projectId": "demo",
+                "engine": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "medium",
+                "readonly": True,
+                "status": "completed",
+                "tokenUsage": codex_tu,
+                "quotaAfter": {"codex5h": 91, "codex7d": 88},
+            })
+            saved = store.list_engine_usage(limit=10)
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0]["jobId"], "me_1700000000000_abc123")
+            self.assertEqual(saved[0]["quotaAfter"]["codex5h"], 91)
+
+            iso_t = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts - 18.0))
+            iso_t2 = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts - 4.0))
+            grouped = build_ops_groups(
+                [],
+                [
+                    {
+                        "id": "1",
+                        "action": "agent_consult",
+                        "projectId": "demo",
+                        "connectionId": "c1",
+                        "status": "ok",
+                        "createdAt": iso_t,
+                        "summary": "[Codex · medium] 只读协同",
+                        "turnId": "t1",
+                        "turnPrompt": "审查代码",
+                    },
+                    {
+                        "id": "2",
+                        "action": "agent_job_status",
+                        "projectId": "demo",
+                        "connectionId": "c1",
+                        "status": "ok",
+                        "createdAt": iso_t2,
+                        "summary": "查询协同任务 me_1700000000000_abc123",
+                        "turnId": "t1",
+                        "turnPrompt": "审查代码",
+                    },
+                ],
+                engine_usage=saved,
+            )
+            self.assertEqual(grouped["count"], 1)
+            card = grouped["items"][0]
+            self.assertEqual(card["usageSummary"]["totalTokens"], 11600)
+            self.assertEqual(card["usageSummary"]["runs"], 1)
+            self.assertEqual(card["usageSummary"]["quotaAfter"]["codex5h"], 91)
+            self.assertEqual(card["steps"][0]["tokenUsage"]["totalTokens"], 11600)
+            self.assertEqual(card["steps"][1]["jobRef"]["jobId"], "me_1700000000000_abc123")
+
 
 if __name__ == "__main__":
     unittest.main()

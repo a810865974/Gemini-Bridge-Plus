@@ -465,6 +465,88 @@
       b.turns.push(g);
     }
 
+    const formatTok = (n) => {
+      const v = Number(n || 0);
+      if (!Number.isFinite(v) || v <= 0) return "0";
+      if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
+      if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+      return String(Math.round(v));
+    };
+
+    const formatTokenLine = (tu) => {
+      if (!tu || !tu.totalTokens) return "";
+      const parts = [];
+      if (tu.inputTokens) parts.push(`输入 ${formatTok(tu.inputTokens)}`);
+      if (typeof tu.cacheHitPct === "number") parts.push(`缓存命中 ${tu.cacheHitPct}%`);
+      else if (tu.cachedInputTokens) parts.push(`缓存 ${formatTok(tu.cachedInputTokens)}`);
+      if (tu.outputTokens) parts.push(`输出 ${formatTok(tu.outputTokens)}`);
+      if (tu.reasoningTokens) parts.push(`思考 ${formatTok(tu.reasoningTokens)}`);
+      return `${formatTok(tu.totalTokens)} tok${parts.length ? `（${parts.join(" · ")}）` : ""}`;
+    };
+
+    const formatQuotaLine = (qa) => {
+      if (!qa || typeof qa !== "object") return "";
+      const segs = [];
+      const codexParts = [];
+      if (typeof qa.codex5h === "number") codexParts.push(`5h ${qa.codex5h}%`);
+      if (typeof qa.codex7d === "number") codexParts.push(`7d ${qa.codex7d}%`);
+      if (codexParts.length) segs.push(`Codex ${codexParts.join(" / ")}`);
+      const agyParts = [];
+      if (typeof qa.agy5h === "number") agyParts.push(`5h ${qa.agy5h}%`);
+      if (typeof qa.agy7d === "number") agyParts.push(`7d ${qa.agy7d}%`);
+      if (agyParts.length) segs.push(`AGY ${agyParts.join(" / ")}`);
+      return segs.length ? `剩余余量：${segs.join(" | ")}` : "";
+    };
+
+    const buildTurnUsageTooltip = (u) => {
+      if (!u || typeof u !== "object") return "";
+      const lines = [];
+      const byEng = u.byEngine || {};
+      const engKeys = Object.keys(byEng);
+      for (const ek of engKeys) {
+        const eb = byEng[ek];
+        if (!eb) continue;
+        const label = ek === "codex" ? "Codex" : ek === "agy" ? "AGY" : ek.toUpperCase();
+        const tLine = formatTokenLine(eb);
+        if (tLine) lines.push(`${label}：${tLine}`);
+      }
+      if (!lines.length) {
+        const tLine = formatTokenLine(u);
+        if (tLine) lines.push(`Token：${tLine}`);
+      }
+      const qLine = formatQuotaLine(u.quotaAfter);
+      if (qLine) lines.push(qLine);
+      return lines.join("\n");
+    };
+
+    const buildStepTooltip = (st) => {
+      const lines = [];
+      const base = String(st.summary || st.action || "").trim();
+      if (base) lines.push(base);
+      if (st.tokenUsage && st.tokenUsage.totalTokens) {
+        lines.push(`Token：${formatTokenLine(st.tokenUsage)}`);
+      }
+      if (st.quotaAfter) {
+        const qLine = formatQuotaLine(st.quotaAfter);
+        if (qLine) lines.push(qLine);
+      }
+      if (st.action === "agent_job_status" && st.jobRef) {
+        const ref = st.jobRef;
+        const engLabel = ref.engine === "codex" ? "Codex" : ref.engine === "agy" ? "AGY" : (ref.engine || "");
+        const head = [engLabel, ref.model || ref.effort, ref.status].filter(Boolean).join(" · ");
+        if (head) lines.push(`关联任务：${head}`);
+        if (ref.tokenUsage && ref.tokenUsage.totalTokens) {
+          lines.push(`任务累计：${formatTokenLine(ref.tokenUsage)}`);
+        }
+        if (ref.quotaAfter) {
+          const qLine = formatQuotaLine(ref.quotaAfter);
+          if (qLine) lines.push(qLine);
+        }
+        lines.push("本步为本机状态查询（0 额外模型 Token）");
+      }
+      return lines.join("\n");
+    };
+
     const renderTurnCard = (g) => {
       const active = Boolean(g.isActive);
       const expanded = active
@@ -481,9 +563,10 @@
         ? `<span class="pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
         : "";
 
+      const reversedSteps = steps.map((st, idx) => ({ st, idx })).reverse();
       const expandedBody = expanded
-        ? `<div class="tl-active-steps">${steps
-            .map((st, idx) => {
+        ? `<div class="tl-active-steps">${reversedSteps
+            .map(({ st, idx }) => {
               const icon = st.running ? "🔄" : /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status) ? "⚠️" : "✅";
               const rawSummary = String(st.summary || "");
               const engMatch = rawSummary.match(/^\[(Codex|AGY)\s*·\s*([^\]]+)\]\s*(.*)$/);
@@ -496,8 +579,9 @@
                 const brief = rawSummary ? ` · ${rawSummary.slice(0, 60)}` : "";
                 labelHtml = `${esc(formatActionLabel(st.action))}${esc(brief)}`;
               }
+              const stepTip = buildStepTooltip(st);
               return `
-              <div class="ops-step-row" title="${esc(st.summary || st.action)}">
+              <div class="ops-step-row" title="${esc(stepTip)}">
                 <span class="ops-step-idx">${idx + 1}.</span>
                 <span>${icon}</span>
                 <span class="ops-step-name">${labelHtml}</span>
@@ -516,7 +600,9 @@
           )}</div>`
         : "";
 
-      const titleTooltip = g.turnPrompt || g.title;
+      const usageTip = buildTurnUsageTooltip(g.usageSummary);
+      const baseTitleTip = g.turnPrompt || g.title;
+      const titleTooltip = usageTip ? `${baseTitleTip}\n${usageTip}` : baseTitleTip;
       const orgKey = g.orgKey || g.turnId || g.id;
       const actIds = steps.map((s) => s.id).filter(Boolean).join(",");
       const cpIds = (g.checkpointIds || []).join(",");
@@ -928,11 +1014,16 @@
     updateSelectionStats();
   }
 
+  let _treeReqSeq = 0;
+
   async function loadTree() {
     if (!state.selectedProjectId) return;
+    const reqSeq = ++_treeReqSeq;
+    const projId = state.selectedProjectId;
     const wrap = document.getElementById("hud-tree");
     wrap.innerHTML = `<div class="empty-state">${esc(t("hud.scanningTree"))}</div>`;
-    const res = await dispatch("hud.tree", { projectId: state.selectedProjectId });
+    const res = await dispatch("hud.tree", { projectId: projId });
+    if (reqSeq !== _treeReqSeq) return;
     if (!res.ok) {
       wrap.innerHTML = `<div class="empty-state">${esc(res.error?.message || t("hud.treeLoadFail"))}</div>`;
       return;
@@ -1943,34 +2034,42 @@
     return true;
   }
 
+  let _pollInFlight = false;
+
   async function pollLoop() {
-    const [res, appRes, tlRes, opsRes] = await Promise.all([
-      dispatch("dashboard.get"),
-      dispatch("approvals.list"),
-      dispatch("timeline.get", { limit: 40 }),
-      dispatch("ops.groups", { limit: 40, lang: state.lang }),
-    ]);
-    if (res.ok && res.data) {
-      state.activeCalls = res.data.activeCalls || [];
+    if (_pollInFlight) return;
+    _pollInFlight = true;
+    try {
+      const [res, appRes, tlRes, opsRes] = await Promise.all([
+        dispatch("dashboard.get"),
+        dispatch("approvals.list"),
+        dispatch("timeline.get", { limit: 40 }),
+        dispatch("ops.groups", { limit: 40, lang: state.lang }),
+      ]);
+      if (res.ok && res.data) {
+        state.activeCalls = res.data.activeCalls || [];
+      }
+      if (opsRes.ok && opsRes.data) {
+        state.opsGroups = opsRes.data.items || [];
+        state.opsArchivedCount = Number(opsRes.data.archivedCount || 0);
+      }
+      maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
+      renderOpsGroups();
+      if (appRes.ok && appRes.data) {
+        renderApprovals(appRes.data.items || []);
+      } else if (res.ok && res.data) {
+        renderApprovals(res.data.approvals || []);
+      }
+      if (tlRes.ok && tlRes.data) {
+        state.timeline = tlRes.data.items || [];
+        state.tlArchivedCount = Number(tlRes.data.archivedCount || 0);
+        renderTimeline();
+      }
+      await loadDualQuota(false);
+      await syncDockStatus();
+    } finally {
+      _pollInFlight = false;
     }
-    if (opsRes.ok && opsRes.data) {
-      state.opsGroups = opsRes.data.items || [];
-      state.opsArchivedCount = Number(opsRes.data.archivedCount || 0);
-    }
-    maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
-    renderOpsGroups();
-    if (appRes.ok && appRes.data) {
-      renderApprovals(appRes.data.items || []);
-    } else if (res.ok && res.data) {
-      renderApprovals(res.data.approvals || []);
-    }
-    if (tlRes.ok && tlRes.data) {
-      state.timeline = tlRes.data.items || [];
-      state.tlArchivedCount = Number(tlRes.data.archivedCount || 0);
-      renderTimeline();
-    }
-    await loadDualQuota(false);
-    await syncDockStatus();
   }
 
   async function boot() {

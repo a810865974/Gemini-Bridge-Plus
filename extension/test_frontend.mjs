@@ -2143,13 +2143,13 @@ function makeDoc(...cards) {
 
 // ---------- 测试 9：自动跳过网页确认卡优先点「始终允许」 + 回复路径一键在文件管理器中打开 ----------
 {
-  // 9A：pickAutoWebConsentButton 严格按 始终允许 > 允许 > 允许一次 优先级
+  // 9A：pickAutoWebConsentButton 仅自动点击 允许一次 > 允许，不自动点击「始终允许」
   const onceEl = makeBtn("允许一次");
   const unspecEl = makeBtn("允许");
   const persistEl = makeBtn("始终允许");
-  assert.equal(pickAutoWebConsentButton({ onceEl, unspecifiedEl: unspecEl, persistentEl: persistEl }), persistEl);
-  assert.equal(pickAutoWebConsentButton({ onceEl, unspecifiedEl: unspecEl, persistentEl: null }), unspecEl);
-  assert.equal(pickAutoWebConsentButton({ onceEl, unspecifiedEl: null, persistentEl: null }), onceEl);
+  assert.equal(pickAutoWebConsentButton({ onceEl, unspecifiedEl: unspecEl, persistentEl: persistEl }), onceEl);
+  assert.equal(pickAutoWebConsentButton({ onceEl: null, unspecifiedEl: unspecEl, persistentEl: persistEl }), unspecEl);
+  assert.equal(pickAutoWebConsentButton({ onceEl: null, unspecifiedEl: null, persistentEl: persistEl }), null);
   assert.equal(pickAutoWebConsentButton({}), null);
 
   // 9B：即使本机权限为「审批」（非完全放开），开启自动跳过网页小卡后：
@@ -2303,7 +2303,7 @@ function makeDoc(...cards) {
   overlay.rescanConsent();
   overlay.rescanPaths();
 
-  assert.deepEqual(clickedBridge, ["始终允许"], "开启自动跳过网页小卡时应对已配置 Bridge 连接优先点击「始终允许」");
+  assert.deepEqual(clickedBridge, ["允许一次"], "开启自动跳过网页小卡时应对已配置 Bridge 连接优先点击「允许一次」而非「始终允许」");
   assert.deepEqual(clickedOther, [], "绝不能自动点击其他云端应用（测试日历）的确认卡");
   assert.equal(otherCard.getAttribute("data-gb-hijacked"), null, "其他云端应用的确认卡必须原样留在网页，不得被 Bridge 隐藏接管");
   assert.deepEqual(clickedSourceless, [], "无明确来源标题、仅正文提及连接名的确认卡绝不能被自动放行");

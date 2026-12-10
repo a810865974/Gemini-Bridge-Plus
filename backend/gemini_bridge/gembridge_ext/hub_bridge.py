@@ -358,6 +358,7 @@ def register_extensions(ctx, state: Path) -> None:
         model: str = "",
         conversation_id: str = "",
         target_files: list[str] | None = None,
+        anchors: list[dict[str, Any]] | None = None,
         timeout_sec: int | None = None,
         wait_sec: int | None = None,
         explicit_override: bool = False,
@@ -375,6 +376,7 @@ def register_extensions(ctx, state: Path) -> None:
             model=model,
             conversation_id=conversation_id,
             target_files=target_files,
+            anchors=anchors,
             timeout_sec=timeout_sec,
             wait_sec=wait_sec,
             explicit_override=explicit_override,
@@ -415,15 +417,21 @@ def register_extensions(ctx, state: Path) -> None:
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    def agent_job_status(
+    async def agent_job_status(
         job_id: str = "",
         limit: int = 10,
+        wait_sec: int = 0,
         include_log_tail: bool = False,
         tail_chars: int = 4000,
     ) -> dict[str, Any]:
-        """Check status and retrieve L0 digest of a Codex/AGY collaboration job (set include_log_tail=true to read full log tail), or list recent jobs if job_id is omitted."""
+        """Check status and retrieve L0 digest of a Codex/AGY collaboration job (pass wait_sec up to 120s to wait server-side instead of polling; set include_log_tail=true to read full log tail), or list recent jobs if job_id is omitted."""
         if job_id.strip():
-            item = me_mgr.get_job(job_id, include_log_tail=include_log_tail, tail_chars=tail_chars)
+            item = await me_mgr.wait_for_job(
+                job_id,
+                wait_sec=wait_sec,
+                include_log_tail=include_log_tail,
+                tail_chars=tail_chars,
+            )
             if item is None:
                 return {"ok": False, "error": f"未找到任务: {job_id}"}
             return {"ok": True, "job": item}
@@ -546,6 +554,7 @@ NATIVE_OPS = {
     "multi_engine.engine.test",
     "multi_engine.jobs.list",
     "multi_engine.jobs.cancel",
+    "multi_engine.usage.list",
 }
 
 _SECRET_PATH_RE = re.compile(r"(/mcp/)[^/\s?#]+")
@@ -898,6 +907,14 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
     if op == "multi_engine.jobs.cancel":
         jid = str(request.get("jobId") or request.get("job_id") or "").strip()
         return get_multi_engine_manager(directory).cancel_job(jid)
+    if op == "multi_engine.usage.list":
+        from ..control_store import Store
+
+        limit = int(request.get("limit") or 200)
+        proj = str(request.get("projectId") or "").strip() or None
+        ctrl_path = directory / "control.sqlite3"
+        items = Store(ctrl_path).list_engine_usage(limit=limit, project_id=proj) if ctrl_path.is_file() else []
+        return {"items": items, "count": len(items)}
     if op == "tasks.get":
         return TaskProgressStore(directory).get_state()
     if op == "tasks.clear":
@@ -1002,6 +1019,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
 
         active_calls: list[dict[str, Any]] = []
         recent_activity: list[dict[str, Any]] = []
+        engine_usage: list[dict[str, Any]] = []
         ctrl_path = directory / "control.sqlite3"
         if ctrl_path.is_file():
             instance, _service = health(directory)
@@ -1015,13 +1033,23 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
                 recent_activity = store.activity(None, limit=180).get("items") or []
             except Exception:
                 recent_activity = []
+            try:
+                engine_usage = store.list_engine_usage(limit=240)
+            except Exception:
+                engine_usage = []
+        try:
+            live_jobs = get_multi_engine_manager(directory).list_jobs(limit=60)
+            if live_jobs:
+                engine_usage = [*live_jobs, *engine_usage]
+        except Exception:
+            pass
         cp_store = CheckpointStore(directory / "checkpoints")
         cps = cp_store.list_checkpoints(limit=100)
         lang = str(request.get("lang") or "zh-CN")
         org = load_hud_org(directory)
         if op == "ops.groups":
             limit = int(request.get("limit") or 40)
-            grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, limit=max(limit, 80), lang=lang)
+            grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=max(limit, 80), lang=lang)
             filtered, arch_count = apply_hud_org(grouped.get("items") or [], org, archived_only=False)
             capped = filtered[:limit]
             return {
@@ -1031,7 +1059,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
                 "archivedCount": arch_count,
             }
         if op == "hud.archive.list":
-            grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, limit=120, lang=lang)
+            grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)
             arch_ops, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)
             raw_tl = build_unified_timeline(directory, cp_store, limit=120)
             arch_tl, _ = apply_hud_org(raw_tl.get("items") or [], org, archived_only=True)
@@ -1042,7 +1070,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
                 "archivedCards": org.get("archivedCards") or [],
             }
         group_id = str(request.get("groupId") or "").strip()
-        grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, limit=120, lang=lang)
+        grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)
         # Allow viewing details for both active and archived items
         active_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=False)
         arch_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)

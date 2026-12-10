@@ -63,6 +63,28 @@ class Store(NoteRouting):
                     PRIMARY KEY(id,kind));
                 CREATE TABLE IF NOT EXISTS window_captures(
                     path TEXT PRIMARY KEY, cid TEXT NOT NULL, project TEXT NOT NULL, expires REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS engine_usage_records(
+                    job_id TEXT PRIMARY KEY,
+                    started_ts REAL NOT NULL,
+                    finished_ts REAL NOT NULL,
+                    project_id TEXT,
+                    engine TEXT NOT NULL,
+                    model TEXT,
+                    effort TEXT,
+                    readonly INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_hit_pct REAL,
+                    quota_after_json TEXT,
+                    thread_id TEXT,
+                    summary_preview TEXT
+                );
+                CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
             """)
         with self.tx() as db:
             self.migrate_notes(db)
@@ -822,3 +844,114 @@ class Store(NoteRouting):
                 cur = db.execute(f"DELETE FROM activity WHERE seq IN ({placeholders})", clean_ids)
                 deleted += int(cur.rowcount or 0)
         return deleted
+
+    def record_engine_usage(self, record: dict) -> None:
+        """Persist one multi-engine run's token usage and post-run remaining quota snapshot."""
+        job_id = str(record.get("jobId") or record.get("job_id") or "").strip()
+        if not job_id:
+            return
+        usage = record.get("tokenUsage") if isinstance(record.get("tokenUsage"), dict) else {}
+        quota_after = record.get("quotaAfter") if isinstance(record.get("quotaAfter"), dict) else None
+        started_ts = float(record.get("startedTs") or record.get("createdTs") or time.time())
+        finished_ts = float(record.get("finishedTs") or time.time())
+        duration_ms = int(record.get("durationMs") or max(0, round((finished_ts - started_ts) * 1000)))
+        input_tok = int(usage.get("inputTokens") or 0)
+        cached_tok = int(usage.get("cachedInputTokens") or 0)
+        output_tok = int(usage.get("outputTokens") or 0)
+        reasoning_tok = int(usage.get("reasoningTokens") or 0)
+        total_tok = int(usage.get("totalTokens") or (input_tok + output_tok))
+        cache_hit_pct = usage.get("cacheHitPct")
+        if cache_hit_pct is None and input_tok > 0:
+            cache_hit_pct = round((cached_tok / input_tok) * 100.0, 1)
+        quota_json = json.dumps(quota_after, ensure_ascii=False) if quota_after else None
+        summary_preview = str(record.get("summaryPreview") or "")[:300]
+        with self.tx() as db:
+            db.execute(
+                """INSERT OR REPLACE INTO engine_usage_records(
+                    job_id, started_ts, finished_ts, project_id, engine, model, effort,
+                    readonly, status, duration_ms, input_tokens, cached_input_tokens,
+                    output_tokens, reasoning_tokens, total_tokens, cache_hit_pct,
+                    quota_after_json, thread_id, summary_preview
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    job_id,
+                    started_ts,
+                    finished_ts,
+                    str(record.get("projectId") or ""),
+                    str(record.get("engine") or ""),
+                    str(record.get("model") or ""),
+                    str(record.get("effort") or ""),
+                    1 if record.get("readonly", True) else 0,
+                    str(record.get("status") or "completed"),
+                    duration_ms,
+                    input_tok,
+                    cached_tok,
+                    output_tok,
+                    reasoning_tok,
+                    total_tok,
+                    float(cache_hit_pct) if isinstance(cache_hit_pct, (int, float)) else None,
+                    quota_json,
+                    str(record.get("threadId") or ""),
+                    summary_preview,
+                ),
+            )
+
+    def list_engine_usage(self, *, limit: int = 200, project_id: str | None = None) -> list[dict]:
+        """List persisted multi-engine token usage & post-run remaining quota records (newest first)."""
+        cap = max(1, min(1000, int(limit or 200)))
+        with self.tx() as db:
+            if project_id:
+                rows = db.execute(
+                    "SELECT * FROM engine_usage_records WHERE project_id=? ORDER BY finished_ts DESC LIMIT ?",
+                    (str(project_id), cap),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM engine_usage_records ORDER BY finished_ts DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            quota_after = None
+            if r["quota_after_json"]:
+                try:
+                    quota_after = json.loads(r["quota_after_json"])
+                except Exception:
+                    quota_after = None
+            has_tokens = any(
+                int(r[k] or 0) > 0
+                for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "total_tokens")
+            )
+            token_usage = (
+                {
+                    "inputTokens": int(r["input_tokens"] or 0),
+                    "cachedInputTokens": int(r["cached_input_tokens"] or 0),
+                    "outputTokens": int(r["output_tokens"] or 0),
+                    "reasoningTokens": int(r["reasoning_tokens"] or 0),
+                    "totalTokens": int(r["total_tokens"] or 0),
+                    "cacheHitPct": r["cache_hit_pct"],
+                }
+                if has_tokens
+                else None
+            )
+            out.append(
+                {
+                    "jobId": r["job_id"],
+                    "startedTs": float(r["started_ts"] or 0.0),
+                    "finishedTs": float(r["finished_ts"] or 0.0),
+                    "createdAt": stamp(r["started_ts"]),
+                    "finishedAt": stamp(r["finished_ts"]),
+                    "projectId": r["project_id"] or "",
+                    "engine": r["engine"] or "",
+                    "model": r["model"] or "",
+                    "effort": r["effort"] or "",
+                    "readonly": bool(r["readonly"]),
+                    "status": r["status"] or "",
+                    "durationMs": int(r["duration_ms"] or 0),
+                    "tokenUsage": token_usage,
+                    "quotaAfter": quota_after,
+                    "threadId": r["thread_id"] or "",
+                    "summaryPreview": r["summary_preview"] or "",
+                }
+            )
+        return out

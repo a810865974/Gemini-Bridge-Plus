@@ -474,9 +474,12 @@ window.__geminiBridgeDesktopSyncPin = (pinned) => {
   }
 };
 
+let _refreshInFlight = false;
+
 async function refreshAll() {
   const bridge = api();
-  if (!bridge) return;
+  if (!bridge || _refreshInFlight) return;
+  _refreshInFlight = true;
   try {
     const [desk, dashRes, appRes, taskRes, hudSt] = await Promise.all([
       bridge.get_desktop_info(),
@@ -507,6 +510,8 @@ async function refreshAll() {
     if (state.view === "checkpoints") await refreshCheckpointsAndActivity();
   } catch (err) {
     console.error("refreshAll failed", err);
+  } finally {
+    _refreshInFlight = false;
   }
 }
 

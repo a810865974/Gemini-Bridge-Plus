@@ -136,7 +136,7 @@ def copy_to_clipboard(text: str) -> bool:
             try:
                 subprocess.run(
                     ["clip.exe"],
-                    input=text.encode("utf-16-le"),
+                    input=b"\xff\xfe" + text.encode("utf-16-le"),
                     check=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -514,6 +514,7 @@ class ServiceController:
                         token_val = prefs["tunnelToken"] or os.environ.get("GEMINI_BRIDGE_TUNNEL_TOKEN") or ""
                         origin_val = prefs["origin"] or os.environ.get("GEMINI_BRIDGE_ORIGIN") or ""
                         tkey = (resolved_port, token_val, origin_val if token_val else "")
+                        old_proc_to_stop = None
                         with self._lock:
                             reusable = (
                                 self._tunnel_proc is not None
@@ -524,11 +525,12 @@ class ServiceController:
                             if reusable:
                                 external_tunnel = (self._tunnel_origin, self._tunnel_proc)
                             else:
-                                old_proc = self._tunnel_proc
+                                old_proc_to_stop = self._tunnel_proc
                                 self._tunnel_proc = None
                                 self._tunnel_origin = ""
                                 self._tunnel_key = None
-                                stop_tunnel_process(old_proc)
+                        if old_proc_to_stop is not None:
+                            stop_tunnel_process(old_proc_to_stop)
                         if external_tunnel is None:
                             if token_val:
                                 t_origin, t_proc = start_named_tunnel_process(
@@ -612,11 +614,10 @@ class ServiceController:
         if worker is not None and worker.is_alive():
             worker.join(timeout=8)
         still_alive = worker is not None and worker.is_alive()
+        tunnel_to_stop = None
         with self._lock:
             if not keep_tunnel and self._tunnel_proc is not None:
-                from .cli import stop_tunnel_process
-
-                stop_tunnel_process(self._tunnel_proc)
+                tunnel_to_stop = self._tunnel_proc
                 self._tunnel_proc = None
                 self._tunnel_origin = ""
                 self._tunnel_key = None
@@ -627,6 +628,10 @@ class ServiceController:
                 self._service = None
                 if not keep_tunnel:
                     self._error = ""
+        if tunnel_to_stop is not None:
+            from .cli import stop_tunnel_process
+
+            stop_tunnel_process(tunnel_to_stop)
         if still_alive:
             return {
                 **self.status(),

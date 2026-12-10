@@ -54,6 +54,12 @@ function waitForDesktopApi(timeoutMs = 5000) {
 function classifyNativeError(rawMessage) {
   const text = String(rawMessage ?? "");
   const lower = text.toLowerCase();
+  if (lower.includes("extension context invalidated")) {
+    return {
+      code: "context_invalidated",
+      message: "扩展上下文已失效，请刷新当前页面后重试。",
+    };
+  }
   if (
     lower.includes("specified native messaging host not found") ||
     lower.includes("no such native application") ||
@@ -71,34 +77,54 @@ function classifyNativeError(rawMessage) {
   };
 }
 
+const NATIVE_TIMEOUT_MS = 10000;
+
+function withNativeTimeout(promise, ms = NATIVE_TIMEOUT_MS) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(Object.assign(new Error("本机通信请求超时，请稍后重试。"), { code: "native_timeout" }));
+      }, ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 async function sendNativeRaw(host, payload) {
   if (isDesktopApp()) {
     const api = await waitForDesktopApi();
     return api.dispatch(payload);
   }
   if (globalThis.browser?.runtime?.sendNativeMessage) {
-    return globalThis.browser.runtime.sendNativeMessage(host, payload).catch((err) => {
-      const info = classifyNativeError(err?.message ?? err);
-      throw Object.assign(new Error(info.message), { code: info.code });
-    });
+    return withNativeTimeout(
+      globalThis.browser.runtime.sendNativeMessage(host, payload).catch((err) => {
+        const info = classifyNativeError(err?.message ?? err);
+        throw Object.assign(new Error(info.message), { code: info.code });
+      })
+    );
   }
   if (globalThis.chrome?.runtime?.sendNativeMessage) {
-    return new Promise((resolve, reject) => {
-      try {
-        globalThis.chrome.runtime.sendNativeMessage(host, payload, (reply) => {
-          const lastErr = globalThis.chrome.runtime.lastError;
-          if (lastErr) {
-            const info = classifyNativeError(lastErr.message);
-            reject(Object.assign(new Error(info.message), { code: info.code }));
-            return;
-          }
-          resolve(reply);
-        });
-      } catch (err) {
-        const info = classifyNativeError(err?.message ?? err);
-        reject(Object.assign(new Error(info.message), { code: info.code }));
-      }
-    });
+    return withNativeTimeout(
+      new Promise((resolve, reject) => {
+        try {
+          globalThis.chrome.runtime.sendNativeMessage(host, payload, (reply) => {
+            const lastErr = globalThis.chrome.runtime.lastError;
+            if (lastErr) {
+              const info = classifyNativeError(lastErr.message);
+              reject(Object.assign(new Error(info.message), { code: info.code }));
+              return;
+            }
+            resolve(reply);
+          });
+        } catch (err) {
+          const info = classifyNativeError(err?.message ?? err);
+          reject(Object.assign(new Error(info.message), { code: info.code }));
+        }
+      })
+    );
   }
   return Promise.reject(
     Object.assign(new Error("当前浏览器环境未提供本机通信接口（nativeMessaging）。"), {

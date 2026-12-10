@@ -533,13 +533,75 @@
     // Overview: ops execution steps OR timeline steps + reports
     const c = state.card;
     if (c.kind === "ops") {
+      const fmtTok = (n) => {
+        const v = Number(n || 0);
+        if (!Number.isFinite(v) || v <= 0) return "0";
+        if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
+        if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+        return String(Math.round(v));
+      };
+      const fmtTokDetail = (tu) => {
+        if (!tu || !tu.totalTokens) return "";
+        const parts = [];
+        if (tu.inputTokens) parts.push(`输入 ${fmtTok(tu.inputTokens)}`);
+        if (typeof tu.cacheHitPct === "number") parts.push(`缓存命中 ${tu.cacheHitPct}%`);
+        else if (tu.cachedInputTokens) parts.push(`缓存 ${fmtTok(tu.cachedInputTokens)}`);
+        if (tu.outputTokens) parts.push(`输出 ${fmtTok(tu.outputTokens)}`);
+        if (tu.reasoningTokens) parts.push(`思考 ${fmtTok(tu.reasoningTokens)}`);
+        return `${fmtTok(tu.totalTokens)} tok${parts.length ? `（${parts.join(" · ")}）` : ""}`;
+      };
+      const fmtQuota = (qa) => {
+        if (!qa || typeof qa !== "object") return "";
+        const segs = [];
+        const cp = [];
+        if (typeof qa.codex5h === "number") cp.push(`5h ${qa.codex5h}%`);
+        if (typeof qa.codex7d === "number") cp.push(`7d ${qa.codex7d}%`);
+        if (cp.length) segs.push(`Codex 剩余 ${cp.join(" / ")}`);
+        const ap = [];
+        if (typeof qa.agy5h === "number") ap.push(`5h ${qa.agy5h}%`);
+        if (typeof qa.agy7d === "number") ap.push(`7d ${qa.agy7d}%`);
+        if (ap.length) segs.push(`AGY 剩余 ${ap.join(" / ")}`);
+        return segs.join(" | ");
+      };
+
+      let usageCardHtml = "";
+      if (c.usageSummary && (c.usageSummary.totalTokens || c.usageSummary.quotaAfter)) {
+        const u = c.usageSummary;
+        const rows = [];
+        for (const [ek, eb] of Object.entries(u.byEngine || {})) {
+          if (!eb) continue;
+          const label = ek === "codex" ? "Codex" : ek === "agy" ? "AGY" : ek.toUpperCase();
+          const tStr = fmtTokDetail(eb);
+          const qStr = fmtQuota(eb.quotaAfter);
+          if (tStr || qStr) {
+            rows.push(`<div class="td-ops-meta"><strong>${esc(label)}</strong>${tStr ? `<span>· ${esc(tStr)}</span>` : ""}${qStr ? `<span>· ${esc(qStr)}</span>` : ""}</div>`);
+          }
+        }
+        const totalQuota = fmtQuota(u.quotaAfter);
+        usageCardHtml = `
+          <div class="td-section-card" style="margin-bottom:12px;">
+            <div class="td-section-title">
+              <span>${state.lang === "en" ? "Engine Token & Remaining Quota" : "双引擎 Token 消耗与剩余余量"}</span>
+              ${u.totalTokens ? `<span class="pill ok">${esc(fmtTok(u.totalTokens))} tok</span>` : ""}
+            </div>
+            ${rows.join("") || (totalQuota ? `<div class="td-ops-meta"><span>${esc(totalQuota)}</span></div>` : "")}
+          </div>
+        `;
+      }
+
       const steps = c.steps || [];
+      const reversedSteps = steps.map((st, idx) => ({ st, idx })).reverse();
       const stepsHtml = steps.length
-        ? `<div class="td-ops-list">${steps
-            .map((st, idx) => {
+        ? `<div class="td-ops-list">${reversedSteps
+            .map(({ st, idx }) => {
               const isErr = /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status || "");
               const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
               const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
+              const tokStr = st.tokenUsage ? fmtTokDetail(st.tokenUsage) : "";
+              const qStr = st.quotaAfter ? fmtQuota(st.quotaAfter) : "";
+              const refStr = st.action === "agent_job_status" && st.jobRef && st.jobRef.tokenUsage
+                ? `关联任务累计：${fmtTokDetail(st.jobRef.tokenUsage)}`
+                : "";
               return `
                 <div class="td-ops-step">
                   <div class="td-ops-head">
@@ -554,6 +616,9 @@
                     <span>${esc(formatLocalTime(st.createdAt || ""))}</span>
                     ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
                     ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
+                    ${tokStr ? `<span>· ${esc(tokStr)}</span>` : ""}
+                    ${qStr ? `<span>· ${esc(qStr)}</span>` : ""}
+                    ${refStr ? `<span>· ${esc(refStr)}</span>` : ""}
                   </div>
                   ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
                   ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
@@ -564,6 +629,7 @@
         : `<div class="muted" style="font-size:12.5px;">${esc(t("td.opsNoSteps"))}</div>`;
 
       mainEl.innerHTML = `
+        ${usageCardHtml}
         <div class="td-section-card td-ops-card">
           <div class="td-section-title">
             <span>${esc(t("td.opsStepsTitle"))}</span>

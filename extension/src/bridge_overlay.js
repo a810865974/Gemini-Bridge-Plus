@@ -4796,7 +4796,7 @@ export async function activateGeminiConnector({
 }
 
 export function pickAutoWebConsentButton(buttons) {
-  return buttons?.persistentEl || buttons?.unspecifiedEl || buttons?.onceEl || null;
+  return buttons?.onceEl || buttons?.unspecifiedEl || null;
 }
 
 function normalizeConsentSource(text) {
@@ -4808,8 +4808,25 @@ function normalizeConsentSource(text) {
 
 const GEM_BANNER_CMD_SOURCES = new Set(["运行命令", "run command"]);
 const TRANSFER_CMD_TOOL_RE = /\b(?:curl|wget)\b/i;
+const TRANSFER_CMD_FORBIDDEN_META_RE = /[;`<]|\|\||\$\(/;
+const TRANSFER_CMD_PIPE_RE = /\|/;
+const TRANSFER_CMD_SAFE_CHAIN_VERBS = new Set([
+  "curl",
+  "wget",
+  "sed",
+  "cp",
+  "mkdir",
+  "echo",
+  "printf",
+  "ls",
+  "wc",
+  "sha256sum",
+]);
 const TRANSFER_CMD_DANGER_RE =
-  /\|\s*(?:sh|bash|zsh|dash|ksh|fish|python3?|perl|ruby|node)\b|\b(?:rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|sudo|mkfs|dd\s+if=|chmod\s+\+x|eval)\b/i;
+  /\b(?:rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|sudo|mkfs|dd\s+if=|chmod\s+\+x|eval|bash|sh|zsh|python3?|perl|ruby|node)\b/i;
+const TRANSFER_OUTPUT_FLAG_RE = /(?:^|\s)(?:-o|--output|-O|--output-document)(?:\s+|=)(?:'([^']*)'|"([^"]*)"|([^\s]+))/g;
+const TRANSFER_REDIRECT_RE = />>?\s*(?:'([^']*)'|"([^"]*)"|([^\s;&|]+))/g;
+const TRANSFER_SAFE_OUTPUT_RE = /^(?:\/tmp\/|\/working_dir\/|\.\/|[^/\\~]+$)/;
 const TRANSFER_TICKET_PATH_RE = /^\/(?:upload|download)\/[A-Za-z0-9._~-]{8,}$/;
 
 function normalizeBridgeOrigin(rawOrigin) {
@@ -4836,7 +4853,42 @@ function isBridgeTransferCommandCard(card, bridgeOrigin) {
   const expectedOrigin = normalizeBridgeOrigin(bridgeOrigin);
   if (!expectedOrigin) return false;
   const cmd = String(card.commandText || card.detailText || "").trim();
-  if (!cmd || !TRANSFER_CMD_TOOL_RE.test(cmd) || TRANSFER_CMD_DANGER_RE.test(cmd)) return false;
+  if (!cmd || !TRANSFER_CMD_TOOL_RE.test(cmd) || TRANSFER_CMD_DANGER_RE.test(cmd)) {
+    return false;
+  }
+
+  // 剥离单/双引号内的字面参数（如 User-Agent、sed 替换表达式），避免引号内分隔符误伤，同时仍校验所有 shell 元字符与重定向目标
+  const unquoted = cmd
+    .replace(/'[^']*'/g, " '' ")
+    .replace(/"(?:\\.|[^"\\])*"/g, ' "" ');
+  if (TRANSFER_CMD_FORBIDDEN_META_RE.test(unquoted) || TRANSFER_CMD_PIPE_RE.test(unquoted)) {
+    return false;
+  }
+  // 禁止后台执行符单个 &（仅允许 && 连接白名单安全子命令）
+  if (/(^|[^&])&([^&]|$)/.test(unquoted)) {
+    return false;
+  }
+  if (unquoted.includes("&&")) {
+    const segs = unquoted.split("&&").map((s) => s.trim()).filter(Boolean);
+    for (const seg of segs) {
+      const verb = (seg.match(/^([A-Za-z0-9_./-]+)/)?.[1] || "").toLowerCase();
+      if (!TRANSFER_CMD_SAFE_CHAIN_VERBS.has(verb)) {
+        return false;
+      }
+    }
+  }
+
+  // 校验 -o / --output / -O 以及 > / >> 重定向目标路径，禁止写入临时/工作目录以外的位置或包含路径穿越
+  for (const re of [TRANSFER_OUTPUT_FLAG_RE, TRANSFER_REDIRECT_RE]) {
+    re.lastIndex = 0;
+    let outMatch;
+    while ((outMatch = re.exec(cmd)) !== null) {
+      const outPath = (outMatch[1] ?? outMatch[2] ?? outMatch[3] ?? "").trim();
+      if (!outPath || outPath.includes("..") || outPath.startsWith("~") || !TRANSFER_SAFE_OUTPUT_RE.test(outPath)) {
+        return false;
+      }
+    }
+  }
 
   // 剥离 User-Agent 字符串与 sed 文本替换参数中的非请求 URL，避免误判合法中转命令
   const stripped = cmd
@@ -10160,7 +10212,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (state.handledCardEls.has(card.cardEl) || (hostEl && state.handledCardEls.has(hostEl))) continue;
       const lastHandledAt = state.handledFingerprints.get(card.fingerprint) ?? 0;
       const recentlyHandled = now - lastHandledAt < COOLDOWN_MS;
-      if (state.skipWebConsent && !recentlyHandled) {
+      if (state.skipWebConsent && !recentlyHandled && !card.risky) {
         const targetBtn = pickAutoWebConsentButton(card.buttons);
         if (targetBtn) {
           state.handledCardEls.add(card.cardEl);

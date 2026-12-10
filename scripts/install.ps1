@@ -40,7 +40,8 @@ if ($Desktop) {
     $pkgRoot = (& $python -c "import gemini_bridge, pathlib; print(pathlib.Path(gemini_bridge.__file__).parent)").Trim()
     $uiDest = Join-Path $pkgRoot 'ui_assets'
     New-Item -ItemType Directory -Force (Join-Path $uiDest 'icons') | Out-Null
-    foreach ($rel in @('api.js','client.js','index.html','panel.js','renderers.js','style.css','icons\icon.svg','icons\icon.ico','icons\icon-16.png','icons\icon-32.png','icons\icon-48.png','icons\icon-128.png','icons\icon-256.png')) {
+    New-Item -ItemType Directory -Force (Join-Path $uiDest 'locales') | Out-Null
+    foreach ($rel in @('api.js','client.js','i18n.js','index.html','panel.js','renderers.js','style.css','locales\en.js','locales\zh-CN.js','icons\icon.svg','icons\icon.ico','icons\icon-16.png','icons\icon-32.png','icons\icon-48.png','icons\icon-128.png','icons\icon-256.png')) {
         $src = Join-Path (Join-Path $repo 'extension\src') $rel
         if (Test-Path $src) {
             Copy-Item $src (Join-Path $uiDest $rel) -Force
