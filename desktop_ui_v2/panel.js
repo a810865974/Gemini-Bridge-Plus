@@ -55,13 +55,37 @@ const I18N = {
     "cfg.openSkill": "打开 Skill 模板目录",
     "approvals.title": "审批队列",
     "approvals.sub": "高危写入、删除与本地命令执行前在此逐条确认",
+    "approvals.notifyOn": "🔔 桌面通知：开",
+    "approvals.notifyOff": "🔕 桌面通知：关",
+    "approvals.aiCfgBtn": "⚙ AI 模型配置",
     "approvals.empty": "暂无待审批请求。当 Gemini 尝试写入、删除或执行命令时，会在此弹出确认卡片。",
     "approvals.highRisk": "高危操作",
     "approvals.expandDiff": "展开改动 Diff",
     "approvals.allowOnce": "允许一次",
+    "approvals.confirmHighRisk": "再次点击确认放行",
     "approvals.deny": "拒绝",
+    "ai.title": "AI 安全审核模型配置（BYOK）",
+    "ai.sub": "仅在权限设为「AI 自动放行」或「AI 辅助审批」时生效；未配置或超时自动回退人工审批",
+    "ai.provider": "接口类型",
+    "ai.providerOpenai": "OpenAI 兼容接口（OpenAI / DeepSeek / OpenRouter 等）",
+    "ai.providerGemini": "Google Gemini API",
+    "ai.providerOllama": "本地 Ollama（免 Key）",
+    "ai.model": "审核模型（推荐轻量快模型）",
+    "ai.baseUrl": "API Base URL",
+    "ai.apiKey": "API Key（本地保存，留空保持不变）",
+    "ai.save": "保存配置",
+    "ai.test": "测试连接",
+    "ai.testing": "测试中...",
+    "ai.configured": "已配置 · {model}",
+    "ai.notConfigured": "未配置（启用 AI 权限时将自动回退人工审批）",
+    "ai.risk.low": "AI 低危",
+    "ai.risk.medium": "AI 中危",
+    "ai.risk.high": "AI 高危",
+    "ai.risk.critical": "AI 极高危",
+    "ai.doubleConfirmTag": "需二次确认",
+    "overview.taskProgress": "当前任务进度",
     "projects.title": "项目与权限",
-    "projects.sub": "登记允许 Gemini 访问的本机目录，并按项目配置三态权限",
+    "projects.sub": "登记允许 Gemini 访问的本机目录，并按项目配置五态权限",
     "projects.add": "+ 添加工作区目录",
     "projects.list": "已登记工作区",
     "projects.count": "{n} 个项目",
@@ -76,10 +100,13 @@ const I18N = {
     "perm.delete": "删除文件（进回收站）",
     "perm.command": "运行本机命令",
     "perm.push": "Git 推送（高危）",
-    "perm.allow": "允许",
-    "perm.ask": "询问",
-    "perm.deny": "拒绝",
+    "perm.allow": "🟢 允许",
+    "perm.ai_auto": "🔵 AI 自动放行",
+    "perm.ai_assist": "🟣 AI 辅助审批",
+    "perm.ask": "🟠 手动审批",
+    "perm.deny": "🔴 拒绝",
     "perm.presetAsk": "预设：安全审批",
+    "perm.presetAi": "预设：AI 智能托管",
     "perm.presetAllow": "预设：常用放开",
     "plugins.title": "插件与本地 MCP 聚合",
     "plugins.sub": "统一管理 Gemini-Bridge 内置插件与 GemBridge 本地 stdio MCP 聚合服务",
@@ -194,13 +221,37 @@ const I18N = {
     "cfg.openSkill": "Open Skill Folder",
     "approvals.title": "Approval Queue",
     "approvals.sub": "Review and approve high-risk writes, deletes, and local commands",
+    "approvals.notifyOn": "🔔 Desktop Notify: ON",
+    "approvals.notifyOff": "🔕 Desktop Notify: OFF",
+    "approvals.aiCfgBtn": "⚙ AI Model Config",
     "approvals.empty": "No pending approvals. High-risk file writes, deletes, or shell commands will appear here.",
     "approvals.highRisk": "High Risk",
     "approvals.expandDiff": "Show Diff",
     "approvals.allowOnce": "Allow Once",
+    "approvals.confirmHighRisk": "Click Again to Confirm",
     "approvals.deny": "Deny",
+    "ai.title": "AI Safety Reviewer Model (BYOK)",
+    "ai.sub": "Active only on rows set to AI Auto-Allow or AI Assist; falls back to manual approval on error",
+    "ai.provider": "Provider Type",
+    "ai.providerOpenai": "OpenAI-Compatible (OpenAI / DeepSeek / OpenRouter, etc.)",
+    "ai.providerGemini": "Google Gemini API",
+    "ai.providerOllama": "Local Ollama (No Key)",
+    "ai.model": "Review Model (fast lightweight model recommended)",
+    "ai.baseUrl": "API Base URL",
+    "ai.apiKey": "API Key (saved locally; leave blank to keep existing)",
+    "ai.save": "Save Config",
+    "ai.test": "Test Connection",
+    "ai.testing": "Testing...",
+    "ai.configured": "Configured · {model}",
+    "ai.notConfigured": "Not configured (AI modes fall back to manual approval)",
+    "ai.risk.low": "AI Low Risk",
+    "ai.risk.medium": "AI Medium Risk",
+    "ai.risk.high": "AI High Risk",
+    "ai.risk.critical": "AI Critical Risk",
+    "ai.doubleConfirmTag": "Double Confirm",
+    "overview.taskProgress": "Current Task Progress",
     "projects.title": "Projects & Permissions",
-    "projects.sub": "Register local folders and configure per-project permission policies",
+    "projects.sub": "Register local folders and configure 5-state per-project permissions",
     "projects.add": "+ Add Workspace",
     "projects.list": "Registered Workspaces",
     "projects.count": "{n} projects",
@@ -215,10 +266,13 @@ const I18N = {
     "perm.delete": "Delete files (to Trash)",
     "perm.command": "Run local commands",
     "perm.push": "Git push (high risk)",
-    "perm.allow": "Allow",
-    "perm.ask": "Ask",
-    "perm.deny": "Deny",
+    "perm.allow": "🟢 Allow",
+    "perm.ai_auto": "🔵 AI Auto-Allow",
+    "perm.ai_assist": "🟣 AI Assist",
+    "perm.ask": "🟠 Manual Ask",
+    "perm.deny": "🔴 Deny",
     "perm.presetAsk": "Preset: Safe Ask",
+    "perm.presetAi": "Preset: AI Managed",
     "perm.presetAllow": "Preset: Dev Friendly",
     "plugins.title": "Plugins & Local MCP Hub",
     "plugins.sub": "Manage built-in Gemini-Bridge plugins and local stdio MCP servers",
@@ -316,6 +370,8 @@ function applyLanguage(lang) {
   renderRail();
   renderOverview();
   renderApprovals();
+  renderNotifyButton();
+  renderAiConfigStatus();
   renderProjects();
   renderBuiltinPlugins();
   if (state.hub) renderHub();
@@ -334,6 +390,11 @@ const state = {
   hub: null,
   discovered: [],
   checkpoints: [],
+  tasks: null,
+  aiConfig: null,
+  aiConfigLoaded: false,
+  desktopNotify: true,
+  armedApprovalIds: new Set(),
   selectedProjectId: null,
   selectedConnId: null,
   prefsLoaded: false,
@@ -410,17 +471,26 @@ async function refreshAll() {
   const bridge = api();
   if (!bridge) return;
   try {
-    const [desk, dashRes, appRes] = await Promise.all([
+    const [desk, dashRes, appRes, taskRes] = await Promise.all([
       bridge.get_desktop_info(),
       dispatch("dashboard.get"),
       dispatch("approvals.list"),
+      dispatch("tasks.get"),
     ]);
     state.desktop = desk;
+    if (desk && desk.prefs && typeof desk.prefs.desktopNotify === "boolean") {
+      state.desktopNotify = desk.prefs.desktopNotify;
+    }
     if (dashRes.ok) state.dashboard = dashRes.data;
     if (appRes.ok) state.approvals = appRes.data.items || [];
+    if (taskRes.ok) state.tasks = taskRes.data;
+    if (!state.aiConfigLoaded) {
+      await loadAiConfig();
+    }
     renderRail();
     renderOverview();
     renderApprovals();
+    renderNotifyButton();
     renderProjects();
     renderBuiltinPlugins();
     if (state.view === "plugins" && !state.hub) await refreshHub();
@@ -428,6 +498,44 @@ async function refreshAll() {
   } catch (err) {
     console.error("refreshAll failed", err);
   }
+}
+
+async function loadAiConfig() {
+  const res = await dispatch("review.config.get");
+  if (!res.ok || !res.data) return;
+  state.aiConfig = res.data;
+  state.aiConfigLoaded = true;
+  const prov = document.getElementById("ai-provider");
+  const url = document.getElementById("ai-base-url");
+  const model = document.getElementById("ai-model");
+  const key = document.getElementById("ai-api-key");
+  if (prov) prov.value = res.data.provider || "openai";
+  if (url) url.value = res.data.baseUrl || "";
+  if (model) model.value = res.data.model || "";
+  if (key) {
+    key.value = "";
+    key.placeholder = res.data.hasApiKey ? res.data.apiKeyMasked : "sk-...";
+  }
+  renderAiConfigStatus();
+}
+
+function renderAiConfigStatus() {
+  const el = document.getElementById("ai-cfg-status");
+  if (!el || !state.aiConfig) return;
+  if (state.aiConfig.configured) {
+    el.style.color = "var(--ok-text, #1b7f4b)";
+    el.textContent = t("ai.configured", { model: state.aiConfig.model || "" });
+  } else {
+    el.style.color = "var(--muted)";
+    el.textContent = t("ai.notConfigured");
+  }
+}
+
+function renderNotifyButton() {
+  const btn = document.getElementById("btn-desktop-notify");
+  if (!btn) return;
+  btn.classList.toggle("notify-on", !!state.desktopNotify);
+  btn.textContent = state.desktopNotify ? t("approvals.notifyOn") : t("approvals.notifyOff");
 }
 
 async function refreshHub() {
@@ -553,6 +661,29 @@ function renderOverview() {
       .join("");
   }
 
+  const progBox = document.getElementById("ov-task-progress");
+  const tk = state.tasks;
+  if (progBox) {
+    const total = (tk && tk.stats && tk.stats.total) || 0;
+    const completed = (tk && tk.stats && tk.stats.completed) || 0;
+    const pct = (tk && tk.stats && tk.stats.percent) || 0;
+    const latest = tk && tk.latestReport;
+    if (!total && !latest) {
+      progBox.classList.add("hidden");
+      progBox.innerHTML = "";
+    } else {
+      progBox.classList.remove("hidden");
+      progBox.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span class="small" style="font-weight:600;">${esc(t("overview.taskProgress"))}</span>
+          ${total ? `<span class="pill ok">${completed}/${total} · ${pct}%</span>` : ""}
+        </div>
+        ${total ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : ""}
+        ${latest ? `<div class="small muted">${latest.phase ? `<strong>[${esc(latest.phase)}]</strong> ` : ""}${esc(latest.message || "")}</div>` : ""}
+      `;
+    }
+  }
+
   const projects = (dash.projects || []).length;
   const conns = (dash.connections || []).length;
   const plugins = (dash.plugins || []).length;
@@ -572,13 +703,28 @@ function renderApprovals() {
   }
   el.innerHTML = pending
     .map((item) => {
-      const high = item.risk === "high";
+      const rev = item.aiReview || null;
+      const revRisk = rev && rev.risk ? rev.risk : "";
+      const high = item.risk === "high" || revRisk === "high" || revRisk === "critical";
+      const needDouble = Boolean(rev && rev.requireDoubleConfirm);
+      const armed = state.armedApprovalIds.has(item.id);
       const opts = (item.allowOptions || [])
         .map(
           (o) =>
             `<button type="button" class="btn btn-secondary btn-sm" data-decide-id="${esc(item.id)}" data-decision="${esc(o.decision)}">${esc(o.label)}</button>`
         )
         .join("");
+      const aiHtml = rev
+        ? `<div class="ai-review-box risk-${esc(revRisk || "medium")}">
+            <div class="ai-review-head">
+              <span class="pill ${revRisk === "low" ? "ok" : revRisk === "medium" ? "warn" : "danger"}">${esc(t(`ai.risk.${revRisk}`) || revRisk)}</span>
+              ${rev.model ? `<span class="small muted">${esc(rev.model)}</span>` : ""}
+              ${needDouble ? `<span class="pill danger">${esc(t("ai.doubleConfirmTag"))}</span>` : ""}
+              <span>${esc(rev.summary || "")}</span>
+            </div>
+            ${rev.reason ? `<div class="ai-review-reason">${esc(rev.reason)}</div>` : ""}
+          </div>`
+        : "";
       return `
       <div class="approval-card ${high ? "high-risk" : ""}">
         <div class="row-title">
@@ -586,12 +732,13 @@ function renderApprovals() {
           <span class="pill ${high ? "danger" : ""}">${high ? esc(t("approvals.highRisk")) : esc(item.projectId || "")}</span>
           <span class="muted small">${esc(item.source || "")}</span>
         </div>
+        ${aiHtml}
         ${item.impact ? `<div class="small muted">${esc(item.impact)}</div>` : ""}
         ${item.command ? `<pre class="code-block">$ ${esc(item.command)}${item.cwd ? `\n# cwd: ${esc(item.cwd)}` : ""}</pre>` : ""}
         ${item.targets && item.targets.length && !item.command ? `<div class="row-sub">${item.targets.map(esc).join(" · ")}</div>` : ""}
         ${item.diff ? `<details><summary class="small muted" style="cursor:pointer;">${esc(t("approvals.expandDiff"))}</summary><pre class="code-block" style="margin-top:8px;">${esc(item.diff)}</pre></details>` : ""}
         <div class="row-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-decide-id="${esc(item.id)}" data-decision="allow_once">${esc(t("approvals.allowOnce"))}</button>
+          <button type="button" class="btn ${armed ? "btn-danger-soft" : "btn-primary"} btn-sm" data-decide-id="${esc(item.id)}" data-decision="allow_once" ${needDouble ? 'data-double-confirm="1"' : ""}>${esc(armed ? t("approvals.confirmHighRisk") : t("approvals.allowOnce"))}</button>
           ${opts}
           <button type="button" class="btn btn-danger-soft btn-sm" data-decide-id="${esc(item.id)}" data-decision="deny">${esc(t("approvals.deny"))}</button>
         </div>
@@ -658,28 +805,30 @@ function renderProjects() {
     ["push", t("perm.push")],
   ];
 
-  const segHtml = (scope, key, val) => `
-    <div class="seg" data-perm-scope="${scope}" data-perm-key="${esc(key)}" data-rev="${revision}">
-      <button type="button" data-val="allow" class="${val === "allow" ? "active allow" : ""}">${esc(t("perm.allow"))}</button>
-      <button type="button" data-val="ask" class="${val === "ask" ? "active" : ""}">${esc(t("perm.ask"))}</button>
-      <button type="button" data-val="deny" class="${val === "deny" ? "active deny" : ""}">${esc(t("perm.deny"))}</button>
-    </div>`;
+  const modeList = ["allow", "ai_auto", "ai_assist", "ask", "deny"];
+  const selectHtml = (scope, key, val) => {
+    const cur = modeList.includes(val) ? val : "ask";
+    return `<select class="perm-select mode-${cur}" data-perm-scope="${scope}" data-perm-key="${esc(key)}" data-rev="${revision}">
+      ${modeList.map((m) => `<option value="${m}" ${cur === m ? "selected" : ""}>${esc(t(`perm.${m}`))}</option>`).join("")}
+    </select>`;
+  };
 
   const plugins = dash.plugins || [];
   const pluginRows = plugins
     .map((pl) => {
       const val = (policy.plugins && policy.plugins[pl.permissionKey]) || "ask";
-      return `<div class="perm-row"><div><div>${esc(pl.name)}</div><div class="small muted">${esc(pl.permissionKey)}</div></div>${segHtml("plugin", pl.permissionKey, val)}</div>`;
+      return `<div class="perm-row"><div class="perm-row-label"><div class="perm-row-title" title="${esc(pl.name)}">${esc(pl.name)}</div><div class="small muted">${esc(pl.permissionKey)}</div></div>${selectHtml("plugin", pl.permissionKey, val)}</div>`;
     })
     .join("");
 
   permEl.innerHTML = `
-    <div class="row-actions" style="margin-bottom:4px;">
+    <div class="row-actions" style="margin-bottom:6px;">
       <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-ask">${esc(t("perm.presetAsk"))}</button>
+      <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-ai">${esc(t("perm.presetAi"))}</button>
       <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-allow">${esc(t("perm.presetAllow"))}</button>
     </div>
     <div>
-      ${coreKeys.map(([k, lbl]) => `<div class="perm-row"><span>${esc(lbl)}</span>${segHtml("core", k, policy[k] || "ask")}</div>`).join("")}
+      ${coreKeys.map(([k, lbl]) => `<div class="perm-row"><div class="perm-row-label"><div class="perm-row-title">${esc(lbl)}</div></div>${selectHtml("core", k, policy[k] || "ask")}</div>`).join("")}
       ${pluginRows}
     </div>
   `;
@@ -1064,6 +1213,109 @@ function bindEvents() {
   });
 
   document.getElementById("btn-refresh-approvals").addEventListener("click", refreshAll);
+
+  const notifyBtn = document.getElementById("btn-desktop-notify");
+  if (notifyBtn) {
+    notifyBtn.addEventListener("click", async () => {
+      const bridge = api();
+      const next = !state.desktopNotify;
+      if (bridge && bridge.set_desktop_notify) {
+        const res = await bridge.set_desktop_notify(next);
+        if (res && res.ok) {
+          state.desktopNotify = !!res.enabled;
+        }
+      } else {
+        state.desktopNotify = next;
+      }
+      renderNotifyButton();
+      toast(state.desktopNotify ? (state.lang === "en" ? "Desktop notifications enabled" : "已开启待审批桌面通知") : (state.lang === "en" ? "Desktop notifications disabled" : "已关闭待审批桌面通知"));
+    });
+  }
+
+  const aiCard = document.getElementById("ai-review-card");
+  const toggleAiCard = () => {
+    if (!aiCard) return;
+    aiCard.classList.toggle("hidden");
+    if (!aiCard.classList.contains("hidden")) loadAiConfig();
+  };
+  document.getElementById("btn-ai-cfg-toggle")?.addEventListener("click", toggleAiCard);
+  document.getElementById("btn-ai-cfg-close")?.addEventListener("click", () => aiCard?.classList.add("hidden"));
+
+  document.getElementById("ai-provider")?.addEventListener("change", (e) => {
+    const v = e.target.value;
+    const urlEl = document.getElementById("ai-base-url");
+    const modelEl = document.getElementById("ai-model");
+    if (v === "ollama") {
+      if (urlEl) urlEl.value = "http://127.0.0.1:11434/v1";
+      if (modelEl && !modelEl.value.trim()) modelEl.value = "qwen2.5:7b";
+    } else if (v === "gemini") {
+      if (urlEl) urlEl.value = "https://generativelanguage.googleapis.com/v1beta";
+      if (modelEl && (!modelEl.value.trim() || modelEl.value.startsWith("gpt-"))) modelEl.value = "gemini-2.5-flash";
+    } else {
+      if (urlEl && (urlEl.value.includes("11434") || urlEl.value.includes("generativelanguage"))) {
+        urlEl.value = "https://api.openai.com/v1";
+      }
+      if (modelEl && !modelEl.value.trim()) modelEl.value = "gpt-4o-mini";
+    }
+  });
+
+  const readAiForm = () => ({
+    provider: document.getElementById("ai-provider")?.value || "openai",
+    baseUrl: document.getElementById("ai-base-url")?.value.trim() || "",
+    model: document.getElementById("ai-model")?.value.trim() || "",
+    apiKey: document.getElementById("ai-api-key")?.value.trim() || "",
+  });
+
+  document.getElementById("btn-ai-save")?.addEventListener("click", async () => {
+    const res = await dispatch("review.config.save", { config: readAiForm() });
+    if (!res.ok) return toast(res.error?.message || "保存 AI 模型配置失败", true);
+    state.aiConfig = res.data;
+    const keyEl = document.getElementById("ai-api-key");
+    if (keyEl) {
+      keyEl.value = "";
+      keyEl.placeholder = res.data.hasApiKey ? res.data.apiKeyMasked : "sk-...";
+    }
+    renderAiConfigStatus();
+    toast(state.lang === "en" ? "AI reviewer config saved" : "AI 审核模型配置已保存");
+  });
+
+  document.getElementById("btn-ai-test")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-ai-test");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = t("ai.testing");
+    }
+    try {
+      const res = await dispatch("review.config.test", { config: readAiForm() });
+      const data = res.ok ? res.data : null;
+      if (data && data.ok) {
+        toast(data.message || (state.lang === "en" ? "Connection OK" : "连接成功"));
+      } else {
+        toast((data && data.message) || res.error?.message || (state.lang === "en" ? "Connection failed" : "连接失败"), true);
+      }
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = t("ai.test");
+      }
+    }
+  });
+
+  document.body.addEventListener("change", (e) => {
+    const permSel = e.target.closest(".perm-select");
+    if (!permSel) return;
+    const scope = permSel.dataset.permScope;
+    const key = permSel.dataset.permKey;
+    const val = permSel.value;
+    savePolicyMutation((p) => {
+      if (scope === "plugin") {
+        p.plugins = p.plugins || {};
+        p.plugins[key] = val;
+      } else {
+        p[key] = val;
+      }
+    });
+  });
   document.getElementById("btn-hub-refresh").addEventListener("click", refreshHub);
   document.getElementById("btn-refresh-cp").addEventListener("click", refreshCheckpointsAndActivity);
   document.getElementById("btn-close-diff").addEventListener("click", () => {
@@ -1134,7 +1386,15 @@ function bindEvents() {
 
     const decBtn = e.target.closest("[data-decide-id]");
     if (decBtn) {
-      const res = await dispatch("approvals.decide", { id: decBtn.dataset.decideId, decision: decBtn.dataset.decision });
+      const aid = decBtn.dataset.decideId;
+      const decision = decBtn.dataset.decision;
+      if (decBtn.dataset.doubleConfirm === "1" && decision === "allow_once" && !state.armedApprovalIds.has(aid)) {
+        state.armedApprovalIds.add(aid);
+        renderApprovals();
+        return;
+      }
+      state.armedApprovalIds.delete(aid);
+      const res = await dispatch("approvals.decide", { id: aid, decision });
       toast(res.ok ? "已处理审批" : res.error?.message || "审批失败", !res.ok);
       return refreshAll();
     }
@@ -1155,25 +1415,14 @@ function bindEvents() {
       return renderProjects();
     }
 
-    const segBtn = e.target.closest(".seg button");
-    if (segBtn) {
-      const seg = segBtn.closest(".seg");
-      const scope = seg.dataset.permScope;
-      const key = seg.dataset.permKey;
-      const val = segBtn.dataset.val;
-      return savePolicyMutation((p) => {
-        if (scope === "plugin") {
-          p.plugins = p.plugins || {};
-          p.plugins[key] = val;
-        } else {
-          p[key] = val;
-        }
-      });
-    }
-
     if (e.target.id === "btn-preset-ask") {
       return savePolicyMutation((p) => {
         p.read = "allow"; p.write = "ask"; p.delete = "ask"; p.command = "ask"; p.push = "deny";
+      });
+    }
+    if (e.target.id === "btn-preset-ai") {
+      return savePolicyMutation((p) => {
+        p.read = "allow"; p.write = "ai_auto"; p.delete = "ai_assist"; p.command = "ai_auto"; p.push = "ai_assist";
       });
     }
     if (e.target.id === "btn-preset-allow") {

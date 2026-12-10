@@ -224,6 +224,7 @@ DEFAULT_DESKTOP_PREFS = {
     "origin": "",
     "tunnelToken": "",
     "port": None,
+    "desktopNotify": True,
 }
 
 
@@ -249,6 +250,7 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
         "origin": origin,
         "tunnelToken": tunnel_token,
         "port": port,
+        "desktopNotify": bool(src.get("desktopNotify", True)),
     }
 
 
@@ -799,6 +801,16 @@ class DesktopBridgeApi:
         ok = copy_to_clipboard(text)
         return {"ok": ok}
 
+    def get_desktop_notify(self) -> dict:
+        prefs = load_desktop_prefs(self.directory)
+        return {"ok": True, "enabled": bool(prefs.get("desktopNotify", True))}
+
+    def set_desktop_notify(self, enabled: bool) -> dict:
+        prefs = load_desktop_prefs(self.directory)
+        prefs["desktopNotify"] = bool(enabled)
+        saved = save_desktop_prefs(self.directory, prefs)
+        return {"ok": True, "enabled": bool(saved.get("desktopNotify", True))}
+
     def set_always_on_top(self, enabled: bool) -> dict:
         target = bool(enabled)
         if self._window is not None:
@@ -1294,9 +1306,28 @@ def run_desktop_companion(
         if window.events.loaded.is_set() and window.title != title:
             window.title = title
 
+    def notify_new_pending(new_ids: list[str]) -> None:
+        show_window(focus_approvals=True, force_top=True)
+        try:
+            prefs = load_desktop_prefs(directory)
+            if not prefs.get("desktopNotify", True):
+                return
+            icon = tray_holder.get("icon")
+            if icon is None or not getattr(icon, "visible", False):
+                return
+            count = len(new_ids)
+            title = "Gemini Bridge Plus"
+            if lang == "zh-CN":
+                body = f"收到 {count} 条待审批操作，请在控制台确认。"
+            else:
+                body = f"{count} pending approval{'s' if count != 1 else ''} waiting for confirmation."
+            icon.notify(body, title)
+        except Exception:
+            pass
+
     watcher = ApprovalWatcher(
         directory,
-        on_new_pending=lambda _ids: show_window(focus_approvals=True, force_top=True),
+        on_new_pending=notify_new_pending,
         on_all_cleared=clear_temp_top,
         on_wakeup=lambda: show_window(focus_approvals=False, force_top=False),
         on_tick=refresh_language,

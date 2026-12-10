@@ -198,7 +198,7 @@ class Permissions:
                 return project_mode, None
             return "deny", t("permission.session_readonly", lang=lang)
         if session_mode == "ask":
-            if not is_read_only and project_mode == "allow":
+            if not is_read_only and project_mode in ("allow", "ai_auto"):
                 return "ask", None
             return project_mode, None
         return project_mode, None
@@ -302,79 +302,126 @@ class Permissions:
                 self.store.event(db, None, cid, scope.project, name, "denied", summary)
         if mode == "deny":
             raise PermissionError(session_deny_reason or t("permission.project_action_denied", lang=lang))
-        if mode == "ask":
+        if mode in ("ask", "ai_assist", "ai_auto"):
             if len(json.dumps(a)) > 4 * 1024 * 1024:
                 raise ValueError(t("permission.approval_too_large", lang=lang))
             allow_hints = policy.get("read") == "allow"
             signature, diff = await asyncio.to_thread(
                 preview, name, a, scope, lang=lang, allow_hints=allow_hints
             )
-            with self.store.tx() as db:
-                if self.store.policy(db, cid, scope.project)[0] != revision:
-                    raise PermissionError(t("permission.policy_changed_retry", lang=lang))
-                if session:
-                    fresh_sess = self.store.get_chat_session(db, cid, session["token"])
-                    if not fresh_sess or fresh_sess["revision"] != session["revision"]:
-                        raise PermissionError(t("permission.session_changed_retry", lang=lang))
-                if interrupted := self.owner_interruption(db, cid, tool, scope, session):
-                    return interrupted
-                snap_payload = {"signature": signature, "permissions": scope.permissions}
-                if session:
-                    snap_payload["session"] = {"token": session["token"], "revision": session["revision"]}
-                    if name == "run_command":
-                        snap_payload["replyNotice"] = approval_notice(a["command"], lang=lang)
-                aid = self.store.enqueue(
-                    db,
-                    self.instance,
-                    cid,
-                    scope.project,
-                    name,
-                    scope.targets,
-                    scope.impact,
-                    diff,
-                    a,
-                    snap_payload,
-                    revision,
-                    project_asks=project_mode == "ask",
-                    display_impact=scope.localized_impact(lang=lang),
+            ai_review = None
+            auto_approved_by_ai = False
+            if mode in ("ai_assist", "ai_auto"):
+                from .gembridge_ext.ai_reviewer import review_action
+
+                ai_review = await asyncio.to_thread(
+                    review_action,
+                    self.store.directory,
+                    action=name,
+                    project=scope.project,
+                    targets=scope.targets,
+                    impact=scope.localized_impact(lang=lang),
+                    diff=diff or "",
+                    args=a,
                     lang=lang,
                 )
-                notes = self.store.claim_notes(db, cid, name, time.time(), session["token"] if session else None)
-            wait_seconds = resolve_approval_wait_seconds(self.approval_wait)
-            final_row = await self._wait_for_approval(cid, aid, wait_seconds)
-            if final_row and final_row["status"] not in _ACTIVE_APPROVAL_STATES:
-                lang = self.store.language()
-                extra_notes = self.store.claim_pending_notes(cid, name, session["token"] if session else None)
-                combined_notes = [*(notes or []), *(extra_notes or [])]
-                error_type = PermissionError
-                if final_row["result"]:
-                    with self.store.tx() as db:
-                        policy_match = self.store.policy(db, cid, final_row["project"])[0] == final_row["revision"]
-                    if policy_match:
-                        original = types.CallToolResult.model_validate_json(final_row["result"])
-                        return self.attach_notes(original, combined_notes)
-                    err_msg = t("permission.project_permissions_changed", lang=lang)
-                elif final_row["status"] == "denied":
-                    err_msg = t("permission.owner_denied", lang=lang)
-                elif final_row["status"] == "failed":
-                    err_msg = t("permission.execution_failed", lang=lang)
-                    error_type = RuntimeError
-                else:
-                    status = t(f"activity.status.{final_row['status']}", lang=lang)
-                    err_msg = t("permission.approval_closed", lang=lang, status=status)
-                if combined_notes:
-                    err_result = types.CallToolResult(
-                        isError=True, content=[types.TextContent(type="text", text=err_msg)]
+                if (
+                    mode == "ai_auto"
+                    and ai_review.get("ok")
+                    and ai_review.get("consistent")
+                    and ai_review.get("risk") == "low"
+                ):
+                    auto_approved_by_ai = True
+            if auto_approved_by_ai:
+                with self.store.tx() as db:
+                    if self.store.policy(db, cid, scope.project)[0] != revision:
+                        raise PermissionError(t("permission.policy_changed_retry", lang=lang))
+                    if session:
+                        fresh_sess = self.store.get_chat_session(db, cid, session["token"])
+                        if not fresh_sess or fresh_sess["revision"] != session["revision"]:
+                            raise PermissionError(t("permission.session_changed_retry", lang=lang))
+                    if interrupted := self.owner_interruption(db, cid, tool, scope, session):
+                        return interrupted
+                    ai_sum = (ai_review or {}).get("summary") or ""
+                    prefix = "[AI 自动放行]" if str(lang).lower().startswith("zh") else "[AI Auto-Approved]"
+                    self.store.event(
+                        db,
+                        None,
+                        cid,
+                        scope.project,
+                        name,
+                        "approved",
+                        f"{prefix} {ai_sum}".strip()[:400],
                     )
-                    return self.attach_notes(err_result, combined_notes)
-                raise error_type(err_msg)
-            receipt = {"id": aid, "status": "pending", "next": self._text("permission.approval_next")}
-            if notes:
-                receipt["_owner_messages"] = notes
-            return types.CallToolResult(
-                content=[types.TextContent(type="text", text=json.dumps(receipt, ensure_ascii=False))],
-                structuredContent=receipt,
-            )
+            else:
+                with self.store.tx() as db:
+                    if self.store.policy(db, cid, scope.project)[0] != revision:
+                        raise PermissionError(t("permission.policy_changed_retry", lang=lang))
+                    if session:
+                        fresh_sess = self.store.get_chat_session(db, cid, session["token"])
+                        if not fresh_sess or fresh_sess["revision"] != session["revision"]:
+                            raise PermissionError(t("permission.session_changed_retry", lang=lang))
+                    if interrupted := self.owner_interruption(db, cid, tool, scope, session):
+                        return interrupted
+                    snap_payload = {"signature": signature, "permissions": scope.permissions}
+                    if ai_review is not None:
+                        snap_payload["aiReview"] = ai_review
+                    if session:
+                        snap_payload["session"] = {"token": session["token"], "revision": session["revision"]}
+                        if name == "run_command":
+                            snap_payload["replyNotice"] = approval_notice(a["command"], lang=lang)
+                    aid = self.store.enqueue(
+                        db,
+                        self.instance,
+                        cid,
+                        scope.project,
+                        name,
+                        scope.targets,
+                        scope.impact,
+                        diff,
+                        a,
+                        snap_payload,
+                        revision,
+                        project_asks=project_mode in ("ask", "ai_assist", "ai_auto"),
+                        display_impact=scope.localized_impact(lang=lang),
+                        lang=lang,
+                    )
+                    notes = self.store.claim_notes(db, cid, name, time.time(), session["token"] if session else None)
+                wait_seconds = resolve_approval_wait_seconds(self.approval_wait)
+                final_row = await self._wait_for_approval(cid, aid, wait_seconds)
+                if final_row and final_row["status"] not in _ACTIVE_APPROVAL_STATES:
+                    lang = self.store.language()
+                    extra_notes = self.store.claim_pending_notes(cid, name, session["token"] if session else None)
+                    combined_notes = [*(notes or []), *(extra_notes or [])]
+                    error_type = PermissionError
+                    if final_row["result"]:
+                        with self.store.tx() as db:
+                            policy_match = self.store.policy(db, cid, final_row["project"])[0] == final_row["revision"]
+                        if policy_match:
+                            original = types.CallToolResult.model_validate_json(final_row["result"])
+                            return self.attach_notes(original, combined_notes)
+                        err_msg = t("permission.project_permissions_changed", lang=lang)
+                    elif final_row["status"] == "denied":
+                        err_msg = t("permission.owner_denied", lang=lang)
+                    elif final_row["status"] == "failed":
+                        err_msg = t("permission.execution_failed", lang=lang)
+                        error_type = RuntimeError
+                    else:
+                        status = t(f"activity.status.{final_row['status']}", lang=lang)
+                        err_msg = t("permission.approval_closed", lang=lang, status=status)
+                    if combined_notes:
+                        err_result = types.CallToolResult(
+                            isError=True, content=[types.TextContent(type="text", text=err_msg)]
+                        )
+                        return self.attach_notes(err_result, combined_notes)
+                    raise error_type(err_msg)
+                receipt = {"id": aid, "status": "pending", "next": self._text("permission.approval_next")}
+                if notes:
+                    receipt["_owner_messages"] = notes
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=json.dumps(receipt, ensure_ascii=False))],
+                    structuredContent=receipt,
+                )
         try:
             result = await self.execute(cid, name, a, scope, revision, session=session)
         except Exception as exc:

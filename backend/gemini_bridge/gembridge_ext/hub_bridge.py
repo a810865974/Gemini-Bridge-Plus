@@ -20,10 +20,12 @@ from mcp.types import ToolAnnotations
 
 from ..permission_scope import Scope
 from ..settings import read_json, state_dir
+from .ai_reviewer import get_public_review_config, save_review_config, test_review_connection
 from .checkpoints import CheckpointStore
 from .hud_support import assemble_context_markdown, list_project_tree
 from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
+from .task_progress import TaskProgressStore
 from .workspace_memory import WorkspaceMemoryStore
 
 HUB_PLUGIN_ID = "mcp_hub"
@@ -31,6 +33,7 @@ HUB_PLUGIN_KEY = "mcp_hub"
 HUB_ACTIONS = {"mcp_hub_search", "mcp_hub_call"}
 CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
 MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
+TASK_ACTIONS = {"ctl_todo", "ctl_report"}
 
 _HUB_CACHE: dict[str, McpHub] = {}
 
@@ -63,6 +66,7 @@ def register_extensions(ctx, state: Path) -> None:
     hub = get_hub(state)
     cp_store = CheckpointStore(state / "checkpoints")
     mem_store = WorkspaceMemoryStore(state / "workspace_memory")
+    task_store = TaskProgressStore(state)
     mcp = ctx.mcp
 
     def resolve_hub(resolver, cid, action, arguments):
@@ -91,6 +95,10 @@ def register_extensions(ctx, state: Path) -> None:
             return Scope(project_id, ("read",), [], "workspace_memory_read")
         sec = str(arguments.get("section") or "").strip()
         return Scope(project_id, ("write",), [sec], f"workspace_memory_update · {sec}")
+
+    def resolve_tasks(resolver, cid, action, arguments):
+        project_id, _, _ = resolver.projects.select(arguments.get("project"), None)
+        return Scope(project_id, (), [], action)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def mcp_hub_search(query: str = "", server: str = "", include_schema: bool = False) -> dict[str, Any]:
@@ -137,9 +145,25 @@ def register_extensions(ctx, state: Path) -> None:
         _, root, _ = ctx.projects.select(project, None)
         return mem_store.update(root, section, content, mode=mode)
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+    def ctl_todo(todos: list[dict[str, Any]], replace: bool = True, project: str | None = None) -> dict[str, Any]:
+        """Update the persistent task checklist shown in the Gemini Bridge Plus Sidecar HUD."""
+        return task_store.update_todos(todos, replace=replace)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+    def ctl_report(
+        message: str,
+        phase: str = "",
+        progress: int | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Report current execution progress or milestone to the Gemini Bridge Plus HUD and Overview."""
+        return task_store.report_progress(message, phase=phase, progress=progress, project=project or "")
+
     ctx.register_tools(HUB_ACTIONS, resolve_hub)
     ctx.register_tools(CHECKPOINT_ACTIONS, resolve_checkpoints)
     ctx.register_tools(MEMORY_ACTIONS, resolve_memory)
+    ctx.register_tools(TASK_ACTIONS, resolve_tasks)
     ctx.metadata.append({
         "id": HUB_PLUGIN_ID,
         "name": "本地 MCP 聚合 (MCP Hub)",
@@ -171,6 +195,11 @@ NATIVE_OPS = {
     "net.doctor",
     "hud.tree",
     "hud.assemble",
+    "review.config.get",
+    "review.config.save",
+    "review.config.test",
+    "tasks.get",
+    "tasks.clear",
 }
 
 _SECRET_PATH_RE = re.compile(r"(/mcp/)[^/\s?#]+")
@@ -464,6 +493,19 @@ def _status_with_presets(hub: McpHub) -> dict[str, Any]:
 
 def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[str, Any]:
     """Handle local control-plane operations for MCP Hub and Checkpoints."""
+    if op == "review.config.get":
+        return get_public_review_config(directory)
+    if op == "review.config.save":
+        cfg = request.get("config") if isinstance(request.get("config"), dict) else request
+        return save_review_config(directory, cfg)
+    if op == "review.config.test":
+        cfg = request.get("config") if isinstance(request.get("config"), dict) else None
+        return test_review_connection(directory, override=cfg)
+    if op == "tasks.get":
+        return TaskProgressStore(directory).get_state()
+    if op == "tasks.clear":
+        completed_only = bool(request.get("completedOnly", True))
+        return TaskProgressStore(directory).clear(completed_only=completed_only)
     if op == "checkpoints.list":
         limit = int(request.get("limit") or 30)
         return {"items": CheckpointStore(directory / "checkpoints").list_checkpoints(limit=limit)}

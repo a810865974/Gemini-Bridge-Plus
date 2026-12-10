@@ -86,11 +86,14 @@ class Scope:
         ]
         if "command" in self.permissions:
             command_mode = policy.get("command", "ask")
-            if (command_mode == "ask" and self.command_prefix is not None
+            if (command_mode in ("ask", "ai_assist", "ai_auto") and self.command_prefix is not None
                 and self.command_prefix in policy.get("commandAllowPrefixes", [])):
                 command_mode = "allow"
             modes[self.permissions.index("command")] = command_mode
-        return "deny" if "deny" in modes else "ask" if "ask" in modes else "allow"
+        for candidate in ("deny", "ask", "ai_assist", "ai_auto"):
+            if candidate in modes:
+                return candidate
+        return "allow"
 
 
 def file_stamp(path):

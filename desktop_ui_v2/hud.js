@@ -24,8 +24,16 @@
       "hud.followMinTitle": "开启磁吸后，主窗口最小化时自动最小化侧窗，恢复时自动跟随恢复",
       "hud.followMinOn": "已开启随主窗最小化",
       "hud.followMinOff": "已关闭随主窗最小化",
-      "hud.tabTree": "工作台文件树",
-      "hud.tabTm": "时光机 & Diff",
+      "hud.tabTree": "文件树",
+      "hud.tabTasks": "任务进度",
+      "hud.tabTm": "时光机",
+      "hud.tasksSubtitle": "任务清单与进度上报",
+      "hud.tasksClearDone": "清已完成",
+      "hud.noTasks": "暂无任务进度记录。当模型调用 ctl_todo 或 ctl_report 时会自动实时同步。",
+      "hud.tasksCleared": "已清理已完成任务",
+      "hud.tasksRefreshed": "任务进度已刷新",
+      "hud.tasksReports": "最近进度上报",
+      "hud.tasksProgress": "完成进度",
       "hud.filterPlaceholder": "筛选文件名或路径...",
       "hud.clear": "清空",
       "hud.refresh": "刷新",
@@ -89,8 +97,16 @@
       "hud.followMinTitle": "Minimize HUD automatically when Gemini minimizes, and restore together",
       "hud.followMinOn": "Minimize sync enabled",
       "hud.followMinOff": "Minimize sync disabled",
-      "hud.tabTree": "File Tree",
-      "hud.tabTm": "Time Machine & Diff",
+      "hud.tabTree": "Files",
+      "hud.tabTasks": "Tasks",
+      "hud.tabTm": "Snapshots",
+      "hud.tasksSubtitle": "Checklist & progress reports",
+      "hud.tasksClearDone": "Clear done",
+      "hud.noTasks": "No tasks yet. Updates appear automatically when the model calls ctl_todo or ctl_report.",
+      "hud.tasksCleared": "Cleared completed tasks",
+      "hud.tasksRefreshed": "Tasks refreshed",
+      "hud.tasksReports": "Recent Reports",
+      "hud.tasksProgress": "Progress",
       "hud.filterPlaceholder": "Filter file name or path...",
       "hud.clear": "Clear",
       "hud.refresh": "Refresh",
@@ -144,6 +160,7 @@
     expandedDirs: new Set(),
     filter: "",
     checkpoints: [],
+    tasks: null,
     dockEnabled: false,
     followMinimize: localStorage.getItem("gb_plus_hud_follow_min") === "1",
     wideMode: false,
@@ -178,6 +195,7 @@
     updateSelectionStats();
     renderApprovals(state.lastApprovals);
     renderTree();
+    renderTasks();
     renderTimeMachineList();
     syncDockStatus();
   }
@@ -276,9 +294,14 @@
     box.innerHTML = pending
       .map((a) => {
         const title = a.summary || a.action || a.tool || t("hud.pendingApproval");
+        const rev = a.aiReview || null;
+        const aiLine = rev
+          ? `<div class="hud-appr-ai"><span class="pill ${rev.risk === "low" ? "ok" : rev.risk === "medium" ? "warn" : "danger"}">AI ${esc(rev.risk || "")}</span><span>${esc(rev.summary || "")}</span></div>`
+          : "";
         return `
       <div class="hud-appr-item">
         <div class="hud-appr-title">⚠ ${esc(title)}</div>
+        ${aiLine}
         <div class="hud-appr-actions">
           <button type="button" class="btn btn-primary btn-xs" data-hud-decide="${esc(a.id)}" data-decision="allow_once">${esc(t("hud.allowOnce"))}</button>
           <button type="button" class="btn btn-danger-soft btn-xs" data-hud-decide="${esc(a.id)}" data-decision="deny">${esc(t("hud.deny"))}</button>
@@ -389,6 +412,78 @@
       if (!state.fileIndex.has(p)) state.selectedPaths.delete(p);
     }
     renderTree();
+  }
+
+  function renderTasks() {
+    const data = state.tasks || { todos: [], reports: [], stats: { total: 0, completed: 0, percent: 0 } };
+    const todos = data.todos || [];
+    const reports = data.reports || [];
+    const stats = data.stats || { total: 0, completed: 0, percent: 0 };
+
+    const badge = document.getElementById("hud-task-badge");
+    if (badge) {
+      badge.textContent = `${stats.completed}/${stats.total}`;
+      badge.classList.toggle("hidden", !stats.total);
+    }
+
+    const body = document.getElementById("hud-tasks-body");
+    if (!body) return;
+    if (!todos.length && !reports.length) {
+      body.innerHTML = `<div class="empty-state">${esc(t("hud.noTasks"))}</div>`;
+      return;
+    }
+
+    const iconMap = { completed: "✅", in_progress: "🔄", pending: "⬜" };
+    const parts = [];
+    if (todos.length) {
+      parts.push(`
+        <div class="hud-progress-card">
+          <div class="hud-progress-head">
+            <span>${esc(t("hud.tasksProgress"))}</span>
+            <span class="pill ok">${stats.completed}/${stats.total} · ${stats.percent}%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" style="width:${stats.percent}%"></div></div>
+        </div>
+      `);
+      parts.push(
+        `<div class="hud-todo-list">${todos
+          .map(
+            (item) => `
+          <div class="hud-todo-item status-${esc(item.status || "pending")}">
+            <span class="hud-todo-icon">${iconMap[item.status] || "⬜"}</span>
+            <span class="hud-todo-text">${esc(item.content || "")}</span>
+          </div>`
+          )
+          .join("")}</div>`
+      );
+    }
+    if (reports.length) {
+      parts.push(`<div class="small muted" style="font-weight:600;margin-top:2px;">${esc(t("hud.tasksReports"))}</div>`);
+      parts.push(
+        reports
+          .slice(0, 10)
+          .map(
+            (r) => `
+          <div class="hud-report-item">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              <strong>${esc(r.phase || r.project || "Update")}</strong>
+              <span class="muted" style="font-size:10.5px;">${esc(formatLocalTime(r.createdAt || ""))}</span>
+            </div>
+            <div>${esc(r.message || "")}</div>
+          </div>`
+          )
+          .join("")
+      );
+    }
+    body.innerHTML = parts.join("");
+  }
+
+  async function loadTasks() {
+    const res = await dispatch("tasks.get");
+    if (res.ok && res.data) {
+      state.tasks = res.data;
+      renderTasks();
+    }
   }
 
   function renderTimeMachineList() {
@@ -539,8 +634,22 @@
         const tab = btn.dataset.hudTab;
         document.querySelectorAll(".hud-tab").forEach((b) => b.classList.toggle("active", b === btn));
         document.querySelectorAll(".hud-pane").forEach((p) => p.classList.toggle("active", p.id === `hud-pane-${tab}`));
+        if (tab === "tasks") loadTasks();
         if (tab === "timemachine") loadTimeMachine();
       });
+    });
+
+    document.getElementById("btn-tasks-refresh")?.addEventListener("click", async () => {
+      await loadTasks();
+      toast(t("hud.tasksRefreshed"));
+    });
+    document.getElementById("btn-tasks-clear")?.addEventListener("click", async () => {
+      const res = await dispatch("tasks.clear", { completedOnly: true });
+      if (res.ok && res.data) {
+        state.tasks = res.data;
+        renderTasks();
+        toast(t("hud.tasksCleared"));
+      }
     });
 
     document.getElementById("hud-proj").addEventListener("change", (e) => {
@@ -724,9 +833,19 @@
   }
 
   async function pollLoop() {
-    const res = await dispatch("dashboard.get");
-    if (res.ok && res.data) {
+    const [res, appRes, taskRes] = await Promise.all([
+      dispatch("dashboard.get"),
+      dispatch("approvals.list"),
+      dispatch("tasks.get"),
+    ]);
+    if (appRes.ok && appRes.data) {
+      renderApprovals(appRes.data.items || []);
+    } else if (res.ok && res.data) {
       renderApprovals(res.data.approvals || []);
+    }
+    if (taskRes.ok && taskRes.data) {
+      state.tasks = taskRes.data;
+      renderTasks();
     }
     await syncDockStatus();
   }
@@ -747,6 +866,7 @@
     });
     await loadProjects();
     await loadTree();
+    await loadTasks();
     await loadTimeMachine();
     await syncDockStatus();
     setInterval(pollLoop, 3000);

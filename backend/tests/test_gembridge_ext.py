@@ -268,6 +268,94 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIn("1: def hello():", asm_res["data"]["markdown"])
             self.assertTrue(any(s["reason"] == "outside_project" for s in asm_res["data"]["skipped"]))
 
+    def test_five_state_permission_precedence(self):
+        from gemini_bridge.permission_scope import Scope
+
+        pol = {
+            "read": "allow",
+            "write": "ai_auto",
+            "delete": "ai_assist",
+            "command": "ai_auto",
+            "push": "ask",
+            "power": "deny",
+            "commandAllowPrefixes": ["git status"],
+        }
+        self.assertEqual(Scope("p", ("read",), [], "").mode(pol), "allow")
+        self.assertEqual(Scope("p", ("read", "write"), [], "").mode(pol), "ai_auto")
+        self.assertEqual(Scope("p", ("write", "delete"), [], "").mode(pol), "ai_assist")
+        self.assertEqual(Scope("p", ("delete", "push"), [], "").mode(pol), "ask")
+        self.assertEqual(Scope("p", ("push", "power"), [], "").mode(pol), "deny")
+        # commandAllowPrefixes still upgrades ai_auto command to allow
+        self.assertEqual(Scope("p", ("command",), [], "", command_prefix="git status").mode(pol), "allow")
+        self.assertEqual(Scope("p", ("command",), [], "", command_prefix="rm -rf").mode(pol), "ai_auto")
+
+    def test_ai_reviewer_config_and_failsafe(self):
+        from gemini_bridge.gembridge_ext.ai_reviewer import review_action
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            # Unconfigured fail-safe
+            res = review_action(state, action="write_file", project="demo", targets=["a.py"], impact="write")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["risk"], "high")
+            self.assertFalse(res["consistent"])
+
+            # Save config via native_host and verify secret masking + key preservation
+            saved = native_host.dispatch(
+                {
+                    "v": 1,
+                    "op": "review.config.save",
+                    "config": {
+                        "provider": "openai",
+                        "baseUrl": "https://api.example.com/v1",
+                        "model": "gpt-4o-mini",
+                        "apiKey": "sk-test-1234567890abcd",
+                    },
+                },
+                directory=state,
+            )
+            self.assertTrue(saved["ok"], saved)
+            self.assertTrue(saved["data"]["configured"])
+            self.assertTrue(saved["data"]["hasApiKey"])
+            self.assertEqual(saved["data"]["apiKeyMasked"], "sk-t...abcd")
+
+            # Re-saving without apiKey preserves existing key
+            saved2 = native_host.dispatch(
+                {
+                    "v": 1,
+                    "op": "review.config.save",
+                    "config": {"model": "gpt-4.1-mini", "apiKey": ""},
+                },
+                directory=state,
+            )
+            self.assertTrue(saved2["ok"], saved2)
+            self.assertEqual(saved2["data"]["model"], "gpt-4.1-mini")
+            self.assertTrue(saved2["data"]["hasApiKey"])
+
+    def test_task_progress_store_and_native_ops(self):
+        from gemini_bridge.gembridge_ext.task_progress import TaskProgressStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            store = TaskProgressStore(state)
+            st = store.update_todos([
+                {"id": "1", "content": "Implement backend", "status": "completed"},
+                {"id": "2", "content": "Wire HUD tab", "status": "in_progress"},
+                {"id": "3", "content": "Run tests", "status": "pending"},
+            ])
+            self.assertEqual(st["stats"]["total"], 3)
+            self.assertEqual(st["stats"]["completed"], 1)
+            self.assertEqual(st["stats"]["percent"], 33)
+
+            store.report_progress("Backend patched", phase="Build", progress=50, project="demo")
+            fetched = native_host.dispatch({"v": 1, "op": "tasks.get"}, directory=state)
+            self.assertTrue(fetched["ok"], fetched)
+            self.assertEqual(fetched["data"]["latestReport"]["message"], "Backend patched")
+
+            cleared = native_host.dispatch({"v": 1, "op": "tasks.clear", "completedOnly": True}, directory=state)
+            self.assertTrue(cleared["ok"], cleared)
+            self.assertEqual(cleared["data"]["stats"]["total"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

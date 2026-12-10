@@ -156,6 +156,7 @@
               <span class="pill" id="ov-active-count">0 项运行中</span>
             </div>
             <div id="ov-active-list" class="stack"></div>
+            <div id="ov-task-progress" class="ov-progress-box hidden"></div>
             <div class="divider"></div>
             <div class="mini-stats" id="ov-stats"></div>
           </div>
@@ -169,8 +170,50 @@
             <h1 data-i18n="approvals.title">审批队列</h1>
             <p class="muted" data-i18n="approvals.sub">高危写入、删除与本地命令执行前在此逐条确认</p>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-approvals" data-i18n="common.refresh">刷新</button>
+          <div class="head-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-desktop-notify" data-i18n="approvals.notifyOn">🔔 桌面通知：开</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ai-cfg-toggle" data-i18n="approvals.aiCfgBtn">⚙ AI 模型配置</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-approvals" data-i18n="common.refresh">刷新</button>
+          </div>
         </header>
+
+        <div class="card hidden" id="ai-review-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="ai.title">AI 安全审核模型配置（BYOK）</h2>
+              <div class="small muted" data-i18n="ai.sub">仅在权限设为「AI 自动放行」或「AI 辅助审批」时生效；未配置或超时自动回退人工审批</div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-ai-cfg-close" data-i18n="common.collapse">收起</button>
+          </div>
+          <div class="ai-cfg-grid">
+            <label class="field">
+              <span data-i18n="ai.provider">接口类型</span>
+              <select class="input" id="ai-provider">
+                <option value="openai" data-i18n="ai.providerOpenai">OpenAI 兼容接口（OpenAI / DeepSeek / OpenRouter 等）</option>
+                <option value="gemini" data-i18n="ai.providerGemini">Google Gemini API</option>
+                <option value="ollama" data-i18n="ai.providerOllama">本地 Ollama（免 Key）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-i18n="ai.model">审核模型（推荐轻量快模型）</span>
+              <input type="text" class="input" id="ai-model" placeholder="gpt-4o-mini / gemini-2.5-flash / qwen2.5:7b" />
+            </label>
+            <label class="field">
+              <span data-i18n="ai.baseUrl">API Base URL</span>
+              <input type="text" class="input" id="ai-base-url" placeholder="https://api.openai.com/v1" />
+            </label>
+            <label class="field">
+              <span data-i18n="ai.apiKey">API Key（本地加密留存，留空保持不变）</span>
+              <input type="password" class="input" id="ai-api-key" placeholder="sk-..." />
+            </label>
+          </div>
+          <div class="card-foot">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-ai-save" data-i18n="ai.save">保存配置</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ai-test" data-i18n="ai.test">测试连接</button>
+            <span class="small muted" id="ai-cfg-status"></span>
+          </div>
+        </div>
+
         <div id="approvals-list" class="stack"></div>
       </section>
 
@@ -179,7 +222,7 @@
         <header class="view-head">
           <div>
             <h1 data-i18n="projects.title">项目与权限</h1>
-            <p class="muted" data-i18n="projects.sub">登记允许 Gemini 访问的本机目录，并按项目配置三态权限</p>
+            <p class="muted" data-i18n="projects.sub">登记允许 Gemini 访问的本机目录，并按项目配置五态权限</p>
           </div>
           <div class="head-actions">
             <button type="button" class="btn btn-primary btn-sm" id="btn-pick-folder" data-i18n="projects.add">+ 添加工作区目录</button>

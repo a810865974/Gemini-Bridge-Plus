@@ -13,7 +13,7 @@ from .command_policy import command_allow_options, command_prefix, valid_prefixe
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .note_routing import NoteRouting, Problem, stamp
 
-MODES = {"allow", "ask", "deny"}
+MODES = {"allow", "ai_auto", "ai_assist", "ask", "deny"}
 SESSION_MODES = {"inherit", "readonly", "ask", "disabled"}
 KEYS = {"read", "write", "delete", "push", "power"}
 TTL = 600
@@ -434,6 +434,13 @@ class Store(NoteRouting):
             item.update(command=command, cwd=item["targets"][0], risk="normal" if command_prefix(command) else "high")
             if row["reply_notice"]:
                 item["impact"] += " · " + row["reply_notice"]
+        if "ai_review" in row.keys() and row["ai_review"]:
+            try:
+                parsed_review = json.loads(row["ai_review"])
+                if isinstance(parsed_review, dict):
+                    item["aiReview"] = parsed_review
+            except ValueError:
+                pass
         return item
 
     def decide(self, aid, decision, cid=None, *, instance=None):
@@ -449,7 +456,8 @@ class Store(NoteRouting):
         with self.tx() as db:
             self.expire(db)
             query = """SELECT a.*,json_extract(a.snapshot,'$.replyNotice') AS reply_notice,
-                              json_extract(a.snapshot,'$.displayImpact') AS display_impact,c.label
+                              json_extract(a.snapshot,'$.displayImpact') AS display_impact,
+                              json_extract(a.snapshot,'$.aiReview') AS ai_review,c.label
                        FROM approvals a JOIN connections c ON c.id=a.cid WHERE a.id=?"""
             row = db.execute(query, (aid,)).fetchone()
             if not row or (cid is not None and row["cid"] != cid) or (
@@ -500,7 +508,7 @@ class Store(NoteRouting):
                 **dict.fromkeys(KEYS, "deny"), "connectionId": cid, "tasks": {},
                 "plugins": {}, "command": "ask", "commandAllowPrefixes": [], **policy,
             }
-            if policy["command"] != "ask":
+            if policy["command"] not in ("ask", "ai_assist", "ai_auto"):
                 raise Problem("revision_conflict", self._text("approval.command_permission_changed"))
             if decision == "allow_similar":
                 prefix = command_prefix(command)
@@ -527,7 +535,7 @@ class Store(NoteRouting):
                 mode = modes.get(key)
                 if mode == "allow":
                     continue
-                if mode != "ask":
+                if mode not in ("ask", "ai_assist", "ai_auto"):
                     raise Problem("revision_conflict", self._text("approval.required_permissions_changed"))
                 modes[key] = "allow"
                 changed.append(permission)
@@ -687,6 +695,7 @@ class Store(NoteRouting):
                        json_extract(snapshot,'$.replyNotice') AS reply_notice,
                        json_extract(snapshot,'$.displayImpact') AS display_impact,
                        json_extract(snapshot,'$.allowOptions') AS allow_options,
+                       json_extract(snapshot,'$.aiReview') AS ai_review,
                        CASE WHEN action='run_command' THEN args END AS args FROM approvals
                 ORDER BY (status IN ('pending','approved','running')) DESC,created DESC LIMIT 80)
                 SELECT r.*,c.label FROM recent r JOIN connections c ON c.id=r.cid
