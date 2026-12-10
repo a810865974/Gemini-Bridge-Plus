@@ -764,6 +764,16 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(rd["exists"])
             self.assertIn("验证解包修复", rd["markdown"])
 
+    def test_gemini_browser_title_filter(self) -> None:
+        from gemini_bridge.gembridge_ext.hud_support import _is_gemini_browser_title
+
+        self.assertTrue(_is_gemini_browser_title("gemini"))
+        self.assertTrue(_is_gemini_browser_title("google gemini"))
+        self.assertTrue(_is_gemini_browser_title("gemini - chat"))
+        self.assertTrue(_is_gemini_browser_title("my task - google gemini"))
+        self.assertFalse(_is_gemini_browser_title("dicseek/gemlatch: turn gemini web into a desktop app"))
+        self.assertFalse(_is_gemini_browser_title(""))
+
 
 if __name__ == "__main__":
     unittest.main()

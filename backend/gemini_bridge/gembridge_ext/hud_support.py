@@ -398,6 +398,22 @@ def get_monitor_work_area(hwnd: int) -> tuple[int, int, int, int]:
     return (0, 0, w or 1920, (h or 1080) - 40)
 
 
+def _is_gemini_browser_title(title_low: str) -> bool:
+    """Match actual Gemini web app tab titles; ignore unrelated pages mentioning Gemini."""
+    if not title_low:
+        return False
+    return (
+        title_low == "gemini"
+        or title_low == "google gemini"
+        or title_low.startswith("gemini - ")
+        or title_low.startswith("gemini · ")
+        or title_low.startswith("google gemini - ")
+        or title_low.endswith(" - gemini")
+        or title_low.endswith(" · gemini")
+        or title_low.endswith(" - google gemini")
+    )
+
+
 def find_gemini_target_hwnd(exclude_hwnds: set[int] | None = None) -> dict[str, Any] | None:
     """Locate the official Gemini desktop client or a browser window running Gemini."""
     if not _win32_ready():
@@ -435,7 +451,7 @@ def find_gemini_target_hwnd(exclude_hwnds: set[int] | None = None) -> dict[str, 
         priority = 99
         if proc_low == "gemini.exe" or ("gemini" in proc_low and "bridge" not in proc_low):
             priority = 0
-        elif proc_low in _BROWSER_EXES and "gemini" in title_low:
+        elif proc_low in _BROWSER_EXES and _is_gemini_browser_title(title_low):
             priority = 1
         else:
             return True
@@ -456,6 +472,7 @@ def find_gemini_target_hwnd(exclude_hwnds: set[int] | None = None) -> dict[str, 
                 "process": proc or "unknown",
                 "rect": rect,
                 "minimized": is_minimized,
+                "priority": priority,
             },
         ))
         return True
@@ -1142,6 +1159,11 @@ class Win32DockFollower:
                 self._minimized_by_target_ts = time.perf_counter()
                 user32.ShowWindow(wintypes.HWND(hud_hwnd), 7)  # SW_SHOWMINNOACTIVE
             return True
+        if user32.IsIconic(wintypes.HWND(hud_hwnd)):
+            self._minimized_by_target = False
+            user32.ShowWindow(wintypes.HWND(hud_hwnd), 4)  # SW_SHOWNOACTIVATE
+            user32.ShowWindow(wintypes.HWND(hud_hwnd), 9)  # SW_RESTORE
+            self._last_hud_outer = None
         ok = self._align_to_target_hwnd(th, force=True)
         if ok:
             self._place_hud_above_target(hud_hwnd, th)
@@ -1191,10 +1213,12 @@ class Win32DockFollower:
         )
 
         hooks: list[int] = []
+        fg_hook: int = 0
         hooked_pid = 0
         target_hwnd = 0
+        target_priority = 99
 
-        def _unhook_all() -> None:
+        def _unhook_pid() -> None:
             nonlocal hooks, hooked_pid
             for h in hooks:
                 if h:
@@ -1204,6 +1228,26 @@ class Win32DockFollower:
                         pass
             hooks = []
             hooked_pid = 0
+
+        def _unhook_all() -> None:
+            nonlocal fg_hook
+            _unhook_pid()
+            if fg_hook:
+                try:
+                    user32.UnhookWinEvent(wintypes.HANDLE(fg_hook))
+                except Exception:
+                    pass
+                fg_hook = 0
+
+        def _restore_hud_for_dock(hud_hwnd: int) -> None:
+            if not hud_hwnd or not user32.IsWindow(wintypes.HWND(hud_hwnd)):
+                return
+            self._minimized_by_target = False
+            if user32.IsIconic(wintypes.HWND(hud_hwnd)):
+                user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_SHOWNOACTIVATE)
+                user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_RESTORE)
+            elif not user32.IsWindowVisible(wintypes.HWND(hud_hwnd)):
+                user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_SHOWNOACTIVATE)
 
         def _on_event(_hook, event, hwnd, id_object, id_child, _ev_tid, _ev_time):
             if not self._enabled.is_set() or self._stop.is_set():
@@ -1264,40 +1308,65 @@ class Win32DockFollower:
                     if hud_hwnd:
                         self._place_hud_above_target(hud_hwnd, target_hwnd)
                     self._align_to_target_hwnd(target_hwnd, force=True)
-                elif (
-                    not target_hwnd
-                    or not user32.IsWindow(wintypes.HWND(target_hwnd))
-                    or not user32.IsWindowVisible(wintypes.HWND(target_hwnd))
-                ):
+                else:
                     _ensure_hooks()
 
         cb_ref = WinEventProcType(_on_event)
 
+        def _ensure_fg_hook() -> None:
+            nonlocal fg_hook
+            if fg_hook:
+                return
+            flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+            fg_hook = int(
+                user32.SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, cb_ref, 0, 0, flags
+                )
+                or 0
+            )
+
         def _ensure_hooks() -> None:
-            nonlocal target_hwnd, hooked_pid, hooks
+            nonlocal target_hwnd, target_priority, hooked_pid, hooks
             if self._gen != gen or not self._enabled.is_set():
                 return
-            if (
-                target_hwnd
-                and user32.IsWindow(wintypes.HWND(target_hwnd))
-                and user32.IsWindowVisible(wintypes.HWND(target_hwnd))
-            ):
-                return
+            _ensure_fg_hook()
+
+            prev_hwnd = target_hwnd
             hud_hwnd = self._get_hud_hwnd()
             excludes = set(self._get_exclude_hwnds()) | ({hud_hwnd} if hud_hwnd else set())
             found = find_gemini_target_hwnd(excludes)
             with self._lock:
                 self._last_target = found
+
             if not found:
-                target_hwnd = 0
-                _unhook_all()
+                # Host window closed: leave Sidecar HUD untouched (user can drag/minimize freely).
+                if target_hwnd:
+                    target_hwnd = 0
+                    target_priority = 99
+                    self._minimized_by_target = False
+                    _unhook_pid()
                 return
+
             new_hwnd = int(found["hwnd"])
+            new_prio = int(found.get("priority", 99))
             pid = int(found.get("pid") or 0)
-            hwnd_changed = new_hwnd != target_hwnd
+
+            # Fast path: same valid visible target already hooked (unless a higher-priority Gemini.exe appeared).
+            if (
+                prev_hwnd
+                and new_hwnd == prev_hwnd
+                and pid == hooked_pid
+                and hooks
+                and user32.IsWindow(wintypes.HWND(prev_hwnd))
+                and user32.IsWindowVisible(wintypes.HWND(prev_hwnd))
+            ):
+                return
+
+            hwnd_changed = new_hwnd != prev_hwnd
             target_hwnd = new_hwnd
+            target_priority = new_prio
             if pid != hooked_pid or not hooks:
-                _unhook_all()
+                _unhook_pid()
                 flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
                 h1 = user32.SetWinEventHook(
                     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, 0, cb_ref, pid, 0, flags
@@ -1305,22 +1374,24 @@ class Win32DockFollower:
                 h2 = user32.SetWinEventHook(
                     EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MINIMIZEEND, 0, cb_ref, pid, 0, flags
                 )
-                h3 = user32.SetWinEventHook(
-                    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0, cb_ref, 0, 0, flags
-                )
-                hooks = [int(h) for h in (h1, h2, h3) if h]
+                hooks = [int(h) for h in (h1, h2) if h]
                 hooked_pid = pid
+
             if hwnd_changed:
                 self._last_hud_outer = None
-            if found.get("minimized") or user32.IsIconic(wintypes.HWND(target_hwnd)):
-                if self._follow_minimize.is_set() and hud_hwnd and not user32.IsIconic(wintypes.HWND(hud_hwnd)):
-                    self._minimized_by_target = True
-                    self._minimized_by_target_ts = time.perf_counter()
-                    user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_SHOWMINNOACTIVE)
-            else:
+
+            if not (found.get("minimized") or user32.IsIconic(wintypes.HWND(target_hwnd))):
+                # Host window appeared/reopened: restore HUD even if minimized/moved while detached, and snap directly.
+                if hwnd_changed and hud_hwnd:
+                    _restore_hud_for_dock(hud_hwnd)
                 self._align_to_target_hwnd(target_hwnd, force=True)
                 if hud_hwnd:
                     self._place_hud_above_target(hud_hwnd, target_hwnd)
+            elif prev_hwnd == target_hwnd and self._follow_minimize.is_set():
+                if hud_hwnd and not user32.IsIconic(wintypes.HWND(hud_hwnd)):
+                    self._minimized_by_target = True
+                    self._minimized_by_target_ts = time.perf_counter()
+                    user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_SHOWMINNOACTIVE)
 
         timer_id = user32.SetTimer(None, 0, 1500, None)
         _ensure_hooks()
