@@ -256,6 +256,136 @@ class CheckpointStore:
             "errors": errors,
         }
 
+    def diff_checkpoints_batch(self, cp_ids: list[str], *, max_chars_per_file: int = 24_000) -> dict[str, Any]:
+        """Compute per-file diffs from the earliest pre-task snapshot to current disk."""
+        records: list[dict[str, Any]] = []
+        for cid in cp_ids:
+            try:
+                records.append(self._load(cid))
+            except Exception:
+                continue
+        records.sort(key=lambda r: str(r.get("createdAt") or ""))
+        earliest_by_path: dict[str, dict[str, Any]] = {}
+        for rec in records:
+            for f in rec.get("files", []):
+                p = str(f.get("path") or "")
+                if p and p not in earliest_by_path:
+                    earliest_by_path[p] = f
+
+        diffs: list[dict[str, Any]] = []
+        for path_str, f in earliest_by_path.items():
+            p = Path(path_str)
+            existed_before = bool(f.get("existed", True))
+            exists_now = p.is_file()
+            before_bytes = base64.b64decode(f["content_b64"]) if existed_before and f.get("content_b64") else b""
+            after_bytes = p.read_bytes() if exists_now else b""
+            before_text = before_bytes.decode("utf-8", "replace").splitlines(keepends=True)
+            after_text = after_bytes.decode("utf-8", "replace").splitlines(keepends=True)
+            diff_lines = list(difflib.unified_diff(
+                before_text,
+                after_text,
+                fromfile=f"before/{p.name}",
+                tofile=f"current/{p.name}",
+                n=3,
+            ))
+            if not diff_lines:
+                continue
+            status = "added" if (not existed_before and exists_now) else "deleted" if (existed_before and not exists_now) else "modified"
+            diff_str = "".join(diff_lines)
+            diffs.append({
+                "path": path_str,
+                "name": p.name,
+                "status": status,
+                "diff": diff_str[:max_chars_per_file],
+                "truncated": len(diff_str) > max_chars_per_file,
+            })
+        return {"checkpointIds": [r["id"] for r in records], "diffs": diffs, "changed": bool(diffs)}
+
+    def restore_checkpoints_batch(self, cp_ids: list[str], *, force: bool = False) -> dict[str, Any]:
+        """Atomically restore all files across a task's checkpoints to their pre-task state."""
+        records: list[dict[str, Any]] = []
+        for cid in cp_ids:
+            try:
+                records.append(self._load(cid))
+            except Exception:
+                continue
+        if not records:
+            return {"ok": False, "error": "No valid checkpoints found for this task."}
+        records.sort(key=lambda r: str(r.get("createdAt") or ""))
+
+        earliest_by_path: dict[str, dict[str, Any]] = {}
+        latest_by_path: dict[str, dict[str, Any]] = {}
+        for rec in records:
+            for f in rec.get("files", []):
+                p = str(f.get("path") or "")
+                if not p:
+                    continue
+                if p not in earliest_by_path:
+                    earliest_by_path[p] = f
+                latest_by_path[p] = f
+
+        if not force:
+            conflicts: list[dict[str, str]] = []
+            for path_str, latest_f in latest_by_path.items():
+                if "after_sha256" not in latest_f:
+                    continue
+                expected_after = latest_f.get("after_sha256")
+                p = Path(path_str)
+                cur_hash = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+                if cur_hash != expected_after:
+                    conflicts.append({"path": path_str})
+            if conflicts:
+                return {
+                    "ok": False,
+                    "conflict": True,
+                    "conflicts": conflicts,
+                    "conflicted_files": [c["path"] for c in conflicts],
+                    "restored": [],
+                    "removed": [],
+                    "restored_count": 0,
+                    "errors": [],
+                    "message": "检测到部分文件在任务后被外部修改；如需强制回滚请确认覆盖（回滚前会自动生成防悔快照）。",
+                }
+
+        all_paths = list(earliest_by_path.keys())
+        project = str(records[-1].get("project") or "")
+        is_undo_only = all(r.get("action") == "pre-restore" for r in records)
+        undo_cp_id: str | None = None
+        if not is_undo_only and all_paths:
+            try:
+                undo_cp_id = self.capture(all_paths, action="pre-restore", project=project)
+            except Exception:
+                undo_cp_id = None
+
+        restored: list[str] = []
+        removed: list[str] = []
+        errors: list[dict[str, str]] = []
+        with _LOCK:
+            for path_str, f in earliest_by_path.items():
+                p = Path(path_str)
+                try:
+                    if f.get("existed"):
+                        data = base64.b64decode(f["content_b64"]) if f.get("content_b64") else b""
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = p.parent / f".{p.name}.gb_restore_{uuid.uuid4().hex[:6]}.tmp"
+                        tmp.write_bytes(data)
+                        os.replace(tmp, p)
+                        restored.append(path_str)
+                    else:
+                        if p.is_file():
+                            p.unlink()
+                            removed.append(path_str)
+                except OSError as exc:
+                    errors.append({"path": path_str, "error": str(exc)})
+        return {
+            "ok": not errors,
+            "undo_checkpoint_id": undo_cp_id,
+            "restored": restored,
+            "removed": removed,
+            "restored_count": len(restored) + len(removed),
+            "errors": errors,
+        }
+
 
 def record_before_edit(
     paths: Iterable[Path | str],

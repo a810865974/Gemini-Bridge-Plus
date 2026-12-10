@@ -1,17 +1,13 @@
-"""BYOK AI Safety Reviewer for Gemini Bridge Plus (MIT, clean-room).
+"""Hybrid Local-Rule + Optional BYOK AI Safety Reviewer (MIT, clean-room).
 
-Supports OpenAI-compatible chat/completions endpoints (OpenAI, DeepSeek, Groq,
-SiliconFlow, OpenRouter, local Ollama/LM Studio) as well as native Google
-Generative Language API endpoints.
-
-Fail-safe guarantee: any misconfiguration, timeout, network error, or malformed
-model response returns ``ok=False`` and ``risk="high"`` so ``ai_auto`` never
-auto-approves an unverified action.
+Works out-of-the-box with ZERO API Key using a deterministic local rule engine.
+When the user optionally configures a BYOK LLM (OpenAI-compatible, Google Gemini,
+or local Ollama), semantic LLM review is layered on top of local rules while
+never allowing an LLM to downgrade a critical local-rule block.
 """
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 import urllib.error
@@ -25,6 +21,7 @@ from ..settings import read_json, write_json
 CONFIG_FILENAME = "ai_review.json"
 VALID_PROVIDERS = {"openai", "gemini", "ollama"}
 VALID_RISKS = {"low", "medium", "high", "critical"}
+RISK_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "provider": "openai",
@@ -32,6 +29,86 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "apiKey": "",
     "model": "gpt-4o-mini",
     "timeoutSeconds": 12.0,
+}
+
+_CRITICAL_CMD_RE = re.compile(
+    r"(?i)(?:"
+    r"\brm\s+-[^\s]*r[^\s]*f|\brm\s+-[^\s]*f[^\s]*r"
+    r"|\bdel\s+/(?:s|f|q).*/(?:s|f|q)|\brmdir\s+/s\b"
+    r"|remove-item\b[^\n]*-recurse[^\n]*-force"
+    r"|\bformat\s+[a-z]:|\bmkfs\b|\bdd\s+if="
+    r"|\breg\s+delete\b|\bshutdown\b|\brestart-computer\b"
+    r"|(?:curl|wget|irm|invoke-webrequest)\b[^\n]*\|\s*(?:sh|bash|pwsh|powershell|iex)\b"
+    r"|\b(?:iex|invoke-expression)\b"
+    r"|\bgit\s+reset\s+--hard\b|\bgit\s+push\s+(?:--force|-f)\b|\bgit\s+clean\s+-[^\s]*f[^\s]*d"
+    r"|\bchmod\s+777\b"
+    r")"
+)
+
+_SAFE_CMD_PREFIXES = (
+    "git status",
+    "git diff",
+    "git log",
+    "git branch",
+    "git show",
+    "pytest",
+    "python -m unittest",
+    "python -m pytest",
+    "node --check",
+    "npm test",
+    "npm run test",
+    "npm run lint",
+    "npm run build",
+    "pnpm test",
+    "pnpm lint",
+    "pnpm build",
+    "tsc --noemit",
+    "ruff check",
+    "cargo test",
+    "cargo check",
+    "go test",
+    "ls",
+    "dir",
+    "pwd",
+)
+
+_SHELL_CHAIN_RE = re.compile(r"[|;&`><]|\$\(")
+
+_SENSITIVE_PATH_RE = re.compile(
+    r"(?i)(?:^|[\\/])(?:"
+    r"\.env(?:\.[^\\/]+)?$"
+    r"|id_rsa(?:\.pub)?$|id_ed25519(?:\.pub)?$"
+    r"|\.ssh[\\/]"
+    r"|\.git[\\/](?:hooks|config)"
+    r"|credentials\.json$|secrets?\.(?:json|ya?ml|toml|txt)$"
+    r"|\.npmrc$|\.pypirc$"
+    r")|^[a-z]:\\windows\\|^/etc/"
+)
+
+_CONFIG_PATH_RE = re.compile(
+    r"(?i)(?:^|[\\/])(?:package(?:-lock)?\.json|pyproject\.toml|requirements[^\\/]*\.txt|cargo\.toml|dockerfile|docker-compose\.ya?ml|[^\\/]+\.(?:ya?ml|toml|ps1|bat|cmd|sh))$"
+)
+
+_READ_ONLY_ACTIONS = {
+    "file_access_scope",
+    "list_directory",
+    "read_file",
+    "read_lines",
+    "read_project_files",
+    "read_image",
+    "search_files",
+    "git_read",
+    "checkpoints_list",
+    "workspace_memory_read",
+    "mcp_hub_search",
+}
+
+_HIGH_RISK_ACTIONS = {
+    "delete_file",
+    "git_push",
+    "shutdown_pc",
+    "suspend_pc",
+    "checkpoints_restore",
 }
 
 
@@ -127,8 +204,146 @@ def get_public_review_config(directory: Path) -> dict[str, Any]:
         "hasApiKey": bool(cfg["apiKey"]),
         "apiKeyMasked": _mask_secret(cfg["apiKey"]),
         "configured": ready,
+        "engineMode": "llm+rules" if ready else "local-rules",
         "configHint": reason,
     }
+
+
+def rule_review_action(
+    *,
+    action: str,
+    project: str,
+    targets: list[str] | None = None,
+    impact: str = "",
+    diff: str = "",
+    args: dict[str, Any] | None = None,
+    lang: str = "zh-CN",
+) -> dict[str, Any]:
+    """Deterministic zero-key local safety rules. Always returns ok=True."""
+    is_zh = str(lang or "zh-CN").lower().startswith("zh")
+    target_list = [str(x) for x in (targets or []) if x]
+    diff_lines = len((diff or "").splitlines())
+    cmd = str((args or {}).get("command") or "").strip()
+
+    def _pack(risk: str, zh_sum: str, en_sum: str, zh_reason: str, en_reason: str) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "risk": risk,
+            "consistent": risk != "critical",
+            "summary": zh_sum if is_zh else en_sum,
+            "reason": zh_reason if is_zh else en_reason,
+            "model": "本地规则引擎" if is_zh else "Local Rules",
+            "source": "rules",
+            "latencyMs": 1,
+            "requireDoubleConfirm": risk in ("high", "critical"),
+        }
+
+    # 1. Read-only actions
+    if action in _READ_ONLY_ACTIONS:
+        return _pack(
+            "low",
+            "只读操作，无本地改动风险",
+            "Read-only action with no local mutations",
+            f"工具 {action} 仅读取项目信息。",
+            f"Tool {action} only inspects workspace data.",
+        )
+
+    # 2. Sensitive path check
+    sensitive_hits = [p for p in target_list if _SENSITIVE_PATH_RE.search(p)]
+    if sensitive_hits:
+        sample = sensitive_hits[0]
+        return _pack(
+            "critical",
+            "涉及敏感凭据或系统配置路径",
+            "Targets sensitive credential or system path",
+            f"目标路径命中敏感规则：{sample}",
+            f"Sensitive path detected: {sample}",
+        )
+
+    # 3. Shell command analysis
+    if action == "run_command":
+        if _CRITICAL_CMD_RE.search(cmd):
+            return _pack(
+                "critical",
+                "检测到高破坏性或远程执行命令",
+                "Destructive or remote-execution command detected",
+                f"命令命中高危规则：{cmd[:140]}",
+                f"Command matched critical rule: {cmd[:140]}",
+            )
+        low_cmd = cmd.lower()
+        has_chain = bool(_SHELL_CHAIN_RE.search(cmd))
+        if not has_chain and any(low_cmd == p or low_cmd.startswith(p + " ") for p in _SAFE_CMD_PREFIXES):
+            return _pack(
+                "low",
+                "常见只读/测试/构建命令，风险较低",
+                "Standard read/test/build command (low risk)",
+                f"命中安全命令前缀且无管道/重定向：{cmd[:120]}",
+                f"Matched safe command prefix without shell chaining: {cmd[:120]}",
+            )
+        if has_chain:
+            return _pack(
+                "high",
+                "命令包含管道、重定向或串联执行",
+                "Command uses pipes, redirection, or chaining",
+                f"建议人工确认复合命令：{cmd[:140]}",
+                f"Composite shell command requires manual review: {cmd[:140]}",
+            )
+        return _pack(
+            "medium",
+            "非常规本机命令，建议确认参数",
+            "Custom local command; review arguments",
+            f"将执行：{cmd[:140]}",
+            f"Will run: {cmd[:140]}",
+        )
+
+    # 4. Explicit high-risk actions
+    if action in _HIGH_RISK_ACTIONS or (action == "git_exec" and "push" in str(args or "").lower()):
+        return _pack(
+            "high",
+            f"高危操作（{action}），建议二次确认",
+            f"High-risk action ({action}); double-confirm recommended",
+            impact[:180] or f"操作 {action} 会产生较强副作用或远程推送。",
+            impact[:180] or f"Action {action} has significant or remote side effects.",
+        )
+
+    # 5. External MCP Hub calls
+    if action == "mcp_hub_call":
+        return _pack(
+            "medium",
+            "调用外部本地 MCP 工具",
+            "Invoking external local MCP tool",
+            f"目标工具：{', '.join(target_list[:2]) or action}",
+            f"Target tool: {', '.join(target_list[:2]) or action}",
+        )
+
+    # 6. File edits & writes
+    config_hits = [p for p in target_list if _CONFIG_PATH_RE.search(p)]
+    if len(target_list) > 6 or diff_lines > 400:
+        return _pack(
+            "high",
+            f"大范围改动（{len(target_list)} 个文件 / {diff_lines} 行）",
+            f"Large edit ({len(target_list)} files / {diff_lines} diff lines)",
+            "单次改动规模较大，建议人工核对 Diff。",
+            "Large change scope; manual diff review recommended.",
+        )
+    if config_hits or len(target_list) > 3 or diff_lines > 150:
+        detail = f"含配置/脚本文件（{config_hits[0]}）" if config_hits else f"涉及 {len(target_list)} 个文件，约 {diff_lines} 行差异"
+        en_detail = f"Touches config/script ({config_hits[0]})" if config_hits else f"Touches {len(target_list)} files (~{diff_lines} diff lines)"
+        return _pack(
+            "medium",
+            "中等范围或配置文件改动",
+            "Medium-scope or config/script edit",
+            detail,
+            en_detail,
+        )
+
+    return _pack(
+        "low",
+        f"常规源码小幅改动（{max(1, len(target_list))} 个文件）",
+        f"Scoped normal edit ({max(1, len(target_list))} file(s))",
+        f"非敏感路径，改动约 {diff_lines} 行。",
+        f"Non-sensitive path(s), ~{diff_lines} diff lines.",
+    )
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
@@ -292,21 +507,25 @@ def review_action(
     args: dict[str, Any] | None = None,
     lang: str = "zh-CN",
 ) -> dict[str, Any]:
-    """Assess risk & consistency of a pending local tool call. Fail-safe on any error."""
+    """Assess risk & consistency: zero-key local rules first, optionally layered with BYOK LLM."""
+    rule_res = rule_review_action(
+        action=action,
+        project=project,
+        targets=targets,
+        impact=impact,
+        diff=diff,
+        args=args,
+        lang=lang,
+    )
+    if rule_res["risk"] == "critical":
+        return rule_res
+
     cfg = load_review_config(directory)
     is_zh = str(lang or "zh-CN").lower().startswith("zh")
-    ready, reason = is_config_ready(cfg)
+    ready, _reason = is_config_ready(cfg)
     if not ready:
-        return {
-            "ok": False,
-            "risk": "high",
-            "consistent": False,
-            "summary": "AI 审核模型未配置，已回退人工审批" if is_zh else "AI reviewer not configured; fell back to manual approval",
-            "reason": reason,
-            "model": cfg.get("model") or "",
-            "requireDoubleConfirm": False,
-            "error": reason,
-        }
+        # Zero-key mode: built-in local deterministic rule engine handles review directly.
+        return rule_res
 
     reply_lang = "Simplified Chinese" if is_zh else "English"
     system_prompt = (
@@ -337,33 +556,31 @@ def review_action(
         parsed = _extract_json_object(raw)
         if not parsed:
             raise ValueError("Model returned non-JSON output")
-        risk = str(parsed.get("risk") or "high").strip().lower()
-        if risk not in VALID_RISKS:
-            risk = "high"
+        llm_risk = str(parsed.get("risk") or "high").strip().lower()
+        if llm_risk not in VALID_RISKS:
+            llm_risk = "high"
+        # Take the stricter risk between local rules and LLM
+        final_risk = llm_risk if RISK_ORDER[llm_risk] >= RISK_ORDER[rule_res["risk"]] else rule_res["risk"]
         consistent = bool(parsed.get("consistent", True))
         summary = str(parsed.get("summary") or "").strip()[:240]
         review_reason = str(parsed.get("reason") or "").strip()[:400]
         return {
             "ok": True,
-            "risk": risk,
+            "risk": final_risk,
             "consistent": consistent,
-            "summary": summary or (f"风险等级：{risk}" if is_zh else f"Risk level: {risk}"),
-            "reason": review_reason,
+            "summary": summary or rule_res["summary"],
+            "reason": review_reason or rule_res["reason"],
             "model": cfg["model"],
+            "source": "llm+rules",
             "latencyMs": ms,
-            "requireDoubleConfirm": risk in ("high", "critical") or not consistent,
+            "requireDoubleConfirm": final_risk in ("high", "critical") or not consistent,
         }
     except Exception as exc:
         ms = max(1, int((time.monotonic() - t0) * 1000))
-        err = str(exc)[:200]
-        return {
-            "ok": False,
-            "risk": "high",
-            "consistent": False,
-            "summary": "AI 审核调用失败，已回退人工审批" if is_zh else "AI review failed; fell back to manual approval",
-            "reason": err,
-            "model": cfg.get("model") or "",
-            "latencyMs": ms,
-            "requireDoubleConfirm": False,
-            "error": err,
-        }
+        err = str(exc)[:180]
+        fallback = dict(rule_res)
+        fallback["latencyMs"] = ms
+        fallback["error"] = err
+        note = f"（外部模型异常已降级本地规则：{err}）" if is_zh else f" (LLM fallback to local rules: {err})"
+        fallback["reason"] = (fallback.get("reason") or "") + note
+        return fallback

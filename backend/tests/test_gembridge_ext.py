@@ -289,18 +289,32 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(Scope("p", ("command",), [], "", command_prefix="git status").mode(pol), "allow")
         self.assertEqual(Scope("p", ("command",), [], "", command_prefix="rm -rf").mode(pol), "ai_auto")
 
-    def test_ai_reviewer_config_and_failsafe(self):
+    def test_ai_reviewer_config_and_local_rules(self):
         from gemini_bridge.gembridge_ext.ai_reviewer import review_action
 
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
-            # Unconfigured fail-safe
-            res = review_action(state, action="write_file", project="demo", targets=["a.py"], impact="write")
-            self.assertFalse(res["ok"])
-            self.assertEqual(res["risk"], "high")
-            self.assertFalse(res["consistent"])
+            # Zero-key built-in local rule engine works out of the box
+            low = review_action(state, action="apply_patch", project="demo", targets=["src/app.py"], impact="write")
+            self.assertTrue(low["ok"], low)
+            self.assertEqual(low["source"], "rules")
+            self.assertEqual(low["risk"], "low")
+            self.assertTrue(low["consistent"])
 
-            # Save config via native_host and verify secret masking + key preservation
+            # Sensitive path and destructive shell command are flagged critical
+            env_res = review_action(state, action="write_file", project="demo", targets=[".env.production"], impact="write")
+            self.assertTrue(env_res["ok"], env_res)
+            self.assertEqual(env_res["risk"], "critical")
+
+            rm_res = review_action(state, action="run_command", project="demo", targets=[], impact="command", args={"command": "rm -rf /tmp/foo"})
+            self.assertTrue(rm_res["ok"], rm_res)
+            self.assertEqual(rm_res["risk"], "critical")
+
+            cfg0 = native_host.dispatch({"v": 1, "op": "review.config.get"}, directory=state)
+            self.assertTrue(cfg0["ok"], cfg0)
+            self.assertEqual(cfg0["data"]["engineMode"], "local-rules")
+
+            # Save optional BYOK LLM config via native_host and verify secret masking + key preservation
             saved = native_host.dispatch(
                 {
                     "v": 1,
@@ -316,6 +330,7 @@ class TestGemBridgeExt(unittest.TestCase):
             )
             self.assertTrue(saved["ok"], saved)
             self.assertTrue(saved["data"]["configured"])
+            self.assertEqual(saved["data"]["engineMode"], "llm+rules")
             self.assertTrue(saved["data"]["hasApiKey"])
             self.assertEqual(saved["data"]["apiKeyMasked"], "sk-t...abcd")
 
@@ -332,29 +347,92 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(saved2["data"]["model"], "gpt-4.1-mini")
             self.assertTrue(saved2["data"]["hasApiKey"])
 
-    def test_task_progress_store_and_native_ops(self):
+    def test_task_progress_store_and_unified_timeline(self):
         from gemini_bridge.gembridge_ext.task_progress import TaskProgressStore
 
         with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir(parents=True)
+            f1 = root / "a.py"
+            f2 = root / "b.py"
+            f1.write_text("a = 1\n", encoding="utf-8")
+            f2.write_text("b = 1\n", encoding="utf-8")
+
             store = TaskProgressStore(state)
-            st = store.update_todos([
-                {"id": "1", "content": "Implement backend", "status": "completed"},
-                {"id": "2", "content": "Wire HUD tab", "status": "in_progress"},
-                {"id": "3", "content": "Run tests", "status": "pending"},
-            ])
+            st = store.update_todos(
+                [
+                    {"id": "1", "content": "Implement backend", "status": "completed"},
+                    {"id": "2", "content": "Wire HUD tab", "status": "in_progress"},
+                    {"id": "3", "content": "Run tests", "status": "pending"},
+                ],
+                title="重构 HUD 与本地审批引擎",
+                project="demo",
+            )
+            self.assertEqual(st["title"], "重构 HUD 与本地审批引擎")
+            self.assertEqual(st["activeTask"]["status"], "in_progress")
             self.assertEqual(st["stats"]["total"], 3)
             self.assertEqual(st["stats"]["completed"], 1)
             self.assertEqual(st["stats"]["percent"], 33)
+
+            # Capture two separate file edits during the active task
+            cp_store = CheckpointStore(state / "checkpoints")
+            cp1 = cp_store.capture([f1], action="apply_patch", project="demo")
+            f1.write_text("a = 2\n", encoding="utf-8")
+            cp_store.record_after_edit(cp1)
+            cp2 = cp_store.capture([f2], action="apply_patch", project="demo")
+            f2.write_text("b = 2\n", encoding="utf-8")
+            cp_store.record_after_edit(cp2)
 
             store.report_progress("Backend patched", phase="Build", progress=50, project="demo")
             fetched = native_host.dispatch({"v": 1, "op": "tasks.get"}, directory=state)
             self.assertTrue(fetched["ok"], fetched)
             self.assertEqual(fetched["data"]["latestReport"]["message"], "Backend patched")
+            self.assertEqual(fetched["data"]["title"], "重构 HUD 与本地审批引擎")
+
+            # Unified timeline groups both checkpoints into the single active task card
+            tl = native_host.dispatch({"v": 1, "op": "timeline.get"}, directory=state)
+            self.assertTrue(tl["ok"], tl)
+            items = tl["data"]["items"]
+            self.assertEqual(len(items), 1)
+            card = items[0]
+            self.assertEqual(card["title"], "重构 HUD 与本地审批引擎")
+            self.assertEqual(card["status"], "in_progress")
+            self.assertEqual(len(card["checkpointIds"]), 2)
+            self.assertEqual(len(card["files"]), 2)
+
+            # timeline.diff returns combined multi-file diff
+            diff_res = native_host.dispatch(
+                {"v": 1, "op": "timeline.diff", "checkpointIds": card["checkpointIds"]},
+                directory=state,
+            )
+            self.assertTrue(diff_res["ok"], diff_res)
+            self.assertEqual(len(diff_res["data"]["diffs"]), 2)
+
+            # timeline.restore atomically rolls back both files and creates an undo snapshot
+            rest_res = native_host.dispatch(
+                {"v": 1, "op": "timeline.restore", "checkpointIds": card["checkpointIds"]},
+                directory=state,
+            )
+            self.assertTrue(rest_res["ok"], rest_res)
+            self.assertTrue(rest_res["data"]["ok"], rest_res)
+            self.assertIsNotNone(rest_res["data"]["undo_checkpoint_id"])
+            self.assertEqual(f1.read_text(encoding="utf-8"), "a = 1\n")
+            self.assertEqual(f2.read_text(encoding="utf-8"), "b = 1\n")
+
+            # Completing all todos transitions task status to completed
+            done = store.update_todos(
+                [
+                    {"id": "1", "content": "Implement backend", "status": "completed"},
+                    {"id": "2", "content": "Wire HUD tab", "status": "completed"},
+                    {"id": "3", "content": "Run tests", "status": "completed"},
+                ],
+            )
+            self.assertEqual(done["activeTask"]["status"], "completed")
+            self.assertEqual(done["stats"]["percent"], 100)
 
             cleared = native_host.dispatch({"v": 1, "op": "tasks.clear", "completedOnly": True}, directory=state)
             self.assertTrue(cleared["ok"], cleared)
-            self.assertEqual(cleared["data"]["stats"]["total"], 2)
 
 
 if __name__ == "__main__":

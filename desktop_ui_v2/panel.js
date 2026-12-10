@@ -64,20 +64,20 @@ const I18N = {
     "approvals.allowOnce": "允许一次",
     "approvals.confirmHighRisk": "再次点击确认放行",
     "approvals.deny": "拒绝",
-    "ai.title": "AI 安全审核模型配置（BYOK）",
-    "ai.sub": "仅在权限设为「AI 自动放行」或「AI 辅助审批」时生效；未配置或超时自动回退人工审批",
+    "ai.title": "AI 安全审核引擎（免 Key 默认可用 · 可选增强）",
+    "ai.sub": "未填 API Key 时自动使用内置本地安全规则引擎；填写外部模型或本地 Ollama 后叠加语义审核",
     "ai.provider": "接口类型",
     "ai.providerOpenai": "OpenAI 兼容接口（OpenAI / DeepSeek / OpenRouter 等）",
     "ai.providerGemini": "Google Gemini API",
     "ai.providerOllama": "本地 Ollama（免 Key）",
-    "ai.model": "审核模型（推荐轻量快模型）",
+    "ai.model": "审核模型（选填，推荐轻量快模型）",
     "ai.baseUrl": "API Base URL",
-    "ai.apiKey": "API Key（本地保存，留空保持不变）",
+    "ai.apiKey": "API Key（选填，留空则使用内置本地规则引擎）",
     "ai.save": "保存配置",
     "ai.test": "测试连接",
     "ai.testing": "测试中...",
-    "ai.configured": "已配置 · {model}",
-    "ai.notConfigured": "未配置（启用 AI 权限时将自动回退人工审批）",
+    "ai.configured": "本地规则 + {model}",
+    "ai.notConfigured": "当前使用：内置本地规则引擎（免 Key）",
     "ai.risk.low": "AI 低危",
     "ai.risk.medium": "AI 中危",
     "ai.risk.high": "AI 高危",
@@ -230,20 +230,20 @@ const I18N = {
     "approvals.allowOnce": "Allow Once",
     "approvals.confirmHighRisk": "Click Again to Confirm",
     "approvals.deny": "Deny",
-    "ai.title": "AI Safety Reviewer Model (BYOK)",
-    "ai.sub": "Active only on rows set to AI Auto-Allow or AI Assist; falls back to manual approval on error",
+    "ai.title": "AI Safety Reviewer (Zero-Key Ready · Optional LLM)",
+    "ai.sub": "Uses built-in local safety rules by default with no API key; optionally add an LLM or local Ollama",
     "ai.provider": "Provider Type",
     "ai.providerOpenai": "OpenAI-Compatible (OpenAI / DeepSeek / OpenRouter, etc.)",
     "ai.providerGemini": "Google Gemini API",
     "ai.providerOllama": "Local Ollama (No Key)",
-    "ai.model": "Review Model (fast lightweight model recommended)",
+    "ai.model": "Review Model (optional, fast lightweight model)",
     "ai.baseUrl": "API Base URL",
-    "ai.apiKey": "API Key (saved locally; leave blank to keep existing)",
+    "ai.apiKey": "API Key (optional; blank uses built-in local rules)",
     "ai.save": "Save Config",
     "ai.test": "Test Connection",
     "ai.testing": "Testing...",
-    "ai.configured": "Configured · {model}",
-    "ai.notConfigured": "Not configured (AI modes fall back to manual approval)",
+    "ai.configured": "Local Rules + {model}",
+    "ai.notConfigured": "Active: Built-in Local Rules (Zero-Key)",
     "ai.risk.low": "AI Low Risk",
     "ai.risk.medium": "AI Medium Risk",
     "ai.risk.high": "AI High Risk",
@@ -522,11 +522,10 @@ async function loadAiConfig() {
 function renderAiConfigStatus() {
   const el = document.getElementById("ai-cfg-status");
   if (!el || !state.aiConfig) return;
+  el.style.color = "var(--ok-text, #1b7f4b)";
   if (state.aiConfig.configured) {
-    el.style.color = "var(--ok-text, #1b7f4b)";
     el.textContent = t("ai.configured", { model: state.aiConfig.model || "" });
   } else {
-    el.style.color = "var(--muted)";
     el.textContent = t("ai.notConfigured");
   }
 }
@@ -667,6 +666,7 @@ function renderOverview() {
     const total = (tk && tk.stats && tk.stats.total) || 0;
     const completed = (tk && tk.stats && tk.stats.completed) || 0;
     const pct = (tk && tk.stats && tk.stats.percent) || 0;
+    const title = (tk && tk.title) || t("overview.taskProgress");
     const latest = tk && tk.latestReport;
     if (!total && !latest) {
       progBox.classList.add("hidden");
@@ -675,8 +675,8 @@ function renderOverview() {
       progBox.classList.remove("hidden");
       progBox.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <span class="small" style="font-weight:600;">${esc(t("overview.taskProgress"))}</span>
-          ${total ? `<span class="pill ok">${completed}/${total} · ${pct}%</span>` : ""}
+          <span class="small" style="font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(title)}">${esc(title)}</span>
+          ${total ? `<span class="pill ok" style="flex-shrink:0;">${completed}/${total} · ${pct}%</span>` : ""}
         </div>
         ${total ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : ""}
         ${latest ? `<div class="small muted">${latest.phase ? `<strong>[${esc(latest.phase)}]</strong> ` : ""}${esc(latest.message || "")}</div>` : ""}

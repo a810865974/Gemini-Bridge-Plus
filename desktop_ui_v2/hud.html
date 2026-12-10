@@ -37,13 +37,33 @@
     <section class="hud-approvals hidden" id="hud-approvals"></section>
 
     <nav class="hud-tabs">
-      <button type="button" class="hud-tab active" data-hud-tab="tree"><span data-i18n="hud.tabTree">文件树</span></button>
-      <button type="button" class="hud-tab" data-hud-tab="tasks"><span data-i18n="hud.tabTasks">任务进度</span> <span class="badge badge-muted hidden" id="hud-task-badge">0/0</span></button>
-      <button type="button" class="hud-tab" data-hud-tab="timemachine"><span data-i18n="hud.tabTm">时光机</span> <span class="badge badge-muted hidden" id="hud-cp-count">0</span></button>
+      <button type="button" class="hud-tab active" data-hud-tab="timeline"><span data-i18n="hud.tabTimeline">任务与时光机</span> <span class="badge badge-muted hidden" id="hud-tl-count">0</span></button>
+      <button type="button" class="hud-tab" data-hud-tab="tree"><span data-i18n="hud.tabTree">文件树</span></button>
     </nav>
 
-    <!-- TAB 1: WORKBENCH FILE TREE & CONTEXT ASSEMBLER -->
-    <section class="hud-pane active" id="hud-pane-tree">
+    <!-- TAB 1 (LEFT / DEFAULT): UNIFIED TASKS & TIME MACHINE -->
+    <section class="hud-pane active" id="hud-pane-timeline">
+      <div class="hud-toolbar">
+        <span class="muted small" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-i18n="hud.tlSubtitle">按任务聚合进度与改动，支持一键回滚</span>
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-tl-refresh" data-i18n="hud.refresh">刷新</button>
+      </div>
+      <div class="hud-tm-list" id="hud-tl-list">
+        <div class="empty-state" data-i18n="hud.noTimeline">暂无任务或改动记录。执行任务或修改文件后会自动生成聚合卡片。</div>
+      </div>
+      <div class="hud-diff-panel hidden" id="hud-detail-panel">
+        <div class="hud-diff-head">
+          <strong id="hud-detail-title" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" data-i18n="hud.taskDetail">任务详情</strong>
+          <div style="display:flex;gap:4px;flex-shrink:0;">
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-detail-widen" data-i18n="hud.widenDiff">宽屏对比</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-detail-close">×</button>
+          </div>
+        </div>
+        <div class="hud-diff-body" id="hud-detail-body"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2 (RIGHT): WORKBENCH FILE TREE & CONTEXT ASSEMBLER -->
+    <section class="hud-pane" id="hud-pane-tree">
       <div class="hud-toolbar">
         <input type="text" class="input hud-filter" id="hud-filter" data-i18n-placeholder="hud.filterPlaceholder" placeholder="筛选文件名或路径..." />
         <button type="button" class="btn btn-ghost btn-xs" id="btn-tree-clear" data-i18n="hud.clear">清空</button>
@@ -60,39 +80,18 @@
         <button type="button" class="btn btn-primary btn-sm" id="btn-copy-ctx" disabled data-i18n="hud.copyCtx">一键复制上下文</button>
       </footer>
     </section>
+  </div>
 
-    <!-- TAB 2: PERSISTENT TASK LIST & PROGRESS -->
-    <section class="hud-pane" id="hud-pane-tasks">
-      <div class="hud-toolbar">
-        <span class="muted small" style="flex:1;" id="hud-task-summary" data-i18n="hud.tasksSubtitle">任务清单与进度上报</span>
-        <button type="button" class="btn btn-ghost btn-xs" id="btn-tasks-clear" data-i18n="hud.tasksClearDone">清已完成</button>
-        <button type="button" class="btn btn-ghost btn-xs" id="btn-tasks-refresh" data-i18n="hud.refresh">刷新</button>
+  <!-- Custom narrow-window responsive confirm dialog (replaces native window.confirm) -->
+  <div class="hud-modal-backdrop hidden" id="hud-modal" role="dialog" aria-modal="true">
+    <div class="hud-modal-card">
+      <div class="hud-modal-title" id="hud-modal-title"></div>
+      <div class="hud-modal-body" id="hud-modal-body"></div>
+      <div class="hud-modal-actions">
+        <button type="button" class="btn btn-secondary btn-xs" id="hud-modal-cancel" data-i18n="hud.cancel">取消</button>
+        <button type="button" class="btn btn-danger-soft btn-xs" id="hud-modal-ok" data-i18n="hud.confirm">确认</button>
       </div>
-      <div class="hud-tasks-wrap" id="hud-tasks-body">
-        <div class="empty-state" data-i18n="hud.noTasks">暂无任务进度记录。当模型调用 ctl_todo 或 ctl_report 时会自动实时同步。</div>
-      </div>
-    </section>
-
-    <!-- TAB 3: TIME MACHINE & SIDE-BY-SIDE DIFF -->
-    <section class="hud-pane" id="hud-pane-timemachine">
-      <div class="hud-toolbar">
-        <span class="muted small" style="flex:1;" data-i18n="hud.tmSubtitle">改前快照时间轴（支持冲突检测与撤销快照）</span>
-        <button type="button" class="btn btn-ghost btn-xs" id="btn-tm-refresh" data-i18n="hud.refresh">刷新</button>
-      </div>
-      <div class="hud-tm-list" id="hud-tm-list">
-        <div class="empty-state" data-i18n="hud.noSnapshots">暂无快照记录</div>
-      </div>
-      <div class="hud-diff-panel hidden" id="hud-diff-panel">
-        <div class="hud-diff-head">
-          <strong id="hud-diff-title" data-i18n="hud.sbsDiff">双栏 Diff</strong>
-          <div style="display:flex;gap:4px;">
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-diff-widen" data-i18n="hud.widenDiff">宽屏双栏</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-diff-close">×</button>
-          </div>
-        </div>
-        <div class="hud-diff-body" id="hud-diff-body"></div>
-      </div>
-    </section>
+    </div>
   </div>
 
   <div class="toast-wrap" id="toast-wrap"></div>

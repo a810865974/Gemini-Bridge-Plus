@@ -25,7 +25,7 @@ from .checkpoints import CheckpointStore
 from .hud_support import assemble_context_markdown, list_project_tree
 from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
-from .task_progress import TaskProgressStore
+from .task_progress import TaskProgressStore, build_unified_timeline
 from .workspace_memory import WorkspaceMemoryStore
 
 HUB_PLUGIN_ID = "mcp_hub"
@@ -146,19 +146,25 @@ def register_extensions(ctx, state: Path) -> None:
         return mem_store.update(root, section, content, mode=mode)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
-    def ctl_todo(todos: list[dict[str, Any]], replace: bool = True, project: str | None = None) -> dict[str, Any]:
-        """Update the persistent task checklist shown in the Gemini Bridge Plus Sidecar HUD."""
-        return task_store.update_todos(todos, replace=replace)
+    def ctl_todo(
+        todos: list[dict[str, Any]],
+        title: str = "",
+        replace: bool = True,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Update the persistent task checklist (with optional top-level task title) shown in the Sidecar HUD."""
+        return task_store.update_todos(todos, title=title, replace=replace, project=project or "")
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
     def ctl_report(
         message: str,
         phase: str = "",
         progress: int | None = None,
+        title: str = "",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Report current execution progress or milestone to the Gemini Bridge Plus HUD and Overview."""
-        return task_store.report_progress(message, phase=phase, progress=progress, project=project or "")
+        """Report current execution progress or milestone (with optional task title) to the Sidecar HUD and Overview."""
+        return task_store.report_progress(message, phase=phase, progress=progress, title=title, project=project or "")
 
     ctx.register_tools(HUB_ACTIONS, resolve_hub)
     ctx.register_tools(CHECKPOINT_ACTIONS, resolve_checkpoints)
@@ -200,6 +206,9 @@ NATIVE_OPS = {
     "review.config.test",
     "tasks.get",
     "tasks.clear",
+    "timeline.get",
+    "timeline.diff",
+    "timeline.restore",
 }
 
 _SECRET_PATH_RE = re.compile(r"(/mcp/)[^/\s?#]+")
@@ -506,6 +515,16 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
     if op == "tasks.clear":
         completed_only = bool(request.get("completedOnly", True))
         return TaskProgressStore(directory).clear(completed_only=completed_only)
+    if op == "timeline.get":
+        limit = int(request.get("limit") or 40)
+        return build_unified_timeline(directory, CheckpointStore(directory / "checkpoints"), limit=limit)
+    if op == "timeline.diff":
+        cp_ids = [str(x).strip() for x in (request.get("checkpointIds") or []) if str(x).strip()]
+        return CheckpointStore(directory / "checkpoints").diff_checkpoints_batch(cp_ids)
+    if op == "timeline.restore":
+        cp_ids = [str(x).strip() for x in (request.get("checkpointIds") or []) if str(x).strip()]
+        force = bool(request.get("force", False))
+        return CheckpointStore(directory / "checkpoints").restore_checkpoints_batch(cp_ids, force=force)
     if op == "checkpoints.list":
         limit = int(request.get("limit") or 30)
         return {"items": CheckpointStore(directory / "checkpoints").list_checkpoints(limit=limit)}
