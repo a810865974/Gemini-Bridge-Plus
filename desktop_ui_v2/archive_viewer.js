@@ -1,16 +1,110 @@
 (() => {
   "use strict";
 
+  const ACTION_ZH = {
+    file_access_scope: "查看项目范围",
+    list_directory: "列出项目目录",
+    search_files: "搜索项目文件",
+    read_file: "读取本地文件",
+    read_lines: "按行读取代码",
+    read_project_files: "批量读取代码",
+    apply_patch: "精准修改文件",
+    patch_project_files: "批量修改文件",
+    write_file: "写入本地文件",
+    write_project_files: "批量写入文件",
+    delete_file: "删除文件到回收站",
+    move_file: "移动/重命名文件",
+    git_read: "查看 Git 状态",
+    git_exec: "执行 Git 操作",
+    run_command: "运行本地命令",
+    run_task: "运行项目任务",
+    project_inspect: "复合项目探针",
+    project_pipeline: "原子编辑流水线",
+    parse_doc: "解析本地文档",
+    web_audit: "本地前端自检",
+    mcp_hub_search: "检索本地 MCP",
+    mcp_hub_call: "调用本地 MCP",
+    workspace_memory_read: "读取工作区记忆",
+    workspace_memory_update: "更新工作区记忆",
+    ctl_todo: "更新任务清单",
+    ctl_report: "上报任务进度",
+    checkpoints_list: "查看时光机快照",
+    checkpoints_restore: "回滚时光机快照",
+    list_windows: "列出桌面窗口",
+    window_screenshot: "截取窗口画面",
+    read_image: "查看本地图片",
+    create_directory: "创建本地目录",
+    create_download_url: "生成下载链接",
+    create_download_urls: "批量生成下载链接",
+    create_upload_url: "生成上传链接",
+    approval_status: "查询审批状态",
+    cancel_approval: "取消审批请求",
+    command_status: "查看命令状态",
+    stop_command: "停止本地命令",
+    task_status: "查看任务状态",
+    cancel_task: "取消项目任务",
+  };
+
+  const STEP_STATUS_ZH = {
+    succeeded: "成功",
+    success: "成功",
+    ok: "成功",
+    completed: "已完成",
+    done: "已完成",
+    failed: "失败",
+    error: "出错",
+    running: "执行中",
+    in_progress: "执行中",
+    pending: "等待审批",
+    approved: "已批准",
+    allow_once: "已允许",
+    allowed: "已允许",
+    denied: "已拒绝",
+    rejected: "已拒绝",
+    cancelled: "已取消",
+    canceled: "已取消",
+    timed_out: "已超时",
+    timeout: "已超时",
+    expired: "已过期",
+    interrupted: "已中断",
+  };
+
   const state = {
     lang: localStorage.getItem("gb_plus_lang") === "en" ? "en" : "zh-CN",
     items: [],
     archivedChats: new Set(),
     archivedCards: new Set(),
+    collapsedChatKeys: new Set(),
+    expandedChatKeys: new Set(),
     selectedKey: "",
     projectFilter: "",
     search: "",
     diffCache: new Map(),
   };
+
+  function formatActionLabel(act) {
+    const key = String(act || "").trim();
+    if (state.lang === "en") return key || "tool";
+    return ACTION_ZH[key] || key || "本地操作";
+  }
+
+  function formatStepStatus(st) {
+    const raw = String(st || "ok").trim();
+    if (state.lang === "en") return raw || "ok";
+    return STEP_STATUS_ZH[raw.toLowerCase()] || raw || "成功";
+  }
+
+  function statusFileLabel(st) {
+    const s = String(st || "modified").toLowerCase();
+    if (state.lang === "en") {
+      if (s === "created" || s === "new") return "Created";
+      if (s === "deleted") return "Deleted";
+      return "Modified";
+    }
+    if (s === "created" || s === "new") return "新增";
+    if (s === "deleted") return "已删除";
+    return "已修改";
+  }
 
   function api() {
     return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
@@ -50,6 +144,101 @@
     if (Number.isNaN(d.getTime())) return String(iso);
     const pad = (n) => String(n).padStart(2, "0");
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function fmtFullTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function countDiffLines(diffText) {
+    let added = 0;
+    let removed = 0;
+    for (const line of String(diffText || "").split(/\r?\n/)) {
+      if (line.startsWith("+++") || line.startsWith("---")) continue;
+      if (line.startsWith("+")) added++;
+      else if (line.startsWith("-")) removed++;
+    }
+    return { added, removed };
+  }
+
+  function renderSideBySideTable(entry) {
+    const raw = entry.diff || "";
+    if (!raw.trim()) {
+      return `<div class="td-empty" style="padding:20px;">${state.lang === "en" ? "No text diff" : "无文本差异"}</div>`;
+    }
+    const lines = raw.split(/\r?\n/);
+    let leftNo = 0;
+    let rightNo = 0;
+    const rows = [];
+    let delBuf = [];
+    let addBuf = [];
+
+    const flushBuf = () => {
+      const maxLen = Math.max(delBuf.length, addBuf.length);
+      for (let i = 0; i < maxLen; i++) {
+        const l = delBuf[i];
+        const r = addBuf[i];
+        rows.push(
+          `<tr>` +
+            `<td class="sbs-ln">${l ? l.ln : ""}</td>` +
+            `<td class="${l ? "sbs-del" : "sbs-empty"}">${l ? esc(l.text) : ""}</td>` +
+            `<td class="sbs-ln">${r ? r.ln : ""}</td>` +
+            `<td class="${r ? "sbs-add" : "sbs-empty"}">${r ? esc(r.text) : ""}</td>` +
+          `</tr>`
+        );
+      }
+      delBuf = [];
+      addBuf = [];
+    };
+
+    for (const line of lines) {
+      if (line.startsWith("---") || line.startsWith("+++")) continue;
+      if (line.startsWith("@@")) {
+        flushBuf();
+        const m = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+        if (m) {
+          leftNo = parseInt(m[1], 10);
+          rightNo = parseInt(m[2], 10);
+        }
+        rows.push(`<tr class="sbs-hunk"><td colspan="4">${esc(line)}</td></tr>`);
+      } else if (line.startsWith("-")) {
+        delBuf.push({ ln: leftNo++, text: line.slice(1) });
+      } else if (line.startsWith("+")) {
+        addBuf.push({ ln: rightNo++, text: line.slice(1) });
+      } else {
+        flushBuf();
+        const txt = line.startsWith(" ") ? line.slice(1) : line;
+        if (leftNo > 0 || rightNo > 0) {
+          rows.push(
+            `<tr>` +
+              `<td class="sbs-ln">${leftNo++}</td>` +
+              `<td>${esc(txt)}</td>` +
+              `<td class="sbs-ln">${rightNo++}</td>` +
+              `<td>${esc(txt)}</td>` +
+            `</tr>`
+          );
+        }
+      }
+    }
+    flushBuf();
+
+    return `
+      <table class="td-diff-table">
+        <thead>
+          <tr>
+            <th class="sbs-ln">${state.lang === "en" ? "Old" : "旧"}</th>
+            <th>${state.lang === "en" ? "Before Task" : "任务开始前"}</th>
+            <th class="sbs-ln">${state.lang === "en" ? "New" : "新"}</th>
+            <th>${state.lang === "en" ? "Current Disk" : "当前磁盘"}</th>
+          </tr>
+        </thead>
+        <tbody>${rows.join("")}</tbody>
+      </table>
+    `;
   }
 
   function confirmDelete(title, body) {
@@ -92,6 +281,8 @@
         turnId: g.turnId || "",
         turnPrompt: g.turnPrompt || "",
         title: g.title || g.id,
+        status: g.status || (g.hasError ? "failed" : "completed"),
+        hasError: Boolean(g.hasError),
         project: g.projectId || "",
         updatedAt: g.updatedAt || g.createdAt || "",
         steps: g.steps || [],
@@ -120,6 +311,8 @@
           turnId: c.turnId || "",
           turnPrompt: c.turnPrompt || "",
           title: c.title || c.id,
+          status: c.status || "completed",
+          hasError: false,
           project: c.project || "",
           updatedAt: c.updatedAt || c.createdAt || "",
           steps: [],
@@ -191,15 +384,24 @@
     }
 
     side.innerHTML = buckets
-      .map((b) => `
-        <div class="av-chat-group">
-          <div class="av-chat-head">
+      .map((b, idx) => {
+        const defaultOpen = idx === 0;
+        const expanded = defaultOpen
+          ? !state.collapsedChatKeys.has(b.key)
+          : state.expandedChatKeys.has(b.key);
+        const turnCountText = state.lang === "en" ? `${b.turns.length} turns` : `${b.turns.length} 轮`;
+        return `
+        <div class="av-chat-group${expanded ? " is-expanded" : ""}">
+          <div class="av-chat-head" data-av-chat-toggle="${esc(b.key)}" data-av-default-open="${defaultOpen ? "1" : "0"}">
+            <span class="av-chat-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
             <div class="av-chat-title" title="${esc(b.chatTitleFull || b.chatTitle)}">${esc(b.chatTitle)}</div>
+            <span class="av-chat-meta">${esc(turnCountText)}</span>
             ${b.isChatArchived ? `
               <span class="av-chat-actions">
                 <button type="button" class="btn btn-secondary btn-xs" data-unarchive-chat="${esc(b.key)}">${state.lang === "en" ? "Restore" : "恢复"}</button>
               </span>` : ""}
           </div>
+          ${expanded ? `
           <div class="av-chat-turns">
             ${b.turns.map((it) => `
               <button type="button" class="av-turn-btn${it.key === state.selectedKey ? " active" : ""}" data-select-key="${esc(it.key)}">
@@ -210,9 +412,9 @@
                 <div class="av-turn-sub">${esc(it.project || "—")} · ${it.steps.length} 步 · ${it.files.length} 个文件</div>
               </button>
             `).join("")}
-          </div>
-        </div>
-      `)
+          </div>` : ""}
+        </div>`;
+      })
       .join("");
 
     const selected = list.find((x) => x.key === state.selectedKey) || null;
@@ -239,19 +441,42 @@
 
     const canUnarchiveCard = state.archivedCards.has(item.key) || state.archivedCards.has(item.id);
     const isChatArchived = state.archivedChats.has(item.chatKey);
+    const statusPillCls = item.hasError || item.status === "failed" ? "warn" : "ok";
+    const statusPillText = item.hasError || item.status === "failed"
+      ? (state.lang === "en" ? "Has errors" : "含异常")
+      : (state.lang === "en" ? "Done" : "已完成");
 
     const stepsHtml = item.steps.length
-      ? `<div>
-          <div class="av-section-title">执行步骤 (${item.steps.length})</div>
-          <div class="av-step-list">
-            ${item.steps.map((st, idx) => `
-              <div class="av-step-row">
-                <span>${idx + 1}.</span>
-                <strong>${esc(st.action || "")}</strong>
-                <span class="av-step-summary" title="${esc(st.summary || "")}">${esc(st.summary || "")}</span>
-                <span class="av-turn-time">${esc(fmtTime(st.createdAt))}</span>
-              </div>
-            `).join("")}
+      ? `<div class="td-section-card td-ops-card">
+          <div class="td-section-title">
+            <span>${state.lang === "en" ? "Local Tool Execution Log" : "本地工具执行流水"}</span>
+            <span class="pill">${item.steps.length} 步</span>
+          </div>
+          <div class="td-ops-list">
+            ${item.steps.map((st, idx) => {
+              const isErr = /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status || "");
+              const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
+              const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
+              return `
+                <div class="td-ops-step">
+                  <div class="td-ops-head">
+                    <div class="td-ops-head-left">
+                      <span class="td-ops-idx">#${idx + 1}</span>
+                      <span>${icon}</span>
+                      <strong title="${esc(st.action || "")}">${esc(formatActionLabel(st.action))}</strong>
+                    </div>
+                    <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
+                  </div>
+                  <div class="td-ops-meta">
+                    <span>${esc(fmtFullTime(st.createdAt || ""))}</span>
+                    ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
+                    ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
+                  </div>
+                  ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
+                  ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
+                </div>
+              `;
+            }).join("")}
           </div>
         </div>`
       : "";
@@ -259,8 +484,11 @@
     main.innerHTML = `
       <div class="av-detail-head">
         <div style="min-width:0;">
-          <h2 class="av-detail-title">${esc(item.title)}</h2>
-          <div class="td-meta">${esc(item.chatTitleFull || item.chatTitle || "历史 / 未归属对话")} · ${esc(item.project || "—")} · ${esc(fmtTime(item.updatedAt))}</div>
+          <div class="av-detail-title-row">
+            <h2 class="av-detail-title">${esc(item.title)}</h2>
+            <span class="pill ${statusPillCls}">${esc(statusPillText)}</span>
+          </div>
+          <div class="td-meta">${esc(item.chatTitleFull || item.chatTitle || "历史 / 未归属对话")} · ${esc(item.project || "—")} · ${esc(fmtFullTime(item.updatedAt))}</div>
         </div>
         <div class="av-detail-actions">
           ${canUnarchiveCard ? `<button type="button" class="btn btn-primary btn-sm" id="btn-av-unarchive-card">恢复此条</button>` : ""}
@@ -271,7 +499,7 @@
       ${item.turnPrompt ? `<div class="av-detail-prompt">${esc(item.turnPrompt)}</div>` : ""}
       ${stepsHtml}
       <div id="av-diff-section">
-        ${item.checkpointIds.length ? `<div class="av-section-title">文件改动 Diff (加载中...)</div>` : ""}
+        ${item.checkpointIds.length ? `<div class="td-section-card"><div class="td-section-title"><span>变更文件 Diff</span><span class="pill">加载中...</span></div></div>` : ""}
       </div>
     `;
 
@@ -324,15 +552,28 @@
       const sec = document.getElementById("av-diff-section");
       if (!sec || state.selectedKey !== item.key) return;
       if (!diffs.length) {
-        sec.innerHTML = `<div class="av-section-title">文件改动 Diff</div><div class="td-side-empty">当前磁盘与快照一致，无文本差异。</div>`;
+        sec.innerHTML = `<div class="td-section-card"><div class="td-section-title"><span>变更文件 Diff</span></div><div class="td-side-empty">当前磁盘与快照一致，无文本差异。</div></div>`;
       } else {
-        sec.innerHTML = `<div class="av-section-title">文件改动 Diff (${diffs.length} 个文件)</div>` +
-          diffs.map((d) => `
-            <div class="av-diff-block">
-              <div class="av-diff-path">${esc(d.path || "")}</div>
-              <pre class="av-diff-pre">${esc(d.diff || "无文本差异")}</pre>
+        sec.innerHTML = diffs.map((entry) => {
+          const { added, removed } = countDiffLines(entry.diff);
+          return `
+            <div class="td-section-card" style="padding:0;overflow:hidden;">
+              <div class="td-diff-head" style="padding:10px 14px;border-bottom:1px solid var(--border);">
+                <div class="td-diff-path">${esc(entry.path || entry.name || "")}</div>
+                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                  <span class="pill">${esc(statusFileLabel(entry.status))}</span>
+                  <span class="td-diff-stats">
+                    <span class="td-stat-add">+${added}</span>
+                    <span class="td-stat-del">-${removed}</span>
+                  </span>
+                </div>
+              </div>
+              <div class="td-diff-wrap">
+                ${renderSideBySideTable(entry)}
+              </div>
             </div>
-          `).join("");
+          `;
+        }).join("");
       }
     }
   }
@@ -371,6 +612,20 @@
           toast("已恢复整组对话");
           await loadArchive();
         }
+        return;
+      }
+      const chatToggle = e.target.closest("[data-av-chat-toggle]");
+      if (chatToggle) {
+        const key = chatToggle.dataset.avChatToggle;
+        const defaultOpen = chatToggle.dataset.avDefaultOpen === "1";
+        if (defaultOpen) {
+          if (state.collapsedChatKeys.has(key)) state.collapsedChatKeys.delete(key);
+          else state.collapsedChatKeys.add(key);
+        } else {
+          if (state.expandedChatKeys.has(key)) state.expandedChatKeys.delete(key);
+          else state.expandedChatKeys.add(key);
+        }
+        renderSidebar();
         return;
       }
       const btn = e.target.closest("[data-select-key]");

@@ -373,10 +373,25 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
 
 def run_app(directory, args):
     """一体化托管模式：由桌面伴侣界面统一控制 serve/tunnel 启动、停止与授权模式。"""
-    from .desktop_ui import ServiceController, SingleInstanceGuard, load_desktop_prefs, run_desktop_companion
+    from .desktop_ui import (
+        ServiceController,
+        SingleInstanceGuard,
+        load_desktop_prefs,
+        load_restart_state,
+        run_desktop_companion,
+    )
 
+    restart_state = load_restart_state(directory)
     guard = SingleInstanceGuard(directory)
-    if not guard.acquire():
+    acquired = guard.acquire()
+    if not acquired and restart_state is not None:
+        # Wait briefly for the restarting parent process to release the single-instance lock
+        for _ in range(30):
+            time.sleep(0.2)
+            if guard.acquire():
+                acquired = True
+                break
+    if not acquired:
         guard.signal_existing()
         return
 
@@ -392,7 +407,12 @@ def run_app(directory, args):
         "enablePower": bool(args.enable_power),
     }
     controller = ServiceController(directory, initial_config)
-    if not args.no_autostart:
+    should_start = (
+        bool(restart_state.get("serviceRunning", True))
+        if restart_state is not None
+        else (not args.no_autostart)
+    )
+    if should_start:
         controller.start(initial_config)
     try:
         run_desktop_companion(
@@ -401,6 +421,7 @@ def run_app(directory, args):
             use_tray=not args.no_tray,
             start_hidden=args.start_hidden,
             on_shutdown=controller.stop,
+            restart_state=restart_state,
         )
     finally:
         controller.stop()

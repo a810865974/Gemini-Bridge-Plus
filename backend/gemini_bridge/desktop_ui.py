@@ -237,6 +237,74 @@ DEFAULT_DESKTOP_PREFS = {
     "hudFollowMinimize": True,
 }
 
+RESTART_STATE_FILE = "restart_state.json"
+
+
+def save_restart_state(directory: Path, payload: dict) -> None:
+    p = Path(directory).resolve() / RESTART_STATE_FILE
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = {**payload, "ts": time.time()}
+    tmp = p.parent / f".{RESTART_STATE_FILE}.tmp"
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def load_restart_state(directory: Path, *, max_age_seconds: float = 120.0) -> dict | None:
+    p = Path(directory).resolve() / RESTART_STATE_FILE
+    if not p.is_file():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    ts = float(raw.get("ts") or 0.0)
+    if ts <= 0 or (time.time() - ts) > max_age_seconds:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    return raw
+
+
+def clear_restart_state(directory: Path) -> None:
+    p = Path(directory).resolve() / RESTART_STATE_FILE
+    try:
+        p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def build_restart_argv() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *sys.argv[1:]]
+    arg0 = sys.argv[0] if sys.argv else ""
+    if arg0 and Path(arg0).suffix.lower() == ".exe" and Path(arg0).is_file():
+        return [arg0, *sys.argv[1:]]
+    return [sys.executable, "-m", "gemini_bridge", *sys.argv[1:]]
+
+
+def spawn_restart_process() -> bool:
+    argv = build_restart_argv()
+    kwargs: dict = {"close_fds": True}
+    if sys.platform == "win32":
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        kwargs["creationflags"] = flags
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(argv, **kwargs)
+        return True
+    except Exception:
+        logger.warning("Failed to spawn restarted process: %r", argv, exc_info=True)
+        return False
+
 
 def sanitize_desktop_prefs(raw: dict | None) -> dict:
     """校验并规范化桌面伴侣服务启动配置。"""
@@ -1152,6 +1220,7 @@ def run_desktop_companion(
     use_tray: bool = True,
     start_hidden: bool = False,
     on_shutdown=None,
+    restart_state: dict | None = None,
 ) -> None:
     """启动独立桌面审批伴侣窗口（以及可选的系统托盘图标）。"""
     try:
@@ -1168,6 +1237,11 @@ def run_desktop_companion(
 
     api = DesktopBridgeApi(directory, managed_state=managed_state, controller=controller)
     exiting = threading.Event()
+    restart_requested = threading.Event()
+    pending_restart = restart_state if isinstance(restart_state, dict) else load_restart_state(directory)
+    if pending_restart is not None and use_tray:
+        start_hidden = not bool(pending_restart.get("mainVisible", True))
+    main_visible_holder: dict = {"visible": not (start_hidden and use_tray)}
     tray_holder: dict = {"icon": None}
     lang = resolve_lang(load_ui_lang_pref(directory))
     tray_lang = lang
@@ -1191,7 +1265,7 @@ def run_desktop_companion(
 
     hud_holder: dict = {"window": None, "visible": False}
     detail_holder: dict = {"window": None}
-    archive_holder: dict = {"window": None}
+    archive_holder: dict = {"window": None, "visible": False}
     hud_lock = threading.Lock()
     dock_follower = Win32DockFollower(
         get_hud_hwnd=lambda: get_pywebview_hwnd(hud_holder["window"]),
@@ -1374,10 +1448,12 @@ def run_desktop_companion(
                 try:
                     aw.show()
                     aw.restore()
+                    archive_holder["visible"] = True
                     aw.evaluate_js("window.__gbRefreshArchive && window.__gbRefreshArchive()")
                     return {"ok": True, "created": False}
                 except Exception:
                     archive_holder["window"] = None
+                    archive_holder["visible"] = False
             arch_title = (
                 "Gemini Bridge Plus · Archived Activity"
                 if lang == "en"
@@ -1394,6 +1470,7 @@ def run_desktop_companion(
             )
 
             def _on_archive_closing():
+                archive_holder["visible"] = False
                 if not exiting.is_set():
                     try:
                         aw.hide()
@@ -1404,6 +1481,7 @@ def run_desktop_companion(
 
             aw.events.closing += _on_archive_closing
             archive_holder["window"] = aw
+            archive_holder["visible"] = True
             return {"ok": True, "created": True}
 
     api.attach_hud_hooks({
@@ -1423,6 +1501,7 @@ def run_desktop_companion(
         try:
             window.show()
             window.restore()
+            main_visible_holder["visible"] = True
             if force_top or api.user_pinned:
                 set_window_on_top(window, True)
             if focus_approvals:
@@ -1438,6 +1517,19 @@ def run_desktop_companion(
                 set_window_on_top(window, False)
             except Exception:
                 pass
+
+    def _is_main_window_visible() -> bool:
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                mh = get_pywebview_hwnd(window)
+                if mh:
+                    return bool(ctypes.windll.user32.IsWindowVisible(wintypes.HWND(mh)))
+            except Exception:
+                pass
+        return bool(main_visible_holder.get("visible"))
 
     def shutdown_all():
         if exiting.is_set():
@@ -1455,6 +1547,11 @@ def run_desktop_companion(
                 on_shutdown()
             except Exception:
                 pass
+        if archive_holder["window"] is not None:
+            try:
+                archive_holder["window"].destroy()
+            except Exception:
+                pass
         if detail_holder["window"] is not None:
             try:
                 detail_holder["window"].destroy()
@@ -1470,10 +1567,36 @@ def run_desktop_companion(
         except Exception:
             pass
 
+    def restart_all():
+        if exiting.is_set():
+            return
+        svc_running = False
+        if controller is not None:
+            try:
+                svc_running = controller.status().get("lifecycle") in ("running", "starting")
+            except Exception:
+                svc_running = True
+        try:
+            save_restart_state(
+                directory,
+                {
+                    "mainVisible": _is_main_window_visible(),
+                    "hudOpen": bool(hud_holder["window"] is not None and hud_holder.get("visible")),
+                    "archiveOpen": bool(archive_holder["window"] is not None and archive_holder.get("visible")),
+                    "userPinned": bool(api.user_pinned),
+                    "serviceRunning": svc_running,
+                },
+            )
+        except Exception:
+            logger.warning("Failed to save restart state", exc_info=True)
+        restart_requested.set()
+        shutdown_all()
+
     def on_closing():
         if use_tray and not exiting.is_set() and tray_holder["icon"] is not None:
             try:
                 window.hide()
+                main_visible_holder["visible"] = False
             except Exception:
                 pass
             return False
@@ -1595,6 +1718,10 @@ def run_desktop_companion(
                 checked=lambda _item: api.user_pinned,
             ),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                lambda _item: "重启应用" if lang == "zh-CN" else "Restart App",
+                lambda _i, _m: restart_all(),
+            ),
             pystray.MenuItem(label("desktop.tray_quit"), lambda _i, _m: shutdown_all()),
         ])
         menu = pystray.Menu(*items)
@@ -1607,6 +1734,14 @@ def run_desktop_companion(
     def on_loaded():
         watcher.start()
         start_tray()
+        if pending_restart is not None:
+            clear_restart_state(directory)
+            if pending_restart.get("userPinned"):
+                api.set_always_on_top(True)
+            if is_v2_ui and pending_restart.get("hudOpen"):
+                open_hud_window()
+            if is_v2_ui and pending_restart.get("archiveOpen"):
+                open_archive_viewer_window()
 
     try:
         webview.start(
@@ -1629,3 +1764,5 @@ def run_desktop_companion(
                 on_shutdown()
             except Exception:
                 pass
+        if restart_requested.is_set():
+            spawn_restart_process()

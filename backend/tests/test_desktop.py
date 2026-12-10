@@ -71,7 +71,7 @@ class DesktopUiTests(unittest.TestCase):
                 refresh = watcher.call_args.kwargs["on_tick"]
                 labels = [call.args[0] for call in tray.MenuItem.call_args_list]
                 self.assertEqual([label(None) for label in labels], [
-                    "打开控制台", "打开伴随侧窗 (HUD)", "复制 MCP 网址", "启动本机服务", "窗口始终置顶", "退出 Gemini Bridge",
+                    "打开控制台", "打开伴随侧窗 (HUD)", "复制 MCP 网址", "启动本机服务", "窗口始终置顶", "重启应用", "退出 Gemini Bridge",
                 ])
                 self.assertEqual(webview.create_window.call_args.kwargs["title"], "Gemini Bridge Plus · 本机审批伴侣")
                 refresh()
@@ -81,7 +81,7 @@ class DesktopUiTests(unittest.TestCase):
                 self.assertTrue(reply["ok"], reply)
                 refresh()
                 self.assertEqual([label(None) for label in labels], [
-                    "Open Console", "Open Sidecar HUD", "Copy MCP URL", "Start Local Service", "Always on Top", "Quit Gemini Bridge",
+                    "Open Console", "Open Sidecar HUD", "Copy MCP URL", "Start Local Service", "Always on Top", "Restart App", "Quit Gemini Bridge",
                 ])
                 self.assertEqual(webview.create_window.return_value.title, "Gemini Bridge Plus · Local Approval Companion")
                 refresh()
@@ -878,6 +878,49 @@ class PortFallbackTests(unittest.TestCase):
                     self._make_args(port=None),
                     external_tunnel=("https://tunnel.example.com", MagicMock()),
                 )
+
+    def test_restart_state_persistence_ttl_and_argv(self):
+        from gemini_bridge.desktop_ui import (
+            RESTART_STATE_FILE,
+            build_restart_argv,
+            clear_restart_state,
+            load_restart_state,
+            save_restart_state,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            self.assertIsNone(load_restart_state(sd))
+            save_restart_state(sd, {
+                "mainVisible": False,
+                "hudOpen": True,
+                "archiveOpen": True,
+                "userPinned": False,
+                "serviceRunning": True,
+            })
+            loaded = load_restart_state(sd)
+            self.assertIsNotNone(loaded)
+            self.assertFalse(loaded["mainVisible"])
+            self.assertTrue(loaded["hudOpen"])
+            self.assertTrue(loaded["archiveOpen"])
+            self.assertTrue(loaded["serviceRunning"])
+
+            # Expired state should be ignored and cleaned up
+            p = sd / RESTART_STATE_FILE
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            raw["ts"] = 1.0
+            p.write_text(json.dumps(raw), encoding="utf-8")
+            self.assertIsNone(load_restart_state(sd, max_age_seconds=60.0))
+            self.assertFalse(p.exists())
+
+            save_restart_state(sd, {"hudOpen": True})
+            clear_restart_state(sd)
+            self.assertIsNone(load_restart_state(sd))
+
+        with patch.object(sys, "argv", ["gemini-bridge", "app"]):
+            argv = build_restart_argv()
+        self.assertGreaterEqual(len(argv), 2)
+        self.assertEqual(argv[-1], "app")
 
 
 if __name__ == "__main__":
