@@ -280,21 +280,25 @@ def clear_restart_state(directory: Path) -> None:
 def build_restart_argv() -> list[str]:
     if getattr(sys, "frozen", False):
         return [sys.executable, *sys.argv[1:]]
+    launch_script = (os.environ.get("GEMINI_BRIDGE_LAUNCH_SCRIPT") or "").strip()
+    if launch_script and Path(launch_script).is_file():
+        return [sys.executable, launch_script]
     arg0 = sys.argv[0] if sys.argv else ""
     if arg0 and Path(arg0).suffix.lower() == ".exe" and Path(arg0).is_file():
         return [arg0, *sys.argv[1:]]
-    return [sys.executable, "-m", "gemini_bridge", *sys.argv[1:]]
+    return [sys.executable, "-m", "gemini_bridge.cli", *sys.argv[1:]]
 
 
 def spawn_restart_process() -> bool:
     argv = build_restart_argv()
     kwargs: dict = {"close_fds": True}
     if sys.platform == "win32":
-        flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        )
+        # Note: DETACHED_PROCESS and CREATE_NO_WINDOW are mutually exclusive on Windows;
+        # combining them breaks GUI/pythonw launches. Use CREATE_NEW_PROCESS_GROUP only
+        # for pythonw.exe, and add CREATE_NO_WINDOW for console python.exe.
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if not str(argv[0]).lower().endswith("pythonw.exe"):
+            flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
         kwargs["creationflags"] = flags
     else:
         kwargs["start_new_session"] = True

@@ -917,10 +917,16 @@ class PortFallbackTests(unittest.TestCase):
             clear_restart_state(sd)
             self.assertIsNone(load_restart_state(sd))
 
-        with patch.object(sys, "argv", ["gemini-bridge", "app"]):
+        with patch.dict(os.environ, {"GEMINI_BRIDGE_LAUNCH_SCRIPT": ""}), \
+             patch.object(sys, "argv", ["gemini-bridge", "app"]):
             argv = build_restart_argv()
-        self.assertGreaterEqual(len(argv), 2)
-        self.assertEqual(argv[-1], "app")
+        self.assertEqual(argv[1:4], ["-m", "gemini_bridge.cli", "app"])
+
+        launch_pyw = Path(__file__).resolve().parents[2] / "scripts" / "launch_plus.pyw"
+        if launch_pyw.is_file():
+            with patch.dict(os.environ, {"GEMINI_BRIDGE_LAUNCH_SCRIPT": str(launch_pyw)}):
+                argv2 = build_restart_argv()
+            self.assertEqual(argv2, [sys.executable, str(launch_pyw)])
 
 
 if __name__ == "__main__":

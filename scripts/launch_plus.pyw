@@ -11,6 +11,7 @@ STATE_DIR = pathlib.Path(os.environ.get("LOCALAPPDATA") or pathlib.Path.home()) 
 
 os.environ["GEMINI_BRIDGE_STATE_DIR"] = str(STATE_DIR)
 os.environ["PYTHONPATH"] = str(BACKEND_DIR)
+os.environ["GEMINI_BRIDGE_LAUNCH_SCRIPT"] = str(pathlib.Path(__file__).resolve())
 os.chdir(REPO_ROOT)
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
