@@ -481,7 +481,7 @@ def build_ops_groups(
         g["createdAt"] = g["steps"][0]["createdAt"]
         g["updatedAt"] = g["steps"][-1]["createdAt"]
         g["stepCount"] = len(g["steps"])
-        turn_title = summarize_turn_prompt(g.get("turnPrompt") or "", max_len=12)
+        turn_title = summarize_turn_prompt(g.get("turnPrompt") or "")
         g["title"] = turn_title or derive_ops_title(g["steps"], lang=lang)
         g["hasError"] = any(_ERR_RE.search(str(s.get("status") or "")) for s in g["steps"])
         g["status"] = "in_progress" if g["isActive"] else ("failed" if g["hasError"] else "completed")

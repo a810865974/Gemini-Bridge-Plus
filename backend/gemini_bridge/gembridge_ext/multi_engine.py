@@ -1046,13 +1046,14 @@ class CodexRpcClient:
             })
         return models
 
-    async def interrupt_turn(self, thread_id: str, turn_id: str) -> None:
+    async def interrupt_turn(self, thread_id: str, turn_id: str) -> bool:
         if not self._is_alive() or not thread_id or not turn_id:
-            return
+            return False
         try:
             await self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=8.0)
+            return True
         except Exception:
-            pass
+            return False
 
     async def run_turn(
         self,
@@ -1064,9 +1065,11 @@ class CodexRpcClient:
         model: str = "",
         thread_id: str = "",
         timeout_sec: int = 300,
+        idle_timeout_sec: float = 90.0,
         cancel_event: asyncio.Event | None = None,
         on_progress: Any = None,
         on_token_usage: Any = None,
+        on_event: Any = None,
     ) -> dict[str, Any]:
         await self.ensure_initialized()
         cwd_str = str(cwd.resolve())
@@ -1103,6 +1106,7 @@ class CodexRpcClient:
                 raise RuntimeError(f"Codex thread/resume failed for {tid}: {exc}") from exc
 
         done_event = asyncio.Event()
+        now_mono = time.monotonic()
         state_box: dict[str, Any] = {
             "turn_id": "",
             "status": "completed",
@@ -1112,7 +1116,19 @@ class CodexRpcClient:
             "cmd_outputs": [],
             "raw_logs": [],
             "token_usage": None,
+            "last_event_ts": now_mono,
+            "active_cmds": 0,
+            "idle_timed_out": False,
         }
+
+        def _touch_event() -> None:
+            ts_m = time.monotonic()
+            state_box["last_event_ts"] = ts_m
+            if callable(on_event):
+                try:
+                    on_event(ts_m)
+                except Exception:
+                    pass
 
         def _listener(method: str, params: dict[str, Any]) -> None:
             p_tid = params.get("threadId")
@@ -1123,6 +1139,7 @@ class CodexRpcClient:
             active_turn = state_box["turn_id"]
             if active_turn and isinstance(params.get("turnId"), str) and params["turnId"] != active_turn:
                 return
+            _touch_event()
             if method == "thread/tokenUsage/updated":
                 tu = params.get("tokenUsage")
                 if isinstance(tu, dict):
@@ -1144,24 +1161,32 @@ class CodexRpcClient:
                     state_box["raw_logs"].append(delta)
             elif method in ("item/started", "item/updated"):
                 item = params.get("item")
-                if isinstance(item, dict) and callable(on_progress):
+                if isinstance(item, dict):
                     itype = str(item.get("type") or "")
-                    if itype == "commandExecution":
-                        cmd = item.get("command")
-                        cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd or "")
-                        on_progress(f"运行命令: {_summarize_codex_command(cmd_str)}")
-                    elif itype == "fileChange":
-                        on_progress("正在编辑工作区文件")
-                    elif itype == "reasoning":
-                        on_progress("正在深度推理")
+                    if method == "item/started" and itype == "commandExecution":
+                        state_box["active_cmds"] = int(state_box["active_cmds"]) + 1
+                    if callable(on_progress):
+                        if itype == "commandExecution":
+                            cmd = item.get("command")
+                            cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd or "")
+                            on_progress(f"运行命令: {_summarize_codex_command(cmd_str)}")
+                        elif itype == "fileChange":
+                            on_progress("正在编辑工作区文件")
+                        elif itype == "reasoning":
+                            on_progress("正在深度推理")
             elif method == "item/completed":
                 item = params.get("item")
                 if isinstance(item, dict):
-                    if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                    itype = str(item.get("type") or "")
+                    if itype == "agentMessage" and isinstance(item.get("text"), str):
                         state_box["messages"].append(item["text"])
                         state_box["raw_logs"].append(f"[assistant] {item['text']}")
                     else:
-                        state_box["raw_logs"].append(f"[item:{item.get('type', 'unknown')}]")
+                        state_box["raw_logs"].append(f"[item:{itype or 'unknown'}]")
+                        if itype == "commandExecution":
+                            state_box["active_cmds"] = max(0, int(state_box["active_cmds"]) - 1)
+                            if state_box["active_cmds"] == 0 and callable(on_progress):
+                                on_progress("命令已完成，等待模型响应...")
             elif method == "turn/completed":
                 turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
                 if active_turn and turn.get("id") and turn["id"] != active_turn:
@@ -1200,30 +1225,58 @@ class CodexRpcClient:
             )
             if isinstance(turn_res, dict) and isinstance(turn_res.get("turn"), dict):
                 state_box["turn_id"] = str(turn_res["turn"].get("id") or "")
+            _touch_event()
 
+            deadline = time.monotonic() + float(timeout_sec)
+            idle_sec = float(idle_timeout_sec or 0.0)
+            recycle_proc = False
             wait_tasks = [asyncio.create_task(done_event.wait())]
             if cancel_event is not None:
                 wait_tasks.append(asyncio.create_task(cancel_event.wait()))
             try:
-                done_set, pending_set = await asyncio.wait(
-                    wait_tasks,
-                    timeout=float(timeout_sec),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for p in pending_set:
-                    p.cancel()
-                if not done_set:
-                    state_box["status"] = "failed"
-                    state_box["error"] = f"Codex turn timed out after {timeout_sec}s"
-                    await self.interrupt_turn(tid, state_box["turn_id"])
-                elif cancel_event is not None and cancel_event.is_set() and not done_event.is_set():
-                    state_box["status"] = "interrupted"
-                    state_box["error"] = "Cancelled by user"
-                    await self.interrupt_turn(tid, state_box["turn_id"])
+                while True:
+                    now = time.monotonic()
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        state_box["status"] = "failed"
+                        state_box["error"] = f"Codex turn timed out after {timeout_sec}s"
+                        interrupted_ok = await self.interrupt_turn(tid, state_box["turn_id"])
+                        if not interrupted_ok:
+                            recycle_proc = True
+                        break
+                    step_timeout = min(5.0, remaining)
+                    done_set, _ = await asyncio.wait(
+                        wait_tasks,
+                        timeout=step_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if done_set:
+                        if cancel_event is not None and cancel_event.is_set() and not done_event.is_set():
+                            idle_age = time.monotonic() - float(state_box["last_event_ts"])
+                            state_box["status"] = "interrupted"
+                            state_box["error"] = "Cancelled by user"
+                            interrupted_ok = await self.interrupt_turn(tid, state_box["turn_id"])
+                            if not interrupted_ok or idle_age >= 30.0:
+                                recycle_proc = True
+                        break
+                    if idle_sec > 0:
+                        idle_age = time.monotonic() - float(state_box["last_event_ts"])
+                        effective_idle = max(idle_sec, 150.0) if int(state_box["active_cmds"]) > 0 else idle_sec
+                        if idle_age >= effective_idle:
+                            state_box["status"] = "failed"
+                            state_box["idle_timed_out"] = True
+                            state_box["error"] = (
+                                f"Codex 上游连接静默超时（{int(idle_age)}s 无事件），已回收连接"
+                            )
+                            await self.interrupt_turn(tid, state_box["turn_id"])
+                            recycle_proc = True
+                            break
             finally:
                 for t in wait_tasks:
                     if not t.done():
                         t.cancel()
+            if recycle_proc:
+                await self.close()
         finally:
             self._listeners.discard(_listener)
             self._last_used = time.monotonic()
@@ -1238,6 +1291,8 @@ class CodexRpcClient:
             "error": state_box["error"],
             "rawLog": "\n".join(state_box["raw_logs"]),
             "tokenUsage": state_box["token_usage"],
+            "idleTimedOut": bool(state_box["idle_timed_out"]),
+            "stderrTail": list(self._stderr_tail[-10:]),
         }
 
     async def _close_locked(self) -> None:
@@ -1970,6 +2025,13 @@ class MultiEngineManager:
         if not j:
             return None
         out = dict(j)
+        last_ev = out.get("lastEventTs")
+        if isinstance(last_ev, (int, float)) and last_ev > 0:
+            out["lastEventAgeSec"] = round(max(0.0, time.time() - float(last_ev)), 1)
+        if out.get("engine") == "codex" and out.get("status") == "running":
+            live_stderr = list(self.codex._stderr_tail[-10:])
+            if live_stderr:
+                out["stderrTail"] = live_stderr
         if include_log_tail:
             lp = str(out.get("fullLogPath") or "").strip()
             cap = max(200, min(16000, int(tail_chars or 4000)))
@@ -2418,6 +2480,9 @@ class MultiEngineManager:
             "quotaAfter": None,
             "error": "",
             "notes": prompt_notes,
+            "lastEventTs": time.time(),
+            "stderrTail": [],
+            "idleRetried": False,
         }
         self._jobs[job_id] = job
         self._cancel_events[job_id] = cancel_ev
@@ -2426,11 +2491,16 @@ class MultiEngineManager:
 
         def _on_progress(msg: str) -> None:
             job["progress"] = f"[{badge}] {msg}"
+            job["lastEventTs"] = time.time()
 
         def _on_token_usage(raw_usage: Any) -> None:
             norm_u = _normalize_token_usage(raw_usage)
             if norm_u:
                 job["tokenUsage"] = norm_u
+            job["lastEventTs"] = time.time()
+
+        def _on_event(_mono_ts: float) -> None:
+            job["lastEventTs"] = time.time()
 
         async def _worker() -> None:
             write_lock = _get_write_lock(project_root) if not readonly else None
@@ -2468,10 +2538,59 @@ class MultiEngineManager:
                         model=mdl,
                         thread_id=effective_conv_id,
                         timeout_sec=t_sec,
+                        idle_timeout_sec=90.0,
                         cancel_event=cancel_ev,
                         on_progress=_on_progress,
                         on_token_usage=_on_token_usage,
+                        on_event=_on_event,
                     )
+                    if res.get("idleTimedOut") and not cancel_ev.is_set():
+                        if readonly:
+                            job["idleRetried"] = True
+                            _on_progress("上游连接静默超时，正在重建连接自动续跑 (1/1)...")
+                            stalled_tid = str(res.get("threadId") or effective_conv_id).strip()
+                            resume_prompt = (
+                                "The previous upstream connection stalled after tool execution. "
+                                "Continue from the latest tool output and provide your concise final response."
+                            )
+                            try:
+                                if stalled_tid:
+                                    res = await self.codex.run_turn(
+                                        cwd=project_root,
+                                        prompt=resume_prompt,
+                                        readonly=True,
+                                        effort=eff,
+                                        model=mdl,
+                                        thread_id=stalled_tid,
+                                        timeout_sec=t_sec,
+                                        idle_timeout_sec=90.0,
+                                        cancel_event=cancel_ev,
+                                        on_progress=_on_progress,
+                                        on_token_usage=_on_token_usage,
+                                        on_event=_on_event,
+                                    )
+                                else:
+                                    raise RuntimeError("no threadId to resume")
+                            except Exception:
+                                res = await self.codex.run_turn(
+                                    cwd=project_root,
+                                    prompt=full_prompt,
+                                    readonly=True,
+                                    effort=eff,
+                                    model=mdl,
+                                    thread_id="",
+                                    timeout_sec=t_sec,
+                                    idle_timeout_sec=90.0,
+                                    cancel_event=cancel_ev,
+                                    on_progress=_on_progress,
+                                    on_token_usage=_on_token_usage,
+                                    on_event=_on_event,
+                                )
+                        else:
+                            res["error"] = (
+                                f"{res.get('error') or 'Codex 上游连接静默超时'}；"
+                                "写盘任务未自动重跑，请检查 git diff 后决定继续或回滚。"
+                            )
                 else:
                     res = await run_agy_headless(
                         cwd=project_root,
@@ -2489,6 +2608,8 @@ class MultiEngineManager:
                 job["threadId"] = final_tid
                 job["status"] = str(res.get("status") or "completed")
                 job["error"] = str(res.get("error") or "")
+                if isinstance(res.get("stderrTail"), list):
+                    job["stderrTail"] = res["stderrTail"][-10:]
                 raw_norm_usage = _normalize_token_usage(res.get("tokenUsage")) or job.get("tokenUsage")
                 if eng == "agy" and raw_norm_usage:
                     job["tokenUsage"] = _compute_agy_usage_delta(raw_norm_usage, prev_agy_usage)

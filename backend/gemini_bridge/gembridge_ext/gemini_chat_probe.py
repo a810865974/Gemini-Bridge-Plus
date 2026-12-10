@@ -117,7 +117,7 @@ def clean_turn_prompt(raw_prompt: str | None, *, max_len: int = 240) -> str:
     return s
 
 
-def summarize_turn_prompt(raw_prompt: str | None, *, max_len: int = 12, max_width: int = 20) -> str:
+def summarize_turn_prompt(raw_prompt: str | None, *, max_len: int = 20, max_width: int = 20) -> str:
     """Compress a user turn prompt into a concise level-2 card title (~10 CJK / 20 ASCII width) without LLM."""
     s = clean_turn_prompt(raw_prompt, max_len=240)
     if not s:
@@ -129,9 +129,12 @@ def summarize_turn_prompt(raw_prompt: str | None, *, max_len: int = 12, max_widt
     clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(s) if c.strip()]
     if clauses:
         pick = clauses[0]
-        if len(pick) < 3 and len(clauses) > 1:
-            combined = f"{pick}·{clauses[1]}"
-            pick = combined if _display_width(combined) <= max_width else clauses[1]
+        # Accumulate subsequent clauses when the opening clause is too short (< 6 CJK chars / 12 display width)
+        # so short openers like "修好了，..." naturally show ~10 Chinese characters of real context.
+        for nxt in clauses[1:]:
+            if _display_width(pick) >= 12:
+                break
+            pick = f"{pick}，{nxt}"
         s = pick
     if max_width > 0 and _display_width(s) > max_width:
         s = _truncate_display_width(s, max_width)

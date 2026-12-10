@@ -488,7 +488,7 @@ def build_unified_timeline(directory: Path, cp_store: Any, *, limit: int = 40) -
         card["canRollback"] = bool(card["checkpointIds"])
         if not card["title"]:
             first_action = card["checkpoints"][0].get("action", "edit") if card["checkpoints"] else "edit"
-            prompt_title = summarize_turn_prompt(card.get("turnPrompt") or "", max_len=12) if first_action != "pre-restore" else ""
+            prompt_title = summarize_turn_prompt(card.get("turnPrompt") or "") if first_action != "pre-restore" else ""
             card["title"] = prompt_title or _format_synthetic_title(seen_files, str(first_action))
         sort_ts = _parse_iso_ts(card.get("updatedAt") or card.get("createdAt"))
         card["_sortTs"] = sort_ts

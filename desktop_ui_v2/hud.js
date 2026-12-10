@@ -547,9 +547,10 @@
       return lines.join("\n");
     };
 
-    const renderTurnCard = (g) => {
+    const renderTurnCard = (g, isLatestTurn = false) => {
       const active = Boolean(g.isActive);
-      const expanded = active
+      const defaultOpen = active || Boolean(isLatestTurn);
+      const expanded = defaultOpen
         ? !state.collapsedActiveOpsIds.has(g.id)
         : state.expandedOpsIds.has(g.id);
       const statusPill = active
@@ -570,14 +571,19 @@
               const icon = st.running ? "🔄" : /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status) ? "⚠️" : "✅";
               const rawSummary = String(st.summary || "");
               const engMatch = rawSummary.match(/^\[(Codex|AGY)\s*·\s*([^\]]+)\]\s*(.*)$/);
+              const actionLabel = formatActionLabel(st.action);
               let labelHtml = "";
               if (engMatch) {
                 const engClass = engMatch[1] === "Codex" ? "eng-codex" : "eng-agy";
                 const rest = engMatch[3] ? ` · ${engMatch[3].slice(0, 48)}` : "";
-                labelHtml = `<span class="ops-engine-tag ${engClass}">${esc(engMatch[1])} · ${esc(engMatch[2])}</span>${esc(formatActionLabel(st.action))}${esc(rest)}`;
+                labelHtml = `<span class="ops-engine-tag ${engClass}">${esc(engMatch[1])} · ${esc(engMatch[2])}</span>${esc(actionLabel)}${esc(rest)}`;
               } else {
-                const brief = rawSummary ? ` · ${rawSummary.slice(0, 60)}` : "";
-                labelHtml = `${esc(formatActionLabel(st.action))}${esc(brief)}`;
+                let cleanSummary = rawSummary.trim();
+                if (actionLabel && cleanSummary.startsWith(actionLabel)) {
+                  cleanSummary = cleanSummary.slice(actionLabel.length).replace(/^[\s·:\-—]+/, "");
+                }
+                const brief = cleanSummary ? ` · ${cleanSummary.slice(0, 60)}` : "";
+                labelHtml = `${esc(actionLabel)}${esc(brief)}`;
               }
               const stepTip = buildStepTooltip(st);
               return `
@@ -608,7 +614,7 @@
       const cpIds = (g.checkpointIds || []).join(",");
 
       return `
-      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ops-toggle="${esc(g.id)}" data-ops-active="${active ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(g.id)}" data-ctx-card-title="${esc(g.title)}" data-ctx-turn-id="${esc(g.turnId || "")}" data-ctx-chat-id="${esc(g.chatId || "")}" data-ctx-act-ids="${esc(actIds)}" data-ctx-cp-ids="${esc(cpIds)}">
+      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ops-toggle="${esc(g.id)}" data-ops-default-open="${defaultOpen ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(g.id)}" data-ctx-card-title="${esc(g.title)}" data-ctx-turn-id="${esc(g.turnId || "")}" data-ctx-chat-id="${esc(g.chatId || "")}" data-ctx-act-ids="${esc(actIds)}" data-ctx-cp-ids="${esc(cpIds)}">
         <div class="tl-card-head">
           <span class="tl-card-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="tl-card-title" title="${esc(titleTooltip)}">${esc(g.title)}</div>
@@ -646,7 +652,7 @@
           <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>
           <span class="ops-chat-meta">${esc(metaText)}</span>
         </div>
-        ${chatExpanded ? `<div class="ops-chat-body">${b.turns.map(renderTurnCard).join("")}</div>` : ""}
+        ${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((turn, tIdx) => renderTurnCard(turn, idx === 0 && tIdx === 0)).join("")}</div>` : ""}
       </div>`;
       })
       .join("");
@@ -1087,7 +1093,7 @@
     }
 
     const iconMap = { completed: "✅", in_progress: "🔄", pending: "⬜" };
-    const renderTlCard = (card) => {
+    const renderTlCard = (card, isLatestCard = false) => {
       const active = Boolean(card.isActive);
       const isUndo = card.status === "undo";
       const stats = card.stats || { total: 0, completed: 0, percent: 0 };
@@ -1109,7 +1115,8 @@
         ? `<span class="pill">${esc(t("hud.filesBadge", { count: files.length }))}</span>`
         : "";
 
-      const expanded = active
+      const defaultOpen = active || Boolean(isLatestCard);
+      const expanded = defaultOpen
         ? !state.collapsedActiveIds.has(card.id)
         : state.expandedCardIds.has(card.id);
 
@@ -1145,7 +1152,7 @@
       const titleTooltip = card.turnPrompt || card.title || "";
 
       return `
-      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-tl-toggle="${esc(card.id)}" data-tl-active="${active ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(card.id)}" data-ctx-card-title="${esc(card.title || "")}" data-ctx-turn-id="${esc(card.turnId || "")}" data-ctx-chat-id="${esc(card.chatId || "")}" data-ctx-cp-ids="${esc(cpIds)}">
+      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-tl-toggle="${esc(card.id)}" data-tl-default-open="${defaultOpen ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(card.id)}" data-ctx-card-title="${esc(card.title || "")}" data-ctx-turn-id="${esc(card.turnId || "")}" data-ctx-chat-id="${esc(card.chatId || "")}" data-ctx-cp-ids="${esc(cpIds)}">
         <div class="tl-card-head">
           <span class="tl-card-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="tl-card-title" title="${esc(titleTooltip)}">${esc(card.title || "")}</div>
@@ -1185,7 +1192,7 @@
           <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>
           <span class="ops-chat-meta">${esc(metaParts.join(" · "))}</span>
         </div>
-        ${chatExpanded ? `<div class="ops-chat-body">${b.turns.map(renderTlCard).join("")}</div>` : ""}
+        ${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((card, cIdx) => renderTlCard(card, idx === 0 && cIdx === 0)).join("")}</div>` : ""}
       </div>`;
       })
       .join("");
@@ -1781,8 +1788,8 @@
       const opsCardEl = e.target.closest("[data-ops-toggle]");
       if (opsCardEl && !e.target.closest("button")) {
         const gid = opsCardEl.dataset.opsToggle;
-        const isActive = opsCardEl.dataset.opsActive === "1";
-        if (isActive) {
+        const defaultOpen = opsCardEl.dataset.opsDefaultOpen === "1";
+        if (defaultOpen) {
           if (state.collapsedActiveOpsIds.has(gid)) state.collapsedActiveOpsIds.delete(gid);
           else state.collapsedActiveOpsIds.add(gid);
         } else {
@@ -1856,8 +1863,8 @@
       const cardEl = e.target.closest("[data-tl-toggle]");
       if (cardEl && !e.target.closest("button")) {
         const cid = cardEl.dataset.tlToggle;
-        const isActive = cardEl.dataset.tlActive === "1";
-        if (isActive) {
+        const defaultOpen = cardEl.dataset.tlDefaultOpen === "1";
+        if (defaultOpen) {
           if (state.collapsedActiveIds.has(cid)) state.collapsedActiveIds.delete(cid);
           else state.collapsedActiveIds.add(cid);
         } else {

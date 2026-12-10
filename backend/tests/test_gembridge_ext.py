@@ -1266,9 +1266,9 @@ class TestGemBridgeExt(unittest.TestCase):
             build_hygiene_prefix,
         )
 
-        # 1. Level-2 title width and spoken filler stripping
+        # 1. Level-2 title width (~10 CJK chars / 20 display width) and spoken filler stripping
         self.assertEqual(summarize_turn_prompt("好的，帮我修改"), "修改")
-        self.assertEqual(summarize_turn_prompt("修好了，p2暂时不管，继续审查"), "修好了")
+        self.assertEqual(summarize_turn_prompt("修好了，p2暂时不管，继续审查"), "修好了，p2暂时不管")
         t_long = summarize_turn_prompt("我就是说放到二级标题的圆角悬停提示框，百分比就不显示了")
         self.assertNotIn("我就是说", t_long)
         self.assertLessEqual(len(t_long), 10)
