@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gemini Bridge Plus · 任务详情</title>
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="task_detail.css" />
+</head>
+<body class="td-body">
+  <header class="td-header">
+    <div class="td-head-left">
+      <div class="td-title-row">
+        <h1 class="td-title" id="td-title" data-i18n="td.loading">加载任务详情...</h1>
+        <span class="pill" id="td-status-pill" style="display:none;"></span>
+      </div>
+      <div class="td-meta" id="td-meta"></div>
+    </div>
+    <div class="td-head-actions">
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-td-refresh" data-i18n="td.refresh">刷新</button>
+      <button type="button" class="btn btn-danger-soft btn-sm hidden" id="btn-td-restore" data-i18n="td.rollbackTask">回滚整次任务</button>
+    </div>
+  </header>
+
+  <main class="td-workspace">
+    <aside class="td-sidebar">
+      <div class="td-side-group">
+        <div class="td-side-label" data-i18n="td.navOverview">任务概览</div>
+        <button type="button" class="td-nav-item" id="nav-overview" data-view="overview">
+          <div class="td-nav-main">
+            <span class="td-nav-name" data-i18n="td.stepsAndReports">步骤与进度播报</span>
+            <span class="td-nav-sub" id="nav-overview-sub"></span>
+          </div>
+        </button>
+      </div>
+
+      <div class="td-side-group td-side-files-group">
+        <div class="td-side-label">
+          <span data-i18n="td.changedFiles">变更文件</span>
+          <span class="td-count-pill" id="td-files-count">0</span>
+        </div>
+        <div class="td-file-list" id="td-file-list">
+          <div class="td-side-empty" data-i18n="td.noFiles">暂无文件改动</div>
+        </div>
+      </div>
+    </aside>
+
+    <section class="td-main" id="td-main">
+      <div class="td-empty" data-i18n="td.loading">加载任务详情...</div>
+    </section>
+  </main>
+
+  <!-- In-page confirm modal -->
+  <div id="td-modal" class="td-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="td-modal-title">
+    <div class="td-modal-card">
+      <div class="td-modal-title" id="td-modal-title"></div>
+      <div class="td-modal-body" id="td-modal-body"></div>
+      <div class="td-modal-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="td-modal-cancel">取消</button>
+        <button type="button" class="btn btn-danger-soft btn-sm" id="td-modal-ok">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-wrap" id="toast-wrap"></div>
+  <script src="task_detail.js"></script>
+</body>
+</html>

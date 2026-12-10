@@ -170,6 +170,8 @@
     expandedDirs: new Set(),
     filter: "",
     timeline: [],
+    expandedCardIds: new Set(),
+    collapsedActiveIds: new Set(),
     dockEnabled: false,
     followMinimize: localStorage.getItem("gb_plus_hud_follow_min") === "1",
     wideMode: false,
@@ -508,8 +510,12 @@
           ? `<span class="pill">${esc(t("hud.filesBadge", { count: files.length }))}</span>`
           : "";
 
-        let activeBody = "";
-        if (active) {
+        const expanded = active
+          ? !state.collapsedActiveIds.has(card.id)
+          : state.expandedCardIds.has(card.id);
+
+        let expandedBody = "";
+        if (expanded) {
           const progHtml = stats.total
             ? `<div class="progress-track"><div class="progress-fill" style="width:${stats.percent}%"></div></div>`
             : "";
@@ -527,12 +533,18 @@
           const repHtml = reports.length
             ? `<div class="tl-latest-report">${reports[0].phase ? `<strong>[${esc(reports[0].phase)}]</strong> ` : ""}${esc(reports[0].message || "")}</div>`
             : "";
-          activeBody = `${progHtml}${stepsHtml}${repHtml}`;
+          const filesDetailHtml = files.length
+            ? `<div class="tl-expanded-files">${files
+                .map((fp) => `<div class="tl-expanded-file-row" title="${esc(fp)}">${esc(shortFileName(fp))}</div>`)
+                .join("")}</div>`
+            : "";
+          expandedBody = `${progHtml}${stepsHtml}${repHtml}${filesDetailHtml}`;
         }
 
         return `
-      <div class="tl-card${active ? " is-active" : ""}">
+      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-tl-toggle="${esc(card.id)}" data-tl-active="${active ? "1" : "0"}">
         <div class="tl-card-head">
+          <span class="tl-card-chevron" aria-hidden="true">▸</span>
           <div class="tl-card-title" title="${esc(card.title || "")}">${esc(card.title || "")}</div>
           <span class="tl-card-time">${esc(formatLocalTime(card.updatedAt || card.createdAt || ""))}</span>
         </div>
@@ -541,8 +553,8 @@
           ${stepsPill}
           ${filesPill}
         </div>
-        ${activeBody}
-        ${fileSummary ? `<div class="tl-card-files" title="${esc(files.join("\n"))}">${esc(fileSummary)}</div>` : ""}
+        ${expandedBody}
+        ${!expanded && fileSummary ? `<div class="tl-card-files" title="${esc(files.join("\n"))}">${esc(fileSummary)}</div>` : ""}
         <div class="tl-card-actions">
           <button type="button" class="btn btn-secondary btn-xs" data-tl-detail="${esc(card.id)}">${esc(t("hud.taskDetail"))}</button>
           ${card.canRollback ? `<button type="button" class="btn btn-danger-soft btn-xs" data-tl-restore="${esc(card.id)}">${esc(t("hud.restore"))}</button>` : ""}
@@ -629,6 +641,15 @@
   }
 
   async function openTaskDetail(cardId) {
+    const bridge = api();
+    if (bridge && bridge.open_task_detail) {
+      try {
+        const res = await bridge.open_task_detail(cardId);
+        if (res && res.ok) return;
+      } catch (_err) {
+        // Fallback to in-HUD drawer below
+      }
+    }
     const card = state.timeline.find((c) => c.id === cardId);
     if (!card) return;
     const panel = document.getElementById("hud-detail-panel");
@@ -894,12 +915,14 @@
 
       const detailBtn = e.target.closest("[data-tl-detail]");
       if (detailBtn) {
+        e.stopPropagation();
         await openTaskDetail(detailBtn.dataset.tlDetail);
         return;
       }
 
       const resBtn = e.target.closest("[data-tl-restore]");
       if (resBtn) {
+        e.stopPropagation();
         const card = state.timeline.find((c) => c.id === resBtn.dataset.tlRestore);
         if (!card || !card.checkpointIds || !card.checkpointIds.length) return;
         const ok1 = await showConfirmModal({
@@ -927,6 +950,21 @@
         } else {
           toast((res.data && res.data.error) || res.error?.message || t("hud.restoreFail"), true);
         }
+        return;
+      }
+
+      const cardEl = e.target.closest("[data-tl-toggle]");
+      if (cardEl && !e.target.closest("button")) {
+        const cid = cardEl.dataset.tlToggle;
+        const isActive = cardEl.dataset.tlActive === "1";
+        if (isActive) {
+          if (state.collapsedActiveIds.has(cid)) state.collapsedActiveIds.delete(cid);
+          else state.collapsedActiveIds.add(cid);
+        } else {
+          if (state.expandedCardIds.has(cid)) state.expandedCardIds.delete(cid);
+          else state.expandedCardIds.add(cid);
+        }
+        renderTimeline();
       }
     });
   }

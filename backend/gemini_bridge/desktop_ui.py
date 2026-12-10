@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from . import native_host
 from .control_store import Store
@@ -209,6 +209,10 @@ class LocalStaticAssetServer:
     @property
     def hud_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/hud.html?desktop=1"
+
+    def task_detail_url(self, task_id: str = "") -> str:
+        q = f"&taskId={quote(str(task_id), safe='')}" if task_id else ""
+        return f"http://127.0.0.1:{self.port}/task_detail.html?desktop=1{q}"
 
     def start(self) -> None:
         self._thread.start()
@@ -628,6 +632,10 @@ class DesktopBridgeApi:
     def hud_resize(self, width: int) -> dict:
         fn = self._hud_hooks.get("resize")
         return fn(int(width)) if callable(fn) else {"ok": False}
+
+    def open_task_detail(self, task_id: str = "") -> dict:
+        fn = self._hud_hooks.get("open_task_detail")
+        return fn(str(task_id or "")) if callable(fn) else {"ok": False, "error": "任务详情窗口未初始化"}
 
     @property
     def directory(self) -> Path:
@@ -1159,10 +1167,18 @@ def run_desktop_companion(
     from .gembridge_ext.hud_support import Win32DockFollower, get_pywebview_hwnd
 
     hud_holder: dict = {"window": None}
+    detail_holder: dict = {"window": None}
     hud_lock = threading.Lock()
     dock_follower = Win32DockFollower(
         get_hud_hwnd=lambda: get_pywebview_hwnd(hud_holder["window"]),
-        get_exclude_hwnds=lambda: {h for h in (get_pywebview_hwnd(window),) if h},
+        get_exclude_hwnds=lambda: {
+            h
+            for h in (
+                get_pywebview_hwnd(window),
+                get_pywebview_hwnd(detail_holder["window"]),
+            )
+            if h
+        },
     )
 
     def open_hud_window() -> dict:
@@ -1222,6 +1238,51 @@ def run_desktop_companion(
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def open_task_detail_window(task_id: str = "") -> dict:
+        if not is_v2_ui:
+            return {"ok": False, "error": "仅宽屏 Plus 控制台支持独立任务详情窗口"}
+        tid = str(task_id or "")
+        with hud_lock:
+            dw = detail_holder["window"]
+            if dw is not None:
+                try:
+                    dw.show()
+                    dw.restore()
+                    if tid:
+                        dw.evaluate_js(
+                            f"window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)})"
+                        )
+                    return {"ok": True, "created": False}
+                except Exception:
+                    detail_holder["window"] = None
+            detail_title = (
+                "Gemini Bridge Plus · Task Details"
+                if lang == "en"
+                else "Gemini Bridge Plus · 任务详情"
+            )
+            dw = webview.create_window(
+                title=detail_title,
+                url=assets.task_detail_url(tid),
+                js_api=api,
+                width=1040,
+                height=700,
+                min_size=(760, 480),
+                resizable=True,
+            )
+
+            def _on_detail_closing():
+                if not exiting.is_set():
+                    try:
+                        dw.hide()
+                    except Exception:
+                        pass
+                    return False
+                return True
+
+            dw.events.closing += _on_detail_closing
+            detail_holder["window"] = dw
+            return {"ok": True, "created": True}
+
     api.attach_hud_hooks({
         "open": open_hud_window,
         "close": close_hud_window,
@@ -1230,6 +1291,7 @@ def run_desktop_companion(
         "arrange_3_1": dock_follower.arrange_3_to_1,
         "dock_status": dock_follower.status,
         "resize": resize_hud_window,
+        "open_task_detail": open_task_detail_window,
     })
 
     def show_window(*, focus_approvals: bool = False, force_top: bool = False):
@@ -1266,6 +1328,11 @@ def run_desktop_companion(
         if on_shutdown is not None:
             try:
                 on_shutdown()
+            except Exception:
+                pass
+        if detail_holder["window"] is not None:
+            try:
+                detail_holder["window"].destroy()
             except Exception:
                 pass
         if hud_holder["window"] is not None:
