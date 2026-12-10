@@ -172,8 +172,8 @@
     timeline: [],
     expandedCardIds: new Set(),
     collapsedActiveIds: new Set(),
-    dockEnabled: false,
-    followMinimize: localStorage.getItem("gb_plus_hud_follow_min") === "1",
+    dockEnabled: true,
+    followMinimize: true,
     wideMode: false,
     lastApprovals: [],
   };
@@ -826,7 +826,6 @@
     document.getElementById("chk-follow-min").addEventListener("change", async (e) => {
       const next = Boolean(e.target.checked);
       state.followMinimize = next;
-      localStorage.setItem("gb_plus_hud_follow_min", next ? "1" : "0");
       const bridge = api();
       if (bridge && bridge.hud_set_follow_minimize) {
         await bridge.hud_set_follow_minimize(next);
@@ -834,17 +833,20 @@
       toast(next ? t("hud.followMinOn") : t("hud.followMinOff"));
     });
 
-    document.getElementById("btn-hud-31").addEventListener("click", async () => {
-      const bridge = api();
-      if (!bridge || !bridge.hud_arrange_3_1) return;
-      const res = await bridge.hud_arrange_3_1();
-      if (res.ok) {
-        toast(t("hud.layout31Ok", { proc: res.target?.process || "Gemini" }));
-        await syncDockStatus();
-      } else {
-        toast(res.error || t("hud.layout31Fail"), true);
-      }
-    });
+    const btn31 = document.getElementById("btn-hud-31");
+    if (btn31) {
+      btn31.addEventListener("click", async () => {
+        const bridge = api();
+        if (!bridge || !bridge.hud_arrange_3_1) return;
+        const res = await bridge.hud_arrange_3_1();
+        if (res.ok) {
+          toast(t("hud.layout31Ok", { proc: res.target?.process || "Gemini" }));
+          await syncDockStatus();
+        } else {
+          toast(res.error || t("hud.layout31Fail"), true);
+        }
+      });
+    }
 
     const setWideMode = async (wide) => {
       const bridge = api();
@@ -990,12 +992,6 @@
   async function boot() {
     applyThemeFromStorage();
     bindEvents();
-    const minChk = document.getElementById("chk-follow-min");
-    if (minChk) minChk.checked = state.followMinimize;
-    const bridge = api();
-    if (bridge && bridge.hud_set_follow_minimize) {
-      await bridge.hud_set_follow_minimize(state.followMinimize);
-    }
     applyHudLanguage(state.lang);
     window.addEventListener("storage", (e) => {
       if (e.key === "gb_plus_lang") applyHudLanguage(e.newValue || "zh-CN");

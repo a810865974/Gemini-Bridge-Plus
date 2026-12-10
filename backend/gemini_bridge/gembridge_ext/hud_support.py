@@ -440,11 +440,13 @@ def find_gemini_target_hwnd(exclude_hwnds: set[int] | None = None) -> dict[str, 
         else:
             return True
 
+        is_minimized = bool(user32.IsIconic(hwnd))
         rect = get_window_rect(ih)
-        if not rect:
-            return True
-        if (rect[2] - rect[0]) < 240 or (rect[3] - rect[1]) < 200:
-            return True
+        if not is_minimized:
+            if not rect:
+                return True
+            if (rect[2] - rect[0]) < 240 or (rect[3] - rect[1]) < 200:
+                return True
         matches.append((
             priority,
             {
@@ -453,7 +455,7 @@ def find_gemini_target_hwnd(exclude_hwnds: set[int] | None = None) -> dict[str, 
                 "title": title,
                 "process": proc or "unknown",
                 "rect": rect,
-                "minimized": bool(user32.IsIconic(hwnd)),
+                "minimized": is_minimized,
             },
         ))
         return True
@@ -556,7 +558,10 @@ class Win32DockFollower:
         self._get_exclude_hwnds = get_exclude_hwnds
         self._enabled = threading.Event()
         self._follow_minimize = threading.Event()
+        self._follow_minimize.set()  # Default ON
         self._minimized_by_target: bool = False
+        self._target_in_movesize: bool = False
+        self._target_movesize_end_ts: float = 0.0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._vsync_thread: threading.Thread | None = None
@@ -569,6 +574,9 @@ class Win32DockFollower:
         self._last_hud_outer: tuple[int, int, int, int] | None = None
         self._last_sync_ts: float = 0.0
         self._shadow_insets: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._subclass_hwnd: int = 0
+        self._subclass_cb: Any = None
+        self._subclass_id: int = 0x47425001  # 'GBP\x01'
 
     @property
     def enabled(self) -> bool:
@@ -636,6 +644,222 @@ class Win32DockFollower:
         self._stop.set()
         self._dirty_event.set()
         self._post_quit_to_hook_thread()
+        self.uninstall_hud_subclass()
+
+    def _should_block_aero_shake(self) -> bool:
+        """True while target Gemini window is being dragged and is NOT minimized."""
+        if not _win32_ready() or not self._enabled.is_set():
+            return False
+        if not self._target_in_movesize and (time.perf_counter() - self._target_movesize_end_ts) > 0.35:
+            return False
+        with self._lock:
+            tgt = self._last_target
+        th = int(tgt.get("hwnd") or 0) if tgt else 0
+        if not th:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            if not user32.IsWindow(wintypes.HWND(th)) or user32.IsIconic(wintypes.HWND(th)):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def install_hud_subclass(self, window: Any = None) -> bool:
+        """Install Win32 subclass on HUD window: zero-flicker Aero Shake guard, Maximize->3:1, two-way restore."""
+        if not _win32_ready():
+            return False
+        hud_hwnd = self._get_hud_hwnd()
+        if not hud_hwnd:
+            return False
+        if self._subclass_hwnd == hud_hwnd and self._subclass_cb is not None:
+            return True
+
+        import ctypes
+        from ctypes import wintypes
+
+        WM_ACTIVATE = 0x0006
+        WM_WINDOWPOSCHANGING = 0x0046
+        WM_NCDESTROY = 0x0082
+        WM_SYSCOMMAND = 0x0112
+        SC_MINIMIZE = 0xF020
+        SC_MAXIMIZE = 0xF030
+        SC_RESTORE = 0xF120
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+
+        class _WINDOWPOS(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("hwndInsertAfter", wintypes.HWND),
+                ("x", ctypes.c_int),
+                ("y", ctypes.c_int),
+                ("cx", ctypes.c_int),
+                ("cy", ctypes.c_int),
+                ("flags", wintypes.UINT),
+            ]
+
+        comctl32 = ctypes.windll.comctl32
+        LRESULT = ctypes.c_ssize_t
+        UINT_PTR = ctypes.c_size_t
+        DWORD_PTR = ctypes.c_size_t
+
+        SUBCLASSPROC = ctypes.WINFUNCTYPE(
+            LRESULT,
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+            UINT_PTR,
+            DWORD_PTR,
+        )
+
+        comctl32.SetWindowSubclass.argtypes = [wintypes.HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR]
+        comctl32.SetWindowSubclass.restype = wintypes.BOOL
+        comctl32.RemoveWindowSubclass.argtypes = [wintypes.HWND, SUBCLASSPROC, UINT_PTR]
+        comctl32.RemoveWindowSubclass.restype = wintypes.BOOL
+        comctl32.DefSubclassProc.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        comctl32.DefSubclassProc.restype = LRESULT
+
+        follower = self
+        sid = self._subclass_id
+
+        def _proc(hwnd, msg, wparam, lparam, uid, _ref):
+            try:
+                if msg == WM_WINDOWPOSCHANGING:
+                    if lparam and follower._should_block_aero_shake():
+                        pos = ctypes.cast(lparam, ctypes.POINTER(_WINDOWPOS)).contents
+                        if pos.x <= -20000 or pos.y <= -20000:
+                            pos.flags |= SWP_NOMOVE | SWP_NOSIZE
+                            return 0
+                elif msg == WM_SYSCOMMAND:
+                    cmd = int(wparam) & 0xFFF0
+                    if cmd == SC_MAXIMIZE:
+                        threading.Thread(target=follower.arrange_3_to_1, daemon=True).start()
+                        return 0
+                    if cmd == SC_MINIMIZE and follower._should_block_aero_shake():
+                        return 0
+                    if cmd == SC_RESTORE:
+                        threading.Thread(target=follower.restore_target_if_minimized, daemon=True).start()
+                elif msg == WM_ACTIVATE:
+                    if (int(wparam) & 0xFFFF) != 0 and follower._minimized_by_target:
+                        threading.Thread(target=follower.restore_target_if_minimized, daemon=True).start()
+                elif msg == WM_NCDESTROY:
+                    comctl32.RemoveWindowSubclass(hwnd, cb_ref, uid)
+                    follower._subclass_hwnd = 0
+                    follower._subclass_cb = None
+            except Exception:
+                pass
+            return comctl32.DefSubclassProc(hwnd, msg, wparam, lparam)
+
+        cb_ref = SUBCLASSPROC(_proc)
+
+        def _do_install() -> bool:
+            ok = bool(comctl32.SetWindowSubclass(wintypes.HWND(hud_hwnd), cb_ref, sid, 0))
+            if ok:
+                self._subclass_hwnd = hud_hwnd
+                self._subclass_cb = cb_ref
+            return ok
+
+        # Win32 SetWindowSubclass must run on the window's owning UI thread.
+        try:
+            native = getattr(window, "native", None) if window is not None else None
+            if native is not None and hasattr(native, "InvokeRequired") and native.InvokeRequired:
+                import System  # type: ignore
+
+                res_box = [False]
+
+                def _inv():
+                    res_box[0] = _do_install()
+
+                native.Invoke(System.Action(_inv))
+                return res_box[0]
+        except Exception:
+            pass
+        try:
+            return _do_install()
+        except Exception:
+            return False
+
+    def uninstall_hud_subclass(self) -> None:
+        if not _win32_ready() or not self._subclass_hwnd or self._subclass_cb is None:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            ctypes.windll.comctl32.RemoveWindowSubclass(
+                wintypes.HWND(self._subclass_hwnd),
+                self._subclass_cb,
+                self._subclass_id,
+            )
+        except Exception:
+            pass
+        self._subclass_hwnd = 0
+        self._subclass_cb = None
+
+    def restore_target_if_minimized(self) -> bool:
+        """Two-way restore: when user clicks/restores minimized HUD, also restore minimized Gemini window."""
+        if not _win32_ready() or not self._enabled.is_set() or not self._follow_minimize.is_set():
+            return False
+        self._minimized_by_target = False
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        SW_RESTORE = 9
+        with self._lock:
+            tgt = self._last_target
+        th = int(tgt.get("hwnd") or 0) if tgt else 0
+        if not th or not user32.IsWindow(wintypes.HWND(th)):
+            hud_hwnd = self._get_hud_hwnd()
+            excludes = set(self._get_exclude_hwnds()) | ({hud_hwnd} if hud_hwnd else set())
+            found = find_gemini_target_hwnd(excludes)
+            with self._lock:
+                self._last_target = found
+            th = int(found.get("hwnd") or 0) if found else 0
+        if not th:
+            return False
+        if user32.IsIconic(wintypes.HWND(th)):
+            user32.ShowWindow(wintypes.HWND(th), SW_RESTORE)
+            try:
+                user32.SetForegroundWindow(wintypes.HWND(th))
+            except Exception:
+                pass
+            time.sleep(0.06)
+        self._align_to_target_hwnd(th, force=True)
+        hud_hwnd = self._get_hud_hwnd()
+        if hud_hwnd:
+            self._place_hud_above_target(hud_hwnd, th)
+        return True
+
+    @staticmethod
+    def _place_hud_above_target(hud_hwnd: int, target_hwnd: int) -> None:
+        """Place HUD directly ABOVE target_hwnd in Z-order (never behind it, never globally topmost)."""
+        if not _win32_ready() or not hud_hwnd or not target_hwnd:
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        GW_HWNDPREV = 3
+        HWND_TOP = 0
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        SWP_ASYNCWINDOWPOS = 0x4000
+
+        prev = user32.GetWindow(wintypes.HWND(target_hwnd), GW_HWNDPREV)
+        if int(prev or 0) == int(hud_hwnd):
+            return
+        insert_after = prev if prev else HWND_TOP
+        user32.SetWindowPos(
+            wintypes.HWND(hud_hwnd),
+            wintypes.HWND(insert_after),
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
 
     def _schedule_vsync_align(self, target_hwnd: int, *, force: bool = False) -> None:
         """Coalesce burst LOCATIONCHANGE events into 1 DWM-VSync-aligned update per frame."""
@@ -711,6 +935,8 @@ class Win32DockFollower:
             return False
         if user32.IsIconic(wintypes.HWND(target_hwnd)):
             return False
+        if user32.IsIconic(wintypes.HWND(hud_hwnd)):
+            return False
 
         t_rect = get_window_rect(target_hwnd)
         if not t_rect:
@@ -718,21 +944,21 @@ class Win32DockFollower:
 
         tl, tt, tr, tb = t_rect
         hud_vis = get_window_rect(hud_hwnd)
-        hud_w = (hud_vis[2] - hud_vis[0]) if hud_vis else 420
-        hud_w = max(340, min(560, hud_w))
+        hud_w = (hud_vis[2] - hud_vis[0]) if hud_vis else 340
+        hud_w = max(300, min(560, hud_w))
         hud_h = max(480, tb - tt)
 
         wl, wt, wr, wb = get_monitor_work_area(target_hwnd)
-        if tr + hud_w <= wr + 8:
-            vis_x = tr
-        elif tl - hud_w >= wl - 8:
-            vis_x = tl - hud_w
+        gap = 2
+        # Always dock on the RIGHT; if no room on the right, pin to right work-area edge (overlap allowed).
+        if tr + gap + hud_w <= wr + 8:
+            vis_x = tr + gap
         else:
             vis_x = max(wl, wr - hud_w)
         vis_y = max(wt, min(tt, wb - 200))
         vis_h = min(hud_h, wb - vis_y)
 
-        if self._shadow_insets == (0, 0, 0, 0):
+        if force or self._shadow_insets == (0, 0, 0, 0):
             self._shadow_insets = _get_shadow_insets(hud_hwnd)
         hl_in, ht_in, hr_in, hb_in = self._shadow_insets
 
@@ -771,7 +997,19 @@ class Win32DockFollower:
             self._last_target = target
         if not target:
             return False
-        return self._align_to_target_hwnd(target["hwnd"], force=True)
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        th = int(target["hwnd"])
+        if target.get("minimized") or user32.IsIconic(wintypes.HWND(th)):
+            if self._follow_minimize.is_set() and not user32.IsIconic(wintypes.HWND(hud_hwnd)):
+                self._minimized_by_target = True
+                user32.ShowWindow(wintypes.HWND(hud_hwnd), 6)  # SW_MINIMIZE
+            return True
+        ok = self._align_to_target_hwnd(th, force=True)
+        if ok:
+            self._place_hud_above_target(hud_hwnd, th)
+        return ok
 
     def _hook_pump_loop(self) -> None:
         """Win32 SetWinEventHook message pump: ~0% idle CPU, instant drag tracking."""
@@ -861,8 +1099,14 @@ class Win32DockFollower:
                 if ih == target_hwnd:
                     _restore_if_minimized_by_target()
                     self._schedule_vsync_align(target_hwnd, force=True)
-            elif event in (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND):
+            elif event == EVENT_SYSTEM_MOVESIZESTART:
                 if ih == target_hwnd:
+                    self._target_in_movesize = True
+                    self._schedule_vsync_align(target_hwnd, force=True)
+            elif event == EVENT_SYSTEM_MOVESIZEEND:
+                if ih == target_hwnd:
+                    self._target_in_movesize = False
+                    self._target_movesize_end_ts = time.perf_counter()
                     self._schedule_vsync_align(target_hwnd, force=True)
             elif event == EVENT_SYSTEM_FOREGROUND:
                 if ih == target_hwnd:
@@ -870,12 +1114,7 @@ class Win32DockFollower:
                         _restore_if_minimized_by_target()
                     hud_hwnd = self._get_hud_hwnd()
                     if hud_hwnd:
-                        user32.SetWindowPos(
-                            wintypes.HWND(hud_hwnd),
-                            wintypes.HWND(target_hwnd),
-                            0, 0, 0, 0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                        )
+                        self._place_hud_above_target(hud_hwnd, target_hwnd)
                     self._align_to_target_hwnd(target_hwnd, force=True)
 
         cb_ref = WinEventProcType(_on_event)
@@ -911,7 +1150,14 @@ class Win32DockFollower:
                 )
                 hooks = [int(h) for h in (h1, h2, h3) if h]
                 hooked_pid = pid
-            self._align_to_target_hwnd(target_hwnd, force=True)
+            if found.get("minimized") or user32.IsIconic(wintypes.HWND(target_hwnd)):
+                if self._follow_minimize.is_set() and hud_hwnd and not user32.IsIconic(wintypes.HWND(hud_hwnd)):
+                    self._minimized_by_target = True
+                    user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_MINIMIZE)
+            else:
+                self._align_to_target_hwnd(target_hwnd, force=True)
+                if hud_hwnd:
+                    self._place_hud_above_target(hud_hwnd, target_hwnd)
 
         timer_id = user32.SetTimer(None, 0, 1500, None)
         _ensure_hooks()

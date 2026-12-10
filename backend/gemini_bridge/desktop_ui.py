@@ -229,6 +229,8 @@ DEFAULT_DESKTOP_PREFS = {
     "tunnelToken": "",
     "port": None,
     "desktopNotify": True,
+    "hudDockEnabled": True,
+    "hudFollowMinimize": True,
 }
 
 
@@ -255,6 +257,8 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
         "tunnelToken": tunnel_token,
         "port": port,
         "desktopNotify": bool(src.get("desktopNotify", True)),
+        "hudDockEnabled": bool(src.get("hudDockEnabled", True)),
+        "hudFollowMinimize": bool(src.get("hudFollowMinimize", True)),
     }
 
 
@@ -632,6 +636,10 @@ class DesktopBridgeApi:
     def hud_resize(self, width: int) -> dict:
         fn = self._hud_hooks.get("resize")
         return fn(int(width)) if callable(fn) else {"ok": False}
+
+    def hud_state(self) -> dict:
+        fn = self._hud_hooks.get("state")
+        return fn() if callable(fn) else {"open": False, "minimized": False, "dockEnabled": True, "followMinimize": True}
 
     def open_task_detail(self, task_id: str = "") -> dict:
         fn = self._hud_hooks.get("open_task_detail")
@@ -1166,7 +1174,7 @@ def run_desktop_companion(
 
     from .gembridge_ext.hud_support import Win32DockFollower, get_pywebview_hwnd
 
-    hud_holder: dict = {"window": None}
+    hud_holder: dict = {"window": None, "visible": False}
     detail_holder: dict = {"window": None}
     hud_lock = threading.Lock()
     dock_follower = Win32DockFollower(
@@ -1181,6 +1189,49 @@ def run_desktop_companion(
         },
     )
 
+    def _apply_saved_hud_prefs(hw=None) -> None:
+        prefs = load_desktop_prefs(directory)
+        dock_follower.set_follow_minimize(bool(prefs.get("hudFollowMinimize", True)))
+        if hw is not None:
+            dock_follower.install_hud_subclass(hw)
+        dock_follower.set_enabled(bool(prefs.get("hudDockEnabled", True)))
+
+    def hud_set_dock_pref(enabled: bool) -> dict:
+        val = bool(enabled)
+        prefs = load_desktop_prefs(directory)
+        prefs["hudDockEnabled"] = val
+        save_desktop_prefs(directory, prefs)
+        return dock_follower.set_enabled(val)
+
+    def hud_set_follow_min_pref(enabled: bool) -> dict:
+        val = bool(enabled)
+        prefs = load_desktop_prefs(directory)
+        prefs["hudFollowMinimize"] = val
+        save_desktop_prefs(directory, prefs)
+        return dock_follower.set_follow_minimize(val)
+
+    def get_hud_state() -> dict:
+        prefs = load_desktop_prefs(directory)
+        hw = hud_holder["window"]
+        is_open = bool(hw is not None and hud_holder.get("visible"))
+        is_min = False
+        if is_open and sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                hh = get_pywebview_hwnd(hw)
+                if hh:
+                    is_min = bool(ctypes.windll.user32.IsIconic(wintypes.HWND(hh)))
+            except Exception:
+                pass
+        return {
+            "open": is_open,
+            "minimized": is_min,
+            "minimizedByTarget": bool(dock_follower._minimized_by_target),
+            "dockEnabled": bool(prefs.get("hudDockEnabled", True)),
+            "followMinimize": bool(prefs.get("hudFollowMinimize", True)),
+        }
+
     def open_hud_window() -> dict:
         if not is_v2_ui:
             return {"ok": False, "error": "仅宽屏 Plus 控制台支持伴随侧窗"}
@@ -1188,11 +1239,17 @@ def run_desktop_companion(
             hw = hud_holder["window"]
             if hw is not None:
                 try:
+                    was_visible = bool(hud_holder.get("visible"))
                     hw.show()
                     hw.restore()
+                    hud_holder["visible"] = True
+                    _apply_saved_hud_prefs(hw)
+                    if was_visible:
+                        threading.Thread(target=dock_follower.restore_target_if_minimized, daemon=True).start()
                     return {"ok": True, "created": False}
                 except Exception:
                     hud_holder["window"] = None
+                    hud_holder["visible"] = False
             hw = webview.create_window(
                 title="Gemini Bridge Plus · Sidecar HUD",
                 url=assets.hud_url,
@@ -1203,8 +1260,12 @@ def run_desktop_companion(
                 resizable=True,
             )
 
+            def _on_hud_loaded():
+                _apply_saved_hud_prefs(hw)
+
             def _on_hud_closing():
                 dock_follower.set_enabled(False)
+                hud_holder["visible"] = False
                 if not exiting.is_set():
                     try:
                         hw.hide()
@@ -1213,12 +1274,15 @@ def run_desktop_companion(
                     return False
                 return True
 
+            hw.events.loaded += _on_hud_loaded
             hw.events.closing += _on_hud_closing
             hud_holder["window"] = hw
+            hud_holder["visible"] = True
             return {"ok": True, "created": True}
 
     def close_hud_window() -> dict:
         dock_follower.set_enabled(False)
+        hud_holder["visible"] = False
         hw = hud_holder["window"]
         if hw is not None:
             try:
@@ -1286,11 +1350,12 @@ def run_desktop_companion(
     api.attach_hud_hooks({
         "open": open_hud_window,
         "close": close_hud_window,
-        "set_dock": dock_follower.set_enabled,
-        "set_follow_minimize": dock_follower.set_follow_minimize,
+        "set_dock": hud_set_dock_pref,
+        "set_follow_minimize": hud_set_follow_min_pref,
         "arrange_3_1": dock_follower.arrange_3_to_1,
         "dock_status": dock_follower.status,
         "resize": resize_hud_window,
+        "state": get_hud_state,
         "open_task_detail": open_task_detail_window,
     })
 
@@ -1444,12 +1509,22 @@ def run_desktop_companion(
             pystray.MenuItem(label("desktop.tray_open_console"), lambda _i, _m: show_window(), default=True),
         ]
         if is_v2_ui:
-            items.append(
-                pystray.MenuItem(
-                    lambda _item: "打开伴随侧窗 (HUD)" if lang == "zh-CN" else "Open Sidecar HUD",
-                    lambda _i, _m: open_hud_window(),
-                )
-            )
+            def _tray_hud_label(_item):
+                st = get_hud_state()
+                if st["open"] and not st["minimized"]:
+                    return "隐藏伴随侧窗 (HUD)" if lang == "zh-CN" else "Hide Sidecar HUD"
+                if st["open"] and st["minimized"]:
+                    return "唤出伴随侧窗 (HUD)" if lang == "zh-CN" else "Restore Sidecar HUD"
+                return "打开伴随侧窗 (HUD)" if lang == "zh-CN" else "Open Sidecar HUD"
+
+            def _tray_hud_toggle(_i, _m):
+                st = get_hud_state()
+                if st["open"] and not st["minimized"]:
+                    close_hud_window()
+                else:
+                    open_hud_window()
+
+            items.append(pystray.MenuItem(_tray_hud_label, _tray_hud_toggle))
         items.append(pystray.MenuItem(label("desktop.tray_copy_mcp_url"), copy_endpoint_action))
         if controller is not None:
             items.append(pystray.MenuItem(service_label, toggle_service_action))

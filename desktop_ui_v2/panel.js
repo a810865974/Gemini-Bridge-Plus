@@ -471,13 +471,15 @@ async function refreshAll() {
   const bridge = api();
   if (!bridge) return;
   try {
-    const [desk, dashRes, appRes, taskRes] = await Promise.all([
+    const [desk, dashRes, appRes, taskRes, hudSt] = await Promise.all([
       bridge.get_desktop_info(),
       dispatch("dashboard.get"),
       dispatch("approvals.list"),
       dispatch("tasks.get"),
+      bridge.hud_state ? bridge.hud_state() : Promise.resolve(null),
     ]);
     state.desktop = desk;
+    state.hudState = hudSt;
     if (desk && desk.prefs && typeof desk.prefs.desktopNotify === "boolean") {
       state.desktopNotify = desk.prefs.desktopNotify;
     }
@@ -488,6 +490,7 @@ async function refreshAll() {
       await loadAiConfig();
     }
     renderRail();
+    renderHudButton();
     renderOverview();
     renderApprovals();
     renderNotifyButton();
@@ -497,6 +500,30 @@ async function refreshAll() {
     if (state.view === "checkpoints") await refreshCheckpointsAndActivity();
   } catch (err) {
     console.error("refreshAll failed", err);
+  }
+}
+
+function renderHudButton() {
+  const dot = document.getElementById("hud-btn-dot");
+  const label = document.getElementById("hud-btn-label");
+  const btn = document.getElementById("btn-open-hud");
+  if (!dot || !label || !btn) return;
+  const st = state.hudState || {};
+  const isEn = state.lang === "en";
+  if (st.open && st.minimized) {
+    dot.style.background = "#d97706";
+    label.textContent = st.minimizedByTarget
+      ? (isEn ? "HUD Minimized with Host" : "侧窗已随主窗最小化")
+      : (isEn ? "HUD Minimized" : "侧窗已最小化");
+    btn.title = isEn ? "Click to restore Sidecar HUD (and host window)" : "点击唤出伴随侧窗（若主窗最小化将联动唤出）";
+  } else if (st.open) {
+    dot.style.background = "#16a34a";
+    label.textContent = isEn ? "Sidecar HUD Open" : "侧窗已开启";
+    btn.title = isEn ? "Sidecar HUD is open; click to focus" : "伴随侧窗已开启，点击聚焦到前台";
+  } else {
+    dot.style.background = "var(--muted)";
+    label.textContent = isEn ? "Open Sidecar HUD" : "打开伴随侧窗";
+    btn.title = isEn ? "Open magnetic Sidecar HUD" : "打开独立磁吸伴随侧窗 (HUD)";
   }
 }
 
@@ -1008,6 +1035,10 @@ function bindEvents() {
       if (!bridge || !bridge.open_hud) return toast("当前模式不支持伴随侧窗", true);
       const res = await bridge.open_hud();
       if (!res.ok) toast(res.error || "打开伴随侧窗失败", true);
+      if (bridge.hud_state) {
+        state.hudState = await bridge.hud_state();
+        renderHudButton();
+      }
     });
   }
 

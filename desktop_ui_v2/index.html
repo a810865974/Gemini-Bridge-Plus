@@ -69,7 +69,10 @@
             <p class="muted" data-i18n="overview.sub">管理本地 MCP 服务、Cloudflare 隧道、私密直连与实时任务</p>
           </div>
           <div class="head-actions">
-            <button type="button" class="btn btn-secondary" id="btn-open-hud" data-i18n="overview.openHud" title="打开独立磁吸伴随侧窗 (HUD)">伴随侧窗</button>
+            <button type="button" class="btn btn-secondary" id="btn-open-hud" title="打开独立磁吸伴随侧窗 (HUD)">
+              <span class="dot" id="hud-btn-dot" style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--muted);margin-right:6px;vertical-align:middle;"></span>
+              <span id="hud-btn-label" data-i18n="overview.openHud">打开伴随侧窗</span>
+            </button>
             <button type="button" class="btn btn-primary" id="btn-svc-start" data-i18n="svc.start">启动服务</button>
             <button type="button" class="btn btn-secondary" id="btn-svc-restart" data-i18n="svc.restart">重启</button>
             <button type="button" class="btn btn-danger-soft" id="btn-svc-stop" data-i18n="svc.stop">停止</button>

@@ -22,13 +22,12 @@
         </button>
       </div>
       <div class="hud-row hud-dock-row">
-        <button type="button" class="btn btn-secondary btn-xs" id="btn-hud-dock" data-i18n-title="hud.dockTitle" title="开启后自动吸附到 Gemini.exe 或 Gemini 浏览器右侧" data-i18n="hud.dockOff">磁吸伴随：关</button>
-        <button type="button" class="btn btn-secondary btn-xs" id="btn-hud-31" data-i18n-title="hud.layout31Title" title="将 Gemini 排到左 75%、侧窗排到右 25%" data-i18n="hud.layout31">3:1 排版</button>
-        <span class="hud-target muted" id="hud-target-hint" data-i18n="hud.dockIdle">未开启磁吸</span>
+        <button type="button" class="btn btn-secondary btn-xs dock-on" id="btn-hud-dock" data-i18n-title="hud.dockTitle" title="开启后自动吸附到 Gemini.exe 或 Gemini 浏览器右侧（点击右上角最大化可执行 3:1 排版）" data-i18n="hud.dockOn">磁吸伴随：开</button>
+        <span class="hud-target muted" id="hud-target-hint" data-i18n="hud.dockWaiting">等待 Gemini 窗口...</span>
       </div>
       <div class="hud-row hud-min-row">
-        <label class="hud-min-opt" data-i18n-title="hud.followMinTitle" title="开启磁吸后，主窗口最小化时自动最小化侧窗，恢复时自动跟随恢复">
-          <input type="checkbox" id="chk-follow-min" />
+        <label class="hud-min-opt" data-i18n-title="hud.followMinTitle" title="开启磁吸后，主窗口最小化时自动最小化侧窗，点击侧窗可联动唤出主窗口">
+          <input type="checkbox" id="chk-follow-min" checked />
           <span data-i18n="hud.followMin">随主窗最小化</span>
         </label>
       </div>
