@@ -969,16 +969,41 @@ async def run_agy_headless(
                 continue
             if not isinstance(ev, dict):
                 continue
-            cid = ev.get("conversation_id") or ev.get("conversationId") or ev.get("session_id")
+            etype = str(ev.get("event") or ev.get("type") or "").lower()
+            nested_res = ev.get("result") if isinstance(ev.get("result"), dict) else None
+            nested_step = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else None
+            cid = (
+                ev.get("conversation_id")
+                or ev.get("conversationId")
+                or ev.get("session_id")
+                or (nested_res.get("conversation_id") if nested_res else None)
+                or (nested_step.get("conversation_id") if nested_step else None)
+            )
             if isinstance(cid, str) and cid.strip():
                 detected_conv_id = cid.strip()
-            if isinstance(ev.get("usage"), dict):
-                token_usage = ev["usage"]
-            etype = str(ev.get("type") or "").lower()
+            for u_cand in (
+                ev.get("usage"),
+                nested_res.get("usage") if nested_res else None,
+                nested_step.get("usage") if nested_step else None,
+            ):
+                if isinstance(u_cand, dict):
+                    token_usage = u_cand
             if etype in ("result", "final", "turn_completed"):
-                res_txt = ev.get("result") or ev.get("response") or ev.get("text")
+                res_txt = (
+                    (nested_res.get("response") or nested_res.get("text"))
+                    if nested_res
+                    else (ev.get("result") or ev.get("response") or ev.get("text"))
+                )
                 if isinstance(res_txt, str) and res_txt.strip():
                     final_result_text = res_txt.strip()
+            elif etype == "step_update" and nested_step is not None:
+                st_type = str(nested_step.get("step_type") or "").lower()
+                delta = nested_step.get("text_delta") or nested_step.get("text")
+                if st_type == "agent_response" and isinstance(delta, str) and delta:
+                    text_chunks.append(delta)
+                elif st_type not in ("", "user_input", "system_message", "agent_response") and callable(on_progress):
+                    tname = str(nested_step.get("tool_name") or nested_step.get("name") or st_type)
+                    on_progress(f"AGY: {tname[:80]}")
             elif etype in ("assistant", "message", "delta", "text"):
                 piece = ev.get("delta") or ev.get("text") or ev.get("content")
                 if isinstance(piece, str):
