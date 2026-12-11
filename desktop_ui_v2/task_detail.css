@@ -714,6 +714,7 @@ html, body.td-body {
 .td-chat-scroll {
   max-height: 420px;
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior-y: auto;
   padding: 4px 4px 8px;
 }

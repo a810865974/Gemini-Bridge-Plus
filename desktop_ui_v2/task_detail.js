@@ -499,6 +499,9 @@
 
   function renderMain() {
     const mainEl = document.getElementById("td-main");
+    const fileIndex = state.selectedView.startsWith("file:") ? parseInt(state.selectedView.slice(5), 10) : -1;
+    const chatTaskId = state.card?.kind === "ops" && !state.diffs[fileIndex] ? state.taskId : null;
+    if (window.opsChat.deferRefresh(mainEl, chatTaskId, renderMain)) return;
     if (!state.card) {
       mainEl.innerHTML = `<div class="td-empty">${esc(t("td.notFound"))}</div>`;
       return;
@@ -653,7 +656,6 @@
     }
     _tdLoadInFlight = true;
     const mainEl = document.getElementById("td-main");
-    const prevScroll = keepSelection && mainEl ? mainEl.scrollTop : 0;
     try {
       const isOps = String(state.taskId || "").startsWith("ops_");
       if (isOps) {
@@ -666,8 +668,9 @@
           const idx = parseInt(state.selectedView.slice(5), 10);
           if (!state.diffs[idx]) state.selectedView = "overview";
         }
+        const fileScroll = keepSelection && state.selectedView.startsWith("file:") ? mainEl?.scrollTop : undefined;
         renderAll();
-        if (keepSelection && mainEl) mainEl.scrollTop = prevScroll;
+        if (fileScroll !== undefined) mainEl.scrollTop = fileScroll;
         return;
       }
 
@@ -690,8 +693,9 @@
         const idx = parseInt(state.selectedView.slice(5), 10);
         if (!state.diffs[idx]) state.selectedView = state.diffs.length ? "file:0" : "overview";
       }
+      const prevScroll = keepSelection ? mainEl?.scrollTop : undefined;
       renderAll();
-      if (keepSelection && mainEl) mainEl.scrollTop = prevScroll;
+      if (prevScroll !== undefined) mainEl.scrollTop = prevScroll;
     } finally {
       _tdLoadInFlight = false;
       if (_tdReloadQueued) {

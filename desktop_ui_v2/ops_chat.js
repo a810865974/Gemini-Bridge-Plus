@@ -182,39 +182,28 @@
     const previous = mainEl.dataset.opsChatId === taskId ? mainEl.querySelector(selector) : null;
     const previousScroll = previous?.querySelector(".td-chat-scroll");
     const scrollTop = previous?.open ? previousScroll.scrollTop : Number(previousScroll?.dataset.savedScrollTop) || 0;
+    const sameCard = mainEl.dataset.opsChatId === taskId;
+    const outerTop = sameCard ? mainEl.scrollTop : 0;
+    const state = scrollState(mainEl);
+    stopWheelMotion(state);
     mainEl.innerHTML = html;
     mainEl.dataset.opsChatId = taskId;
     const card = mainEl.querySelector(selector);
-    if (!card) return;
-    const scroll = card.querySelector(".td-chat-scroll");
+    state.chat = card?.querySelector(".td-chat-scroll") || null;
+    if (!card) {
+      if (sameCard) mainEl.scrollTop = outerTop;
+      return;
+    }
+    const scroll = state.chat;
     scroll.dataset.savedScrollTop = scrollTop;
     if (previous) {
       card.open = window.collapseAnim.isOpen(previous);
       if (card.open) scroll.scrollTop = scrollTop;
     }
-    let lastInnerScrollAt = 0;
+    if (sameCard) mainEl.scrollTop = outerTop;
     scroll.addEventListener("scroll", () => {
-      lastInnerScrollAt = performance.now();
       if (card.open) scroll.dataset.savedScrollTop = scroll.scrollTop;
     });
-    scroll.addEventListener("wheel", (event) => {
-      if (event.ctrlKey || !event.deltaY) return;
-      const canScrollDown = scroll.scrollTop + scroll.clientHeight < scroll.scrollHeight - 1.5;
-      const canScrollUp = scroll.scrollTop > 1;
-      if ((event.deltaY > 0 && canScrollDown) || (event.deltaY < 0 && canScrollUp)) return;
-      const outer = scroll.closest(".td-main") || document.scrollingElement;
-      if (!outer || outer === scroll || outer.scrollHeight <= outer.clientHeight + 1) return;
-      event.preventDefault();
-      // Absorb residual momentum ticks right after inner scroll hits the edge.
-      if (performance.now() - lastInnerScrollAt < 140) return;
-      const rawDy = event.deltaMode === 1
-        ? event.deltaY * 32
-        : event.deltaMode === 2
-          ? Math.sign(event.deltaY) * 120
-          : event.deltaY;
-      const dy = Math.max(-120, Math.min(120, rawDy));
-      smoothScrollBy(outer, dy);
-    }, { passive: false });
     card.addEventListener("toggle", () => {
       if (card.open) scroll.scrollTop = Number(scroll.dataset.savedScrollTop);
     });
@@ -244,38 +233,93 @@
     }
   }
 
-  const _outerScrollAnim = new WeakMap();
+  const scrollStates = new WeakMap();
+  const maxWheelTravel = 120;
+  const refreshIdleMs = 120;
 
-  function smoothScrollBy(outer, deltaY) {
-    const maxTop = Math.max(0, outer.scrollHeight - outer.clientHeight);
-    let anim = _outerScrollAnim.get(outer);
-    if (!anim) {
-      anim = { target: outer.scrollTop, lastWritten: outer.scrollTop, raf: 0 };
-      _outerScrollAnim.set(outer, anim);
-    } else if (!anim.raf || Math.abs(outer.scrollTop - anim.lastWritten) > 2) {
-      anim.target = outer.scrollTop;
-    }
-    anim.target = Math.max(0, Math.min(maxTop, anim.target + deltaY));
-    if (anim.raf) return;
-    const step = () => {
-      anim.raf = 0;
-      if (Math.abs(outer.scrollTop - anim.lastWritten) > 2) {
-        anim.target = outer.scrollTop;
-        return;
-      }
-      const diff = anim.target - outer.scrollTop;
-      if (Math.abs(diff) < 0.75) {
-        outer.scrollTop = anim.target;
-        anim.lastWritten = outer.scrollTop;
-        return;
-      }
-      outer.scrollTop += diff * 0.3;
-      anim.lastWritten = outer.scrollTop;
-      anim.raf = window.requestAnimationFrame(step);
-    };
-    anim.lastWritten = outer.scrollTop;
-    anim.raf = window.requestAnimationFrame(step);
+  function stopWheelMotion(state) {
+    if (state.frame) window.cancelAnimationFrame(state.frame);
+    state.frame = 0;
+    state.pending = 0;
+    state.inner = null;
   }
 
-  window.opsChat = { render, replaceCard, fmtTokDetail, fmtQuota };
+  function moveScroll(element, delta) {
+    const top = element.scrollTop;
+    const bottom = Math.max(0, element.scrollHeight - element.clientHeight);
+    element.scrollTop = Math.max(0, Math.min(bottom, top + delta));
+    return element.scrollTop - top;
+  }
+
+  function routeWheel(main, state, event) {
+    const mode = event.deltaMode;
+    const delta = event.deltaY;
+    if (event.defaultPrevented || event.ctrlKey || event.shiftKey || !delta || Math.abs(event.deltaX) > Math.abs(delta)) return;
+    state.lastActivity = performance.now();
+
+    // Own both surfaces from the first tick while chat is open. Chromium may keep
+    // targeting the original scroller while the content moves under the pointer.
+    const hit = document.elementFromPoint(event.clientX, event.clientY) || event.target;
+    const chat = state.chat;
+    const target = chat?.contains(hit) ? chat : null;
+    if (!event.cancelable || !chat?.clientHeight || !main.contains(hit)
+        || (!target && hit.closest?.(".td-ops-log, .td-diff-wrap"))) {
+      stopWheelMotion(state);
+      return;
+    }
+
+    const pixels = delta * (mode === 1 ? 32 : mode === 2 ? (target || main).clientHeight : 1);
+    if (!pixels) return;
+    event.preventDefault();
+    if (state.inner !== target || Math.sign(state.pending) !== Math.sign(pixels)) state.pending = 0;
+    state.inner = target;
+    state.pending = Math.max(-maxWheelTravel, Math.min(maxWheelTravel, state.pending + pixels));
+    if (state.frame) return;
+
+    const step = () => {
+      state.frame = 0;
+      const remaining = state.pending;
+      // Give the tail a full pixel so scrollTop quantization cannot stall the animation.
+      const travel = Math.sign(remaining) * Math.max(1, Math.round(Math.abs(remaining) * 0.3));
+      const inner = state.inner?.clientHeight ? state.inner : null;
+      const used = inner ? moveScroll(inner, travel) : 0;
+      const atEdge = !inner || (travel < 0 ? inner.scrollTop <= 0.5
+        : inner.scrollHeight - inner.clientHeight - inner.scrollTop <= 0.5);
+      const rest = travel - used;
+      if (atEdge && Math.abs(rest) >= 0.5 && Math.sign(rest) === Math.sign(travel)) moveScroll(main, rest);
+      state.pending = Math.sign(remaining) * Math.max(0, Math.abs(remaining) - Math.abs(travel));
+      if (state.pending) state.frame = window.requestAnimationFrame(step);
+    };
+    state.frame = window.requestAnimationFrame(step);
+  }
+
+  function scrollState(main) {
+    let state = scrollStates.get(main);
+    if (state) return state;
+    state = { lastActivity: -Infinity, frame: 0, pending: 0, inner: null, chat: null, refreshTimer: 0 };
+    scrollStates.set(main, state);
+    main.addEventListener("wheel", (event) => routeWheel(main, state, event), { capture: true, passive: false });
+    main.addEventListener("scroll", (event) => {
+      if (event.target === main || event.target.matches?.(".td-chat-scroll")) state.lastActivity = performance.now();
+    }, { capture: true, passive: true });
+    return state;
+  }
+
+  function deferRefresh(main, taskId, render) {
+    const state = scrollState(main);
+    window.clearTimeout(state.refreshTimer);
+    state.refreshTimer = 0;
+    if (taskId == null || main.dataset.opsChatId !== taskId) {
+      stopWheelMotion(state);
+      state.chat = null;
+      if (taskId == null) delete main.dataset.opsChatId;
+      return false;
+    }
+    const wait = refreshIdleMs - (performance.now() - state.lastActivity);
+    if (wait <= 0 && !state.frame) return false;
+    state.refreshTimer = window.setTimeout(render, Math.max(16, Math.ceil(wait)));
+    return true;
+  }
+
+  window.opsChat = { render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
 })();

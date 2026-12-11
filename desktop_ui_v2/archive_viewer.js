@@ -453,6 +453,7 @@
   async function renderMain(item) {
     const main = document.getElementById("av-main");
     if (!main) return;
+    if (window.opsChat.deferRefresh(main, item?.key, () => renderMain(item))) return;
     if (!item) {
       main.innerHTML = `<div class="td-empty">${state.lang === "en" ? "Select an archived item on the left" : "在左侧选择一条已归档的对话或轮次查看详情"}</div>`;
       return;
@@ -567,9 +568,9 @@
     }
 
     if (item.checkpointIds.length) {
-      const diffs = await loadDiffsFor(item);
       const sec = document.getElementById("av-diff-section");
-      if (!sec || state.selectedKey !== item.key) return;
+      const diffs = await loadDiffsFor(item);
+      if (!sec?.isConnected || state.selectedKey !== item.key) return;
       if (!diffs.length) {
         sec.innerHTML = `<div class="td-section-card"><div class="td-section-title"><span>变更文件 Diff</span></div><div class="td-side-empty">当前磁盘与快照一致，无文本差异。</div></div>`;
       } else {
