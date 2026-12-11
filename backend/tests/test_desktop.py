@@ -928,6 +928,28 @@ class PortFallbackTests(unittest.TestCase):
                 argv2 = build_restart_argv()
             self.assertEqual(argv2, [sys.executable, str(launch_pyw)])
 
+    def test_console_settings_theme_persists_and_invalid_values_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            api = DesktopBridgeApi(directory)
+            controller = ServiceController(directory)
+            self.assertEqual(api.get_console_settings()["theme"], "light")
+            for theme in ("sage", "dark", "light"):
+                with self.subTest(theme=theme):
+                    self.assertEqual(api.save_console_settings({"theme": theme})["theme"], theme)
+                    self.assertEqual(DesktopBridgeApi(directory).get_console_settings()["theme"], theme)
+            api.save_console_settings({"theme": "dark", "hudMaxItems": 250})
+            self.assertEqual(api.save_console_settings({"hudMaxSplitRatio": "4:1"})["theme"], "dark")
+            with patch.object(controller, "_worker", MagicMock()):
+                self.assertFalse(controller.start()["ok"])
+            self.assertEqual(api.get_console_settings()["theme"], "dark")
+            saved = api.save_console_settings({"theme": "unknown"})
+            self.assertEqual(saved["theme"], "light")
+            self.assertEqual(saved["hudMaxItems"], 250)
+            self.assertEqual(DesktopBridgeApi(directory).get_console_settings()["theme"], "light")
+            for invalid in (None, 3, ["dark"]):
+                self.assertEqual(sanitize_desktop_prefs({"theme": invalid})["theme"], "light")
+
     def test_console_settings_hud_max_items_and_split_ratio(self):
         defaults = sanitize_desktop_prefs({})
         self.assertEqual(defaults["hudMaxItems"], 300)

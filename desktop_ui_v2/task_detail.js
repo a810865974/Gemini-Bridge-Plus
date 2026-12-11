@@ -202,6 +202,17 @@
     document.documentElement.setAttribute("data-theme", saved);
   }
 
+  async function syncSavedTheme() {
+    try {
+      const current = localStorage.getItem("gb_plus_theme");
+      const settings = await api()?.get_console_settings?.();
+      if (settings?.ok && settings.theme && current === localStorage.getItem("gb_plus_theme")) {
+        localStorage.setItem("gb_plus_theme", settings.theme);
+        applyTheme();
+      }
+    } catch (_) {}
+  }
+
   function applyLanguage(lang) {
     state.lang = lang === "en" ? "en" : "zh-CN";
     document.documentElement.lang = state.lang;
@@ -776,6 +787,7 @@
 
   async function boot() {
     applyTheme();
+    syncSavedTheme();
     bindEvents();
     applyLanguage(state.lang);
     await loadTask(state.taskId, { keepSelection: false });
@@ -791,7 +803,7 @@
     }, 10000);
   }
 
-  if (window.pywebview) {
+  if (api()) {
     boot();
   } else {
     window.addEventListener("pywebviewready", boot, { once: true });

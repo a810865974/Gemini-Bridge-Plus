@@ -659,14 +659,35 @@
 
   window.__gbRefreshArchive = loadArchive;
 
+  function applyTheme() {
+    document.documentElement.dataset.theme = localStorage.getItem("gb_plus_theme") || "light";
+  }
+
+  async function syncSavedTheme() {
+    try {
+      const current = localStorage.getItem("gb_plus_theme");
+      const settings = await api()?.get_console_settings?.();
+      if (settings?.ok && settings.theme && current === localStorage.getItem("gb_plus_theme")) {
+        localStorage.setItem("gb_plus_theme", settings.theme);
+        applyTheme();
+      }
+    } catch (_) {}
+  }
+
   function boot() {
-    const theme = localStorage.getItem("gb_plus_theme") || "light";
-    document.documentElement.dataset.theme = theme;
+    applyTheme();
     bindEvents();
-    if (api()) {
+    window.addEventListener("storage", (event) => {
+      if (event.key === "gb_plus_theme") applyTheme();
+    });
+    const start = () => {
+      syncSavedTheme();
       loadArchive();
+    };
+    if (api()) {
+      start();
     } else {
-      window.addEventListener("pywebviewready", () => loadArchive(), { once: true });
+      window.addEventListener("pywebviewready", start, { once: true });
     }
   }
 

@@ -815,6 +815,17 @@
     } catch (_) {}
   }
 
+  async function syncSavedTheme() {
+    try {
+      const current = localStorage.getItem("gb_plus_theme");
+      const settings = await api()?.get_console_settings?.();
+      if (settings?.ok && settings.theme && current === localStorage.getItem("gb_plus_theme")) {
+        localStorage.setItem("gb_plus_theme", settings.theme);
+        applyThemeFromStorage();
+      }
+    } catch (_) {}
+  }
+
   async function loadProjects() {
     const res = await dispatch("dashboard.get");
     const projs = (res.ok && res.data && res.data.projects) || [];
@@ -2014,6 +2025,7 @@
 
   async function boot() {
     applyThemeFromStorage();
+    syncSavedTheme();
     bindEvents();
     const quotaStrip = document.getElementById("hud-quota-strip");
     if (quotaStrip) {
@@ -2046,7 +2058,7 @@
     }, 10000);
   }
 
-  if (window.pywebview) {
+  if (api()) {
     boot();
   } else {
     window.addEventListener("pywebviewready", boot, { once: true });

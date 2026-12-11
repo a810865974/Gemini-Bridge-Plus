@@ -251,6 +251,20 @@
     return element.scrollTop - top;
   }
 
+  function revealDistance(main, inner, travel) {
+    const card = inner.closest("details.td-usage-chat-card") || inner;
+    const rect = card.getBoundingClientRect();
+    const style = getComputedStyle(main);
+    const viewportTop = main.getBoundingClientRect().top + main.clientTop;
+    const top = viewportTop + (parseFloat(style.paddingTop) || 0);
+    const viewportBottom = viewportTop + main.clientHeight;
+    if (travel < 0) return Math.max(travel, Math.min(0, rect.top - top));
+    if (rect.height > main.clientHeight) return 0;
+    const paddedBottom = viewportBottom - (parseFloat(style.paddingBottom) || 0);
+    const bottom = rect.height <= paddedBottom - top ? paddedBottom : viewportBottom;
+    return Math.min(travel, Math.max(0, rect.bottom - bottom));
+  }
+
   function routeWheel(main, state, event) {
     const mode = event.deltaMode;
     const delta = event.deltaY;
@@ -263,7 +277,7 @@
     const chat = state.chat;
     const target = chat?.contains(hit) ? chat : null;
     if (!event.cancelable || !chat?.clientHeight || !main.contains(hit)
-        || (!target && hit.closest?.(".td-ops-log, .td-diff-wrap"))) {
+        || hit.closest?.(".td-ops-log, .td-diff-wrap")) {
       stopWheelMotion(state);
       return;
     }
@@ -281,12 +295,20 @@
       const remaining = state.pending;
       // Give the tail a full pixel so scrollTop quantization cannot stall the animation.
       const travel = Math.sign(remaining) * Math.max(1, Math.round(Math.abs(remaining) * 0.3));
-      const inner = state.inner?.clientHeight ? state.inner : null;
-      const used = inner ? moveScroll(inner, travel) : 0;
-      const atEdge = !inner || (travel < 0 ? inner.scrollTop <= 0.5
-        : inner.scrollHeight - inner.clientHeight - inner.scrollTop <= 0.5);
-      const rest = travel - used;
-      if (atEdge && Math.abs(rest) >= 0.5 && Math.sign(rest) === Math.sign(travel)) moveScroll(main, rest);
+      const inner = state.inner;
+      if (inner?.clientHeight && inner.scrollHeight > inner.clientHeight) {
+        const reveal = revealDistance(main, inner, travel);
+        const remainingTravel = travel - (reveal ? moveScroll(main, reveal) : 0);
+        if (Math.abs(remainingTravel) >= 0.5 && Math.sign(remainingTravel) === Math.sign(travel)) {
+          const used = moveScroll(inner, remainingTravel);
+          const atEdge = travel < 0 ? inner.scrollTop <= 0.5
+            : inner.scrollHeight - inner.clientHeight - inner.scrollTop <= 0.5;
+          const rest = remainingTravel - used;
+          if (atEdge && Math.abs(rest) >= 0.5 && Math.sign(rest) === Math.sign(travel)) moveScroll(main, rest);
+        }
+      } else {
+        moveScroll(main, travel);
+      }
       state.pending = Math.sign(remaining) * Math.max(0, Math.abs(remaining) - Math.abs(travel));
       if (state.pending) state.frame = window.requestAnimationFrame(step);
     };

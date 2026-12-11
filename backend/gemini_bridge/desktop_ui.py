@@ -230,6 +230,9 @@ HUD_SPLIT_RATIOS = ("3:1", "3.5:1", "4:1")
 DEFAULT_HUD_MAX_ITEMS = 300
 DEFAULT_HUD_SPLIT_RATIO = "3:1"
 
+_console_settings_lock = threading.Lock()
+_CONSOLE_SETTING_KEYS = ("theme", "hudMaxItems", "hudMaxSplitRatio")
+
 DEFAULT_DESKTOP_PREFS = {
     "mode": "tunnel",
     "authMode": "secret-url",
@@ -241,6 +244,7 @@ DEFAULT_DESKTOP_PREFS = {
     "hudFollowMinimize": True,
     "hudMaxItems": DEFAULT_HUD_MAX_ITEMS,
     "hudMaxSplitRatio": DEFAULT_HUD_SPLIT_RATIO,
+    "theme": "light",
 }
 
 RESTART_STATE_FILE = "restart_state.json"
@@ -342,6 +346,7 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
             hud_max_items = DEFAULT_HUD_MAX_ITEMS
     ratio_raw = str(src.get("hudMaxSplitRatio") or "").strip()
     hud_max_split_ratio = ratio_raw if ratio_raw in HUD_SPLIT_RATIOS else DEFAULT_HUD_SPLIT_RATIO
+    theme = src.get("theme")
     return {
         "mode": mode,
         "authMode": auth_mode,
@@ -353,6 +358,7 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
         "hudFollowMinimize": bool(src.get("hudFollowMinimize", True)),
         "hudMaxItems": hud_max_items,
         "hudMaxSplitRatio": hud_max_split_ratio,
+        "theme": theme if theme in ("light", "sage", "dark") else DEFAULT_DESKTOP_PREFS["theme"],
     }
 
 
@@ -449,10 +455,11 @@ class ServiceController:
 
     def start(self, config: dict | None = None) -> dict:
         with self._lock:
-            if config is not None:
-                self._prefs = save_desktop_prefs(self.directory, {**self._prefs, **config})
-            else:
-                self._prefs = save_desktop_prefs(self.directory, self._prefs)
+            # The live controller can outlast edits made in the console settings.
+            with _console_settings_lock:
+                saved = read_json(self.directory / "desktop_prefs.json", {})
+                console_settings = {key: saved[key] for key in _CONSOLE_SETTING_KEYS if isinstance(saved, dict) and key in saved}
+                self._prefs = save_desktop_prefs(self.directory, {**self._prefs, **console_settings, **(config or {})})
             if self._worker is not None and self._worker.is_alive():
                 return {
                     **self.status(),
@@ -944,18 +951,19 @@ class DesktopBridgeApi:
             "hudMaxItems": int(prefs.get("hudMaxItems", DEFAULT_HUD_MAX_ITEMS)),
             "hudMaxSplitRatio": str(prefs.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO),
             "hudSplitRatioOptions": list(HUD_SPLIT_RATIOS),
+            "theme": prefs["theme"],
         }
 
     def save_console_settings(self, settings: dict | None = None) -> dict:
         src = settings if isinstance(settings, dict) else {}
-        prefs = load_desktop_prefs(self.directory)
-        if "hudMaxItems" in src:
-            prefs["hudMaxItems"] = src.get("hudMaxItems")
-        if "hudMaxSplitRatio" in src:
-            prefs["hudMaxSplitRatio"] = src.get("hudMaxSplitRatio")
-        saved = save_desktop_prefs(self.directory, prefs)
+        with _console_settings_lock:
+            prefs = load_desktop_prefs(self.directory)
+            for key in _CONSOLE_SETTING_KEYS:
+                if key in src:
+                    prefs[key] = src[key]
+            saved = save_desktop_prefs(self.directory, prefs)
         fn = self._hud_hooks.get("set_max_split_ratio")
-        if callable(fn):
+        if "hudMaxSplitRatio" in src and callable(fn):
             try:
                 fn(str(saved.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO))
             except Exception:
@@ -965,6 +973,7 @@ class DesktopBridgeApi:
             "hudMaxItems": int(saved.get("hudMaxItems", DEFAULT_HUD_MAX_ITEMS)),
             "hudMaxSplitRatio": str(saved.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO),
             "hudSplitRatioOptions": list(HUD_SPLIT_RATIOS),
+            "theme": saved["theme"],
         }
 
     def set_always_on_top(self, enabled: bool) -> dict:

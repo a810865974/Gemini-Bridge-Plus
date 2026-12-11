@@ -12,7 +12,8 @@ const I18N = {
     "settings.sub": "配置伴随侧窗显示条数与分屏排版比例",
     "settings.hudTitle": "伴随侧窗 (Sidecar HUD)",
     "settings.hudMaxItems": "侧窗最大显示条数",
-    "settings.hudMaxItemsDesc": "控制伴随侧窗加载的活动记录上限；填 0 代表不限制（显示全部历史），默认 300",
+    "settings.hudMaxItemsDesc": "默认加载 300 条活动记录，填 0 显示全部历史",
+    "settings.unlimited": "不限",
     "settings.hudMaxRatio": "侧栏最大化时的比例",
     "settings.hudMaxRatioDesc": "点击侧窗最大化按钮时，Gemini 主窗口与伴随侧窗的宽度比例",
     "settings.saved": "设置已保存",
@@ -194,7 +195,8 @@ const I18N = {
     "settings.sub": "Configure Sidecar HUD display limits and maximize split ratio",
     "settings.hudTitle": "Sidecar HUD",
     "settings.hudMaxItems": "HUD Max Activity Items",
-    "settings.hudMaxItemsDesc": "Maximum activity rows loaded by Sidecar HUD; 0 means unlimited, default 300",
+    "settings.hudMaxItemsDesc": "Loads 300 activity rows by default. Enter 0 to show all history.",
+    "settings.unlimited": "Unlimited",
     "settings.hudMaxRatio": "HUD Maximize Split Ratio",
     "settings.hudMaxRatioDesc": "Width ratio between Gemini main window and Sidecar HUD when maximized",
     "settings.saved": "Settings saved",
@@ -484,16 +486,30 @@ function switchView(view) {
   if (view === "settings") loadConsoleSettings();
 }
 
-async function loadConsoleSettings() {
+function updateMaxItemsStatus() {
+  const input = document.getElementById("set-hud-max-items");
+  const status = document.getElementById("set-hud-max-items-status");
+  if (!input || !status) return;
+  status.hidden = input.valueAsNumber !== 0;
+}
+
+let consoleSettingsWrite = Promise.resolve();
+let themeRevision = 0;
+
+async function loadConsoleSettings({ applySavedTheme = false } = {}) {
   const bridge = api();
   if (!bridge || !bridge.get_console_settings) return;
+  const revision = themeRevision;
   try {
+    await consoleSettingsWrite;
     const res = await bridge.get_console_settings();
     if (!res || !res.ok) return;
+    if (applySavedTheme && revision === themeRevision && res.theme) applyTheme(res.theme);
     const maxEl = document.getElementById("set-hud-max-items");
     const ratioEl = document.getElementById("set-hud-max-ratio");
     if (maxEl && document.activeElement !== maxEl) {
       maxEl.value = String(res.hudMaxItems ?? 300);
+      updateMaxItemsStatus();
     }
     if (ratioEl && document.activeElement !== ratioEl) {
       ratioEl.value = String(res.hudMaxSplitRatio || "3:1");
@@ -507,15 +523,21 @@ async function saveConsoleSettings(patch) {
   const bridge = api();
   if (!bridge || !bridge.save_console_settings) return;
   try {
-    const res = await bridge.save_console_settings(patch);
+    const write = consoleSettingsWrite.then(() => bridge.save_console_settings(patch));
+    consoleSettingsWrite = write.catch(() => {});
+    const res = await write;
     if (!res || !res.ok) {
       toast(res?.error || t("settings.saveFailed"), true);
       return;
     }
+    if ("theme" in patch) return;
     const maxEl = document.getElementById("set-hud-max-items");
     const ratioEl = document.getElementById("set-hud-max-ratio");
-    if (maxEl && res.hudMaxItems !== undefined) maxEl.value = String(res.hudMaxItems);
-    if (ratioEl && res.hudMaxSplitRatio) ratioEl.value = String(res.hudMaxSplitRatio);
+    if (maxEl && "hudMaxItems" in patch && res.hudMaxItems !== undefined) {
+      maxEl.value = String(res.hudMaxItems);
+      updateMaxItemsStatus();
+    }
+    if (ratioEl && "hudMaxSplitRatio" in patch && res.hudMaxSplitRatio) ratioEl.value = String(res.hudMaxSplitRatio);
     toast(t("settings.saved"));
   } catch (err) {
     toast(err?.message || t("settings.saveFailed"), true);
@@ -1635,7 +1657,17 @@ function bindEvents() {
   });
 
   document.querySelectorAll(".theme-btn").forEach((btn) => {
-    btn.addEventListener("click", () => applyTheme(btn.dataset.theme));
+    btn.addEventListener("click", () => {
+      themeRevision++;
+      applyTheme(btn.dataset.theme);
+      saveConsoleSettings({ theme: state.theme });
+    });
+  });
+  window.addEventListener("storage", (event) => {
+    if (event.key === "gb_plus_theme") {
+      themeRevision++;
+      applyTheme(localStorage.getItem("gb_plus_theme"));
+    }
   });
 
   const openHudBtn = document.getElementById("btn-open-hud");
@@ -1676,6 +1708,7 @@ function bindEvents() {
 
   const maxItemsInput = document.getElementById("set-hud-max-items");
   if (maxItemsInput) {
+    maxItemsInput.addEventListener("input", updateMaxItemsStatus);
     maxItemsInput.addEventListener("change", () => {
       const raw = maxItemsInput.value.trim();
       const num = Number(raw);
@@ -2360,7 +2393,7 @@ function boot() {
   const startPolling = () => {
     refreshAll();
     loadMultiEngineConfig();
-    loadConsoleSettings();
+    loadConsoleSettings({ applySavedTheme: true });
     if (!state.polling) {
       state.polling = setInterval(() => {
         if (!document.hidden) refreshAll();
