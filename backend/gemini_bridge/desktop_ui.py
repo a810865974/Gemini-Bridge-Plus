@@ -226,6 +226,10 @@ class LocalStaticAssetServer:
         self._httpd.server_close()
 
 
+HUD_SPLIT_RATIOS = ("3:1", "3.5:1", "4:1")
+DEFAULT_HUD_MAX_ITEMS = 300
+DEFAULT_HUD_SPLIT_RATIO = "3:1"
+
 DEFAULT_DESKTOP_PREFS = {
     "mode": "tunnel",
     "authMode": "secret-url",
@@ -235,6 +239,8 @@ DEFAULT_DESKTOP_PREFS = {
     "desktopNotify": True,
     "hudDockEnabled": True,
     "hudFollowMinimize": True,
+    "hudMaxItems": DEFAULT_HUD_MAX_ITEMS,
+    "hudMaxSplitRatio": DEFAULT_HUD_SPLIT_RATIO,
 }
 
 RESTART_STATE_FILE = "restart_state.json"
@@ -326,6 +332,16 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
                 port = val
         except (TypeError, ValueError):
             port = None
+    hud_max_items = DEFAULT_HUD_MAX_ITEMS
+    if "hudMaxItems" in src and src.get("hudMaxItems") not in (None, ""):
+        try:
+            val = int(src.get("hudMaxItems"))
+            if val >= 0:
+                hud_max_items = min(val, 100000)
+        except (TypeError, ValueError):
+            hud_max_items = DEFAULT_HUD_MAX_ITEMS
+    ratio_raw = str(src.get("hudMaxSplitRatio") or "").strip()
+    hud_max_split_ratio = ratio_raw if ratio_raw in HUD_SPLIT_RATIOS else DEFAULT_HUD_SPLIT_RATIO
     return {
         "mode": mode,
         "authMode": auth_mode,
@@ -335,6 +351,8 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
         "desktopNotify": bool(src.get("desktopNotify", True)),
         "hudDockEnabled": bool(src.get("hudDockEnabled", True)),
         "hudFollowMinimize": bool(src.get("hudFollowMinimize", True)),
+        "hudMaxItems": hud_max_items,
+        "hudMaxSplitRatio": hud_max_split_ratio,
     }
 
 
@@ -919,6 +937,36 @@ class DesktopBridgeApi:
         saved = save_desktop_prefs(self.directory, prefs)
         return {"ok": True, "enabled": bool(saved.get("desktopNotify", True))}
 
+    def get_console_settings(self) -> dict:
+        prefs = load_desktop_prefs(self.directory)
+        return {
+            "ok": True,
+            "hudMaxItems": int(prefs.get("hudMaxItems", DEFAULT_HUD_MAX_ITEMS)),
+            "hudMaxSplitRatio": str(prefs.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO),
+            "hudSplitRatioOptions": list(HUD_SPLIT_RATIOS),
+        }
+
+    def save_console_settings(self, settings: dict | None = None) -> dict:
+        src = settings if isinstance(settings, dict) else {}
+        prefs = load_desktop_prefs(self.directory)
+        if "hudMaxItems" in src:
+            prefs["hudMaxItems"] = src.get("hudMaxItems")
+        if "hudMaxSplitRatio" in src:
+            prefs["hudMaxSplitRatio"] = src.get("hudMaxSplitRatio")
+        saved = save_desktop_prefs(self.directory, prefs)
+        fn = self._hud_hooks.get("set_max_split_ratio")
+        if callable(fn):
+            try:
+                fn(str(saved.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO))
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "hudMaxItems": int(saved.get("hudMaxItems", DEFAULT_HUD_MAX_ITEMS)),
+            "hudMaxSplitRatio": str(saved.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO),
+            "hudSplitRatioOptions": list(HUD_SPLIT_RATIOS),
+        }
+
     def set_always_on_top(self, enabled: bool) -> dict:
         target = bool(enabled)
         if self._window is not None:
@@ -1326,6 +1374,7 @@ def run_desktop_companion(
 
     def _apply_saved_hud_prefs(hw=None) -> None:
         prefs = load_desktop_prefs(directory)
+        dock_follower.set_max_split_ratio(str(prefs.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO))
         dock_follower.set_follow_minimize(bool(prefs.get("hudFollowMinimize", True)))
         if hw is not None:
             dock_follower.install_hud_subclass(hw)
@@ -1365,6 +1414,8 @@ def run_desktop_companion(
             "minimizedByTarget": bool(dock_follower._minimized_by_target),
             "dockEnabled": bool(prefs.get("hudDockEnabled", True)),
             "followMinimize": bool(prefs.get("hudFollowMinimize", True)),
+            "maxItems": int(prefs.get("hudMaxItems", DEFAULT_HUD_MAX_ITEMS)),
+            "maxSplitRatio": str(prefs.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO),
         }
 
     def open_hud_window() -> dict:
@@ -1532,6 +1583,7 @@ def run_desktop_companion(
         "close": close_hud_window,
         "set_dock": hud_set_dock_pref,
         "set_follow_minimize": hud_set_follow_min_pref,
+        "set_max_split_ratio": dock_follower.set_max_split_ratio,
         "arrange_3_1": dock_follower.arrange_3_to_1,
         "dock_status": dock_follower.status,
         "resize": resize_hud_window,

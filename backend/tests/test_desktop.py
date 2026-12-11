@@ -928,6 +928,38 @@ class PortFallbackTests(unittest.TestCase):
                 argv2 = build_restart_argv()
             self.assertEqual(argv2, [sys.executable, str(launch_pyw)])
 
+    def test_console_settings_hud_max_items_and_split_ratio(self):
+        defaults = sanitize_desktop_prefs({})
+        self.assertEqual(defaults["hudMaxItems"], 300)
+        self.assertEqual(defaults["hudMaxSplitRatio"], "3:1")
+
+        self.assertEqual(sanitize_desktop_prefs({"hudMaxItems": 0})["hudMaxItems"], 0)
+        self.assertEqual(sanitize_desktop_prefs({"hudMaxItems": -5})["hudMaxItems"], 300)
+        self.assertEqual(sanitize_desktop_prefs({"hudMaxSplitRatio": "3.5:1"})["hudMaxSplitRatio"], "3.5:1")
+        self.assertEqual(sanitize_desktop_prefs({"hudMaxSplitRatio": "4:1"})["hudMaxSplitRatio"], "4:1")
+        self.assertEqual(sanitize_desktop_prefs({"hudMaxSplitRatio": "9:1"})["hudMaxSplitRatio"], "3:1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            api = DesktopBridgeApi(sd)
+            applied: list[str] = []
+            api.attach_hud_hooks({"set_max_split_ratio": lambda r: applied.append(r)})
+
+            init_cfg = api.get_console_settings()
+            self.assertTrue(init_cfg["ok"])
+            self.assertEqual(init_cfg["hudMaxItems"], 300)
+            self.assertEqual(init_cfg["hudMaxSplitRatio"], "3:1")
+
+            saved = api.save_console_settings({"hudMaxItems": 0, "hudMaxSplitRatio": "3.5:1"})
+            self.assertTrue(saved["ok"])
+            self.assertEqual(saved["hudMaxItems"], 0)
+            self.assertEqual(saved["hudMaxSplitRatio"], "3.5:1")
+            self.assertEqual(applied, ["3.5:1"])
+
+            reloaded = api.get_console_settings()
+            self.assertEqual(reloaded["hudMaxItems"], 0)
+            self.assertEqual(reloaded["hudMaxSplitRatio"], "3.5:1")
+
 
 if __name__ == "__main__":
     unittest.main()

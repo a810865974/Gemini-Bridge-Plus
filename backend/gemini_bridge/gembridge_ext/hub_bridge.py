@@ -968,9 +968,37 @@ def _hud_read(read, *args, **kwargs):
         return None
 
 
+def _load_hud_max_items(directory: Path) -> int:
+    """Return configured max activity rows for Sidecar HUD (0 = unlimited, default 300)."""
+    raw = read_json(directory / "desktop_prefs.json", {})
+    if isinstance(raw, dict) and "hudMaxItems" in raw and raw.get("hudMaxItems") not in (None, ""):
+        try:
+            val = int(raw.get("hudMaxItems"))
+            if val >= 0:
+                return min(val, 100000)
+        except (TypeError, ValueError):
+            pass
+    return 300
+
+
+def _resolve_hud_limit(directory: Path, request: dict[str, Any]) -> tuple[int, int]:
+    """Return (card_limit, fetch_limit) where 0 means unlimited."""
+    req_raw = request.get("limit")
+    if req_raw not in (None, ""):
+        req_lim = int(req_raw)
+        if req_lim <= 0:
+            return 0, 0
+        return req_lim, max(req_lim, 80)
+    max_items = _load_hud_max_items(directory)
+    if max_items == 0:
+        return 0, 0
+    card_lim = max(40, max_items)
+    return card_lim, max(card_lim, 80)
+
+
 def _hud_cards(page: dict[str, Any], org: dict[str, Any], limit: int) -> dict[str, Any]:
     filtered, archived_count = apply_hud_org(page.get("items") or [], org, archived_only=False)
-    items = filtered[:limit]
+    items = filtered if limit <= 0 else filtered[:limit]
     return {
         **page,
         "items": items,
@@ -981,10 +1009,27 @@ def _hud_cards(page: dict[str, Any], org: dict[str, Any], limit: int) -> dict[st
 
 
 def _ops_activity(directory: Path, store) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    activity = _hud_read(lambda: store.activity(None, limit=180).get("items")) if store is not None else None
-    usage = (_hud_read(store.list_engine_usage, limit=240) or []) if store is not None else []
+    max_items = _load_hud_max_items(directory)
+    activity: list[dict[str, Any]] = []
+    if store is not None:
+        target = 100000 if max_items == 0 else max_items
+        cursor = None
+        while len(activity) < target:
+            page_sz = min(200, target - len(activity))
+            page = _hud_read(lambda c=cursor, n=page_sz: store.activity(c, limit=n))
+            if not isinstance(page, dict):
+                break
+            chunk = page.get("items") or []
+            if not chunk:
+                break
+            activity.extend(chunk)
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+    usage_limit = 5000 if max_items == 0 else max(240, max_items)
+    usage = (_hud_read(store.list_engine_usage, limit=usage_limit) or []) if store is not None else []
     live_jobs = _hud_read(lambda: get_multi_engine_manager(directory).list_jobs(limit=60)) or []
-    return activity or [], [*live_jobs, *usage]
+    return activity, [*live_jobs, *usage]
 
 
 def _hud_batch(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
@@ -999,19 +1044,22 @@ def _hud_batch(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
 
     org = _hud_read(load_hud_org, directory)
     checkpoints = _hud_read(lambda: _hud_checkpoint_store((directory / "checkpoints").resolve()).list_checkpoints(limit=100))
-    limit = _hud_read(lambda: int(request.get("limit") or 40))
+    limits = _hud_read(lambda: _resolve_hud_limit(directory, request))
     ops = timeline = None
-    if org is not None and checkpoints is not None and limit is not None:
+    if org is not None and checkpoints is not None and limits is not None:
+        limit, fetch_limit = limits
+
         def read_ops() -> dict[str, Any]:
             activity, usage = _ops_activity(directory, store)
             grouped = build_ops_groups(
                 (status or {}).get("activeCalls") or [], activity, checkpoints=checkpoints,
-                engine_usage=usage, limit=max(limit, 80), lang=str(request.get("lang") or "zh-CN"),
+                engine_usage=usage, limit=fetch_limit, lang=str(request.get("lang") or "zh-CN"),
             )
             return _hud_cards(grouped, org, limit)
 
         def read_timeline() -> dict[str, Any]:
-            page = build_unified_timeline(directory, None, limit=max(limit, 80), checkpoints=checkpoints)
+            tl_limit = 10000 if fetch_limit <= 0 else fetch_limit
+            page = build_unified_timeline(directory, None, limit=tl_limit, checkpoints=checkpoints)
             return _hud_cards(page, org, limit)
 
         ops = _hud_read(read_ops)
@@ -1095,9 +1143,10 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         completed_only = bool(request.get("completedOnly", True))
         return TaskProgressStore(directory).clear(completed_only=completed_only)
     if op == "timeline.get":
-        limit = int(request.get("limit") or 40)
+        limit, fetch_limit = _resolve_hud_limit(directory, request)
         cp_store = _hud_checkpoint_store((directory / "checkpoints").resolve())
-        raw_tl = build_unified_timeline(directory, cp_store, limit=max(limit, 80))
+        tl_limit = 10000 if fetch_limit <= 0 else fetch_limit
+        raw_tl = build_unified_timeline(directory, cp_store, limit=tl_limit)
         return _hud_cards(raw_tl, load_hud_org(directory), limit)
     if op == "timeline.diff":
         cp_ids = [str(x).strip() for x in (request.get("checkpointIds") or []) if str(x).strip()]
@@ -1221,8 +1270,8 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         lang = str(request.get("lang") or "zh-CN")
         org = load_hud_org(directory)
         if op == "ops.groups":
-            limit = int(request.get("limit") or 40)
-            grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=max(limit, 80), lang=lang)
+            limit, fetch_limit = _resolve_hud_limit(directory, request)
+            grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=fetch_limit, lang=lang)
             return _hud_cards(grouped, org, limit)
         if op == "hud.archive.list":
             grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)

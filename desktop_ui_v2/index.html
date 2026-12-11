@@ -42,6 +42,9 @@
         <button type="button" class="nav-item" data-view="checkpoints">
           <span class="nav-label" data-i18n="nav.checkpoints">快照与活动</span>
         </button>
+        <button type="button" class="nav-item" data-view="settings">
+          <span class="nav-label" data-i18n="nav.settings">设置</span>
+        </button>
       </nav>
 
       <div class="rail-footer desktop-bar">
@@ -366,6 +369,43 @@
             <h2 data-i18n="cp.activity">最近工具调用活动</h2>
           </div>
           <div id="activity-list" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section class="view" id="view-settings">
+        <header class="view-head">
+          <div>
+            <h1 data-i18n="settings.title">设置</h1>
+            <p class="muted" data-i18n="settings.sub">配置伴随侧窗显示条数与分屏排版比例</p>
+          </div>
+        </header>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 data-i18n="settings.hudTitle">伴随侧窗 (Sidecar HUD)</h2>
+          </div>
+          <div class="settings-list">
+            <div class="setting-row">
+              <div class="setting-info">
+                <label class="setting-label" for="set-hud-max-items" data-i18n="settings.hudMaxItems">侧窗最大显示条数</label>
+                <div class="setting-desc" data-i18n="settings.hudMaxItemsDesc">控制伴随侧窗加载的活动记录上限；填 0 代表不限制（显示全部历史），默认 300</div>
+              </div>
+              <input type="number" class="input setting-control setting-num" id="set-hud-max-items" min="0" max="100000" step="10" value="300" />
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <label class="setting-label" for="set-hud-max-ratio" data-i18n="settings.hudMaxRatio">侧栏最大化时的比例</label>
+                <div class="setting-desc" data-i18n="settings.hudMaxRatioDesc">点击侧窗最大化按钮时，Gemini 主窗口与伴随侧窗的宽度比例</div>
+              </div>
+              <select class="input setting-control setting-select" id="set-hud-max-ratio">
+                <option value="3:1">3 : 1</option>
+                <option value="3.5:1">3.5 : 1</option>
+                <option value="4:1">4 : 1</option>
+              </select>
+            </div>
+          </div>
         </div>
       </section>
     </main>

@@ -2482,6 +2482,52 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(by_jid["me_1700000001111_abc999"]["promptPreview"], "检查相对导入")
             self.assertIn("status=completed", by_jid["me_1700000001111_abc999"]["summaryPreview"])
 
+    def test_hud_max_items_pagination_and_split_ratio_helper(self):
+        from gemini_bridge.gembridge_ext import hub_bridge
+        from gemini_bridge.gembridge_ext.hud_support import Win32DockFollower, parse_hud_split_ratio
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        self.assertEqual(parse_hud_split_ratio("3:1"), ("3:1", 3.0))
+        self.assertEqual(parse_hud_split_ratio("3.5:1"), ("3.5:1", 3.5))
+        self.assertEqual(parse_hud_split_ratio("4:1"), ("4:1", 4.0))
+        self.assertEqual(parse_hud_split_ratio("invalid"), ("3:1", 3.0))
+
+        follower = Win32DockFollower(lambda: 0, lambda: set())
+        st = follower.set_max_split_ratio("4:1")
+        self.assertTrue(st["ok"])
+        self.assertEqual(st["maxSplitRatio"], "4:1")
+
+        # Fake store with 350 activity rows returning max 200 per page
+        all_rows = [{"id": str(i), "action": "read_file", "status": "ok", "createdAt": f"2026-12-11T00:00:{i % 60:02d}Z", "summary": f"s{i}"} for i in range(350, 0, -1)]
+
+        class _FakeStore:
+            def activity(self, cursor, limit=30):
+                start = 0 if cursor is None else next((idx + 1 for idx, r in enumerate(all_rows) if r["id"] == str(cursor)), len(all_rows))
+                page_sz = min(200, int(limit))
+                chunk = all_rows[start : start + page_sz]
+                nxt = chunk[-1]["id"] if (start + page_sz) < len(all_rows) and chunk else None
+                return {"items": chunk, "nextCursor": nxt}
+
+            def list_engine_usage(self, limit=240):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            # Default = 300 (requires 2 cursor pages: 200 + 100)
+            act_default, _ = hub_bridge._ops_activity(state, _FakeStore())
+            self.assertEqual(len(act_default), 300)
+
+            # 0 = unlimited (fetches all 350 rows)
+            (state / "desktop_prefs.json").write_text(json.dumps({"hudMaxItems": 0}), encoding="utf-8")
+            act_unlim, _ = hub_bridge._ops_activity(state, _FakeStore())
+            self.assertEqual(len(act_unlim), 350)
+            self.assertEqual(hub_bridge._resolve_hud_limit(state, {}), (0, 0))
+
+            # build_ops_groups with limit=0 does not truncate
+            many = [{"id": str(i), "action": "read_file", "status": "ok", "createdAt": f"2026-12-11T00:{i:02d}:00Z", "turnId": f"t{i}"} for i in range(50)]
+            grouped = build_ops_groups([], many, limit=0)
+            self.assertEqual(grouped["count"], 50)
+
 
 if __name__ == "__main__":
     unittest.main()

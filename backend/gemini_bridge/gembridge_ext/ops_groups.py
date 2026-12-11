@@ -633,7 +633,8 @@ def build_ops_groups(
         g.pop("_hasSubstantive", None)
         g.pop("_softSealed", None)
 
-    capped = groups[: max(1, int(limit or 40))]
+    lim = 40 if limit is None else int(limit)
+    capped = groups if lim <= 0 else groups[: max(1, lim)]
     return {
         "items": capped,
         "count": len(capped),

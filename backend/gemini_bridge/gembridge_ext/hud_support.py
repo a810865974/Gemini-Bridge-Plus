@@ -505,8 +505,22 @@ def _get_shadow_insets(hwnd: int) -> tuple[int, int, int, int]:
     )
 
 
-def apply_3_to_1_layout(target_hwnd: int, hud_hwnd: int) -> dict[str, Any]:
-    """Arrange target Gemini window (left ~75%) and HUD window (right ~25%) with DWM border compensation."""
+HUD_SPLIT_RATIO_MAP: dict[str, float] = {
+    "3:1": 3.0,
+    "3.5:1": 3.5,
+    "4:1": 4.0,
+}
+
+
+def parse_hud_split_ratio(ratio: str | None) -> tuple[str, float]:
+    key = str(ratio or "").strip()
+    if key in HUD_SPLIT_RATIO_MAP:
+        return key, HUD_SPLIT_RATIO_MAP[key]
+    return "3:1", HUD_SPLIT_RATIO_MAP["3:1"]
+
+
+def apply_3_to_1_layout(target_hwnd: int, hud_hwnd: int, *, ratio: str = "3:1") -> dict[str, Any]:
+    """Arrange target Gemini window (left) and HUD window (right) by split ratio with DWM border compensation."""
     if not _win32_ready():
         return {"ok": False, "error": "Win32 排版仅支持 Windows。"}
     if not target_hwnd or not hud_hwnd:
@@ -526,10 +540,11 @@ def apply_3_to_1_layout(target_hwnd: int, hud_hwnd: int) -> dict[str, Any]:
     if user32.IsZoomed(wintypes.HWND(hud_hwnd)) or user32.IsIconic(wintypes.HWND(hud_hwnd)):
         user32.ShowWindow(wintypes.HWND(hud_hwnd), SW_RESTORE)
 
+    ratio_label, ratio_val = parse_hud_split_ratio(ratio)
     wl, wt, wr, wb = get_monitor_work_area(target_hwnd)
     work_w = max(800, wr - wl)
     work_h = max(480, wb - wt)
-    hud_w = max(350, min(500, int(work_w * 0.25)))
+    hud_w = max(300, min(640, int(round(work_w / (ratio_val + 1.0)))))
     target_w = max(450, work_w - hud_w)
 
     tl_in, tt_in, tr_in, tb_in = _get_shadow_insets(target_hwnd)
@@ -555,6 +570,7 @@ def apply_3_to_1_layout(target_hwnd: int, hud_hwnd: int) -> dict[str, Any]:
     )
     return {
         "ok": True,
+        "ratio": ratio_label,
         "targetWidth": target_w,
         "hudWidth": hud_w,
         "workHeight": work_h,
@@ -598,6 +614,7 @@ class Win32DockFollower:
         self._subclass_hwnd: int = 0
         self._subclass_cb: Any = None
         self._subclass_id: int = 0x47425001  # 'GBP\x01'
+        self._max_split_ratio: str = "3:1"
 
     @property
     def enabled(self) -> bool:
@@ -610,11 +627,17 @@ class Win32DockFollower:
             "supported": _win32_ready(),
             "enabled": self._enabled.is_set(),
             "followMinimize": self._follow_minimize.is_set(),
+            "maxSplitRatio": self._max_split_ratio,
             "target": {
                 "title": tgt["title"],
                 "process": tgt["process"],
             } if tgt else None,
         }
+
+    def set_max_split_ratio(self, ratio: str) -> dict[str, Any]:
+        label, _ = parse_hud_split_ratio(ratio)
+        self._max_split_ratio = label
+        return {"ok": True, **self.status()}
 
     def set_follow_minimize(self, enabled: bool) -> dict[str, Any]:
         if enabled:
@@ -1006,7 +1029,7 @@ class Win32DockFollower:
             return {"ok": False, "error": "未检测到正在运行的 Gemini.exe 或 Gemini 浏览器窗口。"}
         with self._lock:
             self._last_target = target
-        res = apply_3_to_1_layout(target["hwnd"], hud_hwnd)
+        res = apply_3_to_1_layout(target["hwnd"], hud_hwnd, ratio=self._max_split_ratio)
         if res.get("ok"):
             self._last_hud_outer = None
             res["target"] = {"title": target["title"], "process": target["process"]}

@@ -7,6 +7,17 @@ const I18N = {
     "nav.projects": "项目与权限",
     "nav.plugins": "插件与 MCP",
     "nav.checkpoints": "快照与活动",
+    "nav.settings": "设置",
+    "settings.title": "设置",
+    "settings.sub": "配置伴随侧窗显示条数与分屏排版比例",
+    "settings.hudTitle": "伴随侧窗 (Sidecar HUD)",
+    "settings.hudMaxItems": "侧窗最大显示条数",
+    "settings.hudMaxItemsDesc": "控制伴随侧窗加载的活动记录上限；填 0 代表不限制（显示全部历史），默认 300",
+    "settings.hudMaxRatio": "侧栏最大化时的比例",
+    "settings.hudMaxRatioDesc": "点击侧窗最大化按钮时，Gemini 主窗口与伴随侧窗的宽度比例",
+    "settings.saved": "设置已保存",
+    "settings.saveFailed": "保存设置失败",
+    "settings.invalidMaxItems": "请输入大于等于 0 的整数（0 代表不限制）",
     "theme.light": "浅色",
     "theme.sage": "暖纸",
     "theme.dark": "深色",
@@ -178,6 +189,17 @@ const I18N = {
     "nav.projects": "Projects & Perms",
     "nav.plugins": "Plugins & MCP",
     "nav.checkpoints": "Checkpoints",
+    "nav.settings": "Settings",
+    "settings.title": "Settings",
+    "settings.sub": "Configure Sidecar HUD display limits and maximize split ratio",
+    "settings.hudTitle": "Sidecar HUD",
+    "settings.hudMaxItems": "HUD Max Activity Items",
+    "settings.hudMaxItemsDesc": "Maximum activity rows loaded by Sidecar HUD; 0 means unlimited, default 300",
+    "settings.hudMaxRatio": "HUD Maximize Split Ratio",
+    "settings.hudMaxRatioDesc": "Width ratio between Gemini main window and Sidecar HUD when maximized",
+    "settings.saved": "Settings saved",
+    "settings.saveFailed": "Failed to save settings",
+    "settings.invalidMaxItems": "Please enter an integer >= 0 (0 = unlimited)",
     "theme.light": "Light",
     "theme.sage": "Paper",
     "theme.dark": "Dark",
@@ -459,6 +481,45 @@ function switchView(view) {
   });
   if (view === "plugins") refreshHub();
   if (view === "checkpoints") refreshCheckpointsAndActivity();
+  if (view === "settings") loadConsoleSettings();
+}
+
+async function loadConsoleSettings() {
+  const bridge = api();
+  if (!bridge || !bridge.get_console_settings) return;
+  try {
+    const res = await bridge.get_console_settings();
+    if (!res || !res.ok) return;
+    const maxEl = document.getElementById("set-hud-max-items");
+    const ratioEl = document.getElementById("set-hud-max-ratio");
+    if (maxEl && document.activeElement !== maxEl) {
+      maxEl.value = String(res.hudMaxItems ?? 300);
+    }
+    if (ratioEl && document.activeElement !== ratioEl) {
+      ratioEl.value = String(res.hudMaxSplitRatio || "3:1");
+    }
+  } catch (_e) {
+    // ignore
+  }
+}
+
+async function saveConsoleSettings(patch) {
+  const bridge = api();
+  if (!bridge || !bridge.save_console_settings) return;
+  try {
+    const res = await bridge.save_console_settings(patch);
+    if (!res || !res.ok) {
+      toast(res?.error || t("settings.saveFailed"), true);
+      return;
+    }
+    const maxEl = document.getElementById("set-hud-max-items");
+    const ratioEl = document.getElementById("set-hud-max-ratio");
+    if (maxEl && res.hudMaxItems !== undefined) maxEl.value = String(res.hudMaxItems);
+    if (ratioEl && res.hudMaxSplitRatio) ratioEl.value = String(res.hudMaxSplitRatio);
+    toast(t("settings.saved"));
+  } catch (err) {
+    toast(err?.message || t("settings.saveFailed"), true);
+  }
 }
 
 // Desktop callbacks invoked by Python desktop_ui.py
@@ -1613,6 +1674,27 @@ function bindEvents() {
     }
   });
 
+  const maxItemsInput = document.getElementById("set-hud-max-items");
+  if (maxItemsInput) {
+    maxItemsInput.addEventListener("change", () => {
+      const raw = maxItemsInput.value.trim();
+      const num = Number(raw);
+      if (raw === "" || !Number.isInteger(num) || num < 0) {
+        toast(t("settings.invalidMaxItems"), true);
+        loadConsoleSettings();
+        return;
+      }
+      saveConsoleSettings({ hudMaxItems: Math.min(num, 100000) });
+    });
+  }
+
+  const maxRatioSelect = document.getElementById("set-hud-max-ratio");
+  if (maxRatioSelect) {
+    maxRatioSelect.addEventListener("change", () => {
+      saveConsoleSettings({ hudMaxSplitRatio: maxRatioSelect.value });
+    });
+  }
+
   document.getElementById("btn-svc-start").addEventListener("click", async () => {
     const res = await api().start_service(readServiceForm());
     toast(res.ok ? "正在启动服务..." : res.error || "启动失败", !res.ok);
@@ -2278,6 +2360,7 @@ function boot() {
   const startPolling = () => {
     refreshAll();
     loadMultiEngineConfig();
+    loadConsoleSettings();
     if (!state.polling) {
       state.polling = setInterval(() => {
         if (!document.hidden) refreshAll();

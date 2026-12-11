@@ -1958,7 +1958,7 @@
     if (_pollInFlight) return;
     _pollInFlight = true;
     try {
-      const options = { limit: 40, lang: state.lang };
+      const options = { lang: state.lang };
       const batch = await dispatch("hud.batch", options);
       let sections = batch?.ok ? batch.data : null;
       if (!sections) {
@@ -1966,7 +1966,7 @@
           dispatch("dashboard.get"),
           dispatch("approvals.list"),
           dispatch("ops.groups", options),
-          dispatch("timeline.get", { limit: options.limit }),
+          dispatch("timeline.get", {}),
         ]);
         const [dashboard, approvals, ops, timeline] = replies.map((res) => res?.ok ? res.data : null);
         sections = { dashboard, approvals, ops, timeline };
