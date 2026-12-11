@@ -1291,6 +1291,31 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         arch_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)
         items = [*active_items, *arch_items]
         card = next((x for x in items if x.get("id") == group_id), None)
+        if card is None and group_id.startswith("ops_") and group_id != "ops_":
+            step_id = group_id.removeprefix("ops_")
+            call_id = step_id.removeprefix("live_")
+            card = next((item for item in items if any(
+                step.get("id") in (step_id, call_id)
+                or step.get("callId") == call_id
+                or step_id in step.get("aliases", ())
+                or call_id in step.get("aliases", ())
+                for step in item["steps"]
+            )), None)
+            if card is None:
+                chat_id = request.get("chatId")
+                turn_id = request.get("turnId")
+                job_ids = request.get("jobIds")
+                matches = [item for item in items if not chat_id or item.get("chatId") == chat_id]
+                jobs = [item for item in matches if isinstance(job_ids, list) and any(
+                    job_id in job_ids
+                    for step in item["steps"]
+                    if (job_id := step.get("jobId") or (step.get("jobRef") or {}).get("jobId"))
+                )]
+                turns = [item for item in matches if turn_id and item.get("turnId") == turn_id]
+                if len(jobs) == 1:
+                    card = jobs[0]
+                elif len(turns) == 1:
+                    card = turns[0]
         if card is None and items and not group_id:
             card = items[0]
         diffs: list[dict[str, Any]] = []

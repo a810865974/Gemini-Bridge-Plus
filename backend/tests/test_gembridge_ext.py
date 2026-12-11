@@ -2395,6 +2395,120 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.assertEqual(step["responsePreview"], preview or "Running tests")
                     self.assertEqual(result["usageSummary"]["totalTokens"], 42)
 
+    def test_ops_detail_redirects_after_atomic_completion_with_original_context(self) -> None:
+        import asyncio
+        from contextlib import closing
+        import sqlite3
+        from unittest.mock import Mock, patch
+
+        from mcp import types
+
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import gemini_chat_probe, hub_bridge
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+        from gemini_bridge.permission_engine import Permissions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            path = directory / "control.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("""CREATE TABLE activity(
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, cid TEXT, project TEXT,
+                    action TEXT, status TEXT, created REAL, summary TEXT, log TEXT,
+                    chat_id TEXT, chat_title TEXT, turn_id TEXT, turn_prompt TEXT
+                )""")
+            store = Store(path)
+            permissions = Permissions.__new__(Permissions)
+            permissions.store, permissions.instance = store, "fixture"
+            permissions.local_jobs, permissions.background_jobs = {}, set()
+            permissions.mcp = Mock()
+            permissions.owner_interruption = Mock(return_value=None)
+            scope = Mock(project="demo", targets=[])
+            scope.mode.return_value = "allow"
+            scope.summary.return_value = "Consult Codex"
+            permissions.resolver = Mock()
+            permissions.resolver.resolve.return_value = scope
+            with store.tx() as db:
+                db.execute("INSERT INTO connections(id,label) VALUES ('c1','Gemini')")
+                revision = store.policy(db, "c1", "demo")[0]
+                db.execute("""
+                    CREATE TRIGGER expect_activity_before_delete BEFORE DELETE ON active_tool_calls
+                    WHEN NOT EXISTS (SELECT 1 FROM activity WHERE call_id = OLD.id)
+                    BEGIN SELECT RAISE(ABORT, 'missing completed activity'); END
+                """)
+
+            original = {"chatId": "chat_original", "chatTitle": "Original chat",
+                        "turnId": "original", "turnPrompt": "Review the workspace"}
+            changed = {"chatId": "chat_other", "chatTitle": "Another chat", "turnId": "other"}
+            job_id = "me_1700000000000_abcdef"
+            usage = {"jobId": job_id, "engine": "codex", "status": "completed",
+                     "summaryPreview": "Review complete", "tokenUsage": {"totalTokens": 42}}
+
+            with patch.object(native_host, "health", return_value=("fixture", {})), patch.object(
+                gemini_chat_probe, "get_active_gemini_chat", return_value=original,
+            ) as probe, patch.object(hub_bridge, "get_multi_engine_manager") as manager:
+                manager.return_value.list_jobs.return_value = [usage]
+
+                async def invoke(*_args, **_kwargs):
+                    nonlocal live_call
+                    live_call, = store.dashboard("fixture")["activeCalls"]
+                    live_id = f"ops_live_{live_call['id']}"
+                    live = handle_native_op("ops.detail", {"groupId": live_id}, directory)["card"]
+                    self.assertEqual(live["id"], live_id)
+                    self.assertEqual(live["turnId"], original["turnId"])
+                    probe.return_value = changed
+                    return types.CallToolResult(content=[], structuredContent={"result": job_id})
+
+                live_call = None
+                permissions._invoke_tool = invoke
+                asyncio.run(permissions.execute("c1", "agent_consult", {}, scope, revision))
+                probe.assert_called_once()
+                self.assertEqual(store.dashboard("fixture")["activeCalls"], [])
+                row, = store.activity(None)["items"]
+                self.assertEqual(row["callId"], live_call["id"])
+                self.assertEqual(row["startedAt"], live_call["startedAt"])
+                for key, value in original.items():
+                    self.assertEqual(row[key], value)
+
+                overlap, = build_ops_groups([live_call], [row], engine_usage=[usage])["items"]
+                step, = overlap["steps"]
+                self.assertFalse(step["running"])
+                self.assertEqual(step["responsePreview"], "Review complete")
+                expected_id = f"ops_{row['id']}"
+                requests = [
+                    {"groupId": f"ops_live_{live_call['id']}"},
+                    {"groupId": f"ops_{live_call['id']}"},
+                    {"groupId": "ops_old", "chatId": original["chatId"], "turnId": original["turnId"]},
+                    {"groupId": "ops_old", "jobIds": [job_id]},
+                ]
+                for request in requests:
+                    detail = handle_native_op("ops.detail", request, directory)["card"]
+                    self.assertEqual(detail["id"], expected_id)
+                    self.assertEqual(detail["usageSummary"]["totalTokens"], 42)
+
+    def test_ops_steps_order_by_call_start_and_attach_late_engine_followups(self) -> None:
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        job_id = "me_1700000000000_abcdef"
+        scope = {"projectId": "demo", "chatId": "chat_original", "turnId": "original"}
+        rows = [
+            {**scope, "id": "cancel", "action": "agent_job_cancel", "jobId": job_id,
+             "turnId": "later", "createdAt": "2023-11-14T22:30:00Z"},
+            {**scope, "id": "consult", "action": "agent_consult", "jobId": job_id,
+             "startedAt": "2023-11-14T22:13:20Z", "createdAt": "2023-11-14T22:14:05Z"},
+            {**scope, "id": "delegate", "action": "agent_delegate",
+             "startedAt": "2023-11-14T22:13:40Z", "createdAt": "2023-11-14T22:13:50Z"},
+            {**scope, "id": "command", "action": "run_command", "createdAt": "2023-11-14T22:13:30Z"},
+            {**scope, "id": "poll", "action": "agent_job_status", "jobId": job_id,
+             "turnId": "later", "createdAt": "2023-11-14T22:18:00Z"},
+        ]
+        card, = build_ops_groups([], rows)["items"]
+        steps = card["steps"]
+        self.assertEqual([step["id"] for step in steps], ["consult", "command", "delegate", "poll", "cancel"])
+        self.assertEqual(steps[0]["createdAt"], rows[1]["startedAt"])
+        timestamps = [step["ts"] for step in steps]
+        self.assertEqual(timestamps, sorted(set(timestamps)))
+
     def test_multi_engine_list_jobs_includes_previews(self) -> None:
         from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
 

@@ -653,18 +653,26 @@ html, body.td-body {
   display: none;
 }
 
-.td-usage-chat-card {
+.td-usage-summary,
+.td-usage-chat-group {
   margin-bottom: 12px;
+}
+
+.td-usage-summary,
+.td-usage-chat-card {
   padding: 10px 12px;
 }
 
 .td-usage-chat-card > summary {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
   cursor: pointer;
   list-style: none;
+}
+
+.td-usage-chat-group > summary {
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .td-usage-chat-caret {

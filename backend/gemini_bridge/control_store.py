@@ -117,6 +117,10 @@ class Store(NoteRouting):
                 db.execute("ALTER TABLE activity ADD COLUMN turn_id TEXT")
             if "turn_prompt" not in acols:
                 db.execute("ALTER TABLE activity ADD COLUMN turn_prompt TEXT")
+            if "call_id" not in acols:
+                db.execute("ALTER TABLE activity ADD COLUMN call_id TEXT")
+            if "started" not in acols:
+                db.execute("ALTER TABLE activity ADD COLUMN started REAL")
             eu_cols = {row["name"] for row in db.execute("PRAGMA table_info(engine_usage_records)").fetchall()}
             if "prompt_preview" not in eu_cols:
                 db.execute("ALTER TABLE engine_usage_records ADD COLUMN prompt_preview TEXT")
@@ -452,8 +456,15 @@ class Store(NoteRouting):
         chat_title=None,
         turn_id=None,
         turn_prompt=None,
+        call_id=None,
+        call=None,
     ):
-        if chat_id is None and chat_title is None and turn_id is None and turn_prompt is None:
+        if call is not None:
+            from .gembridge_ext.gemini_chat_probe import parse_gemini_chat_url
+
+            chat_id = parse_gemini_chat_url(call["chat_path"])
+            chat_title, turn_id, turn_prompt = call["chat_title"], call["turn_id"], call["turn_prompt"]
+        elif call_id is None and chat_id is None and chat_title is None and turn_id is None and turn_prompt is None:
             try:
                 from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat
 
@@ -468,18 +479,20 @@ class Store(NoteRouting):
                 turn_id = None
                 turn_prompt = None
         db.execute(
-            "INSERT INTO activity(aid,cid,project,action,status,created,summary,log,chat_id,chat_title,turn_id,turn_prompt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (aid, cid, project, action, status, time.time(), summary, log, chat_id, chat_title, turn_id, turn_prompt),
+            """INSERT INTO activity(aid,cid,project,action,status,created,summary,log,
+               chat_id,chat_title,turn_id,turn_prompt,call_id,started) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (aid, cid, project, action, status, time.time(), summary, log, chat_id, chat_title,
+             turn_id, turn_prompt, call_id, call["started"] if call is not None else None),
         )
 
-    def finish(self, db, row, status, summary, result=None, log=None):
+    def finish(self, db, row, status, summary, result=None, log=None, **call_context):
         db.execute(
             """UPDATE approvals SET status=?,result=?,
                impact=coalesce(json_extract(snapshot,'$.displayImpact'),impact),
                args=NULL,snapshot=NULL WHERE id=?""",
             (status, result, row["id"]),
         )
-        self.event(db, row["id"], row["cid"], row["project"], row["action"], status, summary, log)
+        self.event(db, row["id"], row["cid"], row["project"], row["action"], status, summary, log, **call_context)
 
     def expire(self, db):
         for row in db.execute(
@@ -758,34 +771,44 @@ class Store(NoteRouting):
                 time.sleep(.04)
         raise Problem("stop_pending", self._text("activity.stop_pending"))
 
+    @staticmethod
+    def tool_call(db, instance, call_id):
+        return db.execute(
+            "SELECT * FROM active_tool_calls WHERE instance=? AND id=?", (instance, call_id),
+        ).fetchone()
+
     def finish_tool_call(self, instance, call_id, status, *, background=False):
         with self.tx() as db:
-            row = db.execute(
-                "SELECT project,action,summary,chat_path FROM active_tool_calls WHERE instance=? AND id=?",
-                (instance, call_id),
-            ).fetchone()
-            if row is not None:
-                if background:
-                    job = db.execute("SELECT approval_id,cid FROM local_job_controls WHERE instance=? AND id=?",
-                                     (instance, call_id)).fetchone()
-                    if job:
-                        if job["approval_id"] and status in ("interrupted", "failed"):
-                            # The earlier success receipt only returned a background job ID.
-                            db.execute("UPDATE approvals SET status=?,result=NULL WHERE id=? AND status='succeeded'",
-                                       (status, job["approval_id"]))
-                        label = self._text(f"activity.status.{status}")
-                        self.event(db, job["approval_id"], job["cid"], row["project"], row["action"],
-                                   status, f"{row['action']} · {label}")
-                db.execute("DELETE FROM active_tool_calls WHERE instance=? AND id=?", (instance, call_id))
-                db.execute("DELETE FROM local_job_controls WHERE instance=? AND id=? AND requested=0",
-                           (instance, call_id))
-                db.execute("UPDATE local_job_controls SET outcome=?,finished=? WHERE instance=? AND id=?",
-                           (status, time.time(), instance, call_id))
-                db.execute(
-                    "INSERT OR REPLACE INTO last_tool_calls"
-                    "(instance,id,project,action,status,finished,summary,chat_path) VALUES (?,?,?,?,?,?,?,?)",
-                    (instance, call_id, row["project"], row["action"], status, time.time(), row["summary"], row["chat_path"]),
-                )
+            row = self.tool_call(db, instance, call_id)
+            if row is None:
+                return
+            if background:
+                job = db.execute("SELECT approval_id,cid FROM local_job_controls WHERE instance=? AND id=?",
+                                 (instance, call_id)).fetchone()
+                if job:
+                    if job["approval_id"] and status in ("interrupted", "failed"):
+                        # The earlier success receipt only returned a background job ID.
+                        db.execute("UPDATE approvals SET status=?,result=NULL WHERE id=? AND status='succeeded'",
+                                   (status, job["approval_id"]))
+                    label = self._text(f"activity.status.{status}")
+                    self.event(db, job["approval_id"], job["cid"], row["project"], row["action"],
+                               status, f"{row['action']} · {label}", call_id=call_id, call=row)
+            self.close_tool_call(db, row, status)
+
+    @staticmethod
+    def close_tool_call(db, row, status):
+        instance, call_id = row["instance"], row["id"]
+        finished = time.time()
+        db.execute("DELETE FROM active_tool_calls WHERE instance=? AND id=?", (instance, call_id))
+        db.execute("DELETE FROM local_job_controls WHERE instance=? AND id=? AND requested=0",
+                   (instance, call_id))
+        db.execute("UPDATE local_job_controls SET outcome=?,finished=? WHERE instance=? AND id=?",
+                   (status, finished, instance, call_id))
+        db.execute(
+            "INSERT OR REPLACE INTO last_tool_calls"
+            "(instance,id,project,action,status,finished,summary,chat_path) VALUES (?,?,?,?,?,?,?,?)",
+            (instance, call_id, row["project"], row["action"], status, finished, row["summary"], row["chat_path"]),
+        )
 
     def dashboard(self, instance):
         with self.tx() as db:
@@ -897,6 +920,8 @@ class Store(NoteRouting):
                     "createdAt": stamp(r["created"]),
                     "summary": r["summary"],
                     "log": r["log"],
+                    **({"callId": r["call_id"]} if r["call_id"] else {}),
+                    **({"startedAt": stamp(r["started"])} if r["started"] is not None else {}),
                     **({"chatId": r["chat_id"]} if "chat_id" in r.keys() and r["chat_id"] else {}),
                     **({"chatTitle": r["chat_title"]} if "chat_title" in r.keys() and r["chat_title"] else {}),
                     **({"turnId": r["turn_id"]} if "turn_id" in r.keys() and r["turn_id"] else {}),

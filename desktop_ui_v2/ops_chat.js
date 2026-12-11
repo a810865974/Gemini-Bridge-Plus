@@ -44,6 +44,7 @@
   const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate";
   const isPoll = (st) => st.action === "agent_job_status";
   const isCancel = (st) => st.action === "agent_job_cancel";
+  const caret = '<span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 12 12" data-collapse-caret><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>';
   const isRunning = (status) => /^(running|queued|pending)$/i.test(status || "");
   const isError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
   const parseTsSec = (iso) => {
@@ -121,9 +122,11 @@
 
   function render(steps, options) {
     const { ordinarySteps, turns } = groupSteps(steps);
-    const { lang, esc, formatTime, formatAction, formatStatus, usage } = options;
+    const { lang, esc, formatTime, formatAction, formatStatus, usage, renderStep } = options;
     const en = lang === "en";
     const avatar = (kind, label) => `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><img class="td-chat-avatar-img" src="${avatarSrc[kind] || avatarSrc.codex}" alt="${esc(label)}" /></span>`;
+    const turnTitle = (step) => [formatAction(step.action), formatTime(step.createdAt || "")]
+      .filter(Boolean).join(" · ");
     const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }) => {
       const engine = first.engine || ref.engine;
       const engineName = engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine || (en ? "Engine" : "引擎");
@@ -134,8 +137,6 @@
       const error = isError(status);
       const pillClass = running ? "info" : error ? "warn" : "ok";
       const statusText = formatStatus(status);
-      const title = [formatAction(first.action), formatTime(first.createdAt || "")]
-        .filter(Boolean).join(" · ");
       const rawModel = String(first.model || ref.model || "").trim();
       const rawEffort = String(first.effort || ref.effort || "").trim().toLowerCase();
       const effortSuffix = rawModel.match(/-(xhigh|high|medium|low)$/i);
@@ -167,7 +168,8 @@
         .map((st) => [formatAction(st.action), formatStatus(st.status), st.log].filter(Boolean).join(" · "));
       return `<div class="td-chat-turn">
         <div class="td-chat-message td-chat-request">
-          <div class="td-chat-bubble"><div class="td-chat-meta">${esc(title)}</div>
+          <div class="td-chat-bubble">
+            ${renderStep ? "" : `<div class="td-chat-meta">${esc(turnTitle(first))}</div>`}
             ${prompt ? `<div class="td-chat-text">${esc(prompt)}</div>` : ""}
           </div>
           ${avatar("gemini", "Gemini")}
@@ -198,23 +200,38 @@
     const quota = fmtQuota(usage?.quotaAfter);
     const hasEngineQuota = engines.some(([, entry]) => fmtQuota(entry.quotaAfter));
     const hasUsage = usage?.totalTokens || quota || hasEngineQuota || engines.some(([, entry]) => entry.totalTokens);
-    const title = hasUsage || !turns.length
-      ? (en ? "Engine Token & Remaining Quota" : "双引擎 Token 消耗与剩余余量")
-      : (en ? "Dual-engine collaboration" : "双引擎协同对话");
-    const caret = turns.length ? `<span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 12 12" data-collapse-caret><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>` : "";
-    const heading = `<span class="td-usage-chat-heading">
-      <span class="td-usage-chat-title">${caret}${title}
+    const usageTitle = en ? "Engine Token & Remaining Quota" : "双引擎 Token 消耗与剩余余量";
+    const heading = (title, icon = "") => `<span class="td-usage-chat-heading">
+      <span class="td-usage-chat-title">${icon}${title}
         ${usage?.totalTokens ? `<span class="pill ok">${esc(fmtTok(usage.totalTokens))} tok</span>` : ""}
       </span>
       ${rows}
       ${quota && !hasEngineQuota ? `<span class="td-ops-meta">${esc(quota)}</span>` : ""}
       ${!hasUsage ? `<span class="td-ops-meta">${en ? "No usage data yet" : "暂无用量数据"}</span>` : ""}
     </span>`;
-    const chatHtml = turns.length ? `<details class="td-section-card td-usage-chat-card" open>
-      <summary>${heading}<span class="pill td-usage-chat-toggle">${en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`}</span></summary>
-      <div class="td-chat-scroll" tabindex="0">${turns.map(renderTurn).join("")}</div>
-    </details>` : usage ? `<div class="td-section-card td-usage-chat-card">${heading}</div>` : "";
-    return { ordinarySteps, chatHtml };
+    const summaryHtml = usage ? `<div class="td-section-card td-usage-summary">${heading(usageTitle)}</div>` : "";
+    if (!renderStep) {
+      const title = hasUsage ? usageTitle : en ? "Dual-engine collaboration" : "双引擎协同对话";
+      const count = en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`;
+      const chatHtml = turns.length ? `<details class="td-section-card td-usage-chat-card td-usage-chat-group" open>
+        <summary>${heading(title, caret)}<span class="pill td-usage-chat-toggle">${count}</span></summary>
+        <div class="td-chat-scroll" tabindex="0">${turns.map(renderTurn).join("")}</div>
+      </details>` : summaryHtml;
+      return { ordinarySteps, chatHtml };
+    }
+    const renderTurnCard = (turn, idx) => {
+      const { first } = turn;
+      const key = first.callId || jobId(first) || first.id || idx;
+      return `<details class="td-section-card td-usage-chat-card" data-turn-key="${esc(key)}" open>
+        <summary class="td-usage-chat-title">${caret}${esc(turnTitle(first))}</summary>
+        <div class="td-chat-scroll" tabindex="0">${renderTurn(turn)}</div>
+      </details>`;
+    };
+    const entriesHtml = [
+      ...ordinarySteps.map(({ st, idx }) => ({ ts: timestamp(st), html: renderStep(st, idx) })),
+      ...turns.map((turn, idx) => ({ ts: timestamp(turn.first), html: renderTurnCard(turn, idx) })),
+    ].sort((a, b) => a.ts - b.ts).map(({ html }) => html).join("");
+    return { summaryHtml, entriesHtml };
   }
 
   function replaceCard(mainEl, taskId, html, { skipUnchanged = false } = {}) {
@@ -223,38 +240,43 @@
     const state = scrollState(mainEl);
     if (skipUnchanged && sameCard && state.lastHtml === html) return;
     state.lastHtml = skipUnchanged ? html : null;
-    const previous = sameCard ? mainEl.querySelector(selector) : null;
-    const previousScroll = previous?.querySelector(".td-chat-scroll");
-    const scrollTop = previous?.open ? previousScroll.scrollTop : Number(previousScroll?.dataset.savedScrollTop) || 0;
-    const nearBottom = previous?.open && previousScroll.scrollHeight - previousScroll.clientHeight - scrollTop <= 32;
+    const previous = new Map();
+    if (sameCard) {
+      for (const card of mainEl.querySelectorAll(selector)) {
+        const scroll = card.querySelector(".td-chat-scroll");
+        const scrollTop = card.open ? scroll.scrollTop : Number(scroll.dataset.savedScrollTop) || 0;
+        previous.set(card.dataset.turnKey, {
+          open: window.collapseAnim.isOpen(card),
+          scrollTop,
+          nearBottom: card.open && scroll.scrollHeight - scroll.clientHeight - scrollTop <= 32,
+          live: !!card.querySelector("[data-live-reply]"),
+        });
+      }
+    }
     const outerTop = sameCard ? mainEl.scrollTop : 0;
     stopWheelMotion(state);
     mainEl.innerHTML = html;
     mainEl.dataset.opsChatId = taskId;
-    const card = mainEl.querySelector(selector);
-    state.chat = card?.querySelector(".td-chat-scroll") || null;
-    if (!card) {
-      if (sameCard) mainEl.scrollTop = outerTop;
-      return;
-    }
-    const scroll = state.chat;
-    scroll.dataset.savedScrollTop = scrollTop;
-    if (previous) {
-      card.open = window.collapseAnim.isOpen(previous);
-      if (card.open) {
-        const followLive = nearBottom && (previous.querySelector("[data-live-reply]") || card.querySelector("[data-live-reply]"));
-        scroll.scrollTop = followLive ? scroll.scrollHeight : scrollTop;
+    state.chats = Array.from(mainEl.querySelectorAll(selector), (card) => {
+      const scroll = card.querySelector(".td-chat-scroll");
+      const saved = previous.get(card.dataset.turnKey);
+      scroll.dataset.savedScrollTop = saved?.scrollTop || 0;
+      if (saved) card.open = saved.open;
+      if (saved && card.open) {
+        const followLive = saved.nearBottom && (saved.live || card.querySelector("[data-live-reply]"));
+        scroll.scrollTop = followLive ? scroll.scrollHeight : Number(scroll.dataset.savedScrollTop);
         scroll.dataset.savedScrollTop = scroll.scrollTop;
       }
-    }
+      scroll.addEventListener("scroll", () => {
+        if (card.open) scroll.dataset.savedScrollTop = scroll.scrollTop;
+      });
+      card.addEventListener("toggle", () => {
+        if (card.open) scroll.scrollTop = Number(scroll.dataset.savedScrollTop);
+      });
+      return scroll;
+    });
     if (sameCard) mainEl.scrollTop = outerTop;
-    scroll.addEventListener("scroll", () => {
-      if (card.open) scroll.dataset.savedScrollTop = scroll.scrollTop;
-    });
-    card.addEventListener("toggle", () => {
-      if (card.open) scroll.scrollTop = Number(scroll.dataset.savedScrollTop);
-    });
-    for (const button of card.querySelectorAll("[data-copy-path], [data-reveal-path]")) {
+    for (const button of mainEl.querySelectorAll("[data-copy-path], [data-reveal-path]")) {
       const label = button.title;
       const copying = button.hasAttribute("data-copy-path");
       const en = button.closest(".td-chat-log").dataset.logLang === "en";
@@ -343,9 +365,8 @@
     // Own both surfaces from the first tick while chat is open. Chromium may keep
     // targeting the original scroller while the content moves under the pointer.
     const hit = document.elementFromPoint(event.clientX, event.clientY) || event.target;
-    const chat = state.chat;
-    const target = chat?.contains(hit) ? chat : null;
-    if (!event.cancelable || !chat?.clientHeight || !main.contains(hit)
+    const target = state.chats.find((chat) => chat.contains(hit));
+    if (!event.cancelable || !state.chats.some((chat) => chat.clientHeight) || !main.contains(hit)
         || hit.closest?.(".td-ops-log, .td-diff-wrap")) {
       stopWheelMotion(state);
       return;
@@ -388,7 +409,7 @@
   function scrollState(main) {
     let state = scrollStates.get(main);
     if (state) return state;
-    state = { lastActivity: -Infinity, frame: 0, pending: 0, inner: null, chat: null, refreshTimer: 0 };
+    state = { lastActivity: -Infinity, frame: 0, pending: 0, inner: null, chats: [], refreshTimer: 0 };
     scrollStates.set(main, state);
     main.addEventListener("wheel", (event) => routeWheel(main, state, event), { capture: true, passive: false });
     main.addEventListener("scroll", (event) => {
@@ -403,7 +424,7 @@
     state.refreshTimer = 0;
     if (taskId == null || main.dataset.opsChatId !== taskId) {
       stopWheelMotion(state);
-      state.chat = null;
+      state.chats = [];
       if (taskId == null) delete main.dataset.opsChatId;
       return false;
     }

@@ -460,17 +460,7 @@ class Permissions:
                     content=[types.TextContent(type="text", text=json.dumps(receipt, ensure_ascii=False))],
                     structuredContent=receipt,
                 )
-        try:
-            result = await self.execute(cid, name, a, scope, revision, session=session)
-        except Exception as exc:
-            with self.store.tx() as db:
-                self.store.event(db, None, cid, scope.project, name, "failed", str(exc)[:800])
-            raise
-        with self.store.tx() as db:
-            state, log = self.describe(result)
-            summary = self._activity_summary(name, a, scope, lang=self.store.language())
-            self.store.event(db, None, cid, scope.project, name, state, summary, log)
-        return result
+        return await self.execute(cid, name, a, scope, revision, session=session)
 
     @staticmethod
     def describe(result):
@@ -511,8 +501,8 @@ class Permissions:
                             await stop()
                         status = state()
                         if status != "running" and call_id in self.background_jobs:
-                            self.background_jobs.remove(call_id)
                             self.store.finish_tool_call(self.instance, call_id, status, background=True)
+                            self.background_jobs.remove(call_id)
                             self.local_jobs.pop(call_id)
                 except Exception:
                     logger.exception("Could not update local job state")
@@ -564,12 +554,40 @@ class Permissions:
 
     async def execute(self, cid, name, args, scope, revision, signature=(), approval_id=None, session=None):
         token = path_bindings.set({})
+        call_id = None
+        job_token = None
+        result = None
+        state, status, log = "failed", "failed", None
+        failure = None
         try:
-            return await self._execute_bound(cid, name, args, scope, revision, signature, approval_id, session)
+            tool, session, call_id, result = self._prepare_execution(cid, name, args, scope, revision, approval_id, session)
+            if call_id is not None:
+                job_token = executing_job.set((call_id, approval_id, cid))
+                result = await self._invoke_tool(tool, cid, name, args, scope, revision, signature, session=session)
+            state, log = self.describe(result)
+            status = self.local_jobs[call_id][1]() if call_id in self.local_jobs else state
+            return result
+        except asyncio.CancelledError:
+            state = status = "interrupted"
+            raise
+        except Exception as exc:
+            state = status = "failed"
+            failure = str(exc)[:800]
+            raise
         finally:
+            if job_token is not None:
+                executing_job.reset(job_token)
             path_bindings.reset(token)
+            if call_id is not None or result is not None or (approval_id is None and failure is not None):
+                background = status == "running" and call_id in self.local_jobs
+                self._record_execution(cid, name, args, scope, approval_id, call_id, state, status,
+                                       log, result, failure, background=background)
+                if background:
+                    self.background_jobs.add(call_id)
+                else:
+                    self.local_jobs.pop(call_id, None)
 
-    async def _execute_bound(self, cid, name, args, scope, revision, signature, approval_id, session=None):
+    def _prepare_execution(self, cid, name, args, scope, revision, approval_id, session):
         tool = self.mcp._tool_manager.get_tool(name)
         current = self.resolver.resolve(cid, name, args)
         if current != scope:
@@ -588,32 +606,33 @@ class Permissions:
                     raise PermissionError(self._text("permission.session_changed_abort"))
                 session = cur_sess
             if interrupted := self.owner_interruption(db, cid, tool, scope, session, deferred=approval_id is not None):
-                return interrupted
+                return tool, session, None, interrupted
             call_summary = self._call_summary(name, args, scope)
             call_id = self.store.start_tool_call(
                 db, self.instance, scope.project, name, summary=call_summary,
                 chat_path=session["path"] if session else None,
             )
+        return tool, session, call_id, None
 
-        token = executing_job.set((call_id, approval_id, cid))
-        status = "failed"
-        try:
-            result = await self._invoke_tool(tool, cid, name, args, scope, revision, signature, session=session)
-            status, _ = self.describe(result)
-            if call_id in self.local_jobs:
-                status = self.local_jobs[call_id][1]()
-            return result
-        except asyncio.CancelledError:
-            status = "interrupted"
-            raise
-        finally:
-            executing_job.reset(token)
-            # A background job outlives the MCP response. Keep the same ID until exit.
-            if status == "running" and call_id in self.local_jobs:
-                self.background_jobs.add(call_id)
+    def _record_execution(self, cid, name, args, scope, approval_id, call_id, state, status,
+                          log, result, failure, *, background):
+        lang = self.store.language()
+        summary = failure if failure is not None else self._activity_summary(name, args, scope, lang=lang)
+        with self.store.tx() as db:
+            call = self.store.tool_call(db, self.instance, call_id) if call_id else None
+            # Background receipts acknowledge launch. The terminal event carries the call ID.
+            context = {"call": call, "call_id": call_id if not background else None}
+            if approval_id is None:
+                self.store.event(db, None, cid, scope.project, name, state, summary, log, **context)
             else:
-                self.local_jobs.pop(call_id, None)
-                self.store.finish_tool_call(self.instance, call_id, status)
+                approval = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+                approval_status = state if state in ("failed", "interrupted") else "succeeded"
+                if failure is None:
+                    summary = f"{summary} · {t(f'activity.status.{state}', lang=lang)}"
+                receipt = result.model_dump_json() if result is not None and failure is None else None
+                self.store.finish(db, approval, approval_status, summary, receipt, log, **context)
+            if call is not None and not background:
+                self.store.close_tool_call(db, call, status)
 
     async def _invoke_tool(self, tool, cid, name, args, scope, revision, signature, session=None):
         stamps = {path: stamp for path, stamp, *_ in signature} if scope.window_identity is None else {}
@@ -780,7 +799,7 @@ class Permissions:
                     return
                 db.execute("UPDATE approvals SET status='running' WHERE id=?", (aid,))
             self.identity(cid)
-            result = await self.execute(cid, name, args, scope, rev, signature, aid, session=cur_sess)
+            await self.execute(cid, name, args, scope, rev, signature, aid, session=cur_sess)
         except Exception as exc:
             with self.store.tx() as db:
                 state = db.execute("SELECT status FROM approvals WHERE id=?", (aid,)).fetchone()[0]
@@ -788,16 +807,6 @@ class Permissions:
                     self.store.finish(
                         db, row, "failed" if state == "running" else "stale", str(exc)[:800]
                     )
-            return
-        state, log = self.describe(result)
-        lang = self.store.language()
-        summary = self._activity_summary(name, args, scope, lang=lang)
-        state_label = t(f"activity.status.{state}", lang=lang)
-        with self.store.tx() as db:
-            status = state if state in ("failed", "interrupted") else "succeeded"
-            self.store.finish(
-                db, row, status, f"{summary} · {state_label}", result.model_dump_json(), log
-            )
 
     async def worker(self):
         with self.store.tx() as db:

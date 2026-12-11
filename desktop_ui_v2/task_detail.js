@@ -549,45 +549,44 @@
     if (c.kind === "ops") {
       const { fmtTokDetail, fmtQuota, render, replaceCard } = window.opsChat;
       const steps = c.steps || [];
-      const { ordinarySteps, chatHtml } = render(steps, {
+      const { summaryHtml, entriesHtml } = render(steps, {
         usage: c.usageSummary,
         lang: state.lang, esc, formatTime: formatLocalTime,
         formatAction: formatActionLabel, formatStatus: formatStepStatus,
-      });
-      const stepsHtml = ordinarySteps.length
-        ? `<div class="td-ops-list">${ordinarySteps
-            .map(({ st, idx }) => {
-              const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(st.status || "");
-              const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
-              const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
-              const tokStr = st.tokenUsage ? fmtTokDetail(st.tokenUsage) : "";
-              const qStr = st.quotaAfter ? fmtQuota(st.quotaAfter) : "";
-              return `
-                <div class="td-ops-step">
-                  <div class="td-ops-head">
-                    <div class="td-ops-head-left">
-                      <span class="td-ops-idx">#${idx + 1}</span>
-                      <span>${icon}</span>
-                      <strong title="${esc(st.action || "")}">${esc(formatActionLabel(st.action))}</strong>
-                    </div>
-                    <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
-                  </div>
-                  <div class="td-ops-meta">
-                    <span>${esc(formatLocalTime(st.createdAt || ""))}</span>
-                    ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
-                    ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
-                    ${tokStr ? `<span>· ${esc(tokStr)}</span>` : ""}
-                    ${qStr ? `<span>· ${esc(qStr)}</span>` : ""}
-                  </div>
-                  ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
-                  ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
+        renderStep(st, idx) {
+          const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(st.status || "");
+          const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
+          const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
+          const tokStr = st.tokenUsage ? fmtTokDetail(st.tokenUsage) : "";
+          const qStr = st.quotaAfter ? fmtQuota(st.quotaAfter) : "";
+          return `
+            <div class="td-ops-step">
+              <div class="td-ops-head">
+                <div class="td-ops-head-left">
+                  <span class="td-ops-idx">#${idx + 1}</span>
+                  <span>${icon}</span>
+                  <strong title="${esc(st.action || "")}">${esc(formatActionLabel(st.action))}</strong>
                 </div>
-              `;
-            })
-            .join("")}</div>`
+                <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
+              </div>
+              <div class="td-ops-meta">
+                <span>${esc(formatLocalTime(st.createdAt || ""))}</span>
+                ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
+                ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
+                ${tokStr ? `<span>· ${esc(tokStr)}</span>` : ""}
+                ${qStr ? `<span>· ${esc(qStr)}</span>` : ""}
+              </div>
+              ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
+              ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
+            </div>
+          `;
+        },
+      });
+      const stepsHtml = entriesHtml
+        ? `<div class="td-ops-list">${entriesHtml}</div>`
         : `<div class="muted" style="font-size:12.5px;">${esc(t("td.opsNoSteps"))}</div>`;
 
-      replaceCard(mainEl, state.taskId, `${chatHtml}${ordinarySteps.length || !chatHtml ? stepsHtml : ""}`, { skipUnchanged: true });
+      replaceCard(mainEl, state.taskId, `${summaryHtml}${stepsHtml}`, { skipUnchanged: true });
       return;
     }
 
@@ -657,27 +656,41 @@
   }
 
   let _tdLoadInFlight = false;
-  let _tdReloadQueued = false;
+  let _tdReloadQueued = null;
 
   async function loadTask(taskId, { keepSelection = false } = {}) {
-    if (taskId) state.taskId = taskId;
     if (_tdLoadInFlight) {
-      _tdReloadQueued = true;
+      if (!keepSelection || !_tdReloadQueued) _tdReloadQueued = { taskId, keepSelection };
       return;
     }
+    if (taskId) state.taskId = taskId;
     _tdLoadInFlight = true;
     const mainEl = document.getElementById("td-main");
     try {
       const isOps = String(state.taskId || "").startsWith("ops_");
       if (isOps) {
-        const opsRes = await dispatch("ops.detail", { groupId: state.taskId, lang: state.lang });
+        const groupId = state.taskId;
+        const previous = keepSelection ? state.card : null;
+        const selectedDiff = keepSelection && state.selectedView.startsWith("file:")
+          ? state.diffs[parseInt(state.selectedView.slice(5), 10)]
+          : null;
+        const jobIds = [...new Set((previous?.steps || [])
+          .map((step) => step.jobId || step.jobRef?.jobId).filter(Boolean))];
+        const opsRes = await dispatch("ops.detail", {
+          groupId, lang: state.lang, chatId: previous?.chatId, turnId: previous?.turnId, jobIds,
+        });
         state.card = (opsRes.ok && opsRes.data && opsRes.data.card) || null;
         state.diffs = (opsRes.ok && opsRes.data && opsRes.data.diffs) || [];
+        if (state.card?.id && state.card.id !== state.taskId) {
+          state.taskId = state.card.id;
+          if (mainEl.dataset.opsChatId === groupId) mainEl.dataset.opsChatId = state.taskId;
+        }
         if (!keepSelection) {
           state.selectedView = "overview";
         } else if (state.selectedView.startsWith("file:")) {
-          const idx = parseInt(state.selectedView.slice(5), 10);
-          if (!state.diffs[idx]) state.selectedView = "overview";
+          const idx = selectedDiff ? state.diffs.findIndex((entry) =>
+            (entry.path || entry.name) === (selectedDiff.path || selectedDiff.name)) : -1;
+          state.selectedView = idx < 0 ? "overview" : `file:${idx}`;
         }
         const fileScroll = keepSelection && state.selectedView.startsWith("file:") ? mainEl?.scrollTop : undefined;
         renderAll();
@@ -710,8 +723,9 @@
     } finally {
       _tdLoadInFlight = false;
       if (_tdReloadQueued) {
-        _tdReloadQueued = false;
-        loadTask(state.taskId, { keepSelection: true });
+        const next = _tdReloadQueued;
+        _tdReloadQueued = null;
+        loadTask(next.keepSelection ? state.taskId : next.taskId, { keepSelection: next.keepSelection });
       }
     }
   }

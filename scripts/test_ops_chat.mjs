@@ -27,6 +27,7 @@ function fixture({ innerTop = 99.2, innerMin = 0, outerTop = 50, cardOffset = 20
   inner.closest = () => card;
   const card = {
     open: true,
+    dataset: { turnKey: "turn" },
     querySelector: () => inner,
     querySelectorAll: () => [],
     addEventListener() {},
@@ -38,7 +39,7 @@ function fixture({ innerTop = 99.2, innerMin = 0, outerTop = 50, cardOffset = 20
   Object.assign(outer, {
     clientTop: 0,
     contains: (element) => element === target,
-    querySelector: () => card,
+    querySelectorAll: (selector) => selector.startsWith("details") ? [card] : [],
     getBoundingClientRect: () => ({ top: 0 }),
     addEventListener(type, handler) { if (type === "wheel") wheel = handler; },
   });
@@ -132,7 +133,8 @@ function renderReply({ lang = "zh-CN", responsePreview, durationMs, jobRef = {} 
     formatTime: (value) => value.slice(11, 19),
     formatAction: () => "Execute",
     formatStatus: (value) => value,
-  }).chatHtml;
+    renderStep: () => "",
+  }).entriesHtml;
 }
 
 test("reply strips digest wrappers and renders compact localized pills and log actions", () => {
@@ -141,7 +143,7 @@ test("reply strips digest wrappers and renders compact localized pills and log a
     durationMs: 116600,
     jobRef: { durationMs: 31000 },
   });
-  assert.match(html, /td-chat-meta">Execute · 23:44:01<\/div>/);
+  assert.match(html, /Execute · 23:44:01\s*<\/summary>/);
   assert.match(html, /<strong>gpt-6\.2-sol · 中<\/strong><span class="pill ok">completed/);
   assert.doesNotMatch(html, /<strong>Codex<\/strong>/);
   assert.match(html, /<span class="pill">233\.6k tok<\/span>/);
@@ -164,7 +166,7 @@ test("reply keeps real paragraphs and falls back to job ref duration or poll spa
   assert.doesNotMatch(html, /status=completed|distilled above|continued footer|Polled/);
   const agyHtml = renderPollingSteps([
     { action: "agent_consult", jobId: "agy1", ts: 10, engine: "agy", model: "gemini-4-hydrogen-medium", effort: "medium", status: "completed", responsePreview: "ok" },
-  ], "zh").chatHtml;
+  ], "zh").entriesHtml;
   assert.match(agyHtml, /<strong>gemini-4-hydrogen · 中<\/strong><span class="pill ok">completed/);
   assert.doesNotMatch(agyHtml, /hydrogen-medium/);
   html = renderReply({ lang: "en", responsePreview: preview });
@@ -194,8 +196,13 @@ test("log actions send the full path and copy feedback restores the icon", async
   };
   runInNewContext(source, { window });
   const scroll = { dataset: {}, addEventListener() {} };
-  const card = { querySelector: () => scroll, querySelectorAll: () => [copy, reveal], addEventListener() {} };
-  window.opsChat.replaceCard({ dataset: {}, querySelector: () => card, addEventListener() {} }, "task", "");
+  const card = { dataset: { turnKey: "turn" }, querySelector: () => scroll, addEventListener() {} };
+  const main = {
+    dataset: {},
+    querySelectorAll: (selector) => selector.startsWith("details") ? [card] : [copy, reveal],
+    addEventListener() {},
+  };
+  window.opsChat.replaceCard(main, "task", "");
   await copy.click();
   assert.equal(copy.dataset.feedback, "copied");
   assert.match(copy.innerHTML, /m5 12 4 4L19 6/);
@@ -209,12 +216,13 @@ test("log actions send the full path and copy feedback restores the icon", async
   assert.deepEqual(calls, [["copy", logPath], ["reveal", logPath]]);
 });
 
-function renderPollingSteps(steps, lang = "en") {
+function renderPollingSteps(steps, lang = "en", usage = null) {
   const window = {};
   runInNewContext(source, { window });
   return window.opsChat.render(steps, {
-    lang, esc: escapeHtml, formatTime: () => "", formatAction: (value) => value,
+    lang, usage, esc: escapeHtml, formatTime: () => "", formatAction: (value) => value,
     formatStatus: (value) => value,
+    renderStep: (step) => `<div class="tool">${escapeHtml(step.summary || step.log)}</div>`,
   });
 }
 
@@ -226,10 +234,10 @@ test("polls timestamped before their root enrich a single engine turn", () => {
       jobRef: { jobId: "job", engine: "codex", summaryPreview: "Merged result" },
     },
   ]);
-  assert.equal(result.ordinarySteps.length, 0);
-  assert.equal((result.chatHtml.match(/class="td-chat-turn"/g) || []).length, 1);
-  assert.match(result.chatHtml, /Root request/);
-  assert.match(result.chatHtml, /Merged result/);
+  assert.doesNotMatch(result.entriesHtml, /class="tool"/);
+  assert.equal((result.entriesHtml.match(/class="td-chat-turn"/g) || []).length, 1);
+  assert.match(result.entriesHtml, /Root request/);
+  assert.match(result.entriesHtml, /Merged result/);
 });
 
 test("orphan and unidentified normal polls are invisible, while errors remain visible", () => {
@@ -238,9 +246,8 @@ test("orphan and unidentified normal polls are invisible, while errors remain vi
     { action: "agent_job_status", status: "succeeded", log: "Unidentified query" },
     { action: "agent_job_status", status: "timed_out", log: "Query error" },
   ]);
-  assert.equal(result.chatHtml, "");
-  assert.equal(result.ordinarySteps.length, 1);
-  assert.equal(result.ordinarySteps[0].st.log, "Query error");
+  assert.equal(result.summaryHtml, "");
+  assert.equal(result.entriesHtml, '<div class="tool">Query error</div>');
 });
 
 test("normal poll logs stay out of chat notes even when there is no reply preview", () => {
@@ -250,7 +257,69 @@ test("normal poll logs stay out of chat notes even when there is no reply previe
     { action: "agent_job_status", jobId: "job", ts: 3, status: "failed", log: "Poll failed" },
     { action: "agent_job_cancel", jobId: "job", ts: 4, status: "ok", log: "Cancelled by user" },
   ]);
-  assert.doesNotMatch(result.chatHtml, /Poll noise/);
-  assert.match(result.chatHtml, /Poll failed/);
-  assert.match(result.chatHtml, /Cancelled by user/);
+  assert.doesNotMatch(result.entriesHtml, /Poll noise/);
+  assert.match(result.entriesHtml, /Poll failed/);
+  assert.match(result.entriesHtml, /Cancelled by user/);
+});
+
+test("tool steps and individually collapsible engine turns render in timestamp order beneath usage", () => {
+  const { summaryHtml, entriesHtml } = renderPollingSteps([
+    { action: "agent_delegate", jobId: "second", ts: 40, summary: "Second request" },
+    { action: "run_command", ts: 30, summary: "Between requests" },
+    { action: "agent_job_cancel", jobId: "first", ts: 60, log: "Cancelled first" },
+    { action: "agent_consult", callId: "consult-call", jobId: "first", ts: 20, summary: "First request" },
+    { action: "read_file", ts: 10, summary: "Before requests" },
+    { action: "agent_job_status", jobId: "second", ts: 50, jobRef: { summaryPreview: "Second response" } },
+  ], "zh", { totalTokens: 150, quotaAfter: { codex5h: 80 } });
+  assert.match(summaryHtml, /双引擎 Token 消耗与剩余余量[\s\S]*150 tok[\s\S]*5h 80%/);
+  assert.doesNotMatch(summaryHtml, /<details|request|response/);
+  assert.equal((entriesHtml.match(/<details/g) || []).length, 2);
+  assert.match(entriesHtml, /Before requests[\s\S]*data-turn-key="consult-call"[\s\S]*First request[\s\S]*Cancelled first[\s\S]*Between requests[\s\S]*Second request[\s\S]*Second response/);
+});
+
+test("the archive can still request grouped conversation HTML and ordinary steps", () => {
+  const window = {};
+  runInNewContext(source, { window });
+  const { ordinarySteps, chatHtml } = window.opsChat.render([
+    { action: "read_file", summary: "Read file" },
+    { action: "agent_consult", summary: "Consult" },
+    { action: "agent_delegate", summary: "Delegate" },
+  ], {
+    lang: "en", esc: escapeHtml, formatTime: () => "", formatAction: (value) => value,
+    formatStatus: (value) => value,
+  });
+  assert.equal(ordinarySteps[0].st.summary, "Read file");
+  assert.equal((chatHtml.match(/<details/g) || []).length, 1);
+  assert.equal((chatHtml.match(/class="td-chat-turn"/g) || []).length, 2);
+});
+
+test("refresh matches each engine turn by key and preserves collapse and live scroll", () => {
+  const makeTurn = (key, { open = true, top = 0, max = 100, live = false } = {}) => {
+    const scroll = createScroller(100, 100 + max, top, max);
+    return {
+      scroll, open, dataset: { turnKey: key },
+      querySelector: (selector) => selector === ".td-chat-scroll" ? scroll : live ? {} : null,
+      addEventListener() {},
+    };
+  };
+  const live = makeTurn("call-1", { top: 95, live: true });
+  const closed = makeTurn("call-2", { open: false });
+  closed.scroll.dataset.savedScrollTop = "40";
+  const finished = makeTurn("call-1", { max: 150 });
+  const refreshed = makeTurn("call-2");
+  const main = {
+    dataset: { opsChatId: "ops_42" },
+    scrollTop: 65,
+    turns: [live, closed],
+    set innerHTML(_html) { this.turns = [refreshed, finished]; this.scrollTop = 0; },
+    querySelectorAll(selector) { return selector.startsWith("details") ? this.turns : []; },
+    addEventListener() {},
+  };
+  const window = { collapseAnim: { isOpen: (turn) => turn.open } };
+  runInNewContext(source, { window });
+  window.opsChat.replaceCard(main, "ops_42", "refreshed");
+  assert.equal(main.scrollTop, 65);
+  assert.equal(finished.scroll.scrollTop, 150);
+  assert.equal(refreshed.open, false);
+  assert.equal(Number(refreshed.scroll.dataset.savedScrollTop), 40);
 });

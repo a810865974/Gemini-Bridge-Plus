@@ -153,9 +153,7 @@ def _is_soft_seal_step(step: dict[str, Any]) -> bool:
 
 
 def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
-    created_at = str(
-        (raw.get("startedAt") if running else raw.get("createdAt")) or ""
-    )
+    created_at = str(raw.get("startedAt") or raw.get("createdAt") or "")
     ts = _parse_iso_ts(created_at) or (time.time() if running else 0.0)
     chat_id = str(raw.get("chatId") or "").strip()
     if not chat_id:
@@ -167,7 +165,7 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
     raw_id = str(raw.get("id") or "")
     step = {
         "id": f"live_{raw_id}" if running else raw_id,
-        "callId": raw_id if running else "",
+        "callId": str(raw.get("callId") or (raw_id if running else "")),
         "action": str(raw.get("action") or raw.get("type") or ""),
         "projectId": str(raw.get("projectId") or ""),
         "connectionId": str(raw.get("connectionId") or ""),
@@ -428,7 +426,7 @@ def _extract_step_job_id(step: dict[str, Any]) -> str:
     return m.group(1).lower() if m else ""
 
 
-def _index_engine_polls(
+def _index_engine_followups(
     steps: list[dict[str, Any]], matches: dict[int, dict[str, Any]],
 ) -> dict[int, list[dict[str, Any]]]:
     roots: dict[str, list[dict[str, Any]]] = {}
@@ -438,16 +436,16 @@ def _index_engine_polls(
             if job_id:
                 roots.setdefault(job_id, []).append(step)
 
-    polls: dict[int, list[dict[str, Any]]] = {}
+    followups: dict[int, list[dict[str, Any]]] = {}
     for step in steps:
-        if step["action"] != "agent_job_status":
+        if step["action"] not in ("agent_job_status", "agent_job_cancel"):
             continue
         for root in roots.get(_extract_step_job_id(step), ()):
             if all(not step[key] or not root[key] or step[key] == root[key]
                    for key in ("projectId", "connectionId", "chatId")):
-                polls.setdefault(id(root), []).append(step)
+                followups.setdefault(id(root), []).append(step)
                 break
-    return polls
+    return followups
 
 
 def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
@@ -476,6 +474,8 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
                     first_created = str(prev.get("firstCreatedAt") or prev.get("createdAt") or "")
                     count = int(prev.get("pollCount") or 1) + 1
                     merged = dict(st)
+                    aliases = (*prev.get("aliases", ()), prev.get("id"), prev.get("callId"))
+                    merged["aliases"] = list(dict.fromkeys(alias for alias in aliases if alias))
                     merged["pollCount"] = count
                     merged["firstCreatedAt"] = first_created
                     merged["_firstPollTs"] = first_ts
@@ -510,18 +510,26 @@ def build_ops_groups(
 ) -> dict[str, Any]:
     """Group active calls & completed activity into task cards (Scheme A)."""
     steps: list[dict[str, Any]] = []
+    completed_call_ids: set[str] = set()
     for a in recent_activity or []:
         if isinstance(a, dict):
             act = str(a.get("action") or a.get("type") or "").strip()
             if act in HIDDEN_OPS_ACTIONS:
                 continue
-            steps.append(_normalize_step(a, running=False))
+            step = _normalize_step(a, running=False)
+            if step["callId"]:
+                if step["callId"] in completed_call_ids:
+                    continue
+                completed_call_ids.add(step["callId"])
+            steps.append(step)
     for c in active_calls or []:
         if isinstance(c, dict):
             act = str(c.get("action") or c.get("type") or "").strip()
             if act in HIDDEN_OPS_ACTIONS:
                 continue
-            steps.append(_normalize_step(c, running=True))
+            step = _normalize_step(c, running=True)
+            if step["callId"] not in completed_call_ids:
+                steps.append(step)
 
     # Chronological oldest -> newest for forward state-machine grouping
     def sort_key(step: dict[str, Any]) -> tuple[float, bool, str]:
@@ -529,13 +537,13 @@ def build_ops_groups(
 
     steps.sort(key=sort_key)
     engine_matches = _match_engine_usage(steps, engine_usage)
-    polls_by_root = _index_engine_polls(steps, engine_matches)
-    locked_poll_ids = {id(poll) for polls in polls_by_root.values() for poll in polls}
-    grouped_polls = []
+    followups_by_root = _index_engine_followups(steps, engine_matches)
+    attached_ids = {id(step) for entries in followups_by_root.values() for step in entries}
+    grouped_followups = []
 
     groups: list[dict[str, Any]] = []
     for item in steps:
-        if id(item) in locked_poll_ids:
+        if id(item) in attached_ids:
             continue
         cur = groups[-1] if groups else None
         can_join = False
@@ -627,13 +635,17 @@ def build_ops_groups(
                 "_softSealed": _is_soft_seal_step(item),
             }
             groups.append(cur)
-        if polls := polls_by_root.get(id(item)):
-            grouped_polls.append((cur, polls))
+        if followups := followups_by_root.get(id(item)):
+            grouped_followups.append((cur, followups))
 
-    # Queries belong to the job, but do not bridge idle gaps between ordinary tools.
-    for group, polls in grouped_polls:
-        group["steps"].extend(polls)
+    # Follow-ups belong to the job and can arrive in later Gemini turns.
+    for group, followups in grouped_followups:
+        group["steps"].extend(followups)
         group["steps"].sort(key=sort_key)
+        for step in followups:
+            if step["action"] == "agent_job_cancel":
+                group["isActive"] |= step["running"]
+                group["_newestTs"] = max(group["_newestTs"], step["ts"])
     # Finalize presentation fields before engine usage & checkpoint attachment
     for g in groups:
         visible_steps = [step for step in g["steps"] if not step.get("hiddenInSteps")] or g["steps"]
@@ -650,9 +662,7 @@ def build_ops_groups(
     _attach_engine_usage(groups, engine_matches)
 
     # Attach matching checkpoints (non-undo) to ops groups by project + time window.
-    # Long-running write tools (e.g. agent_delegate waiting up to 45s) capture their checkpoint
-    # at start time, while the activity row is stamped on return; include engine startedTs and a
-    # 60s lookback for write/delegate groups so those checkpoints are never dropped.
+    # Account for older activity rows that only recorded completion time.
     cp_list = [cp for cp in (checkpoints or []) if isinstance(cp, dict) and str(cp.get("action") or "") != "pre-restore"]
     for cp in cp_list:
         cp_ts = _parse_iso_ts(cp.get("createdAt"))
