@@ -245,6 +245,7 @@
   const scrollStates = new WeakMap();
   const maxWheelTravel = 120;
   const refreshIdleMs = 120;
+  const wheelEdgeTolerance = 2;
 
   function stopWheelMotion(state) {
     if (state.frame) window.cancelAnimationFrame(state.frame);
@@ -255,8 +256,8 @@
 
   function moveScroll(element, delta) {
     const top = element.scrollTop;
-    const bottom = Math.max(0, element.scrollHeight - element.clientHeight);
-    element.scrollTop = Math.max(0, Math.min(bottom, top + delta));
+    // Chromium clamps to the actual scroll range, which can differ from the rounded metrics.
+    element.scrollTop = top + delta;
     return element.scrollTop - top;
   }
 
@@ -307,13 +308,14 @@
       const inner = state.inner;
       if (inner?.clientHeight && inner.scrollHeight > inner.clientHeight) {
         const reveal = revealDistance(main, inner, travel);
-        const remainingTravel = travel - (reveal ? moveScroll(main, reveal) : 0);
+        const remainingTravel = travel - (Math.abs(reveal) >= 0.5 ? moveScroll(main, reveal) : 0);
         if (Math.abs(remainingTravel) >= 0.5 && Math.sign(remainingTravel) === Math.sign(travel)) {
           const used = moveScroll(inner, remainingTravel);
-          const atEdge = travel < 0 ? inner.scrollTop <= 0.5
-            : inner.scrollHeight - inner.clientHeight - inner.scrollTop <= 0.5;
+          const distanceToEdge = travel < 0 ? inner.scrollTop
+            : inner.scrollHeight - inner.clientHeight - inner.scrollTop;
           const rest = remainingTravel - used;
-          if (atEdge && Math.abs(rest) >= 0.5 && Math.sign(rest) === Math.sign(travel)) moveScroll(main, rest);
+          if ((used === 0 || distanceToEdge <= wheelEdgeTolerance)
+              && Math.abs(rest) >= 0.5 && Math.sign(rest) === Math.sign(travel)) moveScroll(main, rest);
         }
       } else {
         moveScroll(main, travel);

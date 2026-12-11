@@ -891,19 +891,25 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   padding: 0 10px;
   border-radius: var(--radius-md);
   font-size: 14px;
-  font-weight: 600;
   font-variant-numeric: tabular-nums;
   text-align: left;
 }
 @supports (appearance: base-select) {
-  .setting-select,
-  .setting-select::picker(select) {
+  select.input,
+  select.input::picker(select) {
     appearance: base-select;
   }
-  .setting-select {
+  select.input {
     align-items: center;
+    gap: 6px;
+    white-space: nowrap;
   }
-  .setting-select::picker(select) {
+  select.input::picker-icon {
+    flex: none;
+    margin-inline-start: auto;
+    color: var(--text-2);
+  }
+  select.input::picker(select) {
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);
     background: var(--card-bg);
@@ -912,7 +918,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
     margin-top: 4px;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
   }
-  .setting-select option {
+  select.input option {
     border-radius: var(--radius-sm);
     padding: 5px 8px;
   }
