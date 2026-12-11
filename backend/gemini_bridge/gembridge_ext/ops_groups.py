@@ -318,6 +318,10 @@ def _attach_engine_usage(
             key=lambda r: float(r.get("finishedTs") or r.get("startedTs") or r.get("createdTs") or 0.0),
         )
         for rec in ordered_recs:
+            s_ts = float(rec.get("startedTs") or rec.get("createdTs") or 0.0)
+            if s_ts > 0.0:
+                prev_start = g.get("_earliestEngineStartTs")
+                g["_earliestEngineStartTs"] = s_ts if prev_start is None else min(prev_start, s_ts)
             eng = str(rec.get("engine") or "unknown").lower()
             eb = by_engine.setdefault(
                 eng,
@@ -568,20 +572,7 @@ def build_ops_groups(
                 "_softSealed": _is_soft_seal_step(item),
             })
 
-    # Attach matching checkpoints (non-undo) to ops groups by project + time window
-    cp_list = [cp for cp in (checkpoints or []) if isinstance(cp, dict) and str(cp.get("action") or "") != "pre-restore"]
-    for cp in cp_list:
-        cp_ts = _parse_iso_ts(cp.get("createdAt"))
-        cp_proj = str(cp.get("project") or "")
-        for g in reversed(groups):
-            if cp_proj and g["projectId"] and cp_proj != g["projectId"]:
-                continue
-            end_bound = (time.time() + 60.0) if g["isActive"] else (g["_newestTs"] + 15.0)
-            if (g["_oldestTs"] - 5.0) <= cp_ts <= end_bound:
-                g["checkpoints"].append(cp)
-                break
-
-    # Finalize presentation fields
+    # Finalize presentation fields before engine usage & checkpoint attachment
     for g in groups:
         g["createdAt"] = g["steps"][0]["createdAt"]
         g["updatedAt"] = g["steps"][-1]["createdAt"]
@@ -592,6 +583,34 @@ def build_ops_groups(
         g["status"] = "in_progress" if g["isActive"] else ("failed" if g["hasError"] else "completed")
         g["softSealed"] = bool(g["_softSealed"])
         g["stoppableCall"] = next((s for s in g["steps"] if s["running"] and s["stoppable"]), None)
+
+    _attach_engine_usage(groups, engine_usage)
+
+    # Attach matching checkpoints (non-undo) to ops groups by project + time window.
+    # Long-running write tools (e.g. agent_delegate waiting up to 45s) capture their checkpoint
+    # at start time, while the activity row is stamped on return; include engine startedTs and a
+    # 60s lookback for write/delegate groups so those checkpoints are never dropped.
+    cp_list = [cp for cp in (checkpoints or []) if isinstance(cp, dict) and str(cp.get("action") or "") != "pre-restore"]
+    for cp in cp_list:
+        cp_ts = _parse_iso_ts(cp.get("createdAt"))
+        cp_proj = str(cp.get("project") or "")
+        for g in reversed(groups):
+            if cp_proj and g["projectId"] and cp_proj != g["projectId"]:
+                continue
+            has_long_write = any(
+                str(s.get("action") or "") in ("agent_delegate", "project_pipeline")
+                for s in g["steps"]
+            )
+            start_bound = g["_oldestTs"] - (60.0 if has_long_write else 5.0)
+            eng_start = g.get("_earliestEngineStartTs")
+            if isinstance(eng_start, (int, float)) and eng_start > 0.0:
+                start_bound = min(start_bound, float(eng_start) - 10.0)
+            end_bound = (time.time() + 60.0) if g["isActive"] else (g["_newestTs"] + 15.0)
+            if start_bound <= cp_ts <= end_bound:
+                g["checkpoints"].append(cp)
+                break
+
+    for g in groups:
         seen_files: list[str] = []
         for cp in g["checkpoints"]:
             for f in cp.get("files") or []:
@@ -603,7 +622,6 @@ def build_ops_groups(
         g["checkpointIds"] = [str(cp["id"]) for cp in g["checkpoints"] if cp.get("id")]
         g["canRollback"] = bool(g["checkpointIds"])
 
-    _attach_engine_usage(groups, engine_usage)
     _fold_job_status_polls(groups)
 
     # Active groups pinned on top, then newest first
@@ -611,6 +629,7 @@ def build_ops_groups(
     for g in groups:
         g.pop("_oldestTs", None)
         g.pop("_newestTs", None)
+        g.pop("_earliestEngineStartTs", None)
         g.pop("_hasSubstantive", None)
         g.pop("_softSealed", None)
 

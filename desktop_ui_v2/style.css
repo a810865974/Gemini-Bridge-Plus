@@ -7,9 +7,9 @@
   --subtle-bg: #f4f4f5;
   --hover-bg: #ebebee;
   --active-nav-bg: rgba(9, 9, 11, 0.08);
-  --border: rgba(9, 9, 11, 0.09);
-  --card-border: rgba(9, 9, 11, 0.16);
-  --border-strong: rgba(9, 9, 11, 0.18);
+  --border: rgba(9, 9, 11, 0.16);
+  --card-border: rgba(9, 9, 11, 0.28);
+  --border-strong: rgba(9, 9, 11, 0.34);
   --text: #09090b;
   --text-2: #3f3f46;
   --muted: #71717a;
@@ -47,9 +47,9 @@
   --subtle-bg: #efece3;
   --hover-bg: #e5e1d6;
   --active-nav-bg: rgba(28, 25, 23, 0.08);
-  --border: rgba(28, 25, 23, 0.10);
-  --card-border: rgba(28, 25, 23, 0.18);
-  --border-strong: rgba(28, 25, 23, 0.20);
+  --border: rgba(28, 25, 23, 0.18);
+  --card-border: rgba(28, 25, 23, 0.30);
+  --border-strong: rgba(28, 25, 23, 0.36);
   --text: #1c1917;
   --text-2: #44403c;
   --muted: #78716c;
@@ -67,9 +67,9 @@
   --subtle-bg: #13151a;
   --hover-bg: #1f2229;
   --active-nav-bg: rgba(255, 255, 255, 0.09);
-  --border: rgba(255, 255, 255, 0.09);
-  --card-border: rgba(255, 255, 255, 0.18);
-  --border-strong: rgba(255, 255, 255, 0.17);
+  --border: rgba(255, 255, 255, 0.16);
+  --card-border: rgba(255, 255, 255, 0.28);
+  --border-strong: rgba(255, 255, 255, 0.34);
   --text: #f4f4f5;
   --text-2: #a1a1aa;
   --muted: #71717a;

@@ -656,11 +656,35 @@ html, body.td-body {
 
 .td-usage-chat-card > summary {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   cursor: pointer;
   list-style: none;
+}
+
+.td-usage-chat-caret {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--subtle-bg);
+  border: 1px solid var(--card-border, var(--border));
+  color: var(--text);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.td-usage-chat-caret svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.td-usage-chat-card[open] > summary .td-usage-chat-caret svg {
+  transform: rotate(90deg);
 }
 
 .td-usage-chat-card > summary::-webkit-details-marker {
@@ -671,6 +695,7 @@ html, body.td-body {
   display: grid;
   gap: 6px;
   min-width: 0;
+  flex: 1;
 }
 
 .td-usage-chat-title {
@@ -684,15 +709,6 @@ html, body.td-body {
 
 .td-usage-chat-toggle {
   flex: none;
-}
-
-.td-usage-chat-toggle::after {
-  content: "▸";
-  margin-inline-start: 4px;
-}
-
-.td-usage-chat-card[open] .td-usage-chat-toggle::after {
-  content: "▾";
 }
 
 .td-chat-scroll {
@@ -725,42 +741,22 @@ html, body.td-body {
 .td-chat-avatar {
   display: grid;
   place-items: center;
-  flex: 0 0 28px;
-  height: 28px;
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
   border-radius: 50%;
-  background: var(--subtle-bg);
-  color: var(--text-2);
+  overflow: hidden;
+  background: var(--card-bg);
+  border: 1px solid var(--card-border, var(--border));
+  padding: 2px;
 }
 
-.td-chat-avatar-gemini {
-  background: #5040ad;
-  color: #fff;
-}
-
-.td-chat-avatar-codex {
-  background: #e6f7f2;
-  color: #087459;
-}
-
-.td-chat-avatar-agy {
-  background: #fce9d3;
-  color: #8a4006;
-}
-
-:root[data-theme="dark"] .td-chat-avatar-codex {
-  background: #163e34;
-  color: #7becbf;
-}
-
-:root[data-theme="dark"] .td-chat-avatar-agy {
-  background: #472d19;
-  color: #ffc082;
-}
-
-.td-chat-avatar svg {
+.td-chat-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 50%;
   display: block;
-  width: 18px;
-  height: 18px;
 }
 
 .td-chat-bubble {

@@ -1,10 +1,10 @@
 (() => {
   "use strict";
 
-  const avatars = {
-    gemini: '<path d="M12 1c0 6-5 11-11 11 6 0 11 5 11 11 0-6 5-11 11-11-6 0-11-5-11-11Z" fill="currentColor"/>',
-    codex: '<path d="M1 7h6v2H3v6h2v-2H4v-2h3v6H1zm8 0h6v6h-4v4H9zm2 2v2h2V9zm6-2h6v2h-2v8h-2V9h-2z" fill="currentColor"/>',
-    agy: '<path d="m12 3 9 17h-4l-5-10-5 10H3L12 3Zm-3 14h6l-3-2-3 2Z" fill="currentColor"/>',
+  const avatarSrc = {
+    gemini: "icons/avatar-gemini.png",
+    codex: "icons/avatar-gpt.png",
+    agy: "icons/avatar-agy.png",
   };
   const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate";
   const isPoll = (st) => st.action === "agent_job_status";
@@ -84,7 +84,7 @@
     const { ordinarySteps, turns } = groupSteps(steps);
     const { lang, esc, formatTime, formatAction, formatStatus, usage } = options;
     const en = lang === "en";
-    const avatar = (kind, label) => `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><svg viewBox="0 0 24 24" aria-hidden="true">${avatars[kind]}</svg></span>`;
+    const avatar = (kind, label) => `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><img class="td-chat-avatar-img" src="${avatarSrc[kind] || avatarSrc.codex}" alt="${esc(label)}" /></span>`;
     const renderTurn = ({ first, steps: entries, jobRef: ref, pollCount, firstPoll, lastPoll }) => {
       const engine = first.engine || ref.engine;
       const engineName = engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine || (en ? "Engine" : "引擎");
@@ -170,7 +170,7 @@
       ${!hasUsage ? `<span class="td-ops-meta">${en ? "No usage data yet" : "暂无用量数据"}</span>` : ""}
     </span>`;
     const chatHtml = turns.length ? `<details class="td-section-card td-usage-chat-card" open>
-      <summary>${heading}<span class="pill td-usage-chat-toggle">${en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`}</span></summary>
+      <summary><span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M5 3.2 L12.2 8 L5 12.8 Z" fill="currentColor"/></svg></span>${heading}<span class="pill td-usage-chat-toggle">${en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`}</span></summary>
       <div class="td-chat-scroll" tabindex="0">${turns.map(renderTurn).join("")}</div>
     </details>` : usage ? `<div class="td-section-card td-usage-chat-card">${heading}</div>` : "";
     return { ordinarySteps, chatHtml };
