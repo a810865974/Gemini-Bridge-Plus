@@ -399,14 +399,21 @@ class CheckpointStore:
     def restore_checkpoints_batch(self, cp_ids: list[str], *, force: bool = False) -> dict[str, Any]:
         """Atomically restore all files across a task's checkpoints to their pre-task state."""
         records: list[dict[str, Any]] = []
+        missing: list[str] = []
         for cid in cp_ids:
             try:
                 records.append(self._load(cid))
             except Exception:
-                continue
+                missing.append(str(cid))
+        if missing:
+            return {
+                "ok": False,
+                "error": f"批次中存在缺失或无效的快照，已中止恢复: {', '.join(missing)}",
+                "missing": missing,
+            }
         if not records:
             return {"ok": False, "error": "No valid checkpoints found for this task."}
-        records.sort(key=lambda r: str(r.get("createdAt") or ""))
+        records.sort(key=lambda r: (float(r.get("ts") or 0.0), str(r.get("id") or "")))
 
         earliest_by_path: dict[str, dict[str, Any]] = {}
         latest_by_path: dict[str, dict[str, Any]] = {}
@@ -449,29 +456,65 @@ class CheckpointStore:
         if not is_undo_only and all_paths:
             try:
                 undo_cp_id = self.capture(all_paths, action="pre-restore", project=project)
-            except Exception:
-                undo_cp_id = None
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": f"创建回滚前防悔快照失败，已中止批量恢复: {exc}",
+                    "restored": [],
+                    "removed": [],
+                    "restored_count": 0,
+                    "errors": [],
+                }
+            if not undo_cp_id:
+                return {
+                    "ok": False,
+                    "error": "未能持久化回滚前防悔快照，已中止批量恢复。",
+                    "restored": [],
+                    "removed": [],
+                    "restored_count": 0,
+                    "errors": [],
+                }
 
         restored: list[str] = []
         removed: list[str] = []
         errors: list[dict[str, str]] = []
+        rollback_journal: list[tuple[Path, bool, bytes]] = []
         with _LOCK:
             for path_str, f in earliest_by_path.items():
                 p = Path(path_str)
                 try:
+                    prev_existed = p.is_file()
+                    prev_bytes = p.read_bytes() if prev_existed else b""
                     if f.get("existed"):
                         data = base64.b64decode(f["content_b64"]) if f.get("content_b64") else b""
                         p.parent.mkdir(parents=True, exist_ok=True)
                         tmp = p.parent / f".{p.name}.gb_restore_{uuid.uuid4().hex[:6]}.tmp"
                         tmp.write_bytes(data)
                         os.replace(tmp, p)
+                        rollback_journal.append((p, prev_existed, prev_bytes))
                         restored.append(path_str)
                     else:
-                        if p.is_file():
+                        if prev_existed:
                             p.unlink()
+                            rollback_journal.append((p, True, prev_bytes))
                             removed.append(path_str)
                 except OSError as exc:
                     errors.append({"path": path_str, "error": str(exc)})
+                    # Roll back previously mutated files in this batch to preserve atomicity
+                    for rb_path, rb_existed, rb_bytes in reversed(rollback_journal):
+                        try:
+                            if rb_existed:
+                                rb_path.parent.mkdir(parents=True, exist_ok=True)
+                                rb_tmp = rb_path.parent / f".{rb_path.name}.gb_rb_{uuid.uuid4().hex[:6]}.tmp"
+                                rb_tmp.write_bytes(rb_bytes)
+                                os.replace(rb_tmp, rb_path)
+                            elif rb_path.is_file():
+                                rb_path.unlink()
+                        except OSError:
+                            pass
+                    restored.clear()
+                    removed.clear()
+                    break
         return {
             "ok": not errors,
             "undo_checkpoint_id": undo_cp_id,

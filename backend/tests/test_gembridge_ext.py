@@ -1447,6 +1447,54 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(rc_pre, 130)
             self.assertIn("cancelled", out_pre.lower())
 
+    def test_batch3_atomic_checkpoints_and_reviewer_hardening(self):
+        from gemini_bridge.gembridge_ext.ai_reviewer import review_action
+        from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            # 1. Batch restore rejects missing checkpoint IDs
+            store = CheckpointStore(base / "cp_state")
+            f1 = base / "a.txt"
+            f1.write_text("v1", encoding="utf-8")
+            cp1 = store.capture([f1], action="edit", project="demo")
+            res_missing = store.restore_checkpoints_batch([cp1, "cp_nonexistent"], force=True)
+            self.assertFalse(res_missing["ok"])
+            self.assertIn("cp_nonexistent", res_missing.get("missing", []))
+
+            # 2. ai_reviewer never marks agent_delegate, command-bearing project_pipeline, or pytest/scripts as low
+            st = base / "rev_state"
+            st.mkdir()
+            r_del = review_action(st, action="agent_delegate", project="demo", targets=["src/a.py"], impact="delegate")
+            self.assertEqual(r_del["risk"], "high")
+            r_pipe = review_action(
+                st,
+                action="project_pipeline",
+                project="demo",
+                targets=["src/a.py"],
+                impact="pipeline",
+                args={"edits": [{"path": "src/a.py"}], "commands": ["pytest"]},
+            )
+            self.assertIn(r_pipe["risk"], ("medium", "high"))
+            r_pytest = review_action(
+                st,
+                action="run_command",
+                project="demo",
+                targets=[],
+                impact="cmd",
+                args={"command": "pytest -q"},
+            )
+            self.assertNotEqual(r_pytest["risk"], "low")
+            r_script = review_action(
+                st,
+                action="run_command",
+                project="demo",
+                targets=[],
+                impact="cmd",
+                args={"command": "git status; ./evil.ps1"},
+            )
+            self.assertEqual(r_script["risk"], "high")
+
 
 if __name__ == "__main__":
     unittest.main()

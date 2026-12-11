@@ -129,6 +129,7 @@ def _grep_with_rg(base: Path, query: str, *, regex: bool, max_matches: int) -> l
 def _grep_python(base: Path, query: str, *, regex: bool, max_matches: int) -> list[dict[str, Any]]:
     pattern = re.compile(query, re.IGNORECASE) if regex else None
     q_low = query.casefold()
+    base_resolved = base.resolve()
     matches: list[dict[str, Any]] = []
     for p in _iter_project_files(base):
         if len(matches) >= max_matches:
@@ -136,9 +137,15 @@ def _grep_python(base: Path, query: str, *, regex: bool, max_matches: int) -> li
         if p.suffix.casefold() in BINARY_EXTS:
             continue
         try:
-            if p.stat().st_size > 2 * 1024 * 1024:
+            resolved_p = p.resolve()
+            if not resolved_p.is_relative_to(base_resolved):
                 continue
-            text = p.read_text(encoding="utf-8", errors="replace")
+            rel_parts = resolved_p.relative_to(base_resolved).parts
+            if any(part.casefold() == ".git" for part in rel_parts):
+                continue
+            if resolved_p.stat().st_size > 2 * 1024 * 1024:
+                continue
+            text = resolved_p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         rel = str(p.relative_to(base)).replace("\\", "/")

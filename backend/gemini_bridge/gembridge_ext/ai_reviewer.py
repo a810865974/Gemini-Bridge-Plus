@@ -51,28 +51,19 @@ _SAFE_CMD_PREFIXES = (
     "git log",
     "git branch",
     "git show",
-    "pytest",
-    "python -m unittest",
-    "python -m pytest",
     "node --check",
-    "npm test",
-    "npm run test",
-    "npm run lint",
-    "npm run build",
-    "pnpm test",
-    "pnpm lint",
-    "pnpm build",
     "tsc --noemit",
     "ruff check",
-    "cargo test",
     "cargo check",
-    "go test",
     "ls",
     "dir",
     "pwd",
 )
 
 _SHELL_CHAIN_RE = re.compile(r"[|;&`><]|\$\(")
+_DYNAMIC_OR_SCRIPT_CMD_RE = re.compile(
+    r"(?i)(?:^\s*[\$%]|\.(?:ps1|bat|cmd|vbs|wsf|msi|sh)(?:\s|$|['\"])|\s-(?:c|e|command|encodedcommand)\b)"
+)
 
 _SENSITIVE_PATH_RE = re.compile(
     r"(?i)(?:^|[\\/])(?:"
@@ -272,31 +263,69 @@ def rule_review_action(
             )
         low_cmd = cmd.lower()
         has_chain = bool(_SHELL_CHAIN_RE.search(cmd))
-        if not has_chain and any(low_cmd == p or low_cmd.startswith(p + " ") for p in _SAFE_CMD_PREFIXES):
+        has_dynamic_or_script = bool(_DYNAMIC_OR_SCRIPT_CMD_RE.search(cmd))
+        if (
+            not has_chain
+            and not has_dynamic_or_script
+            and any(low_cmd == p or low_cmd.startswith(p + " ") for p in _SAFE_CMD_PREFIXES)
+        ):
             return _pack(
                 "low",
-                "常见只读/测试/构建命令，风险较低",
-                "Standard read/test/build command (low risk)",
-                f"命中安全命令前缀且无管道/重定向：{cmd[:120]}",
-                f"Matched safe command prefix without shell chaining: {cmd[:120]}",
+                "常见只读检查命令，风险较低",
+                "Standard read-only inspection command (low risk)",
+                f"命中安全只读前缀且无管道/重定向：{cmd[:120]}",
+                f"Matched safe read-only prefix without shell chaining: {cmd[:120]}",
             )
-        if has_chain:
+        if has_chain or has_dynamic_or_script:
             return _pack(
                 "high",
-                "命令包含管道、重定向或串联执行",
-                "Command uses pipes, redirection, or chaining",
-                f"建议人工确认复合命令：{cmd[:140]}",
-                f"Composite shell command requires manual review: {cmd[:140]}",
+                "命令包含管道、重定向、变量展开或脚本执行",
+                "Command uses pipes, redirection, dynamic expansion, or script execution",
+                f"建议人工确认命令：{cmd[:140]}",
+                f"Shell command requires manual review: {cmd[:140]}",
             )
         return _pack(
             "medium",
-            "非常规本机命令，建议确认参数",
-            "Custom local command; review arguments",
+            "可执行代码或非常规本机命令，建议确认参数",
+            "Executable or custom local command; review arguments",
             f"将执行：{cmd[:140]}",
             f"Will run: {cmd[:140]}",
         )
 
-    # 4. Explicit high-risk actions
+    # 4. Explicit high-risk actions (including agent delegation and command-bearing pipelines)
+    if action == "agent_delegate":
+        return _pack(
+            "high",
+            "委派外部代理修改代码与运行验证，需人工确认",
+            "External agent code delegation requires manual review",
+            impact[:180] or "agent_delegate 将调用外部代理修改工作区并可能运行验证命令。",
+            impact[:180] or "agent_delegate invokes an external coding agent to modify workspace files.",
+        )
+    if action == "project_pipeline" and isinstance(args, dict) and (args.get("commands") or []):
+        pipe_cmds = [str(c or "").strip() for c in (args.get("commands") or []) if str(c or "").strip()]
+        if any(_CRITICAL_CMD_RE.search(c) for c in pipe_cmds):
+            return _pack(
+                "critical",
+                "流水线包含高破坏性验证命令",
+                "Pipeline includes destructive verification command",
+                f"命中高危命令规则：{pipe_cmds[0][:140]}",
+                f"Critical command detected in pipeline: {pipe_cmds[0][:140]}",
+            )
+        if any(_SHELL_CHAIN_RE.search(c) or _DYNAMIC_OR_SCRIPT_CMD_RE.search(c) for c in pipe_cmds):
+            return _pack(
+                "high",
+                "流水线包含复合命令或脚本执行",
+                "Pipeline includes chained command or script execution",
+                f"包含 {len(pipe_cmds)} 条验证命令，建议人工确认。",
+                f"Includes {len(pipe_cmds)} verification command(s); manual review recommended.",
+            )
+        return _pack(
+            "medium",
+            f"流水线将执行 {len(pipe_cmds)} 条本机验证命令",
+            f"Pipeline executes {len(pipe_cmds)} local verification command(s)",
+            f"首条命令：{pipe_cmds[0][:120]}",
+            f"First command: {pipe_cmds[0][:120]}",
+        )
     if action in _HIGH_RISK_ACTIONS or (action == "git_exec" and "push" in str(args or "").lower()):
         return _pack(
             "high",

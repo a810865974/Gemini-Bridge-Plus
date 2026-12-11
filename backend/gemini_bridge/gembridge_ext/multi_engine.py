@@ -2731,6 +2731,11 @@ class MultiEngineManager:
                 if not readonly and baseline_tree:
                     diff_info = await asyncio.to_thread(_compute_git_diff_since_baseline, project_root, baseline_tree)
                     job["changedFiles"] = diff_info["changedFiles"]
+                    if cp_store is not None and job.get("checkpointId"):
+                        try:
+                            cp_store.record_after_hashes(job["checkpointId"])
+                        except Exception:
+                            pass
 
                 # Optional local verification command(s) (sequential, short-circuit on failure)
                 verify_summary = ""
