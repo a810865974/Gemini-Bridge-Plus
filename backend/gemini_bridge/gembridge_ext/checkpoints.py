@@ -34,6 +34,29 @@ class CheckpointStore:
         self.root.mkdir(parents=True, exist_ok=True)
         return self.root
 
+    @staticmethod
+    def active_context() -> dict[str, str]:
+        """Capture once, even when the checkpoint itself will only be created later."""
+        try:
+            from .gemini_chat_probe import get_active_gemini_chat
+
+            chat = get_active_gemini_chat() or {}
+        except Exception:
+            chat = {}
+        return {key: str(chat.get(field) or "") for key, field in (
+            ("chat_id", "chatId"), ("chat_title", "chatTitle"),
+            ("turn_id", "turnId"), ("turn_prompt", "turnPrompt"),
+        )}
+
+    @staticmethod
+    def _file_entry(path: Path, before: bytes | None) -> dict[str, Any]:
+        return {
+            "path": str(path), "existed": before is not None,
+            "sha256": hashlib.sha256(before).hexdigest() if before is not None else None,
+            "size": len(before or b""),
+            "content_b64": base64.b64encode(before or b"").decode("ascii"),
+        }
+
     def capture(
         self,
         paths: Iterable[Path | str],
@@ -59,47 +82,43 @@ class CheckpointStore:
             seen.add(key)
             if p.is_file():
                 try:
-                    data = p.read_bytes()
+                    with p.open("rb") as source:
+                        data = source.read(MAX_FILE_BYTES + 1)
                 except OSError:
                     continue
                 if len(data) > MAX_FILE_BYTES:
                     continue
-                files_meta.append({
-                    "path": key,
-                    "existed": True,
-                    "sha256": hashlib.sha256(data).hexdigest(),
-                    "size": len(data),
-                    "content_b64": base64.b64encode(data).decode("ascii"),
-                })
+                files_meta.append(self._file_entry(p, data))
             else:
-                files_meta.append({
-                    "path": key,
-                    "existed": False,
-                    "sha256": None,
-                    "size": 0,
-                    "content_b64": "",
-                })
+                files_meta.append(self._file_entry(p, None))
         if not files_meta:
             return None
 
-        if chat_id is None and chat_title is None and turn_id is None and turn_prompt is None:
-            try:
-                from .gemini_chat_probe import get_active_gemini_chat
+        context = dict(chat_id=chat_id, chat_title=chat_title, turn_id=turn_id, turn_prompt=turn_prompt)
+        if all(value is None for value in context.values()):
+            context = self.active_context()
+        with _LOCK:
+            return self._create_locked(files_meta, action=action, project=project, **context)
 
-                active_chat = get_active_gemini_chat()
-                if active_chat:
-                    chat_id = active_chat.get("chatId") or None
-                    chat_title = active_chat.get("chatTitle") or None
-                    turn_id = active_chat.get("turnId") or None
-                    turn_prompt = active_chat.get("turnPrompt") or None
-            except Exception:
-                pass
+    def _save_locked(self, record: dict[str, Any]) -> None:
+        target = self._ensure_dir() / f"{record['id']}.json"
+        tmp = self.root / f".{uuid.uuid4().hex}.tmp"
+        try:
+            tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, target)
+            self._discard_summary(target)
+        finally:
+            tmp.unlink(missing_ok=True)
 
+    def _create_locked(self, files_meta, *, action, project, chat_id=None, chat_title=None,
+                       turn_id=None, turn_prompt=None, started_ts: float | None = None) -> str:
+        # HUD matches the checkpoint to the original delegate's time window.
+        ts = started_ts if started_ts is not None else time.time()
         cp_id = f"cp_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
         record: dict[str, Any] = {
             "id": cp_id,
-            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "ts": time.time(),
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts)),
+            "ts": ts,
             "action": action,
             "project": project,
             "files": files_meta,
@@ -112,13 +131,8 @@ class CheckpointStore:
             record["turnId"] = str(turn_id)
         if turn_prompt:
             record["turnPrompt"] = str(turn_prompt)
-        with _LOCK:
-            d = self._ensure_dir()
-            target = d / f"{cp_id}.json"
-            tmp = d / f".{cp_id}.tmp"
-            tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, target)
-            self._prune_locked(d)
+        self._save_locked(record)
+        self._prune_locked(self.root)
         return cp_id
 
     def _prune_locked(self, d: Path) -> None:
@@ -375,55 +389,82 @@ class CheckpointStore:
         """Finalize post-edit hashes and optionally keep only changed files."""
         if not cp_id:
             return
+        extras = []
+        for raw in extra_new_paths or ():
+            try:
+                p = Path(raw)
+                if not self._is_reparse_or_symlink(p):
+                    extras.append(self._file_entry(p.resolve(), None))
+            except (OSError, RuntimeError):
+                continue
+        self._finalize(cp_id, extras, prune_unchanged=prune_unchanged)
+
+    def finish_delegate(
+        self, cp_id: str | None, changes: Iterable[tuple[Path, bytes | None]], *,
+        project_root: Path, project: str, action: str, context: dict[str, str],
+        started_ts: float | None = None,
+    ) -> str | None:
+        """Merge Git preimages into the original checkpoint, or publish a new one atomically."""
+        extras = []
+        for path, before in changes:
+            if before is not None and len(before) > MAX_FILE_BYTES:
+                continue
+            if self.can_snapshot(path, project_root):
+                extras.append(self._file_entry(path, before))
+        return self._finalize(cp_id, extras, prune_unchanged=True, project_root=project_root,
+                              action=action, project=project, context=context, started_ts=started_ts)
+
+    def can_snapshot(self, path: Path, project_root: Path) -> bool:
+        return (self._path_within_root(str(path), project_root)
+                and not path.resolve().is_relative_to(self.root))
+
+    def _finalize(
+        self, cp_id: str | None, extras: list[dict[str, Any]], *, prune_unchanged: bool,
+        project_root: Path | None = None, project: str = "", action: str = "",
+        context: dict[str, str] | None = None,
+        started_ts: float | None = None,
+    ) -> str | None:
         with _LOCK:
             try:
-                rec = self._load(cp_id)
-            except Exception:
-                return
-            files: list[dict[str, Any]] = []
-            for f in rec.get("files", []):
-                p = Path(f["path"])
+                rec = self._load(cp_id) if cp_id else None
+            except (ValueError, OSError):
+                if project_root is not None:
+                    raise
+                return None
+            original = rec["files"] if rec else []
+            # Explicit pre-edit bytes take precedence, even when pruned as unchanged.
+            entries = {Path(f["path"]): f for f in original}
+            original_paths = set(entries)
+            for entry in extras:
+                entries.setdefault(Path(entry["path"]), entry)
+            files = []
+            for p, f in entries.items():
                 try:
-                    after_hash = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+                    if project_root is not None and not self.can_snapshot(p, project_root):
+                        continue
+                    if p.is_file():
+                        with p.open("rb") as source:
+                            after_hash = hashlib.file_digest(source, "sha256").hexdigest()
+                    elif p.exists() or (not f["existed"] and p not in original_paths):
+                        continue
+                    else:
+                        after_hash = None
                 except OSError:
-                    files.append(f)
+                    if p in original_paths:
+                        files.append(f)
                     continue
-                if prune_unchanged and (
-                    (f.get("existed", True) and after_hash is not None and after_hash == f.get("sha256"))
-                    or (not f.get("existed", True) and after_hash is None)
-                ):
+                if prune_unchanged and after_hash == f.get("sha256"):
                     continue
                 files.append({**f, "after_sha256": after_hash})
-
-            if extra_new_paths is not None:
-                seen = {os.path.normcase(f["path"]) for f in rec.get("files", [])}
-                for raw in extra_new_paths:
-                    try:
-                        if self._is_reparse_or_symlink(Path(raw)):
-                            continue
-                        p = Path(raw).resolve()
-                        key = os.path.normcase(str(p))
-                        if key in seen or not p.is_file():
-                            continue
-                        after_hash = hashlib.sha256(p.read_bytes()).hexdigest()
-                    except (OSError, RuntimeError):
-                        continue
-                    seen.add(key)
-                    files.append({
-                        "path": str(p),
-                        "existed": False,
-                        "sha256": None,
-                        "size": 0,
-                        "content_b64": "",
-                        "after_sha256": after_hash,
-                    })
-            if files != rec.get("files", []):
+            if rec is None:
+                if not files:
+                    return None
+                return self._create_locked(files, action=action, project=project,
+                                           started_ts=started_ts, **(context or {}))
+            if files != original:
                 rec["files"] = files
-                path = self.root / f"{cp_id}.json"
-                tmp = self.root / f".{cp_id}.after.tmp"
-                tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-                os.replace(tmp, path)
-                self._discard_summary(path)
+                self._save_locked(rec)
+            return cp_id
 
     def restore_checkpoint(
         self,

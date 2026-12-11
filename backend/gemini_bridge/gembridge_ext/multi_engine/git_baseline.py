@@ -1,122 +1,200 @@
+"""Working-tree snapshots using isolated Git indexes, scoped to the selected project."""
 from __future__ import annotations
-from .common import *  # noqa
-from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
-# ---------------------------------------------------------------------------
-# Zero-Intrusion Git Baseline & Diff + Checkpoint Capture
-# ---------------------------------------------------------------------------
 
-def _run_git(cwd: Path, args: list[str], *, env_extra: dict[str, str] | None = None, timeout: float = 20.0) -> tuple[int, str, str]:
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+from typing import Any
+
+from .common import CREATE_NO_WINDOW, MAX_DIFF_CHARS, _utf8_env
+from ..checkpoints import CheckpointStore, MAX_FILE_BYTES
+
+_MAX_REPOS = 12
+_Baselines = dict[Path, tuple[str, set[Path] | None]]
+
+
+def _git_bytes(cwd: Path, args: list[str], *, env_extra=None, timeout=20.0, data=None):
     git_bin = shutil.which("git")
     if not git_bin:
-        return 127, "", "git not found"
-    kwargs: dict[str, Any] = {
-        "cwd": str(cwd),
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "env": _utf8_env(env_extra),
-        "timeout": timeout,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = CREATE_NO_WINDOW
+        return 127, b"", "git not found"
     try:
-        proc = subprocess.run([git_bin, "--no-optional-locks", *args], **kwargs)
-        return (
-            proc.returncode,
-            proc.stdout.decode("utf-8", errors="replace"),
-            proc.stderr.decode("utf-8", errors="replace"),
+        proc = subprocess.run(
+            [git_bin, "--no-optional-locks", *args], cwd=cwd, input=data, capture_output=True,
+            env=_utf8_env(env_extra), timeout=timeout,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-    except Exception as exc:
-        return 1, "", str(exc)
+        return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, b"", str(exc)
 
 
-def _capture_git_baseline(cwd: Path) -> str | None:
-    """Capture current working-tree snapshot via temporary GIT_INDEX_FILE (zero intrusion)."""
-    rc, top, _ = _run_git(cwd, ["rev-parse", "--show-toplevel"])
-    if rc != 0 or not top.strip():
-        return None
-    tmp_dir = Path(tempfile.mkdtemp(prefix="gbp_idx_"))
-    tmp_idx = tmp_dir / "index"
+def _run_git(cwd: Path, args: list[str], **kwargs) -> tuple[int, str, str]:
+    rc, out, err = _git_bytes(cwd, args, **kwargs)
+    return rc, out.decode("utf-8", errors="replace"), err
+
+
+def _repo_roots(root: Path, targets: list[Path]) -> list[Path]:
+    if _run_git(root, ["rev-parse", "--show-toplevel"])[0] == 0:
+        return [root]
+
+    repos: dict[Path, None] = {}
+
+    def consider(folder: Path) -> bool:
+        marker = folder / ".git"
+        if (folder.is_dir() and CheckpointStore._path_within_root(str(folder), root)
+                and not CheckpointStore._is_reparse_or_symlink(marker)
+                and (marker.is_dir() or marker.is_file())):
+            repos[folder] = None
+            return True
+        return False
+
+    for target in targets:
+        if not target.is_relative_to(root) or not CheckpointStore._path_within_root(str(target), root):
+            continue
+        for folder in (target, *target.parents):
+            if folder == root or consider(folder):
+                break
+        if len(repos) == _MAX_REPOS:
+            return list(repos)
     try:
-        env_extra = {"GIT_INDEX_FILE": str(tmp_idx)}
-        rc_read, _, _ = _run_git(cwd, ["read-tree", "HEAD"], env_extra=env_extra)
-        if rc_read != 0:
-            # Repo may have no commits yet; ignore read-tree failure
-            pass
-        rc_add, _, _ = _run_git(cwd, ["add", "-A", "."], env_extra=env_extra)
-        if rc_add != 0:
+        children = sorted(root.iterdir())
+    except OSError:
+        return list(repos)
+    for child in children:
+        if child.name.startswith(".") or not child.is_dir():
+            continue
+        try:
+            if getattr(child.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN:
+                continue
+        except OSError:
+            continue
+        consider(child)
+        if len(repos) == _MAX_REPOS:
+            break
+    return list(repos)
+
+
+def _capture_git_baseline(cwd: Path, base: str = "HEAD", exclude: Path | None = None) -> str | None:
+    with tempfile.TemporaryDirectory(prefix="gbp_idx_") as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        rc, _, _ = _run_git(cwd, ["read-tree", base], env_extra=env)
+        # Only an unborn HEAD can start from an empty index.
+        if rc and (base != "HEAD" or _run_git(cwd, ["rev-parse", "--verify", "HEAD"])[0] == 0):
             return None
-        rc_wt, tree_hash, _ = _run_git(cwd, ["write-tree"], env_extra=env_extra)
-        if rc_wt == 0 and tree_hash.strip():
-            return tree_hash.strip()
-        return None
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        # Use an empty attribute source for this index only. Clean filters and
+        # text/eol conversion would otherwise change the bytes used for undo.
+        rc, empty, _ = _run_git(cwd, ["hash-object", "-t", "tree", "--stdin"], data=b"")
+        if rc:
+            return None
+        env.update(GIT_ATTR_SOURCE=empty.strip(), GIT_ATTR_NOSYSTEM="1")
+        args = ["-c", "core.autocrlf=false", "-c", f"core.attributesFile={os.devnull}",
+                "add", "-A", "--", "."]
+        if exclude and exclude.is_relative_to(cwd):
+            args.append(":(exclude,literal)" + exclude.relative_to(cwd).as_posix())
+        rc, _, _ = _run_git(cwd, args, env_extra=env)
+        if rc:
+            return None
+        rc, tree, _ = _run_git(cwd, ["write-tree"], env_extra=env)
+        return tree.strip() if not rc else None
 
 
 def _capture_git_ignored_paths(cwd: Path) -> set[Path] | None:
     """Remember files Git may have omitted from the working-tree baseline."""
-    rc, output, _ = _run_git(
+    rc, output, _ = _git_bytes(
         cwd, ["ls-files", "-z", "--cached", "--others", "--ignored", "--exclude-standard", "--", "."]
     )
     if rc != 0:
         return None
-    return {
-        Path(p) for p in output.split("\0") if p and ((cwd / p).exists() or (cwd / p).is_symlink())
-    }
+    return {Path(os.fsdecode(p)) for p in output.split(b"\0") if p}
 
 
-def _git_created_paths(cwd: Path, baseline_tree: str, ignored_before: set[Path]) -> list[Path]:
-    after_tree = _capture_git_baseline(cwd)
-    if not after_tree or after_tree == baseline_tree:
-        return []
-    rc, output, _ = _run_git(
-        cwd,
-        [
-            "diff-tree", "-r", "--relative", "--no-commit-id", "--name-only", "-z",
-            "--no-renames", "--diff-filter=A", baseline_tree, after_tree, "--", ".",
-        ],
-    )
-    if rc != 0:
-        return []
-    return [cwd / path for p in output.split("\0") if p and (path := Path(p)) not in ignored_before]
+def capture_baselines(root: Path, targets: list[Path], notes: list[str],
+                      exclude: Path | None = None) -> _Baselines:
+    baselines = {}
+    for repo in _repo_roots(root, targets):
+        if exclude and repo.is_relative_to(exclude):
+            continue
+        tree = _capture_git_baseline(repo, exclude=exclude)
+        if tree:
+            ignored = _capture_git_ignored_paths(repo)
+            baselines[repo] = (tree, ignored)
+            if ignored is None:
+                notes.append(f"{repo.name}: 无法读取忽略清单，不自动回滚新增文件")
+        else:
+            notes.append(f"{repo.name}: Git 基线采集失败")
+    return baselines
 
 
-def _compute_git_diff_since_baseline(cwd: Path, baseline_tree: str | None) -> dict[str, Any]:
-    """Compute changed files and bounded unified diff against baseline tree without touching user's index."""
-    if not baseline_tree:
-        return {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
-    tmp_dir = Path(tempfile.mkdtemp(prefix="gbp_idx_"))
-    tmp_idx = tmp_dir / "index"
-    try:
-        env_extra = {"GIT_INDEX_FILE": str(tmp_idx)}
-        _run_git(cwd, ["read-tree", baseline_tree], env_extra=env_extra)
-        _run_git(cwd, ["add", "-A", "."], env_extra=env_extra)
-        rc_wt, after_tree, _ = _run_git(cwd, ["write-tree"], env_extra=env_extra)
-        if rc_wt != 0 or not after_tree.strip():
-            return {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
-        after = after_tree.strip()
-        if after == baseline_tree:
-            return {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
+def _read_blob(repo: Path, tree: str, rel: str) -> bytes | None:
+    # :./ resolves relative to cwd, including when the registered root is a subdirectory.
+    spec = f"{tree}:./{rel}"
+    rc, size, _ = _run_git(repo, ["cat-file", "-s", spec])
+    if rc or not size.strip().isdigit() or int(size) > MAX_FILE_BYTES:
+        return None
+    rc, data, _ = _git_bytes(repo, ["cat-file", "blob", spec])
+    return data if not rc and len(data) == int(size) else None
 
-        rc_ns, ns_out, _ = _run_git(cwd, ["diff-tree", "-r", "--name-status", "--no-commit-id", baseline_tree, after])
-        changed_files: list[str] = []
-        if rc_ns == 0:
-            for ln in ns_out.splitlines():
-                parts = ln.split("\t")
-                if len(parts) >= 2:
-                    changed_files.append(parts[-1].strip())
 
-        rc_df, df_out, _ = _run_git(cwd, ["diff-tree", "-p", "--no-commit-id", "-U2", baseline_tree, after])
-        diff_text = df_out if rc_df == 0 else ""
-        truncated = len(diff_text) > MAX_DIFF_CHARS
-        if truncated:
-            diff_text = diff_text[:MAX_DIFF_CHARS] + "\n... [diff truncated]"
-        return {
-            "changedFiles": changed_files,
-            "diffSummary": diff_text,
-            "diffTruncated": truncated,
-        }
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+def collect_changes(root: Path, baselines: _Baselines, store: CheckpointStore | None,
+                    notes: list[str]) -> tuple[dict[str, Any], list[tuple[Path, bytes | None]]]:
+    """Compare once after verification. Use the same trees for display and rollback."""
+    changed: list[str] = []
+    preimages: list[tuple[Path, bytes | None]] = []
+    summary = ""
+    for repo, (tree, ignored) in baselines.items():
+        if not CheckpointStore._path_within_root(str(repo), root):
+            continue
+        after = _capture_git_baseline(repo, tree, store.root if store else None)
+        if not after:
+            notes.append(f"{repo.name}: 无法采集任务后 Git 状态")
+            continue
+        if after == tree:
+            continue
+        args = ["diff-tree", "-r", "--relative", "--no-commit-id", "--no-renames", "--no-ext-diff"]
+        scope = [tree, after, "--", "."]
+        rc, raw, _ = _git_bytes(repo, [*args, "--raw", "-z", *scope])
+        if rc:
+            notes.append(f"{repo.name}: Git 变更清单读取失败")
+            continue
+        parts = iter(raw.split(b"\0")[:-1])
+        excluded = []
+        for meta in parts:
+            name = next(parts)
+            old, new, _, _, status = meta[1:].split()
+            rel = os.fsdecode(name)
+            path = repo / rel
+            # A changed .gitignore can make a pre-existing private file appear
+            # as an addition. Neither expose its bytes nor delete it on undo.
+            if ((store and path.is_relative_to(store.root))
+                    or (status == b"A" and ignored is not None and Path(rel) in ignored)):
+                excluded.append(":(exclude,literal)" + rel)
+                continue
+            changed.append(path.relative_to(root).as_posix())
+            if not store or not store.can_snapshot(path, root):
+                continue
+            if status == b"A" and new.startswith(b"100"):
+                if ignored is not None:
+                    preimages.append((path, None))
+            elif status in (b"M", b"D") and old.startswith(b"100"):
+                data = _read_blob(repo, tree, rel)
+                if data is not None:
+                    preimages.append((path, data))
+                else:
+                    notes.append(f"{rel}: 原文件过大或读取失败，未自动补录")
+        if len(summary) <= MAX_DIFF_CHARS:
+            prefix = "" if repo == root else repo.relative_to(root).as_posix() + "/"
+            rc, patch, _ = _run_git(repo, [*args, "-p", "-U2", f"--src-prefix=a/{prefix}",
+                                           f"--dst-prefix=b/{prefix}", *scope, *excluded])
+            if not rc:
+                summary += patch[:MAX_DIFF_CHARS + 1]
+            else:
+                notes.append(f"{repo.name}: Git 补丁摘要读取失败")
+    truncated = len(summary) > MAX_DIFF_CHARS
+    if truncated:
+        summary = summary[:MAX_DIFF_CHARS] + "\n... [diff truncated]"
+    return {"changedFiles": changed, "diffSummary": summary, "diffTruncated": truncated}, preimages
 
 

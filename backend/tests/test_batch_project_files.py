@@ -78,6 +78,21 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.run_approved(row)
         return await self.call("approval_status", id=aid)
 
+    async def test_edit_checkpoints_stay_with_project_registry(self):
+        self.policy()
+        state = self.checkout.parent / "state"
+        self.assertEqual(self.projects.state_dir, state)
+        with patch("gemini_bridge.gembridge_ext.checkpoints.state_dir",
+                   side_effect=AssertionError("unexpected global checkpoint directory")) as default:
+            await self.call("apply_patch", **self.edits[0])
+            await self.call("patch_project_files", files=[self.edits[1]])
+            await self.call("write_project_files", files=[{"path": "new.txt", "content": "新"}])
+            default.assert_not_called()
+        records = [json.loads(p.read_text(encoding="utf-8")) for p in (state / "checkpoints").glob("cp_*.json")]
+        self.assertCountEqual([r["action"] for r in records],
+                              ["apply_patch", "patch_project_files", "write_project_files"])
+        self.assertTrue(all(r["project"] == "demo" for r in records))
+
     async def test_patch_previews_read_only_and_applies_without_approval(self):
         self.policy(write="deny")
         result = await self.call("patch_project_files", files=self.edits, dry_run=True)

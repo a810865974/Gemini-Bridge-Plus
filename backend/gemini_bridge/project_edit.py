@@ -395,7 +395,7 @@ def unified(before, after, name):
     return "".join(pieces)
 
 
-def patch_at(path, name, expected, edits, dry_run):
+def patch_at(path, name, expected, edits, dry_run, *, project: str = "", directory: Path | None = None):
     with _writers, pin_parents(path):
         sha, before = read_text(path)
         if sha != expected:
@@ -409,7 +409,7 @@ def patch_at(path, name, expected, edits, dry_run):
         if changed and not dry_run:
             from .gembridge_ext.checkpoints import record_before_edit
 
-            record_before_edit([path], action="apply_patch")
+            record_before_edit([path], action="apply_patch", project=project, directory=directory)
             _, mode = prepare_write_target(path, overwrite=True)
             fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".bridge-edit-")
             try:
@@ -511,7 +511,7 @@ def _publish_patches(plans):
 
 
 def _patch_batch(projects, files, dry_run, project, worktree):
-    _, _, checkout = projects.select(project, worktree)
+    project_id, _, checkout = projects.select(project, worktree)
     with _writers:
         paths = batch_paths(projects, checkout, (item.path for item in files))
         plans = plan_patches(paths, files, dry_run)
@@ -519,7 +519,8 @@ def _patch_batch(projects, files, dry_run, project, worktree):
         if not dry_run and any(plan.mode is not None for plan in plans):
             from .gembridge_ext.checkpoints import record_before_edit
 
-            record_before_edit([plan.path for plan in plans if plan.mode is not None], action="patch_project_files")
+            record_before_edit([plan.path for plan in plans if plan.mode is not None], action="patch_project_files",
+                               project=project_id, directory=getattr(projects, "state_dir", None))
         written = not dry_run and _publish_patches(plans)
     return {"checkout": str(checkout), "written": written,
             "files": [{"path": str(plan.path), "before_sha256": plan.before_sha256,
@@ -537,13 +538,14 @@ def batch_write_data(content):
 
 
 def _write_batch(projects, files, project, worktree):
-    _, _, checkout = projects.select(project, worktree)
+    project_id, _, checkout = projects.select(project, worktree)
     results = []
     with _writers:
         paths = batch_paths(projects, checkout, (item.path for item in files))
         from .gembridge_ext.checkpoints import record_before_edit
 
-        record_before_edit(paths, action="write_project_files")
+        record_before_edit(paths, action="write_project_files", project=project_id,
+                           directory=getattr(projects, "state_dir", None))
         for path, item in zip(paths, files):
             info = {"requested_path": item.path, "path": str(path)}
             try:
@@ -595,9 +597,10 @@ def add_edit_tools(mcp, projects):
                     edits: Annotated[list[Edit], Field(min_length=1, max_length=24)],
                     dry_run: bool = False, project: str | None = None, worktree: str | None = None) -> dict:
         """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Rejects stale hashes, ambiguous or overlapping matches. Optional start_line disambiguates; dry_run previews the unified diff."""
-        _, _, checkout = projects.select(project, worktree)
+        project_id, _, checkout = projects.select(project, worktree)
         dest = projects.path(checkout, path)
-        return patch_at(dest, str(dest.relative_to(checkout)), expected_sha256, edits, dry_run)
+        return patch_at(dest, str(dest.relative_to(checkout)), expected_sha256, edits, dry_run,
+                        project=project_id, directory=getattr(projects, "state_dir", None))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def patch_project_files(

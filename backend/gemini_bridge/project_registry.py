@@ -52,6 +52,7 @@ def git_has_head(path):
 class Projects:
     """The owner registers trusted checkouts and task commands outside the shared root."""
     def __init__(self, config, root, bridge):
+        self.state_dir = Path(config).resolve().parent
         self._snapshot = contextvars.ContextVar("project_registry_snapshot", default=None)
         self._config = json.loads(Path(config).read_text(encoding="utf-8"))
         self.guard, self.protected = build_path_guard(root, bridge)

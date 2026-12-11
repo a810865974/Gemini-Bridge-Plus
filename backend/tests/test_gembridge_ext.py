@@ -533,6 +533,141 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIsNotNone(forced["undo_checkpoint_id"])
             self.assertEqual(target.read_text(encoding="utf-8"), "v1\n")
 
+    def test_delegate_discovers_child_repos_and_restores_git_preimages(self):
+        import asyncio
+        import base64
+        import hashlib
+        import subprocess
+        from unittest.mock import MagicMock, patch
+        from gemini_bridge.gembridge_ext import hub_bridge, gemini_chat_probe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "workspace"
+            state = root.parent / "state"
+            state.mkdir()
+            repo, second = root / "one", root / "two"
+            for folder in (repo, second):
+                folder.mkdir(parents=True)
+                subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
+            changed = repo / "中文 文件.txt"
+            deleted = repo / "gone.txt"
+            added = second / "from verify.txt"
+            unchanged = second / "keep"
+            unchanged.write_bytes(b"keep")
+            changed.write_bytes(b"staged\n")
+            subprocess.run(["git", "add", "--", changed.name], cwd=repo, check=True)
+            index = repo / ".git" / "index"
+            index_before = index.read_bytes()
+            original = b"dirty\r\nbefore\n"
+            changed.write_bytes(original)
+            deleted.write_bytes(b"remove me\n")
+            store = CheckpointStore(state / "checkpoints")
+            ctx = MagicMock(capabilities={})
+            ctx.projects.select.return_value = ("demo", {}, root)
+            tools = {}
+            ctx.mcp.tool.side_effect = lambda **kwargs: lambda f: tools.setdefault(f.__name__, f)
+            hub_bridge.register_extensions(ctx, state)
+            mgr = hub_bridge.get_multi_engine_manager(state)
+            chat = dict(chatId="chat", chatTitle="title", turnId="turn", turnPrompt="prompt")
+
+            async def edit(**kwargs):
+                changed.write_bytes(b"edited\n")
+                deleted.unlink()
+                return {"status": "completed", "assistantText": "done"}
+
+            async def verify(*args, **kwargs):
+                added.write_bytes(b"verified\n")
+                return 0, "ok"
+
+            for targets in (None, ["one/中文 文件.txt", "two/keep"]):
+                with (
+                    self.subTest(targets=targets),
+                    patch.object(mgr.codex, "run_turn", edit),
+                    patch.object(mgr, "_run_verify_cmds", verify),
+                    patch.object(gemini_chat_probe, "get_active_gemini_chat", return_value=chat) as probe,
+                ):
+                    previous = set(store.root.glob("cp_*.json"))
+                    result = asyncio.run(tools["agent_delegate"](
+                        prompt="edit", target_files=targets, verify_cmds=["verify"], wait_sec=45,
+                    ))
+                    self.assertEqual(result["status"], "completed", result)
+                    self.assertCountEqual(result["changedFiles"],
+                                          ["one/中文 文件.txt", "one/gone.txt", "two/from verify.txt"])
+                    self.assertIn("b/two/from verify.txt", result["digest"])
+                    cid = result["checkpointId"]
+                    self.assertEqual(set(store.root.glob("cp_*.json")) - previous, {store.root / f"{cid}.json"})
+                    record = store.get_checkpoint_meta(cid)
+                    self.assertEqual((record["action"], record["project"]), ("codex_delegate", "demo"))
+                    self.assertEqual({k: record[k] for k in chat}, chat)
+                    probe.assert_called_once()
+                    entries = {Path(f["path"]): f for f in record["files"]}
+                    self.assertEqual(set(entries), {changed, deleted, added})
+                    self.assertEqual(base64.b64decode(entries[changed]["content_b64"]), original)
+                    self.assertEqual(entries[changed]["sha256"], hashlib.sha256(original).hexdigest())
+                    self.assertIsNone(entries[deleted]["after_sha256"])
+                    self.assertFalse(entries[added]["existed"])
+                    diffs = store.diff_checkpoints_batch([cid])["diffs"]
+                    self.assertEqual({Path(d["path"]): d["status"] for d in diffs},
+                                     {changed: "modified", deleted: "deleted", added: "added"})
+                    self.assertIn("+edited", next(d["diff"] for d in diffs if d["status"] == "modified"))
+                    added.write_bytes(b"external")
+                    self.assertTrue(store.restore_checkpoint(cid, allowed_root=root)["conflict"])
+                    added.write_bytes(b"verified\n")
+                    self.assertTrue(store.restore_checkpoint(cid, allowed_root=root)["ok"])
+                    self.assertEqual(changed.read_bytes(), original)
+                    self.assertEqual(deleted.read_bytes(), b"remove me\n")
+                    self.assertFalse(added.exists())
+                    self.assertEqual(index.read_bytes(), index_before)
+
+    def test_git_baseline_scopes_subdirectory_and_excludes_unsafe_additions(self):
+        import subprocess
+        from gemini_bridge.gembridge_ext.multi_engine.git_baseline import capture_baselines, collect_changes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            root = repo / "nested"
+            root.mkdir()
+            store = CheckpointStore(root / "checkpoints")
+            (root / ".gitattributes").write_bytes(b"*.txt text eol=lf\n")
+            (root / ".gitignore").write_bytes(b"private.txt\n")
+            private = root / "private.txt"
+            private.write_bytes(b"pre-existing\n")
+            edited = root / "a.txt"
+            edited.write_bytes(b"before\r\n")
+            notes = []
+            baselines = capture_baselines(root, [], notes, store.root)
+            self.assertEqual(list(baselines), [root], notes)
+            (repo / "outside.txt").write_bytes(b"outside")
+            (root / ".gitignore").unlink()
+            edited.write_bytes(b"after\n")
+            store.root.mkdir()
+            (store.root / "cp_test.json").write_bytes(b"do not include")
+            info, changes = collect_changes(root, baselines, store, notes)
+            self.assertEqual(notes, [])
+            self.assertEqual(dict(changes), {edited: b"before\r\n", root / ".gitignore": b"private.txt\n"})
+            self.assertCountEqual(info["changedFiles"], ["a.txt", ".gitignore"])
+            self.assertIn("+after", info["diffSummary"])
+            self.assertNotIn("pre-existing", info["diffSummary"])
+            self.assertNotIn("outside.txt", info["diffSummary"])
+            self.assertNotIn("do not include", info["diffSummary"])
+            self.assertEqual(private.read_bytes(), b"pre-existing\n")
+
+    def test_repo_discovery_prioritizes_deep_targets_and_bounds_siblings(self):
+        import subprocess
+        from gemini_bridge.gembridge_ext.multi_engine.git_baseline import _repo_roots
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            deep = root / "package" / "deep"
+            deep.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q"], check=True, cwd=deep)
+            for name in [".hidden", *(f"r{i:02d}" for i in range(14))]:
+                (root / name / ".git").mkdir(parents=True)
+            targets = [deep / "new" / "file", deep / "other"]
+            self.assertEqual(_repo_roots(root, targets), [deep, *(root / f"r{i:02d}" for i in range(11))])
+            self.assertEqual(_repo_roots(deep, targets), [deep])
+
     def test_delegate_checkpoint_tracks_only_changed_and_created_files(self):
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 

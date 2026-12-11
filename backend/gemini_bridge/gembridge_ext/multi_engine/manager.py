@@ -12,12 +12,7 @@ from .agy_runner import (
 )
 from .codex_rpc import CodexRpcClient
 from .config import get_multi_engine_config,save_multi_engine_config
-from .git_baseline import (
-    _capture_git_baseline,
-    _capture_git_ignored_paths,
-    _compute_git_diff_since_baseline,
-    _git_created_paths,
-)
+from .git_baseline import capture_baselines, collect_changes
 from .prompt_hygiene import (_compact_raw_log,_compute_agy_usage_delta,_distill_readonly_text,_inline_anchor_slices,_normalize_token_usage,_resolve_cli_binary,_resolve_supported_effort,build_hygiene_prefix,probe_local_env)
 from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
 # ---------------------------------------------------------------------------
@@ -848,39 +843,41 @@ class MultiEngineManager:
             log_token = current_log.set(capture)
             write_lock = _get_write_lock(project_root) if not readonly else None
             acquired = False
-            baseline_tree: str | None = None
-            ignored_before: set[Path] | None = None
+            baselines = {}
             cp_id: str | None = None
+            context = {}
+            root = Path(project_root_key)
+            diff_info = {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
+            verify_summary = ""
+            res = {}
             try:
                 if write_lock is not None:
                     acquired = write_lock.acquire(blocking=False)
                     if not acquired:
                         raise RuntimeError("当前工作区已有另一个写盘引擎正在执行，已拦截并发写盘以防文件互相覆盖。请等待上一任务完成或改用只读协同。")
-                    # Capture pre-edit checkpoint for focus files & baseline git tree
-                    baseline_tree = await asyncio.to_thread(_capture_git_baseline, project_root)
-                    if cp_store is not None and target_files:
-                        proj_root_resolved = project_root.resolve()
-                        resolved_targets: list[Path] = []
-                        for f in target_files:
-                            raw_f = str(f or "").strip()
-                            if not raw_f:
-                                continue
-                            cand = (proj_root_resolved / raw_f).resolve()
-                            if not cand.is_relative_to(proj_root_resolved):
-                                raise PermissionError(
-                                    f"拒绝越界 target_files 路径 {raw_f!r}：目标文件必须位于当前项目目录内。"
-                                )
-                            resolved_targets.append(cand)
-                        if resolved_targets:
-                            cp_id = cp_store.capture(
-                                resolved_targets,
-                                action=f"{eng}_delegate",
-                                project=project_id,
+                    if cp_store is not None:
+                        context = await asyncio.to_thread(cp_store.active_context)
+                    targets = []
+                    for f in target_files or ():
+                        raw_f = str(f or "").strip()
+                        if not raw_f:
+                            continue
+                        cand = root / raw_f
+                        if not CheckpointStore._path_within_root(str(cand), root):
+                            raise PermissionError(
+                                f"拒绝越界 target_files 路径 {raw_f!r}：目标文件必须位于当前项目目录内。"
                             )
-                            if cp_id:
-                                job["checkpointId"] = cp_id
-                                if baseline_tree:
-                                    ignored_before = await asyncio.to_thread(_capture_git_ignored_paths, project_root)
+                        targets.append(cand.resolve())
+                    baselines = await asyncio.to_thread(
+                        capture_baselines, root, targets, job["notes"], cp_store.root if cp_store else None,
+                    )
+                    if cp_store is not None and targets:
+                        cp_id = await asyncio.to_thread(
+                            cp_store.capture, [p for p in targets if cp_store.can_snapshot(p, root)],
+                            action=f"{eng}_delegate", project=project_id, **context,
+                        )
+                        if cp_id:
+                            job["checkpointId"] = cp_id
 
                 _on_progress("执行中...")
                 if eng == "codex":
@@ -1009,13 +1006,7 @@ class MultiEngineManager:
                             sess_entry["lastCumulativeUsage"] = persisted_cum
                     self._save_session_entry(final_tid, sess_entry)
 
-                diff_info = {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
-                if not readonly and baseline_tree:
-                    diff_info = await asyncio.to_thread(_compute_git_diff_since_baseline, project_root, baseline_tree)
-                    job["changedFiles"] = diff_info["changedFiles"]
-
                 # Optional local verification command(s) (sequential, short-circuit on failure)
-                verify_summary = ""
                 if norm_verify_cmds and not readonly and final_status == "completed":
                     _on_progress(f"本地验证: {norm_verify_cmds[0][:60]}")
                     v_rc, v_out = await self._run_verify_cmds(project_root, norm_verify_cmds, cancel_event=cancel_ev)
@@ -1029,13 +1020,6 @@ class MultiEngineManager:
                     capture.write(res["rawLog"])
                 job["fullLogPath"] = await asyncio.to_thread(capture.finish, 1) or ""
 
-                # Build L0 concise digest
-                final_digest = self._build_l0_digest(
-                    job={**job, "status": final_status},
-                    assistant_text=str(res.get("assistantText") or ""),
-                    diff_info=diff_info,
-                    verify_summary=verify_summary,
-                )
                 job["progress"] = f"[{badge}] finalizing"
                 job["quotaAfter"] = await self._capture_post_run_quota(eng)
                 # Invalidate quota cache after a completed run so HUD picks up fresh usage lazily
@@ -1053,28 +1037,37 @@ class MultiEngineManager:
                         job["fullLogPath"] = capture.finish(1) or ""
                     if capture.failed:
                         job["notes"].append("Raw log capture failed")
-                    if cp_store is not None and cp_id:
-                        new_paths = []
-                        if baseline_tree and ignored_before is not None:
-                            try:
-                                created_paths = await asyncio.to_thread(
-                                    _git_created_paths, project_root.resolve(), baseline_tree, ignored_before
-                                )
-                                new_paths = [
-                                    p for p in created_paths
-                                    if not p.is_relative_to(cp_store.root)
-                                    and cp_store._path_within_root(str(p), project_root)
-                                ]
-                            except Exception as exc:
-                                job.setdefault("notes", []).append(f"检测新建文件失败: {exc}")
-                        cp_store.record_after_edit(
-                            cp_id, extra_new_paths=new_paths, prune_unchanged=True
+                    preimages = []
+                    if baselines:
+                        try:
+                            diff_info, preimages = await asyncio.to_thread(
+                                collect_changes, root, baselines, cp_store, job["notes"],
+                            )
+                            job["changedFiles"] = diff_info["changedFiles"]
+                        except Exception as exc:
+                            job["notes"].append(f"Git 变更检测失败: {exc}")
+                    if cp_store is not None and (cp_id or preimages):
+                        cp_id = await asyncio.to_thread(
+                            cp_store.finish_delegate, cp_id, preimages, project_root=root,
+                            project=project_id, action=f"{eng}_delegate", context=context,
+                            started_ts=job["createdTs"],
                         )
+                        job["checkpointId"] = cp_id or ""
                 except Exception as exc:
                     job.setdefault("notes", []).append(f"记录改后快照哈希失败: {exc}")
                 finally:
                     if acquired and write_lock is not None:
                         write_lock.release()
+                    if not final_digest or job["changedFiles"]:
+                        try:
+                            final_digest = self._build_l0_digest(
+                                job={**job, "status": final_status},
+                                assistant_text=str(res.get("assistantText") or ""),
+                                diff_info=diff_info, verify_summary=verify_summary,
+                            )
+                        except Exception as exc:
+                            job["notes"].append(f"构建摘要失败: {exc}")
+                            final_digest = final_digest or job["error"] or str(exc)
                     terminal = dict(job, status=final_status, digest=final_digest,
                                     finishedAt=_now_iso(), finishedTs=time.time())
                     if final_status != "failed":
