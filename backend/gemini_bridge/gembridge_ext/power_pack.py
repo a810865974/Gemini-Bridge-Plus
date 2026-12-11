@@ -34,17 +34,32 @@ SUPPORTED_DOC_EXTS = frozenset({".pdf", ".docx", ".xlsx", ".pptx"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def _safe_resolve_in_root(root: Path, rel_or_abs: str) -> Path:
+def _safe_resolve_in_root(
+    root: Path,
+    rel_or_abs: str,
+    *,
+    path_guard: Any = None,
+    blocked_roots: tuple[Path, ...] = (),
+) -> Path:
     base = Path(root).resolve()
     raw = str(rel_or_abs or "").strip()
     if not raw:
         raise ValueError("Path cannot be empty.")
     p = Path(raw)
-    target = (p if p.is_absolute() else (base / p)).resolve()
+    if any(part.casefold() == ".git" for part in p.parts):
+        raise PermissionError("Git metadata is not a project document.")
+    if callable(path_guard):
+        target = Path(path_guard(base, raw)).resolve()
+    else:
+        target = (p if p.is_absolute() else (base / p)).resolve()
     try:
-        target.relative_to(base)
+        rel_parts = target.relative_to(base).parts
     except ValueError as exc:
         raise PermissionError(f"Path escapes project root: {raw}") from exc
+    if any(part.casefold() == ".git" for part in rel_parts):
+        raise PermissionError("Path must stay in the selected checkout, outside .git.")
+    if blocked_roots and _is_blocked_path(target, blocked_roots):
+        raise PermissionError(f"Path is inside a protected directory: {raw}")
     return target
 
 
@@ -168,6 +183,8 @@ def project_inspect_impl(
     grep_queries: list[str] | None = None,
     grep_regex: bool = False,
     read_items: list[dict[str, Any]] | None = None,
+    path_guard: Any = None,
+    blocked_roots: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     base = Path(root).resolve()
     result: dict[str, Any] = {"ok": True, "root": str(base)}
@@ -177,7 +194,7 @@ def project_inspect_impl(
         for raw in list_dirs[:8]:
             rel_key = str(raw or ".").strip() or "."
             try:
-                d = _safe_resolve_in_root(base, rel_key)
+                d = _safe_resolve_in_root(base, rel_key, path_guard=path_guard, blocked_roots=blocked_roots)
                 if not d.is_dir():
                     dirs_out[rel_key] = {"error": "not_a_directory"}
                     continue
@@ -229,7 +246,7 @@ def project_inspect_impl(
             start_line = max(1, int(item.get("start_line") or 1))
             max_lines = max(1, min(300, int(item.get("max_lines") or 120)))
             try:
-                p = _safe_resolve_in_root(base, rel)
+                p = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
                 if not p.is_file():
                     reads_out.append({"path": rel, "error": "not_found"})
                     continue
@@ -287,6 +304,8 @@ def project_pipeline_impl(
     cp_store: Any = None,
     task_store: Any = None,
     project_id: str = "",
+    path_guard: Any = None,
+    blocked_roots: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     base = Path(root).resolve()
     edit_list = list(edits or [])[:16]
@@ -304,7 +323,7 @@ def project_pipeline_impl(
         replace_all = bool(ed.get("replace_all", False))
         if not old_text:
             return {"ok": False, "stage": "preflight", "error": f"Edit #{idx + 1} has empty old_text."}
-        target = _safe_resolve_in_root(base, rel)
+        target = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
         if not target.is_file():
             return {"ok": False, "stage": "preflight", "error": f"File not found: {rel}"}
         current = staged.get(target)

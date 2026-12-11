@@ -695,7 +695,11 @@ def build_hygiene_prefix(
         )
         if str(engine or "").strip().lower() == "agy":
             lines.append(
-                "- AGY Headless Read-Only Rule: External MCP tools and `run_command`/Bash/PowerShell are auto-denied in headless read-only mode. Do NOT invoke any MCP tool or shell command; use ONLY built-in `grep_search`, `find_by_name`, `list_dir`, and `view_file` (search with `grep_search` first, then read small targeted line slices rather than dumping whole files)."
+                "- AGY Headless Read-Only Rule: External MCP tools and `run_command`/Bash/PowerShell are auto-denied in headless read-only mode. Do NOT invoke any MCP tool or shell command; use ONLY built-in `grep_search`, `find_by_name`, `list_dir`, and `view_file` (search with `grep_search` first, then batch parallel targeted `view_file` slices <= 120 lines each rather than dumping whole files)."
+            )
+        elif str(engine or "").strip().lower() == "codex":
+            lines.append(
+                "- Codex Read-Only Batching Rule: Avoid issuing dozens of tiny sequential shell calls. Start with `git diff` / `git grep` to locate symbols, then batch 2-4 targeted file slices (<= 120 lines per slice) into a single shell/Python command per turn to keep tool-call count low and cache reuse high."
             )
         if has_scope:
             lines.append(
@@ -2506,6 +2510,7 @@ class MultiEngineManager:
         wait_sec: int | None = None,
         explicit_override: bool = False,
         cp_store: CheckpointStore | None = None,
+        connection_id: str = "",
     ) -> dict[str, Any]:
         eng, mdl, eff, cfg = self._resolve_params(
             engine=engine,
@@ -2525,21 +2530,34 @@ class MultiEngineManager:
                 cached_codex_models = list(self._models_cache[1].get("codexModels") or [])
             eff = _resolve_supported_effort(eff, mdl, cached_codex_models)
 
-        # AGY cross-model cache-invalidation guard: never reuse conversation_id across different models
+        # Bind session resumption strictly to (connection_id, project_root, engine) + AGY model guard
         effective_conv_id = str(conversation_id or "").strip()
+        project_root_key = str(Path(project_root).resolve())
+        norm_cid = str(connection_id or "").strip()
         prev_agy_usage: dict[str, Any] | None = None
         prompt_notes: list[str] = []
-        if eng == "agy" and effective_conv_id:
+        if effective_conv_id:
             prev_sess = self._get_session_entry(effective_conv_id)
-            if prev_sess and prev_sess.get("engine") == "agy":
-                prev_model = str(prev_sess.get("model") or "").strip()
-                if prev_model and mdl and prev_model != mdl:
+            if not isinstance(prev_sess, dict):
+                effective_conv_id = ""
+                prompt_notes.append("传入的会话 ID 无归属记录，已自动新开会话。")
+            else:
+                prev_eng = str(prev_sess.get("engine") or "").strip().lower()
+                prev_root = str(prev_sess.get("projectRoot") or "").strip()
+                prev_cid = str(prev_sess.get("connectionId") or "").strip()
+                cid_mismatch = bool((norm_cid or prev_cid) and prev_cid != norm_cid)
+                if prev_eng != eng or not prev_root or prev_root != project_root_key or cid_mismatch:
                     effective_conv_id = ""
-                    prompt_notes.append(f"模型已从 {prev_model} 切换为 {mdl}，已自动新开 AGY 会话以避免全量缓存失效重算。")
-                else:
-                    raw_prev_u = prev_sess.get("lastUsage")
-                    if isinstance(raw_prev_u, dict):
-                        prev_agy_usage = raw_prev_u
+                    prompt_notes.append("传入的会话 ID 与当前连接/项目/引擎归属不匹配，已自动新开会话。")
+                elif eng == "agy":
+                    prev_model = str(prev_sess.get("model") or "").strip()
+                    if prev_model and mdl and prev_model != mdl:
+                        effective_conv_id = ""
+                        prompt_notes.append(f"模型已从 {prev_model} 切换为 {mdl}，已自动新开 AGY 会话以避免全量缓存失效重算。")
+                    else:
+                        raw_prev_u = prev_sess.get("lastUsage")
+                        if isinstance(raw_prev_u, dict):
+                            prev_agy_usage = raw_prev_u
 
         norm_verify_cmds: list[str] = []
         if verify_cmds:
@@ -2746,6 +2764,9 @@ class MultiEngineManager:
                             "engine": eng,
                             "model": mdl,
                             "readonly": readonly,
+                            "projectId": project_id,
+                            "projectRoot": project_root_key,
+                            "connectionId": norm_cid,
                             "lastUsage": raw_norm_usage,
                             "updatedTs": time.time(),
                         },

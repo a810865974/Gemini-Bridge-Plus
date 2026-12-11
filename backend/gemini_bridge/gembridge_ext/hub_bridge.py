@@ -202,8 +202,28 @@ def register_extensions(ctx, state: Path) -> None:
         project_id, _, _ = resolver.projects.select(arguments.get("project"), None)
         return Scope(project_id, (), [], action)
 
+    def _resolve_project_target(projects_obj, root: Path, raw_path: str) -> Path:
+        path_fn = getattr(projects_obj, "path", None)
+        if callable(path_fn):
+            return path_fn(root, raw_path)
+        root_resolved = Path(root).resolve()
+        cand = (Path(raw_path) if Path(raw_path).is_absolute() else (root_resolved / raw_path)).resolve()
+        if not cand.is_relative_to(root_resolved):
+            raise PermissionError(f"拒绝越界路径 {raw_path!r}：目标文件必须位于项目目录内。")
+        return cand
+
+    def _current_connection_id() -> str:
+        try:
+            from ..permission_engine import executing_job
+            cur = executing_job.get()
+            if isinstance(cur, tuple) and len(cur) >= 3 and cur[2]:
+                return str(cur[2])
+        except Exception:
+            pass
+        return ""
+
     def resolve_power_pack(resolver, cid, action, arguments):
-        project_id, _, _ = resolver.projects.select(arguments.get("project"), None)
+        project_id, _, root = resolver.projects.select(arguments.get("project"), None)
         if action == "project_inspect":
             parts = []
             if arguments.get("list_dirs"):
@@ -217,7 +237,8 @@ def register_extensions(ctx, state: Path) -> None:
             return Scope(project_id, ("read",), [], f"project_inspect · {' + '.join(parts) or 'probe'}"[:240])
         if action == "parse_doc":
             raw_p = str(arguments.get("path") or "").strip()
-            return Scope(project_id, ("read",), [raw_p] if raw_p else [], f"parse_doc · {raw_p}"[:240])
+            targets = [str(_resolve_project_target(resolver.projects, root, raw_p))] if raw_p else []
+            return Scope(project_id, ("read",), targets, f"parse_doc · {raw_p}"[:240])
         if action == "web_audit":
             url = str(arguments.get("url") or "").strip()
             return Scope(project_id, ("read",), [url] if url else [], f"web_audit · {url}"[:240])
@@ -225,7 +246,12 @@ def register_extensions(ctx, state: Path) -> None:
         edits = arguments.get("edits") or []
         cmds = arguments.get("commands") or []
         rights = tuple(r for r, flag in (("write", bool(edits)), ("command", bool(cmds))) if flag) or ("write",)
-        targets = [str(e.get("path") or "") for e in edits[:16] if isinstance(e, dict) and e.get("path")]
+        targets = []
+        for e in edits[:16]:
+            if isinstance(e, dict) and e.get("path"):
+                raw_ep = str(e.get("path") or "").strip()
+                if raw_ep:
+                    targets.append(str(_resolve_project_target(resolver.projects, root, raw_ep)))
         summary = f"project_pipeline · edit×{len(edits)} + cmd×{len(cmds)}"
         return Scope(project_id, rights, targets, summary[:240])
 
@@ -240,16 +266,13 @@ def register_extensions(ctx, state: Path) -> None:
         if action == "agent_consult":
             return Scope(project_id, ("read",), [], f"{badge} 只读协同分析"[:240])
         if action == "agent_delegate":
-            root_resolved = root.resolve()
             tfiles: list[str] = []
             for raw_x in (arguments.get("target_files") or []):
                 sx = str(raw_x or "").strip()
                 if not sx:
                     continue
-                cand = (root_resolved / sx).resolve()
-                if not cand.is_relative_to(root_resolved):
-                    raise PermissionError(f"拒绝越界 target_files 路径 {sx!r}：目标文件必须位于项目 {project_id} 内。")
-                tfiles.append(sx)
+                cand = _resolve_project_target(resolver.projects, root, sx)
+                tfiles.append(str(cand))
             return Scope(project_id, ("write", "command"), tfiles[:16], f"{badge} 代码执行与验证"[:240])
         jid = str(arguments.get("job_id") or "").strip()
         if jid:
@@ -352,6 +375,8 @@ def register_extensions(ctx, state: Path) -> None:
             grep_queries=grep_queries,
             grep_regex=grep_regex,
             read_items=read_items,
+            path_guard=getattr(ctx.projects, "path", None),
+            blocked_roots=(state.resolve(),),
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
@@ -371,6 +396,8 @@ def register_extensions(ctx, state: Path) -> None:
             cp_store=cp_store,
             task_store=task_store,
             project_id=project_id,
+            path_guard=getattr(ctx.projects, "path", None),
+            blocked_roots=(state.resolve(),),
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
@@ -442,6 +469,7 @@ def register_extensions(ctx, state: Path) -> None:
             wait_sec=wait_sec,
             explicit_override=explicit_override,
             cp_store=None,
+            connection_id=_current_connection_id(),
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
@@ -479,6 +507,7 @@ def register_extensions(ctx, state: Path) -> None:
             wait_sec=wait_sec,
             explicit_override=explicit_override,
             cp_store=cp_store,
+            connection_id=_current_connection_id(),
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))

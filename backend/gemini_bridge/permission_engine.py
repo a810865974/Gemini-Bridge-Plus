@@ -457,18 +457,20 @@ class Permissions:
         if data.get("interrupted_by_owner"):
             return "interrupted", None
         # Log task output on explicit status reads. Never persist bearer download URLs in the activity feed.
-        state = data.get("state")
+        state = data.get("state") or data.get("status")
         if result.isError:
             status = "failed"
-        elif state in ("running", "pending", "failed", "cancelled", "timed_out", "interrupted"):
-            status = state
+        elif state in ("running", "pending", "queued", "failed", "cancelled", "timed_out", "interrupted"):
+            status = "running" if state == "queued" else state
+        elif data.get("ok") is False:
+            status = "failed"
         else:
             status = (
                 "failed"
                 if data.get("exit_code") not in (None, 0) or data.get("timed_out")
                 else "succeeded"
             )
-        log = data.get("log_tail") or data.get("stderr") or data.get("stdout")
+        log = data.get("log_tail") or data.get("stderr") or data.get("stdout") or data.get("error") or data.get("digest")
         if not log:
             log = data.get("result") if isinstance(data.get("result"), str) else None
         return status, log[-1600:] if isinstance(log, str) else None

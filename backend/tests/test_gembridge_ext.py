@@ -1547,6 +1547,53 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIsNotNone(meta)
             self.assertTrue(meta["files"][0].get("after_sha256"))
 
+    def test_batch5_session_binding_path_guard_and_describe(self):
+        from mcp import types
+        from gemini_bridge.gembridge_ext.multi_engine import build_hygiene_prefix
+        from gemini_bridge.gembridge_ext.power_pack import _safe_resolve_in_root
+        from gemini_bridge.permission_engine import Permissions
+
+        # 1. Codex readonly batching rule present
+        codex_prefix = build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="codex")
+        self.assertIn("Codex Read-Only Batching Rule", codex_prefix)
+
+        # 2. power_pack blocks .git and protected roots
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            (base / ".git").mkdir()
+            (base / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+            protected = base / "secret_state"
+            protected.mkdir()
+            (protected / "tok.json").write_text("{}", encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                _safe_resolve_in_root(base, ".git/config")
+            with self.assertRaises(PermissionError):
+                _safe_resolve_in_root(base, "secret_state/tok.json", blocked_roots=(protected,))
+
+        # 3. Permissions.describe recognizes extension ok=False / status=failed / status=running
+        r_fail_ok = types.CallToolResult(
+            content=[types.TextContent(type="text", text="{}")],
+            structuredContent={"ok": False, "error": "restore conflict"},
+        )
+        st, log = Permissions.describe(r_fail_ok)
+        self.assertEqual(st, "failed")
+        self.assertIn("restore conflict", log or "")
+
+        r_fail_st = types.CallToolResult(
+            content=[types.TextContent(type="text", text="{}")],
+            structuredContent={"status": "failed", "digest": "delegate failed"},
+        )
+        st2, log2 = Permissions.describe(r_fail_st)
+        self.assertEqual(st2, "failed")
+        self.assertIn("delegate failed", log2 or "")
+
+        r_run = types.CallToolResult(
+            content=[types.TextContent(type="text", text="{}")],
+            structuredContent={"status": "running"},
+        )
+        st3, _ = Permissions.describe(r_run)
+        self.assertEqual(st3, "running")
+
 
 if __name__ == "__main__":
     unittest.main()
