@@ -668,19 +668,16 @@ html, body.td-body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  background: var(--subtle-bg);
-  border: 1px solid var(--card-border, var(--border));
+  width: 20px;
+  height: 20px;
   color: var(--text);
-  transition: transform 0.15s ease, background 0.15s ease;
 }
 
 .td-usage-chat-caret svg {
-  width: 14px;
-  height: 14px;
+  width: 16px;
+  height: 16px;
   display: block;
+  transition: transform 0.15s ease;
 }
 
 .td-usage-chat-card[open] > summary .td-usage-chat-caret svg {
@@ -749,6 +746,11 @@ html, body.td-body {
   background: var(--card-bg);
   border: 1px solid var(--card-border, var(--border));
   padding: 2px;
+}
+
+.td-chat-avatar-codex {
+  background: #18181b;
+  padding: 4px;
 }
 
 .td-chat-avatar-img {
