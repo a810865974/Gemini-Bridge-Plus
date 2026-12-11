@@ -547,7 +547,7 @@
       return `
       <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ops-toggle="${esc(g.id)}" data-ops-default-open="${defaultOpen ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(g.id)}" data-ctx-card-title="${esc(g.title)}" data-ctx-turn-id="${esc(g.turnId || "")}" data-ctx-chat-id="${esc(g.chatId || "")}" data-ctx-act-ids="${esc(actIds)}" data-ctx-cp-ids="${esc(cpIds)}">
         <div class="tl-card-head">
-          <span class="tl-card-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
+          <span class="tl-card-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="tl-card-title" title="${esc(titleTooltip)}">${esc(g.title)}</div>
           <span class="tl-card-time">${esc(formatLocalTime(g.updatedAt))}</span>
         </div>
@@ -560,7 +560,7 @@
             <button type="button" class="btn btn-secondary btn-xs" data-ops-detail="${esc(g.id)}">${esc(t("hud.detailShort"))}</button>
           </span>
         </div>
-        ${expandedBody}
+        <div class="collapse-slot" data-collapse-body>${expandedBody}</div>
         ${collapsedPreview}
       </div>`;
     };
@@ -577,11 +577,11 @@
         return `
       <div class="ops-chat-group${chatExpanded ? " is-expanded" : ""}${b.hasActive ? " is-active" : ""}">
         <div class="ops-chat-head" data-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}" data-ctx-chat-key="${esc(b.key)}" data-ctx-chat-id="${esc(b.chatId)}" data-ctx-chat-title="${esc(fullTitle)}" data-ctx-act-ids="${esc(allActIds)}" data-ctx-cp-ids="${esc(allCpIds)}">
-          <span class="ops-chat-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
+          <span class="ops-chat-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>
           <span class="ops-chat-meta">${esc(metaText)}</span>
         </div>
-        ${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((turn, tIdx) => renderTurnCard(turn, idx === 0 && tIdx === 0)).join("")}</div>` : ""}
+        <div class="collapse-slot" data-collapse-body>${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((turn, tIdx) => renderTurnCard(turn, idx === 0 && tIdx === 0)).join("")}</div>` : ""}</div>
       </div>`;
       })
       .join("");
@@ -909,13 +909,13 @@
           return `
         <div class="tree-dir">
           <div class="tree-dir-head" data-toggle-dir="${esc(n.relPath)}">
-            <span class="tree-caret">${collapsed ? "▸" : "▾"}</span>
+            <span class="tree-caret${collapsed ? "" : " is-expanded"}" data-collapse-caret aria-hidden="true">&#9656;</span>
             <input type="checkbox" data-dir-chk="${esc(n.relPath)}" ${allSel ? "checked" : ""} />
             <span>${esc(n.name)}</span>
           </div>
-          <div class="tree-children${collapsed ? " collapsed" : ""}">
+          <div class="collapse-slot" data-collapse-body><div class="tree-children${collapsed ? " collapsed" : ""}">
             ${renderTreeNodes(n.children)}
-          </div>
+          </div></div>
         </div>`;
         }
         const checked = state.selectedPaths.has(n.relPath);
@@ -1088,7 +1088,7 @@
       return `
       <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-tl-toggle="${esc(card.id)}" data-tl-default-open="${defaultOpen ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(card.id)}" data-ctx-card-title="${esc(card.title || "")}" data-ctx-turn-id="${esc(card.turnId || "")}" data-ctx-chat-id="${esc(card.chatId || "")}" data-ctx-cp-ids="${esc(cpIds)}">
         <div class="tl-card-head">
-          <span class="tl-card-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
+          <span class="tl-card-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="tl-card-title" title="${esc(titleTooltip)}">${esc(card.title || "")}</div>
           <span class="tl-card-time">${esc(formatLocalTime(card.updatedAt || card.createdAt || ""))}</span>
         </div>
@@ -1101,7 +1101,7 @@
             <button type="button" class="btn btn-secondary btn-xs" data-tl-detail="${esc(card.id)}">${esc(t("hud.detailShort"))}</button>
           </span>
         </div>
-        ${expandedBody}
+        <div class="collapse-slot" data-collapse-body>${expandedBody}</div>
         ${!expanded && fileSummary ? `<div class="tl-card-files" title="${esc(files.join("\n"))}">${esc(fileSummary)}</div>` : ""}
       </div>`;
     };
@@ -1120,11 +1120,11 @@
         return `
       <div class="ops-chat-group${chatExpanded ? " is-expanded" : ""}${b.hasActive ? " is-active" : ""}">
         <div class="ops-chat-head" data-tl-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}" data-ctx-chat-key="${esc(b.key)}" data-ctx-chat-id="${esc(b.chatId)}" data-ctx-chat-title="${esc(fullTitle)}" data-ctx-cp-ids="${esc(allCpIds)}">
-          <span class="ops-chat-chevron" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
+          <span class="ops-chat-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>
           <span class="ops-chat-meta">${esc(metaParts.join(" · "))}</span>
         </div>
-        ${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((card, cIdx) => renderTlCard(card, idx === 0 && cIdx === 0)).join("")}</div>` : ""}
+        <div class="collapse-slot" data-collapse-body>${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((card, cIdx) => renderTlCard(card, idx === 0 && cIdx === 0)).join("")}</div>` : ""}</div>
       </div>`;
       })
       .join("");
@@ -1664,6 +1664,11 @@
       }
     });
 
+    const redrawDisclosure = (attribute, key, ownerSelector, render, expanded) => {
+      const findOwner = () => document.querySelector(`[${attribute}="${CSS.escape(key)}"]`)?.closest(ownerSelector);
+      window.collapseAnim.redraw(findOwner, render, expanded);
+    };
+
     document.body.addEventListener("click", async (e) => {
       if (!e.target.closest("#hud-ctx-menu")) hideCtxMenu();
       const openArchBtn = e.target.closest("[data-open-archive]");
@@ -1677,7 +1682,8 @@
         const p = dirHead.dataset.toggleDir;
         if (state.expandedDirs.has(p)) state.expandedDirs.delete(p);
         else state.expandedDirs.add(p);
-        renderTree();
+        if (state.filter) renderTree();
+        else redrawDisclosure("data-toggle-dir", p, ".tree-dir", renderTree, state.expandedDirs.has(p));
         return;
       }
 
@@ -1685,7 +1691,7 @@
       if (tlChatToggle) {
         const key = tlChatToggle.dataset.tlChatToggle;
         state.timelineChatExpansion.set(key, !tlChatToggle.parentElement.classList.contains("is-expanded"));
-        renderTimeline();
+        redrawDisclosure("data-tl-chat-toggle", key, ".ops-chat-group", renderTimeline, state.timelineChatExpansion.get(key));
         return;
       }
 
@@ -1693,7 +1699,7 @@
       if (chatToggle) {
         const key = chatToggle.dataset.chatToggle;
         state.opsChatExpansion.set(key, !chatToggle.parentElement.classList.contains("is-expanded"));
-        renderOpsGroups();
+        redrawDisclosure("data-chat-toggle", key, ".ops-chat-group", renderOpsGroups, state.opsChatExpansion.get(key));
         return;
       }
 
@@ -1708,7 +1714,7 @@
       if (opsCardEl && !e.target.closest("button")) {
         const gid = opsCardEl.dataset.opsToggle;
         state.opsCardExpansion.set(gid, !opsCardEl.classList.contains("is-expanded"));
-        renderOpsGroups();
+        redrawDisclosure("data-ops-toggle", gid, ".tl-card", renderOpsGroups, state.opsCardExpansion.get(gid));
         return;
       }
 
@@ -1776,7 +1782,7 @@
       if (cardEl && !e.target.closest("button")) {
         const cid = cardEl.dataset.tlToggle;
         state.timelineCardExpansion.set(cid, !cardEl.classList.contains("is-expanded"));
-        renderTimeline();
+        redrawDisclosure("data-tl-toggle", cid, ".tl-card", renderTimeline, state.timelineCardExpansion.get(cid));
       }
     });
   }

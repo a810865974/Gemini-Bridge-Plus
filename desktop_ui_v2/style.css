@@ -669,11 +669,12 @@ html, body {
   width: 10px;
   height: 10px;
   display: block;
-  transition: transform 0.16s ease;
 }
+.collapse-slot { display: flow-root; }
+.collapse-slot:empty { display: none; }
 .is-expanded > .gb-chevron-svg,
 .is-expanded .gb-chevron-svg,
-details[open] > summary .gb-chevron-svg {
+details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   transform: rotate(90deg);
 }
 .manual-add-summary {

@@ -652,13 +652,14 @@ html, body.td-body {
 
 .td-usage-chat-card {
   margin-bottom: 12px;
+  padding: 10px 12px;
 }
 
 .td-usage-chat-card > summary {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   cursor: pointer;
   list-style: none;
 }
@@ -668,19 +669,18 @@ html, body.td-body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 12px;
+  height: 12px;
   color: var(--text);
 }
 
 .td-usage-chat-caret svg {
-  width: 16px;
-  height: 16px;
+  width: 12px;
+  height: 12px;
   display: block;
-  transition: transform 0.15s ease;
 }
 
-.td-usage-chat-card[open] > summary .td-usage-chat-caret svg {
+.td-usage-chat-card[open]:not([data-collapse-closing]) > summary .td-usage-chat-caret svg {
   transform: rotate(90deg);
 }
 
@@ -690,7 +690,7 @@ html, body.td-body {
 
 .td-usage-chat-heading {
   display: grid;
-  gap: 6px;
+  gap: 3px;
   min-width: 0;
   flex: 1;
 }
@@ -699,7 +699,7 @@ html, body.td-body {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   font-size: 13px;
   font-weight: 600;
 }

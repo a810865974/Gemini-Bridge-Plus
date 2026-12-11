@@ -504,7 +504,6 @@
   color: var(--text-2);
   flex-shrink: 0;
   margin-top: 0;
-  transition: transform 0.15s ease, color 0.15s ease;
   user-select: none;
 }
 
@@ -663,7 +662,6 @@
   justify-content: center;
   color: var(--muted);
   flex-shrink: 0;
-  transition: transform 0.14s ease, color 0.14s ease;
 }
 
 .ops-chat-chevron svg {
@@ -904,6 +902,10 @@
   text-align: center;
   color: var(--muted);
   font-size: 10px;
+}
+
+.tree-caret.is-expanded {
+  transform: rotate(90deg);
 }
 
 .tree-children {

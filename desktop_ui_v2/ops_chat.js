@@ -161,8 +161,9 @@
     const title = hasUsage || !turns.length
       ? (en ? "Engine Token & Remaining Quota" : "双引擎 Token 消耗与剩余余量")
       : (en ? "Dual-engine collaboration" : "双引擎协同对话");
+    const caret = turns.length ? `<span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 12 12" data-collapse-caret><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>` : "";
     const heading = `<span class="td-usage-chat-heading">
-      <span class="td-usage-chat-title">${title}
+      <span class="td-usage-chat-title">${caret}${title}
         ${usage?.totalTokens ? `<span class="pill ok">${esc(fmtTok(usage.totalTokens))} tok</span>` : ""}
       </span>
       ${rows}
@@ -170,7 +171,7 @@
       ${!hasUsage ? `<span class="td-ops-meta">${en ? "No usage data yet" : "暂无用量数据"}</span>` : ""}
     </span>`;
     const chatHtml = turns.length ? `<details class="td-section-card td-usage-chat-card" open>
-      <summary><span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M5 3.2 L12.2 8 L5 12.8 Z" fill="currentColor"/></svg></span>${heading}<span class="pill td-usage-chat-toggle">${en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`}</span></summary>
+      <summary>${heading}<span class="pill td-usage-chat-toggle">${en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`}</span></summary>
       <div class="td-chat-scroll" tabindex="0">${turns.map(renderTurn).join("")}</div>
     </details>` : usage ? `<div class="td-section-card td-usage-chat-card">${heading}</div>` : "";
     return { ordinarySteps, chatHtml };
@@ -188,7 +189,7 @@
     const scroll = card.querySelector(".td-chat-scroll");
     scroll.dataset.savedScrollTop = scrollTop;
     if (previous) {
-      card.open = previous.open;
+      card.open = window.collapseAnim.isOpen(previous);
       if (card.open) scroll.scrollTop = scrollTop;
     }
     scroll.addEventListener("scroll", () => {

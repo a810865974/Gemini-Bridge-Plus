@@ -549,7 +549,7 @@ const ME_EFFORT_LABELS = {
   ultra: "ultra（终极）",
 };
 
-const GB_CHEVRON_SVG = `<svg class="gb-chevron-svg" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>`;
+const GB_CHEVRON_SVG = `<svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>`;
 
 let _meEnvText = "检测本机 CLI 中...";
 let _meFlashTimer = null;
@@ -1294,7 +1294,7 @@ function renderBuiltinPlugins() {
           </label>
         </div>
       </div>
-      ${
+      <div class="collapse-slot" data-collapse-body>${
         exp
           ? `<div class="me-drawer" id="me-drawer">
               <div class="me-drawer-head">
@@ -1347,7 +1347,7 @@ function renderBuiltinPlugins() {
               <div class="me-test-result hidden" id="me-test-result"></div>
             </div>`
           : ""
-      }
+      }</div>
     </div>`;
       }
       return `
@@ -1451,11 +1451,11 @@ function renderHub() {
                           : ""
                       }
                     </div>
-                    ${
+                    <div class="collapse-slot" data-collapse-body>${
                       detailOpen && hasFull
                         ? `<div class="hub-tool-detail-box">${esc(tool.description)}</div>`
                         : ""
-                    }
+                    }</div>
                   </div>`;
                       })
                       .join("")
@@ -1482,7 +1482,7 @@ function renderHub() {
             <button type="button" class="btn btn-danger-soft btn-xs" data-hub-remove="${esc(s.name)}">${esc(t("plugins.deleteBtn"))}</button>
           </div>
         </div>
-        ${toolsHtml}
+        <div class="collapse-slot" data-collapse-body>${toolsHtml}</div>
       </div>`;
       })
       .join("");
@@ -1640,11 +1640,11 @@ function bindEvents() {
     toast(res.ok ? "已复制 MCP 地址到剪贴板" : "复制失败", !res.ok);
   });
 
-  const setDiagExpanded = (expanded) => {
+  const setDiagExpanded = (expanded, animate = false) => {
     const grid = document.getElementById("diag-grid");
     const toggle = document.getElementById("btn-diag-toggle");
     if (!grid || !toggle) return;
-    grid.classList.toggle("hidden", !expanded);
+    window.collapseAnim.show(grid, expanded, "hidden", animate);
     toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
     toggle.textContent = expanded ? t("diag.collapse") : t("diag.details");
   };
@@ -1736,14 +1736,11 @@ function bindEvents() {
 
   document.getElementById("btn-test-conn").addEventListener("click", runDiagnostics);
   document.getElementById("btn-diag-rerun").addEventListener("click", runDiagnostics);
-  document.getElementById("btn-diag-toggle").addEventListener("click", () => {
-    const grid = document.getElementById("diag-grid");
-    setDiagExpanded(grid.classList.contains("hidden"));
-  });
-  document.getElementById("diag-summary").addEventListener("click", () => {
-    const grid = document.getElementById("diag-grid");
-    setDiagExpanded(grid.classList.contains("hidden"));
-  });
+  const toggleDiagnostics = () => {
+    setDiagExpanded(document.getElementById("btn-diag-toggle").getAttribute("aria-expanded") !== "true", true);
+  };
+  document.getElementById("btn-diag-toggle").addEventListener("click", toggleDiagnostics);
+  document.getElementById("diag-summary").addEventListener("click", toggleDiagnostics);
   document.getElementById("btn-diag-close").addEventListener("click", () => {
     document.getElementById("diag-card").classList.add("hidden");
     setDiagExpanded(false);
@@ -2075,7 +2072,7 @@ function bindEvents() {
     if (meExpandTarget) {
       e.preventDefault();
       state.meExpanded = !state.meExpanded;
-      renderBuiltinPlugins();
+      window.collapseAnim.redraw(() => document.getElementById("multi-engine-card"), renderBuiltinPlugins, state.meExpanded);
       if (state.meExpanded) {
         if (!state.meModelsLoaded) {
           loadMultiEngineModels(false);
@@ -2187,7 +2184,7 @@ function bindEvents() {
       } else {
         state.expandedToolDetails.add(key);
       }
-      renderHub();
+      window.collapseAnim.redraw(() => document.querySelector(`[data-hub-tool-detail="${CSS.escape(key)}"]`)?.closest(".hub-tool-row"), renderHub, state.expandedToolDetails.has(key));
       return;
     }
 
@@ -2199,7 +2196,7 @@ function bindEvents() {
       } else {
         state.expandedHubServers.add(targetName);
       }
-      renderHub();
+      window.collapseAnim.redraw(() => document.querySelector(`[data-hub-tools-toggle="${CSS.escape(targetName)}"]`)?.closest(".hub-server-card"), renderHub, state.expandedHubServers.has(targetName));
       return;
     }
 
@@ -2212,10 +2209,16 @@ function bindEvents() {
       state.hub = res.data.status;
       const probe = res.data.probe || {};
       const cnt = probe.tool_count ?? (probe.tools || []).length ?? 0;
-      if (probe.ok !== false && cnt > 0) {
+      if (probe.ok !== false && cnt > 0 && !state.expandedHubServers.has(targetName)) {
         state.expandedHubServers.add(targetName);
+        window.collapseAnim.redraw(
+          () => document.querySelector(`[data-hub-tools-toggle="${CSS.escape(targetName)}"]`)?.closest(".hub-server-card"),
+          renderHub,
+          true,
+        );
+      } else {
+        renderHub();
       }
-      renderHub();
       if (probe.ok === false) {
         toast(`探测失败（${targetName}）：${probe.error || "请检查启动命令与本机环境"}`, true);
       } else {
