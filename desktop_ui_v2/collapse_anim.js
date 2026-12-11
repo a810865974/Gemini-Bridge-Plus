@@ -2,15 +2,15 @@
 (() => {
   "use strict";
 
-  const timing = { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" };
+  const timing = { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" };
   const running = new WeakMap();
   const detailTargets = new WeakMap();
   const canAnimate = (element) => element?.animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  function measure(element) {
+  function measure(element, marginTop = "0px") {
     const style = element && getComputedStyle(element);
     return {
       height: (element?.getBoundingClientRect().height || 0) + "px",
-      opacity: style?.opacity || "0",
+      marginTop,
       paddingTop: style?.paddingTop || "0px",
       paddingBottom: style?.paddingBottom || "0px",
       borderTopWidth: style?.borderTopWidth || "0px",
@@ -20,6 +20,15 @@
     };
   }
 
+  function parentRowGap(element) {
+    const parent = element?.parentElement;
+    if (!parent) return 0;
+    const style = getComputedStyle(parent);
+    if (!/(flex|grid)/.test(style.display)) return 0;
+    const gap = parseFloat(style.rowGap || style.gap || "0");
+    return Number.isFinite(gap) && gap > 0 ? gap : 0;
+  }
+
   function animate(element, from, to, done) {
     running.get(element)?.cancel();
     const animation = element.animate([from, to], timing);
@@ -27,6 +36,7 @@
     animation.onfinish = () => {
       running.delete(element);
       done?.();
+      animation.cancel();
     };
   }
 
@@ -35,7 +45,10 @@
     running.get(caret)?.cancel();
     const to = getComputedStyle(caret).transform;
     if (from !== to) {
-      const animation = caret.animate([{ transform: from }, { transform: to }], timing);
+      const animation = caret.animate([{ transform: from }, { transform: to }], {
+        duration: timing.duration,
+        easing: timing.easing,
+      });
       running.set(caret, animation);
       animation.onfinish = () => running.delete(caret);
     }
@@ -58,13 +71,17 @@
     const next = find();
     if (!next || next === old) return;
     rotate(findCaret(), angle);
+    const gap = parentRowGap(next);
+    const closedMargin = gap > 0 ? `-${gap}px` : "0px";
     if (expanded) {
-      animate(next, from, measure(next));
+      const startFrame = parseFloat(from.height) === 0 ? measure(null, closedMargin) : from;
+      animate(next, startFrame, measure(next));
     } else if (parseFloat(from.height) > 0) {
       const finalChildren = [...next.childNodes];
+      const willEmpty = finalChildren.length === 0;
       next.replaceChildren(...old.childNodes);
       next.inert = true;
-      animate(next, from, measure(null), () => {
+      animate(next, from, measure(null, willEmpty ? closedMargin : "0px"), () => {
         next.replaceChildren(...finalChildren);
         next.inert = false;
       });

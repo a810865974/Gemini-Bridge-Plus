@@ -195,6 +195,17 @@
     scroll.addEventListener("scroll", () => {
       if (card.open) scroll.dataset.savedScrollTop = scroll.scrollTop;
     });
+    scroll.addEventListener("wheel", (event) => {
+      if (event.ctrlKey || !event.deltaY) return;
+      const canScrollDown = scroll.scrollTop + scroll.clientHeight < scroll.scrollHeight - 1.5;
+      const canScrollUp = scroll.scrollTop > 1;
+      if ((event.deltaY > 0 && canScrollDown) || (event.deltaY < 0 && canScrollUp)) return;
+      const outer = scroll.closest(".td-main") || document.scrollingElement;
+      if (!outer || outer === scroll || outer.scrollHeight <= outer.clientHeight + 1) return;
+      const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? outer.clientHeight : 1;
+      event.preventDefault();
+      outer.scrollTop += event.deltaY * unit;
+    }, { passive: false });
     card.addEventListener("toggle", () => {
       if (card.open) scroll.scrollTop = Number(scroll.dataset.savedScrollTop);
     });
