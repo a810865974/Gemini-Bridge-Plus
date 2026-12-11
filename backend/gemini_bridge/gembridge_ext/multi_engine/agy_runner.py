@@ -178,6 +178,8 @@ async def run_agy_headless(
 
     proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
     raw_lines: list[str] = []
+    from ..raw_log import current_log
+    capture = current_log.get()
     text_chunks: list[str] = []
     denied_actions: list[str] = []
     tool_errors: list[str] = []
@@ -210,10 +212,13 @@ async def run_agy_headless(
             line_b = await proc.stdout.readline()
             if not line_b:
                 break
+            if capture is not None:
+                capture.write(line_b)
             line = line_b.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
-            raw_lines.append(line)
+            if capture is None:
+                raw_lines.append(line)
             if not line.startswith("{"):
                 text_chunks.append(line)
                 continue
@@ -288,7 +293,18 @@ async def run_agy_headless(
                 on_progress(f"AGY 调用: {tname[:80]}")
 
     read_task = asyncio.create_task(_read_stdout())
-    stderr_task = asyncio.create_task(proc.stderr.read() if proc.stderr is not None else asyncio.sleep(0, result=b""))
+    async def drain_stderr():
+        if proc.stderr is None:
+            return b""
+        if capture is None:
+            return await proc.stderr.read()
+        preview = bytearray()
+        while block := await proc.stderr.read(8192):
+            capture.write(block, True)
+            preview.extend(block[:max(0, 8192 - len(preview))])
+        return preview
+
+    stderr_task = asyncio.create_task(drain_stderr())
     wait_list: list[asyncio.Task[Any]] = [read_task]
     if cancel_event is not None:
         wait_list.append(asyncio.create_task(cancel_event.wait()))
@@ -346,7 +362,7 @@ async def run_agy_headless(
         "status": status,
         "assistantText": assistant_text,
         "error": err_msg,
-        "rawLog": "\n".join(raw_lines) + (f"\n[stderr]\n{stderr_text}" if stderr_text else ""),
+        "rawLog": "" if capture is not None else "\n".join(raw_lines) + (f"\n[stderr]\n{stderr_text}" if stderr_text else ""),
         "tokenUsage": token_usage,
     }
 

@@ -4,6 +4,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+from .gembridge_ext.raw_log import RawLog
 import shutil
 import signal
 import subprocess
@@ -68,6 +69,7 @@ class Job:
     stop_reason: str | None = None
     windows_job: object | None = None
     command: str = ""
+    log: RawLog = field(default_factory=RawLog)
 
     def result(self, tail_bytes=8000, *, compact=False):
         state = "running"
@@ -93,16 +95,14 @@ class Job:
                 compacted = compact_command_output(full_out, full_err, exit_code=self.proc.returncode or 0)
                 if auto_compact:
                     compacted["auto_compacted"] = True
-            if total_bytes >= 4000:
-                from .gembridge_ext.compact import spill_long_output
-
-                spilled = spill_long_output(
-                    self.stdout.decode("utf-8", "replace"),
-                    self.stderr.decode("utf-8", "replace"),
-                )
-                if spilled:
-                    full_log_path = spilled["log_path"]
-                    full_log_lines = spilled["total_lines"]
+            if not self.log.closed:
+                if not self.log.size:
+                    self.log.write(self.stdout)
+                    self.log.write(self.stderr, True)
+                self.log.finish()
+            if self.log.path:
+                full_log_path = self.log.path
+                full_log_lines = self.log.lines
         return CommandResult(
             job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
             exit_code=self.proc.returncode if self.done.is_set() else None,
@@ -189,6 +189,7 @@ class CommandJobs:
     async def watch(self, job):
         async def capture(stream, buffer):
             while chunk := await stream.read(8192):
+                job.log.write(chunk, buffer is job.stderr)
                 buffer.extend(chunk)
                 del buffer[:-LOG_LIMIT]
 
@@ -222,10 +223,12 @@ class CommandJobs:
                 raise
             job.stop_reason = "failed"
             job.stderr.extend(str(exc).encode("utf-8", "replace"))
+            job.log.write(str(exc), True)
         finally:
             if job.windows_job is not None:
                 job.windows_job.close()
             job.finished = time.monotonic()
+            await asyncio.to_thread(job.log.finish)
             job.done.set()
             finished = [key for key, value in self.jobs.items() if value.done.is_set()]
             for key in finished[:-MAX_HISTORY]:

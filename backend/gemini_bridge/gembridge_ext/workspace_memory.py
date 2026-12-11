@@ -102,6 +102,22 @@ def _parse_sections(raw: str) -> dict[str, str]:
     return data
 
 
+def compact_memory(result):
+    """Keep Markdown verbatim. Slice indices are half-open Unicode code points."""
+    raw = result.get("markdown")
+    if not raw or result.get("sections") != _parse_sections(raw):
+        return result
+    spans = {}
+    for key, body in result["sections"].items():
+        heading = f"## {key}\n"
+        start = raw.find(heading)
+        offset = raw.find(body, start + len(heading))
+        if start < 0 or offset < 0:
+            return result
+        spans[key] = [offset, offset + len(body)]
+    return {**{k: v for k, v in result.items() if k != "sections"}, "sectionSlices": spans}
+
+
 def _render_markdown(workspace_root: Path | str, sections: dict[str, str]) -> str:
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     lines = [

@@ -143,10 +143,10 @@ def mark_hud_deleted(directory: Path, *, scope: str, key: str, extra_card_keys: 
             data["chatAliases"].pop(k, None)
         else:
             all_keys = [k, *(str(x).strip() for x in (extra_card_keys or []) if str(x).strip())]
-            for ck in all_keys:
-                if ck not in data["deletedCards"]:
-                    data["deletedCards"].append(ck)
-                data["archivedCards"] = [x for x in data["archivedCards"] if x != ck]
+            removed = set(all_keys)
+            data["deletedCards"] = list(dict.fromkeys([*data["deletedCards"], *all_keys]))
+            data["archivedCards"] = [x for x in data["archivedCards"] if x not in removed]
+            for ck in removed:
                 data["cardAliases"].pop(ck, None)
         _save_hud_org_locked(directory, data)
         return {"ok": True, "scope": sc, "key": k}

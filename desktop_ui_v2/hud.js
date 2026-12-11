@@ -596,7 +596,7 @@
     const refreshAllBtn = document.getElementById("btn-hud-refresh");
     if (refreshAllBtn) {
       refreshAllBtn.addEventListener("click", async () => {
-        await Promise.all([loadTimeline(), loadTree(), pollLoop(), loadDualQuota(true)]);
+        await Promise.all([loadTree(), pollLoop(), loadDualQuota(true)]);
         toast(t("hud.tlRefreshed", { count: state.timeline.length }));
       });
     }
@@ -1004,12 +1004,33 @@
     return true;
   }
 
-  let _pollInFlight = false;
+  let _pollInFlight = null;
+  let _pollPending = false;
 
-  async function pollLoop() {
-    if (_pollInFlight) return;
-    _pollInFlight = true;
+  function pollLoop() {
+    _pollPending = true;
+    if (!_pollInFlight) {
+      _pollInFlight = drainPolls();
+    }
+    return _pollInFlight;
+  }
+
+  async function drainPolls() {
     try {
+      while (_pollPending) {
+        _pollPending = false;
+        try {
+          await refreshSections();
+        } catch (error) {
+          if (!_pollPending) throw error;
+        }
+      }
+    } finally {
+      _pollInFlight = null;
+    }
+  }
+
+  async function refreshSections() {
       const options = { lang: state.lang };
       const batch = await dispatch("hud.batch", options);
       let sections = batch?.ok ? batch.data : null;
@@ -1039,9 +1060,6 @@
       renderTimeline();
       if (approvals) renderApprovals(approvals.items || []);
       else if (dashboard) renderApprovals(dashboard.approvals || []);
-    } finally {
-      _pollInFlight = false;
-    }
     loadDualQuota(false).catch(() => {});
     syncDockStatus().catch(() => {});
   }

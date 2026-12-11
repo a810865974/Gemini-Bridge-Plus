@@ -58,8 +58,13 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
   }
 
   const hudListSignatures = new WeakMap();
+  const lastMarkup = new WeakMap();
 
   function replaceHudList(list, html, signature) {
+    if (lastMarkup.get(list) === html) {
+      hudListSignatures.set(list, signature);
+      return;
+    }
     const focused = document.activeElement;
     const action = focused && list.contains(focused) && focused !== list
       ? Array.from(focused.attributes).find((attr) => attr.name.startsWith("data-"))
@@ -67,6 +72,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     const scrollTop = list.scrollTop;
     const scrollLeft = list.scrollLeft;
     list.innerHTML = html;
+    lastMarkup.set(list, html);
     hudListSignatures.set(list, signature);
     if (action) {
       const replacement = Array.from(list.querySelectorAll(`[${action.name}]`))

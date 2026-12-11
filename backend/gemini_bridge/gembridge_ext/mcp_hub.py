@@ -312,6 +312,15 @@ class _HubJob:
     task: asyncio.Task[dict[str, Any]] | None = None
 
 
+def same_json(text, value):
+    try:
+        # Python equality alone conflates JSON booleans, integers and floats.
+        return json.dumps(json.loads(text), sort_keys=True, allow_nan=False) == json.dumps(
+            value, sort_keys=True, allow_nan=False)
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
 def _extract_mcp_result_text(result: dict[str, Any] | None) -> str:
     if not isinstance(result, dict):
         return ""
@@ -2857,10 +2866,10 @@ class McpHub:
             for j in finished[:excess]:
                 self._hub_jobs.pop(j.job_id, None)
 
-    def _serialize_hub_job(self, job: _HubJob) -> dict[str, Any]:
+    def _serialize_hub_job(self, job: _HubJob, *, metadata_only=False) -> dict[str, Any]:
         now = time.time()
         elapsed = round((job.finished_at or now) - job.started_at, 2)
-        stdout_text = _extract_mcp_result_text(job.result) if job.result is not None else ""
+        stdout_text = _extract_mcp_result_text(job.result) if not metadata_only and job.result is not None else ""
         is_err = bool(job.result.get("isError", False)) if isinstance(job.result, dict) else (job.status in ("failed", "cancelled"))
         exit_code: int | None = None
         if job.status != "running":
@@ -2885,6 +2894,8 @@ class McpHub:
             "truncated": False,
             "error": job.error or None,
         }
+        if metadata_only:
+            return payload
         # Avoid 2x payload duplication: text lives once in `stdout`; only attach non-text media
         # blocks or genuinely distinct structuredContent when present.
         if isinstance(job.result, dict):
@@ -2910,7 +2921,7 @@ class McpHub:
                         is_dup = True
                     else:
                         try:
-                            if json.loads(stdout_norm) == sc:
+                            if same_json(stdout_norm, sc):
                                 is_dup = True
                         except Exception:
                             pass
@@ -2923,7 +2934,7 @@ class McpHub:
         items = sorted(self._hub_jobs.values(), key=lambda j: j.created_at, reverse=True)[: max(1, min(100, int(limit)))]
         out: list[dict[str, Any]] = []
         for j in items:
-            s = self._serialize_hub_job(j)
+            s = self._serialize_hub_job(j, metadata_only=True)
             out.append(
                 {
                     "job_id": s["job_id"],

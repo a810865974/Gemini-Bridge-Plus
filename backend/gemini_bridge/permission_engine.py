@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from mcp import types
+from .gembridge_ext.model_result import COMPACT_TOOLS, compact_response
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 
@@ -85,6 +86,8 @@ class ProtectedMCP(FastMCP):
         }
         for tool in tools:
             slim_input = _strip_schema_titles(tool.inputSchema)
+            if tool.name in COMPACT_TOOLS:
+                slim_input.setdefault("properties", {})["compact_result"] = {"type": "boolean"}
             tool.inputSchema = {**slim_input, "properties": {
                 **slim_input.get("properties", {}),
                 "session_id": {"type": "string", "description": "本聊天的会话编号（当用户消息中包含「会话编号：...」时原样填入）。"},
@@ -118,7 +121,12 @@ class ProtectedMCP(FastMCP):
             return await cancellation.track(
                 subject, request_id, lambda: self.permissions.call(subject, name, arguments)
             )
-        return await self.permissions.call(subject, name, arguments)
+        compact = False
+        if name in COMPACT_TOOLS and "compact_result" in (arguments or {}):
+            arguments = dict(arguments)
+            compact = arguments.pop("compact_result") is True
+        result = await self.permissions.call(subject, name, arguments)
+        return compact_response(name, result) if compact else result
 
 
 class Permissions:
@@ -262,11 +270,11 @@ class Permissions:
             data = dict(raw if result.structuredContent is None else result.structuredContent)
             data.update(extra)
             result.structuredContent = data
-            result.content = [types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
+            result.content = [types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False, separators=(",", ":")))]
         else:
             if result.structuredContent is not None:
                 result.structuredContent.update(extra)
-            result.content.append(types.TextContent(type="text", text=json.dumps(extra, ensure_ascii=False)))
+            result.content.append(types.TextContent(type="text", text=json.dumps(extra, ensure_ascii=False, separators=(",", ":"))))
         return result
 
     @staticmethod
@@ -524,6 +532,8 @@ class Permissions:
 
     @staticmethod
     def _call_summary(name, args, scope):
+        if name in ("agent_job_status", "agent_job_cancel"):
+            return str((args or {}).get("job_id") or "").strip()[:96] or None
         if name == "run_command":
             cmd = str((args or {}).get("command") or "").strip().splitlines()
             if cmd:
@@ -611,6 +621,7 @@ class Permissions:
             call_id = self.store.start_tool_call(
                 db, self.instance, scope.project, name, summary=call_summary,
                 chat_path=session["path"] if session else None,
+                connection_id=cid, job_id=args.get("job_id") if name in ("agent_job_status", "agent_job_cancel") else None,
             )
         return tool, session, call_id, None
 
@@ -620,6 +631,10 @@ class Permissions:
         summary = failure if failure is not None else self._activity_summary(name, args, scope, lang=lang)
         with self.store.tx() as db:
             call = self.store.tool_call(db, self.instance, call_id) if call_id else None
+            if call is not None and name in ("agent_consult", "agent_delegate"):
+                data = getattr(result, "structuredContent", None) or {}
+                if isinstance(data, dict) and data.get("jobId"):
+                    call = {**dict(call), "job_id": data["jobId"]}
             # Background receipts acknowledge launch. The terminal event carries the call ID.
             context = {"call": call, "call_id": call_id if not background else None}
             if approval_id is None:

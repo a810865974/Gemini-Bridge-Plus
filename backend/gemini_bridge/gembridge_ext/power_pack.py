@@ -103,22 +103,26 @@ def _grep_with_rg(base: Path, query: str, *, regex: bool, max_matches: int) -> l
     cmd = [rg, "--json", "--max-count", "8", "--max-filesize", "2M", "-n"]
     if not regex:
         cmd.append("-F")
-    cmd.extend(["-i", query, str(base)])
+    cmd.extend(["-i", "--", query, str(base)])
+    from concurrent.futures import ThreadPoolExecutor
     try:
         extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            **extra,
-        )
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              encoding="utf-8", errors="replace", **extra) as proc, \
+                ThreadPoolExecutor(max_workers=1) as reader:
+            result = reader.submit(_rg_matches, proc.stdout, base, max_matches)
+            try:
+                return result.result(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
     except Exception:
         return None
+
+
+def _rg_matches(stream, base, max_matches):
     matches: list[dict[str, Any]] = []
-    for line in proc.stdout.splitlines():
+    for line in stream:
         if len(matches) >= max_matches:
             break
         try:
@@ -173,6 +177,21 @@ def _grep_python(base: Path, query: str, *, regex: bool, max_matches: int) -> li
                 if len(matches) >= max_matches or file_hits >= 8:
                     break
     return matches
+
+
+def _numbered_slice(path, start, count):
+    # TextIO translates CRLF/CR. Preserve splitlines() semantics for Unicode separators.
+    total = used = 0
+    chunks = []
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for physical in stream:
+            for line in physical.splitlines():
+                total += 1
+                if start <= total < start + count and used < 18000:
+                    chunk = (("\n" if chunks else "") + f"{total}: {line}")[:18000 - used]
+                    chunks.append(chunk)
+                    used += len(chunk)
+    return total, "".join(chunks)
 
 
 def project_inspect_impl(
@@ -253,14 +272,11 @@ def project_inspect_impl(
                 if p.suffix.casefold() in BINARY_EXTS:
                     reads_out.append({"path": rel, "error": "binary_file"})
                     continue
-                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-                end_idx = min(len(lines), start_line - 1 + max_lines)
-                numbered = "\n".join(
-                    f"{i}: {lines[i - 1]}" for i in range(start_line, end_idx + 1)
-                )
+                total, numbered = _numbered_slice(p, start_line, max_lines)
+                end_idx = min(total, start_line - 1 + max_lines)
                 reads_out.append({
                     "path": str(p.relative_to(base)).replace("\\", "/"),
-                    "total_lines": len(lines),
+                    "total_lines": total,
                     "start_line": start_line,
                     "end_line": end_idx,
                     "content": numbered[:18_000],

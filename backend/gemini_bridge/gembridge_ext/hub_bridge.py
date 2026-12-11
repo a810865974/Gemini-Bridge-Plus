@@ -538,6 +538,7 @@ def register_extensions(ctx, state: Path) -> None:
         include_log_tail: bool = False,
         tail_chars: int = 4000,
         project: str | None = None,
+        preview_version: str | None = None,
     ) -> dict[str, Any]:
         """Check status and retrieve L0 digest of a Codex/AGY collaboration job (pass wait_sec up to 120s to wait server-side instead of polling; set include_log_tail=true to read full log tail), or list recent jobs if job_id is omitted."""
         if job_id.strip():
@@ -556,7 +557,8 @@ def register_extensions(ctx, state: Path) -> None:
             )
             if item is None:
                 return {"ok": False, "error": f"未找到任务或无权访问: {job_id}"}
-            return {"ok": True, "job": item}
+            from .multi_engine.manager import preview_delta
+            return {"ok": True, "job": item if include_log_tail else preview_delta(item, preview_version)}
         project_id, _, _ = ctx.projects.select(project, None)
         return {"ok": True, "jobs": me_mgr.list_jobs(limit=limit, project_id=project_id)}
 
@@ -812,6 +814,14 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
     if op == "timeline.get":
         limit, fetch_limit = _resolve_hud_limit(directory, request)
         cp_store = _hud_checkpoint_store((directory / "checkpoints").resolve())
+        if request.get("taskId"):
+            task_id = str(request["taskId"])
+            page = build_unified_timeline(directory, cp_store, limit=None)
+            selected = [c for c in page["items"] if c["id"] == task_id]
+            org = load_hud_org(directory)
+            visible, _ = apply_hud_org(selected, org, archived_only=False)
+            archived, _ = apply_hud_org(selected, org, archived_only=True)
+            return {"items": visible + archived, "count": len(visible) + len(archived)}
         tl_limit = 10000 if fetch_limit <= 0 else fetch_limit
         raw_tl = build_unified_timeline(directory, cp_store, limit=tl_limit)
         return _hud_cards(raw_tl, load_hud_org(directory), limit)

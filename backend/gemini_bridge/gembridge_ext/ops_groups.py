@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import time
+from functools import lru_cache
 from datetime import datetime
 from typing import Any
 
@@ -154,6 +155,18 @@ def _is_soft_seal_step(step: dict[str, Any]) -> bool:
     return False
 
 
+@lru_cache(maxsize=2048)
+def _normalized_history(fields):
+    # Only immutable, scalar activity rows are cached. Every grouping owns its steps.
+    return _normalize_step(dict(fields), running=False)
+
+
+def _history_step(raw):
+    if all(type(v) in (str, int, float, bool, type(None)) for v in raw.values()):
+        return _normalized_history(tuple(raw.items())).copy()
+    return _normalize_step(raw, running=False)
+
+
 def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
     created_at = str(raw.get("startedAt") or raw.get("createdAt") or "")
     ts = _parse_iso_ts(created_at) or (time.time() if running else 0.0)
@@ -226,7 +239,14 @@ def _match_engine_usage(
                         if rec.get(key):
                             merged[key] = rec[key]
 
-    all_recs = list(by_id.values())
+    candidates = {}
+    for rec in by_id.values():
+        ro = bool(rec.get("readonly", True))
+        project = str(rec.get("projectId") or "")
+        engine = str(rec.get("engine") or "").lower()
+        for proj in {None, project}:
+            for eng in {None, engine}:
+                candidates.setdefault((ro, proj, eng), []).append(rec)
     claimed_ids = {_extract_step_job_id(step) for step in steps if step["action"] in _ENGINE_ROOT_ACTIONS}
 
     def _find_rec_for_step(step: dict[str, Any]) -> dict[str, Any] | None:
@@ -243,17 +263,13 @@ def _match_engine_usage(
         want_eng = "codex" if "codex" in summary_low else ("agy" if "agy" in summary_low else "")
 
         best: tuple[float, dict[str, Any]] | None = None
-        for rec in all_recs:
+        pool = candidates.get((want_ro, proj or None, want_eng or None), ())
+        if proj and (want_ro, "", want_eng or None) in candidates:
+            pool = sorted((*pool, *candidates.get((want_ro, "", want_eng or None), ())),
+                          key=lambda r: order[str(r["jobId"])])
+        possible = 0
+        for rec in pool:
             jid = str(rec["jobId"])
-            if jid in claimed_ids:
-                continue
-            if bool(rec.get("readonly", True)) != want_ro:
-                continue
-            r_proj = str(rec.get("projectId") or "")
-            if proj and r_proj and proj != r_proj:
-                continue
-            if want_eng and str(rec.get("engine") or "").lower() != want_eng:
-                continue
             s_ts = float(rec.get("startedTs") or rec.get("createdTs") or 0.0)
             f_ts = float(rec.get("finishedTs") or 0.0)
             if s_ts <= 0.0:
@@ -261,13 +277,18 @@ def _match_engine_usage(
             dist = min(abs(ts - s_ts), abs(ts - f_ts) if f_ts > 0.0 else abs(ts - s_ts))
             if f_ts > 0.0 and (s_ts - 15.0) <= ts <= (f_ts + 25.0):
                 dist = min(dist, abs(ts - s_ts) * 0.25)
-            if dist <= 90.0 and (best is None or dist < best[0]):
+            if dist <= 90.0:
+                possible += 1
+            if jid not in claimed_ids and dist <= 90.0 and (best is None or dist < best[0]):
                 best = (dist, rec)
         if best is not None:
+            if possible > 1:
+                step["_ambiguousJob"] = True
             claimed_ids.add(str(best[1]["jobId"]))
             return best[1]
         return None
 
+    order = {jid: i for i, jid in enumerate(by_id)}
     return {
         id(step): rec
         for step in steps
@@ -450,6 +471,47 @@ def _index_engine_followups(
     return followups
 
 
+def _merge_step_context(cur, item):
+    """Called only after identity/burst checks. Never borrow a label without its owner."""
+    if not item["chatId"] or cur["chatId"] not in ("", item["chatId"]):
+        return
+    if not cur["chatId"]:
+        cur["chatId"] = item["chatId"]
+        cur["chatTitle"] = cur["chatTitleFull"] = ""
+    if not cur["chatTitle"] or len(item["chatTitleFull"]) > len(cur["chatTitleFull"]):
+        cur["chatTitle"], cur["chatTitleFull"] = item["chatTitle"], item["chatTitleFull"]
+    if item["turnId"] and cur["turnId"] in ("", item["turnId"]):
+        cur["turnId"] = item["turnId"]
+        cur["turnPrompt"] = cur["turnPrompt"] or item["turnPrompt"]
+
+
+def _restore_root_context(steps, followups, source):
+    for root in steps:
+        related = followups.get(id(root))
+        if not related or root.get("_ambiguousJob"):
+            continue
+        # A receipt can arrive 45 seconds after launch. Measure from the receipt,
+        # not from a later poll, and never propagate across an unbounded chain.
+        raw = source[id(root)]
+        end = _parse_iso_ts(raw.get("createdAt")) or root["ts"]
+        early = [s for s in related if s["action"] == "agent_job_status"
+                 and s["chatId"] and not _ERR_RE.search(s["status"])
+                 and not permission_choice(s["turnPrompt"])
+                 and root["ts"] <= s["ts"] <= end + CHAT_PROPAGATE_BURST_SECONDS]
+        if not early or len({s["chatId"] for s in early}) != 1:
+            continue
+        expected = root["turnId"]
+        if not root["chatId"] and not raw.get("turnId") and root["turnPrompt"]:
+            expected = compute_turn_id(early[0]["chatId"], root["turnPrompt"])
+        if expected:
+            early = [s for s in early if s["turnId"] == expected]
+        if not early or len({s["turnId"] for s in early if s["turnId"]}) > 1:
+            continue
+        root["turnId"] = expected
+        for candidate in early:
+            _merge_step_context(root, candidate)
+
+
 def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
     """Collapse consecutive non-running agent_job_status polls for the same jobId into one step."""
     for g in groups:
@@ -544,12 +606,15 @@ def build_ops_groups(
     """Group active calls & completed activity into task cards (Scheme A)."""
     steps: list[dict[str, Any]] = []
     completed_call_ids: set[str] = set()
+    source = {}
     for a in recent_activity or []:
         if isinstance(a, dict):
             act = str(a.get("action") or a.get("type") or "").strip()
             if act in HIDDEN_OPS_ACTIONS:
                 continue
-            step = _normalize_step(a, running=False)
+            step = _history_step(a)
+            if act in _ENGINE_ROOT_ACTIONS:
+                source[id(step)] = a
             if step["callId"]:
                 if step["callId"] in completed_call_ids:
                     continue
@@ -561,6 +626,8 @@ def build_ops_groups(
             if act in HIDDEN_OPS_ACTIONS:
                 continue
             step = _normalize_step(c, running=True)
+            if act in _ENGINE_ROOT_ACTIONS:
+                source[id(step)] = c
             if step["callId"] not in completed_call_ids:
                 steps.append(step)
 
@@ -571,6 +638,10 @@ def build_ops_groups(
     steps.sort(key=sort_key)
     engine_matches = _match_engine_usage(steps, engine_usage)
     followups_by_root = _index_engine_followups(steps, engine_matches)
+    _restore_root_context(steps, followups_by_root, source)
+    followups_by_root = _index_engine_followups(steps, engine_matches)
+    for step in steps:
+        step.pop("_ambiguousJob", None)
     attached_ids = {id(step) for entries in followups_by_root.values() for step in entries}
     grouped_followups = []
 
@@ -656,7 +727,13 @@ def build_ops_groups(
                     can_join = False
                 else:
                     gap = max(0.0, item["ts"] - cur["_newestTs"])
-                    if cur["isActive"]:
+                    partial = bool(cur_cid) != bool(item_cid) or bool(cur_tid) != bool(item_tid)
+                    outside_burst = item["ts"] - cur["_oldestTs"] > CHAT_PROPAGATE_BURST_SECONDS
+                    unknown_root = (not cur_tid and cur["_hasRoot"]) or (
+                        not item_tid and item["action"] in _ENGINE_ROOT_ACTIONS)
+                    if partial and (outside_burst or unknown_root):
+                        can_join = False
+                    elif cur["isActive"]:
                         can_join = True
                     elif cur["_softSealed"]:
                         if item["action"] in RESTART_ACTIONS and cur["_hasSubstantive"]:
@@ -670,21 +747,13 @@ def build_ops_groups(
 
         if can_join and cur is not None:
             cur["steps"].append(item)
+            cur["_hasRoot"] |= item["action"] in _ENGINE_ROOT_ACTIONS
             cur["_newestTs"] = max(cur["_newestTs"], item["ts"])
             if item["projectId"] and not cur["projectId"]:
                 cur["projectId"] = item["projectId"]
             if item["running"]:
                 cur["isActive"] = True
-            if item["chatId"] and not cur["chatId"] and (item["ts"] - cur["_oldestTs"]) <= CHAT_PROPAGATE_BURST_SECONDS:
-                cur["chatId"] = item["chatId"]
-            if item["chatTitle"] and not cur["chatTitle"]:
-                cur["chatTitle"] = item["chatTitle"]
-            if item["chatTitleFull"] and (not cur["chatTitleFull"] or len(item["chatTitleFull"]) > len(cur["chatTitleFull"])):
-                cur["chatTitleFull"] = item["chatTitleFull"]
-            if item["turnId"] and not cur["turnId"] and (item["ts"] - cur["_oldestTs"]) <= CHAT_PROPAGATE_BURST_SECONDS:
-                cur["turnId"] = item["turnId"]
-            if item["turnPrompt"] and not cur["turnPrompt"]:
-                cur["turnPrompt"] = item["turnPrompt"]
+            _merge_step_context(cur, item)
             if item["action"] in MUTATING_OR_EXEC_ACTIONS:
                 cur["_hasSubstantive"] = True
                 cur["_softSealed"] = False
@@ -698,14 +767,15 @@ def build_ops_groups(
                 "projectId": item["projectId"],
                 "connectionId": item["connectionId"],
                 "chatId": item["chatId"],
-                "chatTitle": item["chatTitle"],
-                "chatTitleFull": item["chatTitleFull"],
+                "chatTitle": item["chatTitle"] if item["chatId"] else "",
+                "chatTitleFull": item["chatTitleFull"] if item["chatId"] else "",
                 "turnId": item["turnId"],
                 "turnPrompt": item["turnPrompt"],
                 "isActive": bool(item["running"]),
                 "steps": [item],
                 "checkpoints": [],
                 "_oldestTs": item["ts"],
+                "_hasRoot": item["action"] in _ENGINE_ROOT_ACTIONS,
                 "_newestTs": item["ts"],
                 "_hasSubstantive": item["action"] in MUTATING_OR_EXEC_ACTIONS,
                 "_softSealed": _is_soft_seal_step(item),
@@ -784,6 +854,7 @@ def build_ops_groups(
         g.pop("_newestTs", None)
         g.pop("_earliestEngineStartTs", None)
         g.pop("_hasSubstantive", None)
+        g.pop("_hasRoot", None)
         g.pop("_softSealed", None)
 
     lim = 40 if limit is None else int(limit)

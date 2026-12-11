@@ -347,7 +347,6 @@ class CodexRpcClient:
             "error": "",
             "delta_text": [],
             "messages": [],
-            "cmd_outputs": [],
             "raw_logs": [],
             "token_usage": None,
             "cumulative_token_usage": None,
@@ -382,6 +381,15 @@ class CodexRpcClient:
         def _idle_budget(idle_sec: float) -> float:
             return max(idle_sec, 150.0) if state_box["active_cmds"] else idle_sec
 
+        from ..raw_log import current_log
+        capture = current_log.get()
+
+        def record(text, *, delta=False):
+            if capture is None:
+                state_box["raw_logs"].append(text)
+            else:
+                capture.write(text if delta else f"\n{text}\n")
+
         def _listener(method: str, params: dict[str, Any]) -> None:
             p_tid = params.get("threadId")
             if p_tid is not None and p_tid != tid:
@@ -414,8 +422,7 @@ class CodexRpcClient:
             elif method == "item/commandExecution/outputDelta":
                 delta = params.get("delta")
                 if isinstance(delta, str):
-                    state_box["cmd_outputs"].append(delta)
-                    state_box["raw_logs"].append(delta)
+                    record(delta, delta=True)
             elif method in ("item/started", "item/updated"):
                 item = params.get("item")
                 if isinstance(item, dict):
@@ -437,10 +444,10 @@ class CodexRpcClient:
                     itype = str(item.get("type") or "")
                     if itype == "agentMessage" and isinstance(item.get("text"), str):
                         state_box["messages"].append(item["text"])
-                        state_box["raw_logs"].append(f"[assistant] {item['text']}")
+                        record(f"[assistant] {item['text']}")
                         _publish_text(str(item.get("id") or params.get("itemId") or ""), item["text"], complete=True)
                     else:
-                        state_box["raw_logs"].append(f"[item:{itype or 'unknown'}]")
+                        record(f"[item:{itype or 'unknown'}]")
                         if itype == "commandExecution":
                             state_box["active_cmds"] = max(0, int(state_box["active_cmds"]) - 1)
                             if state_box["active_cmds"] == 0 and callable(on_progress):

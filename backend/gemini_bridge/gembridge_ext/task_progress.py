@@ -348,7 +348,7 @@ def build_unified_timeline(
     directory: Path,
     cp_store: Any,
     *,
-    limit: int = 40,
+    limit: int | None = 40,
     checkpoints: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Merge persistent tasks and pre-edit checkpoints into task-grouped timeline cards."""

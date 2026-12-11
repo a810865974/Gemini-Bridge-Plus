@@ -1,4 +1,6 @@
 from __future__ import annotations
+import hashlib
+from ..raw_log import RawLog, current_log, read_tail
 from .common import *  # noqa
 from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
 from .agy_runner import (
@@ -61,6 +63,77 @@ def _compute_codex_usage_delta(
     if d_reason > 0:
         out["reasoningTokens"] = d_reason
     return out
+
+
+def preview_delta(item, previous):
+    """Empty version opts in. Only omit fields whose job-specific digest matches."""
+    if previous is None or item.get("status") != "running" or item.get("error") or "logTail" in item:
+        return item
+    out = dict(item)
+    old = previous.split(".")
+    versions, unchanged = [], []
+    for i, key in enumerate(("promptPreview", "liveText")):
+        value = item.get(key)
+        token = hashlib.sha256(f"{item['jobId']}:{key}:{value}".encode()).hexdigest()[:24]
+        versions.append(token)
+        if isinstance(value, str) and len(value) > 64 and len(old) == 2 and old[i] == token:
+            unchanged.append(key)
+            del out[key]
+    out["preview_version"] = ".".join(versions)
+    if unchanged:
+        out["unchanged"] = unchanged
+    return out
+
+
+def _digest_header(job):
+    parts = [f"[{job['badge']}] status={job['status']}"]
+    if job.get("threadId"):
+        parts.append(f"session={job['threadId']}")
+    if job.get("checkpointId"):
+        parts.append(f"checkpoint={job['checkpointId']}")
+    return " | ".join(parts)
+
+
+def _log_footer(job, distilled):
+    if distilled:
+        return (f"Full log (distilled above): {job['fullLogPath']} — call "
+                f'agent_job_status(job_id="{job["jobId"]}", include_log_tail=True) for full output.')
+    return f"Full log: {job['fullLogPath']}"
+
+
+def compact_digest(job):
+    text = job["digest"]
+    header = _digest_header(job)
+    if not text.startswith(header) or job.get("error"):
+        return job
+    body = text[len(header):]
+    layout = {"header": True}
+    if job.get("fullLogPath"):
+        for distilled in (True, False):
+            footer = "\n\n" + _log_footer(job, distilled)
+            if body.endswith(footer):
+                body = body[:-len(footer)]
+                layout["log"] = "distilled" if distilled else "full"
+                break
+    if job.get("changedFiles"):
+        marker = "\n\nChanged files: " + ", ".join(job["changedFiles"][:20])
+        if body.count(marker) == 1:
+            layout["changedAt"] = body.index(marker)
+            body = body.replace(marker, "", 1)
+    return {**job, "digest": body, "digestLayout": layout}
+
+
+def expand_digest(job):
+    layout = job.get("digestLayout")
+    if not layout:
+        return job["digest"]
+    body = job["digest"]
+    if "changedAt" in layout:
+        i = layout["changedAt"]
+        body = body[:i] + "\n\nChanged files: " + ", ".join(job["changedFiles"][:20]) + body[i:]
+    if layout.get("log"):
+        body += "\n\n" + _log_footer(job, layout["log"] == "distilled")
+    return _digest_header(job) + body
 
 
 class MultiEngineManager:
@@ -268,9 +341,7 @@ class MultiEngineManager:
             cap = max(200, min(16000, int(tail_chars or 4000)))
             if lp and Path(lp).is_file():
                 try:
-                    raw = Path(lp).read_text(encoding="utf-8", errors="replace")
-                    out["logTail"] = raw[-cap:]
-                    out["logTruncated"] = len(raw) > cap
+                    out["logTail"], out["logTruncated"] = read_tail(lp, cap)
                 except Exception as exc:
                     out["logTail"] = f"[Failed to read log: {exc}]"
             else:
@@ -770,6 +841,10 @@ class MultiEngineManager:
             job["progress"] = ""
 
         async def _worker() -> None:
+            final_status = "interrupted"
+            final_digest = ""
+            capture = RawLog(self.state / "cmd_logs")
+            log_token = current_log.set(capture)
             write_lock = _get_write_lock(project_root) if not readonly else None
             acquired = False
             baseline_tree: str | None = None
@@ -887,7 +962,7 @@ class MultiEngineManager:
 
                 final_tid = str(res.get("threadId") or effective_conv_id)
                 job["threadId"] = final_tid
-                job["status"] = str(res.get("status") or "completed")
+                final_status = str(res.get("status") or "completed")
                 job["error"] = str(res.get("error") or "")
                 if isinstance(res.get("stderrTail"), list):
                     job["stderrTail"] = res["stderrTail"][-10:]
@@ -940,41 +1015,43 @@ class MultiEngineManager:
 
                 # Optional local verification command(s) (sequential, short-circuit on failure)
                 verify_summary = ""
-                if norm_verify_cmds and not readonly and job["status"] == "completed":
+                if norm_verify_cmds and not readonly and final_status == "completed":
                     _on_progress(f"本地验证: {norm_verify_cmds[0][:60]}")
                     v_rc, v_out = await self._run_verify_cmds(project_root, norm_verify_cmds, cancel_event=cancel_ev)
                     if cancel_ev.is_set():
-                        job["status"] = "interrupted"
+                        final_status = "interrupted"
                     job["verifyExitCode"] = v_rc
                     compacted = compact_command_output(v_out, "", exit_code=v_rc, max_chars=1200)
                     verify_summary = str(compacted.get("summary") or "") if isinstance(compacted, dict) else str(compacted or "")
 
-                # Compact and spill full raw log if lengthy
-                raw_log = _compact_raw_log(str(res.get("rawLog") or ""))
-                if len(raw_log) > MAX_COMPACT_OUTPUT_CHARS:
-                    spilled = spill_long_output(raw_log, "", log_dir=self.state / "cmd_logs")
-                    if isinstance(spilled, dict) and spilled.get("log_path"):
-                        job["fullLogPath"] = str(spilled["log_path"])
+                if res.get("rawLog"):
+                    capture.write(res["rawLog"])
+                job["fullLogPath"] = await asyncio.to_thread(capture.finish, 1) or ""
 
                 # Build L0 concise digest
-                job["digest"] = self._build_l0_digest(
-                    job=job,
+                final_digest = self._build_l0_digest(
+                    job={**job, "status": final_status},
                     assistant_text=str(res.get("assistantText") or ""),
                     diff_info=diff_info,
                     verify_summary=verify_summary,
                 )
-                job["progress"] = f"[{badge}] {job['status']}"
+                job["progress"] = f"[{badge}] finalizing"
                 job["quotaAfter"] = await self._capture_post_run_quota(eng)
                 # Invalidate quota cache after a completed run so HUD picks up fresh usage lazily
                 self._quota_cache = None
             except Exception as exc:
-                job["status"] = "failed"
+                final_status = "failed"
                 job["error"] = str(exc)
                 job["progress"] = f"[{badge}] 失败: {str(exc)[:100]}"
-                job["digest"] = f"[{badge}] 执行失败: {exc}"
+                final_digest = f"[{badge}] 执行失败: {exc}"
             finally:
                 # Finalize the checkpoint after all writes, including verify commands.
                 try:
+                    current_log.reset(log_token)
+                    if not capture.closed:
+                        job["fullLogPath"] = capture.finish(1) or ""
+                    if capture.failed:
+                        job["notes"].append("Raw log capture failed")
                     if cp_store is not None and cp_id:
                         new_paths = []
                         if baseline_tree and ignored_before is not None:
@@ -997,10 +1074,15 @@ class MultiEngineManager:
                 finally:
                     if acquired and write_lock is not None:
                         write_lock.release()
-                    job["finishedAt"] = _now_iso()
-                    job["finishedTs"] = time.time()
-                    self._persist_usage_record(job)
-                    done_ev.set()
+                    terminal = dict(job, status=final_status, digest=final_digest,
+                                    finishedAt=_now_iso(), finishedTs=time.time())
+                    if final_status != "failed":
+                        terminal["progress"] = f"[{badge}] {final_status}"
+                    try:
+                        self._persist_usage_record(terminal)
+                    finally:
+                        job.update(terminal)
+                        done_ev.set()
 
         asyncio.create_task(_worker())
 
@@ -1186,16 +1268,10 @@ class MultiEngineManager:
         diff_info: dict[str, Any],
         verify_summary: str,
     ) -> str:
-        parts: list[str] = [f"[{job['badge']}] status={job['status']}"]
-        if job.get("threadId"):
-            parts.append(f"session={job['threadId']}")
-        if job.get("checkpointId"):
-            parts.append(f"checkpoint={job['checkpointId']}")
-        header = " | ".join(parts)
-
-        sections = [header]
+        header = _digest_header(job)
         if job.get("error"):
-            sections.append(f"Error: {job['error']}")
+            header += f"\n\nError: {job['error']}"
+        sections = []
         for note in (job.get("notes") or []):
             if note:
                 sections.append(f"[note] {note}")
@@ -1208,24 +1284,19 @@ class MultiEngineManager:
                 write_cap = 500 if (job.get("status") == "completed" and job.get("verifyExitCode") == 0) else 1600
                 sections.append(assistant_text[:write_cap])
         changed = diff_info.get("changedFiles") or []
-        if changed:
-            sections.append("Changed files: " + ", ".join(changed[:20]))
+        insert_at = len("\n\n".join(sections))
         if diff_info.get("diffSummary"):
             sections.append("Diff:\n" + diff_info["diffSummary"][:900])
         if verify_summary:
             sections.append(f"Verify (exit={job.get('verifyExitCode')}):\n{verify_summary[:600]}")
-        if job.get("fullLogPath"):
-            if was_distilled:
-                sections.append(
-                    f"Full log (distilled above): {job['fullLogPath']} — call agent_job_status(job_id=\"{job['jobId']}\", include_log_tail=True) for full output."
-                )
-            else:
-                sections.append(f"Full log: {job['fullLogPath']}")
-
         joined = "\n\n".join(sections)
         if len(joined) > MAX_L0_CHARS:
             joined = joined[: MAX_L0_CHARS - 24] + "\n... [L0 digest capped]"
-        return joined
+        if changed:
+            joined = "\n\n".join(filter(None, (joined[:insert_at], "Changed files: " + ", ".join(changed[:20]),
+                                               joined[insert_at:].removeprefix("\n\n"))))
+        footer = _log_footer(job, was_distilled) if job.get("fullLogPath") else ""
+        return "\n\n".join(filter(None, (header, joined, footer)))
 
     async def close(self) -> None:
         for ev in list(self._cancel_events.values()):

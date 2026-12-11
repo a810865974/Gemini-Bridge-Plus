@@ -303,7 +303,8 @@ def _inline_anchor_slices(
     if not anchors or cwd is None:
         return prompt
     root = cwd.resolve()
-    parsed: list[tuple[dict[str, Any], int, int]] = []
+    parsed = []
+    covered = {}
     total_lines = 0
     for a in anchors[:16]:
         if not isinstance(a, dict):
@@ -313,20 +314,35 @@ def _inline_anchor_slices(
         if not ap or rng is None:
             continue
         start, end = rng
-        total_lines += (end - start + 1)
-        parsed.append((a, start, end))
+        try:
+            target = (root / ap).resolve()
+            if not target.is_relative_to(root) or not target.is_file():
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if end - start + 1 > max_total_lines:
+            return prompt
+        seen = covered.setdefault(target, set())
+        pending = sorted(set(range(start, end + 1)) - seen)
+        total_lines += len(pending)
+        seen.update(pending)
+        # Emit each source line once, in first-anchor order. The scope keeps all notes.
+        for n in pending:
+            if parsed and parsed[-1][:2] == (target, ap) and parsed[-1][3] == n - 1:
+                parsed[-1] = (target, ap, parsed[-1][2], n)
+            else:
+                parsed.append((target, ap, n, n))
     if not parsed or total_lines > max_total_lines:
         return prompt
 
     result = prompt
     sep = "\n\nAnchored file excerpts (source text with line numbers):\n\n"
-    for a, start, end in parsed:
-        ap = str(a.get("path") or "").strip()
+    cache = {}
+    for target, ap, start, end in parsed:
         try:
-            target = (root / ap).resolve()
-            if not target.is_relative_to(root) or not target.is_file():
-                continue
-            raw_lines = target.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff").splitlines()
+            if target not in cache:
+                cache[target] = target.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff").splitlines()
+            raw_lines = cache[target]
             chunk = raw_lines[start - 1 : end]
             if not chunk:
                 continue

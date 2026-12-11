@@ -88,6 +88,8 @@ _EMPTY_CHAT: dict[str, str] = {
     "url": "",
 }
 _CACHE_LOCK = threading.Lock()
+_PROBE_LOCK = threading.Lock()
+_CACHE_VERSION = 0
 _CACHE_TS: float = 0.0
 _CACHE_VALUE: dict[str, str] = dict(_EMPTY_CHAT)
 
@@ -401,11 +403,12 @@ def set_cached_gemini_chat(
     turn_id: str = "",
     turn_prompt: str = "",
 ) -> None:
-    global _CACHE_TS, _CACHE_VALUE
+    global _CACHE_TS, _CACHE_VALUE, _CACHE_VERSION
     cid = str(chat_id or "").strip()
     tp = clean_turn_prompt(turn_prompt)
     tid = str(turn_id or "").strip() or compute_turn_id(cid, tp)
     with _CACHE_LOCK:
+        _CACHE_VERSION += 1
         _CACHE_TS = time.monotonic()
         _CACHE_VALUE = {
             "chatId": cid,
@@ -418,15 +421,16 @@ def set_cached_gemini_chat(
 
 
 def clear_cached_gemini_chat() -> None:
-    global _CACHE_TS, _CACHE_VALUE
+    global _CACHE_TS, _CACHE_VALUE, _CACHE_VERSION
     with _CACHE_LOCK:
+        _CACHE_VERSION += 1
         _CACHE_TS = 0.0
         _CACHE_VALUE = dict(_EMPTY_CHAT)
 
 
 def get_active_gemini_chat(*, max_age: float = 2.0, force: bool = False) -> dict[str, str]:
     """Return cached active Gemini chat context, probing via UIA at most once per ``max_age``."""
-    global _CACHE_TS, _CACHE_VALUE
+    global _CACHE_TS, _CACHE_VALUE, _CACHE_VERSION
     if not force and _is_test_or_disabled():
         with _CACHE_LOCK:
             if _CACHE_TS > 0:
@@ -435,11 +439,19 @@ def get_active_gemini_chat(*, max_age: float = 2.0, force: bool = False) -> dict
 
     now = time.monotonic()
     with _CACHE_LOCK:
-        if not force and _CACHE_TS > 0 and (now - _CACHE_TS) <= max_age:
+        version = _CACHE_VERSION
+        ttl = max_age if _CACHE_VALUE.get("chatId") else min(max_age, .15)
+        if not force and _CACHE_TS > 0 and (now - _CACHE_TS) <= ttl:
             return dict(_CACHE_VALUE)
 
-    probed = probe_gemini_chat_uia()
-    with _CACHE_LOCK:
-        _CACHE_TS = time.monotonic()
-        _CACHE_VALUE = dict(probed)
-        return dict(_CACHE_VALUE)
+    with _PROBE_LOCK:
+        with _CACHE_LOCK:
+            if version != _CACHE_VERSION:
+                return dict(_CACHE_VALUE)
+        probed = probe_gemini_chat_uia()
+        with _CACHE_LOCK:
+            if version == _CACHE_VERSION:
+                _CACHE_TS = time.monotonic()
+                _CACHE_VALUE = dict(probed)
+                _CACHE_VERSION += 1
+            return dict(_CACHE_VALUE)

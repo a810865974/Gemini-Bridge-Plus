@@ -69,18 +69,18 @@ def _ops_activity(directory: Path, store, *, get_multi_engine_manager) -> tuple[
     if store is not None:
         target = 100000 if max_items == 0 else max_items
         cursor = None
-        while len(activity) < target:
-            page_sz = min(200, target - len(activity))
-            page = _hud_read(lambda c=cursor, n=page_sz: store.activity(c, limit=n))
-            if not isinstance(page, dict):
-                break
-            chunk = page.get("items") or []
-            if not chunk:
-                break
-            activity.extend(chunk)
-            cursor = page.get("nextCursor")
-            if not cursor:
-                break
+        from contextlib import nullcontext
+        with (store.read_snapshot() if hasattr(store, "read_snapshot") else nullcontext()) as snapshot:
+            options = {"snapshot": snapshot} if snapshot is not None else {}
+            while len(activity) < target:
+                page_sz = min(200, target - len(activity))
+                page = _hud_read(lambda: store.activity(cursor, limit=page_sz, **options))
+                if not isinstance(page, dict) or not page.get("items"):
+                    break
+                activity.extend(page["items"])
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    break
     usage_limit = 5000 if max_items == 0 else max(240, max_items)
     usage = (_hud_read(store.list_engine_usage, limit=usage_limit) or []) if store is not None else []
     live_jobs = _hud_read(lambda: get_multi_engine_manager(directory).list_jobs(limit=60, include_running=True)) or []
@@ -227,7 +227,7 @@ def read_ops(
             "archivedCards": org.get("archivedCards") or [],
         }
     group_id = str(request.get("groupId") or "").strip()
-    grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)
+    grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=0, lang=lang)
     # Allow viewing details for both active and archived items
     active_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=False)
     arch_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)

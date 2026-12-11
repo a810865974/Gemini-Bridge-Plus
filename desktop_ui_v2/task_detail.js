@@ -362,7 +362,8 @@
     } else if (c.stats && c.stats.total) {
       metaParts.push(`<span>${c.stats.completed}/${c.stats.total}</span>`);
     }
-    metaEl.innerHTML = metaParts.join("<span>·</span>");
+    const meta = metaParts.join("<span>·</span>");
+    if (metaEl.innerHTML !== meta) metaEl.innerHTML = meta;
 
     if (c.canRollback && c.checkpointIds && c.checkpointIds.length) {
       restoreBtn.classList.remove("hidden");
@@ -573,6 +574,7 @@
   }
 
   function applyLive(jobs) {
+    if (!jobs.length) return;
     const byId = new Map(jobs.map((job) => [job.jobId, job]));
     for (const step of state.card?.steps || []) {
       const job = byId.get(step.jobId || step.jobRef?.jobId);
@@ -592,6 +594,11 @@
 
   async function loadFull(taskId, { keepSelection, isCurrent }) {
     if (!isCurrent()) return;
+    if (taskId && taskId !== state.taskId) {
+      state.card = null;
+      state.diffs = [];
+      document.getElementById("btn-td-restore").classList.add("hidden");
+    }
     const mainEl = document.getElementById("td-main");
     if (String(taskId || "").startsWith("ops_")) {
       const previous = keepSelection ? state.card : null;
@@ -624,17 +631,17 @@
       return;
     }
 
-    const tlRes = await dispatch("timeline.get", { limit: 60 });
+    const tlRes = await dispatch("timeline.get", taskId ? { taskId } : { limit: 60 });
     if (!isCurrent()) return;
     const items = (tlRes.ok && tlRes.data && tlRes.data.items) || [];
-    const found = items.find((c) => c.id === taskId) || items[0] || null;
+    const found = (taskId ? items.find((c) => c.id === taskId) : items[0]) || null;
     let diffs = [];
     if (found?.checkpointIds?.length) {
       const diffRes = await dispatch("timeline.diff", { checkpointIds: found.checkpointIds });
       if (!isCurrent()) return;
       if (diffRes.ok && diffRes.data) diffs = diffRes.data.diffs || [];
     }
-    state.taskId = taskId;
+    state.taskId = found?.id || taskId;
     state.card = found;
     state.diffs = diffs;
     if (!keepSelection) {
@@ -658,13 +665,13 @@
 
   async function handleRollback() {
     const card = state.card;
-    if (!card || !card.checkpointIds || !card.checkpointIds.length) return;
+    if (!card || card.id !== state.taskId || !card.checkpointIds?.length) return;
     const ok1 = await showConfirmModal({
       title: t("td.confirmTitle"),
       body: t("td.confirmRestore", { title: card.title || card.id, count: card.fileCount || card.checkpointIds.length }),
       okLabel: t("td.confirm"),
     });
-    if (!ok1) return;
+    if (!ok1 || state.card !== card || card.id !== state.taskId) return;
 
     let res = await dispatch("timeline.restore", { checkpointIds: card.checkpointIds, force: false });
     if (res.ok && res.data && res.data.conflict) {
@@ -674,7 +681,7 @@
         body: t("td.confirmConflict", { names }),
         okLabel: t("td.confirmForce"),
       });
-      if (!okForce) return;
+      if (!okForce || state.card !== card || card.id !== state.taskId) return;
       res = await dispatch("timeline.restore", { checkpointIds: card.checkpointIds, force: true });
     }
     if (res.ok && res.data && res.data.ok) {

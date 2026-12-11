@@ -1,0 +1,98 @@
+"""Opt-in MCP projection after authorization, recording and file card generation."""
+import json
+
+COMPACT_TOOLS = {
+    "file_access_scope", "read_project_files", "write_project_files", "patch_project_files",
+    "search_files", "project_inspect", "workspace_memory_read", "mcp_hub_search",
+    "mcp_hub_call", "agent_consult", "agent_delegate",
+}
+
+
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _table(rows):
+    if not rows or not all(isinstance(row, dict) and list(row) == list(rows[0]) for row in rows):
+        return rows
+    columns = list(rows[0])
+    values = [list(row.values()) for row in rows]
+    table = {"columns": columns, "rows": values}
+    if "path" in columns:
+        index = columns.index("path")
+        paths = list(dict.fromkeys(row[index] for row in values))
+        if len(paths) < len(values):
+            ids = {path: i for i, path in enumerate(paths)}
+            for row in values:
+                row[index] = ids[row[index]]
+            table["pathByIndex"] = paths
+    return table if len(_encode(table)) < len(_encode(rows)) else rows
+
+
+def project_result(name, raw):
+    out = dict(raw)
+    if name == "workspace_memory_read":
+        from .workspace_memory import compact_memory
+        return compact_memory(out)
+    if name == "file_access_scope" and out.get("checkout"):
+        aliases = [k for k in ("filesystem_root", "default_checkout", "file_tools_relative_to")
+                   if out.get(k) == out["checkout"]]
+        if aliases:
+            for key in aliases:
+                del out[key]
+            out["sameAsCheckout"] = aliases
+    elif name in ("read_project_files", "write_project_files", "patch_project_files"):
+        key = "files" if name == "patch_project_files" else "results"
+        prefix = out.get("checkout")
+        if prefix and out.get(key):
+            rows = [dict(row) for row in out[key]]
+            paths = [row for row in rows if "path" in row]
+            if paths and all(row["path"].startswith(prefix) for row in paths):
+                for row in paths:
+                    row["path"] = row["path"][len(prefix):]
+                out["pathPrefix"] = "checkout"
+            out[key] = _table(rows)
+    elif name == "search_files" and out.get("matches"):
+        out["matches"] = _table(out["matches"])
+    elif name == "project_inspect" and out.get("grep"):
+        out["grep"] = {k: _table(v) for k, v in out["grep"].items()}
+    elif name == "mcp_hub_search" and out.get("tools"):
+        if all(t.get("tool") == t.get("name") for t in out["tools"]):
+            out["tools"] = [{k: v for k, v in t.items() if k != "tool"} for t in out["tools"]]
+            out["toolEqualsName"] = True
+    elif name == "mcp_hub_call" and "structuredContent" in out:
+        from .mcp_hub import same_json
+        for i, block in enumerate(out.get("content", [])):
+            if block.get("type") == "text" and same_json(block.get("text"), out["structuredContent"]):
+                del out["structuredContent"]
+                out["structuredFromTextIndex"] = i
+                break
+    elif name in ("agent_consult", "agent_delegate") and out.get("digest"):
+        from .multi_engine.manager import compact_digest
+        return compact_digest(out)
+    return out
+
+
+def compact_response(name, result):
+    from mcp import types
+    if not isinstance(result, types.CallToolResult) or result.isError or len(result.content) != 1:
+        return result
+    block = result.content[0]
+    if not isinstance(block, types.TextContent):
+        return result
+    try:
+        raw = json.loads(block.text)
+        if not isinstance(raw, dict) or raw.get("interrupted_by_owner"):
+            return result
+        if result.structuredContent is not None and _encode(raw) != _encode(result.structuredContent):
+            return result
+        projected = project_result(name, raw)
+        text = _encode(projected)
+        if len(text) >= len(block.text):
+            return result
+        updates = {"content": [block.model_copy(update={"text": text})]}
+        if result.structuredContent is not None:
+            updates["structuredContent"] = projected
+        return result.model_copy(update=updates)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return result

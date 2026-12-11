@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 from pathlib import Path
@@ -108,38 +109,31 @@ def _run_git_sync(
     output_limit: int,
 ) -> dict:
     command = [git_bin, "-C", str(repo_dir), *cmd_args]
-    try:
-        extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
-        proc = subprocess.run(
-            command,
-            cwd=str(repo_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            env=_build_git_env(),
-            **extra,
-        )
-        return {
-            "repo_path": str(repo_dir),
-            "command": ["git", *cmd_args],
-            "exit_code": proc.returncode,
-            "timed_out": False,
-            "stdout": _truncate(proc.stdout, output_limit),
-            "stderr": _truncate(proc.stderr, output_limit),
-        }
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        return {
-            "repo_path": str(repo_dir),
-            "command": ["git", *cmd_args],
-            "exit_code": None,
-            "timed_out": True,
-            "stdout": _truncate(out, output_limit),
-            "stderr": _truncate(err, output_limit),
-        }
+    def drain(stream):
+        prefix = stream.read(output_limit)
+        excess = 0
+        while chunk := stream.read(65536):
+            excess += len(chunk)
+        return prefix + (f"\n...(truncated {excess} chars)..." if excess else "")
+
+    timed_out = False
+    with subprocess.Popen(command, cwd=str(repo_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          encoding="utf-8", errors="replace", env=_build_git_env(),
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc, \
+            ThreadPoolExecutor(max_workers=2) as readers:
+        stdout = readers.submit(drain, proc.stdout)
+        stderr = readers.submit(drain, proc.stderr)
+        try:
+            proc.wait(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            proc.wait()
+    return {
+        "repo_path": str(repo_dir), "command": ["git", *cmd_args],
+        "exit_code": None if timed_out else proc.returncode, "timed_out": timed_out,
+        "stdout": stdout.result(), "stderr": stderr.result(),
+    }
 
 
 def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:

@@ -477,11 +477,33 @@
     });
   }
 
+  // Streaming updates often change only escaped text. Compare the full template
+  // around it before touching the DOM, so controls and selection survive.
+  function patchLiveText(mainEl, previous, html) {
+    const live = /(<div class="td-chat-text" data-live-reply>)([^<]*)(<\/div>)/g;
+    if (!previous || !html.includes("data-live-reply") ||
+        previous.replace(live, "$1$3") !== html.replace(live, "$1$3")) return false;
+    const matches = [...html.matchAll(live)];
+    const nodes = mainEl.querySelectorAll("[data-live-reply]");
+    if (!matches.length || matches.length !== nodes.length) return false;
+    nodes.forEach((node, i) => {
+      const scroll = node.closest(".td-chat-scroll");
+      const follow = scroll && node.closest("details")?.open &&
+        scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 32;
+      if (node.innerHTML !== matches[i][2]) node.innerHTML = matches[i][2];
+      if (follow) scroll.scrollTop = scroll.scrollHeight;
+    });
+    return true;
+  }
+
   function replaceCard(mainEl, taskId, html, { skipUnchanged = false } = {}) {
     const selector = "details.td-usage-chat-card";
     const sameCard = mainEl.dataset.opsChatId === taskId;
     const state = scrollState(mainEl);
-    if (skipUnchanged && sameCard && state.lastHtml === html) return;
+    if (skipUnchanged && sameCard && (state.lastHtml === html || patchLiveText(mainEl, state.lastHtml, html))) {
+      state.lastHtml = html;
+      return;
+    }
     state.lastHtml = skipUnchanged ? html : null;
     const previous = new Map();
     if (sameCard) {

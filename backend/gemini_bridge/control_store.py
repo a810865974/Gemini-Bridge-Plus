@@ -102,6 +102,9 @@ class Store(NoteRouting):
                 if "chat_path" not in tcols:
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN chat_path TEXT")
             act_cols = {row["name"] for row in db.execute("PRAGMA table_info(active_tool_calls)").fetchall()}
+            for column in ("connection_id", "job_id"):
+                if column not in act_cols:
+                    db.execute(f"ALTER TABLE active_tool_calls ADD COLUMN {column} TEXT")
             if "chat_title" not in act_cols:
                 db.execute("ALTER TABLE active_tool_calls ADD COLUMN chat_title TEXT")
             if "turn_id" not in act_cols:
@@ -109,6 +112,8 @@ class Store(NoteRouting):
             if "turn_prompt" not in act_cols:
                 db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_prompt TEXT")
             acols = {row["name"] for row in db.execute("PRAGMA table_info(activity)").fetchall()}
+            if "job_id" not in acols:
+                db.execute("ALTER TABLE activity ADD COLUMN job_id TEXT")
             if "chat_id" not in acols:
                 db.execute("ALTER TABLE activity ADD COLUMN chat_id TEXT")
             if "chat_title" not in acols:
@@ -480,9 +485,10 @@ class Store(NoteRouting):
                 turn_prompt = None
         db.execute(
             """INSERT INTO activity(aid,cid,project,action,status,created,summary,log,
-               chat_id,chat_title,turn_id,turn_prompt,call_id,started) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               chat_id,chat_title,turn_id,turn_prompt,call_id,started,job_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (aid, cid, project, action, status, time.time(), summary, log, chat_id, chat_title,
-             turn_id, turn_prompt, call_id, call["started"] if call is not None else None),
+             turn_id, turn_prompt, call_id, call["started"] if call is not None else None,
+             call["job_id"] if call is not None and "job_id" in call.keys() else None),
         )
 
     def finish(self, db, row, status, summary, result=None, log=None, **call_context):
@@ -709,16 +715,21 @@ class Store(NoteRouting):
     def start_tool_call(
         db, instance, project, action, summary=None, *,
         chat_path=None, chat_title=None, turn_id=None, turn_prompt=None,
+        connection_id=None, job_id=None,
     ):
-        if chat_path is None or (chat_title is None and turn_id is None and turn_prompt is None):
+        provisional = not chat_path or chat_path.startswith("draft:")
+        if provisional or not (chat_title and turn_id and turn_prompt):
             try:
-                from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat
+                from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat, parse_gemini_chat_url
 
                 ctx = get_active_gemini_chat()
-                if chat_path is None:
-                    cid = ctx.get("chatId") or ""
-                    if cid:
-                        chat_path = f"/app/{cid}"
+                cid = ctx.get("chatId") or ""
+                if not cid or (not provisional and parse_gemini_chat_url(chat_path) != cid):
+                    ctx = {}
+                elif provisional:
+                    chat_path = f"/app/{cid}"
+                if turn_id and ctx.get("turnId") != turn_id:
+                    ctx = {}
                 if chat_title is None:
                     chat_title = ctx.get("chatTitle") or None
                 if turn_id is None:
@@ -729,8 +740,8 @@ class Store(NoteRouting):
                 pass
         call_id = uuid.uuid4().hex
         db.execute(
-            "INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path,chat_title,turn_id,turn_prompt) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (instance, call_id, project, action, time.time(), summary, chat_path, chat_title, turn_id, turn_prompt),
+            "INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path,chat_title,turn_id,turn_prompt,connection_id,job_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (instance, call_id, project, action, time.time(), summary, chat_path, chat_title, turn_id, turn_prompt, connection_id, job_id),
         )
         return call_id
 
@@ -819,6 +830,8 @@ class Store(NoteRouting):
                     {
                         "id": row["id"], "action": row["action"], "projectId": row["project"],
                         "startedAt": stamp(row["started"]),
+                        **({"connectionId": row["connection_id"]} if row["connection_id"] else {}),
+                        **({"jobId": row["job_id"]} if row["job_id"] else {}),
                         **({"summary": row["summary"]} if row["summary"] else {}),
                         **({"sessionPath": row["chat_path"]} if row["chat_path"] else {}),
                         **({"chatTitle": row["chat_title"]} if "chat_title" in row.keys() and row["chat_title"] else {}),
@@ -898,19 +911,30 @@ class Store(NoteRouting):
             raise Problem("invalid_cursor", t("activity.invalid_cursor", directory=directory))
         return int(cursor) if cursor else 2**63 - 1
 
-    def activity(self, cursor, limit=30):
+    @contextmanager
+    def read_snapshot(self):
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            yield db
+
+    def activity(self, cursor, limit=30, *, snapshot=None):
+        if snapshot is None:
+            with self.read_snapshot() as db:
+                return self.activity(cursor, limit, snapshot=db)
         bound = self.cursor_bound(cursor, directory=self.directory)
         page_size = max(1, min(200, int(limit or 30)))
-        with self.tx() as db:
-            rows = db.execute(
-                """SELECT a.*,c.label FROM activity a JOIN connections c ON c.id=a.cid
-                WHERE seq<? ORDER BY seq DESC LIMIT ?""",
-                (bound, page_size + 1),
-            ).fetchall()
+        rows = snapshot.execute(
+            """SELECT a.*,c.label FROM activity a JOIN connections c ON c.id=a.cid
+            WHERE seq<? ORDER BY seq DESC LIMIT ?""",
+            (bound, page_size + 1),
+        ).fetchall()
         return {
             "items": [
                 {
                     "id": str(r["seq"]),
+                    **({"jobId": r["job_id"]} if r["job_id"] else {}),
                     "approvalId": r["aid"],
                     "connectionId": r["cid"],
                     "source": r["label"],
@@ -1013,7 +1037,7 @@ class Store(NoteRouting):
     def list_engine_usage(self, *, limit: int = 200, project_id: str | None = None) -> list[dict]:
         """List persisted multi-engine token usage & post-run remaining quota records (newest first)."""
         cap = max(1, min(1000, int(limit or 200)))
-        with self.tx() as db:
+        with self.read_snapshot() as db:
             if project_id:
                 rows = db.execute(
                     "SELECT * FROM engine_usage_records WHERE project_id=? ORDER BY finished_ts DESC LIMIT ?",

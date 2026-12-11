@@ -17,6 +17,171 @@ from gemini_bridge.gembridge_ext.workspace_memory import WorkspaceMemoryStore
 
 
 class TestGemBridgeExt(unittest.TestCase):
+    def test_missing_root_context_live_receipt_archive_and_next_turn(self):
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+        from gemini_bridge.gembridge_ext.hud_org import apply_hud_org
+
+        jid = "me_1700000000000_abcdef"
+        common = dict(projectId="p", connectionId="c", jobId=jid)
+        root = dict(common, id="949", action="agent_consult", status="running",
+                    startedAt="2026-01-01T00:00:00Z", createdAt="2026-01-01T00:00:45Z")
+        chat = dict(chatId="68a18f6e4c329829", chatTitle="开发协同工作插件",
+                    turnId="89c7b55ba0df", turnPrompt="GPT更新了6.3")
+        polls = [dict(common, **chat, id=str(950+i), action="agent_job_status",
+                      startedAt=f"2026-01-01T00:00:{46+i}Z", status="succeeded") for i in range(5)]
+        later = {**chat, "projectId": "p", "connectionId": "c", "id": "955",
+                 "action": "read_lines", "turnId": "e94a4384ffd7", "turnPrompt": "Next",
+                 "createdAt": "2026-01-01T00:04:00Z"}
+        org = {"archivedChats": ["legacy"]}
+        for n in range(6):
+            active = polls[n:n+1]
+            groups = build_ops_groups(active, [root, *polls[:n]])["items"]
+            shown, _ = apply_hud_org(groups, org)
+            self.assertEqual([(g["id"], g["chatKey"], g["turnId"]) for g in shown],
+                             [("ops_949", chat["chatId"], chat["turnId"])])
+        groups = build_ops_groups([], [later, *reversed(polls), root])["items"]
+        self.assertEqual([g["id"] for g in groups], ["ops_955", "ops_949"])
+        self.assertEqual(groups[1]["turnPrompt"], chat["turnPrompt"])
+        self.assertEqual(groups[1]["steps"][-1]["pollCount"], 5)
+        self.assertNotIn("chatId", root)
+        # No cache mutation, no label propagation without identity.
+        for extra in ([], [{**polls[0], "status": "denied"}],
+                      [{**polls[0], "action": "agent_job_cancel"}],
+                      [{**polls[0], "startedAt": "2026-01-01T00:03:40Z"}],
+                      [polls[0], {**polls[1], "chatId": "other"}]):
+            cards = build_ops_groups([], [root, *extra, later])["items"]
+            old = next(g for g in cards if g["id"] == "ops_949")
+            self.assertEqual((old["chatId"], old["chatTitle"], old["turnPrompt"]), ("", "", ""))
+        original = {**root, **chat}
+        other = {**polls[0], "turnId": "new", "turnPrompt": "new"}
+        card = build_ops_groups([], [original, other])["items"][0]
+        self.assertEqual(card["turnId"], chat["turnId"])
+        self.assertEqual(card["steps"][-1]["turnId"], "new")
+
+    def test_probe_coalesces_and_rejects_stale_writes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext import gemini_chat_probe as probe
+
+        entered, release = threading.Event(), threading.Event()
+        def slow():
+            entered.set()
+            release.wait(3)
+            return {"chatId": "stale"}
+
+        self.addCleanup(probe.clear_cached_gemini_chat)
+        probe.clear_cached_gemini_chat()
+        with patch.object(probe, "probe_gemini_chat_uia", side_effect=slow), ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(probe.get_active_gemini_chat, force=True)
+            self.assertTrue(entered.wait(2))
+            probe.set_cached_gemini_chat("newer")
+            release.set()
+            self.assertEqual(pending.result()["chatId"], "newer")
+        with patch.object(probe, "_is_test_or_disabled", return_value=False), \
+                patch.object(probe, "probe_gemini_chat_uia", return_value={"chatId": "fresh"}) as fetch:
+            probe.set_cached_gemini_chat()
+            with patch.object(probe, "_CACHE_TS", probe.time.monotonic() - .5):
+                self.assertEqual(probe.get_active_gemini_chat()["chatId"], "fresh")
+                self.assertEqual(probe.get_active_gemini_chat()["chatId"], "fresh")
+            fetch.assert_called_once()
+
+    def test_start_snapshot_draft_and_context_isolation(self):
+        from unittest.mock import patch
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import gemini_chat_probe as probe
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "control.sqlite3")
+            with store.tx() as db, patch.object(probe, "get_active_gemini_chat") as fetch:
+                fetch.return_value = {"chatId": "original", "chatTitle": "Original", "turnId": "t1"}
+                for path in ("", "draft:temp", "/app/other"):
+                    cid = store.start_tool_call(db, "x", "p", "agent_consult", chat_path=path)
+                    call = store.tool_call(db, "x", cid)
+                    if path == "/app/other":
+                        self.assertIsNone(call["turn_id"])
+                        continue
+                    self.assertEqual(call["chat_path"], "/app/original")
+                    with patch.object(probe, "get_active_gemini_chat") as end_probe:
+                        store.event(db, None, "c", "p", "agent_consult", "running", "", call=call, call_id=cid)
+                        end_probe.assert_not_called()
+            with store.read_snapshot() as db:
+                self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT DISTINCT chat_id FROM activity").fetchone()[0], "original")
+
+    def test_reversible_model_projections(self):
+        from gemini_bridge.gembridge_ext.model_result import project_result, compact_response
+        from gemini_bridge.gembridge_ext.multi_engine.manager import (
+            MultiEngineManager, preview_delta, compact_digest, expand_digest)
+        from gemini_bridge.gembridge_ext.mcp_hub import same_json
+        from mcp import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = WorkspaceMemoryStore(Path(tmp) / "mem")
+            root = Path(tmp)
+            section = next(iter(mem.read(root)["sections"]))
+            mem.update(root, section, "工作内容👋" * 120)
+            full = mem.read(root)
+            block = types.TextContent(type="text", text=json.dumps(full, ensure_ascii=False))
+            response = types.CallToolResult(content=[block], structuredContent=full)
+            projected = compact_response("workspace_memory_read", response).structuredContent
+            self.assertNotIn("sections", projected)
+            self.assertEqual({k: projected["markdown"][a:b] for k, (a, b) in projected["sectionSlices"].items()},
+                             full["sections"])
+            self.assertIn("sections", response.structuredContent)
+            job = dict(jobId="j", status="running", badge="Codex", threadId="tid",
+                       promptPreview="p" * 1200, liveText="x" * 2400)
+            first = preview_delta(job, "")
+            delta = preview_delta(job, first["preview_version"])
+            self.assertNotIn("liveText", delta)
+            self.assertEqual(delta["unchanged"], ["promptPreview", "liveText"])
+            job.update(status="completed", fullLogPath="example", changedFiles=["file1", "file2"])
+            self.assertIs(preview_delta(job, first["preview_version"]), job)
+            job["digest"] = MultiEngineManager(root)._build_l0_digest(
+                job=job, assistant_text="answer", diff_info=job, verify_summary="OK")
+            self.assertEqual(expand_digest(compact_digest(job)), job["digest"])
+        rows = [{"path": "same/file", "line": i, "excerpt": "line"} for i in range(10)]
+        table = project_result("search_files", {"matches": rows})["matches"]
+        decoded = [dict(zip(table["columns"], row)) for row in table["rows"]]
+        for row in decoded:
+            row["path"] = table["pathByIndex"][row["path"]]
+        self.assertEqual(rows, decoded)
+        self.assertFalse(same_json('{"v":true}', {"v": 1}))
+        self.assertTrue(same_json('{"v": 1}', {"v": 1}))
+
+    def test_stream_capture_utf8_and_unique_anchors(self):
+        from gemini_bridge.gembridge_ext.raw_log import RawLog, read_tail
+        from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import _inline_anchor_slices
+        from gemini_bridge.gembridge_ext.power_pack import _numbered_slice
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = RawLog(root)
+            data = ("开头\r\n" + "👋中" * 50000 + "\n末尾").encode()
+            for i in range(0, len(data), 8191):
+                log.write(data[i:i+8191])
+            path = Path(log.finish())
+            self.assertIn(data, path.read_bytes())
+            self.assertEqual(read_tail(path, 300), (data.decode()[-300:], True))
+            self.assertEqual(log.finish(), str(path))
+            self.assertEqual(len(list(root.glob("cmd_*.log"))), 1)
+            p = root / "src"
+            p.write_text("\n".join(f"row-{i}" for i in range(1, 101)), encoding="utf-8")
+            anchors = [{"path": "src", "lines": "1-80"}, {"path": "./src", "lines": "50-100"}]
+            text = _inline_anchor_slices("prompt", anchors, root)
+            self.assertEqual(text.count("60: row-60"), 1)
+            self.assertIn("100: row-100", text)
+            self.assertEqual(_numbered_slice(p, 99, 10), (100, "99: row-99\n100: row-100"))
+
+    def test_exact_timeline_lookup_including_archive(self):
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext import hub_bridge
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [{"id": "other"}, {"id": "wanted"}]
+            with patch.object(hub_bridge, "build_unified_timeline", return_value={"items": items}), \
+                    patch.object(hub_bridge, "load_hud_org", return_value={"archivedCards": ["wanted"]}):
+                page = handle_native_op("timeline.get", {"taskId": "wanted"}, Path(tmp))
+                self.assertEqual([c["id"] for c in page["items"]], ["wanted"])
+                self.assertTrue(page["items"][0]["archived"])
+                self.assertFalse(handle_native_op("timeline.get", {"taskId": "missing"}, Path(tmp))["items"])
+
     def test_compact_pytest_pass_and_fail(self):
         ok_out = (
             "=== test session starts ===\n"

@@ -8,6 +8,63 @@ const source = readFileSync(new URL("../desktop_ui_v2/ops_chat.js", import.meta.
 const modelSource = readFileSync(new URL("../desktop_ui_v2/model_label.js", import.meta.url), "utf8");
 const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", import.meta.url), "utf8");
 
+test("missing explicit timeline ID cannot select another checkpoint", async () => {
+  const detail = readFileSync(new URL("../desktop_ui_v2/task_detail.js", import.meta.url), "utf8");
+  const body = detail.slice(detail.indexOf("  async function loadFull("), detail.indexOf("  const { loadTask,"));
+  const state = { taskId: "missing", card: null, diffs: [], selectedView: "overview" };
+  const calls = [];
+  const load = runInNewContext(body + "\nloadFull", {
+    state, document: { getElementById: () => ({}) }, renderAll() {},
+    async dispatch(op, args) {
+      calls.push([op, args.taskId]);
+      return { ok: true, data: { items: [{ id: "other", checkpointIds: ["bad"] }] } };
+    },
+  });
+  await load("missing", { keepSelection: false, isCurrent: () => true });
+  assert.equal(state.card, null);
+  assert.deepEqual(calls, [["timeline.get", "missing"]]);
+});
+
+test("HUD queues a single trailing batch during a burst", async () => {
+  const hud = readFileSync(new URL("../desktop_ui_v2/hud.js", import.meta.url), "utf8");
+  const body = hud.slice(hud.indexOf("  let _pollInFlight"), hud.indexOf("  async function refreshSections"));
+  let release, calls = 0;
+  const poll = runInNewContext(body + "\npollLoop", {
+    refreshSections() {
+      if (++calls === 1) return new Promise(resolve => { release = resolve; });
+    },
+  });
+  const p = poll();
+  assert.equal(poll(), p);
+  assert.equal(poll(), p);
+  release();
+  await p;
+  assert.equal(calls, 2);
+});
+
+test("live-only updates preserve existing card nodes and follow the bottom", () => {
+  const window = {};
+  runInNewContext(source, { window, document: {} });
+  const scroll = { scrollHeight: 300, scrollTop: 200, clientHeight: 100 };
+  const node = { innerHTML: "old", closest: s => s === "details" ? { open: true } : scroll };
+  let writes = 0;
+  const main = {
+    dataset: {}, scrollTop: 0, addEventListener() {},
+    set innerHTML(value) { writes++; },
+    querySelectorAll: s => s === "[data-live-reply]" ? [node] : [],
+  };
+  const render = value => window.opsChat.replaceCard(main, "same",
+    '<div class="td-chat-text" data-live-reply>' + value + '</div>', { skipUnchanged: true });
+  render("old");
+  render("new &lt;code&gt;");
+  assert.equal(writes, 1);
+  assert.equal(scroll.scrollTop, 300);
+  assert.equal(node.innerHTML, "new &lt;code&gt;");
+  scroll.scrollTop = 3;
+  render("another");
+  assert.equal(scroll.scrollTop, 3);
+});
+
 function createScroller(clientHeight, scrollHeight, top, maxTop, minTop = 0) {
   return {
     clientHeight,
