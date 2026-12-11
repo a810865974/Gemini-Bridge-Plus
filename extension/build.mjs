@@ -19,6 +19,8 @@ const RUNTIME_FILES = [
   "api.js",
   "background.js",
   "bridge_overlay.js",
+  "overlay_styles.js",
+  "overlay_icons.js",
   "client.js",
   "consent_detector.js",
   "content_boot.js",
