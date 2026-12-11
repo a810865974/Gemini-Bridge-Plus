@@ -6,11 +6,11 @@
   const running = new WeakMap();
   const detailTargets = new WeakMap();
   const canAnimate = (element) => element?.animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  function measure(element, marginTop = "0px") {
+  function measure(element, heightOverride = null) {
     const style = element && getComputedStyle(element);
+    const height = heightOverride !== null ? heightOverride : (element?.getBoundingClientRect().height || 0);
     return {
-      height: Math.round(element?.getBoundingClientRect().height || 0) + "px",
-      marginTop,
+      height: `${height}px`,
       paddingTop: style?.paddingTop || "0px",
       paddingBottom: style?.paddingBottom || "0px",
       borderTopWidth: style?.borderTopWidth || "0px",
@@ -18,15 +18,6 @@
       boxSizing: "border-box",
       overflow: "hidden",
     };
-  }
-
-  function parentRowGap(element) {
-    const parent = element?.parentElement;
-    if (!parent) return 0;
-    const style = getComputedStyle(parent);
-    if (!/(flex|grid)/.test(style.display)) return 0;
-    const gap = parseFloat(style.rowGap || style.gap || "0");
-    return Number.isFinite(gap) && gap > 0 ? gap : 0;
   }
 
   function animate(element, from, to, done) {
@@ -59,29 +50,33 @@
   function redraw(findOwner, update, expanded) {
     const find = () => findOwner()?.querySelector(":scope > [data-collapse-body]");
     const findCaret = () => findOwner()?.querySelector("[data-collapse-caret]");
+    const oldOwner = findOwner();
     const old = find();
     if (!canAnimate(old)) {
       update();
       return;
     }
-    const from = measure(old);
+    const oldOwnerH = oldOwner?.getBoundingClientRect().height || 0;
+    const oldSlotH = old.getBoundingClientRect().height || 0;
     const oldCaret = findCaret();
     const angle = oldCaret && getComputedStyle(oldCaret).transform;
     update();
+    const nextOwner = findOwner();
     const next = find();
     if (!next || next === old) return;
     rotate(findCaret(), angle);
-    const gap = parentRowGap(next);
-    const closedMargin = gap > 0 ? `-${gap}px` : "0px";
+    const newOwnerH = nextOwner?.getBoundingClientRect().height || 0;
     if (expanded) {
-      const startFrame = parseFloat(from.height) === 0 ? measure(null, closedMargin) : from;
-      animate(next, startFrame, measure(next));
-    } else if (parseFloat(from.height) > 0) {
+      const targetH = next.getBoundingClientRect().height || 0;
+      const startH = Math.max(0, Math.min(targetH, targetH - (newOwnerH - oldOwnerH)));
+      animate(next, measure(next, startH), measure(next, targetH));
+    } else if (oldSlotH > 0) {
       const finalChildren = [...next.childNodes];
-      const willEmpty = finalChildren.length === 0;
       next.replaceChildren(...old.childNodes);
       next.inert = true;
-      animate(next, from, measure(null, willEmpty ? closedMargin : "0px"), () => {
+      const withOldOwnerH = nextOwner?.getBoundingClientRect().height || 0;
+      const startH = Math.max(0, Math.min(oldSlotH, oldSlotH - (withOldOwnerH - oldOwnerH)));
+      animate(next, measure(next, startH), measure(null, 0), () => {
         next.replaceChildren(...finalChildren);
         next.inert = false;
       });

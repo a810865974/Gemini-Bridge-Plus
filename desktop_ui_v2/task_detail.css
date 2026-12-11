@@ -217,6 +217,7 @@ html, body.td-body {
   min-width: 0;
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;
   scrollbar-gutter: stable;
   padding: 16px 20px;
   background: var(--bg);
