@@ -1,0 +1,134 @@
+"""Built-in Multi-Engine Collaboration Module (Codex + AGY, official CLI only).
+
+Zero third-party dependencies (Python 3.11+ stdlib only).
+Provides:
+- Official `codex app-server --stdio` JSON-RPC 2.0 client (persistent lazy spawn,
+  `account/rateLimits/read` zero-token quota read, `thread/start`, `turn/start`,
+  `turn/interrupt`).
+- Official `agy -p ... --output-format stream-json` headless runner (`--model`,
+  `--effort`, `--mode plan` / `--mode accept-edits`, `--conversation` reuse to
+  avoid cold-cache penalty, and `agy -p /usage --output-format json` quota read).
+- Local environment probe (`rg`, `git`, `pwsh`, `codex`, `agy`) to prevent wasted
+  tool retries and Windows PowerShell UTF-8 mojibake.
+- Zero-intrusion Git diff (`GIT_INDEX_FILE` + `git write-tree`) integrated with
+  `CheckpointStore` so every file changed by Codex or AGY appears in the Sidecar
+  HUD timeline with side-by-side Diff and one-click rollback.
+- Per-project write mutex preventing concurrent workspace mutations.
+- Bounded async job tracking with sync grace wait + L0 digest card + log spill.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+import uuid
+
+from ...settings import read_json, state_dir, write_json
+from ..checkpoints import CheckpointStore
+from ..compact import MAX_COMPACT_OUTPUT_CHARS, compact_command_output, spill_long_output
+from ..mcp_discovery import resolve_launch_argv
+
+log = logging.getLogger("gembridge.multi_engine")
+
+CONFIG_FILENAME = "multi_engine_config.json"
+MODELS_CACHE_FILENAME = "multi_engine_models_cache.json"
+SESSIONS_INDEX_FILENAME = "multi_engine_sessions.json"
+COOLDOWN_FILENAME = "multi_engine_cooldown.json"
+MAX_PERSISTED_SESSIONS = 40
+PROMPT_WARN_CHARS = 12000
+PROMPT_MAX_CHARS = 20000
+INLINE_ANCHOR_MAX_LINES = 100
+MODELS_CACHE_TTL_SEC = 86400.0
+NEW_MODELS_SEEN_TTL_SEC = 86400.0
+VALID_MODES = {"auto", "off"}
+VALID_ENGINES = {"codex", "agy"}
+VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra"}
+VALID_EFFORT_POLICIES = {"auto", "low", "medium", "high", "xhigh", "max", "ultra"}
+AGY_EFFORT_ORDER = ("low", "medium", "high", "xhigh")
+_EFFORT_SCALE = ("low", "medium", "high", "xhigh", "max")
+_POWERSHELL_SYNTAX_RE = re.compile(
+    r"\$env:|\$LASTEXITCODE|\bGet-Content\b|\bSelect-Object\b|\bSelect-String\b|;",
+    re.IGNORECASE,
+)
+_CODEX_DISABLE_NON_CODE_PLUGINS = (
+    'plugins."browser@openai-bundled".enabled=false',
+    'plugins."computer-use@openai-bundled".enabled=false',
+    'plugins."unified-computer-use@openai-bundled".enabled=false',
+)
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "mode": "auto",
+    "codexEnabled": True,
+    "codexModel": "",
+    "codexEffortPolicy": "auto",
+    "agyEnabled": True,
+    "agyModel": "",
+    "agyEffortPolicy": "auto",
+    "allowAgyInAuto": True,
+    "agyDailyModel": "gemini-4-neon-medium",
+    "agyOrchestratorModel": "gemini-pro-orchestrator-neon",
+    "agyHeavyModel": "gemini-4-carbon-high",
+    "defaultTimeoutSec": 300,
+    "syncGraceSec": 35,
+    "quotaCacheTtlSec": 150,
+}
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+MAX_JOBS = 60
+MAX_L0_CHARS = 4800
+MAX_READONLY_SUMMARY_CHARS = 3600
+MAX_DIFF_CHARS = 1800
+IDLE_REAP_SEC = 600.0
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_FINDING_LINE_RE = re.compile(
+    r"(?:^\s*#{1,4}\s|\bP[012]\b|高危|阻塞|根因|修复|结论|风险|建议|漏洞|Bug|BUG|ERROR|FAIL|\S+\.[a-zA-Z0-9]+:\d+)",
+    re.IGNORECASE,
+)
+
+_CFG_LOCK = threading.RLock()
+_WRITE_LOCKS_GUARD = threading.Lock()
+_WRITE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _utf8_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("LANG", "C.UTF-8")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _get_write_lock(project_root: Path) -> threading.Lock:
+    key = str(project_root.resolve()).lower() if os.name == "nt" else str(project_root.resolve())
+    with _WRITE_LOCKS_GUARD:
+        lk = _WRITE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _WRITE_LOCKS[key] = lk
+        return lk
+
+
+
+
+def _facade_attr(name: str, default: Any) -> Any:
+    mod = sys.modules.get("gemini_bridge.gembridge_ext.multi_engine")
+    return getattr(mod, name, default) if mod is not None else default

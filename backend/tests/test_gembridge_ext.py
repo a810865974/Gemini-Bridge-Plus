@@ -1907,6 +1907,86 @@ class TestGemBridgeExt(unittest.TestCase):
             t2 = st.chat_ticket("inst1", "cid_new", "/app/chat_abc")
             self.assertEqual(t2["sessionToken"], t1["sessionToken"])
 
+    def test_multi_engine_package_split_and_prompt_hygiene(self):
+        from gemini_bridge import service
+        from gemini_bridge.gembridge_ext import multi_engine
+        from gemini_bridge.gembridge_ext.multi_engine import (
+            CodexRpcClient,
+            MultiEngineManager,
+            _build_workspace_snapshot,
+            build_hygiene_prefix,
+            get_multi_engine_config,
+            get_multi_engine_manager,
+            run_agy_headless,
+        )
+
+        # 1. Package facade exposes all expected symbols & submodules
+        self.assertTrue(hasattr(multi_engine, "__path__"))
+        self.assertIsNotNone(CodexRpcClient)
+        self.assertIsNotNone(MultiEngineManager)
+        self.assertTrue(callable(get_multi_engine_config))
+        self.assertTrue(callable(get_multi_engine_manager))
+        self.assertTrue(callable(run_agy_headless))
+
+        # 2. Follow-up session deduplicates static constraints
+        self.assertEqual(
+            build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="codex", is_followup=True),
+            "",
+        )
+        followup_scoped = build_hygiene_prefix(
+            readonly=True,
+            has_verify_cmd=False,
+            engine="codex",
+            is_followup=True,
+            target_files=["src/a.py"],
+            anchors=[{"path": "src/a.py", "lines": "10-20", "note": "check"}],
+        )
+        self.assertIn("[Bridge Follow-Up Scope]", followup_scoped)
+        self.assertNotIn("[Bridge Execution Constraints]", followup_scoped)
+        self.assertIn("src/a.py#L10-20", followup_scoped)
+
+        # 3. Fresh session includes AGY 400-800 read rule, PS 5.1 rule on Windows, and cold-start snapshot when no anchors
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "app.py").write_text("print(1)\n", encoding="utf-8")
+            (root / "sub").mkdir()
+            snap = _build_workspace_snapshot(root)
+            self.assertIn("top=[sub/, app.py]", snap)
+
+            fresh_agy = build_hygiene_prefix(
+                readonly=True,
+                has_verify_cmd=False,
+                engine="agy",
+                project_root=root,
+            )
+            self.assertIn("400-800 lines", fresh_agy)
+            self.assertIn("Workspace snapshot:", fresh_agy)
+            if os.name == "nt":
+                self.assertIn("PowerShell 5.1", fresh_agy)
+                self.assertIn("`&&` and `||`", fresh_agy)
+
+            # Snapshot is skipped when anchors are already provided
+            anchored = build_hygiene_prefix(
+                readonly=True,
+                has_verify_cmd=False,
+                engine="agy",
+                anchors=[{"path": "app.py", "lines": "1-1"}],
+                project_root=root,
+            )
+            self.assertNotIn("Workspace snapshot:", anchored)
+
+        # 4. Write mode includes scope & unverified-gaps discipline
+        write_prefix = build_hygiene_prefix(readonly=False, has_verify_cmd=True, engine="codex")
+        self.assertIn("unverified gaps", write_prefix)
+
+        # 5. service.server_instructions includes PS 5.1 rule (win32 only) and ctl_report batching rule
+        win_instr = service.server_instructions("win32")
+        self.assertIn("PowerShell 5.1", win_instr)
+        self.assertIn("ctl_report", win_instr)
+        lin_instr = service.server_instructions("linux")
+        self.assertNotIn("PowerShell 5.1", lin_instr)
+        self.assertIn("ctl_report", lin_instr)
+
 
 if __name__ == "__main__":
     unittest.main()

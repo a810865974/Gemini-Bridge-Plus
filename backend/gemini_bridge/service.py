@@ -32,6 +32,7 @@ from .project_tree import add_search
 
 
 _WINDOWS_SCREENSHOT_INSTRUCTIONS = (
+    "In Windows PowerShell 5.1 commands (`run_command`/`project_pipeline`), avoid `&&` and `||` (use `;` with `$LASTEXITCODE` checks or separate `commands` entries). "
     "Use list_windows to discover exact visible Windows window titles before calling window_screenshot. "
     "window_screenshot returns file metadata. To view the capture, pass its screenshot_path directly to read_image. "
     "Do not copy the file into the project. Do not infer image content from metadata. "
@@ -54,7 +55,7 @@ def server_instructions(platform: str | None = None) -> str:
         "Outside Gemini web chat, cite local paths in inline backticks (e.g. `D:\\path\\to\\file`, not `file://`) so the user can reveal them in their file manager.\n\n"
         f"{FILE_CARD_INSTRUCTIONS}\n\n"
         "仅在执行用户当前任务需要时调用本机工具。不要为了等待用户插话、维持会话或监视状态而建立长时间等待，"
-        "也不要周期性轮询工具。任务完成后停止调用；用户提出新需求时再继续工作。"
+        "也不要周期性轮询工具或单独发一轮仅调用 `ctl_report`/`ctl_todo`（应与实质读写工具同回合并发）。任务完成后停止调用；用户提出新需求时再继续工作。"
         "用户插话先保存在本机，等下一次正常调用工具时随结果返回。\n\n"
         "顶级 `_owner_messages` 按 `from` 区分：`owner` 为用户新指令（含 `interrupted_by_owner: true` 表示已叫停，请优先响应），其余为本机脚本回执。"
         "不得通过本机命令主动调用其他自主 AI Agent。"

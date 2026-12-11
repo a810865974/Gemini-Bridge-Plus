@@ -343,7 +343,7 @@ def register_extensions(ctx, state: Path) -> None:
         replace: bool = True,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Update the persistent task checklist (with optional top-level task title) shown in the Sidecar HUD."""
+        """Update the persistent task checklist (with optional top-level task title) shown in the Sidecar HUD. Batch with substantive tools instead of spending a solo turn."""
         return task_store.update_todos(todos, title=title, replace=replace, project=project or "")
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
@@ -354,7 +354,7 @@ def register_extensions(ctx, state: Path) -> None:
         title: str = "",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Report current execution progress or milestone (with optional task title) to the Sidecar HUD and Overview."""
+        """Report current execution progress or milestone (with optional task title) to the Sidecar HUD and Overview. Batch with substantive tools instead of spending a solo turn."""
         return task_store.report_progress(message, phase=phase, progress=progress, title=title, project=project or "")
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
@@ -453,7 +453,7 @@ def register_extensions(ctx, state: Path) -> None:
         explicit_override: bool = False,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via official local Codex or AGY CLI (no workspace edits)."""
+        """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via official local Codex or AGY CLI (no workspace edits). Prefer passing `anchors` for known locations (auto-inlined locally) and reusing `conversation_id` on follow-ups to preserve prompt cache."""
         project_id, _, root = ctx.projects.select(project, None)
         return await me_mgr.start_job(
             project_id=project_id,
@@ -489,7 +489,7 @@ def register_extensions(ctx, state: Path) -> None:
         explicit_override: bool = False,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Delegate workspace code editing/refactoring to official local Codex or AGY CLI with write-mutex protection, pre-edit Checkpoint snapshot, zero-intrusion Git diff, optional local verification, and L0 digest return."""
+        """Delegate workspace code editing/refactoring to official local Codex or AGY CLI with write-mutex protection, pre-edit Checkpoint snapshot, zero-intrusion Git diff, optional local verification (`verify_cmds` runs locally at zero token cost), and L0 digest return. Pass `target_files`/`anchors` to scope reads and reuse `conversation_id` on follow-ups."""
         project_id, _, root = ctx.projects.select(project, None)
         return await me_mgr.start_job(
             project_id=project_id,
