@@ -142,7 +142,8 @@ test("reply strips digest wrappers and renders compact localized pills and log a
     jobRef: { durationMs: 31000 },
   });
   assert.match(html, /td-chat-meta">Execute · 23:44:01<\/div>/);
-  assert.match(html, /<strong>Codex<\/strong><span class="pill">gpt-6\.2-sol · 中<\/span><span class="pill ok">completed/);
+  assert.match(html, /<strong>gpt-6\.2-sol · 中<\/strong><span class="pill ok">completed/);
+  assert.doesNotMatch(html, /<strong>Codex<\/strong>/);
   assert.match(html, /<span class="pill">233\.6k tok<\/span>/);
   assert.ok(html.includes('<span class="pill">1分57秒</span>'));
   assert.match(html, /class="td-chat-text">Reply &lt;body><\/div>/);
@@ -157,10 +158,15 @@ test("reply strips digest wrappers and renders compact localized pills and log a
 test("reply keeps real paragraphs and falls back to job ref duration or poll span", () => {
   const preview = "[AGY · model] status=completed\n\nFull log: mentioned in the reply\n\nFinal paragraph\n\nFull log (distilled above): /tmp/log\ncontinued footer";
   let html = renderReply({ lang: "en", responsePreview: preview, jobRef: { durationMs: 42400 } });
-  assert.match(html, /gpt-6\.2-sol · medium/);
+  assert.match(html, /<strong>gpt-6\.2-sol · medium<\/strong><span class="pill ok">completed/);
   assert.match(html, /<span class="pill">42s<\/span>/);
   assert.match(html, /Full log: mentioned in the reply\n\nFinal paragraph<\/div>/);
   assert.doesNotMatch(html, /status=completed|distilled above|continued footer|Polled/);
+  const agyHtml = renderPollingSteps([
+    { action: "agent_consult", jobId: "agy1", ts: 10, engine: "agy", model: "gemini-4-hydrogen-medium", effort: "medium", status: "completed", responsePreview: "ok" },
+  ], "zh").chatHtml;
+  assert.match(agyHtml, /<strong>gemini-4-hydrogen · 中<\/strong><span class="pill ok">completed/);
+  assert.doesNotMatch(agyHtml, /hydrogen-medium/);
   html = renderReply({ lang: "en", responsePreview: preview });
   assert.match(html, /<span class="pill">17s<\/span>/);
   assert.match(html, /aria-label="Copy path"/);
@@ -203,11 +209,11 @@ test("log actions send the full path and copy feedback restores the icon", async
   assert.deepEqual(calls, [["copy", logPath], ["reveal", logPath]]);
 });
 
-function renderPollingSteps(steps) {
+function renderPollingSteps(steps, lang = "en") {
   const window = {};
   runInNewContext(source, { window });
   return window.opsChat.render(steps, {
-    lang: "en", esc: escapeHtml, formatTime: () => "", formatAction: (value) => value,
+    lang, esc: escapeHtml, formatTime: () => "", formatAction: (value) => value,
     formatStatus: (value) => value,
   });
 }

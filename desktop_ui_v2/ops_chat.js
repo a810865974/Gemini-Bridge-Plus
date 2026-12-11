@@ -136,8 +136,15 @@
       const statusText = formatStatus(status);
       const title = [formatAction(first.action), formatTime(first.createdAt || "")]
         .filter(Boolean).join(" · ");
-      const effort = first.effort || ref.effort;
-      const modelPill = [first.model || ref.model, en ? effort : effortLabels.get(effort) || effort].filter(Boolean).join(" · ");
+      const rawModel = String(first.model || ref.model || "").trim();
+      const rawEffort = String(first.effort || ref.effort || "").trim().toLowerCase();
+      const effortSuffix = rawModel.match(/-(xhigh|high|medium|low)$/i);
+      const effectiveEffort = rawEffort || (effortSuffix ? effortSuffix[1].toLowerCase() : "");
+      const baseModel = effortSuffix && (!rawEffort || effortSuffix[1].toLowerCase() === rawEffort)
+        ? rawModel.slice(0, -effortSuffix[0].length)
+        : rawModel;
+      const effortText = effectiveEffort ? (en ? effectiveEffort : effortLabels.get(effectiveEffort) || effectiveEffort) : "";
+      const headerName = [baseModel, effortText].filter(Boolean).join(" · ") || engineName;
       const prompt = first.promptPreview || ref.promptPreview || first.summary;
       const reply = cleanReply(first.responsePreview || ref.summaryPreview || first.log) || statusText;
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
@@ -168,7 +175,7 @@
         <div class="td-chat-message">
           ${avatar(engine === "agy" ? "agy" : "codex", engineName)}
           <div class="td-chat-bubble">
-            <div class="td-chat-head td-chat-meta"><strong>${esc(engineName)}</strong>${modelPill ? `<span class="pill">${esc(modelPill)}</span>` : ""}<span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
+            <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
             <div class="td-chat-text"${running && engine === "codex" ? " data-live-reply" : ""}>${esc(reply)}</div>
             ${running && (first.progress || ref.progress) && (first.progress || ref.progress) !== reply
               ? `<div class="td-chat-meta">${esc(first.progress || ref.progress)}</div>` : ""}
