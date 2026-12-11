@@ -1987,6 +1987,90 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertNotIn("PowerShell 5.1", lin_instr)
         self.assertIn("ctl_report", lin_instr)
 
+        # 6. AST guard: every submodule in multi_engine has zero undefined global names
+        import ast
+        import builtins
+        import importlib
+
+        pkg_dir = Path(multi_engine.__file__).parent
+        for py_file in sorted(pkg_dir.glob("*.py")):
+            if py_file.name == "__init__.py":
+                continue
+            mod = importlib.import_module(f"gemini_bridge.gembridge_ext.multi_engine.{py_file.stem}")
+            mod_ns = set(dir(mod)) | set(dir(builtins))
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+
+            class _ScopeChecker(ast.NodeVisitor):
+                def __init__(self):
+                    self.scopes = [mod_ns]
+                    self.missing = []
+
+                def _bind(self, node, scope):
+                    if isinstance(node, ast.Name):
+                        scope.add(node.id)
+                    elif isinstance(node, (ast.Tuple, ast.List)):
+                        for el in node.elts:
+                            self._bind(el, scope)
+                    elif isinstance(node, ast.Starred):
+                        self._bind(node.value, scope)
+
+                def _locals(self, body):
+                    loc = set()
+                    for n in ast.walk(ast.Module(body=body, type_ignores=[])):
+                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            loc.add(n.name)
+                        elif isinstance(n, ast.Assign):
+                            for t in n.targets:
+                                self._bind(t, loc)
+                        elif isinstance(n, (ast.AnnAssign, ast.For, ast.AsyncFor, ast.comprehension, ast.NamedExpr)):
+                            self._bind(n.target, loc)
+                        elif isinstance(n, (ast.With, ast.AsyncWith)):
+                            for it in n.items:
+                                if it.optional_vars:
+                                    self._bind(it.optional_vars, loc)
+                        elif isinstance(n, ast.ExceptHandler) and n.name:
+                            loc.add(n.name)
+                        elif isinstance(n, ast.Import):
+                            for a in n.names:
+                                loc.add(a.asname or a.name.split(".")[0])
+                        elif isinstance(n, ast.ImportFrom):
+                            for a in n.names:
+                                loc.add(a.asname or a.name)
+                    return loc
+
+                def _visit_fn(self, node):
+                    loc = self._locals(node.body)
+                    for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        loc.add(a.arg)
+                    if node.args.vararg:
+                        loc.add(node.args.vararg.arg)
+                    if node.args.kwarg:
+                        loc.add(node.args.kwarg.arg)
+                    self.scopes.append(loc)
+                    for st in node.body:
+                        self.visit(st)
+                    self.scopes.pop()
+
+                def visit_FunctionDef(self, node):
+                    self._visit_fn(node)
+
+                def visit_AsyncFunctionDef(self, node):
+                    self._visit_fn(node)
+
+                def visit_Lambda(self, node):
+                    loc = {a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs}
+                    self.scopes.append(loc)
+                    self.visit(node.body)
+                    self.scopes.pop()
+
+                def visit_Name(self, node):
+                    if isinstance(node.ctx, ast.Load) and not any(node.id in s for s in self.scopes):
+                        self.missing.append((node.lineno, node.id))
+
+            checker = _ScopeChecker()
+            checker.visit(tree)
+            self.assertEqual(checker.missing, [], f"Undefined names in {py_file.name}: {checker.missing}")
+
 
 if __name__ == "__main__":
     unittest.main()
