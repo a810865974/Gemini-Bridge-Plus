@@ -51,7 +51,7 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
       return;
     }
     if (seenAt) _hudNewModelsSeenSent = true;
-    const lines = list.map((m) => `• [${m.engine || ""}] ${m.displayName || m.id}`);
+    const lines = list.map((m) => `• [${m.engine || ""}] ${window.formatModelLabel({ model: m.displayName || m.id })}`);
     setRoundedTip(badge, `发现 ${list.length} 个新模型（查看后 24 小时自动消失）：\n${lines.join("\n")}`);
     badge.classList.remove("hidden");
   }

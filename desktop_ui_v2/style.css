@@ -952,3 +952,15 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   }
 }
 
+
+.pill.model-done {
+  color: #6D28D9;
+  background: #F5F3FF;
+  border-color: #DDD6FE;
+}
+
+[data-theme="dark"] .pill.model-done {
+  color: #C4B5FD;
+  background: #2B2043;
+  border-color: #5B4385;
+}

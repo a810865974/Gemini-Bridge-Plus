@@ -665,7 +665,7 @@ function renderAiConfigStatus() {
   if (!el || !state.aiConfig) return;
   el.style.color = "var(--ok-text, #1b7f4b)";
   if (state.aiConfig.configured) {
-    el.textContent = t("ai.configured", { model: state.aiConfig.model || "" });
+    el.textContent = t("ai.configured", { model: window.formatModelLabel({ model: state.aiConfig.model }) });
   } else {
     el.textContent = t("ai.notConfigured");
   }
@@ -851,7 +851,7 @@ function renderApprovals() {
         ? `<div class="ai-review-box risk-${esc(revRisk || "medium")}">
             <div class="ai-review-head">
               <span class="pill ${revRisk === "low" ? "ok" : revRisk === "medium" ? "warn" : "danger"}">${esc(t(`ai.risk.${revRisk}`) || revRisk)}</span>
-              ${rev.model ? `<span class="small muted">${esc(rev.model)}</span>` : ""}
+              ${rev.model ? `<span class="small muted">${esc(window.formatModelLabel({ model: rev.model }))}</span>` : ""}
               ${needDouble ? `<span class="pill danger">${esc(t("ai.doubleConfirmTag"))}</span>` : ""}
               <span>${esc(rev.summary || "")}</span>
             </div>

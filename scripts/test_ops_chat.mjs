@@ -5,6 +5,9 @@ import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../desktop_ui_v2/ops_chat.js", import.meta.url), "utf8");
 
+const modelSource = readFileSync(new URL("../desktop_ui_v2/model_label.js", import.meta.url), "utf8");
+const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", import.meta.url), "utf8");
+
 function createScroller(clientHeight, scrollHeight, top, maxTop, minTop = 0) {
   return {
     clientHeight,
@@ -117,7 +120,7 @@ const escapeHtml = (value) => String(value ?? "").replaceAll("&", "&amp;").repla
 
 function renderReply({ lang = "zh-CN", responsePreview, durationMs, jobRef = {} }) {
   const window = {};
-  runInNewContext(source, { window });
+  runInNewContext(modelSource + "\n" + source, { window });
   return window.opsChat.render([
     {
       action: "agent_delegate", jobId: "job", engine: "codex", createdAt: "2026-12-11T23:44:01Z",
@@ -143,8 +146,8 @@ test("reply strips digest wrappers and renders compact localized pills and log a
     durationMs: 116600,
     jobRef: { durationMs: 31000 },
   });
-  assert.match(html, /Execute · 23:44:01\s*<\/summary>/);
-  assert.match(html, /<strong>gpt-6\.2-sol · 中<\/strong><span class="pill ok">completed/);
+  assert.match(html, /Execute · 23:44:01[\s\S]*233\.6k tok[\s\S]*<\/summary>/);
+  assert.match(html, /<strong>gpt 6\.2 sol 中<\/strong><span class="pill ok">completed/);
   assert.doesNotMatch(html, /<strong>Codex<\/strong>/);
   assert.match(html, /<span class="pill">233\.6k tok<\/span>/);
   assert.ok(html.includes('<span class="pill">1分57秒</span>'));
@@ -160,14 +163,14 @@ test("reply strips digest wrappers and renders compact localized pills and log a
 test("reply keeps real paragraphs and falls back to job ref duration or poll span", () => {
   const preview = "[AGY · model] status=completed\n\nFull log: mentioned in the reply\n\nFinal paragraph\n\nFull log (distilled above): /tmp/log\ncontinued footer";
   let html = renderReply({ lang: "en", responsePreview: preview, jobRef: { durationMs: 42400 } });
-  assert.match(html, /<strong>gpt-6\.2-sol · medium<\/strong><span class="pill ok">completed/);
+  assert.match(html, /<strong>gpt 6\.2 sol medium<\/strong><span class="pill ok">completed/);
   assert.match(html, /<span class="pill">42s<\/span>/);
   assert.match(html, /Full log: mentioned in the reply\n\nFinal paragraph<\/div>/);
   assert.doesNotMatch(html, /status=completed|distilled above|continued footer|Polled/);
   const agyHtml = renderPollingSteps([
     { action: "agent_consult", jobId: "agy1", ts: 10, engine: "agy", model: "gemini-4-hydrogen-medium", effort: "medium", status: "completed", responsePreview: "ok" },
   ], "zh").entriesHtml;
-  assert.match(agyHtml, /<strong>gemini-4-hydrogen · 中<\/strong><span class="pill ok">completed/);
+  assert.match(agyHtml, /<strong>gemini 4 hydrogen 中<\/strong><span class="pill ok">completed/);
   assert.doesNotMatch(agyHtml, /hydrogen-medium/);
   html = renderReply({ lang: "en", responsePreview: preview });
   assert.match(html, /<span class="pill">17s<\/span>/);
@@ -194,7 +197,7 @@ test("log actions send the full path and copy feedback restores the icon", async
       reveal_path(path) { calls.push(["reveal", path]); return { ok: true }; },
     } },
   };
-  runInNewContext(source, { window });
+  runInNewContext(modelSource + "\n" + source, { window });
   const scroll = { dataset: {}, addEventListener() {} };
   const card = { dataset: { turnKey: "turn" }, querySelector: () => scroll, addEventListener() {} };
   const main = {
@@ -218,7 +221,7 @@ test("log actions send the full path and copy feedback restores the icon", async
 
 function renderPollingSteps(steps, lang = "en", usage = null) {
   const window = {};
-  runInNewContext(source, { window });
+  runInNewContext(modelSource + "\n" + source, { window });
   return window.opsChat.render(steps, {
     lang, usage, esc: escapeHtml, formatTime: () => "", formatAction: (value) => value,
     formatStatus: (value) => value,
@@ -262,7 +265,7 @@ test("normal poll logs stay out of chat notes even when there is no reply previe
   assert.match(result.entriesHtml, /Cancelled by user/);
 });
 
-test("tool steps and individually collapsible engine turns render in timestamp order beneath usage", () => {
+test("tool steps and individually collapsible engine turns render in timestamp order with usage in each summary", () => {
   const { summaryHtml, entriesHtml } = renderPollingSteps([
     { action: "agent_delegate", jobId: "second", ts: 40, summary: "Second request" },
     { action: "run_command", ts: 30, summary: "Between requests" },
@@ -271,15 +274,16 @@ test("tool steps and individually collapsible engine turns render in timestamp o
     { action: "read_file", ts: 10, summary: "Before requests" },
     { action: "agent_job_status", jobId: "second", ts: 50, jobRef: { summaryPreview: "Second response" } },
   ], "zh", { totalTokens: 150, quotaAfter: { codex5h: 80 } });
-  assert.match(summaryHtml, /双引擎 Token 消耗与剩余余量[\s\S]*150 tok[\s\S]*5h 80%/);
-  assert.doesNotMatch(summaryHtml, /<details|request|response/);
+  assert.equal(summaryHtml, "");
+  assert.match(entriesHtml, /<summary[\s\S]*5h 80%[\s\S]*<\/summary>/);
+  assert.doesNotMatch(entriesHtml, /<details[^>]*\bopen\b/);
   assert.equal((entriesHtml.match(/<details/g) || []).length, 2);
-  assert.match(entriesHtml, /Before requests[\s\S]*data-turn-key="consult-call"[\s\S]*First request[\s\S]*Cancelled first[\s\S]*Between requests[\s\S]*Second request[\s\S]*Second response/);
+  assert.match(entriesHtml, /Before requests[\s\S]*data-turn-key="turn:consult-call"[\s\S]*First request[\s\S]*Cancelled first[\s\S]*Between requests[\s\S]*Second request[\s\S]*Second response/);
 });
 
 test("the archive can still request grouped conversation HTML and ordinary steps", () => {
   const window = {};
-  runInNewContext(source, { window });
+  runInNewContext(modelSource + "\n" + source, { window });
   const { ordinarySteps, chatHtml } = window.opsChat.render([
     { action: "read_file", summary: "Read file" },
     { action: "agent_consult", summary: "Consult" },
@@ -316,10 +320,66 @@ test("refresh matches each engine turn by key and preserves collapse and live sc
     addEventListener() {},
   };
   const window = { collapseAnim: { isOpen: (turn) => turn.open } };
-  runInNewContext(source, { window });
+  runInNewContext(modelSource + "\n" + source, { window });
   window.opsChat.replaceCard(main, "ops_42", "refreshed");
   assert.equal(main.scrollTop, 65);
   assert.equal(finished.scroll.scrollTop, 150);
   assert.equal(refreshed.open, false);
   assert.equal(Number(refreshed.scroll.dataset.savedScrollTop), 40);
+});
+
+test("successful adjacent steps merge while failures and singletons stay flat", () => {
+  const steps = ["ok", "completed", "denied", "ok"].map((status, i) => ({
+    id: String(i), action: "project_inspect", status, ts: i + 1,
+    summary: ["读 hud.js", '读 ops_chat.js；搜 "loadProjects" +1', "Denied", "Read alone"][i],
+  }));
+  const { entriesHtml, summaryHtml } = renderPollingSteps(steps, "zh", { totalTokens: 4 });
+  assert.match(summaryHtml, /4 tok/);
+  assert.equal((entriesHtml.match(/<details/g) || []).length, 1);
+  assert.doesNotMatch(entriesHtml, /<details[^>]*\bopen\b/);
+  assert.match(entriesHtml, /读 2 个文件 · 搜 2 次[\s\S]*<\/details>[\s\S]*Denied[\s\S]*Read alone/);
+});
+
+test("card expansion persists by task and key and restores closed state", () => {
+  const values = new Map();
+  const window = { localStorage: { getItem: (key) => values.get(key), setItem: (key, value) => values.set(key, value) } };
+  const makeCard = (task, key) => {
+    const card = { dataset: { turnKey: key }, addEventListener(_type, callback) { this.toggle = callback; } };
+    window.opsChat.restoreExpansion(card, task);
+    return card;
+  };
+  runInNewContext(source, { window });
+  const initial = makeCard("task", "group:1");
+  assert.equal(initial.open, false);
+  initial.open = true;
+  initial.toggle();
+  runInNewContext(source, { window });
+  const reopened = makeCard("task", "group:1");
+  assert.equal(reopened.open, true);
+  assert.equal(makeCard("other-task", "group:1").open, false);
+  reopened.open = false;
+  reopened.toggle();
+  assert.equal(makeCard("task", "group:1").open, false);
+});
+
+test("model labels strip display separators while preserving versions and effort", () => {
+  const window = {};
+  runInNewContext(modelSource, { window });
+  const format = window.formatModelLabel;
+  assert.equal(format({ model: "gpt-6.2·sol", effort: "medium", lang: "zh-CN" }), "gpt 6.2 sol 中");
+  assert.equal(format({ model: "claude-opus-5.5-medium", engine: "agy" }), "claude opus 5.5 medium");
+  assert.equal(format({ engine: "codex", effort: "high", lang: "zh-CN" }), "Codex 高");
+});
+
+test("intraline diff marks only meaningful one-to-one edits", () => {
+  const window = {};
+  runInNewContext(diffSource, { window });
+  const marks = (diff) => window.taskDetailDiff.parseDiffOps(diff, escapeHtml)
+    .flatMap((op) => [...(op.dels || []), ...(op.adds || [])]).map((line) => line.html).join("\n");
+  assert.match(marks("@@ -1 +1 @@\n-  const threshold = 1;\n+  const threshold = 2;"), /diff-hl-add/);
+  assert.doesNotMatch(marks("@@ -1 +1 @@\n-     old();\n+     new();"), /diff-hl-/);
+  for (const [removed, added] of [[2, 3], [6, 10]]) {
+    const lines = ["@@ -1 +1 @@", ...Array(removed).fill("-const threshold = 1;"), ...Array(added).fill("+const threshold = 2;")];
+    assert.doesNotMatch(marks(lines.join("\n")), /diff-hl-/);
+  }
 });

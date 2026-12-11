@@ -181,6 +181,23 @@
     };
   }
 
+  function inlineSimilarity(a, b) {
+    const words = (text) => text.match(/[\p{L}\p{N}_]+/gu)?.filter((word) => /[\p{L}\p{N}]/u.test(word)) || [];
+    const left = words(a);
+    const right = words(b);
+    const counts = new Map();
+    for (const word of left) counts.set(word, (counts.get(word) || 0) + 1);
+    let common = 0;
+    for (const word of right) {
+      const count = counts.get(word);
+      if (!count) continue;
+      common += word.length;
+      counts.set(word, count - 1);
+    }
+    const size = (tokens) => tokens.reduce((sum, word) => sum + word.length, 0);
+    return common / (Math.max(size(left), size(right)) || 1);
+  }
+
   function parseDiffOps(raw, esc) {
     const lines = String(raw || "").split(/\r?\n/);
     let leftNo = 0;
@@ -191,9 +208,20 @@
 
     const flushBuf = () => {
       if (!delBuf.length && !addBuf.length) return;
-      const pairCount = Math.min(delBuf.length, addBuf.length);
+      const pairCount = delBuf.length === 1 && addBuf.length === 1 ? 1 : 0;
       for (let i = 0; i < pairCount; i++) {
-        const inline = computeInlineDiff(delBuf[i].text, addBuf[i].text, esc);
+        const oldText = delBuf[i].text;
+        const newText = addBuf[i].text;
+        const oldCore = oldText.trim();
+        const newCore = newText.trim();
+        if (oldCore === newCore || inlineSimilarity(oldCore, newCore) < 0.60) {
+          delBuf[i].html = esc(oldText);
+          addBuf[i].html = esc(newText);
+          continue;
+        }
+        const inline = computeInlineDiff(oldCore, newCore, esc);
+        inline.oldHtml = esc(oldText.match(/^\s*/)[0]) + inline.oldHtml + esc(oldText.match(/\s*$/)[0]);
+        inline.newHtml = esc(newText.match(/^\s*/)[0]) + inline.newHtml + esc(newText.match(/\s*$/)[0]);
         delBuf[i].html = inline.oldHtml;
         addBuf[i].html = inline.newHtml;
       }
@@ -369,6 +397,7 @@
   }
 
   window.taskDetailDiff = {
+    parseDiffOps,
     countDiffLines,
     statusLabel,
     renderDiffStatBar,

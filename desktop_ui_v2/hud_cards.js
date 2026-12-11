@@ -19,6 +19,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     run_command: "运行本地命令",
     run_task: "运行项目任务",
     project_inspect: "复合项目探针",
+    permission_confirm: "权限确认",
     project_pipeline: "原子编辑流水线",
     parse_doc: "解析本地文档",
     web_audit: "本地前端自检",
@@ -50,6 +51,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
   };
 
   function formatActionLabel(act) {
+    if (act === "permission_confirm" && state.lang === "en") return "Permission confirmation";
     const key = String(act || "").trim();
     if (state.lang === "en") return key || "tool";
     return ACTION_ZH[key] ? `${ACTION_ZH[key]}` : (key || "本地操作");
@@ -176,10 +178,12 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         const eb = byEng[ek];
         if (!eb) continue;
         const engine = ek === "codex" ? "Codex" : ek === "agy" ? "AGY" : ek.toUpperCase();
-        const config = [eb.models?.join("/"), eb.efforts?.join("/")].filter(Boolean).join(" · ");
+        const models = eb.models?.map((model) => window.formatModelLabel({ model, lang: state.lang }));
+        const efforts = eb.efforts?.map((effort) => window.formatModelLabel({ effort, lang: state.lang }));
+        const config = [models?.join("/"), efforts?.join("/")].filter(Boolean).join(" ");
         const label = config ? `${engine} (${config})` : engine;
         const tLine = formatTokenLine(eb);
-        if (tLine) lines.push(`${label}：${tLine}`);
+        lines.push(tLine ? `${label}：${tLine}` : label);
       }
       if (!lines.length) {
         const tLine = formatTokenLine(u);
@@ -192,11 +196,11 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
 
     const buildStepTooltip = (st) => {
       const lines = [];
-      const base = String(st.summary || st.action || "").trim();
+      const base = String(st.summary || st.action || "").replace(/^\[(?:Codex|AGY)\s*·[^\]]*\]\s*/i, "").trim();
       if (base) lines.push(base);
       if (st.model || st.effort) {
         const engine = st.engine === "codex" ? "Codex" : st.engine === "agy" ? "AGY" : st.engine;
-        lines.push([engine, st.model, st.effort].filter(Boolean).join(" · "));
+        lines.push(window.formatModelLabel({ ...st, engine, lang: state.lang }));
       }
       if (st.tokenUsage && st.tokenUsage.totalTokens) {
         lines.push(`Token：${formatTokenLine(st.tokenUsage)}`);
@@ -208,7 +212,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       if (st.action === "agent_job_status" && st.jobRef) {
         const ref = st.jobRef;
         const engLabel = ref.engine === "codex" ? "Codex" : ref.engine === "agy" ? "AGY" : (ref.engine || "");
-        const head = [engLabel, ref.model, ref.effort, ref.status].filter(Boolean).join(" · ");
+        const head = [window.formatModelLabel({ ...ref, engine: engLabel, lang: state.lang }), ref.status].filter(Boolean).join(" · ");
         if (head) lines.push(`关联任务：${head}`);
         if (ref.tokenUsage && ref.tokenUsage.totalTokens) {
           lines.push(`任务累计：${formatTokenLine(ref.tokenUsage)}`);
@@ -226,17 +230,26 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const active = Boolean(g.isActive);
       const defaultOpen = active || Boolean(isLatestTurn);
       const expanded = state.opsCardExpansion.get(g.id) ?? defaultOpen;
+      const steps = (g.steps || []).filter(showOpsStep);
+      const hasEngine = ["codex", "agy"].some((engine) => g.usageSummary?.byEngine?.[engine])
+        || steps.some((step) => ["agent_consult", "agent_delegate"].includes(step.action)
+          && ["codex", "agy"].includes(step.engine || step.jobRef?.engine));
       const statusPill = active
         ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
         : g.hasError
           ? `<span class="pill warn">${esc(t("hud.opsFailed"))}</span>`
-          : `<span class="pill ok">${esc(t("hud.statusDone"))}</span>`;
-      const steps = (g.steps || []).filter(showOpsStep);
-      const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: steps.length }))}</span>`;
+          : `<span class="pill ${hasEngine ? "model-done" : "ok"}">${esc(t("hud.statusDone"))}</span>`;
+      const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: window.opsChat.displayStepCount(g.steps || []) }))}</span>`;
       const filesPill = g.fileCount
         ? `<span class="pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
         : "";
 
+      const refsByJob = new Map();
+      for (const step of g.steps || []) {
+        const ref = step.jobRef;
+        const id = ref?.jobId || step.jobId;
+        if (id && ref) refsByJob.set(id, { ...refsByJob.get(id), ...ref });
+      }
       const reversedSteps = steps.map((st, idx) => ({ st, idx })).reverse();
       const expandedBody = expanded
         ? `<div class="tl-active-steps">${reversedSteps
@@ -246,10 +259,23 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               const engMatch = rawSummary.match(/^\[(Codex|AGY)\s*·\s*([^\]]+)\]\s*(.*)$/);
               const actionLabel = formatActionLabel(st.action);
               let labelHtml = "";
-              if (engMatch) {
-                const engClass = engMatch[1] === "Codex" ? "eng-codex" : "eng-agy";
-                const rest = engMatch[3] ? ` · ${engMatch[3].slice(0, 48)}` : "";
-                labelHtml = `<span class="ops-engine-tag ${engClass}">${esc(engMatch[1])} · ${esc(engMatch[2])}</span>${esc(actionLabel)}${esc(rest)}`;
+              const id = st.jobId || st.jobRef?.jobId;
+              const ref = { ...refsByJob.get(id), ...st.jobRef };
+              const engine = String(st.engine || ref.engine || engMatch?.[1] || "").toLowerCase();
+              const legacy = engMatch?.[2]?.trim() || "";
+              const legacyEffort = legacy.match(/^(low|medium|high|xhigh)$/i)?.[1];
+              const hasBadge = ["codex", "agy"].includes(engine)
+                && (engMatch || ["agent_consult", "agent_delegate"].includes(st.action));
+              let modelTip = "";
+              if (hasBadge) {
+                modelTip = window.formatModelLabel({
+                  model: st.model || ref.model || (!legacyEffort && legacy),
+                  effort: st.effort || ref.effort || legacyEffort,
+                  engine, lang: state.lang,
+                });
+                const iconPath = engine === "codex" ? "icons/avatar-gpt.png" : "icons/avatar-agy.png";
+                const rest = engMatch?.[3] ? ` · ${engMatch[3].slice(0, 48)}` : "";
+                labelHtml = `<span class="ops-engine-tag eng-${engine}" title="${esc(modelTip)}" aria-label="${esc(modelTip)}"><img src="${iconPath}" alt="" /><span>${esc(modelTip)}</span></span><span class="ops-step-brief">${esc(actionLabel + rest)}</span>`;
               } else {
                 let cleanSummary = rawSummary.trim();
                 if (actionLabel && cleanSummary.startsWith(actionLabel)) {
@@ -258,12 +284,12 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
                 const brief = cleanSummary ? ` · ${cleanSummary.slice(0, 60)}` : "";
                 labelHtml = `${esc(actionLabel)}${esc(brief)}`;
               }
-              const stepTip = buildStepTooltip(st);
+              const stepTip = [modelTip, buildStepTooltip(st)].filter(Boolean).join("\n");
               return `
               <div class="ops-step-row" title="${esc(stepTip)}">
                 <span class="ops-step-idx">${idx + 1}.</span>
                 <span>${icon}</span>
-                <span class="ops-step-name">${labelHtml}</span>
+                <span class="ops-step-name${hasBadge ? " has-engine" : ""}">${labelHtml}</span>
                 <span class="ops-step-time">${esc(formatLocalTime(st.createdAt).slice(11, 16))}</span>
               </div>`;
             })
@@ -274,7 +300,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         ? `<div class="tl-card-files">${esc(
             steps
               .slice(-3)
-              .map((s) => formatActionLabel(s.action))
+              .map((s) => s.action === "project_inspect" && s.summary ? s.summary : formatActionLabel(s.action))
               .join(" → ")
           )}</div>`
         : "";

@@ -31,6 +31,39 @@ from .power_pack import parse_doc_impl, project_inspect_impl, project_pipeline_i
 from .task_progress import TaskProgressStore, build_unified_timeline
 from .workspace_memory import WorkspaceMemoryStore
 
+def _project_inspect_summary(arguments: dict[str, Any]) -> str:
+    def clean(value):
+        return " ".join(value.split()).replace("；", ";").replace("、", ",") if isinstance(value, str) else ""
+
+    def values(key):
+        value = arguments.get(key)
+        return value if isinstance(value, (list, tuple)) else ()
+
+    def preview(label, entries, *, paths=False, quoted=False):
+        entries = [value for value in entries if value]
+        if not entries:
+            return ""
+        names = [value.replace("\\\\", "/").rstrip("/") for value in entries] if paths else entries
+        basenames = [name.rsplit("/", 1)[-1] or "." for name in names]
+        shown = []
+        for i, name in enumerate(basenames[:2]):
+            if paths and basenames.count(name) > 1:
+                name = "/".join(names[i].split("/")[-2:])
+                if sum(path.endswith("/" + name) or path == name for path in names) > 1:
+                    name = names[i]
+            name = name if len(name) <= 28 else "…" + name[-27:] if paths else name[:27] + "…"
+            shown.append(f'"{name}"' if quoted else name)
+        extra = f" +{len(entries) - len(shown)}" if len(entries) > len(shown) else ""
+        return f"{label} {'、'.join(shown)}{extra}"
+
+    parts = [
+        preview("读", [clean(item.get("path")) for item in values("read_items")[:8] if isinstance(item, dict)], paths=True),
+        preview("列", [clean(item) for item in values("list_dirs")[:8]], paths=True),
+        preview("搜", [clean(arguments.get("search_query")), *[clean(item) for item in values("grep_queries")[:6]]], quoted=True),
+    ]
+    return "；".join(filter(None, parts)) or "复合项目探针"
+
+
 HUB_PLUGIN_ID = "mcp_hub"
 HUB_PLUGIN_KEY = "mcp_hub"
 HUB_ACTIONS = {"mcp_hub_search", "mcp_hub_call"}
@@ -220,16 +253,7 @@ def register_extensions(ctx, state: Path) -> None:
     def resolve_power_pack(resolver, cid, action, arguments):
         project_id, _, root = resolver.projects.select(arguments.get("project"), None)
         if action == "project_inspect":
-            parts = []
-            if arguments.get("list_dirs"):
-                parts.append(f"dirs×{len(arguments['list_dirs'])}")
-            if arguments.get("search_query"):
-                parts.append(f"search:{str(arguments['search_query'])[:30]}")
-            if arguments.get("grep_queries"):
-                parts.append(f"grep×{len(arguments['grep_queries'])}")
-            if arguments.get("read_items"):
-                parts.append(f"read×{len(arguments['read_items'])}")
-            return Scope(project_id, ("read",), [], f"project_inspect · {' + '.join(parts) or 'probe'}"[:240])
+            return Scope(project_id, ("read",), [], _project_inspect_summary(arguments))
         if action == "parse_doc":
             raw_p = str(arguments.get("path") or "").strip()
             targets = [str(_resolve_project_target(resolver.projects, root, raw_p))] if raw_p else []

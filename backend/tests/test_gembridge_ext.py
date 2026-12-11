@@ -1148,6 +1148,54 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertTrue(grouped["items"][0]["hasError"])
         self.assertEqual(grouped["items"][0]["projectId"], "job")
 
+    def test_project_inspect_summary_names_targets_and_bounds_preview(self) -> None:
+        from gemini_bridge.gembridge_ext.hub_bridge import _project_inspect_summary
+
+        summary = _project_inspect_summary({
+            "read_items": [{"path": "src/hud.js"}, {"path": "tests/hud.js"}, {"path": "ops_groups.py"}],
+            "list_dirs": ["desktop_ui_v2"],
+            "search_query": "loadProjects",
+            "grep_queries": ["boot", "pywebviewready"],
+        })
+        self.assertIn("读 src/hud.js、tests/hud.js +1", summary)
+        self.assertIn("列 desktop_ui_v2", summary)
+        self.assertIn('搜 "loadProjects"、"boot" +1', summary)
+        self.assertLessEqual(len(summary), 240)
+
+    def test_ops_permission_choice_keeps_turn_and_counts_display_entries(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_chat_probe import permission_choice
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        self.assertEqual(permission_choice("You said  Always   allow"), "Always allow")
+        self.assertEqual(permission_choice("Explain when to allow"), "")
+        rows = [
+            ("read_file", "ok", "Inspect the project", "original"),
+            ("read_file", "succeeded", "Inspect the project", "original"),
+            ("read_file", "denied", "允许一次", "permission"),
+            ("read_file", "ok", "允许一次", "permission"),
+            ("read_file", "ok", "Inspect the project", "original"),
+            ("agent_consult", "ok", "Inspect the project", "original"),
+            ("agent_job_status", "ok", "Inspect the project", "original"),
+            ("read_file", "ok", "Inspect the project", "original"),
+        ]
+        activities = [
+            {
+                "id": f"a{i}", "action": action, "status": status,
+                "turnPrompt": prompt, "turnId": turn_id, "chatId": "chat", "connectionId": "conn",
+                "projectId": "job", "createdAt": f"2026-12-10T14:16:{i:02}Z",
+                **({"jobId": "me_123_abcd"} if action.startswith("agent_") else {}),
+            }
+            for i, (action, status, prompt, turn_id) in enumerate(rows)
+        ]
+        result = build_ops_groups([], activities, limit=20)
+        self.assertEqual(result["count"], 1)
+        group = result["items"][0]
+        self.assertEqual(group["turnId"], "original")
+        choices = [step for step in group["steps"] if step["action"] == "permission_confirm"]
+        self.assertEqual([step["summary"] for step in choices], ["允许一次"])
+        self.assertEqual(group["stepCount"], 9)
+        self.assertEqual(group["displayStepCount"], 6)
+
     def test_project_pipeline_rejects_high_risk_command(self) -> None:
         from gemini_bridge.gembridge_ext.power_pack import project_pipeline_impl
 

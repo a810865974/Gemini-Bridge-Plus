@@ -25,6 +25,7 @@ from .gemini_chat_probe import (
     clean_turn_prompt,
     compute_turn_id,
     parse_gemini_chat_url,
+    permission_choice,
     summarize_turn_prompt,
 )
 
@@ -70,6 +71,7 @@ ACTION_ZH: dict[str, str] = {
     "run_command": "运行本地命令",
     "run_task": "运行项目任务",
     "project_inspect": "复合项目探针",
+    "permission_confirm": "权限确认",
     "project_pipeline": "原子编辑流水线",
     "parse_doc": "解析本地文档",
     "web_audit": "本地前端自检",
@@ -499,6 +501,37 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
             g["stepCount"] = len(folded)
 
 
+_MERGE_DISPLAY_ACTIONS = {
+    "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
+    "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
+    "write_file", "write_project_files",
+}
+
+
+def _display_step_count(steps: list[dict[str, Any]]) -> int:
+    root_jobs = {_extract_step_job_id(step) for step in steps if step["action"] in _ENGINE_ROOT_ACTIONS} - {""}
+    count = 0
+    previous = None
+    for step in steps:
+        action = step["action"]
+        if action in {"agent_job_status", "agent_job_cancel"} and _extract_step_job_id(step) in root_jobs:
+            continue
+        if action == "agent_job_status":
+            if not _ERR_RE.search(step["status"]):
+                continue
+        elif action not in _ENGINE_ROOT_ACTIONS and step.get("hiddenInSteps"):
+            continue
+        merge_key = None
+        if action in _MERGE_DISPLAY_ACTIONS and not step["running"] and step["status"].lower() in {
+            "ok", "success", "succeeded", "completed",
+        }:
+            merge_key = (action, step["projectId"])
+        if merge_key is None or merge_key != previous:
+            count += 1
+        previous = merge_key
+    return count
+
+
 def build_ops_groups(
     active_calls: list[dict[str, Any]] | None,
     recent_activity: list[dict[str, Any]] | None,
@@ -542,12 +575,55 @@ def build_ops_groups(
     grouped_followups = []
 
     groups: list[dict[str, Any]] = []
+    latest_chat_group = {}
+    last_choice = {}
+    confirmed_groups = set()
     for item in steps:
         if id(item) in attached_ids:
             continue
         cur = groups[-1] if groups else None
-        can_join = False
-        if cur is not None:
+        chat_key = (item["connectionId"], item["chatId"])
+        choice = permission_choice(item["turnPrompt"]) if item["chatId"] else ""
+        target = latest_chat_group.get(chat_key) if choice else None
+        if not choice:
+            last_choice.pop(chat_key, None)
+        if target is not None:
+            cur = target
+            confirmed_groups.add(cur["id"])
+            item["turnId"] = cur["turnId"]
+            item["turnPrompt"] = cur["turnPrompt"]
+            if last_choice.get(chat_key) != choice.casefold():
+                marker = {
+                    **item,
+                    "id": f'permission_{item["id"]}',
+                    "callId": "",
+                    "action": "permission_confirm",
+                    "summary": choice,
+                    "log": "",
+                    "status": "ok",
+                    "running": False,
+                    "stoppable": False,
+                    "hiddenInSteps": False,
+                }
+                if item["action"] != "permission_confirm":
+                    cur["steps"].append(marker)
+                else:
+                    item["summary"] = choice
+                last_choice[chat_key] = choice.casefold()
+            elif item["action"] == "permission_confirm":
+                continue
+        elif choice:
+            item["turnId"] = ""
+            item["turnPrompt"] = ""
+            if item["action"] == "permission_confirm":
+                item["summary"] = choice
+        elif item["chatId"] and cur is not latest_chat_group.get(chat_key):
+            previous = latest_chat_group.get(chat_key)
+            if previous and previous["id"] in confirmed_groups and item["turnId"] and previous["turnId"] == item["turnId"]:
+                cur = previous
+
+        can_join = target is not None
+        if cur is not None and not can_join:
             same_proj = (
                 not cur["projectId"]
                 or not item["projectId"]
@@ -635,6 +711,8 @@ def build_ops_groups(
                 "_softSealed": _is_soft_seal_step(item),
             }
             groups.append(cur)
+        if cur["chatId"]:
+            latest_chat_group[(cur["connectionId"], cur["chatId"])] = cur
         if followups := followups_by_root.get(id(item)):
             grouped_followups.append((cur, followups))
 
@@ -696,6 +774,8 @@ def build_ops_groups(
         g["canRollback"] = bool(g["checkpointIds"])
 
     _fold_job_status_polls(groups)
+    for group in groups:
+        group["displayStepCount"] = _display_step_count(group["steps"])
 
     # Active groups pinned on top, then newest first
     groups.sort(key=lambda g: (1 if g["isActive"] else 0, g["_newestTs"]), reverse=True)

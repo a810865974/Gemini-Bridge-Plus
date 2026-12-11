@@ -136,6 +136,17 @@ def clean_turn_prompt(raw_prompt: str | None, *, max_len: int = 240) -> str:
     return s
 
 
+_PERMISSION_CHOICES = frozenset({
+    "拒绝", "不允许", "允许一次", "始终允许", "允许",
+    "allow once", "always allow", "allow", "deny", "decline", "don't allow",
+})
+
+
+def permission_choice(raw_prompt: str | None) -> str:
+    choice = clean_turn_prompt(raw_prompt)
+    return choice if choice.casefold() in _PERMISSION_CHOICES else ""
+
+
 def summarize_turn_prompt(raw_prompt: str | None, *, max_len: int = 20, max_width: int = 20) -> str:
     """Compress a user turn prompt into a concise level-2 card title (~10 CJK / 20 ASCII width) without LLM."""
     s = clean_turn_prompt(raw_prompt, max_len=240)
@@ -311,13 +322,14 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
                     visited = 0
                     found_raw = ""
                     try:
-                        while stack and visited < 160 and not found_raw:
+                        while stack and visited < 400 and not found_raw:
                             cur = stack.pop()
                             visited += 1
                             nm = _bstr_prop(cur, 30005).strip()
                             if nm.startswith("你说 ") or nm.startswith("You said ") or nm.startswith("你说:") or nm.startswith("你说："):
-                                found_raw = nm
-                                break
+                                if not permission_choice(nm):
+                                    found_raw = nm
+                                    break
                             ch = ctypes.c_void_p()
                             get_last(walker, cur, ctypes.byref(ch))
                             kids: list[ctypes.c_void_p] = []

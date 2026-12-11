@@ -1124,3 +1124,30 @@
   color: var(--muted);
   font-weight: 600;
 }
+
+.ops-step-name.has-engine {
+  display: flex;
+  align-items: center;
+}
+
+.ops-engine-tag {
+  gap: 3px;
+  min-width: 0;
+  max-width: 72%;
+  flex-shrink: 0;
+}
+
+.ops-engine-tag img {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  border-radius: 50%;
+}
+
+.ops-engine-tag > span,
+.ops-step-brief {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

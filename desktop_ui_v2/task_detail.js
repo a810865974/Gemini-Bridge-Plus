@@ -125,6 +125,7 @@
     run_command: "运行本地命令",
     run_task: "运行项目任务",
     project_inspect: "复合项目探针",
+    permission_confirm: "权限确认",
     project_pipeline: "原子编辑流水线",
     parse_doc: "解析本地文档",
     web_audit: "本地前端自检",
@@ -180,6 +181,7 @@
   };
 
   function formatActionLabel(act) {
+    if (act === "permission_confirm" && state.lang === "en") return "Permission confirmation";
     const key = String(act || "").trim();
     if (state.lang === "en") return key || "tool";
     return ACTION_ZH[key] || key || "本地操作";
@@ -356,7 +358,7 @@
     const ts = formatLocalTime(c.updatedAt || c.createdAt || "");
     if (ts) metaParts.push(`<span>${esc(ts)}</span>`);
     if (c.kind === "ops") {
-      metaParts.push(`<span>${esc(t("td.opsStepCount", { count: (c.steps || []).length }))}</span>`);
+      metaParts.push(`<span>${esc(t("td.opsStepCount", { count: window.opsChat.displayStepCount(c.steps || []) }))}</span>`);
     } else if (c.stats && c.stats.total) {
       metaParts.push(`<span>${c.stats.completed}/${c.stats.total}</span>`);
     }

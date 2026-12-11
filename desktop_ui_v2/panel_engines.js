@@ -37,7 +37,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
 
   function _formatNewModelsTip(newModels) {
     if (!Array.isArray(newModels) || !newModels.length) return "";
-    const lines = newModels.map((m) => `• [${m.engine || ""}] ${m.displayName || m.id}`);
+    const lines = newModels.map((m) => `• [${m.engine || ""}] ${window.formatModelLabel({ model: m.displayName || m.id })}`);
     return `发现 ${newModels.length} 个新模型（查看后 24 小时自动消失）：\n${lines.join("\n")}`;
   }
 
@@ -151,7 +151,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
         opts.push(`<option value="${esc(m.id)}">${esc(m.displayName || m.id)}${tag}</option>`);
       }
       if (saved && !seen.has(saved)) {
-        opts.push(`<option value="${esc(saved)}">${esc(saved)}</option>`);
+        opts.push(`<option value="${esc(saved)}">${esc(window.formatModelLabel({ model: saved }))}</option>`);
       }
       codexSel.innerHTML = opts.join("");
       codexSel.value = saved;
@@ -168,7 +168,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
         opts.push(`<option value="${esc(m.id)}">${esc(m.displayName || m.id)}</option>`);
       }
       if (saved && !seen.has(saved)) {
-        opts.push(`<option value="${esc(saved)}">${esc(saved)}</option>`);
+        opts.push(`<option value="${esc(saved)}">${esc(window.formatModelLabel({ model: saved }))}</option>`);
       }
       agySel.innerHTML = opts.join("");
       agySel.value = saved;

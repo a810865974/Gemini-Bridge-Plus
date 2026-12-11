@@ -6,7 +6,13 @@
     codex: "icons/avatar-gpt.png",
     agy: "icons/avatar-agy.png",
   };
-  const effortLabels = new Map([["low", "低"], ["medium", "中"], ["high", "高"], ["xhigh", "极高"]]);
+  const mergeActions = new Set([
+    "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
+    "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
+    "write_file", "write_project_files",
+  ]);
+  const canMerge = (st) => mergeActions.has(st.action) && !st.running
+    && /^(ok|success|succeeded|completed)$/i.test(st.status || "");
   const logIcons = {
     copy: '<path d="M9 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3"/><rect x="9" y="3" width="6" height="4" rx="1"/>',
     reveal: '<path d="M3 17V6a2 2 0 0 1 2-2h4l2 3h7a2 2 0 0 1 2 2v2M3 17l3-6h16l-3 8H5a2 2 0 0 1-2-2Z"/>',
@@ -85,8 +91,55 @@
       }
     }
     const ordinarySteps = steps.map((st, idx) => ({ st, idx }))
-      .filter(({ st }) => !isRoot(st) && !attached.has(st) && (!isPoll(st) || isError(st.status)));
+      .filter(({ st }) => !isRoot(st) && !attached.has(st) && (!isPoll(st) ? !st.hiddenInSteps : isError(st.status)));
     return { ordinarySteps, turns };
+  }
+
+  function displayEntries(steps, grouped = groupSteps(steps)) {
+    const { ordinarySteps, turns } = grouped;
+    const indexes = new Map(steps.map((step, index) => [step, index]));
+    const ordered = [
+      ...ordinarySteps,
+      ...turns.map((turn) => ({ st: turn.first, turn, idx: indexes.get(turn.first) })),
+    ].sort((a, b) => timestamp(a.st) - timestamp(b.st) || a.idx - b.idx);
+    const entries = [];
+    for (const entry of ordered) {
+      const previous = entries[entries.length - 1];
+      if (!entry.turn && canMerge(entry.st) && previous?.items
+          && previous.items[0].st.action === entry.st.action
+          && previous.items[0].st.projectId === entry.st.projectId) {
+        previous.items.push(entry);
+      } else {
+        entries.push(!entry.turn && canMerge(entry.st) ? { items: [entry] } : entry);
+      }
+    }
+    return entries;
+  }
+
+  function probeGroupPreview(items, en) {
+    let reads = 0;
+    let searches = 0;
+    for (const { st } of items) {
+      for (const section of String(st.summary || "").split("；")) {
+        const entry = section.match(/^(读|搜) (.+)$/);
+        if (!entry) continue;
+        const extra = Number(entry[2].match(/ \+(\d+)$/)?.[1] || 0);
+        const count = entry[2].split("、").length + extra;
+        if (entry[1] === "读") reads += count;
+        else searches += count;
+      }
+    }
+    return [
+      reads && (en ? reads + " files read" : "读 " + reads + " 个文件"),
+      searches && (en ? searches + " searches" : "搜 " + searches + " 次"),
+    ].filter(Boolean).join(" · ");
+  }
+
+  function turnModel(first, ref, lang) {
+    return window.formatModelLabel({
+      model: first.model || ref.model, effort: first.effort || ref.effort,
+      engine: first.engine || ref.engine, lang: lang === "zh" ? "zh-CN" : lang,
+    });
   }
 
   const fmtTok = (n) => {
@@ -96,7 +149,7 @@
     if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
     return String(Math.round(v));
   };
-  const fmtTokDetail = (tu) => {
+  const fmtTokDetail = (tu, { includeTotal = true } = {}) => {
     if (!tu || !tu.totalTokens) return "";
     const parts = [];
     if (tu.inputTokens) parts.push(`输入 ${fmtTok(tu.inputTokens)}`);
@@ -104,6 +157,7 @@
     else if (tu.cachedInputTokens) parts.push(`缓存 ${fmtTok(tu.cachedInputTokens)}`);
     if (tu.outputTokens) parts.push(`输出 ${fmtTok(tu.outputTokens)}`);
     if (tu.reasoningTokens) parts.push(`思考 ${fmtTok(tu.reasoningTokens)}`);
+    if (!includeTotal) return parts.join(" · ");
     return `${fmtTok(tu.totalTokens)} tok${parts.length ? `（${parts.join(" · ")}）` : ""}`;
   };
   const fmtQuota = (qa) => {
@@ -137,15 +191,7 @@
       const error = isError(status);
       const pillClass = running ? "info" : error ? "warn" : "ok";
       const statusText = formatStatus(status);
-      const rawModel = String(first.model || ref.model || "").trim();
-      const rawEffort = String(first.effort || ref.effort || "").trim().toLowerCase();
-      const effortSuffix = rawModel.match(/-(xhigh|high|medium|low)$/i);
-      const effectiveEffort = rawEffort || (effortSuffix ? effortSuffix[1].toLowerCase() : "");
-      const baseModel = effortSuffix && (!rawEffort || effortSuffix[1].toLowerCase() === rawEffort)
-        ? rawModel.slice(0, -effortSuffix[0].length)
-        : rawModel;
-      const effortText = effectiveEffort ? (en ? effectiveEffort : effortLabels.get(effectiveEffort) || effectiveEffort) : "";
-      const headerName = [baseModel, effortText].filter(Boolean).join(" · ") || engineName;
+      const headerName = turnModel(first, ref, lang) || engineName;
       const prompt = first.promptPreview || ref.promptPreview || first.summary;
       const reply = cleanReply(first.responsePreview || ref.summaryPreview || first.log) || statusText;
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
@@ -190,7 +236,9 @@
     const engines = Object.entries(usage?.byEngine || {}).filter(([, entry]) => entry);
     const rows = engines.map(([key, entry]) => {
       const engine = key === "codex" ? "Codex" : key === "agy" ? "AGY" : key.toUpperCase();
-      const config = [entry.models?.join("/"), entry.efforts?.join("/")].filter(Boolean).join(" · ");
+      const models = entry.models?.map((model) => window.formatModelLabel({ model, lang }));
+      const efforts = entry.efforts?.map((effort) => window.formatModelLabel({ effort, lang }));
+      const config = [models?.join("/"), efforts?.join("/")].filter(Boolean).join(" ");
       const tokens = fmtTokDetail(entry);
       const quota = fmtQuota(entry.quotaAfter);
       return `<span class="td-ops-meta"><strong>${esc(config ? `${engine} (${config})` : engine)}</strong>
@@ -220,18 +268,70 @@
       return { ordinarySteps, chatHtml };
     }
     const renderTurnCard = (turn, idx) => {
-      const { first } = turn;
-      const key = first.callId || jobId(first) || first.id || idx;
-      return `<details class="td-section-card td-usage-chat-card" data-turn-key="${esc(key)}" open>
-        <summary class="td-usage-chat-title">${caret}${esc(turnTitle(first))}</summary>
+      const { first, jobRef: ref } = turn;
+      const key = first.callId || first.id || jobId(first) || idx;
+      const tokens = first.tokenUsage || ref.tokenUsage;
+      const quota = fmtQuota(first.quotaAfter || ref.quotaAfter || usage?.byEngine?.[first.engine || ref.engine]?.quotaAfter || usage?.quotaAfter);
+      return `<details class="td-section-card td-usage-chat-card" data-turn-key="${esc("turn:" + key)}">
+        <summary class="td-usage-chat-title">
+          ${caret}<span class="td-entry-heading"><strong>${esc(turnTitle(first))}</strong>
+          <span>${esc(turnModel(first, ref, lang))}</span>
+          ${tokens?.totalTokens ? `<span class="pill ok">${fmtTok(tokens.totalTokens)} tok</span><span>${esc(fmtTokDetail(tokens, { includeTotal: false }))}</span>` : ""}
+          ${quota ? `<span>${esc(quota)}</span>` : ""}</span>
+        </summary>
         <div class="td-chat-scroll" tabindex="0">${renderTurn(turn)}</div>
       </details>`;
     };
-    const entriesHtml = [
-      ...ordinarySteps.map(({ st, idx }) => ({ ts: timestamp(st), html: renderStep(st, idx) })),
-      ...turns.map((turn, idx) => ({ ts: timestamp(turn.first), html: renderTurnCard(turn, idx) })),
-    ].sort((a, b) => a.ts - b.ts).map(({ html }) => html).join("");
-    return { summaryHtml, entriesHtml };
+    const entriesHtml = displayEntries(steps, { ordinarySteps, turns }).map(({ st, idx, turn, items }) => {
+      if (turn) return renderTurnCard(turn, idx);
+      if (!items) return renderStep(st, idx);
+      const first = items[0];
+      if (items.length === 1) return renderStep(first.st, first.idx);
+      const action = first.st.action;
+      const previews = [...new Set(items.map(({ st }) => {
+        const summary = String(st.summary || "").trim();
+        return action === "git_exec" || action === "git_read"
+          ? summary.match(/(?:^|\bgit\s+)(add|commit|push|pull|fetch|status|diff|log|show|branch|switch|checkout)\b/i)?.[1] || summary
+          : summary;
+      }).filter(Boolean))];
+      const preview = previews.slice(0, 3).map((text) => text.length > 52 ? text.slice(0, 51) + "…" : text).join(" · ");
+      const count = en ? `${items.length} actions` : `${items.length} 次`;
+      const aggregate = action === "project_inspect" && probeGroupPreview(items, en);
+      const label = [formatAction(action), count, aggregate || preview].filter(Boolean).join(" · ");
+      const key = first.st.callId || first.st.id || `${first.st.createdAt}:${first.idx}`;
+      return `<details class="td-section-card td-step-group" data-turn-key="${esc("group:" + key)}">
+        <summary class="td-usage-chat-title">${caret}<span>${esc(label)}</span></summary>
+        <div class="td-ops-list">${items.map(({ st, idx }) => renderStep(st, idx)).join("")}</div>
+      </details>`;
+    }).join("");
+    return { summaryHtml: turns.length ? "" : summaryHtml, entriesHtml };
+  }
+
+  const expansionStorageKey = "gb_plus_task_card_expansion";
+  function readExpansion() {
+    try {
+      return new Map(JSON.parse(window.localStorage.getItem(expansionStorageKey) || "[]"));
+    } catch {
+      return new Map();
+    }
+  }
+
+  function restoreExpansion(card, taskId) {
+    const key = JSON.stringify([taskId, card.dataset.turnKey]);
+    let lastOpen = readExpansion().get(key) === true;
+    card.open = lastOpen;
+    card.addEventListener("toggle", () => {
+      if (card.open === lastOpen) return;
+      lastOpen = card.open;
+      const entries = readExpansion();
+      entries.delete(key);
+      entries.set(key, lastOpen);
+      try {
+        window.localStorage.setItem(expansionStorageKey, JSON.stringify([...entries].slice(-200)));
+      } catch {
+        // Storage may be unavailable in the webview.
+      }
+    });
   }
 
   function replaceCard(mainEl, taskId, html, { skipUnchanged = false } = {}) {
@@ -261,6 +361,7 @@
       const scroll = card.querySelector(".td-chat-scroll");
       const saved = previous.get(card.dataset.turnKey);
       scroll.dataset.savedScrollTop = saved?.scrollTop || 0;
+      restoreExpansion(card, taskId);
       if (saved) card.open = saved.open;
       if (saved && card.open) {
         const followLive = saved.nearBottom && (saved.live || card.querySelector("[data-live-reply]"));
@@ -275,6 +376,9 @@
       });
       return scroll;
     });
+    for (const card of mainEl.querySelectorAll(".td-step-group[data-turn-key]")) {
+      restoreExpansion(card, taskId);
+    }
     if (sameCard) mainEl.scrollTop = outerTop;
     for (const button of mainEl.querySelectorAll("[data-copy-path], [data-reveal-path]")) {
       const label = button.title;
@@ -434,5 +538,5 @@
     return true;
   }
 
-  window.opsChat = { render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
+  window.opsChat = { displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
 })();

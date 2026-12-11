@@ -973,11 +973,13 @@ mark.diff-hl-add {
   display: block;
 }
 
-.td-usage-chat-card[open]:not([data-collapse-closing]) > summary .td-usage-chat-caret svg {
+.td-usage-chat-card[open]:not([data-collapse-closing]) > summary .td-usage-chat-caret svg,
+.td-step-group[open]:not([data-collapse-closing]) > summary .td-usage-chat-caret svg {
   transform: rotate(90deg);
 }
 
-.td-usage-chat-card > summary::-webkit-details-marker {
+.td-usage-chat-card > summary::-webkit-details-marker,
+.td-step-group > summary::-webkit-details-marker {
   display: none;
 }
 
@@ -1057,6 +1059,7 @@ mark.diff-hl-add {
 
 .td-chat-bubble {
   min-width: 0;
+  position: relative;
   max-width: 86%;
   padding: 8px 10px;
   border: 1px solid var(--card-border, var(--border));
@@ -1135,4 +1138,36 @@ mark.diff-hl-add {
 .td-chat-text {
   margin: 4px 0;
   white-space: pre-wrap;
+}
+
+.td-chat-bubble::before {
+  content: "";
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  top: 10px;
+  left: -5px;
+  transform: rotate(45deg);
+  background: inherit;
+  border: solid var(--card-border, var(--border));
+  border-width: 0 0 1px 1px;
+}
+
+.td-chat-request .td-chat-bubble::before {
+  left: auto;
+  right: -5px;
+  border-width: 1px 1px 0 0;
+}
+
+.td-entry-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.td-step-group > .td-ops-list {
+  margin-top: 8px;
 }
