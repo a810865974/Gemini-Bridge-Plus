@@ -941,7 +941,8 @@ mark.diff-hl-add {
 }
 
 .td-usage-summary,
-.td-usage-chat-card {
+.td-usage-chat-card,
+.td-step-group {
   padding: 10px 12px;
 }
 
@@ -1069,7 +1070,8 @@ mark.diff-hl-add {
 }
 
 .td-chat-request .td-chat-bubble {
-  background: var(--info-bg, var(--subtle-bg));
+  --td-request-tint: var(--info-bg, var(--subtle-bg));
+  background: linear-gradient(var(--td-request-tint), var(--td-request-tint)), var(--card-bg);
 }
 
 .td-chat-meta {
@@ -1145,9 +1147,11 @@ mark.diff-hl-add {
   position: absolute;
   width: 7px;
   height: 7px;
-  top: 10px;
-  left: -5px;
+  top: 15px;
+  left: -4px;
+  border-radius: 2px;
   transform: rotate(45deg);
+  pointer-events: none;
   background: inherit;
   border: solid var(--card-border, var(--border));
   border-width: 0 0 1px 1px;
@@ -1155,17 +1159,35 @@ mark.diff-hl-add {
 
 .td-chat-request .td-chat-bubble::before {
   left: auto;
-  right: -5px;
+  right: -4px;
   border-width: 1px 1px 0 0;
 }
 
-.td-entry-heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  min-width: 0;
+.td-usage-chat-card > .td-fold-summary,
+.td-step-group > .td-fold-summary {
+  display: grid;
+  align-items: stretch;
+  gap: 6px;
+  list-style: none;
+  cursor: pointer;
+}
+
+.td-fold-summary .td-ops-head-left {
+  flex-wrap: nowrap;
+}
+
+.td-fold-summary strong {
   overflow-wrap: anywhere;
+}
+
+.td-fold-summary .pill,
+.td-merged-step .pill {
+  flex: none;
+}
+
+.td-fold-description {
+  color: var(--text-2);
+  font-weight: 400;
 }
 
 .td-step-group > .td-ops-list {

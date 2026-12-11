@@ -230,16 +230,16 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const active = Boolean(g.isActive);
       const defaultOpen = active || Boolean(isLatestTurn);
       const expanded = state.opsCardExpansion.get(g.id) ?? defaultOpen;
-      const steps = (g.steps || []).filter(showOpsStep);
+      const entries = window.opsChat.displayEntries(g.steps || []);
       const hasEngine = ["codex", "agy"].some((engine) => g.usageSummary?.byEngine?.[engine])
-        || steps.some((step) => ["agent_consult", "agent_delegate"].includes(step.action)
+        || (g.steps || []).some((step) => ["agent_consult", "agent_delegate"].includes(step.action)
           && ["codex", "agy"].includes(step.engine || step.jobRef?.engine));
       const statusPill = active
         ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
         : g.hasError
           ? `<span class="pill warn">${esc(t("hud.opsFailed"))}</span>`
           : `<span class="pill ${hasEngine ? "model-done" : "ok"}">${esc(t("hud.statusDone"))}</span>`;
-      const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: window.opsChat.displayStepCount(g.steps || []) }))}</span>`;
+      const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: entries.length }))}</span>`;
       const filesPill = g.fileCount
         ? `<span class="pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
         : "";
@@ -250,10 +250,12 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         const id = ref?.jobId || step.jobId;
         if (id && ref) refsByJob.set(id, { ...refsByJob.get(id), ...ref });
       }
-      const reversedSteps = steps.map((st, idx) => ({ st, idx })).reverse();
+      const reversedEntries = [...entries].reverse();
       const expandedBody = expanded
-        ? `<div class="tl-active-steps">${reversedSteps
-            .map(({ st, idx }) => {
+        ? `<div class="tl-active-steps">${reversedEntries
+            .map(({ st: step, items }, idx) => {
+              const st = step || items[items.length - 1].st;
+              const groupCount = items?.length || 1;
               const icon = st.running ? "🔄" : isOpsError(st.status) ? "⚠️" : "✅";
               const rawSummary = String(st.summary || "");
               const engMatch = rawSummary.match(/^\[(Codex|AGY)\s*·\s*([^\]]+)\]\s*(.*)$/);
@@ -267,7 +269,10 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               const hasBadge = ["codex", "agy"].includes(engine)
                 && (engMatch || ["agent_consult", "agent_delegate"].includes(st.action));
               let modelTip = "";
-              if (hasBadge) {
+              if (groupCount > 1) {
+                const count = state.lang === "en" ? `${groupCount} times` : `${groupCount} 次`;
+                labelHtml = esc(`${actionLabel} · ${count}`);
+              } else if (hasBadge) {
                 modelTip = window.formatModelLabel({
                   model: st.model || ref.model || (!legacyEffort && legacy),
                   effort: st.effort || ref.effort || legacyEffort,
@@ -284,7 +289,9 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
                 const brief = cleanSummary ? ` · ${cleanSummary.slice(0, 60)}` : "";
                 labelHtml = `${esc(actionLabel)}${esc(brief)}`;
               }
-              const stepTip = [modelTip, buildStepTooltip(st)].filter(Boolean).join("\n");
+              const stepTip = groupCount > 1
+                ? items.map(({ st }) => buildStepTooltip(st)).filter(Boolean).join("\n")
+                : [modelTip, buildStepTooltip(st)].filter(Boolean).join("\n");
               return `
               <div class="ops-step-row" title="${esc(stepTip)}">
                 <span class="ops-step-idx">${idx + 1}.</span>
@@ -296,11 +303,15 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
             .join("")}</div>`
         : "";
 
-      const collapsedPreview = !expanded && steps.length
+      const collapsedPreview = !expanded && entries.length
         ? `<div class="tl-card-files">${esc(
-            steps
+            entries
               .slice(-3)
-              .map((s) => s.action === "project_inspect" && s.summary ? s.summary : formatActionLabel(s.action))
+              .map(({ st: step, items }) => {
+                const st = step || items[items.length - 1].st;
+                return st.action === "project_inspect" && items?.length === 1 && st.summary
+                  ? st.summary : formatActionLabel(st.action);
+              })
               .join(" → ")
           )}</div>`
         : "";

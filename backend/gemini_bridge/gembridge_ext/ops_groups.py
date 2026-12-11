@@ -504,7 +504,7 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
 _MERGE_DISPLAY_ACTIONS = {
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
     "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
-    "write_file", "write_project_files",
+    "write_file", "write_project_files", "run_command", "run_task", "project_pipeline", "web_audit",
 }
 
 

@@ -469,7 +469,7 @@
     // Overview: ops execution steps OR timeline steps + reports
     const c = state.card;
     if (c.kind === "ops") {
-      const { fmtTokDetail, fmtQuota, render, replaceCard } = window.opsChat;
+      const { fmtTokDetail, fmtQuota, formatStepMeta, stepContent, render, replaceCard } = window.opsChat;
       const steps = c.steps || [];
       const { summaryHtml, entriesHtml } = render(steps, {
         usage: c.usageSummary,
@@ -492,14 +492,9 @@
                 <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
               </div>
               <div class="td-ops-meta">
-                <span>${esc(formatLocalTime(st.createdAt || ""))}</span>
-                ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
-                ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
-                ${tokStr ? `<span>· ${esc(tokStr)}</span>` : ""}
-                ${qStr ? `<span>· ${esc(qStr)}</span>` : ""}
+                ${formatStepMeta(st, { esc, formatTime: formatLocalTime }, [tokStr, qStr])}
               </div>
-              ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
-              ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
+              ${stepContent(st, esc)}
             </div>
           `;
         },

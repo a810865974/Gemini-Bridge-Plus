@@ -1196,6 +1196,31 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(group["stepCount"], 9)
         self.assertEqual(group["displayStepCount"], 6)
 
+    def test_ops_display_count_merges_commands_and_new_action_types(self) -> None:
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        actions = [
+            ("run_command", "ok"), ("run_command", "succeeded"),
+            ("run_command", "timed_out"), ("run_command", "ok"),
+            ("run_task", "ok"), ("run_task", "ok"),
+            ("project_pipeline", "ok"), ("project_pipeline", "ok"),
+            ("web_audit", "ok"), ("web_audit", "ok"),
+            ("git_exec", "ok"), ("git_exec", "ok"), ("git_exec", "ok"),
+        ]
+        activities = [
+            {
+                "id": f"step_{index}", "action": action, "status": status,
+                "projectId": "job", "connectionId": "conn",
+                "createdAt": f"2026-12-12T03:24:{index:02}Z",
+            }
+            for index, (action, status) in enumerate(actions)
+        ]
+        result = build_ops_groups([], activities, limit=20)
+        self.assertEqual(result["count"], 1)
+        group = result["items"][0]
+        self.assertEqual(group["stepCount"], len(actions))
+        self.assertEqual(group["displayStepCount"], 7)
+
     def test_project_pipeline_rejects_high_risk_command(self) -> None:
         from gemini_bridge.gembridge_ext.power_pack import project_pipeline_impl
 

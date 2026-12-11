@@ -9,7 +9,7 @@
   const mergeActions = new Set([
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
     "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
-    "write_file", "write_project_files",
+    "write_file", "write_project_files", "run_command", "run_task", "project_pipeline", "web_audit",
   ]);
   const canMerge = (st) => mergeActions.has(st.action) && !st.running
     && /^(ok|success|succeeded|completed)$/i.test(st.status || "");
@@ -116,23 +116,21 @@
     return entries;
   }
 
-  function probeGroupPreview(items, en) {
-    let reads = 0;
-    let searches = 0;
-    for (const { st } of items) {
-      for (const section of String(st.summary || "").split("；")) {
-        const entry = section.match(/^(读|搜) (.+)$/);
-        if (!entry) continue;
-        const extra = Number(entry[2].match(/ \+(\d+)$/)?.[1] || 0);
-        const count = entry[2].split("、").length + extra;
-        if (entry[1] === "读") reads += count;
-        else searches += count;
-      }
-    }
-    return [
-      reads && (en ? reads + " files read" : "读 " + reads + " 个文件"),
-      searches && (en ? searches + " searches" : "搜 " + searches + " 次"),
-    ].filter(Boolean).join(" · ");
+  function formatStepMeta(step, { esc, formatTime }, extra = []) {
+    const [time, ...rest] = [formatTime(step.createdAt || ""), step.projectId, step.source, ...extra];
+    return [time && `<span>${esc(time)}</span>`, ...rest.filter(Boolean).map((text) => `<span>· ${esc(text)}</span>`)]
+      .filter(Boolean).join("");
+  }
+
+  function stepContent(step, esc) {
+    return `${step.summary ? `<div class="td-ops-summary">${esc(step.summary)}</div>` : ""}
+      ${step.log ? `<pre class="td-ops-log">${esc(step.log)}</pre>` : ""}`;
+  }
+
+  function turnStatus(first, ref) {
+    return first.jobStatus && !isRunning(first.jobStatus)
+      ? first.jobStatus
+      : ref.status || first.jobStatus || first.status;
   }
 
   function turnModel(first, ref, lang) {
@@ -184,9 +182,7 @@
     const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }) => {
       const engine = first.engine || ref.engine;
       const engineName = engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine || (en ? "Engine" : "引擎");
-      const status = first.jobStatus && !isRunning(first.jobStatus)
-        ? first.jobStatus
-        : ref.status || first.jobStatus || first.status;
+      const status = turnStatus(first, ref);
       const running = isRunning(status);
       const error = isError(status);
       const pillClass = running ? "info" : error ? "warn" : "ok";
@@ -267,41 +263,60 @@
       </details>` : summaryHtml;
       return { ordinarySteps, chatHtml };
     }
-    const renderTurnCard = (turn, idx) => {
+    const sectionSummary = (step, index, { icon, title, model, pill, description }) => `
+      <summary class="td-fold-summary">
+        <span class="td-ops-head">
+          <span class="td-ops-head-left">${caret}<span class="td-ops-idx">#${index + 1}</span>
+            <span>${icon}</span><strong>${esc(title)}</strong>
+            ${model ? `<strong class="td-fold-model">${esc(model)}</strong>` : ""}
+          </span>
+          ${pill}
+        </span>
+        <span class="td-ops-meta">${formatStepMeta(step, options)}</span>
+        ${description ? `<span class="td-ops-summary td-fold-description">${esc(description)}</span>` : ""}
+      </summary>`;
+    const successPill = `<span class="pill ok">${esc(formatStatus("ok"))}</span>`;
+    const renderTurnCard = (turn, index) => {
       const { first, jobRef: ref } = turn;
-      const key = first.callId || first.id || jobId(first) || idx;
+      const key = first.callId || first.id || jobId(first) || index;
       const tokens = first.tokenUsage || ref.tokenUsage;
       const quota = fmtQuota(first.quotaAfter || ref.quotaAfter || usage?.byEngine?.[first.engine || ref.engine]?.quotaAfter || usage?.quotaAfter);
+      const status = turnStatus(first, ref);
+      const running = first.running || isRunning(status);
+      const failed = isError(status);
+      const pillClass = running ? "info" : failed ? "warn" : "ok";
+      const pillText = tokens?.totalTokens ? `${fmtTok(tokens.totalTokens)} tok` : formatStatus(status);
       return `<details class="td-section-card td-usage-chat-card" data-turn-key="${esc("turn:" + key)}">
-        <summary class="td-usage-chat-title">
-          ${caret}<span class="td-entry-heading"><strong>${esc(turnTitle(first))}</strong>
-          <span>${esc(turnModel(first, ref, lang))}</span>
-          ${tokens?.totalTokens ? `<span class="pill ok">${fmtTok(tokens.totalTokens)} tok</span><span>${esc(fmtTokDetail(tokens, { includeTotal: false }))}</span>` : ""}
-          ${quota ? `<span>${esc(quota)}</span>` : ""}</span>
-        </summary>
+        ${sectionSummary(first, index, {
+          icon: running ? "🔄" : failed ? "⚠️" : "✅",
+          title: formatAction(first.action),
+          model: turnModel(first, ref, lang),
+          pill: `<span class="pill ${pillClass}">${esc(pillText)}</span>`,
+          description: [fmtTokDetail(tokens, { includeTotal: false }), quota].filter(Boolean).join(" · "),
+        })}
         <div class="td-chat-scroll" tabindex="0">${renderTurn(turn)}</div>
       </details>`;
     };
-    const entriesHtml = displayEntries(steps, { ordinarySteps, turns }).map(({ st, idx, turn, items }) => {
-      if (turn) return renderTurnCard(turn, idx);
-      if (!items) return renderStep(st, idx);
+    const entriesHtml = displayEntries(steps, { ordinarySteps, turns }).map(({ st, turn, items }, index) => {
+      if (turn) return renderTurnCard(turn, index);
+      if (!items) return renderStep(st, index);
       const first = items[0];
-      if (items.length === 1) return renderStep(first.st, first.idx);
-      const action = first.st.action;
-      const previews = [...new Set(items.map(({ st }) => {
-        const summary = String(st.summary || "").trim();
-        return action === "git_exec" || action === "git_read"
-          ? summary.match(/(?:^|\bgit\s+)(add|commit|push|pull|fetch|status|diff|log|show|branch|switch|checkout)\b/i)?.[1] || summary
-          : summary;
-      }).filter(Boolean))];
-      const preview = previews.slice(0, 3).map((text) => text.length > 52 ? text.slice(0, 51) + "…" : text).join(" · ");
-      const count = en ? `${items.length} actions` : `${items.length} 次`;
-      const aggregate = action === "project_inspect" && probeGroupPreview(items, en);
-      const label = [formatAction(action), count, aggregate || preview].filter(Boolean).join(" · ");
+      if (items.length === 1) return renderStep(first.st, index);
+      const title = formatAction(first.st.action);
+      const count = en ? `${items.length} times` : `${items.length} 次`;
       const key = first.st.callId || first.st.id || `${first.st.createdAt}:${first.idx}`;
       return `<details class="td-section-card td-step-group" data-turn-key="${esc("group:" + key)}">
-        <summary class="td-usage-chat-title">${caret}<span>${esc(label)}</span></summary>
-        <div class="td-ops-list">${items.map(({ st, idx }) => renderStep(st, idx)).join("")}</div>
+        ${sectionSummary(items[items.length - 1].st, index, {
+          icon: "✅", title, pill: successPill, description: `${title} ${count}`,
+        })}
+        <div class="td-ops-list">${items.map(({ st }) => `
+          <div class="td-ops-step td-merged-step">
+            <div class="td-ops-head">
+              <div class="td-ops-meta"><span>✅</span>${formatStepMeta(st, options, [st.callId])}</div>
+              ${successPill}
+            </div>
+            <div>${stepContent(st, esc)}</div>
+          </div>`).join("")}</div>
       </details>`;
     }).join("");
     return { summaryHtml: turns.length ? "" : summaryHtml, entriesHtml };
@@ -538,5 +553,5 @@
     return true;
   }
 
-  window.opsChat = { displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
+  window.opsChat = { displayEntries, formatStepMeta, stepContent, displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
 })();

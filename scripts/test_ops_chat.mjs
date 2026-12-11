@@ -146,7 +146,7 @@ test("reply strips digest wrappers and renders compact localized pills and log a
     durationMs: 116600,
     jobRef: { durationMs: 31000 },
   });
-  assert.match(html, /Execute · 23:44:01[\s\S]*233\.6k tok[\s\S]*<\/summary>/);
+  assert.match(html, /data-collapse-caret[\s\S]*#1[\s\S]*✅[\s\S]*Execute[\s\S]*233\.6k tok[\s\S]*class="td-ops-meta"><span>23:44:01<\/span>[\s\S]*<\/summary>/);
   assert.match(html, /<strong>gpt 6\.2 sol 中<\/strong><span class="pill ok">completed/);
   assert.doesNotMatch(html, /<strong>Codex<\/strong>/);
   assert.match(html, /<span class="pill">233\.6k tok<\/span>/);
@@ -337,7 +337,7 @@ test("successful adjacent steps merge while failures and singletons stay flat", 
   assert.match(summaryHtml, /4 tok/);
   assert.equal((entriesHtml.match(/<details/g) || []).length, 1);
   assert.doesNotMatch(entriesHtml, /<details[^>]*\bopen\b/);
-  assert.match(entriesHtml, /读 2 个文件 · 搜 2 次[\s\S]*<\/details>[\s\S]*Denied[\s\S]*Read alone/);
+  assert.match(entriesHtml, /project_inspect 2 次[\s\S]*读 hud\.js[\s\S]*<\/details>[\s\S]*Denied[\s\S]*Read alone/);
 });
 
 test("card expansion persists by task and key and restores closed state", () => {
@@ -382,4 +382,56 @@ test("intraline diff marks only meaningful one-to-one edits", () => {
     const lines = ["@@ -1 +1 @@", ...Array(removed).fill("-const threshold = 1;"), ...Array(added).fill("+const threshold = 2;")];
     assert.doesNotMatch(marks(lines.join("\n")), /diff-hl-/);
   }
+});
+
+const mergedFixture = [
+  { action: "read_file", status: "ok", ts: 1, summary: "Read before commands" },
+  ...["first command", "second command"].map((summary, index) => ({
+    action: "run_command", status: "ok", ts: index + 2, summary,
+  })),
+  ...['["add", "--", "file.txt"]', '["commit", "-m", "update"]', '["push"]'].map((summary, index) => ({
+    action: "git_exec", status: "succeeded", ts: index + 4, createdAt: `2026-12-12 03:24:2${index}`,
+    projectId: "job", source: "Gemini 客户端", callId: `call-${index}`, summary,
+  })),
+];
+
+test("merged cards number visible entries and use compact summaries and children", () => {
+  const window = {};
+  runInNewContext(modelSource + "\n" + source, { window });
+  const { entriesHtml } = window.opsChat.render(mergedFixture, {
+    lang: "zh-CN", esc: escapeHtml, formatTime: (value) => value,
+    formatAction: (action) => ({ git_exec: "执行 Git 操作", run_command: "运行本地命令" })[action],
+    formatStatus: () => "成功",
+    renderStep: (_step, index) => `<span class="td-ops-idx">#${index + 1}</span>`,
+  });
+  assert.deepEqual([...entriesHtml.matchAll(/td-ops-idx">#(\d+)/g)].map((match) => match[1]), ["1", "2", "3"]);
+  assert.equal(window.opsChat.displayStepCount(mergedFixture), 3);
+  assert.match(entriesHtml, /运行本地命令 2 次/);
+  const gitCard = entriesHtml.split("</details>")[1];
+  const [summary, children] = gitCard.split("</summary>");
+  assert.match(summary, /data-collapse-caret[\s\S]*#3[\s\S]*执行 Git 操作[\s\S]*成功[\s\S]*03:24:22[\s\S]*执行 Git 操作 3 次/);
+  assert.doesNotMatch(summary, /file\.txt|commit|push/);
+  assert.doesNotMatch(children, /td-ops-idx|执行 Git 操作|td-chat-scroll/);
+  assert.equal((children.match(/class="td-ops-step td-merged-step"/g) || []).length, 3);
+  assert.match(children, /✅<\/span><span>2026-12-12 03:24:20<\/span>[\s\S]*Gemini 客户端[\s\S]*call-0[\s\S]*成功[\s\S]*file\.txt/);
+});
+
+test("HUD renders one consecutively numbered row per counted entry", () => {
+  const hudSource = readFileSync(new URL("../desktop_ui_v2/hud_cards.js", import.meta.url), "utf8");
+  const window = { GeminiBridgeHud: {} };
+  const list = { innerHTML: "" };
+  const document = { getElementById: (id) => id === "hud-ops-list" ? list : null };
+  runInNewContext(modelSource + "\n" + source + "\n" + hudSource, { window, document });
+  window.GeminiBridgeHud.createCards({
+    state: {
+      lang: "zh-CN", opsChatExpansion: new Map(), opsCardExpansion: new Map(),
+      opsGroups: [{ id: "task", title: "Task", steps: mergedFixture }],
+    },
+    esc: escapeHtml,
+    t: (key, vars) => key === "hud.opsCountBadge" ? `${vars.count} 次操作` : key,
+  }).renderOpsGroups();
+  assert.match(list.innerHTML, /3 次操作/);
+  assert.deepEqual([...list.innerHTML.matchAll(/ops-step-idx">(\d+)\./g)].map((match) => match[1]), ["1", "2", "3"]);
+  assert.match(list.innerHTML, /执行 Git 操作 · 3 次/);
+  assert.match(list.innerHTML, /运行本地命令 · 2 次/);
 });

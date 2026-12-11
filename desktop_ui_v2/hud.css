@@ -1142,6 +1142,8 @@
   height: 13px;
   flex: none;
   border-radius: 50%;
+  object-fit: cover;
+  overflow: hidden;
 }
 
 .ops-engine-tag > span,
