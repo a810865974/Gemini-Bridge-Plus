@@ -184,7 +184,7 @@
     if (command === "commit" && operands.length === 2 && operands[0] === "-m") {
       return { title: "git commit", cwd, message: operands[1] };
     }
-    return { command: ["git", ...args.map((arg) => /^[\w./:@+-]+$/.test(arg) ? arg : JSON.stringify(arg))].join(" "), cwd };
+    return { title: ["git", ...args.map((arg) => /^[\w./:@+-]+$/.test(arg) ? arg : JSON.stringify(arg))].join(" "), cwd };
   }
 
   function structuredSummary(step, en) {
@@ -217,25 +217,36 @@
   function renderSummary(step, esc, en) {
     const view = structuredSummary(step, en);
     if (!view) return step.summary ? `<div class="td-ops-summary">${esc(step.summary)}</div>` : "";
-    const copy = en ? "Copy original" : "复制原文";
+    const copyLabel = en ? "Copy original" : "复制原文";
+    const copyTip = `${copyLabel}\n${step.summary}`;
+    const copyButton = `<button type="button" class="btn btn-secondary td-chat-log-button" data-copy-summary="${esc(JSON.stringify(step.summary))}" title="${esc(copyTip)}" aria-label="${copyLabel}" aria-live="polite">${logIcon("copy")}</button>`;
     const rows = view.rows || [];
+    const sep = en ? ", " : "、";
+    const colon = en ? ": " : "：";
     const renderRows = (entries) => entries.map((row) => row.full
       ? `<li title="${esc(row.full)}"><span class="td-summary-path-prefix">${esc(row.directory)}</span><strong>${esc(row.name)}</strong></li>`
-      : `<li><span class="td-summary-label">${esc(row.label)}</span><span class="td-summary-items">${row.items.map((item) => `<span>${esc(item)}</span>`).join("")}</span></li>`).join("");
-    const more = rows.length - 4;
-    const expand = en ? `Show ${more} more` : `展开其余 ${more} 项`;
-    const collapse = en ? "Show less" : "收起";
+      : `<li class="td-summary-probe-row">${esc(row.label + colon + row.items.join(sep))}</li>`).join("");
+    const hasHeading = Boolean(view.title || view.command || view.cwd);
+    if (!hasHeading) {
+      return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}">
+        <div class="td-summary-header">
+          ${rows.length ? `<ul class="td-summary-rows td-summary-heading">${renderRows(rows)}</ul>` : `<div class="td-summary-heading"></div>`}
+          ${copyButton}
+        </div>
+      </div>`;
+    }
+    const headingInner = view.command
+      ? `${view.cwd ? `<span class="td-summary-cwd" title="${esc(view.cwd)}">${esc(view.cwd)}</span>` : ""}
+        <pre class="td-summary-command"><code>${esc(view.command)}</code></pre>`
+      : `${view.title ? `<strong>${esc(view.title)}</strong>` : ""}
+        ${view.cwd ? `<span class="td-summary-cwd" title="${esc(view.cwd)}">${esc(view.cwd)}</span>` : ""}`;
     return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}">
       <div class="td-summary-header"><div class="td-summary-heading">
-        ${view.title ? `<strong>${esc(view.title)}</strong>` : ""}
-        ${view.command ? `<pre class="td-summary-command"><code>${esc(view.command)}</code></pre>` : ""}
-        ${view.cwd ? `<span class="td-summary-cwd" title="${esc(view.cwd)}">${esc(view.cwd)}</span>` : ""}
+        ${headingInner}
       </div>
-      <button type="button" class="btn btn-secondary td-chat-log-button" data-copy-summary="${esc(JSON.stringify(step.summary))}" title="${copy}" aria-label="${copy}" aria-live="polite">${logIcon("copy")}</button></div>
+      ${copyButton}</div>
       ${view.message !== undefined ? `<div class="td-ops-summary">${esc(view.message)}</div>` : ""}
-      ${rows.length ? `<ul class="td-summary-rows">${renderRows(rows.slice(0, 4))}</ul>` : ""}
-      ${more > 0 ? `<ul class="td-summary-rows" data-summary-extra hidden>${renderRows(rows.slice(4))}</ul>
-        <button type="button" class="btn btn-ghost td-summary-more" data-summary-expand="${expand}" data-summary-collapse="${collapse}" aria-expanded="false">${expand}</button>` : ""}
+      ${rows.length ? `<ul class="td-summary-rows">${renderRows(rows)}</ul>` : ""}
     </div>`;
   }
 
@@ -512,15 +523,6 @@
       restoreExpansion(card, taskId);
     }
     if (sameCard) mainEl.scrollTop = outerTop;
-    for (const button of mainEl.querySelectorAll(".td-summary-more")) {
-      button.addEventListener("click", () => {
-        const extra = button.closest(".td-structured-summary").querySelector("[data-summary-extra]");
-        const expanded = extra.hidden;
-        extra.hidden = !expanded;
-        button.textContent = expanded ? button.dataset.summaryCollapse : button.dataset.summaryExpand;
-        button.setAttribute("aria-expanded", String(expanded));
-      });
-    }
     for (const button of mainEl.querySelectorAll("[data-copy-path], [data-reveal-path], [data-copy-summary]")) {
       const label = button.title;
       const copyingSummary = button.hasAttribute("data-copy-summary");
