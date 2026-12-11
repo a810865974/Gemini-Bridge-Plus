@@ -375,6 +375,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 10px;
   display: flex;
   flex-direction: column;
@@ -464,6 +465,7 @@
 
 /* Unified Task & Timeline Cards */
 .tl-card {
+  contain: layout style;
   background: var(--card-bg);
   border: 1px solid var(--card-border, var(--border));
   border-radius: var(--radius-md);
@@ -973,6 +975,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: 8px 10px;
   display: flex;
   flex-direction: column;

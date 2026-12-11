@@ -9,7 +9,7 @@
   function measure(element, marginTop = "0px") {
     const style = element && getComputedStyle(element);
     return {
-      height: (element?.getBoundingClientRect().height || 0) + "px",
+      height: Math.round(element?.getBoundingClientRect().height || 0) + "px",
       marginTop,
       paddingTop: style?.paddingTop || "0px",
       paddingBottom: style?.paddingBottom || "0px",

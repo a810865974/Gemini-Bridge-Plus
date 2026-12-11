@@ -194,7 +194,7 @@ html, body {
 }
 
 /* Main Canvas */
-.canvas { overflow-y: auto; padding: 24px 28px 40px; }
+.canvas { overflow-y: auto; scrollbar-gutter: stable; padding: 24px 28px 40px; }
 .view { display: none; max-width: 1040px; margin: 0 auto; flex-direction: column; gap: 16px; }
 .view.active { display: flex; }
 
