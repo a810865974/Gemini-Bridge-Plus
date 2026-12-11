@@ -710,20 +710,18 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 12px;
+  height: 12px;
   border: none;
-  border-radius: 6px;
   background: transparent;
-  color: var(--muted);
+  color: var(--text);
   cursor: pointer;
   padding: 0;
   flex-shrink: 0;
-  transition: background 0.14s ease, color 0.14s ease;
 }
-.me-expand-btn:hover {
-  background: var(--hover-bg);
-  color: var(--text);
+.me-expand-btn .gb-chevron-svg {
+  width: 12px;
+  height: 12px;
 }
 .me-drawer {
   display: flex;
