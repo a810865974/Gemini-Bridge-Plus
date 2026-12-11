@@ -2,29 +2,23 @@
 from __future__ import annotations
 
 import asyncio
-from functools import lru_cache
 import json
 import os
 from pathlib import Path
-import re
-import shutil
-import socket
-import ssl
 import sys
-import time
 from typing import Any
-import urllib.error
-import urllib.parse
-import urllib.request
 
 from mcp.types import ToolAnnotations
 
 from ..permission_scope import Scope
 from ..settings import read_json, state_dir
+from . import hub_diagnostics, hub_hud_ops
 from .ai_reviewer import get_public_review_config, save_review_config, test_review_connection
 from .checkpoints import CheckpointStore
 from .hud_org import apply_hud_org, load_hud_org, mark_hud_deleted, rename_hud_item, set_hud_archived
 from .hud_support import assemble_context_markdown, estimate_tokens, list_project_tree
+from .hub_diagnostics import _SECRET_PATH_RE, _redact_endpoint, probe_endpoint
+from .hub_hud_ops import _hud_checkpoint_store, _hud_read, _load_hud_max_items, _resolve_hud_limit
 from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
 from .multi_engine import (
@@ -666,205 +660,6 @@ NATIVE_OPS = {
     "multi_engine.usage.list",
 }
 
-_SECRET_PATH_RE = re.compile(r"(/mcp/)[^/\s?#]+")
-
-
-def _redact_endpoint(text: str) -> str:
-    return _SECRET_PATH_RE.sub(r"\1***", text)
-
-
-def probe_endpoint(
-    endpoint: str,
-    *,
-    auth_mode: str = "secret-url",
-    local_port: int | None = None,
-    timeout: float = 8.0,
-) -> dict[str, Any]:
-    """Two-stage local port + public tunnel/proxy end-to-end connectivity probe."""
-    url = str(endpoint or "").strip()
-    if not url or not url.startswith(("http://", "https://")):
-        return {
-            "ok": False,
-            "stage": "config",
-            "message": "尚未生成公网 MCP 接入地址，请先启动服务。",
-        }
-
-    port_int: int | None = None
-    if local_port is not None and str(local_port).strip():
-        try:
-            port_int = int(str(local_port).strip())
-        except ValueError:
-            port_int = None
-
-    local_ok = True
-    if port_int and 1 <= port_int <= 65535:
-        try:
-            with socket.create_connection(("127.0.0.1", port_int), timeout=1.5):
-                local_ok = True
-        except OSError:
-            local_ok = False
-            return {
-                "ok": False,
-                "stage": "local",
-                "localOk": False,
-                "message": f"本机服务端口 127.0.0.1:{port_int} 未监听，请确认服务已启动。",
-            }
-
-    mode = str(auth_mode or "secret-url").strip().lower()
-    init_body = json.dumps({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "gemini-bridge-plus-probe", "version": "1.0"},
-        },
-    }).encode("utf-8")
-
-    t0 = time.monotonic()
-
-    def _latency_ms() -> int:
-        return max(1, int((time.monotonic() - t0) * 1000))
-
-    if mode != "secret-url":
-        parsed = urllib.parse.urlsplit(url)
-        meta_url = f"{parsed.scheme}://{parsed.netloc}/.well-known/oauth-authorization-server"
-        req = urllib.request.Request(
-            meta_url,
-            method="GET",
-            headers={"Accept": "application/json", "User-Agent": "Gemini-Bridge-Plus-Probe/1.0"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read(8192).decode("utf-8", errors="replace")
-                ms = _latency_ms()
-                if resp.status == 200 and ("authorization_endpoint" in raw or "token_endpoint" in raw):
-                    return {
-                        "ok": True,
-                        "stage": "public",
-                        "localOk": local_ok,
-                        "status": resp.status,
-                        "latencyMs": ms,
-                        "message": f"公网端到端连通正常（{ms} ms · OAuth 元数据就绪）",
-                    }
-        except urllib.error.HTTPError as exc:
-            if exc.code in (502, 503, 530):
-                return {
-                    "ok": False,
-                    "stage": "tunnel",
-                    "localOk": local_ok,
-                    "status": exc.code,
-                    "latencyMs": _latency_ms(),
-                    "message": f"隧道返回 HTTP {exc.code}：公网已到达 Cloudflare/反代，但未转发到本机端口 {port_int or ''}".strip(),
-                }
-        except Exception:
-            pass
-
-    req = urllib.request.Request(
-        url,
-        data=init_body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "User-Agent": "Gemini-Bridge-Plus-Probe/1.0",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(16384).decode("utf-8", errors="replace")
-            ms = _latency_ms()
-            if resp.status == 200 and ("serverInfo" in raw or "protocolVersion" in raw or '"jsonrpc"' in raw):
-                return {
-                    "ok": True,
-                    "stage": "public",
-                    "localOk": local_ok,
-                    "status": resp.status,
-                    "latencyMs": ms,
-                    "message": f"公网端到端连通正常（{ms} ms · MCP 握手成功）",
-                }
-            return {
-                "ok": False,
-                "stage": "public",
-                "localOk": local_ok,
-                "status": resp.status,
-                "latencyMs": ms,
-                "message": f"公网返回 HTTP {resp.status}，但响应内容不是有效的 MCP 握手结果（请检查反代路径是否指向 /mcp）",
-            }
-    except urllib.error.HTTPError as exc:
-        ms = _latency_ms()
-        if mode != "secret-url" and exc.code == 401:
-            return {
-                "ok": True,
-                "stage": "public",
-                "localOk": local_ok,
-                "status": 401,
-                "latencyMs": ms,
-                "message": f"公网端到端连通正常（{ms} ms · OAuth 鉴权端点响应正常）",
-            }
-        if exc.code == 404:
-            return {
-                "ok": False,
-                "stage": "public",
-                "localOk": local_ok,
-                "status": 404,
-                "latencyMs": ms,
-                "message": "公网返回 HTTP 404：路径不匹配或私密密钥已变更，请确认隧道指向本机并刷新地址。",
-            }
-        if exc.code in (502, 503, 530):
-            return {
-                "ok": False,
-                "stage": "tunnel",
-                "localOk": local_ok,
-                "status": exc.code,
-                "latencyMs": ms,
-                "message": f"隧道返回 HTTP {exc.code}：域名已解析，但 Cloudflare Tunnel/反代无法连到本机端口 {port_int or ''}。",
-            }
-        return {
-            "ok": False,
-            "stage": "public",
-            "localOk": local_ok,
-            "status": exc.code,
-            "latencyMs": ms,
-            "message": f"公网返回 HTTP {exc.code}：{_redact_endpoint(str(exc.reason or ''))}".strip(),
-        }
-    except urllib.error.URLError as exc:
-        ms = _latency_ms()
-        reason = exc.reason
-        if isinstance(reason, socket.gaierror):
-            msg = "DNS 无法解析该域名，请检查域名拼写或 DNS 记录是否生效。"
-        elif isinstance(reason, ssl.SSLError):
-            msg = f"HTTPS 证书校验失败：{_redact_endpoint(str(reason))}"
-        elif isinstance(reason, (TimeoutError, socket.timeout)):
-            msg = f"连接超时（>{int(timeout)} 秒），请检查隧道是否运行以及本机代理/防火墙设置。"
-        else:
-            msg = f"无法连接公网地址：{_redact_endpoint(str(reason))}"
-        return {
-            "ok": False,
-            "stage": "network",
-            "localOk": local_ok,
-            "latencyMs": ms,
-            "message": msg,
-        }
-    except (TimeoutError, socket.timeout):
-        return {
-            "ok": False,
-            "stage": "network",
-            "localOk": local_ok,
-            "latencyMs": _latency_ms(),
-            "message": f"连接超时（>{int(timeout)} 秒），请检查隧道是否运行以及本机网络。",
-        }
-    except Exception as exc:
-        return {
-            "ok": False,
-            "stage": "network",
-            "localOk": local_ok,
-            "latencyMs": _latency_ms(),
-            "message": f"连通测试异常：{_redact_endpoint(str(exc))}",
-        }
-
-
 def run_doctor(
     directory: Path,
     *,
@@ -873,80 +668,15 @@ def run_doctor(
     local_port: int | None = None,
 ) -> dict[str, Any]:
     """Run local environment and tunnel diagnostics (Doctor)."""
-    checks: list[dict[str, Any]] = []
-
-    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    checks.append({
-        "id": "python",
-        "label": "Python 运行时",
-        "status": "ok" if sys.version_info >= (3, 11) else "warn",
-        "detail": f"Python {py_ver} ({sys.executable})",
-    })
-
-    cf = shutil.which("cloudflared")
-    checks.append({
-        "id": "cloudflared",
-        "label": "Cloudflare Tunnel (cloudflared)",
-        "status": "ok" if cf else "warn",
-        "detail": cf or "未在 PATH 中找到 cloudflared（仅自建反代模式可忽略）",
-    })
-
-    node = shutil.which("node")
-    npx_detail = ""
-    npx_ok = False
-    try:
-        argv = resolve_launch_argv("npx", ["--version"])
-        npx_ok = True
-        npx_detail = f"Node={node or 'ok'} · npx -> {Path(argv[0]).name}"
-    except Exception as exc:
-        npx_detail = f"npx 不可用：{exc}"
-    checks.append({
-        "id": "node",
-        "label": "Node.js / npx（本地 MCP 预设）",
-        "status": "ok" if (node and npx_ok) else "warn",
-        "detail": npx_detail,
-    })
-
-    git_bin = shutil.which("git")
-    checks.append({
-        "id": "git",
-        "label": "Git 工具",
-        "status": "ok" if git_bin else "warn",
-        "detail": git_bin or "未找到 git（Git 只读/提交工具不可用）",
-    })
-
-    hub = get_hub(directory)
-    hub._load_config()
-    snap = hub.get_ui_summary()
-    total_servers = len(snap.get("servers") or [])
-    enabled_servers = int(snap.get("enabled_servers", 0))
-    cached_tools = int(snap.get("total_bridged_tools", 0))
-    checks.append({
-        "id": "mcp_hub",
-        "label": "本地 MCP Hub",
-        "status": "ok",
-        "detail": f"已配置 {total_servers} 个服务，启用 {enabled_servers} 个，已缓存 {cached_tools} 个工具",
-    })
-
-    if endpoint and endpoint.startswith(("http://", "https://")):
-        probe = probe_endpoint(endpoint, auth_mode=auth_mode, local_port=local_port, timeout=6.0)
-        checks.append({
-            "id": "endpoint",
-            "label": "公网隧道端到端握手",
-            "status": "ok" if probe.get("ok") else "error",
-            "detail": probe.get("message") or "",
-            "latencyMs": probe.get("latencyMs"),
-        })
-    else:
-        checks.append({
-            "id": "endpoint",
-            "label": "公网隧道端到端握手",
-            "status": "warn",
-            "detail": "服务尚未启动或无公网接入地址，已跳过在线握手检查",
-        })
-
-    ok_all = all(c["status"] != "error" for c in checks)
-    return {"ok": ok_all, "checks": checks}
+    return hub_diagnostics.run_doctor(
+        directory,
+        get_hub=get_hub,
+        probe_endpoint=probe_endpoint,
+        resolve_launch_argv=resolve_launch_argv,
+        endpoint=endpoint,
+        auth_mode=auth_mode,
+        local_port=local_port,
+    )
 
 
 def _status_with_presets(hub: McpHub, directory: Path | None = None) -> dict[str, Any]:
@@ -956,115 +686,25 @@ def _status_with_presets(hub: McpHub, directory: Path | None = None) -> dict[str
     return snap
 
 
-@lru_cache(maxsize=8)
-def _hud_checkpoint_store(root: Path) -> CheckpointStore:
-    return CheckpointStore(root)
-
-
-def _hud_read(read, *args, **kwargs):
-    try:
-        return read(*args, **kwargs)
-    except Exception:
-        return None
-
-
-def _load_hud_max_items(directory: Path) -> int:
-    """Return configured max activity rows for Sidecar HUD (0 = unlimited, default 300)."""
-    raw = read_json(directory / "desktop_prefs.json", {})
-    if isinstance(raw, dict) and "hudMaxItems" in raw and raw.get("hudMaxItems") not in (None, ""):
-        try:
-            val = int(raw.get("hudMaxItems"))
-            if val >= 0:
-                return min(val, 100000)
-        except (TypeError, ValueError):
-            pass
-    return 300
-
-
-def _resolve_hud_limit(directory: Path, request: dict[str, Any]) -> tuple[int, int]:
-    """Return (card_limit, fetch_limit) where 0 means unlimited."""
-    req_raw = request.get("limit")
-    if req_raw not in (None, ""):
-        req_lim = int(req_raw)
-        if req_lim <= 0:
-            return 0, 0
-        return req_lim, max(req_lim, 80)
-    max_items = _load_hud_max_items(directory)
-    if max_items == 0:
-        return 0, 0
-    card_lim = max(40, max_items)
-    return card_lim, max(card_lim, 80)
-
-
+# Resolve HUD dependencies here so callers can replace the existing bridge bindings.
 def _hud_cards(page: dict[str, Any], org: dict[str, Any], limit: int) -> dict[str, Any]:
-    filtered, archived_count = apply_hud_org(page.get("items") or [], org, archived_only=False)
-    items = filtered if limit <= 0 else filtered[:limit]
-    return {
-        **page,
-        "items": items,
-        "count": len(items),
-        "activeCount": sum(1 for item in items if item.get("isActive")),
-        "archivedCount": archived_count,
-    }
+    return hub_hud_ops._hud_cards(page, org, limit, apply_hud_org=apply_hud_org)
 
 
 def _ops_activity(directory: Path, store) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    max_items = _load_hud_max_items(directory)
-    activity: list[dict[str, Any]] = []
-    if store is not None:
-        target = 100000 if max_items == 0 else max_items
-        cursor = None
-        while len(activity) < target:
-            page_sz = min(200, target - len(activity))
-            page = _hud_read(lambda c=cursor, n=page_sz: store.activity(c, limit=n))
-            if not isinstance(page, dict):
-                break
-            chunk = page.get("items") or []
-            if not chunk:
-                break
-            activity.extend(chunk)
-            cursor = page.get("nextCursor")
-            if not cursor:
-                break
-    usage_limit = 5000 if max_items == 0 else max(240, max_items)
-    usage = (_hud_read(store.list_engine_usage, limit=usage_limit) or []) if store is not None else []
-    live_jobs = _hud_read(lambda: get_multi_engine_manager(directory).list_jobs(limit=60, include_running=True)) or []
-    return activity, [*live_jobs, *usage]
+    return hub_hud_ops._ops_activity(directory, store, get_multi_engine_manager=get_multi_engine_manager)
 
 
 def _hud_batch(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
-    from ..control_store import Store
-    from ..native_host import dashboard, health
-
-    instance, service = _hud_read(health, directory) or (None, {})
-    ctrl_path = directory / "control.sqlite3"
-    store = _hud_read(Store, ctrl_path, note_instance=instance or "") if _hud_read(ctrl_path.is_file) else None
-    status = _hud_read(dashboard, directory, store if instance else None, instance, service)
-    approvals = _hud_read(store.approvals) if instance and store is not None else None
-
-    org = _hud_read(load_hud_org, directory)
-    checkpoints = _hud_read(lambda: _hud_checkpoint_store((directory / "checkpoints").resolve()).list_checkpoints(limit=100))
-    limits = _hud_read(lambda: _resolve_hud_limit(directory, request))
-    ops = timeline = None
-    if org is not None and checkpoints is not None and limits is not None:
-        limit, fetch_limit = limits
-
-        def read_ops() -> dict[str, Any]:
-            activity, usage = _ops_activity(directory, store)
-            grouped = build_ops_groups(
-                (status or {}).get("activeCalls") or [], activity, checkpoints=checkpoints,
-                engine_usage=usage, limit=fetch_limit, lang=str(request.get("lang") or "zh-CN"),
-            )
-            return _hud_cards(grouped, org, limit)
-
-        def read_timeline() -> dict[str, Any]:
-            tl_limit = 10000 if fetch_limit <= 0 else fetch_limit
-            page = build_unified_timeline(directory, None, limit=tl_limit, checkpoints=checkpoints)
-            return _hud_cards(page, org, limit)
-
-        ops = _hud_read(read_ops)
-        timeline = _hud_read(read_timeline)
-    return {"dashboard": status, "approvals": approvals, "ops": ops, "timeline": timeline}
+    return hub_hud_ops.hud_batch(
+        directory,
+        request,
+        _ops_activity=_ops_activity,
+        _hud_cards=_hud_cards,
+        load_hud_org=load_hud_org,
+        build_ops_groups=build_ops_groups,
+        build_unified_timeline=build_unified_timeline,
+    )
 
 
 def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -1250,79 +890,17 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
             subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", target_dir])
         return {"ok": True, "path": target_dir}
     if op in ("ops.groups", "ops.detail", "hud.archive.list"):
-        from ..control_store import Store
-        from ..native_host import health
-
-        active_calls: list[dict[str, Any]] = []
-        store = None
-        ctrl_path = directory / "control.sqlite3"
-        if ctrl_path.is_file():
-            instance, _service = health(directory)
-            store = Store(ctrl_path, note_instance=instance or "")
-            if instance:
-                try:
-                    active_calls = store.dashboard(instance).get("activeCalls") or []
-                except Exception:
-                    active_calls = []
-        recent_activity, engine_usage = _ops_activity(directory, store)
-        cp_store = _hud_checkpoint_store((directory / "checkpoints").resolve())
-        cps = cp_store.list_checkpoints(limit=100)
-        lang = str(request.get("lang") or "zh-CN")
-        org = load_hud_org(directory)
-        if op == "ops.groups":
-            limit, fetch_limit = _resolve_hud_limit(directory, request)
-            grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=fetch_limit, lang=lang)
-            return _hud_cards(grouped, org, limit)
-        if op == "hud.archive.list":
-            grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)
-            arch_ops, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)
-            raw_tl = build_unified_timeline(directory, cp_store, limit=120)
-            arch_tl, _ = apply_hud_org(raw_tl.get("items") or [], org, archived_only=True)
-            return {
-                "ops": arch_ops,
-                "timeline": arch_tl,
-                "archivedChats": org.get("archivedChats") or [],
-                "archivedCards": org.get("archivedCards") or [],
-            }
-        group_id = str(request.get("groupId") or "").strip()
-        grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)
-        # Allow viewing details for both active and archived items
-        active_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=False)
-        arch_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)
-        items = [*active_items, *arch_items]
-        card = next((x for x in items if x.get("id") == group_id), None)
-        if card is None and group_id.startswith("ops_") and group_id != "ops_":
-            step_id = group_id.removeprefix("ops_")
-            call_id = step_id.removeprefix("live_")
-            card = next((item for item in items if any(
-                step.get("id") in (step_id, call_id)
-                or step.get("callId") == call_id
-                or step_id in step.get("aliases", ())
-                or call_id in step.get("aliases", ())
-                for step in item["steps"]
-            )), None)
-            if card is None:
-                chat_id = request.get("chatId")
-                turn_id = request.get("turnId")
-                job_ids = request.get("jobIds")
-                matches = [item for item in items if not chat_id or item.get("chatId") == chat_id]
-                jobs = [item for item in matches if isinstance(job_ids, list) and any(
-                    job_id in job_ids
-                    for step in item["steps"]
-                    if (job_id := step.get("jobId") or (step.get("jobRef") or {}).get("jobId"))
-                )]
-                turns = [item for item in matches if turn_id and item.get("turnId") == turn_id]
-                if len(jobs) == 1:
-                    card = jobs[0]
-                elif len(turns) == 1:
-                    card = turns[0]
-        if card is None and items and not group_id:
-            card = items[0]
-        diffs: list[dict[str, Any]] = []
-        if card and card.get("checkpointIds"):
-            diff_res = cp_store.diff_checkpoints_batch(card["checkpointIds"])
-            diffs = (diff_res.get("diffs") or []) if isinstance(diff_res, dict) else []
-        return {"card": card, "diffs": diffs}
+        return hub_hud_ops.read_ops(
+            op,
+            request,
+            directory,
+            _ops_activity=_ops_activity,
+            _hud_cards=_hud_cards,
+            load_hud_org=load_hud_org,
+            build_ops_groups=build_ops_groups,
+            build_unified_timeline=build_unified_timeline,
+            apply_hud_org=apply_hud_org,
+        )
     if op == "checkpoints.list":
         limit = int(request.get("limit") or 30)
         return {"items": CheckpointStore(directory / "checkpoints").list_checkpoints(limit=limit)}
