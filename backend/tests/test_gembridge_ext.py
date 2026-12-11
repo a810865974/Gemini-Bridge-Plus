@@ -2328,6 +2328,30 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(poll_step["jobRef"]["promptPreview"], "请优化 hud.js 并运行测试")
             self.assertEqual(poll_step["jobRef"]["summaryPreview"], long_reply)
 
+            # Verify MultiEngineManager._persist_usage_record actually writes to control.sqlite3
+            from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+
+            mgr = MultiEngineManager(Path(tmp))
+            mgr._persist_usage_record({
+                "jobId": "me_1700000001111_abc999",
+                "createdTs": now_ts - 30.0,
+                "finishedTs": now_ts - 1.0,
+                "projectId": "demo",
+                "engine": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "medium",
+                "readonly": True,
+                "status": "completed",
+                "promptPreview": "检查相对导入",
+                "digest": "[Codex · medium] status=completed\nOK",
+                "fullLogPath": "C:/logs/abc999.log",
+            })
+            persisted = store.list_engine_usage(limit=10)
+            by_jid = {r["jobId"]: r for r in persisted}
+            self.assertIn("me_1700000001111_abc999", by_jid)
+            self.assertEqual(by_jid["me_1700000001111_abc999"]["promptPreview"], "检查相对导入")
+            self.assertIn("status=completed", by_jid["me_1700000001111_abc999"]["summaryPreview"])
+
 
 if __name__ == "__main__":
     unittest.main()

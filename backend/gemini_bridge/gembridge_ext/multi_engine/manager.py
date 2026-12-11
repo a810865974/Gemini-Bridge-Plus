@@ -979,7 +979,7 @@ class MultiEngineManager:
             ctrl_path = self.state / "control.sqlite3"
             if not ctrl_path.parent.is_dir():
                 return
-            from ..control_store import Store
+            from ...control_store import Store
 
             Store(ctrl_path).record_engine_usage(
                 {
