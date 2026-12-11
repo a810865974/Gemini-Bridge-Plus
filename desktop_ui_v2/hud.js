@@ -433,7 +433,9 @@
       for (const ek of engKeys) {
         const eb = byEng[ek];
         if (!eb) continue;
-        const label = ek === "codex" ? "Codex" : ek === "agy" ? "AGY" : ek.toUpperCase();
+        const engine = ek === "codex" ? "Codex" : ek === "agy" ? "AGY" : ek.toUpperCase();
+        const config = [eb.models?.join("/"), eb.efforts?.join("/")].filter(Boolean).join(" · ");
+        const label = config ? `${engine} (${config})` : engine;
         const tLine = formatTokenLine(eb);
         if (tLine) lines.push(`${label}：${tLine}`);
       }
@@ -450,6 +452,10 @@
       const lines = [];
       const base = String(st.summary || st.action || "").trim();
       if (base) lines.push(base);
+      if (st.model || st.effort) {
+        const engine = st.engine === "codex" ? "Codex" : st.engine === "agy" ? "AGY" : st.engine;
+        lines.push([engine, st.model, st.effort].filter(Boolean).join(" · "));
+      }
       if (st.tokenUsage && st.tokenUsage.totalTokens) {
         lines.push(`Token：${formatTokenLine(st.tokenUsage)}`);
       }
@@ -460,7 +466,7 @@
       if (st.action === "agent_job_status" && st.jobRef) {
         const ref = st.jobRef;
         const engLabel = ref.engine === "codex" ? "Codex" : ref.engine === "agy" ? "AGY" : (ref.engine || "");
-        const head = [engLabel, ref.model || ref.effort, ref.status].filter(Boolean).join(" · ");
+        const head = [engLabel, ref.model, ref.effort, ref.status].filter(Boolean).join(" · ");
         if (head) lines.push(`关联任务：${head}`);
         if (ref.tokenUsage && ref.tokenUsage.totalTokens) {
           lines.push(`任务累计：${formatTokenLine(ref.tokenUsage)}`);

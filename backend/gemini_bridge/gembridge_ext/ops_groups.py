@@ -288,7 +288,7 @@ def _attach_engine_usage(
                     if rec.get("durationMs"):
                         st["durationMs"] = int(rec["durationMs"])
                     turn_recs[str(rec["jobId"])] = rec
-            elif act == "agent_job_status":
+            elif act in ("agent_job_status", "agent_job_cancel"):
                 rec = _find_rec_for_step(st)
                 if rec is not None:
                     st["jobRef"] = {
@@ -323,6 +323,8 @@ def _attach_engine_usage(
                 eng,
                 {
                     "runs": 0,
+                    "models": [],
+                    "efforts": [],
                     "inputTokens": 0,
                     "cachedInputTokens": 0,
                     "outputTokens": 0,
@@ -362,6 +364,13 @@ def _attach_engine_usage(
                 for k, v in qa.items():
                     if isinstance(v, int):
                         latest_quota[k] = v
+
+        for rec in sorted(ordered_recs, key=lambda r: float(r.get("startedTs") or r.get("createdTs") or r.get("finishedTs") or 0.0)):
+            eb = by_engine[str(rec.get("engine") or "unknown").lower()]
+            for field, key in (("model", "models"), ("effort", "efforts")):
+                value = str(rec.get(field) or "").strip()
+                if value and value not in eb[key]:
+                    eb[key].append(value)
 
         for eb in by_engine.values():
             denom = int(eb.pop("_cacheDenom", 0) or 0)

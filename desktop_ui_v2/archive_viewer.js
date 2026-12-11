@@ -464,32 +464,21 @@
       ? (state.lang === "en" ? "Has errors" : "含异常")
       : (state.lang === "en" ? "Done" : "已完成");
 
-    const stepsHtml = item.steps.length
+    const { ordinarySteps, chatHtml } = window.renderOpsChat(item.steps, {
+      lang: state.lang, esc, formatTime: fmtFullTime,
+      formatAction: formatActionLabel, formatStatus: formatStepStatus,
+    });
+    const stepsHtml = ordinarySteps.length
       ? `<div class="td-section-card td-ops-card">
           <div class="td-section-title">
             <span>${state.lang === "en" ? "Local Tool Execution Log" : "本地工具执行流水"}</span>
-            <span class="pill">${item.steps.length} 步</span>
+            <span class="pill">${ordinarySteps.length} 步</span>
           </div>
           <div class="td-ops-list">
-            ${item.steps.map((st, idx) => {
-              const isEngineRoot = st.action === "agent_consult" || st.action === "agent_delegate";
-              const effectiveStatus = isEngineRoot ? st.jobStatus || st.status : st.status;
-              const isRunning = isEngineRoot ? /^(running|queued|pending)$/i.test(effectiveStatus || "") : st.running;
-              const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(effectiveStatus || "");
-              const icon = isRunning ? "🔄" : isErr ? "⚠️" : "✅";
-              const pillCls = isRunning ? "info" : isErr ? "warn" : "ok";
-              const pollCount = Number(st.pollCount) || 0;
-              const pollBadge = pollCount > 1 ? `<span class="pill td-poll-pill">×${pollCount}</span>` : "";
-              const promptText = st.promptPreview || (st.jobRef && st.jobRef.promptPreview) || "";
-              const replyText = st.responsePreview || (st.jobRef && st.jobRef.summaryPreview) || "";
-              const fullLogPath = st.fullLogPath || (st.jobRef && st.jobRef.fullLogPath) || "";
-              const detailsHtml = (promptText || replyText || fullLogPath)
-                ? `<div class="td-ops-details-wrap">
-                    ${promptText ? `<details class="td-ops-detail"><summary>${state.lang === "en" ? "Prompt sent to engine" : "发送给引擎的指令"}</summary><pre class="td-ops-log">${esc(promptText)}</pre></details>` : ""}
-                    ${replyText ? `<details class="td-ops-detail"><summary>${state.lang === "en" ? "Engine response summary" : "引擎回复摘要"}</summary><pre class="td-ops-log">${esc(replyText)}</pre></details>` : ""}
-                    ${fullLogPath ? `<div class="td-ops-log-path">${state.lang === "en" ? "Full log" : "完整日志"}: ${esc(fullLogPath)}</div>` : ""}
-                  </div>`
-                : "";
+            ${ordinarySteps.map(({ st, idx }) => {
+              const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(st.status || "");
+              const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
+              const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
               return `
                 <div class="td-ops-step">
                   <div class="td-ops-head">
@@ -497,19 +486,16 @@
                       <span class="td-ops-idx">#${idx + 1}</span>
                       <span>${icon}</span>
                       <strong title="${esc(st.action || "")}">${esc(formatActionLabel(st.action))}</strong>
-                      ${pollBadge}
                     </div>
-                    <span class="pill ${pillCls}">${esc(formatStepStatus(effectiveStatus))}</span>
+                    <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
                   </div>
                   <div class="td-ops-meta">
                     <span>${esc(fmtFullTime(st.createdAt || ""))}</span>
-                    ${pollCount > 1 ? `<span>· ${state.lang === "en" ? `Polled ${pollCount}×` : `轮询 ${pollCount} 次`}</span>` : ""}
                     ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
                     ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
                   </div>
                   ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
                   ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
-                  ${detailsHtml}
                 </div>
               `;
             }).join("")}
@@ -533,6 +519,7 @@
         </div>
       </div>
       ${item.turnPrompt ? `<div class="av-detail-prompt">${esc(item.turnPrompt)}</div>` : ""}
+      ${chatHtml}
       ${stepsHtml}
       <div id="av-diff-section">
         ${item.checkpointIds.length ? `<div class="td-section-card"><div class="td-section-title"><span>变更文件 Diff</span><span class="pill">加载中...</span></div></div>` : ""}

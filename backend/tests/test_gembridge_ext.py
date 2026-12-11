@@ -2231,6 +2231,36 @@ class TestGemBridgeExt(unittest.TestCase):
             checker.visit(tree)
             self.assertEqual(checker.missing, [], f"Undefined names in {py_file.name}: {checker.missing}")
 
+    def test_ops_usage_keeps_unique_models_and_efforts_in_start_order(self) -> None:
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        activity = []
+        records = []
+        configs = [("model-b", "low"), ("model-a", "medium"), ("model-b", "medium"), ("", " ")]
+        for index, (model, effort) in enumerate(configs):
+            job_id = f"me_1700000000{index:03d}_{index:06x}"
+            activity.append({
+                "id": str(index),
+                "action": "agent_consult",
+                "summary": job_id,
+                "turnId": "config-turn",
+                "createdAt": f"2023-11-14T22:13:2{index}Z",
+            })
+            records.append({
+                "jobId": job_id,
+                "engine": "codex",
+                "model": model,
+                "effort": effort,
+                "startedTs": 1700000000 + index,
+                "finishedTs": 1700000020 - index,
+            })
+
+        groups = build_ops_groups([], activity, engine_usage=records[::-1])
+        card, = groups["items"]
+        usage = card["usageSummary"]["byEngine"]["codex"]
+        self.assertEqual(usage["models"], ["model-b", "model-a"])
+        self.assertEqual(usage["efforts"], ["low", "medium"])
+
     def test_multi_engine_list_jobs_includes_previews(self) -> None:
         from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
 

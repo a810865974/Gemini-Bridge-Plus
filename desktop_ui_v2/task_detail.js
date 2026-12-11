@@ -570,7 +570,9 @@
         const rows = [];
         for (const [ek, eb] of Object.entries(u.byEngine || {})) {
           if (!eb) continue;
-          const label = ek === "codex" ? "Codex" : ek === "agy" ? "AGY" : ek.toUpperCase();
+          const engine = ek === "codex" ? "Codex" : ek === "agy" ? "AGY" : ek.toUpperCase();
+          const config = [eb.models?.join("/"), eb.efforts?.join("/")].filter(Boolean).join(" · ");
+          const label = config ? `${engine} (${config})` : engine;
           const tStr = fmtTokDetail(eb);
           const qStr = fmtQuota(eb.quotaAfter);
           if (tStr || qStr) {
@@ -589,54 +591,19 @@
         `;
       }
 
-      const fmtSpan = (sec) => {
-        const s = Math.max(0, Math.round(Number(sec) || 0));
-        if (s < 60) return state.lang === "en" ? `${s}s` : `${s}秒`;
-        const m = Math.floor(s / 60);
-        const r = s % 60;
-        return state.lang === "en" ? `${m}m${r ? ` ${r}s` : ""}` : `${m}分${r ? `${r}秒` : ""}`;
-      };
       const steps = c.steps || [];
-      const reversedSteps = steps.map((st, idx) => ({ st, idx })).reverse();
-      const stepsHtml = steps.length
-        ? `<div class="td-ops-list">${reversedSteps
+      const { ordinarySteps, chatHtml } = window.renderOpsChat(steps, {
+        lang: state.lang, esc, formatTime: formatLocalTime,
+        formatAction: formatActionLabel, formatStatus: formatStepStatus,
+      });
+      const stepsHtml = ordinarySteps.length
+        ? `<div class="td-ops-list">${ordinarySteps.reverse()
             .map(({ st, idx }) => {
-              const isEngineRoot = st.action === "agent_consult" || st.action === "agent_delegate";
-              const effectiveStatus = isEngineRoot ? st.jobStatus || st.status : st.status;
-              const isRunning = isEngineRoot ? /^(running|queued|pending)$/i.test(effectiveStatus || "") : st.running;
-              const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(effectiveStatus || "");
-              const icon = isRunning ? "🔄" : isErr ? "⚠️" : "✅";
-              const pillCls = isRunning ? "info" : isErr ? "warn" : "ok";
+              const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(st.status || "");
+              const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
+              const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
               const tokStr = st.tokenUsage ? fmtTokDetail(st.tokenUsage) : "";
               const qStr = st.quotaAfter ? fmtQuota(st.quotaAfter) : "";
-              const refStr = st.action === "agent_job_status" && st.jobRef && st.jobRef.tokenUsage
-                ? `${state.lang === "en" ? "Job total" : "关联任务累计"}：${fmtTokDetail(st.jobRef.tokenUsage)}`
-                : "";
-              const pollCount = Number(st.pollCount) || 0;
-              const pollBadge = pollCount > 1
-                ? `<span class="pill td-poll-pill">×${pollCount}</span>`
-                : "";
-              const pollMeta = pollCount > 1
-                ? (state.lang === "en"
-                    ? `Polled ${pollCount}×${st.pollSpanSec ? ` over ${fmtSpan(st.pollSpanSec)}` : ""}`
-                    : `轮询 ${pollCount} 次${st.pollSpanSec ? ` · 跨度 ${fmtSpan(st.pollSpanSec)}` : ""}`)
-                : "";
-              const promptText = st.promptPreview || (st.jobRef && st.jobRef.promptPreview) || "";
-              const replyText = st.responsePreview || (st.jobRef && st.jobRef.summaryPreview) || "";
-              const fullLogPath = st.fullLogPath || (st.jobRef && st.jobRef.fullLogPath) || "";
-              const engineDetailsHtml = (promptText || replyText || fullLogPath)
-                ? `<div class="td-ops-details-wrap">
-                    ${promptText ? `<details class="td-ops-detail">
-                      <summary>${state.lang === "en" ? "Prompt sent to engine" : "发送给引擎的指令"}</summary>
-                      <pre class="td-ops-log">${esc(promptText)}</pre>
-                    </details>` : ""}
-                    ${replyText ? `<details class="td-ops-detail"${isEngineRoot ? " open" : ""}>
-                      <summary>${state.lang === "en" ? "Engine response summary" : "引擎回复摘要"}</summary>
-                      <pre class="td-ops-log">${esc(replyText)}</pre>
-                    </details>` : ""}
-                    ${fullLogPath ? `<div class="td-ops-log-path">${state.lang === "en" ? "Full log" : "完整日志"}: ${esc(fullLogPath)}</div>` : ""}
-                  </div>`
-                : "";
               return `
                 <div class="td-ops-step">
                   <div class="td-ops-head">
@@ -644,38 +611,43 @@
                       <span class="td-ops-idx">#${idx + 1}</span>
                       <span>${icon}</span>
                       <strong title="${esc(st.action || "")}">${esc(formatActionLabel(st.action))}</strong>
-                      ${pollBadge}
                     </div>
-                    <span class="pill ${pillCls}">${esc(formatStepStatus(effectiveStatus))}</span>
+                    <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
                   </div>
                   <div class="td-ops-meta">
                     <span>${esc(formatLocalTime(st.createdAt || ""))}</span>
-                    ${pollMeta ? `<span>· ${esc(pollMeta)}</span>` : ""}
                     ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
                     ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
                     ${tokStr ? `<span>· ${esc(tokStr)}</span>` : ""}
                     ${qStr ? `<span>· ${esc(qStr)}</span>` : ""}
-                    ${refStr ? `<span>· ${esc(refStr)}</span>` : ""}
                   </div>
                   ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
                   ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
-                  ${engineDetailsHtml}
                 </div>
               `;
             })
             .join("")}</div>`
         : `<div class="muted" style="font-size:12.5px;">${esc(t("td.opsNoSteps"))}</div>`;
 
+      const previousChat = mainEl.dataset.opsChatId === state.taskId ? mainEl.querySelector(".td-chat-card") : null;
+      const previousScroll = previousChat?.querySelector(".td-chat-scroll")?.scrollTop || 0;
       mainEl.innerHTML = `
         ${usageCardHtml}
-        <div class="td-section-card td-ops-card">
+        ${chatHtml}
+        ${ordinarySteps.length || !chatHtml ? `<div class="td-section-card td-ops-card">
           <div class="td-section-title">
             <span>${esc(t("td.opsStepsTitle"))}</span>
-            <span class="pill">${esc(t("td.opsStepCount", { count: steps.length }))}</span>
+            <span class="pill">${esc(t("td.opsStepCount", { count: ordinarySteps.length }))}</span>
           </div>
           ${stepsHtml}
-        </div>
+        </div>` : ""}
       `;
+      mainEl.dataset.opsChatId = state.taskId;
+      const chat = mainEl.querySelector(".td-chat-card");
+      if (chat && previousChat) {
+        chat.open = previousChat.open;
+        chat.querySelector(".td-chat-scroll").scrollTop = previousScroll;
+      }
       return;
     }
 
