@@ -192,7 +192,9 @@
       card.open = window.collapseAnim.isOpen(previous);
       if (card.open) scroll.scrollTop = scrollTop;
     }
+    let lastInnerScrollAt = 0;
     scroll.addEventListener("scroll", () => {
+      lastInnerScrollAt = performance.now();
       if (card.open) scroll.dataset.savedScrollTop = scroll.scrollTop;
     });
     scroll.addEventListener("wheel", (event) => {
@@ -202,9 +204,16 @@
       if ((event.deltaY > 0 && canScrollDown) || (event.deltaY < 0 && canScrollUp)) return;
       const outer = scroll.closest(".td-main") || document.scrollingElement;
       if (!outer || outer === scroll || outer.scrollHeight <= outer.clientHeight + 1) return;
-      const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? outer.clientHeight : 1;
       event.preventDefault();
-      outer.scrollTop += event.deltaY * unit;
+      // Absorb residual momentum ticks right after inner scroll hits the edge.
+      if (performance.now() - lastInnerScrollAt < 140) return;
+      const rawDy = event.deltaMode === 1
+        ? event.deltaY * 32
+        : event.deltaMode === 2
+          ? Math.sign(event.deltaY) * 120
+          : event.deltaY;
+      const dy = Math.max(-120, Math.min(120, rawDy));
+      smoothScrollBy(outer, dy);
     }, { passive: false });
     card.addEventListener("toggle", () => {
       if (card.open) scroll.scrollTop = Number(scroll.dataset.savedScrollTop);
@@ -233,6 +242,39 @@
         }, 1500);
       });
     }
+  }
+
+  const _outerScrollAnim = new WeakMap();
+
+  function smoothScrollBy(outer, deltaY) {
+    const maxTop = Math.max(0, outer.scrollHeight - outer.clientHeight);
+    let anim = _outerScrollAnim.get(outer);
+    if (!anim) {
+      anim = { target: outer.scrollTop, lastWritten: outer.scrollTop, raf: 0 };
+      _outerScrollAnim.set(outer, anim);
+    } else if (!anim.raf || Math.abs(outer.scrollTop - anim.lastWritten) > 2) {
+      anim.target = outer.scrollTop;
+    }
+    anim.target = Math.max(0, Math.min(maxTop, anim.target + deltaY));
+    if (anim.raf) return;
+    const step = () => {
+      anim.raf = 0;
+      if (Math.abs(outer.scrollTop - anim.lastWritten) > 2) {
+        anim.target = outer.scrollTop;
+        return;
+      }
+      const diff = anim.target - outer.scrollTop;
+      if (Math.abs(diff) < 0.75) {
+        outer.scrollTop = anim.target;
+        anim.lastWritten = outer.scrollTop;
+        return;
+      }
+      outer.scrollTop += diff * 0.3;
+      anim.lastWritten = outer.scrollTop;
+      anim.raf = window.requestAnimationFrame(step);
+    };
+    anim.lastWritten = outer.scrollTop;
+    anim.raf = window.requestAnimationFrame(step);
   }
 
   window.opsChat = { render, replaceCard, fmtTokDetail, fmtQuota };
