@@ -641,6 +641,7 @@ NATIVE_OPS = {
     "timeline.restore",
     "ops.groups",
     "ops.detail",
+    "ops.live",
     "hud.batch",
     "hud.org.rename",
     "hud.org.archive",
@@ -709,6 +710,8 @@ def _hud_batch(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
 
 def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[str, Any]:
     """Handle local control-plane operations for MCP Hub and Checkpoints."""
+    if op == "ops.live":
+        return hub_hud_ops.read_ops_live(directory, request, get_multi_engine_manager=get_multi_engine_manager)
     if op == "hud.batch":
         return _hud_batch(directory, request)
     if op == "plugins.toggles.get":

@@ -1,0 +1,121 @@
+(() => {
+  "use strict";
+
+  function runningJobIds(card) {
+    if (card?.kind !== "ops") return [];
+    const ids = new Set();
+    for (const step of card.steps || []) {
+      const id = step.jobId || step.jobRef?.jobId;
+      const status = step.jobStatus || step.jobRef?.status;
+      if (id && status === "running") ids.add(id);
+    }
+    return [...ids];
+  }
+
+  function create({ getTaskId, getRunningJobIds, loadFull, dispatch, applyLive }) {
+    let generation = 0;
+    let inFlight = null;
+    let queuedFull = null;
+    let finalizing = new Set();
+    const settled = new Set();
+    let pushTimer = null;
+    let lastRefreshAt = 0;
+
+    function clearPush() {
+      clearTimeout(pushTimer);
+      pushTimer = null;
+    }
+
+    function run(refresh) {
+      clearPush();
+      lastRefreshAt = performance.now();
+      inFlight = Promise.resolve().then(refresh).finally(() => {
+        inFlight = null;
+        if (queuedFull) {
+          const next = queuedFull;
+          queuedFull = null;
+          run(next.refresh).then(next.resolve, next.reject);
+        }
+      });
+      return inFlight;
+    }
+
+    function loadTask(taskId, { keepSelection = false } = {}) {
+      if (!keepSelection) {
+        generation++;
+        finalizing.clear();
+        settled.clear();
+      }
+      const version = generation;
+      const isCurrent = () => version === generation;
+      const refresh = () => loadFull(keepSelection ? getTaskId() : taskId || getTaskId(), { keepSelection, isCurrent });
+      if (!inFlight) return run(refresh);
+      if (queuedFull) {
+        if (!keepSelection) queuedFull.refresh = refresh;
+        return queuedFull.promise;
+      }
+      const next = { refresh };
+      next.promise = new Promise((resolve, reject) => Object.assign(next, { resolve, reject }));
+      queuedFull = next;
+      return next.promise;
+    }
+
+    function refreshVisible(poll = false) {
+      const groupId = getTaskId();
+      if (!groupId || document.hidden || inFlight) return;
+      const jobIds = [...new Set([...getRunningJobIds(), ...finalizing])].filter((id) => !settled.has(id));
+      if (!jobIds.length) {
+        if (!poll || performance.now() - lastRefreshAt >= 10000) {
+          return loadTask(groupId, { keepSelection: true });
+        }
+        return;
+      }
+
+      const version = generation;
+      const isCurrent = () => version === generation;
+      return run(async () => {
+        const res = await dispatch("ops.live", { groupId, jobIds });
+        if (!isCurrent() || document.hidden || !res.ok || !res.data) return;
+        const jobs = res.data.jobs || [];
+        const byId = new Map(jobs.map((job) => [job.jobId, job]));
+        // A worker can publish its terminal status before saving its checkpoint and usage.
+        const pending = new Set(jobs.filter((job) => job.status !== "running" && job.finishedTs === 0)
+          .map((job) => job.jobId));
+        let needsDetail = false;
+        if (res.data.needsFullRefresh) {
+          for (const id of jobIds) {
+            const job = byId.get(id);
+            if (job?.status === "running" && !job.finishedTs) continue;
+            if (!pending.has(id)) settled.add(id);
+            if (!finalizing.has(id) || settled.has(id)) needsDetail = true;
+          }
+        }
+        finalizing = pending;
+        applyLive(jobs);
+        if (needsDetail && !queuedFull) {
+          await loadFull(groupId, { keepSelection: true, isCurrent });
+        }
+      });
+    }
+
+    function onStateChanged() {
+      if (!getTaskId() || document.hidden || pushTimer !== null) return;
+      pushTimer = setTimeout(() => {
+        pushTimer = null;
+        refreshVisible();
+      }, 220);
+    }
+
+    function start() {
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) clearPush();
+        else refreshVisible();
+      });
+      setInterval(() => refreshVisible(true), 1000);
+    }
+
+    return { loadTask, onStateChanged, start };
+  }
+
+  window.taskDetailLive = { create, runningJobIds };
+})();

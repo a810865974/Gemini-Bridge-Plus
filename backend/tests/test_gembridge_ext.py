@@ -2450,6 +2450,68 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.assertEqual(step["responsePreview"], preview or "Running tests")
                     self.assertEqual(result["usageSummary"]["totalTokens"], 42)
 
+    def test_ops_live_reads_requested_jobs_without_history_or_diffs(self) -> None:
+        from unittest.mock import patch
+
+        from gemini_bridge.gembridge_ext import hub_bridge, hub_hud_ops
+        from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            manager = MultiEngineManager(directory)
+            job_id = "me_1700000000000_abcdef"
+            job = {
+                "jobId": job_id, "engine": "codex", "model": "gpt", "effort": "medium",
+                "status": "running", "createdTs": 1700000000, "progress": "Running tests",
+                "liveText": "Partial reply", "tokenUsage": {"totalTokens": 42},
+                "promptPreview": "Private prompt outside the live projection",
+            }
+            other_id = "me_1700000001000_feedface"
+            manager._jobs[job_id] = job
+            manager._jobs[other_id] = {"jobId": other_id, "engine": "agy", "status": "running"}
+            request = {"v": 1, "op": "ops.live", "groupId": "ops_live_call", "jobIds": [job_id]}
+
+            with (
+                patch.object(hub_bridge, "get_multi_engine_manager", return_value=manager),
+                patch.object(hub_bridge, "_ops_activity") as activity,
+                patch.object(hub_bridge, "build_ops_groups") as groups,
+                patch.object(hub_hud_ops, "_hud_checkpoint_store") as checkpoints,
+                patch.object(CheckpointStore, "diff_checkpoints_batch") as diffs,
+                patch.object(manager, "list_jobs", wraps=manager.list_jobs) as list_jobs,
+            ):
+                result = native_host.dispatch(request, directory=directory)
+                self.assertTrue(result["ok"], result)
+                data = result["data"]
+                live, = data["jobs"]
+                self.assertEqual(data["groupId"], request["groupId"])
+                self.assertFalse(data["needsFullRefresh"])
+                self.assertEqual(live["jobId"], job_id)
+                self.assertEqual(live["status"], "running")
+                self.assertEqual(live["liveText"], "Partial reply")
+                self.assertEqual(live["progress"], "Running tests")
+                self.assertEqual(live["tokenUsage"], {"totalTokens": 42})
+                self.assertNotIn("promptPreview", live)
+
+                job.update(status="completed", digest="Final reply", finishedTs=1700000002)
+                done = native_host.dispatch(request, directory=directory)["data"]
+                self.assertTrue(done["needsFullRefresh"])
+                self.assertEqual(done["jobs"][0]["summaryPreview"], "Final reply")
+                self.assertEqual(done["jobs"][0]["durationMs"], 2000)
+                job["status"] = "running"
+                self.assertTrue(handle_native_op("ops.live", request, directory)["needsFullRefresh"])
+                job["status"] = "completed"
+                del manager._jobs[job_id]
+                missing = native_host.dispatch({**request, "jobIds": [job_id, other_id]}, directory=directory)["data"]
+                self.assertTrue(missing["needsFullRefresh"])
+                self.assertEqual([item["jobId"] for item in missing["jobs"]], [other_id])
+
+                list_jobs.assert_not_called()
+                current = handle_native_op("ops.live", {}, directory)
+                self.assertFalse(current["needsFullRefresh"])
+                self.assertEqual([item["jobId"] for item in current["jobs"]], [other_id])
+                for heavy_path in (activity, groups, checkpoints, diffs):
+                    heavy_path.assert_not_called()
+
     def test_ops_detail_redirects_after_atomic_completion_with_original_context(self) -> None:
         import asyncio
         from contextlib import closing

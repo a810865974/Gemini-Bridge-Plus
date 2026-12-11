@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import time
 from typing import Any
 
 from ..settings import read_json
 from .checkpoints import CheckpointStore
+from .multi_engine.common import LIVE_PREVIEW_CHARS
 
 
 @lru_cache(maxsize=8)
@@ -127,6 +129,55 @@ def hud_batch(
         ops = _hud_read(read_ops)
         timeline = _hud_read(read_timeline)
     return {"dashboard": status, "approvals": approvals, "ops": ops, "timeline": timeline}
+
+
+def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_manager) -> dict[str, Any]:
+    requested = request.get("jobIds")
+    if requested is not None and not isinstance(requested, list):
+        raise ValueError("jobIds must be a list")
+    manager = get_multi_engine_manager(directory)
+    if requested is None:
+        job_ids = [job["jobId"] for job in manager.list_jobs(limit=0, include_running=True)]
+    else:
+        job_ids = dict.fromkeys(jid.strip() for jid in requested if isinstance(jid, str) and jid.strip())
+
+    jobs = []
+    needs_full_refresh = False
+    now = time.time()
+    for job_id in job_ids:
+        job = manager.get_job(job_id)
+        running = bool(job and job.get("status") == "running" and not job.get("finishedTs"))
+        if not running:
+            if requested is None:
+                continue
+            needs_full_refresh = True
+        if job is None:
+            continue
+        started = job.get("startedTs") or job.get("createdTs") or 0.0
+        finished = job.get("finishedTs") or 0.0
+        duration = job.get("durationMs")
+        if duration is None:
+            duration = max(0, int(((finished or now) - started) * 1000)) if started else 0
+        progress = job.get("progress") or ""
+        live_text = job.get("liveText") or ""
+        summary = str(job.get("summaryPreview") or job.get("digest") or "")[:LIVE_PREVIEW_CHARS]
+        jobs.append({
+            "jobId": job_id,
+            "engine": job.get("engine") or "",
+            "model": job.get("model") or "",
+            "effort": job.get("effort") or "",
+            "status": job.get("status") or "",
+            "progress": progress,
+            "liveText": live_text,
+            "summaryPreview": summary or live_text or (progress if running else ""),
+            "durationMs": duration,
+            "tokenUsage": job.get("tokenUsage"),
+            "quotaAfter": job.get("quotaAfter"),
+            "fullLogPath": job.get("fullLogPath") or "",
+            "startedTs": started,
+            "finishedTs": finished,
+        })
+    return {"groupId": request.get("groupId"), "jobs": jobs, "needsFullRefresh": needs_full_refresh}
 
 
 def read_ops(

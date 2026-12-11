@@ -1,6 +1,9 @@
 (() => {
   "use strict";
 
+  const { countDiffLines, statusLabel, renderSideBySideTable } = window.taskDetailDiff;
+  const { runningJobIds } = window.taskDetailLive;
+
   const TD_I18N = {
     "zh-CN": {
       "td.loading": "加载任务详情...",
@@ -275,17 +278,6 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
-  function countDiffLines(diffText) {
-    let added = 0;
-    let removed = 0;
-    for (const line of String(diffText || "").split(/\r?\n/)) {
-      if (line.startsWith("+++") || line.startsWith("---")) continue;
-      if (line.startsWith("+")) added++;
-      else if (line.startsWith("-")) removed++;
-    }
-    return { added, removed };
-  }
-
   function showConfirmModal({ title, body, okLabel, cancelLabel }) {
     return new Promise((resolve) => {
       const backdrop = document.getElementById("td-modal");
@@ -317,97 +309,6 @@
     });
   }
 
-  function statusLabel(st) {
-    if (st === "created" || st === "new") return t("td.statusNew");
-    if (st === "deleted") return t("td.statusDeleted");
-    return t("td.statusModified");
-  }
-
-  function renderSideBySideTable(entry) {
-    const raw = entry.diff || "";
-    if (!raw.trim()) {
-      return `<div class="td-empty">${esc(t("td.diffEmpty"))}</div>`;
-    }
-    const lines = raw.split(/\r?\n/);
-    let leftNo = 0;
-    let rightNo = 0;
-    const rows = [];
-    let delBuf = [];
-    let addBuf = [];
-
-    const renderCodeCell = (item, kind) => {
-      if (!item) return `<td class="sbs-code"></td>`;
-      const txt = String(item.text ?? "");
-      const isLong = txt.length > 90;
-      const cls = kind === "del" ? "sbs-del" : kind === "add" ? "sbs-add" : "";
-      const sign = kind === "del" ? `<span class="sbs-sign sbs-sign-del">-</span>` : kind === "add" ? `<span class="sbs-sign sbs-sign-add">+</span>` : `<span class="sbs-sign"></span>`;
-      const tipAttr = isLong ? ` title="${esc(txt)}"` : "";
-      return `<td class="sbs-code ${cls}"${tipAttr}><div class="sbs-line-inner">${sign}<span class="sbs-line-text${isLong ? " sbs-long" : ""}">${esc(txt)}</span></div></td>`;
-    };
-
-    const flushBuf = () => {
-      const maxLen = Math.max(delBuf.length, addBuf.length);
-      for (let i = 0; i < maxLen; i++) {
-        const l = delBuf[i];
-        const r = addBuf[i];
-        rows.push(
-          `<tr>` +
-            `<td class="sbs-ln${l ? " sbs-ln-del" : ""}">${l ? l.ln : ""}</td>` +
-            renderCodeCell(l, "del") +
-            `<td class="sbs-ln${r ? " sbs-ln-add" : ""}">${r ? r.ln : ""}</td>` +
-            renderCodeCell(r, "add") +
-          `</tr>`
-        );
-      }
-      delBuf = [];
-      addBuf = [];
-    };
-
-    for (const line of lines) {
-      if (line.startsWith("---") || line.startsWith("+++")) continue;
-      const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-      if (hunk) {
-        flushBuf();
-        leftNo = parseInt(hunk[1], 10);
-        rightNo = parseInt(hunk[2], 10);
-        rows.push(`<tr><td colspan="4" class="sbs-hunk">${esc(line)}</td></tr>`);
-        continue;
-      }
-      if (line.startsWith("-")) {
-        delBuf.push({ ln: leftNo++, text: line.slice(1) });
-      } else if (line.startsWith("+")) {
-        addBuf.push({ ln: rightNo++, text: line.slice(1) });
-      } else if (line.startsWith(" ")) {
-        flushBuf();
-        const ctx = { text: line.slice(1) };
-        rows.push(
-          `<tr>` +
-            `<td class="sbs-ln">${leftNo++}</td>${renderCodeCell(ctx, "ctx")}` +
-            `<td class="sbs-ln">${rightNo++}</td>${renderCodeCell(ctx, "ctx")}` +
-          `</tr>`
-        );
-      }
-    }
-    flushBuf();
-
-    return `
-      <table class="sbs-table">
-        <thead>
-          <tr>
-            <th class="sbs-ln">${esc(t("td.diffOld"))}</th>
-            <th>${esc(t("td.diffBefore"))}</th>
-            <th class="sbs-ln">${esc(t("td.diffNew"))}</th>
-            <th>${esc(t("td.diffCurrent"))}</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${rows.join("") || `<tr><td colspan="4" class="muted">${esc(t("td.diffNoText"))}</td></tr>`}
-        </tbody>
-      </table>
-      ${entry.truncated ? `<div class="muted" style="padding:8px 12px;font-size:11.5px;">${esc(t("td.diffTruncated"))}</div>` : ""}
-    `;
-  }
-
   function renderHeader() {
     const titleEl = document.getElementById("td-title");
     const statusEl = document.getElementById("td-status-pill");
@@ -427,7 +328,7 @@
     titleEl.title = c.title || c.id;
     document.title = `${c.title || t("td.defaultTitle")} · Gemini Bridge Plus`;
 
-    const isActive = c.status === "in_progress";
+    const isActive = c.status === "in_progress" || runningJobIds(c).length > 0;
     const isFailed = c.status === "failed" || Boolean(c.hasError);
     const isUndo = c.kind === "undo";
     statusEl.style.display = "inline-flex";
@@ -529,7 +430,7 @@
           <div class="td-diff-head">
             <div class="td-diff-path">${esc(entry.path || entry.name || "")}</div>
             <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-              <span class="pill">${esc(statusLabel(entry.status))}</span>
+              <span class="pill">${esc(statusLabel(entry.status, t))}</span>
               <span class="td-diff-stats">
                 <span class="td-stat-add">+${added}</span>
                 <span class="td-stat-del">-${removed}</span>
@@ -537,7 +438,7 @@
             </div>
           </div>
           <div class="td-diff-wrap">
-            ${renderSideBySideTable(entry)}
+            ${renderSideBySideTable(entry, { t, esc })}
           </div>
         `;
         return;
@@ -655,80 +556,89 @@
     renderMain();
   }
 
-  let _tdLoadInFlight = false;
-  let _tdReloadQueued = null;
+  function applyLive(jobs) {
+    const byId = new Map(jobs.map((job) => [job.jobId, job]));
+    for (const step of state.card?.steps || []) {
+      const job = byId.get(step.jobId || step.jobRef?.jobId);
+      if (!job) continue;
+      if (step.jobRef) Object.assign(step.jobRef, job);
+      if (step.jobId) {
+        const { status, summaryPreview, ...fields } = job;
+        Object.assign(step, fields, {
+          jobStatus: status,
+          responsePreview: (status === "running" && job.liveText) || summaryPreview,
+        });
+      }
+    }
+    renderHeader();
+    if (state.selectedView === "overview") renderMain();
+  }
 
-  async function loadTask(taskId, { keepSelection = false } = {}) {
-    if (_tdLoadInFlight) {
-      if (!keepSelection || !_tdReloadQueued) _tdReloadQueued = { taskId, keepSelection };
+  async function loadFull(taskId, { keepSelection, isCurrent }) {
+    if (!isCurrent()) return;
+    const mainEl = document.getElementById("td-main");
+    if (String(taskId || "").startsWith("ops_")) {
+      const previous = keepSelection ? state.card : null;
+      const jobIds = [...new Set((previous?.steps || [])
+        .map((step) => step.jobId || step.jobRef?.jobId).filter(Boolean))];
+      const opsRes = await dispatch("ops.detail", {
+        groupId: taskId, lang: state.lang, chatId: previous?.chatId, turnId: previous?.turnId, jobIds,
+      });
+      if (!isCurrent()) return;
+
+      const selectedDiff = keepSelection && state.selectedView.startsWith("file:")
+        ? state.diffs[parseInt(state.selectedView.slice(5), 10)]
+        : null;
+      state.card = (opsRes.ok && opsRes.data && opsRes.data.card) || null;
+      state.diffs = (opsRes.ok && opsRes.data && opsRes.data.diffs) || [];
+      state.taskId = state.card?.id || taskId;
+      if (state.taskId !== taskId && mainEl.dataset.opsChatId === taskId) {
+        mainEl.dataset.opsChatId = state.taskId;
+      }
+      if (!keepSelection) {
+        state.selectedView = "overview";
+      } else if (state.selectedView.startsWith("file:")) {
+        const idx = selectedDiff ? state.diffs.findIndex((entry) =>
+          (entry.path || entry.name) === (selectedDiff.path || selectedDiff.name)) : -1;
+        state.selectedView = idx < 0 ? "overview" : `file:${idx}`;
+      }
+      const fileScroll = keepSelection && state.selectedView.startsWith("file:") ? mainEl.scrollTop : undefined;
+      renderAll();
+      if (fileScroll !== undefined) mainEl.scrollTop = fileScroll;
       return;
     }
-    if (taskId) state.taskId = taskId;
-    _tdLoadInFlight = true;
-    const mainEl = document.getElementById("td-main");
-    try {
-      const isOps = String(state.taskId || "").startsWith("ops_");
-      if (isOps) {
-        const groupId = state.taskId;
-        const previous = keepSelection ? state.card : null;
-        const selectedDiff = keepSelection && state.selectedView.startsWith("file:")
-          ? state.diffs[parseInt(state.selectedView.slice(5), 10)]
-          : null;
-        const jobIds = [...new Set((previous?.steps || [])
-          .map((step) => step.jobId || step.jobRef?.jobId).filter(Boolean))];
-        const opsRes = await dispatch("ops.detail", {
-          groupId, lang: state.lang, chatId: previous?.chatId, turnId: previous?.turnId, jobIds,
-        });
-        state.card = (opsRes.ok && opsRes.data && opsRes.data.card) || null;
-        state.diffs = (opsRes.ok && opsRes.data && opsRes.data.diffs) || [];
-        if (state.card?.id && state.card.id !== state.taskId) {
-          state.taskId = state.card.id;
-          if (mainEl.dataset.opsChatId === groupId) mainEl.dataset.opsChatId = state.taskId;
-        }
-        if (!keepSelection) {
-          state.selectedView = "overview";
-        } else if (state.selectedView.startsWith("file:")) {
-          const idx = selectedDiff ? state.diffs.findIndex((entry) =>
-            (entry.path || entry.name) === (selectedDiff.path || selectedDiff.name)) : -1;
-          state.selectedView = idx < 0 ? "overview" : `file:${idx}`;
-        }
-        const fileScroll = keepSelection && state.selectedView.startsWith("file:") ? mainEl?.scrollTop : undefined;
-        renderAll();
-        if (fileScroll !== undefined) mainEl.scrollTop = fileScroll;
-        return;
-      }
 
-      const tlRes = await dispatch("timeline.get", { limit: 60 });
-      const items = (tlRes.ok && tlRes.data && tlRes.data.items) || [];
-      const found = items.find((c) => c.id === state.taskId) || items[0] || null;
-      state.card = found;
-      state.diffs = [];
-
-      if (found && found.checkpointIds && found.checkpointIds.length) {
-        const diffRes = await dispatch("timeline.diff", { checkpointIds: found.checkpointIds });
-        if (diffRes.ok && diffRes.data) {
-          state.diffs = diffRes.data.diffs || [];
-        }
-      }
-
-      if (!keepSelection) {
-        state.selectedView = state.diffs.length ? "file:0" : "overview";
-      } else if (state.selectedView.startsWith("file:")) {
-        const idx = parseInt(state.selectedView.slice(5), 10);
-        if (!state.diffs[idx]) state.selectedView = state.diffs.length ? "file:0" : "overview";
-      }
-      const prevScroll = keepSelection ? mainEl?.scrollTop : undefined;
-      renderAll();
-      if (prevScroll !== undefined) mainEl.scrollTop = prevScroll;
-    } finally {
-      _tdLoadInFlight = false;
-      if (_tdReloadQueued) {
-        const next = _tdReloadQueued;
-        _tdReloadQueued = null;
-        loadTask(next.keepSelection ? state.taskId : next.taskId, { keepSelection: next.keepSelection });
-      }
+    const tlRes = await dispatch("timeline.get", { limit: 60 });
+    if (!isCurrent()) return;
+    const items = (tlRes.ok && tlRes.data && tlRes.data.items) || [];
+    const found = items.find((c) => c.id === taskId) || items[0] || null;
+    let diffs = [];
+    if (found?.checkpointIds?.length) {
+      const diffRes = await dispatch("timeline.diff", { checkpointIds: found.checkpointIds });
+      if (!isCurrent()) return;
+      if (diffRes.ok && diffRes.data) diffs = diffRes.data.diffs || [];
     }
+    state.taskId = taskId;
+    state.card = found;
+    state.diffs = diffs;
+    if (!keepSelection) {
+      state.selectedView = diffs.length ? "file:0" : "overview";
+    } else if (state.selectedView.startsWith("file:")) {
+      const idx = parseInt(state.selectedView.slice(5), 10);
+      if (!diffs[idx]) state.selectedView = diffs.length ? "file:0" : "overview";
+    }
+    const prevScroll = keepSelection ? mainEl.scrollTop : undefined;
+    renderAll();
+    if (prevScroll !== undefined) mainEl.scrollTop = prevScroll;
   }
+
+  const { loadTask, onStateChanged, start } = window.taskDetailLive.create({
+    getTaskId: () => state.taskId,
+    getRunningJobIds: () => runningJobIds(state.card),
+    loadFull,
+    dispatch,
+    applyLive,
+  });
 
   async function handleRollback() {
     const card = state.card;
@@ -783,17 +693,7 @@
     });
   }
 
-  let _tdPushTimer = null;
-  window.__gbOnStateChanged = () => {
-    if (!state.taskId || document.hidden) return;
-    if (_tdPushTimer) return;
-    _tdPushTimer = setTimeout(() => {
-      _tdPushTimer = null;
-      if (!document.hidden && state.taskId) {
-        loadTask(state.taskId, { keepSelection: true });
-      }
-    }, 220);
-  };
+  window.__gbOnStateChanged = onStateChanged;
 
   window.__gbLoadTaskDetail = (taskId) => {
     loadTask(taskId, { keepSelection: false });
@@ -805,22 +705,7 @@
     bindEvents();
     applyLanguage(state.lang);
     await loadTask(state.taskId, { keepSelection: false });
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && state.taskId) {
-        loadTask(state.taskId, { keepSelection: true });
-      }
-    });
-    let lastPollAt = performance.now();
-    setInterval(() => {
-      const live = state.card?.steps?.some((step) =>
-        (step.engine === "codex" && step.jobStatus === "running")
-        || (step.jobRef?.engine === "codex" && step.jobRef.status === "running"));
-      const now = performance.now();
-      if (!document.hidden && state.taskId && !_tdLoadInFlight && (live || now - lastPollAt >= 10000)) {
-        lastPollAt = now;
-        loadTask(state.taskId, { keepSelection: true });
-      }
-    }, 1000);
+    start();
   }
 
   if (api()) {
