@@ -37,8 +37,17 @@ def supervisor_python():
     return executable
 
 
+def _resolve_powershell():
+    for base in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMW6432")):
+        if base:
+            candidate = os.path.join(base, "PowerShell", "7", "pwsh.exe")
+            if os.path.isfile(candidate):
+                return candidate
+    return shutil.which("pwsh") or shutil.which("powershell.exe")
+
+
 def powershell_job(command):
-    binary = shutil.which("pwsh") or shutil.which("powershell.exe")
+    binary = _resolve_powershell()
     if not binary:
         raise FileNotFoundError("PowerShell is required to run commands.")
     name = "GeminiBridge-" + uuid.uuid4().hex

@@ -157,17 +157,61 @@ class Store(NoteRouting):
                 return {"sessionToken": row["token"], "mode": row["mode"], "revision": row["revision"]}
             if lookup_only:
                 return {"sessionToken": None}
+            is_gemini_target = bool(
+                db.execute("SELECT 1 FROM connections WHERE id=? AND label LIKE 'Gemini%'", (cid,)).fetchone()
+            )
             if draft_token:
                 draft = self.get_chat_session(db, cid, draft_token)
-                if not draft or not draft["path"].startswith("draft:"):
-                    key = "session.ticket_mismatch" if permanent else "session.draft_wrong_connection"
-                    raise Problem("conflict", self._text(key))
-                if permanent:
-                    db.execute("UPDATE chat_sessions SET chat_path=? WHERE cid=? AND token=?", (path, cid, draft_token))
-                    for tbl in ("active_tool_calls", "last_tool_calls"):
-                        db.execute(f"UPDATE {tbl} SET chat_path=? WHERE instance=? AND chat_path=?",
-                                   (path, instance, draft["path"]))
-                return {"sessionToken": draft_token, "mode": draft["mode"], "revision": draft["revision"]}
+                if draft and draft["path"].startswith("draft:"):
+                    if permanent:
+                        db.execute("UPDATE chat_sessions SET chat_path=? WHERE cid=? AND token=?", (path, cid, draft_token))
+                        for tbl in ("active_tool_calls", "last_tool_calls"):
+                            db.execute(f"UPDATE {tbl} SET chat_path=? WHERE instance=? AND chat_path=?",
+                                       (path, instance, draft["path"]))
+                    return {"sessionToken": draft_token, "mode": draft["mode"], "revision": draft["revision"]}
+                if permanent and is_gemini_target:
+                    prior = db.execute(
+                        "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.revision, src.label "
+                        "FROM chat_sessions cs "
+                        "LEFT JOIN connections src ON src.id = cs.cid "
+                        "WHERE cs.token = ? LIMIT 1",
+                        (draft_token,),
+                    ).fetchone()
+                    if prior is None:
+                        token = self._generate_session_ticket()
+                        db.execute(
+                            "INSERT INTO chat_sessions(cid,chat_path,token,mode,revision) VALUES (?,?,?,'inherit',1)",
+                            (cid, path, token),
+                        )
+                        return {"sessionToken": token, "mode": "inherit", "revision": 1}
+                    src_is_gemini = isinstance(prior["label"], str) and prior["label"].startswith("Gemini")
+                    if src_is_gemini and (prior["chat_path"] == path or prior["chat_path"].startswith("draft:")):
+                        db.execute(
+                            "UPDATE chat_sessions SET cid=?, chat_path=? WHERE token=?",
+                            (cid, path, draft_token),
+                        )
+                        if prior["chat_path"].startswith("draft:"):
+                            for tbl in ("active_tool_calls", "last_tool_calls"):
+                                db.execute(
+                                    f"UPDATE {tbl} SET chat_path=? WHERE instance=? AND chat_path=?",
+                                    (path, instance, prior["chat_path"]),
+                                )
+                        return {"sessionToken": draft_token, "mode": prior["mode"], "revision": prior["revision"]}
+                key = "session.ticket_mismatch" if permanent else "session.draft_wrong_connection"
+                raise Problem("conflict", self._text(key))
+            if permanent and is_gemini_target:
+                stale = db.execute(
+                    "SELECT cs.token, cs.mode, cs.revision "
+                    "FROM chat_sessions cs "
+                    "JOIN connections src ON src.id = cs.cid "
+                    "WHERE cs.chat_path = ? AND src.label LIKE 'Gemini%' "
+                    "AND cs.cid NOT IN (SELECT cid FROM current_links WHERE instance = ?) "
+                    "ORDER BY cs.rowid DESC LIMIT 1",
+                    (path, instance),
+                ).fetchone()
+                if stale:
+                    db.execute("UPDATE chat_sessions SET cid=? WHERE token=?", (cid, stale["token"]))
+                    return {"sessionToken": stale["token"], "mode": stale["mode"], "revision": stale["revision"]}
             token = self._generate_session_ticket()
             db.execute(
                 "INSERT INTO chat_sessions(cid,chat_path,token,mode,revision) VALUES (?,?,?,'inherit',1)",
@@ -180,37 +224,50 @@ class Store(NoteRouting):
         if not isinstance(token, str):
             return None
         row = db.execute(
-            "SELECT chat_path, token, mode, revision FROM chat_sessions WHERE cid=? AND token=?", (cid, token)
+            "SELECT cid, chat_path, token, mode, revision FROM chat_sessions WHERE cid=? AND token=?", (cid, token)
         ).fetchone()
         if not row:
             return None
-        return {"path": row["chat_path"], "token": row["token"], "mode": row["mode"], "revision": row["revision"]}
+        return {
+            "cid": row["cid"],
+            "path": row["chat_path"],
+            "token": row["token"],
+            "mode": row["mode"],
+            "revision": row["revision"],
+        }
+
+    @classmethod
+    def resolve_chat_session(cls, db, cid, token):
+        if session := cls.get_chat_session(db, cid, token):
+            return session
+        if isinstance(token, str) and token:
+            row = db.execute(
+                "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.revision "
+                "FROM chat_sessions cs "
+                "JOIN connections target ON target.id=? "
+                "JOIN current_links cl_target ON cl_target.cid=target.id "
+                "JOIN current_links cl_src ON cl_src.cid=cs.cid AND cl_src.instance=cl_target.instance "
+                "JOIN connections src ON src.id=cs.cid "
+                "WHERE cs.token=? AND target.label LIKE 'Gemini%' AND src.label LIKE 'Gemini%' "
+                "LIMIT 1",
+                (cid, token),
+            ).fetchone()
+            if row:
+                return {
+                    "cid": row["cid"],
+                    "path": row["chat_path"],
+                    "token": row["token"],
+                    "mode": row["mode"],
+                    "revision": row["revision"],
+                }
+        return None
 
     def check_chat_ticket(self, cid, token):
         with self.tx() as db:
             if token is None and not db.execute("SELECT 1 FROM chat_sessions WHERE cid=? LIMIT 1", (cid,)).fetchone():
                 return None
-            if session := self.get_chat_session(db, cid, token):
+            if session := self.resolve_chat_session(db, cid, token):
                 return session
-            if isinstance(token, str) and token:
-                row = db.execute(
-                    "SELECT cs.chat_path, cs.token, cs.mode, cs.revision "
-                    "FROM chat_sessions cs "
-                    "JOIN connections target ON target.id=? "
-                    "JOIN current_links cl_target ON cl_target.cid=target.id "
-                    "JOIN current_links cl_src ON cl_src.cid=cs.cid AND cl_src.instance=cl_target.instance "
-                    "JOIN connections src ON src.id=cs.cid "
-                    "WHERE cs.token=? AND target.label LIKE 'Gemini%' AND src.label LIKE 'Gemini%' "
-                    "LIMIT 1",
-                    (cid, token),
-                ).fetchone()
-                if row:
-                    return {
-                        "path": row["chat_path"],
-                        "token": row["token"],
-                        "mode": row["mode"],
-                        "revision": row["revision"],
-                    }
         raise PermissionError(self._text("session.ticket_required"))
 
     def set_chat_mode(self, instance, cid, path, mode):
@@ -228,7 +285,7 @@ class Store(NoteRouting):
                 raise Problem("not_found", self._text("session.no_ticket"))
             token = row["token"]
             for apr in db.execute(
-                "SELECT * FROM approvals WHERE cid=? AND status IN ('pending','approved')", (cid,)
+                "SELECT * FROM approvals WHERE instance=? AND status IN ('pending','approved')", (instance,)
             ).fetchall():
                 try:
                     snap = json.loads(apr["snapshot"]) if apr["snapshot"] else None

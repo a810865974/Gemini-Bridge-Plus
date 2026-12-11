@@ -110,6 +110,7 @@ MESSAGES = {
     "desktop.missing_dependencies": "桌面伴侣依赖尚未安装，请先运行：pip install -e './backend[desktop]'（或使用 scripts/install.ps1 -Desktop）。",
     "desktop.missing_skill_folder": "未找到内置 Skill 目录。",
     "desktop.missing_ui_assets": "未找到 Gemini Bridge 前端静态资源（index.html / panel.js），请确认仓库 extension/src 完整或设置 GEMINI_BRIDGE_UI_DIR。",
+    "desktop.named_tunnel_existing_cloudflared": "检测到系统中已有其他 cloudflared 进程（PID: {pids}），若为旧版残留或同名隧道服务可能导致路由冲突。",
     "desktop.named_tunnel_exit_code": "退出码 {code}",
     "desktop.named_tunnel_failed": "cloudflared Named Tunnel 启动失败：{detail}",
     "desktop.named_tunnel_missing_cloudflared": "未找到 cloudflared，请先安装并加入 PATH（Windows 可运行 winget install Cloudflare.cloudflared）。",

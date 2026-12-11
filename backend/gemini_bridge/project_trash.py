@@ -16,6 +16,11 @@ from .project_tree import checked_path, regular_at
 
 
 def signature(s):
+    if os.name == "nt":
+        # On Windows, os.fstat and Path.lstat can disagree on st_ctime_ns
+        # (ChangeTime vs CreationTime), causing false mismatches on files
+        # modified after creation.
+        return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
     return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 

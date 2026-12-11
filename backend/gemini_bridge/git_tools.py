@@ -16,8 +16,8 @@ MAX_GIT_OUTPUT_CHARS = 32000
 _READ_SUBCOMMANDS = {
     "status": ["status"],
     "log": ["log"],
-    "diff": ["diff"],
-    "show": ["show"],
+    "diff": ["diff", "--no-ext-diff", "--no-textconv"],
+    "show": ["show", "--no-ext-diff", "--no-textconv"],
     "rev-parse": ["rev-parse"],
     "ls-files": ["ls-files"],
     "grep": ["grep"],

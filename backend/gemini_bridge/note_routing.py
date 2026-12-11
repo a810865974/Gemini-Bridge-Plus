@@ -27,8 +27,8 @@ class NoteRouting:
         if "instance" not in columns:
             db.execute("ALTER TABLE owner_notes ADD COLUMN instance TEXT NOT NULL DEFAULT ''")
             # Open-source installs previously used a private database per service.
-            db.execute("UPDATE owner_notes SET instance=coalesce((SELECT min(instance) FROM catalogs "
-                       "HAVING count(*)=1), ?)", (self.note_instance or "",))
+            db.execute("UPDATE owner_notes SET instance=coalesce((SELECT CASE WHEN count(*)=1 "
+                       "THEN min(instance) END FROM catalogs), ?)", (self.note_instance or "",))
         if "session_token" not in columns:
             db.execute("ALTER TABLE owner_notes ADD COLUMN session_token TEXT")
         if "scope" not in columns:

@@ -1851,6 +1851,62 @@ class TestGemBridgeExt(unittest.TestCase):
         finally:
             job.Close()
 
+    def test_batch9_upstream_v022_schema_slim_and_auto_compact(self):
+        from gemini_bridge import cli, git_tools, project_edit, project_trash
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext.compact import should_auto_compact
+        from gemini_bridge.permission_engine import _strip_schema_titles
+
+        # 1. TUNNEL_URL ignores api.trycloudflare.com error URLs
+        self.assertIsNone(cli.TUNNEL_URL.search(b"POST https://api.trycloudflare.com/tunnel failed"))
+        m = cli.TUNNEL_URL.search(b"Your quick tunnel: https://happy-cat-123.trycloudflare.com ")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group().decode(), "https://happy-cat-123.trycloudflare.com")
+
+        # 2. git_read diff/show enforce --no-ext-diff --no-textconv
+        self.assertIn("--no-ext-diff", git_tools._READ_SUBCOMMANDS["diff"])
+        self.assertIn("--no-textconv", git_tools._READ_SUBCOMMANDS["diff"])
+        self.assertIn("--no-ext-diff", git_tools._READ_SUBCOMMANDS["show"])
+        self.assertIn("--no-textconv", git_tools._READ_SUBCOMMANDS["show"])
+
+        # 3. project_edit uniform-indent fallback & literal \n hint
+        orig = "def f():\n    if True:\n        x = 1\n        return x\n"
+        edit = project_edit.Edit(old_text="if True:\n    x = 1\n    return x\n", new_text="if True:\n    x = 2\n    return x\n")
+        patched = project_edit.make_edit(orig, [edit])
+        self.assertIn("        x = 2\n", patched)
+        with self.assertRaises(ValueError) as ctx:
+            project_edit.make_edit(orig, [project_edit.Edit(old_text="x = 1\\nreturn x", new_text="x = 3")])
+        self.assertIn('literal "\\n"', str(ctx.exception))
+
+        # 4. Lossless JSON Schema title stripping
+        raw_schema = {"type": "object", "title": "Args", "properties": {"x": {"type": "string", "title": "X", "minLength": 1}}}
+        slim = _strip_schema_titles(raw_schema)
+        self.assertNotIn("title", slim)
+        self.assertNotIn("title", slim["properties"]["x"])
+        self.assertEqual(slim["properties"]["x"]["minLength"], 1)
+
+        # 5. AUTO_COMPACT threshold & git diff/show exemption
+        self.assertFalse(should_auto_compact("pytest", 5000))
+        self.assertTrue(should_auto_compact("pytest", 9000))
+        self.assertFalse(should_auto_compact("git diff HEAD~1", 12000))
+        self.assertFalse(should_auto_compact("git show HEAD", 12000))
+
+        # 6. Windows project_trash signature omits ctime_ns
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as td:
+                fp = Path(td) / "a.txt"
+                fp.write_text("hi", encoding="utf-8")
+                self.assertEqual(len(project_trash.signature(fp.lstat())), 4)
+
+        # 7. Session ticket rebind across tunnel restarts (#24)
+        with tempfile.TemporaryDirectory() as td:
+            st = Store(Path(td) / "control.sqlite3")
+            st.sync_links("inst1", {"cid_old": "Gemini Web"})
+            t1 = st.chat_ticket("inst1", "cid_old", "/app/chat_abc")
+            st.sync_links("inst1", {"cid_new": "Gemini Web"})
+            t2 = st.chat_ticket("inst1", "cid_new", "/app/chat_abc")
+            self.assertEqual(t2["sessionToken"], t1["sessionToken"])
+
 
 if __name__ == "__main__":
     unittest.main()

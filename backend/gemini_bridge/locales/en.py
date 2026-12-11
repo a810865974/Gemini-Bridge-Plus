@@ -110,6 +110,7 @@ MESSAGES = {
     "desktop.missing_dependencies": "Install the desktop companion dependencies with pip install -e './backend[desktop]' or scripts/install.ps1 -Desktop.",
     "desktop.missing_skill_folder": "The bundled Skill folder wasn't found.",
     "desktop.missing_ui_assets": "Gemini Bridge UI assets (index.html / panel.js) were not found. Restore extension/src or set GEMINI_BRIDGE_UI_DIR.",
+    "desktop.named_tunnel_existing_cloudflared": "Detected existing cloudflared process(es) (PID: {pids}); stale or duplicate tunnels may conflict with routing.",
     "desktop.named_tunnel_exit_code": "exit code {code}",
     "desktop.named_tunnel_failed": "cloudflared Named Tunnel failed to start: {detail}",
     "desktop.named_tunnel_missing_cloudflared": "cloudflared wasn't found. Install it and add it to PATH (on Windows, run winget install Cloudflare.cloudflared).",

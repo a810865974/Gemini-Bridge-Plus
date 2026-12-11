@@ -67,6 +67,7 @@ class Job:
     finished: float | None = None
     stop_reason: str | None = None
     windows_job: object | None = None
+    command: str = ""
 
     def result(self, tail_bytes=8000, *, compact=False):
         state = "running"
@@ -78,11 +79,21 @@ class Job:
         full_log_path = None
         full_log_lines = None
         if self.done.is_set():
-            if compact:
+            total_bytes = len(self.stdout) + len(self.stderr)
+            auto_compact = False
+            if not compact:
+                from .gembridge_ext.compact import should_auto_compact
+
+                auto_compact = should_auto_compact(self.command, total_bytes)
+            if compact or auto_compact:
                 from .gembridge_ext.compact import compact_command_output
 
-                compacted = compact_command_output(out, err, exit_code=self.proc.returncode or 0)
-            if len(self.stdout) + len(self.stderr) >= 4000:
+                full_out = self.stdout.decode("utf-8", "replace") if auto_compact else out
+                full_err = self.stderr.decode("utf-8", "replace") if auto_compact else err
+                compacted = compact_command_output(full_out, full_err, exit_code=self.proc.returncode or 0)
+                if auto_compact:
+                    compacted["auto_compacted"] = True
+            if total_bytes >= 4000:
                 from .gembridge_ext.compact import spill_long_output
 
                 spilled = spill_long_output(
@@ -153,7 +164,7 @@ class CommandJobs:
                         if handle is not None:
                             handle.close()
                         raise
-                    job = Job(uuid.uuid4().hex, cid, project, cwd, proc, windows_job=handle)
+                    job = Job(uuid.uuid4().hex, cid, project, cwd, proc, windows_job=handle, command=command)
                     self.jobs[job.id] = job
                     asyncio.create_task(self.watch(job))
                     if bind_job:

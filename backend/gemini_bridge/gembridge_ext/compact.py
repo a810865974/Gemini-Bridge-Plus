@@ -5,6 +5,7 @@ Zero external dependencies (Python 3.11+ stdlib only).
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import re
 import time
 from typing import Any
@@ -13,7 +14,29 @@ import uuid
 from ..settings import state_dir
 
 MAX_COMPACT_OUTPUT_CHARS = 4000
+AUTO_COMPACT_THRESHOLD = 8000
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_AUTO_COMPACT_EXEMPT_RE = re.compile(r"(?:^|[;&|]\s*)git\s+(?:-\S+\s+)*(?:diff|show)\b", re.I)
+
+
+def auto_compact_threshold() -> int:
+    raw = os.environ.get("GEMINI_BRIDGE_AUTO_COMPACT_CHARS", "").strip()
+    if not raw:
+        return AUTO_COMPACT_THRESHOLD
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return AUTO_COMPACT_THRESHOLD
+
+
+def should_auto_compact(command: str, output_len: int) -> bool:
+    """Return True when verbose command output should be auto-compacted (exempts git diff/show)."""
+    threshold = auto_compact_threshold()
+    if threshold <= 0 or output_len < threshold:
+        return False
+    if command and _AUTO_COMPACT_EXEMPT_RE.search(command):
+        return False
+    return True
 
 
 def clean_terminal_output(raw: str) -> str:
