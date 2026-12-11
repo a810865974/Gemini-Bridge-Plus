@@ -1,5 +1,9 @@
 // Gemini-Bridge-Plus Widescreen Desktop Console (zero-dependency ES Module)
 
+import { createEnginesPanel } from "./panel_engines.js";
+import { createHubPanel } from "./panel_hub.js";
+import { createProjectsPanel } from "./panel_projects.js";
+
 const I18N = {
   "zh-CN": {
     "nav.overview": "总览",
@@ -430,6 +434,21 @@ const state = {
   polling: null,
 };
 
+const GB_CHEVRON_SVG = `<svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>`;
+
+const engines = createEnginesPanel({
+  state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
+  renderBuiltinPlugins: () => renderBuiltinPlugins(),
+});
+const hub = createHubPanel({
+  state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
+  renderMultiEngineCard: engines.renderMultiEngineCard,
+  populateMultiEngineModelSelects: engines.populateMultiEngineModelSelects,
+});
+const { refreshHub, renderBuiltinPlugins, renderHub } = hub;
+const projects = createProjectsPanel({ state, api, dispatch, t, toast, esc, refreshAll });
+const { renderProjects } = projects;
+
 function api() {
   return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
 }
@@ -622,285 +641,6 @@ function renderHudButton() {
   }
 }
 
-const ME_EFFORT_LABELS = {
-  auto: "自动分级",
-  low: "low（低）",
-  medium: "medium（中）",
-  high: "high（高）",
-  xhigh: "xhigh（超高）",
-  max: "max（极限）",
-  ultra: "ultra（终极）",
-};
-
-const GB_CHEVRON_SVG = `<svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>`;
-
-let _meEnvText = "检测本机 CLI 中...";
-let _meFlashTimer = null;
-let _lastBuiltinSig = "";
-
-function _setRoundedTip(el, text) {
-  if (!el) return;
-  if (text) {
-    el.setAttribute("data-gb-tip", text);
-    el.removeAttribute("title");
-  } else {
-    el.removeAttribute("data-gb-tip");
-    el.removeAttribute("title");
-  }
-}
-
-function _meFlashStatus(msg) {
-  const el = document.getElementById("me-env-status");
-  if (!el) return;
-  if (_meFlashTimer) clearTimeout(_meFlashTimer);
-  el.textContent = msg;
-  el.classList.add("me-saved-flash");
-  _meFlashTimer = setTimeout(() => {
-    el.classList.remove("me-saved-flash");
-    el.textContent = _meEnvText;
-  }, 1600);
-}
-
-function _formatNewModelsTip(newModels) {
-  if (!Array.isArray(newModels) || !newModels.length) return "";
-  const lines = newModels.map((m) => `• [${m.engine || ""}] ${m.displayName || m.id}`);
-  return `发现 ${newModels.length} 个新模型（查看后 24 小时自动消失）：\n${lines.join("\n")}`;
-}
-
-function updateMeNewBadge() {
-  const badge = document.getElementById("me-new-model-badge");
-  if (!badge) return;
-  const list = (state.meModels && state.meModels.newModels) || [];
-  if (!list.length) {
-    badge.classList.add("hidden");
-    _setRoundedTip(badge, "");
-    return;
-  }
-  badge.classList.remove("hidden");
-  _setRoundedTip(badge, _formatNewModelsTip(list));
-}
-
-function updateMultiEngineSummaryPill() {
-  const pill = document.getElementById("me-summary-pill");
-  const cfg = state.meConfig || {};
-  const mode = document.getElementById("me-mode")?.value || cfg.mode || "auto";
-  const cEl = document.getElementById("me-codex-enabled");
-  const aEl = document.getElementById("me-agy-enabled");
-  const cOn = cEl ? Boolean(cEl.checked) : cfg.codexEnabled !== false;
-  const aOn = aEl ? Boolean(aEl.checked) : (cfg.agyEnabled !== undefined ? cfg.agyEnabled : cfg.allowAgyInAuto) !== false;
-  document.getElementById("me-row-codex")?.classList.toggle("me-row-disabled", !cOn);
-  document.getElementById("me-row-agy")?.classList.toggle("me-row-disabled", !aOn);
-  if (!pill) return;
-  if (mode === "off") {
-    pill.textContent = "关闭 · 仅显式调用";
-    pill.className = "pill";
-    return;
-  }
-  const active = [];
-  if (cOn) active.push("Codex");
-  if (aOn) active.push("AGY");
-  pill.textContent = active.length ? `自动 · ${active.join(" + ")}` : "自动 · 引擎均停用";
-  pill.className = active.length ? "pill ok" : "pill";
-}
-
-function syncCodexEffortOptions(preferred) {
-  const modelSel = document.getElementById("me-codex-model");
-  const effSel = document.getElementById("me-codex-effort");
-  if (!effSel) return;
-  const curModel = modelSel ? modelSel.value : "";
-  const curVal = preferred !== undefined ? preferred : effSel.value || "auto";
-  const models = (state.meModels && state.meModels.codexModels) || [];
-  const matched = models.find((m) => m.id === curModel);
-  const efforts = (matched && Array.isArray(matched.efforts) && matched.efforts.length)
-    ? matched.efforts
-    : ["low", "medium", "high", "xhigh"];
-  const opts = [`<option value="auto">${esc(ME_EFFORT_LABELS.auto)}</option>`];
-  for (const e of efforts) {
-    opts.push(`<option value="${esc(e)}">${esc(ME_EFFORT_LABELS[e] || e)}</option>`);
-  }
-  effSel.innerHTML = opts.join("");
-  effSel.value = efforts.includes(curVal) || curVal === "auto" ? curVal : "auto";
-}
-
-function syncAgyEffortOptions(preferred) {
-  const modelSel = document.getElementById("me-agy-model");
-  const effSel = document.getElementById("me-agy-effort");
-  if (!effSel) return;
-  const curModel = modelSel ? modelSel.value : "";
-  const curVal = preferred !== undefined ? preferred : effSel.value || "auto";
-  const models = (state.meModels && state.meModels.agyModels) || [];
-  const matched = models.find((m) => m.id === curModel);
-  const isOrch = Boolean(
-    (matched && matched.isOrchestrator) ||
-    curModel.toLowerCase().includes("orchestrator")
-  );
-  if (isOrch) {
-    effSel.innerHTML = `<option value="auto">由 Orchestrator 预设</option>`;
-    effSel.value = "auto";
-    effSel.disabled = true;
-    return;
-  }
-  effSel.disabled = false;
-  const efforts = (matched && Array.isArray(matched.efforts) && matched.efforts.length)
-    ? matched.efforts
-    : ["low", "medium", "high", "xhigh"];
-  const opts = [`<option value="auto">自动</option>`];
-  for (const e of efforts) {
-    opts.push(`<option value="${esc(e)}">${esc(ME_EFFORT_LABELS[e] || e)}</option>`);
-  }
-  effSel.innerHTML = opts.join("");
-  effSel.value = efforts.includes(curVal) || curVal === "auto" ? curVal : "auto";
-}
-
-function populateMultiEngineModelSelects() {
-  const cfg = state.meConfig || {};
-  const data = state.meModels || {};
-  const modeEl = document.getElementById("me-mode");
-  if (modeEl) modeEl.value = cfg.mode || "auto";
-  const cEn = document.getElementById("me-codex-enabled");
-  if (cEn) cEn.checked = cfg.codexEnabled !== false;
-  const aEn = document.getElementById("me-agy-enabled");
-  if (aEn) aEn.checked = (cfg.agyEnabled !== undefined ? cfg.agyEnabled : cfg.allowAgyInAuto) !== false;
-
-  const codexSel = document.getElementById("me-codex-model");
-  const agySel = document.getElementById("me-agy-model");
-
-  if (codexSel) {
-    const saved = cfg.codexModel || "";
-    const list = Array.isArray(data.codexModels) ? data.codexModels : [];
-    const opts = [`<option value="">跟随 CLI 默认</option>`];
-    const seen = new Set([""]);
-    for (const m of list) {
-      if (!m || !m.id || seen.has(m.id)) continue;
-      seen.add(m.id);
-      const tag = m.isDefault ? " (默认)" : "";
-      opts.push(`<option value="${esc(m.id)}">${esc(m.displayName || m.id)}${tag}</option>`);
-    }
-    if (saved && !seen.has(saved)) {
-      opts.push(`<option value="${esc(saved)}">${esc(saved)}</option>`);
-    }
-    codexSel.innerHTML = opts.join("");
-    codexSel.value = saved;
-  }
-
-  if (agySel) {
-    const saved = cfg.agyModel || "";
-    const list = Array.isArray(data.agyModels) ? data.agyModels : [];
-    const opts = [`<option value="">跟随 CLI 默认</option>`];
-    const seen = new Set([""]);
-    for (const m of list) {
-      if (!m || !m.id || seen.has(m.id)) continue;
-      seen.add(m.id);
-      opts.push(`<option value="${esc(m.id)}">${esc(m.displayName || m.id)}</option>`);
-    }
-    if (saved && !seen.has(saved)) {
-      opts.push(`<option value="${esc(saved)}">${esc(saved)}</option>`);
-    }
-    agySel.innerHTML = opts.join("");
-    agySel.value = saved;
-  }
-
-  syncCodexEffortOptions(cfg.codexEffortPolicy || "auto");
-  syncAgyEffortOptions(cfg.agyEffortPolicy || "auto");
-  updateMultiEngineSummaryPill();
-  updateMeNewBadge();
-  const envEl = document.getElementById("me-env-status");
-  if (envEl && !envEl.classList.contains("me-saved-flash")) {
-    envEl.textContent = _meEnvText;
-  }
-}
-
-async function loadMultiEngineModels(force = false) {
-  const btn = document.getElementById("btn-me-refresh-models");
-  if (btn) btn.disabled = true;
-  const envEl = document.getElementById("me-env-status");
-  if (envEl && force) envEl.textContent = "拉取模型列表中...";
-  try {
-    const res = await dispatch("multi_engine.models.list", { force });
-    if (!res.ok || !res.data) {
-      if (force) toast(res.error?.message || "拉取模型列表失败", true);
-      return;
-    }
-    state.meModels = res.data;
-    state.meModelsLoaded = true;
-    populateMultiEngineModelSelects();
-    if (state.meExpanded && Array.isArray(res.data.newModels) && res.data.newModels.length) {
-      dispatch("multi_engine.models.seen");
-    }
-    if (force) {
-      const cCnt = (res.data.codexModels || []).length;
-      const aCnt = (res.data.agyModels || []).length;
-      _meFlashStatus(`已同步 Codex(${cCnt}) · AGY(${aCnt})`);
-    }
-  } finally {
-    if (btn) btn.disabled = false;
-    if (envEl && !envEl.classList.contains("me-saved-flash")) {
-      envEl.textContent = _meEnvText;
-    }
-  }
-}
-
-async function loadMultiEngineConfig() {
-  const res = await dispatch("multi_engine.config.get");
-  if (!res.ok || !res.data) return;
-  const d = res.data;
-  state.meConfig = d;
-  if (d.env) {
-    const cOk = d.env.codexAvailable ? "Codex ✓" : "Codex 未安装";
-    const aOk = d.env.agyAvailable ? "AGY ✓" : "AGY 未安装";
-    _meEnvText = `${cOk} · ${aOk}`;
-  }
-  populateMultiEngineModelSelects();
-}
-
-async function autoSaveMultiEngineConfig() {
-  const payload = {
-    mode: document.getElementById("me-mode")?.value || "auto",
-    codexEnabled: Boolean(document.getElementById("me-codex-enabled")?.checked),
-    codexModel: document.getElementById("me-codex-model")?.value || "",
-    codexEffortPolicy: document.getElementById("me-codex-effort")?.value || "auto",
-    agyEnabled: Boolean(document.getElementById("me-agy-enabled")?.checked),
-    agyModel: document.getElementById("me-agy-model")?.value || "",
-    agyEffortPolicy: document.getElementById("me-agy-effort")?.value || "auto",
-  };
-  state.meConfig = { ...(state.meConfig || {}), ...payload };
-  updateMultiEngineSummaryPill();
-  const res = await dispatch("multi_engine.config.save", { config: payload });
-  if (!res.ok) {
-    toast(res.error?.message || "自动保存双引擎配置失败", true);
-    return;
-  }
-  if (res.data) state.meConfig = res.data;
-  _meFlashStatus("已自动保存 ✓");
-}
-
-async function runMultiEngineTest(engine, btnEl) {
-  const box = document.getElementById("me-test-result");
-  if (btnEl) {
-    btnEl.disabled = true;
-    btnEl.textContent = "测试中";
-  }
-  if (box) {
-    box.className = "me-test-result";
-    box.textContent = `正在检测 ${engine === "codex" ? "Codex" : "AGY"} 本机服务与连接...`;
-  }
-  try {
-    const res = await dispatch("multi_engine.engine.test", { engine });
-    const data = (res.ok && res.data) ? res.data : { ok: false, message: res.error?.message || "测试调用失败" };
-    if (box) {
-      box.className = `me-test-result ${data.ok ? "ok" : "err"}`;
-      const pathHint = data.binary ? ` · ${data.binary}` : "";
-      box.textContent = `${data.ok ? "✓" : "✗"} ${data.message || ""}${pathHint}`;
-    }
-    toast(data.message || (data.ok ? "连接正常" : "连接失败"), !data.ok);
-  } finally {
-    if (btnEl) {
-      btnEl.disabled = false;
-      btnEl.textContent = "测试";
-    }
-  }
-}
-
 async function loadAiConfig() {
   const res = await dispatch("review.config.get");
   if (!res.ok || !res.data) return;
@@ -936,14 +676,6 @@ function renderNotifyButton() {
   if (!btn) return;
   btn.classList.toggle("notify-on", !!state.desktopNotify);
   btn.textContent = state.desktopNotify ? t("approvals.notifyOn") : t("approvals.notifyOff");
-}
-
-async function refreshHub() {
-  const res = await dispatch("hub.status");
-  if (res.ok) {
-    state.hub = res.data;
-    renderHub();
-  }
 }
 
 async function refreshCheckpointsAndActivity() {
@@ -1148,430 +880,6 @@ function renderApprovals() {
     .join("");
 }
 
-function renderProjects() {
-  const dash = state.dashboard || {};
-  const projects = dash.projects || [];
-  const conns = dash.connections || [];
-  document.getElementById("proj-count").textContent = t("projects.count", { n: projects.length });
-
-  if (!state.selectedProjectId && projects.length) {
-    state.selectedProjectId = (projects.find((p) => p.isDefault) || projects[0]).id;
-  }
-  if (!state.selectedConnId && conns.length) {
-    state.selectedConnId = conns[0].id;
-  }
-
-  const listEl = document.getElementById("projects-list");
-  if (!projects.length) {
-    listEl.innerHTML = `<div class="empty-state">${esc(t("projects.empty"))}</div>`;
-  } else {
-    listEl.innerHTML = projects
-      .map(
-        (p) => `
-      <div class="row-item ${p.id === state.selectedProjectId ? "selected" : ""}" data-select-proj="${esc(p.id)}" style="cursor:pointer;">
-        <div class="row-main">
-          <div class="row-title">${esc(p.id)} ${p.isDefault ? `<span class="pill ok">${esc(t("projects.default"))}</span>` : ""}</div>
-          <div class="row-sub">${esc(p.path)}</div>
-        </div>
-        <button type="button" class="btn btn-ghost btn-xs" data-remove-proj="${esc(p.id)}">${esc(t("projects.remove"))}</button>
-      </div>`
-      )
-      .join("");
-  }
-
-  const connSel = document.getElementById("perm-conn-select");
-  connSel.innerHTML = conns.length
-    ? conns.map((c) => `<option value="${esc(c.id)}" ${c.id === state.selectedConnId ? "selected" : ""}>${esc(c.label)}</option>`).join("")
-    : `<option value="">${esc(t("projects.noConns"))}</option>`;
-
-  const permEl = document.getElementById("perm-panel");
-  if (!state.selectedProjectId || !state.selectedConnId) {
-    permEl.innerHTML = `<div class="empty-state">${esc(t("projects.needSetup"))}</div>`;
-    return;
-  }
-
-  const row = (dash.policies || []).find(
-    (r) => r.projectId === state.selectedProjectId && r.policy && r.policy.connectionId === state.selectedConnId
-  );
-  const policy = row
-    ? row.policy
-    : { connectionId: state.selectedConnId, read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} };
-  const revision = row ? row.revision : 0;
-
-  const coreKeys = [
-    ["read", t("perm.read")],
-    ["write", t("perm.write")],
-    ["delete", t("perm.delete")],
-    ["command", t("perm.command")],
-    ["push", t("perm.push")],
-  ];
-
-  const modeList = ["allow", "ai_auto", "ai_assist", "ask", "deny"];
-  const selectHtml = (scope, key, val) => {
-    const cur = modeList.includes(val) ? val : "ask";
-    return `<select class="perm-select mode-${cur}" data-perm-scope="${scope}" data-perm-key="${esc(key)}" data-rev="${revision}">
-      ${modeList.map((m) => `<option value="${m}" ${cur === m ? "selected" : ""}>${esc(t(`perm.${m}`))}</option>`).join("")}
-    </select>`;
-  };
-
-  const plugins = (dash.plugins || []).filter((pl) => !pl.builtinCore);
-  const pluginRows = plugins
-    .map((pl) => {
-      const val = (policy.plugins && policy.plugins[pl.permissionKey]) || "ask";
-      return `<div class="perm-row"><div class="perm-row-label"><div class="perm-row-title" title="${esc(pl.name)}">${esc(pl.name)}</div><div class="small muted">${esc(pl.permissionKey)}</div></div>${selectHtml("plugin", pl.permissionKey, val)}</div>`;
-    })
-    .join("");
-
-  permEl.innerHTML = `
-    <div class="row-actions" style="margin-bottom:6px;">
-      <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-ask">${esc(t("perm.presetAsk"))}</button>
-      <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-ai">${esc(t("perm.presetAi"))}</button>
-      <button type="button" class="btn btn-secondary btn-xs" id="btn-preset-allow">${esc(t("perm.presetAllow"))}</button>
-    </div>
-    <div>
-      ${coreKeys.map(([k, lbl]) => `<div class="perm-row"><div class="perm-row-label"><div class="perm-row-title">${esc(lbl)}</div></div>${selectHtml("core", k, policy[k] || "ask")}</div>`).join("")}
-      ${pluginRows}
-    </div>
-  `;
-}
-
-const PRESET_ZH_I18N = {
-  "chrome-devtools": {
-    title: "Chrome 开发者工具 (chrome-devtools)",
-    desc: "通过 Chrome DevTools 协议实时检查、调试、截图与自动化操作本机 Chrome（支持自动附着 127.0.0.1:9222 调试端口）。",
-  },
-  playwright: {
-    title: "Playwright 浏览器自动化 (playwright)",
-    desc: "基于无障碍树快照的无头/有头浏览器自动化与端到端页面交互测试。",
-  },
-  context7: {
-    title: "Context7 最新官方文档 (context7)",
-    desc: "实时检索主流开源库与框架的最新版本官方文档与代码示例，避免写代码时 API 过时。",
-  },
-  memory: {
-    title: "本地知识图谱记忆 (memory)",
-    desc: "跨会话持久化本地知识图谱，记录项目实体、依赖关系与历史观察。",
-  },
-  "sequential-thinking": {
-    title: "结构化分步推理 (sequential-thinking)",
-    desc: "支持复杂问题的多步骤拆解、假设修正与反思推理。",
-  },
-};
-
-const TOOL_ZH_I18N = {
-  // memory
-  create_entities: "新建知识图谱实体（如项目、模块、服务或人物）",
-  create_relations: "建立实体之间的有向关联关系（如依赖、归属）",
-  add_observations: "为已有实体追加新的观察记录、结论或配置细节",
-  delete_entities: "删除指定实体及其关联的全部关系与记录",
-  delete_observations: "删除指定实体下的特定几条观察记录",
-  delete_relations: "删除实体之间指定的关系连线",
-  read_graph: "读取整张本地知识图谱的全部实体与关系",
-  search_nodes: "按关键词检索知识图谱中的节点、类型与记录",
-  open_nodes: "按精确名称打开并查看指定节点的详细信息",
-  // sequential-thinking
-  sequentialthinking: "执行动态多步拆解、假设验证与自我修正的深度推理",
-  // context7
-  "resolve-library-id": "将开源库或框架名称解析为 Context7 官方文档 ID",
-  "get-library-docs": "按库 ID 拉取指定主题的最新官方文档与代码示例",
-  "query-docs": "在 Context7 文档库中检索最新 API 说明与用法示例",
-  // playwright
-  browser_navigate: "打开并导航到指定网页 URL",
-  browser_snapshot: "获取当前页面的无障碍树结构快照（供精准定位元素）",
-  browser_click: "点击页面上的指定元素",
-  browser_type: "在输入框中键入文本内容",
-  browser_take_screenshot: "截取当前页面或指定元素的屏幕截图",
-  browser_console_messages: "读取页面控制台的日志与报错信息",
-  browser_network_requests: "查看页面发出的网络请求与响应状态",
-  browser_close: "关闭当前浏览器页面",
-  // chrome-devtools
-  list_pages: "列出当前 Chrome 中已打开的全部标签页",
-  select_page: "切换到指定编号的 Chrome 标签页",
-  navigate_page: "在当前 Chrome 标签页中打开指定网址",
-  take_snapshot: "抓取当前页面的 DOM / 无障碍快照",
-  take_screenshot: "对当前 Chrome 页面进行截图",
-  list_console_messages: "读取当前标签页的 Console 日志与报错",
-  list_network_requests: "查看当前标签页的网络请求列表",
-  evaluate_script: "在当前页面上下文中执行一段 JavaScript",
-};
-
-function renderPermCapsule(pl) {
-  const key = String(pl.permissionKey || "").toLowerCase();
-  const lbl = String(pl.permissionLabel || "");
-  if (key === "read" || (lbl.includes("读取") && !lbl.includes("写入"))) {
-    return `<span class="pill pill-perm-read">读取</span>`;
-  }
-  if (key === "write" || key === "command" || lbl.includes("写入") || lbl.includes("命令")) {
-    return `<span class="pill pill-perm-write">写入 / 命令</span>`;
-  }
-  if (key === "delete" || key === "push" || lbl.includes("删除")) {
-    return `<span class="pill pill-perm-danger">${esc(pl.permissionLabel || pl.permissionKey)}</span>`;
-  }
-  return `<span class="pill pill-muted">${esc(pl.permissionLabel || pl.permissionKey)}</span>`;
-}
-
-function getDisabledBuiltinSet() {
-  const arr = (state.hub && state.hub.disabled_builtin_plugins) || [];
-  return new Set(arr);
-}
-
-function renderBuiltinPlugins() {
-  const dash = state.dashboard || {};
-  const allPlugins = dash.plugins || [];
-  const disabledSet = getDisabledBuiltinSet();
-
-  // Sync MCP Hub master switch in Block 2
-  const hubEnabled = !disabledSet.has("mcp_hub");
-  const masterSwitch = document.getElementById("hub-master-switch");
-  if (masterSwitch) masterSwitch.checked = hubEnabled;
-  const pausedBanner = document.getElementById("hub-paused-banner");
-  if (pausedBanner) pausedBanner.classList.toggle("hidden", hubEnabled);
-  const srvWrap = document.getElementById("hub-servers-wrap");
-  if (srvWrap) srvWrap.classList.toggle("is-disabled", !hubEnabled);
-
-  // Block 1 lists all built-in plugins EXCEPT mcp_hub (which has its own dedicated Block 2 card)
-  const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub");
-  const enabledCount = corePlugins.filter((pl) => !disabledSet.has(pl.id)).length;
-  document.getElementById("builtin-plugin-count").textContent = t("plugins.loadedCount", {
-    on: enabledCount,
-    total: corePlugins.length,
-  });
-
-  const el = document.getElementById("builtin-plugins-list");
-  if (!corePlugins.length) {
-    _lastBuiltinSig = "";
-    el.innerHTML = `<div class="empty-state">${esc(t("plugins.builtinEmpty"))}</div>`;
-    return;
-  }
-  const sig = JSON.stringify({
-    lang: state.lang,
-    expanded: Boolean(state.meExpanded),
-    items: corePlugins.map((pl) => [pl.id, !disabledSet.has(pl.id)]),
-  });
-  if (sig === _lastBuiltinSig) {
-    return;
-  }
-  _lastBuiltinSig = sig;
-  el.innerHTML = corePlugins
-    .map((pl) => {
-      const isOn = !disabledSet.has(pl.id);
-      if (pl.id === "builtin_multi_engine") {
-        const exp = Boolean(state.meExpanded);
-        return `
-    <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="multi-engine-card">
-      <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
-        <div class="row-main" data-me-toggle-expand="1" style="cursor:pointer;">
-          <div class="row-title">
-            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" data-me-toggle-expand="1" title="${esc(exp ? "收起双引擎配置" : "展开双引擎配置")}">${GB_CHEVRON_SVG}</button>
-            <span>${esc(pl.name)}</span>
-            <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
-            ${renderPermCapsule(pl)}
-            <span class="pill" id="me-summary-pill">自动 · Codex + AGY</span>
-          </div>
-          <div class="row-desc">${esc(pl.description || pl.permissionKey)}</div>
-        </div>
-        <div class="row-actions">
-          <label class="toggle-switch" title="${esc(isOn ? "关闭此能力" : "开启此能力")}">
-            <input type="checkbox" data-builtin-toggle="${esc(pl.id)}" ${isOn ? "checked" : ""} />
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-      </div>
-      <div class="collapse-slot" data-collapse-body>${
-        exp
-          ? `<div class="me-drawer" id="me-drawer">
-              <div class="me-drawer-head">
-                <span class="muted small">修改即自动保存 · 开启插件前也可先点击右侧测试</span>
-                <div class="me-drawer-head-right">
-                  <span class="muted small" id="me-env-status">${esc(_meEnvText)}</span>
-                  <button type="button" class="btn btn-ghost btn-xs me-refresh-btn" id="btn-me-refresh-models" title="重新从本机 Codex / AGY CLI 拉取模型列表">↻</button>
-                  <span class="me-new-badge hidden" id="me-new-model-badge">新</span>
-                </div>
-              </div>
-              <div class="me-mode-row">
-                <span class="me-row-label">协同模式</span>
-                <select class="input input-sm" id="me-mode">
-                  <option value="auto">自动（Auto · 按启用引擎智能调度）</option>
-                  <option value="off">关闭（Off · 仅对话中显式点名时调用）</option>
-                </select>
-              </div>
-              <div class="me-engine-grid" id="me-row-codex">
-                <label class="me-engine-toggle" title="启用或停用 Codex 引擎">
-                  <span class="toggle-switch toggle-switch-sm">
-                    <input type="checkbox" id="me-codex-enabled" checked />
-                    <span class="toggle-slider"></span>
-                  </span>
-                  <span class="me-engine-name">Codex</span>
-                </label>
-                <select class="input input-sm" id="me-codex-model" title="Codex 模型列表（读取自本机 codex）">
-                  <option value="">跟随 CLI 默认</option>
-                </select>
-                <select class="input input-sm" id="me-codex-effort" title="Codex 思考强度">
-                  <option value="auto">自动分级</option>
-                </select>
-                <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="codex" title="检测本机 Codex CLI 安装与登录连通状态">测试</button>
-              </div>
-              <div class="me-engine-grid" id="me-row-agy">
-                <label class="me-engine-toggle" title="启用或停用 AGY 引擎">
-                  <span class="toggle-switch toggle-switch-sm">
-                    <input type="checkbox" id="me-agy-enabled" checked />
-                    <span class="toggle-slider"></span>
-                  </span>
-                  <span class="me-engine-name">AGY</span>
-                </label>
-                <select class="input input-sm" id="me-agy-model" title="AGY 模型列表（读取自本机 agy models）">
-                  <option value="">跟随 CLI 默认</option>
-                </select>
-                <select class="input input-sm" id="me-agy-effort" title="AGY 思考强度">
-                  <option value="auto">自动</option>
-                </select>
-                <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="agy" title="检测本机 AGY CLI 安装与登录连通状态">测试</button>
-              </div>
-              <div class="me-test-result hidden" id="me-test-result"></div>
-            </div>`
-          : ""
-      }</div>
-    </div>`;
-      }
-      return `
-    <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
-      <div class="row-main">
-        <div class="row-title">
-          <span>${esc(pl.name)}</span>
-          <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
-          ${renderPermCapsule(pl)}
-        </div>
-        <div class="row-desc">${esc(pl.description || pl.permissionKey)}</div>
-      </div>
-      <div class="row-actions">
-        <label class="toggle-switch" title="${esc(isOn ? "关闭此能力" : "开启此能力")}">
-          <input type="checkbox" data-builtin-toggle="${esc(pl.id)}" ${isOn ? "checked" : ""} />
-          <span class="toggle-slider"></span>
-        </label>
-      </div>
-    </div>`;
-    })
-    .join("");
-  populateMultiEngineModelSelects();
-}
-
-function renderHub() {
-  const hub = state.hub || { servers: [], presets: [] };
-  const presets = hub.presets || [];
-  const servers = hub.servers || [];
-  const serverByName = new Map(servers.map((s) => [s.name, s]));
-  renderBuiltinPlugins();
-
-  document.getElementById("hub-summary-pill").textContent = t("plugins.hubSummary", {
-    enabled: hub.enabled_servers || 0,
-    tools: hub.total_bridged_tools || 0,
-  });
-
-  const presetsEl = document.getElementById("hub-presets-list");
-  presetsEl.innerHTML = presets
-    .map((p) => {
-      const zh = PRESET_ZH_I18N[p.id];
-      const title = state.lang === "en" ? (p.title || p.id) : (zh ? zh.title : (p.title || p.id));
-      const desc = state.lang === "en"
-        ? (p.description || (zh && zh.desc) || "")
-        : (p.description_zh || (zh && zh.desc) || p.description || "");
-      const matched = serverByName.get(p.id) || serverByName.get(p.id.replace(/-/g, "_"));
-      const isAdded = Boolean(p.already_configured || matched);
-      const isEnabled = matched ? Boolean(matched.enabled) : false;
-      const srvName = matched ? matched.name : p.id;
-      const pillText = isAdded ? (isEnabled ? t("plugins.enabled") : t("plugins.disabled")) : t("plugins.quickAdd");
-      return `
-    <div class="row-item plugin-row ${isAdded && !isEnabled ? "is-disabled" : ""}">
-      <div class="row-main">
-        <div class="row-title">
-          <span>${esc(title)}</span>
-          ${isAdded ? `<span class="pill ${isEnabled ? "ok" : ""}">${esc(pillText)}</span>` : ""}
-        </div>
-        <div class="row-desc">${esc(desc)}</div>
-      </div>
-      <div class="row-actions">
-        <label class="toggle-switch" title="${esc(isEnabled ? "停用此预设" : (isAdded ? "启用此预设" : "一键添加并启用"))}">
-          <input type="checkbox" data-preset-toggle="${esc(p.id)}" data-preset-server="${esc(srvName)}" data-preset-added="${isAdded ? "1" : "0"}" ${isEnabled ? "checked" : ""} />
-          <span class="toggle-slider"></span>
-        </label>
-      </div>
-    </div>`;
-    })
-    .join("");
-
-  const srvEl = document.getElementById("hub-servers-list");
-  if (!servers.length) {
-    srvEl.innerHTML = `<div class="empty-state">${esc(t("plugins.serversEmpty"))}</div>`;
-  } else {
-    srvEl.innerHTML = servers
-      .map((s) => {
-        const zh = PRESET_ZH_I18N[s.name] || PRESET_ZH_I18N[String(s.name || "").replace(/_/g, "-")];
-        const title = state.lang === "en" ? s.name : (zh ? zh.title : s.name);
-        const desc = state.lang === "en" ? "" : (zh ? zh.desc : "");
-        const tools = Array.isArray(s.tools) ? s.tools : [];
-        const toolCount = Number.isFinite(s.tool_count) ? s.tool_count : tools.length;
-        const isExpanded = state.expandedHubServers.has(s.name);
-        const toolsHtml = isExpanded
-          ? `<div class="hub-tools-drawer">
-              ${
-                tools.length
-                  ? tools
-                      .map((tool) => {
-                        const detailKey = `${s.name}::${tool.name}`;
-                        const detailOpen = state.expandedToolDetails.has(detailKey);
-                        const zhDesc = state.lang === "en" ? "" : (TOOL_ZH_I18N[tool.name] || "");
-                        const shortDesc = zhDesc || tool.description || "无说明";
-                        const hasFull = Boolean(tool.description && tool.description.trim());
-                        return `
-                  <div class="hub-tool-row">
-                    <div class="hub-tool-head">
-                      <span class="hub-tool-name">${esc(tool.name)}</span>
-                      <span class="pill hub-tool-badge ${tool.read_only ? "pill-perm-read" : "pill-perm-write"}">${tool.read_only ? "只读" : "读写"}</span>
-                      <span class="hub-tool-desc" title="${esc(shortDesc)}">${esc(shortDesc)}</span>
-                      ${
-                        hasFull
-                          ? `<button type="button" class="hub-tool-detail-btn" data-hub-tool-detail="${esc(detailKey)}">${detailOpen ? "收起" : "详情"}</button>`
-                          : ""
-                      }
-                    </div>
-                    <div class="collapse-slot" data-collapse-body>${
-                      detailOpen && hasFull
-                        ? `<div class="hub-tool-detail-box">${esc(tool.description)}</div>`
-                        : ""
-                    }</div>
-                  </div>`;
-                      })
-                      .join("")
-                  : `<div class="small muted">尚未探测到子工具，点击右侧「探测工具」即可拉取完整清单。</div>`
-              }
-            </div>`
-          : "";
-        return `
-      <div class="hub-server-card">
-        <div class="row-item plugin-row">
-          <div class="row-main">
-            <div class="row-title">
-              <span>${esc(title)}</span>
-              <span class="pill ${s.enabled ? "ok" : ""}">${esc(s.enabled ? t("plugins.enabled") : t("plugins.disabled"))}</span>
-              <button type="button" class="tool-count-btn${isExpanded ? " is-expanded" : ""}" data-hub-tools-toggle="${esc(s.name)}" title="点击展开或收起子工具清单">${GB_CHEVRON_SVG}<span>${esc(t("plugins.toolsCount", { n: toolCount }))}</span></button>
-            </div>
-            ${desc ? `<div class="row-desc">${esc(desc)}</div>` : ""}
-            <div class="row-sub">${esc(s.command)} ${(s.args || []).map(esc).join(" ")}</div>
-            ${s.last_error ? `<div class="row-sub" style="color:var(--danger, #c62828)">${esc(t("plugins.errorPrefix"))}${esc(s.last_error)}</div>` : ""}
-          </div>
-          <div class="row-actions">
-            <button type="button" class="btn btn-secondary btn-xs" data-hub-toggle="${esc(s.name)}" data-next-enabled="${s.enabled ? "0" : "1"}">${esc(s.enabled ? t("plugins.disableBtn") : t("plugins.enableBtn"))}</button>
-            <button type="button" class="btn btn-secondary btn-xs" data-hub-probe="${esc(s.name)}">${esc(t("plugins.probeBtn"))}</button>
-            <button type="button" class="btn btn-danger-soft btn-xs" data-hub-remove="${esc(s.name)}">${esc(t("plugins.deleteBtn"))}</button>
-          </div>
-        </div>
-        <div class="collapse-slot" data-collapse-body>${toolsHtml}</div>
-      </div>`;
-      })
-      .join("");
-  }
-}
-
 function renderCheckpoints() {
   const el = document.getElementById("cp-list");
   document.getElementById("cp-count").textContent = t("cp.count", { n: state.checkpoints.length });
@@ -1625,29 +933,6 @@ function readServiceForm() {
     tunnelToken: document.getElementById("cfg-token").value.trim(),
     port: portRaw ? Number(portRaw) : null,
   };
-}
-
-async function savePolicyMutation(mutator) {
-  const dash = state.dashboard;
-  if (!dash || !state.selectedProjectId || !state.selectedConnId) return;
-  const row = (dash.policies || []).find(
-    (r) => r.projectId === state.selectedProjectId && r.policy && r.policy.connectionId === state.selectedConnId
-  );
-  const base = row
-    ? JSON.parse(JSON.stringify(row.policy))
-    : { connectionId: state.selectedConnId, read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} };
-  mutator(base);
-  const res = await dispatch("policy.save", {
-    projectId: state.selectedProjectId,
-    revision: row ? row.revision : 0,
-    policy: base,
-  });
-  if (!res.ok) {
-    toast(res.error?.message || "保存权限失败", true);
-    return;
-  }
-  toast("权限已更新");
-  await refreshAll();
 }
 
 function bindEvents() {
@@ -1882,17 +1167,7 @@ function bindEvents() {
     if (!res.ok) toast(res.error || "打开失败", true);
   });
 
-  document.getElementById("btn-pick-folder").addEventListener("click", async () => {
-    const res = await api().pick_folder_and_add();
-    if (res.cancelled) return;
-    toast(res.ok ? `已添加工作区：${res.projectId}` : res.error || "添加失败", !res.ok);
-    await refreshAll();
-  });
-
-  document.getElementById("perm-conn-select").addEventListener("change", (e) => {
-    state.selectedConnId = e.target.value;
-    renderProjects();
-  });
+  projects.bindEvents();
 
   document.getElementById("btn-refresh-approvals").addEventListener("click", refreshAll);
 
@@ -1948,32 +1223,7 @@ function bindEvents() {
     apiKey: document.getElementById("ai-api-key")?.value.trim() || "",
   });
 
-  document.body.addEventListener("mouseover", (e) => {
-    const newBadge = e.target.closest("#me-new-model-badge");
-    if (newBadge && !newBadge.classList.contains("hidden")) {
-      if (state.meModels && Array.isArray(state.meModels.newModels) && state.meModels.newModels.length && !state.meModels.newModelsSeenAt) {
-        state.meModels.newModelsSeenAt = Date.now() / 1000;
-        dispatch("multi_engine.models.seen");
-      }
-    }
-  });
-
-  document.body.addEventListener("change", (e) => {
-    const id = e.target && e.target.id;
-    if (id === "me-codex-model") {
-      syncCodexEffortOptions();
-      autoSaveMultiEngineConfig();
-      return;
-    }
-    if (id === "me-agy-model") {
-      syncAgyEffortOptions();
-      autoSaveMultiEngineConfig();
-      return;
-    }
-    if (id === "me-mode" || id === "me-codex-enabled" || id === "me-codex-effort" || id === "me-agy-enabled" || id === "me-agy-effort") {
-      autoSaveMultiEngineConfig();
-    }
-  });
+  engines.bindEvents();
 
   document.getElementById("btn-ai-save")?.addEventListener("click", async () => {
     const res = await dispatch("review.config.save", { config: readAiForm() });
@@ -2010,184 +1260,15 @@ function bindEvents() {
     }
   });
 
-  document.body.addEventListener("change", async (e) => {
-    const builtinToggle = e.target.closest("[data-builtin-toggle]");
-    if (builtinToggle) {
-      const pluginId = builtinToggle.dataset.builtinToggle;
-      const enabled = Boolean(builtinToggle.checked);
-      builtinToggle.disabled = true;
-      try {
-        const res = await dispatch("plugins.toggle", { pluginId, enabled });
-        if (!res.ok) {
-          builtinToggle.checked = !enabled;
-          return toast(res.error?.message || "切换插件状态失败", true);
-        }
-        state.hub = state.hub || { servers: [], presets: [] };
-        state.hub.disabled_builtin_plugins = res.data.disabled_builtin_plugins || [];
-        renderBuiltinPlugins();
-        toast(enabled ? `已开启内置能力：${pluginId}` : `已关闭内置能力：${pluginId}（即时生效）`);
-      } finally {
-        builtinToggle.disabled = false;
-      }
-      return;
-    }
-
-    const masterSwitch = e.target.closest("#hub-master-switch");
-    if (masterSwitch) {
-      const enabled = Boolean(masterSwitch.checked);
-      masterSwitch.disabled = true;
-      try {
-        const res = await dispatch("plugins.toggle", { pluginId: "mcp_hub", enabled });
-        if (!res.ok) {
-          masterSwitch.checked = !enabled;
-          return toast(res.error?.message || "切换本地 MCP 聚合总开关失败", true);
-        }
-        state.hub = state.hub || { servers: [], presets: [] };
-        state.hub.disabled_builtin_plugins = res.data.disabled_builtin_plugins || [];
-        renderBuiltinPlugins();
-        toast(enabled ? "已开启本地 MCP 聚合（MCP Hub）" : "已关闭本地 MCP 聚合（MCP Hub），已暂停对外暴露");
-      } finally {
-        masterSwitch.disabled = false;
-      }
-      return;
-    }
-
-    const presetToggle = e.target.closest("[data-preset-toggle]");
-    if (presetToggle) {
-      const pid = presetToggle.dataset.presetToggle;
-      const srvName = presetToggle.dataset.presetServer || pid;
-      const isAdded = presetToggle.dataset.presetAdded === "1";
-      const enabled = Boolean(presetToggle.checked);
-      presetToggle.disabled = true;
-      try {
-        let res;
-        if (!isAdded && enabled) {
-          res = await dispatch("hub.upsert", { server: { preset: pid, enabled: true, mode: "catalog" } });
-        } else {
-          res = await dispatch("hub.toggle", { name: srvName, enabled });
-        }
-        if (!res.ok) {
-          presetToggle.checked = !enabled;
-          return toast(res.error?.message || "操作失败", true);
-        }
-        state.hub = res.data.status;
-        renderHub();
-        if (!isAdded && enabled) {
-          toast(`已添加并启用预设：${srvName}`);
-        } else {
-          toast(enabled ? `已启用预设：${srvName}` : `已停用预设：${srvName}（配置已保留）`);
-        }
-      } finally {
-        presetToggle.disabled = false;
-      }
-      return;
-    }
-
-    const permSel = e.target.closest(".perm-select");
-    if (!permSel) return;
-    const scope = permSel.dataset.permScope;
-    const key = permSel.dataset.permKey;
-    const val = permSel.value;
-    savePolicyMutation((p) => {
-      if (scope === "plugin") {
-        p.plugins = p.plugins || {};
-        p.plugins[key] = val;
-      } else {
-        p[key] = val;
-      }
-    });
-  });
-  document.getElementById("btn-hub-refresh").addEventListener("click", refreshHub);
+  document.body.addEventListener("change", (e) => hub.handleChange(e, projects.handleChange));
   document.getElementById("btn-refresh-cp").addEventListener("click", refreshCheckpointsAndActivity);
   document.getElementById("btn-close-diff").addEventListener("click", () => {
     document.getElementById("cp-diff-card").classList.add("hidden");
   });
-  document.getElementById("btn-close-discover").addEventListener("click", () => {
-    document.getElementById("hub-discover-card").classList.add("hidden");
-  });
+  hub.bindEvents();
 
-  document.getElementById("btn-hub-discover").addEventListener("click", async () => {
-    toast("正在扫描本机编辑器 MCP 配置...");
-    const res = await dispatch("hub.discover");
-    if (!res.ok) return toast(res.error?.message || "扫描失败", true);
-    const items = res.data.discovered || [];
-    const card = document.getElementById("hub-discover-card");
-    const list = document.getElementById("hub-discover-list");
-    card.classList.remove("hidden");
-    if (!items.length) {
-      list.innerHTML = `<div class="empty-state">未在 Cursor / Claude / Codex / Antigravity / VS Code 中发现可导入的 stdio MCP。</div>`;
-      return;
-    }
-    list.innerHTML = items
-      .map((src) => {
-        const srvs = src.servers || [];
-        const srvNames = srvs
-          .map((s) => `${esc(s.name || s.suggested_name || "")}${s.already_added ? " (已导入)" : ""}`)
-          .filter(Boolean)
-          .join(" · ");
-        return `
-      <div class="row-item">
-        <div class="row-main">
-          <div class="row-title">${esc(src.source || src.client || src.source_label || "本地配置")} <span class="pill">${srvs.length} 个服务</span></div>
-          ${srvNames ? `<div class="row-sub">包含服务：${srvNames}</div>` : ""}
-          <div class="row-sub">${esc(src.path || "")}</div>
-        </div>
-        <button type="button" class="btn btn-primary btn-xs" data-hub-import="${esc(src.path || "")}">一键导入</button>
-      </div>`;
-      })
-      .join("");
-  });
-
-  document.getElementById("btn-hub-add-submit").addEventListener("click", async () => {
-    const name = document.getElementById("hub-add-name").value.trim();
-    const command = document.getElementById("hub-add-cmd").value.trim();
-    const argsRaw = document.getElementById("hub-add-args").value.trim();
-    if (!name || !command) return toast("请填写服务名称和启动命令", true);
-    const res = await dispatch("hub.upsert", {
-      server: { name, command, args: argsRaw ? argsRaw.split(/\s+/) : [], mode: "catalog", enabled: true },
-    });
-    if (!res.ok) return toast(res.error?.message || "添加失败", true);
-    state.hub = res.data.status;
-    renderHub();
-    document.getElementById("hub-add-name").value = "";
-    document.getElementById("hub-add-cmd").value = "";
-    document.getElementById("hub-add-args").value = "";
-    toast(`已添加 MCP 服务：${name}`);
-  });
-
-  // Delegated clicks
-  document.body.addEventListener("click", async (e) => {
-    const meRefreshBtn = e.target.closest("#btn-me-refresh-models");
-    if (meRefreshBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      loadMultiEngineModels(true);
-      return;
-    }
-
-    const meTestBtn = e.target.closest("[data-me-test]");
-    if (meTestBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      runMultiEngineTest(meTestBtn.dataset.meTest, meTestBtn);
-      return;
-    }
-
-    const meExpandTarget = e.target.closest("[data-me-toggle-expand]");
-    if (meExpandTarget) {
-      e.preventDefault();
-      state.meExpanded = !state.meExpanded;
-      window.collapseAnim.redraw(() => document.getElementById("multi-engine-card"), renderBuiltinPlugins, state.meExpanded);
-      if (state.meExpanded) {
-        if (!state.meModelsLoaded) {
-          loadMultiEngineModels(false);
-        } else if (state.meModels && Array.isArray(state.meModels.newModels) && state.meModels.newModels.length) {
-          dispatch("multi_engine.models.seen");
-        }
-      }
-      return;
-    }
-
+  // Keep the delegated click handlers in their original priority order.
+  async function handleApprovalClick(e) {
     const stopBtn = e.target.closest("[data-stop-call]");
     if (stopBtn) {
       const res = await dispatch("calls.stop", { id: stopBtn.dataset.stopCall });
@@ -2210,138 +1291,14 @@ function bindEvents() {
       return refreshAll();
     }
 
-    const remProj = e.target.closest("[data-remove-proj]");
-    if (remProj) {
-      e.stopPropagation();
-      const pid = remProj.dataset.removeProj;
-      const res = await api().remove_project(pid);
-      toast(res.ok ? `已移除工作区：${pid}` : res.error || "移除失败", !res.ok);
-      if (state.selectedProjectId === pid) state.selectedProjectId = null;
-      return refreshAll();
-    }
+    return projects.handleClick(e, handleHubClick);
+  }
 
-    const selProj = e.target.closest("[data-select-proj]");
-    if (selProj) {
-      state.selectedProjectId = selProj.dataset.selectProj;
-      return renderProjects();
-    }
+  function handleHubClick(e) {
+    return hub.handleClick(e, handleCheckpointClick);
+  }
 
-    if (e.target.id === "btn-preset-ask") {
-      return savePolicyMutation((p) => {
-        p.read = "allow"; p.write = "ask"; p.delete = "ask"; p.command = "ask"; p.push = "deny";
-      });
-    }
-    if (e.target.id === "btn-preset-ai") {
-      return savePolicyMutation((p) => {
-        p.read = "allow"; p.write = "ai_auto"; p.delete = "ai_assist"; p.command = "ai_auto"; p.push = "ai_assist";
-      });
-    }
-    if (e.target.id === "btn-preset-allow") {
-      return savePolicyMutation((p) => {
-        p.read = "allow"; p.write = "allow"; p.delete = "ask"; p.command = "allow"; p.push = "ask";
-      });
-    }
-
-    const presetBtn = e.target.closest("[data-hub-add-preset]");
-    if (presetBtn) {
-      const pid = presetBtn.dataset.hubAddPreset;
-      const res = await dispatch("hub.upsert", { server: { preset: pid, enabled: true, mode: "catalog" } });
-      if (!res.ok) return toast(res.error?.message || "添加预设失败", true);
-      state.hub = res.data.status;
-      renderHub();
-      toast(`已添加预设：${pid}`);
-      return;
-    }
-
-    const impBtn = e.target.closest("[data-hub-import]");
-    if (impBtn) {
-      const res = await dispatch("hub.import", { sourcePath: impBtn.dataset.hubImport, mode: "catalog" });
-      if (!res.ok) return toast(res.error?.message || "导入失败", true);
-      state.hub = res.data.status;
-      renderHub();
-      toast("已导入本地 MCP 服务");
-      return;
-    }
-
-    const togBtn = e.target.closest("[data-hub-toggle]");
-    if (togBtn) {
-      const res = await dispatch("hub.toggle", { name: togBtn.dataset.hubToggle, enabled: togBtn.dataset.nextEnabled === "1" });
-      if (!res.ok) return toast(res.error?.message || "切换失败", true);
-      state.hub = res.data.status;
-      renderHub();
-      return;
-    }
-
-    const modeBtn = e.target.closest("[data-hub-mode]");
-    if (modeBtn) {
-      const res = await dispatch("hub.toggle", { name: modeBtn.dataset.hubMode, mode: modeBtn.dataset.nextMode });
-      if (!res.ok) return toast(res.error?.message || "切换模式失败", true);
-      state.hub = res.data.status;
-      renderHub();
-      return;
-    }
-
-    const toolDetailBtn = e.target.closest("[data-hub-tool-detail]");
-    if (toolDetailBtn) {
-      const key = toolDetailBtn.dataset.hubToolDetail;
-      if (state.expandedToolDetails.has(key)) {
-        state.expandedToolDetails.delete(key);
-      } else {
-        state.expandedToolDetails.add(key);
-      }
-      window.collapseAnim.redraw(() => document.querySelector(`[data-hub-tool-detail="${CSS.escape(key)}"]`)?.closest(".hub-tool-row"), renderHub, state.expandedToolDetails.has(key));
-      return;
-    }
-
-    const toolsToggleBtn = e.target.closest("[data-hub-tools-toggle]");
-    if (toolsToggleBtn) {
-      const targetName = toolsToggleBtn.dataset.hubToolsToggle;
-      if (state.expandedHubServers.has(targetName)) {
-        state.expandedHubServers.delete(targetName);
-      } else {
-        state.expandedHubServers.add(targetName);
-      }
-      window.collapseAnim.redraw(() => document.querySelector(`[data-hub-tools-toggle="${CSS.escape(targetName)}"]`)?.closest(".hub-server-card"), renderHub, state.expandedHubServers.has(targetName));
-      return;
-    }
-
-    const probeBtn = e.target.closest("[data-hub-probe]");
-    if (probeBtn) {
-      const targetName = probeBtn.dataset.hubProbe;
-      toast(`正在探测 ${targetName}...`);
-      const res = await dispatch("hub.probe", { name: targetName });
-      if (!res.ok) return toast(res.error?.message || "探测失败", true);
-      state.hub = res.data.status;
-      const probe = res.data.probe || {};
-      const cnt = probe.tool_count ?? (probe.tools || []).length ?? 0;
-      if (probe.ok !== false && cnt > 0 && !state.expandedHubServers.has(targetName)) {
-        state.expandedHubServers.add(targetName);
-        window.collapseAnim.redraw(
-          () => document.querySelector(`[data-hub-tools-toggle="${CSS.escape(targetName)}"]`)?.closest(".hub-server-card"),
-          renderHub,
-          true,
-        );
-      } else {
-        renderHub();
-      }
-      if (probe.ok === false) {
-        toast(`探测失败（${targetName}）：${probe.error || "请检查启动命令与本机环境"}`, true);
-      } else {
-        toast(`探测完成：${targetName}（发现 ${cnt} 个工具，已展开清单）`);
-      }
-      return;
-    }
-
-    const remHub = e.target.closest("[data-hub-remove]");
-    if (remHub) {
-      const res = await dispatch("hub.remove", { name: remHub.dataset.hubRemove });
-      if (!res.ok) return toast(res.error?.message || "删除失败", true);
-      state.hub = res.data.status;
-      renderHub();
-      toast(`已移除 ${remHub.dataset.hubRemove}`);
-      return;
-    }
-
+  async function handleCheckpointClick(e) {
     const cpDiff = e.target.closest("[data-cp-diff]");
     if (cpDiff) {
       const res = await dispatch("checkpoints.diff", { id: cpDiff.dataset.cpDiff });
@@ -2364,7 +1321,9 @@ function bindEvents() {
       toast(`已回滚 ${cnt} 个文件${undoNote}`);
       return refreshCheckpointsAndActivity();
     }
-  });
+  }
+
+  document.body.addEventListener("click", (e) => engines.handleClick(e, handleApprovalClick));
 }
 
 let _panelPushTimer = null;
@@ -2382,7 +1341,7 @@ function boot() {
   bindEvents();
   const startPolling = () => {
     refreshAll();
-    loadMultiEngineConfig();
+    engines.loadMultiEngineConfig();
     loadConsoleSettings({ applySavedTheme: true });
     if (!state.polling) {
       state.polling = setInterval(() => {
