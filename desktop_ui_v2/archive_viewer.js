@@ -299,6 +299,7 @@
         project: g.projectId || "",
         updatedAt: g.updatedAt || g.createdAt || "",
         steps: g.steps || [],
+        usageSummary: g.usageSummary,
         files: g.files || [],
         checkpointIds: g.checkpointIds || [],
       });
@@ -464,17 +465,13 @@
       ? (state.lang === "en" ? "Has errors" : "含异常")
       : (state.lang === "en" ? "Done" : "已完成");
 
-    const { ordinarySteps, chatHtml } = window.renderOpsChat(item.steps, {
+    const { ordinarySteps, chatHtml } = window.opsChat.render(item.steps, {
+      usage: item.usageSummary,
       lang: state.lang, esc, formatTime: fmtFullTime,
       formatAction: formatActionLabel, formatStatus: formatStepStatus,
     });
     const stepsHtml = ordinarySteps.length
-      ? `<div class="td-section-card td-ops-card">
-          <div class="td-section-title">
-            <span>${state.lang === "en" ? "Local Tool Execution Log" : "本地工具执行流水"}</span>
-            <span class="pill">${ordinarySteps.length} 步</span>
-          </div>
-          <div class="td-ops-list">
+      ? `<div class="td-ops-list">
             ${ordinarySteps.map(({ st, idx }) => {
               const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(st.status || "");
               const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
@@ -499,11 +496,10 @@
                 </div>
               `;
             }).join("")}
-          </div>
-        </div>`
+          </div>`
       : "";
 
-    main.innerHTML = `
+    window.opsChat.replaceCard(main, item.key, `
       <div class="av-detail-head">
         <div style="min-width:0;">
           <div class="av-detail-title-row">
@@ -524,7 +520,7 @@
       <div id="av-diff-section">
         ${item.checkpointIds.length ? `<div class="td-section-card"><div class="td-section-title"><span>变更文件 Diff</span><span class="pill">加载中...</span></div></div>` : ""}
       </div>
-    `;
+    `);
 
     const unarchCardBtn = document.getElementById("btn-av-unarchive-card");
     if (unarchCardBtn) {

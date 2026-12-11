@@ -3,7 +3,7 @@
 
   const avatars = {
     gemini: '<path d="M12 1c0 6-5 11-11 11 6 0 11 5 11 11 0-6 5-11 11-11-6 0-11-5-11-11Z" fill="currentColor"/>',
-    codex: '<path d="m9 7-5 5 5 5m6-10 5 5-5 5m-2-11-2 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+    codex: '<path d="M1 7h6v2H3v6h2v-2H4v-2h3v6H1zm8 0h6v6h-4v4H9zm2 2v2h2V9zm6-2h6v2h-2v8h-2V9h-2z" fill="currentColor"/>',
     agy: '<path d="m12 3 9 17h-4l-5-10-5 10H3L12 3Zm-3 14h6l-3-2-3 2Z" fill="currentColor"/>',
   };
   const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate";
@@ -49,9 +49,40 @@
     return { ordinarySteps, turns };
   }
 
+  const fmtTok = (n) => {
+    const v = Number(n || 0);
+    if (!Number.isFinite(v) || v <= 0) return "0";
+    if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
+    if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+    return String(Math.round(v));
+  };
+  const fmtTokDetail = (tu) => {
+    if (!tu || !tu.totalTokens) return "";
+    const parts = [];
+    if (tu.inputTokens) parts.push(`输入 ${fmtTok(tu.inputTokens)}`);
+    if (typeof tu.cacheHitPct === "number") parts.push(`缓存命中 ${tu.cacheHitPct}%`);
+    else if (tu.cachedInputTokens) parts.push(`缓存 ${fmtTok(tu.cachedInputTokens)}`);
+    if (tu.outputTokens) parts.push(`输出 ${fmtTok(tu.outputTokens)}`);
+    if (tu.reasoningTokens) parts.push(`思考 ${fmtTok(tu.reasoningTokens)}`);
+    return `${fmtTok(tu.totalTokens)} tok${parts.length ? `（${parts.join(" · ")}）` : ""}`;
+  };
+  const fmtQuota = (qa) => {
+    if (!qa || typeof qa !== "object") return "";
+    const segs = [];
+    const cp = [];
+    if (typeof qa.codex5h === "number") cp.push(`5h ${qa.codex5h}%`);
+    if (typeof qa.codex7d === "number") cp.push(`7d ${qa.codex7d}%`);
+    if (cp.length) segs.push(`Codex 剩余 ${cp.join(" / ")}`);
+    const ap = [];
+    if (typeof qa.agy5h === "number") ap.push(`5h ${qa.agy5h}%`);
+    if (typeof qa.agy7d === "number") ap.push(`7d ${qa.agy7d}%`);
+    if (ap.length) segs.push(`AGY 剩余 ${ap.join(" / ")}`);
+    return segs.join(" | ");
+  };
+
   function render(steps, options) {
     const { ordinarySteps, turns } = groupSteps(steps);
-    const { lang, esc, formatTime, formatAction, formatStatus } = options;
+    const { lang, esc, formatTime, formatAction, formatStatus, usage } = options;
     const en = lang === "en";
     const avatar = (kind, label) => `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><svg viewBox="0 0 24 24" aria-hidden="true">${avatars[kind]}</svg></span>`;
     const renderTurn = ({ first, steps: entries, jobRef: ref, pollCount, firstPoll, lastPoll }) => {
@@ -77,13 +108,15 @@
         const r = sec % 60;
         return en ? `${m}m${r ? ` ${r}s` : ""}` : `${m}分${r ? `${r}秒` : ""}`;
       };
-      const meta = [
+      const poll = [
+        pollCount ? (en ? `Polled ${pollCount}×` : `轮询 ${pollCount} 次`) : "",
+        span ? fmtSpan(span) : "",
+      ].filter(Boolean).join(" · ");
+      const badges = [
         tokens?.totalTokens ? `${Number(tokens.totalTokens).toLocaleString(lang)} tok` : "",
         typeof tokens?.cacheHitPct === "number" ? (en ? `Cache hit ${tokens.cacheHitPct}%` : `缓存命中 ${tokens.cacheHitPct}%`) : "",
-        pollCount ? (en ? `Polled ${pollCount}×` : `轮询 ${pollCount} 次`) : "",
-        span ? (en ? `Over ${fmtSpan(span)}` : `跨度 ${fmtSpan(span)}`) : "",
-        fullLogPath ? `${en ? "Full log" : "完整日志"}: ${fullLogPath}` : "",
-      ].filter(Boolean).join(" · ");
+        poll,
+      ].filter(Boolean).map((label) => `<span class="pill">${esc(label)}</span>`).join("");
       const notes = entries.map((st) => {
         if (isCancel(st) || (st !== first && isError(st.status))) {
           return [formatAction(st.action), formatStatus(st.status), st.log].filter(Boolean).join(" · ");
@@ -101,22 +134,94 @@
         <div class="td-chat-message">
           ${avatar(engine === "agy" ? "agy" : "codex", engineName)}
           <div class="td-chat-bubble">
-            <div class="td-chat-meta"><strong>${esc(engineName)}</strong> <span class="pill ${pillClass}">${esc(statusText)}</span></div>
+            <div class="td-chat-head td-chat-meta"><strong>${esc(engineName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
             <div class="td-chat-text">${esc(reply)}</div>
             ${notes.map((note) => `<div class="td-chat-text td-chat-meta">${esc(note)}</div>`).join("")}
-            ${meta ? `<div class="td-chat-meta" title="${esc(meta)}">${esc(meta)}</div>` : ""}
+            ${fullLogPath ? `<div class="td-chat-log td-chat-meta">
+              <span>${en ? "Full log" : "完整日志"}: ${esc(fullLogPath)}</span>
+              <button type="button" class="btn btn-secondary btn-sm" data-copy-path="${esc(fullLogPath)}" data-copy-lang="${en ? "en" : "zh"}" aria-live="polite">${en ? "Copy" : "复制"}</button>
+            </div>` : ""}
           </div>
         </div>
       </div>`;
     };
-    const chatHtml = turns.length ? `<details class="td-section-card td-chat-card" open>
-      <summary class="td-section-title"><span>${en ? "Dual-engine collaboration" : "双引擎协同对话"}</span>
-        <span class="pill">${en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`}</span>
-      </summary>
+    const engines = Object.entries(usage?.byEngine || {}).filter(([, entry]) => entry);
+    const rows = engines.map(([key, entry]) => {
+      const engine = key === "codex" ? "Codex" : key === "agy" ? "AGY" : key.toUpperCase();
+      const config = [entry.models?.join("/"), entry.efforts?.join("/")].filter(Boolean).join(" · ");
+      const tokens = fmtTokDetail(entry);
+      const quota = fmtQuota(entry.quotaAfter);
+      return `<span class="td-ops-meta"><strong>${esc(config ? `${engine} (${config})` : engine)}</strong>
+        ${tokens ? `<span>· ${esc(tokens)}</span>` : ""}${quota ? `<span>· ${esc(quota)}</span>` : ""}
+      </span>`;
+    }).join("");
+    const quota = fmtQuota(usage?.quotaAfter);
+    const hasEngineQuota = engines.some(([, entry]) => fmtQuota(entry.quotaAfter));
+    const hasUsage = usage?.totalTokens || quota || hasEngineQuota || engines.some(([, entry]) => entry.totalTokens);
+    const title = hasUsage || !turns.length
+      ? (en ? "Engine Token & Remaining Quota" : "双引擎 Token 消耗与剩余余量")
+      : (en ? "Dual-engine collaboration" : "双引擎协同对话");
+    const heading = `<span class="td-usage-chat-heading">
+      <span class="td-usage-chat-title">${title}
+        ${usage?.totalTokens ? `<span class="pill ok">${esc(fmtTok(usage.totalTokens))} tok</span>` : ""}
+      </span>
+      ${rows}
+      ${quota && !hasEngineQuota ? `<span class="td-ops-meta">${esc(quota)}</span>` : ""}
+      ${!hasUsage ? `<span class="td-ops-meta">${en ? "No usage data yet" : "暂无用量数据"}</span>` : ""}
+    </span>`;
+    const chatHtml = turns.length ? `<details class="td-section-card td-usage-chat-card" open>
+      <summary>${heading}<span class="pill td-usage-chat-toggle">${en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`}</span></summary>
       <div class="td-chat-scroll" tabindex="0">${turns.map(renderTurn).join("")}</div>
-    </details>` : "";
+    </details>` : usage ? `<div class="td-section-card td-usage-chat-card">${heading}</div>` : "";
     return { ordinarySteps, chatHtml };
   }
 
-  window.renderOpsChat = render;
+  function replaceCard(mainEl, taskId, html) {
+    const selector = "details.td-usage-chat-card";
+    const previous = mainEl.dataset.opsChatId === taskId ? mainEl.querySelector(selector) : null;
+    const previousScroll = previous?.querySelector(".td-chat-scroll");
+    const scrollTop = previous?.open ? previousScroll.scrollTop : Number(previousScroll?.dataset.savedScrollTop) || 0;
+    mainEl.innerHTML = html;
+    mainEl.dataset.opsChatId = taskId;
+    const card = mainEl.querySelector(selector);
+    if (!card) return;
+    const scroll = card.querySelector(".td-chat-scroll");
+    scroll.dataset.savedScrollTop = scrollTop;
+    if (previous) {
+      card.open = previous.open;
+      if (card.open) scroll.scrollTop = scrollTop;
+    }
+    scroll.addEventListener("scroll", () => {
+      if (card.open) scroll.dataset.savedScrollTop = scroll.scrollTop;
+    });
+    card.addEventListener("toggle", () => {
+      if (card.open) scroll.scrollTop = Number(scroll.dataset.savedScrollTop);
+    });
+    for (const button of card.querySelectorAll("[data-copy-path]")) {
+      const label = button.textContent;
+      const en = button.dataset.copyLang === "en";
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        try {
+          const path = button.dataset.copyPath;
+          const api = window.pywebview?.api;
+          if (api?.copy_text) {
+            const result = await api.copy_text(path);
+            if (!result?.ok) throw new Error("Clipboard write failed");
+          } else {
+            await navigator.clipboard.writeText(path);
+          }
+          button.textContent = en ? "Copied" : "已复制";
+        } catch {
+          button.textContent = en ? "Copy failed" : "复制失败";
+        }
+        window.setTimeout(() => {
+          button.textContent = label;
+          button.disabled = false;
+        }, 1500);
+      });
+    }
+  }
+
+  window.opsChat = { render, replaceCard, fmtTokDetail, fmtQuota };
 })();

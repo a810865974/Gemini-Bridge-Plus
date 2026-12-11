@@ -533,71 +533,15 @@
     // Overview: ops execution steps OR timeline steps + reports
     const c = state.card;
     if (c.kind === "ops") {
-      const fmtTok = (n) => {
-        const v = Number(n || 0);
-        if (!Number.isFinite(v) || v <= 0) return "0";
-        if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
-        if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
-        return String(Math.round(v));
-      };
-      const fmtTokDetail = (tu) => {
-        if (!tu || !tu.totalTokens) return "";
-        const parts = [];
-        if (tu.inputTokens) parts.push(`输入 ${fmtTok(tu.inputTokens)}`);
-        if (typeof tu.cacheHitPct === "number") parts.push(`缓存命中 ${tu.cacheHitPct}%`);
-        else if (tu.cachedInputTokens) parts.push(`缓存 ${fmtTok(tu.cachedInputTokens)}`);
-        if (tu.outputTokens) parts.push(`输出 ${fmtTok(tu.outputTokens)}`);
-        if (tu.reasoningTokens) parts.push(`思考 ${fmtTok(tu.reasoningTokens)}`);
-        return `${fmtTok(tu.totalTokens)} tok${parts.length ? `（${parts.join(" · ")}）` : ""}`;
-      };
-      const fmtQuota = (qa) => {
-        if (!qa || typeof qa !== "object") return "";
-        const segs = [];
-        const cp = [];
-        if (typeof qa.codex5h === "number") cp.push(`5h ${qa.codex5h}%`);
-        if (typeof qa.codex7d === "number") cp.push(`7d ${qa.codex7d}%`);
-        if (cp.length) segs.push(`Codex 剩余 ${cp.join(" / ")}`);
-        const ap = [];
-        if (typeof qa.agy5h === "number") ap.push(`5h ${qa.agy5h}%`);
-        if (typeof qa.agy7d === "number") ap.push(`7d ${qa.agy7d}%`);
-        if (ap.length) segs.push(`AGY 剩余 ${ap.join(" / ")}`);
-        return segs.join(" | ");
-      };
-
-      let usageCardHtml = "";
-      if (c.usageSummary && (c.usageSummary.totalTokens || c.usageSummary.quotaAfter)) {
-        const u = c.usageSummary;
-        const rows = [];
-        for (const [ek, eb] of Object.entries(u.byEngine || {})) {
-          if (!eb) continue;
-          const engine = ek === "codex" ? "Codex" : ek === "agy" ? "AGY" : ek.toUpperCase();
-          const config = [eb.models?.join("/"), eb.efforts?.join("/")].filter(Boolean).join(" · ");
-          const label = config ? `${engine} (${config})` : engine;
-          const tStr = fmtTokDetail(eb);
-          const qStr = fmtQuota(eb.quotaAfter);
-          if (tStr || qStr) {
-            rows.push(`<div class="td-ops-meta"><strong>${esc(label)}</strong>${tStr ? `<span>· ${esc(tStr)}</span>` : ""}${qStr ? `<span>· ${esc(qStr)}</span>` : ""}</div>`);
-          }
-        }
-        const totalQuota = fmtQuota(u.quotaAfter);
-        usageCardHtml = `
-          <div class="td-section-card" style="margin-bottom:12px;">
-            <div class="td-section-title">
-              <span>${state.lang === "en" ? "Engine Token & Remaining Quota" : "双引擎 Token 消耗与剩余余量"}</span>
-              ${u.totalTokens ? `<span class="pill ok">${esc(fmtTok(u.totalTokens))} tok</span>` : ""}
-            </div>
-            ${rows.join("") || (totalQuota ? `<div class="td-ops-meta"><span>${esc(totalQuota)}</span></div>` : "")}
-          </div>
-        `;
-      }
-
+      const { fmtTokDetail, fmtQuota, render, replaceCard } = window.opsChat;
       const steps = c.steps || [];
-      const { ordinarySteps, chatHtml } = window.renderOpsChat(steps, {
+      const { ordinarySteps, chatHtml } = render(steps, {
+        usage: c.usageSummary,
         lang: state.lang, esc, formatTime: formatLocalTime,
         formatAction: formatActionLabel, formatStatus: formatStepStatus,
       });
       const stepsHtml = ordinarySteps.length
-        ? `<div class="td-ops-list">${ordinarySteps.reverse()
+        ? `<div class="td-ops-list">${ordinarySteps
             .map(({ st, idx }) => {
               const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(st.status || "");
               const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
@@ -629,25 +573,7 @@
             .join("")}</div>`
         : `<div class="muted" style="font-size:12.5px;">${esc(t("td.opsNoSteps"))}</div>`;
 
-      const previousChat = mainEl.dataset.opsChatId === state.taskId ? mainEl.querySelector(".td-chat-card") : null;
-      const previousScroll = previousChat?.querySelector(".td-chat-scroll")?.scrollTop || 0;
-      mainEl.innerHTML = `
-        ${usageCardHtml}
-        ${chatHtml}
-        ${ordinarySteps.length || !chatHtml ? `<div class="td-section-card td-ops-card">
-          <div class="td-section-title">
-            <span>${esc(t("td.opsStepsTitle"))}</span>
-            <span class="pill">${esc(t("td.opsStepCount", { count: ordinarySteps.length }))}</span>
-          </div>
-          ${stepsHtml}
-        </div>` : ""}
-      `;
-      mainEl.dataset.opsChatId = state.taskId;
-      const chat = mainEl.querySelector(".td-chat-card");
-      if (chat && previousChat) {
-        chat.open = previousChat.open;
-        chat.querySelector(".td-chat-scroll").scrollTop = previousScroll;
-      }
+      replaceCard(mainEl, state.taskId, `${chatHtml}${ordinarySteps.length || !chatHtml ? stepsHtml : ""}`);
       return;
     }
 
