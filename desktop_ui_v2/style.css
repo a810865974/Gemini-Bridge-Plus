@@ -964,3 +964,15 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   background: #3B2667;
   border-color: #7C5CBF;
 }
+
+.pill.model-warn {
+  color: #9F1239;
+  background: #FFF1F2;
+  border-color: #FDA4AF;
+}
+
+[data-theme="dark"] .pill.model-warn {
+  color: #FDA4AF;
+  background: #4C192A;
+  border-color: #BE4667;
+}

@@ -238,7 +238,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const statusPill = active
         ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
         : g.hasError
-          ? `<span class="pill warn">${esc(t("hud.opsFailed"))}</span>`
+          ? `<span class="pill ${hasEngine ? "model-warn" : "warn"}">${esc(t("hud.opsFailed"))}</span>`
           : `<span class="pill ${hasEngine ? "model-done" : "ok"}">${esc(t("hud.statusDone"))}</span>`;
       const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: entries.length }))}</span>`;
       const filesPill = g.fileCount

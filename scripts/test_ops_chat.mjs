@@ -510,3 +510,27 @@ test("long summary lists render flat without secondary folding and copy sends th
   await copy.click();
   assert.deepEqual(copied, [summary]);
 });
+
+test("HUD status pill distinguishes normal and model-assisted completed/error tasks", () => {
+  const hudSource = readFileSync(new URL("../desktop_ui_v2/hud_cards.js", import.meta.url), "utf8");
+  const renderPill = (group) => {
+    const window = { GeminiBridgeHud: {} };
+    const list = { innerHTML: "" };
+    const document = { getElementById: (id) => id === "hud-ops-list" ? list : null };
+    runInNewContext(modelSource + "\n" + source + "\n" + hudSource, { window, document });
+    window.GeminiBridgeHud.createCards({
+      state: {
+        lang: "zh-CN", opsChatExpansion: new Map(), opsCardExpansion: new Map(),
+        opsGroups: [{ id: "g1", title: "Task", steps: [{ action: "read_file", status: "ok", summary: "Read" }], ...group }],
+      },
+      esc: escapeHtml,
+      t: (key) => ({ "hud.statusDone": "已完成", "hud.opsFailed": "含异常" }[key] || key),
+    }).renderOpsGroups();
+    return list.innerHTML;
+  };
+  assert.match(renderPill({ hasError: false }), /class="pill ok">已完成<\/span>/);
+  assert.match(renderPill({ hasError: true }), /class="pill warn">含异常<\/span>/);
+  assert.match(renderPill({ hasError: false, usageSummary: { byEngine: { codex: { totalTokens: 10 } } } }), /class="pill model-done">已完成<\/span>/);
+  assert.match(renderPill({ hasError: true, usageSummary: { byEngine: { codex: { totalTokens: 10 } } } }), /class="pill model-warn">含异常<\/span>/);
+  assert.match(renderPill({ hasError: true, steps: [{ action: "agent_consult", engine: "agy", status: "error" }] }), /class="pill model-warn">含异常<\/span>/);
+});
