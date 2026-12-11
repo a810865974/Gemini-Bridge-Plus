@@ -1,13 +1,16 @@
 """Local HUD organization store: cross-tab archive, delete, and custom title aliases."""
 from __future__ import annotations
 
+from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 _ORG_FILENAME = "hud_org.json"
 
 
@@ -15,7 +18,7 @@ def _default_state() -> dict[str, Any]:
     return {
         "archivedChats": [],
         "archivedCards": [],
-        "deletedChats": [],
+        "deletedChats": {},
         "deletedCards": [],
         "chatAliases": {},
         "cardAliases": {},
@@ -27,6 +30,11 @@ def _org_path(directory: Path) -> Path:
 
 
 def load_hud_org(directory: Path) -> dict[str, Any]:
+    with _LOCK:
+        return _load_hud_org_locked(directory)
+
+
+def _load_hud_org_locked(directory: Path) -> dict[str, Any]:
     p = _org_path(directory)
     if not p.is_file():
         return _default_state()
@@ -37,7 +45,7 @@ def load_hud_org(directory: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return _default_state()
     out = _default_state()
-    for k in ("archivedChats", "archivedCards", "deletedChats", "deletedCards"):
+    for k in ("archivedChats", "archivedCards", "deletedCards"):
         vals = raw.get(k)
         if isinstance(vals, list):
             out[k] = [str(x) for x in vals if str(x).strip()]
@@ -49,6 +57,16 @@ def load_hud_org(directory: Path) -> dict[str, Any]:
                 for mk, mv in mp.items()
                 if str(mk).strip() and str(mv or "").strip()
             }
+    deleted = raw.get("deletedChats")
+    if isinstance(deleted, list):
+        migrated_at = time.time()
+        out["deletedChats"] = {key: migrated_at for key in deleted if isinstance(key, str) and key.strip()}
+        _save_hud_org_locked(directory, {**raw, "deletedChats": out["deletedChats"]})
+    elif isinstance(deleted, dict):
+        out["deletedChats"] = {
+            key: float(ts) for key, ts in deleted.items()
+            if key.strip() and type(ts) in (int, float) and math.isfinite(ts) and ts >= 0
+        }
     return out
 
 
@@ -120,8 +138,7 @@ def mark_hud_deleted(directory: Path, *, scope: str, key: str, extra_card_keys: 
     with _LOCK:
         data = load_hud_org(directory)
         if sc == "chat":
-            if k not in data["deletedChats"]:
-                data["deletedChats"].append(k)
+            data["deletedChats"][k] = time.time()
             data["archivedChats"] = [x for x in data["archivedChats"] if x != k]
             data["chatAliases"].pop(k, None)
         else:
@@ -133,6 +150,20 @@ def mark_hud_deleted(directory: Path, *, scope: str, key: str, extra_card_keys: 
                 data["cardAliases"].pop(ck, None)
         _save_hud_org_locked(directory, data)
         return {"ok": True, "scope": sc, "key": k}
+
+
+def _item_timestamp(item: dict[str, Any]) -> float:
+    def parse(value: Any) -> float:
+        if type(value) in (int, float):
+            return float(value) if math.isfinite(value) else 0.0
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except (ValueError, OverflowError, OSError):
+                pass
+        return 0.0
+
+    return max(parse(item.get(key)) for key in ("ts", "updatedAt", "createdAt"))
 
 
 def apply_hud_org(
@@ -147,7 +178,7 @@ def apply_hud_org(
     """
     archived_chats = set(org.get("archivedChats") or [])
     archived_cards = set(org.get("archivedCards") or [])
-    deleted_chats = set(org.get("deletedChats") or [])
+    deleted_chats = org.get("deletedChats") or {}
     deleted_cards = set(org.get("deletedCards") or [])
     chat_aliases = org.get("chatAliases") or {}
     card_aliases = org.get("cardAliases") or {}
@@ -163,7 +194,9 @@ def apply_hud_org(
         turn_id = str(item.get("turnId") or "").strip()
         okey = turn_id or card_id
 
-        if ckey in deleted_chats or okey in deleted_cards or (card_id and card_id in deleted_cards):
+        if ckey in deleted_chats and _item_timestamp(item) <= deleted_chats[ckey]:
+            continue
+        if okey in deleted_cards or (card_id and card_id in deleted_cards):
             continue
 
         item["chatKey"] = ckey

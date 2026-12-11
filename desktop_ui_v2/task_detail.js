@@ -494,7 +494,7 @@
               <div class="td-ops-meta">
                 ${formatStepMeta(st, { esc, formatTime: formatLocalTime }, [tokStr, qStr])}
               </div>
-              ${stepContent(st, esc)}
+              ${stepContent(st, esc, state.lang)}
             </div>
           `;
         },

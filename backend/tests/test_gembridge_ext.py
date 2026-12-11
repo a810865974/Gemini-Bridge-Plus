@@ -1021,6 +1021,52 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(grouped["items"][1]["title"], "修复磁吸窗口吸附问题")
         self.assertEqual(grouped["items"][1]["stepCount"], 2)
 
+    def test_hud_org_migrates_deleted_chats_once(self) -> None:
+        from unittest.mock import patch
+
+        from gemini_bridge.gembridge_ext import hud_org
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            path = directory / "hud_org.json"
+            path.write_text('{"deletedChats": ["old-chat"], "deletedCards": ["card-x"]}', encoding="utf-8")
+            with patch.object(hud_org.time, "time", return_value=1000.5):
+                org = hud_org.load_hud_org(directory)
+            self.assertEqual(org["deletedChats"], {"old-chat": 1000.5})
+            self.assertEqual(org["deletedCards"], ["card-x"])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["deletedChats"], {"old-chat": 1000.5})
+            with patch.object(hud_org.time, "time", return_value=2000.0):
+                self.assertEqual(hud_org.load_hud_org(directory)["deletedChats"], {"old-chat": 1000.5})
+
+    def test_hud_org_deleted_chat_only_reveals_new_turns(self) -> None:
+        from unittest.mock import patch
+
+        from gemini_bridge.gembridge_ext import hud_org
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            with patch.object(hud_org.time, "time", return_value=1000.0):
+                hud_org.mark_hud_deleted(directory, scope="chat", key="same-chat")
+            org = hud_org.load_hud_org(directory)
+            for kind in ("ops", "timeline"):
+                with self.subTest(kind=kind):
+                    cards = [
+                        {"id": "old", "updatedAt": "1970-01-01T00:16:39Z"},
+                        {"id": "equal", "updatedAt": "1970-01-01T00:16:40Z"},
+                        {"id": "new", "createdAt": "1970-01-01T00:16:39Z",
+                         "updatedAt": "1970-01-01T00:16:40.001+00:00"},
+                        {"id": "numeric", "ts": 1000.01},
+                        {"id": "missing-time"},
+                    ]
+                    visible, count = hud_org.apply_hud_org(
+                        [{**card, "chatId": "same-chat", "kind": kind} for card in cards], org,
+                    )
+                    self.assertEqual([card["id"] for card in visible], ["new", "numeric"])
+                    self.assertEqual(count, 0)
+            with patch.object(hud_org.time, "time", return_value=1001.0):
+                hud_org.mark_hud_deleted(directory, scope="chat", key="same-chat")
+            self.assertEqual(hud_org.load_hud_org(directory)["deletedChats"], {"same-chat": 1001.0})
+
     def test_timeline_two_level_and_hud_org_rename_archive_delete(self) -> None:
         from gemini_bridge.control_store import Store
         from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore

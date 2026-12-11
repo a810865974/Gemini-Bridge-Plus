@@ -435,3 +435,87 @@ test("HUD renders one consecutively numbered row per counted entry", () => {
   assert.match(list.innerHTML, /执行 Git 操作 · 3 次/);
   assert.match(list.innerHTML, /运行本地命令 · 2 次/);
 });
+
+test("step summaries render structured Git commands and preserve the original", () => {
+  const window = {};
+  runInNewContext(source, { window });
+  const render = (action, summary, log) => window.opsChat.stepContent({ action, summary, log }, escapeHtml, "zh-CN");
+  const repo = "E:\\job\\repo";
+  const path = repo + "\\docs\\a.md";
+  const sourceSummary = `执行 Git 操作: ${JSON.stringify(["add", "--", "docs/a.md", "docs/a.md"])} · ${repo}, ${path}, ${path}`;
+  const html = render("git_exec", sourceSummary, "original log");
+  assert.match(html, /git add · 1 个文件/);
+  assert.equal((html.match(/<li /g) || []).length, 1);
+  assert.ok(html.includes(`<li title="${path}"><span class="td-summary-path-prefix">docs/</span><strong>a.md</strong>`));
+  assert.ok(html.includes(`data-copy-summary="${escapeHtml(JSON.stringify(sourceSummary))}"`));
+  assert.match(html, /复制原文/);
+  assert.match(html, /td-ops-log">original log/);
+
+  const message = 'Keep "] · marker" and <text>';
+  const commit = render("git_exec", `执行 Git 操作：${JSON.stringify(["commit", "-m", message])} · ${repo}`);
+  assert.match(commit, /<strong>git commit<\/strong>/);
+  assert.ok(commit.includes(`class="td-ops-summary">${escapeHtml(message)}</div>`));
+  assert.match(render("git_exec", `Run a Git operation: ["push","origin","main"] · ${repo}`), /<code>git push origin main<\/code>/);
+  const malformed = '执行 Git 操作: ["add", broken] · E:\\job\\repo';
+  assert.equal(render("git_exec", malformed), `<div class="td-ops-summary">${escapeHtml(malformed)}</div>`);
+});
+
+test("file paths are deduplicated by full path and probe and command sections stay readable", () => {
+  const window = {};
+  runInNewContext(source, { window });
+  const render = (action, summary) => window.opsChat.stepContent({ action, summary }, escapeHtml);
+  const files = render("read_project_files", "读取项目文件。 · E:\\repo\\src\\a.js, E:/repo/src/a.js, E:\\repo\\test\\a.js");
+  assert.match(files, /读取 2 个文件/);
+  assert.match(files, /src\/<\/span><strong>a\.js<\/strong>[\s\S]*test\/<\/span><strong>a\.js/);
+  assert.match(render("project_inspect", '读 file.js；搜 "term"；列 src、tests'), />读<[\s\S]*>搜<[\s\S]*&quot;term&quot;[\s\S]*>列目录<[\s\S]*<span>src<\/span><span>tests<\/span>/);
+  const command = 'echo "x · y"\r\n  echo "quoted"';
+  const html = render("run_command", command + " · E:\\repo");
+  assert.ok(html.includes(`<pre class="td-summary-command"><code>${escapeHtml(command)}</code></pre>`));
+  assert.ok(html.includes('class="td-summary-cwd" title="E:\\repo"'));
+  const ambiguous = "读取项目文件。 · E:\\repo\\file, unknown.txt";
+  assert.equal(render("read_project_files", ambiguous), `<div class="td-ops-summary">${ambiguous}</div>`);
+});
+
+test("long summary lists toggle and copy sends the exact unmodified summary", async () => {
+  const extra = { hidden: true };
+  const pane = { dataset: { logLang: "zh" }, querySelector: () => extra };
+  const toggle = {
+    closest: () => pane, dataset: { summaryExpand: "展开其余 2 项", summaryCollapse: "收起" },
+    addEventListener(_event, callback) { this.click = callback; },
+    setAttribute(_attr, value) { this.expanded = value; },
+  };
+  const summary = '  echo "x"\r\n  echo "y"\n';
+  const copy = {
+    closest: () => pane, title: "复制原文",
+    dataset: { copySummary: JSON.stringify(summary) }, hasAttribute: (attr) => attr === "data-copy-summary",
+    addEventListener(_event, callback) { this.click = callback; },
+    setAttribute() {},
+  };
+  const copied = [];
+  const window = { pywebview: { api: { copy_text(value) { copied.push(value); return { ok: true }; } } }, setTimeout() {} };
+  runInNewContext(source, { window });
+  const list = window.opsChat.stepContent({
+    action: "read_project_files",
+    summary: "读取项目文件。 · " + Array.from({ length: 6 }, (_, i) => `E:\\repo\\${i}.js`).join(", "),
+  }, escapeHtml);
+  const [visible, hidden] = list.split("data-summary-extra hidden");
+  assert.equal((visible.match(/<li /g) || []).length, 4);
+  assert.equal((hidden.match(/<li /g) || []).length, 2);
+  const main = {
+    dataset: {}, addEventListener() {},
+    querySelectorAll(selector) {
+      if (selector === ".td-summary-more") return [toggle];
+      return selector.includes("[data-copy-summary]") ? [copy] : [];
+    },
+  };
+  window.opsChat.replaceCard(main, "task", list);
+  toggle.click();
+  assert.equal(extra.hidden, false);
+  assert.equal(toggle.textContent, "收起");
+  assert.equal(toggle.expanded, "true");
+  toggle.click();
+  assert.equal(extra.hidden, true);
+  assert.equal(toggle.textContent, "展开其余 2 项");
+  await copy.click();
+  assert.deepEqual(copied, [summary]);
+});
