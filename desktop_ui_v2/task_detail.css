@@ -1025,7 +1025,7 @@ mark.diff-hl-add {
 .td-chat-message {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
+  gap: 12px;
 }
 
 .td-chat-request {
@@ -1035,18 +1035,14 @@ mark.diff-hl-add {
 .td-chat-avatar {
   display: grid;
   place-items: center;
-  flex: 0 0 30px;
-  width: 30px;
-  height: 30px;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  margin-top: 8px;
   border-radius: 50%;
   overflow: hidden;
-  background: var(--card-bg);
+  background: #ffffff;
   border: 1px solid var(--card-border, var(--border));
-  padding: 2px;
-}
-
-.td-chat-avatar-codex {
-  background: #18181b;
   padding: 4px;
 }
 
@@ -1062,9 +1058,10 @@ mark.diff-hl-add {
   min-width: 0;
   position: relative;
   max-width: 86%;
-  padding: 8px 10px;
+  min-height: 48px;
+  padding: 9px 12px;
   border: 1px solid var(--card-border, var(--border));
-  border-radius: 12px;
+  border-radius: 16px;
   background: var(--subtle-bg);
   overflow-wrap: anywhere;
 }
@@ -1145,11 +1142,11 @@ mark.diff-hl-add {
 .td-chat-bubble::before {
   content: "";
   position: absolute;
-  width: 7px;
-  height: 7px;
-  top: 15px;
-  left: -4px;
-  border-radius: 2px;
+  width: 10px;
+  height: 10px;
+  top: 18px;
+  left: -6px;
+  border-radius: 0 0 0 3px;
   transform: rotate(45deg);
   pointer-events: none;
   background: inherit;
@@ -1159,7 +1156,8 @@ mark.diff-hl-add {
 
 .td-chat-request .td-chat-bubble::before {
   left: auto;
-  right: -4px;
+  right: -6px;
+  border-radius: 0 3px 0 0;
   border-width: 1px 1px 0 0;
 }
 

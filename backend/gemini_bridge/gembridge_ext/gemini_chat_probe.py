@@ -363,7 +363,7 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
                     name = _bstr_prop(el, 30005)  # UIA_NamePropertyId
                     if "gemini.google.com" in url.lower():
                         cid = parse_gemini_chat_url(url)
-                        title = clean_gemini_chat_title(name)
+                        title = clean_gemini_chat_title(name, max_len=80)
                         turn_prompt = _extract_latest_turn_prompt(el)
                         turn_id = compute_turn_id(cid, turn_prompt)
                         turn_title = summarize_turn_prompt(turn_prompt)
@@ -409,7 +409,7 @@ def set_cached_gemini_chat(
         _CACHE_TS = time.monotonic()
         _CACHE_VALUE = {
             "chatId": cid,
-            "chatTitle": clean_gemini_chat_title(chat_title),
+            "chatTitle": clean_gemini_chat_title(chat_title, max_len=80),
             "turnId": tid,
             "turnPrompt": tp,
             "turnTitle": summarize_turn_prompt(tp),

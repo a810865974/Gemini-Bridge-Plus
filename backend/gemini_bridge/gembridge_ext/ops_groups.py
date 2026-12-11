@@ -679,7 +679,7 @@ def build_ops_groups(
                 cur["chatId"] = item["chatId"]
             if item["chatTitle"] and not cur["chatTitle"]:
                 cur["chatTitle"] = item["chatTitle"]
-            if item["chatTitleFull"] and not cur["chatTitleFull"]:
+            if item["chatTitleFull"] and (not cur["chatTitleFull"] or len(item["chatTitleFull"]) > len(cur["chatTitleFull"])):
                 cur["chatTitleFull"] = item["chatTitleFull"]
             if item["turnId"] and not cur["turnId"] and (item["ts"] - cur["_oldestTs"]) <= CHAT_PROPAGATE_BURST_SECONDS:
                 cur["turnId"] = item["turnId"]

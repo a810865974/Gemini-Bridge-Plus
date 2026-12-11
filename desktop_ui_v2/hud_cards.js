@@ -130,8 +130,9 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       }
       if (g.isActive) b.hasActive = true;
       if (!b.chatTitle && g.chatTitle) b.chatTitle = g.chatTitle;
-      if (!b.chatTitleFull && (g.chatTitleFull || g.chatTitle)) {
-        b.chatTitleFull = g.chatTitleFull || g.chatTitle;
+      const candFull = g.chatTitleFull || g.chatTitle || "";
+      if (candFull && (!b.chatTitleFull || candFull.length > b.chatTitleFull.length)) {
+        b.chatTitleFull = candFull;
       }
       b.turns.push(g);
     }

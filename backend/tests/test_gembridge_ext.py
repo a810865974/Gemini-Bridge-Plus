@@ -786,6 +786,19 @@ class TestGemBridgeExt(unittest.TestCase):
             clean_gemini_chat_title("@Gemini Bridge 修复 `hud.js` 弹窗 - Google Gemini"),
             "修复 hud.js 弹窗",
         )
+        from gemini_bridge.gembridge_ext.gemini_chat_probe import (
+            clear_cached_gemini_chat,
+            get_active_gemini_chat,
+            set_cached_gemini_chat,
+        )
+        set_cached_gemini_chat("chat_long", "Gemini Bridge 项目侧边栏与任务详情优化全流程 - Google Gemini")
+        try:
+            self.assertEqual(
+                get_active_gemini_chat()["chatTitle"],
+                "Gemini Bridge 项目侧边栏与任务详情优化全流程",
+            )
+        finally:
+            clear_cached_gemini_chat()
 
     def test_ops_groups_scheme_a_and_native_detail(self) -> None:
         from gemini_bridge import native_host
