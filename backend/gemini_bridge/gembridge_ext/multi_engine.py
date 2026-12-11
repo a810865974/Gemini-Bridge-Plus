@@ -695,7 +695,7 @@ def build_hygiene_prefix(
         )
         if str(engine or "").strip().lower() == "agy":
             lines.append(
-                "- AGY Headless Read-Only Rule: External MCP tools and `run_command`/Bash/PowerShell are auto-denied in headless read-only mode. Do NOT invoke any MCP tool or shell command; use ONLY built-in `grep_search`, `find_by_name`, `list_dir`, and `view_file` (search with `grep_search` first, then batch parallel targeted `view_file` slices <= 120 lines each rather than dumping whole files)."
+                "- AGY Headless Read-Only Rule: External MCP tools and Bash/PowerShell shell commands are auto-denied in headless read-only mode. Do NOT invoke any MCP tool or shell command; use ONLY built-in `grep`, `glob`, and `read_file` (search with `grep`/`glob` first, then batch parallel targeted `read_file` line slices <= 120 lines each rather than dumping whole files)."
             )
         elif str(engine or "").strip().lower() == "codex":
             lines.append(

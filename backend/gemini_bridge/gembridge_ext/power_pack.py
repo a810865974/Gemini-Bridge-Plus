@@ -701,6 +701,7 @@ def parse_doc_impl(
     *,
     project_root: Path | None = None,
     blocked_roots: tuple[Path, ...] = (),
+    path_guard: Any = None,
     start_char: int = 0,
     max_chars: int = 24_000,
     max_pages: int = 40,
@@ -708,10 +709,20 @@ def parse_doc_impl(
     raw = str(raw_path or "").strip()
     if not raw:
         raise ValueError("Document path cannot be empty.")
-    p = Path(os.path.expandvars(raw)).expanduser()
-    target = (p if p.is_absolute() else ((Path(project_root) / p) if project_root else p)).resolve()
-    if _is_blocked_path(target, blocked_roots):
-        raise PermissionError("Refused: cannot read documents inside Gemini Bridge internal state directory.")
+    if project_root is not None:
+        target = _safe_resolve_in_root(
+            project_root,
+            raw,
+            path_guard=path_guard,
+            blocked_roots=blocked_roots,
+        )
+    else:
+        p = Path(raw)
+        if any(part.casefold() == ".git" for part in p.parts):
+            raise PermissionError("Git metadata is not a project document.")
+        target = p.resolve()
+        if _is_blocked_path(target, blocked_roots):
+            raise PermissionError("Refused: cannot read documents inside Gemini Bridge internal state directory.")
     if not target.is_file():
         raise FileNotFoundError(f"Document not found: {target}")
     ext = target.suffix.casefold()

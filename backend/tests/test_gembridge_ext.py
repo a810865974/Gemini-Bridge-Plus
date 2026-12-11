@@ -1515,7 +1515,8 @@ class TestGemBridgeExt(unittest.TestCase):
 
         # 2. AGY headless readonly hygiene prefix forbids external MCP & shell
         prefix = build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="agy")
-        self.assertIn("grep_search", prefix)
+        self.assertIn("read_file", prefix)
+        self.assertIn("grep", prefix)
         self.assertIn("MCP", prefix)
 
         # 3. ai_reviewer extracts dict command in project_pipeline
@@ -1650,6 +1651,28 @@ class TestGemBridgeExt(unittest.TestCase):
                     rt.write_lock.release()
 
             asyncio.run(_run_lock_timeout())
+
+    def test_batch7_parse_doc_boundary_and_agy_tool_names(self):
+        from gemini_bridge.gembridge_ext.power_pack import parse_doc_impl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            proj = base / "proj"
+            proj.mkdir()
+            outside = base / "outside.pdf"
+            outside.write_bytes(b"%PDF-1.4\n")
+            (proj / ".git").mkdir()
+            (proj / ".git" / "leak.pdf").write_bytes(b"%PDF-1.4\n")
+
+            # Must reject escaping via relative .., absolute outside path, .git, and never expand ~ or env vars
+            with self.assertRaises(PermissionError):
+                parse_doc_impl("../outside.pdf", project_root=proj)
+            with self.assertRaises(PermissionError):
+                parse_doc_impl(str(outside), project_root=proj)
+            with self.assertRaises(PermissionError):
+                parse_doc_impl(".git/leak.pdf", project_root=proj)
+            with self.assertRaises(FileNotFoundError):
+                parse_doc_impl("~/nonexistent_home_doc.pdf", project_root=proj)
 
 
 if __name__ == "__main__":

@@ -414,6 +414,7 @@ def register_extensions(ctx, state: Path) -> None:
             path,
             project_root=root,
             blocked_roots=(state.resolve(),),
+            path_guard=getattr(ctx.projects, "path", None),
             start_char=start_char,
             max_chars=max_chars,
             max_pages=max_pages,
