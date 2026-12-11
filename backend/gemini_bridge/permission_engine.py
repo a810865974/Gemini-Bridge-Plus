@@ -39,10 +39,14 @@ def resolve_approval_wait_seconds(explicit: float | None = None) -> float:
     return max(0.0, min(value, _MAX_APPROVAL_WAIT_SECONDS))
 
 
-def _strip_schema_titles(obj):
+def _strip_schema_titles(obj, *, _in_properties: bool = False):
     """Losslessly strip redundant Pydantic 'title' keys from JSON Schemas to cut prompt tokens."""
     if isinstance(obj, dict):
-        return {k: _strip_schema_titles(v) for k, v in obj.items() if k != "title"}
+        return {
+            k: _strip_schema_titles(v, _in_properties=not _in_properties and k == "properties")
+            for k, v in obj.items()
+            if _in_properties or k != "title"
+        }
     if isinstance(obj, list):
         return [_strip_schema_titles(item) for item in obj]
     return obj

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+from copy import deepcopy
 import difflib
 import hashlib
 import json
 import os
 from pathlib import Path
+from stat import S_ISREG
 import threading
 import time
 from typing import Any, Iterable
@@ -25,6 +27,8 @@ class CheckpointStore:
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = (root if root is not None else state_dir() / "checkpoints").resolve()
+        self._summary_lock = threading.Lock()
+        self._summary_cache: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
 
     def _ensure_dir(self) -> Path:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -122,6 +126,7 @@ class CheckpointStore:
         for old in items[:-MAX_CHECKPOINTS]:
             try:
                 old.unlink(missing_ok=True)
+                self._discard_summary(old)
             except OSError:
                 pass
 
@@ -246,6 +251,38 @@ class CheckpointStore:
                 missing.append(raw_p)
         return missing
 
+    def _discard_summary(self, path: Path) -> None:
+        with self._summary_lock:
+            self._summary_cache.pop(path, None)
+
+    def _checkpoint_summary(self, path: Path) -> dict[str, Any]:
+        with self._summary_lock:
+            stat = path.lstat()
+            # A link can change its target without changing its own metadata.
+            cacheable = S_ISREG(stat.st_mode) and not getattr(stat, "st_reparse_tag", 0)
+            stamp = (stat.st_mtime_ns, stat.st_size)
+            cached = self._summary_cache.get(path)
+            if cacheable and cached is not None and cached[0] == stamp:
+                return cached[1]
+            self._summary_cache.pop(path, None)
+            rec = json.loads(path.read_text(encoding="utf-8"))
+            files = rec.get("files", [])
+            summary = {
+                "id": rec["id"],
+                "createdAt": rec.get("createdAt", ""),
+                "action": rec.get("action", "edit"),
+                "project": rec.get("project", ""),
+                **{key: rec[key] for key in ("chatId", "chatTitle", "turnId", "turnPrompt") if rec.get(key)},
+                "fileCount": len(files),
+                "files": [
+                    {"path": f["path"], "existed": bool(f.get("existed", True)), "size": int(f.get("size", 0))}
+                    for f in files
+                ],
+            }
+            if cacheable:
+                self._summary_cache[path] = (stamp, summary)
+            return summary
+
     def list_checkpoints(
         self,
         *,
@@ -253,46 +290,30 @@ class CheckpointStore:
         project: str | None = None,
         allowed_root: Path | None = None,
     ) -> list[dict[str, Any]]:
-        if not self.root.is_dir():
-            return []
+        with self._summary_lock:
+            if not self.root.is_dir():
+                self._summary_cache.clear()
+                return []
+            files = sorted(self.root.glob("cp_*.json"), key=lambda p: p.name, reverse=True)
+            for stale in self._summary_cache.keys() - set(files):
+                del self._summary_cache[stale]
         cap = max(1, min(limit, MAX_CHECKPOINTS))
-        files = sorted(self.root.glob("cp_*.json"), key=lambda p: p.name, reverse=True)
         out: list[dict[str, Any]] = []
         for p in files:
             if len(out) >= cap:
                 break
             try:
-                rec = json.loads(p.read_text(encoding="utf-8"))
-                rec_files = rec.get("files", [])
-                if project or allowed_root is not None:
-                    rec_proj = str(rec.get("project") or "").strip()
-                    if allowed_root is not None:
-                        if not rec_files or not all(
-                            self._path_within_root(str(f.get("path") or ""), allowed_root)
-                            for f in rec_files
-                        ):
-                            continue
-                    elif project and rec_proj != project:
+                summary = self._checkpoint_summary(p)
+                if allowed_root is not None:
+                    # Resolve current filesystem paths even when the metadata is cached.
+                    rec_files = summary["files"]
+                    if not rec_files or not all(
+                        self._path_within_root(str(f.get("path") or ""), allowed_root) for f in rec_files
+                    ):
                         continue
-                out.append({
-                    "id": rec["id"],
-                    "createdAt": rec.get("createdAt", ""),
-                    "action": rec.get("action", "edit"),
-                    "project": rec.get("project", ""),
-                    **({"chatId": rec["chatId"]} if rec.get("chatId") else {}),
-                    **({"chatTitle": rec["chatTitle"]} if rec.get("chatTitle") else {}),
-                    **({"turnId": rec["turnId"]} if rec.get("turnId") else {}),
-                    **({"turnPrompt": rec["turnPrompt"]} if rec.get("turnPrompt") else {}),
-                    "fileCount": len(rec_files),
-                    "files": [
-                        {
-                            "path": f["path"],
-                            "existed": bool(f.get("existed", True)),
-                            "size": int(f.get("size", 0)),
-                        }
-                        for f in rec_files
-                    ],
-                })
+                elif project and str(summary["project"] or "").strip() != project:
+                    continue
+                out.append(deepcopy(summary))
             except Exception:
                 continue
         return out
@@ -310,6 +331,7 @@ class CheckpointStore:
                     if target.is_file():
                         target.unlink()
                         removed += 1
+                    self._discard_summary(target)
                 except OSError:
                     continue
         return removed
@@ -369,6 +391,7 @@ class CheckpointStore:
                 tmp = self.root / f".{cp_id}.after.tmp"
                 tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
                 os.replace(tmp, path)
+                self._discard_summary(path)
 
     def restore_checkpoint(
         self,

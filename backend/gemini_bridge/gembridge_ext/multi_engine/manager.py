@@ -626,18 +626,22 @@ class MultiEngineManager:
         cancel_ev = asyncio.Event()
         done_ev = asyncio.Event()
 
-        full_prompt = build_hygiene_prefix(
-            readonly=readonly,
-            has_verify_cmd=bool(norm_verify_cmds and not readonly),
-            target_files=target_files,
-            anchors=anchors,
-            verify_cmds=norm_verify_cmds if not readonly else None,
-            engine=eng,
-            is_followup=bool(effective_conv_id),
-            project_root=project_root,
-        ) + str(prompt or "").strip()
-        if readonly and anchors and len(full_prompt) < PROMPT_MAX_CHARS:
-            full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root)
+        def _build_prompt() -> str:
+            full_prompt = build_hygiene_prefix(
+                readonly=readonly,
+                has_verify_cmd=bool(norm_verify_cmds and not readonly),
+                target_files=target_files,
+                anchors=anchors,
+                verify_cmds=norm_verify_cmds if not readonly else None,
+                engine=eng,
+                is_followup=bool(effective_conv_id),
+                project_root=project_root,
+            ) + str(prompt or "").strip()
+            if readonly and anchors and len(full_prompt) < PROMPT_MAX_CHARS:
+                full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root)
+            return full_prompt
+
+        full_prompt = await asyncio.to_thread(_build_prompt)
         if len(full_prompt) > PROMPT_MAX_CHARS:
             raise ValueError(
                 f"Prompt 长度（{len(full_prompt)} 字符）超过上限 {PROMPT_MAX_CHARS} 字符，已本地拦截；请精简描述并改传 anchors 文件行号。"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -646,6 +647,7 @@ NATIVE_OPS = {
     "timeline.restore",
     "ops.groups",
     "ops.detail",
+    "hud.batch",
     "hud.org.rename",
     "hud.org.archive",
     "hud.org.delete",
@@ -954,8 +956,73 @@ def _status_with_presets(hub: McpHub, directory: Path | None = None) -> dict[str
     return snap
 
 
+@lru_cache(maxsize=8)
+def _hud_checkpoint_store(root: Path) -> CheckpointStore:
+    return CheckpointStore(root)
+
+
+def _hud_read(read, *args, **kwargs):
+    try:
+        return read(*args, **kwargs)
+    except Exception:
+        return None
+
+
+def _hud_cards(page: dict[str, Any], org: dict[str, Any], limit: int) -> dict[str, Any]:
+    filtered, archived_count = apply_hud_org(page.get("items") or [], org, archived_only=False)
+    items = filtered[:limit]
+    return {
+        **page,
+        "items": items,
+        "count": len(items),
+        "activeCount": sum(1 for item in items if item.get("isActive")),
+        "archivedCount": archived_count,
+    }
+
+
+def _ops_activity(directory: Path, store) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    activity = _hud_read(lambda: store.activity(None, limit=180).get("items")) if store is not None else None
+    usage = (_hud_read(store.list_engine_usage, limit=240) or []) if store is not None else []
+    live_jobs = _hud_read(lambda: get_multi_engine_manager(directory).list_jobs(limit=60)) or []
+    return activity or [], [*live_jobs, *usage]
+
+
+def _hud_batch(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
+    from ..control_store import Store
+    from ..native_host import dashboard, health
+
+    instance, service = _hud_read(health, directory) or (None, {})
+    ctrl_path = directory / "control.sqlite3"
+    store = _hud_read(Store, ctrl_path, note_instance=instance or "") if _hud_read(ctrl_path.is_file) else None
+    status = _hud_read(dashboard, directory, store if instance else None, instance, service)
+    approvals = _hud_read(store.approvals) if instance and store is not None else None
+
+    org = _hud_read(load_hud_org, directory)
+    checkpoints = _hud_read(lambda: _hud_checkpoint_store((directory / "checkpoints").resolve()).list_checkpoints(limit=100))
+    limit = _hud_read(lambda: int(request.get("limit") or 40))
+    ops = timeline = None
+    if org is not None and checkpoints is not None and limit is not None:
+        def read_ops() -> dict[str, Any]:
+            activity, usage = _ops_activity(directory, store)
+            grouped = build_ops_groups(
+                (status or {}).get("activeCalls") or [], activity, checkpoints=checkpoints,
+                engine_usage=usage, limit=max(limit, 80), lang=str(request.get("lang") or "zh-CN"),
+            )
+            return _hud_cards(grouped, org, limit)
+
+        def read_timeline() -> dict[str, Any]:
+            page = build_unified_timeline(directory, None, limit=max(limit, 80), checkpoints=checkpoints)
+            return _hud_cards(page, org, limit)
+
+        ops = _hud_read(read_ops)
+        timeline = _hud_read(read_timeline)
+    return {"dashboard": status, "approvals": approvals, "ops": ops, "timeline": timeline}
+
+
 def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[str, Any]:
     """Handle local control-plane operations for MCP Hub and Checkpoints."""
+    if op == "hud.batch":
+        return _hud_batch(directory, request)
     if op == "plugins.toggles.get":
         disabled = sorted(get_disabled_builtin_plugins(directory))
         return {"disabled": disabled, "disabled_builtin_plugins": disabled}
@@ -1029,15 +1096,9 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         return TaskProgressStore(directory).clear(completed_only=completed_only)
     if op == "timeline.get":
         limit = int(request.get("limit") or 40)
-        raw_tl = build_unified_timeline(directory, CheckpointStore(directory / "checkpoints"), limit=max(limit, 80))
-        org = load_hud_org(directory)
-        filtered, arch_count = apply_hud_org(raw_tl.get("items") or [], org, archived_only=False)
-        items = filtered[:limit]
-        raw_tl["items"] = items
-        raw_tl["count"] = len(items)
-        raw_tl["activeCount"] = sum(1 for c in items if c.get("isActive"))
-        raw_tl["archivedCount"] = arch_count
-        return raw_tl
+        cp_store = _hud_checkpoint_store((directory / "checkpoints").resolve())
+        raw_tl = build_unified_timeline(directory, cp_store, limit=max(limit, 80))
+        return _hud_cards(raw_tl, load_hud_org(directory), limit)
     if op == "timeline.diff":
         cp_ids = [str(x).strip() for x in (request.get("checkpointIds") or []) if str(x).strip()]
         return CheckpointStore(directory / "checkpoints").diff_checkpoints_batch(cp_ids)
@@ -1144,8 +1205,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         from ..native_host import health
 
         active_calls: list[dict[str, Any]] = []
-        recent_activity: list[dict[str, Any]] = []
-        engine_usage: list[dict[str, Any]] = []
+        store = None
         ctrl_path = directory / "control.sqlite3"
         if ctrl_path.is_file():
             instance, _service = health(directory)
@@ -1155,35 +1215,15 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
                     active_calls = store.dashboard(instance).get("activeCalls") or []
                 except Exception:
                     active_calls = []
-            try:
-                recent_activity = store.activity(None, limit=180).get("items") or []
-            except Exception:
-                recent_activity = []
-            try:
-                engine_usage = store.list_engine_usage(limit=240)
-            except Exception:
-                engine_usage = []
-        try:
-            live_jobs = get_multi_engine_manager(directory).list_jobs(limit=60)
-            if live_jobs:
-                engine_usage = [*live_jobs, *engine_usage]
-        except Exception:
-            pass
-        cp_store = CheckpointStore(directory / "checkpoints")
+        recent_activity, engine_usage = _ops_activity(directory, store)
+        cp_store = _hud_checkpoint_store((directory / "checkpoints").resolve())
         cps = cp_store.list_checkpoints(limit=100)
         lang = str(request.get("lang") or "zh-CN")
         org = load_hud_org(directory)
         if op == "ops.groups":
             limit = int(request.get("limit") or 40)
             grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=max(limit, 80), lang=lang)
-            filtered, arch_count = apply_hud_org(grouped.get("items") or [], org, archived_only=False)
-            capped = filtered[:limit]
-            return {
-                "items": capped,
-                "count": len(capped),
-                "activeCount": sum(1 for g in capped if g.get("isActive")),
-                "archivedCount": arch_count,
-            }
+            return _hud_cards(grouped, org, limit)
         if op == "hud.archive.list":
             grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)
             arch_ops, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)

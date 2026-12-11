@@ -344,11 +344,18 @@ def _format_synthetic_title(files: list[str], action: str) -> str:
     return f"修改 {names[0]} 等 {len(names)} 个文件"
 
 
-def build_unified_timeline(directory: Path, cp_store: Any, *, limit: int = 40) -> dict[str, Any]:
+def build_unified_timeline(
+    directory: Path,
+    cp_store: Any,
+    *,
+    limit: int = 40,
+    checkpoints: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Merge persistent tasks and pre-edit checkpoints into task-grouped timeline cards."""
     task_state = TaskProgressStore(directory).get_state()
     raw_tasks = [dict(tk) for tk in (task_state.get("tasks") or [])]
-    checkpoints = cp_store.list_checkpoints(limit=100) if cp_store is not None else []
+    if checkpoints is None:
+        checkpoints = cp_store.list_checkpoints(limit=100) if cp_store is not None else []
 
     # Prepare task windows
     task_cards: list[dict[str, Any]] = []

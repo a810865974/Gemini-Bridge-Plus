@@ -10,16 +10,16 @@
 | 路径 | 来源 / 说明 |
 | :--- | :--- |
 | `backend/gemini_bridge/gembridge_ext/mcp_discovery.py` | **100% 原样拷贝**自 `GemBridge/gateway/mcp_discovery.py`，更新时直接覆盖 |
-| `backend/gemini_bridge/gembridge_ext/mcp_hub.py` | **100% 原样拷贝**自 `GemBridge/gateway/mcp_hub.py`，更新时直接覆盖 |
+| `backend/gemini_bridge/gembridge_ext/mcp_hub.py` | 源自 `GemBridge/gateway/mcp_hub.py`，包含本地运行时补丁。同步时通过 diff/patch 合并上游改动，保留本地补丁 |
 | `backend/gemini_bridge/gembridge_ext/config.py` | 4 函数极薄兼容层（`resolve_home`、`is_link_or_junction`、`tighten_file_acl`、`redact_secrets`） |
 | `backend/gemini_bridge/gembridge_ext/compact.py` | 框架感知测试/构建日志压缩器（移植自 `GemBridge/gateway/verify_and_compact.py`） |
 | `backend/gemini_bridge/gembridge_ext/checkpoints.py` | 改前自动文件快照与原子回滚存储（`<state_dir>/checkpoints/`） |
 | `backend/gemini_bridge/gembridge_ext/hub_bridge.py` | 将 `McpHub` 与 `CheckpointStore` 接到 `Gemini-Bridge` 的 `PluginContext` 与 `native_host` |
 | `desktop_ui_v2/` | 独立宽屏桌面控制台皮肤（`GemBridge` 三主题风格 + `Gemini-Bridge` `pywebview` API）；不修改原版 `extension/src/` |
 
-## 2. `Gemini-Bridge` 核心挂载点清单（共 6 处极薄 Hook）
+## 2. `Gemini-Bridge` 核心挂载点与本地修复
 
-同步 `Gemini-Bridge` 新版时，只需保留以下 6 处微小改动：
+同步 `Gemini-Bridge` 新版时需保留以下改动。
 
 1. `backend/gemini_bridge/service.py`：在 `register_commands(extensions)` 后调用 `gembridge_ext.hub_bridge.register_extensions(extensions, state)`。
 2. `backend/gemini_bridge/native_host.py`：在 `dispatch()` 分发前拦截 `gembridge_ext.hub_bridge.NATIVE_OPS`（`hub.*`、`checkpoints.*`）交由 `handle_native_op` 处理。
@@ -27,6 +27,7 @@
 4. `backend/gemini_bridge/project_edit.py`：在 `patch_at`、`_patch_batch`、`_write_batch` 实际写盘前调用 `gembridge_ext.checkpoints.record_before_edit(...)`。
 5. `backend/gemini_bridge/desktop_ui.py`：`resolve_ui_dir()` 优先加载 `desktop_ui_v2`（设 `GEMINI_BRIDGE_UI_LEGACY=1` 可秒切回原版），宽屏默认窗口尺寸 `1080x740`。
 6. `scripts/install.ps1`：`-Desktop` 安装时同步复制 `desktop_ui_v2` 到包目录。
+7. `backend/gemini_bridge/permission_engine.py` 中的 `_strip_schema_titles` 保留 `properties` 下的参数名，包括 `ctl_todo` 和 `ctl_report` 的 `title`，同时移除各参数 schema 中用于展示的 `title` 元数据。
 
 ## 3. 切换与启动方式
 

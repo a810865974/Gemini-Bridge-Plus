@@ -248,8 +248,7 @@
     expandedDirs: new Set(),
     filter: "",
     timeline: [],
-    expandedCardIds: new Set(),
-    collapsedActiveIds: new Set(),
+    timelineCardExpansion: new Map(),
     dockEnabled: true,
     followMinimize: true,
     wideMode: false,
@@ -259,16 +258,11 @@
     opsGroups: [],
     opsArchivedCount: 0,
     tlArchivedCount: 0,
-    expandedOpsIds: new Set(),
-    collapsedActiveOpsIds: new Set(),
-    expandedChatKeys: new Set(),
-    collapsedChatKeys: new Set(),
-    expandedTlChatKeys: new Set(),
-    collapsedTlChatKeys: new Set(),
+    opsCardExpansion: new Map(),
+    opsChatExpansion: new Map(),
+    timelineChatExpansion: new Map(),
     lastLatestActivityKey: "",
   };
-
-  const OPS_IDLE_GAP_MS = 10 * 60 * 1000; // 10 min chain-idle gap between adjacent steps
 
   const ACTION_ZH = {
     file_access_scope: "查看项目范围",
@@ -324,97 +318,25 @@
     return ACTION_ZH[key] ? `${ACTION_ZH[key]}` : (key || "本地操作");
   }
 
-  function parseTsMs(iso) {
-    const t = Date.parse(iso || "");
-    return Number.isFinite(t) ? t : 0;
-  }
+  const hudListSignatures = new WeakMap();
 
-  function deriveOpsTitle(steps) {
-    const actions = steps.map((s) => String(s.action || ""));
-    const uniqLabels = [];
-    for (const a of actions) {
-      const lbl = formatActionLabel(a);
-      if (lbl && !uniqLabels.includes(lbl)) uniqLabels.push(lbl);
+  function replaceHudList(list, html, signature) {
+    const focused = document.activeElement;
+    const action = focused && list.contains(focused) && focused !== list
+      ? Array.from(focused.attributes).find((attr) => attr.name.startsWith("data-"))
+      : null;
+    const scrollTop = list.scrollTop;
+    const scrollLeft = list.scrollLeft;
+    list.innerHTML = html;
+    hudListSignatures.set(list, signature);
+    if (action) {
+      const replacement = Array.from(list.querySelectorAll(`[${action.name}]`))
+        .find((el) => el.getAttribute(action.name) === action.value);
+      if (!replacement) list.tabIndex = -1;
+      (replacement || list).focus({ preventScroll: true });
     }
-    if (!uniqLabels.length) return state.lang === "en" ? "Local Task" : "本地操作任务";
-    if (uniqLabels.length === 1) return uniqLabels[0];
-    return `${uniqLabels[0]} · ${uniqLabels[1]}${uniqLabels.length > 2 ? (state.lang === "en" ? ` +${uniqLabels.length - 2}` : ` 等 ${uniqLabels.length} 项`) : ""}`;
-  }
-
-  function buildOpsGroups(activeCalls, recentActivity) {
-    // Normalize active calls + completed activity into unified chronological groups
-    // Chain-idle rule: adjacent steps within 10 min on same project+connection stay in the same card regardless of total duration.
-    const completed = (recentActivity || []).map((a) => ({
-      id: String(a.id || ""),
-      action: String(a.action || a.type || ""),
-      projectId: String(a.projectId || ""),
-      connectionId: String(a.connectionId || ""),
-      source: String(a.source || ""),
-      status: String(a.status || a.decision || "ok"),
-      createdAt: String(a.createdAt || ""),
-      ts: parseTsMs(a.createdAt),
-      summary: String(a.summary || ""),
-      log: String(a.log || ""),
-      running: false,
-      stoppable: false,
-    }));
-    const running = (activeCalls || []).map((c) => ({
-      id: `live_${c.id}`,
-      callId: String(c.id || ""),
-      action: String(c.action || ""),
-      projectId: String(c.projectId || ""),
-      connectionId: String(c.connectionId || ""),
-      source: String(c.source || ""),
-      status: "running",
-      createdAt: String(c.startedAt || new Date().toISOString()),
-      ts: parseTsMs(c.startedAt) || Date.now(),
-      summary: String(c.summary || ""),
-      log: "",
-      running: true,
-      stoppable: Boolean(c.stoppable),
-    }));
-
-    // Merge newest-first
-    const all = [...running, ...completed].sort((a, b) => b.ts - a.ts);
-    const groups = [];
-    for (const item of all) {
-      const prev = groups.length ? groups[groups.length - 1] : null;
-      const sameScope =
-        prev &&
-        (!prev.projectId || !item.projectId || prev.projectId === item.projectId) &&
-        (!prev.connectionId || !item.connectionId || prev.connectionId === item.connectionId);
-      const withinChainGap =
-        prev &&
-        (prev.isActive || Math.abs(prev.oldestTs - item.ts) <= OPS_IDLE_GAP_MS);
-      if (sameScope && withinChainGap) {
-        prev.steps.push(item);
-        if (item.projectId && !prev.projectId) prev.projectId = item.projectId;
-        prev.oldestTs = Math.min(prev.oldestTs, item.ts);
-        prev.newestTs = Math.max(prev.newestTs, item.ts);
-        if (item.running) prev.isActive = true;
-      } else {
-        groups.push({
-          id: `ops_${item.id || item.ts}`,
-          projectId: item.projectId,
-          connectionId: item.connectionId,
-          isActive: item.running,
-          oldestTs: item.ts,
-          newestTs: item.ts,
-          updatedAt: item.createdAt,
-          steps: [item],
-        });
-      }
-    }
-
-    for (const g of groups) {
-      // Order steps chronologically (oldest -> newest) inside each card
-      g.steps.sort((a, b) => a.ts - b.ts);
-      g.updatedAt = g.steps[g.steps.length - 1]?.createdAt || g.updatedAt;
-      g.title = deriveOpsTitle(g.steps);
-      g.hasError = g.steps.some((s) => /err|fail|deny|denied|cancel/i.test(s.status));
-      g.stoppableCall = g.steps.find((s) => s.running && s.stoppable) || null;
-    }
-    return groups;
+    list.scrollTop = scrollTop;
+    list.scrollLeft = scrollLeft;
   }
 
   function renderOpsGroups() {
@@ -423,19 +345,24 @@
       ? allGroups.filter((g) => !g.projectId || g.projectId === state.selectedProjectId)
       : allGroups;
 
+    const list = document.getElementById("hud-ops-list");
+    if (!list) return;
+    const signature = JSON.stringify([
+      state.lang, state.opsArchivedCount, groups, [...state.opsChatExpansion], [...state.opsCardExpansion],
+    ]);
+    if (hudListSignatures.get(list) === signature) return;
+
     const badge = document.getElementById("hud-ops-count");
     if (badge) {
       badge.textContent = String(groups.length);
       badge.classList.toggle("hidden", groups.length === 0);
     }
 
-    const list = document.getElementById("hud-ops-list");
-    if (!list) return;
     if (!groups.length) {
       const archBtn = state.opsArchivedCount > 0
         ? `<div style="margin-top:8px;"><button type="button" class="btn btn-secondary btn-xs" data-open-archive="1">${esc(t("hud.viewArchivedBtn", { count: state.opsArchivedCount }))}</button></div>`
         : "";
-      list.innerHTML = `<div class="empty-state">${esc(t("hud.noOps"))}${archBtn}</div>`;
+      replaceHudList(list, `<div class="empty-state">${esc(t("hud.noOps"))}${archBtn}</div>`, signature);
       return;
     }
 
@@ -550,9 +477,7 @@
     const renderTurnCard = (g, isLatestTurn = false) => {
       const active = Boolean(g.isActive);
       const defaultOpen = active || Boolean(isLatestTurn);
-      const expanded = defaultOpen
-        ? !state.collapsedActiveOpsIds.has(g.id)
-        : state.expandedOpsIds.has(g.id);
+      const expanded = state.opsCardExpansion.get(g.id) ?? defaultOpen;
       const statusPill = active
         ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
         : g.hasError
@@ -634,12 +559,10 @@
       </div>`;
     };
 
-    list.innerHTML = buckets
+    const html = buckets
       .map((b, idx) => {
         const defaultOpen = idx === 0 || b.hasActive;
-        const chatExpanded = defaultOpen
-          ? !state.collapsedChatKeys.has(b.key)
-          : state.expandedChatKeys.has(b.key);
+        const chatExpanded = state.opsChatExpansion.get(b.key) ?? defaultOpen;
         const displayTitle = b.chatTitle || t("hud.otherChatGroup");
         const fullTitle = b.chatTitleFull || displayTitle;
         const metaText = `${t("hud.turnsBadge", { count: b.turns.length })} · ${formatLocalTime(b.updatedAt)}`;
@@ -656,6 +579,7 @@
       </div>`;
       })
       .join("");
+    replaceHudList(list, html, signature);
   }
 
   async function openOpsDetail(groupId) {
@@ -698,6 +622,7 @@
     renderWidthToggle();
     updateSelectionStats();
     renderApprovals(state.lastApprovals);
+    renderOpsGroups();
     renderTimeline();
     renderTree();
     syncDockStatus();
@@ -1048,19 +973,24 @@
     const items = state.selectedProjectId
       ? allItems.filter((c) => !c.project || c.project === state.selectedProjectId)
       : allItems;
+    const list = document.getElementById("hud-tl-list");
+    if (!list) return;
+    const signature = JSON.stringify([
+      state.lang, state.tlArchivedCount, items, [...state.timelineChatExpansion], [...state.timelineCardExpansion],
+    ]);
+    if (hudListSignatures.get(list) === signature) return;
+
     const badge = document.getElementById("hud-tl-count");
     if (badge) {
       badge.textContent = String(items.length);
       badge.classList.toggle("hidden", items.length === 0);
     }
 
-    const list = document.getElementById("hud-tl-list");
-    if (!list) return;
     if (!items.length) {
       const archBtn = state.tlArchivedCount > 0
         ? `<div style="margin-top:8px;"><button type="button" class="btn btn-secondary btn-xs" data-open-archive="1">${esc(t("hud.viewArchivedBtn", { count: state.tlArchivedCount }))}</button></div>`
         : "";
-      list.innerHTML = `<div class="empty-state">${esc(t("hud.noTimeline"))}${archBtn}</div>`;
+      replaceHudList(list, `<div class="empty-state">${esc(t("hud.noTimeline"))}${archBtn}</div>`, signature);
       return;
     }
 
@@ -1116,9 +1046,7 @@
         : "";
 
       const defaultOpen = active || Boolean(isLatestCard);
-      const expanded = defaultOpen
-        ? !state.collapsedActiveIds.has(card.id)
-        : state.expandedCardIds.has(card.id);
+      const expanded = state.timelineCardExpansion.get(card.id) ?? defaultOpen;
 
       let expandedBody = "";
       if (expanded) {
@@ -1172,12 +1100,10 @@
       </div>`;
     };
 
-    list.innerHTML = buckets
+    const html = buckets
       .map((b, idx) => {
         const defaultOpen = idx === 0 || b.hasActive;
-        const chatExpanded = defaultOpen
-          ? !state.collapsedTlChatKeys.has(b.key)
-          : state.expandedTlChatKeys.has(b.key);
+        const chatExpanded = state.timelineChatExpansion.get(b.key) ?? defaultOpen;
         const displayTitle = b.chatTitle || t("hud.otherChatGroup");
         const fullTitle = b.chatTitleFull || displayTitle;
         const filesCount = b.fileSet.size;
@@ -1196,6 +1122,7 @@
       </div>`;
       })
       .join("");
+    replaceHudList(list, html, signature);
   }
 
   async function loadTimeline() {
@@ -1751,14 +1678,7 @@
       const tlChatToggle = e.target.closest("[data-tl-chat-toggle]");
       if (tlChatToggle) {
         const key = tlChatToggle.dataset.tlChatToggle;
-        const defaultOpen = tlChatToggle.dataset.chatDefaultOpen === "1";
-        if (defaultOpen) {
-          if (state.collapsedTlChatKeys.has(key)) state.collapsedTlChatKeys.delete(key);
-          else state.collapsedTlChatKeys.add(key);
-        } else {
-          if (state.expandedTlChatKeys.has(key)) state.expandedTlChatKeys.delete(key);
-          else state.expandedTlChatKeys.add(key);
-        }
+        state.timelineChatExpansion.set(key, !tlChatToggle.parentElement.classList.contains("is-expanded"));
         renderTimeline();
         return;
       }
@@ -1766,14 +1686,7 @@
       const chatToggle = e.target.closest("[data-chat-toggle]");
       if (chatToggle) {
         const key = chatToggle.dataset.chatToggle;
-        const defaultOpen = chatToggle.dataset.chatDefaultOpen === "1";
-        if (defaultOpen) {
-          if (state.collapsedChatKeys.has(key)) state.collapsedChatKeys.delete(key);
-          else state.collapsedChatKeys.add(key);
-        } else {
-          if (state.expandedChatKeys.has(key)) state.expandedChatKeys.delete(key);
-          else state.expandedChatKeys.add(key);
-        }
+        state.opsChatExpansion.set(key, !chatToggle.parentElement.classList.contains("is-expanded"));
         renderOpsGroups();
         return;
       }
@@ -1788,14 +1701,7 @@
       const opsCardEl = e.target.closest("[data-ops-toggle]");
       if (opsCardEl && !e.target.closest("button")) {
         const gid = opsCardEl.dataset.opsToggle;
-        const defaultOpen = opsCardEl.dataset.opsDefaultOpen === "1";
-        if (defaultOpen) {
-          if (state.collapsedActiveOpsIds.has(gid)) state.collapsedActiveOpsIds.delete(gid);
-          else state.collapsedActiveOpsIds.add(gid);
-        } else {
-          if (state.expandedOpsIds.has(gid)) state.expandedOpsIds.delete(gid);
-          else state.expandedOpsIds.add(gid);
-        }
+        state.opsCardExpansion.set(gid, !opsCardEl.classList.contains("is-expanded"));
         renderOpsGroups();
         return;
       }
@@ -1863,14 +1769,7 @@
       const cardEl = e.target.closest("[data-tl-toggle]");
       if (cardEl && !e.target.closest("button")) {
         const cid = cardEl.dataset.tlToggle;
-        const defaultOpen = cardEl.dataset.tlDefaultOpen === "1";
-        if (defaultOpen) {
-          if (state.collapsedActiveIds.has(cid)) state.collapsedActiveIds.delete(cid);
-          else state.collapsedActiveIds.add(cid);
-        } else {
-          if (state.expandedCardIds.has(cid)) state.expandedCardIds.delete(cid);
-          else state.expandedCardIds.add(cid);
-        }
+        state.timelineCardExpansion.set(cid, !cardEl.classList.contains("is-expanded"));
         renderTimeline();
       }
     });
@@ -2047,31 +1946,35 @@
     if (_pollInFlight) return;
     _pollInFlight = true;
     try {
-      const [res, appRes, tlRes, opsRes] = await Promise.all([
-        dispatch("dashboard.get"),
-        dispatch("approvals.list"),
-        dispatch("timeline.get", { limit: 40 }),
-        dispatch("ops.groups", { limit: 40, lang: state.lang }),
-      ]);
-      if (res.ok && res.data) {
-        state.activeCalls = res.data.activeCalls || [];
+      const options = { limit: 40, lang: state.lang };
+      const batch = await dispatch("hud.batch", options);
+      let sections = batch?.ok ? batch.data : null;
+      if (!sections) {
+        const replies = await Promise.all([
+          dispatch("dashboard.get"),
+          dispatch("approvals.list"),
+          dispatch("ops.groups", options),
+          dispatch("timeline.get", { limit: options.limit }),
+        ]);
+        const [dashboard, approvals, ops, timeline] = replies.map((res) => res?.ok ? res.data : null);
+        sections = { dashboard, approvals, ops, timeline };
       }
-      if (opsRes.ok && opsRes.data) {
-        state.opsGroups = opsRes.data.items || [];
-        state.opsArchivedCount = Number(opsRes.data.archivedCount || 0);
+      const { dashboard, approvals, ops, timeline } = sections;
+      if (dashboard) state.activeCalls = dashboard.activeCalls || [];
+      if (ops) {
+        state.opsGroups = ops.items || [];
+        state.opsArchivedCount = Number(ops.archivedCount || 0);
       }
+      if (timeline) {
+        state.timeline = timeline.items || [];
+        state.tlArchivedCount = Number(timeline.archivedCount || 0);
+      }
+
       maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
       renderOpsGroups();
-      if (appRes.ok && appRes.data) {
-        renderApprovals(appRes.data.items || []);
-      } else if (res.ok && res.data) {
-        renderApprovals(res.data.approvals || []);
-      }
-      if (tlRes.ok && tlRes.data) {
-        state.timeline = tlRes.data.items || [];
-        state.tlArchivedCount = Number(tlRes.data.archivedCount || 0);
-        renderTimeline();
-      }
+      renderTimeline();
+      if (approvals) renderApprovals(approvals.items || []);
+      else if (dashboard) renderApprovals(dashboard.approvals || []);
     } finally {
       _pollInFlight = false;
     }
@@ -2121,7 +2024,6 @@
       if (e.key === "gb_plus_theme") applyThemeFromStorage();
     });
     await loadProjects();
-    await loadTimeline();
     await loadTree();
     await pollLoop();
     document.addEventListener("visibilitychange", () => {

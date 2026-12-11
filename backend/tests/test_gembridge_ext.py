@@ -64,6 +64,115 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(restored["ok"])
             self.assertEqual(target.read_text(encoding="utf-8"), "x = 1\n")
 
+    def test_checkpoint_summary_cache_refreshes_and_rechecks_scope(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            project = root / "project"
+            project.mkdir()
+            target = project / "sample.py"
+            outside = root / "outside.py"
+            for path in (target, outside):
+                path.write_text("x = 1\n", encoding="utf-8")
+
+            store = CheckpointStore(root / "checkpoints")
+            scoped_id = store.capture([target], project="demo", turn_id="turn_in")
+            outside_id = store.capture([outside], project="other", turn_id="turn_out")
+            scoped_json = store.root / f"{scoped_id}.json"
+            outside_json = store.root / f"{outside_id}.json"
+            expected = store.list_checkpoints()
+            self.assertEqual([item["id"] for item in expected], sorted([scoped_id, outside_id], reverse=True))
+            self.assertEqual(set(store._summary_cache), {scoped_json, outside_json})
+            self.assertNotIn("content_b64", repr(store._summary_cache))
+
+            with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
+                self.assertEqual(store.list_checkpoints(limit=1), expected[:1])
+                self.assertEqual([item["id"] for item in store.list_checkpoints(project="demo")], [scoped_id])
+                scoped = store.list_checkpoints(project="other", allowed_root=project)
+                self.assertEqual([item["id"] for item in scoped], [scoped_id])
+                scoped[0]["files"][0]["path"] = str(outside)
+                self.assertEqual(store.list_checkpoints(), expected)
+                with patch.object(CheckpointStore, "_is_reparse_or_symlink", side_effect=lambda path: path == target):
+                    self.assertEqual(store.list_checkpoints(allowed_root=project), [])
+                read.assert_not_called()
+
+            target.write_text("x = 2\n", encoding="utf-8")
+            CheckpointStore(store.root).record_after_edit(scoped_id)
+            with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as read:
+                self.assertEqual(store.list_checkpoints(), expected)
+                read.assert_called_once_with(scoped_json, encoding="utf-8")
+                read.reset_mock()
+                outside_json.unlink()
+                self.assertEqual([item["id"] for item in store.list_checkpoints()], [scoped_id])
+                self.assertNotIn(outside_json, store._summary_cache)
+                read.assert_not_called()
+
+            self.assertEqual(store.delete_checkpoints([scoped_id]), 1)
+            self.assertFalse(store._summary_cache)
+
+    def test_hud_batch_matches_legacy_ops_and_isolates_section_failures(self):
+        from unittest.mock import patch
+
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import hub_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            instance = "instance"
+            store = Store(state / "control.sqlite3")
+            with store.tx() as db:
+                db.execute("INSERT INTO catalogs VALUES (?, ?)", (instance, '{"projects": {}}'))
+                call_id = store.start_tool_call(
+                    db, instance, "demo", "apply_patch", chat_path="/app/chat_demo", turn_id="turn_demo",
+                )
+            target = state / "sample.py"
+            target.write_text("x = 1\n", encoding="utf-8")
+            cp_id = CheckpointStore(state / "checkpoints").capture(
+                [target], project="demo", chat_id="chat_demo", turn_id="turn_demo",
+            )
+            options = {"limit": 10, "lang": "en"}
+
+            with (
+                patch.object(native_host, "health", return_value=(instance, {"origin": instance})) as health,
+                patch.object(hub_bridge, "get_multi_engine_manager") as manager,
+            ):
+                manager.return_value.list_jobs.return_value = []
+                expected = {}
+                for key, op, payload in (
+                    ("dashboard", "dashboard.get", {}),
+                    ("approvals", "approvals.list", {}),
+                    ("ops", "ops.groups", options),
+                    ("timeline", "timeline.get", options),
+                ):
+                    reply = native_host.dispatch({"v": 1, "op": op, **payload}, directory=state)
+                    self.assertTrue(reply["ok"], reply)
+                    expected[key] = reply["data"]
+                health.reset_mock()
+
+                with (
+                    patch("gemini_bridge.control_store.Store", wraps=Store) as create_store,
+                    patch.object(Store, "dashboard", autospec=True, side_effect=Store.dashboard) as dashboard,
+                    patch.object(hub_bridge, "load_hud_org", wraps=hub_bridge.load_hud_org) as org,
+                    patch.object(CheckpointStore, "list_checkpoints", autospec=True,
+                                 side_effect=CheckpointStore.list_checkpoints) as list_checkpoints,
+                ):
+                    batch = handle_native_op("hud.batch", options, state)
+                    self.assertEqual(batch, expected)
+                    health.assert_called_once_with(state)
+                    create_store.assert_called_once()
+                    dashboard.assert_called_once()
+                    org.assert_called_once_with(state)
+                    list_checkpoints.assert_called_once()
+                self.assertEqual(batch["dashboard"]["activeCalls"][0]["id"], call_id)
+                self.assertEqual(batch["ops"]["activeCount"], 1)
+                self.assertEqual(batch["timeline"]["items"][0]["checkpointIds"], [cp_id])
+
+                with patch.object(hub_bridge, "build_unified_timeline", side_effect=OSError("timeline unavailable")):
+                    reply = native_host.dispatch({"v": 1, "op": "hud.batch", **options}, directory=state)
+                    self.assertTrue(reply["ok"], reply)
+                    self.assertEqual(reply["data"], {**expected, "timeline": None})
+
     def test_native_host_hub_and_checkpoints_ops(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -1879,11 +1988,25 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertIn('literal "\\n"', str(ctx.exception))
 
         # 4. Lossless JSON Schema title stripping
-        raw_schema = {"type": "object", "title": "Args", "properties": {"x": {"type": "string", "title": "X", "minLength": 1}}}
+        raw_schema = {
+            "type": "object",
+            "title": "Args",
+            "properties": {
+                "title": {"type": "string", "title": "Display Title", "minLength": 1},
+                "properties": {
+                    "type": "object",
+                    "title": "Nested Properties",
+                    "properties": {"title": {"type": "string", "title": "Nested Title"}},
+                },
+            },
+        }
         slim = _strip_schema_titles(raw_schema)
         self.assertNotIn("title", slim)
-        self.assertNotIn("title", slim["properties"]["x"])
-        self.assertEqual(slim["properties"]["x"]["minLength"], 1)
+        self.assertEqual(slim["properties"]["title"], {"type": "string", "minLength": 1})
+        self.assertEqual(slim["properties"]["properties"], {
+            "type": "object",
+            "properties": {"title": {"type": "string"}},
+        })
 
         # 5. AUTO_COMPACT threshold & git diff/show exemption
         self.assertFalse(should_auto_compact("pytest", 5000))
@@ -1906,6 +2029,43 @@ class TestGemBridgeExt(unittest.TestCase):
             st.sync_links("inst1", {"cid_new": "Gemini Web"})
             t2 = st.chat_ticket("inst1", "cid_new", "/app/chat_abc")
             self.assertEqual(t2["sessionToken"], t1["sessionToken"])
+
+    def test_workspace_snapshot_porcelain_v2(self):
+        from unittest.mock import patch
+
+        from gemini_bridge.gembridge_ext.multi_engine import prompt_hygiene
+
+        oid = "a" * 40
+        dirty_status = (
+            f"# branch.oid {oid}\n"
+            "# branch.head topic\n"
+            f"1 .M N... 100644 100644 100644 {oid} {oid} modified file.py\n"
+            f"2 R. N... 100644 100644 100644 {oid} {oid} R100 new file.py\told file.py\n"
+            f"u UU N... 100644 100644 100644 100644 {oid} {oid} {oid} conflict.py\n"
+            "? untracked file.py\n"
+        )
+        cases = (
+            (
+                dirty_status,
+                "branch=topic; dirty=[ M modified file.py, R  old file.py -> new file.py, "
+                "UU conflict.py, ?? untracked file.py]",
+            ),
+            (f"# branch.oid {oid}\n# branch.head (detached)\n", "branch=HEAD; dirty=clean"),
+            ("# branch.oid (initial)\n# branch.head main\n", "branch=main; dirty=clean"),
+        )
+        with tempfile.TemporaryDirectory() as td, patch.object(prompt_hygiene.shutil, "which", return_value="git"):
+            for output, expected in cases:
+                with self.subTest(expected=expected), patch.object(prompt_hygiene.subprocess, "run") as run:
+                    run.return_value.returncode = 0
+                    run.return_value.stdout = output.encode("utf-8")
+                    self.assertEqual(
+                        prompt_hygiene._build_workspace_snapshot(Path(td)), f"- Workspace snapshot: {expected}"
+                    )
+                    run.assert_called_once()
+                    self.assertEqual(
+                        run.call_args.args[0], ["git", "--no-optional-locks", "status", "--porcelain=v2", "--branch"]
+                    )
+                    self.assertEqual(run.call_args.kwargs["timeout"], 3.0)
 
     def test_multi_engine_package_split_and_prompt_hygiene(self):
         from gemini_bridge import service

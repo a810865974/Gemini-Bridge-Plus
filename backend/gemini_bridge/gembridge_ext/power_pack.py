@@ -787,12 +787,6 @@ def _find_local_browser() -> str | None:
     return None
 
 
-def _pick_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
 class _MiniCdpClient:
     """Minimal pure-stdlib RFC 6455 WebSocket client for local Chrome DevTools Protocol."""
 

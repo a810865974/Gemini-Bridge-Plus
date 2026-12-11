@@ -466,14 +466,31 @@ def _build_workspace_snapshot(project_root: Path | None, *, max_chars: int = 800
         if os.name == "nt":
             kwargs["creationflags"] = CREATE_NO_WINDOW
         try:
-            br = subprocess.run([git_bin, "--no-optional-locks", "rev-parse", "--abbrev-ref", "HEAD"], **kwargs)
-            if br.returncode == 0:
-                branch = br.stdout.decode("utf-8", errors="replace").strip()
-                if branch:
-                    parts.append(f"branch={branch}")
-            st = subprocess.run([git_bin, "--no-optional-locks", "status", "--short"], **kwargs)
+            st = subprocess.run([git_bin, "--no-optional-locks", "status", "--porcelain=v2", "--branch"], **kwargs)
             if st.returncode == 0:
-                dirty = [ln.rstrip() for ln in st.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                dirty: list[str] = []
+                # Split only the fixed fields before the path, which can contain spaces.
+                path_fields = {"1": 8, "2": 9, "u": 10}
+                for line in st.stdout.decode("utf-8", errors="replace").splitlines():
+                    kind, _, record = line.partition(" ")
+                    if kind == "#" and record.startswith("branch.head "):
+                        branch = record.removeprefix("branch.head ")
+                        if branch:
+                            parts.append(f"branch={'HEAD' if branch == '(detached)' else branch}")
+                    elif kind == "?":
+                        dirty.append(f"?? {record}")
+                    elif kind in path_fields:
+                        path_index = path_fields[kind]
+                        fields = line.split(" ", path_index)
+                        if len(fields) <= path_index:
+                            continue
+                        path = fields[path_index]
+                        if kind == "2":
+                            path, separator, original = path.partition("\t")
+                            if separator:
+                                path = f"{original} -> {path}"
+                        status = fields[1].replace(".", " ")
+                        dirty.append(f"{status} {path}")
                 if dirty:
                     shown = ", ".join(dirty[:15])
                     more = f" (+{len(dirty) - 15})" if len(dirty) > 15 else ""
