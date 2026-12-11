@@ -2528,6 +2528,42 @@ class TestGemBridgeExt(unittest.TestCase):
             grouped = build_ops_groups([], many, limit=0)
             self.assertEqual(grouped["count"], 50)
 
+    def test_hud_bidirectional_border_resize_geometry(self):
+        from gemini_bridge.gembridge_ext.hud_support import compute_target_rect_for_hud_sizing
+
+        work = (0, 0, 1920, 1040)
+        t_insets = (7, 0, 7, 7)
+        h_insets = (7, 0, 7, 7)
+        t_vis = (0, 0, 1440, 1040)
+
+        # Dragging HUD left edge (WMSZ_LEFT=1) inward from 1440 -> 1300 shrinks Gemini width to 1300
+        t_outer, clamped = compute_target_rect_for_hud_sizing(
+            1, (1300 - 7, 0, 1920 + 7, 1040 + 7), h_insets, t_vis, t_insets, work
+        )
+        self.assertEqual(t_outer, (-7, 0, 1300 + 14, 1040 + 7))
+        self.assertIsNone(clamped)
+
+        # Dragging HUD left edge too far left (< 420px) clamps both target and HUD left edge
+        t_outer2, clamped2 = compute_target_rect_for_hud_sizing(
+            1, (200 - 7, 0, 1920 + 7, 1040 + 7), h_insets, t_vis, t_insets, work
+        )
+        self.assertEqual(t_outer2, (-7, 0, 420 + 14, 1040 + 7))
+        self.assertEqual(clamped2, (420 - 7, 0, 1920 + 7, 1040 + 7))
+
+        # Dragging HUD bottom edge (WMSZ_BOTTOM=6) syncs target bottom edge
+        t_outer3, clamped3 = compute_target_rect_for_hud_sizing(
+            6, (1440 - 7, 0, 1920 + 7, 800 + 7), h_insets, t_vis, t_insets, work
+        )
+        self.assertEqual(t_outer3, (-7, 0, 1440 + 14, 800 + 7))
+        self.assertIsNone(clamped3)
+
+        # Dragging HUD right edge only (WMSZ_RIGHT=2) does not touch target
+        t_outer4, clamped4 = compute_target_rect_for_hud_sizing(
+            2, (1440 - 7, 0, 1800 + 7, 1040 + 7), h_insets, t_vis, t_insets, work
+        )
+        self.assertIsNone(t_outer4)
+        self.assertIsNone(clamped4)
+
 
 if __name__ == "__main__":
     unittest.main()

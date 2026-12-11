@@ -511,6 +511,79 @@ HUD_SPLIT_RATIO_MAP: dict[str, float] = {
     "4:1": 4.0,
 }
 
+MIN_TARGET_WIDTH = 420
+MIN_TARGET_HEIGHT = 360
+
+
+def compute_target_rect_for_hud_sizing(
+    edge: int,
+    hud_outer: tuple[int, int, int, int],
+    hud_insets: tuple[int, int, int, int],
+    target_vis: tuple[int, int, int, int],
+    target_insets: tuple[int, int, int, int],
+    work_area: tuple[int, int, int, int],
+    *,
+    min_target_w: int = MIN_TARGET_WIDTH,
+    min_target_h: int = MIN_TARGET_HEIGHT,
+) -> tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None]:
+    """Compute synchronized target window outer rect (x, y, w, h) when user drags HUD borders.
+
+    Returns (target_outer_xywh, clamped_hud_outer_ltrb).
+    - Left/TopLeft/BottomLeft (edges 1, 4, 7): moves shared divider edge of target window.
+    - Top/Bottom/corners (edges 3, 4, 5, 6, 7, 8): aligns target vertical edges with HUD.
+    - Right edge only (edge 2): resizes HUD outer edge without moving target.
+    """
+    touches_left = edge in (1, 4, 7)
+    touches_top = edge in (3, 4, 5)
+    touches_bottom = edge in (6, 7, 8)
+    if not (touches_left or touches_top or touches_bottom):
+        return None, None
+
+    hl, ht, hr, hb = hud_outer
+    hl_in, ht_in, hr_in, hb_in = hud_insets
+    tl, tt, tr, tb = target_vis
+    tl_in, tt_in, tr_in, tb_in = target_insets
+    _wl, wt, _wr, wb = work_area
+
+    hvl = hl + hl_in
+    hvt = ht + ht_in
+    hvr = hr - hr_in
+    hvb = hb - hb_in
+
+    ntl, ntt, ntr, ntb = tl, tt, tr, tb
+    new_hl, new_ht, new_hr, new_hb = hl, ht, hr, hb
+    clamped = False
+
+    if touches_left:
+        # Sync shared divider only when target sits to the left of HUD
+        if tl < hvr:
+            ntr = hvl
+            if ntr - ntl < min_target_w:
+                ntr = ntl + min_target_w
+                new_hl = ntr - hl_in
+                clamped = True
+
+    if touches_top:
+        ntt = max(wt, hvt)
+        if ntb - ntt < min_target_h:
+            ntt = ntb - min_target_h
+            new_ht = ntt - ht_in
+            clamped = True
+
+    if touches_bottom:
+        ntb = min(wb, hvb)
+        if ntb - ntt < min_target_h:
+            ntb = ntt + min_target_h
+            new_hb = ntb + hb_in
+            clamped = True
+
+    ox = int(ntl - tl_in)
+    oy = int(ntt - tt_in)
+    ow = int((ntr - ntl) + tl_in + tr_in)
+    oh = int((ntb - ntt) + tt_in + tb_in)
+    clamped_hud = (int(new_hl), int(new_ht), int(new_hr), int(new_hb)) if clamped else None
+    return (ox, oy, ow, oh), clamped_hud
+
 
 def parse_hud_split_ratio(ratio: str | None) -> tuple[str, float]:
     key = str(ratio or "").strip()
@@ -598,6 +671,12 @@ class Win32DockFollower:
         self._minimized_by_target_ts: float = 0.0
         self._target_in_movesize: bool = False
         self._target_movesize_end_ts: float = 0.0
+        self._hud_in_movesize: bool = False
+        self._hud_movesize_end_ts: float = 0.0
+        self._hud_resize_target_hwnd: int = 0
+        self._hud_resize_target_insets: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._hud_resize_hud_insets: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._hud_resize_last_target_outer: tuple[int, int, int, int] | None = None
         self._stop = threading.Event()
         self._gen: int = 0
         self._thread: threading.Thread | None = None
@@ -807,8 +886,105 @@ class Win32DockFollower:
 
         threading.Thread(target=_drag_loop, daemon=True).start()
 
+    def _is_hud_in_movesize_guard(self) -> bool:
+        return self._hud_in_movesize or (time.perf_counter() - self._hud_movesize_end_ts) < 0.25
+
+    def _on_hud_entersizemove(self, hud_hwnd: int) -> None:
+        if not _win32_ready() or not self._enabled.is_set() or not hud_hwnd:
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        target_hwnd = 0
+        with self._lock:
+            if self._last_target and self._last_target.get("hwnd"):
+                cand = int(self._last_target["hwnd"])
+                if user32.IsWindow(wintypes.HWND(cand)) and user32.IsWindowVisible(wintypes.HWND(cand)):
+                    target_hwnd = cand
+        if not target_hwnd:
+            excludes = set(self._get_exclude_hwnds()) | {hud_hwnd}
+            found = find_gemini_target_hwnd(excludes)
+            if found:
+                with self._lock:
+                    self._last_target = found
+                target_hwnd = int(found["hwnd"])
+
+        self._hud_in_movesize = True
+        self._hud_resize_last_target_outer = None
+        if (
+            target_hwnd
+            and not user32.IsIconic(wintypes.HWND(target_hwnd))
+            and not user32.IsZoomed(wintypes.HWND(target_hwnd))
+        ):
+            self._hud_resize_target_hwnd = target_hwnd
+            self._hud_resize_target_insets = _get_shadow_insets(target_hwnd)
+            self._hud_resize_hud_insets = _get_shadow_insets(hud_hwnd)
+        else:
+            self._hud_resize_target_hwnd = 0
+
+    def _on_hud_sizing(self, edge: int, rect_obj: Any) -> bool:
+        target_hwnd = self._hud_resize_target_hwnd
+        if not target_hwnd or not self._enabled.is_set():
+            return False
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        if not user32.IsWindow(wintypes.HWND(target_hwnd)) or user32.IsIconic(wintypes.HWND(target_hwnd)):
+            return False
+        t_vis = get_window_rect(target_hwnd)
+        if not t_vis:
+            return False
+        work_area = get_monitor_work_area(target_hwnd)
+        hud_outer = (int(rect_obj.left), int(rect_obj.top), int(rect_obj.right), int(rect_obj.bottom))
+        target_outer, clamped_hud = compute_target_rect_for_hud_sizing(
+            int(edge),
+            hud_outer,
+            self._hud_resize_hud_insets,
+            t_vis,
+            self._hud_resize_target_insets,
+            work_area,
+        )
+        if clamped_hud is not None:
+            rect_obj.left, rect_obj.top, rect_obj.right, rect_obj.bottom = clamped_hud
+        if target_outer is not None and target_outer != self._hud_resize_last_target_outer:
+            ox, oy, ow, oh = target_outer
+            SWP_NOZORDER = 0x0004
+            SWP_NOACTIVATE = 0x0010
+            SWP_ASYNCWINDOWPOS = 0x4000
+            user32.SetWindowPos(
+                wintypes.HWND(target_hwnd),
+                0,
+                ox,
+                oy,
+                ow,
+                oh,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+            self._hud_resize_last_target_outer = target_outer
+        return clamped_hud is not None
+
+    def _on_hud_exitsizemove(self, hud_hwnd: int) -> None:
+        if not self._hud_in_movesize:
+            return
+        self._hud_in_movesize = False
+        self._hud_movesize_end_ts = time.perf_counter()
+        self._hud_resize_target_hwnd = 0
+        self._hud_resize_last_target_outer = None
+        if _win32_ready() and hud_hwnd:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                r = wintypes.RECT()
+                if ctypes.windll.user32.GetWindowRect(wintypes.HWND(hud_hwnd), ctypes.byref(r)):
+                    self._last_hud_outer = (int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top))
+            except Exception:
+                self._last_hud_outer = None
+
     def install_hud_subclass(self, window: Any = None) -> bool:
-        """Install Win32 subclass on HUD window: Maximize->3:1 and two-way restore (never corrupts WebView2)."""
+        """Install Win32 subclass on HUD window: Maximize->split, two-way restore, and bidirectional border resize."""
         if not _win32_ready():
             return False
         hud_hwnd = self._get_hud_hwnd()
@@ -823,6 +999,9 @@ class Win32DockFollower:
         WM_ACTIVATE = 0x0006
         WM_NCDESTROY = 0x0082
         WM_SYSCOMMAND = 0x0112
+        WM_SIZING = 0x0214
+        WM_ENTERSIZEMOVE = 0x0231
+        WM_EXITSIZEMOVE = 0x0232
         SC_MAXIMIZE = 0xF030
         SC_RESTORE = 0xF120
 
@@ -861,6 +1040,15 @@ class Win32DockFollower:
                     if cmd == SC_RESTORE:
                         if follower._minimized_by_target and (time.perf_counter() - follower._minimized_by_target_ts) > 0.5:
                             threading.Thread(target=follower.restore_target_if_minimized, daemon=True).start()
+                elif msg == WM_ENTERSIZEMOVE:
+                    follower._on_hud_entersizemove(int(hwnd))
+                elif msg == WM_SIZING:
+                    if follower._hud_in_movesize and lparam:
+                        rect_ptr = ctypes.cast(lparam, ctypes.POINTER(wintypes.RECT))
+                        if follower._on_hud_sizing(int(wparam), rect_ptr.contents):
+                            return 1
+                elif msg == WM_EXITSIZEMOVE:
+                    follower._on_hud_exitsizemove(int(hwnd))
                 elif msg == WM_ACTIVATE:
                     # Guard against OS focus handoff to HUD right as Gemini minimizes.
                     if (
@@ -1006,8 +1194,8 @@ class Win32DockFollower:
             if self._gen != gen or not self._enabled.is_set() or self._stop.is_set():
                 break
             self._dirty_event.clear()
-            if self._target_in_movesize:
-                # High-frequency drag tracker handles live positioning during drag
+            if self._target_in_movesize or self._is_hud_in_movesize_guard():
+                # High-frequency drag tracker or HUD border resize handles positioning
                 continue
             with self._lock:
                 hwnd = self._pending_hwnd
@@ -1094,7 +1282,7 @@ class Win32DockFollower:
 
     def _align_to_target_hwnd(self, target_hwnd: int, *, force: bool = False) -> bool:
         """O(1) fast path: align HUD to target_hwnd without EnumWindows."""
-        if not _win32_ready() or not self._enabled.is_set():
+        if not _win32_ready() or not self._enabled.is_set() or self._is_hud_in_movesize_guard():
             return False
         now = time.perf_counter()
         hud_hwnd = self._get_hud_hwnd()
@@ -1117,12 +1305,13 @@ class Win32DockFollower:
             return False
 
         tl, tt, tr, tb = t_rect
+        wl, wt, wr, wb = get_monitor_work_area(target_hwnd)
+        work_w = max(800, wr - wl)
         hud_vis = get_window_rect(hud_hwnd)
         hud_w = (hud_vis[2] - hud_vis[0]) if hud_vis else 340
-        hud_w = max(300, min(560, hud_w))
+        hud_w = max(300, min(max(640, int(work_w * 0.6)), hud_w))
         hud_h = max(480, tb - tt)
 
-        wl, wt, wr, wb = get_monitor_work_area(target_hwnd)
         gap = 0
         # Always dock on the RIGHT; if no room on the right, pin to right work-area edge (overlap allowed).
         if tr + gap + hud_w <= wr + 8:
@@ -1288,6 +1477,8 @@ class Win32DockFollower:
 
             if event == EVENT_OBJECT_LOCATIONCHANGE:
                 if ih != target_hwnd or id_object != OBJID_WINDOW or id_child != 0:
+                    return
+                if self._is_hud_in_movesize_guard():
                     return
                 self._schedule_vsync_align(target_hwnd, force=False)
             elif event == EVENT_SYSTEM_MINIMIZESTART:
