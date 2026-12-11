@@ -1323,6 +1323,105 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIsNotNone(cd_err)
             self.assertIn("冷却期", cd_err)
 
+    def test_batch1_security_isolation_quota_probe_and_approvals(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
+        from gemini_bridge.gembridge_ext.multi_engine import (
+            CodexRpcClient,
+            MultiEngineManager,
+            _summarize_codex_command,
+            run_agy_headless,
+        )
+
+        # 1. _summarize_codex_command skips PowerShell flags like -Encoding
+        self.assertEqual(
+            _summarize_codex_command("Get-Content -Encoding UTF8 E:\\work\\demo.py | Select-Object -First 20"),
+            "读取 demo.py",
+        )
+        self.assertEqual(
+            _summarize_codex_command("Get-Content -Raw -Path 'src/app.ts'"),
+            "读取 app.ts",
+        )
+
+        # 2. run_agy_headless readonly mode must NOT allow mcp(*)
+        captured_argv: list[str] = []
+
+        class _FakeProc:
+            returncode = 0
+            stdout = None
+            stderr = None
+            def kill(self): pass
+            async def wait(self): return 0
+
+        async def _fake_exec(*argv, **kwargs):
+            captured_argv.extend(str(a) for a in argv)
+            raise RuntimeError("stop_after_capture")
+
+        async def _check_agy_readonly():
+            with patch("gemini_bridge.gembridge_ext.multi_engine._resolve_cli_binary", return_value="agy"), \
+                 patch("gemini_bridge.gembridge_ext.multi_engine.resolve_launch_argv", side_effect=lambda b, a: [b, *a]), \
+                 patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+                try:
+                    await run_agy_headless(cwd=Path.cwd(), prompt="audit", readonly=True)
+                except RuntimeError:
+                    pass
+
+        asyncio.run(_check_agy_readonly())
+        settings_idx = captured_argv.index("--settings")
+        settings_obj = json.loads(captured_argv[settings_idx + 1])
+        self.assertEqual(settings_obj.get("permissions", {}).get("allow"), [])
+
+        # 3. Checkpoints project/root isolation for list & restore
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            proj_a = base / "proj_a"
+            proj_b = base / "proj_b"
+            proj_a.mkdir()
+            proj_b.mkdir()
+            fa = proj_a / "a.txt"
+            fb = proj_b / "b.txt"
+            fa.write_text("orig_a", encoding="utf-8")
+            fb.write_text("orig_b", encoding="utf-8")
+            store = CheckpointStore(base / "state")
+            cp_a = store.capture([fa], action="edit", project="a")
+            cp_b = store.capture([fb], action="edit", project="b")
+            self.assertIsNotNone(cp_a)
+            self.assertIsNotNone(cp_b)
+            list_a = store.list_checkpoints(project="a", allowed_root=proj_a)
+            self.assertEqual([c["id"] for c in list_a], [cp_a])
+            with self.assertRaises(PermissionError):
+                store.restore_checkpoint(cp_b, force=True, allowed_root=proj_a)
+
+            # 4. MultiEngineManager job project scoping + isolated Codex probe
+            mgr = MultiEngineManager(base / "me_state")
+            mgr._jobs["job_a"] = {"jobId": "job_a", "engine": "codex", "status": "completed", "projectId": "a", "createdTs": 1.0}
+            mgr._jobs["job_b"] = {"jobId": "job_b", "engine": "codex", "status": "running", "projectId": "b", "createdTs": 2.0}
+            self.assertEqual([j["jobId"] for j in mgr.list_jobs(project_id="a")], ["job_a"])
+            self.assertIsNone(mgr.get_job("job_b", project_id="a"))
+            self.assertFalse(mgr.cancel_job("job_b", project_id="a")["ok"])
+            self.assertEqual(mgr.get_job_project_id("job_b"), "b")
+
+            # Verify _run_codex_probe uses ephemeral client when shared client is not alive on this loop
+            shared_close_called = False
+            async def _shared_close():
+                nonlocal shared_close_called
+                shared_close_called = True
+            mgr.codex._is_alive = lambda: False
+            mgr.codex.close = _shared_close
+            ephemeral_closed = False
+            async def _eph_close(self_c):
+                nonlocal ephemeral_closed
+                ephemeral_closed = True
+            async def _check_probe():
+                with patch.object(CodexRpcClient, "read_rate_limits", new=AsyncMock(return_value={"ok": True})), \
+                     patch.object(CodexRpcClient, "close", new=_eph_close):
+                    res = await mgr._run_codex_probe(lambda c: c.read_rate_limits())
+                    self.assertEqual(res, {"ok": True})
+            asyncio.run(_check_probe())
+            self.assertFalse(shared_close_called)
+            self.assertTrue(ephemeral_closed)
+
 
 if __name__ == "__main__":
     unittest.main()

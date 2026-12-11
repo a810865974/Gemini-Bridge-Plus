@@ -132,14 +132,50 @@ class CheckpointStore:
             raise FileNotFoundError(f"Checkpoint not found: {cp_id}")
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def list_checkpoints(self, *, limit: int = 30) -> list[dict[str, Any]]:
+    def get_checkpoint_meta(self, cp_id: str) -> dict[str, Any] | None:
+        """Return raw checkpoint metadata without mutating disk, or None if missing/invalid."""
+        try:
+            return self._load(cp_id)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _path_within_root(path_str: str, root: Path) -> bool:
+        try:
+            resolved_root = root.resolve()
+            resolved_path = Path(path_str).resolve()
+            return resolved_path.is_relative_to(resolved_root)
+        except Exception:
+            return False
+
+    def list_checkpoints(
+        self,
+        *,
+        limit: int = 30,
+        project: str | None = None,
+        allowed_root: Path | None = None,
+    ) -> list[dict[str, Any]]:
         if not self.root.is_dir():
             return []
-        files = sorted(self.root.glob("cp_*.json"), key=lambda p: p.name, reverse=True)[: max(1, min(limit, MAX_CHECKPOINTS))]
+        cap = max(1, min(limit, MAX_CHECKPOINTS))
+        files = sorted(self.root.glob("cp_*.json"), key=lambda p: p.name, reverse=True)
         out: list[dict[str, Any]] = []
         for p in files:
+            if len(out) >= cap:
+                break
             try:
                 rec = json.loads(p.read_text(encoding="utf-8"))
+                rec_files = rec.get("files", [])
+                if project or allowed_root is not None:
+                    rec_proj = str(rec.get("project") or "").strip()
+                    if allowed_root is not None:
+                        if not rec_files or not all(
+                            self._path_within_root(str(f.get("path") or ""), allowed_root)
+                            for f in rec_files
+                        ):
+                            continue
+                    elif project and rec_proj != project:
+                        continue
                 out.append({
                     "id": rec["id"],
                     "createdAt": rec.get("createdAt", ""),
@@ -149,14 +185,14 @@ class CheckpointStore:
                     **({"chatTitle": rec["chatTitle"]} if rec.get("chatTitle") else {}),
                     **({"turnId": rec["turnId"]} if rec.get("turnId") else {}),
                     **({"turnPrompt": rec["turnPrompt"]} if rec.get("turnPrompt") else {}),
-                    "fileCount": len(rec.get("files", [])),
+                    "fileCount": len(rec_files),
                     "files": [
                         {
                             "path": f["path"],
                             "existed": bool(f.get("existed", True)),
                             "size": int(f.get("size", 0)),
                         }
-                        for f in rec.get("files", [])
+                        for f in rec_files
                     ],
                 })
             except Exception:
@@ -236,9 +272,22 @@ class CheckpointStore:
                 tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
                 os.replace(tmp, path)
 
-    def restore_checkpoint(self, cp_id: str, *, force: bool = False) -> dict[str, Any]:
+    def restore_checkpoint(
+        self,
+        cp_id: str,
+        *,
+        force: bool = False,
+        allowed_root: Path | None = None,
+    ) -> dict[str, Any]:
         rec = self._load(cp_id)
         files = rec.get("files", [])
+        if allowed_root is not None:
+            for f in files:
+                fpath = str(f.get("path") or "")
+                if not fpath or not self._path_within_root(fpath, allowed_root):
+                    raise PermissionError(
+                        f"拒绝跨项目恢复快照：目标文件 {fpath!r} 超出当前项目根目录范围。"
+                    )
         if not force:
             conflicted: list[str] = []
             for f in files:

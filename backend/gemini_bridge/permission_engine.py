@@ -380,7 +380,7 @@ class Permissions:
                             raise PermissionError(t("permission.session_changed_retry", lang=lang))
                     if interrupted := self.owner_interruption(db, cid, tool, scope, session):
                         return interrupted
-                    snap_payload = {"signature": signature, "permissions": scope.permissions}
+                    snap_payload = {"signature": signature, "permissions": scope.permissions, "mode": mode}
                     if ai_review is not None:
                         snap_payload["aiReview"] = ai_review
                     if session:
@@ -716,6 +716,9 @@ class Permissions:
                 decision = None
                 if isinstance(snapshot, dict):
                     decision = snapshot.get("decision")
+                    saved_mode = snapshot.get("mode")
+                    if saved_mode in ("ask", "ai_assist", "ai_auto"):
+                        expected_mode = saved_mode
                     if decision in ("allow_all", "allow_similar"):
                         expected_mode = "allow"
                     expected_permissions = tuple(snapshot["permissions"])

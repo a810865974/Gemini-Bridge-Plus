@@ -472,11 +472,30 @@ def _summarize_codex_command(cmd_str: str) -> str:
     s = str(cmd_str or "").strip()
     if not s:
         return ""
-    m_path = re.search(r"(?:Get-Content|gc|cat|type|Select-String)\s+(?:-[A-Za-z]+\s+\S+\s+)*['\"]?([^\s'\"|;]+)", s, re.IGNORECASE)
-    if m_path:
-        target = m_path.group(1).replace("\\", "/")
-        short = target.rsplit("/", 1)[-1] or target
-        return f"读取 {short}"
+    m_cmd = re.search(r"\b(?:Get-Content|gc|cat|type|Select-String)\b(.*)$", s, re.IGNORECASE)
+    if m_cmd:
+        tail = re.split(r"[|;\r\n]", m_cmd.group(1), maxsplit=1)[0]
+        tokens = re.findall(r'"[^"]+"|\'[^\']+\'|\S+', tail)
+        skip_next = False
+        for tok in tokens:
+            if skip_next:
+                skip_next = False
+                continue
+            low = tok.lower()
+            if low in (
+                "-encoding", "-totalcount", "-first", "-tail", "-head",
+                "-readcount", "-pattern", "-delimiter", "-wait", "-context",
+            ):
+                skip_next = True
+                continue
+            if low in ("-path", "-literalpath"):
+                continue
+            if tok.startswith("-"):
+                continue
+            target = tok.strip("'\"").replace("\\", "/")
+            short = target.rsplit("/", 1)[-1] or target
+            if short:
+                return f"读取 {short}"
     m_git = re.search(r"\bgit\s+(grep|diff|status|log|show)\b([^\n|;]{0,60})", s, re.IGNORECASE)
     if m_git:
         return f"git {m_git.group(1)}{m_git.group(2)}".strip()[:80]
@@ -1443,7 +1462,7 @@ async def run_agy_headless(
         raise RuntimeError("未找到本机 agy 命令，请先安装并登录官方 Antigravity CLI。")
 
     session_settings = (
-        {"permissions": {"allow": ["mcp(*)"]}}
+        {"permissions": {"allow": []}}
         if readonly
         else {"permissions": {"allow": ["mcp(*)", "command(*)"]}}
     )
@@ -1969,8 +1988,17 @@ class MultiEngineManager:
                 self._cancel_events.pop(jid, None)
                 self._done_events.pop(jid, None)
 
-    def list_jobs(self, *, limit: int = 20) -> list[dict[str, Any]]:
+    def get_job_project_id(self, job_id: str) -> str | None:
+        j = self._jobs.get(str(job_id or "").strip())
+        if not j:
+            return None
+        pid = str(j.get("projectId") or "").strip()
+        return pid or None
+
+    def list_jobs(self, *, limit: int = 20, project_id: str | None = None) -> list[dict[str, Any]]:
         items = sorted(self._jobs.values(), key=lambda j: j.get("createdTs", 0.0), reverse=True)
+        if project_id:
+            items = [j for j in items if str(j.get("projectId") or "") == project_id]
         return [
             {
                 "jobId": j["jobId"],
@@ -2001,9 +2029,13 @@ class MultiEngineManager:
         wait_sec: int = 0,
         include_log_tail: bool = False,
         tail_chars: int = 4000,
+        project_id: str | None = None,
     ) -> dict[str, Any] | None:
         jid = str(job_id or "").strip()
-        if jid not in self._jobs:
+        j = self._jobs.get(jid)
+        if j is None:
+            return None
+        if project_id and str(j.get("projectId") or "") != project_id:
             return None
         w = max(0, min(120, int(wait_sec or 0)))
         ev = self._done_events.get(jid)
@@ -2012,7 +2044,12 @@ class MultiEngineManager:
                 await asyncio.wait_for(ev.wait(), timeout=float(w))
             except asyncio.TimeoutError:
                 pass
-        return self.get_job(jid, include_log_tail=include_log_tail, tail_chars=tail_chars)
+        return self.get_job(
+            jid,
+            include_log_tail=include_log_tail,
+            tail_chars=tail_chars,
+            project_id=project_id,
+        )
 
     def get_job(
         self,
@@ -2020,9 +2057,12 @@ class MultiEngineManager:
         *,
         include_log_tail: bool = False,
         tail_chars: int = 4000,
+        project_id: str | None = None,
     ) -> dict[str, Any] | None:
         j = self._jobs.get(str(job_id or "").strip())
         if not j:
+            return None
+        if project_id and str(j.get("projectId") or "") != project_id:
             return None
         out = dict(j)
         last_ev = out.get("lastEventTs")
@@ -2046,17 +2086,29 @@ class MultiEngineManager:
                 out["logTail"] = ""
         return out
 
-    def cancel_job(self, job_id: str) -> dict[str, Any]:
+    def cancel_job(self, job_id: str, *, project_id: str | None = None) -> dict[str, Any]:
         jid = str(job_id or "").strip()
         j = self._jobs.get(jid)
         if not j:
             return {"ok": False, "error": f"未找到任务: {jid}"}
+        if project_id and str(j.get("projectId") or "") != project_id:
+            return {"ok": False, "error": f"无权操作其他项目的任务: {jid}"}
         ev = self._cancel_events.get(jid)
         if ev is not None:
             ev.set()
         if j.get("status") == "running":
             j["progress"] = "正在中止..."
         return {"ok": True, "jobId": jid, "status": j.get("status")}
+
+    async def _run_codex_probe(self, fn: Any) -> Any:
+        """Run a short Codex RPC probe without touching/closing a live client owned by another event loop."""
+        if self.codex._is_alive():
+            return await fn(self.codex)
+        probe = CodexRpcClient()
+        try:
+            return await fn(probe)
+        finally:
+            await probe.close()
 
     async def get_dual_quota(self, *, force: bool = False) -> dict[str, Any]:
         cfg = get_multi_engine_config(self.state)
@@ -2071,16 +2123,11 @@ class MultiEngineManager:
                 return dict(self._quota_cache[1])
 
             async def _read_codex() -> dict[str, Any]:
-                was_alive = self.codex._is_alive()
                 try:
-                    payload = await self.codex.read_rate_limits()
+                    payload = await self._run_codex_probe(lambda c: c.read_rate_limits())
                     return _parse_codex_quota_payload(payload)
                 except Exception as exc:
                     return {"ok": False, "error": str(exc)}
-                finally:
-                    # If spawned inside an ephemeral sync-wrapper loop, close cleanly to avoid Proactor pipe warnings
-                    if not was_alive:
-                        await self.codex.close()
 
             codex_res, agy_res = await asyncio.gather(_read_codex(), _fetch_agy_quota_official())
             snap = {
@@ -2169,15 +2216,11 @@ class MultiEngineManager:
                     return dict(prev_disk)
 
             async def _read_codex_models() -> dict[str, Any]:
-                was_alive = self.codex._is_alive()
                 try:
-                    items = await self.codex.list_models()
+                    items = await self._run_codex_probe(lambda c: c.list_models())
                     return {"ok": True, "models": items, "error": ""}
                 except Exception as exc:
                     return {"ok": False, "models": [], "error": str(exc)}
-                finally:
-                    if not was_alive:
-                        await self.codex.close()
 
             codex_res, agy_res = await asyncio.gather(_read_codex_models(), _fetch_agy_models_official())
             codex_models = codex_res.get("models") or []
@@ -2244,9 +2287,8 @@ class MultiEngineManager:
                     "binary": "",
                     "message": "未找到本机 codex CLI（请安装 Codex Desktop 或 npm i -g @openai/codex 并登录）",
                 }
-            was_alive = self.codex._is_alive()
             try:
-                payload = await self.codex.read_rate_limits()
+                payload = await self._run_codex_probe(lambda c: c.read_rate_limits())
                 parsed = _parse_codex_quota_payload(payload)
                 ms = int((time.monotonic() - t0) * 1000)
                 if parsed.get("ok"):
@@ -2273,9 +2315,6 @@ class MultiEngineManager:
                     "binary": bin_path,
                     "message": f"Codex 连接失败：{exc}",
                 }
-            finally:
-                if not was_alive:
-                    await self.codex.close()
 
         if eng == "agy":
             bin_path = _resolve_cli_binary("agy")

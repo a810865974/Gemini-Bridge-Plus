@@ -687,7 +687,7 @@ class Store(NoteRouting):
                     job = db.execute("SELECT approval_id,cid FROM local_job_controls WHERE instance=? AND id=?",
                                      (instance, call_id)).fetchone()
                     if job:
-                        if job["approval_id"] and status == "interrupted":
+                        if job["approval_id"] and status in ("interrupted", "failed"):
                             # The earlier success receipt only returned a background job ID.
                             db.execute("UPDATE approvals SET status=?,result=NULL WHERE id=? AND status='succeeded'",
                                        (status, job["approval_id"]))

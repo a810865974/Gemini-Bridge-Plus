@@ -144,11 +144,51 @@ def register_extensions(ctx, state: Path) -> None:
             f"mcp_hub_call · {server}:{tool}"[:240],
         )
 
+    def _match_project_for_path(projects_reg, path_str: str) -> str | None:
+        try:
+            target = Path(path_str).resolve()
+        except Exception:
+            return None
+        matches: list[tuple[int, str]] = []
+        for pid, spec in (projects_reg.config.get("projects") or {}).items():
+            try:
+                root = projects_reg.guard(spec["root"]).resolve()
+                if target.is_relative_to(root):
+                    matches.append((len(root.parts), pid))
+            except Exception:
+                continue
+        if not matches:
+            return None
+        matches.sort(key=lambda x: x[0], reverse=True)
+        return matches[0][1]
+
     def resolve_checkpoints(resolver, cid, action, arguments):
-        project_id, _, _ = resolver.projects.select(None, None)
+        req_project = arguments.get("project")
         if action == "checkpoints_list":
+            project_id, _, _ = resolver.projects.select(req_project, None)
             return Scope(project_id, ("read",), [], "checkpoints_list")
         cp_id = str(arguments.get("checkpoint_id") or "").strip()
+        meta = cp_store.get_checkpoint_meta(cp_id)
+        if meta is not None:
+            rec_files = meta.get("files") or []
+            matched_projects: set[str] = set()
+            for f in rec_files:
+                fpath = str(f.get("path") or "").strip()
+                owner = _match_project_for_path(resolver.projects, fpath) if fpath else None
+                if not owner:
+                    raise PermissionError(f"快照 {cp_id} 包含已登记项目之外的路径，拒绝恢复。")
+                matched_projects.add(owner)
+            if len(matched_projects) > 1:
+                raise PermissionError(f"快照 {cp_id} 跨越多个项目，拒绝恢复。")
+            if len(matched_projects) == 1:
+                real_project = next(iter(matched_projects))
+                if req_project:
+                    sel_pid, _, _ = resolver.projects.select(req_project, None)
+                    if sel_pid != real_project:
+                        raise PermissionError(f"快照 {cp_id} 属于项目 {real_project}，与请求项目 {sel_pid} 不一致。")
+                targets = [str(f.get("path") or "") for f in rec_files[:6] if f.get("path")] or [cp_id]
+                return Scope(real_project, ("write",), targets, f"checkpoints_restore · {cp_id}")
+        project_id, _, _ = resolver.projects.select(req_project, None)
         return Scope(project_id, ("write",), [cp_id], f"checkpoints_restore · {cp_id}")
 
     def resolve_memory(resolver, cid, action, arguments):
@@ -203,6 +243,10 @@ def register_extensions(ctx, state: Path) -> None:
             tfiles = [str(x) for x in (arguments.get("target_files") or [])[:6] if str(x).strip()]
             return Scope(project_id, ("write", "command"), tfiles, f"{badge} 代码执行与验证"[:240])
         jid = str(arguments.get("job_id") or "").strip()
+        if jid:
+            owner_pid = me_mgr.get_job_project_id(jid)
+            if owner_pid and owner_pid in (resolver.projects.config.get("projects") or {}):
+                project_id = owner_pid
         if action == "agent_job_status":
             return Scope(project_id, ("read",), [], f"查询协同任务 {jid}".strip()[:240])
         return Scope(project_id, ("command",), [], f"中止协同任务 {jid}".strip()[:240])
@@ -226,14 +270,22 @@ def register_extensions(ctx, state: Path) -> None:
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    def checkpoints_list(limit: int = 20) -> dict[str, Any]:
+    def checkpoints_list(limit: int = 20, project: str | None = None) -> dict[str, Any]:
         """List automatic pre-mutation file snapshots created before edits."""
-        return {"checkpoints": cp_store.list_checkpoints(limit=limit)}
+        project_id, _, root = ctx.projects.select(project, None)
+        return {"checkpoints": cp_store.list_checkpoints(limit=limit, project=project_id, allowed_root=root)}
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
-    def checkpoints_restore(checkpoint_id: str, force: bool = False) -> dict[str, Any]:
+    def checkpoints_restore(checkpoint_id: str, force: bool = False, project: str | None = None) -> dict[str, Any]:
         """Atomically restore local files to a previously captured pre-mutation checkpoint (captures a pre-restore undo snapshot)."""
-        return cp_store.restore_checkpoint(checkpoint_id, force=force)
+        meta = cp_store.get_checkpoint_meta(checkpoint_id)
+        target_project = project
+        if target_project is None and meta is not None:
+            rec_files = meta.get("files") or []
+            if rec_files:
+                target_project = _match_project_for_path(ctx.projects, str(rec_files[0].get("path") or ""))
+        _, _, root = ctx.projects.select(target_project, None)
+        return cp_store.restore_checkpoint(checkpoint_id, force=force, allowed_root=root)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def workspace_memory_read(project: str | None = None) -> dict[str, Any]:
@@ -427,24 +479,36 @@ def register_extensions(ctx, state: Path) -> None:
         wait_sec: int = 0,
         include_log_tail: bool = False,
         tail_chars: int = 4000,
+        project: str | None = None,
     ) -> dict[str, Any]:
         """Check status and retrieve L0 digest of a Codex/AGY collaboration job (pass wait_sec up to 120s to wait server-side instead of polling; set include_log_tail=true to read full log tail), or list recent jobs if job_id is omitted."""
         if job_id.strip():
+            owner_pid = me_mgr.get_job_project_id(job_id)
+            scoped_pid = None
+            if project is not None:
+                scoped_pid, _, _ = ctx.projects.select(project, None)
+            elif owner_pid and owner_pid in (ctx.projects.config.get("projects") or {}):
+                scoped_pid = owner_pid
             item = await me_mgr.wait_for_job(
                 job_id,
                 wait_sec=wait_sec,
                 include_log_tail=include_log_tail,
                 tail_chars=tail_chars,
+                project_id=scoped_pid,
             )
             if item is None:
-                return {"ok": False, "error": f"未找到任务: {job_id}"}
+                return {"ok": False, "error": f"未找到任务或无权访问: {job_id}"}
             return {"ok": True, "job": item}
-        return {"ok": True, "jobs": me_mgr.list_jobs(limit=limit)}
+        project_id, _, _ = ctx.projects.select(project, None)
+        return {"ok": True, "jobs": me_mgr.list_jobs(limit=limit, project_id=project_id)}
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
-    def agent_job_cancel(job_id: str) -> dict[str, Any]:
+    def agent_job_cancel(job_id: str, project: str | None = None) -> dict[str, Any]:
         """Cancel/interrupt a running local Codex or AGY collaboration job."""
-        return me_mgr.cancel_job(job_id)
+        scoped_pid = None
+        if project is not None:
+            scoped_pid, _, _ = ctx.projects.select(project, None)
+        return me_mgr.cancel_job(job_id, project_id=scoped_pid)
 
     ctx.register_tools(HUB_ACTIONS, resolve_hub)
     ctx.register_tools(CHECKPOINT_ACTIONS, resolve_checkpoints)
