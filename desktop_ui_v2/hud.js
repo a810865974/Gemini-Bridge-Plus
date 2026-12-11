@@ -339,8 +339,13 @@
     list.scrollLeft = scrollLeft;
   }
 
+  const isOpsError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
+  const showOpsStep = (step) => step.action === "agent_job_status"
+    ? isOpsError(step.status)
+    : !step.hiddenInSteps;
+
   function renderOpsGroups() {
-    const allGroups = state.opsGroups || [];
+    const allGroups = (state.opsGroups || []).filter((g) => (g.steps || []).some(showOpsStep));
     const groups = state.selectedProjectId
       ? allGroups.filter((g) => !g.projectId || g.projectId === state.selectedProjectId)
       : allGroups;
@@ -489,7 +494,7 @@
         : g.hasError
           ? `<span class="pill warn">${esc(t("hud.opsFailed"))}</span>`
           : `<span class="pill ok">${esc(t("hud.statusDone"))}</span>`;
-      const steps = g.steps || [];
+      const steps = (g.steps || []).filter(showOpsStep);
       const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: steps.length }))}</span>`;
       const filesPill = g.fileCount
         ? `<span class="pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
@@ -499,7 +504,7 @@
       const expandedBody = expanded
         ? `<div class="tl-active-steps">${reversedSteps
             .map(({ st, idx }) => {
-              const icon = st.running ? "🔄" : /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status) ? "⚠️" : "✅";
+              const icon = st.running ? "🔄" : isOpsError(st.status) ? "⚠️" : "✅";
               const rawSummary = String(st.summary || "");
               const engMatch = rawSummary.match(/^\[(Codex|AGY)\s*·\s*([^\]]+)\]\s*(.*)$/);
               const actionLabel = formatActionLabel(st.action);
@@ -541,7 +546,7 @@
       const baseTitleTip = g.turnPrompt || g.title;
       const titleTooltip = usageTip ? `${baseTitleTip}\n${usageTip}` : baseTitleTip;
       const orgKey = g.orgKey || g.turnId || g.id;
-      const actIds = steps.map((s) => s.id).filter(Boolean).join(",");
+      const actIds = (g.steps || []).map((s) => s.id).filter(Boolean).join(",");
       const cpIds = (g.checkpointIds || []).join(",");
 
       return `
@@ -1939,15 +1944,15 @@
   function maybeAutoSwitchProject(activeCalls, opsGroups) {
     let targetProj = "";
     let key = "";
-    const live = (activeCalls || []).find((c) => c && c.projectId);
+    const live = (activeCalls || []).find((c) => c && c.projectId && c.action !== "agent_job_status");
     if (live) {
       targetProj = String(live.projectId || "");
       key = `live:${live.id || ""}:${targetProj}`;
     } else if (opsGroups && opsGroups.length) {
-      const latest = opsGroups[0];
+      const latest = opsGroups.find((g) => (g.steps || []).some(showOpsStep));
       if (latest && latest.projectId) {
         targetProj = String(latest.projectId || "");
-        key = `ops:${latest.id || ""}:${latest.updatedAt || ""}:${(latest.steps || []).length}`;
+        key = `ops:${latest.id || ""}:${latest.updatedAt || ""}:${latest.steps.filter(showOpsStep).length}`;
       }
     }
     if (!key || key === state.lastLatestActivityKey) return false;

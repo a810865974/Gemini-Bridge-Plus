@@ -58,7 +58,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     try:
         grace_sec = int(_pick("syncGraceSec", DEFAULT_CONFIG["syncGraceSec"]))
     except (TypeError, ValueError):
-        grace_sec = 35
+        grace_sec = DEFAULT_CONFIG["syncGraceSec"]
     grace_sec = max(5, min(45, grace_sec))
 
     try:

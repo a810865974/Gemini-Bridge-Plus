@@ -202,3 +202,49 @@ test("log actions send the full path and copy feedback restores the icon", async
   assert.equal(reveal.disabled, false);
   assert.deepEqual(calls, [["copy", logPath], ["reveal", logPath]]);
 });
+
+function renderPollingSteps(steps) {
+  const window = {};
+  runInNewContext(source, { window });
+  return window.opsChat.render(steps, {
+    lang: "en", esc: escapeHtml, formatTime: () => "", formatAction: (value) => value,
+    formatStatus: (value) => value,
+  });
+}
+
+test("polls timestamped before their root enrich a single engine turn", () => {
+  const result = renderPollingSteps([
+    { action: "agent_consult", jobId: "job", ts: 20, summary: "Root request" },
+    {
+      action: "agent_job_status", ts: 10, status: "succeeded",
+      jobRef: { jobId: "job", engine: "codex", summaryPreview: "Merged result" },
+    },
+  ]);
+  assert.equal(result.ordinarySteps.length, 0);
+  assert.equal((result.chatHtml.match(/class="td-chat-turn"/g) || []).length, 1);
+  assert.match(result.chatHtml, /Root request/);
+  assert.match(result.chatHtml, /Merged result/);
+});
+
+test("orphan and unidentified normal polls are invisible, while errors remain visible", () => {
+  const result = renderPollingSteps([
+    { action: "agent_job_status", jobId: "orphan", status: "running", summary: "Orphan query" },
+    { action: "agent_job_status", status: "succeeded", log: "Unidentified query" },
+    { action: "agent_job_status", status: "timed_out", log: "Query error" },
+  ]);
+  assert.equal(result.chatHtml, "");
+  assert.equal(result.ordinarySteps.length, 1);
+  assert.equal(result.ordinarySteps[0].st.log, "Query error");
+});
+
+test("normal poll logs stay out of chat notes even when there is no reply preview", () => {
+  const result = renderPollingSteps([
+    { action: "agent_consult", jobId: "job", ts: 1, jobStatus: "running" },
+    { action: "agent_job_status", jobId: "job", ts: 2, status: "succeeded", log: "Poll noise" },
+    { action: "agent_job_status", jobId: "job", ts: 3, status: "failed", log: "Poll failed" },
+    { action: "agent_job_cancel", jobId: "job", ts: 4, status: "ok", log: "Cancelled by user" },
+  ]);
+  assert.doesNotMatch(result.chatHtml, /Poll noise/);
+  assert.match(result.chatHtml, /Poll failed/);
+  assert.match(result.chatHtml, /Cancelled by user/);
+});

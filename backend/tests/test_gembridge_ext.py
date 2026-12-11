@@ -2458,6 +2458,54 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertEqual(card["hasError"], job_status != "completed")
                 self.assertEqual(card["status"], "completed" if job_status == "completed" else "failed")
 
+    def test_polls_stay_with_their_job_across_idle_gaps_and_turns(self) -> None:
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        job_id = "me_1700000000000_abcdef"
+        scope = {"projectId": "demo", "connectionId": "c1", "chatId": "chat"}
+        root = {
+            **scope, "action": "agent_consult", "id": "root", "turnId": "original",
+            "status": "ok", "createdAt": "2023-11-14T22:13:20Z", "summary": "[Codex] Review",
+        }
+        separate = {
+            **scope, "action": "read_file", "id": "separate", "turnId": "later",
+            "status": "ok", "createdAt": "2023-11-14T22:30:00Z",
+        }
+        poll = {
+            **scope, "action": "agent_job_status", "id": "poll", "turnId": "later", "jobId": job_id,
+            "status": "succeeded", "createdAt": "2023-11-14T22:48:00Z",
+        }
+        failed = {**poll, "id": "error", "status": "timed_out", "createdAt": "2023-11-14T22:49:00Z"}
+        active = {**poll, "id": "active", "startedAt": "2023-11-14T22:50:00Z"}
+        other_chat = {**poll, "id": "other-chat", "chatId": "different"}
+        record = {
+            "jobId": job_id, "engine": "codex", "status": "completed", "projectId": "demo",
+            "startedTs": 1700000000, "summaryPreview": "Review complete",
+            "tokenUsage": {"totalTokens": 42},
+        }
+
+        for root_step, usage in (({**root, "jobId": job_id}, []), (root, [record])):
+            with self.subTest(engine_usage=bool(usage)):
+                result = build_ops_groups([active], [root_step, separate, poll, failed, other_chat], engine_usage=usage)
+                groups = {group["id"]: group for group in result["items"]}
+                self.assertEqual(set(groups), {"ops_root", "ops_separate", "ops_other-chat"})
+                card = groups["ops_root"]
+                self.assertEqual([step["id"] for step in card["steps"]], ["root", "poll", "error", "live_active"])
+                self.assertEqual([step.get("hiddenInSteps", False) for step in card["steps"]], [False, True, False, True])
+                self.assertEqual(card["stepCount"], 4)
+                self.assertTrue(card["hasError"])
+                self.assertFalse(card["isActive"])
+                if usage:
+                    self.assertEqual(card["steps"][1]["jobRef"]["summaryPreview"], "Review complete")
+                    self.assertEqual(card["usageSummary"]["totalTokens"], 42)
+
+    def test_sync_grace_defaults_to_45_seconds(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.config import _sanitize_config
+
+        self.assertEqual(_sanitize_config({})["syncGraceSec"], 45)
+        self.assertEqual(_sanitize_config({"syncGraceSec": "invalid"})["syncGraceSec"], 45)
+        self.assertEqual(_sanitize_config({}, {"syncGraceSec": 35})["syncGraceSec"], 35)
+
     def test_job_status_poll_fold_backfills_partial_job_ref(self) -> None:
         from gemini_bridge.gembridge_ext.ops_groups import _fold_job_status_polls
 
@@ -2575,6 +2623,7 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(root_step["responsePreview"], long_reply)
             self.assertEqual(root_step["fullLogPath"], "C:/logs/me_fold01.log")
             self.assertEqual(poll_step["pollCount"], 3)
+            self.assertTrue(poll_step["hiddenInSteps"])
             self.assertGreaterEqual(poll_step["pollSpanSec"], 119)
             self.assertEqual(poll_step["jobRef"]["promptPreview"], "请优化 hud.js 并运行测试")
             self.assertEqual(poll_step["jobRef"]["summaryPreview"], long_reply)

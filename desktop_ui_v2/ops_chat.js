@@ -55,19 +55,22 @@
     || /\b(me_\d+_[0-9a-f]{4,12})\b/i.exec([st.summary, st.log].join(" "))?.[1].toLowerCase();
 
   function groupSteps(steps) {
-    const ordinarySteps = steps.map((st, idx) => ({ st, idx }))
-      .filter(({ st }) => !isRoot(st) && !isPoll(st) && !isCancel(st));
+    const ordered = [...steps].sort((a, b) => timestamp(a) - timestamp(b));
     const turns = [];
     const byJob = new Map();
-    for (const st of [...steps].sort((a, b) => timestamp(a) - timestamp(b))) {
-      if (!isRoot(st) && !isPoll(st) && !isCancel(st)) continue;
+    for (const st of ordered) {
+      if (!isRoot(st)) continue;
+      const turn = { first: st, steps: [], jobRef: { ...st.jobRef }, firstPoll: Infinity, lastPoll: 0 };
+      turns.push(turn);
       const id = jobId(st);
-      let turn = id && byJob.get(id);
-      if (!turn || isRoot(st)) {
-        turn = { first: st, steps: [], jobRef: {}, firstPoll: Infinity, lastPoll: 0 };
-        turns.push(turn);
-        if (id) byJob.set(id, turn);
-      }
+      if (id) byJob.set(id, turn);
+    }
+    const attached = new Set();
+    for (const st of ordered) {
+      if (!isPoll(st) && !isCancel(st)) continue;
+      const turn = byJob.get(jobId(st));
+      if (!turn) continue;
+      attached.add(st);
       turn.steps.push(st);
       for (const [key, value] of Object.entries(st.jobRef || {})) {
         if (value) turn.jobRef[key] = value;
@@ -80,6 +83,8 @@
         if (last > 0) turn.lastPoll = Math.max(turn.lastPoll, last);
       }
     }
+    const ordinarySteps = steps.map((st, idx) => ({ st, idx }))
+      .filter(({ st }) => !isRoot(st) && !attached.has(st) && (!isPoll(st) || isError(st.status)));
     return { ordinarySteps, turns };
   }
 
@@ -134,7 +139,7 @@
       const effort = first.effort || ref.effort;
       const modelPill = [first.model || ref.model, en ? effort : effortLabels.get(effort) || effort].filter(Boolean).join(" · ");
       const prompt = first.promptPreview || ref.promptPreview || first.summary;
-      const reply = cleanReply(first.responsePreview || ref.summaryPreview) || statusText;
+      const reply = cleanReply(first.responsePreview || ref.summaryPreview || first.log) || statusText;
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
       const tokens = first.tokenUsage || ref.tokenUsage;
       const span = Number.isFinite(firstPoll) && lastPoll >= firstPoll ? Math.round(lastPoll - firstPoll) : 0;
@@ -151,13 +156,8 @@
         typeof tokens?.cacheHitPct === "number" ? (en ? `Cache hit ${tokens.cacheHitPct}%` : `缓存命中 ${tokens.cacheHitPct}%`) : "",
         duration !== null ? fmtSpan(duration) : "",
       ].filter(Boolean).map((label) => `<span class="pill">${esc(label)}</span>`).join("");
-      const notes = entries.map((st) => {
-        if (isCancel(st) || (st !== first && isError(st.status))) {
-          return [formatAction(st.action), formatStatus(st.status), st.log].filter(Boolean).join(" · ");
-        }
-        return !first.responsePreview && !ref.summaryPreview ? st.log : "";
-      })
-        .filter(Boolean);
+      const notes = entries.filter((st) => isCancel(st) || isError(st.status))
+        .map((st) => [formatAction(st.action), formatStatus(st.status), st.log].filter(Boolean).join(" · "));
       return `<div class="td-chat-turn">
         <div class="td-chat-message td-chat-request">
           <div class="td-chat-bubble"><div class="td-chat-meta">${esc(title)}</div>

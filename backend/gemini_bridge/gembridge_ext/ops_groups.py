@@ -50,6 +50,7 @@ MUTATING_OR_EXEC_ACTIONS = {
 }
 _ERR_RE = re.compile(r"err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout", re.IGNORECASE)
 _JOB_ID_RE = re.compile(r"\b(me_\d+_[0-9a-f]{4,12})\b", re.IGNORECASE)
+_ENGINE_ROOT_ACTIONS = {"agent_consult", "agent_delegate"}
 
 ACTION_ZH: dict[str, str] = {
     "file_access_scope": "查看项目范围",
@@ -164,7 +165,7 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
     turn_prompt = clean_turn_prompt(raw.get("turnPrompt"))
     turn_id = str(raw.get("turnId") or "").strip() or compute_turn_id(chat_id, turn_prompt)
     raw_id = str(raw.get("id") or "")
-    return {
+    step = {
         "id": f"live_{raw_id}" if running else raw_id,
         "callId": raw_id if running else "",
         "action": str(raw.get("action") or raw.get("type") or ""),
@@ -184,16 +185,23 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
         "turnId": turn_id,
         "turnPrompt": turn_prompt,
     }
+    if raw.get("jobId"):
+        step["jobId"] = str(raw["jobId"])
+    if isinstance(raw.get("jobRef"), dict):
+        step["jobRef"] = raw["jobRef"]
+    if step["action"] == "agent_job_status" and not _ERR_RE.search(step["status"]):
+        step["hiddenInSteps"] = True
+    return step
 
 
-def _attach_engine_usage(
-    groups: list[dict[str, Any]],
+def _match_engine_usage(
+    steps: list[dict[str, Any]],
     engine_usage: list[dict[str, Any]] | None,
-) -> None:
-    """Attach per-step tokenUsage / quotaAfter / jobRef and aggregate Level-2 turn usageSummary."""
+) -> dict[int, dict[str, Any]]:
+    """Resolve engine records before grouping so a late poll can find its originating call."""
     records = [r for r in (engine_usage or []) if isinstance(r, dict) and r.get("jobId")]
     if not records:
-        return
+        return {}
     by_id: dict[str, dict[str, Any]] = {}
     status_rank: dict[str, tuple[bool, float]] = {}
     for rec in records:
@@ -219,17 +227,14 @@ def _attach_engine_usage(
                             merged[key] = rec[key]
 
     all_recs = list(by_id.values())
-    claimed_ids: set[str] = set()
+    claimed_ids = {_extract_step_job_id(step) for step in steps if step["action"] in _ENGINE_ROOT_ACTIONS}
 
     def _find_rec_for_step(step: dict[str, Any]) -> dict[str, Any] | None:
-        blob = f"{step.get('summary') or ''} {step.get('log') or ''}"
-        m = _JOB_ID_RE.search(blob)
-        if m:
-            found = by_id.get(m.group(1))
-            if found is not None:
-                return found
-        action = str(step.get("action") or "")
-        if action not in ("agent_consult", "agent_delegate"):
+        action = step["action"]
+        jid = _extract_step_job_id(step)
+        if jid:
+            return by_id.get(jid)
+        if action not in _ENGINE_ROOT_ACTIONS:
             return None
         want_ro = action == "agent_consult"
         proj = str(step.get("projectId") or "")
@@ -263,12 +268,24 @@ def _attach_engine_usage(
             return best[1]
         return None
 
+    return {
+        id(step): rec
+        for step in steps
+        if step["action"] in _ENGINE_ROOT_ACTIONS or step["action"] in ("agent_job_status", "agent_job_cancel")
+        if (rec := _find_rec_for_step(step)) is not None
+    }
+
+
+def _attach_engine_usage(
+    groups: list[dict[str, Any]], matches: dict[int, dict[str, Any]],
+) -> None:
+    """Attach per-step job information and aggregate each group's usage."""
     for g in groups:
         turn_recs: dict[str, dict[str, Any]] = {}
         for st in g.get("steps") or []:
             act = str(st.get("action") or "")
-            if act in ("agent_consult", "agent_delegate"):
-                rec = _find_rec_for_step(st)
+            if act in _ENGINE_ROOT_ACTIONS:
+                rec = matches.get(id(st))
                 if rec is not None:
                     st["jobId"] = rec["jobId"]
                     st["jobStatus"] = rec.get("status") or ""
@@ -295,7 +312,7 @@ def _attach_engine_usage(
                         st["durationMs"] = int(rec["durationMs"])
                     turn_recs[str(rec["jobId"])] = rec
             elif act in ("agent_job_status", "agent_job_cancel"):
-                rec = _find_rec_for_step(st)
+                rec = matches.get(id(st))
                 if rec is not None:
                     st["jobRef"] = {
                         "jobId": rec["jobId"],
@@ -402,13 +419,35 @@ def _attach_engine_usage(
 
 
 def _extract_step_job_id(step: dict[str, Any]) -> str:
+    if step.get("jobId"):
+        return str(step["jobId"])
     ref = step.get("jobRef")
     if isinstance(ref, dict) and ref.get("jobId"):
         return str(ref["jobId"])
-    if step.get("jobId"):
-        return str(step["jobId"])
     m = _JOB_ID_RE.search(f"{step.get('summary') or ''} {step.get('log') or ''}")
-    return m.group(1) if m else ""
+    return m.group(1).lower() if m else ""
+
+
+def _index_engine_polls(
+    steps: list[dict[str, Any]], matches: dict[int, dict[str, Any]],
+) -> dict[int, list[dict[str, Any]]]:
+    roots: dict[str, list[dict[str, Any]]] = {}
+    for step in steps:
+        if step["action"] in _ENGINE_ROOT_ACTIONS:
+            job_id = _extract_step_job_id(step) or str(matches.get(id(step), {}).get("jobId") or "")
+            if job_id:
+                roots.setdefault(job_id, []).append(step)
+
+    polls: dict[int, list[dict[str, Any]]] = {}
+    for step in steps:
+        if step["action"] != "agent_job_status":
+            continue
+        for root in roots.get(_extract_step_job_id(step), ()):
+            if all(not step[key] or not root[key] or step[key] == root[key]
+                   for key in ("projectId", "connectionId", "chatId")):
+                polls.setdefault(id(root), []).append(step)
+                break
+    return polls
 
 
 def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
@@ -485,10 +524,19 @@ def build_ops_groups(
             steps.append(_normalize_step(c, running=True))
 
     # Chronological oldest -> newest for forward state-machine grouping
-    steps.sort(key=lambda s: (s["ts"], 1 if s["running"] else 0, s["id"]))
+    def sort_key(step: dict[str, Any]) -> tuple[float, bool, str]:
+        return step["ts"], step["running"], step["id"]
+
+    steps.sort(key=sort_key)
+    engine_matches = _match_engine_usage(steps, engine_usage)
+    polls_by_root = _index_engine_polls(steps, engine_matches)
+    locked_poll_ids = {id(poll) for polls in polls_by_root.values() for poll in polls}
+    grouped_polls = []
 
     groups: list[dict[str, Any]] = []
     for item in steps:
+        if id(item) in locked_poll_ids:
+            continue
         cur = groups[-1] if groups else None
         can_join = False
         if cur is not None:
@@ -560,7 +608,7 @@ def build_ops_groups(
                 cur["_softSealed"] = True
         else:
             first_key = item["id"] or str(int(item["ts"] * 1000))
-            groups.append({
+            cur = {
                 "id": f"ops_{first_key}",
                 "kind": "ops",
                 "projectId": item["projectId"],
@@ -577,21 +625,29 @@ def build_ops_groups(
                 "_newestTs": item["ts"],
                 "_hasSubstantive": item["action"] in MUTATING_OR_EXEC_ACTIONS,
                 "_softSealed": _is_soft_seal_step(item),
-            })
+            }
+            groups.append(cur)
+        if polls := polls_by_root.get(id(item)):
+            grouped_polls.append((cur, polls))
 
+    # Queries belong to the job, but do not bridge idle gaps between ordinary tools.
+    for group, polls in grouped_polls:
+        group["steps"].extend(polls)
+        group["steps"].sort(key=sort_key)
     # Finalize presentation fields before engine usage & checkpoint attachment
     for g in groups:
-        g["createdAt"] = g["steps"][0]["createdAt"]
-        g["updatedAt"] = g["steps"][-1]["createdAt"]
+        visible_steps = [step for step in g["steps"] if not step.get("hiddenInSteps")] or g["steps"]
+        g["createdAt"] = visible_steps[0]["createdAt"]
+        g["updatedAt"] = visible_steps[-1]["createdAt"]
         g["stepCount"] = len(g["steps"])
         turn_title = summarize_turn_prompt(g.get("turnPrompt") or "")
-        g["title"] = turn_title or derive_ops_title(g["steps"], lang=lang)
+        g["title"] = turn_title or derive_ops_title(visible_steps, lang=lang)
         g["hasError"] = any(_ERR_RE.search(str(s.get("status") or "")) for s in g["steps"])
         g["status"] = "in_progress" if g["isActive"] else ("failed" if g["hasError"] else "completed")
         g["softSealed"] = bool(g["_softSealed"])
-        g["stoppableCall"] = next((s for s in g["steps"] if s["running"] and s["stoppable"]), None)
+        g["stoppableCall"] = next((s for s in visible_steps if s["running"] and s["stoppable"]), None)
 
-    _attach_engine_usage(groups, engine_usage)
+    _attach_engine_usage(groups, engine_matches)
 
     # Attach matching checkpoints (non-undo) to ops groups by project + time window.
     # Long-running write tools (e.g. agent_delegate waiting up to 45s) capture their checkpoint
