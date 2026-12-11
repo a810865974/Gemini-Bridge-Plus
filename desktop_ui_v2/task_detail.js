@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const { countDiffLines, statusLabel, renderSideBySideTable } = window.taskDetailDiff;
+  const { countDiffLines, statusLabel, renderDiffStatBar, renderDiffTable } = window.taskDetailDiff;
   const { runningJobIds } = window.taskDetailLive;
 
   const TD_I18N = {
@@ -35,6 +35,10 @@
       "td.diffEmpty": "当前磁盘文件与任务开始前完全一致，无差异。",
       "td.diffNoText": "无文本差异",
       "td.diffTruncated": "差异内容过长，已截断显示。",
+      "td.diffUnified": "单栏",
+      "td.diffSplit": "双栏",
+      "td.copyPath": "复制文件路径",
+      "td.pathCopied": "已复制路径",
       "td.statusModified": "已修改",
       "td.statusNew": "新增",
       "td.statusDeleted": "已删除",
@@ -81,6 +85,10 @@
       "td.diffEmpty": "Current disk content matches pre-task state with no differences.",
       "td.diffNoText": "No text diff",
       "td.diffTruncated": "Diff output truncated due to size.",
+      "td.diffUnified": "Unified",
+      "td.diffSplit": "Split",
+      "td.copyPath": "Copy file path",
+      "td.pathCopied": "Path copied",
       "td.statusModified": "Modified",
       "td.statusNew": "Created",
       "td.statusDeleted": "Deleted",
@@ -185,6 +193,7 @@
 
   const state = {
     lang: localStorage.getItem("gb_plus_lang") === "en" ? "en" : "zh-CN",
+    diffMode: localStorage.getItem("gb_plus_diff_mode") === "split" ? "split" : "unified",
     taskId: new URLSearchParams(window.location.search).get("taskId") || "",
     card: null,
     diffs: [],
@@ -426,19 +435,29 @@
         state.selectedView = "overview";
       } else {
         const { added, removed } = countDiffLines(entry.diff);
+        const filePath = entry.path || entry.name || "";
+        const isSplit = state.diffMode === "split";
         mainEl.innerHTML = `
           <div class="td-diff-head">
-            <div class="td-diff-path">${esc(entry.path || entry.name || "")}</div>
-            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+            <div class="td-diff-head-left">
+              <div class="td-diff-path">${esc(filePath)}</div>
+              ${filePath ? `<button class="td-diff-copy" type="button" data-copy-path="${esc(filePath)}" title="${esc(t("td.copyPath"))}" aria-label="${esc(t("td.copyPath"))}"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"></path><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"></path></svg></button>` : ""}
+            </div>
+            <div class="td-diff-head-right">
               <span class="pill">${esc(statusLabel(entry.status, t))}</span>
               <span class="td-diff-stats">
                 <span class="td-stat-add">+${added}</span>
                 <span class="td-stat-del">-${removed}</span>
+                ${renderDiffStatBar(added, removed)}
               </span>
+              <div class="td-diff-mode-group" role="group">
+                <button class="td-diff-mode-btn${!isSplit ? " is-active" : ""}" type="button" data-diff-mode="unified">${esc(t("td.diffUnified"))}</button>
+                <button class="td-diff-mode-btn${isSplit ? " is-active" : ""}" type="button" data-diff-mode="split">${esc(t("td.diffSplit"))}</button>
+              </div>
             </div>
           </div>
           <div class="td-diff-wrap">
-            ${renderSideBySideTable(entry, { t, esc })}
+            ${renderDiffTable(entry, { t, esc, mode: state.diffMode })}
           </div>
         `;
         return;
@@ -679,6 +698,28 @@
     document.getElementById("btn-td-restore").addEventListener("click", handleRollback);
 
     document.body.addEventListener("click", (e) => {
+      const modeBtn = e.target.closest("[data-diff-mode]");
+      if (modeBtn) {
+        const nextMode = modeBtn.dataset.diffMode === "split" ? "split" : "unified";
+        if (state.diffMode !== nextMode) {
+          state.diffMode = nextMode;
+          localStorage.setItem("gb_plus_diff_mode", nextMode);
+          renderMain();
+        }
+        return;
+      }
+      const copyBtn = e.target.closest("[data-copy-path]");
+      if (copyBtn) {
+        const text = copyBtn.dataset.copyPath || "";
+        if (!text) return;
+        const bridge = api();
+        if (bridge && typeof bridge.copy_text === "function") {
+          Promise.resolve(bridge.copy_text(text)).then(() => toast(t("td.pathCopied"))).catch(() => {});
+        } else if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => toast(t("td.pathCopied"))).catch(() => {});
+        }
+        return;
+      }
       const nav = e.target.closest("[data-view]");
       if (nav) {
         state.selectedView = nav.dataset.view;
@@ -690,6 +731,10 @@
     window.addEventListener("storage", (e) => {
       if (e.key === "gb_plus_theme") applyTheme();
       if (e.key === "gb_plus_lang") applyLanguage(e.newValue || "zh-CN");
+      if (e.key === "gb_plus_diff_mode") {
+        state.diffMode = e.newValue === "split" ? "split" : "unified";
+        if (state.selectedView.startsWith("file:")) renderMain();
+      }
     });
   }
 
