@@ -2734,6 +2734,40 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertIsNone(t_outer4)
         self.assertIsNone(clamped4)
 
+    def test_codex_per_turn_usage_delta_from_cumulative_total(self):
+        from gemini_bridge.gembridge_ext.multi_engine.manager import _compute_codex_usage_delta
+
+        turn1_total = {
+            "inputTokens": 120000,
+            "cachedInputTokens": 90000,
+            "outputTokens": 2000,
+            "reasoningTokens": 500,
+            "totalTokens": 122000,
+            "cacheHitPct": 75.0,
+        }
+        # New thread uses cumulative total directly as full single-turn usage
+        u1 = _compute_codex_usage_delta(turn1_total, None, is_new_thread=True)
+        self.assertEqual(u1["totalTokens"], 122000)
+
+        # Resumed thread without prior baseline returns None so caller falls back to `last`
+        self.assertIsNone(_compute_codex_usage_delta(turn1_total, None, is_new_thread=False))
+
+        # Resumed thread with baseline computes exact multi-step delta across the turn
+        turn2_total = {
+            "inputTokens": 320000,
+            "cachedInputTokens": 280000,
+            "outputTokens": 5000,
+            "reasoningTokens": 1100,
+            "totalTokens": 325000,
+        }
+        u2 = _compute_codex_usage_delta(turn2_total, turn1_total, is_new_thread=False)
+        self.assertEqual(u2["inputTokens"], 200000)
+        self.assertEqual(u2["cachedInputTokens"], 190000)
+        self.assertEqual(u2["outputTokens"], 3000)
+        self.assertEqual(u2["reasoningTokens"], 600)
+        self.assertEqual(u2["totalTokens"], 203000)
+        self.assertEqual(u2["cacheHitPct"], 95.0)
+
 
 if __name__ == "__main__":
     unittest.main()

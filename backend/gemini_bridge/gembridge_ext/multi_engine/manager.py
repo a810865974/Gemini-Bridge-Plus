@@ -17,6 +17,47 @@ from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
 # Unified Multi-Engine Orchestrator & Job Manager
 # ---------------------------------------------------------------------------
 
+def _compute_codex_usage_delta(
+    current_total: dict[str, Any] | None,
+    previous_total: dict[str, Any] | None,
+    *,
+    is_new_thread: bool,
+) -> dict[str, Any] | None:
+    """Compute single-turn Codex usage from thread-cumulative totals (None => fall back to `last`)."""
+    if not isinstance(current_total, dict):
+        return None
+    if not isinstance(previous_total, dict):
+        return dict(current_total) if is_new_thread else None
+    c_in = int(current_total.get("inputTokens") or 0)
+    p_in = int(previous_total.get("inputTokens") or 0)
+    c_cache = int(current_total.get("cachedInputTokens") or 0)
+    p_cache = int(previous_total.get("cachedInputTokens") or 0)
+    c_out = int(current_total.get("outputTokens") or 0)
+    p_out = int(previous_total.get("outputTokens") or 0)
+    c_reason = int(current_total.get("reasoningTokens") or 0)
+    p_reason = int(previous_total.get("reasoningTokens") or 0)
+    if c_in < p_in or c_out < p_out or c_cache < p_cache:
+        return None
+    d_in = c_in - p_in
+    d_cache = c_cache - p_cache
+    d_out = c_out - p_out
+    d_reason = max(0, c_reason - p_reason)
+    d_total = d_in + d_out
+    if d_total <= 0:
+        return None
+    pct = round((d_cache / d_in) * 100.0, 1) if d_in > 0 and d_cache > 0 else 0.0
+    out: dict[str, Any] = {
+        "inputTokens": d_in,
+        "cachedInputTokens": d_cache,
+        "outputTokens": d_out,
+        "totalTokens": d_total,
+        "cacheHitPct": pct,
+    }
+    if d_reason > 0:
+        out["reasoningTokens"] = d_reason
+    return out
+
+
 class MultiEngineManager:
     """Manages Codex RPC client, AGY headless jobs, quota cache, and L0 digests."""
 
@@ -602,6 +643,7 @@ class MultiEngineManager:
         norm_cid = str(connection_id or "").strip()
         prev_agy_usage: dict[str, Any] | None = None
         prev_agy_usage_gap = False
+        prev_codex_cum_usage: dict[str, Any] | None = None
         prompt_notes: list[str] = []
         if effective_conv_id:
             prev_sess = self._get_session_entry(effective_conv_id)
@@ -626,6 +668,10 @@ class MultiEngineManager:
                         if isinstance(raw_prev_u, dict):
                             prev_agy_usage = raw_prev_u
                         prev_agy_usage_gap = bool(prev_sess.get("usageGap"))
+                elif eng == "codex":
+                    raw_prev_cum = prev_sess.get("lastCumulativeUsage")
+                    if isinstance(raw_prev_cum, dict):
+                        prev_codex_cum_usage = raw_prev_cum
 
         norm_verify_cmds: list[str] = []
         if verify_cmds:
@@ -846,6 +892,13 @@ class MultiEngineManager:
                     if prev_agy_usage_gap and isinstance(delta_usage, dict):
                         delta_usage = {**delta_usage, "includesPriorMissingTurn": True}
                     job["tokenUsage"] = delta_usage
+                elif eng == "codex":
+                    codex_delta = _compute_codex_usage_delta(
+                        cum_norm_usage,
+                        prev_codex_cum_usage,
+                        is_new_thread=not effective_conv_id,
+                    )
+                    job["tokenUsage"] = codex_delta or raw_norm_usage
                 else:
                     job["tokenUsage"] = raw_norm_usage
 
@@ -855,20 +908,22 @@ class MultiEngineManager:
                     if eng == "agy" and raw_norm_usage is None:
                         persisted_last_usage = prev_agy_usage
                         usage_gap_flag = True
-                    self._save_session_entry(
-                        final_tid,
-                        {
-                            "engine": eng,
-                            "model": mdl,
-                            "readonly": readonly,
-                            "projectId": project_id,
-                            "projectRoot": project_root_key,
-                            "connectionId": norm_cid,
-                            "lastUsage": persisted_last_usage,
-                            "usageGap": usage_gap_flag,
-                            "updatedTs": time.time(),
-                        },
-                    )
+                    sess_entry: dict[str, Any] = {
+                        "engine": eng,
+                        "model": mdl,
+                        "readonly": readonly,
+                        "projectId": project_id,
+                        "projectRoot": project_root_key,
+                        "connectionId": norm_cid,
+                        "lastUsage": persisted_last_usage,
+                        "usageGap": usage_gap_flag,
+                        "updatedTs": time.time(),
+                    }
+                    if eng == "codex":
+                        persisted_cum = cum_norm_usage or prev_codex_cum_usage
+                        if isinstance(persisted_cum, dict):
+                            sess_entry["lastCumulativeUsage"] = persisted_cum
+                    self._save_session_entry(final_tid, sess_entry)
 
                 diff_info = {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
                 if not readonly and baseline_tree:
