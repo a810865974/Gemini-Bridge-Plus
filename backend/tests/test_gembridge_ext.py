@@ -323,6 +323,61 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIsNotNone(forced["undo_checkpoint_id"])
             self.assertEqual(target.read_text(encoding="utf-8"), "v1\n")
 
+    def test_delegate_checkpoint_tracks_only_changed_and_created_files(self):
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            store = CheckpointStore(root / "cp")
+            edited = root / "edited.py"
+            unchanged = root / "unchanged.py"
+            missing = root / "missing.py"
+            added = root / "added.py"
+            empty = root / "empty.py"
+            edited.write_text("before\n", encoding="utf-8")
+            unchanged.write_text("keep\n", encoding="utf-8")
+            cp_id = store.capture(
+                [edited, unchanged, missing], action="codex_delegate", project="demo", chat_id="chat"
+            )
+            self.assertIsNotNone(cp_id)
+            self.assertEqual(store.list_checkpoints()[0]["fileCount"], 3)
+
+            edited.write_text("after\n", encoding="utf-8")
+            added.write_text("new file\n", encoding="utf-8")
+            empty.touch()
+            store.record_after_edit(cp_id, extra_new_paths=[added, str(added), empty, edited, missing], prune_unchanged=True)
+
+            checkpoint, = store.list_checkpoints()
+            groups = build_ops_groups([], [{
+                "id": "delegate", "action": "agent_delegate", "status": "completed",
+                "projectId": "demo", "createdAt": checkpoint["createdAt"],
+            }], checkpoints=[checkpoint])
+            card, = groups["items"]
+            self.assertEqual(card["checkpointIds"], [cp_id])
+            diffs = store.diff_checkpoints_batch(card["checkpointIds"])["diffs"]
+            self.assertEqual({Path(d["path"]).name: d["status"] for d in diffs}, {
+                "edited.py": "modified", "added.py": "added", "empty.py": "added",
+            })
+            self.assertEqual(checkpoint["fileCount"], len(diffs))
+            self.assertEqual(card["fileCount"], len(diffs))
+
+            added.write_text("external edit\n", encoding="utf-8")
+            conflict = store.restore_checkpoints_batch([cp_id], allowed_root=root)
+            self.assertTrue(conflict["conflict"], conflict)
+            self.assertEqual(edited.read_text(encoding="utf-8"), "after\n")
+            added.write_text("new file\n", encoding="utf-8")
+            restored = store.restore_checkpoints_batch([cp_id], allowed_root=root)
+            self.assertTrue(restored["ok"], restored)
+            self.assertEqual(edited.read_text(encoding="utf-8"), "before\n")
+            self.assertEqual(unchanged.read_text(encoding="utf-8"), "keep\n")
+            self.assertFalse(added.exists())
+            self.assertFalse(empty.exists())
+
+            no_op_id = store.capture([unchanged, missing], project="demo", chat_id="chat")
+            store.record_after_edit(no_op_id, prune_unchanged=True)
+            self.assertEqual(store.get_checkpoint_meta(no_op_id)["files"], [])
+            self.assertEqual(store.diff_checkpoints_batch([no_op_id])["diffs"], [])
+
     def test_persistence_write_guard_and_doctor(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

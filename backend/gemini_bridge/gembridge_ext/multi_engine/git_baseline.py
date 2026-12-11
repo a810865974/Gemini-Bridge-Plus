@@ -42,13 +42,43 @@ def _capture_git_baseline(cwd: Path) -> str | None:
         if rc_read != 0:
             # Repo may have no commits yet; ignore read-tree failure
             pass
-        _run_git(cwd, ["add", "-A", "."], env_extra=env_extra)
+        rc_add, _, _ = _run_git(cwd, ["add", "-A", "."], env_extra=env_extra)
+        if rc_add != 0:
+            return None
         rc_wt, tree_hash, _ = _run_git(cwd, ["write-tree"], env_extra=env_extra)
         if rc_wt == 0 and tree_hash.strip():
             return tree_hash.strip()
         return None
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _capture_git_ignored_paths(cwd: Path) -> set[Path] | None:
+    """Remember files Git may have omitted from the working-tree baseline."""
+    rc, output, _ = _run_git(
+        cwd, ["ls-files", "-z", "--cached", "--others", "--ignored", "--exclude-standard", "--", "."]
+    )
+    if rc != 0:
+        return None
+    return {
+        Path(p) for p in output.split("\0") if p and ((cwd / p).exists() or (cwd / p).is_symlink())
+    }
+
+
+def _git_created_paths(cwd: Path, baseline_tree: str, ignored_before: set[Path]) -> list[Path]:
+    after_tree = _capture_git_baseline(cwd)
+    if not after_tree or after_tree == baseline_tree:
+        return []
+    rc, output, _ = _run_git(
+        cwd,
+        [
+            "diff-tree", "-r", "--relative", "--no-commit-id", "--name-only", "-z",
+            "--no-renames", "--diff-filter=A", baseline_tree, after_tree, "--", ".",
+        ],
+    )
+    if rc != 0:
+        return []
+    return [cwd / path for p in output.split("\0") if p and (path := Path(p)) not in ignored_before]
 
 
 def _compute_git_diff_since_baseline(cwd: Path, baseline_tree: str | None) -> dict[str, Any]:

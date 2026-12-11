@@ -365,8 +365,14 @@ class CheckpointStore:
             "changed": bool(diff_text),
         }
 
-    def record_after_edit(self, cp_id: str | None) -> None:
-        """Record post-edit file hashes on a checkpoint for external-conflict detection."""
+    def record_after_edit(
+        self,
+        cp_id: str | None,
+        *,
+        extra_new_paths: Iterable[Path | str] | None = None,
+        prune_unchanged: bool = False,
+    ) -> None:
+        """Finalize post-edit hashes and optionally keep only changed files."""
         if not cp_id:
             return
         with _LOCK:
@@ -374,19 +380,45 @@ class CheckpointStore:
                 rec = self._load(cp_id)
             except Exception:
                 return
-            changed = False
+            files: list[dict[str, Any]] = []
             for f in rec.get("files", []):
                 p = Path(f["path"])
-                if p.is_file():
+                try:
+                    after_hash = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+                except OSError:
+                    files.append(f)
+                    continue
+                if prune_unchanged and (
+                    (f.get("existed", True) and after_hash is not None and after_hash == f.get("sha256"))
+                    or (not f.get("existed", True) and after_hash is None)
+                ):
+                    continue
+                files.append({**f, "after_sha256": after_hash})
+
+            if extra_new_paths is not None:
+                seen = {os.path.normcase(f["path"]) for f in rec.get("files", [])}
+                for raw in extra_new_paths:
                     try:
-                        f["after_sha256"] = hashlib.sha256(p.read_bytes()).hexdigest()
-                        changed = True
-                    except OSError:
-                        pass
-                else:
-                    f["after_sha256"] = None
-                    changed = True
-            if changed:
+                        if self._is_reparse_or_symlink(Path(raw)):
+                            continue
+                        p = Path(raw).resolve()
+                        key = os.path.normcase(str(p))
+                        if key in seen or not p.is_file():
+                            continue
+                        after_hash = hashlib.sha256(p.read_bytes()).hexdigest()
+                    except (OSError, RuntimeError):
+                        continue
+                    seen.add(key)
+                    files.append({
+                        "path": str(p),
+                        "existed": False,
+                        "sha256": None,
+                        "size": 0,
+                        "content_b64": "",
+                        "after_sha256": after_hash,
+                    })
+            if files != rec.get("files", []):
+                rec["files"] = files
                 path = self.root / f"{cp_id}.json"
                 tmp = self.root / f".{cp_id}.after.tmp"
                 tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
@@ -554,6 +586,8 @@ class CheckpointStore:
             exists_now = p.is_file()
             before_bytes = base64.b64decode(f["content_b64"]) if existed_before and f.get("content_b64") else b""
             after_bytes = p.read_bytes() if exists_now else b""
+            if existed_before == exists_now and before_bytes == after_bytes:
+                continue
             before_text = before_bytes.decode("utf-8", "replace").splitlines(keepends=True)
             after_text = after_bytes.decode("utf-8", "replace").splitlines(keepends=True)
             diff_lines = list(difflib.unified_diff(
@@ -563,8 +597,6 @@ class CheckpointStore:
                 tofile=f"current/{p.name}",
                 n=3,
             ))
-            if not diff_lines:
-                continue
             status = "added" if (not existed_before and exists_now) else "deleted" if (existed_before and not exists_now) else "modified"
             diff_str = "".join(diff_lines)
             diffs.append({

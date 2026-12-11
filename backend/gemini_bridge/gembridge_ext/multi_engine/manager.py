@@ -10,7 +10,12 @@ from .agy_runner import (
 )
 from .codex_rpc import CodexRpcClient
 from .config import get_multi_engine_config,save_multi_engine_config
-from .git_baseline import _capture_git_baseline,_compute_git_diff_since_baseline
+from .git_baseline import (
+    _capture_git_baseline,
+    _capture_git_ignored_paths,
+    _compute_git_diff_since_baseline,
+    _git_created_paths,
+)
 from .prompt_hygiene import (_compact_raw_log,_compute_agy_usage_delta,_distill_readonly_text,_inline_anchor_slices,_normalize_token_usage,_resolve_cli_binary,_resolve_supported_effort,build_hygiene_prefix,probe_local_env)
 from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
 # ---------------------------------------------------------------------------
@@ -768,6 +773,7 @@ class MultiEngineManager:
             write_lock = _get_write_lock(project_root) if not readonly else None
             acquired = False
             baseline_tree: str | None = None
+            ignored_before: set[Path] | None = None
             cp_id: str | None = None
             try:
                 if write_lock is not None:
@@ -797,6 +803,8 @@ class MultiEngineManager:
                             )
                             if cp_id:
                                 job["checkpointId"] = cp_id
+                                if baseline_tree:
+                                    ignored_before = await asyncio.to_thread(_capture_git_ignored_paths, project_root)
 
                 _on_progress("执行中...")
                 if eng == "codex":
@@ -965,18 +973,34 @@ class MultiEngineManager:
                 job["progress"] = f"[{badge}] 失败: {str(exc)[:100]}"
                 job["digest"] = f"[{badge}] 执行失败: {exc}"
             finally:
-                # Decoupled from Git baseline: always record post-edit hashes after all writes (incl. verify_cmd) stop
-                if not readonly and cp_store is not None and job.get("checkpointId"):
-                    try:
-                        cp_store.record_after_edit(job["checkpointId"])
-                    except Exception as exc:
-                        job.setdefault("notes", []).append(f"记录改后快照哈希失败: {exc}")
-                if acquired and write_lock is not None:
-                    write_lock.release()
-                job["finishedAt"] = _now_iso()
-                job["finishedTs"] = time.time()
-                self._persist_usage_record(job)
-                done_ev.set()
+                # Finalize the checkpoint after all writes, including verify commands.
+                try:
+                    if cp_store is not None and cp_id:
+                        new_paths = []
+                        if baseline_tree and ignored_before is not None:
+                            try:
+                                created_paths = await asyncio.to_thread(
+                                    _git_created_paths, project_root.resolve(), baseline_tree, ignored_before
+                                )
+                                new_paths = [
+                                    p for p in created_paths
+                                    if not p.is_relative_to(cp_store.root)
+                                    and cp_store._path_within_root(str(p), project_root)
+                                ]
+                            except Exception as exc:
+                                job.setdefault("notes", []).append(f"检测新建文件失败: {exc}")
+                        cp_store.record_after_edit(
+                            cp_id, extra_new_paths=new_paths, prune_unchanged=True
+                        )
+                except Exception as exc:
+                    job.setdefault("notes", []).append(f"记录改后快照哈希失败: {exc}")
+                finally:
+                    if acquired and write_lock is not None:
+                        write_lock.release()
+                    job["finishedAt"] = _now_iso()
+                    job["finishedTs"] = time.time()
+                    self._persist_usage_record(job)
+                    done_ev.set()
 
         asyncio.create_task(_worker())
 
