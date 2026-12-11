@@ -1916,13 +1916,20 @@ class McpHub:
         finally:
             rt.stopping = False
 
-    async def stop_server(self, name: str) -> bool:
+    async def stop_server(
+        self,
+        name: str,
+        *,
+        expected_process: asyncio.subprocess.Process | None = None,
+    ) -> bool:
         """Gracefully stop a running bridged MCP server (1.5s stdin grace, then kill_tree_fn)."""
         self._capture_loop()
         rt = self._runtimes.get(name)
         if rt is None:
             return False
         async with rt.lifecycle_lock:
+            if expected_process is not None and rt.process is not expected_process:
+                return False
             was_running = (
                 rt.is_running()
                 or rt.stdout_task is not None
@@ -2234,15 +2241,30 @@ class McpHub:
         rt: _ServerRuntime,
         proc: asyncio.subprocess.Process,
         payload: dict[str, Any],
+        *,
+        timeout_sec: float | None = None,
     ) -> None:
         if proc.stdin is None or proc.returncode is not None:
             raise RuntimeError(f"MCP server '{rt.name}' stdin is closed")
         line = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-        async with rt.write_lock:
-            if proc.stdin is None or proc.returncode is not None:
-                raise RuntimeError(f"MCP server '{rt.name}' stdin is closed")
-            proc.stdin.write(line)
-            await proc.stdin.drain()
+        deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec is not None else None
+
+        async def _do_write() -> None:
+            async with rt.write_lock:
+                if proc.stdin is None or proc.returncode is not None:
+                    raise RuntimeError(f"MCP server '{rt.name}' stdin is closed")
+                proc.stdin.write(line)
+                if deadline is not None:
+                    rem = max(0.05, deadline - time.monotonic())
+                    await asyncio.wait_for(proc.stdin.drain(), timeout=rem)
+                else:
+                    await proc.stdin.drain()
+
+        if deadline is not None:
+            rem = max(0.05, deadline - time.monotonic())
+            await asyncio.wait_for(_do_write(), timeout=rem)
+        else:
+            await _do_write()
 
     async def _send_rpc(
         self,
@@ -2266,15 +2288,27 @@ class McpHub:
         if params is not None:
             msg["params"] = params
 
+        deadline = time.monotonic() + float(timeout_sec)
+        write_completed = False
         try:
-            await self._write_json_line(rt, proc, msg)
+            write_rem = max(0.05, deadline - time.monotonic())
+            await self._write_json_line(rt, proc, msg, timeout_sec=write_rem)
+            write_completed = True
             rt.last_used = time.monotonic()
-            resp = await asyncio.wait_for(fut, timeout=timeout_sec)
+            wait_rem = max(0.05, deadline - time.monotonic())
+            resp = await asyncio.wait_for(fut, timeout=wait_rem)
             rt.last_used = time.monotonic()
             return resp
         except asyncio.TimeoutError:
             rt.pending.pop(req_id, None)
-            # Best-effort MCP cancellation notification
+            if not write_completed:
+                # Stdin pipe wedged: recycle this exact process generation instead of hanging on cancel write
+                try:
+                    await self.stop_server(rt.name, expected_process=proc)
+                except Exception:
+                    pass
+                raise TimeoutError(f"MCP server '{rt.name}' stdin write for '{method}' timed out after {timeout_sec:.1f}s")
+            # Best-effort bounded MCP cancellation notification
             try:
                 await self._write_json_line(
                     rt,
@@ -2284,6 +2318,7 @@ class McpHub:
                         "method": "notifications/cancelled",
                         "params": {"requestId": req_id, "reason": "Hub request timeout"},
                     },
+                    timeout_sec=1.5,
                 )
             except Exception:
                 pass
@@ -3005,11 +3040,19 @@ class McpHub:
 
         async def _execute_call() -> dict[str, Any]:
             resp: dict[str, Any] = {}
+            is_idempotent_tool = bool(read_only)
             for attempt in range(2):
                 rt: _ServerRuntime | None = None
+                failed_proc: asyncio.subprocess.Process | None = None
                 spawned_now = False
                 try:
                     rt, _, spawned_now = await self._ensure_started(resolved_server, acquire_call=True)
+                    failed_proc = rt.process
+                    if not is_idempotent_tool and rt is not None:
+                        meta_t = next((t for t in (rt.tools or []) if t.get("name") == raw_tool), None)
+                        ann = (meta_t or {}).get("annotations") if isinstance(meta_t, dict) else None
+                        if isinstance(ann, dict) and ann.get("readOnlyHint") is True and ann.get("destructiveHint") is not True:
+                            is_idempotent_tool = True
                     resp = await self._send_rpc(
                         rt,
                         "tools/call",
@@ -3026,10 +3069,12 @@ class McpHub:
                 except KeyError as exc:
                     return self._make_error_result(404, str(exc), server=resolved_server, tool=raw_tool)
                 except Exception as exc:
+                    pre_send_closed = "stdin is closed" in str(exc).lower() or "is not running" in str(exc).lower()
                     can_retry = (
                         attempt == 0
                         and not spawned_now
                         and self._is_stale_child_error(exc)
+                        and (pre_send_closed or is_idempotent_tool)
                     )
                     if not can_retry:
                         return self._make_error_result(502, str(exc), server=resolved_server, tool=raw_tool)
@@ -3042,7 +3087,7 @@ class McpHub:
                         rt.active_calls = max(0, rt.active_calls - 1)
                         rt = None
                     try:
-                        await self.stop_server(resolved_server)
+                        await self.stop_server(resolved_server, expected_process=failed_proc)
                     except Exception:
                         pass
                     continue

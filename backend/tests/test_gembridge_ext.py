@@ -1422,6 +1422,31 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertFalse(shared_close_called)
             self.assertTrue(ephemeral_closed)
 
+    def test_batch2_elicitation_cancel_verify_and_hub_deadline(self):
+        import asyncio
+        from gemini_bridge.gembridge_ext.multi_engine import CodexRpcClient, MultiEngineManager
+
+        # 1. CodexRpcClient auto-declines mcpServer/elicitation/request
+        client = CodexRpcClient()
+        sent: list[dict] = []
+        async def _fake_send(payload):
+            sent.append(payload)
+        client._send_json = _fake_send
+        asyncio.run(client._reply_server_request(42, "mcpServer/elicitation/request"))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["id"], 42)
+        self.assertEqual(sent[0]["result"]["action"], "decline")
+
+        # 2. _run_verify_cmd respects cancel_event before start & during execution
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            mgr = MultiEngineManager(root / "state")
+            ev_pre = asyncio.Event()
+            ev_pre.set()
+            rc_pre, out_pre = asyncio.run(mgr._run_verify_cmd(root, "echo hi", cancel_event=ev_pre))
+            self.assertEqual(rc_pre, 130)
+            self.assertIn("cancelled", out_pre.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

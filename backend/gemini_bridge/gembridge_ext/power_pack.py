@@ -958,7 +958,6 @@ def web_audit_impl(
     w = max(320, min(2560, int(width)))
     h = max(320, min(2000, int(height)))
     wait_s = max(0.2, min(8.0, int(wait_ms) / 1000.0))
-    debug_port = _pick_free_port()
     profile_dir = Path(tempfile.mkdtemp(prefix="gbp_audit_"))
     proc: subprocess.Popen[Any] | None = None
     client: _MiniCdpClient | None = None
@@ -967,7 +966,7 @@ def web_audit_impl(
         args = [
             browser_bin,
             "--headless=new",
-            f"--remote-debugging-port={debug_port}",
+            "--remote-debugging-port=0",
             f"--user-data-dir={profile_dir}",
             f"--window-size={w},{h}",
             "--no-first-run",
@@ -985,21 +984,34 @@ def web_audit_impl(
             creationflags=creationflags,
         )
 
-        # Wait for CDP HTTP endpoint
+        # Read dynamically assigned port from profile_dir/DevToolsActivePort to avoid port race
+        debug_port = 0
         ws_url = ""
+        port_file = profile_dir / "DevToolsActivePort"
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{debug_port}/json/list", timeout=1.0) as resp:
-                    targets = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    for t in targets:
-                        if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                            ws_url = str(t["webSocketDebuggerUrl"])
-                            break
-                if ws_url:
-                    break
-            except Exception:
-                time.sleep(0.15)
+            if proc.poll() is not None:
+                break
+            if debug_port <= 0 and port_file.is_file():
+                try:
+                    port_lines = port_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if port_lines and port_lines[0].strip().isdigit():
+                        debug_port = int(port_lines[0].strip())
+                except Exception:
+                    pass
+            if debug_port > 0:
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{debug_port}/json/list", timeout=1.0) as resp:
+                        targets = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        for t in targets:
+                            if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                                ws_url = str(t["webSocketDebuggerUrl"])
+                                break
+                    if ws_url:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.15)
         if not ws_url:
             raise RuntimeError("Headless Chrome/Edge failed to expose DevTools port in time.")
 
@@ -1091,10 +1103,23 @@ def web_audit_impl(
         if proc is not None:
             try:
                 proc.terminate()
-                proc.wait(timeout=3)
+                proc.wait(timeout=2)
             except Exception:
                 try:
-                    proc.kill()
+                    if sys.platform == "win32":
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=0x08000000,
+                            timeout=4,
+                        )
+                    else:
+                        proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=3)
                 except Exception:
                     pass
         shutil.rmtree(profile_dir, ignore_errors=True)

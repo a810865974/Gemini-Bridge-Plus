@@ -931,7 +931,14 @@ class CodexRpcClient:
 
     async def _reply_server_request(self, req_id: Any, method: str) -> None:
         try:
-            if "approval" in method.lower():
+            low = method.lower()
+            if "elicitation" in low:
+                await self._send_json({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"action": "decline", "content": None, "_meta": None},
+                })
+            elif "approval" in low:
                 await self._send_json({"jsonrpc": "2.0", "id": req_id, "result": {"decision": "decline"}})
             else:
                 await self._send_json({
@@ -1064,6 +1071,16 @@ class CodexRpcClient:
                 "isDefault": bool(item.get("isDefault")),
             })
         return models
+
+    async def compact_thread(self, thread_id: str) -> bool:
+        """Ask codex app-server to compact a long thread's context history."""
+        if not self._is_alive() or not thread_id:
+            return False
+        try:
+            await self._request("thread/compact/start", {"threadId": thread_id}, timeout=20.0)
+            return True
+        except Exception:
+            return False
 
     async def interrupt_turn(self, thread_id: str, turn_id: str) -> bool:
         if not self._is_alive() or not thread_id or not turn_id:
@@ -1230,18 +1247,22 @@ class CodexRpcClient:
                 }
             )
             eff = effort if effort in VALID_EFFORTS else "medium"
-            turn_res = await self._request(
-                "turn/start",
-                {
-                    "threadId": tid,
-                    "input": [{"type": "text", "text": prompt, "text_elements": []}],
-                    "cwd": cwd_str,
-                    "approvalPolicy": "never",
-                    "sandboxPolicy": sandbox_policy,
-                    "effort": eff,
-                },
-                timeout=30.0,
-            )
+            try:
+                turn_res = await self._request(
+                    "turn/start",
+                    {
+                        "threadId": tid,
+                        "input": [{"type": "text", "text": prompt, "text_elements": []}],
+                        "cwd": cwd_str,
+                        "approvalPolicy": "never",
+                        "sandboxPolicy": sandbox_policy,
+                        "effort": eff,
+                    },
+                    timeout=30.0,
+                )
+            except asyncio.TimeoutError:
+                await self.close()
+                raise
             if isinstance(turn_res, dict) and isinstance(turn_res.get("turn"), dict):
                 state_box["turn_id"] = str(turn_res["turn"].get("id") or "")
             _touch_event()
@@ -1260,7 +1281,12 @@ class CodexRpcClient:
                         state_box["status"] = "failed"
                         state_box["error"] = f"Codex turn timed out after {timeout_sec}s"
                         interrupted_ok = await self.interrupt_turn(tid, state_box["turn_id"])
-                        if not interrupted_ok:
+                        if interrupted_ok and not done_event.is_set():
+                            try:
+                                await asyncio.wait_for(done_event.wait(), timeout=4.0)
+                            except asyncio.TimeoutError:
+                                pass
+                        if not interrupted_ok or not done_event.is_set():
                             recycle_proc = True
                         break
                     step_timeout = min(5.0, remaining)
@@ -1275,7 +1301,12 @@ class CodexRpcClient:
                             state_box["status"] = "interrupted"
                             state_box["error"] = "Cancelled by user"
                             interrupted_ok = await self.interrupt_turn(tid, state_box["turn_id"])
-                            if not interrupted_ok or idle_age >= 30.0:
+                            if interrupted_ok and not done_event.is_set():
+                                try:
+                                    await asyncio.wait_for(done_event.wait(), timeout=4.0)
+                                except asyncio.TimeoutError:
+                                    pass
+                            if not interrupted_ok or not done_event.is_set() or idle_age >= 30.0:
                                 recycle_proc = True
                         break
                     if idle_sec > 0:
@@ -1327,17 +1358,30 @@ class CodexRpcClient:
         self._proc = None
         if proc is not None and proc.returncode is None:
             try:
-                proc.terminate()
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            if os.name == "nt":
+                # Kill full process tree on Windows to reap leaked child stdio MCP processes (e.g. node_repl.exe).
+                self._kill_tree(proc.pid)
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    self._kill_tree(proc.pid)
+                except Exception:
+                    pass
+            else:
+                try:
+                    proc.terminate()
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except Exception:
-                        pass
-            except Exception:
-                self._kill_tree(proc.pid)
+                    except asyncio.TimeoutError:
+                        self._kill_tree(proc.pid)
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        except Exception:
+                            pass
+                except Exception:
+                    self._kill_tree(proc.pid)
 
     async def close(self) -> None:
         async with self._lock:
@@ -1417,6 +1461,17 @@ def _parse_agy_models_output(raw_text: str) -> list[dict[str, Any]]:
     return out
 
 
+async def _terminate_subprocess_tree(proc: asyncio.subprocess.Process | None) -> None:
+    if proc is None:
+        return
+    if proc.returncode is None:
+        CodexRpcClient._kill_tree(proc.pid)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except Exception:
+            pass
+
+
 async def _fetch_agy_models_official() -> dict[str, Any]:
     agy_bin = _resolve_cli_binary("agy")
     if not agy_bin:
@@ -1430,6 +1485,7 @@ async def _fetch_agy_models_official() -> dict[str, Any]:
     }
     if os.name == "nt":
         kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
@@ -1440,8 +1496,10 @@ async def _fetch_agy_models_official() -> dict[str, Any]:
             return {"ok": False, "models": [], "error": err_text or f"agy models exit {proc.returncode}"}
         return {"ok": True, "models": models, "error": ""}
     except asyncio.TimeoutError:
+        await _terminate_subprocess_tree(proc)
         return {"ok": False, "models": [], "error": "agy models 超时"}
     except Exception as exc:
+        await _terminate_subprocess_tree(proc)
         return {"ok": False, "models": [], "error": str(exc)}
 
 
@@ -1860,10 +1918,12 @@ async def _fetch_agy_quota_official() -> dict[str, Any]:
     }
     if os.name == "nt":
         kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=24.0)
     except Exception as exc:
+        await _terminate_subprocess_tree(proc)
         return {"ok": False, "error": str(exc)}
     raw = stdout_b.decode("utf-8", errors="replace").strip()
     if not raw:
@@ -2676,7 +2736,9 @@ class MultiEngineManager:
                 verify_summary = ""
                 if norm_verify_cmds and not readonly and job["status"] == "completed":
                     _on_progress(f"本地验证: {norm_verify_cmds[0][:60]}")
-                    v_rc, v_out = await self._run_verify_cmds(project_root, norm_verify_cmds)
+                    v_rc, v_out = await self._run_verify_cmds(project_root, norm_verify_cmds, cancel_event=cancel_ev)
+                    if cancel_ev.is_set():
+                        job["status"] = "interrupted"
                     job["verifyExitCode"] = v_rc
                     compacted = compact_command_output(v_out, "", exit_code=v_rc, max_chars=1200)
                     verify_summary = str(compacted.get("summary") or "") if isinstance(compacted, dict) else str(compacted or "")
@@ -2815,7 +2877,15 @@ class MultiEngineManager:
         except Exception:
             pass
 
-    async def _run_verify_cmd(self, cwd: Path, cmd: str) -> tuple[int, str]:
+    async def _run_verify_cmd(
+        self,
+        cwd: Path,
+        cmd: str,
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> tuple[int, str]:
+        if cancel_event is not None and cancel_event.is_set():
+            return 130, "verify_cmd cancelled before start"
         kwargs: dict[str, Any] = {
             "cwd": str(cwd.resolve()),
             "stdout": asyncio.subprocess.PIPE,
@@ -2823,7 +2893,8 @@ class MultiEngineManager:
             "env": _utf8_env(),
         }
         if os.name == "nt":
-            kwargs["creationflags"] = CREATE_NO_WINDOW
+            kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        proc: asyncio.subprocess.Process | None = None
         try:
             if os.name == "nt" and _POWERSHELL_SYNTAX_RE.search(cmd):
                 ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
@@ -2832,19 +2903,46 @@ class MultiEngineManager:
                 )
             else:
                 proc = await asyncio.create_subprocess_shell(cmd, **kwargs)
-            out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=60.0)
-            return int(proc.returncode or 0), out_b.decode("utf-8", errors="replace")
-        except asyncio.TimeoutError:
-            return 124, "verify_cmd timed out after 60s"
+            comm_task = asyncio.create_task(proc.communicate())
+            wait_tasks: list[asyncio.Task[Any]] = [comm_task]
+            cancel_task: asyncio.Task[Any] | None = None
+            if cancel_event is not None:
+                cancel_task = asyncio.create_task(cancel_event.wait())
+                wait_tasks.append(cancel_task)
+            try:
+                done, _ = await asyncio.wait(wait_tasks, timeout=60.0, return_when=asyncio.FIRST_COMPLETED)
+                if comm_task in done:
+                    out_b, _ = comm_task.result()
+                    return int(proc.returncode or 0), out_b.decode("utf-8", errors="replace")
+                await _terminate_subprocess_tree(proc)
+                if not comm_task.done():
+                    comm_task.cancel()
+                    try:
+                        await comm_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                if cancel_task is not None and cancel_task in done:
+                    return 130, "verify_cmd cancelled by user"
+                return 124, "verify_cmd timed out after 60s"
+            finally:
+                if cancel_task is not None and not cancel_task.done():
+                    cancel_task.cancel()
         except Exception as exc:
+            await _terminate_subprocess_tree(proc)
             return 1, str(exc)
 
-    async def _run_verify_cmds(self, cwd: Path, cmds: list[str]) -> tuple[int, str]:
+    async def _run_verify_cmds(
+        self,
+        cwd: Path,
+        cmds: list[str],
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> tuple[int, str]:
         if len(cmds) == 1:
-            return await self._run_verify_cmd(cwd, cmds[0])
+            return await self._run_verify_cmd(cwd, cmds[0], cancel_event=cancel_event)
         chunks: list[str] = []
         for idx, c in enumerate(cmds, 1):
-            rc, out = await self._run_verify_cmd(cwd, c)
+            rc, out = await self._run_verify_cmd(cwd, c, cancel_event=cancel_event)
             chunks.append(f"[{idx}/{len(cmds)}] $ {c}\n{out.strip()}")
             if rc != 0:
                 return rc, "\n\n".join(chunks)
