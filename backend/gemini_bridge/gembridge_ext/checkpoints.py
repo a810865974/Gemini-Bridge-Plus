@@ -319,30 +319,66 @@ class CheckpointStore:
                     action="pre-restore",
                     project=str(rec.get("project") or ""),
                 )
-            except Exception:
-                undo_cp_id = None
+            except Exception as exc:
+                return {
+                    "id": rec["id"],
+                    "ok": False,
+                    "error": f"创建回滚前防悔快照失败，已中止恢复（未修改任何文件）: {exc}",
+                    "restored": [],
+                    "removed": [],
+                    "errors": [],
+                }
+            if not undo_cp_id:
+                return {
+                    "id": rec["id"],
+                    "ok": False,
+                    "error": "未能持久化回滚前防悔快照，已中止恢复（未修改任何文件）。",
+                    "restored": [],
+                    "removed": [],
+                    "errors": [],
+                }
 
         restored: list[str] = []
         removed: list[str] = []
         errors: list[dict[str, str]] = []
+        residual_files: list[str] = []
+        rollback_journal: list[tuple[Path, bool, bytes]] = []
         with _LOCK:
             for f in files:
                 p = Path(f["path"])
                 try:
+                    prev_existed = p.is_file()
+                    prev_bytes = p.read_bytes() if prev_existed else b""
                     if f.get("existed"):
                         data = base64.b64decode(f["content_b64"]) if f.get("content_b64") else b""
                         p.parent.mkdir(parents=True, exist_ok=True)
                         tmp = p.parent / f".{p.name}.gb_restore_{uuid.uuid4().hex[:6]}.tmp"
                         tmp.write_bytes(data)
                         os.replace(tmp, p)
+                        rollback_journal.append((p, prev_existed, prev_bytes))
                         restored.append(str(p))
                     else:
-                        if p.is_file():
+                        if prev_existed:
                             p.unlink()
+                            rollback_journal.append((p, True, prev_bytes))
                             removed.append(str(p))
                 except OSError as exc:
                     errors.append({"path": str(p), "error": str(exc)})
-        return {
+                    for rb_path, rb_existed, rb_bytes in reversed(rollback_journal):
+                        try:
+                            if rb_existed:
+                                rb_path.parent.mkdir(parents=True, exist_ok=True)
+                                rb_tmp = rb_path.parent / f".{rb_path.name}.gb_rb_{uuid.uuid4().hex[:6]}.tmp"
+                                rb_tmp.write_bytes(rb_bytes)
+                                os.replace(rb_tmp, rb_path)
+                            elif rb_path.is_file():
+                                rb_path.unlink()
+                        except OSError as rb_exc:
+                            residual_files.append(f"{rb_path}: {rb_exc}")
+                    restored.clear()
+                    removed.clear()
+                    break
+        out: dict[str, Any] = {
             "id": rec["id"],
             "ok": not errors,
             "undo_checkpoint_id": undo_cp_id,
@@ -350,6 +386,9 @@ class CheckpointStore:
             "removed": removed,
             "errors": errors,
         }
+        if residual_files:
+            out["residual_files"] = residual_files
+        return out
 
     def diff_checkpoints_batch(self, cp_ids: list[str], *, max_chars_per_file: int = 24_000) -> dict[str, Any]:
         """Compute per-file diffs from the earliest pre-task snapshot to current disk."""

@@ -1124,35 +1124,42 @@ class CodexRpcClient:
         cwd_str = str(cwd.resolve())
         sandbox = "read-only" if readonly else "workspace-write"
 
-        tid = str(thread_id or "").strip()
-        if not tid:
-            start_params: dict[str, Any] = {
-                "cwd": cwd_str,
-                "approvalPolicy": "never",
-                "sandbox": sandbox,
-            }
-            if model:
-                start_params["model"] = model
-            t_res = await self._request("thread/start", start_params, timeout=30.0)
-            tid = str(((t_res or {}).get("thread") or {}).get("id") or "")
+        async with self._lock:
+            self._active_turns += 1
+        try:
+            tid = str(thread_id or "").strip()
             if not tid:
-                raise RuntimeError("Codex thread/start returned empty thread id")
-            self._active_threads.add(tid)
-        elif tid not in self._active_threads:
-            resume_params: dict[str, Any] = {
-                "threadId": tid,
-                "cwd": cwd_str,
-                "approvalPolicy": "never",
-                "sandbox": sandbox,
-            }
-            if model:
-                resume_params["model"] = model
-            try:
-                await self._request("thread/resume", resume_params, timeout=30.0)
+                start_params: dict[str, Any] = {
+                    "cwd": cwd_str,
+                    "approvalPolicy": "never",
+                    "sandbox": sandbox,
+                }
+                if model:
+                    start_params["model"] = model
+                t_res = await self._request("thread/start", start_params, timeout=30.0)
+                tid = str(((t_res or {}).get("thread") or {}).get("id") or "")
+                if not tid:
+                    raise RuntimeError("Codex thread/start returned empty thread id")
                 self._active_threads.add(tid)
-            except Exception as exc:
-                log.warning("Codex thread/resume failed for %s: %s", tid, exc)
-                raise RuntimeError(f"Codex thread/resume failed for {tid}: {exc}") from exc
+            elif tid not in self._active_threads:
+                resume_params: dict[str, Any] = {
+                    "threadId": tid,
+                    "cwd": cwd_str,
+                    "approvalPolicy": "never",
+                    "sandbox": sandbox,
+                }
+                if model:
+                    resume_params["model"] = model
+                try:
+                    await self._request("thread/resume", resume_params, timeout=30.0)
+                    self._active_threads.add(tid)
+                except Exception as exc:
+                    log.warning("Codex thread/resume failed for %s: %s", tid, exc)
+                    raise RuntimeError(f"Codex thread/resume failed for {tid}: {exc}") from exc
+        except BaseException:
+            async with self._lock:
+                self._active_turns = max(0, self._active_turns - 1)
+            raise
 
         done_event = asyncio.Event()
         now_mono = time.monotonic()
@@ -1260,7 +1267,6 @@ class CodexRpcClient:
                 }
             )
             eff = effort if effort in VALID_EFFORTS else "medium"
-            self._active_turns += 1
             recycle_proc = False
             try:
                 try:
@@ -1277,8 +1283,7 @@ class CodexRpcClient:
                         timeout=30.0,
                     )
                 except asyncio.TimeoutError:
-                    if self._active_turns <= 1:
-                        await self.close()
+                    recycle_proc = True
                     raise
                 if isinstance(turn_res, dict) and isinstance(turn_res.get("turn"), dict):
                     state_box["turn_id"] = str(turn_res["turn"].get("id") or "")
@@ -1342,10 +1347,12 @@ class CodexRpcClient:
                         if not t.done():
                             t.cancel()
             finally:
-                other_turns_alive = self._active_turns > 1
-                self._active_turns = max(0, self._active_turns - 1)
-                if recycle_proc and not other_turns_alive:
-                    await self.close()
+                async with self._lock:
+                    self._active_turns = max(0, self._active_turns - 1)
+                    # Always recycle on unconfirmed write-turn termination so write_lock is never released early;
+                    # for read-only turns, recycle only when no other concurrent turn shares this process.
+                    if recycle_proc and (not readonly or self._active_turns == 0):
+                        await self._close_locked()
         finally:
             self._listeners.discard(_listener)
             self._last_used = time.monotonic()
@@ -2776,11 +2783,6 @@ class MultiEngineManager:
                 if not readonly and baseline_tree:
                     diff_info = await asyncio.to_thread(_compute_git_diff_since_baseline, project_root, baseline_tree)
                     job["changedFiles"] = diff_info["changedFiles"]
-                    if cp_store is not None and job.get("checkpointId"):
-                        try:
-                            cp_store.record_after_edit(job["checkpointId"])
-                        except Exception as exc:
-                            job.setdefault("notes", []).append(f"记录改后快照哈希失败: {exc}")
 
                 # Optional local verification command(s) (sequential, short-circuit on failure)
                 verify_summary = ""
@@ -2817,6 +2819,12 @@ class MultiEngineManager:
                 job["progress"] = f"[{badge}] 失败: {str(exc)[:100]}"
                 job["digest"] = f"[{badge}] 执行失败: {exc}"
             finally:
+                # Decoupled from Git baseline: always record post-edit hashes after all writes (incl. verify_cmd) stop
+                if not readonly and cp_store is not None and job.get("checkpointId"):
+                    try:
+                        cp_store.record_after_edit(job["checkpointId"])
+                    except Exception as exc:
+                        job.setdefault("notes", []).append(f"记录改后快照哈希失败: {exc}")
                 if acquired and write_lock is not None:
                     write_lock.release()
                 job["finishedAt"] = _now_iso()

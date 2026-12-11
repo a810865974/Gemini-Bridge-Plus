@@ -2243,28 +2243,42 @@ class McpHub:
         payload: dict[str, Any],
         *,
         timeout_sec: float | None = None,
-    ) -> None:
+    ) -> str:
+        """Write one JSON-RPC line with bounded lock wait and drain deadline.
+
+        Returns 'ok'; raises TimeoutError with args[0] == 'lock_timeout' when waiting
+        for write_lock timed out (pipe itself not known wedged), or 'pipe_stall' when
+        stdin.drain() timed out after acquiring the lock.
+        """
         if proc.stdin is None or proc.returncode is not None:
             raise RuntimeError(f"MCP server '{rt.name}' stdin is closed")
         line = (json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
         deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec is not None else None
 
-        async def _do_write() -> None:
-            async with rt.write_lock:
-                if proc.stdin is None or proc.returncode is not None:
-                    raise RuntimeError(f"MCP server '{rt.name}' stdin is closed")
-                proc.stdin.write(line)
-                if deadline is not None:
-                    rem = max(0.05, deadline - time.monotonic())
-                    await asyncio.wait_for(proc.stdin.drain(), timeout=rem)
-                else:
-                    await proc.stdin.drain()
-
         if deadline is not None:
-            rem = max(0.05, deadline - time.monotonic())
-            await asyncio.wait_for(_do_write(), timeout=rem)
+            lock_rem = max(0.05, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(rt.write_lock.acquire(), timeout=lock_rem)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError("lock_timeout") from exc
         else:
-            await _do_write()
+            await rt.write_lock.acquire()
+
+        try:
+            if proc.stdin is None or proc.returncode is not None:
+                raise RuntimeError(f"MCP server '{rt.name}' stdin is closed")
+            proc.stdin.write(line)
+            if deadline is not None:
+                drain_rem = max(0.05, deadline - time.monotonic())
+                try:
+                    await asyncio.wait_for(proc.stdin.drain(), timeout=drain_rem)
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError("pipe_stall") from exc
+            else:
+                await proc.stdin.drain()
+            return "ok"
+        finally:
+            rt.write_lock.release()
 
     async def _send_rpc(
         self,
@@ -2299,10 +2313,15 @@ class McpHub:
             resp = await asyncio.wait_for(fut, timeout=wait_rem)
             rt.last_used = time.monotonic()
             return resp
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError) as exc:
             rt.pending.pop(req_id, None)
             if not write_completed:
-                # Stdin pipe wedged: recycle this exact process generation instead of hanging on cancel write
+                if str(exc) == "lock_timeout":
+                    # Only waited too long for another request's write lock; cancel this request without killing shared process
+                    raise TimeoutError(
+                        f"MCP server '{rt.name}' stdin lock wait for '{method}' timed out after {timeout_sec:.1f}s"
+                    )
+                # Real stdin pipe stall: recycle this exact process generation instead of hanging on cancel write
                 try:
                     await self.stop_server(rt.name, expected_process=proc)
                 except Exception:

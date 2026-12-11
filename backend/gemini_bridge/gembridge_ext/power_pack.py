@@ -349,9 +349,33 @@ def project_pipeline_impl(
             "replacements": count if replace_all else 1,
         })
 
-    # Phase 2: Capture pre-mutation Checkpoint and commit atomically (temp file + os.replace + rollback on failure)
+    # Phase 1b: Validate all commands & cwds BEFORE mutating any disk files
+    from ..command_policy import command_prefix
+    validated_cmds: list[tuple[str, Path, float, str]] = []
+    for item in cmd_list:
+        cmd_str = str(item.get("command") or "").strip()
+        if not cmd_str or "\0" in cmd_str:
+            raise ValueError("Pipeline command must be non-empty without NUL characters.")
+        if command_prefix(cmd_str) is None:
+            raise PermissionError(
+                f"Pipeline command rejected by command policy (high-risk executable or shell metacharacters): {cmd_str[:80]}. "
+                "Use run_command with explicit approval for complex or privileged commands."
+            )
+        sub_cwd = (
+            _safe_resolve_in_root(base, item["cwd"], path_guard=path_guard, blocked_roots=blocked_roots)
+            if item.get("cwd")
+            else base
+        )
+        if not sub_cwd.is_dir():
+            raise ValueError(f"Command cwd does not exist: {sub_cwd}")
+        timeout_s = max(2.0, min(25.0, float(item.get("timeout_seconds") or 20.0)))
+        name = str(item.get("name") or cmd_str[:48])
+        validated_cmds.append((cmd_str, sub_cwd, timeout_s, name))
+
+    # Phase 2: Capture pre-mutation Checkpoint + in-memory backup, then commit atomically
     cp_id: str | None = None
     if staged:
+        originals: dict[Path, bytes] = {p: p.read_bytes() for p in staged}
         if cp_store is not None:
             try:
                 cp_id = cp_store.capture(
@@ -362,6 +386,7 @@ def project_pipeline_impl(
             except Exception:
                 cp_id = None
         import tempfile
+        written_paths: list[Path] = []
         try:
             for path_obj, content in staged.items():
                 tmp_path: str | None = None
@@ -380,6 +405,7 @@ def project_pipeline_impl(
                         tf.flush()
                         os.fsync(tf.fileno())
                     os.replace(tmp_path, path_obj)
+                    written_paths.append(path_obj)
                     tmp_path = None
                 finally:
                     if tmp_path:
@@ -388,12 +414,37 @@ def project_pipeline_impl(
                         except OSError:
                             pass
         except Exception as exc:
-            if cp_store is not None and cp_id:
+            residual: list[str] = []
+            for rb_path in reversed(written_paths):
                 try:
-                    cp_store.restore_checkpoint(cp_id, force=True)
-                except Exception:
-                    pass
-            raise RuntimeError(f"Atomic write failed and rolled back: {exc}") from exc
+                    rb_tmp: str | None = None
+                    try:
+                        with tempfile.NamedTemporaryFile(
+                            mode="wb",
+                            dir=str(rb_path.parent),
+                            prefix=f".{rb_path.name}.rb_",
+                            suffix=".tmp",
+                            delete=False,
+                        ) as rtf:
+                            rb_tmp = rtf.name
+                            rtf.write(originals[rb_path])
+                            rtf.flush()
+                            os.fsync(rtf.fileno())
+                        os.replace(rb_tmp, rb_path)
+                        rb_tmp = None
+                    finally:
+                        if rb_tmp:
+                            try:
+                                os.unlink(rb_tmp)
+                            except OSError:
+                                pass
+                except OSError as rb_exc:
+                    residual.append(f"{rb_path}: {rb_exc}")
+            if residual:
+                raise RuntimeError(
+                    f"Atomic write failed ({exc}); rollback incomplete, residual files: {residual}"
+                ) from exc
+            raise RuntimeError(f"Atomic write failed and verified rolled back: {exc}") from exc
         if cp_store is not None and cp_id:
             try:
                 cp_store.record_after_edit(cp_id)
@@ -401,23 +452,9 @@ def project_pipeline_impl(
                 pass
 
     # Phase 3: Run bounded verification/build commands (capped at 25s each)
-    from ..command_policy import command_prefix
     cmd_results: list[dict[str, Any]] = []
     all_cmd_ok = True
-    for item in cmd_list:
-        cmd_str = str(item.get("command") or "").strip()
-        if not cmd_str or "\0" in cmd_str:
-            raise ValueError("Pipeline command must be non-empty without NUL characters.")
-        if command_prefix(cmd_str) is None:
-            raise PermissionError(
-                f"Pipeline command rejected by command policy (high-risk executable or shell metacharacters): {cmd_str[:80]}. "
-                "Use run_command with explicit approval for complex or privileged commands."
-            )
-        sub_cwd = _safe_resolve_in_root(base, item["cwd"]) if item.get("cwd") else base
-        if not sub_cwd.is_dir():
-            raise ValueError(f"Command cwd does not exist: {sub_cwd}")
-        timeout_s = max(2.0, min(25.0, float(item.get("timeout_seconds") or 20.0)))
-        name = str(item.get("name") or cmd_str[:48])
+    for cmd_str, sub_cwd, timeout_s, name in validated_cmds:
         t0 = time.monotonic()
         try:
             if sys.platform == "win32":

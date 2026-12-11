@@ -1594,6 +1594,63 @@ class TestGemBridgeExt(unittest.TestCase):
         st3, _ = Permissions.describe(r_run)
         self.assertEqual(st3, "running")
 
+    def test_batch6_pipeline_prevalidate_checkpoint_tx_and_hub_lock_timeout(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
+        from gemini_bridge.gembridge_ext.mcp_hub import McpHub, _ServerRuntime
+        from gemini_bridge.gembridge_ext.power_pack import project_pipeline_impl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            f1 = base / "demo.txt"
+            f1.write_text("original\n", encoding="utf-8")
+
+            # 1. project_pipeline validates commands & cwd BEFORE writing any file
+            with self.assertRaises(ValueError):
+                project_pipeline_impl(
+                    base,
+                    edits=[{"path": "demo.txt", "old_text": "original", "new_text": "mutated"}],
+                    commands=[{"command": "echo hi", "cwd": "does_not_exist_dir"}],
+                )
+            self.assertEqual(f1.read_text(encoding="utf-8"), "original\n")
+
+            # 2. restore_checkpoint aborts without touching disk if undo capture fails
+            store = CheckpointStore(base / "cp_state")
+            cp_id = store.capture([f1], action="edit", project="demo")
+            f1.write_text("changed\n", encoding="utf-8")
+            with patch.object(store, "capture", side_effect=OSError("disk full")):
+                res = store.restore_checkpoint(cp_id, force=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(f1.read_text(encoding="utf-8"), "changed\n")
+
+            # 3. McpHub._send_rpc does NOT kill shared server on write_lock wait timeout
+            hub = McpHub(base / "hub_state")
+
+            class _FakeStdin:
+                def write(self, _data: bytes) -> None:
+                    pass
+                async def drain(self) -> None:
+                    pass
+
+            class _FakeProc:
+                returncode = None
+                stdin = _FakeStdin()
+
+            async def _run_lock_timeout():
+                rt = _ServerRuntime(name="srv")
+                rt.process = _FakeProc()  # type: ignore[assignment]
+                await rt.write_lock.acquire()
+                try:
+                    with patch.object(hub, "stop_server", new_callable=AsyncMock) as mock_stop:
+                        with self.assertRaises(TimeoutError):
+                            await hub._send_rpc(rt, "tools/list", {}, timeout_sec=0.1)
+                        mock_stop.assert_not_called()
+                finally:
+                    rt.write_lock.release()
+
+            asyncio.run(_run_lock_timeout())
+
 
 if __name__ == "__main__":
     unittest.main()
