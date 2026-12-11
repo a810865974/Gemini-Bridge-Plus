@@ -73,6 +73,36 @@ def project_result(name, raw):
     return out
 
 
+def approval_payload(name, original, compact):
+    """Project only the receipt. Preserve distinct text, annotations and media."""
+    from mcp import types
+    from .mcp_hub import same_json
+
+    raw = original.structuredContent
+    if not compact or name not in COMPACT_TOOLS or original.isError:
+        return raw, original.content
+    extra = []
+    try:
+        for block in original.content:
+            if (not isinstance(block, types.TextContent)
+                    or set(block.model_dump(exclude_none=True)) != {"type", "text"}):
+                extra.append(block)
+                continue
+            # Untyped FastMCP dictionaries can arrive only as a JSON text block.
+            if raw is None and len(original.content) == 1:
+                value = json.loads(block.text)
+                if isinstance(value, dict):
+                    raw = value
+            if raw is None or not same_json(block.text, raw):
+                extra.append(block)
+        if raw is None or raw.get("interrupted_by_owner"):
+            return original.structuredContent, original.content
+        projected = project_result(name, raw)
+        return (projected if len(_encode(projected)) < len(_encode(raw)) else raw), extra
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return original.structuredContent, original.content
+
+
 def compact_response(name, result):
     from mcp import types
     if not isinstance(result, types.CallToolResult) or result.isError or len(result.content) != 1:

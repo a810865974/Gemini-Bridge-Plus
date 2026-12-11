@@ -56,6 +56,36 @@ class ApprovalWaitTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(PermissionError, "revoked"):
                 await asyncio.wait_for(perms._wait_for_approval("link", aid, 45), timeout=2)
 
+    def test_compact_status_keeps_media_notes_and_authorization(self):
+        from mcp import types
+        with TemporaryDirectory() as tmp:
+            perms = Permissions.__new__(Permissions)
+            perms.store = Store(Path(tmp) / "control.sqlite3")
+            raw = {"matches": [{"path": "same.py", "line": n} for n in range(12)],
+                   "_owner_messages": [{"from": "owner", "text": "retain this"}]}
+            original = types.CallToolResult(structuredContent=raw, content=[
+                types.TextContent(type="text", text=json.dumps(raw, indent=2)),
+                types.ImageContent(type="image", mimeType="image/png", data="AA==", _meta={"source": "fixture"}),
+                types.TextContent(type="text", text="keep separate diagnostics"),
+            ])
+            saved = original.model_dump_json(by_alias=True)
+            with perms.store.tx() as db:
+                revision, _ = perms.store.policy(db, "link", "demo")
+                aid = perms.store.enqueue(db, "instance", "link", "demo", "search_files", [], "Read",
+                                          None, {}, {}, revision, compact_result=True)
+                row = db.execute("SELECT * FROM approvals WHERE id=?", (aid,)).fetchone()
+                perms.store.finish(db, row, "succeeded", "ok", result=saved)
+            result = perms.status("link", aid)
+            self.assertEqual(result.content[1:], original.content[1:])
+            receipt = json.loads(result.content[0].text)
+            self.assertEqual(receipt, result.structuredContent)
+            self.assertEqual(receipt["result"]["_owner_messages"], raw["_owner_messages"])
+            self.assertEqual(len(receipt["result"]["matches"]["rows"]), 12)
+            with perms.store.tx() as db:
+                self.assertEqual(db.execute("SELECT result FROM approvals WHERE id=?", (aid,)).fetchone()[0], saved)
+                db.execute("UPDATE approvals SET revision=revision+1 WHERE id=?", (aid,))
+            self.assertNotIn("result", perms.status("link", aid))
+
     async def test_short_wait_returns_result_or_falls_back_to_pending(self):
         captured = []
         orig_init = Permissions.__init__
@@ -147,6 +177,33 @@ class ApprovalWaitTests(unittest.IsolatedAsyncioTestCase):
 
                     # 4. wait=0 preserves immediate pending
                     perms.approval_wait = 0.0
+                    from gemini_bridge.permission_engine import secret_url_subject
+                    from mcp import types
+                    token = secret_url_subject.set(cid)
+                    try:
+                        hello.write_text("hello world\n" * 12, encoding="utf-8")
+                        response = await perms.mcp.call_tool("search_files", {
+                            "query": "hello", "mode": "text", "compact_result": True,
+                        })
+                        pending_id = response.structuredContent["id"]
+                        with perms.store.tx() as db:
+                            row = db.execute("SELECT * FROM approvals WHERE id=?", (pending_id,)).fetchone()
+                            self.assertNotIn("compact_result", json.loads(row["args"]))
+                            self.assertEqual(row["compact_result"], 1)
+                        perms.store.decide(pending_id, "allow_once", instance=perms.instance)
+                        await perms._wait_for_approval(cid, pending_id, 5)
+                        status = await perms.mcp.call_tool("approval_status", {"id": pending_id})
+                        self.assertEqual(status.structuredContent["status"], "succeeded")
+                        self.assertEqual(len(status.content), 1)
+                        table = status.structuredContent["result"]["matches"]
+                        self.assertEqual(len(table["rows"]), 12)
+                        self.assertEqual(table["pathByIndex"], ["hello.txt"])
+                        with perms.store.tx() as db:
+                            raw = db.execute("SELECT result FROM approvals WHERE id=?", (pending_id,)).fetchone()[0]
+                        original = types.CallToolResult.model_validate_json(raw)
+                        self.assertEqual(len(json.loads(original.content[0].text)["matches"]), 12)
+                    finally:
+                        secret_url_subject.reset(token)
                     imm = await perms.call(cid, "read_file", {"path": str(hello)})
                     self.assertEqual(imm.structuredContent["status"], "pending")
                     perms.store.decide(imm.structuredContent["id"], "deny", instance=perms.instance)

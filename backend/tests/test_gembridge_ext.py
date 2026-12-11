@@ -44,6 +44,14 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(groups[1]["turnPrompt"], chat["turnPrompt"])
         self.assertEqual(groups[1]["steps"][-1]["pollCount"], 5)
         self.assertNotIn("chatId", root)
+        # Within the same minute another user turn queries the existing job.
+        # This cannot revoke an already established origin, live or persisted.
+        new_poll = {**polls[1], "turnId": later["turnId"], "turnPrompt": "Next"}
+        for active, history in (([new_poll], [root, polls[0]]), ([], [new_poll, root, polls[0]])):
+            visible, archived = apply_hud_org(build_ops_groups(active, history)["items"], org)
+            self.assertEqual(archived, 0)
+            self.assertEqual([(g["id"], g["chatKey"], g["turnId"], g["turnPrompt"]) for g in visible],
+                             [("ops_949", chat["chatId"], chat["turnId"], chat["turnPrompt"])])
         # No cache mutation, no label propagation without identity.
         for extra in ([], [{**polls[0], "status": "denied"}],
                       [{**polls[0], "action": "agent_job_cancel"}],
@@ -99,13 +107,50 @@ class TestGemBridgeExt(unittest.TestCase):
                     if path == "/app/other":
                         self.assertIsNone(call["turn_id"])
                         continue
-                    self.assertEqual(call["chat_path"], "/app/original")
+                    self.assertEqual(call["chat_path"], path or "/app/original")
                     with patch.object(probe, "get_active_gemini_chat") as end_probe:
                         store.event(db, None, "c", "p", "agent_consult", "running", "", call=call, call_id=cid)
                         end_probe.assert_not_called()
             with store.read_snapshot() as db:
                 self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
                 self.assertEqual(db.execute("SELECT DISTINCT chat_id FROM activity").fetchone()[0], "original")
+
+    def test_draft_promotion_wins_over_uia_in_dashboard_and_activity(self):
+        from unittest.mock import patch
+        from uuid import uuid4
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import gemini_chat_probe as probe
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "control.sqlite3")
+            with store.tx() as db:
+                db.execute("INSERT INTO connections(id,label) VALUES ('c','Gemini')")
+                db.execute("INSERT INTO current_links VALUES ('inst','c')")
+            for chat in ("actual", "original"):
+                draft = f"draft:{uuid4()}"
+                token = store.chat_ticket("inst", "c", draft)["sessionToken"]
+                observed = dict(chatId="original", chatTitle="Title", turnId="t1", turnPrompt="First")
+                with store.tx() as db, patch.object(probe, "get_active_gemini_chat", return_value=observed):
+                    call_id = store.start_tool_call(db, "inst", "p", "agent_consult", chat_path=draft)
+                active, = store.dashboard("inst")["activeCalls"]
+                self.assertEqual((active["sessionPath"], active["chatId"]), (draft, "original"))
+                path = f"/app/{chat}"
+                store.chat_ticket("inst", "c", path, token)
+                active, = store.dashboard("inst")["activeCalls"]
+                self.assertEqual(active["sessionPath"], path)
+                with store.tx() as db:
+                    row = store.tool_call(db, "inst", call_id)
+                    self.assertIsNone(row["observed_chat_id"])
+                    if chat != observed["chatId"]:
+                        for field in ("chat_title", "turn_id", "turn_prompt"):
+                            self.assertIsNone(row[field])
+                    store.event(db, None, "c", "p", "agent_consult", "running", "", call=row, call_id=call_id)
+                    store.close_tool_call(db, row, "running")
+                activity = store.activity(None)["items"][0]
+                for record in (active, activity):
+                    self.assertEqual(record.get("chatId") or probe.parse_gemini_chat_url(record["sessionPath"]), chat)
+                    for key in ("chatTitle", "turnId", "turnPrompt"):
+                        self.assertEqual(record.get(key), observed[key] if chat == "original" else None)
 
     def test_reversible_model_projections(self):
         from gemini_bridge.gembridge_ext.model_result import project_result, compact_response
@@ -1553,6 +1598,20 @@ class TestGemBridgeExt(unittest.TestCase):
                 for call in mock_start.call_args_list:
                     self.assertEqual(call.kwargs["project_root"], proj_dir)
                     self.assertIsInstance(call.kwargs["project_root"], Path)
+                for tool in ("agent_consult", "agent_delegate"):
+                    for args in ({}, {"engine": " CODEX "}, {"engine": "unknown"}, {"engine": "agy"}):
+                        asyncio.run(registered[tool](prompt="ping", timeout_sec=12, wait_sec=7, **args))
+                        params = mock_start.call_args.kwargs
+                        self.assertEqual(params["timeout_sec"], 12 if args.get("engine") == "agy" else None)
+                        self.assertEqual(params["wait_sec"], 7)
+                    from gemini_bridge.gembridge_ext.multi_engine import manager
+                    cfg = manager.get_multi_engine_config(state_dir)
+                    for requested, enabled, expected in (("agy", "codex", None), ("codex", "agy", 12)):
+                        with patch.object(manager, "get_multi_engine_config", return_value={
+                            **cfg, "codexEnabled": enabled == "codex", "agyEnabled": enabled == "agy",
+                        }):
+                            asyncio.run(registered[tool](prompt="ping", engine=requested, timeout_sec=12))
+                            self.assertEqual(mock_start.call_args.kwargs["timeout_sec"], expected)
 
     def test_codex_rpc_crash_wakes_listener_and_replies_server_request(self) -> None:
         import asyncio

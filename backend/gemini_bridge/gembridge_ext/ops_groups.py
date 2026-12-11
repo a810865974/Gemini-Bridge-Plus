@@ -494,18 +494,30 @@ def _restore_root_context(steps, followups, source):
         # not from a later poll, and never propagate across an unbounded chain.
         raw = source[id(root)]
         end = _parse_iso_ts(raw.get("createdAt")) or root["ts"]
-        early = [s for s in related if s["action"] == "agent_job_status"
-                 and s["chatId"] and not _ERR_RE.search(s["status"])
-                 and not permission_choice(s["turnPrompt"])
-                 and root["ts"] <= s["ts"] <= end + CHAT_PROPAGATE_BURST_SECONDS]
-        if not early or len({s["chatId"] for s in early}) != 1:
-            continue
+        early = []
         expected = root["turnId"]
-        if not root["chatId"] and not raw.get("turnId") and root["turnPrompt"]:
-            expected = compute_turn_id(early[0]["chatId"], root["turnPrompt"])
-        if expected:
-            early = [s for s in early if s["turnId"] == expected]
-        if not early or len({s["turnId"] for s in early if s["turnId"]}) > 1:
+        # The index follows start-time order. A later turn may query this job
+        # without changing the origin established by its first polling burst.
+        for poll in related:
+            if poll["ts"] > end + CHAT_PROPAGATE_BURST_SECONDS:
+                break
+            if (poll["ts"] < root["ts"] or poll["action"] != "agent_job_status"
+                    or not poll["chatId"] or _ERR_RE.search(poll["status"])
+                    or permission_choice(poll["turnPrompt"])):
+                continue
+            if not early and not root["chatId"] and not raw.get("turnId") and root["turnPrompt"]:
+                expected = compute_turn_id(poll["chatId"], root["turnPrompt"])
+            if expected and poll["turnId"] and expected != poll["turnId"]:
+                break
+            if early and early[0]["chatId"] != poll["chatId"]:
+                # Conflicting chats without a turn boundary remain ambiguous.
+                early.clear()
+                break
+            if expected and not poll["turnId"]:
+                continue
+            expected = expected or poll["turnId"]
+            early.append(poll)
+        if not early:
             continue
         root["turnId"] = expected
         for candidate in early:

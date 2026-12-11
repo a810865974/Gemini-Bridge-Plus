@@ -102,7 +102,7 @@ class Store(NoteRouting):
                 if "chat_path" not in tcols:
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN chat_path TEXT")
             act_cols = {row["name"] for row in db.execute("PRAGMA table_info(active_tool_calls)").fetchall()}
-            for column in ("connection_id", "job_id"):
+            for column in ("connection_id", "job_id", "observed_chat_id"):
                 if column not in act_cols:
                     db.execute(f"ALTER TABLE active_tool_calls ADD COLUMN {column} TEXT")
             if "chat_title" not in act_cols:
@@ -111,6 +111,8 @@ class Store(NoteRouting):
                 db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_id TEXT")
             if "turn_prompt" not in act_cols:
                 db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_prompt TEXT")
+            if "compact_result" not in {row["name"] for row in db.execute("PRAGMA table_info(approvals)")}:
+                db.execute("ALTER TABLE approvals ADD COLUMN compact_result INTEGER NOT NULL DEFAULT 0")
             acols = {row["name"] for row in db.execute("PRAGMA table_info(activity)").fetchall()}
             if "job_id" not in acols:
                 db.execute("ALTER TABLE activity ADD COLUMN job_id TEXT")
@@ -154,6 +156,20 @@ class Store(NoteRouting):
         raw = secrets.token_hex(6).upper()
         return f"GB-{raw[0:4]}-{raw[4:8]}-{raw[8:12]}"
 
+    @staticmethod
+    def _promote_draft_calls(db, instance, draft_path, path):
+        # Reconcile the provisional UIA sample in the same transaction as the ticket.
+        chat_id = path.rsplit("/", 1)[-1]
+        db.execute(
+            """UPDATE active_tool_calls SET chat_title=NULL, turn_id=NULL, turn_prompt=NULL
+               WHERE instance=? AND chat_path=? AND observed_chat_id IS NOT NULL AND observed_chat_id<>?""",
+            (instance, draft_path, chat_id),
+        )
+        db.execute("UPDATE active_tool_calls SET chat_path=?, observed_chat_id=NULL WHERE instance=? AND chat_path=?",
+                   (path, instance, draft_path))
+        db.execute("UPDATE last_tool_calls SET chat_path=? WHERE instance=? AND chat_path=?",
+                   (path, instance, draft_path))
+
     def chat_ticket(self, instance, cid, path, draft_token=None, *, lookup_only=False):
         """Local control plane only. The first registration opts this connection into ticket checks."""
         permanent = isinstance(path, str) and re.fullmatch(r"/(?:u/\d+/)?app/[\w-]{1,160}", path)
@@ -181,9 +197,7 @@ class Store(NoteRouting):
                 if draft and draft["path"].startswith("draft:"):
                     if permanent:
                         db.execute("UPDATE chat_sessions SET chat_path=? WHERE cid=? AND token=?", (path, cid, draft_token))
-                        for tbl in ("active_tool_calls", "last_tool_calls"):
-                            db.execute(f"UPDATE {tbl} SET chat_path=? WHERE instance=? AND chat_path=?",
-                                       (path, instance, draft["path"]))
+                        self._promote_draft_calls(db, instance, draft["path"], path)
                     return {"sessionToken": draft_token, "mode": draft["mode"], "revision": draft["revision"]}
                 if permanent and is_gemini_target:
                     prior = db.execute(
@@ -207,11 +221,7 @@ class Store(NoteRouting):
                             (cid, path, draft_token),
                         )
                         if prior["chat_path"].startswith("draft:"):
-                            for tbl in ("active_tool_calls", "last_tool_calls"):
-                                db.execute(
-                                    f"UPDATE {tbl} SET chat_path=? WHERE instance=? AND chat_path=?",
-                                    (path, instance, prior["chat_path"]),
-                                )
+                            self._promote_draft_calls(db, instance, prior["chat_path"], path)
                         return {"sessionToken": draft_token, "mode": prior["mode"], "revision": prior["revision"]}
                 key = "session.ticket_mismatch" if permanent else "session.draft_wrong_connection"
                 raise Problem("conflict", self._text(key))
@@ -465,10 +475,7 @@ class Store(NoteRouting):
         call=None,
     ):
         if call is not None:
-            from .gembridge_ext.gemini_chat_probe import parse_gemini_chat_url
-
-            chat_id = parse_gemini_chat_url(call["chat_path"])
-            chat_title, turn_id, turn_prompt = call["chat_title"], call["turn_id"], call["turn_prompt"]
+            chat_id, chat_title, turn_id, turn_prompt = Store._call_context(call)
         elif call_id is None and chat_id is None and chat_title is None and turn_id is None and turn_prompt is None:
             try:
                 from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat
@@ -509,7 +516,7 @@ class Store(NoteRouting):
 
     def enqueue(
         self, db, instance, cid, project, action, targets, impact, diff, args, signature, revision,
-        *, project_asks=True, display_impact=None, lang=None,
+        *, project_asks=True, display_impact=None, lang=None, compact_result=False,
     ):
         self.expire(db)
         if (
@@ -540,7 +547,8 @@ class Store(NoteRouting):
                 signature["displayImpact"] = display_impact
         aid, now = uuid.uuid4().hex, time.time()
         db.execute(
-            "INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            """INSERT INTO approvals(id,instance,cid,project,action,targets,impact,diff,args,snapshot,
+               revision,created,expires,status,compact_result) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 aid,
                 instance,
@@ -556,6 +564,7 @@ class Store(NoteRouting):
                 now,
                 now + TTL,
                 "pending",
+                int(compact_result),
             ),
         )
         self.event(db, aid, cid, project, action, "pending", display_impact if display_impact is not None else impact)
@@ -712,24 +721,51 @@ class Store(NoteRouting):
         self.stale_approvals(db, cid, project, keep=aid)
 
     @staticmethod
+    def _call_context(row):
+        """Use the same identity for active and completed calls, even after draft promotion."""
+        from .gembridge_ext.gemini_chat_probe import parse_gemini_chat_url
+
+        path = row["chat_path"] or ""
+        observed = row["observed_chat_id"] if "observed_chat_id" in row.keys() else None
+        chat_id = parse_gemini_chat_url(path)
+        if observed:
+            if path.startswith("draft:"):
+                chat_id = observed
+            elif observed != chat_id:
+                return chat_id, None, None, None
+        return chat_id, row["chat_title"], row["turn_id"], row["turn_prompt"]
+
+    @staticmethod
+    def _active_context(row):
+        chat, title, turn, prompt = Store._call_context(row)
+        return {key: value for key, value in (
+            ("chatId", chat if row["observed_chat_id"] else None),
+            ("chatTitle", title), ("turnId", turn), ("turnPrompt", prompt),
+        ) if value}
+
+    @staticmethod
     def start_tool_call(
         db, instance, project, action, summary=None, *,
         chat_path=None, chat_title=None, turn_id=None, turn_prompt=None,
         connection_id=None, job_id=None,
     ):
         provisional = not chat_path or chat_path.startswith("draft:")
+        observed = None
         if provisional or not (chat_title and turn_id and turn_prompt):
             try:
                 from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat, parse_gemini_chat_url
 
                 ctx = get_active_gemini_chat()
                 cid = ctx.get("chatId") or ""
-                if not cid or (not provisional and parse_gemini_chat_url(chat_path) != cid):
+                if (not cid or (not provisional and parse_gemini_chat_url(chat_path) != cid)
+                        or (turn_id and ctx.get("turnId") != turn_id)
+                        or (turn_prompt and ctx.get("turnPrompt") != turn_prompt)):
                     ctx = {}
-                elif provisional:
+                elif not chat_path:
                     chat_path = f"/app/{cid}"
-                if turn_id and ctx.get("turnId") != turn_id:
-                    ctx = {}
+                elif provisional:
+                    # Keep the draft key for the authoritative chat_ticket UPDATE.
+                    observed = cid
                 if chat_title is None:
                     chat_title = ctx.get("chatTitle") or None
                 if turn_id is None:
@@ -740,8 +776,11 @@ class Store(NoteRouting):
                 pass
         call_id = uuid.uuid4().hex
         db.execute(
-            "INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path,chat_title,turn_id,turn_prompt,connection_id,job_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (instance, call_id, project, action, time.time(), summary, chat_path, chat_title, turn_id, turn_prompt, connection_id, job_id),
+            """INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path,
+               chat_title,turn_id,turn_prompt,connection_id,job_id,observed_chat_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (instance, call_id, project, action, time.time(), summary, chat_path, chat_title,
+             turn_id, turn_prompt, connection_id, job_id, observed),
         )
         return call_id
 
@@ -834,9 +873,7 @@ class Store(NoteRouting):
                         **({"jobId": row["job_id"]} if row["job_id"] else {}),
                         **({"summary": row["summary"]} if row["summary"] else {}),
                         **({"sessionPath": row["chat_path"]} if row["chat_path"] else {}),
-                        **({"chatTitle": row["chat_title"]} if "chat_title" in row.keys() and row["chat_title"] else {}),
-                        **({"turnId": row["turn_id"]} if "turn_id" in row.keys() and row["turn_id"] else {}),
-                        **({"turnPrompt": row["turn_prompt"]} if "turn_prompt" in row.keys() and row["turn_prompt"] else {}),
+                        **self._active_context(row),
                         **({"stoppable": True} if row["stoppable"] else {}),
                         **({"approvalId": row["approval_id"]} if row["approval_id"] else {}),
                     }

@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from mcp import types
-from .gembridge_ext.model_result import COMPACT_TOOLS, compact_response
+from .gembridge_ext.model_result import COMPACT_TOOLS, compact_response, approval_payload
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 
@@ -121,12 +121,7 @@ class ProtectedMCP(FastMCP):
             return await cancellation.track(
                 subject, request_id, lambda: self.permissions.call(subject, name, arguments)
             )
-        compact = False
-        if name in COMPACT_TOOLS and "compact_result" in (arguments or {}):
-            arguments = dict(arguments)
-            compact = arguments.pop("compact_result") is True
-        result = await self.permissions.call(subject, name, arguments)
-        return compact_response(name, result) if compact else result
+        return await self.permissions.call(subject, name, arguments)
 
 
 class Permissions:
@@ -245,12 +240,14 @@ class Permissions:
     async def call(self, cid, name, arguments):
         self.identity(cid)
         arguments = dict(arguments or {})
+        compact = name in COMPACT_TOOLS and arguments.pop("compact_result", False) is True
         session_id = arguments.pop("session_id", None)
         legacy_token = arguments.pop("session_token", None)
         session = self.store.check_chat_ticket(cid, session_id if session_id is not None else legacy_token)
         with self.projects.snapshot():
             try:
-                return await self._snapshot_call(cid, name, arguments, session=session)
+                result = await self._snapshot_call(cid, name, arguments, session=session, compact_result=compact)
+                return compact_response(name, result) if compact else result
             except Exception as exc:
                 notes = self.store.claim_pending_notes(cid, name, session["token"] if session else None)
                 if not notes:
@@ -300,7 +297,7 @@ class Permissions:
             types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
         ])
 
-    async def _snapshot_call(self, cid, name, arguments, *, session=None):
+    async def _snapshot_call(self, cid, name, arguments, *, session=None, compact_result=False):
         lang = self.store.language()
         tool = self.mcp._tool_manager.get_tool(name)
         if not tool:
@@ -429,6 +426,7 @@ class Permissions:
                         snap_payload,
                         revision,
                         project_asks=project_mode in ("ask", "ai_assist", "ai_auto"),
+                        compact_result=compact_result,
                         display_impact=scope.localized_impact(lang=lang),
                         lang=lang,
                     )
@@ -644,7 +642,8 @@ class Permissions:
                 approval_status = state if state in ("failed", "interrupted") else "succeeded"
                 if failure is None:
                     summary = f"{summary} · {t(f'activity.status.{state}', lang=lang)}"
-                receipt = result.model_dump_json() if result is not None and failure is None else None
+                # Use MCP wire names (_meta) so annotations survive the approval round trip.
+                receipt = result.model_dump_json(by_alias=True) if result is not None and failure is None else None
                 self.store.finish(db, approval, approval_status, summary, receipt, log, **context)
             if call is not None and not background:
                 self.store.close_tool_call(db, call, status)
@@ -741,16 +740,16 @@ class Permissions:
             if not row:
                 raise Problem("not_found", self._text("approval.unknown_request"))
             reply = {"id": aid, "status": "running" if row["status"] == "approved" else row["status"]}
-            if row["result"] and self.store.policy(db, cid, row["project"])[0] == row["revision"]:
-                original = types.CallToolResult.model_validate_json(row["result"])
-                reply["result"] = original.structuredContent
-                if original.structuredContent and original.structuredContent.get("interrupted_by_owner"):
-                    reply["interrupted_by_owner"] = True
-                receipt = types.TextContent(type="text", text=json.dumps(reply, ensure_ascii=False))
-                return types.CallToolResult(
-                    content=[receipt, *original.content], structuredContent=reply
-                )
-            return reply
+            if not row["result"] or self.store.policy(db, cid, row["project"])[0] != row["revision"]:
+                return reply
+        # Render the authorized snapshot outside the write transaction. The
+        # persisted result stays intact for audit and synchronous approvals.
+        original = types.CallToolResult.model_validate_json(row["result"])
+        reply["result"], extra = approval_payload(row["action"], original, row["compact_result"])
+        if original.structuredContent and original.structuredContent.get("interrupted_by_owner"):
+            reply["interrupted_by_owner"] = True
+        receipt = types.TextContent(type="text", text=json.dumps(reply, ensure_ascii=False, separators=(",", ":")))
+        return types.CallToolResult(content=[receipt, *extra], structuredContent=reply)
 
     async def run_approved(self, row):
         with self.projects.snapshot():

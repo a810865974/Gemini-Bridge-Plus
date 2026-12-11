@@ -301,7 +301,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
                 : [modelTip, buildStepTooltip(st)].filter(Boolean).join("\n");
               return `
               <div class="ops-step-row" title="${esc(stepTip)}">
-                <span class="ops-step-idx">${idx + 1}.</span>
+                <span class="ops-step-idx">${reversedEntries.length - idx}.</span>
                 <span>${icon}</span>
                 <span class="ops-step-name${hasBadge ? " has-engine" : ""}">${labelHtml}</span>
                 <span class="ops-step-time">${esc(formatLocalTime(st.createdAt).slice(11, 16))}</span>

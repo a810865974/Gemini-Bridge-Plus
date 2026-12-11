@@ -694,8 +694,9 @@ class MultiEngineManager:
         explicit_override: bool = False,
         cp_store: CheckpointStore | None = None,
         connection_id: str = "",
+        _resolved_params: tuple[str, str, str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        eng, mdl, eff, cfg = self._resolve_params(
+        eng, mdl, eff, cfg = _resolved_params or self._resolve_params(
             engine=engine,
             readonly=readonly,
             effort=effort,

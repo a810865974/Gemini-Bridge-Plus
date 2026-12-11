@@ -458,6 +458,19 @@ def register_extensions(ctx, state: Path) -> None:
             screenshot_dir=state / ".runs" / "web_audit",
         )
 
+    async def _start_agent_job(*, timeout_sec, **params):
+        # Resolve once: a disabled AGY may route to Codex, or the reverse.
+        # Only AGY accepts an MCP deadline. Codex retains its idle watchdog.
+        if timeout_sec is not None:
+            resolved = me_mgr._resolve_params(
+                engine=params["engine"], readonly=params["readonly"], effort=params["effort"],
+                model=params["model"], explicit_override=params["explicit_override"],
+            )
+            params["_resolved_params"] = resolved
+            if resolved[0] == "codex":
+                timeout_sec = None
+        return await me_mgr.start_job(timeout_sec=timeout_sec, **params)
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def agent_consult(
         prompt: str,
@@ -474,7 +487,7 @@ def register_extensions(ctx, state: Path) -> None:
     ) -> dict[str, Any]:
         """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via official local Codex or AGY CLI (no workspace edits). Prefer passing `anchors` for known locations (auto-inlined locally) and reusing `conversation_id` on follow-ups to preserve prompt cache."""
         project_id, _, root = ctx.projects.select(project, None)
-        return await me_mgr.start_job(
+        return await _start_agent_job(
             project_id=project_id,
             project_root=root,
             prompt=prompt,
@@ -510,7 +523,7 @@ def register_extensions(ctx, state: Path) -> None:
     ) -> dict[str, Any]:
         """Delegate workspace code editing/refactoring to official local Codex or AGY CLI with write-mutex protection, pre-edit Checkpoint snapshot, zero-intrusion Git diff, optional local verification (`verify_cmds` runs locally at zero token cost), and L0 digest return. Pass `target_files`/`anchors` to scope reads and reuse `conversation_id` on follow-ups."""
         project_id, _, root = ctx.projects.select(project, None)
-        return await me_mgr.start_job(
+        return await _start_agent_job(
             project_id=project_id,
             project_root=root,
             prompt=prompt,

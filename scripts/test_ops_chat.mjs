@@ -473,7 +473,7 @@ test("merged cards number visible entries and use compact summaries and children
   assert.match(children, /✅<\/span><span>2026-12-12 03:24:20<\/span>[\s\S]*Gemini 客户端[\s\S]*call-0[\s\S]*成功[\s\S]*file\.txt/);
 });
 
-test("HUD renders one consecutively numbered row per counted entry", () => {
+test("HUD shows newest first with the same chronological numbers as task detail", () => {
   const hudSource = readFileSync(new URL("../desktop_ui_v2/hud_cards.js", import.meta.url), "utf8");
   const window = { GeminiBridgeHud: {} };
   const list = { innerHTML: "" };
@@ -488,7 +488,8 @@ test("HUD renders one consecutively numbered row per counted entry", () => {
     t: (key, vars) => key === "hud.opsCountBadge" ? `${vars.count} 次操作` : key,
   }).renderOpsGroups();
   assert.match(list.innerHTML, /3 次操作/);
-  assert.deepEqual([...list.innerHTML.matchAll(/ops-step-idx">(\d+)\./g)].map((match) => match[1]), ["1", "2", "3"]);
+  assert.deepEqual([...list.innerHTML.matchAll(/ops-step-idx">(\d+)\./g)].map((match) => match[1]), ["3", "2", "1"]);
+  assert.ok(list.innerHTML.indexOf("执行 Git 操作 · 3 次") < list.innerHTML.indexOf("运行本地命令 · 2 次"));
   assert.match(list.innerHTML, /执行 Git 操作 · 3 次/);
   assert.match(list.innerHTML, /运行本地命令 · 2 次/);
 });
