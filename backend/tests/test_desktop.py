@@ -50,6 +50,25 @@ from gemini_bridge.workspace_admin import WorkspaceAdmin
 
 
 class DesktopUiTests(unittest.TestCase):
+    def test_reveal_path_validates_and_delegates_to_file_manager(self):
+        from gemini_bridge.path_reveal import RevealError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            log = directory / "记录, Codex.log"
+            log.write_text("output", encoding="utf-8")
+            api = DesktopBridgeApi(directory)
+            with patch("gemini_bridge.path_reveal.show_target") as reveal:
+                for invalid in (" ", str(directory / "missing.log")):
+                    result = api.reveal_path(invalid)
+                    self.assertFalse(result["ok"])
+                    self.assertTrue(result["error"])
+                reveal.assert_not_called()
+                self.assertEqual(api.reveal_path(str(log)), {"ok": True})
+                reveal.assert_called_once_with({"path": str(log.resolve()), "kind": "file"}, directory=directory)
+                reveal.side_effect = RevealError("unavailable", "Explorer unavailable")
+                self.assertEqual(api.reveal_path(str(log)), {"ok": False, "error": "Explorer unavailable"})
+
     def test_running_tray_refreshes_after_native_language_change(self):
         webview = MagicMock()
         tray = MagicMock()

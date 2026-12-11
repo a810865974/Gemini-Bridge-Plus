@@ -6,6 +6,41 @@
     codex: "icons/avatar-gpt.png",
     agy: "icons/avatar-agy.png",
   };
+  const effortLabels = new Map([["low", "低"], ["medium", "中"], ["high", "高"], ["xhigh", "极高"]]);
+  const logIcons = {
+    copy: '<path d="M9 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3"/><rect x="9" y="3" width="6" height="4" rx="1"/>',
+    reveal: '<path d="M3 17V6a2 2 0 0 1 2-2h4l2 3h7a2 2 0 0 1 2 2v2M3 17l3-6h16l-3 8H5a2 2 0 0 1-2-2Z"/>',
+    copied: '<path d="m5 12 4 4L19 6"/>',
+    error: '<path d="M12 5v9m0 4h.01"/>',
+  };
+  const logIcon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${logIcons[name]}</svg>`;
+
+  function cleanReply(text) {
+    return String(text || "").replace(/\r\n/g, "\n").trim()
+      .replace(/^\[(?:Codex|AGY)\b[^\]\n]*\][ \t]+status=[^\n]*(?:\n|$)/i, "").trim()
+      .replace(/(?:^|\n)[ \t]*Full log(?: \(distilled above\))?:[^\n]*(?:\n(?![ \t]*\n)[^\n]+)*$/i, "").trimEnd();
+  }
+
+  function logPathParts(path) {
+    const split = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+    const filename = path.slice(split + 1);
+    const directory = path.slice(0, split + 1);
+    if (!directory || path.length <= 56) return [directory, filename];
+    const prefix = directory.slice(0, Math.max(3, 56 - filename.length - 4));
+    const boundary = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
+    return [`${boundary >= 0 ? prefix.slice(0, boundary + 1) : prefix}...${path[split]}`, filename];
+  }
+
+  function renderLog(path, en, esc) {
+    const [prefix, filename] = logPathParts(path);
+    const copy = en ? "Copy path" : "复制路径";
+    const reveal = en ? "Open file location" : "打开文件所在位置";
+    return `<div class="td-chat-log td-chat-meta" data-log-lang="${en ? "en" : "zh"}">
+      <span class="td-chat-log-path" title="${esc(path)}"><span class="td-chat-log-prefix">${esc(prefix)}</span><span class="td-chat-log-filename">${esc(filename)}</span></span>
+      <button type="button" class="btn btn-secondary td-chat-log-button" data-copy-path="${esc(path)}" title="${copy}" aria-label="${copy}" aria-live="polite">${logIcon("copy")}</button>
+      <button type="button" class="btn btn-secondary td-chat-log-button" data-reveal-path="${esc(path)}" title="${reveal}" aria-label="${reveal}" aria-live="polite">${logIcon("reveal")}</button>
+    </div>`;
+  }
   const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate";
   const isPoll = (st) => st.action === "agent_job_status";
   const isCancel = (st) => st.action === "agent_job_cancel";
@@ -29,7 +64,7 @@
       const id = jobId(st);
       let turn = id && byJob.get(id);
       if (!turn || isRoot(st)) {
-        turn = { first: st, steps: [], jobRef: {}, pollCount: 0, firstPoll: Infinity, lastPoll: 0 };
+        turn = { first: st, steps: [], jobRef: {}, firstPoll: Infinity, lastPoll: 0 };
         turns.push(turn);
         if (id) byJob.set(id, turn);
       }
@@ -41,7 +76,6 @@
         const last = timestamp(st);
         const spanSec = Number(st.pollSpanSec) || 0;
         const firstTs = parseTsSec(st.firstCreatedAt) || (last ? last - spanSec : 0);
-        turn.pollCount += Number(st.pollCount) || 1;
         if (firstTs > 0) turn.firstPoll = Math.min(turn.firstPoll, firstTs);
         if (last > 0) turn.lastPoll = Math.max(turn.lastPoll, last);
       }
@@ -85,7 +119,7 @@
     const { lang, esc, formatTime, formatAction, formatStatus, usage } = options;
     const en = lang === "en";
     const avatar = (kind, label) => `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><img class="td-chat-avatar-img" src="${avatarSrc[kind] || avatarSrc.codex}" alt="${esc(label)}" /></span>`;
-    const renderTurn = ({ first, steps: entries, jobRef: ref, pollCount, firstPoll, lastPoll }) => {
+    const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }) => {
       const engine = first.engine || ref.engine;
       const engineName = engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine || (en ? "Engine" : "引擎");
       const status = first.jobStatus && !isRunning(first.jobStatus)
@@ -95,27 +129,27 @@
       const error = isError(status);
       const pillClass = running ? "info" : error ? "warn" : "ok";
       const statusText = formatStatus(status);
-      const title = [formatAction(first.action), first.model || ref.model, first.effort || ref.effort, formatTime(first.createdAt || "")]
+      const title = [formatAction(first.action), formatTime(first.createdAt || "")]
         .filter(Boolean).join(" · ");
+      const effort = first.effort || ref.effort;
+      const modelPill = [first.model || ref.model, en ? effort : effortLabels.get(effort) || effort].filter(Boolean).join(" · ");
       const prompt = first.promptPreview || ref.promptPreview || first.summary;
-      const reply = first.responsePreview || ref.summaryPreview || statusText;
+      const reply = cleanReply(first.responsePreview || ref.summaryPreview) || statusText;
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
       const tokens = first.tokenUsage || ref.tokenUsage;
       const span = Number.isFinite(firstPoll) && lastPoll >= firstPoll ? Math.round(lastPoll - firstPoll) : 0;
+      const durationMs = Number(first.durationMs || ref.durationMs);
+      const duration = durationMs > 0 ? Math.round(durationMs / 1000) : span || null;
       const fmtSpan = (sec) => {
         if (sec < 60) return en ? `${sec}s` : `${sec}秒`;
         const m = Math.floor(sec / 60);
         const r = sec % 60;
         return en ? `${m}m${r ? ` ${r}s` : ""}` : `${m}分${r ? `${r}秒` : ""}`;
       };
-      const poll = [
-        pollCount ? (en ? `Polled ${pollCount}×` : `轮询 ${pollCount} 次`) : "",
-        span ? fmtSpan(span) : "",
-      ].filter(Boolean).join(" · ");
       const badges = [
-        tokens?.totalTokens ? `${Number(tokens.totalTokens).toLocaleString(lang)} tok` : "",
+        tokens?.totalTokens ? `${fmtTok(tokens.totalTokens)} tok` : "",
         typeof tokens?.cacheHitPct === "number" ? (en ? `Cache hit ${tokens.cacheHitPct}%` : `缓存命中 ${tokens.cacheHitPct}%`) : "",
-        poll,
+        duration !== null ? fmtSpan(duration) : "",
       ].filter(Boolean).map((label) => `<span class="pill">${esc(label)}</span>`).join("");
       const notes = entries.map((st) => {
         if (isCancel(st) || (st !== first && isError(st.status))) {
@@ -134,15 +168,12 @@
         <div class="td-chat-message">
           ${avatar(engine === "agy" ? "agy" : "codex", engineName)}
           <div class="td-chat-bubble">
-            <div class="td-chat-head td-chat-meta"><strong>${esc(engineName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
+            <div class="td-chat-head td-chat-meta"><strong>${esc(engineName)}</strong>${modelPill ? `<span class="pill">${esc(modelPill)}</span>` : ""}<span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
             <div class="td-chat-text"${running && engine === "codex" ? " data-live-reply" : ""}>${esc(reply)}</div>
             ${running && (first.progress || ref.progress) && (first.progress || ref.progress) !== reply
               ? `<div class="td-chat-meta">${esc(first.progress || ref.progress)}</div>` : ""}
             ${notes.map((note) => `<div class="td-chat-text td-chat-meta">${esc(note)}</div>`).join("")}
-            ${fullLogPath ? `<div class="td-chat-log td-chat-meta">
-              <span>${en ? "Full log" : "完整日志"}: ${esc(fullLogPath)}</span>
-              <button type="button" class="btn btn-secondary btn-sm" data-copy-path="${esc(fullLogPath)}" data-copy-lang="${en ? "en" : "zh"}" aria-live="polite">${en ? "Copy" : "复制"}</button>
-            </div>` : ""}
+            ${fullLogPath ? renderLog(fullLogPath, en, esc) : ""}
           </div>
         </div>
       </div>`;
@@ -216,26 +247,47 @@
     card.addEventListener("toggle", () => {
       if (card.open) scroll.scrollTop = Number(scroll.dataset.savedScrollTop);
     });
-    for (const button of card.querySelectorAll("[data-copy-path]")) {
-      const label = button.textContent;
-      const en = button.dataset.copyLang === "en";
+    for (const button of card.querySelectorAll("[data-copy-path], [data-reveal-path]")) {
+      const label = button.title;
+      const copying = button.hasAttribute("data-copy-path");
+      const en = button.closest(".td-chat-log").dataset.logLang === "en";
       button.addEventListener("click", async () => {
         button.disabled = true;
+        const api = window.pywebview?.api;
+        let feedback;
+        let icon;
         try {
-          const path = button.dataset.copyPath;
-          const api = window.pywebview?.api;
-          if (api?.copy_text) {
-            const result = await api.copy_text(path);
-            if (!result?.ok) throw new Error("Clipboard write failed");
+          if (copying) {
+            const path = button.dataset.copyPath;
+            if (api?.copy_text) {
+              if (!(await api.copy_text(path))?.ok) throw new Error();
+            } else {
+              await navigator.clipboard.writeText(path);
+            }
+            feedback = en ? "Copied" : "已复制";
+            icon = "copied";
           } else {
-            await navigator.clipboard.writeText(path);
+            const result = await api?.reveal_path?.(button.dataset.revealPath);
+            if (!result?.ok) throw new Error(result?.error);
+            button.disabled = false;
+            return;
           }
-          button.textContent = en ? "Copied" : "已复制";
-        } catch {
-          button.textContent = en ? "Copy failed" : "复制失败";
+        } catch (error) {
+          feedback = copying ? (en ? "Copy failed" : "复制失败")
+            : (error?.message || (en ? "Could not open file location" : "无法打开文件所在位置"));
+          icon = "error";
         }
+        button.innerHTML = logIcon(icon);
+        button.dataset.feedback = icon;
+        button.dataset.gbTip = feedback;
+        button.title = feedback;
+        button.setAttribute("aria-label", feedback);
         window.setTimeout(() => {
-          button.textContent = label;
+          button.innerHTML = logIcon(copying ? "copy" : "reveal");
+          delete button.dataset.feedback;
+          button.dataset.gbTip = label;
+          button.title = label;
+          button.setAttribute("aria-label", label);
           button.disabled = false;
         }, 1500);
       });

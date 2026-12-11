@@ -908,8 +908,17 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
     flex: none;
     margin-inline-start: auto;
     color: var(--text-2);
+    transition: transform 0.13s ease;
+  }
+  select.input:open::picker-icon {
+    transform: rotate(180deg);
   }
   select.input::picker(select) {
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: none;
+    min-block-size: 0;
+    max-block-size: stretch;
+    overflow-y: auto;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);
     background: var(--card-bg);
@@ -917,6 +926,25 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
     padding: 4px;
     margin-top: 4px;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+    opacity: 0;
+    transform: translateY(-4px);
+    transition: opacity 0.13s ease, transform 0.13s ease, overlay 0.13s allow-discrete, display 0.13s allow-discrete;
+  }
+  select.input:open::picker(select) {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  @starting-style {
+    select.input:open::picker(select) {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    select.input::picker-icon,
+    select.input::picker(select) {
+      transition: none;
+    }
   }
   select.input option {
     border-radius: var(--radius-sm);

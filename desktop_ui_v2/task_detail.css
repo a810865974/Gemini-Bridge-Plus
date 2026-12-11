@@ -784,8 +784,7 @@ html, body.td-body {
   font-size: 11px;
 }
 
-.td-chat-head,
-.td-chat-log {
+.td-chat-head {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -793,17 +792,54 @@ html, body.td-body {
 }
 
 .td-chat-log {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border);
 }
 
-.td-chat-log > span {
-  flex: 1 1 160px;
+.td-chat-log-path {
+  display: flex;
+  flex: 1;
   min-width: 0;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
 
-.td-chat-log > button {
-  margin-inline-start: auto;
+.td-chat-log-prefix,
+.td-chat-log-filename {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.td-chat-log-prefix {
+  flex-shrink: 10;
+}
+
+.td-chat-log-button {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+
+.td-chat-log-button svg {
+  width: 13px;
+  height: 13px;
+}
+
+.td-chat-log-button[data-feedback="copied"] {
+  color: var(--ok-text);
+  opacity: 1;
+}
+
+.td-chat-log-button[data-feedback="error"] {
+  color: var(--danger-text);
+  opacity: 1;
 }
 
 .td-chat-text {

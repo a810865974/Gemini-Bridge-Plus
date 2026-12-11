@@ -934,6 +934,28 @@ class DesktopBridgeApi:
         ok = copy_to_clipboard(text)
         return {"ok": ok}
 
+    def reveal_path(self, path: str) -> dict:
+        from .path_reveal import RevealError, show_target
+
+        if not isinstance(path, str) or not path.strip() or any(ord(ch) < 32 for ch in path):
+            return {"ok": False, "error": t("reveal.invalid_path", directory=self.directory)}
+        try:
+            candidate = Path(path)
+            if path.startswith(("\\", "//")) or (candidate.anchor and not candidate.is_absolute()):
+                return {"ok": False, "error": t("reveal.local_only", directory=self.directory)}
+            target = (self.directory / candidate).resolve(strict=True)
+            is_directory = target.is_dir()
+            if not is_directory and not target.is_file():
+                return {"ok": False, "error": t("reveal.regular_only", directory=self.directory)}
+            show_target({"path": str(target), "kind": "directory" if is_directory else "file"}, directory=self.directory)
+        except RevealError as exc:
+            return {"ok": False, "error": str(exc)}
+        except (FileNotFoundError, NotADirectoryError):
+            return {"ok": False, "error": t("reveal.not_found", directory=self.directory)}
+        except (OSError, ValueError, RuntimeError, ImportError):
+            return {"ok": False, "error": t("reveal.inaccessible", directory=self.directory)}
+        return {"ok": True}
+
     def get_desktop_notify(self) -> dict:
         prefs = load_desktop_prefs(self.directory)
         return {"ok": True, "enabled": bool(prefs.get("desktopNotify", True))}

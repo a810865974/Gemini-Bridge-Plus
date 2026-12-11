@@ -110,3 +110,95 @@ test("rounding does not cap the inner range below Chromium's actual maximum", ()
   assert.equal(inner.scrollTop, 99.2);
   assert.equal(outer.scrollTop, 62);
 });
+
+const logPath = String.raw`C:\Users\long-profile-name\long-log-directory\cmd_1797000356583_bca4ab.log`;
+const escapeHtml = (value) => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+
+function renderReply({ lang = "zh-CN", responsePreview, durationMs, jobRef = {} }) {
+  const window = {};
+  runInNewContext(source, { window });
+  return window.opsChat.render([
+    {
+      action: "agent_delegate", jobId: "job", engine: "codex", createdAt: "2026-12-11T23:44:01Z",
+      model: "gpt-6.2-sol", effort: "medium", jobStatus: "completed",
+      responsePreview, durationMs, fullLogPath: logPath, tokenUsage: { totalTokens: 233607 },
+    },
+    {
+      action: "agent_job_status", jobId: "job", ts: 1797032660,
+      pollCount: 3, pollSpanSec: 17, jobRef,
+    },
+  ], {
+    lang, esc: escapeHtml,
+    formatTime: (value) => value.slice(11, 19),
+    formatAction: () => "Execute",
+    formatStatus: (value) => value,
+  }).chatHtml;
+}
+
+test("reply strips digest wrappers and renders compact localized pills and log actions", () => {
+  const html = renderReply({
+    responsePreview: `[Codex · gpt-6.2-sol] status=completed | session=abc\r\n\r\nReply <body>\r\n\r\nFull log: ${logPath}`,
+    durationMs: 116600,
+    jobRef: { durationMs: 31000 },
+  });
+  assert.match(html, /td-chat-meta">Execute · 23:44:01<\/div>/);
+  assert.match(html, /<strong>Codex<\/strong><span class="pill">gpt-6\.2-sol · 中<\/span><span class="pill ok">completed/);
+  assert.match(html, /<span class="pill">233\.6k tok<\/span>/);
+  assert.ok(html.includes('<span class="pill">1分57秒</span>'));
+  assert.match(html, /class="td-chat-text">Reply &lt;body><\/div>/);
+  assert.doesNotMatch(html, /status=completed|Full log:|轮询|Polled|31秒|17秒/);
+  assert.ok(html.includes(`title="${logPath}"`));
+  assert.ok(html.includes(String.raw`<span class="td-chat-log-prefix">C:\Users\...\</span>`));
+  assert.match(html, /td-chat-log-filename">cmd_1797000356583_bca4ab\.log<\/span>/);
+  assert.match(html, /data-copy-path="[^"]+" title="复制路径" aria-label="复制路径"[^>]*><svg/);
+  assert.match(html, /data-reveal-path="[^"]+" title="打开文件所在位置" aria-label="打开文件所在位置"[^>]*><svg/);
+});
+
+test("reply keeps real paragraphs and falls back to job ref duration or poll span", () => {
+  const preview = "[AGY · model] status=completed\n\nFull log: mentioned in the reply\n\nFinal paragraph\n\nFull log (distilled above): /tmp/log\ncontinued footer";
+  let html = renderReply({ lang: "en", responsePreview: preview, jobRef: { durationMs: 42400 } });
+  assert.match(html, /gpt-6\.2-sol · medium/);
+  assert.match(html, /<span class="pill">42s<\/span>/);
+  assert.match(html, /Full log: mentioned in the reply\n\nFinal paragraph<\/div>/);
+  assert.doesNotMatch(html, /status=completed|distilled above|continued footer|Polled/);
+  html = renderReply({ lang: "en", responsePreview: preview });
+  assert.match(html, /<span class="pill">17s<\/span>/);
+  assert.match(html, /aria-label="Copy path"/);
+  assert.match(html, /aria-label="Open file location"/);
+});
+
+test("log actions send the full path and copy feedback restores the icon", async () => {
+  const calls = [], timers = [];
+  const makeButton = (action, title) => ({
+    title,
+    dataset: action === "copy" ? { copyPath: logPath } : { revealPath: logPath },
+    hasAttribute: (attribute) => attribute === "data-copy-path" && action === "copy",
+    closest: () => ({ dataset: { logLang: "en" } }),
+    addEventListener(_event, handler) { this.click = handler; },
+    setAttribute(_attribute, value) { this.label = value; },
+  });
+  const copy = makeButton("copy", "Copy path");
+  const reveal = makeButton("reveal", "Open file location");
+  const window = {
+    setTimeout(fn, delay) { timers.push({ fn, delay }); },
+    pywebview: { api: {
+      copy_text(path) { calls.push(["copy", path]); return { ok: true }; },
+      reveal_path(path) { calls.push(["reveal", path]); return { ok: true }; },
+    } },
+  };
+  runInNewContext(source, { window });
+  const scroll = { dataset: {}, addEventListener() {} };
+  const card = { querySelector: () => scroll, querySelectorAll: () => [copy, reveal], addEventListener() {} };
+  window.opsChat.replaceCard({ dataset: {}, querySelector: () => card, addEventListener() {} }, "task", "");
+  await copy.click();
+  assert.equal(copy.dataset.feedback, "copied");
+  assert.match(copy.innerHTML, /m5 12 4 4L19 6/);
+  assert.equal(copy.label, "Copied");
+  assert.equal(timers[0].delay, 1500);
+  timers[0].fn();
+  assert.equal(copy.label, "Copy path");
+  assert.equal(copy.disabled, false);
+  await reveal.click();
+  assert.equal(reveal.disabled, false);
+  assert.deepEqual(calls, [["copy", logPath], ["reveal", logPath]]);
+});
