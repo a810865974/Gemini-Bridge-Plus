@@ -149,6 +149,9 @@ class MultiEngineManager:
                 "checkpointId": j.get("checkpointId") or "",
                 "tokenUsage": j.get("tokenUsage"),
                 "quotaAfter": j.get("quotaAfter"),
+                "promptPreview": str(j.get("promptPreview") or ""),
+                "summaryPreview": str(j.get("digest") or "")[:2400],
+                "fullLogPath": str(j.get("fullLogPath") or ""),
             }
             for j in items[:limit]
         ]

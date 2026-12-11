@@ -601,9 +601,12 @@
       const stepsHtml = steps.length
         ? `<div class="td-ops-list">${reversedSteps
             .map(({ st, idx }) => {
-              const isErr = /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status || "");
-              const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
-              const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
+              const isEngineRoot = st.action === "agent_consult" || st.action === "agent_delegate";
+              const effectiveStatus = isEngineRoot ? st.jobStatus || st.status : st.status;
+              const isRunning = isEngineRoot ? /^(running|queued|pending)$/i.test(effectiveStatus || "") : st.running;
+              const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(effectiveStatus || "");
+              const icon = isRunning ? "🔄" : isErr ? "⚠️" : "✅";
+              const pillCls = isRunning ? "info" : isErr ? "warn" : "ok";
               const tokStr = st.tokenUsage ? fmtTokDetail(st.tokenUsage) : "";
               const qStr = st.quotaAfter ? fmtQuota(st.quotaAfter) : "";
               const refStr = st.action === "agent_job_status" && st.jobRef && st.jobRef.tokenUsage
@@ -618,11 +621,10 @@
                     ? `Polled ${pollCount}×${st.pollSpanSec ? ` over ${fmtSpan(st.pollSpanSec)}` : ""}`
                     : `轮询 ${pollCount} 次${st.pollSpanSec ? ` · 跨度 ${fmtSpan(st.pollSpanSec)}` : ""}`)
                 : "";
-              const isEngineRoot = st.action === "agent_consult" || st.action === "agent_delegate";
               const promptText = st.promptPreview || (st.jobRef && st.jobRef.promptPreview) || "";
               const replyText = st.responsePreview || (st.jobRef && st.jobRef.summaryPreview) || "";
               const fullLogPath = st.fullLogPath || (st.jobRef && st.jobRef.fullLogPath) || "";
-              const engineDetailsHtml = (promptText || replyText)
+              const engineDetailsHtml = (promptText || replyText || fullLogPath)
                 ? `<div class="td-ops-details-wrap">
                     ${promptText ? `<details class="td-ops-detail">
                       <summary>${state.lang === "en" ? "Prompt sent to engine" : "发送给引擎的指令"}</summary>
@@ -631,8 +633,8 @@
                     ${replyText ? `<details class="td-ops-detail"${isEngineRoot ? " open" : ""}>
                       <summary>${state.lang === "en" ? "Engine response summary" : "引擎回复摘要"}</summary>
                       <pre class="td-ops-log">${esc(replyText)}</pre>
-                      ${fullLogPath ? `<div class="td-ops-log-path">${state.lang === "en" ? "Full log" : "完整日志"}: ${esc(fullLogPath)}</div>` : ""}
                     </details>` : ""}
+                    ${fullLogPath ? `<div class="td-ops-log-path">${state.lang === "en" ? "Full log" : "完整日志"}: ${esc(fullLogPath)}</div>` : ""}
                   </div>`
                 : "";
               return `
@@ -644,7 +646,7 @@
                       <strong title="${esc(st.action || "")}">${esc(formatActionLabel(st.action))}</strong>
                       ${pollBadge}
                     </div>
-                    <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
+                    <span class="pill ${pillCls}">${esc(formatStepStatus(effectiveStatus))}</span>
                   </div>
                   <div class="td-ops-meta">
                     <span>${esc(formatLocalTime(st.createdAt || ""))}</span>

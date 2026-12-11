@@ -48,7 +48,7 @@ MUTATING_OR_EXEC_ACTIONS = {
     "project_pipeline",
     "agent_delegate",
 }
-_ERR_RE = re.compile(r"err|fail|deny|denied|cancel|expired|interrupted", re.IGNORECASE)
+_ERR_RE = re.compile(r"err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout", re.IGNORECASE)
 _JOB_ID_RE = re.compile(r"\b(me_\d+_[0-9a-f]{4,12})\b", re.IGNORECASE)
 
 ACTION_ZH: dict[str, str] = {
@@ -195,11 +195,24 @@ def _attach_engine_usage(
     if not records:
         return
     by_id: dict[str, dict[str, Any]] = {}
+    status_rank: dict[str, tuple[bool, float]] = {}
     for rec in records:
         jid = str(rec["jobId"])
-        prev = by_id.get(jid)
-        if prev is None or (rec.get("tokenUsage") and not prev.get("tokenUsage")):
-            by_id[jid] = rec
+        merged = by_id.setdefault(jid, {})
+        finished_ts = float(rec.get("finishedTs") or 0.0)
+        merged["finishedTs"] = max(merged.get("finishedTs", 0.0), finished_ts)
+        for key, value in rec.items():
+            if key in ("status", "finishedTs"):
+                continue
+            previous = merged.get(key)
+            if key not in merged or (value and not previous and previous is not False):
+                merged[key] = value
+        status = str(rec.get("status") or "")
+        if status:
+            rank = (status.lower() not in {"running", "queued", "pending"}, finished_ts)
+            if jid not in status_rank or rank > status_rank[jid]:
+                merged["status"] = status
+                status_rank[jid] = rank
 
     all_recs = list(by_id.values())
     claimed_ids: set[str] = set()
@@ -254,6 +267,11 @@ def _attach_engine_usage(
                 rec = _find_rec_for_step(st)
                 if rec is not None:
                     st["jobId"] = rec["jobId"]
+                    st["jobStatus"] = rec.get("status") or ""
+                    if _ERR_RE.search(st["jobStatus"]):
+                        g["hasError"] = True
+                        if not g["isActive"]:
+                            g["status"] = "failed"
                     st["engine"] = rec.get("engine") or ""
                     st["model"] = rec.get("model") or ""
                     st["effort"] = rec.get("effort") or ""
@@ -405,8 +423,12 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
                     last_ts = float(st.get("ts") or 0.0)
                     if first_ts > 0.0 and last_ts >= first_ts:
                         merged["pollSpanSec"] = int(round(last_ts - first_ts))
-                    if not merged.get("jobRef") and prev.get("jobRef"):
-                        merged["jobRef"] = prev["jobRef"]
+                    if prev_ref := prev.get("jobRef"):
+                        job_ref = dict(merged.get("jobRef") or prev_ref)
+                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter"):
+                            if not job_ref.get(key) and prev_ref.get(key):
+                                job_ref[key] = prev_ref[key]
+                        merged["jobRef"] = job_ref
                     folded[-1] = merged
                     changed = True
                     continue

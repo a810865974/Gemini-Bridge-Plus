@@ -2231,6 +2231,93 @@ class TestGemBridgeExt(unittest.TestCase):
             checker.visit(tree)
             self.assertEqual(checker.missing, [], f"Undefined names in {py_file.name}: {checker.missing}")
 
+    def test_multi_engine_list_jobs_includes_previews(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = MultiEngineManager(Path(tmp))
+            job = {
+                "jobId": "me_1700000000000_abcdef",
+                "engine": "codex",
+                "status": "running",
+                "promptPreview": "Review the workspace",
+                "fullLogPath": "logs/consult.log",
+            }
+            manager._jobs[job["jobId"]] = job
+            snapshot, = manager.list_jobs()
+            self.assertEqual(snapshot["promptPreview"], "Review the workspace")
+            self.assertEqual(snapshot["summaryPreview"], "")
+            self.assertEqual(snapshot["fullLogPath"], "logs/consult.log")
+
+            job.update(status="completed", digest="x" * 2500)
+            snapshot, = manager.list_jobs()
+            self.assertEqual(snapshot["summaryPreview"], "x" * 2400)
+
+    def test_ops_group_merges_job_usage_and_displays_terminal_status(self) -> None:
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        job_id = "me_1700000000000_abcdef"
+        activity = {
+            "id": "consult",
+            "action": "agent_consult",
+            "status": "running",
+            "createdAt": "2023-11-14T22:13:30Z",
+            "summary": f"Consult {job_id}",
+        }
+        tokens = {"totalTokens": 150}
+        live = {"jobId": job_id, "status": "running", "tokenUsage": tokens}
+        saved = {
+            "jobId": job_id,
+            "finishedTs": 1700000120.0,
+            "tokenUsage": tokens,
+            "promptPreview": "Review the workspace",
+            "summaryPreview": "Review complete",
+            "fullLogPath": "logs/consult.log",
+            "quotaAfter": {"codex5h": 75},
+            "durationMs": 120000,
+        }
+        for job_status in ("completed", "failed", "timed_out", "cancelled"):
+            with self.subTest(job_status=job_status):
+                grouped = build_ops_groups(
+                    [], [activity], engine_usage=[live, {**saved, "status": job_status}],
+                )
+                card, = grouped["items"]
+                step, = card["steps"]
+                self.assertEqual(step["status"], "running")
+                self.assertEqual(step["jobStatus"], job_status)
+                self.assertEqual(step["promptPreview"], saved["promptPreview"])
+                self.assertEqual(step["responsePreview"], saved["summaryPreview"])
+                self.assertEqual(step["fullLogPath"], saved["fullLogPath"])
+                self.assertEqual(step["tokenUsage"], tokens)
+                self.assertEqual(step["quotaAfter"], saved["quotaAfter"])
+                self.assertEqual(step["durationMs"], saved["durationMs"])
+                self.assertEqual(card["hasError"], job_status != "completed")
+                self.assertEqual(card["status"], "completed" if job_status == "completed" else "failed")
+
+    def test_job_status_poll_fold_backfills_partial_job_ref(self) -> None:
+        from gemini_bridge.gembridge_ext.ops_groups import _fold_job_status_polls
+
+        job_id = "me_1700000000000_abcdef"
+        previous_ref = {
+            "jobId": job_id,
+            "promptPreview": "Review the workspace",
+            "summaryPreview": "Initial response",
+            "fullLogPath": "logs/consult.log",
+            "tokenUsage": {"totalTokens": 150},
+            "quotaAfter": {"codex5h": 75},
+        }
+        poll = {"action": "agent_job_status", "status": "ok"}
+        group = {"steps": [
+            {**poll, "jobRef": previous_ref, "ts": 100},
+            {**poll, "jobRef": {"jobId": job_id, "summaryPreview": "Final response"}, "ts": 110},
+        ]}
+
+        _fold_job_status_polls([group])
+
+        step, = group["steps"]
+        self.assertEqual(step["jobRef"], {**previous_ref, "summaryPreview": "Final response"})
+        self.assertEqual(step["pollCount"], 2)
+
     def test_engine_prompt_reply_preview_and_poll_folding(self) -> None:
         import time
 
