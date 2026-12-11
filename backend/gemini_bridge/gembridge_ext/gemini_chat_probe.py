@@ -33,9 +33,14 @@ def _strip_mentions(text: str) -> str:
     cleaned = _TRAILING_MENTION_RE.sub("", cleaned).strip()
     return cleaned or text.strip()
 _YOU_SAID_RE = re.compile(r"^\s*(?:你说|You\s+said)\s*[:：]?\s*", re.IGNORECASE)
+_FILLER_BOUNDARY = r"[\s，,：:、。！？!?；;]"
 _FILLER_PREFIX_RE = re.compile(
-    r"^(?:(?:我就是说|不好意思发错了|不好意思|回答我几个问题|刚刚在这里|刚刚|麻烦帮我|麻烦|等下|等一下|先别改|先帮我|帮我看看|帮我查一下|帮我|请帮我|请问|请|能不能把|能不能|能否把|能否|我希望的是|我想要的是|我想|嗯|好的|好吧|还有|另外|顺便帮我|顺便|现在|这个|就是|再帮我|再)\s*[，,：:、\s]*)+",
-    re.IGNORECASE,
+    r"^(?:(?:"
+    r"(?:刚刚在这里|刚刚|等下|等一下|嗯|好的|好吧|还有|另外|顺便|现在|这个|就是|就是说|再)"
+    rf"(?={_FILLER_BOUNDARY}|$)"
+    r"|我就是说(?![的了个])|不好意思发错了|不好意思|回答我几个问题|麻烦帮我|麻烦|先别改|先帮我"
+    r"|帮我看看|帮我查一下|帮我|请帮我|请问|请|能不能把|能不能|能否把|能否|我希望的是|我想要的是|我想"
+    rf"){_FILLER_BOUNDARY}*)+"
 )
 _CLAUSE_SPLIT_RE = re.compile(r"[，。？！；,\.\?!;\n]+")
 _WS_RE = re.compile(r"\s+")

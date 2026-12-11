@@ -971,6 +971,9 @@ class PortFallbackTests(unittest.TestCase):
             self.assertTrue(init_cfg["ok"])
             self.assertEqual(init_cfg["hudMaxItems"], 300)
             self.assertEqual(init_cfg["hudMaxSplitRatio"], "3:1")
+            for limit in (1000, 625):
+                api.save_console_settings({"hudMaxItems": limit})
+                self.assertEqual(DesktopBridgeApi(sd).get_console_settings()["hudMaxItems"], limit)
 
             saved = api.save_console_settings({"hudMaxItems": 0, "hudMaxSplitRatio": "3.5:1"})
             self.assertTrue(saved["ok"])

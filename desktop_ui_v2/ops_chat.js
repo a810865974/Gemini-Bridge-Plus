@@ -135,7 +135,9 @@
           ${avatar(engine === "agy" ? "agy" : "codex", engineName)}
           <div class="td-chat-bubble">
             <div class="td-chat-head td-chat-meta"><strong>${esc(engineName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
-            <div class="td-chat-text">${esc(reply)}</div>
+            <div class="td-chat-text"${running && engine === "codex" ? " data-live-reply" : ""}>${esc(reply)}</div>
+            ${running && (first.progress || ref.progress) && (first.progress || ref.progress) !== reply
+              ? `<div class="td-chat-meta">${esc(first.progress || ref.progress)}</div>` : ""}
             ${notes.map((note) => `<div class="td-chat-text td-chat-meta">${esc(note)}</div>`).join("")}
             ${fullLogPath ? `<div class="td-chat-log td-chat-meta">
               <span>${en ? "Full log" : "完整日志"}: ${esc(fullLogPath)}</span>
@@ -177,14 +179,17 @@
     return { ordinarySteps, chatHtml };
   }
 
-  function replaceCard(mainEl, taskId, html) {
+  function replaceCard(mainEl, taskId, html, { skipUnchanged = false } = {}) {
     const selector = "details.td-usage-chat-card";
-    const previous = mainEl.dataset.opsChatId === taskId ? mainEl.querySelector(selector) : null;
+    const sameCard = mainEl.dataset.opsChatId === taskId;
+    const state = scrollState(mainEl);
+    if (skipUnchanged && sameCard && state.lastHtml === html) return;
+    state.lastHtml = skipUnchanged ? html : null;
+    const previous = sameCard ? mainEl.querySelector(selector) : null;
     const previousScroll = previous?.querySelector(".td-chat-scroll");
     const scrollTop = previous?.open ? previousScroll.scrollTop : Number(previousScroll?.dataset.savedScrollTop) || 0;
-    const sameCard = mainEl.dataset.opsChatId === taskId;
+    const nearBottom = previous?.open && previousScroll.scrollHeight - previousScroll.clientHeight - scrollTop <= 32;
     const outerTop = sameCard ? mainEl.scrollTop : 0;
-    const state = scrollState(mainEl);
     stopWheelMotion(state);
     mainEl.innerHTML = html;
     mainEl.dataset.opsChatId = taskId;
@@ -198,7 +203,11 @@
     scroll.dataset.savedScrollTop = scrollTop;
     if (previous) {
       card.open = window.collapseAnim.isOpen(previous);
-      if (card.open) scroll.scrollTop = scrollTop;
+      if (card.open) {
+        const followLive = nearBottom && (previous.querySelector("[data-live-reply]") || card.querySelector("[data-live-reply]"));
+        scroll.scrollTop = followLive ? scroll.scrollHeight : scrollTop;
+        scroll.dataset.savedScrollTop = scroll.scrollTop;
+      }
     }
     if (sameCard) mainEl.scrollTop = outerTop;
     scroll.addEventListener("scroll", () => {

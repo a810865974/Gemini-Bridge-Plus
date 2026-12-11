@@ -2274,6 +2274,127 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(usage["models"], ["model-b", "model-a"])
         self.assertEqual(usage["efforts"], ["low", "medium"])
 
+    def test_turn_title_preserves_attached_discourse_words(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_chat_probe import summarize_turn_prompt
+
+        cases = {
+            "还有个问题一起调查一下，就是在详情聊天框中...": "还有个问题一起调查一下",
+            "这个问题帮我看一下": "这个问题帮我看一下",
+            "就是说清楚这件事": "就是说清楚这件事",
+            "再改一下设置": "再改一下设置",
+            "另外， 帮我检查设置": "检查设置",
+            "顺便 检查设置": "检查设置",
+        }
+        for prompt, title in cases.items():
+            with self.subTest(prompt=prompt):
+                self.assertEqual(summarize_turn_prompt(prompt, max_width=40), title)
+        self.assertTrue(summarize_turn_prompt(next(iter(cases))).startswith("还有个问题"))
+
+    def test_codex_unlimited_turn_streams_and_honors_idle_and_cancel(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        from gemini_bridge.gembridge_ext.multi_engine.codex_rpc import CodexRpcClient
+
+        async def run_case(case: str):
+            client = CodexRpcClient()
+            cancel = asyncio.Event()
+            previews = []
+            client._active_threads.add("thread")
+            ready = asyncio.Event()
+
+            async def request(method, params, *, timeout):
+                self.assertEqual(method, "turn/start")
+                ready.set()
+                return {"turn": {"id": "turn"}}
+
+            def emit(method, **params):
+                for listener in tuple(client._listeners):
+                    listener(method, {"threadId": "thread", "turnId": "turn", **params})
+
+            async def interrupt(*args):
+                return False
+
+            with (
+                patch.object(client, "ensure_initialized", new_callable=AsyncMock),
+                patch.object(client, "_request", side_effect=request),
+                patch.object(client, "interrupt_turn", side_effect=interrupt) as interrupted,
+                patch.object(client, "_close_locked", new_callable=AsyncMock) as closed,
+            ):
+                task = asyncio.create_task(client.run_turn(
+                    cwd=Path.cwd(), prompt="review", readonly=True, thread_id="thread",
+                    timeout_sec=0, idle_timeout_sec=0.15, cancel_event=cancel, on_text=previews.append,
+                ))
+                await asyncio.wait_for(ready.wait(), timeout=1)
+                self.assertFalse(task.done())
+                if case == "cancel":
+                    cancel.set()
+                elif case == "stream":
+                    emit("item/agentMessage/delta", itemId="a", delta="First")
+                    self.assertEqual(previews, ["First"])
+                    for _ in range(6):
+                        await asyncio.sleep(0.03)
+                        emit("thread/tokenUsage/updated", tokenUsage={"last": {"totalTokens": 4}})
+                    emit("item/completed", item={"id": "a", "type": "agentMessage", "text": "First answer"})
+                    emit("item/agentMessage/delta", itemId="b", delta="More")
+                    self.assertEqual(previews[-2:], ["First answer", "First answer\n\nMore"])
+                    self.assertFalse(task.done())
+                    emit("item/completed", item={"id": "b", "type": "agentMessage", "text": "More"})
+                    emit("turn/completed", turn={"id": "turn", "status": "completed"})
+                result = await asyncio.wait_for(task, timeout=2)
+                if case == "stream":
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(result["assistantText"], "First answer\n\nMore")
+                    interrupted.assert_not_awaited()
+                    closed.assert_not_awaited()
+                else:
+                    interrupted.assert_awaited_once()
+                    closed.assert_awaited_once()
+                    self.assertEqual(result["idleTimedOut"], case == "idle")
+                    self.assertEqual(result["status"], "failed" if case == "idle" else "interrupted")
+
+        for case in ("stream", "idle", "cancel"):
+            with self.subTest(case=case):
+                asyncio.run(run_case(case))
+
+    def test_ops_activity_surfaces_live_codex_reply_and_progress(self) -> None:
+        from unittest.mock import patch
+
+        from gemini_bridge.gembridge_ext import hub_bridge
+        from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            manager = MultiEngineManager(directory)
+            job_id = "me_1700000000000_abcdef"
+            job = {
+                "jobId": job_id, "engine": "codex", "model": "gpt", "effort": "medium",
+                "projectId": "p", "readonly": True, "status": "running",
+                "createdTs": 1700000000, "progress": "Running tests", "promptPreview": "Review",
+                "tokenUsage": {"totalTokens": 42},
+            }
+            manager._jobs[job_id] = job
+            for index in range(60):
+                manager._jobs[str(index)] = {
+                    "jobId": str(index), "engine": "codex", "status": "completed", "createdTs": 1700000001 + index,
+                }
+            active = [{
+                "id": "call", "action": "agent_consult", "projectId": "p", "summary": job_id,
+                "startedAt": "2023-11-14T22:13:20Z",
+            }]
+            with patch.object(hub_bridge, "get_multi_engine_manager", return_value=manager):
+                for preview in ("", "Partial reply"):
+                    job["liveText"] = preview
+                    audit, records = hub_bridge._ops_activity(directory, None)
+                    result = build_ops_groups(active, audit, engine_usage=records)["items"][0]
+                    step = result["steps"][0]
+                    self.assertEqual(step["jobStatus"], "running")
+                    self.assertEqual(step["promptPreview"], "Review")
+                    self.assertEqual(step["progress"], "Running tests")
+                    self.assertEqual(step["responsePreview"], preview or "Running tests")
+                    self.assertEqual(result["usageSummary"]["totalTokens"], 42)
+
     def test_multi_engine_list_jobs_includes_previews(self) -> None:
         from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
 

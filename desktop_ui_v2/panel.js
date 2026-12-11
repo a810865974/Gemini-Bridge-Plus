@@ -12,13 +12,12 @@ const I18N = {
     "settings.sub": "配置伴随侧窗显示条数与分屏排版比例",
     "settings.hudTitle": "伴随侧窗 (Sidecar HUD)",
     "settings.hudMaxItems": "侧窗最大显示条数",
-    "settings.hudMaxItemsDesc": "默认加载 300 条活动记录，填 0 显示全部历史",
-    "settings.unlimited": "不限",
+    "settings.hudMaxItemsDesc": "默认显示 300 条活动记录，选择「无限」可查看全部历史",
+    "settings.unlimited": "无限",
     "settings.hudMaxRatio": "侧栏最大化时的比例",
     "settings.hudMaxRatioDesc": "点击侧窗最大化按钮时，Gemini 主窗口与伴随侧窗的宽度比例",
     "settings.saved": "设置已保存",
     "settings.saveFailed": "保存设置失败",
-    "settings.invalidMaxItems": "请输入大于等于 0 的整数（0 代表不限制）",
     "theme.light": "浅色",
     "theme.sage": "暖纸",
     "theme.dark": "深色",
@@ -195,13 +194,12 @@ const I18N = {
     "settings.sub": "Configure Sidecar HUD display limits and maximize split ratio",
     "settings.hudTitle": "Sidecar HUD",
     "settings.hudMaxItems": "HUD Max Activity Items",
-    "settings.hudMaxItemsDesc": "Loads 300 activity rows by default. Enter 0 to show all history.",
+    "settings.hudMaxItemsDesc": "Shows 300 activity rows by default. Choose Unlimited to see all history.",
     "settings.unlimited": "Unlimited",
     "settings.hudMaxRatio": "HUD Maximize Split Ratio",
     "settings.hudMaxRatioDesc": "Width ratio between Gemini main window and Sidecar HUD when maximized",
     "settings.saved": "Settings saved",
     "settings.saveFailed": "Failed to save settings",
-    "settings.invalidMaxItems": "Please enter an integer >= 0 (0 = unlimited)",
     "theme.light": "Light",
     "theme.sage": "Paper",
     "theme.dark": "Dark",
@@ -486,11 +484,15 @@ function switchView(view) {
   if (view === "settings") loadConsoleSettings();
 }
 
-function updateMaxItemsStatus() {
-  const input = document.getElementById("set-hud-max-items");
-  const status = document.getElementById("set-hud-max-items-status");
-  if (!input || !status) return;
-  status.hidden = input.valueAsNumber !== 0;
+function selectMaxItems(select, value) {
+  const selected = String(value ?? 300);
+  select.querySelector("[data-legacy-limit]")?.remove();
+  if (!Array.from(select.options).some((option) => option.value === selected)) {
+    const legacy = new Option(selected, selected);
+    legacy.dataset.legacyLimit = "";
+    select.add(legacy);
+  }
+  select.value = selected;
 }
 
 let consoleSettingsWrite = Promise.resolve();
@@ -508,8 +510,7 @@ async function loadConsoleSettings({ applySavedTheme = false } = {}) {
     const maxEl = document.getElementById("set-hud-max-items");
     const ratioEl = document.getElementById("set-hud-max-ratio");
     if (maxEl && document.activeElement !== maxEl) {
-      maxEl.value = String(res.hudMaxItems ?? 300);
-      updateMaxItemsStatus();
+      selectMaxItems(maxEl, res.hudMaxItems);
     }
     if (ratioEl && document.activeElement !== ratioEl) {
       ratioEl.value = String(res.hudMaxSplitRatio || "3:1");
@@ -534,8 +535,7 @@ async function saveConsoleSettings(patch) {
     const maxEl = document.getElementById("set-hud-max-items");
     const ratioEl = document.getElementById("set-hud-max-ratio");
     if (maxEl && "hudMaxItems" in patch && res.hudMaxItems !== undefined) {
-      maxEl.value = String(res.hudMaxItems);
-      updateMaxItemsStatus();
+      selectMaxItems(maxEl, res.hudMaxItems);
     }
     if (ratioEl && "hudMaxSplitRatio" in patch && res.hudMaxSplitRatio) ratioEl.value = String(res.hudMaxSplitRatio);
     toast(t("settings.saved"));
@@ -1706,20 +1706,10 @@ function bindEvents() {
     }
   });
 
-  const maxItemsInput = document.getElementById("set-hud-max-items");
-  if (maxItemsInput) {
-    maxItemsInput.addEventListener("input", updateMaxItemsStatus);
-    maxItemsInput.addEventListener("change", () => {
-      const raw = maxItemsInput.value.trim();
-      const num = Number(raw);
-      if (raw === "" || !Number.isInteger(num) || num < 0) {
-        toast(t("settings.invalidMaxItems"), true);
-        loadConsoleSettings();
-        return;
-      }
-      saveConsoleSettings({ hudMaxItems: Math.min(num, 100000) });
-    });
-  }
+  const maxItemsSelect = document.getElementById("set-hud-max-items");
+  maxItemsSelect?.addEventListener("change", () => {
+    saveConsoleSettings({ hudMaxItems: Number(maxItemsSelect.value) });
+  });
 
   const maxRatioSelect = document.getElementById("set-hud-max-ratio");
   if (maxRatioSelect) {

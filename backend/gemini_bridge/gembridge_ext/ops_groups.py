@@ -213,6 +213,10 @@ def _attach_engine_usage(
             if jid not in status_rank or rank > status_rank[jid]:
                 merged["status"] = status
                 status_rank[jid] = rank
+                if rank[0]:
+                    for key in ("summaryPreview", "tokenUsage"):
+                        if rec.get(key):
+                            merged[key] = rec[key]
 
     all_recs = list(by_id.values())
     claimed_ids: set[str] = set()
@@ -283,6 +287,8 @@ def _attach_engine_usage(
                         st["promptPreview"] = rec["promptPreview"]
                     if rec.get("summaryPreview"):
                         st["responsePreview"] = rec["summaryPreview"]
+                    if st["jobStatus"] == "running" and rec.get("progress"):
+                        st["progress"] = rec["progress"]
                     if rec.get("fullLogPath"):
                         st["fullLogPath"] = rec["fullLogPath"]
                     if rec.get("durationMs"):
@@ -301,6 +307,7 @@ def _attach_engine_usage(
                         "quotaAfter": rec.get("quotaAfter"),
                         "promptPreview": rec.get("promptPreview") or "",
                         "summaryPreview": rec.get("summaryPreview") or "",
+                        "progress": rec.get("progress") if rec.get("status") == "running" else "",
                         "fullLogPath": rec.get("fullLogPath") or "",
                         "durationMs": int(rec.get("durationMs") or 0),
                     }

@@ -67,6 +67,9 @@ _CODEX_DISABLE_NON_CODE_PLUGINS = (
     'plugins."unified-computer-use@openai-bundled".enabled=false',
 )
 
+DEFAULT_CODEX_TIMEOUT_SEC = 0  # The RPC idle watchdog remains enabled.
+LIVE_PREVIEW_CHARS = 2400
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "auto",
     "codexEnabled": True,

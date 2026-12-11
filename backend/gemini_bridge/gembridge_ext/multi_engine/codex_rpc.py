@@ -290,12 +290,13 @@ class CodexRpcClient:
         effort: str = "medium",
         model: str = "",
         thread_id: str = "",
-        timeout_sec: int = 300,
+        timeout_sec: int | None = DEFAULT_CODEX_TIMEOUT_SEC,
         idle_timeout_sec: float = 90.0,
         cancel_event: asyncio.Event | None = None,
         on_progress: Any = None,
         on_token_usage: Any = None,
         on_event: Any = None,
+        on_text: Any = None,
     ) -> dict[str, Any]:
         await self.ensure_initialized()
         cwd_str = str(cwd.resolve())
@@ -355,6 +356,20 @@ class CodexRpcClient:
             "idle_timed_out": False,
         }
 
+        live_items: dict[str, str] = {}
+
+        def _publish_text(item_id: str, text: str, *, complete: bool = False) -> None:
+            if not callable(on_text) or not text:
+                return
+            # A completed item replaces its own deltas instead of repeating them.
+            live_items[item_id] = (text if complete else live_items.get(item_id, "") + text)[-LIVE_PREVIEW_CHARS:]
+            if len(live_items) > 8:
+                del live_items[next(iter(live_items))]
+            try:
+                on_text("\n\n".join(live_items.values())[-LIVE_PREVIEW_CHARS:])
+            except Exception:
+                pass
+
         def _touch_event() -> None:
             ts_m = time.monotonic()
             state_box["last_event_ts"] = ts_m
@@ -363,6 +378,9 @@ class CodexRpcClient:
                     on_event(ts_m)
                 except Exception:
                     pass
+
+        def _idle_budget(idle_sec: float) -> float:
+            return max(idle_sec, 150.0) if state_box["active_cmds"] else idle_sec
 
         def _listener(method: str, params: dict[str, Any]) -> None:
             p_tid = params.get("threadId")
@@ -392,6 +410,7 @@ class CodexRpcClient:
                 delta = params.get("delta")
                 if isinstance(delta, str):
                     state_box["delta_text"].append(delta)
+                    _publish_text(str(params.get("itemId") or ""), delta)
             elif method == "item/commandExecution/outputDelta":
                 delta = params.get("delta")
                 if isinstance(delta, str):
@@ -419,6 +438,7 @@ class CodexRpcClient:
                     if itype == "agentMessage" and isinstance(item.get("text"), str):
                         state_box["messages"].append(item["text"])
                         state_box["raw_logs"].append(f"[assistant] {item['text']}")
+                        _publish_text(str(item.get("id") or params.get("itemId") or ""), item["text"], complete=True)
                     else:
                         state_box["raw_logs"].append(f"[item:{itype or 'unknown'}]")
                         if itype == "commandExecution":
@@ -471,7 +491,7 @@ class CodexRpcClient:
                     state_box["turn_id"] = str(turn_res["turn"].get("id") or "")
                 _touch_event()
 
-                deadline = time.monotonic() + float(timeout_sec)
+                deadline = time.monotonic() + float(timeout_sec) if timeout_sec and timeout_sec > 0 else float("inf")
                 idle_sec = float(idle_timeout_sec or 0.0)
                 wait_tasks = [asyncio.create_task(done_event.wait())]
                 if cancel_event is not None:
@@ -493,6 +513,9 @@ class CodexRpcClient:
                                 recycle_proc = True
                             break
                         step_timeout = min(5.0, remaining)
+                        if idle_sec > 0:
+                            idle_remaining = _idle_budget(idle_sec) - (now - state_box["last_event_ts"])
+                            step_timeout = min(step_timeout, max(0.0, idle_remaining))
                         done_set, _ = await asyncio.wait(
                             wait_tasks,
                             timeout=step_timeout,
@@ -514,8 +537,7 @@ class CodexRpcClient:
                             break
                         if idle_sec > 0:
                             idle_age = time.monotonic() - float(state_box["last_event_ts"])
-                            effective_idle = max(idle_sec, 150.0) if int(state_box["active_cmds"]) > 0 else idle_sec
-                            if idle_age >= effective_idle:
+                            if idle_age >= _idle_budget(idle_sec):
                                 state_box["status"] = "failed"
                                 state_box["idle_timed_out"] = True
                                 state_box["error"] = (

@@ -587,7 +587,7 @@
             .join("")}</div>`
         : `<div class="muted" style="font-size:12.5px;">${esc(t("td.opsNoSteps"))}</div>`;
 
-      replaceCard(mainEl, state.taskId, `${chatHtml}${ordinarySteps.length || !chatHtml ? stepsHtml : ""}`);
+      replaceCard(mainEl, state.taskId, `${chatHtml}${ordinarySteps.length || !chatHtml ? stepsHtml : ""}`, { skipUnchanged: true });
       return;
     }
 
@@ -796,11 +796,17 @@
         loadTask(state.taskId, { keepSelection: true });
       }
     });
+    let lastPollAt = performance.now();
     setInterval(() => {
-      if (!document.hidden && state.taskId) {
+      const live = state.card?.steps?.some((step) =>
+        (step.engine === "codex" && step.jobStatus === "running")
+        || (step.jobRef?.engine === "codex" && step.jobRef.status === "running"));
+      const now = performance.now();
+      if (!document.hidden && state.taskId && !_tdLoadInFlight && (live || now - lastPollAt >= 10000)) {
+        lastPollAt = now;
         loadTask(state.taskId, { keepSelection: true });
       }
-    }, 10000);
+    }, 1000);
   }
 
   if (api()) {

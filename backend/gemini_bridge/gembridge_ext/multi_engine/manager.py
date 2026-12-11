@@ -126,10 +126,15 @@ class MultiEngineManager:
         pid = str(j.get("projectId") or "").strip()
         return pid or None
 
-    def list_jobs(self, *, limit: int = 20, project_id: str | None = None) -> list[dict[str, Any]]:
+    def list_jobs(
+        self, *, limit: int = 20, project_id: str | None = None, include_running: bool = False,
+    ) -> list[dict[str, Any]]:
         items = sorted(self._jobs.values(), key=lambda j: j.get("createdTs", 0.0), reverse=True)
         if project_id:
             items = [j for j in items if str(j.get("projectId") or "") == project_id]
+        visible = items[:limit]
+        if include_running:
+            visible.extend(j for j in items[limit:] if j["status"] == "running")
         return [
             {
                 "jobId": j["jobId"],
@@ -144,16 +149,22 @@ class MultiEngineManager:
                 "createdAt": j.get("createdAt") or "",
                 "finishedAt": j.get("finishedAt") or "",
                 "createdTs": j.get("createdTs") or 0.0,
+                "startedTs": j.get("createdTs") or 0.0,
                 "finishedTs": j.get("finishedTs") or 0.0,
                 "changedFiles": j.get("changedFiles") or [],
                 "checkpointId": j.get("checkpointId") or "",
                 "tokenUsage": j.get("tokenUsage"),
                 "quotaAfter": j.get("quotaAfter"),
                 "promptPreview": str(j.get("promptPreview") or ""),
-                "summaryPreview": str(j.get("digest") or "")[:2400],
+                "summaryPreview": (
+                    str(j.get("digest") or "")[:LIVE_PREVIEW_CHARS]
+                    or j.get("liveText")
+                    or (j.get("progress") if j["status"] == "running" else "")
+                    or ""
+                ),
                 "fullLogPath": str(j.get("fullLogPath") or ""),
             }
-            for j in items[:limit]
+            for j in visible
         ]
 
     async def wait_for_job(
@@ -622,7 +633,11 @@ class MultiEngineManager:
         elif verify_cmd and str(verify_cmd).strip():
             norm_verify_cmds = [str(verify_cmd).strip()]
 
-        t_sec = max(30, min(600, int(timeout_sec or cfg["defaultTimeoutSec"])))
+        if eng == "codex":
+            t_sec = DEFAULT_CODEX_TIMEOUT_SEC if timeout_sec is None else int(timeout_sec)
+        else:
+            agy_timeout = int(timeout_sec or 0)
+            t_sec = max(30, min(600, agy_timeout if agy_timeout > 0 else int(cfg["defaultTimeoutSec"])))
         grace = max(5, min(45, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
         badge = self._format_badge(eng, mdl, eff)
         job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
@@ -699,6 +714,10 @@ class MultiEngineManager:
         def _on_event(_mono_ts: float) -> None:
             job["lastEventTs"] = time.time()
 
+        def _on_text(preview: str) -> None:
+            job["liveText"] = preview[-LIVE_PREVIEW_CHARS:]
+            job["progress"] = ""
+
         async def _worker() -> None:
             write_lock = _get_write_lock(project_root) if not readonly else None
             acquired = False
@@ -748,6 +767,7 @@ class MultiEngineManager:
                         on_progress=_on_progress,
                         on_token_usage=_on_token_usage,
                         on_event=_on_event,
+                        on_text=_on_text,
                     )
                     if res.get("idleTimedOut") and not cancel_ev.is_set():
                         if readonly:
@@ -773,6 +793,7 @@ class MultiEngineManager:
                                         on_progress=_on_progress,
                                         on_token_usage=_on_token_usage,
                                         on_event=_on_event,
+                                        on_text=_on_text,
                                     )
                                 else:
                                     raise RuntimeError("no threadId to resume")
@@ -790,6 +811,7 @@ class MultiEngineManager:
                                     on_progress=_on_progress,
                                     on_token_usage=_on_token_usage,
                                     on_event=_on_event,
+                                    on_text=_on_text,
                                 )
                         else:
                             res["error"] = (

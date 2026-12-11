@@ -388,13 +388,14 @@
           <div class="settings-list">
             <div class="setting-row">
               <div class="setting-info">
-                <div class="setting-label-row">
-                  <label class="setting-label" for="set-hud-max-items" data-i18n="settings.hudMaxItems">侧窗最大显示条数</label>
-                  <span class="pill" id="set-hud-max-items-status" role="status" data-i18n="settings.unlimited" hidden>不限</span>
-                </div>
-                <div class="setting-desc" id="set-hud-max-items-desc" data-i18n="settings.hudMaxItemsDesc">默认加载 300 条活动记录，填 0 显示全部历史</div>
+                <label class="setting-label" for="set-hud-max-items" data-i18n="settings.hudMaxItems">侧窗最大显示条数</label>
+                <div class="setting-desc" id="set-hud-max-items-desc" data-i18n="settings.hudMaxItemsDesc">默认显示 300 条活动记录，选择「无限」可查看全部历史</div>
               </div>
-              <input type="number" class="input setting-control setting-num" id="set-hud-max-items" min="0" max="100000" step="1" value="300" aria-describedby="set-hud-max-items-desc" />
+              <select class="input setting-control setting-select" id="set-hud-max-items" aria-describedby="set-hud-max-items-desc">
+                <option value="300">300</option>
+                <option value="1000">1000</option>
+                <option value="0" data-i18n="settings.unlimited">无限</option>
+              </select>
             </div>
 
             <div class="setting-row">

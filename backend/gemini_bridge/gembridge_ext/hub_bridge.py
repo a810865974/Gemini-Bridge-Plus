@@ -1028,7 +1028,7 @@ def _ops_activity(directory: Path, store) -> tuple[list[dict[str, Any]], list[di
                 break
     usage_limit = 5000 if max_items == 0 else max(240, max_items)
     usage = (_hud_read(store.list_engine_usage, limit=usage_limit) or []) if store is not None else []
-    live_jobs = _hud_read(lambda: get_multi_engine_manager(directory).list_jobs(limit=60)) or []
+    live_jobs = _hud_read(lambda: get_multi_engine_manager(directory).list_jobs(limit=60, include_running=True)) or []
     return activity, [*live_jobs, *usage]
 
 
