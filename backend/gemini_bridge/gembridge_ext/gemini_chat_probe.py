@@ -17,7 +17,21 @@ from typing import Any
 _CHAT_URL_RE = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/([A-Za-z0-9_-]{4,160})", re.IGNORECASE)
 _CHAT_PATH_RE = re.compile(r"/(?:u/\d+/)?app/([A-Za-z0-9_-]{4,160})", re.IGNORECASE)
 _SUFFIX_RE = re.compile(r"\s*[-–—]\s*Google\s+Gemini\s*$", re.IGNORECASE)
-_MENTION_RE = re.compile(r"^\s*@Gemini\s+Bridge(?:\s+Plus)?\s*", re.IGNORECASE)
+_LEADING_MENTION_RE = re.compile(
+    r"^(?:\s*@(?:Gemini\s+Bridge(?:\s+Plus)?|[A-Za-z][A-Za-z0-9_-]{1,39})(?=$|[\s,，:：、\u4e00-\u9fff])[\s,，:：、]*)+",
+    re.IGNORECASE,
+)
+_TRAILING_MENTION_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9._%+-])[\s,，。；;、]*@(?:Gemini\s+Bridge(?:\s+Plus)?|[A-Za-z][A-Za-z0-9_-]{1,39}))+\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_mentions(text: str) -> str:
+    """Strip leading/trailing @MCP mention handles (e.g. @Gemini Bridge, @LocalPilot)."""
+    cleaned = _LEADING_MENTION_RE.sub("", text).strip()
+    cleaned = _TRAILING_MENTION_RE.sub("", cleaned).strip()
+    return cleaned or text.strip()
 _YOU_SAID_RE = re.compile(r"^\s*(?:你说|You\s+said)\s*[:：]?\s*", re.IGNORECASE)
 _FILLER_PREFIX_RE = re.compile(
     r"^(?:(?:我就是说|不好意思发错了|不好意思|回答我几个问题|刚刚在这里|刚刚|麻烦帮我|麻烦|等下|等一下|先别改|先帮我|帮我看看|帮我查一下|帮我|请帮我|请问|请|能不能把|能不能|能否把|能否|我希望的是|我想要的是|我想|嗯|好的|好吧|还有|另外|顺便帮我|顺便|现在|这个|就是|再帮我|再)\s*[，,：:、\s]*)+",
@@ -94,7 +108,7 @@ def clean_gemini_chat_title(raw_title: str | None, *, max_len: int = 16) -> str:
         return ""
     s = _SUFFIX_RE.sub("", s).strip()
     s = _WS_RE.sub(" ", s).strip()
-    s = _MENTION_RE.sub("", s).strip()
+    s = _strip_mentions(s)
     s = s.replace("`", "").replace("**", "").strip()
     low = s.lower()
     if not s or low in ("gemini", "google gemini", "new chat", "新对话"):
@@ -110,7 +124,7 @@ def clean_turn_prompt(raw_prompt: str | None, *, max_len: int = 240) -> str:
     if not s:
         return ""
     s = _YOU_SAID_RE.sub("", s).strip()
-    s = _MENTION_RE.sub("", s).strip()
+    s = _strip_mentions(s)
     s = _WS_RE.sub(" ", s).strip()
     if len(s) > max_len:
         return s[: max_len - 1].rstrip() + "…"

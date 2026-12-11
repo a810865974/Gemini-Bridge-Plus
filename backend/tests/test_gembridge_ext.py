@@ -1365,7 +1365,7 @@ class TestGemBridgeExt(unittest.TestCase):
     def test_quota_hygiene_inline_anchors_delta_usage_and_title_width(self) -> None:
         import time
 
-        from gemini_bridge.gembridge_ext.gemini_chat_probe import summarize_turn_prompt
+        from gemini_bridge.gembridge_ext.gemini_chat_probe import clean_turn_prompt, summarize_turn_prompt
         from gemini_bridge.gembridge_ext.multi_engine import (
             MultiEngineManager,
             _compact_raw_log,
@@ -1375,9 +1375,22 @@ class TestGemBridgeExt(unittest.TestCase):
             build_hygiene_prefix,
         )
 
-        # 1. Level-2 title width (~10 CJK chars / 20 display width) and spoken filler stripping
+        # 1. Level-2 title width (~10 CJK chars / 20 display width) and spoken filler / @mention stripping
         self.assertEqual(summarize_turn_prompt("好的，帮我修改"), "修改")
         self.assertEqual(summarize_turn_prompt("修好了，p2暂时不管，继续审查"), "修好了，p2暂时不管")
+        self.assertEqual(
+            summarize_turn_prompt("@LocalPilot 好的，聊天框下拉三角太小了，大一点"),
+            "聊天框下拉三角太小了",
+        )
+        self.assertEqual(
+            summarize_turn_prompt("@LocalPilot 好的，你交给gpt来做"),
+            "你交给gpt来做",
+        )
+        self.assertEqual(
+            summarize_turn_prompt("不需要了，直接开始吧@LocalPilot"),
+            "不需要了，直接开始吧",
+        )
+        self.assertEqual(clean_turn_prompt("@app.route 报错了"), "@app.route 报错了")
         t_long = summarize_turn_prompt("我就是说放到二级标题的圆角悬停提示框，百分比就不显示了")
         self.assertNotIn("我就是说", t_long)
         self.assertLessEqual(len(t_long), 10)
