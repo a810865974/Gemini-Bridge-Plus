@@ -2231,6 +2231,103 @@ class TestGemBridgeExt(unittest.TestCase):
             checker.visit(tree)
             self.assertEqual(checker.missing, [], f"Undefined names in {py_file.name}: {checker.missing}")
 
+    def test_engine_prompt_reply_preview_and_poll_folding(self) -> None:
+        import time
+
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "control.sqlite3")
+            now_ts = time.time()
+            long_reply = "A" * 500 + "\nChanged files: foo.py"
+            store.record_engine_usage({
+                "jobId": "me_1700000000999_f01d01",
+                "startedTs": now_ts - 180.0,
+                "finishedTs": now_ts - 5.0,
+                "projectId": "demo",
+                "engine": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "medium",
+                "readonly": False,
+                "status": "completed",
+                "promptPreview": "请优化 hud.js 并运行测试",
+                "summaryPreview": long_reply,
+                "fullLogPath": "C:/logs/me_fold01.log",
+            })
+            saved = store.list_engine_usage(limit=10)
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0]["promptPreview"], "请优化 hud.js 并运行测试")
+            self.assertEqual(saved[0]["summaryPreview"], long_reply)
+            self.assertEqual(saved[0]["fullLogPath"], "C:/logs/me_fold01.log")
+
+            def _iso(delta: float) -> str:
+                return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts + delta))
+
+            grouped = build_ops_groups(
+                [],
+                [
+                    {
+                        "id": "10",
+                        "action": "agent_delegate",
+                        "projectId": "demo",
+                        "connectionId": "c1",
+                        "status": "ok",
+                        "createdAt": _iso(-175.0),
+                        "summary": "[Codex · medium] 代码执行与验证",
+                        "turnId": "t_fold",
+                        "turnPrompt": "优化 HUD",
+                    },
+                    {
+                        "id": "11",
+                        "action": "agent_job_status",
+                        "projectId": "demo",
+                        "connectionId": "c1",
+                        "status": "ok",
+                        "createdAt": _iso(-130.0),
+                        "summary": "查询协同任务 me_1700000000999_f01d01",
+                        "turnId": "t_fold",
+                        "turnPrompt": "优化 HUD",
+                    },
+                    {
+                        "id": "12",
+                        "action": "agent_job_status",
+                        "projectId": "demo",
+                        "connectionId": "c1",
+                        "status": "ok",
+                        "createdAt": _iso(-70.0),
+                        "summary": "查询协同任务 me_1700000000999_f01d01",
+                        "turnId": "t_fold",
+                        "turnPrompt": "优化 HUD",
+                    },
+                    {
+                        "id": "13",
+                        "action": "agent_job_status",
+                        "projectId": "demo",
+                        "connectionId": "c1",
+                        "status": "ok",
+                        "createdAt": _iso(-10.0),
+                        "summary": "查询协同任务 me_1700000000999_f01d01",
+                        "turnId": "t_fold",
+                        "turnPrompt": "优化 HUD",
+                    },
+                ],
+                engine_usage=saved,
+            )
+            self.assertEqual(grouped["count"], 1)
+            card = grouped["items"][0]
+            # 1 agent_delegate + 3 consecutive agent_job_status folded into 1 => 2 steps
+            self.assertEqual(card["stepCount"], 2)
+            self.assertEqual(len(card["steps"]), 2)
+            root_step, poll_step = card["steps"]
+            self.assertEqual(root_step["promptPreview"], "请优化 hud.js 并运行测试")
+            self.assertEqual(root_step["responsePreview"], long_reply)
+            self.assertEqual(root_step["fullLogPath"], "C:/logs/me_fold01.log")
+            self.assertEqual(poll_step["pollCount"], 3)
+            self.assertGreaterEqual(poll_step["pollSpanSec"], 119)
+            self.assertEqual(poll_step["jobRef"]["promptPreview"], "请优化 hud.js 并运行测试")
+            self.assertEqual(poll_step["jobRef"]["summaryPreview"], long_reply)
+
 
 if __name__ == "__main__":
     unittest.main()

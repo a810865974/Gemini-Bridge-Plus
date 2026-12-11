@@ -589,6 +589,13 @@
         `;
       }
 
+      const fmtSpan = (sec) => {
+        const s = Math.max(0, Math.round(Number(sec) || 0));
+        if (s < 60) return state.lang === "en" ? `${s}s` : `${s}秒`;
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return state.lang === "en" ? `${m}m${r ? ` ${r}s` : ""}` : `${m}分${r ? `${r}秒` : ""}`;
+      };
       const steps = c.steps || [];
       const reversedSteps = steps.map((st, idx) => ({ st, idx })).reverse();
       const stepsHtml = steps.length
@@ -600,7 +607,33 @@
               const tokStr = st.tokenUsage ? fmtTokDetail(st.tokenUsage) : "";
               const qStr = st.quotaAfter ? fmtQuota(st.quotaAfter) : "";
               const refStr = st.action === "agent_job_status" && st.jobRef && st.jobRef.tokenUsage
-                ? `关联任务累计：${fmtTokDetail(st.jobRef.tokenUsage)}`
+                ? `${state.lang === "en" ? "Job total" : "关联任务累计"}：${fmtTokDetail(st.jobRef.tokenUsage)}`
+                : "";
+              const pollCount = Number(st.pollCount) || 0;
+              const pollBadge = pollCount > 1
+                ? `<span class="pill td-poll-pill">×${pollCount}</span>`
+                : "";
+              const pollMeta = pollCount > 1
+                ? (state.lang === "en"
+                    ? `Polled ${pollCount}×${st.pollSpanSec ? ` over ${fmtSpan(st.pollSpanSec)}` : ""}`
+                    : `轮询 ${pollCount} 次${st.pollSpanSec ? ` · 跨度 ${fmtSpan(st.pollSpanSec)}` : ""}`)
+                : "";
+              const isEngineRoot = st.action === "agent_consult" || st.action === "agent_delegate";
+              const promptText = st.promptPreview || (st.jobRef && st.jobRef.promptPreview) || "";
+              const replyText = st.responsePreview || (st.jobRef && st.jobRef.summaryPreview) || "";
+              const fullLogPath = st.fullLogPath || (st.jobRef && st.jobRef.fullLogPath) || "";
+              const engineDetailsHtml = (promptText || replyText)
+                ? `<div class="td-ops-details-wrap">
+                    ${promptText ? `<details class="td-ops-detail">
+                      <summary>${state.lang === "en" ? "Prompt sent to engine" : "发送给引擎的指令"}</summary>
+                      <pre class="td-ops-log">${esc(promptText)}</pre>
+                    </details>` : ""}
+                    ${replyText ? `<details class="td-ops-detail"${isEngineRoot ? " open" : ""}>
+                      <summary>${state.lang === "en" ? "Engine response summary" : "引擎回复摘要"}</summary>
+                      <pre class="td-ops-log">${esc(replyText)}</pre>
+                      ${fullLogPath ? `<div class="td-ops-log-path">${state.lang === "en" ? "Full log" : "完整日志"}: ${esc(fullLogPath)}</div>` : ""}
+                    </details>` : ""}
+                  </div>`
                 : "";
               return `
                 <div class="td-ops-step">
@@ -609,11 +642,13 @@
                       <span class="td-ops-idx">#${idx + 1}</span>
                       <span>${icon}</span>
                       <strong title="${esc(st.action || "")}">${esc(formatActionLabel(st.action))}</strong>
+                      ${pollBadge}
                     </div>
                     <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
                   </div>
                   <div class="td-ops-meta">
                     <span>${esc(formatLocalTime(st.createdAt || ""))}</span>
+                    ${pollMeta ? `<span>· ${esc(pollMeta)}</span>` : ""}
                     ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
                     ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
                     ${tokStr ? `<span>· ${esc(tokStr)}</span>` : ""}
@@ -622,6 +657,7 @@
                   </div>
                   ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
                   ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
+                  ${engineDetailsHtml}
                 </div>
               `;
             })

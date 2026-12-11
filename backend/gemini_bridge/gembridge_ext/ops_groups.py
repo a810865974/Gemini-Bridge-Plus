@@ -261,6 +261,14 @@ def _attach_engine_usage(
                         st["tokenUsage"] = rec["tokenUsage"]
                     if rec.get("quotaAfter"):
                         st["quotaAfter"] = rec["quotaAfter"]
+                    if rec.get("promptPreview"):
+                        st["promptPreview"] = rec["promptPreview"]
+                    if rec.get("summaryPreview"):
+                        st["responsePreview"] = rec["summaryPreview"]
+                    if rec.get("fullLogPath"):
+                        st["fullLogPath"] = rec["fullLogPath"]
+                    if rec.get("durationMs"):
+                        st["durationMs"] = int(rec["durationMs"])
                     turn_recs[str(rec["jobId"])] = rec
             elif act == "agent_job_status":
                 rec = _find_rec_for_step(st)
@@ -273,6 +281,10 @@ def _attach_engine_usage(
                         "status": rec.get("status") or "",
                         "tokenUsage": rec.get("tokenUsage"),
                         "quotaAfter": rec.get("quotaAfter"),
+                        "promptPreview": rec.get("promptPreview") or "",
+                        "summaryPreview": rec.get("summaryPreview") or "",
+                        "fullLogPath": rec.get("fullLogPath") or "",
+                        "durationMs": int(rec.get("durationMs") or 0),
                     }
                     turn_recs[str(rec["jobId"])] = rec
 
@@ -349,6 +361,61 @@ def _attach_engine_usage(
             "byEngine": by_engine,
             "quotaAfter": latest_quota or None,
         }
+
+
+def _extract_step_job_id(step: dict[str, Any]) -> str:
+    ref = step.get("jobRef")
+    if isinstance(ref, dict) and ref.get("jobId"):
+        return str(ref["jobId"])
+    if step.get("jobId"):
+        return str(step["jobId"])
+    m = _JOB_ID_RE.search(f"{step.get('summary') or ''} {step.get('log') or ''}")
+    return m.group(1) if m else ""
+
+
+def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
+    """Collapse consecutive non-running agent_job_status polls for the same jobId into one step."""
+    for g in groups:
+        raw_steps = g.get("steps") or []
+        if len(raw_steps) < 2:
+            continue
+        folded: list[dict[str, Any]] = []
+        changed = False
+        for st in raw_steps:
+            if (
+                folded
+                and st.get("action") == "agent_job_status"
+                and folded[-1].get("action") == "agent_job_status"
+                and not st.get("running")
+                and not folded[-1].get("running")
+            ):
+                cur_jid = _extract_step_job_id(st)
+                prev_jid = _extract_step_job_id(folded[-1])
+                cur_err = bool(_ERR_RE.search(str(st.get("status") or "")))
+                prev_err = bool(_ERR_RE.search(str(folded[-1].get("status") or "")))
+                if cur_jid and cur_jid == prev_jid and cur_err == prev_err:
+                    prev = folded[-1]
+                    first_ts = float(prev.get("_firstPollTs") or prev.get("ts") or 0.0)
+                    first_created = str(prev.get("firstCreatedAt") or prev.get("createdAt") or "")
+                    count = int(prev.get("pollCount") or 1) + 1
+                    merged = dict(st)
+                    merged["pollCount"] = count
+                    merged["firstCreatedAt"] = first_created
+                    merged["_firstPollTs"] = first_ts
+                    last_ts = float(st.get("ts") or 0.0)
+                    if first_ts > 0.0 and last_ts >= first_ts:
+                        merged["pollSpanSec"] = int(round(last_ts - first_ts))
+                    if not merged.get("jobRef") and prev.get("jobRef"):
+                        merged["jobRef"] = prev["jobRef"]
+                    folded[-1] = merged
+                    changed = True
+                    continue
+            folded.append(st)
+        if changed:
+            for item in folded:
+                item.pop("_firstPollTs", None)
+            g["steps"] = folded
+            g["stepCount"] = len(folded)
 
 
 def build_ops_groups(
@@ -506,6 +573,7 @@ def build_ops_groups(
         g["canRollback"] = bool(g["checkpointIds"])
 
     _attach_engine_usage(groups, engine_usage)
+    _fold_job_status_polls(groups)
 
     # Active groups pinned on top, then newest first
     groups.sort(key=lambda g: (1 if g["isActive"] else 0, g["_newestTs"]), reverse=True)

@@ -475,6 +475,16 @@
               const isErr = /err|fail|deny|denied|cancel|expired|interrupted/i.test(st.status || "");
               const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
               const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
+              const pollCount = Number(st.pollCount) || 0;
+              const pollBadge = pollCount > 1 ? `<span class="pill td-poll-pill">×${pollCount}</span>` : "";
+              const promptText = st.promptPreview || (st.jobRef && st.jobRef.promptPreview) || "";
+              const replyText = st.responsePreview || (st.jobRef && st.jobRef.summaryPreview) || "";
+              const detailsHtml = (promptText || replyText)
+                ? `<div class="td-ops-details-wrap">
+                    ${promptText ? `<details class="td-ops-detail"><summary>${state.lang === "en" ? "Prompt sent to engine" : "发送给引擎的指令"}</summary><pre class="td-ops-log">${esc(promptText)}</pre></details>` : ""}
+                    ${replyText ? `<details class="td-ops-detail"><summary>${state.lang === "en" ? "Engine response summary" : "引擎回复摘要"}</summary><pre class="td-ops-log">${esc(replyText)}</pre></details>` : ""}
+                  </div>`
+                : "";
               return `
                 <div class="td-ops-step">
                   <div class="td-ops-head">
@@ -482,16 +492,19 @@
                       <span class="td-ops-idx">#${idx + 1}</span>
                       <span>${icon}</span>
                       <strong title="${esc(st.action || "")}">${esc(formatActionLabel(st.action))}</strong>
+                      ${pollBadge}
                     </div>
                     <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
                   </div>
                   <div class="td-ops-meta">
                     <span>${esc(fmtFullTime(st.createdAt || ""))}</span>
+                    ${pollCount > 1 ? `<span>· ${state.lang === "en" ? `Polled ${pollCount}×` : `轮询 ${pollCount} 次`}</span>` : ""}
                     ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
                     ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
                   </div>
                   ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
                   ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
+                  ${detailsHtml}
                 </div>
               `;
             }).join("")}

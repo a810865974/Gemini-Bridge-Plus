@@ -82,7 +82,9 @@ class Store(NoteRouting):
                     cache_hit_pct REAL,
                     quota_after_json TEXT,
                     thread_id TEXT,
-                    summary_preview TEXT
+                    summary_preview TEXT,
+                    prompt_preview TEXT,
+                    full_log_path TEXT
                 );
                 CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
             """)
@@ -115,6 +117,11 @@ class Store(NoteRouting):
                 db.execute("ALTER TABLE activity ADD COLUMN turn_id TEXT")
             if "turn_prompt" not in acols:
                 db.execute("ALTER TABLE activity ADD COLUMN turn_prompt TEXT")
+            eu_cols = {row["name"] for row in db.execute("PRAGMA table_info(engine_usage_records)").fetchall()}
+            if "prompt_preview" not in eu_cols:
+                db.execute("ALTER TABLE engine_usage_records ADD COLUMN prompt_preview TEXT")
+            if "full_log_path" not in eu_cols:
+                db.execute("ALTER TABLE engine_usage_records ADD COLUMN full_log_path TEXT")
 
     @contextmanager
     def tx(self):
@@ -942,15 +949,17 @@ class Store(NoteRouting):
         if cache_hit_pct is None and input_tok > 0:
             cache_hit_pct = round((cached_tok / input_tok) * 100.0, 1)
         quota_json = json.dumps(quota_after, ensure_ascii=False) if quota_after else None
-        summary_preview = str(record.get("summaryPreview") or "")[:300]
+        summary_preview = str(record.get("summaryPreview") or "")[:2400]
+        prompt_preview = str(record.get("promptPreview") or "")[:1200]
+        full_log_path = str(record.get("fullLogPath") or "")[:500]
         with self.tx() as db:
             db.execute(
                 """INSERT OR REPLACE INTO engine_usage_records(
                     job_id, started_ts, finished_ts, project_id, engine, model, effort,
                     readonly, status, duration_ms, input_tokens, cached_input_tokens,
                     output_tokens, reasoning_tokens, total_tokens, cache_hit_pct,
-                    quota_after_json, thread_id, summary_preview
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    quota_after_json, thread_id, summary_preview, prompt_preview, full_log_path
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     job_id,
                     started_ts,
@@ -971,6 +980,8 @@ class Store(NoteRouting):
                     quota_json,
                     str(record.get("threadId") or ""),
                     summary_preview,
+                    prompt_preview,
+                    full_log_path,
                 ),
             )
 
@@ -1030,6 +1041,8 @@ class Store(NoteRouting):
                     "quotaAfter": quota_after,
                     "threadId": r["thread_id"] or "",
                     "summaryPreview": r["summary_preview"] or "",
+                    "promptPreview": r["prompt_preview"] or "",
+                    "fullLogPath": r["full_log_path"] or "",
                 }
             )
         return out

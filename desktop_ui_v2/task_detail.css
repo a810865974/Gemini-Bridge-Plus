@@ -592,3 +592,46 @@ html, body.td-body {
   max-height: 260px;
   overflow: auto;
 }
+
+.td-poll-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
+.td-ops-details-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.td-ops-detail {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card-bg);
+  padding: 4px 8px;
+}
+
+.td-ops-detail > summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  user-select: none;
+  padding: 2px 0;
+}
+
+.td-ops-detail > .td-ops-log {
+  margin-top: 6px;
+  border: none;
+  padding: 6px 2px 2px;
+  background: transparent;
+}
+
+.td-ops-log-path {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--font-mono, monospace);
+  word-break: break-all;
+}

@@ -666,6 +666,7 @@ class MultiEngineManager:
             "threadId": effective_conv_id,
             "changedFiles": [],
             "checkpointId": "",
+            "promptPreview": str(prompt or "").strip()[:1200],
             "digest": "",
             "fullLogPath": "",
             "verifyExitCode": None,
@@ -994,7 +995,9 @@ class MultiEngineManager:
                     "tokenUsage": job.get("tokenUsage"),
                     "quotaAfter": job.get("quotaAfter"),
                     "threadId": job.get("threadId") or "",
-                    "summaryPreview": str(job.get("digest") or "")[:300],
+                    "summaryPreview": str(job.get("digest") or "")[:2400],
+                    "promptPreview": str(job.get("promptPreview") or "")[:1200],
+                    "fullLogPath": str(job.get("fullLogPath") or "")[:500],
                 }
             )
         except Exception:
