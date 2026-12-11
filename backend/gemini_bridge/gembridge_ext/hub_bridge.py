@@ -225,12 +225,12 @@ def register_extensions(ctx, state: Path) -> None:
         edits = arguments.get("edits") or []
         cmds = arguments.get("commands") or []
         rights = tuple(r for r, flag in (("write", bool(edits)), ("command", bool(cmds))) if flag) or ("write",)
-        targets = [str(e.get("path") or "") for e in edits[:6] if e.get("path")]
+        targets = [str(e.get("path") or "") for e in edits[:16] if isinstance(e, dict) and e.get("path")]
         summary = f"project_pipeline · edit×{len(edits)} + cmd×{len(cmds)}"
         return Scope(project_id, rights, targets, summary[:240])
 
     def resolve_multi_engine(resolver, cid, action, arguments):
-        project_id, _, _ = resolver.projects.select(arguments.get("project"), None)
+        project_id, _, root = resolver.projects.select(arguments.get("project"), None)
         eng = str(arguments.get("engine") or "codex").strip().lower()
         eff = str(arguments.get("effort") or "").strip().lower()
         mdl = str(arguments.get("model") or "").strip()
@@ -240,8 +240,17 @@ def register_extensions(ctx, state: Path) -> None:
         if action == "agent_consult":
             return Scope(project_id, ("read",), [], f"{badge} 只读协同分析"[:240])
         if action == "agent_delegate":
-            tfiles = [str(x) for x in (arguments.get("target_files") or [])[:6] if str(x).strip()]
-            return Scope(project_id, ("write", "command"), tfiles, f"{badge} 代码执行与验证"[:240])
+            root_resolved = root.resolve()
+            tfiles: list[str] = []
+            for raw_x in (arguments.get("target_files") or []):
+                sx = str(raw_x or "").strip()
+                if not sx:
+                    continue
+                cand = (root_resolved / sx).resolve()
+                if not cand.is_relative_to(root_resolved):
+                    raise PermissionError(f"拒绝越界 target_files 路径 {sx!r}：目标文件必须位于项目 {project_id} 内。")
+                tfiles.append(sx)
+            return Scope(project_id, ("write", "command"), tfiles[:16], f"{badge} 代码执行与验证"[:240])
         jid = str(arguments.get("job_id") or "").strip()
         if jid:
             owner_pid = me_mgr.get_job_project_id(jid)

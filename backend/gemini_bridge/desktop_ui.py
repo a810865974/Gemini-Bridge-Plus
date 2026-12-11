@@ -1070,7 +1070,7 @@ class ApprovalWatcher:
                             act_cnt = conn.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0]
                             max_last = conn.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0]
                             try:
-                                usage_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM engine_usage_records").fetchone()[0] or 0)
+                                usage_id = int(conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records").fetchone()[0] or 0)
                             except sqlite3.Error:
                                 usage_id = 0
                             state_sig = (int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3), len(rows), usage_id)

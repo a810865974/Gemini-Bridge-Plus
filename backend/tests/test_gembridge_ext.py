@@ -1175,7 +1175,7 @@ class TestGemBridgeExt(unittest.TestCase):
             "total_tokens": 9500,
         })
         self.assertIsNotNone(agy_tu)
-        self.assertEqual(agy_tu["cacheHitPct"], 50.0)
+        self.assertEqual(agy_tu["cacheHitPct"], 33.3)
         self.assertEqual(agy_tu["reasoningTokens"], 500)
 
         # 2. Read-only distillation preserves P0/P1 findings and collapses long code blocks
@@ -1494,6 +1494,58 @@ class TestGemBridgeExt(unittest.TestCase):
                 args={"command": "git status; ./evil.ps1"},
             )
             self.assertEqual(r_script["risk"], "high")
+
+    def test_batch4_agy_review_fixes_and_usage_normalization(self):
+        from gemini_bridge.gembridge_ext.ai_reviewer import review_action
+        from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
+        from gemini_bridge.gembridge_ext.multi_engine import (
+            _normalize_token_usage,
+            build_hygiene_prefix,
+        )
+
+        # 1. AGY disjoint cache_read_tokens vs Codex inclusive cachedInputTokens
+        agy_u = _normalize_token_usage(
+            {"input_tokens": 299042, "cache_read_tokens": 783167, "output_tokens": 10966}
+        )
+        self.assertEqual(agy_u["cacheHitPct"], 72.4)
+        codex_u = _normalize_token_usage(
+            {"inputTokens": 838960, "cachedInputTokens": 769920, "outputTokens": 3170}
+        )
+        self.assertEqual(codex_u["cacheHitPct"], 91.8)
+
+        # 2. AGY headless readonly hygiene prefix forbids external MCP & shell
+        prefix = build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="agy")
+        self.assertIn("grep_search", prefix)
+        self.assertIn("MCP", prefix)
+
+        # 3. ai_reviewer extracts dict command in project_pipeline
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            st = base / "rev_state"
+            st.mkdir()
+            r_dict_cmd = review_action(
+                st,
+                action="project_pipeline",
+                project="demo",
+                targets=["src/a.py"],
+                impact="pipeline",
+                args={
+                    "edits": [{"path": "src/a.py"}],
+                    "commands": [{"command": "rm -rf /tmp/x"}],
+                },
+            )
+            self.assertEqual(r_dict_cmd["risk"], "critical")
+
+            # 4. CheckpointStore.record_after_edit writes after_sha256
+            store = CheckpointStore(base / "cp_state")
+            f1 = base / "a.txt"
+            f1.write_text("v1", encoding="utf-8")
+            cp_id = store.capture([f1], action="agent_delegate", project="demo")
+            f1.write_text("v2", encoding="utf-8")
+            store.record_after_edit(cp_id)
+            meta = store._load(cp_id)
+            self.assertIsNotNone(meta)
+            self.assertTrue(meta["files"][0].get("after_sha256"))
 
 
 if __name__ == "__main__":

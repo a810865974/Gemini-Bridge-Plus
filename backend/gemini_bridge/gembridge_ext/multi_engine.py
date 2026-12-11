@@ -345,7 +345,10 @@ def _normalize_token_usage(raw: Any) -> dict[str, Any] | None:
         total = inp + out + reasoning
     if not any((inp, cached, out, reasoning, total)):
         return None
-    cache_hit_pct = round((cached / inp) * 100.0, 1) if inp > 0 else None
+    # AGY/Anthropic reports `cache_read_tokens` disjoint from `input_tokens`; Codex includes cached inside `inputTokens`.
+    disjoint_cache = ("cache_read_tokens" in raw or "cacheReadTokens" in raw) or (cached > inp)
+    denom = (inp + cached) if disjoint_cache else inp
+    cache_hit_pct = min(100.0, round((cached / denom) * 100.0, 1)) if denom > 0 else None
     return {
         "inputTokens": inp,
         "cachedInputTokens": cached,
@@ -675,6 +678,7 @@ def build_hygiene_prefix(
     target_files: list[str] | None = None,
     anchors: list[dict[str, Any]] | None = None,
     verify_cmds: list[str] | None = None,
+    engine: str = "",
 ) -> str:
     env_info = probe_local_env()
     lines = ["[Bridge Execution Constraints]"]
@@ -689,6 +693,10 @@ def build_hygiene_prefix(
         lines.append(
             "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files and do NOT run disk-writing build, typecheck, or test commands (avoids EPERM). Output high-density structured findings directly: group by severity (`P0` / `P1`), format each item as `file:line — root cause — concrete fix`, omit filler intros/outros and large verbatim code dumps, and keep the final report concise (~2500-3200 chars)."
         )
+        if str(engine or "").strip().lower() == "agy":
+            lines.append(
+                "- AGY Headless Read-Only Rule: External MCP tools and `run_command`/Bash/PowerShell are auto-denied in headless read-only mode. Do NOT invoke any MCP tool or shell command; use ONLY built-in `grep_search`, `find_by_name`, `list_dir`, and `view_file` (search with `grep_search` first, then read small targeted line slices rather than dumping whole files)."
+            )
         if has_scope:
             lines.append(
                 "- Scoped read budget: Focus directly on the provided anchors/files; read only matched slices (<= 200 lines each) and keep total read-only tool calls within 8-10."
@@ -834,6 +842,7 @@ class CodexRpcClient:
         self._last_used = 0.0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._active_threads: set[str] = set()
+        self._active_turns: int = 0
 
     @staticmethod
     def _kill_tree(pid: int | None) -> None:
@@ -1247,86 +1256,92 @@ class CodexRpcClient:
                 }
             )
             eff = effort if effort in VALID_EFFORTS else "medium"
-            try:
-                turn_res = await self._request(
-                    "turn/start",
-                    {
-                        "threadId": tid,
-                        "input": [{"type": "text", "text": prompt, "text_elements": []}],
-                        "cwd": cwd_str,
-                        "approvalPolicy": "never",
-                        "sandboxPolicy": sandbox_policy,
-                        "effort": eff,
-                    },
-                    timeout=30.0,
-                )
-            except asyncio.TimeoutError:
-                await self.close()
-                raise
-            if isinstance(turn_res, dict) and isinstance(turn_res.get("turn"), dict):
-                state_box["turn_id"] = str(turn_res["turn"].get("id") or "")
-            _touch_event()
-
-            deadline = time.monotonic() + float(timeout_sec)
-            idle_sec = float(idle_timeout_sec or 0.0)
+            self._active_turns += 1
             recycle_proc = False
-            wait_tasks = [asyncio.create_task(done_event.wait())]
-            if cancel_event is not None:
-                wait_tasks.append(asyncio.create_task(cancel_event.wait()))
             try:
-                while True:
-                    now = time.monotonic()
-                    remaining = deadline - now
-                    if remaining <= 0:
-                        state_box["status"] = "failed"
-                        state_box["error"] = f"Codex turn timed out after {timeout_sec}s"
-                        interrupted_ok = await self.interrupt_turn(tid, state_box["turn_id"])
-                        if interrupted_ok and not done_event.is_set():
-                            try:
-                                await asyncio.wait_for(done_event.wait(), timeout=4.0)
-                            except asyncio.TimeoutError:
-                                pass
-                        if not interrupted_ok or not done_event.is_set():
-                            recycle_proc = True
-                        break
-                    step_timeout = min(5.0, remaining)
-                    done_set, _ = await asyncio.wait(
-                        wait_tasks,
-                        timeout=step_timeout,
-                        return_when=asyncio.FIRST_COMPLETED,
+                try:
+                    turn_res = await self._request(
+                        "turn/start",
+                        {
+                            "threadId": tid,
+                            "input": [{"type": "text", "text": prompt, "text_elements": []}],
+                            "cwd": cwd_str,
+                            "approvalPolicy": "never",
+                            "sandboxPolicy": sandbox_policy,
+                            "effort": eff,
+                        },
+                        timeout=30.0,
                     )
-                    if done_set:
-                        if cancel_event is not None and cancel_event.is_set() and not done_event.is_set():
-                            idle_age = time.monotonic() - float(state_box["last_event_ts"])
-                            state_box["status"] = "interrupted"
-                            state_box["error"] = "Cancelled by user"
+                except asyncio.TimeoutError:
+                    if self._active_turns <= 1:
+                        await self.close()
+                    raise
+                if isinstance(turn_res, dict) and isinstance(turn_res.get("turn"), dict):
+                    state_box["turn_id"] = str(turn_res["turn"].get("id") or "")
+                _touch_event()
+
+                deadline = time.monotonic() + float(timeout_sec)
+                idle_sec = float(idle_timeout_sec or 0.0)
+                wait_tasks = [asyncio.create_task(done_event.wait())]
+                if cancel_event is not None:
+                    wait_tasks.append(asyncio.create_task(cancel_event.wait()))
+                try:
+                    while True:
+                        now = time.monotonic()
+                        remaining = deadline - now
+                        if remaining <= 0:
+                            state_box["status"] = "failed"
+                            state_box["error"] = f"Codex turn timed out after {timeout_sec}s"
                             interrupted_ok = await self.interrupt_turn(tid, state_box["turn_id"])
                             if interrupted_ok and not done_event.is_set():
                                 try:
                                     await asyncio.wait_for(done_event.wait(), timeout=4.0)
                                 except asyncio.TimeoutError:
                                     pass
-                            if not interrupted_ok or not done_event.is_set() or idle_age >= 30.0:
+                            if not interrupted_ok or not done_event.is_set():
                                 recycle_proc = True
-                        break
-                    if idle_sec > 0:
-                        idle_age = time.monotonic() - float(state_box["last_event_ts"])
-                        effective_idle = max(idle_sec, 150.0) if int(state_box["active_cmds"]) > 0 else idle_sec
-                        if idle_age >= effective_idle:
-                            state_box["status"] = "failed"
-                            state_box["idle_timed_out"] = True
-                            state_box["error"] = (
-                                f"Codex 上游连接静默超时（{int(idle_age)}s 无事件），已回收连接"
-                            )
-                            await self.interrupt_turn(tid, state_box["turn_id"])
-                            recycle_proc = True
                             break
+                        step_timeout = min(5.0, remaining)
+                        done_set, _ = await asyncio.wait(
+                            wait_tasks,
+                            timeout=step_timeout,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if done_set:
+                            if cancel_event is not None and cancel_event.is_set() and not done_event.is_set():
+                                idle_age = time.monotonic() - float(state_box["last_event_ts"])
+                                state_box["status"] = "interrupted"
+                                state_box["error"] = "Cancelled by user"
+                                interrupted_ok = await self.interrupt_turn(tid, state_box["turn_id"])
+                                if interrupted_ok and not done_event.is_set():
+                                    try:
+                                        await asyncio.wait_for(done_event.wait(), timeout=4.0)
+                                    except asyncio.TimeoutError:
+                                        pass
+                                if not interrupted_ok or not done_event.is_set() or idle_age >= 30.0:
+                                    recycle_proc = True
+                            break
+                        if idle_sec > 0:
+                            idle_age = time.monotonic() - float(state_box["last_event_ts"])
+                            effective_idle = max(idle_sec, 150.0) if int(state_box["active_cmds"]) > 0 else idle_sec
+                            if idle_age >= effective_idle:
+                                state_box["status"] = "failed"
+                                state_box["idle_timed_out"] = True
+                                state_box["error"] = (
+                                    f"Codex 上游连接静默超时（{int(idle_age)}s 无事件），已回收连接"
+                                )
+                                await self.interrupt_turn(tid, state_box["turn_id"])
+                                recycle_proc = True
+                                break
+                finally:
+                    for t in wait_tasks:
+                        if not t.done():
+                            t.cancel()
             finally:
-                for t in wait_tasks:
-                    if not t.done():
-                        t.cancel()
-            if recycle_proc:
-                await self.close()
+                other_turns_alive = self._active_turns > 1
+                self._active_turns = max(0, self._active_turns - 1)
+                if recycle_proc and not other_turns_alive:
+                    await self.close()
         finally:
             self._listeners.discard(_listener)
             self._last_used = time.monotonic()
@@ -2545,6 +2560,7 @@ class MultiEngineManager:
             target_files=target_files,
             anchors=anchors,
             verify_cmds=norm_verify_cmds if not readonly else None,
+            engine=eng,
         ) + str(prompt or "").strip()
         if readonly and anchors and len(full_prompt) < PROMPT_MAX_CHARS:
             full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root)
@@ -2614,18 +2630,26 @@ class MultiEngineManager:
                     # Capture pre-edit checkpoint for focus files & baseline git tree
                     baseline_tree = await asyncio.to_thread(_capture_git_baseline, project_root)
                     if cp_store is not None and target_files:
-                        resolved_targets = [
-                            (project_root / f).resolve()
-                            for f in target_files
-                            if str(f).strip()
-                        ]
-                        cp_id = cp_store.capture(
-                            resolved_targets,
-                            action=f"{eng}_delegate",
-                            project=project_id,
-                        )
-                        if cp_id:
-                            job["checkpointId"] = cp_id
+                        proj_root_resolved = project_root.resolve()
+                        resolved_targets: list[Path] = []
+                        for f in target_files:
+                            raw_f = str(f or "").strip()
+                            if not raw_f:
+                                continue
+                            cand = (proj_root_resolved / raw_f).resolve()
+                            if not cand.is_relative_to(proj_root_resolved):
+                                raise PermissionError(
+                                    f"拒绝越界 target_files 路径 {raw_f!r}：目标文件必须位于当前项目目录内。"
+                                )
+                            resolved_targets.append(cand)
+                        if resolved_targets:
+                            cp_id = cp_store.capture(
+                                resolved_targets,
+                                action=f"{eng}_delegate",
+                                project=project_id,
+                            )
+                            if cp_id:
+                                job["checkpointId"] = cp_id
 
                 _on_progress("执行中...")
                 if eng == "codex":
@@ -2733,9 +2757,9 @@ class MultiEngineManager:
                     job["changedFiles"] = diff_info["changedFiles"]
                     if cp_store is not None and job.get("checkpointId"):
                         try:
-                            cp_store.record_after_hashes(job["checkpointId"])
-                        except Exception:
-                            pass
+                            cp_store.record_after_edit(job["checkpointId"])
+                        except Exception as exc:
+                            job.setdefault("notes", []).append(f"记录改后快照哈希失败: {exc}")
 
                 # Optional local verification command(s) (sequential, short-circuit on failure)
                 verify_summary = ""

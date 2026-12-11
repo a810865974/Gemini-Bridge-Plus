@@ -302,7 +302,14 @@ def rule_review_action(
             impact[:180] or "agent_delegate invokes an external coding agent to modify workspace files.",
         )
     if action == "project_pipeline" and isinstance(args, dict) and (args.get("commands") or []):
-        pipe_cmds = [str(c or "").strip() for c in (args.get("commands") or []) if str(c or "").strip()]
+        pipe_cmds: list[str] = []
+        for c in (args.get("commands") or []):
+            raw_c = c.get("command") if isinstance(c, dict) else c
+            sc = str(raw_c or "").strip()
+            if sc:
+                pipe_cmds.append(sc)
+        if not pipe_cmds:
+            pipe_cmds = [""]
         if any(_CRITICAL_CMD_RE.search(c) for c in pipe_cmds):
             return _pack(
                 "critical",
