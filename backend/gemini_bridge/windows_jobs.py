@@ -44,11 +44,12 @@ def powershell_job(command):
     name = "GeminiBridge-" + uuid.uuid4().hex
     stopping = win32event.CreateEvent(None, True, False, name + "-stopping")
     python = supervisor_python().replace("'", "''")
+    jobs_script = os.path.abspath(__file__).replace("'", "''")
     # Store execution aliases can start pwsh through a broker outside the
     # launcher's job. Enrol the interpreter identified by its own $PID first.
     payload = base64.b64encode(command.encode("utf-8")).decode("ascii")
     script = (
-        f"& '{python}' -I -m gemini_bridge.windows_jobs --join-shell {name} $PID\n"
+        f"& '{python}' -I '{jobs_script}' --join-shell {name} $PID\n"
         "if (!$? -or $LASTEXITCODE -ne 0) { [Console]::Error.WriteLine('Cannot supervise PowerShell.'); exit 125 }\n"
         "[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
         f"$source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}'))\n"
@@ -60,8 +61,9 @@ def powershell_job(command):
         # A Store shell can start in a different job hierarchy from its launcher.
         # Assign the shell at creation and keep its descendants in that tree.
         job = create_kill_on_close_job(name)
+        shell_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "windows_shell.py")
         return PowerShellJob(job, stopping), [
-            sys.executable, "-I", "-m", "gemini_bridge.windows_shell", name, *argv,
+            sys.executable, "-I", shell_script, name, *argv,
         ]
     job, wrapped = contained(argv, name)
     return PowerShellJob(job, stopping), wrapped
@@ -117,7 +119,9 @@ def contained(argv, name=None):
     job = create_kill_on_close_job(name)
     # This trusted child joins the job before it starts any user code. If the
     # parent closes its handle during startup, opening the job fails closed.
-    return job, [sys.executable, "-I", "-m", "gemini_bridge.windows_jobs", name, *argv]
+    # Invoke this exact script path under -I so PYTHONPATH-launched checkouts
+    # never fall back to a stale site-packages copy without CREATE_NO_WINDOW.
+    return job, [sys.executable, "-I", os.path.abspath(__file__), name, *argv]
 
 
 if __name__ == "__main__":
@@ -127,10 +131,14 @@ if __name__ == "__main__":
     handle = win32job.OpenJobObject(win32job.JOB_OBJECT_ASSIGN_PROCESS, False, sys.argv[1])
     win32job.AssignProcessToJobObject(handle, win32api.GetCurrentProcess())
     handle.Close()
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = 0  # SW_HIDE
     sys.exit(
         subprocess.call(
             sys.argv[2:],
             stdin=subprocess.DEVNULL,
+            startupinfo=startupinfo,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     )

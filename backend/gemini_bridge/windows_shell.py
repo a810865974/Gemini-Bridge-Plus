@@ -79,7 +79,8 @@ def run(name, argv):
             ))
         startup = StartupInfoEx()
         startup.cb = ctypes.sizeof(startup)
-        startup.dwFlags = subprocess.STARTF_USESTDHANDLES
+        startup.dwFlags = subprocess.STARTF_USESTDHANDLES | subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = 0  # SW_HIDE
         startup.hStdInput, startup.hStdOutput, startup.hStdError = streams
         startup.lpAttributeList = ctypes.addressof(buf)
         process = ProcessInfo()

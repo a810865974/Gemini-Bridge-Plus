@@ -1838,6 +1838,19 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(res_gap["items"][0]["isActive"])
             self.assertFalse(res_gap["items"][1]["isActive"])
 
+    def test_windows_jobs_uses_explicit_script_path_under_isolated_mode(self):
+        if os.name != "nt":
+            self.skipTest("Windows only")
+        from gemini_bridge import windows_jobs
+
+        job, wrapped = windows_jobs.contained(["cmd.exe", "/c", "echo hi"])
+        try:
+            self.assertEqual(wrapped[1], "-I")
+            self.assertEqual(Path(wrapped[2]).resolve(), Path(windows_jobs.__file__).resolve())
+            self.assertNotIn("-m", wrapped[:4])
+        finally:
+            job.Close()
+
 
 if __name__ == "__main__":
     unittest.main()
