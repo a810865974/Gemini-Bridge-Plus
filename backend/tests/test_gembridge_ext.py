@@ -1674,6 +1674,170 @@ class TestGemBridgeExt(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 parse_doc_impl("~/nonexistent_home_doc.pdf", project_root=proj)
 
+    def test_batch8_restore_guards_usage_and_active_turn_split(self):
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore, MAX_FILE_BYTES
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        # 1. Batch restore trusted-root boundary, pre-write Base64 validation, and undo coverage check
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            state = base / "state"
+            proj = base / "proj"
+            outside = base / "outside"
+            state.mkdir()
+            proj.mkdir()
+            outside.mkdir()
+            (state / "projects.json").write_text(
+                json.dumps({"default": "demo", "projects": {"demo": {"root": str(proj)}}}),
+                encoding="utf-8",
+            )
+            f_in = proj / "a.py"
+            f_in2 = proj / "b.py"
+            f_out = outside / "escape.py"
+            f_in.write_text("v1\n", encoding="utf-8")
+            f_in2.write_text("b1\n", encoding="utf-8")
+            f_out.write_text("secret\n", encoding="utf-8")
+
+            cp_store = CheckpointStore(state / "checkpoints")
+            cp_escape = cp_store.capture([f_out], action="apply_patch", project="demo")
+            f_out.write_text("modified\n", encoding="utf-8")
+            # timeline.restore must reject out-of-root path even with force=True
+            res_escape = native_host.dispatch(
+                {"v": 1, "op": "timeline.restore", "checkpointIds": [cp_escape], "force": True},
+                directory=state,
+            )
+            self.assertFalse(res_escape["ok"])
+            self.assertEqual(f_out.read_text(encoding="utf-8"), "modified\n")
+
+            # Corrupted base64 in second entry must abort before writing first entry
+            cp_pair = cp_store.capture([f_in, f_in2], action="apply_patch", project="demo")
+            f_in.write_text("v2\n", encoding="utf-8")
+            f_in2.write_text("b2\n", encoding="utf-8")
+            cp_path = state / "checkpoints" / f"{cp_pair}.json"
+            rec = json.loads(cp_path.read_text(encoding="utf-8"))
+            rec["files"][1]["content_b64"] = "!!!not-valid-base64!!!"
+            cp_path.write_text(json.dumps(rec), encoding="utf-8")
+            res_bad = cp_store.restore_checkpoint(cp_pair, force=True, allowed_root=proj)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(f_in.read_text(encoding="utf-8"), "v2\n")
+            self.assertEqual(f_in2.read_text(encoding="utf-8"), "b2\n")
+
+            # Undo snapshot coverage check: if current file exceeds MAX_FILE_BYTES, abort before mutating
+            cp_big = cp_store.capture([f_in], action="apply_patch", project="demo")
+            f_in.write_bytes(b"x" * (MAX_FILE_BYTES + 16))
+            res_uncovered = cp_store.restore_checkpoint(cp_big, force=True, allowed_root=proj)
+            self.assertFalse(res_uncovered["ok"])
+            self.assertIn("防悔快照", res_uncovered.get("error", ""))
+            self.assertEqual(f_in.stat().st_size, MAX_FILE_BYTES + 16)
+
+        # 2. ops_groups aggregated cacheHitPct for AGY & mixed AGY+Codex never exceeds 100%
+        acts = [
+            {
+                "id": "1",
+                "action": "agent_consult",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": "2026-12-11T10:00:00Z",
+                "summary": "agy me_1000_aaaa",
+                "chatId": "chat_1",
+                "turnId": "turn_1",
+            },
+            {
+                "id": "2",
+                "action": "agent_consult",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": "2026-12-11T10:00:10Z",
+                "summary": "codex me_1000_bbbb",
+                "chatId": "chat_1",
+                "turnId": "turn_1",
+            },
+        ]
+        usage = [
+            {
+                "jobId": "me_1000_aaaa",
+                "engine": "agy",
+                "readonly": True,
+                "projectId": "demo",
+                "tokenUsage": {
+                    "inputTokens": 100_000,
+                    "cachedInputTokens": 500_000,
+                    "outputTokens": 2_000,
+                    "totalTokens": 102_000,
+                },
+            },
+            {
+                "jobId": "me_1000_bbbb",
+                "engine": "codex",
+                "readonly": True,
+                "projectId": "demo",
+                "tokenUsage": {
+                    "inputTokens": 200_000,
+                    "cachedInputTokens": 150_000,
+                    "outputTokens": 3_000,
+                    "totalTokens": 203_000,
+                },
+            },
+        ]
+        grouped = build_ops_groups([], acts, engine_usage=usage, limit=10)
+        summary = grouped["items"][0]["usageSummary"]
+        self.assertEqual(summary["byEngine"]["agy"]["cacheHitPct"], 83.3)
+        self.assertEqual(summary["byEngine"]["codex"]["cacheHitPct"], 75.0)
+        # Combined: cached=650k / denom=(600k + 200k)=800k => 81.2%
+        self.assertEqual(summary["cacheHitPct"], 81.2)
+
+        # 3. Sidecar activeCalls carry turnId/turnPrompt and new turn splits immediately instead of merging into previous card
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Store(Path(tmp) / "control.sqlite3")
+            with st.tx() as db:
+                cid = st.start_tool_call(
+                    db, "inst1", "demo", "agent_consult", "codex review",
+                    chat_path="/app/chat_1",
+                    chat_title="会话标题",
+                    turn_id="turn_2",
+                    turn_prompt="第二轮新问题",
+                )
+            dash = st.dashboard("inst1")
+            self.assertEqual(len(dash["activeCalls"]), 1)
+            ac = dash["activeCalls"][0]
+            self.assertEqual(ac["id"], cid)
+            self.assertEqual(ac["turnId"], "turn_2")
+            self.assertEqual(ac["turnPrompt"], "第二轮新问题")
+
+            # New running call with different turnId -> separate active card immediately
+            prev_act = [{
+                "id": "a1",
+                "action": "agent_consult",
+                "projectId": "demo",
+                "status": "succeeded",
+                "createdAt": "2026-12-11T10:00:00Z",
+                "chatId": "chat_1",
+                "turnId": "turn_1",
+                "turnPrompt": "第一轮问题",
+            }]
+            res_split = build_ops_groups([ac], prev_act, limit=10)
+            self.assertEqual(res_split["count"], 2)
+            self.assertTrue(res_split["items"][0]["isActive"])
+            self.assertEqual(res_split["items"][0]["turnId"], "turn_2")
+            self.assertFalse(res_split["items"][1]["isActive"])
+            self.assertEqual(res_split["items"][1]["turnId"], "turn_1")
+
+            # Even without turnId on activeCall, a running call after >10m gap must NOT hijack the old completed card
+            ac_no_tid = {
+                "id": "call_late",
+                "action": "agent_consult",
+                "projectId": "demo",
+                "startedAt": "2026-12-11T11:20:00Z",
+                "sessionPath": "/app/chat_1",
+            }
+            res_gap = build_ops_groups([ac_no_tid], prev_act, limit=10)
+            self.assertEqual(res_gap["count"], 2)
+            self.assertTrue(res_gap["items"][0]["isActive"])
+            self.assertFalse(res_gap["items"][1]["isActive"])
+
 
 if __name__ == "__main__":
     unittest.main()

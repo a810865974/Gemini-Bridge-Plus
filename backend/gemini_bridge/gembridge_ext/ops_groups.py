@@ -280,7 +280,7 @@ def _attach_engine_usage(
             continue
 
         # Aggregate per-turn usageSummary (unique jobIds only, no double-counting from status polls)
-        total_in = total_cached = total_out = total_reason = total_tok = 0
+        total_in = total_cached = total_out = total_reason = total_tok = total_cache_denom = 0
         by_engine: dict[str, dict[str, Any]] = {}
         latest_quota: dict[str, int] = {}
         ordered_recs = sorted(
@@ -300,6 +300,7 @@ def _attach_engine_usage(
                     "totalTokens": 0,
                     "cacheHitPct": None,
                     "quotaAfter": None,
+                    "_cacheDenom": 0,
                 },
             )
             eb["runs"] += 1
@@ -310,16 +311,21 @@ def _attach_engine_usage(
                 out = int(tu.get("outputTokens") or 0)
                 rea = int(tu.get("reasoningTokens") or 0)
                 tot = int(tu.get("totalTokens") or 0)
+                # AGY reports cachedInputTokens disjoint from inputTokens; Codex includes cached inside inputTokens.
+                disjoint_cache = (eng == "agy") or (cac > inp)
+                eff_denom = (inp + cac) if disjoint_cache else inp
                 total_in += inp
                 total_cached += cac
                 total_out += out
                 total_reason += rea
                 total_tok += tot
+                total_cache_denom += eff_denom
                 eb["inputTokens"] += inp
                 eb["cachedInputTokens"] += cac
                 eb["outputTokens"] += out
                 eb["reasoningTokens"] += rea
                 eb["totalTokens"] += tot
+                eb["_cacheDenom"] += eff_denom
             qa = rec.get("quotaAfter") if isinstance(rec.get("quotaAfter"), dict) else None
             if qa:
                 eb["quotaAfter"] = dict(qa)
@@ -328,8 +334,9 @@ def _attach_engine_usage(
                         latest_quota[k] = v
 
         for eb in by_engine.values():
-            if eb["inputTokens"] > 0:
-                eb["cacheHitPct"] = round((eb["cachedInputTokens"] / eb["inputTokens"]) * 100.0, 1)
+            denom = int(eb.pop("_cacheDenom", 0) or 0)
+            if denom > 0:
+                eb["cacheHitPct"] = min(100.0, round((eb["cachedInputTokens"] / denom) * 100.0, 1))
 
         g["usageSummary"] = {
             "runs": len(ordered_recs),
@@ -338,7 +345,7 @@ def _attach_engine_usage(
             "outputTokens": total_out,
             "reasoningTokens": total_reason,
             "totalTokens": total_tok,
-            "cacheHitPct": round((total_cached / total_in) * 100.0, 1) if total_in > 0 else None,
+            "cacheHitPct": min(100.0, round((total_cached / total_cache_denom) * 100.0, 1)) if total_cache_denom > 0 else None,
             "byEngine": by_engine,
             "quotaAfter": latest_quota or None,
         }
@@ -408,7 +415,7 @@ def build_ops_groups(
                     can_join = False
                 else:
                     gap = max(0.0, item["ts"] - cur["_newestTs"])
-                    if cur["isActive"] or item["running"]:
+                    if cur["isActive"]:
                         can_join = True
                     elif cur["_softSealed"]:
                         if item["action"] in RESTART_ACTIONS and cur["_hasSubstantive"]:

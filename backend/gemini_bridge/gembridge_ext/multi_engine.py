@@ -1172,6 +1172,7 @@ class CodexRpcClient:
             "cmd_outputs": [],
             "raw_logs": [],
             "token_usage": None,
+            "cumulative_token_usage": None,
             "last_event_ts": now_mono,
             "active_cmds": 0,
             "idle_timed_out": False,
@@ -1199,8 +1200,12 @@ class CodexRpcClient:
             if method == "thread/tokenUsage/updated":
                 tu = params.get("tokenUsage")
                 if isinstance(tu, dict):
-                    raw_u = tu.get("total") or tu.get("last")
+                    last_u = tu.get("last")
+                    total_u = tu.get("total")
+                    raw_u = last_u if _normalize_token_usage(last_u) is not None else total_u
                     state_box["token_usage"] = raw_u
+                    if isinstance(total_u, dict):
+                        state_box["cumulative_token_usage"] = total_u
                     if callable(on_token_usage) and raw_u is not None:
                         try:
                             on_token_usage(raw_u)
@@ -1367,6 +1372,7 @@ class CodexRpcClient:
             "error": state_box["error"],
             "rawLog": "\n".join(state_box["raw_logs"]),
             "tokenUsage": state_box["token_usage"],
+            "cumulativeTokenUsage": state_box["cumulative_token_usage"],
             "idleTimedOut": bool(state_box["idle_timed_out"]),
             "stderrTail": list(self._stderr_tail[-10:]),
         }
@@ -2542,6 +2548,7 @@ class MultiEngineManager:
         project_root_key = str(Path(project_root).resolve())
         norm_cid = str(connection_id or "").strip()
         prev_agy_usage: dict[str, Any] | None = None
+        prev_agy_usage_gap = False
         prompt_notes: list[str] = []
         if effective_conv_id:
             prev_sess = self._get_session_entry(effective_conv_id)
@@ -2565,6 +2572,7 @@ class MultiEngineManager:
                         raw_prev_u = prev_sess.get("lastUsage")
                         if isinstance(raw_prev_u, dict):
                             prev_agy_usage = raw_prev_u
+                        prev_agy_usage_gap = bool(prev_sess.get("usageGap"))
 
         norm_verify_cmds: list[str] = []
         if verify_cmds:
@@ -2759,12 +2767,23 @@ class MultiEngineManager:
                 if isinstance(res.get("stderrTail"), list):
                     job["stderrTail"] = res["stderrTail"][-10:]
                 raw_norm_usage = _normalize_token_usage(res.get("tokenUsage")) or job.get("tokenUsage")
+                cum_norm_usage = _normalize_token_usage(res.get("cumulativeTokenUsage"))
+                if cum_norm_usage:
+                    job["cumulativeTokenUsage"] = cum_norm_usage
                 if eng == "agy" and raw_norm_usage:
-                    job["tokenUsage"] = _compute_agy_usage_delta(raw_norm_usage, prev_agy_usage)
+                    delta_usage = _compute_agy_usage_delta(raw_norm_usage, prev_agy_usage)
+                    if prev_agy_usage_gap and isinstance(delta_usage, dict):
+                        delta_usage = {**delta_usage, "includesPriorMissingTurn": True}
+                    job["tokenUsage"] = delta_usage
                 else:
                     job["tokenUsage"] = raw_norm_usage
 
                 if final_tid:
+                    persisted_last_usage = raw_norm_usage
+                    usage_gap_flag = False
+                    if eng == "agy" and raw_norm_usage is None:
+                        persisted_last_usage = prev_agy_usage
+                        usage_gap_flag = True
                     self._save_session_entry(
                         final_tid,
                         {
@@ -2774,7 +2793,8 @@ class MultiEngineManager:
                             "projectId": project_id,
                             "projectRoot": project_root_key,
                             "connectionId": norm_cid,
-                            "lastUsage": raw_norm_usage,
+                            "lastUsage": persisted_last_usage,
+                            "usageGap": usage_gap_flag,
                             "updatedTs": time.time(),
                         },
                     )

@@ -1044,7 +1044,26 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
     if op == "timeline.restore":
         cp_ids = [str(x).strip() for x in (request.get("checkpointIds") or []) if str(x).strip()]
         force = bool(request.get("force", False))
-        return CheckpointStore(directory / "checkpoints").restore_checkpoints_batch(cp_ids, force=force)
+        cfg = read_json(directory / "projects.json", {})
+        raw_projs = cfg.get("projects") if isinstance(cfg, dict) else {}
+        trusted_roots: list[Path] = []
+        if isinstance(raw_projs, dict):
+            req_pid = str(request.get("projectId") or "").strip()
+            if req_pid and req_pid in raw_projs and isinstance(raw_projs[req_pid], dict):
+                rp = str(raw_projs[req_pid].get("root") or raw_projs[req_pid].get("path") or "").strip()
+                if rp:
+                    trusted_roots.append(Path(rp))
+            else:
+                for spec in raw_projs.values():
+                    if isinstance(spec, dict):
+                        rp = str(spec.get("root") or spec.get("path") or "").strip()
+                        if rp:
+                            trusted_roots.append(Path(rp))
+        return CheckpointStore(directory / "checkpoints").restore_checkpoints_batch(
+            cp_ids,
+            force=force,
+            allowed_roots=trusted_roots or None,
+        )
     if op == "hud.org.rename":
         return rename_hud_item(
             directory,
@@ -1199,7 +1218,26 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
     if op == "checkpoints.restore":
         cp_id = str(request.get("id") or "").strip()
         force = bool(request.get("force", False))
-        return CheckpointStore(directory / "checkpoints").restore_checkpoint(cp_id, force=force)
+        cfg = read_json(directory / "projects.json", {})
+        raw_projs = cfg.get("projects") if isinstance(cfg, dict) else {}
+        trusted_roots: list[Path] = []
+        if isinstance(raw_projs, dict):
+            req_pid = str(request.get("projectId") or "").strip()
+            if req_pid and req_pid in raw_projs and isinstance(raw_projs[req_pid], dict):
+                rp = str(raw_projs[req_pid].get("root") or raw_projs[req_pid].get("path") or "").strip()
+                if rp:
+                    trusted_roots.append(Path(rp))
+            else:
+                for spec in raw_projs.values():
+                    if isinstance(spec, dict):
+                        rp = str(spec.get("root") or spec.get("path") or "").strip()
+                        if rp:
+                            trusted_roots.append(Path(rp))
+        return CheckpointStore(directory / "checkpoints").restore_checkpoint(
+            cp_id,
+            force=force,
+            allowed_roots=trusted_roots or None,
+        )
     if op == "net.probe":
         return probe_endpoint(
             str(request.get("endpoint") or ""),

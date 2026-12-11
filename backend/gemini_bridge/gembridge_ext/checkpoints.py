@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import difflib
 import hashlib
 import json
@@ -140,13 +141,110 @@ class CheckpointStore:
             return None
 
     @staticmethod
-    def _path_within_root(path_str: str, root: Path) -> bool:
+    def _is_reparse_or_symlink(p: Path) -> bool:
         try:
+            if p.is_symlink():
+                return True
+            is_junc = getattr(p, "is_junction", None)
+            if callable(is_junc) and is_junc():
+                return True
+            st = os.lstat(p)
+            if getattr(st, "st_reparse_tag", 0):
+                return True
+        except OSError:
+            return False
+        return False
+
+    @classmethod
+    def _path_within_root(cls, path_str: str, root: Path) -> bool:
+        try:
+            if not path_str:
+                return False
             resolved_root = root.resolve()
-            resolved_path = Path(path_str).resolve()
+            raw_root = Path(os.path.normpath(os.path.abspath(str(root))))
+            raw_abs = Path(os.path.normpath(os.path.abspath(path_str)))
+            if raw_abs.is_relative_to(resolved_root):
+                base_root = resolved_root
+            elif raw_abs.is_relative_to(raw_root):
+                base_root = raw_root
+            else:
+                return False
+            cur = base_root
+            for part in raw_abs.relative_to(base_root).parts:
+                cur = cur / part
+                if cls._is_reparse_or_symlink(cur):
+                    return False
+            resolved_path = raw_abs.resolve()
             return resolved_path.is_relative_to(resolved_root)
         except Exception:
             return False
+
+    @classmethod
+    def _validate_target_paths(
+        cls,
+        paths: Iterable[str],
+        *,
+        allowed_root: Path | None = None,
+        allowed_roots: Iterable[Path] | None = None,
+    ) -> None:
+        roots: list[Path] = []
+        if allowed_root is not None:
+            roots.append(allowed_root)
+        if allowed_roots is not None:
+            roots.extend(allowed_roots)
+        if not roots:
+            return
+        for fpath in paths:
+            if not fpath or not any(cls._path_within_root(fpath, r) for r in roots):
+                raise PermissionError(
+                    f"拒绝跨项目恢复快照：目标文件 {fpath!r} 超出当前项目根目录范围或包含重解析点。"
+                )
+
+    @staticmethod
+    def _prepare_restore_plan(
+        entries: Iterable[tuple[str, dict[str, Any]]],
+    ) -> list[tuple[str, bool, bytes]]:
+        plan: list[tuple[str, bool, bytes]] = []
+        for path_str, f in entries:
+            existed = bool(f.get("existed"))
+            if existed:
+                raw_b64 = f.get("content_b64")
+                if raw_b64:
+                    if not isinstance(raw_b64, str):
+                        raise ValueError(f"快照内容格式无效（{path_str}）")
+                    try:
+                        data = base64.b64decode(raw_b64, validate=True)
+                    except (binascii.Error, ValueError, TypeError) as exc:
+                        raise ValueError(f"快照内容 Base64 解码失败（{path_str}）: {exc}") from exc
+                else:
+                    data = b""
+                plan.append((path_str, True, data))
+            else:
+                plan.append((path_str, False, b""))
+        return plan
+
+    def _uncovered_undo_paths(self, undo_cp_id: str, expected_paths: Iterable[str]) -> list[str]:
+        try:
+            undo_rec = self._load(undo_cp_id)
+        except Exception:
+            return list(expected_paths)
+        captured: set[str] = set()
+        for f in undo_rec.get("files", []):
+            p = str(f.get("path") or "")
+            if p:
+                try:
+                    captured.add(os.path.normcase(str(Path(p).resolve())))
+                except OSError:
+                    captured.add(os.path.normcase(p))
+        missing: list[str] = []
+        for raw_p in expected_paths:
+            try:
+                norm_p = os.path.normcase(str(Path(raw_p).resolve()))
+            except OSError:
+                norm_p = os.path.normcase(raw_p)
+            if norm_p not in captured:
+                missing.append(raw_p)
+        return missing
 
     def list_checkpoints(
         self,
@@ -278,16 +376,25 @@ class CheckpointStore:
         *,
         force: bool = False,
         allowed_root: Path | None = None,
+        allowed_roots: Iterable[Path] | None = None,
     ) -> dict[str, Any]:
         rec = self._load(cp_id)
         files = rec.get("files", [])
-        if allowed_root is not None:
-            for f in files:
-                fpath = str(f.get("path") or "")
-                if not fpath or not self._path_within_root(fpath, allowed_root):
-                    raise PermissionError(
-                        f"拒绝跨项目恢复快照：目标文件 {fpath!r} 超出当前项目根目录范围。"
-                    )
+        all_paths = [str(f.get("path") or "") for f in files]
+        self._validate_target_paths(all_paths, allowed_root=allowed_root, allowed_roots=allowed_roots)
+        try:
+            restore_plan = self._prepare_restore_plan(
+                [(str(f.get("path") or ""), f) for f in files]
+            )
+        except ValueError as exc:
+            return {
+                "id": rec["id"],
+                "ok": False,
+                "error": f"{exc}，已中止恢复（未修改任何文件）。",
+                "restored": [],
+                "removed": [],
+                "errors": [],
+            }
         if not force:
             conflicted: list[str] = []
             for f in files:
@@ -312,10 +419,10 @@ class CheckpointStore:
 
         # Always capture a pre-restore safety checkpoint before mutating disk files.
         undo_cp_id: str | None = None
-        if rec.get("action") != "pre-restore":
+        if rec.get("action") != "pre-restore" and all_paths:
             try:
                 undo_cp_id = self.capture(
-                    [f["path"] for f in files],
+                    all_paths,
                     action="pre-restore",
                     project=str(rec.get("project") or ""),
                 )
@@ -337,6 +444,18 @@ class CheckpointStore:
                     "removed": [],
                     "errors": [],
                 }
+            uncovered = self._uncovered_undo_paths(undo_cp_id, all_paths)
+            if uncovered:
+                self.delete_checkpoints([undo_cp_id])
+                return {
+                    "id": rec["id"],
+                    "ok": False,
+                    "error": f"回滚前防悔快照未完整覆盖所有目标文件（可能超过 4 MiB 或不可读），已中止恢复: {', '.join(uncovered)}",
+                    "uncovered_files": uncovered,
+                    "restored": [],
+                    "removed": [],
+                    "errors": [],
+                }
 
         restored: list[str] = []
         removed: list[str] = []
@@ -344,13 +463,12 @@ class CheckpointStore:
         residual_files: list[str] = []
         rollback_journal: list[tuple[Path, bool, bytes]] = []
         with _LOCK:
-            for f in files:
-                p = Path(f["path"])
+            for path_str, existed, data in restore_plan:
+                p = Path(path_str)
                 try:
                     prev_existed = p.is_file()
                     prev_bytes = p.read_bytes() if prev_existed else b""
-                    if f.get("existed"):
-                        data = base64.b64decode(f["content_b64"]) if f.get("content_b64") else b""
+                    if existed:
                         p.parent.mkdir(parents=True, exist_ok=True)
                         tmp = p.parent / f".{p.name}.gb_restore_{uuid.uuid4().hex[:6]}.tmp"
                         tmp.write_bytes(data)
@@ -362,7 +480,7 @@ class CheckpointStore:
                             p.unlink()
                             rollback_journal.append((p, True, prev_bytes))
                             removed.append(str(p))
-                except OSError as exc:
+                except Exception as exc:
                     errors.append({"path": str(p), "error": str(exc)})
                     for rb_path, rb_existed, rb_bytes in reversed(rollback_journal):
                         try:
@@ -435,7 +553,14 @@ class CheckpointStore:
             })
         return {"checkpointIds": [r["id"] for r in records], "diffs": diffs, "changed": bool(diffs)}
 
-    def restore_checkpoints_batch(self, cp_ids: list[str], *, force: bool = False) -> dict[str, Any]:
+    def restore_checkpoints_batch(
+        self,
+        cp_ids: list[str],
+        *,
+        force: bool = False,
+        allowed_root: Path | None = None,
+        allowed_roots: Iterable[Path] | None = None,
+    ) -> dict[str, Any]:
         """Atomically restore all files across a task's checkpoints to their pre-task state."""
         records: list[dict[str, Any]] = []
         missing: list[str] = []
@@ -465,6 +590,20 @@ class CheckpointStore:
                     earliest_by_path[p] = f
                 latest_by_path[p] = f
 
+        all_paths = list(earliest_by_path.keys())
+        self._validate_target_paths(all_paths, allowed_root=allowed_root, allowed_roots=allowed_roots)
+        try:
+            restore_plan = self._prepare_restore_plan(earliest_by_path.items())
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "error": f"{exc}，已中止批量恢复（未修改任何文件）。",
+                "restored": [],
+                "removed": [],
+                "restored_count": 0,
+                "errors": [],
+            }
+
         if not force:
             conflicts: list[dict[str, str]] = []
             for path_str, latest_f in latest_by_path.items():
@@ -488,7 +627,6 @@ class CheckpointStore:
                     "message": "检测到部分文件在任务后被外部修改；如需强制回滚请确认覆盖（回滚前会自动生成防悔快照）。",
                 }
 
-        all_paths = list(earliest_by_path.keys())
         project = str(records[-1].get("project") or "")
         is_undo_only = all(r.get("action") == "pre-restore" for r in records)
         undo_cp_id: str | None = None
@@ -513,19 +651,31 @@ class CheckpointStore:
                     "restored_count": 0,
                     "errors": [],
                 }
+            uncovered = self._uncovered_undo_paths(undo_cp_id, all_paths)
+            if uncovered:
+                self.delete_checkpoints([undo_cp_id])
+                return {
+                    "ok": False,
+                    "error": f"回滚前防悔快照未完整覆盖所有目标文件（可能超过 4 MiB 或不可读），已中止批量恢复: {', '.join(uncovered)}",
+                    "uncovered_files": uncovered,
+                    "restored": [],
+                    "removed": [],
+                    "restored_count": 0,
+                    "errors": [],
+                }
 
         restored: list[str] = []
         removed: list[str] = []
         errors: list[dict[str, str]] = []
+        residual_files: list[str] = []
         rollback_journal: list[tuple[Path, bool, bytes]] = []
         with _LOCK:
-            for path_str, f in earliest_by_path.items():
+            for path_str, existed, data in restore_plan:
                 p = Path(path_str)
                 try:
                     prev_existed = p.is_file()
                     prev_bytes = p.read_bytes() if prev_existed else b""
-                    if f.get("existed"):
-                        data = base64.b64decode(f["content_b64"]) if f.get("content_b64") else b""
+                    if existed:
                         p.parent.mkdir(parents=True, exist_ok=True)
                         tmp = p.parent / f".{p.name}.gb_restore_{uuid.uuid4().hex[:6]}.tmp"
                         tmp.write_bytes(data)
@@ -537,7 +687,7 @@ class CheckpointStore:
                             p.unlink()
                             rollback_journal.append((p, True, prev_bytes))
                             removed.append(path_str)
-                except OSError as exc:
+                except Exception as exc:
                     errors.append({"path": path_str, "error": str(exc)})
                     # Roll back previously mutated files in this batch to preserve atomicity
                     for rb_path, rb_existed, rb_bytes in reversed(rollback_journal):
@@ -549,12 +699,12 @@ class CheckpointStore:
                                 os.replace(rb_tmp, rb_path)
                             elif rb_path.is_file():
                                 rb_path.unlink()
-                        except OSError:
-                            pass
+                        except OSError as rb_exc:
+                            residual_files.append(f"{rb_path}: {rb_exc}")
                     restored.clear()
                     removed.clear()
                     break
-        return {
+        out_batch: dict[str, Any] = {
             "ok": not errors,
             "undo_checkpoint_id": undo_cp_id,
             "restored": restored,
@@ -562,6 +712,9 @@ class CheckpointStore:
             "restored_count": len(restored) + len(removed),
             "errors": errors,
         }
+        if residual_files:
+            out_batch["residual_files"] = residual_files
+        return out_batch
 
 
 def record_before_edit(

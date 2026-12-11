@@ -99,6 +99,13 @@ class Store(NoteRouting):
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN summary TEXT")
                 if "chat_path" not in tcols:
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN chat_path TEXT")
+            act_cols = {row["name"] for row in db.execute("PRAGMA table_info(active_tool_calls)").fetchall()}
+            if "chat_title" not in act_cols:
+                db.execute("ALTER TABLE active_tool_calls ADD COLUMN chat_title TEXT")
+            if "turn_id" not in act_cols:
+                db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_id TEXT")
+            if "turn_prompt" not in act_cols:
+                db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_prompt TEXT")
             acols = {row["name"] for row in db.execute("PRAGMA table_info(activity)").fetchall()}
             if "chat_id" not in acols:
                 db.execute("ALTER TABLE activity ADD COLUMN chat_id TEXT")
@@ -622,20 +629,31 @@ class Store(NoteRouting):
         self.stale_approvals(db, cid, project, keep=aid)
 
     @staticmethod
-    def start_tool_call(db, instance, project, action, summary=None, *, chat_path=None):
-        if chat_path is None:
+    def start_tool_call(
+        db, instance, project, action, summary=None, *,
+        chat_path=None, chat_title=None, turn_id=None, turn_prompt=None,
+    ):
+        if chat_path is None or (chat_title is None and turn_id is None and turn_prompt is None):
             try:
                 from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat
 
-                cid = get_active_gemini_chat().get("chatId") or ""
-                if cid:
-                    chat_path = f"/app/{cid}"
+                ctx = get_active_gemini_chat()
+                if chat_path is None:
+                    cid = ctx.get("chatId") or ""
+                    if cid:
+                        chat_path = f"/app/{cid}"
+                if chat_title is None:
+                    chat_title = ctx.get("chatTitle") or None
+                if turn_id is None:
+                    turn_id = ctx.get("turnId") or None
+                if turn_prompt is None:
+                    turn_prompt = ctx.get("turnPrompt") or None
             except Exception:
                 pass
         call_id = uuid.uuid4().hex
         db.execute(
-            "INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path) VALUES (?,?,?,?,?,?,?)",
-            (instance, call_id, project, action, time.time(), summary, chat_path),
+            "INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path,chat_title,turn_id,turn_prompt) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (instance, call_id, project, action, time.time(), summary, chat_path, chat_title, turn_id, turn_prompt),
         )
         return call_id
 
@@ -716,6 +734,9 @@ class Store(NoteRouting):
                         "startedAt": stamp(row["started"]),
                         **({"summary": row["summary"]} if row["summary"] else {}),
                         **({"sessionPath": row["chat_path"]} if row["chat_path"] else {}),
+                        **({"chatTitle": row["chat_title"]} if "chat_title" in row.keys() and row["chat_title"] else {}),
+                        **({"turnId": row["turn_id"]} if "turn_id" in row.keys() and row["turn_id"] else {}),
+                        **({"turnPrompt": row["turn_prompt"]} if "turn_prompt" in row.keys() and row["turn_prompt"] else {}),
                         **({"stoppable": True} if row["stoppable"] else {}),
                         **({"approvalId": row["approval_id"]} if row["approval_id"] else {}),
                     }
