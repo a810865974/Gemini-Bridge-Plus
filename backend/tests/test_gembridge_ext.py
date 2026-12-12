@@ -2991,6 +2991,207 @@ class TestGemBridgeExt(unittest.TestCase):
             with self.subTest(case=case):
                 asyncio.run(run_case(case))
 
+    def test_agy_watchdog_keeps_monitoring_after_stdout_eof(self):
+        import asyncio
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext import multi_engine as me
+        from gemini_bridge.gembridge_ext.multi_engine import runtime
+
+        async def run_case(case):
+            exited = asyncio.Event()
+            waiting = asyncio.Event()
+            cancel = asyncio.Event()
+            tails = []
+
+            class Process:
+                returncode = None
+                stdout = asyncio.StreamReader()
+                stderr = asyncio.StreamReader()
+
+                async def wait(self):
+                    waiting.set()
+                    await exited.wait()
+                    return self.returncode
+
+            proc = Process()
+            proc.stdout.feed_data(b'{"event":"delta","text":"partial","conversation_id":"session"}\n')
+            proc.stdout.feed_eof()
+            proc.stderr.feed_data(b"early\n" * 2000 + "末尾诊断\n".encode())
+            proc.stderr.feed_eof()
+
+            async def terminate(process):
+                self.assertIs(process, proc)
+                proc.returncode = 1
+                exited.set()
+
+            with (
+                patch.object(me, "_resolve_cli_binary", return_value="agy"),
+                patch.object(me, "resolve_launch_argv", side_effect=lambda b, a: [b, *a]),
+                patch("asyncio.create_subprocess_exec", return_value=proc),
+                patch.object(runtime, "_terminate_subprocess_tree", side_effect=terminate) as stop,
+            ):
+                task = asyncio.create_task(me.run_agy_headless(
+                    cwd=Path.cwd(), prompt="review", readonly=True, idle_timeout_sec=0.15,
+                    cancel_event=cancel, on_stderr=tails.append,
+                ))
+                await asyncio.wait_for(waiting.wait(), 1)
+                self.assertEqual(tails[-1][-1], "末尾诊断")
+                if case == "cancel":
+                    cancel.set()
+                elif case == "task":
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    stop.assert_awaited_once()
+                    return
+                result = await asyncio.wait_for(task, 2)
+                stop.assert_awaited_once()
+                self.assertEqual(result["status"], "failed" if case == "idle" else "interrupted")
+                self.assertEqual(result["idleTimedOut"], case == "idle")
+                self.assertEqual(result["errorKind"], "idle_timeout" if case == "idle" else "cancelled")
+                self.assertEqual(result["assistantText"], "partial")
+                self.assertEqual(result["threadId"], "session")
+                self.assertEqual(result["stderrTail"], tails[-1])
+                self.assertEqual(len(result["stderrTail"]), 10)
+
+        for case in ("idle", "cancel", "task"):
+            with self.subTest(case=case):
+                asyncio.run(run_case(case))
+
+    def test_dual_engine_stream_contract_and_terminal_errors(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.gembridge_ext import multi_engine as me
+        from gemini_bridge.gembridge_ext.multi_engine.config import _sanitize_config
+
+        self.assertEqual(_sanitize_config({})["defaultTimeoutSec"], 0)
+        self.assertEqual(me.DEFAULT_AGY_TIMEOUT_SEC, me.DEFAULT_CODEX_TIMEOUT_SEC)
+
+        async def run(engine):
+            texts, progress, samples, ticks = [], [], [], []
+            command = "Get-Content -Encoding UTF8 src/demo.py"
+            total = {"totalTokens": 71}
+
+            def report(message):
+                progress.append(message)
+                raise ValueError("broken HUD")
+
+            options = dict(cwd=Path.cwd(), prompt="review", readonly=True, model="model",
+                           on_text=texts.append, on_progress=report, on_token_usage=samples.append,
+                           on_event=ticks.append)
+            if engine == "codex":
+                client = me.CodexRpcClient()
+                client._active_threads.add("session")
+
+                async def request(method, params, *, timeout):
+                    listener, = client._listeners
+                    def send(method, **data):
+                        listener(method, dict(threadId="session", **data))
+                    send("item/started", item=dict(type="commandExecution", command=command))
+                    send("item/completed", item=dict(type="commandExecution"))
+                    send("item/agentMessage/delta", delta="A")
+                    send("thread/tokenUsage/updated", tokenUsage=dict(total=total))
+                    send("item/completed", item=dict(type="agentMessage", text="Answer"))
+                    send("turn/completed", turn=dict(status="failed", error={"message": "upstream"}))
+                    return {"turn": {"id": "turn"}}
+
+                with (patch.object(client, "ensure_initialized", new_callable=AsyncMock),
+                      patch.object(client, "_request", side_effect=request)):
+                    result = await client.run_turn(thread_id="session", **options)
+                self.assertFalse(client._listeners)
+                self.assertFalse(client._stderr_listeners)
+                self.assertEqual(client._active_turns, 0)
+            else:
+                proc = AsyncMock(returncode=0, stderr=None)
+                proc.stdout = asyncio.StreamReader()
+                for event in (
+                    dict(event="step_update", step_update=dict(step_type="run_command",
+                         tool_info={"parameters": {"CommandLine": command}})),
+                    dict(event="step_update", step_update=dict(step_type="run_command", state="DONE")),
+                    dict(event="delta", text="A", usage=total),
+                    dict(event="result", result=dict(response="Answer", error={"message": "upstream"})),
+                ):
+                    proc.stdout.feed_data(json.dumps(event).encode() + b"\n")
+                proc.stdout.feed_eof()
+                with (patch.object(me, "_resolve_cli_binary", return_value="agy"),
+                      patch.object(me, "resolve_launch_argv", side_effect=lambda b, a: [b, *a]),
+                      patch("asyncio.create_subprocess_exec", return_value=proc)):
+                    result = await me.run_agy_headless(conversation_id="session", **options)
+            self.assertGreaterEqual(len(ticks), 4)
+            self.assertEqual(texts, ["A", "Answer"])
+            self.assertEqual(samples, [total])
+            self.assertIn("读取 demo.py", progress[0])
+            self.assertEqual(result["assistantText"], "Answer")
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["errorKind"], "upstream")
+            self.assertEqual(result["error"], "upstream")
+            self.assertEqual(result["cumulativeTokenUsage"], total)
+            self.assertEqual(result["threadId"], "session")
+            self.assertEqual(result["model"], "model")
+            return progress
+
+        self.assertEqual(asyncio.run(run("codex")), asyncio.run(run("agy")))
+
+    def test_dual_engine_idle_retry_and_live_usage(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.gembridge_ext.multi_engine import manager
+
+        async def run(engine, readonly, root):
+            mgr = manager.MultiEngineManager(root)
+            session_key = "thread_id" if engine == "codex" else "conversation_id"
+            baseline = {"inputTokens": 100, "outputTokens": 20, "cachedInputTokens": 10}
+            mgr._save_session_entry("session", {
+                "engine": engine, "projectRoot": str(root), "connectionId": "owner",
+                "lastCumulativeUsage" if engine == "codex" else "lastUsage": baseline,
+            })
+            calls = []
+            live = []
+
+            async def execute(**options):
+                calls.append(options)
+                if len(calls) == 1:
+                    return dict(status="failed", idleTimedOut=True, threadId="session", error="idle")
+                total = dict(inputTokens=120, outputTokens=25, cachedInputTokens=20, reasoningTokens=3)
+                last = {"totalTokens": 4} if engine == "codex" else total
+                options["on_cumulative_usage"](total)
+                options["on_token_usage"](last)
+                options["on_stderr"](["diagnostic"])
+                live.append(mgr.get_job(next(iter(mgr._jobs))))
+                return dict(status="completed", threadId="session", tokenUsage=last,
+                            cumulativeTokenUsage=total, assistantText="ok")
+
+            target, attr = (mgr.codex, "run_turn") if engine == "codex" else (manager, "run_agy_headless")
+            with (
+                patch.object(target, attr, execute),
+                patch.object(manager, "capture_baselines", return_value={}),
+                patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
+                patch.object(mgr, "_persist_usage_record"),
+            ):
+                result = await mgr.start_job(project_id="demo", project_root=root, prompt="review",
+                                             engine=engine, readonly=readonly, conversation_id="session",
+                                             connection_id="owner")
+            self.assertEqual(len(calls), 2 if readonly else 1)
+            for call in calls:
+                self.assertEqual(call[session_key], "session")
+                self.assertEqual(call["timeout_sec"], 0)
+            if readonly:
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(live[0]["stderrTail"], ["diagnostic"])
+                self.assertEqual(live[0]["tokenUsage"], result["tokenUsage"])
+                self.assertEqual(result["tokenUsage"]["totalTokens"], 25)
+                self.assertEqual(result["tokenUsage"]["reasoningTokens"], 3)
+                self.assertEqual(result["tokenUsage"]["cacheHitPct"], 50.0 if engine == "codex" else 33.3)
+            else:
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("写盘任务未自动重跑", result["error"])
+
+        for engine in ("codex", "agy"):
+            for readonly in (True, False):
+                with self.subTest(engine=engine, readonly=readonly), tempfile.TemporaryDirectory() as tmp:
+                    asyncio.run(run(engine, readonly, Path(tmp).resolve()))
+
     def test_ops_activity_surfaces_live_codex_reply_and_progress(self) -> None:
         from unittest.mock import patch
 

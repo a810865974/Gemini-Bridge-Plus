@@ -7,10 +7,11 @@ from .agy_runner import (
     _AGY_EFFORT_SUFFIX_RE,
     _fetch_agy_models_official,
     _is_orchestrator_model,
-    _terminate_subprocess_tree,
     run_agy_headless,
 )
 from .codex_rpc import CodexRpcClient
+from .runtime import _terminate_subprocess_tree
+from .usage import TurnUsage, _compute_codex_usage_delta
 from .config import get_multi_engine_config,save_multi_engine_config
 from .git_baseline import capture_baselines, collect_changes
 from .prompt_hygiene import (_compact_raw_log,_compute_agy_usage_delta,_distill_readonly_text,_inline_anchor_slices,_normalize_token_usage,_resolve_cli_binary,_resolve_supported_effort,build_hygiene_prefix,probe_local_env)
@@ -18,47 +19,6 @@ from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
 # ---------------------------------------------------------------------------
 # Unified Multi-Engine Orchestrator & Job Manager
 # ---------------------------------------------------------------------------
-
-def _compute_codex_usage_delta(
-    current_total: dict[str, Any] | None,
-    previous_total: dict[str, Any] | None,
-    *,
-    is_new_thread: bool,
-) -> dict[str, Any] | None:
-    """Compute single-turn Codex usage from thread-cumulative totals (None => fall back to `last`)."""
-    if not isinstance(current_total, dict):
-        return None
-    if not isinstance(previous_total, dict):
-        return dict(current_total) if is_new_thread else None
-    c_in = int(current_total.get("inputTokens") or 0)
-    p_in = int(previous_total.get("inputTokens") or 0)
-    c_cache = int(current_total.get("cachedInputTokens") or 0)
-    p_cache = int(previous_total.get("cachedInputTokens") or 0)
-    c_out = int(current_total.get("outputTokens") or 0)
-    p_out = int(previous_total.get("outputTokens") or 0)
-    c_reason = int(current_total.get("reasoningTokens") or 0)
-    p_reason = int(previous_total.get("reasoningTokens") or 0)
-    if c_in < p_in or c_out < p_out or c_cache < p_cache:
-        return None
-    d_in = c_in - p_in
-    d_cache = c_cache - p_cache
-    d_out = c_out - p_out
-    d_reason = max(0, c_reason - p_reason)
-    d_total = d_in + d_out
-    if d_total <= 0:
-        return None
-    pct = round((d_cache / d_in) * 100.0, 1) if d_in > 0 and d_cache > 0 else 0.0
-    out: dict[str, Any] = {
-        "inputTokens": d_in,
-        "cachedInputTokens": d_cache,
-        "outputTokens": d_out,
-        "totalTokens": d_total,
-        "cacheHitPct": pct,
-    }
-    if d_reason > 0:
-        out["reasoningTokens"] = d_reason
-    return out
-
 
 def preview_delta(item, previous):
     """Empty version opts in. Only omit fields whose job-specific digest matches."""
@@ -138,6 +98,7 @@ class MultiEngineManager:
         self.state = state.resolve()
         self.codex = CodexRpcClient()
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._workers: set[asyncio.Task] = set()
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._done_events: dict[str, asyncio.Event] = {}
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
@@ -327,10 +288,6 @@ class MultiEngineManager:
         last_ev = out.get("lastEventTs")
         if isinstance(last_ev, (int, float)) and last_ev > 0:
             out["lastEventAgeSec"] = round(max(0.0, time.time() - float(last_ev)), 1)
-        if out.get("engine") == "codex" and out.get("status") == "running":
-            live_stderr = list(self.codex._stderr_tail[-10:])
-            if live_stderr:
-                out["stderrTail"] = live_stderr
         if include_log_tail:
             lp = str(out.get("fullLogPath") or "").strip()
             cap = max(200, min(16000, int(tail_chars or 4000)))
@@ -638,23 +595,15 @@ class MultiEngineManager:
                 eng = "agy"
 
         eff = str(effort or "").strip().lower()
-        if eng == "codex":
-            pol = cfg["codexEffortPolicy"]
-            if pol != "auto" and not explicit_override:
-                eff = pol
-            elif eff not in VALID_EFFORTS:
-                eff = "low" if readonly else "medium"
-            mdl = str(model or cfg["codexModel"] or "").strip()
-        else:
-            agy_pol = str(cfg.get("agyEffortPolicy") or "auto").strip().lower()
-            if agy_pol != "auto" and not explicit_override:
-                eff = agy_pol
-            elif eff not in VALID_EFFORTS:
-                eff = "medium"
-            mdl = str(model or cfg.get("agyModel") or "").strip()
-            if mdl and not _is_orchestrator_model(mdl) and not _AGY_EFFORT_SUFFIX_RE.search(mdl):
-                if eff in AGY_EFFORT_ORDER:
-                    mdl = f"{mdl}-{eff}"
+        policy = str(cfg.get(f"{eng}EffortPolicy") or "auto").strip().lower()
+        if policy != "auto" and not explicit_override:
+            eff = policy
+        elif eff not in VALID_EFFORTS:
+            eff = "low" if eng == "codex" and readonly else "medium"
+        mdl = str(model or cfg.get(f"{eng}Model") or "").strip()
+        if eng == "agy" and mdl and not _is_orchestrator_model(mdl) and not _AGY_EFFORT_SUFFIX_RE.search(mdl):
+            if eff in AGY_EFFORT_ORDER:
+                mdl = f"{mdl}-{eff}"
         return eng, mdl, eff, cfg
 
     def _format_badge(self, engine: str, model: str, effort: str) -> str:
@@ -709,13 +658,11 @@ class MultiEngineManager:
                 cached_codex_models = list(self._models_cache[1].get("codexModels") or [])
             eff = _resolve_supported_effort(eff, mdl, cached_codex_models)
 
-        # Bind session resumption strictly to (connection_id, project_root, engine) + AGY model guard
+        # Bind session resumption strictly to (connection_id, project_root, engine) + model guard
         effective_conv_id = str(conversation_id or "").strip()
         project_root_key = str(Path(project_root).resolve())
         norm_cid = str(connection_id or "").strip()
-        prev_agy_usage: dict[str, Any] | None = None
-        prev_agy_usage_gap = False
-        prev_codex_cum_usage: dict[str, Any] | None = None
+        prev_sess = None
         prompt_notes: list[str] = []
         if effective_conv_id:
             prev_sess = self._get_session_entry(effective_conv_id)
@@ -730,20 +677,10 @@ class MultiEngineManager:
                 if prev_eng != eng or not prev_root or prev_root != project_root_key or cid_mismatch:
                     effective_conv_id = ""
                     prompt_notes.append("传入的会话 ID 与当前连接/项目/引擎归属不匹配，已自动新开会话。")
-                elif eng == "agy":
-                    prev_model = str(prev_sess.get("model") or "").strip()
-                    if prev_model and mdl and prev_model != mdl:
-                        effective_conv_id = ""
-                        prompt_notes.append(f"模型已从 {prev_model} 切换为 {mdl}，已自动新开 AGY 会话以避免全量缓存失效重算。")
-                    else:
-                        raw_prev_u = prev_sess.get("lastUsage")
-                        if isinstance(raw_prev_u, dict):
-                            prev_agy_usage = raw_prev_u
-                        prev_agy_usage_gap = bool(prev_sess.get("usageGap"))
-                elif eng == "codex":
-                    raw_prev_cum = prev_sess.get("lastCumulativeUsage")
-                    if isinstance(raw_prev_cum, dict):
-                        prev_codex_cum_usage = raw_prev_cum
+                elif mdl and prev_sess.get("model") and prev_sess["model"] != mdl:
+                    effective_conv_id = ""
+                    prompt_notes.append(f"模型已从 {prev_sess['model']} 切换为 {mdl}，已自动新开会话。")
+        usage = TurnUsage(eng, prev_sess if effective_conv_id else None)
 
         norm_verify_cmds: list[str] = []
         if verify_cmds:
@@ -751,10 +688,7 @@ class MultiEngineManager:
         elif verify_cmd and str(verify_cmd).strip():
             norm_verify_cmds = [str(verify_cmd).strip()]
 
-        if eng == "codex":
-            t_sec = DEFAULT_CODEX_TIMEOUT_SEC if timeout_sec is None else int(timeout_sec)
-        else:
-            t_sec = DEFAULT_AGY_TIMEOUT_SEC if timeout_sec is None else max(0, int(timeout_sec))
+        t_sec = max(0, int(timeout_sec or DEFAULT_TURN_TIMEOUT_SEC))
         grace = max(5, min(45, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
         badge = self._format_badge(eng, mdl, eff)
         job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
@@ -822,13 +756,18 @@ class MultiEngineManager:
             job["progress"] = f"[{badge}] {msg}"
             job["lastEventTs"] = time.time()
 
+        cumulative = None
+
+        def _on_cumulative_usage(raw):
+            nonlocal cumulative
+            cumulative = raw
+
         def _on_token_usage(raw_usage: Any) -> None:
-            norm_u = _normalize_token_usage(raw_usage)
-            if norm_u:
-                if eng == "agy" and prev_agy_usage:
-                    norm_u = _compute_agy_usage_delta(norm_u, prev_agy_usage) or norm_u
-                job["tokenUsage"] = norm_u
+            job["tokenUsage"] = usage.update(raw_usage, cumulative)
             job["lastEventTs"] = time.time()
+
+        def _on_stderr(lines):
+            job["stderrTail"] = lines
 
         def _on_event(_mono_ts: float) -> None:
             job["lastEventTs"] = time.time()
@@ -838,7 +777,19 @@ class MultiEngineManager:
             job["progress"] = ""
             job["lastEventTs"] = time.time()
 
+        async def _run(session_id, request_prompt):
+            options = dict(
+                cwd=project_root, prompt=request_prompt, readonly=readonly, model=mdl, effort=eff,
+                timeout_sec=t_sec, idle_timeout_sec=DEFAULT_IDLE_TIMEOUT_SEC, cancel_event=cancel_ev,
+                on_progress=_on_progress, on_token_usage=_on_token_usage, on_event=_on_event,
+                on_text=_on_text, on_stderr=_on_stderr, on_cumulative_usage=_on_cumulative_usage,
+            )
+            if eng == "codex":
+                return await self.codex.run_turn(thread_id=session_id, **options)
+            return await run_agy_headless(conversation_id=session_id, **options)
+
         async def _worker() -> None:
+            nonlocal usage, cumulative
             final_status = "interrupted"
             final_digest = ""
             capture = RawLog(self.state / "cmd_logs")
@@ -882,134 +833,52 @@ class MultiEngineManager:
                             job["checkpointId"] = cp_id
 
                 _on_progress("执行中...")
-                if eng == "codex":
-                    res = await self.codex.run_turn(
-                        cwd=project_root,
-                        prompt=full_prompt,
-                        readonly=readonly,
-                        effort=eff,
-                        model=mdl,
-                        thread_id=effective_conv_id,
-                        timeout_sec=t_sec,
-                        idle_timeout_sec=90.0,
-                        cancel_event=cancel_ev,
-                        on_progress=_on_progress,
-                        on_token_usage=_on_token_usage,
-                        on_event=_on_event,
-                        on_text=_on_text,
-                    )
-                    if res.get("idleTimedOut") and not cancel_ev.is_set():
-                        if readonly:
-                            job["idleRetried"] = True
-                            _on_progress("上游连接静默超时，正在重建连接自动续跑 (1/1)...")
-                            stalled_tid = str(res.get("threadId") or effective_conv_id).strip()
-                            resume_prompt = (
-                                "The previous upstream connection stalled after tool execution. "
-                                "Continue from the latest tool output and provide your concise final response."
-                            )
+                session_id = effective_conv_id
+                res = await _run(session_id, full_prompt)
+                if res.get("idleTimedOut") and not cancel_ev.is_set():
+                    if not readonly:
+                        res["error"] = (
+                            f"{res.get('error') or '上游连接静默超时'}；"
+                            "写盘任务未自动重跑，请检查 git diff 后决定继续或回滚。"
+                        )
+                    else:
+                        job["idleRetried"] = True
+                        _on_progress("上游连接静默超时，正在重建连接自动续跑 (1/1)...")
+                        session_id = str(res.get("threadId") or session_id).strip()
+                        if session_id:
                             try:
-                                if stalled_tid:
-                                    res = await self.codex.run_turn(
-                                        cwd=project_root,
-                                        prompt=resume_prompt,
-                                        readonly=True,
-                                        effort=eff,
-                                        model=mdl,
-                                        thread_id=stalled_tid,
-                                        timeout_sec=t_sec,
-                                        idle_timeout_sec=90.0,
-                                        cancel_event=cancel_ev,
-                                        on_progress=_on_progress,
-                                        on_token_usage=_on_token_usage,
-                                        on_event=_on_event,
-                                        on_text=_on_text,
-                                    )
-                                else:
-                                    raise RuntimeError("no threadId to resume")
+                                res = await _run(session_id, (
+                                    "The previous upstream connection stalled after tool execution. "
+                                    "Continue from the latest tool output and provide your concise final response."
+                                ))
                             except Exception:
-                                res = await self.codex.run_turn(
-                                    cwd=project_root,
-                                    prompt=full_prompt,
-                                    readonly=True,
-                                    effort=eff,
-                                    model=mdl,
-                                    thread_id="",
-                                    timeout_sec=t_sec,
-                                    idle_timeout_sec=90.0,
-                                    cancel_event=cancel_ev,
-                                    on_progress=_on_progress,
-                                    on_token_usage=_on_token_usage,
-                                    on_event=_on_event,
-                                    on_text=_on_text,
-                                )
-                        else:
-                            res["error"] = (
-                                f"{res.get('error') or 'Codex 上游连接静默超时'}；"
-                                "写盘任务未自动重跑，请检查 git diff 后决定继续或回滚。"
-                            )
-                else:
-                    res = await run_agy_headless(
-                        cwd=project_root,
-                        prompt=full_prompt,
-                        readonly=readonly,
-                        model=mdl,
-                        effort=eff,
-                        conversation_id=effective_conv_id,
-                        timeout_sec=t_sec,
-                        cancel_event=cancel_ev,
-                        on_progress=_on_progress,
-                        on_token_usage=_on_token_usage,
-                        on_event=_on_event,
-                        on_text=_on_text,
-                    )
+                                if cancel_ev.is_set():
+                                    raise
+                                session_id = ""
+                        if not session_id:
+                            usage = TurnUsage(eng, None)
+                            cumulative = None
+                            res = await _run("", full_prompt)
 
-                final_tid = str(res.get("threadId") or effective_conv_id)
+                final_tid = str(res.get("threadId") or session_id)
                 job["threadId"] = final_tid
                 final_status = str(res.get("status") or "completed")
                 job["error"] = str(res.get("error") or "")
+                job["errorKind"] = res.get("errorKind") or ""
                 if isinstance(res.get("stderrTail"), list):
                     job["stderrTail"] = res["stderrTail"][-10:]
-                raw_norm_usage = _normalize_token_usage(res.get("tokenUsage")) or job.get("tokenUsage")
-                cum_norm_usage = _normalize_token_usage(res.get("cumulativeTokenUsage"))
-                if cum_norm_usage:
-                    job["cumulativeTokenUsage"] = cum_norm_usage
-                if eng == "agy" and raw_norm_usage:
-                    delta_usage = _compute_agy_usage_delta(raw_norm_usage, prev_agy_usage)
-                    if prev_agy_usage_gap and isinstance(delta_usage, dict):
-                        delta_usage = {**delta_usage, "includesPriorMissingTurn": True}
-                    job["tokenUsage"] = delta_usage
-                elif eng == "codex":
-                    codex_delta = _compute_codex_usage_delta(
-                        cum_norm_usage,
-                        prev_codex_cum_usage,
-                        is_new_thread=not effective_conv_id,
-                    )
-                    job["tokenUsage"] = codex_delta or raw_norm_usage
-                else:
-                    job["tokenUsage"] = raw_norm_usage
-
+                if final_tid and effective_conv_id and final_tid != effective_conv_id:
+                    usage = TurnUsage(eng, None)
+                job["tokenUsage"] = usage.update(res.get("tokenUsage"), res.get("cumulativeTokenUsage"))
+                if usage.total:
+                    job["cumulativeTokenUsage"] = usage.total
                 if final_tid:
-                    persisted_last_usage = raw_norm_usage
-                    usage_gap_flag = False
-                    if eng == "agy" and raw_norm_usage is None:
-                        persisted_last_usage = prev_agy_usage
-                        usage_gap_flag = True
-                    sess_entry: dict[str, Any] = {
-                        "engine": eng,
-                        "model": mdl,
-                        "readonly": readonly,
-                        "projectId": project_id,
-                        "projectRoot": project_root_key,
-                        "connectionId": norm_cid,
-                        "lastUsage": persisted_last_usage,
-                        "usageGap": usage_gap_flag,
-                        "updatedTs": time.time(),
-                    }
-                    if eng == "codex":
-                        persisted_cum = cum_norm_usage or prev_codex_cum_usage
-                        if isinstance(persisted_cum, dict):
-                            sess_entry["lastCumulativeUsage"] = persisted_cum
-                    self._save_session_entry(final_tid, sess_entry)
+                    self._save_session_entry(final_tid, {
+                        "engine": eng, "model": mdl, "readonly": readonly,
+                        "projectId": project_id, "projectRoot": project_root_key,
+                        "connectionId": norm_cid, "updatedTs": time.time(),
+                        **usage.session_fields(),
+                    })
 
                 # Optional local verification command(s) (sequential, short-circuit on failure)
                 if norm_verify_cmds and not readonly and final_status == "completed":
@@ -1031,9 +900,10 @@ class MultiEngineManager:
                 self._quota_cache = None
             except Exception as exc:
                 final_status = "failed"
-                job["error"] = str(exc)
+                job["error"] = str(exc) or type(exc).__name__
+                job["errorKind"] = "timeout" if isinstance(exc, TimeoutError) else "execution"
                 job["progress"] = f"[{badge}] 失败: {str(exc)[:100]}"
-                final_digest = f"[{badge}] 执行失败: {exc}"
+                final_digest = f"[{badge}] 执行失败: {job['error']}"
             finally:
                 # Finalize the checkpoint after all writes, including verify commands.
                 try:
@@ -1083,7 +953,9 @@ class MultiEngineManager:
                         job.update(terminal)
                         done_ev.set()
 
-        asyncio.create_task(_worker())
+        worker = asyncio.create_task(_worker())
+        self._workers.add(worker)
+        worker.add_done_callback(self._workers.discard)
 
         try:
             await asyncio.wait_for(done_ev.wait(), timeout=float(grace))
@@ -1114,6 +986,7 @@ class MultiEngineManager:
             "tokenUsage": job["tokenUsage"],
             "quotaAfter": job["quotaAfter"],
             "error": job["error"],
+            "errorKind": job.get("errorKind", ""),
             "digest": job["digest"],
         }
 
@@ -1300,6 +1173,11 @@ class MultiEngineManager:
     async def close(self) -> None:
         for ev in list(self._cancel_events.values()):
             ev.set()
+        # Let both adapters finish interruption and checkpoint cleanup before closing shared RPC.
+        workers = [task for task in self._workers if task.get_loop() is asyncio.get_running_loop()
+                   and task is not asyncio.current_task()]
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
         await self.codex.close()
 
 

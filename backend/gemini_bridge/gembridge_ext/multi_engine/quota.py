@@ -1,7 +1,7 @@
 from __future__ import annotations
 from .common import *  # noqa
 from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
-from .agy_runner import _terminate_subprocess_tree
+from .runtime import _terminate_subprocess_tree, spawn_cli
 from .prompt_hygiene import _resolve_cli_binary
 # ---------------------------------------------------------------------------
 # Official Dual-Model Quota Reader (3-Ring HUD Data: AGY 5h, AGY 7d, GPT 7d)
@@ -176,19 +176,14 @@ async def _fetch_agy_quota_official() -> dict[str, Any]:
     agy_bin = _facade_attr("_resolve_cli_binary", _resolve_cli_binary)("agy")
     if not agy_bin:
         return {"ok": False, "error": "agy CLI 未安装"}
-    argv = _facade_attr("resolve_launch_argv", resolve_launch_argv)(agy_bin, ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"])
-    kwargs: dict[str, Any] = {
-        "stdin": asyncio.subprocess.DEVNULL,
-        "stdout": asyncio.subprocess.PIPE,
-        "stderr": asyncio.subprocess.PIPE,
-        "env": _utf8_env({"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}),
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    args = ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"]
     proc: asyncio.subprocess.Process | None = None
     try:
-        proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+        proc = await spawn_cli(agy_bin, args, env={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=24.0)
+    except asyncio.CancelledError:
+        await _terminate_subprocess_tree(proc)
+        raise
     except Exception as exc:
         await _terminate_subprocess_tree(proc)
         return {"ok": False, "error": str(exc)}

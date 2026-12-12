@@ -67,8 +67,9 @@ _CODEX_DISABLE_NON_CODE_PLUGINS = (
     'plugins."unified-computer-use@openai-bundled".enabled=false',
 )
 
-DEFAULT_CODEX_TIMEOUT_SEC = 0  # The RPC idle watchdog remains enabled.
-DEFAULT_AGY_TIMEOUT_SEC = 0  # Unlimited print mode (--print-timeout 0s); rely on live events.
+DEFAULT_TURN_TIMEOUT_SEC = 0
+DEFAULT_CODEX_TIMEOUT_SEC = DEFAULT_AGY_TIMEOUT_SEC = DEFAULT_TURN_TIMEOUT_SEC
+DEFAULT_IDLE_TIMEOUT_SEC = 90.0
 LIVE_PREVIEW_CHARS = 2400
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -83,7 +84,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "agyDailyModel": "gemini-4-neon-medium",
     "agyOrchestratorModel": "gemini-pro-orchestrator-neon",
     "agyHeavyModel": "gemini-4-carbon-high",
-    "defaultTimeoutSec": 300,
+    "defaultTimeoutSec": DEFAULT_TURN_TIMEOUT_SEC,
     "syncGraceSec": 45,
     "quotaCacheTtlSec": 150,
 }

@@ -1,10 +1,35 @@
 from __future__ import annotations
 from .common import *  # noqa
 from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
-from .prompt_hygiene import _normalize_token_usage, _resolve_cli_binary, _summarize_codex_command
+from .prompt_hygiene import _resolve_cli_binary
+from .runtime import StderrTail, TurnRuntime, _terminate_subprocess_tree, cancel_tasks, drain_stderr, kill_tree, spawn_cli
 # ---------------------------------------------------------------------------
 # Official Codex JSON-RPC 2.0 Client (`codex app-server --stdio`)
 # ---------------------------------------------------------------------------
+
+def _codex_item(turn, item, method, item_id):
+    kind = item.get("type")
+    if method == "item/completed":
+        if kind == "agentMessage" and isinstance(item.get("text"), str):
+            turn.text(item["text"], str(item.get("id") or item_id or ""), complete=True)
+            turn.record(f"[assistant] {item['text']}")
+        else:
+            turn.record(f"[item:{kind or 'unknown'}]")
+            if kind == "commandExecution":
+                turn.progress("command_done")
+            error = item.get("error")
+            if error:
+                turn.tool_error = str(error.get("message") if isinstance(error, dict) else error)[:180]
+    elif kind == "commandExecution":
+        turn.progress("command", command=item.get("command"), started=method == "item/started")
+    elif kind == "fileChange":
+        turn.progress("edit")
+    elif kind == "reasoning":
+        turn.progress("reasoning")
+    elif kind in ("mcpToolCall", "dynamicToolCall", "webSearch"):
+        turn.progress("tool", name=str(item.get("tool") or kind),
+                      params=item.get("arguments") or {"query": item.get("query")})
+
 
 class CodexRpcClient:
     """Lazy persistent JSON-RPC 2.0 client over official `codex app-server --stdio`."""
@@ -17,6 +42,7 @@ class CodexRpcClient:
         self._next_id = 1
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._listeners: set[Any] = set()
+        self._stderr_listeners: set[Any] = set()
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail: list[str] = []
         self._initialized = False
@@ -25,28 +51,7 @@ class CodexRpcClient:
         self._active_threads: set[str] = set()
         self._active_turns: int = 0
 
-    @staticmethod
-    def _kill_tree(pid: int | None) -> None:
-        if not pid or pid <= 0:
-            return
-        if os.name == "nt":
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
-                    capture_output=True,
-                    timeout=5.0,
-                    creationflags=CREATE_NO_WINDOW,
-                )
-            except Exception:
-                pass
-        else:
-            try:
-                os.killpg(os.getpgid(pid), 9)
-            except Exception:
-                try:
-                    os.kill(pid, 9)
-                except Exception:
-                    pass
+    _kill_tree = staticmethod(kill_tree)
 
     def _is_alive(self) -> bool:
         try:
@@ -73,17 +78,7 @@ class CodexRpcClient:
             for ov in _CODEX_DISABLE_NON_CODE_PLUGINS:
                 codex_args.extend(["-c", ov])
             codex_args.extend(["app-server", "--stdio"])
-            argv = _facade_attr("resolve_launch_argv", resolve_launch_argv)(codex_bin, codex_args)
-            kwargs: dict[str, Any] = {
-                "stdin": asyncio.subprocess.PIPE,
-                "stdout": asyncio.subprocess.PIPE,
-                "stderr": asyncio.subprocess.PIPE,
-                "env": _utf8_env(),
-                "limit": 8 * 1024 * 1024,
-            }
-            if os.name == "nt":
-                kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-            self._proc = await asyncio.create_subprocess_exec(*argv, **kwargs)
+            self._proc = await spawn_cli(codex_bin, codex_args, interactive=True)
             self._stderr_tail = []
             self._reader_task = asyncio.create_task(self._read_loop(self._proc))
             self._stderr_task = asyncio.create_task(self._stderr_drain_loop(self._proc))
@@ -97,27 +92,17 @@ class CodexRpcClient:
                 self._initialized = True
                 self._loop = asyncio.get_running_loop()
                 self._last_used = time.monotonic()
-            except Exception:
+            except BaseException:
                 await self._close_locked()
                 raise
 
     async def _stderr_drain_loop(self, proc: asyncio.subprocess.Process) -> None:
-        if proc.stderr is None:
-            return
+        diagnostics = StderrTail(self._stderr_tail)
+        self._stderr_listeners.add(diagnostics)
         try:
-            while True:
-                raw_line = await proc.stderr.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if line:
-                    self._stderr_tail.append(line)
-                    if len(self._stderr_tail) > 40:
-                        del self._stderr_tail[:-40]
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
+            await drain_stderr(proc.stderr, self._stderr_listeners)
+        finally:
+            self._stderr_listeners.discard(diagnostics)
 
     async def _reply_server_request(self, req_id: Any, method: str) -> None:
         try:
@@ -196,7 +181,8 @@ class CodexRpcClient:
                 # Immediately wake any waiting run_turn() listeners instead of hanging until timeout_sec
                 for cb in list(self._listeners):
                     try:
-                        cb("turn/completed", {"turn": {"status": "failed", "error": {"message": exit_err}}})
+                        cb("turn/completed", {"turn": {"status": "failed", "error": {"message": exit_err}},
+                                              "processExited": True})
                     except Exception:
                         pass
 
@@ -217,9 +203,8 @@ class CodexRpcClient:
         try:
             await self._send_json({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
             return await asyncio.wait_for(fut, timeout=timeout)
-        except Exception:
+        finally:
             self._pending.pop(req_id, None)
-            raise
 
     async def _notify(self, method: str, params: dict[str, Any]) -> None:
         await self._send_json({"jsonrpc": "2.0", "method": method, "params": params})
@@ -291,179 +276,78 @@ class CodexRpcClient:
         model: str = "",
         thread_id: str = "",
         timeout_sec: int | None = DEFAULT_CODEX_TIMEOUT_SEC,
-        idle_timeout_sec: float = 90.0,
+        idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC,
         cancel_event: asyncio.Event | None = None,
         on_progress: Any = None,
         on_token_usage: Any = None,
         on_event: Any = None,
         on_text: Any = None,
+        on_stderr: Any = None,
+        on_cumulative_usage: Any = None,
     ) -> dict[str, Any]:
-        await self.ensure_initialized()
         cwd_str = str(cwd.resolve())
-        sandbox = "read-only" if readonly else "workspace-write"
+        turn = TurnRuntime("codex", str(thread_id or "").strip(), model, on_progress=on_progress,
+                           on_text=on_text, on_token_usage=on_token_usage, on_event=on_event,
+                           on_stderr=on_stderr, on_cumulative_usage=on_cumulative_usage)
+        done = asyncio.Event()
+        active = starting = recycle = False
 
-        async with self._lock:
-            self._active_turns += 1
-        try:
-            tid = str(thread_id or "").strip()
-            if not tid:
-                start_params: dict[str, Any] = {
-                    "cwd": cwd_str,
-                    "approvalPolicy": "never",
-                    "sandbox": sandbox,
-                }
-                if model:
-                    start_params["model"] = model
-                t_res = await self._request("thread/start", start_params, timeout=30.0)
-                tid = str(((t_res or {}).get("thread") or {}).get("id") or "")
-                if not tid:
-                    raise RuntimeError("Codex thread/start returned empty thread id")
-                self._active_threads.add(tid)
-            elif tid not in self._active_threads:
-                resume_params: dict[str, Any] = {
-                    "threadId": tid,
-                    "cwd": cwd_str,
-                    "approvalPolicy": "never",
-                    "sandbox": sandbox,
-                }
-                if model:
-                    resume_params["model"] = model
-                try:
-                    await self._request("thread/resume", resume_params, timeout=30.0)
-                    self._active_threads.add(tid)
-                except Exception as exc:
-                    log.warning("Codex thread/resume failed for %s: %s", tid, exc)
-                    raise RuntimeError(f"Codex thread/resume failed for {tid}: {exc}") from exc
-        except BaseException:
-            async with self._lock:
-                self._active_turns = max(0, self._active_turns - 1)
-            raise
-
-        done_event = asyncio.Event()
-        now_mono = time.monotonic()
-        state_box: dict[str, Any] = {
-            "turn_id": "",
-            "status": "completed",
-            "error": "",
-            "delta_text": [],
-            "messages": [],
-            "raw_logs": [],
-            "token_usage": None,
-            "cumulative_token_usage": None,
-            "last_event_ts": now_mono,
-            "active_cmds": 0,
-            "idle_timed_out": False,
-        }
-
-        live_items: dict[str, str] = {}
-
-        def _publish_text(item_id: str, text: str, *, complete: bool = False) -> None:
-            if not callable(on_text) or not text:
+        def listener(method, params):
+            tid = params.get("threadId")
+            if tid != turn.session and not (tid is None and method == "turn/completed"):
                 return
-            # A completed item replaces its own deltas instead of repeating them.
-            live_items[item_id] = (text if complete else live_items.get(item_id, "") + text)[-LIVE_PREVIEW_CHARS:]
-            if len(live_items) > 8:
-                del live_items[next(iter(live_items))]
-            try:
-                on_text("\n\n".join(live_items.values())[-LIVE_PREVIEW_CHARS:])
-            except Exception:
-                pass
-
-        def _touch_event() -> None:
-            ts_m = time.monotonic()
-            state_box["last_event_ts"] = ts_m
-            if callable(on_event):
-                try:
-                    on_event(ts_m)
-                except Exception:
-                    pass
-
-        def _idle_budget(idle_sec: float) -> float:
-            return max(idle_sec, 150.0) if state_box["active_cmds"] else idle_sec
-
-        from ..raw_log import current_log
-        capture = current_log.get()
-
-        def record(text, *, delta=False):
-            if capture is None:
-                state_box["raw_logs"].append(text)
-            else:
-                capture.write(text if delta else f"\n{text}\n")
-
-        def _listener(method: str, params: dict[str, Any]) -> None:
-            p_tid = params.get("threadId")
-            if p_tid is not None and p_tid != tid:
+            result = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            turn_id = params.get("turnId") or result.get("id")
+            if turn.turn_id and turn_id and turn_id != turn.turn_id:
                 return
-            if p_tid is None and method != "turn/completed":
-                return
-            active_turn = state_box["turn_id"]
-            if active_turn and isinstance(params.get("turnId"), str) and params["turnId"] != active_turn:
-                return
-            _touch_event()
+            turn.touch()
             if method == "thread/tokenUsage/updated":
-                tu = params.get("tokenUsage")
-                if isinstance(tu, dict):
-                    last_u = tu.get("last")
-                    total_u = tu.get("total")
-                    raw_u = last_u if _normalize_token_usage(last_u) is not None else total_u
-                    state_box["token_usage"] = raw_u
-                    if isinstance(total_u, dict):
-                        state_box["cumulative_token_usage"] = total_u
-                    if callable(on_token_usage) and raw_u is not None:
-                        try:
-                            on_token_usage(raw_u)
-                        except Exception:
-                            pass
+                usage = params.get("tokenUsage")
+                if isinstance(usage, dict):
+                    turn.tokens(usage.get("last"), usage.get("total"))
             elif method == "item/agentMessage/delta":
-                delta = params.get("delta")
-                if isinstance(delta, str):
-                    state_box["delta_text"].append(delta)
-                    _publish_text(str(params.get("itemId") or ""), delta)
+                turn.text(params.get("delta"), str(params.get("itemId") or ""))
             elif method == "item/commandExecution/outputDelta":
-                delta = params.get("delta")
-                if isinstance(delta, str):
-                    record(delta, delta=True)
-            elif method in ("item/started", "item/updated"):
+                if isinstance(params.get("delta"), str):
+                    turn.record(params["delta"], delta=True)
+            elif method in ("item/started", "item/updated", "item/completed"):
                 item = params.get("item")
                 if isinstance(item, dict):
-                    itype = str(item.get("type") or "")
-                    if method == "item/started" and itype == "commandExecution":
-                        state_box["active_cmds"] = int(state_box["active_cmds"]) + 1
-                    if callable(on_progress):
-                        if itype == "commandExecution":
-                            cmd = item.get("command")
-                            cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd or "")
-                            on_progress(f"运行命令: {_summarize_codex_command(cmd_str)}")
-                        elif itype == "fileChange":
-                            on_progress("正在编辑工作区文件")
-                        elif itype == "reasoning":
-                            on_progress("正在深度推理")
-            elif method == "item/completed":
-                item = params.get("item")
-                if isinstance(item, dict):
-                    itype = str(item.get("type") or "")
-                    if itype == "agentMessage" and isinstance(item.get("text"), str):
-                        state_box["messages"].append(item["text"])
-                        record(f"[assistant] {item['text']}")
-                        _publish_text(str(item.get("id") or params.get("itemId") or ""), item["text"], complete=True)
-                    else:
-                        record(f"[item:{itype or 'unknown'}]")
-                        if itype == "commandExecution":
-                            state_box["active_cmds"] = max(0, int(state_box["active_cmds"]) - 1)
-                            if state_box["active_cmds"] == 0 and callable(on_progress):
-                                on_progress("命令已完成，等待模型响应...")
+                    _codex_item(turn, item, method, params.get("itemId"))
             elif method == "turn/completed":
-                turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
-                if active_turn and turn.get("id") and turn["id"] != active_turn:
-                    return
-                state_box["status"] = str(turn.get("status") or "completed")
-                err = turn.get("error")
-                if isinstance(err, dict) and err.get("message"):
-                    state_box["error"] = str(err["message"])
-                done_event.set()
+                turn.finish(result.get("status"), result.get("error"),
+                            kind="process_exit" if params.get("processExited") else "upstream")
+                done.set()
 
-        self._listeners.add(_listener)
-        try:
+        async def run():
+            nonlocal active, starting
+            self._stderr_listeners.add(turn.stderr_sink)
+            await self.ensure_initialized()
+            async with self._lock:
+                self._active_turns += 1
+                active = True
+            if turn.session not in self._active_threads:
+                params = {
+                    "cwd": cwd_str, "approvalPolicy": "never",
+                    "sandbox": "read-only" if readonly else "workspace-write",
+                }
+                if model:
+                    params["model"] = model
+                if turn.session:
+                    params["threadId"] = turn.session
+                    try:
+                        await self._request("thread/resume", params, timeout=30.0)
+                    except Exception as exc:
+                        raise RuntimeError(f"Codex thread/resume failed for {turn.session}: {exc}") from exc
+                else:
+                    response = await self._request("thread/start", params, timeout=30.0)
+                    turn.session = str(((response or {}).get("thread") or {}).get("id") or "")
+                    if not turn.session:
+                        raise RuntimeError("Codex thread/start returned empty thread id")
+                self._active_threads.add(turn.session)
+
+            self._listeners.add(listener)
+            starting = True
             sandbox_policy: dict[str, Any] = (
                 {"type": "readOnly", "networkAccess": False}
                 if readonly
@@ -476,153 +360,63 @@ class CodexRpcClient:
                 }
             )
             eff = effort if effort in VALID_EFFORTS else "medium"
-            recycle_proc = False
-            try:
+            response = await self._request(
+                "turn/start",
+                {
+                    "threadId": turn.session,
+                    "input": [{"type": "text", "text": prompt, "text_elements": []}],
+                    "cwd": cwd_str, "approvalPolicy": "never",
+                    "sandboxPolicy": sandbox_policy, "effort": eff,
+                },
+                timeout=30.0,
+            )
+            if isinstance(response, dict) and isinstance(response.get("turn"), dict):
+                turn.turn_id = str(response["turn"].get("id") or "")
+            turn.touch()
+            await done.wait()
+
+        async def stop(force):
+            nonlocal recycle
+            if not starting or done.is_set():
+                return
+            recycle = True
+            confirmed = await self.interrupt_turn(turn.session, turn.turn_id)
+            if confirmed and not force:
                 try:
-                    turn_res = await self._request(
-                        "turn/start",
-                        {
-                            "threadId": tid,
-                            "input": [{"type": "text", "text": prompt, "text_elements": []}],
-                            "cwd": cwd_str,
-                            "approvalPolicy": "never",
-                            "sandboxPolicy": sandbox_policy,
-                            "effort": eff,
-                        },
-                        timeout=30.0,
-                    )
+                    await asyncio.wait_for(done.wait(), timeout=4.0)
+                    recycle = False
                 except asyncio.TimeoutError:
-                    recycle_proc = True
-                    raise
-                if isinstance(turn_res, dict) and isinstance(turn_res.get("turn"), dict):
-                    state_box["turn_id"] = str(turn_res["turn"].get("id") or "")
-                _touch_event()
+                    pass
 
-                deadline = time.monotonic() + float(timeout_sec) if timeout_sec and timeout_sec > 0 else float("inf")
-                idle_sec = float(idle_timeout_sec or 0.0)
-                wait_tasks = [asyncio.create_task(done_event.wait())]
-                if cancel_event is not None:
-                    wait_tasks.append(asyncio.create_task(cancel_event.wait()))
-                try:
-                    while True:
-                        now = time.monotonic()
-                        remaining = deadline - now
-                        if remaining <= 0:
-                            state_box["status"] = "failed"
-                            state_box["error"] = f"Codex turn timed out after {timeout_sec}s"
-                            interrupted_ok = await self.interrupt_turn(tid, state_box["turn_id"])
-                            if interrupted_ok and not done_event.is_set():
-                                try:
-                                    await asyncio.wait_for(done_event.wait(), timeout=4.0)
-                                except asyncio.TimeoutError:
-                                    pass
-                            if not interrupted_ok or not done_event.is_set():
-                                recycle_proc = True
-                            break
-                        step_timeout = min(5.0, remaining)
-                        if idle_sec > 0:
-                            idle_remaining = _idle_budget(idle_sec) - (now - state_box["last_event_ts"])
-                            step_timeout = min(step_timeout, max(0.0, idle_remaining))
-                        done_set, _ = await asyncio.wait(
-                            wait_tasks,
-                            timeout=step_timeout,
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        if done_set:
-                            if cancel_event is not None and cancel_event.is_set() and not done_event.is_set():
-                                idle_age = time.monotonic() - float(state_box["last_event_ts"])
-                                state_box["status"] = "interrupted"
-                                state_box["error"] = "Cancelled by user"
-                                interrupted_ok = await self.interrupt_turn(tid, state_box["turn_id"])
-                                if interrupted_ok and not done_event.is_set():
-                                    try:
-                                        await asyncio.wait_for(done_event.wait(), timeout=4.0)
-                                    except asyncio.TimeoutError:
-                                        pass
-                                if not interrupted_ok or not done_event.is_set() or idle_age >= 30.0:
-                                    recycle_proc = True
-                            break
-                        if idle_sec > 0:
-                            idle_age = time.monotonic() - float(state_box["last_event_ts"])
-                            if idle_age >= _idle_budget(idle_sec):
-                                state_box["status"] = "failed"
-                                state_box["idle_timed_out"] = True
-                                state_box["error"] = (
-                                    f"Codex 上游连接静默超时（{int(idle_age)}s 无事件），已回收连接"
-                                )
-                                await self.interrupt_turn(tid, state_box["turn_id"])
-                                recycle_proc = True
-                                break
-                finally:
-                    for t in wait_tasks:
-                        if not t.done():
-                            t.cancel()
-            finally:
-                async with self._lock:
-                    self._active_turns = max(0, self._active_turns - 1)
-                    # Always recycle on unconfirmed write-turn termination so write_lock is never released early;
-                    # for read-only turns, recycle only when no other concurrent turn shares this process.
-                    if recycle_proc and (not readonly or self._active_turns == 0):
-                        await self._close_locked()
+        try:
+            return await turn.execute(run, stop, timeout_sec=timeout_sec,
+                                      idle_timeout_sec=idle_timeout_sec, cancel_event=cancel_event)
         finally:
-            self._listeners.discard(_listener)
+            self._listeners.discard(listener)
+            self._stderr_listeners.discard(turn.stderr_sink)
             self._last_used = time.monotonic()
-
-        assistant_text = "\n\n".join(state_box["messages"]).strip() or "".join(state_box["delta_text"]).strip()
-        return {
-            "engine": "codex",
-            "threadId": tid,
-            "turnId": state_box["turn_id"],
-            "status": state_box["status"],
-            "assistantText": assistant_text,
-            "error": state_box["error"],
-            "rawLog": "\n".join(state_box["raw_logs"]),
-            "tokenUsage": state_box["token_usage"],
-            "cumulativeTokenUsage": state_box["cumulative_token_usage"],
-            "idleTimedOut": bool(state_box["idle_timed_out"]),
-            "stderrTail": list(self._stderr_tail[-10:]),
-        }
+            if active:
+                async with self._lock:
+                    self._active_turns -= 1
+                    # Never release the workspace lock with an unconfirmed writer.
+                    if recycle and (not readonly or not self._active_turns):
+                        await self._close_locked()
 
     async def _close_locked(self) -> None:
         self._initialized = False
         self._active_threads.clear()
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            self._reader_task = None
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
-            self._stderr_task = None
         proc = self._proc
+        # Keep the process attached until the reader has woken outstanding RPCs.
+        await cancel_tasks(self._reader_task, self._stderr_task)
+        self._reader_task = self._stderr_task = None
         self._proc = None
-        if proc is not None and proc.returncode is None:
+        if proc is not None:
             try:
-                if proc.stdin is not None:
+                if getattr(proc, "stdin", None) is not None:
                     proc.stdin.close()
-            except Exception:
-                pass
-            if os.name == "nt":
-                # Kill full process tree on Windows to reap leaked child stdio MCP processes (e.g. node_repl.exe).
-                self._kill_tree(proc.pid)
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except Exception:
-                    pass
-            else:
-                try:
-                    proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        self._kill_tree(proc.pid)
-                        try:
-                            await asyncio.wait_for(proc.wait(), timeout=2.0)
-                        except Exception:
-                            pass
-                except Exception:
-                    self._kill_tree(proc.pid)
+            finally:
+                await _terminate_subprocess_tree(proc)
 
     async def close(self) -> None:
         async with self._lock:
             await self._close_locked()
-
-

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from .usage import _compute_agy_usage_delta, _normalize_token_usage
 from .common import *  # noqa
 from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
 # ---------------------------------------------------------------------------
@@ -94,41 +95,6 @@ def probe_local_env(*, force: bool = False) -> dict[str, Any]:
     }
     _ENV_CACHE = (now, info)
     return dict(info)
-
-
-def _normalize_token_usage(raw: Any) -> dict[str, Any] | None:
-    """Normalize Codex (`inputTokens`, `cachedInputTokens`, ...) & AGY (`input_tokens`, `cache_read_tokens`, ...) usage."""
-    if not isinstance(raw, dict):
-        return None
-
-    def _int_of(*keys: str) -> int:
-        for k in keys:
-            v = raw.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                return max(0, int(round(float(v))))
-        return 0
-
-    inp = _int_of("inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
-    cached = _int_of("cachedInputTokens", "cached_input_tokens", "cache_read_tokens", "cacheReadTokens")
-    out = _int_of("outputTokens", "output_tokens", "completionTokens", "completion_tokens")
-    reasoning = _int_of("reasoningOutputTokens", "reasoningTokens", "reasoning_tokens", "thinking_tokens", "thinkingTokens")
-    total = _int_of("totalTokens", "total_tokens")
-    if total == 0 and (inp or out or reasoning):
-        total = inp + out + reasoning
-    if not any((inp, cached, out, reasoning, total)):
-        return None
-    # AGY/Anthropic reports `cache_read_tokens` disjoint from `input_tokens`; Codex includes cached inside `inputTokens`.
-    disjoint_cache = ("cache_read_tokens" in raw or "cacheReadTokens" in raw) or (cached > inp)
-    denom = (inp + cached) if disjoint_cache else inp
-    cache_hit_pct = min(100.0, round((cached / denom) * 100.0, 1)) if denom > 0 else None
-    return {
-        "inputTokens": inp,
-        "cachedInputTokens": cached,
-        "outputTokens": out,
-        "reasoningTokens": reasoning,
-        "totalTokens": total,
-        "cacheHitPct": cache_hit_pct,
-    }
 
 
 def _distill_readonly_text(text: str, max_chars: int = MAX_READONLY_SUMMARY_CHARS) -> tuple[str, bool]:
@@ -242,7 +208,7 @@ def _distill_readonly_text(text: str, max_chars: int = MAX_READONLY_SUMMARY_CHAR
     return "\n".join(out_lines).strip(), True
 
 
-def _summarize_codex_command(cmd_str: str) -> str:
+def _summarize_command(cmd_str: str) -> str:
     """Extract readable action/target from verbose Windows PowerShell wrapper commands."""
     s = str(cmd_str or "").strip()
     if not s:
@@ -275,6 +241,9 @@ def _summarize_codex_command(cmd_str: str) -> str:
     if m_git:
         return f"git {m_git.group(1)}{m_git.group(2)}".strip()[:80]
     return s[:100]
+
+
+_summarize_codex_command = _summarize_command
 
 
 def _parse_anchor_range(lines_spec: str) -> tuple[int, int] | None:
@@ -419,44 +388,6 @@ def _resolve_supported_effort(requested: str, model_id: str, models: list[dict[s
             best_dist = d
             best = cand
     return best
-
-
-def _compute_agy_usage_delta(
-    current: dict[str, Any] | None,
-    previous: dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    """Convert AGY's conversation-cumulative usage into single-turn delta when reusing a conversation."""
-    if not isinstance(current, dict):
-        return current
-    if not isinstance(previous, dict):
-        return current
-    c_in = int(current.get("inputTokens") or 0)
-    p_in = int(previous.get("inputTokens") or 0)
-    c_cache = int(current.get("cachedInputTokens") or 0)
-    p_cache = int(previous.get("cachedInputTokens") or 0)
-    c_out = int(current.get("outputTokens") or 0)
-    p_out = int(previous.get("outputTokens") or 0)
-    c_reason = int(current.get("reasoningOutputTokens") or 0)
-    p_reason = int(previous.get("reasoningOutputTokens") or 0)
-    if c_in < p_in or c_out < p_out or c_cache < p_cache:
-        return current
-    d_in = max(0, c_in - p_in)
-    d_cache = max(0, c_cache - p_cache)
-    d_out = max(0, c_out - p_out)
-    d_reason = max(0, c_reason - p_reason)
-    d_total = d_in + d_out
-    denom = d_in + d_cache
-    pct = round((d_cache / denom) * 100.0, 1) if denom > 0 and d_cache > 0 else 0.0
-    out: dict[str, Any] = {
-        "inputTokens": d_in,
-        "cachedInputTokens": d_cache,
-        "outputTokens": d_out,
-        "totalTokens": d_total,
-        "cacheHitPct": pct,
-    }
-    if d_reason > 0:
-        out["reasoningOutputTokens"] = d_reason
-    return out
 
 
 def _build_workspace_snapshot(project_root: Path | None, *, max_chars: int = 800) -> str:

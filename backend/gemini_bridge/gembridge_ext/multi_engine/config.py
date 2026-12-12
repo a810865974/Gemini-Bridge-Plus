@@ -52,8 +52,8 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     try:
         timeout_sec = int(_pick("defaultTimeoutSec", DEFAULT_CONFIG["defaultTimeoutSec"]))
     except (TypeError, ValueError):
-        timeout_sec = 300
-    timeout_sec = max(30, min(600, timeout_sec))
+        timeout_sec = DEFAULT_TURN_TIMEOUT_SEC
+    timeout_sec = max(0, timeout_sec)
 
     try:
         grace_sec = int(_pick("syncGraceSec", DEFAULT_CONFIG["syncGraceSec"]))
