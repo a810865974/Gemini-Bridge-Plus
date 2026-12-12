@@ -8,7 +8,7 @@ const ME_EFFORT_LABELS = {
   ultra: "ultra（终极）",
 };
 
-export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg, renderBuiltinPlugins }) {
+export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg, renderBuiltinPlugins, syncBuiltinSig }) {
   let _meEnvText = "检测本机 CLI 中...";
   let _meFlashTimer = null;
 
@@ -281,31 +281,8 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     }
   }
 
-  function renderMultiEngineCard(pl, isOn, renderPermCapsule) {
-    const exp = Boolean(state.meExpanded);
-    const descTip = pl.description || pl.permissionKey || "";
-    return `
-    <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="multi-engine-card">
-      <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}" data-me-toggle-expand="1" ${descTip ? `data-gb-tip="${esc(descTip)}"` : ""} style="cursor:pointer;">
-        <div class="row-main">
-          <div class="row-title">
-            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" title="${esc(exp ? "收起多模型协作配置" : "展开多模型协作配置")}">${chevronSvg}</button>
-            <span>${esc(pl.name)}</span>
-            <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
-            ${renderPermCapsule(pl)}
-            <span class="pill" id="me-summary-pill">自动 · Codex + AGY</span>
-          </div>
-        </div>
-        <div class="row-actions">
-          <label class="toggle-switch" title="${esc(isOn ? "关闭此能力" : "开启此能力")}">
-            <input type="checkbox" data-builtin-toggle="${esc(pl.id)}" ${isOn ? "checked" : ""} />
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-      </div>
-      <div class="collapse-slot" data-collapse-body>${
-          exp
-            ? `<div class="me-drawer" id="me-drawer">
+  function renderMultiEngineDrawerHtml() {
+    return `<div class="me-drawer" id="me-drawer">
               <div class="me-drawer-head">
                 <span class="muted small">修改即自动保存 · 开启插件前也可先点击右侧测试</span>
                 <div class="me-drawer-head-right">
@@ -378,10 +355,60 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
                 </label>
               </div>
               <div class="me-test-result hidden" id="me-test-result"></div>
-            </div>`
-            : ""
-        }</div>
+            </div>`;
+  }
+
+  function renderMultiEngineCard(pl, isOn, renderPermCapsule) {
+    const exp = Boolean(state.meExpanded);
+    const descTip = pl.description || pl.permissionKey || "";
+    return `
+    <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="multi-engine-card">
+      <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}" data-me-toggle-expand="1" ${descTip ? `data-gb-tip="${esc(descTip)}"` : ""} style="cursor:pointer;">
+        <div class="row-main">
+          <div class="row-title">
+            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" title="${esc(exp ? "收起多模型协作配置" : "展开多模型协作配置")}">${chevronSvg}</button>
+            <span>${esc(pl.name)}</span>
+            <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
+            ${renderPermCapsule(pl)}
+            <span class="pill" id="me-summary-pill">自动 · Codex + AGY</span>
+          </div>
+        </div>
+        <div class="row-actions">
+          <label class="toggle-switch" title="${esc(isOn ? "关闭此能力" : "开启此能力")}">
+            <input type="checkbox" data-builtin-toggle="${esc(pl.id)}" ${isOn ? "checked" : ""} />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="collapse-slot" data-collapse-body>${exp ? renderMultiEngineDrawerHtml() : ""}</div>
     </div>`;
+  }
+
+  function updateMultiEngineCardInPlace() {
+    const card = document.getElementById("multi-engine-card");
+    const oldSlot = card?.querySelector(":scope > [data-collapse-body]");
+    if (!card || !oldSlot) {
+      renderBuiltinPlugins();
+      return;
+    }
+    const exp = Boolean(state.meExpanded);
+    card.classList.toggle("is-expanded", exp);
+    const btn = card.querySelector(".me-expand-btn");
+    if (btn) {
+      btn.classList.toggle("is-expanded", exp);
+      _setRoundedTip(btn, exp ? "收起多模型协作配置" : "展开多模型协作配置");
+    }
+    const nextSlot = document.createElement("div");
+    nextSlot.className = "collapse-slot";
+    nextSlot.setAttribute("data-collapse-body", "");
+    if (exp) {
+      nextSlot.innerHTML = renderMultiEngineDrawerHtml();
+    }
+    oldSlot.replaceWith(nextSlot);
+    if (exp) {
+      populateMultiEngineModelSelects();
+    }
+    syncBuiltinSig?.();
   }
 
   function bindEvents() {
@@ -435,7 +462,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
       if (e.target.closest(".row-actions, .toggle-switch, input, label")) return next(e);
       e.preventDefault();
       state.meExpanded = !state.meExpanded;
-      window.collapseAnim.redraw(() => document.getElementById("multi-engine-card"), renderBuiltinPlugins, state.meExpanded);
+      window.collapseAnim.redraw(() => document.getElementById("multi-engine-card"), updateMultiEngineCardInPlace, state.meExpanded);
       if (state.meExpanded) {
         if (!state.meModelsLoaded) {
           loadMultiEngineModels(false);
@@ -449,5 +476,5 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     return next(e);
   }
 
-  return { bindEvents, handleClick, loadMultiEngineConfig, populateMultiEngineModelSelects, renderMultiEngineCard };
+  return { bindEvents, handleClick, loadMultiEngineConfig, loadMultiEngineModels, populateMultiEngineModelSelects, renderMultiEngineCard };
 }

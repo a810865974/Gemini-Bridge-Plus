@@ -763,6 +763,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   border: none;
   border-radius: 0;
   background: transparent;
+  user-select: none;
 }
 .me-expand-btn {
   display: inline-flex;

@@ -1,6 +1,7 @@
 export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, renderMultiEngineCard, populateMultiEngineModelSelects }) {
   let _lastBuiltinSig = "";
   let _armTimer = null;
+  let _hubRefreshPromise = null;
 
   const DEFAULT_TOKEN_POLICY = {
     enabled: false,
@@ -14,8 +15,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     return { ...DEFAULT_TOKEN_POLICY, ...raw };
   }
 
-  function renderTokenPolicyCard(policy, pipelinePlugin, isPipelineOn) {
-    const exp = Boolean(state.tokenPolicyExpanded);
+  function renderTokenPolicyDrawerHtml(policy, pipelinePlugin, isPipelineOn) {
     const masterOn = Boolean(policy.enabled);
     const items = [
       {
@@ -72,6 +72,16 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         </label>
       </div>`
       : "";
+    return `<div class="me-drawer tp-drawer-list">
+                <div class="muted small">总开关关闭时以下省流项自动暂停（保留勾选记忆）；修改立即生效，无需重启。</div>
+                ${subRowsHtml}
+                ${pipelineRowHtml}
+              </div>`;
+  }
+
+  function renderTokenPolicyCard(policy, pipelinePlugin, isPipelineOn) {
+    const exp = Boolean(state.tokenPolicyExpanded);
+    const masterOn = Boolean(policy.enabled);
     const tpCardTip = "控制是否以摘要/截断换取更少额度与 Token 消耗；默认关闭（精度优先），额度紧张时可一键开启并按需勾选。";
     return `
     <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="token-policy-card">
@@ -90,24 +100,53 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           </label>
         </div>
       </div>
-      <div class="collapse-slot" data-collapse-body>${
-          exp
-            ? `<div class="me-drawer tp-drawer-list">
-                <div class="muted small">总开关关闭时以下省流项自动暂停（保留勾选记忆）；修改立即生效，无需重启。</div>
-                ${subRowsHtml}
-                ${pipelineRowHtml}
-              </div>`
-            : ""
-        }</div>
+      <div class="collapse-slot" data-collapse-body>${exp ? renderTokenPolicyDrawerHtml(policy, pipelinePlugin, isPipelineOn) : ""}</div>
     </div>`;
   }
 
-  async function refreshHub() {
-    const res = await dispatch("hub.status");
-    if (res.ok) {
-      state.hub = res.data;
-      renderHub();
+  function updateTokenPolicyCardInPlace() {
+    const card = document.getElementById("token-policy-card");
+    const oldSlot = card?.querySelector(":scope > [data-collapse-body]");
+    if (!card || !oldSlot) {
+      renderBuiltinPlugins();
+      return;
     }
+    const exp = Boolean(state.tokenPolicyExpanded);
+    card.classList.toggle("is-expanded", exp);
+    const btn = card.querySelector(".me-expand-btn");
+    if (btn) {
+      btn.classList.toggle("is-expanded", exp);
+      btn.setAttribute("data-gb-tip", exp ? "收起省流与压缩策略" : "展开省流与压缩策略");
+      btn.removeAttribute("title");
+    }
+    const nextSlot = document.createElement("div");
+    nextSlot.className = "collapse-slot";
+    nextSlot.setAttribute("data-collapse-body", "");
+    if (exp) {
+      const allPlugins = (state.dashboard && state.dashboard.plugins) || [];
+      const disabledSet = getDisabledBuiltinSet();
+      const pipelinePlugin = allPlugins.find((pl) => pl.id === "builtin_project_pipeline") || null;
+      const isPipelineOn = pipelinePlugin ? !disabledSet.has("builtin_project_pipeline") : false;
+      nextSlot.innerHTML = renderTokenPolicyDrawerHtml(getTokenPolicy(), pipelinePlugin, isPipelineOn);
+    }
+    oldSlot.replaceWith(nextSlot);
+    syncBuiltinSig();
+  }
+
+  async function refreshHub() {
+    if (_hubRefreshPromise) return _hubRefreshPromise;
+    _hubRefreshPromise = (async () => {
+      try {
+        const res = await dispatch("hub.status");
+        if (res.ok) {
+          state.hub = res.data;
+          renderHub();
+        }
+      } finally {
+        _hubRefreshPromise = null;
+      }
+    })();
+    return _hubRefreshPromise;
   }
 
   const PRESET_ZH_I18N = {
@@ -190,6 +229,29 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     return new Set(arr);
   }
 
+  function computeBuiltinSig() {
+    const dash = state.dashboard || {};
+    const allPlugins = dash.plugins || [];
+    const disabledSet = getDisabledBuiltinSet();
+    const pipelinePlugin = allPlugins.find((pl) => pl.id === "builtin_project_pipeline") || null;
+    const isPipelineOn = pipelinePlugin ? !disabledSet.has("builtin_project_pipeline") : false;
+    const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub" && pl.id !== "builtin_project_pipeline");
+    if (!corePlugins.length) return "";
+    const policy = getTokenPolicy();
+    return JSON.stringify({
+      lang: state.lang,
+      expanded: Boolean(state.meExpanded),
+      tpExpanded: Boolean(state.tokenPolicyExpanded),
+      policy,
+      isPipelineOn,
+      items: corePlugins.map((pl) => [pl.id, !disabledSet.has(pl.id)]),
+    });
+  }
+
+  function syncBuiltinSig() {
+    _lastBuiltinSig = computeBuiltinSig();
+  }
+
   function renderBuiltinPlugins() {
     const dash = state.dashboard || {};
     const allPlugins = dash.plugins || [];
@@ -212,14 +274,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       el.innerHTML = `<div class="empty-state">${esc(t("plugins.builtinEmpty"))}</div>`;
       return;
     }
-    const sig = JSON.stringify({
-      lang: state.lang,
-      expanded: Boolean(state.meExpanded),
-      tpExpanded: Boolean(state.tokenPolicyExpanded),
-      policy,
-      isPipelineOn,
-      items: corePlugins.map((pl) => [pl.id, !disabledSet.has(pl.id)]),
-    });
+    const sig = computeBuiltinSig();
     if (sig === _lastBuiltinSig) {
       return;
     }
@@ -669,7 +724,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       if (e.target.closest(".row-actions, .toggle-switch, input, label")) return;
       e.preventDefault();
       state.tokenPolicyExpanded = !state.tokenPolicyExpanded;
-      window.collapseAnim.redraw(() => document.getElementById("token-policy-card"), renderBuiltinPlugins, state.tokenPolicyExpanded);
+      window.collapseAnim.redraw(() => document.getElementById("token-policy-card"), updateTokenPolicyCardInPlace, state.tokenPolicyExpanded);
       return;
     }
 
@@ -704,5 +759,5 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     return next(e);
   }
 
-  return { bindEvents, handleChange, handleClick, refreshHub, renderBuiltinPlugins, renderHub };
+  return { bindEvents, handleChange, handleClick, refreshHub, renderBuiltinPlugins, renderHub, syncBuiltinSig };
 }
