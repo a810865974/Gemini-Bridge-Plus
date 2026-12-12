@@ -45,7 +45,6 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         <div class="tp-sub-main" data-gb-tip="${esc(it.desc)}">
           <div class="tp-sub-title">
             <span>${esc(it.title)}</span>
-            <span class="gb-info-hint" aria-hidden="true">ⓘ</span>
             <span class="pill pill-muted">${esc(it.tag)}</span>
           </div>
         </div>
@@ -63,7 +62,6 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         <div class="tp-sub-main" data-gb-tip="${esc(pipelineTip)}">
           <div class="tp-sub-title">
             <span>原子编辑流水线 (project_pipeline)</span>
-            <span class="gb-info-hint" aria-hidden="true">ⓘ</span>
             <span class="pill pill-muted">省 Gemini 轮次</span>
             ${renderPermCapsule(pipelinePlugin)}
           </div>
@@ -82,7 +80,6 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           <div class="row-title">
             <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" data-tp-toggle-expand="1" title="${esc(exp ? "收起省流与压缩策略" : "展开省流与压缩策略")}">${chevronSvg}</button>
             <span>省流与压缩策略</span>
-            <span class="gb-info-hint" aria-hidden="true">ⓘ</span>
             <span class="pill ${masterOn ? "ok" : ""}">${esc(masterOn ? "省流已开启" : "精度优先")}</span>
           </div>
         </div>
@@ -242,7 +239,6 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       <div class="row-main" ${descTip ? `data-gb-tip="${esc(descTip)}"` : ""}>
         <div class="row-title">
           <span>${esc(pl.name)}</span>
-          ${descTip ? `<span class="gb-info-hint" aria-hidden="true">ⓘ</span>` : ""}
           <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
           ${renderPermCapsule(pl)}
         </div>
@@ -358,7 +354,6 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           <div class="row-main" ${desc ? `data-gb-tip="${esc(desc)}"` : ""}>
             <div class="row-title">
               <span>${esc(title)}</span>
-              ${desc ? `<span class="gb-info-hint" aria-hidden="true">ⓘ</span>` : ""}
               <span class="pill ${s.enabled ? "ok" : ""}">${esc(s.enabled ? t("plugins.enabled") : t("plugins.disabled"))}</span>
               <button type="button" class="tool-count-btn${isExpanded ? " is-expanded" : ""}" data-hub-tools-toggle="${esc(s.name)}" title="点击展开或收起子工具清单">${chevronSvg}<span>${esc(t("plugins.toolsCount", { n: toolCount }))}</span></button>
               <button type="button" class="tool-probe-btn" data-hub-probe="${esc(s.name)}" title="重新探测该服务的子工具列表">${esc(t("plugins.probeBtn"))}</button>
@@ -383,16 +378,23 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   function bindEvents() {
     document.getElementById("btn-hub-refresh").addEventListener("click", refreshHub);
     const presetsModal = document.getElementById("hub-presets-modal");
-    const closePresetsModal = () => presetsModal?.classList.add("hidden");
-    document.getElementById("btn-hub-presets-toggle")?.addEventListener("click", () => {
-      presetsModal?.classList.remove("hidden");
-    });
+    const openPresetsModal = () => {
+      if (!presetsModal) return;
+      presetsModal.classList.add("is-open");
+      presetsModal.setAttribute("aria-hidden", "false");
+    };
+    const closePresetsModal = () => {
+      if (!presetsModal) return;
+      presetsModal.classList.remove("is-open");
+      presetsModal.setAttribute("aria-hidden", "true");
+    };
+    document.getElementById("btn-hub-presets-toggle")?.addEventListener("click", openPresetsModal);
     document.getElementById("btn-close-presets")?.addEventListener("click", closePresetsModal);
     presetsModal?.addEventListener("click", (ev) => {
       if (ev.target === presetsModal) closePresetsModal();
     });
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && presetsModal && !presetsModal.classList.contains("hidden")) {
+      if (ev.key === "Escape" && presetsModal?.classList.contains("is-open")) {
         closePresetsModal();
       }
     });
