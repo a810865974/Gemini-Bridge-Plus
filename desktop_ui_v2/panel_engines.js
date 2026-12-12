@@ -283,10 +283,10 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     const descTip = pl.description || pl.permissionKey || "";
     return `
     <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="multi-engine-card">
-      <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
-        <div class="row-main" data-me-toggle-expand="1" ${descTip ? `data-gb-tip="${esc(descTip)}"` : ""} style="cursor:pointer;">
+      <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}" data-me-toggle-expand="1" ${descTip ? `data-gb-tip="${esc(descTip)}"` : ""} style="cursor:pointer;">
+        <div class="row-main">
           <div class="row-title">
-            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" data-me-toggle-expand="1" title="${esc(exp ? "收起多模型协作配置" : "展开多模型协作配置")}">${chevronSvg}</button>
+            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" title="${esc(exp ? "收起多模型协作配置" : "展开多模型协作配置")}">${chevronSvg}</button>
             <span>${esc(pl.name)}</span>
             <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
             ${renderPermCapsule(pl)}
@@ -417,6 +417,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
 
     const meExpandTarget = e.target.closest("[data-me-toggle-expand]");
     if (meExpandTarget) {
+      if (e.target.closest(".row-actions, .toggle-switch, input, label")) return next(e);
       e.preventDefault();
       state.meExpanded = !state.meExpanded;
       window.collapseAnim.redraw(() => document.getElementById("multi-engine-card"), renderBuiltinPlugins, state.meExpanded);

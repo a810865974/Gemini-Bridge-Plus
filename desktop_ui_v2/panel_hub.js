@@ -75,10 +75,10 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     const tpCardTip = "控制是否以摘要/截断换取更少额度与 Token 消耗；默认关闭（精度优先），额度紧张时可一键开启并按需勾选。";
     return `
     <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="token-policy-card">
-      <div class="row-item plugin-row ${masterOn ? "" : "is-disabled"}">
-        <div class="row-main" data-tp-toggle-expand="1" data-gb-tip="${esc(tpCardTip)}" style="cursor:pointer;">
+      <div class="row-item plugin-row ${masterOn ? "" : "is-disabled"}" data-tp-toggle-expand="1" data-gb-tip="${esc(tpCardTip)}" style="cursor:pointer;">
+        <div class="row-main">
           <div class="row-title">
-            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" data-tp-toggle-expand="1" title="${esc(exp ? "收起省流与压缩策略" : "展开省流与压缩策略")}">${chevronSvg}</button>
+            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" title="${esc(exp ? "收起省流与压缩策略" : "展开省流与压缩策略")}">${chevronSvg}</button>
             <span>省流与压缩策略</span>
             <span class="pill ${masterOn ? "ok" : ""}">${esc(masterOn ? "省流已开启" : "精度优先")}</span>
           </div>
@@ -666,6 +666,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
 
     const tpExpand = e.target.closest("[data-tp-toggle-expand]");
     if (tpExpand) {
+      if (e.target.closest(".row-actions, .toggle-switch, input, label")) return;
       e.preventDefault();
       state.tokenPolicyExpanded = !state.tokenPolicyExpanded;
       window.collapseAnim.redraw(() => document.getElementById("token-policy-card"), renderBuiltinPlugins, state.tokenPolicyExpanded);
