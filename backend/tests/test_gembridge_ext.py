@@ -1600,6 +1600,40 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(group["stepCount"], 9)
         self.assertEqual(group["displayStepCount"], 6)
 
+    def test_ops_groups_keeps_same_turn_when_mid_step_misses_chat_context(self) -> None:
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        acts = [
+            {
+                "id": "s1", "action": "read_project_files", "status": "succeeded",
+                "projectId": "job", "connectionId": "conn",
+                "chatId": "chat_1", "turnId": "turn_1", "turnPrompt": "排查问题",
+                "createdAt": "2026-12-12T13:52:00Z",
+            },
+            {
+                "id": "s2", "action": "project_inspect", "status": "succeeded",
+                "projectId": "job", "connectionId": "conn",
+                "chatId": "", "turnId": "", "turnPrompt": "",
+                "createdAt": "2026-12-12T13:52:25Z",
+            },
+            {
+                "id": "s3", "action": "git_exec", "status": "succeeded",
+                "projectId": "job", "connectionId": "conn",
+                "chatId": "chat_1", "turnId": "turn_1", "turnPrompt": "排查问题",
+                "createdAt": "2026-12-12T13:52:40Z",
+            },
+        ]
+        res_close = build_ops_groups([], acts, limit=10)
+        self.assertEqual(res_close["count"], 1)
+        self.assertEqual(res_close["items"][0]["stepCount"], 3)
+
+        # Even if the mid-turn unattributed step was >60s after the previous step, same-turn steps still rejoin
+        acts_far = [dict(acts[0]), {**acts[1], "createdAt": "2026-12-12T13:54:00Z"}, acts[2]]
+        res_far = build_ops_groups([], acts_far, limit=10)
+        self.assertEqual([g["turnId"] for g in res_far["items"]].count("turn_1"), 1)
+        turn_card = next(g for g in res_far["items"] if g["turnId"] == "turn_1")
+        self.assertEqual(turn_card["stepCount"], 2)
+
     def test_ops_display_count_merges_commands_and_new_action_types(self) -> None:
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 

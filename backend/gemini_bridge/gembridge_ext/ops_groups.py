@@ -702,7 +702,7 @@ def build_ops_groups(
                 item["summary"] = choice
         elif item["chatId"] and cur is not latest_chat_group.get(chat_key):
             previous = latest_chat_group.get(chat_key)
-            if previous and previous["id"] in confirmed_groups and item["turnId"] and previous["turnId"] == item["turnId"]:
+            if previous and item["turnId"] and previous["turnId"] == item["turnId"]:
                 cur = previous
 
         can_join = target is not None
@@ -740,7 +740,7 @@ def build_ops_groups(
                 else:
                     gap = max(0.0, item["ts"] - cur["_newestTs"])
                     partial = bool(cur_cid) != bool(item_cid) or bool(cur_tid) != bool(item_tid)
-                    outside_burst = item["ts"] - cur["_oldestTs"] > CHAT_PROPAGATE_BURST_SECONDS
+                    outside_burst = gap > CHAT_PROPAGATE_BURST_SECONDS
                     unknown_root = (not cur_tid and cur["_hasRoot"]) or (
                         not item_tid and item["action"] in _ENGINE_ROOT_ACTIONS)
                     if partial and (outside_burst or unknown_root):
