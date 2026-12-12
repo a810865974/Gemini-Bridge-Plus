@@ -8,14 +8,11 @@ const ME_EFFORT_LABELS = {
   ultra: "ultra（终极）",
 };
 
-export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg, renderBuiltinPlugins, syncBuiltinSig }) {
+export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg }) {
   let _meEnvText = "检测本机 CLI 中...";
   let _meFlashTimer = null;
-  let _meExpandLockUntil = 0;
-
-  function _q(root, id) {
-    return root && root !== document ? root.querySelector(`#${id}`) : document.getElementById(id);
-  }
+  let _meModelsRequest = null;
+  let _meModelsSeenRequest = null;
 
   function _setRoundedTip(el, text) {
     if (!el) return;
@@ -46,8 +43,8 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     return `发现 ${newModels.length} 个新模型（查看后 24 小时自动消失）：\n${lines.join("\n")}`;
   }
 
-  function updateMeNewBadge(root = document) {
-    const badge = _q(root, "me-new-model-badge");
+  function updateMeNewBadge() {
+    const badge = document.getElementById("me-new-model-badge");
     if (!badge) return;
     const list = (state.meModels && state.meModels.newModels) || [];
     if (!list.length) {
@@ -59,16 +56,16 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     _setRoundedTip(badge, _formatNewModelsTip(list));
   }
 
-  function updateMultiEngineSummaryPill(root = document) {
+  function updateMultiEngineSummaryPill() {
     const pill = document.getElementById("me-summary-pill");
     const cfg = state.meConfig || {};
-    const mode = _q(root, "me-mode")?.value || cfg.mode || "auto";
-    const cEl = _q(root, "me-codex-enabled");
-    const aEl = _q(root, "me-agy-enabled");
+    const mode = document.getElementById("me-mode")?.value || cfg.mode || "auto";
+    const cEl = document.getElementById("me-codex-enabled");
+    const aEl = document.getElementById("me-agy-enabled");
     const cOn = cEl ? Boolean(cEl.checked) : cfg.codexEnabled !== false;
     const aOn = aEl ? Boolean(aEl.checked) : (cfg.agyEnabled !== undefined ? cfg.agyEnabled : cfg.allowAgyInAuto) !== false;
-    _q(root, "me-row-codex")?.classList.toggle("me-row-disabled", !cOn);
-    _q(root, "me-row-agy")?.classList.toggle("me-row-disabled", !aOn);
+    document.getElementById("me-row-codex")?.classList.toggle("me-row-disabled", !cOn);
+    document.getElementById("me-row-agy")?.classList.toggle("me-row-disabled", !aOn);
     if (!pill) return;
     if (mode === "off") {
       pill.textContent = "关闭 · 仅显式调用";
@@ -82,9 +79,9 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     pill.className = active.length ? "pill ok" : "pill";
   }
 
-  function syncCodexEffortOptions(preferred, root = document) {
-    const modelSel = _q(root, "me-codex-model");
-    const effSel = _q(root, "me-codex-effort");
+  function syncCodexEffortOptions(preferred) {
+    const modelSel = document.getElementById("me-codex-model");
+    const effSel = document.getElementById("me-codex-effort");
     if (!effSel) return;
     const curModel = modelSel ? modelSel.value : "";
     const curVal = preferred !== undefined ? preferred : effSel.value || "auto";
@@ -101,9 +98,9 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     effSel.value = efforts.includes(curVal) || curVal === "auto" ? curVal : "auto";
   }
 
-  function syncAgyEffortOptions(preferred, root = document) {
-    const modelSel = _q(root, "me-agy-model");
-    const effSel = _q(root, "me-agy-effort");
+  function syncAgyEffortOptions(preferred) {
+    const modelSel = document.getElementById("me-agy-model");
+    const effSel = document.getElementById("me-agy-effort");
     if (!effSel) return;
     const curModel = modelSel ? modelSel.value : "";
     const curVal = preferred !== undefined ? preferred : effSel.value || "auto";
@@ -131,22 +128,22 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     effSel.value = efforts.includes(curVal) || curVal === "auto" ? curVal : "auto";
   }
 
-  function populateMultiEngineModelSelects(root = document) {
+  function populateMultiEngineModelSelects() {
     const cfg = state.meConfig || {};
     const data = state.meModels || {};
-    const modeEl = _q(root, "me-mode");
+    const modeEl = document.getElementById("me-mode");
     if (modeEl) modeEl.value = cfg.mode || "auto";
-    const cEn = _q(root, "me-codex-enabled");
+    const cEn = document.getElementById("me-codex-enabled");
     if (cEn) cEn.checked = cfg.codexEnabled !== false;
-    const aEn = _q(root, "me-agy-enabled");
+    const aEn = document.getElementById("me-agy-enabled");
     if (aEn) aEn.checked = (cfg.agyEnabled !== undefined ? cfg.agyEnabled : cfg.allowAgyInAuto) !== false;
-    const pHyg = _q(root, "me-prompt-hygiene");
+    const pHyg = document.getElementById("me-prompt-hygiene");
     if (pHyg) pHyg.checked = Boolean(cfg.promptHygiene);
-    const repoMap = _q(root, "me-inject-repo-map");
+    const repoMap = document.getElementById("me-inject-repo-map");
     if (repoMap) repoMap.checked = cfg.injectRepoMap !== false;
 
-    const codexSel = _q(root, "me-codex-model");
-    const agySel = _q(root, "me-agy-model");
+    const codexSel = document.getElementById("me-codex-model");
+    const agySel = document.getElementById("me-agy-model");
 
     if (codexSel) {
       const saved = cfg.codexModel || "";
@@ -183,44 +180,58 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
       agySel.value = saved;
     }
 
-    syncCodexEffortOptions(cfg.codexEffortPolicy || "auto", root);
-    syncAgyEffortOptions(cfg.agyEffortPolicy || "auto", root);
-    updateMultiEngineSummaryPill(root);
-    updateMeNewBadge(root);
-    const envEl = _q(root, "me-env-status");
+    syncCodexEffortOptions(cfg.codexEffortPolicy || "auto");
+    syncAgyEffortOptions(cfg.agyEffortPolicy || "auto");
+    updateMultiEngineSummaryPill();
+    updateMeNewBadge();
+    const envEl = document.getElementById("me-env-status");
     if (envEl && !envEl.classList.contains("me-saved-flash")) {
       envEl.textContent = _meEnvText;
     }
   }
 
-  async function loadMultiEngineModels(force = false) {
+  function markNewModelsSeen() {
+    const models = state.meModels;
+    if (_meModelsSeenRequest || !models?.newModels?.length || models.newModelsSeenAt) return;
+    _meModelsSeenRequest = dispatch("multi_engine.models.seen").then((res) => {
+      if (res.ok) models.newModelsSeenAt = res.data?.newModelsSeenAt;
+    }).finally(() => {
+      _meModelsSeenRequest = null;
+    });
+  }
+
+  function loadMultiEngineModels(force = false) {
+    if (_meModelsRequest) return _meModelsRequest;
     const btn = document.getElementById("btn-me-refresh-models");
     if (btn) btn.disabled = true;
     const envEl = document.getElementById("me-env-status");
     if (envEl && force) envEl.textContent = "拉取模型列表中...";
-    try {
-      const res = await dispatch("multi_engine.models.list", { force });
-      if (!res.ok || !res.data) {
-        if (force) toast(res.error?.message || "拉取模型列表失败", true);
-        return;
+    _meModelsRequest = (async () => {
+      try {
+        const res = await dispatch("multi_engine.models.list", { force });
+        if (!res.ok || !res.data) {
+          if (force) toast(res.error?.message || "拉取模型列表失败", true);
+          return;
+        }
+        state.meModels = res.data;
+        populateMultiEngineModelSelects();
+        if (state.meExpanded) markNewModelsSeen();
+        if (force) {
+          const cCnt = (res.data.codexModels || []).length;
+          const aCnt = (res.data.agyModels || []).length;
+          _meFlashStatus(`已同步 Codex(${cCnt}) · AGY(${aCnt})`);
+        }
+      } finally {
+        _meModelsRequest = null;
+        const currentBtn = document.getElementById("btn-me-refresh-models");
+        if (currentBtn) currentBtn.disabled = false;
+        const currentEnv = document.getElementById("me-env-status");
+        if (currentEnv && !currentEnv.classList.contains("me-saved-flash")) {
+          currentEnv.textContent = _meEnvText;
+        }
       }
-      state.meModels = res.data;
-      state.meModelsLoaded = true;
-      populateMultiEngineModelSelects();
-      if (state.meExpanded && Array.isArray(res.data.newModels) && res.data.newModels.length) {
-        dispatch("multi_engine.models.seen");
-      }
-      if (force) {
-        const cCnt = (res.data.codexModels || []).length;
-        const aCnt = (res.data.agyModels || []).length;
-        _meFlashStatus(`已同步 Codex(${cCnt}) · AGY(${aCnt})`);
-      }
-    } finally {
-      if (btn) btn.disabled = false;
-      if (envEl && !envEl.classList.contains("me-saved-flash")) {
-        envEl.textContent = _meEnvText;
-      }
-    }
+    })();
+    return _meModelsRequest;
   }
 
   async function loadMultiEngineConfig() {
@@ -292,13 +303,13 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
                 <span class="muted small">修改即自动保存 · 开启插件前也可先点击右侧测试</span>
                 <div class="me-drawer-head-right">
                   <span class="muted small" id="me-env-status">${esc(_meEnvText)}</span>
-                  <button type="button" class="btn btn-ghost btn-xs me-refresh-btn" id="btn-me-refresh-models" title="重新从本机 Codex / AGY CLI 拉取模型列表">↻</button>
+                  <button type="button" class="btn btn-ghost btn-xs me-refresh-btn" id="btn-me-refresh-models" title="重新从本机 Codex / AGY CLI 拉取模型列表" ${_meModelsRequest ? "disabled" : ""}>↻</button>
                   <span class="me-new-badge hidden" id="me-new-model-badge">新</span>
                 </div>
               </div>
               <div class="me-mode-row">
                 <span class="me-row-label">协作模式</span>
-                <select class="input input-sm me-native-select" id="me-mode">
+                <select class="input input-sm" id="me-mode">
                   <option value="auto">自动（Auto · 按启用引擎智能调度）</option>
                   <option value="off">关闭（Off · 仅对话中显式点名时调用）</option>
                 </select>
@@ -311,10 +322,10 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
                   </span>
                   <span class="me-engine-name">Codex</span>
                 </label>
-                <select class="input input-sm me-native-select" id="me-codex-model" title="Codex 模型列表（读取自本机 codex）">
+                <select class="input input-sm" id="me-codex-model" title="Codex 模型列表（读取自本机 codex）">
                   <option value="">跟随 CLI 默认</option>
                 </select>
-                <select class="input input-sm me-native-select" id="me-codex-effort" data-gb-tip="Codex 思考强度：选择「自动分级」时默认偏省额度（只读分析降为 low、写入任务为 medium）；需要最高深度请直接选 high / xhigh">
+                <select class="input input-sm" id="me-codex-effort" data-gb-tip="Codex 思考强度：选择「自动分级」时默认偏省额度（只读分析降为 low、写入任务为 medium）；需要最高深度请直接选 high / xhigh">
                   <option value="auto">自动分级</option>
                 </select>
                 <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="codex" title="检测本机 Codex CLI 安装与登录连通状态">测试</button>
@@ -327,10 +338,10 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
                   </span>
                   <span class="me-engine-name">AGY</span>
                 </label>
-                <select class="input input-sm me-native-select" id="me-agy-model" title="AGY 模型列表（读取自本机 agy models）">
+                <select class="input input-sm" id="me-agy-model" title="AGY 模型列表（读取自本机 agy models）">
                   <option value="">跟随 CLI 默认</option>
                 </select>
-                <select class="input input-sm me-native-select" id="me-agy-effort" data-gb-tip="AGY 思考强度：选择「自动」时默认使用中等深度（medium）；需要最高深度请直接选 high / xhigh">
+                <select class="input input-sm" id="me-agy-effort" data-gb-tip="AGY 思考强度：选择「自动」时默认使用中等深度（medium）；需要最高深度请直接选 high / xhigh">
                   <option value="auto">自动</option>
                 </select>
                 <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="agy" title="检测本机 AGY CLI 安装与登录连通状态">测试</button>
@@ -365,13 +376,14 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
 
   function renderMultiEngineCard(pl, isOn, renderPermCapsule) {
     const exp = Boolean(state.meExpanded);
+    const label = exp ? "收起多模型协作配置" : "展开多模型协作配置";
     const descTip = pl.description || pl.permissionKey || "";
     return `
     <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="multi-engine-card">
       <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}" data-me-toggle-expand="1" ${descTip ? `data-gb-tip="${esc(descTip)}"` : ""} style="cursor:pointer;">
         <div class="row-main">
           <div class="row-title">
-            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" title="${esc(exp ? "收起多模型协作配置" : "展开多模型协作配置")}">${chevronSvg}</button>
+            <button type="button" class="me-expand-btn" aria-controls="me-drawer-slot" aria-expanded="${exp}" aria-label="${label}" data-gb-tip="${label}">${chevronSvg}</button>
             <span>${esc(pl.name)}</span>
             <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
             ${renderPermCapsule(pl)}
@@ -385,43 +397,17 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
           </label>
         </div>
       </div>
-      <div class="collapse-slot" data-collapse-body>${exp ? renderMultiEngineDrawerHtml() : ""}</div>
+      <div class="me-drawer-slot" id="me-drawer-slot" ${exp ? "" : "inert"}>
+        <div class="me-drawer-clip">${renderMultiEngineDrawerHtml()}</div>
+      </div>
     </div>`;
-  }
-
-  function updateMultiEngineCardInPlace() {
-    const card = document.getElementById("multi-engine-card");
-    const oldSlot = card?.querySelector(":scope > [data-collapse-body]");
-    if (!card || !oldSlot) {
-      renderBuiltinPlugins();
-      return;
-    }
-    const exp = Boolean(state.meExpanded);
-    card.classList.toggle("is-expanded", exp);
-    const btn = card.querySelector(".me-expand-btn");
-    if (btn) {
-      btn.classList.toggle("is-expanded", exp);
-      _setRoundedTip(btn, exp ? "收起多模型协作配置" : "展开多模型协作配置");
-    }
-    const nextSlot = document.createElement("div");
-    nextSlot.className = "collapse-slot";
-    nextSlot.setAttribute("data-collapse-body", "");
-    if (exp) {
-      nextSlot.innerHTML = renderMultiEngineDrawerHtml();
-      populateMultiEngineModelSelects(nextSlot);
-    }
-    oldSlot.replaceWith(nextSlot);
-    syncBuiltinSig?.();
   }
 
   function bindEvents() {
     document.body.addEventListener("mouseover", (e) => {
       const newBadge = e.target.closest("#me-new-model-badge");
       if (newBadge && !newBadge.classList.contains("hidden")) {
-        if (state.meModels && Array.isArray(state.meModels.newModels) && state.meModels.newModels.length && !state.meModels.newModelsSeenAt) {
-          state.meModels.newModelsSeenAt = Date.now() / 1000;
-          dispatch("multi_engine.models.seen");
-        }
+        markNewModelsSeen();
       }
     });
 
@@ -464,19 +450,24 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     if (meExpandTarget) {
       if (e.target.closest(".row-actions, .toggle-switch, input, label")) return next(e);
       e.preventDefault();
-      const now = performance.now();
-      if (state.meExpanded && now < _meExpandLockUntil) {
-        return;
-      }
-      state.meExpanded = !state.meExpanded;
-      _meExpandLockUntil = state.meExpanded ? now + 260 : 0;
-      window.collapseAnim.redraw(() => document.getElementById("multi-engine-card"), updateMultiEngineCardInPlace, state.meExpanded);
-      if (state.meExpanded) {
-        if (!state.meModelsLoaded) {
-          loadMultiEngineModels(false);
-        } else if (state.meModels && Array.isArray(state.meModels.newModels) && state.meModels.newModels.length) {
-          dispatch("multi_engine.models.seen");
-        }
+      const card = meExpandTarget.closest("#multi-engine-card");
+      const slot = document.getElementById("me-drawer-slot");
+      const btn = meExpandTarget.querySelector(".me-expand-btn");
+      const expanded = !state.meExpanded;
+      const label = expanded ? "收起多模型协作配置" : "展开多模型协作配置";
+      state.meExpanded = expanded;
+      card.classList.toggle("is-expanded", expanded);
+      slot.inert = !expanded;
+      btn.setAttribute("aria-expanded", String(expanded));
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("data-gb-tip", label);
+      if (expanded) {
+        // Give the disclosure a frame before asking the desktop bridge for models.
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (!state.meExpanded) return;
+          if (state.meModels) markNewModelsSeen();
+          else loadMultiEngineModels();
+        }));
       }
       return;
     }

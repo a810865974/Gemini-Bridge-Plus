@@ -240,7 +240,6 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     const policy = getTokenPolicy();
     return JSON.stringify({
       lang: state.lang,
-      expanded: Boolean(state.meExpanded),
       tpExpanded: Boolean(state.tokenPolicyExpanded),
       policy,
       isPipelineOn,
@@ -759,5 +758,5 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     return next(e);
   }
 
-  return { bindEvents, handleChange, handleClick, refreshHub, renderBuiltinPlugins, renderHub, syncBuiltinSig };
+  return { bindEvents, handleChange, handleClick, refreshHub, renderBuiltinPlugins, renderHub };
 }

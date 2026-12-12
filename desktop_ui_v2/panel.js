@@ -444,15 +444,13 @@ const GB_CHEVRON_SVG = `<svg class="gb-chevron-svg" data-collapse-caret viewBox=
 
 const engines = createEnginesPanel({
   state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
-  renderBuiltinPlugins: () => renderBuiltinPlugins(),
-  syncBuiltinSig: () => syncBuiltinSig(),
 });
 const hub = createHubPanel({
   state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
   renderMultiEngineCard: engines.renderMultiEngineCard,
   populateMultiEngineModelSelects: engines.populateMultiEngineModelSelects,
 });
-const { refreshHub, renderBuiltinPlugins, renderHub, syncBuiltinSig } = hub;
+const { refreshHub, renderBuiltinPlugins, renderHub } = hub;
 const projects = createProjectsPanel({ state, api, dispatch, t, toast, esc, refreshAll });
 const { renderProjects } = projects;
 
