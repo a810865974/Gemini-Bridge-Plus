@@ -281,31 +281,13 @@
           <div class="card-head">
             <div>
               <h2 data-i18n="plugins.hubCardTitle">本地 MCP 聚合</h2>
-              <p class="muted small" style="margin:2px 0 0;" data-i18n="plugins.hubCardSub">聚合本机 stdio MCP 服务到当前连接，总开关可一键启停全部外部服务</p>
+              <p class="muted small" style="margin:2px 0 0;" data-i18n="plugins.hubCardSub">聚合本机 stdio MCP 服务到当前连接，可按服务独立启停</p>
             </div>
             <div class="row-actions">
               <button type="button" class="btn btn-secondary btn-xs" id="btn-hub-presets-toggle" data-i18n="plugins.presetsBtn">常用预设</button>
               <button type="button" class="btn btn-secondary btn-xs" id="btn-hub-discover" data-i18n="plugins.discover">扫描本机 MCP</button>
               <span class="pill" id="hub-summary-pill">0 启用 · 0 工具</span>
-              <label class="toggle-switch" title="启用或暂停本地 MCP 聚合">
-                <input type="checkbox" id="hub-master-switch" checked />
-                <span class="toggle-slider"></span>
-              </label>
             </div>
-          </div>
-          <div id="hub-paused-banner" class="hub-paused-banner hidden" data-i18n="plugins.hubPausedMsg">
-            本地 MCP 聚合总开关已关闭：已聚合的外部服务均处于暂停状态，开启后立即恢复。
-          </div>
-
-          <div class="hub-subpanel hidden" id="hub-presets-panel">
-            <div class="hub-subpanel-head">
-              <div>
-                <strong data-i18n="plugins.presetsTitle">常用 MCP 预设</strong>
-                <span class="muted small" style="margin-left:8px;" data-i18n="plugins.presetsSub">拨动开关即可自动添加并启用，关闭将暂停服务并保留配置</span>
-              </div>
-              <button type="button" class="btn btn-ghost btn-xs" id="btn-close-presets" data-i18n="common.collapse">收起</button>
-            </div>
-            <div id="hub-presets-list" class="stack"></div>
           </div>
 
           <div class="hub-subpanel hidden" id="hub-discover-card">
@@ -418,6 +400,21 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <div class="gb-modal-backdrop hidden" id="hub-presets-modal" role="dialog" aria-modal="true" aria-labelledby="hub-presets-modal-title">
+    <div class="gb-modal-card">
+      <div class="gb-modal-head">
+        <div>
+          <h3 id="hub-presets-modal-title" data-i18n="plugins.presetsTitle">常用 MCP 预设</h3>
+          <p class="muted small" style="margin:2px 0 0;" data-i18n="plugins.presetsSub">拨动开关即可自动添加并启用，关闭将暂停服务并保留配置</p>
+        </div>
+        <button type="button" class="gb-modal-close" id="btn-close-presets" aria-label="关闭" title="关闭">×</button>
+      </div>
+      <div class="gb-modal-body">
+        <div id="hub-presets-list" class="stack"></div>
+      </div>
+    </div>
   </div>
 
   <div class="toast-wrap" id="toast-wrap"></div>

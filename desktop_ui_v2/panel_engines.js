@@ -280,18 +280,19 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
 
   function renderMultiEngineCard(pl, isOn, renderPermCapsule) {
     const exp = Boolean(state.meExpanded);
+    const descTip = pl.description || pl.permissionKey || "";
     return `
     <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="multi-engine-card">
       <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
-        <div class="row-main" data-me-toggle-expand="1" style="cursor:pointer;">
+        <div class="row-main" data-me-toggle-expand="1" ${descTip ? `data-gb-tip="${esc(descTip)}"` : ""} style="cursor:pointer;">
           <div class="row-title">
             <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" data-me-toggle-expand="1" title="${esc(exp ? "收起多模型协作配置" : "展开多模型协作配置")}">${chevronSvg}</button>
             <span>${esc(pl.name)}</span>
+            ${descTip ? `<span class="gb-info-hint" aria-hidden="true">ⓘ</span>` : ""}
             <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
             ${renderPermCapsule(pl)}
             <span class="pill" id="me-summary-pill">自动 · Codex + AGY</span>
           </div>
-          <div class="row-desc">${esc(pl.description || pl.permissionKey)}</div>
         </div>
         <div class="row-actions">
           <label class="toggle-switch" title="${esc(isOn ? "关闭此能力" : "开启此能力")}">
@@ -351,12 +352,12 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
                 <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="agy" title="检测本机 AGY CLI 安装与登录连通状态">测试</button>
               </div>
               <div class="tp-sub-row">
-                <div class="tp-sub-main">
+                <div class="tp-sub-main" data-gb-tip="开启后限制对方单次切片 ≤120 行、调用 ≤10 次、报告压在 ~3000 字且拦截超 2 万字 Prompt；关闭则放开阅读与输出深度。">
                   <div class="tp-sub-title">
                     <span>多模型省流提示词约束</span>
+                    <span class="gb-info-hint" aria-hidden="true">ⓘ</span>
                     <span class="pill pill-muted">省 Codex / AGY</span>
                   </div>
-                  <div class="tp-sub-desc">开启后限制对方单次切片 ≤120 行、调用 ≤10 次、报告压在 ~3000 字且拦截超 2 万字 Prompt；关闭则放开阅读与输出深度。</div>
                 </div>
                 <label class="toggle-switch toggle-switch-sm" title="开启或关闭多模型省流提示词约束">
                   <input type="checkbox" id="me-prompt-hygiene" ${state.meConfig?.promptHygiene ? "checked" : ""} />
