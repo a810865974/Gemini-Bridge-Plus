@@ -1,4 +1,5 @@
 from __future__ import annotations
+import ast
 from .usage import _compute_agy_usage_delta, _normalize_token_usage
 from .common import *  # noqa
 from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
@@ -467,6 +468,279 @@ def _build_workspace_snapshot(project_root: Path | None, *, max_chars: int = 800
     return f"- Workspace snapshot: {snap}"
 
 
+_REPO_MAP_SKIP_DIRS = frozenset({
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    ".venv",
+    "venv",
+    "env",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    "out",
+    "target",
+    ".next",
+    ".nuxt",
+    ".cache",
+    "coverage",
+    ".idea",
+    ".vscode",
+    "reference_projects",
+    "vendor",
+    "third_party",
+    "Pods",
+})
+
+_REPO_MAP_CODE_EXTS = frozenset({
+    ".py",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".go",
+    ".rs",
+    ".java",
+    ".kt",
+    ".cs",
+    ".sql",
+    ".prisma",
+    ".proto",
+})
+
+_JS_TYPE_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?"
+    r"(class|interface|type|enum)\s+([A-Za-z_$][\w$]*)"
+)
+_JS_FUNC_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s+([A-Za-z_$][\w$]*)\s*\("
+)
+_JS_ARROW_RE = re.compile(
+    r"^\s*export\s+(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"
+)
+_GO_TYPE_RE = re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+(struct|interface)\b")
+_GO_FUNC_RE = re.compile(r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\(")
+_RS_SYM_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait|type|fn)\s+([A-Za-z_]\w*)")
+_JVM_TYPE_RE = re.compile(
+    r"^\s*(?:(?:public|internal|private|protected|static|final|abstract|sealed|data|open)\s+)*"
+    r"(class|interface|enum|record|struct)\s+([A-Za-z_]\w*)"
+)
+_SQL_TABLE_RE = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|TYPE)\s+(?:IF\s+NOT\s+EXISTS\s+)?([`\"'\[]?[\w.]+[`\"'\]]?)",
+    re.IGNORECASE,
+)
+_PRISMA_MODEL_RE = re.compile(r"^\s*(model|enum|type)\s+([A-Za-z_]\w*)")
+_PROTO_MSG_RE = re.compile(r"^\s*(message|enum|service)\s+([A-Za-z_]\w*)")
+
+
+def _extract_python_symbols(text: str, *, max_syms: int = 8) -> list[str]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    classes: list[str] = []
+    funcs: list[str] = []
+    consts: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            bases = [
+                getattr(b, "id", None) or getattr(b, "attr", None) or ""
+                for b in node.bases[:2]
+            ]
+            base_s = f"({','.join(b for b in bases if b)})" if any(bases) else ""
+            classes.append(f"class {node.name}{base_s}:L{node.lineno}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not node.name.startswith("__"):
+                funcs.append(f"def {node.name}:L{node.lineno}")
+        elif isinstance(node, ast.Assign) and len(consts) < 3:
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id.isupper() and len(tgt.id) >= 3:
+                    consts.append(f"{tgt.id}:L{node.lineno}")
+                    break
+        elif isinstance(node, ast.AnnAssign) and len(consts) < 3:
+            if isinstance(node.target, ast.Name) and node.target.id.isupper() and len(node.target.id) >= 3:
+                consts.append(f"{node.target.id}:L{node.lineno}")
+    # Prioritize classes (data structures) first, then public functions, then private helpers / constants
+    pub_funcs = [f for f in funcs if not f.startswith("def _")]
+    priv_funcs = [f for f in funcs if f.startswith("def _")]
+    ordered = classes + pub_funcs + (priv_funcs if len(classes) + len(pub_funcs) < max_syms else [])
+    if len(ordered) < max_syms:
+        ordered.extend(consts)
+    return ordered[:max_syms]
+
+
+def _extract_regex_symbols(text: str, ext: str, *, max_syms: int = 8) -> list[str]:
+    types_out: list[str] = []
+    funcs_out: list[str] = []
+    for idx, line in enumerate(text.splitlines(), start=1):
+        if len(types_out) + len(funcs_out) >= max_syms * 2:
+            break
+        if ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
+            m = _JS_TYPE_RE.match(line)
+            if m:
+                types_out.append(f"{m.group(1)} {m.group(2)}:L{idx}")
+                continue
+            m = _JS_FUNC_RE.match(line)
+            if m:
+                funcs_out.append(f"fn {m.group(1)}:L{idx}")
+                continue
+            m = _JS_ARROW_RE.match(line)
+            if m:
+                funcs_out.append(f"fn {m.group(1)}:L{idx}")
+        elif ext == ".go":
+            m = _GO_TYPE_RE.match(line)
+            if m:
+                types_out.append(f"{m.group(2)} {m.group(1)}:L{idx}")
+                continue
+            m = _GO_FUNC_RE.match(line)
+            if m:
+                funcs_out.append(f"fn {m.group(1)}:L{idx}")
+        elif ext == ".rs":
+            m = _RS_SYM_RE.match(line)
+            if m:
+                kind, name = m.group(1), m.group(2)
+                if kind == "fn":
+                    funcs_out.append(f"fn {name}:L{idx}")
+                else:
+                    types_out.append(f"{kind} {name}:L{idx}")
+        elif ext in (".java", ".kt", ".cs"):
+            m = _JVM_TYPE_RE.match(line)
+            if m:
+                types_out.append(f"{m.group(1)} {m.group(2)}:L{idx}")
+        elif ext == ".sql":
+            m = _SQL_TABLE_RE.match(line)
+            if m:
+                types_out.append(f"table {m.group(1)}:L{idx}")
+        elif ext == ".prisma":
+            m = _PRISMA_MODEL_RE.match(line)
+            if m:
+                types_out.append(f"{m.group(1)} {m.group(2)}:L{idx}")
+        elif ext == ".proto":
+            m = _PROTO_MSG_RE.match(line)
+            if m:
+                types_out.append(f"{m.group(1)} {m.group(2)}:L{idx}")
+    return (types_out + funcs_out)[:max_syms]
+
+
+def _build_repo_symbol_map(
+    project_root: Path | None,
+    *,
+    max_chars: int = 3400,
+    max_files: int = 80,
+    budget_sec: float = 0.4,
+) -> str:
+    """Build a compact on-the-fly directory & top-level symbol outline (0 tokens, no disk writes).
+
+    Provides structure and data-model/function line anchors without blocking any directory,
+    so downstream engines (Codex / AGY) can decide for themselves which files to skip or read.
+    """
+    if project_root is None:
+        return ""
+    try:
+        root = Path(project_root).resolve()
+        if not root.is_dir():
+            return ""
+    except OSError:
+        return ""
+
+    deadline = time.monotonic() + max(0.05, float(budget_sec))
+    dir_counts: dict[str, int] = {}
+    code_files: list[tuple[int, str, Path]] = []
+
+    try:
+        for cur_dir, dirs, files in os.walk(root, topdown=True):
+            if time.monotonic() > deadline:
+                break
+            cur_path = Path(cur_dir)
+            try:
+                rel_dir = cur_path.relative_to(root)
+            except ValueError:
+                continue
+            depth = len(rel_dir.parts)
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if d not in _REPO_MAP_SKIP_DIRS
+                and not d.startswith((".tmp", "tmp_"))
+                and depth < 5
+            )
+            top_bucket = rel_dir.parts[0] + "/" if rel_dir.parts else "./"
+            for fn in sorted(files):
+                if fn.startswith(".") and fn not in (".env.example",):
+                    continue
+                if fn.endswith((".min.js", ".min.css", ".map")):
+                    continue
+                dir_counts[top_bucket] = dir_counts.get(top_bucket, 0) + 1
+                ext = Path(fn).suffix.lower()
+                if ext not in _REPO_MAP_CODE_EXTS:
+                    continue
+                fp = cur_path / fn
+                rel_posix = (rel_dir / fn).as_posix() if rel_dir.parts else fn
+                low = rel_posix.lower()
+                is_test = (
+                    "/tests/" in f"/{low}"
+                    or "/test/" in f"/{low}"
+                    or fn.lower().startswith("test_")
+                    or ".test." in fn.lower()
+                    or ".spec." in fn.lower()
+                )
+                # Priority 0: schema/model/config files; 1: core source; 2: tests
+                is_schema = any(k in low for k in ("schema", "model", "types", "config", "common", "state", "db"))
+                prio = 2 if is_test else (0 if is_schema else 1)
+                code_files.append((prio, rel_posix, fp))
+    except OSError:
+        return ""
+
+    if not dir_counts and not code_files:
+        return ""
+
+    code_files.sort(key=lambda item: (item[0], item[1]))
+    out_lines: list[str] = [
+        "- Project structure & symbol outline (auto-generated on-the-fly; map only — read any file you judge relevant):"
+    ]
+    if dir_counts:
+        top_dirs = sorted(dir_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:14]
+        out_lines.append("  - Layout: " + ", ".join(f"{k} ({v})" for k, v in top_dirs))
+
+    used_chars = sum(len(l) + 1 for l in out_lines)
+    included = 0
+    total_candidates = len(code_files)
+
+    for _prio, rel_posix, fp in code_files[:max_files]:
+        if time.monotonic() > deadline:
+            break
+        try:
+            st = fp.stat()
+            if st.st_size <= 0 or st.st_size > 262_144:
+                continue
+            text = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        ext = fp.suffix.lower()
+        syms = _extract_python_symbols(text) if ext == ".py" else _extract_regex_symbols(text, ext)
+        if not syms:
+            continue
+        entry = f"  - {rel_posix}: {', '.join(syms)}"
+        if used_chars + len(entry) + 1 > max_chars - 40:
+            break
+        out_lines.append(entry)
+        used_chars += len(entry) + 1
+        included += 1
+
+    omitted = max(0, total_candidates - included)
+    if omitted > 0 and included > 0:
+        out_lines.append(f"  - ... (+{omitted} more source files not listed)")
+    if len(out_lines) <= 1:
+        return ""
+    return "\n".join(out_lines)
+
+
 def build_hygiene_prefix(
     *,
     readonly: bool,
@@ -478,6 +752,7 @@ def build_hygiene_prefix(
     is_followup: bool = False,
     project_root: Path | None = None,
     compact_prompt: bool = True,
+    inject_repo_map: bool = False,
 ) -> str:
     if is_followup:
         lines: list[str] = []
@@ -551,10 +826,17 @@ def build_hygiene_prefix(
             lines.append(
                 "- Verification will be executed locally by the Bridge at zero token cost right after your turn. Do NOT run the full test/build suite yourself; only run a targeted single-file check if strictly necessary."
             )
-    if project_root is not None and not anchors:
-        snap_line = _build_workspace_snapshot(project_root)
-        if snap_line:
-            lines.append(snap_line)
+    if project_root is not None:
+        injected_map = False
+        if inject_repo_map:
+            repo_map = _build_repo_symbol_map(project_root)
+            if repo_map:
+                lines.append(repo_map)
+                injected_map = True
+        if not injected_map and not anchors:
+            snap_line = _build_workspace_snapshot(project_root)
+            if snap_line:
+                lines.append(snap_line)
     if target_files:
         scoped = ", ".join(str(f).strip() for f in target_files[:12] if str(f).strip())
         if scoped:

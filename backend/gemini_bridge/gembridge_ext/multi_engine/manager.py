@@ -764,6 +764,7 @@ class MultiEngineManager:
         done_ev = asyncio.Event()
 
         compact_prompt = bool(cfg.get("promptHygiene", False))
+        inject_repo_map = bool(cfg.get("injectRepoMap", True))
         prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
         prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
 
@@ -778,6 +779,7 @@ class MultiEngineManager:
                 is_followup=bool(effective_conv_id),
                 project_root=project_root,
                 compact_prompt=compact_prompt,
+                inject_repo_map=inject_repo_map,
             ) + str(prompt or "").strip()
             if readonly and anchors and len(full_prompt) < prompt_max_chars:
                 full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root, max_chars=prompt_max_chars)

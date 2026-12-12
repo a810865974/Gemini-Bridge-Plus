@@ -3872,9 +3872,13 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertFalse(pol0["enabled"])
             for k in ("engineL0Distill", "commandAutoCompact", "inspectCompactLimits"):
                 self.assertFalse(is_token_saving_enabled(k, state))
-            # Multi-engine promptHygiene lives independently in multi_engine config (defaults False)
-            self.assertFalse(get_multi_engine_config(state)["promptHygiene"])
-            self.assertTrue(save_multi_engine_config(state, {"promptHygiene": True})["promptHygiene"])
+            # Multi-engine promptHygiene (default False) & injectRepoMap (default True) live independently in multi_engine config
+            me0 = get_multi_engine_config(state)
+            self.assertFalse(me0["promptHygiene"])
+            self.assertTrue(me0["injectRepoMap"])
+            me1 = save_multi_engine_config(state, {"promptHygiene": True, "injectRepoMap": False})
+            self.assertTrue(me1["promptHygiene"])
+            self.assertFalse(me1["injectRepoMap"])
 
             # 2. Native ops get/save persist master & individual flags
             saved = handle_native_op(
@@ -3925,6 +3929,47 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIn("hit line", res_full["grep_truncated"])
             self.assertFalse(res_full["reads"][0].get("truncated"))
             self.assertEqual(res_full["reads"][0]["end_line"], 200)
+
+            # 5. inject_repo_map builds on-the-fly Python/JS symbol map on fresh turns, skips vendor dirs, omits on followups
+            repo = state / "repo_map_proj"
+            (repo / "src").mkdir(parents=True)
+            (repo / "ui").mkdir(parents=True)
+            (repo / "node_modules" / "pkg").mkdir(parents=True)
+            (repo / ".git").mkdir(parents=True)
+            (repo / "src" / "models.py").write_text(
+                "class OrderRecord:\n    pass\n\ndef compute_total(items):\n    return len(items)\n",
+                encoding="utf-8",
+            )
+            (repo / "ui" / "view.js").write_text(
+                "export function renderDashboard() { return null; }\n",
+                encoding="utf-8",
+            )
+            (repo / "node_modules" / "pkg" / "index.js").write_text(
+                "export function ignoredVendorFn() {}\n",
+                encoding="utf-8",
+            )
+            mapped = build_hygiene_prefix(
+                readonly=True,
+                has_verify_cmd=False,
+                engine="codex",
+                project_root=repo,
+                compact_prompt=False,
+                inject_repo_map=True,
+            )
+            self.assertIn("Project structure & symbol outline", mapped)
+            self.assertIn("src/models.py: class OrderRecord:L1, def compute_total:L4", mapped)
+            self.assertIn("ui/view.js: fn renderDashboard:L1", mapped)
+            self.assertNotIn("ignoredVendorFn", mapped)
+            self.assertNotIn("Workspace snapshot:", mapped)
+            followup = build_hygiene_prefix(
+                readonly=True,
+                has_verify_cmd=False,
+                engine="codex",
+                is_followup=True,
+                project_root=repo,
+                inject_repo_map=True,
+            )
+            self.assertNotIn("Project structure & symbol outline", followup)
 
 
 if __name__ == "__main__":

@@ -86,6 +86,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "agyOrchestratorModel": "gemini-pro-orchestrator-neon",
     "agyHeavyModel": "gemini-4-carbon-high",
     "promptHygiene": False,
+    "injectRepoMap": True,
     "defaultTimeoutSec": DEFAULT_TURN_TIMEOUT_SEC,
     "syncGraceSec": 45,
     "quotaCacheTtlSec": 150,

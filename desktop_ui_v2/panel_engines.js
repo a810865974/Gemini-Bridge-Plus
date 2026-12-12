@@ -137,6 +137,8 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     if (aEn) aEn.checked = (cfg.agyEnabled !== undefined ? cfg.agyEnabled : cfg.allowAgyInAuto) !== false;
     const pHyg = document.getElementById("me-prompt-hygiene");
     if (pHyg) pHyg.checked = Boolean(cfg.promptHygiene);
+    const repoMap = document.getElementById("me-inject-repo-map");
+    if (repoMap) repoMap.checked = cfg.injectRepoMap !== false;
 
     const codexSel = document.getElementById("me-codex-model");
     const agySel = document.getElementById("me-agy-model");
@@ -239,6 +241,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
       agyModel: document.getElementById("me-agy-model")?.value || "",
       agyEffortPolicy: document.getElementById("me-agy-effort")?.value || "auto",
       promptHygiene: Boolean(document.getElementById("me-prompt-hygiene")?.checked),
+      injectRepoMap: document.getElementById("me-inject-repo-map") ? Boolean(document.getElementById("me-inject-repo-map").checked) : (state.meConfig?.injectRepoMap !== false),
     };
     state.meConfig = { ...(state.meConfig || {}), ...payload };
     updateMultiEngineSummaryPill();
@@ -362,6 +365,18 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
                   <span class="toggle-slider"></span>
                 </label>
               </div>
+              <div class="tp-sub-row">
+                <div class="tp-sub-main" data-gb-tip="每次新会话派发前由本地零成本实时生成目录结构与顶层数据结构/类/函数行号大纲并注入首条 Prompt（不落盘、不屏蔽任何目录），方便对方自主判断跳过无关文件、直奔目标代码。">
+                  <div class="tp-sub-title">
+                    <span>预注入项目结构与符号大纲</span>
+                    <span class="pill pill-muted">省 Codex / AGY</span>
+                  </div>
+                </div>
+                <label class="toggle-switch toggle-switch-sm" title="开启或关闭预注入项目结构与符号大纲">
+                  <input type="checkbox" id="me-inject-repo-map" ${state.meConfig?.injectRepoMap !== false ? "checked" : ""} />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
               <div class="me-test-result hidden" id="me-test-result"></div>
             </div>`
             : ""
@@ -392,7 +407,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
         autoSaveMultiEngineConfig();
         return;
       }
-      if (id === "me-mode" || id === "me-codex-enabled" || id === "me-codex-effort" || id === "me-agy-enabled" || id === "me-agy-effort" || id === "me-prompt-hygiene") {
+      if (id === "me-mode" || id === "me-codex-enabled" || id === "me-codex-effort" || id === "me-agy-enabled" || id === "me-agy-effort" || id === "me-prompt-hygiene" || id === "me-inject-repo-map") {
         autoSaveMultiEngineConfig();
       }
     });
