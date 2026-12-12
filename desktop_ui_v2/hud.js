@@ -60,7 +60,7 @@
       "hud.tlSubtitle": "按任务聚合进度与改动，支持一键回滚",
       "hud.noTimeline": "暂无任务或改动记录。执行任务或修改文件后会自动生成聚合卡片。",
       "hud.tlRefreshed": "任务与时光机已刷新（共 {count} 条）",
-      "hud.statusRunning": "执行中",
+      "hud.statusRunning": "运行",
       "hud.statusDone": "已完成",
       "hud.undoBadge": "撤销快照",
       "hud.filesBadge": "{count} 个文件",
@@ -905,15 +905,6 @@
         const gid = opsCardEl.dataset.opsToggle;
         state.opsCardExpansion.set(gid, !opsCardEl.classList.contains("is-expanded"));
         redrawDisclosure("data-ops-toggle", gid, ".tl-card", renderOpsGroups, state.opsCardExpansion.get(gid));
-        return;
-      }
-
-      const stopCallBtn = e.target.closest("[data-hud-stop-call]");
-      if (stopCallBtn) {
-        e.stopPropagation();
-        const res = await dispatch("calls.stop", { id: stopCallBtn.dataset.hudStopCall });
-        toast(res.ok ? (state.lang === "en" ? "Stop signal sent" : "已发送停止信号") : (res.error?.message || "停止失败"), !res.ok);
-        await pollLoop();
         return;
       }
 

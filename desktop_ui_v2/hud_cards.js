@@ -342,7 +342,6 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
           ${countPill}
           ${filesPill}
           <span class="tl-card-inline-actions">
-            ${g.stoppableCall ? `<button type="button" class="btn btn-danger-soft btn-xs" data-hud-stop-call="${esc(g.stoppableCall.callId)}">${state.lang === "en" ? "Stop" : "停止"}</button>` : ""}
             <button type="button" class="btn btn-secondary btn-xs" data-ops-detail="${esc(g.id)}">${esc(t("hud.detailShort"))}</button>
           </span>
         </div>
