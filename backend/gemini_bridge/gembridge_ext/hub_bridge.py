@@ -777,15 +777,24 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         if "builtin_multi_engine" in disabled:
             return {"pluginEnabled": False, "newModels": []}
         force = bool(request.get("force", False))
+        engine = str(request.get("engine") or "").strip().lower() or None
         mgr = get_multi_engine_manager(directory)
-        snap = _run_coro_sync(mgr.get_dual_quota(force=force))
+        snap = _run_coro_sync(mgr.get_dual_quota(force=force, engine=engine))
         nm_status = mgr.get_new_models_status()
-        if nm_status.get("stale"):
-            try:
-                _run_coro_sync(mgr.list_available_models(force=False))
-                nm_status = mgr.get_new_models_status()
-            except Exception:
-                pass
+        if nm_status.get("stale") and not getattr(mgr, "_models_bg_refreshing", False):
+            mgr._models_bg_refreshing = True
+
+            def _bg_refresh_models(m=mgr) -> None:
+                try:
+                    _run_coro_sync(m.list_available_models(force=False))
+                except Exception:
+                    pass
+                finally:
+                    m._models_bg_refreshing = False
+
+            import threading as _threading
+
+            _threading.Thread(target=_bg_refresh_models, daemon=True, name="gb-models-refresh").start()
         snap["pluginEnabled"] = True
         snap["newModels"] = nm_status.get("newModels") or []
         snap["newModelsSeenAt"] = nm_status.get("newModelsSeenAt")

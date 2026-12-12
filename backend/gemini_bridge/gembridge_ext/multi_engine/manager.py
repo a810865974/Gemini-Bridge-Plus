@@ -102,7 +102,7 @@ class MultiEngineManager:
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._done_events: dict[str, asyncio.Event] = {}
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
-        self._quota_lock = asyncio.Lock()
+        self._quota_file_lock = threading.Lock()
         self._models_cache: tuple[float, dict[str, Any]] | None = None
         self._models_lock = asyncio.Lock()
         self._sessions_lock = threading.Lock()
@@ -324,41 +324,108 @@ class MultiEngineManager:
         finally:
             await probe.close()
 
-    async def get_dual_quota(self, *, force: bool = False) -> dict[str, Any]:
+    def _quota_cache_path(self) -> Path:
+        return self.state / QUOTA_CACHE_FILENAME
+
+    def _load_quota_disk_cache(self) -> dict[str, Any] | None:
+        raw = read_json(self._quota_cache_path(), None)
+        return dict(raw) if isinstance(raw, dict) else None
+
+    def _save_quota_cache(self, snap: dict[str, Any]) -> None:
+        with self._quota_file_lock:
+            self._quota_cache = (time.monotonic(), dict(snap))
+            try:
+                self._quota_cache_path().parent.mkdir(parents=True, exist_ok=True)
+                write_json(self._quota_cache_path(), snap)
+            except Exception:
+                pass
+
+    def _merge_quota_snapshot(
+        self,
+        base: dict[str, Any] | None,
+        *,
+        cfg: dict[str, Any],
+        codex_res: dict[str, Any] | None = None,
+        agy_res: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        snap: dict[str, Any] = {
+            "fetchedAt": _now_iso(),
+            "agy5h": None,
+            "agy7d": None,
+            "gpt7d": None,
+            "gpt5h": None,
+            "codexOk": False,
+            "codexError": "",
+            "agyOk": False,
+            "agyError": "",
+            "codexFetchedTs": 0.0,
+            "agyFetchedTs": 0.0,
+        }
+        if isinstance(base, dict):
+            snap.update(base)
+        now_ts = time.time()
+        snap["fetchedAt"] = _now_iso()
+        snap["mode"] = cfg.get("mode", "auto")
+        snap["allowAgyInAuto"] = bool(cfg.get("allowAgyInAuto", True))
+        if codex_res is not None:
+            snap["gpt7d"] = codex_res.get("gpt7d")
+            snap["gpt5h"] = codex_res.get("gpt5h")
+            snap["codexOk"] = bool(codex_res.get("ok"))
+            snap["codexError"] = str(codex_res.get("error") or "")
+            snap["codexFetchedTs"] = now_ts
+        if agy_res is not None:
+            snap["agy5h"] = agy_res.get("agy5h")
+            snap["agy7d"] = agy_res.get("agy7d")
+            snap["agyOk"] = bool(agy_res.get("ok"))
+            snap["agyError"] = str(agy_res.get("error") or "")
+            snap["agyFetchedTs"] = now_ts
+        return snap
+
+    async def get_dual_quota(self, *, force: bool = False, engine: str | None = None) -> dict[str, Any]:
         cfg = get_multi_engine_config(self.state)
-        ttl = float(cfg.get("quotaCacheTtlSec") or 150)
-        now = time.monotonic()
-        if not force and self._quota_cache is not None and (now - self._quota_cache[0]) < ttl:
-            return dict(self._quota_cache[1])
+        target_eng = str(engine or "").strip().lower()
+        if target_eng not in VALID_ENGINES:
+            target_eng = ""
 
-        async with self._quota_lock:
-            now2 = time.monotonic()
-            if not force and self._quota_cache is not None and (now2 - self._quota_cache[0]) < ttl:
-                return dict(self._quota_cache[1])
+        disk = self._load_quota_disk_cache()
+        mem = dict(self._quota_cache[1]) if self._quota_cache is not None else None
+        base = disk or mem
+        if disk is not None and mem is not None:
+            disk_ts = max(float(disk.get("codexFetchedTs") or 0), float(disk.get("agyFetchedTs") or 0))
+            mem_ts = max(float(mem.get("codexFetchedTs") or 0), float(mem.get("agyFetchedTs") or 0))
+            base = disk if disk_ts >= mem_ts else mem
 
-            async def _read_codex() -> dict[str, Any]:
-                try:
-                    payload = await self._run_codex_probe(lambda c: c.read_rate_limits())
-                    return _parse_codex_quota_payload(payload)
-                except Exception as exc:
-                    return {"ok": False, "error": str(exc)}
+        if not force and base is not None:
+            if not target_eng:
+                snap = self._merge_quota_snapshot(base, cfg=cfg)
+                self._quota_cache = (time.monotonic(), dict(snap))
+                return snap
+            ts_key = "codexFetchedTs" if target_eng == "codex" else "agyFetchedTs"
+            if (time.time() - float(base.get(ts_key) or 0.0)) < 15.0:
+                snap = self._merge_quota_snapshot(base, cfg=cfg)
+                self._quota_cache = (time.monotonic(), dict(snap))
+                return snap
 
+        async def _read_codex() -> dict[str, Any]:
+            try:
+                payload = await self._run_codex_probe(lambda c: c.read_rate_limits())
+                return _parse_codex_quota_payload(payload)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        codex_res: dict[str, Any] | None = None
+        agy_res: dict[str, Any] | None = None
+        if target_eng == "codex":
+            codex_res = await _read_codex()
+        elif target_eng == "agy":
+            agy_res = await _fetch_agy_quota_official()
+        else:
             codex_res, agy_res = await asyncio.gather(_read_codex(), _fetch_agy_quota_official())
-            snap = {
-                "fetchedAt": _now_iso(),
-                "agy5h": agy_res.get("agy5h"),
-                "agy7d": agy_res.get("agy7d"),
-                "gpt7d": codex_res.get("gpt7d"),
-                "gpt5h": codex_res.get("gpt5h"),
-                "codexOk": bool(codex_res.get("ok")),
-                "codexError": str(codex_res.get("error") or ""),
-                "agyOk": bool(agy_res.get("ok")),
-                "agyError": str(agy_res.get("error") or ""),
-                "mode": cfg.get("mode", "auto"),
-                "allowAgyInAuto": bool(cfg.get("allowAgyInAuto", True)),
-            }
-            self._quota_cache = (time.monotonic(), snap)
-            return dict(snap)
+
+        latest_disk = self._load_quota_disk_cache()
+        snap = self._merge_quota_snapshot(latest_disk or base, cfg=cfg, codex_res=codex_res, agy_res=agy_res)
+        self._save_quota_cache(snap)
+        return dict(snap)
 
     def _models_cache_path(self) -> Path:
         return self.state / MODELS_CACHE_FILENAME
@@ -896,8 +963,6 @@ class MultiEngineManager:
 
                 job["progress"] = f"[{badge}] finalizing"
                 job["quotaAfter"] = await self._capture_post_run_quota(eng)
-                # Invalidate quota cache after a completed run so HUD picks up fresh usage lazily
-                self._quota_cache = None
             except Exception as exc:
                 final_status = "failed"
                 job["error"] = str(exc) or type(exc).__name__
@@ -991,11 +1056,16 @@ class MultiEngineManager:
         }
 
     async def _capture_post_run_quota(self, engine: str) -> dict[str, Any] | None:
-        """Best-effort post-run remaining quota snapshot (never blocks or fails a job)."""
+        """Best-effort post-run remaining quota snapshot for the active engine only (never blocks or fails a job)."""
         out: dict[str, Any] = {}
+        cfg = get_multi_engine_config(self.state)
+        parsed: dict[str, Any] | None = None
         try:
-            if engine == "codex" and self.codex._is_alive():
-                payload = await asyncio.wait_for(self.codex.read_rate_limits(), timeout=6.0)
+            if engine == "codex":
+                payload = await asyncio.wait_for(
+                    self._run_codex_probe(lambda c: c.read_rate_limits()),
+                    timeout=10.0,
+                )
                 parsed = _parse_codex_quota_payload(payload)
                 if parsed.get("ok"):
                     for slot_key, out_key in (("gpt5h", "codex5h"), ("gpt7d", "codex7d")):
@@ -1006,7 +1076,7 @@ class MultiEngineManager:
                             if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
                                 self._record_cooldown("codex", float(info["resetsAt"]), f"{slot_key}_exhausted")
             elif engine == "agy":
-                parsed = await asyncio.wait_for(_fetch_agy_quota_official(), timeout=12.0)
+                parsed = await asyncio.wait_for(_fetch_agy_quota_official(), timeout=22.0)
                 if parsed.get("ok"):
                     for slot_key, out_key in (("agy5h", "agy5h"), ("agy7d", "agy7d")):
                         info = parsed.get(slot_key) or {}
@@ -1015,20 +1085,18 @@ class MultiEngineManager:
                             out[out_key] = int(rem)
                             if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
                                 self._record_cooldown("agy", float(info["resetsAt"]), f"{slot_key}_exhausted")
-        except Exception:
-            pass
-        if not out and self._quota_cache is not None:
-            cached = self._quota_cache[1]
-            if engine == "codex":
-                if isinstance((cached.get("gpt5h") or {}).get("remaining"), int):
-                    out["codex5h"] = int(cached["gpt5h"]["remaining"])
-                if isinstance((cached.get("gpt7d") or {}).get("remaining"), int):
-                    out["codex7d"] = int(cached["gpt7d"]["remaining"])
-            elif engine == "agy":
-                if isinstance((cached.get("agy5h") or {}).get("remaining"), int):
-                    out["agy5h"] = int(cached["agy5h"]["remaining"])
-                if isinstance((cached.get("agy7d") or {}).get("remaining"), int):
-                    out["agy7d"] = int(cached["agy7d"]["remaining"])
+        except Exception as exc:
+            parsed = {"ok": False, "error": str(exc)}
+
+        if parsed is not None and engine in VALID_ENGINES:
+            base = self._load_quota_disk_cache() or (dict(self._quota_cache[1]) if self._quota_cache is not None else None)
+            snap = self._merge_quota_snapshot(
+                base,
+                cfg=cfg,
+                codex_res=parsed if engine == "codex" else None,
+                agy_res=parsed if engine == "agy" else None,
+            )
+            self._save_quota_cache(snap)
         return out or None
 
     def _persist_usage_record(self, job: dict[str, Any]) -> None:

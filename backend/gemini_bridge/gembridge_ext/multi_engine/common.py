@@ -43,6 +43,7 @@ log = logging.getLogger("gembridge.multi_engine")
 
 CONFIG_FILENAME = "multi_engine_config.json"
 MODELS_CACHE_FILENAME = "multi_engine_models_cache.json"
+QUOTA_CACHE_FILENAME = "multi_engine_quota_cache.json"
 SESSIONS_INDEX_FILENAME = "multi_engine_sessions.json"
 COOLDOWN_FILENAME = "multi_engine_cooldown.json"
 MAX_PERSISTED_SESSIONS = 40

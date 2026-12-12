@@ -1148,8 +1148,13 @@ class ApprovalWatcher:
                             max_act = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM activity").fetchone()[0]
                             act_cnt = conn.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0]
                             max_last = conn.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0]
+                            usage_engine = ""
                             try:
-                                usage_id = int(conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records").fetchone()[0] or 0)
+                                u_row = conn.execute(
+                                    "SELECT rowid, engine FROM engine_usage_records ORDER BY rowid DESC LIMIT 1"
+                                ).fetchone()
+                                usage_id = int(u_row[0] or 0) if u_row else 0
+                                usage_engine = str(u_row[1] or "").strip().lower() if u_row and len(u_row) > 1 else ""
                             except sqlite3.Error:
                                 usage_id = 0
                             state_sig = (int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3), len(rows), usage_id)
@@ -1169,7 +1174,10 @@ class ApprovalWatcher:
                 self._last_state_sig = state_sig
                 self._last_usage_id = usage_id
                 try:
-                    self.on_state_change({"reason": "quota" if usage_changed else "state"})
+                    payload = {"reason": "quota"} if usage_changed else {"reason": "state"}
+                    if usage_changed and usage_engine in ("codex", "agy"):
+                        payload["engine"] = usage_engine
+                    self.on_state_change(payload)
                 except Exception:
                     pass
         new_ids = current - self._seen_pending

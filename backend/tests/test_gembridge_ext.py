@@ -3779,6 +3779,78 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(u2["totalTokens"], 203000)
         self.assertEqual(u2["cacheHitPct"], 95.0)
 
+    def test_per_engine_quota_refresh_and_cross_process_disk_cache(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            mgr_mcp = MultiEngineManager(state)
+            codex_calls = 0
+            agy_calls = 0
+
+            async def fake_codex_probe(_fn):
+                nonlocal codex_calls
+                codex_calls += 1
+                return {
+                    "rateLimits": {
+                        "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": 1900000000},
+                        "secondary": {"usedPercent": 30, "windowDurationMins": 10080, "resetsAt": 1900500000},
+                    }
+                }
+
+            async def fake_agy_quota():
+                nonlocal agy_calls
+                agy_calls += 1
+                return {
+                    "ok": True,
+                    "agy5h": {"remaining": 80, "resetsAt": None},
+                    "agy7d": {"remaining": 90, "resetsAt": None},
+                    "error": "",
+                }
+
+            with (
+                patch.object(mgr_mcp, "_run_codex_probe", side_effect=fake_codex_probe),
+                patch("gemini_bridge.gembridge_ext.multi_engine.manager._fetch_agy_quota_official", side_effect=fake_agy_quota),
+            ):
+                # 1. Startup full refresh queries both engines once
+                snap1 = asyncio.run(mgr_mcp.get_dual_quota(force=True))
+                self.assertEqual((codex_calls, agy_calls), (1, 1))
+                self.assertEqual(snap1["gpt7d"]["remaining"], 70)
+                self.assertEqual(snap1["agy5h"]["remaining"], 80)
+
+                # 2. Single-engine refresh for AGY only touches AGY and preserves Codex
+                snap2 = asyncio.run(mgr_mcp.get_dual_quota(force=True, engine="agy"))
+                self.assertEqual((codex_calls, agy_calls), (1, 2))
+                self.assertEqual(snap2["gpt7d"]["remaining"], 70)
+                self.assertEqual(snap2["agy7d"]["remaining"], 90)
+
+                # 3. Post-run AGY capture updates disk cache; separate UI process reads it with 0 extra CLI calls
+                qa = asyncio.run(mgr_mcp._capture_post_run_quota("agy"))
+                self.assertEqual(qa, {"agy5h": 80, "agy7d": 90})
+                self.assertEqual((codex_calls, agy_calls), (1, 3))
+
+                mgr_ui = MultiEngineManager(state)
+                with (
+                    patch.object(mgr_ui, "_run_codex_probe", new_callable=AsyncMock) as ui_codex,
+                    patch("gemini_bridge.gembridge_ext.multi_engine.manager._fetch_agy_quota_official", new_callable=AsyncMock) as ui_agy,
+                ):
+                    snap_ui = asyncio.run(mgr_ui.get_dual_quota(force=False, engine="agy"))
+                    self.assertEqual(snap_ui["agy5h"]["remaining"], 80)
+                    self.assertEqual(snap_ui["gpt7d"]["remaining"], 70)
+                    ui_codex.assert_not_awaited()
+                    ui_agy.assert_not_awaited()
+
+                # 4. Failed single-engine refresh clears only that engine to None (UI renders "-")
+                with patch.object(mgr_mcp, "_run_codex_probe", side_effect=RuntimeError("codex down")):
+                    snap_fail = asyncio.run(mgr_mcp.get_dual_quota(force=True, engine="codex"))
+                    self.assertFalse(snap_fail["codexOk"])
+                    self.assertIsNone(snap_fail["gpt7d"])
+                    self.assertTrue(snap_fail["agyOk"])
+                    self.assertEqual(snap_fail["agy7d"]["remaining"], 90)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 
 window.GeminiBridgeHud = window.GeminiBridgeHud || {};
 window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
-  let _lastQuotaFetchAt = 0;
+  let _pluginEnabled = true;
   let _hudNewModelsCache = [];
   let _hudNewModelsSeenSent = false;
 
@@ -87,20 +87,30 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
     `;
   }
 
-  function renderDualQuota(data) {
+  function renderDualQuota(data, fetchErr = "") {
     const strip = document.getElementById("hud-quota-strip");
     if (!strip) return;
-    if (!data || data.pluginEnabled === false) {
+    if (data && data.pluginEnabled === false) {
+      _pluginEnabled = false;
+      strip.classList.add("hidden");
+      renderHudNewModelBadge([], null);
+      return;
+    }
+    if (data && data.pluginEnabled === true) {
+      _pluginEnabled = true;
+    }
+    if (!_pluginEnabled) {
       strip.classList.add("hidden");
       renderHudNewModelBadge([], null);
       return;
     }
     strip.classList.remove("hidden");
-    renderHudNewModelBadge(data.newModels || [], data.newModelsSeenAt);
+    const safeData = data || {};
+    renderHudNewModelBadge(safeData.newModels || [], safeData.newModelsSeenAt);
     const slots = [
-      { key: "agy5h", info: data.agy5h, err: data.agyError, name: "AGY (Gemini) 5小时额度" },
-      { key: "agy7d", info: data.agy7d, err: data.agyError, name: "AGY (Gemini) 周额度" },
-      { key: "gpt7d", info: data.gpt7d, err: data.codexError, name: "GPT (Codex) 周额度" },
+      { key: "agy5h", info: safeData.agy5h, err: safeData.agyError || fetchErr, name: "AGY (Gemini) 5小时额度" },
+      { key: "agy7d", info: safeData.agy7d, err: safeData.agyError || fetchErr, name: "AGY (Gemini) 周额度" },
+      { key: "gpt7d", info: safeData.gpt7d, err: safeData.codexError || fetchErr, name: "GPT (Codex) 周额度" },
     ];
     for (const s of slots) {
       const item = strip.querySelector(`[data-q-slot="${s.key}"]`);
@@ -109,32 +119,33 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
       const pctEl = item.querySelector(".hud-q-pct");
       const rem = s.info && typeof s.info.remaining === "number" ? s.info.remaining : null;
       if (svg) svg.innerHTML = renderQuotaRingSvg(rem);
-      if (pctEl) pctEl.textContent = rem !== null ? `${rem}%` : "--%";
+      if (pctEl) pctEl.textContent = rem !== null ? `${rem}%` : "-";
       const resetStr = s.info ? formatResetUtc8(s.info.resetsAt) : "";
       const resetNote = resetStr ? ` · 重置: ${resetStr}` : "";
       const tip = rem !== null
         ? `${s.name}: 剩余 ${rem}%${resetNote}（点击刷新）`
-        : `${s.name}: 暂不可用${s.err ? ` (${s.err})` : ""}（点击重试）`;
+        : `${s.name}: 查询失败${s.err ? ` (${s.err})` : ""}（点击重试）`;
       setRoundedTip(item, tip);
     }
   }
 
-  async function loadDualQuota(force = false) {
+  async function loadDualQuota(opts = false) {
     const strip = document.getElementById("hud-quota-strip");
     if (!strip) return;
-    const now = Date.now();
-    if (!force && now - _lastQuotaFetchAt < 60000) return;
-    _lastQuotaFetchAt = now;
+    const isObj = opts && typeof opts === "object";
+    const force = isObj ? Boolean(opts.force) : Boolean(opts);
+    const engine = isObj ? String(opts.engine || "").trim().toLowerCase() : "";
     if (force) strip.classList.add("is-loading");
     try {
-      const res = await dispatch("multi_engine.quota.get", { force });
+      const params = engine ? { force, engine } : { force };
+      const res = await dispatch("multi_engine.quota.get", params);
       if (res.ok && res.data) {
         renderDualQuota(res.data);
       } else {
-        renderDualQuota(null);
+        renderDualQuota(null, res?.error?.message || "查询失败");
       }
-    } catch (_) {
-      renderDualQuota(null);
+    } catch (err) {
+      renderDualQuota(null, String(err?.message || err || "查询失败"));
     } finally {
       strip.classList.remove("is-loading");
     }

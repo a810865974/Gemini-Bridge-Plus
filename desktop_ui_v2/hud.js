@@ -1060,24 +1060,35 @@
       renderTimeline();
       if (approvals) renderApprovals(approvals.items || []);
       else if (dashboard) renderApprovals(dashboard.approvals || []);
-    loadDualQuota(false).catch(() => {});
     syncDockStatus().catch(() => {});
   }
 
   let _pushTimer = null;
   let _pushNeedQuota = false;
+  const _pushQuotaEngines = new Set();
+  function flushPendingQuotaRefresh() {
+    if (!_pushNeedQuota) return;
+    _pushNeedQuota = false;
+    const engines = Array.from(_pushQuotaEngines);
+    _pushQuotaEngines.clear();
+    if (engines.length === 1) {
+      loadDualQuota({ force: false, engine: engines[0] }).catch(() => {});
+    } else {
+      loadDualQuota({ force: false }).catch(() => {});
+    }
+  }
   window.__gbOnStateChanged = (payload) => {
     if (payload && payload.reason === "quota") {
       _pushNeedQuota = true;
+      const eng = String(payload.engine || "").trim().toLowerCase();
+      if (eng === "codex" || eng === "agy") _pushQuotaEngines.add(eng);
     }
     if (_pushTimer) return;
     _pushTimer = setTimeout(() => {
       _pushTimer = null;
-      const forceQuota = _pushNeedQuota;
-      _pushNeedQuota = false;
       if (!document.hidden) {
         pollLoop();
-        if (forceQuota) loadDualQuota(true).catch(() => {});
+        flushPendingQuotaRefresh();
       }
     }, 180);
   };
@@ -1095,8 +1106,12 @@
     await loadProjects();
     await loadTree();
     await pollLoop();
+    loadDualQuota({ force: true }).catch(() => {});
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) pollLoop();
+      if (!document.hidden) {
+        pollLoop();
+        flushPendingQuotaRefresh();
+      }
     });
     setInterval(() => {
       if (!document.hidden) pollLoop();
