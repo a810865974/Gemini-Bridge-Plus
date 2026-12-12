@@ -763,7 +763,7 @@ class MultiEngineManager:
         cancel_ev = asyncio.Event()
         done_ev = asyncio.Event()
 
-        compact_prompt = is_token_saving_enabled("enginePromptHygiene", self.state)
+        compact_prompt = bool(cfg.get("promptHygiene", False))
         prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
         prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
 

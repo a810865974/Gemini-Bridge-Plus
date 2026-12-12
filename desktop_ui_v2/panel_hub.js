@@ -4,7 +4,6 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
 
   const DEFAULT_TOKEN_POLICY = {
     enabled: false,
-    enginePromptHygiene: true,
     engineL0Distill: true,
     commandAutoCompact: true,
     inspectCompactLimits: true,
@@ -19,12 +18,6 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     const exp = Boolean(state.tokenPolicyExpanded);
     const masterOn = Boolean(policy.enabled);
     const items = [
-      {
-        key: "enginePromptHygiene",
-        title: "多模型省流提示词约束",
-        tag: "省 Codex / AGY",
-        desc: "开启后限制对方单次切片 ≤120 行、调用 ≤10 次、报告压在 ~3000 字且拦截超 2 万字 Prompt；关闭则放开阅读与输出深度。",
-      },
       {
         key: "engineL0Distill",
         title: "多模型结果 L0 摘要蒸馏",

@@ -79,6 +79,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "agyDailyModel": _clean_model(_pick("agyDailyModel", DEFAULT_CONFIG["agyDailyModel"]), DEFAULT_CONFIG["agyDailyModel"]),
         "agyOrchestratorModel": _clean_model(_pick("agyOrchestratorModel", DEFAULT_CONFIG["agyOrchestratorModel"]), DEFAULT_CONFIG["agyOrchestratorModel"]),
         "agyHeavyModel": _clean_model(_pick("agyHeavyModel", DEFAULT_CONFIG["agyHeavyModel"]), DEFAULT_CONFIG["agyHeavyModel"]),
+        "promptHygiene": bool(_pick("promptHygiene", DEFAULT_CONFIG["promptHygiene"])),
         "defaultTimeoutSec": timeout_sec,
         "syncGraceSec": grace_sec,
         "quotaCacheTtlSec": quota_ttl,

@@ -135,6 +135,8 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     if (cEn) cEn.checked = cfg.codexEnabled !== false;
     const aEn = document.getElementById("me-agy-enabled");
     if (aEn) aEn.checked = (cfg.agyEnabled !== undefined ? cfg.agyEnabled : cfg.allowAgyInAuto) !== false;
+    const pHyg = document.getElementById("me-prompt-hygiene");
+    if (pHyg) pHyg.checked = Boolean(cfg.promptHygiene);
 
     const codexSel = document.getElementById("me-codex-model");
     const agySel = document.getElementById("me-agy-model");
@@ -236,6 +238,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
       agyEnabled: Boolean(document.getElementById("me-agy-enabled")?.checked),
       agyModel: document.getElementById("me-agy-model")?.value || "",
       agyEffortPolicy: document.getElementById("me-agy-effort")?.value || "auto",
+      promptHygiene: Boolean(document.getElementById("me-prompt-hygiene")?.checked),
     };
     state.meConfig = { ...(state.meConfig || {}), ...payload };
     updateMultiEngineSummaryPill();
@@ -347,6 +350,19 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
                 </select>
                 <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="agy" title="检测本机 AGY CLI 安装与登录连通状态">测试</button>
               </div>
+              <div class="tp-sub-row">
+                <div class="tp-sub-main">
+                  <div class="tp-sub-title">
+                    <span>多模型省流提示词约束</span>
+                    <span class="pill pill-muted">省 Codex / AGY</span>
+                  </div>
+                  <div class="tp-sub-desc">开启后限制对方单次切片 ≤120 行、调用 ≤10 次、报告压在 ~3000 字且拦截超 2 万字 Prompt；关闭则放开阅读与输出深度。</div>
+                </div>
+                <label class="toggle-switch toggle-switch-sm" title="开启或关闭多模型省流提示词约束">
+                  <input type="checkbox" id="me-prompt-hygiene" ${state.meConfig?.promptHygiene ? "checked" : ""} />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
               <div class="me-test-result hidden" id="me-test-result"></div>
             </div>`
             : ""
@@ -377,7 +393,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
         autoSaveMultiEngineConfig();
         return;
       }
-      if (id === "me-mode" || id === "me-codex-enabled" || id === "me-codex-effort" || id === "me-agy-enabled" || id === "me-agy-effort") {
+      if (id === "me-mode" || id === "me-codex-enabled" || id === "me-codex-effort" || id === "me-agy-enabled" || id === "me-agy-effort" || id === "me-prompt-hygiene") {
         autoSaveMultiEngineConfig();
       }
     });

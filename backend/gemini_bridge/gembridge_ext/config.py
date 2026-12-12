@@ -13,7 +13,6 @@ from ..settings import read_json, state_dir, write_json
 TOKEN_POLICY_FILENAME = "token_policy.json"
 DEFAULT_TOKEN_POLICY: dict[str, bool] = {
     "enabled": False,
-    "enginePromptHygiene": True,
     "engineL0Distill": True,
     "commandAutoCompact": True,
     "inspectCompactLimits": True,

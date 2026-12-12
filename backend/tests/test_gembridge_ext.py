@@ -3858,16 +3858,23 @@ class TestGemBridgeExt(unittest.TestCase):
             save_token_policy,
         )
         from gemini_bridge.gembridge_ext.hub_bridge import handle_native_op
+        from gemini_bridge.gembridge_ext.multi_engine.config import (
+            get_multi_engine_config,
+            save_multi_engine_config,
+        )
         from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import build_hygiene_prefix
         from gemini_bridge.gembridge_ext.power_pack import project_inspect_impl
 
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
-            # 1. Precision-first default: master enabled=False disables all 4 token-saving keys
+            # 1. Precision-first default: master enabled=False disables all 3 Gemini-side token-saving keys
             pol0 = get_token_policy(state)
             self.assertFalse(pol0["enabled"])
-            for k in ("enginePromptHygiene", "engineL0Distill", "commandAutoCompact", "inspectCompactLimits"):
+            for k in ("engineL0Distill", "commandAutoCompact", "inspectCompactLimits"):
                 self.assertFalse(is_token_saving_enabled(k, state))
+            # Multi-engine promptHygiene lives independently in multi_engine config (defaults False)
+            self.assertFalse(get_multi_engine_config(state)["promptHygiene"])
+            self.assertTrue(save_multi_engine_config(state, {"promptHygiene": True})["promptHygiene"])
 
             # 2. Native ops get/save persist master & individual flags
             saved = handle_native_op(
