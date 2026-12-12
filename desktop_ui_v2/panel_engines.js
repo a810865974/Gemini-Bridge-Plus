@@ -241,7 +241,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
     updateMultiEngineSummaryPill();
     const res = await dispatch("multi_engine.config.save", { config: payload });
     if (!res.ok) {
-      toast(res.error?.message || "自动保存双引擎配置失败", true);
+      toast(res.error?.message || "自动保存多模型协作配置失败", true);
       return;
     }
     if (res.data) state.meConfig = res.data;
@@ -282,7 +282,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
       <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
         <div class="row-main" data-me-toggle-expand="1" style="cursor:pointer;">
           <div class="row-title">
-            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" data-me-toggle-expand="1" title="${esc(exp ? "收起双引擎配置" : "展开双引擎配置")}">${chevronSvg}</button>
+            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" data-me-toggle-expand="1" title="${esc(exp ? "收起多模型协作配置" : "展开多模型协作配置")}">${chevronSvg}</button>
             <span>${esc(pl.name)}</span>
             <span class="pill ${isOn ? "ok" : ""}">${esc(isOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
             ${renderPermCapsule(pl)}
@@ -309,7 +309,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
                 </div>
               </div>
               <div class="me-mode-row">
-                <span class="me-row-label">协同模式</span>
+                <span class="me-row-label">协作模式</span>
                 <select class="input input-sm" id="me-mode">
                   <option value="auto">自动（Auto · 按启用引擎智能调度）</option>
                   <option value="off">关闭（Off · 仅对话中显式点名时调用）</option>
@@ -326,7 +326,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
                 <select class="input input-sm" id="me-codex-model" title="Codex 模型列表（读取自本机 codex）">
                   <option value="">跟随 CLI 默认</option>
                 </select>
-                <select class="input input-sm" id="me-codex-effort" title="Codex 思考强度">
+                <select class="input input-sm" id="me-codex-effort" data-gb-tip="Codex 思考强度：选择「自动分级」时默认偏省额度（只读分析降为 low、写入任务为 medium）；需要最高深度请直接选 high / xhigh">
                   <option value="auto">自动分级</option>
                 </select>
                 <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="codex" title="检测本机 Codex CLI 安装与登录连通状态">测试</button>
@@ -342,7 +342,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg,
                 <select class="input input-sm" id="me-agy-model" title="AGY 模型列表（读取自本机 agy models）">
                   <option value="">跟随 CLI 默认</option>
                 </select>
-                <select class="input input-sm" id="me-agy-effort" title="AGY 思考强度">
+                <select class="input input-sm" id="me-agy-effort" data-gb-tip="AGY 思考强度：选择「自动」时默认使用中等深度（medium）；需要最高深度请直接选 high / xhigh">
                   <option value="auto">自动</option>
                 </select>
                 <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="agy" title="检测本机 AGY CLI 安装与登录连通状态">测试</button>

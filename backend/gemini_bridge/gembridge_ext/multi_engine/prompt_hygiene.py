@@ -477,6 +477,7 @@ def build_hygiene_prefix(
     engine: str = "",
     is_followup: bool = False,
     project_root: Path | None = None,
+    compact_prompt: bool = True,
 ) -> str:
     if is_followup:
         lines: list[str] = []
@@ -512,25 +513,36 @@ def build_hygiene_prefix(
         lines.append("- `rg` (ripgrep) is NOT installed. Do NOT run `rg`; use `git grep`, Python, or PowerShell `Select-String` instead.")
     has_scope = bool(anchors or target_files)
     if readonly:
-        lines.append(
-            "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files and do NOT run disk-writing build, typecheck, or test commands (avoids EPERM). Output high-density structured findings directly: group by severity (`P0` / `P1`), format each item as `file:line — root cause — concrete fix`, omit filler intros/outros and large verbatim code dumps, and keep the final report concise (~2500-3200 chars)."
-        )
-        if str(engine or "").strip().lower() == "agy":
+        if compact_prompt:
             lines.append(
-                "- AGY Headless Read-Only Rule: External MCP tools and Bash/PowerShell shell commands are auto-denied in headless read-only mode. Do NOT invoke any MCP tool or shell command; use ONLY AGY native read-only tools (`grep_search`, `find_by_name`, `list_dir`, `read_file`/`view_file`). Batch parallel targeted slices (<= 200 lines for pinpoint slices or 400-800 lines for contiguous sections) instead of dumping 1000+ line files whole."
-            )
-        elif str(engine or "").strip().lower() == "codex":
-            lines.append(
-                "- Codex Read-Only Batching Rule: Avoid issuing dozens of tiny sequential shell calls. Start with `git diff` / `git grep` to locate symbols, then batch 2-4 targeted file slices (<= 120 lines per slice) into a single shell/Python command per turn to keep tool-call count low and cache reuse high."
-            )
-        if has_scope:
-            lines.append(
-                "- Scoped read budget: Focus directly on the provided anchors/files; read only matched slices (<= 200 lines each) and keep total read-only tool calls within 8-10."
+                "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files and do NOT run disk-writing build, typecheck, or test commands (avoids EPERM). Output high-density structured findings directly: group by severity (`P0` / `P1`), format each item as `file:line — root cause — concrete fix`, omit filler intros/outros and large verbatim code dumps, and keep the final report concise (~2500-3200 chars)."
             )
         else:
             lines.append(
-                "- Full-repo hygiene: Search symbols first and read only matched slices; do NOT sequentially dump entire 1000+ line files."
+                "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files and do NOT run disk-writing build, typecheck, or test commands (avoids EPERM). Output thorough, well-grounded structured findings with exact `file:line` references, root causes, and concrete fixes."
             )
+        if str(engine or "").strip().lower() == "agy":
+            if compact_prompt:
+                lines.append(
+                    "- AGY Headless Read-Only Rule: External MCP tools and Bash/PowerShell shell commands are auto-denied in headless read-only mode. Do NOT invoke any MCP tool or shell command; use ONLY AGY native read-only tools (`grep_search`, `find_by_name`, `list_dir`, `read_file`/`view_file`). Batch parallel targeted slices (<= 200 lines for pinpoint slices or 400-800 lines for contiguous sections) instead of dumping 1000+ line files whole."
+                )
+            else:
+                lines.append(
+                    "- AGY Headless Read-Only Rule: External MCP tools and Bash/PowerShell shell commands are auto-denied in headless read-only mode. Do NOT invoke any MCP tool or shell command; use ONLY AGY native read-only tools (`grep_search`, `find_by_name`, `list_dir`, `read_file`/`view_file`)."
+                )
+        elif str(engine or "").strip().lower() == "codex" and compact_prompt:
+            lines.append(
+                "- Codex Read-Only Batching Rule: Avoid issuing dozens of tiny sequential shell calls. Start with `git diff` / `git grep` to locate symbols, then batch 2-4 targeted file slices (<= 120 lines per slice) into a single shell/Python command per turn to keep tool-call count low and cache reuse high."
+            )
+        if compact_prompt:
+            if has_scope:
+                lines.append(
+                    "- Scoped read budget: Focus directly on the provided anchors/files; read only matched slices (<= 200 lines each) and keep total read-only tool calls within 8-10."
+                )
+            else:
+                lines.append(
+                    "- Full-repo hygiene: Search symbols first and read only matched slices; do NOT sequentially dump entire 1000+ line files."
+                )
     else:
         lines.append(
             "- Mode: Workspace edit. Read enough context before editing, keep changes minimal and strictly within scope, and report changed files plus any unverified gaps."

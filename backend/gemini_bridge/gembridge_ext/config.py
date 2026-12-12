@@ -8,7 +8,48 @@ import stat
 import subprocess
 import sys
 
-from ..settings import state_dir
+from ..settings import read_json, state_dir, write_json
+
+TOKEN_POLICY_FILENAME = "token_policy.json"
+DEFAULT_TOKEN_POLICY: dict[str, bool] = {
+    "enabled": False,
+    "enginePromptHygiene": True,
+    "engineL0Distill": True,
+    "commandAutoCompact": True,
+    "inspectCompactLimits": True,
+}
+
+
+def get_token_policy(directory: Path | None = None) -> dict[str, bool]:
+    """Load persisted token-saving / compression policy (defaults to precision-first: enabled=False)."""
+    base = (directory if directory is not None else state_dir()).resolve()
+    raw = read_json(base / TOKEN_POLICY_FILENAME, {})
+    out = dict(DEFAULT_TOKEN_POLICY)
+    if isinstance(raw, dict):
+        for k in DEFAULT_TOKEN_POLICY:
+            if k in raw:
+                out[k] = bool(raw[k])
+    return out
+
+
+def save_token_policy(directory: Path | None, patch: dict[str, object]) -> dict[str, bool]:
+    """Persist partial or full updates to the token-saving policy."""
+    base = (directory if directory is not None else state_dir()).resolve()
+    cur = get_token_policy(base)
+    if isinstance(patch, dict):
+        for k in DEFAULT_TOKEN_POLICY:
+            if k in patch:
+                cur[k] = bool(patch[k])
+    p = base / TOKEN_POLICY_FILENAME
+    p.parent.mkdir(parents=True, exist_ok=True)
+    write_json(p, cur)
+    return cur
+
+
+def is_token_saving_enabled(feature: str, directory: Path | None = None) -> bool:
+    """Return True only when master token-saving mode AND the named sub-feature are both enabled."""
+    pol = get_token_policy(directory)
+    return bool(pol.get("enabled", False) and pol.get(feature, False))
 
 _SECRET_PATTERNS = (
     re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),

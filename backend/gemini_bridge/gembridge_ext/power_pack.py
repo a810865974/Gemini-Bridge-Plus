@@ -96,11 +96,19 @@ def _iter_project_files(base: Path, *, max_files: int = 4000):
             yield p
 
 
-def _grep_with_rg(base: Path, query: str, *, regex: bool, max_matches: int) -> list[dict[str, Any]] | None:
+def _grep_with_rg(
+    base: Path,
+    query: str,
+    *,
+    regex: bool,
+    max_matches: int,
+    file_hit_limit: int = 8,
+    line_len: int = 240,
+) -> tuple[list[dict[str, Any]], bool] | None:
     rg = shutil.which("rg")
     if not rg:
         return None
-    cmd = [rg, "--json", "--max-count", "8", "--max-filesize", "2M", "-n"]
+    cmd = [rg, "--json", "--max-count", str(max(1, int(file_hit_limit))), "--max-filesize", "2M", "-n"]
     if not regex:
         cmd.append("-F")
     cmd.extend(["-i", "--", query, str(base)])
@@ -110,7 +118,7 @@ def _grep_with_rg(base: Path, query: str, *, regex: bool, max_matches: int) -> l
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               encoding="utf-8", errors="replace", **extra) as proc, \
                 ThreadPoolExecutor(max_workers=1) as reader:
-            result = reader.submit(_rg_matches, proc.stdout, base, max_matches)
+            result = reader.submit(_rg_matches, proc.stdout, base, max_matches, line_len)
             try:
                 return result.result(timeout=10)
             finally:
@@ -120,17 +128,19 @@ def _grep_with_rg(base: Path, query: str, *, regex: bool, max_matches: int) -> l
         return None
 
 
-def _rg_matches(stream, base, max_matches):
+def _rg_matches(stream, base, max_matches, line_len: int = 240):
     matches: list[dict[str, Any]] = []
+    truncated = False
     for line in stream:
-        if len(matches) >= max_matches:
-            break
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
         if ev.get("type") != "match":
             continue
+        if len(matches) >= max_matches:
+            truncated = True
+            break
         data = ev.get("data") or {}
         fpath = (data.get("path") or {}).get("text") or ""
         try:
@@ -140,18 +150,29 @@ def _rg_matches(stream, base, max_matches):
         matches.append({
             "path": rel,
             "line": int(data.get("line_number") or 0),
-            "text": ((data.get("lines") or {}).get("text") or "").rstrip("\r\n")[:240],
+            "text": ((data.get("lines") or {}).get("text") or "").rstrip("\r\n")[:line_len],
         })
-    return matches
+    return matches, truncated
 
 
-def _grep_python(base: Path, query: str, *, regex: bool, max_matches: int) -> list[dict[str, Any]]:
+def _grep_python(
+    base: Path,
+    query: str,
+    *,
+    regex: bool,
+    max_matches: int,
+    max_files: int = 4000,
+    file_hit_limit: int = 8,
+    line_len: int = 240,
+) -> tuple[list[dict[str, Any]], bool]:
     pattern = re.compile(query, re.IGNORECASE) if regex else None
     q_low = query.casefold()
     base_resolved = base.resolve()
     matches: list[dict[str, Any]] = []
-    for p in _iter_project_files(base):
+    truncated = False
+    for p in _iter_project_files(base, max_files=max_files):
         if len(matches) >= max_matches:
+            truncated = True
             break
         if p.suffix.casefold() in BINARY_EXTS:
             continue
@@ -172,14 +193,17 @@ def _grep_python(base: Path, query: str, *, regex: bool, max_matches: int) -> li
         for idx, line in enumerate(text.splitlines(), 1):
             hit = bool(pattern.search(line)) if pattern else (q_low in line.casefold())
             if hit:
-                matches.append({"path": rel, "line": idx, "text": line[:240]})
-                file_hits += 1
-                if len(matches) >= max_matches or file_hits >= 8:
+                if len(matches) >= max_matches:
+                    truncated = True
                     break
-    return matches
+                matches.append({"path": rel, "line": idx, "text": line[:line_len]})
+                file_hits += 1
+                if file_hits >= file_hit_limit:
+                    break
+    return matches, truncated
 
 
-def _numbered_slice(path, start, count):
+def _numbered_slice(path, start, count, max_chars: int = 18000):
     # TextIO translates CRLF/CR. Preserve splitlines() semantics for Unicode separators.
     total = used = 0
     chunks = []
@@ -187,8 +211,8 @@ def _numbered_slice(path, start, count):
         for physical in stream:
             for line in physical.splitlines():
                 total += 1
-                if start <= total < start + count and used < 18000:
-                    chunk = (("\n" if chunks else "") + f"{total}: {line}")[:18000 - used]
+                if start <= total < start + count and used < max_chars:
+                    chunk = (("\n" if chunks else "") + f"{total}: {line}")[:max_chars - used]
                     chunks.append(chunk)
                     used += len(chunk)
     return total, "".join(chunks)
@@ -204,12 +228,28 @@ def project_inspect_impl(
     read_items: list[dict[str, Any]] | None = None,
     path_guard: Any = None,
     blocked_roots: tuple[Path, ...] = (),
+    compact_limits: bool | None = None,
 ) -> dict[str, Any]:
+    if compact_limits is None:
+        from .config import is_token_saving_enabled
+
+        compact_limits = is_token_saving_enabled("inspectCompactLimits")
+    max_files = 4000 if compact_limits else 12000
+    dir_limit = 120 if compact_limits else 300
+    search_limit = 60 if compact_limits else 200
+    grep_limit = 30 if compact_limits else 120
+    file_hit_limit = 8 if compact_limits else 30
+    line_len = 240 if compact_limits else 500
+    default_lines = 120 if compact_limits else 250
+    max_lines_cap = 300 if compact_limits else 800
+    max_read_chars = 18_000 if compact_limits else 60_000
+
     base = Path(root).resolve()
     result: dict[str, Any] = {"ok": True, "root": str(base)}
 
     if list_dirs:
         dirs_out: dict[str, Any] = {}
+        truncated_dirs: list[str] = []
         for raw in list_dirs[:8]:
             rel_key = str(raw or ".").strip() or "."
             try:
@@ -221,21 +261,25 @@ def project_inspect_impl(
                 for ent in sorted(os.scandir(d), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower())):
                     if ent.name in IGNORED_DIRS:
                         continue
+                    if len(entries) >= dir_limit:
+                        truncated_dirs.append(rel_key)
+                        break
                     is_d = ent.is_dir(follow_symlinks=False)
                     entries.append(ent.name + ("/" if is_d else ""))
-                    if len(entries) >= 120:
-                        break
                 dirs_out[rel_key] = entries
             except Exception as exc:
                 dirs_out[rel_key] = {"error": str(exc)}
         result["dirs"] = dirs_out
+        if truncated_dirs:
+            result["truncated_dirs"] = truncated_dirs
 
     if search_query and str(search_query).strip():
         q = str(search_query).strip()
         q_low = q.casefold()
         use_glob = any(ch in q for ch in "*?[")
         hits: list[str] = []
-        for p in _iter_project_files(base):
+        search_truncated = False
+        for p in _iter_project_files(base, max_files=max_files):
             rel = str(p.relative_to(base)).replace("\\", "/")
             matched = (
                 fnmatch.fnmatch(rel.casefold(), q_low) or fnmatch.fnmatch(p.name.casefold(), q_low)
@@ -243,27 +287,54 @@ def project_inspect_impl(
                 else (q_low in rel.casefold())
             )
             if matched:
-                hits.append(rel)
-                if len(hits) >= 60:
+                if len(hits) >= search_limit:
+                    search_truncated = True
                     break
+                hits.append(rel)
         result["search_hits"] = hits
+        if search_truncated:
+            result["search_truncated"] = True
 
     if grep_queries:
         grep_out: dict[str, list[dict[str, Any]]] = {}
+        grep_truncated: list[str] = []
         for raw_q in grep_queries[:6]:
             q = str(raw_q or "").strip()
             if not q:
                 continue
-            rg_res = _grep_with_rg(base, q, regex=grep_regex, max_matches=30)
-            grep_out[q] = rg_res if rg_res is not None else _grep_python(base, q, regex=grep_regex, max_matches=30)
+            rg_res = _grep_with_rg(
+                base,
+                q,
+                regex=grep_regex,
+                max_matches=grep_limit,
+                file_hit_limit=file_hit_limit,
+                line_len=line_len,
+            )
+            if rg_res is not None:
+                matches, trunc = rg_res
+            else:
+                matches, trunc = _grep_python(
+                    base,
+                    q,
+                    regex=grep_regex,
+                    max_matches=grep_limit,
+                    max_files=max_files,
+                    file_hit_limit=file_hit_limit,
+                    line_len=line_len,
+                )
+            grep_out[q] = matches
+            if trunc:
+                grep_truncated.append(q)
         result["grep"] = grep_out
+        if grep_truncated:
+            result["grep_truncated"] = grep_truncated
 
     if read_items:
         reads_out: list[dict[str, Any]] = []
         for item in read_items[:8]:
             rel = str(item.get("path") or "").strip()
             start_line = max(1, int(item.get("start_line") or 1))
-            max_lines = max(1, min(300, int(item.get("max_lines") or 120)))
+            max_lines = max(1, min(max_lines_cap, int(item.get("max_lines") or default_lines)))
             try:
                 p = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
                 if not p.is_file():
@@ -272,15 +343,18 @@ def project_inspect_impl(
                 if p.suffix.casefold() in BINARY_EXTS:
                     reads_out.append({"path": rel, "error": "binary_file"})
                     continue
-                total, numbered = _numbered_slice(p, start_line, max_lines)
+                total, numbered = _numbered_slice(p, start_line, max_lines, max_chars=max_read_chars)
                 end_idx = min(total, start_line - 1 + max_lines)
-                reads_out.append({
+                entry: dict[str, Any] = {
                     "path": str(p.relative_to(base)).replace("\\", "/"),
                     "total_lines": total,
                     "start_line": start_line,
                     "end_line": end_idx,
-                    "content": numbered[:18_000],
-                })
+                    "content": numbered[:max_read_chars],
+                }
+                if len(numbered) >= max_read_chars or end_idx < total:
+                    entry["truncated"] = True
+                reads_out.append(entry)
             except Exception as exc:
                 reads_out.append({"path": rel, "error": str(exc)})
         result["reads"] = reads_out

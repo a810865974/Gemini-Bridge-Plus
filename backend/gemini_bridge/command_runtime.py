@@ -85,8 +85,12 @@ class Job:
             auto_compact = False
             if not compact:
                 from .gembridge_ext.compact import should_auto_compact
+                from .gembridge_ext.config import is_token_saving_enabled
 
-                auto_compact = should_auto_compact(self.command, total_bytes)
+                auto_compact = (
+                    is_token_saving_enabled("commandAutoCompact")
+                    and should_auto_compact(self.command, total_bytes)
+                )
             if compact or auto_compact:
                 from .gembridge_ext.compact import compact_command_output
 

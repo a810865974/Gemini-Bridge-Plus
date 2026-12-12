@@ -69,7 +69,7 @@ export function createProjectsPanel({ state, api, dispatch, t, toast, esc, refre
     const pluginRows = plugins
       .map((pl) => {
         const val = (policy.plugins && policy.plugins[pl.permissionKey]) || "ask";
-        return `<div class="perm-row"><div class="perm-row-label"><div class="perm-row-title" title="${esc(pl.name)}">${esc(pl.name)}</div><div class="small muted">${esc(pl.permissionKey)}</div></div>${selectHtml("plugin", pl.permissionKey, val)}</div>`;
+        return `<div class="perm-row"><div class="perm-row-label"><div class="perm-row-title" title="${esc(pl.name)}">${esc(pl.name)}</div></div>${selectHtml("plugin", pl.permissionKey, val)}</div>`;
       })
       .join("");
 

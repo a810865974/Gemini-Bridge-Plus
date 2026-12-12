@@ -15,6 +15,7 @@ from ..settings import read_json, state_dir
 from . import hub_diagnostics, hub_hud_ops
 from .ai_reviewer import get_public_review_config, save_review_config, test_review_connection
 from .checkpoints import CheckpointStore
+from .config import get_token_policy, save_token_policy
 from .hud_org import apply_hud_org, load_hud_org, mark_hud_deleted, rename_hud_item, set_hud_archived
 from .hud_support import assemble_context_markdown, estimate_tokens, list_project_tree
 from .hub_diagnostics import _SECRET_PATH_RE, _redact_endpoint, probe_endpoint
@@ -74,12 +75,12 @@ POWER_PACK_ACTIONS = {"project_inspect", "project_pipeline", "parse_doc", "web_a
 MULTI_ENGINE_ACTIONS = {"agent_consult", "agent_delegate", "agent_job_status", "agent_job_cancel"}
 
 BUILTIN_PLUGIN_TOOL_MAP: dict[str, tuple[str, set[str]]] = {
-    HUB_PLUGIN_ID: ("本地 MCP 聚合 (MCP Hub)", set(HUB_ACTIONS)),
+    HUB_PLUGIN_ID: ("本地 MCP 聚合", set(HUB_ACTIONS)),
     "builtin_project_inspect": ("复合项目探针 (project_inspect)", {"project_inspect"}),
     "builtin_project_pipeline": ("原子编辑流水线 (project_pipeline)", {"project_pipeline"}),
     "builtin_parse_doc": ("本地办公文档直读 (parse_doc)", {"parse_doc"}),
     "builtin_web_audit": ("本地前端自检 (web_audit)", {"web_audit"}),
-    "builtin_multi_engine": ("双引擎协同 (Codex + AGY)", set(MULTI_ENGINE_ACTIONS)),
+    "builtin_multi_engine": ("多模型协作 (Codex / AGY)", set(MULTI_ENGINE_ACTIONS)),
 }
 
 
@@ -585,7 +586,7 @@ def register_extensions(ctx, state: Path) -> None:
     ctx.metadata.extend([
         {
             "id": HUB_PLUGIN_ID,
-            "name": "本地 MCP 聚合 (MCP Hub)",
+            "name": "本地 MCP 聚合",
             "description": "扫描并聚合本机 stdio MCP 服务（Playwright、Chrome DevTools、Context7 等）到当前连接",
             "permissionKey": HUB_PLUGIN_KEY,
             "risk": "normal",
@@ -628,8 +629,8 @@ def register_extensions(ctx, state: Path) -> None:
         },
         {
             "id": "builtin_multi_engine",
-            "name": "双引擎协同 (Codex + AGY)",
-            "description": "通过本机官方 Codex / AGY CLI 实现只读协同、代码委派、写盘互斥、改前快照联动与 L0 摘要回传（自动 / 关闭两档）。",
+            "name": "多模型协作 (Codex / AGY)",
+            "description": "通过本机官方 Codex / AGY CLI 实现只读协同、代码委派、写盘互斥、改前快照联动与摘要回传（自动 / 关闭两档）。",
             "permissionKey": "write / command",
             "permissionLabel": "复用基础「读取 / 写入 / 命令」权限",
             "builtinCore": True,
@@ -682,6 +683,8 @@ NATIVE_OPS = {
     "hud.open_project_folder",
     "plugins.toggles.get",
     "plugins.toggle",
+    "token_policy.get",
+    "token_policy.save",
     "multi_engine.config.get",
     "multi_engine.config.save",
     "multi_engine.quota.get",
@@ -716,6 +719,7 @@ def _status_with_presets(hub: McpHub, directory: Path | None = None) -> dict[str
     snap = hub.get_ui_summary()
     snap["presets"] = hub.list_presets()
     snap["disabled_builtin_plugins"] = sorted(get_disabled_builtin_plugins(directory))
+    snap["token_policy"] = get_token_policy(directory)
     return snap
 
 
@@ -759,6 +763,11 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
             "pluginId": pid,
             "enabled": enabled,
         }
+    if op == "token_policy.get":
+        return get_token_policy(directory)
+    if op == "token_policy.save":
+        cfg = request.get("config") if isinstance(request.get("config"), dict) else request
+        return save_token_policy(directory, cfg)
     if op == "review.config.get":
         return get_public_review_config(directory)
     if op == "review.config.save":

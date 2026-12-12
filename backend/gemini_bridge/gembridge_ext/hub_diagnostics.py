@@ -275,7 +275,7 @@ def run_doctor(
     cached_tools = int(snap.get("total_bridged_tools", 0))
     checks.append({
         "id": "mcp_hub",
-        "label": "本地 MCP Hub",
+        "label": "本地 MCP 聚合",
         "status": "ok",
         "detail": f"已配置 {total_servers} 个服务，启用 {enabled_servers} 个，已缓存 {cached_tools} 个工具",
     })

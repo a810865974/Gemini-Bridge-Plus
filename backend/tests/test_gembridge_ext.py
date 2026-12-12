@@ -3851,6 +3851,74 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.assertTrue(snap_fail["agyOk"])
                     self.assertEqual(snap_fail["agy7d"]["remaining"], 90)
 
+    def test_token_policy_switches_and_precision_defaults(self) -> None:
+        from gemini_bridge.gembridge_ext.config import (
+            get_token_policy,
+            is_token_saving_enabled,
+            save_token_policy,
+        )
+        from gemini_bridge.gembridge_ext.hub_bridge import handle_native_op
+        from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import build_hygiene_prefix
+        from gemini_bridge.gembridge_ext.power_pack import project_inspect_impl
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            # 1. Precision-first default: master enabled=False disables all 4 token-saving keys
+            pol0 = get_token_policy(state)
+            self.assertFalse(pol0["enabled"])
+            for k in ("enginePromptHygiene", "engineL0Distill", "commandAutoCompact", "inspectCompactLimits"):
+                self.assertFalse(is_token_saving_enabled(k, state))
+
+            # 2. Native ops get/save persist master & individual flags
+            saved = handle_native_op(
+                "token_policy.save",
+                {"config": {"enabled": True, "commandAutoCompact": False, "engineL0Distill": True}},
+                state,
+            )
+            self.assertTrue(saved["enabled"])
+            self.assertFalse(saved["commandAutoCompact"])
+            self.assertTrue(saved["engineL0Distill"])
+            self.assertTrue(is_token_saving_enabled("engineL0Distill", state))
+            self.assertFalse(is_token_saving_enabled("commandAutoCompact", state))
+            self.assertTrue(handle_native_op("token_policy.get", {}, state)["enabled"])
+
+            # 3. build_hygiene_prefix lifts brevity/slice/call-count caps when compact_prompt=False
+            compact_p = build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="codex", compact_prompt=True)
+            full_p = build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="codex", compact_prompt=False)
+            self.assertIn("<= 120 lines", compact_p)
+            self.assertNotIn("<= 120 lines", full_p)
+            self.assertNotIn("~2500-3200 chars", full_p)
+
+            # 4. project_inspect_impl expands limits when compact_limits=False and reports truncated flags
+            proj = state / "proj"
+            proj.mkdir()
+            (proj / "big.txt").write_text("\n".join(f"row {i}" for i in range(1, 201)) + "\n", encoding="utf-8")
+            for idx in range(20):
+                (proj / f"f{idx:02d}.txt").write_text(
+                    "\n".join(f"hit line {idx}-{j}" for j in range(1, 9)) + "\n",
+                    encoding="utf-8",
+                )
+            res_compact = project_inspect_impl(
+                proj,
+                grep_queries=["hit line"],
+                read_items=[{"path": "big.txt", "start_line": 1}],
+                compact_limits=True,
+            )
+            res_full = project_inspect_impl(
+                proj,
+                grep_queries=["hit line"],
+                read_items=[{"path": "big.txt", "start_line": 1}],
+                compact_limits=False,
+            )
+            self.assertEqual(len(res_compact["grep"]["hit line"]), 30)
+            self.assertIn("hit line", res_compact["grep_truncated"])
+            self.assertTrue(res_compact["reads"][0].get("truncated"))
+            self.assertEqual(res_compact["reads"][0]["end_line"], 120)
+            self.assertEqual(len(res_full["grep"]["hit line"]), 120)
+            self.assertIn("hit line", res_full["grep_truncated"])
+            self.assertFalse(res_full["reads"][0].get("truncated"))
+            self.assertEqual(res_full["reads"][0]["end_line"], 200)
+
 
 if __name__ == "__main__":
     unittest.main()

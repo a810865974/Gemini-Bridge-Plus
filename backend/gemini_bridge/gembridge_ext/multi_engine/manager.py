@@ -1,5 +1,6 @@
 from __future__ import annotations
 import hashlib
+from ..config import is_token_saving_enabled
 from ..raw_log import RawLog, current_log, read_tail
 from .common import *  # noqa
 from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
@@ -645,7 +646,7 @@ class MultiEngineManager:
     ) -> tuple[str, str, str, dict[str, Any]]:
         cfg = get_multi_engine_config(self.state)
         if cfg["mode"] == "off" and not explicit_override:
-            raise RuntimeError("双引擎协同当前处于「关闭」档位。如需本次强制调用，请在调用时标明用户显式要求（explicit_override=True）或在控制台切换为「自动」。")
+            raise RuntimeError("多模型协作当前处于「关闭」档位。如需本次强制调用，请在调用时标明用户显式要求（explicit_override=True）或在控制台切换为「自动」。")
 
         codex_on = bool(cfg.get("codexEnabled", True))
         agy_on = bool(cfg.get("agyEnabled", cfg.get("allowAgyInAuto", True)))
@@ -762,6 +763,10 @@ class MultiEngineManager:
         cancel_ev = asyncio.Event()
         done_ev = asyncio.Event()
 
+        compact_prompt = is_token_saving_enabled("enginePromptHygiene", self.state)
+        prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
+        prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
+
         def _build_prompt() -> str:
             full_prompt = build_hygiene_prefix(
                 readonly=readonly,
@@ -772,17 +777,18 @@ class MultiEngineManager:
                 engine=eng,
                 is_followup=bool(effective_conv_id),
                 project_root=project_root,
+                compact_prompt=compact_prompt,
             ) + str(prompt or "").strip()
-            if readonly and anchors and len(full_prompt) < PROMPT_MAX_CHARS:
-                full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root)
+            if readonly and anchors and len(full_prompt) < prompt_max_chars:
+                full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root, max_chars=prompt_max_chars)
             return full_prompt
 
         full_prompt = await asyncio.to_thread(_build_prompt)
-        if len(full_prompt) > PROMPT_MAX_CHARS:
+        if len(full_prompt) > prompt_max_chars:
             raise ValueError(
-                f"Prompt 长度（{len(full_prompt)} 字符）超过上限 {PROMPT_MAX_CHARS} 字符，已本地拦截；请精简描述并改传 anchors 文件行号。"
+                f"Prompt 长度（{len(full_prompt)} 字符）超过上限 {prompt_max_chars} 字符，已本地拦截；请精简描述并改传 anchors 文件行号。"
             )
-        if len(full_prompt) > PROMPT_WARN_CHARS:
+        if len(full_prompt) > prompt_warn_chars:
             prompt_notes.append(f"本次 Prompt 较长（{len(full_prompt)} 字符），建议下次改传 anchors 以减少输入 Token。")
 
         job: dict[str, Any] = {
@@ -954,7 +960,8 @@ class MultiEngineManager:
                     if cancel_ev.is_set():
                         final_status = "interrupted"
                     job["verifyExitCode"] = v_rc
-                    compacted = compact_command_output(v_out, "", exit_code=v_rc, max_chars=1200)
+                    distill_on = is_token_saving_enabled("engineL0Distill", self.state)
+                    compacted = compact_command_output(v_out, "", exit_code=v_rc, max_chars=1200 if distill_on else 8000)
                     verify_summary = str(compacted.get("summary") or "") if isinstance(compacted, dict) else str(compacted or "")
 
                 if res.get("rawLog"):
@@ -1216,8 +1223,12 @@ class MultiEngineManager:
             if note:
                 sections.append(f"[note] {note}")
         was_distilled = False
+        distill_on = is_token_saving_enabled("engineL0Distill", self.state)
         if assistant_text:
-            if job.get("readonly"):
+            if not distill_on:
+                sections.append(assistant_text[:48_000])
+                was_distilled = len(assistant_text) > 48_000
+            elif job.get("readonly"):
                 distilled, was_distilled = _distill_readonly_text(assistant_text, max_chars=MAX_READONLY_SUMMARY_CHARS)
                 sections.append(distilled)
             else:
@@ -1225,13 +1236,16 @@ class MultiEngineManager:
                 sections.append(assistant_text[:write_cap])
         changed = diff_info.get("changedFiles") or []
         insert_at = len("\n\n".join(sections))
+        diff_cap = 900 if distill_on else 12_000
+        verify_cap = 600 if distill_on else 8_000
+        total_cap = MAX_L0_CHARS if distill_on else 64_000
         if diff_info.get("diffSummary"):
-            sections.append("Diff:\n" + diff_info["diffSummary"][:900])
+            sections.append("Diff:\n" + diff_info["diffSummary"][:diff_cap])
         if verify_summary:
-            sections.append(f"Verify (exit={job.get('verifyExitCode')}):\n{verify_summary[:600]}")
+            sections.append(f"Verify (exit={job.get('verifyExitCode')}):\n{verify_summary[:verify_cap]}")
         joined = "\n\n".join(sections)
-        if len(joined) > MAX_L0_CHARS:
-            joined = joined[: MAX_L0_CHARS - 24] + "\n... [L0 digest capped]"
+        if len(joined) > total_cap:
+            joined = joined[: total_cap - 24] + "\n... [L0 digest capped]"
         if changed:
             joined = "\n\n".join(filter(None, (joined[:insert_at], "Changed files: " + ", ".join(changed[:20]),
                                                joined[insert_at:].removeprefix("\n\n"))))

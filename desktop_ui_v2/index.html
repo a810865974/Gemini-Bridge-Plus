@@ -262,7 +262,6 @@
             <p class="muted" data-i18n="plugins.sub">统一管理 Gemini-Bridge 内置插件与 GemBridge 本地 stdio MCP 聚合服务</p>
           </div>
           <div class="head-actions">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-hub-discover" data-i18n="plugins.discover">扫描本机 MCP</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-hub-refresh" data-i18n="plugins.refresh">刷新状态</button>
           </div>
         </header>
@@ -281,10 +280,12 @@
         <div class="card">
           <div class="card-head">
             <div>
-              <h2 data-i18n="plugins.hubCardTitle">本地 MCP 聚合（MCP Hub）</h2>
+              <h2 data-i18n="plugins.hubCardTitle">本地 MCP 聚合</h2>
               <p class="muted small" style="margin:2px 0 0;" data-i18n="plugins.hubCardSub">聚合本机 stdio MCP 服务到当前连接，总开关可一键启停全部外部服务</p>
             </div>
             <div class="row-actions">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-hub-presets-toggle" data-i18n="plugins.presetsBtn">常用预设</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-hub-discover" data-i18n="plugins.discover">扫描本机 MCP</button>
               <span class="pill" id="hub-summary-pill">0 启用 · 0 工具</span>
               <label class="toggle-switch" title="启用或暂停本地 MCP 聚合">
                 <input type="checkbox" id="hub-master-switch" checked />
@@ -293,8 +294,28 @@
             </div>
           </div>
           <div id="hub-paused-banner" class="hub-paused-banner hidden" data-i18n="plugins.hubPausedMsg">
-            MCP Hub 总开关已关闭：已聚合的外部服务均处于暂停状态，开启后立即恢复。
+            本地 MCP 聚合总开关已关闭：已聚合的外部服务均处于暂停状态，开启后立即恢复。
           </div>
+
+          <div class="hub-subpanel hidden" id="hub-presets-panel">
+            <div class="hub-subpanel-head">
+              <div>
+                <strong data-i18n="plugins.presetsTitle">常用 MCP 预设</strong>
+                <span class="muted small" style="margin-left:8px;" data-i18n="plugins.presetsSub">拨动开关即可自动添加并启用，关闭将暂停服务并保留配置</span>
+              </div>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-close-presets" data-i18n="common.collapse">收起</button>
+            </div>
+            <div id="hub-presets-list" class="stack"></div>
+          </div>
+
+          <div class="hub-subpanel hidden" id="hub-discover-card">
+            <div class="hub-subpanel-head">
+              <strong data-i18n="plugins.discoverTitle">本机发现的 MCP 配置</strong>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-close-discover" data-i18n="common.collapse">收起</button>
+            </div>
+            <div id="hub-discover-list" class="stack"></div>
+          </div>
+
           <div id="hub-servers-wrap" class="hub-body">
             <div id="hub-servers-list" class="stack"></div>
           </div>
@@ -319,22 +340,6 @@
               <button type="button" class="btn btn-primary btn-sm" id="btn-hub-add-submit" data-i18n="plugins.addSubmit">添加服务</button>
             </div>
           </details>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2 data-i18n="plugins.presetsTitle">一键添加常用 MCP 预设</h2>
-            <span class="muted small" data-i18n="plugins.presetsSub">拨动开关即可自动添加并启用，关闭将暂停服务并保留配置</span>
-          </div>
-          <div id="hub-presets-list" class="stack"></div>
-        </div>
-
-        <div class="card hidden" id="hub-discover-card">
-          <div class="card-head">
-            <h2 data-i18n="plugins.discoverTitle">本机发现的 MCP 配置</h2>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-close-discover" data-i18n="common.collapse">收起</button>
-          </div>
-          <div id="hub-discover-list" class="stack"></div>
         </div>
       </section>
 

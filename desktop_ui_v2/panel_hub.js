@@ -1,5 +1,114 @@
 export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, renderMultiEngineCard, populateMultiEngineModelSelects }) {
   let _lastBuiltinSig = "";
+  let _armTimer = null;
+
+  const DEFAULT_TOKEN_POLICY = {
+    enabled: false,
+    enginePromptHygiene: true,
+    engineL0Distill: true,
+    commandAutoCompact: true,
+    inspectCompactLimits: true,
+  };
+
+  function getTokenPolicy() {
+    const raw = (state.hub && state.hub.token_policy) || {};
+    return { ...DEFAULT_TOKEN_POLICY, ...raw };
+  }
+
+  function renderTokenPolicyCard(policy, pipelinePlugin, isPipelineOn) {
+    const exp = Boolean(state.tokenPolicyExpanded);
+    const masterOn = Boolean(policy.enabled);
+    const items = [
+      {
+        key: "enginePromptHygiene",
+        title: "多模型省流提示词约束",
+        tag: "省 Codex / AGY",
+        desc: "开启后限制对方单次切片 ≤120 行、调用 ≤10 次、报告压在 ~3000 字且拦截超 2 万字 Prompt；关闭则放开阅读与输出深度。",
+      },
+      {
+        key: "engineL0Distill",
+        title: "多模型结果 L0 摘要蒸馏",
+        tag: "省 Gemini",
+        desc: "开启后将长审查报告蒸馏至 3600 字、写任务回复截到 500 字、Diff 截到 900 字；关闭则直接回传完整原文。",
+      },
+      {
+        key: "commandAutoCompact",
+        title: "命令输出自动压缩",
+        tag: "省 Gemini",
+        desc: "开启后命令输出 ≥8KB 自动按框架正则压至 4000 字；关闭则回传完整输出（仍保留完整日志文件）。",
+      },
+      {
+        key: "inspectCompactLimits",
+        title: "探针紧凑上限",
+        tag: "省 Gemini",
+        desc: "开启后按保守上限截断（搜索 30 条 / 读取 120 行）；关闭则放宽上限（两种模式均附带截断标记）。",
+      },
+    ];
+    const subRowsHtml = items
+      .map((it) => {
+        const checked = Boolean(policy[it.key]);
+        return `
+      <div class="tp-sub-row${masterOn ? "" : " is-paused"}">
+        <div class="tp-sub-main">
+          <div class="tp-sub-title">
+            <span>${esc(it.title)}</span>
+            <span class="pill pill-muted">${esc(it.tag)}</span>
+          </div>
+          <div class="tp-sub-desc">${esc(it.desc)}</div>
+        </div>
+        <label class="toggle-switch toggle-switch-sm" title="${esc(checked ? "关闭此项省流" : "开启此项省流")}">
+          <input type="checkbox" data-token-policy-key="${esc(it.key)}" ${checked ? "checked" : ""} />
+          <span class="toggle-slider"></span>
+        </label>
+      </div>`;
+      })
+      .join("");
+    const pipelineRowHtml = pipelinePlugin
+      ? `
+      <div class="tp-sub-row">
+        <div class="tp-sub-main">
+          <div class="tp-sub-title">
+            <span>原子编辑流水线 (project_pipeline)</span>
+            <span class="pill pill-muted">省 Gemini 轮次</span>
+            ${renderPermCapsule(pipelinePlugin)}
+          </div>
+          <div class="tp-sub-desc">将多文件修改与短命令验证（≤25s）合并为 1 步以减少对话轮次，但审批颗粒度较粗；追求逐文件精准审查建议关闭。</div>
+        </div>
+        <label class="toggle-switch toggle-switch-sm" title="${esc(isPipelineOn ? "关闭原子编辑流水线" : "开启原子编辑流水线")}">
+          <input type="checkbox" data-builtin-toggle="builtin_project_pipeline" ${isPipelineOn ? "checked" : ""} />
+          <span class="toggle-slider"></span>
+        </label>
+      </div>`
+      : "";
+    return `
+    <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="token-policy-card">
+      <div class="row-item plugin-row ${masterOn ? "" : "is-disabled"}">
+        <div class="row-main" data-tp-toggle-expand="1" style="cursor:pointer;">
+          <div class="row-title">
+            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" data-tp-toggle-expand="1" title="${esc(exp ? "收起省流与压缩策略" : "展开省流与压缩策略")}">${chevronSvg}</button>
+            <span>省流与压缩策略</span>
+            <span class="pill ${masterOn ? "ok" : ""}">${esc(masterOn ? "省流已开启" : "精度优先")}</span>
+          </div>
+          <div class="row-desc">控制是否以摘要/截断换取更少额度与 Token 消耗；默认关闭（精度优先），额度紧张时可一键开启并按需勾选。</div>
+        </div>
+        <div class="row-actions">
+          <label class="toggle-switch" title="${esc(masterOn ? "关闭省流模式（切回精度优先）" : "开启省流模式")}">
+            <input type="checkbox" data-token-policy-master="1" ${masterOn ? "checked" : ""} />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="collapse-slot" data-collapse-body>${
+          exp
+            ? `<div class="me-drawer tp-drawer-list">
+                <div class="muted small">总开关关闭时以下省流项自动暂停（保留勾选记忆）；修改立即生效，无需重启。</div>
+                ${subRowsHtml}
+                ${pipelineRowHtml}
+              </div>`
+            : ""
+        }</div>
+    </div>`;
+  }
 
   async function refreshHub() {
     const res = await dispatch("hub.status");
@@ -103,12 +212,15 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     const srvWrap = document.getElementById("hub-servers-wrap");
     if (srvWrap) srvWrap.classList.toggle("is-disabled", !hubEnabled);
 
-    // Block 1 lists all built-in plugins EXCEPT mcp_hub (which has its own dedicated Block 2 card)
-    const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub");
-    const enabledCount = corePlugins.filter((pl) => !disabledSet.has(pl.id)).length;
+    // Block 1 lists all built-in plugins EXCEPT mcp_hub (Block 2) and builtin_project_pipeline (inside Token Policy drawer)
+    const pipelinePlugin = allPlugins.find((pl) => pl.id === "builtin_project_pipeline") || null;
+    const isPipelineOn = pipelinePlugin ? !disabledSet.has("builtin_project_pipeline") : false;
+    const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub" && pl.id !== "builtin_project_pipeline");
+    const policy = getTokenPolicy();
+    const enabledCount = corePlugins.filter((pl) => !disabledSet.has(pl.id)).length + (policy.enabled ? 1 : 0);
     document.getElementById("builtin-plugin-count").textContent = t("plugins.loadedCount", {
       on: enabledCount,
-      total: corePlugins.length,
+      total: corePlugins.length + 1,
     });
 
     const el = document.getElementById("builtin-plugins-list");
@@ -120,19 +232,25 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     const sig = JSON.stringify({
       lang: state.lang,
       expanded: Boolean(state.meExpanded),
+      tpExpanded: Boolean(state.tokenPolicyExpanded),
+      policy,
+      isPipelineOn,
       items: corePlugins.map((pl) => [pl.id, !disabledSet.has(pl.id)]),
     });
     if (sig === _lastBuiltinSig) {
       return;
     }
     _lastBuiltinSig = sig;
-    el.innerHTML = corePlugins
-      .map((pl) => {
-        const isOn = !disabledSet.has(pl.id);
-        if (pl.id === "builtin_multi_engine") {
-          return renderMultiEngineCard(pl, isOn, renderPermCapsule);
-        }
-        return `
+    const multiEnginePlugin = corePlugins.find((pl) => pl.id === "builtin_multi_engine");
+    const otherPlugins = corePlugins.filter((pl) => pl.id !== "builtin_multi_engine");
+    const rowsHtml = [];
+    if (multiEnginePlugin) {
+      rowsHtml.push(renderMultiEngineCard(multiEnginePlugin, !disabledSet.has(multiEnginePlugin.id), renderPermCapsule));
+    }
+    rowsHtml.push(renderTokenPolicyCard(policy, pipelinePlugin, isPipelineOn));
+    for (const pl of otherPlugins) {
+      const isOn = !disabledSet.has(pl.id);
+      rowsHtml.push(`
     <div class="row-item plugin-row ${isOn ? "" : "is-disabled"}">
       <div class="row-main">
         <div class="row-title">
@@ -148,9 +266,9 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           <span class="toggle-slider"></span>
         </label>
       </div>
-    </div>`;
-      })
-      .join("");
+    </div>`);
+    }
+    el.innerHTML = rowsHtml.join("");
     populateMultiEngineModelSelects();
   }
 
@@ -241,27 +359,31 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
                   </div>`;
                         })
                         .join("")
-                    : `<div class="small muted">尚未探测到子工具，点击右侧「探测工具」即可拉取完整清单。</div>`
+                    : `<div class="small muted">尚未探测到子工具，点击上方「探测工具」即可拉取完整清单。</div>`
                 }
             </div>`
             : "";
+          const isArmed = state.armedHubRemove === s.name;
           return `
-      <div class="hub-server-card">
+      <div class="hub-server-card${s.enabled ? "" : " is-disabled"}">
+        <button type="button" class="hub-remove-x${isArmed ? " is-armed" : ""}" data-hub-remove="${esc(s.name)}" title="${esc(isArmed ? "再次点击确认删除此服务" : "移除此 MCP 服务")}">${isArmed ? "确认删除" : "×"}</button>
         <div class="row-item plugin-row">
           <div class="row-main">
             <div class="row-title">
               <span>${esc(title)}</span>
               <span class="pill ${s.enabled ? "ok" : ""}">${esc(s.enabled ? t("plugins.enabled") : t("plugins.disabled"))}</span>
               <button type="button" class="tool-count-btn${isExpanded ? " is-expanded" : ""}" data-hub-tools-toggle="${esc(s.name)}" title="点击展开或收起子工具清单">${chevronSvg}<span>${esc(t("plugins.toolsCount", { n: toolCount }))}</span></button>
+              <button type="button" class="tool-probe-btn" data-hub-probe="${esc(s.name)}" title="重新探测该服务的子工具列表">${esc(t("plugins.probeBtn"))}</button>
             </div>
             ${desc ? `<div class="row-desc">${esc(desc)}</div>` : ""}
             <div class="row-sub">${esc(s.command)} ${(s.args || []).map(esc).join(" ")}</div>
             ${s.last_error ? `<div class="row-sub" style="color:var(--danger, #c62828)">${esc(t("plugins.errorPrefix"))}${esc(s.last_error)}</div>` : ""}
           </div>
           <div class="row-actions">
-            <button type="button" class="btn btn-secondary btn-xs" data-hub-toggle="${esc(s.name)}" data-next-enabled="${s.enabled ? "0" : "1"}">${esc(s.enabled ? t("plugins.disableBtn") : t("plugins.enableBtn"))}</button>
-            <button type="button" class="btn btn-secondary btn-xs" data-hub-probe="${esc(s.name)}">${esc(t("plugins.probeBtn"))}</button>
-            <button type="button" class="btn btn-danger-soft btn-xs" data-hub-remove="${esc(s.name)}">${esc(t("plugins.deleteBtn"))}</button>
+            <label class="toggle-switch" title="${esc(s.enabled ? "停用此服务" : "启用此服务")}">
+              <input type="checkbox" data-hub-toggle-switch="${esc(s.name)}" ${s.enabled ? "checked" : ""} />
+              <span class="toggle-slider"></span>
+            </label>
           </div>
         </div>
         <div class="collapse-slot" data-collapse-body>${toolsHtml}</div>
@@ -273,6 +395,13 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
 
   function bindEvents() {
     document.getElementById("btn-hub-refresh").addEventListener("click", refreshHub);
+    document.getElementById("btn-hub-presets-toggle")?.addEventListener("click", () => {
+      const panel = document.getElementById("hub-presets-panel");
+      if (panel) panel.classList.toggle("hidden");
+    });
+    document.getElementById("btn-close-presets")?.addEventListener("click", () => {
+      document.getElementById("hub-presets-panel")?.classList.add("hidden");
+    });
     document.getElementById("btn-close-discover").addEventListener("click", () => {
       document.getElementById("hub-discover-card").classList.add("hidden");
     });
@@ -362,9 +491,74 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         state.hub = state.hub || { servers: [], presets: [] };
         state.hub.disabled_builtin_plugins = res.data.disabled_builtin_plugins || [];
         renderBuiltinPlugins();
-        toast(enabled ? "已开启本地 MCP 聚合（MCP Hub）" : "已关闭本地 MCP 聚合（MCP Hub），已暂停对外暴露");
+        toast(enabled ? "已开启本地 MCP 聚合" : "已关闭本地 MCP 聚合，已暂停对外暴露");
       } finally {
         masterSwitch.disabled = false;
+      }
+      return;
+    }
+
+    const tpMaster = e.target.closest("[data-token-policy-master]");
+    if (tpMaster) {
+      const enabled = Boolean(tpMaster.checked);
+      tpMaster.disabled = true;
+      try {
+        const res = await dispatch("token_policy.save", { config: { enabled } });
+        if (!res.ok) {
+          tpMaster.checked = !enabled;
+          return toast(res.error?.message || "保存省流策略失败", true);
+        }
+        state.hub = state.hub || { servers: [], presets: [] };
+        state.hub.token_policy = res.data;
+        if (!enabled && !getDisabledBuiltinSet().has("builtin_project_pipeline")) {
+          const pRes = await dispatch("plugins.toggle", { pluginId: "builtin_project_pipeline", enabled: false });
+          if (pRes.ok) {
+            state.hub.disabled_builtin_plugins = pRes.data.disabled_builtin_plugins || [];
+          }
+        }
+        renderBuiltinPlugins();
+        toast(enabled ? "已开启省流与压缩策略" : "已关闭省流模式（切换为精度优先）");
+      } finally {
+        tpMaster.disabled = false;
+      }
+      return;
+    }
+
+    const tpItem = e.target.closest("[data-token-policy-key]");
+    if (tpItem) {
+      const key = tpItem.dataset.tokenPolicyKey;
+      const checked = Boolean(tpItem.checked);
+      tpItem.disabled = true;
+      try {
+        const res = await dispatch("token_policy.save", { config: { [key]: checked } });
+        if (!res.ok) {
+          tpItem.checked = !checked;
+          return toast(res.error?.message || "保存省流选项失败", true);
+        }
+        state.hub = state.hub || { servers: [], presets: [] };
+        state.hub.token_policy = res.data;
+        renderBuiltinPlugins();
+      } finally {
+        tpItem.disabled = false;
+      }
+      return;
+    }
+
+    const hubSrvSwitch = e.target.closest("[data-hub-toggle-switch]");
+    if (hubSrvSwitch) {
+      const srvName = hubSrvSwitch.dataset.hubToggleSwitch;
+      const enabled = Boolean(hubSrvSwitch.checked);
+      hubSrvSwitch.disabled = true;
+      try {
+        const res = await dispatch("hub.toggle", { name: srvName, enabled });
+        if (!res.ok) {
+          hubSrvSwitch.checked = !enabled;
+          return toast(res.error?.message || "切换失败", true);
+        }
+        state.hub = res.data.status;
+        renderHub();
+      } finally {
+        hubSrvSwitch.disabled = false;
       }
       return;
     }
@@ -494,13 +688,39 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       return;
     }
 
+    const tpExpand = e.target.closest("[data-tp-toggle-expand]");
+    if (tpExpand) {
+      e.preventDefault();
+      state.tokenPolicyExpanded = !state.tokenPolicyExpanded;
+      window.collapseAnim.redraw(() => document.getElementById("token-policy-card"), renderBuiltinPlugins, state.tokenPolicyExpanded);
+      return;
+    }
+
     const remHub = e.target.closest("[data-hub-remove]");
     if (remHub) {
-      const res = await dispatch("hub.remove", { name: remHub.dataset.hubRemove });
+      const targetName = remHub.dataset.hubRemove;
+      if (state.armedHubRemove !== targetName) {
+        state.armedHubRemove = targetName;
+        if (_armTimer) clearTimeout(_armTimer);
+        _armTimer = setTimeout(() => {
+          if (state.armedHubRemove === targetName) {
+            state.armedHubRemove = null;
+            renderHub();
+          }
+        }, 3500);
+        renderHub();
+        return;
+      }
+      if (_armTimer) {
+        clearTimeout(_armTimer);
+        _armTimer = null;
+      }
+      state.armedHubRemove = null;
+      const res = await dispatch("hub.remove", { name: targetName });
       if (!res.ok) return toast(res.error?.message || "删除失败", true);
       state.hub = res.data.status;
       renderHub();
-      toast(`已移除 ${remHub.dataset.hubRemove}`);
+      toast(`已移除 ${targetName}`);
       return;
     }
 

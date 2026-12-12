@@ -383,7 +383,7 @@
     </span>`;
     const summaryHtml = usage ? `<div class="td-section-card td-usage-summary">${heading(usageTitle)}</div>` : "";
     if (!renderStep) {
-      const title = hasUsage ? usageTitle : en ? "Dual-engine collaboration" : "双引擎协同对话";
+      const title = hasUsage ? usageTitle : en ? "Multi-model collaboration" : "多模型协作对话";
       const count = en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`;
       const chatHtml = turns.length ? `<details class="td-section-card td-usage-chat-card td-usage-chat-group" open>
         <summary>${heading(title, caret)}<span class="pill td-usage-chat-toggle">${count}</span></summary>

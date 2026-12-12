@@ -426,17 +426,70 @@ html, body {
   border-color: rgba(248, 113, 113, 0.32);
 }
 .hub-server-card {
+  position: relative;
   border: 1px solid var(--card-border, var(--border));
   border-radius: var(--radius-md);
   background: var(--subtle-bg);
   overflow: hidden;
+  transition: opacity 0.14s ease;
+}
+.hub-server-card.is-disabled > .row-item .row-main {
+  opacity: 0.62;
 }
 .hub-server-card .row-item {
   border: none;
   border-radius: 0;
   background: transparent;
+  padding-right: 28px;
 }
-.tool-count-btn {
+.hub-remove-x {
+  position: absolute;
+  top: 6px;
+  right: 7px;
+  z-index: 2;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.hub-remove-x:hover {
+  background: rgba(229, 72, 77, 0.12);
+  color: #e5484d;
+}
+.hub-remove-x.is-armed {
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #e5484d;
+  color: #fff;
+}
+.hub-subpanel {
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--subtle-bg);
+}
+.hub-subpanel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.tool-count-btn,
+.tool-probe-btn {
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -448,10 +501,15 @@ html, body {
   font-size: 11px;
   white-space: nowrap;
   cursor: pointer;
-  transition: border-color 0.14s ease, background 0.14s ease;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
 }
-.tool-count-btn:hover {
+.tool-probe-btn {
+  color: var(--text-2);
+}
+.tool-count-btn:hover,
+.tool-probe-btn:hover {
   border-color: var(--accent);
+  color: var(--text);
 }
 .hub-tools-drawer {
   border-top: 1px solid var(--border);
@@ -781,6 +839,42 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 }
 .me-engine-grid.me-row-disabled select {
   opacity: 0.52;
+}
+.tp-drawer-list {
+  gap: 8px;
+}
+.tp-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--subtle-bg);
+  transition: opacity 0.14s ease;
+}
+.tp-sub-row.is-paused {
+  opacity: 0.54;
+}
+.tp-sub-main {
+  min-width: 0;
+  flex: 1;
+}
+.tp-sub-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.tp-sub-desc {
+  margin-top: 3px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
 }
 .me-engine-toggle {
   display: flex;
