@@ -68,6 +68,7 @@ _CODEX_DISABLE_NON_CODE_PLUGINS = (
 )
 
 DEFAULT_CODEX_TIMEOUT_SEC = 0  # The RPC idle watchdog remains enabled.
+DEFAULT_AGY_TIMEOUT_SEC = 0  # Unlimited print mode (--print-timeout 0s); rely on live events.
 LIVE_PREVIEW_CHARS = 2400
 
 DEFAULT_CONFIG: dict[str, Any] = {

@@ -1737,16 +1737,16 @@ class TestGemBridgeExt(unittest.TestCase):
                     for args in ({}, {"engine": " CODEX "}, {"engine": "unknown"}, {"engine": "agy"}):
                         asyncio.run(registered[tool](prompt="ping", timeout_sec=12, wait_sec=7, **args))
                         params = mock_start.call_args.kwargs
-                        self.assertEqual(params["timeout_sec"], 12 if args.get("engine") == "agy" else None)
+                        self.assertIsNone(params["timeout_sec"])
                         self.assertEqual(params["wait_sec"], 7)
                     from gemini_bridge.gembridge_ext.multi_engine import manager
                     cfg = manager.get_multi_engine_config(state_dir)
-                    for requested, enabled, expected in (("agy", "codex", None), ("codex", "agy", 12)):
+                    for requested, enabled in (("agy", "codex"), ("codex", "agy")):
                         with patch.object(manager, "get_multi_engine_config", return_value={
                             **cfg, "codexEnabled": enabled == "codex", "agyEnabled": enabled == "agy",
                         }):
                             asyncio.run(registered[tool](prompt="ping", engine=requested, timeout_sec=12))
-                            self.assertEqual(mock_start.call_args.kwargs["timeout_sec"], expected)
+                            self.assertIsNone(mock_start.call_args.kwargs["timeout_sec"])
 
     def test_codex_rpc_crash_wakes_listener_and_replies_server_request(self) -> None:
         import asyncio
@@ -2039,6 +2039,94 @@ class TestGemBridgeExt(unittest.TestCase):
         settings_idx = captured_argv.index("--settings")
         settings_obj = json.loads(captured_argv[settings_idx + 1])
         self.assertEqual(settings_obj.get("permissions", {}).get("allow"), [])
+        pt_idx = captured_argv.index("--print-timeout")
+        self.assertEqual(captured_argv[pt_idx + 1], "0s")
+
+        # 2b. run_agy_headless streams live text, token usage, events, and tool target progress
+        stream_lines = [
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-stream-1",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                    "tool_info": {"parameters": {"Path": "E:\\job\\Gemini-Bridge-Plus\\backend\\demo.py"}},
+                },
+            }).encode() + b"\n",
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-stream-1",
+                    "step_type": "agent_response",
+                    "text_delta": "Hello ",
+                },
+            }).encode() + b"\n",
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-stream-1",
+                    "step_type": "agent_response",
+                    "text_delta": "AGY!",
+                    "usage": {"input_tokens": 120, "output_tokens": 15, "total_tokens": 135},
+                },
+            }).encode() + b"\n",
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-stream-1",
+                    "response": "Hello AGY!",
+                    "usage": {"input_tokens": 120, "output_tokens": 15, "total_tokens": 135},
+                },
+            }).encode() + b"\n",
+            b"",
+        ]
+
+        class _StreamPipe:
+            def __init__(self, rows: list[bytes]) -> None:
+                self._rows = list(rows)
+            async def readline(self) -> bytes:
+                return self._rows.pop(0) if self._rows else b""
+            async def read(self, _n: int = -1) -> bytes:
+                return b""
+
+        class _StreamingProc:
+            returncode = 0
+            pid = 12345
+            def __init__(self) -> None:
+                self.stdout = _StreamPipe(stream_lines)
+                self.stderr = _StreamPipe([])
+            def terminate(self) -> None:
+                pass
+            async def wait(self) -> int:
+                return 0
+
+        progress_msgs: list[str] = []
+        text_previews: list[str] = []
+        usage_updates: list[dict[str, Any]] = []
+        event_ticks: list[float] = []
+
+        async def _check_agy_streaming():
+            with patch("gemini_bridge.gembridge_ext.multi_engine._resolve_cli_binary", return_value="agy"), \
+                 patch("gemini_bridge.gembridge_ext.multi_engine.resolve_launch_argv", side_effect=lambda b, a: [b, *a]), \
+                 patch("asyncio.create_subprocess_exec", return_value=_StreamingProc()):
+                return await run_agy_headless(
+                    cwd=Path.cwd(),
+                    prompt="audit",
+                    readonly=True,
+                    on_progress=progress_msgs.append,
+                    on_token_usage=usage_updates.append,
+                    on_event=event_ticks.append,
+                    on_text=text_previews.append,
+                )
+
+        stream_res = asyncio.run(_check_agy_streaming())
+        self.assertEqual(stream_res["status"], "completed")
+        self.assertEqual(stream_res["assistantText"], "Hello AGY!")
+        self.assertEqual(stream_res["threadId"], "conv-stream-1")
+        self.assertTrue(any("read_file demo.py" in m for m in progress_msgs), progress_msgs)
+        self.assertEqual(text_previews[:2], ["Hello ", "Hello AGY!"])
+        self.assertTrue(len(usage_updates) >= 2)
+        self.assertTrue(len(event_ticks) >= 4)
 
         # 3. Checkpoints project/root isolation for list & restore
         with tempfile.TemporaryDirectory() as tmp:

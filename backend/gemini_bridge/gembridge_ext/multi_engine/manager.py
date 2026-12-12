@@ -754,8 +754,7 @@ class MultiEngineManager:
         if eng == "codex":
             t_sec = DEFAULT_CODEX_TIMEOUT_SEC if timeout_sec is None else int(timeout_sec)
         else:
-            agy_timeout = int(timeout_sec or 0)
-            t_sec = max(30, min(600, agy_timeout if agy_timeout > 0 else int(cfg["defaultTimeoutSec"])))
+            t_sec = DEFAULT_AGY_TIMEOUT_SEC if timeout_sec is None else max(0, int(timeout_sec))
         grace = max(5, min(45, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
         badge = self._format_badge(eng, mdl, eff)
         job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
@@ -826,6 +825,8 @@ class MultiEngineManager:
         def _on_token_usage(raw_usage: Any) -> None:
             norm_u = _normalize_token_usage(raw_usage)
             if norm_u:
+                if eng == "agy" and prev_agy_usage:
+                    norm_u = _compute_agy_usage_delta(norm_u, prev_agy_usage) or norm_u
                 job["tokenUsage"] = norm_u
             job["lastEventTs"] = time.time()
 
@@ -835,6 +836,7 @@ class MultiEngineManager:
         def _on_text(preview: str) -> None:
             job["liveText"] = preview[-LIVE_PREVIEW_CHARS:]
             job["progress"] = ""
+            job["lastEventTs"] = time.time()
 
         async def _worker() -> None:
             final_status = "interrupted"
@@ -956,6 +958,9 @@ class MultiEngineManager:
                         timeout_sec=t_sec,
                         cancel_event=cancel_ev,
                         on_progress=_on_progress,
+                        on_token_usage=_on_token_usage,
+                        on_event=_on_event,
+                        on_text=_on_text,
                     )
 
                 final_tid = str(res.get("threadId") or effective_conv_id)

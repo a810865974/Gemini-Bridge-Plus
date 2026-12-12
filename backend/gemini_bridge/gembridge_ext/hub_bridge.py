@@ -459,17 +459,10 @@ def register_extensions(ctx, state: Path) -> None:
         )
 
     async def _start_agent_job(*, timeout_sec, **params):
-        # Resolve once: a disabled AGY may route to Codex, or the reverse.
-        # Only AGY accepts an MCP deadline. Codex retains its idle watchdog.
-        if timeout_sec is not None:
-            resolved = me_mgr._resolve_params(
-                engine=params["engine"], readonly=params["readonly"], effort=params["effort"],
-                model=params["model"], explicit_override=params["explicit_override"],
-            )
-            params["_resolved_params"] = resolved
-            if resolved[0] == "codex":
-                timeout_sec = None
-        return await me_mgr.start_job(timeout_sec=timeout_sec, **params)
+        # Neither Codex nor AGY accepts an MCP wall-clock deadline;
+        # both rely on live streaming events/tokens and watchdogs instead.
+        del timeout_sec
+        return await me_mgr.start_job(timeout_sec=None, **params)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def agent_consult(

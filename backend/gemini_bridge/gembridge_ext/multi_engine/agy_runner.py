@@ -118,6 +118,24 @@ async def _fetch_agy_models_official() -> dict[str, Any]:
         return {"ok": False, "models": [], "error": str(exc)}
 
 
+def _summarize_agy_tool_step(nested_step: dict[str, Any], st_type: str) -> str:
+    tname = str(nested_step.get("tool_name") or nested_step.get("name") or st_type).strip() or "tool"
+    tinfo = nested_step.get("tool_info") if isinstance(nested_step.get("tool_info"), dict) else {}
+    params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
+    target = ""
+    for key in ("Path", "path", "file_path", "TargetFile", "DirectoryPath", "Query", "query", "Pattern", "CommandLine", "command"):
+        val = params.get(key)
+        if isinstance(val, str) and val.strip():
+            raw = val.strip()
+            if key in ("Path", "path", "file_path", "TargetFile", "DirectoryPath"):
+                target = Path(raw).name or raw
+            else:
+                target = raw.splitlines()[0][:50]
+            break
+    label = f"{tname} {target}".strip() if target else tname
+    return f"AGY: {label[:80]}"
+
+
 async def run_agy_headless(
     *,
     cwd: Path,
@@ -126,14 +144,18 @@ async def run_agy_headless(
     model: str = "",
     effort: str = "",
     conversation_id: str = "",
-    timeout_sec: int = 300,
+    timeout_sec: int | None = DEFAULT_AGY_TIMEOUT_SEC,
     cancel_event: asyncio.Event | None = None,
     on_progress: Any = None,
+    on_token_usage: Any = None,
+    on_event: Any = None,
+    on_text: Any = None,
 ) -> dict[str, Any]:
     agy_bin = _facade_attr("_resolve_cli_binary", _resolve_cli_binary)("agy")
     if not agy_bin:
         raise RuntimeError("未找到本机 agy 命令，请先安装并登录官方 Antigravity CLI。")
 
+    effective_timeout = int(timeout_sec) if (timeout_sec is not None and int(timeout_sec) > 0) else 0
     session_settings = (
         {"permissions": {"allow": []}}
         if readonly
@@ -146,7 +168,7 @@ async def run_agy_headless(
         "stream-json",
         "--disable-slash-commands",
         "--print-timeout",
-        f"{int(timeout_sec)}s",
+        f"{effective_timeout}s",
         "--mode",
         "plan" if readonly else "accept-edits",
         "--settings",
@@ -205,6 +227,24 @@ async def run_agy_headless(
         except Exception:
             CodexRpcClient._kill_tree(proc.pid)
 
+    def _emit_event() -> None:
+        if callable(on_event):
+            try:
+                on_event(time.monotonic())
+            except Exception:
+                pass
+
+    def _emit_text(piece: str, *, replace_full: bool = False) -> None:
+        if not replace_full:
+            text_chunks.append(piece)
+        if callable(on_text):
+            try:
+                preview = piece if replace_full else "".join(text_chunks)
+                if preview:
+                    on_text(preview[-LIVE_PREVIEW_CHARS:])
+            except Exception:
+                pass
+
     async def _read_stdout() -> None:
         nonlocal final_result_text, detected_conv_id, token_usage
         assert proc.stdout is not None
@@ -212,6 +252,7 @@ async def run_agy_headless(
             line_b = await proc.stdout.readline()
             if not line_b:
                 break
+            _emit_event()
             if capture is not None:
                 capture.write(line_b)
             line = line_b.decode("utf-8", errors="replace").strip()
@@ -220,12 +261,12 @@ async def run_agy_headless(
             if capture is None:
                 raw_lines.append(line)
             if not line.startswith("{"):
-                text_chunks.append(line)
+                _emit_text(line + "\n")
                 continue
             try:
                 ev = json.loads(line)
             except json.JSONDecodeError:
-                text_chunks.append(line)
+                _emit_text(line + "\n")
                 continue
             if not isinstance(ev, dict):
                 continue
@@ -248,6 +289,11 @@ async def run_agy_headless(
             ):
                 if isinstance(u_cand, dict):
                     token_usage = u_cand
+                    if callable(on_token_usage):
+                        try:
+                            on_token_usage(u_cand)
+                        except Exception:
+                            pass
             if etype in ("result", "final", "turn_completed"):
                 res_txt = (
                     (nested_res.get("response") or nested_res.get("text"))
@@ -256,6 +302,7 @@ async def run_agy_headless(
                 )
                 if isinstance(res_txt, str) and res_txt.strip():
                     final_result_text = res_txt.strip()
+                    _emit_text(final_result_text, replace_full=True)
                 raw_denied = (nested_res.get("denied_actions") if nested_res else None) or ev.get("denied_actions")
                 if isinstance(raw_denied, list):
                     for d in raw_denied:
@@ -270,7 +317,10 @@ async def run_agy_headless(
                 st_state = str(nested_step.get("state") or "").upper()
                 delta = nested_step.get("text_delta") or nested_step.get("text")
                 if st_type == "agent_response" and isinstance(delta, str) and delta:
-                    text_chunks.append(delta)
+                    _emit_text(delta)
+                elif st_type == "thinking" or nested_step.get("thinking_delta"):
+                    if callable(on_progress):
+                        on_progress("正在深度推理")
                 elif st_state == "ERROR":
                     tinfo = nested_step.get("tool_info") if isinstance(nested_step.get("tool_info"), dict) else {}
                     terr = tinfo.get("error") if isinstance(tinfo.get("error"), dict) else {}
@@ -278,16 +328,15 @@ async def run_agy_headless(
                     if tmsg:
                         tool_errors.append(tmsg.splitlines()[0][:180])
                 elif st_type not in ("", "user_input", "system_message", "agent_response") and callable(on_progress):
-                    tname = str(nested_step.get("tool_name") or nested_step.get("name") or st_type)
-                    on_progress(f"AGY: {tname[:80]}")
+                    on_progress(_summarize_agy_tool_step(nested_step, st_type))
             elif etype in ("assistant", "message", "delta", "text"):
                 piece = ev.get("delta") or ev.get("text") or ev.get("content")
-                if isinstance(piece, str):
-                    text_chunks.append(piece)
+                if isinstance(piece, str) and piece:
+                    _emit_text(piece)
                 elif isinstance(piece, list):
                     for part in piece:
-                        if isinstance(part, dict) and isinstance(part.get("text"), str):
-                            text_chunks.append(part["text"])
+                        if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                            _emit_text(part["text"])
             elif etype in ("tool_use", "tool_call", "tool") and callable(on_progress):
                 tname = str(ev.get("name") or ev.get("tool") or "tool")
                 on_progress(f"AGY 调用: {tname[:80]}")
@@ -309,10 +358,11 @@ async def run_agy_headless(
     if cancel_event is not None:
         wait_list.append(asyncio.create_task(cancel_event.wait()))
 
+    wait_timeout = (float(effective_timeout) + 10.0) if effective_timeout > 0 else None
     try:
         done_set, pending_set = await asyncio.wait(
             wait_list,
-            timeout=float(timeout_sec) + 10.0,
+            timeout=wait_timeout,
             return_when=asyncio.FIRST_COMPLETED,
         )
         if not done_set:
@@ -332,7 +382,7 @@ async def run_agy_headless(
         raise
 
     stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip() if isinstance(stderr_bytes, (bytes, bytearray)) else ""
-    assistant_text = final_result_text or "\n".join(text_chunks).strip()
+    assistant_text = final_result_text or "".join(text_chunks).strip()
     status = "completed"
     err_msg = ""
     if cancelled:
@@ -340,7 +390,7 @@ async def run_agy_headless(
         err_msg = "Cancelled by user"
     elif timed_out:
         status = "failed"
-        err_msg = f"AGY timed out after {timeout_sec}s"
+        err_msg = f"AGY timed out after {effective_timeout}s"
     elif proc.returncode != 0:
         status = "failed"
         err_msg = stderr_text[:400] or f"agy exited with code {proc.returncode}"
@@ -362,6 +412,7 @@ async def run_agy_headless(
         "status": status,
         "assistantText": assistant_text,
         "error": err_msg,
+        "stderrTail": [ln.strip() for ln in stderr_text.splitlines() if ln.strip()][-10:],
         "rawLog": "" if capture is not None else "\n".join(raw_lines) + (f"\n[stderr]\n{stderr_text}" if stderr_text else ""),
         "tokenUsage": token_usage,
     }
