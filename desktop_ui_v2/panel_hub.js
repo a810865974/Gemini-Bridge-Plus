@@ -401,18 +401,24 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
             </div>`
             : "";
           const isArmed = state.armedHubRemove === s.name;
+          const cmdLine = [s.command, ...(s.args || [])].filter(Boolean).join(" ").trim();
+          const rowTip = [desc, cmdLine ? `${state.lang === "en" ? "Command: " : "启动命令："}${cmdLine}` : ""]
+            .filter(Boolean)
+            .join("\n");
+          const removeLabel = isArmed
+            ? (state.lang === "en" ? "Confirm delete" : "确认删除")
+            : (state.lang === "en" ? "Delete" : "删除");
           return `
       <div class="hub-server-card${s.enabled ? "" : " is-disabled"}">
-        <button type="button" class="hub-remove-x${isArmed ? " is-armed" : ""}" data-hub-remove="${esc(s.name)}" title="${esc(isArmed ? "再次点击确认删除此服务" : "移除此 MCP 服务")}">${isArmed ? "确认删除" : "×"}</button>
         <div class="row-item plugin-row">
-          <div class="row-main" ${desc ? `data-gb-tip="${esc(desc)}"` : ""}>
+          <div class="row-main" ${rowTip ? `data-gb-tip="${esc(rowTip)}"` : ""}>
             <div class="row-title">
               <span>${esc(title)}</span>
               <span class="pill ${s.enabled ? "ok" : ""}">${esc(s.enabled ? t("plugins.enabled") : t("plugins.disabled"))}</span>
               <button type="button" class="tool-count-btn${isExpanded ? " is-expanded" : ""}" data-hub-tools-toggle="${esc(s.name)}" title="点击展开或收起子工具清单">${chevronSvg}<span>${esc(t("plugins.toolsCount", { n: toolCount }))}</span></button>
               <button type="button" class="tool-probe-btn" data-hub-probe="${esc(s.name)}" title="重新探测该服务的子工具列表">${esc(t("plugins.probeBtn"))}</button>
+              <button type="button" class="tool-remove-btn${isArmed ? " is-armed" : ""}" data-hub-remove="${esc(s.name)}" title="${esc(isArmed ? "再次点击确认删除此服务" : "移除此 MCP 服务")}">${esc(removeLabel)}</button>
             </div>
-            <div class="row-sub">${esc(s.command)} ${(s.args || []).map(esc).join(" ")}</div>
             ${s.last_error ? `<div class="row-sub" style="color:var(--danger, #c62828)">${esc(t("plugins.errorPrefix"))}${esc(s.last_error)}</div>` : ""}
           </div>
           <div class="row-actions">

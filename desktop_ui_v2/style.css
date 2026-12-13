@@ -440,38 +440,31 @@ html, body {
   border: none;
   border-radius: 0;
   background: transparent;
-  padding-right: 28px;
 }
-.hub-remove-x {
-  position: absolute;
-  top: 6px;
-  right: 7px;
-  z-index: 2;
-  min-width: 20px;
-  height: 20px;
-  padding: 0 4px;
-  border: none;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 14px;
-  line-height: 1;
-  cursor: pointer;
+.tool-remove-btn {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  transition: background 0.14s ease, color 0.14s ease;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  color: var(--text-2);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
 }
-.hub-remove-x:hover {
-  background: rgba(229, 72, 77, 0.12);
+.tool-remove-btn:hover {
+  border-color: rgba(229, 72, 77, 0.45);
+  background: rgba(229, 72, 77, 0.1);
   color: #e5484d;
 }
-.hub-remove-x.is-armed {
-  padding: 0 8px;
-  font-size: 11px;
-  font-weight: 600;
+.tool-remove-btn.is-armed {
+  border-color: #e5484d;
   background: #e5484d;
   color: #fff;
+  font-weight: 600;
 }
 .hub-subpanel {
   margin-bottom: 12px;
