@@ -4740,8 +4740,9 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertFalse(config.get_token_policy(state)["diffSemanticDigest"])
 
             with patch.object(ai_reviewer, "_call_llm") as llm:
+                long_unverified_log = "RuntimeError: widget failed\n" + ("stack trace line\n" * 80)
                 out = compact.compact_command_output(
-                    "RuntimeError: widget failed", "", exit_code=2,
+                    long_unverified_log, "", exit_code=2,
                     enable_flash_distill=True, state_directory=state,
                 )
                 self.assertFalse(out["flash_distilled"])
@@ -5322,13 +5323,22 @@ class TestGemBridgeExt(unittest.TestCase):
             "",
         )
 
-        # 4. compact.py Flash secondary distillation: skipped on exit_code=0, verified on generic failure, fallback on hallucinated excerpt
-        sample_log = "line one boot\nRuntimeError: widget_cache exploded at key=42\ndone\n"
+        # 4. compact.py Flash secondary distillation: skipped on exit_code=0 or short generic log, verified on >1200-char generic failure, fallback on hallucinated excerpt
+        short_log = "line one boot\nRuntimeError: widget_cache exploded at key=42\ndone\n"
+        sample_log = short_log + ("diagnostic context line for threshold\n" * 35)
         ok_res = compact.compact_command_output(sample_log, "", exit_code=0, enable_flash_distill=True)
         self.assertFalse(ok_res["flash_distilled"])
         self.assertEqual(ok_res["flash_status"], "skipped_success")
 
         fake_cfg = {"provider": "openai", "baseUrl": "https://example.invalid/v1", "apiKey": "k", "model": "qwen3.8-flash", "timeoutSeconds": 12.0}
+        with (
+            patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, fake_cfg, "")),
+            patch.object(ai_reviewer, "_call_llm") as short_llm,
+        ):
+            short_res = compact.compact_command_output(short_log, "", exit_code=2, enable_flash_distill=True)
+            self.assertFalse(short_res["flash_distilled"])
+            self.assertEqual(short_res["flash_status"], "skipped_below_threshold")
+            short_llm.assert_not_called()
         good_json = json.dumps({
             "root_cause": "widget_cache crashed on key 42",
             "failures": [{"line": 2, "excerpt": "RuntimeError: widget_cache exploded at key=42", "category": "runtime"}],
@@ -5360,6 +5370,358 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertFalse(fb["flash_distilled"])
             self.assertEqual(fb["flash_status"], "verification_failed")
             self.assertIn("RuntimeError: widget_cache exploded", fb["summary"])
+
+    def test_audit_batch1_redaction_hub_compact_projection_and_pipeline(self):
+        import asyncio
+        import io
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from mcp import types
+
+        from gemini_bridge.command_runtime import Job
+        from gemini_bridge.gembridge_ext import ai_reviewer, compact, config, hub_bridge, model_result
+        from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager, expand_digest
+        from gemini_bridge.gembridge_ext.raw_log import RawLog
+        from gemini_bridge.permission_engine import Permissions
+        from gemini_bridge.permission_scope import Scope, preview
+
+        # 1. Expanded redact_secrets patterns + unified _call_llm outbound redaction
+        raw_secrets = (
+            "Authorization: Bearer super_secret_bearer_token_12345\n"
+            "url=https://demo.trycloudflare.com/mcp/AbCdEf1234567890_secret\n"
+            "gh=gho_1234567890abcdefghij12345 pat=github_pat_11ABCDEF0123456789_abcdefghijklmnop\n"
+            "aws=AKIAIOSFODNN7EXAMPLE slack=xoxb-1234567890-abcdefghij\n"
+            "groq=gsk_1234567890abcdefghijklmn anth=sk-ant-api03-1234567890abcdefgh\n"
+            "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\n"
+            "api_key=\"my_custom_api_secret_999\" password=my_password_value_12345 token: tok_secret_value_12345"
+        )
+        redacted = config.redact_secrets(raw_secrets)
+        self.assertIn("Bearer [REDACTED]", redacted)
+        self.assertIn("/mcp/[REDACTED]", redacted)
+        self.assertIn('api_key="[REDACTED]"', redacted)
+        self.assertIn("password=[REDACTED]", redacted)
+        self.assertIn("token: [REDACTED]", redacted)
+        for leaked in (
+            "super_secret_bearer_token_12345",
+            "AbCdEf1234567890_secret",
+            "gho_1234567890abcdefghij12345",
+            "github_pat_11ABCDEF0123456789_abcdefghijklmnop",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-1234567890-abcdefghij",
+            "gsk_1234567890abcdefghijklmn",
+            "sk-ant-api03-1234567890abcdefgh",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "my_custom_api_secret_999",
+            "my_password_value_12345",
+            "tok_secret_value_12345",
+        ):
+            self.assertNotIn(leaked, redacted)
+
+        captured_bodies: list[str] = []
+
+        class _FakeHttpResp:
+            def __init__(self, body: dict):
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self, _n: int = -1) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=0):
+            body_text = req.data.decode("utf-8")
+            captured_bodies.append(body_text)
+            return _FakeHttpResp({
+                "choices": [{
+                    "message": {
+                        "content": json.dumps({
+                            "ok": True,
+                            "pong": "ready",
+                            "risk": "medium",
+                            "consistent": True,
+                            "summary": "ok",
+                            "reason": "checked",
+                            "root_cause": "auth failed",
+                            "failures": [{"line": 1, "excerpt": "RuntimeError: failed", "category": "runtime"}],
+                            "next_check": "check config",
+                        })
+                    }
+                }]
+            })
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            proj = Path(tmp) / "proj"
+            state.mkdir()
+            proj.mkdir()
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                self.assertTrue(ai_reviewer.test_review_connection(state, {
+                    "provider": "openai",
+                    "baseUrl": "https://example.invalid/v1",
+                    "model": "qwen3.8-flash",
+                    "apiKey": "sk-reviewerkey1234567890",
+                })["verified"])
+                captured_bodies.clear()
+
+                # Outbound path A: review_action
+                ai_reviewer.review_action(
+                    state,
+                    action="apply_patch",
+                    project="demo",
+                    targets=["src/app.py"],
+                    args={"new_text": "TOKEN = 'gho_1234567890abcdefghij12345'"},
+                    diff="+API_KEY=sk-ant-api03-1234567890abcdefgh\n",
+                )
+                # Outbound path B: compact._distill_failure_with_flash
+                fail_log = (
+                    "RuntimeError: failed with AKIAIOSFODNN7EXAMPLE and /mcp/SecretRouteToken12345\n"
+                    + ("trace padding line\n" * 80)
+                )
+                compact.compact_command_output(
+                    fail_log, "", exit_code=1, enable_flash_distill=True, state_directory=state,
+                )
+                # Outbound path C: MultiEngineManager HUD summary/title
+                mgr = MultiEngineManager(state)
+                asyncio.run(mgr._generate_hud_text(
+                    "请检查 github_pat_11ABCDEF0123456789_abcdefghijklmnop " + ("背景描述" * 120),
+                    "Summarize.",
+                    feature="hudChatSummary",
+                ))
+                self.assertEqual(len(captured_bodies), 3)
+                joined_outbound = "\n".join(captured_bodies)
+                for secret_piece in (
+                    "gho_1234567890abcdefghij12345",
+                    "sk-ant-api03-1234567890abcdefgh",
+                    "AKIAIOSFODNN7EXAMPLE",
+                    "SecretRouteToken12345",
+                    "github_pat_11ABCDEF0123456789_abcdefghijklmnop",
+                ):
+                    self.assertNotIn(secret_piece, joined_outbound)
+
+            # 2. hub.import signature fix + mcp_hub_call disables unwired >40s auto-async promotion
+            src_cfg = proj / ".mcp.json"
+            src_cfg.write_text(json.dumps({
+                "mcpServers": {
+                    "demo-srv": {"command": "node", "args": ["server.js"]},
+                }
+            }), encoding="utf-8")
+            with patch(
+                "gemini_bridge.gembridge_ext.mcp_hub._candidate_discovery_sources",
+                return_value=[("workspace", src_cfg)],
+            ):
+                imp = handle_native_op(
+                    "hub.import",
+                    {"sourcePath": str(src_cfg), "serverNames": ["demo-srv"], "mode": "catalog"},
+                    state,
+                )
+                self.assertTrue(imp["result"]["ok"])
+                self.assertEqual(imp["result"]["imported_names"], ["demo-srv"])
+                self.assertEqual(imp["status"]["servers"][0]["mode"], "catalog")
+
+            tools: dict[str, Any] = {}
+            ctx = SimpleNamespace(
+                mcp=SimpleNamespace(tool=lambda **_kw: lambda fn: tools.setdefault(fn.__name__, fn)),
+                projects=SimpleNamespace(
+                    select=lambda project=None, worktree=None: ("demo", {"root": str(proj)}, proj),
+                    config={"projects": {"demo": {"root": str(proj)}}},
+                    path=lambda root, rel: (Path(root) / rel).resolve(),
+                ),
+                metadata=[],
+                capabilities={},
+                shutdown=[],
+                register_tools=lambda *_a, **_kw: None,
+            )
+            hub_bridge._HUB_CACHE.pop(str(state.resolve()), None)
+            hub_bridge.register_extensions(ctx, state)
+            hub_inst = hub_bridge.get_hub(state)
+            self.assertGreaterEqual(hub_inst.sync_grace_sec, 600.0)
+            hub_inst.call_timeout_sec = 0.5
+            hub_inst.sync_grace_sec = 0.05  # Simulate stale low grace; mcp_hub_call must raise it >= timeout
+
+            async def fake_ensure_started(name, *, acquire_call=False, **_kw):
+                rt = SimpleNamespace(process=None, tools=[], active_calls=1 if acquire_call else 0)
+                return rt, {}, False
+
+            async def slow_send_rpc(_rt, _method, _params, *, timeout_sec):
+                await asyncio.sleep(0.12)
+                return {"result": {"content": [{"type": "text", "text": "sync_completed_ok"}], "isError": False}}
+
+            with (
+                patch.object(hub_inst, "_ensure_started", side_effect=fake_ensure_started),
+                patch.object(hub_inst, "_send_rpc", side_effect=slow_send_rpc),
+            ):
+                hub_res = asyncio.run(tools["mcp_hub_call"]("demo-srv", "ping", {}))
+            self.assertFalse(hub_res.get("isError"))
+            self.assertNotIn("promoted_to_async", json.dumps(hub_res))
+            self.assertIn("sync_completed_ok", hub_res["content"][0]["text"])
+
+            # 3. Job.result compaction strips duplicate raw tails and wires spill_info into flashLogDistill
+            config.save_token_policy(state, {"enabled": True, "flashLogDistill": True, "commandAutoCompact": True})
+            pytest_fail_out = (
+                "=== test session starts ===\n"
+                + ("tests/test_suite.py ........\n" * 320)
+                + "FAILED tests/test_suite.py::test_target - AssertionError: expected 42\n"
+                + "E   assert 0 == 42\n"
+                + "========== 1 failed, 320 passed in 1.20s ==========\n"
+            ).encode("utf-8")
+            done_ev = asyncio.Event()
+            done_ev.set()
+            cmd_job = Job(
+                id="job_cmd_1",
+                cid="cid1",
+                project="demo",
+                cwd=proj,
+                proc=SimpleNamespace(returncode=1),
+                stdout=bytearray(pytest_fail_out),
+                stderr=bytearray(b"stderr warning line\n"),
+                done=done_ev,
+                finished=10.0,
+                started=9.0,
+                command="pytest",
+                log=RawLog(state / "cmd_logs"),
+            )
+            flash_json = json.dumps({
+                "root_cause": "test_target assertion failed",
+                "failures": [{"line": 323, "excerpt": "E   assert 0 == 42", "category": "assertion"}],
+                "next_check": "Fix return value to 42",
+            })
+            with patch.object(ai_reviewer, "_call_llm", return_value=flash_json):
+                cmd_res = cmd_job.result(compact=False)
+            self.assertIsNotNone(cmd_res.full_log_path)
+            self.assertTrue(Path(cmd_res.full_log_path).is_file())
+            self.assertEqual(cmd_res.stdout_tail, "")
+            self.assertEqual(cmd_res.stderr_tail, "")
+            self.assertIsNotNone(cmd_res.compacted)
+            self.assertTrue(cmd_res.compacted.get("auto_compacted"))
+            self.assertTrue(cmd_res.compacted["flash_distilled"])
+            self.assertIn(cmd_res.full_log_path, cmd_res.compacted["summary"])
+
+            # 4. agent_job_status model projection + COMPACT_TOOLS + attach_notes multi-block compact_response
+            me_mgr = hub_bridge.get_multi_engine_manager(state)
+            jid = "me_1700000099999_slim01"
+            me_mgr._jobs[jid] = {
+                "jobId": jid,
+                "engine": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "readonly": False,
+                "projectId": "demo",
+                "status": "running",
+                "badge": "Codex · gpt-5.4 · high",
+                "threadId": "thread-slim",
+                "progress": "[Codex] Running",
+                "liveText": "streaming partial thought",
+                "promptPreview": "P" * 16000,
+                "promptUiSummary": "提问短摘要",
+                "promptUiSummaryModel": "small",
+                "promptUiSummaryStatus": "ready",
+                "uiSummary": "回复短摘要",
+                "uiSummaryModel": "small",
+                "uiSummaryStatus": "ready",
+                "uiTitle": "卡片标题",
+                "uiTitleModel": "small",
+                "uiTitleStatus": "ready",
+                "cumulativeTokenUsage": {"totalTokens": 999999},
+                "stderrTail": ["internal stderr"],
+                "changedFiles": ["a.py"],
+                "checkpointId": "cp_123",
+                "fullLogPath": str(state / "me.log"),
+                "digest": "",
+            }
+            running_poll = asyncio.run(tools["agent_job_status"](job_id=jid))["job"]
+            self.assertEqual(running_poll["liveText"], "streaming partial thought")
+            for forbidden in (
+                "promptPreview", "promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus",
+                "uiSummary", "uiSummaryModel", "uiSummaryStatus", "uiTitle", "uiTitleModel",
+                "uiTitleStatus", "cumulativeTokenUsage", "stderrTail",
+            ):
+                self.assertNotIn(forbidden, running_poll)
+            # Desktop UI internal access still sees full fields
+            self.assertEqual(len(me_mgr.get_job(jid)["promptPreview"]), 16000)
+
+            me_mgr._jobs[jid]["status"] = "completed"
+            me_mgr._jobs[jid]["digest"] = me_mgr._build_l0_digest(
+                job=me_mgr._jobs[jid],
+                assistant_text="Completed all fixes.",
+                diff_info={"changedFiles": ["a.py"], "diffSummary": "+x = 1"},
+                verify_summary="OK",
+            )
+            done_poll = asyncio.run(tools["agent_job_status"](job_id=jid))
+            self.assertNotIn("liveText", done_poll["job"])
+            self.assertNotIn("promptPreview", done_poll["job"])
+            list_poll = asyncio.run(tools["agent_job_status"]())["jobs"]
+            self.assertNotIn("promptPreview", list_poll[0])
+            self.assertNotIn("summaryPreview", list_poll[0])
+            self.assertNotIn("uiTitle", list_poll[0])
+
+            self.assertIn("agent_job_status", model_result.COMPACT_TOOLS)
+            status_call_res = types.CallToolResult(
+                content=[types.TextContent(type="text", text=json.dumps(done_poll, ensure_ascii=False, indent=2))],
+                structuredContent=done_poll,
+            )
+            compacted_status = model_result.compact_response("agent_job_status", status_call_res)
+            self.assertIn("digestLayout", compacted_status.structuredContent["job"])
+            self.assertEqual(expand_digest(compacted_status.structuredContent["job"]), done_poll["job"]["digest"])
+
+            # Non-dict CallToolResult with attached _owner_messages (2 content blocks) still compacts block 0
+            search_raw = {"matches": [{"path": "src/same.py", "line": idx, "text": "hit"} for idx in range(12)]}
+            typed_res = types.CallToolResult(
+                content=[types.TextContent(type="text", text=json.dumps(search_raw, ensure_ascii=False, indent=2))],
+                structuredContent=dict(search_raw),
+            )
+            notes = [{"id": "n1", "from": "owner", "text": "注意边界"}]
+            with_notes = Permissions.attach_notes(typed_res, notes)
+            self.assertEqual(len(with_notes.content), 2)
+            compacted_with_notes = model_result.compact_response("search_files", with_notes)
+            self.assertEqual(len(compacted_with_notes.content), 2)
+            self.assertIn("rows", json.loads(compacted_with_notes.content[0].text)["matches"])
+            self.assertEqual(json.loads(compacted_with_notes.content[1].text), {"_owner_messages": notes})
+            self.assertEqual(compacted_with_notes.structuredContent["_owner_messages"], notes)
+            self.assertIn("rows", compacted_with_notes.structuredContent["matches"])
+
+            # 5. project_pipeline preview diff & rule_review_action real edit line sizing
+            target_a = proj / "mod.py"
+            target_a.write_text("alpha = 1\nbeta = 2\n", encoding="utf-8")
+            pipe_args = {
+                "edits": [{"path": "mod.py", "old_text": "alpha = 1", "new_text": "alpha = 99"}],
+                "commands": [],
+            }
+            pipe_scope = Scope("demo", ("write",), [str(target_a)], "project_pipeline")
+            _sig, pipe_diff = preview("project_pipeline", pipe_args, pipe_scope, lang="zh-CN")
+            self.assertIsNotNone(pipe_diff)
+            self.assertIn("-alpha = 1", pipe_diff)
+            self.assertIn("+alpha = 99", pipe_diff)
+
+            small_rev = ai_reviewer.rule_review_action(
+                action="project_pipeline", project="demo", targets=[str(target_a)], diff="", args=pipe_args,
+            )
+            self.assertEqual(small_rev["risk"], "low")
+            self.assertNotIn("0 行", small_rev["reason"])
+
+            med_edits = {"edits": [{"path": "mod.py", "old_text": "a\n" * 90, "new_text": "b\n" * 90}], "commands": []}
+            med_rev = ai_reviewer.rule_review_action(
+                action="project_pipeline", project="demo", targets=[str(target_a)], diff="", args=med_edits,
+            )
+            self.assertEqual(med_rev["risk"], "medium")
+
+            high_edits = {"edits": [{"path": "mod.py", "old_text": "a\n" * 220, "new_text": "b\n" * 220}], "commands": []}
+            high_rev = ai_reviewer.rule_review_action(
+                action="project_pipeline", project="demo", targets=[str(target_a)], diff="", args=high_edits,
+            )
+            self.assertEqual(high_rev["risk"], "high")
+
+            high_with_cmd = ai_reviewer.rule_review_action(
+                action="project_pipeline",
+                project="demo",
+                targets=[str(target_a)],
+                diff="",
+                args={**high_edits, "commands": ["pytest"]},
+            )
+            self.assertEqual(high_with_cmd["risk"], "high")
 
 
 if __name__ == "__main__":

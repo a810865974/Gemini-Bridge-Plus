@@ -275,6 +275,25 @@ def get_public_review_config(cfg: dict[str, Any] | Path) -> dict[str, Any]:
     }
 
 
+def _estimate_pipeline_edit_lines(args: dict[str, Any] | None) -> int:
+    if not isinstance(args, dict):
+        return 0
+    edits = args.get("edits")
+    if not isinstance(edits, list):
+        return 0
+    total = 0
+    has_edit = False
+    for item in edits:
+        if not isinstance(item, dict):
+            continue
+        old_s = str(item.get("old_text") or "")
+        new_s = str(item.get("new_text") or "")
+        if old_s or new_s:
+            has_edit = True
+        total += (len(old_s.splitlines()) if old_s else 0) + (len(new_s.splitlines()) if new_s else 0)
+    return max(1, total) if has_edit else 0
+
+
 def rule_review_action(
     *,
     action: str,
@@ -288,7 +307,15 @@ def rule_review_action(
     """Deterministic zero-key local safety rules. Always returns ok=True."""
     is_zh = str(lang or "zh-CN").lower().startswith("zh")
     target_list = [str(x) for x in (targets or []) if x]
+    if action == "project_pipeline" and not target_list and isinstance(args, dict):
+        target_list = [
+            str(item.get("path")).strip()
+            for item in (args.get("edits") or [])
+            if isinstance(item, dict) and str(item.get("path") or "").strip()
+        ]
     diff_lines = len((diff or "").splitlines())
+    if action == "project_pipeline":
+        diff_lines = max(diff_lines, _estimate_pipeline_edit_lines(args))
     cmd = str((args or {}).get("command") or "").strip()
 
     def _pack(risk: str, zh_sum: str, en_sum: str, zh_reason: str, en_reason: str) -> dict[str, Any]:
@@ -401,6 +428,14 @@ def rule_review_action(
                 f"包含 {len(pipe_cmds)} 条验证命令，建议人工确认。",
                 f"Includes {len(pipe_cmds)} verification command(s); manual review recommended.",
             )
+        if len(target_list) > 6 or diff_lines > 400:
+            return _pack(
+                "high",
+                f"流水线包含大范围改动（{len(target_list)} 个文件 / {diff_lines} 行）及验证命令",
+                f"Pipeline combines large edit ({len(target_list)} files / {diff_lines} lines) with commands",
+                f"涉及 {len(target_list)} 个文件且将执行 {len(pipe_cmds)} 条验证命令，建议人工确认。",
+                f"Touches {len(target_list)} files and runs {len(pipe_cmds)} command(s); manual review recommended.",
+            )
         return _pack(
             "medium",
             f"流水线将执行 {len(pipe_cmds)} 条本机验证命令",
@@ -487,6 +522,9 @@ def _call_llm(
     *,
     max_tokens: int | None = 400,
 ) -> str:
+    from .config import redact_secrets
+
+    user_prompt = redact_secrets(user_prompt)
     provider = cfg["provider"]
     base_url = cfg["baseUrl"].rstrip("/")
     model = cfg["model"]

@@ -81,24 +81,6 @@ class Job:
         full_log_path = None
         full_log_lines = None
         if self.done.is_set():
-            total_bytes = len(self.stdout) + len(self.stderr)
-            auto_compact = False
-            if not compact:
-                from .gembridge_ext.compact import should_auto_compact
-                from .gembridge_ext.config import is_token_saving_enabled
-
-                auto_compact = (
-                    is_token_saving_enabled("commandAutoCompact")
-                    and should_auto_compact(self.command, total_bytes)
-                )
-            if compact or auto_compact:
-                from .gembridge_ext.compact import compact_command_output
-
-                full_out = self.stdout.decode("utf-8", "replace") if auto_compact else out
-                full_err = self.stderr.decode("utf-8", "replace") if auto_compact else err
-                compacted = compact_command_output(full_out, full_err, exit_code=self.proc.returncode or 0)
-                if auto_compact:
-                    compacted["auto_compacted"] = True
             if not self.log.closed:
                 if not self.log.size:
                     self.log.write(self.stdout)
@@ -107,6 +89,34 @@ class Job:
             if self.log.path:
                 full_log_path = self.log.path
                 full_log_lines = self.log.lines
+            total_bytes = len(self.stdout) + len(self.stderr)
+            state_dir_hint = self.log.directory.parent if self.log.directory else None
+            auto_compact = False
+            if not compact:
+                from .gembridge_ext.compact import should_auto_compact
+                from .gembridge_ext.config import is_token_saving_enabled
+
+                auto_compact = (
+                    is_token_saving_enabled("commandAutoCompact", state_dir_hint)
+                    and should_auto_compact(self.command, total_bytes)
+                )
+            if compact or auto_compact:
+                from .gembridge_ext.compact import compact_command_output
+
+                full_out = self.stdout.decode("utf-8", "replace")
+                full_err = self.stderr.decode("utf-8", "replace")
+                spill_info = {"log_path": full_log_path} if full_log_path else None
+                compacted = compact_command_output(
+                    full_out,
+                    full_err,
+                    exit_code=self.proc.returncode or 0,
+                    state_directory=state_dir_hint,
+                    spill_info=spill_info,
+                )
+                if auto_compact:
+                    compacted["auto_compacted"] = True
+                out = ""
+                err = ""
         return CommandResult(
             job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
             exit_code=self.proc.returncode if self.done.is_set() else None,

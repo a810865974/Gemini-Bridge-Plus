@@ -416,7 +416,7 @@ def compact_command_output(
 
     if use_flash and exit_code != 0 and lines:
         log_path = str((spill_info or {}).get("log_path") or "").strip()
-        qualifies = (framework == "generic") or (raw_chars > 4000 and bool(log_path))
+        qualifies = (framework == "generic" and raw_chars > 1200) or (raw_chars > 4000 and bool(log_path))
         if qualifies:
             distilled, flash_status = _distill_failure_with_flash(
                 lines,

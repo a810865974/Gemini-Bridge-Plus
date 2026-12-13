@@ -74,11 +74,21 @@ def is_flash_feature_enabled(feature: str, directory: Path | None = None) -> boo
     return policy["enabled"] and policy.get(feature, True)
 
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
-    re.compile(r"\b(sk-[A-Za-z0-9_-]{16,})\b"),
-    re.compile(r"\b(ghp_[A-Za-z0-9]{20,})\b"),
-    re.compile(r"\b(AIza[0-9A-Za-z_-]{20,})\b"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)\b(?P<prefix>Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(r"(?P<prefix>/mcp/)[A-Za-z0-9._~-]{8,}"),
+    re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bgsk_[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?"),
+    re.compile(
+        r"(?i)\b(?P<prefix>(?:password|passwd|api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|token)"
+        r"\s*[:=]\s*['\"]?)[A-Za-z0-9._~+/=-]{12,}"
+    ),
 )
 
 
@@ -157,11 +167,16 @@ def tighten_file_acl(
         return False, str(exc)
 
 
+def _replace_secret(match: re.Match[str]) -> str:
+    prefix = match.groupdict().get("prefix")
+    return f"{prefix}[REDACTED]" if prefix else "[REDACTED]"
+
+
 def redact_secrets(text: str) -> str:
-    """Mask common bearer tokens, API keys, and PEM blocks."""
+    """Mask common bearer tokens, API keys, credentials, JWTs, Secret URLs, and PEM blocks."""
     if not text:
         return text
     out = text
     for pat in _SECRET_PATTERNS:
-        out = pat.sub(lambda m: (m.group(1) + "[REDACTED]") if m.lastindex and m.group(1).lower().startswith("bearer") else "[REDACTED]", out)
+        out = pat.sub(_replace_secret, out)
     return out

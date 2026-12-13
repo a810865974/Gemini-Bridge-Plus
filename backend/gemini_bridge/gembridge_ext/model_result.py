@@ -4,7 +4,7 @@ import json
 COMPACT_TOOLS = {
     "file_access_scope", "read_project_files", "write_project_files", "patch_project_files",
     "search_files", "project_inspect", "workspace_memory_read", "mcp_hub_search",
-    "mcp_hub_call", "agent_consult", "agent_delegate",
+    "mcp_hub_call", "agent_consult", "agent_delegate", "agent_job_status",
 }
 
 
@@ -74,6 +74,13 @@ def project_result(name, raw):
     elif name in ("agent_consult", "agent_delegate") and out.get("digest"):
         from .multi_engine.manager import compact_digest
         return compact_digest(out)
+    elif name == "agent_job_status":
+        job = out.get("job")
+        if isinstance(job, dict) and job.get("digest"):
+            from .multi_engine.manager import compact_digest
+            out["job"] = compact_digest(job)
+        elif isinstance(out.get("jobs"), list) and out["jobs"]:
+            out["jobs"] = _table([dict(row) for row in out["jobs"] if isinstance(row, dict)])
     return out
 
 
@@ -109,24 +116,49 @@ def approval_payload(name, original, compact):
 
 def compact_response(name, result):
     from mcp import types
-    if not isinstance(result, types.CallToolResult) or result.isError or len(result.content) != 1:
+    if not isinstance(result, types.CallToolResult) or result.isError or not result.content:
         return result
     block = result.content[0]
     if not isinstance(block, types.TextContent):
         return result
+    tail_blocks = list(result.content[1:])
+    for extra_block in tail_blocks:
+        if not isinstance(extra_block, types.TextContent):
+            return result
+        try:
+            extra_obj = json.loads(extra_block.text)
+        except (ValueError, TypeError):
+            return result
+        if not isinstance(extra_obj, dict) or set(extra_obj) != {"_owner_messages"}:
+            return result
     try:
         raw = json.loads(block.text)
         if not isinstance(raw, dict) or raw.get("interrupted_by_owner"):
             return result
-        if result.structuredContent is not None and _encode(raw) != _encode(result.structuredContent):
-            return result
+        sc = result.structuredContent
+        carry_owner_msgs = None
+        if sc is not None and _encode(raw) != _encode(sc):
+            if (
+                tail_blocks
+                and isinstance(sc, dict)
+                and "_owner_messages" in sc
+                and "_owner_messages" not in raw
+                and _encode(raw) == _encode({k: v for k, v in sc.items() if k != "_owner_messages"})
+            ):
+                carry_owner_msgs = sc["_owner_messages"]
+            else:
+                return result
         projected = project_result(name, raw)
         text = _encode(projected)
         if len(text) >= len(block.text):
             return result
-        updates = {"content": [block.model_copy(update={"text": text})]}
-        if result.structuredContent is not None:
-            updates["structuredContent"] = projected
+        updates = {"content": [block.model_copy(update={"text": text}), *tail_blocks]}
+        if sc is not None:
+            updates["structuredContent"] = (
+                {**projected, "_owner_messages": carry_owner_msgs}
+                if carry_owner_msgs is not None
+                else projected
+            )
         return result.model_copy(update=updates)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return result

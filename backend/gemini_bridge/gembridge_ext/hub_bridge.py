@@ -196,8 +196,84 @@ def get_hub(directory: Path | None = None) -> McpHub:
     hub = _HUB_CACHE.get(key)
     if hub is None:
         hub = McpHub(home_dir=base)
+        hub.sync_grace_sec = max(float(hub.call_timeout_sec), 600.0)
         _HUB_CACHE[key] = hub
     return hub
+
+
+_MODEL_JOB_CORE_KEYS = (
+    "jobId",
+    "status",
+    "badge",
+    "engine",
+    "model",
+    "effort",
+    "readonly",
+    "projectId",
+    "threadId",
+    "createdAt",
+    "finishedAt",
+    "changedFiles",
+    "checkpointId",
+    "verifyExitCode",
+    "fullLogPath",
+    "tokenUsage",
+    "quotaAfter",
+    "error",
+    "errorKind",
+    "digest",
+    "digestLayout",
+)
+_MODEL_JOB_OPTIONAL_KEYS = (
+    "progress",
+    "lastEventAgeSec",
+    "preview_version",
+    "logTail",
+    "logTruncated",
+)
+_MODEL_JOB_LIST_KEYS = (
+    "jobId",
+    "engine",
+    "model",
+    "effort",
+    "readonly",
+    "status",
+    "badge",
+    "progress",
+    "projectId",
+    "createdAt",
+    "finishedAt",
+    "changedFiles",
+    "checkpointId",
+    "tokenUsage",
+    "quotaAfter",
+    "fullLogPath",
+)
+
+
+def _project_agent_job_for_model(item: dict[str, Any]) -> dict[str, Any]:
+    """Whitelist projection for MCP `agent_job_status` so HUD/prompt fields never bloat main-model context."""
+    is_running = item.get("status") == "running"
+    out: dict[str, Any] = {}
+    for k in _MODEL_JOB_CORE_KEYS:
+        if k in item:
+            out[k] = item[k]
+    if is_running and "liveText" in item:
+        out["liveText"] = item["liveText"]
+    for k in _MODEL_JOB_OPTIONAL_KEYS:
+        if k in item and item[k] not in (None, ""):
+            out[k] = item[k]
+    if "unchanged" in item and isinstance(item["unchanged"], list):
+        filtered_unchanged = [k for k in item["unchanged"] if k != "promptPreview"]
+        if filtered_unchanged:
+            out["unchanged"] = filtered_unchanged
+    if item.get("notes"):
+        out["notes"] = list(item["notes"])
+    return out
+
+
+def _project_agent_job_list_item_for_model(item: dict[str, Any]) -> dict[str, Any]:
+    return {k: item[k] for k in _MODEL_JOB_LIST_KEYS if k in item}
 
 
 def _run_coro_sync(coro):
@@ -375,6 +451,7 @@ def register_extensions(ctx, state: Path) -> None:
     async def mcp_hub_call(server: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Invoke a tool on an enabled local stdio MCP server managed by the MCP Hub."""
         hub._load_config()
+        hub.sync_grace_sec = max(float(hub.call_timeout_sec), 600.0)
         return await hub.call_tool(
             tool,
             arguments or {},
@@ -639,9 +716,11 @@ def register_extensions(ctx, state: Path) -> None:
             if item is None:
                 return {"ok": False, "error": f"未找到任务或无权访问: {job_id}"}
             from .multi_engine.manager import preview_delta
-            return {"ok": True, "job": item if include_log_tail else preview_delta(item, preview_version)}
+            projected = item if include_log_tail else preview_delta(item, preview_version)
+            return {"ok": True, "job": _project_agent_job_for_model(projected)}
         project_id, _, _ = ctx.projects.select(project, None)
-        return {"ok": True, "jobs": me_mgr.list_jobs(limit=limit, project_id=project_id)}
+        raw_jobs = me_mgr.list_jobs(limit=limit, project_id=project_id)
+        return {"ok": True, "jobs": [_project_agent_job_list_item_for_model(j) for j in raw_jobs]}
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     def agent_job_cancel(job_id: str, project: str | None = None) -> dict[str, Any]:
@@ -1540,7 +1619,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         mode = str(request.get("mode") or "catalog")
         if not source_path:
             raise ValueError("sourcePath is required.")
-        res = hub.import_from_source(source_path, server_names=server_names, mode=mode)
+        res = hub.import_from_source(source_path, names=server_names, default_mode=mode)
         return {"result": res, "status": _status_with_presets(hub, directory)}
 
     if op == "hub.upsert":
