@@ -994,15 +994,17 @@ class PortFallbackTests(unittest.TestCase):
                 api.save_console_settings({"hudMaxItems": limit})
                 self.assertEqual(DesktopBridgeApi(sd).get_console_settings()["hudMaxItems"], limit)
 
-            saved = api.save_console_settings({"hudMaxItems": 0, "hudMaxSplitRatio": "3.5:1"})
+            saved = api.save_console_settings({"hudMaxItems": 0, "hudMaxSplitRatio": "3.5:1", "skipSessionTicket": True})
             self.assertTrue(saved["ok"])
             self.assertEqual(saved["hudMaxItems"], 0)
             self.assertEqual(saved["hudMaxSplitRatio"], "3.5:1")
+            self.assertTrue(saved["skipSessionTicket"])
             self.assertEqual(applied, ["3.5:1"])
 
             reloaded = api.get_console_settings()
             self.assertEqual(reloaded["hudMaxItems"], 0)
             self.assertEqual(reloaded["hudMaxSplitRatio"], "3.5:1")
+            self.assertTrue(reloaded["skipSessionTicket"])
 
 
 if __name__ == "__main__":

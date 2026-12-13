@@ -103,6 +103,24 @@ class ChatTicketTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 store.check_chat_ticket("link-b1", token)
 
+    def test_skip_session_ticket_setting_falls_back_to_local_permissions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            store = Store(state / "store.db")
+            store.sync_links("origin-a", {"link-a1": "Gemini · 11111111"})
+            token = store.chat_ticket("origin-a", "link-a1", "/app/chat-1")["sessionToken"]
+            with self.assertRaises(PermissionError):
+                store.check_chat_ticket("link-a1", None)
+            with self.assertRaises(PermissionError):
+                store.check_chat_ticket("link-a1", "GB-0000-0000-0000")
+
+            (state / "desktop_prefs.json").write_text(json.dumps({"skipSessionTicket": True}), encoding="utf-8")
+            self.assertIsNone(store.check_chat_ticket("link-a1", None))
+            self.assertIsNone(store.check_chat_ticket("link-a1", "GB-0000-0000-0000"))
+            resolved = store.check_chat_ticket("link-a1", token)
+            self.assertIsNotNone(resolved)
+            self.assertEqual(resolved["path"], "/app/chat-1")
+
     def test_missing_ticket_precedes_effects_and_note_delivery(self):
         with tempfile.TemporaryDirectory() as folder:
             state, project = Path(folder) / "state", Path(folder) / "demo"

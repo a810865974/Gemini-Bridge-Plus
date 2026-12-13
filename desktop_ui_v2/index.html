@@ -391,6 +391,24 @@
           </div>
         </div>
 
+        <div class="card settings-card">
+          <div class="card-head">
+            <h2 data-i18n="settings.sessionTitle">会话与权限</h2>
+          </div>
+          <div class="settings-list">
+            <div class="setting-row">
+              <div class="setting-info">
+                <label class="setting-label" for="set-skip-session-ticket" data-i18n="settings.skipSessionTicket">免会话凭证（统一走本地权限）</label>
+                <div class="setting-desc" id="set-skip-session-ticket-desc" data-i18n="settings.skipSessionTicketDesc">开启后，新对话或上下文压缩未带会话编号时不再拦截，直接按本地默认权限执行（工作区白名单与弹窗审批仍照常生效）</div>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-skip-session-ticket" aria-describedby="set-skip-session-ticket-desc" />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+
         <div class="card settings-card" id="settings-cli-card">
           <div class="card-head cli-card-head" id="settings-cli-head" role="button" tabindex="0" aria-expanded="false" aria-controls="settings-cli-drawer">
             <div>

@@ -243,7 +243,7 @@ DEFAULT_HUD_MAX_ITEMS = 300
 DEFAULT_HUD_SPLIT_RATIO = "3:1"
 
 _console_settings_lock = threading.Lock()
-_CONSOLE_SETTING_KEYS = ("theme", "hudMaxItems", "hudMaxSplitRatio")
+_CONSOLE_SETTING_KEYS = ("theme", "hudMaxItems", "hudMaxSplitRatio", "skipSessionTicket")
 
 DEFAULT_DESKTOP_PREFS = {
     "mode": "tunnel",
@@ -256,6 +256,7 @@ DEFAULT_DESKTOP_PREFS = {
     "hudFollowMinimize": True,
     "hudMaxItems": DEFAULT_HUD_MAX_ITEMS,
     "hudMaxSplitRatio": DEFAULT_HUD_SPLIT_RATIO,
+    "skipSessionTicket": False,
     "theme": "light",
 }
 
@@ -370,6 +371,7 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
         "hudFollowMinimize": bool(src.get("hudFollowMinimize", True)),
         "hudMaxItems": hud_max_items,
         "hudMaxSplitRatio": hud_max_split_ratio,
+        "skipSessionTicket": bool(src.get("skipSessionTicket", False)),
         "theme": theme if theme in ("light", "sage", "dark") else DEFAULT_DESKTOP_PREFS["theme"],
     }
 
@@ -1142,6 +1144,7 @@ class DesktopBridgeApi:
             "hudMaxItems": int(prefs.get("hudMaxItems", DEFAULT_HUD_MAX_ITEMS)),
             "hudMaxSplitRatio": str(prefs.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO),
             "hudSplitRatioOptions": list(HUD_SPLIT_RATIOS),
+            "skipSessionTicket": bool(prefs.get("skipSessionTicket", False)),
             "theme": prefs["theme"],
         }
 
@@ -1164,6 +1167,7 @@ class DesktopBridgeApi:
             "hudMaxItems": int(saved.get("hudMaxItems", DEFAULT_HUD_MAX_ITEMS)),
             "hudMaxSplitRatio": str(saved.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO),
             "hudSplitRatioOptions": list(HUD_SPLIT_RATIOS),
+            "skipSessionTicket": bool(saved.get("skipSessionTicket", False)),
             "theme": saved["theme"],
         }
 

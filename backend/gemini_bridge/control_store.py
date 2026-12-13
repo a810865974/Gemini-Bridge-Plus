@@ -510,12 +510,21 @@ class Store(NoteRouting):
                 }
         return None
 
+    def _skip_session_ticket_enabled(self) -> bool:
+        raw = str(self.path or "")
+        if not raw or raw == ":memory:" or raw.startswith("file:"):
+            return False
+        prefs = read_json(Path(raw).parent / "desktop_prefs.json", {})
+        return isinstance(prefs, dict) and bool(prefs.get("skipSessionTicket", False))
+
     def check_chat_ticket(self, cid, token):
         with self.read_snapshot() as db:
             if token is None and not db.execute("SELECT 1 FROM chat_sessions WHERE cid=? LIMIT 1", (cid,)).fetchone():
                 return None
             if session := self.resolve_chat_session(db, cid, token):
                 return session
+        if self._skip_session_ticket_enabled():
+            return None
         raise PermissionError(self._text("session.ticket_required"))
 
     def _stale_session_approvals(self, db, instance, token):

@@ -229,6 +229,9 @@ const I18N = {
     "settings.unlimited": "无限",
     "settings.hudMaxRatio": "侧栏最大化时的比例",
     "settings.hudMaxRatioDesc": "点击侧窗最大化按钮时，Gemini 主窗口与伴随侧窗的宽度比例",
+    "settings.sessionTitle": "会话与权限",
+    "settings.skipSessionTicket": "免会话凭证（统一走本地权限）",
+    "settings.skipSessionTicketDesc": "开启后，新对话或上下文压缩未带会话编号时不再拦截，直接按本地默认权限执行（工作区白名单与弹窗审批仍照常生效）",
     "settings.saved": "设置已保存",
     "settings.saveFailed": "保存设置失败",
     "settings.cliTitle": "常用 CLI 环境检测",
@@ -644,6 +647,9 @@ const I18N = {
     "settings.unlimited": "Unlimited",
     "settings.hudMaxRatio": "HUD Maximize Split Ratio",
     "settings.hudMaxRatioDesc": "Width ratio between Gemini main window and Sidecar HUD when maximized",
+    "settings.sessionTitle": "Session & Permissions",
+    "settings.skipSessionTicket": "Skip session ticket (use local permissions)",
+    "settings.skipSessionTicketDesc": "When enabled, calls without a session ticket fall back to local default permissions instead of blocking (workspace allowlist & approval prompts still apply).",
     "settings.saved": "Settings saved",
     "settings.saveFailed": "Failed to save settings",
     "settings.cliTitle": "Common CLI Check",
@@ -1116,11 +1122,15 @@ async function loadConsoleSettings({ applySavedTheme = false } = {}) {
     if (applySavedTheme && revision === themeRevision && res.theme) applyTheme(res.theme);
     const maxEl = document.getElementById("set-hud-max-items");
     const ratioEl = document.getElementById("set-hud-max-ratio");
+    const skipTicketEl = document.getElementById("set-skip-session-ticket");
     if (maxEl && document.activeElement !== maxEl) {
       selectMaxItems(maxEl, res.hudMaxItems);
     }
     if (ratioEl && document.activeElement !== ratioEl) {
       ratioEl.value = String(res.hudMaxSplitRatio || "3:1");
+    }
+    if (skipTicketEl && document.activeElement !== skipTicketEl) {
+      skipTicketEl.checked = Boolean(res.skipSessionTicket);
     }
   } catch (_e) {
     // ignore
@@ -1141,10 +1151,12 @@ async function saveConsoleSettings(patch) {
     if ("theme" in patch) return;
     const maxEl = document.getElementById("set-hud-max-items");
     const ratioEl = document.getElementById("set-hud-max-ratio");
+    const skipTicketEl = document.getElementById("set-skip-session-ticket");
     if (maxEl && "hudMaxItems" in patch && res.hudMaxItems !== undefined) {
       selectMaxItems(maxEl, res.hudMaxItems);
     }
     if (ratioEl && "hudMaxSplitRatio" in patch && res.hudMaxSplitRatio) ratioEl.value = String(res.hudMaxSplitRatio);
+    if (skipTicketEl && "skipSessionTicket" in patch) skipTicketEl.checked = Boolean(res.skipSessionTicket);
     toast(t("settings.saved"));
   } catch (err) {
     toast(err?.message || t("settings.saveFailed"), true);
@@ -1619,6 +1631,13 @@ function bindEvents() {
   if (maxRatioSelect) {
     maxRatioSelect.addEventListener("change", () => {
       saveConsoleSettings({ hudMaxSplitRatio: maxRatioSelect.value });
+    });
+  }
+
+  const skipTicketChk = document.getElementById("set-skip-session-ticket");
+  if (skipTicketChk) {
+    skipTicketChk.addEventListener("change", () => {
+      saveConsoleSettings({ skipSessionTicket: Boolean(skipTicketChk.checked) });
     });
   }
 
