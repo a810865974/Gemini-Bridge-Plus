@@ -3440,9 +3440,16 @@ class McpHub:
                 try:
                     rt, _, spawned_now = await self._ensure_started(resolved_server, acquire_call=True)
                     failed_proc = rt.process
-                    if not is_idempotent_tool and rt is not None:
-                        meta_t = next((t for t in (rt.tools or []) if t.get("name") == raw_tool), None)
-                        ann = (meta_t or {}).get("annotations") if isinstance(meta_t, dict) else None
+                    if not is_idempotent_tool:
+                        meta_t = tool_def
+                        if meta_t is None:
+                            with self._config_lock:
+                                cur_cfg = self._servers.get(resolved_server) or {}
+                                meta_t = next(
+                                    (t for t in cur_cfg.get("cached_tools", []) if str(t.get("name")) == raw_tool),
+                                    None,
+                                )
+                        ann = meta_t.get("annotations") if isinstance(meta_t, dict) else None
                         if isinstance(ann, dict) and ann.get("readOnlyHint") is True and ann.get("destructiveHint") is not True:
                             is_idempotent_tool = True
                     resp = await self._send_rpc(
