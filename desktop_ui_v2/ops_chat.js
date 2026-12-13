@@ -29,10 +29,20 @@
   };
   const logIcon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${logIcons[name]}</svg>`;
 
-  function cleanReply(text) {
+  function stripEngineBadgePrefix(text) {
     return String(text || "").replace(/\r\n/g, "\n").trim()
       .replace(/^\[(?:Codex|AGY)\b[^\]\n]*\][ \t]+status=[^\n]*(?:\n|$)/i, "").trim()
+      .replace(/^\[(?:Codex|AGY)\b[^\]\n]*\][ \t]*/i, "").trim()
+      .replace(/^(?:Codex|AGY)\s*[:：]\s*/i, "").trim();
+  }
+
+  function cleanReply(text) {
+    return stripEngineBadgePrefix(text)
       .replace(/(?:^|\n)[ \t]*Full log(?: \(distilled above\))?:[^\n]*(?:\n(?![ \t]*\n)[^\n]+)*$/i, "").trimEnd();
+  }
+
+  function cleanProgress(text) {
+    return stripEngineBadgePrefix(text);
   }
 
   function logPathParts(path) {
@@ -336,6 +346,7 @@
       const rawPrompt = first.promptPreview || ref.promptPreview || first.summary;
       const { take, prompt } = splitModeratorTake(rawPrompt);
       const reply = cleanReply(first.responsePreview || ref.summaryPreview || first.log) || statusText;
+      const progressText = cleanProgress(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
       const tokens = first.tokenUsage || ref.tokenUsage;
       const span = Number.isFinite(firstPoll) && lastPoll >= firstPoll ? Math.round(lastPoll - firstPoll) : 0;
@@ -379,8 +390,8 @@
           <div class="td-chat-bubble td-chat-reply-${engineKey}">
             <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
             <div class="td-chat-text"${running && engine === "codex" ? " data-live-reply" : ""}>${esc(reply)}</div>
-            ${running && (first.progress || ref.progress) && (first.progress || ref.progress) !== reply
-              ? `<div class="td-chat-meta">${esc(first.progress || ref.progress)}</div>` : ""}
+            ${running && progressText && progressText !== reply
+              ? `<div class="td-chat-text td-chat-progress">${esc(progressText)}</div>` : ""}
             ${notes.map((note) => `<div class="td-chat-text td-chat-meta">${esc(note)}</div>`).join("")}
             ${fullLogPath ? renderLog(fullLogPath, en, esc) : ""}
           </div>

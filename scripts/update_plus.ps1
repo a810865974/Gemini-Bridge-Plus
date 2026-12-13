@@ -1,6 +1,5 @@
 ﻿[CmdletBinding()]
 param(
-    [switch]$SkipPull,
     [switch]$NoRestart
 )
 
@@ -53,7 +52,7 @@ Write-Host "==================================================" -ForegroundColor
 Write-Host "仓库目录: $repoRoot"
 
 # 1. 刷新最新系统/用户 PATH（确保新装的 winget CLI 立刻被新进程继承）
-Write-Step "1/5 刷新系统与用户 PATH 环境变量"
+Write-Step "1/4 刷新系统与用户 PATH 环境变量"
 Refresh-SessionPath
 $cliStatus = @()
 foreach ($tool in @('rg', 'pwsh', 'fd', 'jq', 'gh')) {
@@ -62,49 +61,8 @@ foreach ($tool in @('rg', 'pwsh', 'fd', 'jq', 'gh')) {
 }
 Write-Host ("常用 CLI 检测: " + ($cliStatus -join ' | ')) -ForegroundColor Gray
 
-# 2. 检查并拉取最新代码
-Write-Step "2/5 检查并同步 Git 最新代码"
-Push-Location $repoRoot
-try {
-    $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
-    $beforeHead = (& git rev-parse --short HEAD).Trim()
-    $dirtyLines = @(& git status --porcelain)
-
-    if (-not $SkipPull) {
-        & git fetch origin --prune
-        if ($LASTEXITCODE -ne 0) {
-            throw "git fetch origin 失败（退出码 $LASTEXITCODE）"
-        }
-        if ($dirtyLines.Count -gt 0) {
-            Write-Host "检测到本地有未提交修改（$($dirtyLines.Count) 项），跳过 git pull 以保护本地改动。" -ForegroundColor Yellow
-        } else {
-            & git pull --ff-only origin $branch
-            if ($LASTEXITCODE -ne 0) {
-                throw "git pull --ff-only origin $branch 失败（退出码 $LASTEXITCODE）"
-            }
-        }
-    } else {
-        Write-Host "已指定 -SkipPull，跳过远端拉取。" -ForegroundColor Yellow
-    }
-
-    $afterHead = (& git rev-parse --short HEAD).Trim()
-    $afterFull = (& git rev-parse HEAD).Trim()
-    $remoteFull = (& git rev-parse "origin/$branch" 2>$null)
-    if ($remoteFull) { $remoteFull = $remoteFull.Trim() }
-    $commitSubject = (& git log -1 --pretty=%s).Trim()
-    $commitDate = (& git log -1 --pretty=%ci).Trim()
-
-    if ($beforeHead -eq $afterHead) {
-        Write-Host "代码版本未变化: $afterHead ($commitSubject)" -ForegroundColor Green
-    } else {
-        Write-Host "代码已更新: $beforeHead -> $afterHead ($commitSubject)" -ForegroundColor Green
-    }
-} finally {
-    Pop-Location
-}
-
-# 3. 停止正在运行的 LocalPilot 桌面进程（避免文件占用与旧 PATH 残留）
-Write-Step "3/5 停止正在运行的 LocalPilot 进程"
+# 2. 停止正在运行的 LocalPilot 桌面进程（避免文件占用与旧 PATH 残留）
+Write-Step "2/4 停止正在运行的 LocalPilot 进程"
 $runningProcs = @(Get-LocalPilotProcesses)
 if ($runningProcs.Count -gt 0) {
     foreach ($p in $runningProcs) {
@@ -121,8 +79,8 @@ if ($runningProcs.Count -gt 0) {
     Write-Host "未检测到运行中的 LocalPilot 进程。" -ForegroundColor Gray
 }
 
-# 4. 自动安装/同步依赖与桌面前端资源
-Write-Step "4/5 安装并同步依赖与桌面资源"
+# 3. 自动安装/同步依赖与桌面前端资源
+Write-Step "3/4 安装并同步依赖与桌面资源"
 $installScript = Join-Path $PSScriptRoot 'install.ps1'
 if (-not (Test-Path $installScript)) {
     throw "未找到安装脚本: $installScript"
@@ -148,8 +106,8 @@ $hasFlashFlag = $partsCheck[2]
 $hasRefreshFlag = $partsCheck[3]
 Write-Host "包版本: gemini-bridge $pkgVersion | 模块路径: $pkgPath" -ForegroundColor Green
 
-# 5. 重启并验证服务在线与最新版确认
-Write-Step "5/5 重启 LocalPilot 并确认运行状态"
+# 4. 重启并核对本地与远端仓库是否为同一版本
+Write-Step "4/4 重启 LocalPilot 并核对版本一致性"
 $newPid = $null
 $runtimeOrigin = ""
 $runtimeReady = $false
@@ -191,18 +149,33 @@ if (-not $NoRestart) {
     }
 }
 
-$isUpToDate = ($remoteFull -and ($afterFull -eq $remoteFull))
+Push-Location $repoRoot
+try {
+    $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+    $localShort = (& git rev-parse --short HEAD).Trim()
+    $localFull = (& git rev-parse HEAD).Trim()
+    $remoteFull = (& git rev-parse "origin/$branch" 2>$null)
+    if ($remoteFull) { $remoteFull = $remoteFull.Trim() }
+    $remoteShort = if ($remoteFull) { $remoteFull.Substring(0, [Math]::Min(7, $remoteFull.Length)) } else { "未知" }
+    $commitSubject = (& git log -1 --pretty=%s).Trim()
+    $commitDate = (& git log -1 --pretty=%ci).Trim()
+    $dirtyLines = @(& git status --porcelain)
+} finally {
+    Pop-Location
+}
+
+$isSameVersion = ($remoteFull -and ($localFull -eq $remoteFull))
 Write-Host ""
 Write-Host "==================================================" -ForegroundColor DarkGreen
-if ($isUpToDate -and $dirtyLines.Count -eq 0) {
-    Write-Host "  [确认] 当前已是最新版 (与 origin/$branch 完全一致)" -ForegroundColor Green
-} elseif ($dirtyLines.Count -gt 0) {
-    Write-Host "  [提示] 已按当前本地代码完成安装与重启（含本地未提交改动）" -ForegroundColor Yellow
+if ($isSameVersion -and $dirtyLines.Count -eq 0) {
+    Write-Host "  [确认] 本地与远端仓库版本完全一致 ($localShort == origin/$branch)" -ForegroundColor Green
+} elseif ($isSameVersion) {
+    Write-Host "  [确认] HEAD 与远端一致 ($localShort == origin/$branch)，另有 $($dirtyLines.Count) 项本地未提交改动" -ForegroundColor Yellow
 } else {
-    Write-Host "  [提示] 本地版本 $afterHead（与 origin/$branch 存在差异，请检查 Git 分支状态）" -ForegroundColor Yellow
+    Write-Host "  [提示] 本地版本 $localShort 与远端 origin/$branch ($remoteShort) 不一致" -ForegroundColor Yellow
 }
 Write-Host "--------------------------------------------------" -ForegroundColor DarkGreen
-Write-Host "  Git 版本  : $afterHead ($branch) · $commitDate"
+Write-Host "  Git 版本  : $localShort ($branch) · $commitDate"
 Write-Host "  最新提交  : $commitSubject"
 Write-Host "  安装状态  : gemini-bridge $pkgVersion (flashLogDistill=$hasFlashFlag, pathRefresh=$hasRefreshFlag)"
 if (-not $NoRestart) {
