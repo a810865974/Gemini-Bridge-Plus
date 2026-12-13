@@ -298,6 +298,40 @@ def register_extensions(ctx, state: Path) -> None:
     me_mgr = get_multi_engine_manager(state)
     mcp = ctx.mcp
 
+    def _summarize_hub_call(server: str, tool: str, raw_args: Any) -> str:
+        inner = raw_args if isinstance(raw_args, dict) else {}
+        compact = lambda val, lim=120: " ".join(str(val or "").split())[:lim]
+        if server == "gemini_web":
+            model = compact(inner.get("model"), 32)
+            prompt = compact(inner.get("prompt"), 110)
+            mentions = inner.get("mentions") if isinstance(inner.get("mentions"), list) else []
+            mention_tag = " ".join(f"@{str(m).lstrip('@')}" for m in mentions[:3] if str(m).strip())
+            if tool in ("submit_gemini_web_task", "ask_gemini_web"):
+                meta = " ".join(p for p in (f"[{model}]" if model else "", mention_tag) if p)
+                head = f"分身派发{(' ' + meta) if meta else ''}"
+                return f"{head}：{prompt}"[:240] if prompt else f"{head} ({tool})"[:240]
+            if tool == "poll_gemini_web_task":
+                tid = compact(inner.get("task_id"), 36)
+                return f"分身轮询进度{f' ({tid})' if tid else ''}"[:240]
+            if tool == "download_gemini_web_files":
+                out_dir = compact(inner.get("output_dir"), 120)
+                return f"分身下载文件 → {out_dir}"[:240] if out_dir else "分身下载文件"
+            if tool == "save_gemini_web_images":
+                out_dir = compact(inner.get("output_dir"), 120)
+                return f"分身保存图片 → {out_dir}"[:240] if out_dir else "分身保存图片"
+            if tool == "delete_gemini_web_chat":
+                target = compact(inner.get("chat_title") or inner.get("chat_url") or "", 80)
+                return f"分身删除对话{f'：{target}' if target else ''}"[:240]
+            if tool == "close_gemini_web_tab":
+                return "分身关闭标签页"
+        preview = ""
+        for key in ("prompt", "query", "url", "output_dir", "path"):
+            if inner.get(key):
+                preview = compact(inner.get(key), 100)
+                break
+        base = f"mcp_hub_call · {server}:{tool}" if server else f"mcp_hub_call · {tool}"
+        return f"{base} · {preview}"[:240] if preview else base[:240]
+
     def resolve_hub(resolver, cid, action, arguments):
         project_id, _, _ = resolver.projects.select(None, None)
         if action == "mcp_hub_search":
@@ -308,7 +342,7 @@ def register_extensions(ctx, state: Path) -> None:
             project_id,
             (f"plugin:{HUB_PLUGIN_KEY}",),
             [f"{server}/{tool}" if server else tool],
-            f"mcp_hub_call · {server}:{tool}"[:240],
+            _summarize_hub_call(server, tool, arguments.get("arguments")),
         )
 
     def _match_project_for_path(projects_reg, path_str: str) -> str | None:
