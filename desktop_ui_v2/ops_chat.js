@@ -350,27 +350,41 @@
       const uiSummaryStatus = String(first.uiSummaryStatus || ref.uiSummaryStatus || "").trim();
       const uiSummaryModel = String(first.uiSummaryModel || ref.uiSummaryModel || "").trim();
       const hasUiSummary = !running && Boolean(uiSummary) && (uiSummaryStatus === "ready" || Boolean(uiSummary));
+      const promptUiSummary = String(first.promptUiSummary || ref.promptUiSummary || "").trim();
+      const promptUiSummaryStatus = String(first.promptUiSummaryStatus || ref.promptUiSummaryStatus || "").trim();
+      const promptUiSummaryModel = String(first.promptUiSummaryModel || ref.promptUiSummaryModel || "").trim();
+      const hasPromptUiSummary = Boolean(prompt && promptUiSummary) && (promptUiSummaryStatus === "ready" || Boolean(promptUiSummary));
       const rawKey = jobId(first) || first.callId || first.id || `${first.createdAt || ""}:${engineKey}:${String(prompt || "").slice(0, 40)}`;
-      const rawExpanded = hasUiSummary && readReplyRawExpansion().get(rawKey) === true;
-      const summaryModelText = uiSummaryModel
-        ? (window.formatModelLabel ? window.formatModelLabel({ model: uiSummaryModel, lang: lang === "zh" ? "zh-CN" : lang }) : uiSummaryModel)
+      const promptRawKey = `prompt:${rawKey}`;
+      const rawExpansion = (hasUiSummary || hasPromptUiSummary) ? readReplyRawExpansion() : null;
+      const formatSummaryModel = (modelName) => modelName
+        ? (window.formatModelLabel ? window.formatModelLabel({ model: modelName, lang: lang === "zh" ? "zh-CN" : lang }) : modelName)
         : "";
-      const replyBodyHtml = hasUiSummary
-        ? `<div class="td-chat-summary-block">
+      const renderSummaryFold = (summaryText, modelName, rawText, foldKey, isOpen) => {
+        const modelLabel = formatSummaryModel(modelName);
+        return `<div class="td-chat-summary-block">
             <div class="td-chat-summary-head">
               <span class="td-chat-summary-badge">${en ? "AI Summary" : "AI 总结"}</span>
-              ${summaryModelText ? `<span class="td-chat-summary-model">${esc(summaryModelText)}</span>` : ""}
+              ${modelLabel ? `<span class="td-chat-summary-model">${esc(modelLabel)}</span>` : ""}
             </div>
-            <div class="td-chat-text td-chat-summary-text">${esc(uiSummary)}</div>
+            <div class="td-chat-text td-chat-summary-text">${esc(summaryText)}</div>
           </div>
-          <details class="td-chat-raw-fold" data-reply-raw-key="${esc(rawKey)}"${rawExpanded ? " open" : ""}>
+          <details class="td-chat-raw-fold" data-reply-raw-key="${esc(foldKey)}"${isOpen ? " open" : ""}>
             <summary class="td-chat-raw-toggle">
               ${caret}
               <span class="td-chat-raw-label-closed">${en ? "Expand original" : "展开原文"}</span>
               <span class="td-chat-raw-label-open">${en ? "Collapse original" : "收起原文"}</span>
             </summary>
-            <div class="td-chat-text td-chat-raw-body">${esc(reply)}</div>
-          </details>`
+            <div class="td-chat-text td-chat-raw-body">${esc(rawText)}</div>
+          </details>`;
+      };
+      const reqBodyHtml = !prompt
+        ? ""
+        : hasPromptUiSummary
+          ? renderSummaryFold(promptUiSummary, promptUiSummaryModel, prompt, promptRawKey, rawExpansion.get(promptRawKey) === true)
+          : `<div class="td-chat-text">${esc(prompt)}</div>`;
+      const replyBodyHtml = hasUiSummary
+        ? renderSummaryFold(uiSummary, uiSummaryModel, reply, rawKey, rawExpansion.get(rawKey) === true)
         : `<div class="td-chat-text"${running && engine === "codex" ? " data-live-reply" : ""}>${esc(reply)}</div>`;
       const progressText = cleanProgress(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
@@ -394,7 +408,7 @@
       const reqHtml = suppressRequest ? "" : `<div class="td-chat-message td-chat-request">
           <div class="td-chat-bubble">
             ${renderStep ? "" : `<div class="td-chat-meta">${esc(turnTitle(first))}</div>`}
-            ${prompt ? `<div class="td-chat-text">${esc(prompt)}</div>` : ""}
+            ${reqBodyHtml}
           </div>
           ${avatar("gemini", "Gemini")}
         </div>`;

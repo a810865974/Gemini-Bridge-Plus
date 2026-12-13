@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections import OrderedDict
 import hashlib
 from .. import ai_reviewer
 from .. import config as token_config
@@ -24,6 +25,8 @@ from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
 # ---------------------------------------------------------------------------
 
 _HUD_SUMMARY_LIMIT = asyncio.Semaphore(2)
+_HUD_PROMPT_CACHE_SIZE = 32
+_GEMINI_TAKE_BLOCK = re.compile(r"\[\[GEMINI_TAKE\]\].*?\[\[/GEMINI_TAKE\]\]", re.DOTALL)
 _MAX_DIFF_DIGEST_CHARS = 2400
 
 
@@ -176,7 +179,9 @@ class MultiEngineManager:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._workers: set[asyncio.Task] = set()
         self._hud_summary_workers: set[asyncio.Task] = set()
-        self._hud_summary_keys: dict[str, set[str]] = {}
+        self._hud_summary_keys: dict[str, set[tuple[bool, str]]] = {}
+        self._hud_prompt_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._hud_prompt_inflight: dict[tuple[str, str], asyncio.Future[str | None]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._done_events: dict[str, asyncio.Event] = {}
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
@@ -320,6 +325,9 @@ class MultiEngineManager:
                 "uiSummary": j.get("uiSummary") or "",
                 "uiSummaryModel": j.get("uiSummaryModel") or "",
                 "uiSummaryStatus": j.get("uiSummaryStatus") or "",
+                "promptUiSummary": j.get("promptUiSummary") or "",
+                "promptUiSummaryModel": j.get("promptUiSummaryModel") or "",
+                "promptUiSummaryStatus": j.get("promptUiSummaryStatus") or "",
             }
             for j in visible
         ]
@@ -885,13 +893,13 @@ class MultiEngineManager:
                     prompt_notes.append(f"多模型讨论进度：{discuss_round}/{limit_n}")
         prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
         prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
+        visible_prompt = str(prompt or "").strip()
 
         def _build_prompt() -> str:
-            visible_part = str(prompt or "").strip()
-            body = visible_part
+            body = visible_prompt
             if readonly and relay_clean:
                 body = (
-                    f"{visible_part}\n\n"
+                    f"{visible_prompt}\n\n"
                     "[三方讨论互评上下文（仅供你参考并回应分歧点，回复时无需复述原文）]\n"
                     f"{relay_clean}"
                 )
@@ -937,9 +945,9 @@ class MultiEngineManager:
             "changedFiles": [],
             "checkpointId": "",
             "promptPreview": (
-                f"[[GEMINI_TAKE]]\n{take_clean[:4000]}\n[[/GEMINI_TAKE]]\n{str(prompt or '').strip()}"[:16000]
+                f"[[GEMINI_TAKE]]\n{take_clean[:4000]}\n[[/GEMINI_TAKE]]\n{visible_prompt}"[:16000]
                 if (readonly and take_clean)
-                else str(prompt or "").strip()[:16000]
+                else visible_prompt[:16000]
             ),
             "digest": "",
             "fullLogPath": "",
@@ -1176,9 +1184,10 @@ class MultiEngineManager:
                         job.update(terminal)
                         done_ev.set()
                     if final_status in ("completed", "failed", "interrupted"):
-                        task = asyncio.create_task(self._summarize_hud_reply(job, assistant_text))
-                        self._hud_summary_workers.add(task)
-                        task.add_done_callback(self._hud_summary_workers.discard)
+                        for text, is_prompt in ((assistant_text, False), (visible_prompt, True)):
+                            task = asyncio.create_task(self._summarize_hud_text(job, text, is_prompt=is_prompt))
+                            self._hud_summary_workers.add(task)
+                            task.add_done_callback(self._hud_summary_workers.discard)
 
         worker = asyncio.create_task(_worker())
         self._workers.add(worker)
@@ -1291,25 +1300,35 @@ class MultiEngineManager:
         except Exception:
             pass
 
-    async def _summarize_hud_reply(self, job: dict[str, Any], assistant_text: str) -> None:
+    async def _summarize_hud_text(self, job: dict[str, Any], text: str, *, is_prompt: bool = False) -> None:
         from ...control_store import Store
 
         try:
             if not token_config.is_flash_feature_enabled("hudChatSummary", self.state):
                 return
-            clean_text = _ANSI_RE.sub("", assistant_text).replace("\x00", "").strip()
+            clean_text = _ANSI_RE.sub("", text).replace("\x00", "")
+            if is_prompt:
+                clean_text = _GEMINI_TAKE_BLOCK.sub("", clean_text)
+            clean_text = clean_text.strip()
             digest = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
             job_id = job["jobId"]
             seen = self._hud_summary_keys.setdefault(job_id, set())
-            if digest in seen:
+            job_key = (is_prompt, digest)
+            if job_key in seen:
                 return
-            seen.add(digest)
+            seen.add(job_key)
             store = await asyncio.to_thread(Store, self.state / "control.sqlite3")
+            if is_prompt:
+                update = store.update_engine_usage_prompt_summary
+                fields = ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus")
+            else:
+                update = store.update_engine_usage_summary
+                fields = ("uiSummary", "uiSummaryModel", "uiSummaryStatus")
 
             async def set_summary(status: str, summary: str = "", model: str = "") -> bool:
-                written = await asyncio.to_thread(store.update_engine_usage_summary, job_id, summary, model, status)
+                written = await asyncio.to_thread(update, job_id, summary, model, status)
                 if written:
-                    job.update(uiSummary=summary, uiSummaryModel=model, uiSummaryStatus=status)
+                    job.update(zip(fields, (summary, model, status)))
                 return written
 
             if len(clean_text) < 500 and sum(bool(line.strip()) for line in clean_text.splitlines()) < 10:
@@ -1319,28 +1338,71 @@ class MultiEngineManager:
                 return
 
             try:
-                async with _HUD_SUMMARY_LIMIT:
-                    ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
-                    if not ready or cfg is None or not token_config.get_token_policy(self.state)["hudChatSummary"]:
-                        raise ValueError("HUD summary is no longer enabled")
-                    call_cfg = {**cfg, "timeoutSeconds": max(float(cfg["timeoutSeconds"]), 30.0)}
-                    raw = await asyncio.to_thread(
-                        ai_reviewer._call_llm,
-                        call_cfg,
-                        '将助手回复概括成 1 至 2 句简体中文，目标 50 至 100 字，保留关键结论。'
-                        '仅概括回复中的内容。请输出 JSON 对象 {"summary":"…"}。',
-                        clean_text,
-                        max_tokens=None,
+                if is_prompt:
+                    summary, model = await self._get_hud_prompt_summary(clean_text, digest)
+                else:
+                    summary, model = await self._generate_hud_summary(
+                        clean_text, "概括助手回复，保留关键结论，仅使用回复中的内容。",
                     )
-                    parsed = ai_reviewer._extract_json_object(raw)
-                    summary = parsed.get("summary") if parsed else None
-                    if not isinstance(summary, str) or not summary.strip():
-                        raise ValueError("Missing HUD summary")
-                await set_summary("ready", summary.strip(), cfg["model"])
+                await set_summary("ready", summary, model)
             except (Exception, asyncio.CancelledError):
                 await set_summary("failed")
         except Exception:
             pass
+
+    async def _get_hud_prompt_summary(self, text: str, digest: str) -> tuple[str, str]:
+        ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
+        if not ready or cfg is None or not token_config.get_token_policy(self.state)["hudChatSummary"]:
+            raise ValueError("HUD summary is no longer enabled")
+        model = cfg["model"]
+        key = (digest, model)
+        if key in self._hud_prompt_cache:
+            self._hud_prompt_cache.move_to_end(key)
+            return self._hud_prompt_cache[key], model
+        if pending := self._hud_prompt_inflight.get(key):
+            summary = await asyncio.shield(pending)
+            if summary is None:
+                raise ValueError("Shared HUD summary failed")
+            return summary, model
+
+        pending = asyncio.get_running_loop().create_future()
+        self._hud_prompt_inflight[key] = pending
+        summary = None
+        try:
+            summary, model = await self._generate_hud_summary(
+                text, "概括 Gemini 派发或讨论的任务及关键要求，省略客套，仅使用提问正文中的内容。",
+                expected_model=model,
+            )
+            self._hud_prompt_cache[key] = summary
+            if len(self._hud_prompt_cache) > _HUD_PROMPT_CACHE_SIZE:
+                self._hud_prompt_cache.popitem(last=False)
+            return summary, model
+        finally:
+            self._hud_prompt_inflight.pop(key)
+            pending.set_result(summary)
+
+    async def _generate_hud_summary(
+        self, text: str, instruction: str, *, expected_model: str | None = None,
+    ) -> tuple[str, str]:
+        async with _HUD_SUMMARY_LIMIT:
+            ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
+            if not ready or cfg is None or not token_config.get_token_policy(self.state)["hudChatSummary"]:
+                raise ValueError("HUD summary is no longer enabled")
+            if expected_model is not None and cfg["model"] != expected_model:
+                raise ValueError("HUD summary model changed")
+            call_cfg = {**cfg, "timeoutSeconds": max(float(cfg.get("timeoutSeconds") or 0.0), 30.0)}
+            raw = await asyncio.to_thread(
+                ai_reviewer._call_llm,
+                call_cfg,
+                instruction + '使用 1 至 2 句简体中文，目标 50 至 100 字。输出 JSON 对象 {"summary":"…"}。',
+                text,
+                max_tokens=None,
+            )
+            parsed = ai_reviewer._extract_json_object(raw)
+            summary = parsed.get("summary") if parsed else None
+            if not isinstance(summary, str) or not summary.strip():
+                raise ValueError("Missing HUD summary")
+            return summary.strip(), cfg["model"]
 
     async def _run_verify_cmd(
         self,

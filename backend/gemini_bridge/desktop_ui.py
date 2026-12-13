@@ -1235,6 +1235,14 @@ class ApprovalWatcher:
                                 ))
                             except sqlite3.Error:
                                 summary_counts = ()
+                            try:
+                                prompt_summaries = tuple(conn.execute(
+                                    "SELECT job_id, prompt_ui_summary_status, prompt_ui_summary, prompt_ui_summary_model "
+                                    "FROM engine_usage_records WHERE prompt_ui_summary_status <> '' "
+                                    "OR prompt_ui_summary <> '' ORDER BY rowid"
+                                ))
+                            except sqlite3.Error:
+                                prompt_summaries = ()
                             proj_path = self.directory / "projects.json"
                             try:
                                 proj_mtime = proj_path.stat().st_mtime_ns if proj_path.is_file() else 0
@@ -1242,7 +1250,7 @@ class ApprovalWatcher:
                                 proj_mtime = 0
                             state_sig = (
                                 int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3),
-                                len(rows), usage_id, proj_mtime, summary_counts,
+                                len(rows), usage_id, proj_mtime, summary_counts, prompt_summaries,
                             )
                         except sqlite3.Error:
                             state_sig = None

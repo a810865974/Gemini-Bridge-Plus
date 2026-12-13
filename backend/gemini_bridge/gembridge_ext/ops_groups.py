@@ -33,7 +33,11 @@ from .gemini_chat_probe import (
 OPS_IDLE_GAP_SECONDS = 600.0
 SEALED_IDLE_GAP_SECONDS = 90.0
 CHAT_PROPAGATE_BURST_SECONDS = 60.0
-_UI_SUMMARY_FIELDS = ("uiSummary", "uiSummaryModel", "uiSummaryStatus")
+_UI_SUMMARY_GROUPS = (
+    ("uiSummary", "uiSummaryModel", "uiSummaryStatus"),
+    ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus"),
+)
+_UI_SUMMARY_FIELDS = (*_UI_SUMMARY_GROUPS[0], *_UI_SUMMARY_GROUPS[1])
 
 CLOSURE_KEYWORDS = ("commit", "push", "merge", "rebase", "提交", "推送")
 HIDDEN_OPS_ACTIONS = {"policy.save", "policy.update", "policy.reset"}
@@ -223,9 +227,10 @@ def _match_engine_usage(
         merged = by_id.setdefault(jid, {})
         finished_ts = float(rec.get("finishedTs") or 0.0)
         merged["finishedTs"] = max(merged.get("finishedTs", 0.0), finished_ts)
-        summary_status = rec.get("uiSummaryStatus")
-        if summary_status and merged.get("uiSummaryStatus") in (None, "pending"):
-            merged.update({key: rec.get(key) or "" for key in _UI_SUMMARY_FIELDS})
+        for fields in _UI_SUMMARY_GROUPS:
+            status_key = fields[-1]
+            if rec.get(status_key) and merged.get(status_key) in (None, "pending"):
+                merged.update({key: rec.get(key) or "" for key in fields})
         for key, value in rec.items():
             if key in ("status", "finishedTs") or key in _UI_SUMMARY_FIELDS:
                 continue

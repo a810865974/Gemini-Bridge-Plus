@@ -4604,14 +4604,20 @@ class TestGemBridgeExt(unittest.TestCase):
             record = {"jobId": "old-job", "promptPreview": "研" * 17000, "summaryPreview": "结" * 25000}
             store.record_engine_usage(record)
             with store.tx() as db:
-                for column in ("ui_summary", "ui_summary_model", "ui_summary_status"):
+                for column in (
+                    "ui_summary", "ui_summary_model", "ui_summary_status",
+                    "prompt_ui_summary", "prompt_ui_summary_model", "prompt_ui_summary_status",
+                ):
                     db.execute(f"ALTER TABLE engine_usage_records DROP COLUMN {column}")
             store = Store(path)
             saved, = Store(path).list_engine_usage()
             self.assertEqual(saved["promptPreview"], "研" * 16000)
             self.assertEqual(saved["summaryPreview"], "结" * 24000)
             self.assertEqual((saved["uiSummary"], saved["uiSummaryModel"], saved["uiSummaryStatus"]), ("", "", ""))
+            self.assertEqual((saved["promptUiSummary"], saved["promptUiSummaryModel"], saved["promptUiSummaryStatus"]),
+                             ("", "", ""))
             self.assertFalse(store.update_engine_usage_summary("missing", "", "", "pending"))
+            self.assertFalse(store.update_engine_usage_prompt_summary("missing", "", "", "pending"))
 
             events = []
             watcher = desktop_ui.ApprovalWatcher(state, lambda _: None, lambda: None, on_state_change=events.append)
@@ -4621,10 +4627,19 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(store.update_engine_usage_summary("old-job", "检查结果已确认。", "small", "ready"))
             watcher.poll_once()
             self.assertEqual(events, [{"reason": "state"}, {"reason": "state"}])
+            self.assertTrue(store.update_engine_usage_prompt_summary("old-job", "", "", "pending"))
+            watcher.poll_once()
+            self.assertTrue(store.update_engine_usage_prompt_summary("old-job", "核对需求。", "small", "ready"))
+            watcher.poll_once()
+            self.assertTrue(store.update_engine_usage_prompt_summary("old-job", "补充需求。", "small", "ready"))
+            watcher.poll_once()
+            self.assertEqual(events, [{"reason": "state"}] * 5)
             store.record_engine_usage(record)
             saved, = store.list_engine_usage()
             self.assertEqual((saved["uiSummary"], saved["uiSummaryModel"], saved["uiSummaryStatus"]),
                              ("检查结果已确认。", "small", "ready"))
+            self.assertEqual((saved["promptUiSummary"], saved["promptUiSummaryModel"], saved["promptUiSummaryStatus"]),
+                             ("补充需求。", "small", "ready"))
 
     def test_terminal_jobs_persist_hud_summary_and_project_it_to_ops(self):
         import asyncio
@@ -4666,6 +4681,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 patch.object(mgr.codex, "run_turn", reply),
                 patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
                 patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(mgr, "_get_hud_prompt_summary", new_callable=AsyncMock, return_value=("请检查。", "small")),
                 patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
             ):
                 try:
@@ -4680,7 +4696,7 @@ class TestGemBridgeExt(unittest.TestCase):
                         "[[GEMINI_TAKE]]\n" + "评" * 4000 + "\n[[/GEMINI_TAKE]]\n" + "提" * 17000
                     )[:16000])
                     self.assertEqual(len(pending["summaryPreview"]), 24000)
-                    await mgr._summarize_hud_reply(job, long_reply)
+                    await mgr._summarize_hud_text(job, long_reply)
                     llm.assert_called_once()
                     self.assertGreaterEqual(llm.call_args.args[0]["timeoutSeconds"], 30.0)
                     self.assertIsNone(llm.call_args.kwargs["max_tokens"])
@@ -4719,6 +4735,111 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertEqual(target["uiSummary"], summary)
                 self.assertEqual(target["uiSummaryModel"], "small")
                 self.assertEqual(target["uiSummaryStatus"], "ready")
+            await mgr.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(run(Path(tmp)))
+
+    def test_terminal_prompt_summaries_share_inflight_and_cached_results(self):
+        import asyncio
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import ai_reviewer
+        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        async def run(state):
+            mgr = manager.MultiEngineManager(state)
+            store = Store(state / "control.sqlite3")
+            with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
+                self.assertTrue(ai_reviewer.test_review_connection(
+                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small"},
+                )["verified"])
+
+            prompt = "核对方案并补充边界条件。" * 1600
+            summary = "请核对方案，并列出需要补充的边界条件。"
+            reply = AsyncMock(return_value={"status": "completed", "assistantText": "已收到。"})
+            caller_started = asyncio.Event()
+            follower_started = asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+            get_prompt_summary = mgr._get_hud_prompt_summary
+
+            def summarize(_cfg, _instruction, text, *, max_tokens):
+                if text != prompt:
+                    raise TimeoutError("upstream timeout")
+                loop.call_soon_threadsafe(caller_started.set)
+                if not release.wait(5):
+                    raise TimeoutError("test did not release the model call")
+                return json.dumps({"summary": summary}, ensure_ascii=False)
+
+            async def observe_follower(text, digest):
+                if mgr._hud_prompt_inflight:
+                    follower_started.set()
+                return await get_prompt_summary(text, digest)
+
+            async def finish(engine, text, **options):
+                return await mgr.start_job(project_id="demo", project_root=state, engine=engine, prompt=text, **options)
+
+            with (
+                patch.object(mgr.codex, "run_turn", reply),
+                patch.object(manager, "run_agy_headless", reply),
+                patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
+                patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(mgr, "_get_hud_prompt_summary", side_effect=observe_follower),
+                patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
+            ):
+                try:
+                    codex_job = await finish("codex", prompt, moderator_take="仅展示的评语")
+                    self.assertEqual(codex_job["status"], "completed")
+                    await asyncio.wait_for(caller_started.wait(), timeout=5)
+                    agy_job = await finish("agy", "[[GEMINI_TAKE]]\n另一条评语\n[[/GEMINI_TAKE]]\n" + prompt)
+                    self.assertEqual(agy_job["status"], "completed")
+                    await asyncio.wait_for(follower_started.wait(), timeout=5)
+                    self.assertEqual(
+                        [row["promptUiSummaryStatus"] for row in store.list_engine_usage()],
+                        ["pending", "pending"],
+                    )
+                    llm.assert_called_once()
+                    self.assertEqual(llm.call_args.args[2], prompt)
+                finally:
+                    release.set()
+                await asyncio.gather(*mgr._hud_summary_workers)
+                cached_job = await finish("codex", prompt)
+                short_job = await finish("codex", "[[GEMINI_TAKE]]" + "评" * 800 + "[[/GEMINI_TAKE]]\n请检查。")
+                await asyncio.gather(*mgr._hud_summary_workers)
+                llm.assert_called_once()
+                failed_job = await finish("agy", "\n".join(["请检查这项要求。"] * 10))
+                await asyncio.gather(*mgr._hud_summary_workers)
+                self.assertEqual(failed_job["status"], "completed")
+                self.assertEqual(llm.call_count, 2)
+
+            records = {row["jobId"]: row for row in store.list_engine_usage()}
+            for job in (codex_job, agy_job, cached_job):
+                for data in (records[job["jobId"]], mgr.get_job(job["jobId"])):
+                    self.assertEqual(data["promptUiSummary"], summary)
+                    self.assertEqual(data["promptUiSummaryModel"], "small")
+                    self.assertEqual(data["promptUiSummaryStatus"], "ready")
+                    self.assertEqual(data["uiSummaryStatus"], "skipped_short")
+            self.assertEqual(records[short_job["jobId"]]["promptUiSummaryStatus"], "skipped_short")
+            self.assertEqual(records[failed_job["jobId"]]["promptUiSummaryStatus"], "failed")
+
+            saved = records[codex_job["jobId"]]
+            ts = saved["startedTs"]
+            activity = [
+                {"id": "delegate", "action": "agent_delegate", "jobId": saved["jobId"], "status": "ok",
+                 "createdAt": datetime.fromtimestamp(ts, timezone.utc).isoformat()},
+                {"id": "poll", "action": "agent_job_status", "jobId": saved["jobId"], "status": "ok",
+                 "createdAt": datetime.fromtimestamp(ts + 1, timezone.utc).isoformat()},
+            ]
+            stale = {**saved, "promptUiSummaryStatus": "pending", "promptUiSummary": "", "promptUiSummaryModel": ""}
+            grouped = build_ops_groups([], activity, engine_usage=[stale, saved])
+            steps = {step["id"]: step for card in grouped["items"] for step in card["steps"]}
+            for data in (steps["delegate"], steps["poll"], steps["poll"]["jobRef"]):
+                self.assertEqual(data["promptUiSummary"], summary)
+                self.assertEqual(data["promptUiSummaryModel"], "small")
+                self.assertEqual(data["promptUiSummaryStatus"], "ready")
             await mgr.close()
 
         with tempfile.TemporaryDirectory() as tmp:

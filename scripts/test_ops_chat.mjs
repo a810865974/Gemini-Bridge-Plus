@@ -601,3 +601,78 @@ test("HUD status pill distinguishes normal and model-assisted completed/error ta
   assert.match(renderPill({ hasError: true, usageSummary: { byEngine: { codex: { totalTokens: 10 } } } }), /class="pill model-warn">含异常<\/span>/);
   assert.match(renderPill({ hasError: true, steps: [{ action: "agent_consult", engine: "agy", status: "error" }] }), /class="pill model-warn">含异常<\/span>/);
 });
+
+test("Gemini request bubble folds original prompt when promptUiSummary is present and respects localStorage", () => {
+  const renderPromptTurn = ({ step = {}, jobRef = {}, stored = null, lang = "zh-CN" } = {}) => {
+    const store = new Map();
+    if (stored) store.set("gb_plus_reply_raw_expansion", JSON.stringify(stored));
+    const window = {
+      localStorage: {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => store.set(k, String(v)),
+      },
+    };
+    runInNewContext(modelSource + "\n" + source, { window });
+    return window.opsChat.render([
+      {
+        action: "agent_delegate",
+        jobId: "job1",
+        engine: "codex",
+        createdAt: "2026-12-13T06:30:00Z",
+        status: "completed",
+        promptPreview: "Original long prompt <details>",
+        responsePreview: "Short reply",
+        ...step,
+      },
+      {
+        action: "agent_job_status",
+        jobId: "job1",
+        ts: 1797143420,
+        jobRef,
+      },
+    ], {
+      lang,
+      esc: escapeHtml,
+      formatTime: (v) => v.slice(11, 19),
+      formatAction: () => "Delegate",
+      formatStatus: (v) => v,
+      renderStep: () => "",
+    }).entriesHtml;
+  };
+
+  // 1. Default collapsed when promptUiSummary is present
+  const collapsedHtml = renderPromptTurn({
+    jobRef: {
+      promptUiSummary: "总结：完成前端折叠改造 <ok>",
+      promptUiSummaryModel: "qwen3.8-flash",
+      promptUiSummaryStatus: "ready",
+    },
+  });
+  assert.match(collapsedHtml, /class="td-chat-summary-block"[\s\S]*AI 总结[\s\S]*qwen3\.8 flash[\s\S]*总结：完成前端折叠改造 &lt;ok>/);
+  assert.match(collapsedHtml, /<details class="td-chat-raw-fold" data-reply-raw-key="prompt:job1">/);
+  assert.doesNotMatch(collapsedHtml, /data-reply-raw-key="prompt:job1" open/);
+  assert.match(collapsedHtml, /class="td-chat-text td-chat-raw-body">Original long prompt &lt;details><\/div>/);
+
+  // 2. Respects persisted open state in localStorage
+  const expandedHtml = renderPromptTurn({
+    step: {
+      promptUiSummary: "Summary for expanded check",
+      promptUiSummaryStatus: "ready",
+    },
+    stored: [["prompt:job1", true]],
+    lang: "en",
+  });
+  assert.match(expandedHtml, /AI Summary/);
+  assert.match(expandedHtml, /<details class="td-chat-raw-fold" data-reply-raw-key="prompt:job1" open>/);
+
+  // 3. Flat rendering when promptUiSummary is absent or skipped_short
+  const plainHtml = renderPromptTurn({
+    step: {
+      promptUiSummary: "",
+      promptUiSummaryStatus: "skipped_short",
+    },
+  });
+  assert.doesNotMatch(plainHtml, /td-chat-summary-block/);
+  assert.doesNotMatch(plainHtml, /td-chat-raw-fold/);
+  assert.match(plainHtml, /class="td-chat-text">Original long prompt &lt;details><\/div>/);
+});

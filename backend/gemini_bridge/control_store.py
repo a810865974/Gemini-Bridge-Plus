@@ -87,7 +87,10 @@ class Store(NoteRouting):
                     full_log_path TEXT,
                     ui_summary TEXT DEFAULT '',
                     ui_summary_model TEXT DEFAULT '',
-                    ui_summary_status TEXT DEFAULT ''
+                    ui_summary_status TEXT DEFAULT '',
+                    prompt_ui_summary TEXT DEFAULT '',
+                    prompt_ui_summary_model TEXT DEFAULT '',
+                    prompt_ui_summary_status TEXT DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
             """)
@@ -136,7 +139,10 @@ class Store(NoteRouting):
                 db.execute("ALTER TABLE engine_usage_records ADD COLUMN prompt_preview TEXT")
             if "full_log_path" not in eu_cols:
                 db.execute("ALTER TABLE engine_usage_records ADD COLUMN full_log_path TEXT")
-            for column in ("ui_summary", "ui_summary_model", "ui_summary_status"):
+            for column in (
+                "ui_summary", "ui_summary_model", "ui_summary_status",
+                "prompt_ui_summary", "prompt_ui_summary_model", "prompt_ui_summary_status",
+            ):
                 if column not in eu_cols:
                     db.execute(f"ALTER TABLE engine_usage_records ADD COLUMN {column} TEXT DEFAULT ''")
 
@@ -1046,7 +1052,9 @@ class Store(NoteRouting):
         full_log_path = str(record.get("fullLogPath") or "")[:500]
         with self.tx() as db:
             summary = db.execute(
-                "SELECT ui_summary, ui_summary_model, ui_summary_status FROM engine_usage_records WHERE job_id=?",
+                """SELECT ui_summary, ui_summary_model, ui_summary_status,
+                          prompt_ui_summary, prompt_ui_summary_model, prompt_ui_summary_status
+                   FROM engine_usage_records WHERE job_id=?""",
                 (job_id,),
             ).fetchone()
             db.execute(
@@ -1055,8 +1063,9 @@ class Store(NoteRouting):
                     readonly, status, duration_ms, input_tokens, cached_input_tokens,
                     output_tokens, reasoning_tokens, total_tokens, cache_hit_pct,
                     quota_after_json, thread_id, summary_preview, prompt_preview, full_log_path,
-                    ui_summary, ui_summary_model, ui_summary_status
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ui_summary, ui_summary_model, ui_summary_status,
+                    prompt_ui_summary, prompt_ui_summary_model, prompt_ui_summary_status
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     job_id,
                     started_ts,
@@ -1079,7 +1088,7 @@ class Store(NoteRouting):
                     summary_preview,
                     prompt_preview,
                     full_log_path,
-                    *(summary or ("", "", "")),
+                    *(summary or ("", "", "", "", "", "")),
                 ),
             )
 
@@ -1087,6 +1096,15 @@ class Store(NoteRouting):
         with self.tx() as db:
             return db.execute(
                 """UPDATE engine_usage_records SET ui_summary=?, ui_summary_model=?, ui_summary_status=?
+                   WHERE job_id=?""",
+                (summary, model, status, job_id),
+            ).rowcount > 0
+
+    def update_engine_usage_prompt_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
+        with self.tx() as db:
+            return db.execute(
+                """UPDATE engine_usage_records
+                   SET prompt_ui_summary=?, prompt_ui_summary_model=?, prompt_ui_summary_status=?
                    WHERE job_id=?""",
                 (summary, model, status, job_id),
             ).rowcount > 0
@@ -1152,6 +1170,9 @@ class Store(NoteRouting):
                     "uiSummary": r["ui_summary"] or "",
                     "uiSummaryModel": r["ui_summary_model"] or "",
                     "uiSummaryStatus": r["ui_summary_status"] or "",
+                    "promptUiSummary": r["prompt_ui_summary"] or "",
+                    "promptUiSummaryModel": r["prompt_ui_summary_model"] or "",
+                    "promptUiSummaryStatus": r["prompt_ui_summary_status"] or "",
                 }
             )
         return out
