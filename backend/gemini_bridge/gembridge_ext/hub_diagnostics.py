@@ -63,7 +63,7 @@ COMMON_CLI_SPECS: tuple[dict[str, Any], ...] = (
 )
 
 
-def _merged_system_path() -> str:
+def merged_system_path() -> str:
     """Merge current process PATH with fresh Windows Registry Machine/User PATH."""
     parts: list[str] = []
     seen: set[str] = set()
@@ -97,6 +97,17 @@ def _merged_system_path() -> str:
         except Exception:
             pass
     return os.pathsep.join(parts)
+
+
+_merged_system_path = merged_system_path
+
+
+def refresh_process_path() -> str:
+    """Merge fresh Windows Registry Machine/User PATH into os.environ['PATH'] in place."""
+    merged = merged_system_path()
+    if merged and merged != os.environ.get("PATH", ""):
+        os.environ["PATH"] = merged
+    return merged
 
 
 def _read_cli_version(executable: str, version_args: list[str]) -> str:

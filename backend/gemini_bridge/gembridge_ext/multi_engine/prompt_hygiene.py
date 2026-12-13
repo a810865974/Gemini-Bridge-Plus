@@ -2,7 +2,7 @@ from __future__ import annotations
 import ast
 from .usage import _compute_agy_usage_delta, _normalize_token_usage
 from .common import *  # noqa
-from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
+from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_fresh_system_path,_get_write_lock,_now_iso,_utf8_env)
 # ---------------------------------------------------------------------------
 # Local Environment Probe & Prompt Hygiene
 # ---------------------------------------------------------------------------
@@ -11,12 +11,13 @@ _ENV_CACHE: tuple[float, dict[str, Any]] | None = None
 
 
 def _resolve_cli_binary(name: str) -> str | None:
-    found = shutil.which(name)
+    search_path = _fresh_system_path() or None
+    found = shutil.which(name, path=search_path)
     if found:
         return found
     if os.name == "nt":
         for ext in (".exe", ".cmd", ".bat"):
-            cand = shutil.which(name + ext)
+            cand = shutil.which(name + ext, path=search_path)
             if cand:
                 return cand
         # Check common user-local Antigravity / Codex Desktop / npm global paths on Windows
@@ -69,12 +70,13 @@ def probe_local_env(*, force: bool = False) -> dict[str, Any]:
     if not force and _ENV_CACHE is not None and (now - _ENV_CACHE[0]) < 120.0:
         return dict(_ENV_CACHE[1])
 
+    search_path = _fresh_system_path(force=force) or None
     codex_bin = _resolve_cli_binary("codex")
     agy_bin = _resolve_cli_binary("agy")
-    git_bin = shutil.which("git")
-    rg_bin = shutil.which("rg")
-    pwsh_bin = shutil.which("pwsh")
-    py_bin = shutil.which("python") or shutil.which("python3")
+    git_bin = shutil.which("git", path=search_path)
+    rg_bin = shutil.which("rg", path=search_path)
+    pwsh_bin = shutil.which("pwsh", path=search_path)
+    py_bin = shutil.which("python", path=search_path) or shutil.which("python3", path=search_path)
 
     missing_tools = []
     if not rg_bin:
@@ -801,9 +803,14 @@ def build_hygiene_prefix(
     env_info = probe_local_env()
     lines = ["[Bridge Execution Constraints]"]
     if env_info.get("platform") == "nt":
-        lines.append(
-            "- Environment: Windows. Always use UTF-8 encoding. In Windows PowerShell 5.1, avoid `&&` and `||` (use `;` with `$LASTEXITCODE` checks or separate commands), use `Get-Content -Encoding UTF8 <file> | Select-Object -Skip <N> -First <M>` for line slices, and avoid ConstrainedLanguage .NET static calls like `[Math]::Min`."
-        )
+        if env_info.get("pwshAvailable"):
+            lines.append(
+                "- Environment: Windows. Always use UTF-8 encoding. PowerShell 7 (`pwsh`) is installed and supports `&&` and `||` via `pwsh -NoProfile -Command ...`; if the active default shell is still Windows PowerShell 5.1, avoid `&&` and `||` (use `;` with `$LASTEXITCODE` checks or separate commands), use `Get-Content -Encoding UTF8 <file> | Select-Object -Skip <N> -First <M>` for line slices, and avoid ConstrainedLanguage .NET static calls like `[Math]::Min`."
+            )
+        else:
+            lines.append(
+                "- Environment: Windows. Always use UTF-8 encoding. In Windows PowerShell 5.1, avoid `&&` and `||` (use `;` with `$LASTEXITCODE` checks or separate commands), use `Get-Content -Encoding UTF8 <file> | Select-Object -Skip <N> -First <M>` for line slices, and avoid ConstrainedLanguage .NET static calls like `[Math]::Min`."
+            )
     if not env_info.get("rgAvailable"):
         lines.append("- `rg` (ripgrep) is NOT installed. Do NOT run `rg`; use `git grep`, Python, or PowerShell `Select-String` instead.")
     lines.append(

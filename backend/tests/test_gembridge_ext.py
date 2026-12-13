@@ -4271,6 +4271,48 @@ class TestGemBridgeExt(unittest.TestCase):
         col = table["columns"].index("context")
         self.assertEqual([row[col] for row in table["rows"]], [True, False, True])
 
+    def test_fresh_system_path_refresh_and_pwsh_hygiene_hint(self):
+        from unittest.mock import patch
+
+        from gemini_bridge.gembridge_ext import hub_diagnostics
+        from gemini_bridge.gembridge_ext.multi_engine import common, prompt_hygiene
+
+        # 1. refresh_process_path updates os.environ["PATH"] in place
+        with (
+            patch.dict(os.environ, {"PATH": r"C:\old"}, clear=False),
+            patch.object(hub_diagnostics, "merged_system_path", return_value=r"C:\old;C:\winget\rg"),
+        ):
+            merged = hub_diagnostics.refresh_process_path()
+            self.assertEqual(merged, r"C:\old;C:\winget\rg")
+            self.assertEqual(os.environ["PATH"], r"C:\old;C:\winget\rg")
+
+        # 2. _utf8_env merges fresh PATH on win32
+        with (
+            patch.object(common.sys, "platform", "win32"),
+            patch.object(common, "_fresh_system_path", return_value=r"C:\old;C:\winget\rg"),
+        ):
+            env = common._utf8_env()
+            self.assertEqual(env["PATH"], r"C:\old;C:\winget\rg")
+
+        # 3. build_hygiene_prefix reflects pwshAvailable=True vs False on Windows
+        with patch.object(
+            prompt_hygiene,
+            "probe_local_env",
+            return_value={"platform": "nt", "rgAvailable": True, "pwshAvailable": True},
+        ):
+            with_pwsh = prompt_hygiene.build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="codex")
+            self.assertIn("PowerShell 7 (`pwsh`)", with_pwsh)
+            self.assertIn("PowerShell 5.1", with_pwsh)
+
+        with patch.object(
+            prompt_hygiene,
+            "probe_local_env",
+            return_value={"platform": "nt", "rgAvailable": True, "pwshAvailable": False},
+        ):
+            no_pwsh = prompt_hygiene.build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="codex")
+            self.assertNotIn("PowerShell 7 (`pwsh`)", no_pwsh)
+            self.assertIn("PowerShell 5.1", no_pwsh)
+
 
 if __name__ == "__main__":
     unittest.main()

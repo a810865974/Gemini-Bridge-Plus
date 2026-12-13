@@ -466,6 +466,12 @@ class ServiceController:
 
     def start(self, config: dict | None = None) -> dict:
         with self._lock:
+            try:
+                from .gembridge_ext.hub_diagnostics import refresh_process_path
+
+                refresh_process_path()
+            except Exception:
+                pass
             # The live controller can outlast edits made in the console settings.
             with _console_settings_lock:
                 saved = read_json(self.directory / "desktop_prefs.json", {})

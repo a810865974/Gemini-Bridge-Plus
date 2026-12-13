@@ -37,6 +37,7 @@ import uuid
 from ...settings import read_json, state_dir, write_json
 from ..checkpoints import CheckpointStore
 from ..compact import MAX_COMPACT_OUTPUT_CHARS, compact_command_output, spill_long_output
+from ..hub_diagnostics import merged_system_path
 from ..mcp_discovery import resolve_launch_argv
 
 log = logging.getLogger("gembridge.multi_engine")
@@ -117,8 +118,30 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+_FRESH_PATH_CACHE: tuple[float, str] | None = None
+_FRESH_PATH_LOCK = threading.Lock()
+
+
+def _fresh_system_path(*, force: bool = False, ttl_sec: float = 30.0) -> str:
+    """Return process PATH merged with fresh Windows Registry PATH (short TTL cache)."""
+    global _FRESH_PATH_CACHE
+    if sys.platform != "win32":
+        return os.environ.get("PATH", "")
+    now = time.monotonic()
+    with _FRESH_PATH_LOCK:
+        if not force and _FRESH_PATH_CACHE is not None and (now - _FRESH_PATH_CACHE[0]) < ttl_sec:
+            return _FRESH_PATH_CACHE[1]
+        merged = merged_system_path()
+        _FRESH_PATH_CACHE = (now, merged)
+        return merged
+
+
 def _utf8_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
+    if sys.platform == "win32":
+        merged_path = _fresh_system_path()
+        if merged_path:
+            env["PATH"] = merged_path
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env.setdefault("LANG", "C.UTF-8")
