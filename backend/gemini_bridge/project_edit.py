@@ -242,6 +242,69 @@ def _reindent_replacement(new_text, needle_base, cand_base):
     return None
 
 
+_UNSEEN_RE = re.compile(
+    r"[\t\r\u0000-\u0008\u000b-\u001f\u007f-\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f-\u2064\u3000\ufeff]"
+)
+
+
+def _escape_unseen(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        ch = match.group(0)
+        if ch == "\t":
+            return "\\t"
+        if ch == "\r":
+            return "\\r"
+        return f"\\u{ord(ch):04x}"
+
+    return f'"{_UNSEEN_RE.sub(_repl, text)}"'
+
+
+def _slice_around(text: str, pos: int, radius: int = 60) -> str:
+    lo = max(0, pos - radius)
+    hi = min(len(text), pos + radius)
+    prefix = "..." if lo > 0 else ""
+    suffix = "..." if hi < len(text) else ""
+    return f"{prefix}{text[lo:hi]}{suffix}"
+
+
+def _first_diverging_line_hint(lines, start_idx, needle_lines) -> str:
+    if not needle_lines or start_idx < 0 or start_idx >= len(lines):
+        return ""
+    total = len(needle_lines)
+    for j, raw_want in enumerate(needle_lines):
+        want = raw_want.rstrip("\r")
+        if start_idx + j >= len(lines):
+            return (
+                f" First mismatch at L{start_idx + j + 1}: "
+                f"file ends at L{len(lines)} (missing {total - j} trailing line(s))."
+            )
+        actual = lines[start_idx + j].rstrip("\r\n")
+        if total == 1:
+            same = want in actual
+        elif j == 0:
+            same = actual.endswith(want)
+        elif j == total - 1:
+            same = actual.startswith(want)
+        else:
+            same = actual == want
+        if same:
+            continue
+        offset = 0
+        if j == 0 and total > 1 and want:
+            hit = actual.find(want[:8])
+            if hit > 0:
+                offset = hit
+        d = 0
+        while d < len(want) and offset + d < len(actual) and actual[offset + d] == want[d]:
+            d += 1
+        return (
+            f" First mismatch at L{start_idx + j + 1}: "
+            f"expected {_escape_unseen(_slice_around(want, d))} "
+            f"vs actual {_escape_unseen(_slice_around(actual, offset + d))}."
+        )
+    return ""
+
+
 def _search_closest_window(lines, norm_needle, win, lo, hi):
     best_score = 0.0
     best_offset = 0
@@ -301,9 +364,11 @@ def _closest_lines_hint(original, offsets, needle, exact_pattern, fallback_patte
     else:
         best_score, best_start = _search_closest_window(lines, norm_needle, win, 0, full_hi)
     if best_score >= 0.45:
-        return _format_line_snippet(lines, best_start, best_start + win)
+        div = _first_diverging_line_hint(lines, best_start, needle_lines)
+        return div + _format_line_snippet(lines, best_start, best_start + win)
     if start_line is not None and 1 <= start_line <= len(lines):
-        return _format_line_snippet(lines, start_line - 1, start_line - 1 + win)
+        div = _first_diverging_line_hint(lines, start_line - 1, needle_lines)
+        return div + _format_line_snippet(lines, start_line - 1, start_line - 1 + win)
     return ""
 
 

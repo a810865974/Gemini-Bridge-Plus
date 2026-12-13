@@ -99,8 +99,17 @@ def resolve_home() -> Path:
     return d
 
 
-def is_link_or_junction(path: Path) -> bool:
-    """Detect POSIX symlinks and Windows symlinks / NTFS junctions."""
+def is_hardlinked_file(path: Path) -> bool:
+    """Return True if path is a regular file with multiple hard links (real NTFS st_nlink on Windows)."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+        return bool(stat.S_ISREG(st.st_mode) and st.st_nlink > 1)
+    except OSError:
+        return False
+
+
+def is_link_or_junction(path: Path, *, check_hardlink: bool = False) -> bool:
+    """Detect POSIX symlinks, Windows symlinks / NTFS junctions, and optionally hardlinked regular files."""
     try:
         if path.is_symlink():
             return True
@@ -108,7 +117,10 @@ def is_link_or_junction(path: Path) -> bool:
             st = os.lstat(path)
             reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
             attrs = getattr(st, "st_file_attributes", 0)
-            return bool(attrs & reparse)
+            if bool(attrs & reparse):
+                return True
+        if check_hardlink and is_hardlinked_file(path):
+            return True
     except OSError:
         return False
     return False

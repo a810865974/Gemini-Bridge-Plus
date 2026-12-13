@@ -16,13 +16,13 @@ MAX_GIT_OUTPUT_CHARS = 32000
 
 _READ_SUBCOMMANDS = {
     "status": ["status"],
-    "log": ["log"],
+    "log": ["log", "--no-ext-diff", "--no-textconv"],
     "diff": ["diff", "--no-ext-diff", "--no-textconv"],
     "show": ["show", "--no-ext-diff", "--no-textconv"],
     "rev-parse": ["rev-parse"],
     "ls-files": ["ls-files"],
     "grep": ["grep"],
-    "blame": ["blame"],
+    "blame": ["blame", "--no-textconv"],
     "branches": ["branch", "-a", "-vv"],
     "remotes": ["remote", "-v"],
     "tags": ["tag", "--list"],
@@ -63,9 +63,24 @@ _BLOCKED_FLAG_PREFIXES = (
     "--exec",
     "--ext-diff",
     "--textconv",
+    "--output",
+    "-o",
+    "--no-index",
+    "--separate-git-dir",
+    "--reference",
+    "--reference-if-able",
     "--gui",
     "-C",
 )
+
+
+def _is_git_status_verbose_flag(tok: str) -> bool:
+    """Return True for `-v`/`-vv`/`--verbose` (and unambiguous prefixes like `--ver`) on `git status`."""
+    low = tok.lower()
+    if low.startswith("--"):
+        opt = low.split("=", 1)[0]
+        return len(opt) >= 3 and "--verbose".startswith(opt)
+    return tok.startswith("-") and "v" in tok[1:]
 
 
 _GIT_ENV_ALLOWLIST = (
@@ -134,6 +149,10 @@ def _validate_args(args: list[str], blocked: tuple[Path, ...], *, subcommand: st
                 for p in _BLOCKED_FLAG_PREFIXES
             ):
                 raise ValueError(f"Disallowed git flag for security reasons: {arg}")
+            if subcommand == "status" and _is_git_status_verbose_flag(arg):
+                raise ValueError(f"Disallowed git status flag for security reasons: {arg}")
+            if subcommand == "rebase" and (arg == "-x" or arg.startswith("-x")):
+                raise ValueError(f"Disallowed git rebase flag for security reasons: {arg}")
             if subcommand in (None, "commit", "tag", "merge") and arg in ("-m", "--message"):
                 skip_flag_check = True
         low = arg.lower()
