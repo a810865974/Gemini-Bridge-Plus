@@ -66,8 +66,11 @@ class Projects:
         self._config = value
 
     @contextmanager
-    def snapshot(self):
-        token = self._snapshot.set(self.config)
+    def snapshot(self, *, default_project=None):
+        cfg = self.config
+        if default_project and default_project in cfg["projects"]:
+            cfg = {**cfg, "default": default_project}
+        token = self._snapshot.set(cfg)
         try:
             yield
         finally:

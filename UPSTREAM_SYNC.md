@@ -2,7 +2,7 @@
 
 本仓库基于以下两个上游版本构建，采用**“核心零侵入 + 外挂独立层”**结构以便后续快速同步任意一方的上游更新：
 
-- **底座（Core）**：`Sword-New-New/Gemini-Bridge` `v0.1.9`
+- **底座（Core）**：`Sword-New-New/Gemini-Bridge` `v0.2.3` (`89716d2`)
 - **扩展模块与视觉语言（Extensions & UI）**：`mingzi206-gh/GemBridge` `v0.8.0`
 
 ## 1. 外挂独立层（上游更新时可整体替换或独立维护）

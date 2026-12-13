@@ -143,7 +143,24 @@ async function request(op, fields = {}) {
   return reply.data;
 }
 
-export const getDashboard = () => request("dashboard.get");
+let supportsDashboardChatPath = true;
+export async function getDashboard(options = null) {
+  const chatPath =
+    typeof options === "string"
+      ? options
+      : typeof options?.chatPath === "string"
+        ? options.chatPath
+        : "";
+  if (chatPath && supportsDashboardChatPath) {
+    try {
+      return await request("dashboard.get", { chatPath });
+    } catch (error) {
+      if (error?.code !== "invalid_request") throw error;
+      supportsDashboardChatPath = false;
+    }
+  }
+  return request("dashboard.get");
+}
 
 export const saveProjectPolicy = (projectId, policy, revision) =>
   request("policy.save", { projectId, policy, revision });
@@ -210,6 +227,9 @@ export const chatTicket = (cid, path, draftToken, lookupOnly = false) =>
 
 export const setSessionMode = (cid, path, mode) =>
   request("session.mode", { cid, path, mode });
+
+export const setSessionProject = (cid, path, project) =>
+  request("session.project", { cid, path, project });
 
 export const setLanguage = (lang) =>
   request("prefs.setLanguage", { lang: String(lang ?? "auto") });

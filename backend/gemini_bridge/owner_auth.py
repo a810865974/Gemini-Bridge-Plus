@@ -79,6 +79,11 @@ def _auth_file_key(path) -> tuple[str, int] | None:
     return (str(resolved), int(st.st_ino))
 
 
+def _is_sqlite_busy(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
 class OwnerAuth:
     def __init__(self, database, issuer, scope_hint, *, extra_connections=None):
         self.database = database
@@ -111,6 +116,16 @@ class OwnerAuth:
             return False
 
     def _ensure_schema(self) -> None:
+        for attempt in range(25):
+            try:
+                self._ensure_schema_once()
+                return
+            except sqlite3.OperationalError as exc:
+                if not _is_sqlite_busy(exc) or attempt == 24:
+                    raise
+                time.sleep(min(0.01 * (attempt + 1), 0.1))
+
+    def _ensure_schema_once(self) -> None:
         key = _auth_file_key(self.database)
         if self._is_schema_current(key):
             return
@@ -119,8 +134,11 @@ class OwnerAuth:
             if self._is_schema_current(key):
                 return
             with closing(self.db(readonly=False)) as conn:
-                conn.execute("PRAGMA journal_mode=WAL")
+                mode = conn.execute("PRAGMA journal_mode").fetchone()
+                if not mode or mode[0].lower() != "wal":
+                    conn.execute("PRAGMA journal_mode=WAL")
                 with conn:
+                    conn.execute("BEGIN IMMEDIATE")
                     conn.execute("""CREATE TABLE IF NOT EXISTS records(
                         kind TEXT, k TEXT, client TEXT, expiry INTEGER, data TEXT,
                         PRIMARY KEY(kind,k))""")
@@ -321,9 +339,40 @@ class OwnerAuth:
         return access if access and str(access.resource) == self.resource else None
 
     async def revoke_token(self, token):
+        subject = getattr(token, "subject", None)
+        raw_token = getattr(token, "token", None)
+        keys = tuple(
+            dict.fromkeys(
+                k for k in (raw_token, digest(raw_token) if isinstance(raw_token, str) else None) if k
+            )
+        )
         with self.tx() as db:
-            db.execute("DELETE FROM records WHERE client=? AND kind IN ('access','refresh','code','pending')",
-                       (token.client_id,))
+            db.execute("BEGIN IMMEDIATE")
+            if isinstance(token, AccessToken):
+                if keys:
+                    placeholders = ",".join("?" for _ in keys)
+                    db.execute(
+                        f"DELETE FROM records WHERE client=? AND kind='access' AND k IN ({placeholders})",
+                        (token.client_id, *keys),
+                    )
+                elif subject:
+                    db.execute(
+                        "DELETE FROM records WHERE client=? AND kind='access' AND json_extract(data,'$.subject')=?",
+                        (token.client_id, subject),
+                    )
+                return
+            if subject:
+                db.execute(
+                    "DELETE FROM records WHERE client=? AND kind IN ('access','refresh') "
+                    "AND json_extract(data,'$.subject')=?",
+                    (token.client_id, subject),
+                )
+            if keys:
+                placeholders = ",".join("?" for _ in keys)
+                db.execute(
+                    f"DELETE FROM records WHERE client=? AND kind='refresh' AND k IN ({placeholders})",
+                    (token.client_id, *keys),
+                )
 
     def purge_expired(self) -> int:
         """Delete expired records from SQLite and return removed row count."""

@@ -238,6 +238,7 @@ MESSAGES = {
     "session.invalid_connection_or_draft": "Invalid connection or draft ticket.",
     "session.invalid_mode": "Invalid session permission settings.",
     "session.invalid_path": "Invalid chat path.",
+    "session.invalid_project": "Invalid session workspace settings.",
     "session.no_ticket": "This chat does not have a registered ticket. Click “Insert ticket” first.",
     "session.ticket_mismatch": "This ticket does not match the current chat.",
     "session.ticket_required": "The session ticket is missing or invalid. The tool did not run. Click “Insert ticket” in this chat, send it yourself, then try again.",

@@ -42,6 +42,7 @@
   // v0.1.4 一次性切至 v2 存储键，确保升级后所有用户（含旧版已开启用户）默认关闭自动跳过并重新知晓风险；
   // 用户再次手动开启后将持久保存至 v2 键，后续重启浏览器/服务均不会再次重置。
   const SKIP_KEY = "gemini_bridge_skip_web_consent_v2";
+  const CONNECTION_ID_KEY = "gemini_bridge_preferred_connection_id";
   const CONNECTOR_NAME_KEY = "gemini_bridge_connector_name";
   const DISMISSED_UPDATE_KEY = "gemini_bridge_dismissed_update_v1";
 
@@ -116,7 +117,10 @@
     },
     addWorkspace: (path, name = "", makeDefault = false) => sendOp("projects.add", { path, name, makeDefault }),
     removeWorkspace: (projectId) => sendOp("projects.remove", { projectId }),
-    getDashboard: () => sendOp("dashboard.get"),
+    getDashboard: (options = null) => {
+      const chatPath = typeof options === "string" ? options : options?.chatPath;
+      return sendOp("dashboard.get", chatPath ? { chatPath } : {});
+    },
     saveProjectPolicy: (projectId, policy, revision) =>
       sendOp("policy.save", { projectId, policy, revision }),
     listApprovals: () => sendOp("approvals.list"),
@@ -136,6 +140,7 @@
     chatTicket: (cid, path, draftToken, lookupOnly = false) =>
       sendOp("session.ticket", { cid, path, lookupOnly, ...(draftToken ? {draftToken} : {}) }),
     setSessionMode: (cid, path, mode) => sendOp("session.mode", { cid, path, mode }),
+    setSessionProject: (cid, path, project) => sendOp("session.project", { cid, path, project }),
     checkUpdate: (force = false) => sendOp("update.check", { force: Boolean(force) }),
     getDismissedUpdateVersion: () => storageGetRaw(DISMISSED_UPDATE_KEY, "").then((v) => String(v ?? "").trim()),
     setDismissedUpdateVersion: (value) => storageSetRaw(DISMISSED_UPDATE_KEY, String(value ?? "").trim()),
@@ -144,6 +149,8 @@
     getSkipWebConsent: () => storageGetRaw(SKIP_KEY, false).then(Boolean),
     setSkipWebConsent: (value) => storageSetRaw(SKIP_KEY, Boolean(value)),
     onSkipWebConsentChange: (listener) => storageOnChangeRaw(SKIP_KEY, (v) => listener(Boolean(v))),
+    preferredConnectionId: await storageGetRaw(CONNECTION_ID_KEY, ""),
+    setPreferredConnectionId: (id) => storageSetRaw(CONNECTION_ID_KEY, id),
     getConnectorName: () => storageGetRaw(CONNECTOR_NAME_KEY, "").then((v) => String(v ?? "").trim()),
     setConnectorName: (value) => storageSetRaw(CONNECTOR_NAME_KEY, String(value ?? "").trim()),
     onConnectorNameChange: (listener) => storageOnChangeRaw(CONNECTOR_NAME_KEY, (v) => listener(String(v ?? "").trim())),

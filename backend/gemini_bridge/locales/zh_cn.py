@@ -238,6 +238,7 @@ MESSAGES = {
     "session.invalid_connection_or_draft": "无效的连接或草稿凭证。",
     "session.invalid_mode": "无效的会话权限参数。",
     "session.invalid_path": "无效的聊天路径。",
+    "session.invalid_project": "无效的会话工作区参数。",
     "session.no_ticket": "当前会话尚未登记凭证，请先点「填入凭证」。",
     "session.ticket_mismatch": "凭证与当前聊天不匹配。",
     "session.ticket_required": "会话凭证缺少或无效，本次工具未执行。请在当前聊天点「填入凭证」，亲自发送后再重试。",

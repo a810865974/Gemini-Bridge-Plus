@@ -38,7 +38,7 @@ def health(directory):
     return None, {}
 
 
-def dashboard(directory, store, instance, service):
+def dashboard(directory, store, instance, service, chat_path=None):
     projects, registry, plugins = [], "ready", []
     capabilities = {}
     try:
@@ -81,7 +81,7 @@ def dashboard(directory, store, instance, service):
         "capabilities": capabilities,
         "uiLanguage": ui_language_payload(directory),
         "ownerNotes": store.list_notes(10) if store else [],
-        "chatSessions": store.list_chat_sessions(instance) if store else [],
+        "chatSessions": store.list_chat_sessions(instance, chat_path=chat_path) if store else [],
         **summary,
     }
 
@@ -107,6 +107,7 @@ def dispatch(request, directory=None):
             "notes.cancel": {"id"},
             "session.ticket": {"cid", "path"},
             "session.mode": {"cid", "path", "mode"},
+            "session.project": {"cid", "path", "project"},
             "prefs.setLanguage": {"lang"},
         }
         op = request.get("op")
@@ -117,6 +118,8 @@ def dispatch(request, directory=None):
             return {"v": 1, "ok": True, "data": data}
         if not isinstance(op, str) or op not in fields:
             return error("unsupported", t("native.unsupported", directory=directory))
+        if op == "dashboard.get" and "chatPath" in request:
+            fields[op].add("chatPath")
         if op == "path.reveal" and "projectId" in request:
             fields[op].add("projectId")
         if op == "projects.add":
@@ -133,7 +136,10 @@ def dispatch(request, directory=None):
         path = directory / "control.sqlite3"
         store = Store(path, note_instance=instance) if instance and path.is_file() else None
         if op == "dashboard.get":
-            data = dashboard(directory, store, instance, service)
+            chat_path = request.get("chatPath")
+            if "chatPath" in request and (not isinstance(chat_path, str) or not chat_path.startswith("/")):
+                return error("invalid_request", t("native.invalid_fields", directory=directory))
+            data = dashboard(directory, store, instance, service, chat_path=chat_path)
         elif op == "prefs.setLanguage":
             try:
                 save_ui_lang_pref(directory, request["lang"])
@@ -154,6 +160,14 @@ def dispatch(request, directory=None):
             if not store.catalog(instance).get("capabilities", {}).get("sessionModes"):
                 return error("unavailable", t("native.update_helper", directory=directory))
             data = store.set_chat_mode(instance, request["cid"], request["path"], request["mode"])
+        elif op == "session.project":
+            catalog = store.catalog(instance)
+            if not catalog.get("capabilities", {}).get("sessionProjects"):
+                return error("unavailable", t("native.update_helper", directory=directory))
+            data = store.set_chat_project(
+                instance, request["cid"], request["path"], request["project"],
+                projects=catalog.get("projects"),
+            )
         elif op == "notes.enqueue":
             data = {"note": store.enqueue_note(request["text"], cid=request.get("cid", "*"),
                                                mode=request.get("mode", "note"), sender=request.get("from", "owner"),

@@ -45,6 +45,10 @@ def revoke_workspace_access(store, db, project_id):
         for row in rows:
             store.finish(db, row, "stale", reason)
     db.execute("DELETE FROM policies WHERE project=?", (project_id,))
+    db.execute(
+        "UPDATE chat_sessions SET project=NULL, revision=revision+1 WHERE project=?",
+        (project_id,),
+    )
 
 
 def native_add(catalog, request, *, directory=None):

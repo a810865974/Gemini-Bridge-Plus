@@ -61,13 +61,13 @@ function normalizeDashboard(raw) {
   };
 }
 
-export async function getDashboard() {
-  if (!IS_LIVE) return normalizeDashboard(await (await ensureMock()).getDashboard());
-  return normalizeDashboard(await realApi.getDashboard());
+export async function getDashboard(options = null) {
+  if (!IS_LIVE) return normalizeDashboard(await (await ensureMock()).getDashboard(options));
+  return normalizeDashboard(await realApi.getDashboard(options));
 }
 
 export async function revealPath(path, projectId = null) {
-  if (!IS_EXTENSION) throw Object.assign(new Error("预览模式没有本机文件管理器。"), { code: "unavailable" });
+  if (!IS_LIVE) throw Object.assign(new Error("预览模式没有本机文件管理器。"), { code: "unavailable" });
   return realApi.revealPath(path, projectId);
 }
 
@@ -102,9 +102,9 @@ export async function stopCall(id) {
   return realApi.stopCall(id);
 }
 
-export async function enqueueNote(text, mode = "note", cid = "*") {
-  if (!IS_LIVE) return (await ensureMock()).enqueueNote(text, mode, cid);
-  return realApi.enqueueNote(text, mode, cid);
+export async function enqueueNote(text, mode = "note", cid = "*", options = {}) {
+  if (!IS_LIVE) return (await ensureMock()).enqueueNote(text, mode, cid, options);
+  return realApi.enqueueNote(text, mode, cid, options);
 }
 
 export async function cancelNote(id) {
@@ -115,6 +115,11 @@ export async function cancelNote(id) {
 export async function setSessionMode(cid, path, mode) {
   if (!IS_LIVE) return (await ensureMock()).setSessionMode(cid, path, mode);
   return realApi.setSessionMode(cid, path, mode);
+}
+
+export async function setSessionProject(cid, path, project) {
+  if (!IS_LIVE) return (await ensureMock()).setSessionProject(cid, path, project);
+  return realApi.setSessionProject(cid, path, project);
 }
 
 export async function setLanguage(lang) {
