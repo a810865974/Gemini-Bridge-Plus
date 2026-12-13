@@ -1316,8 +1316,35 @@ mark.diff-hl-add {
   list-style: none;
 }
 
+.td-summary-rows:not(.td-summary-heading) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  margin-top: 2px;
+}
+
 .td-summary-rows li {
   padding: 2px 0;
+}
+
+.td-summary-rows:not(.td-summary-heading) li {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--subtle-bg);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  cursor: default;
+  transition: background var(--anim-fast) var(--anim-ease), border-color var(--anim-fast) var(--anim-ease);
+}
+
+.td-summary-rows:not(.td-summary-heading) li:hover {
+  background: color-mix(in srgb, var(--text) 6%, var(--subtle-bg));
+  border-color: var(--muted);
 }
 
 .td-summary-probe-row {
