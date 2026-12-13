@@ -1244,6 +1244,12 @@ class ApprovalWatcher:
                             except sqlite3.Error:
                                 prompt_summaries = ()
                             try:
+                                live_prompts = tuple(conn.execute(
+                                    "SELECT job_id, projection_json FROM engine_live_prompts ORDER BY job_id"
+                                ))
+                            except sqlite3.Error:
+                                live_prompts = ()
+                            try:
                                 ui_titles = tuple(conn.execute(
                                     "SELECT job_id, ui_title_status, ui_title, ui_title_model "
                                     "FROM engine_usage_records WHERE ui_title_status <> '' OR ui_title <> '' ORDER BY rowid"
@@ -1257,7 +1263,7 @@ class ApprovalWatcher:
                                 proj_mtime = 0
                             state_sig = (
                                 int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3),
-                                len(rows), usage_id, proj_mtime, summary_counts, prompt_summaries, ui_titles,
+                                len(rows), usage_id, proj_mtime, summary_counts, prompt_summaries, live_prompts, ui_titles,
                             )
                         except sqlite3.Error:
                             state_sig = None

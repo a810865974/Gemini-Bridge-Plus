@@ -876,6 +876,77 @@
   gap: 8px;
 }
 
+.hud-ai-summary-card {
+  max-width: min(460px, calc(100vw - 24px));
+}
+
+.hud-ai-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hud-ai-summary-meta {
+  font-size: 10.5px;
+  height: 20px;
+  padding: 0 7px;
+  line-height: 1;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-ai-summary-meta.hidden {
+  display: none;
+}
+
+.hud-ai-summary-body {
+  min-width: 0;
+}
+
+.hud-ai-summary-status {
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--subtle-bg);
+  border: 1px solid var(--card-border, var(--border));
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.hud-ai-summary-status.is-error {
+  color: var(--danger-text, #c62828);
+  border-color: var(--danger-border, rgba(217, 48, 37, 0.35));
+  background: var(--danger-bg, rgba(217, 48, 37, 0.08));
+}
+
+.hud-ai-summary-pre {
+  margin: 0;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--subtle-bg);
+  border: 1px solid var(--card-border, var(--border));
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.hud-ai-summary-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .hud-tab.active {
   color: var(--text);
   border-bottom-color: var(--accent);

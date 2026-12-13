@@ -4,6 +4,7 @@ Zero external dependencies (Python 3.11+ stdlib only).
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -134,6 +135,39 @@ def _render_markdown(workspace_root: Path | str, sections: dict[str, str]) -> st
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _append_markdown(raw: str, section: str, text: str) -> str:
+    if not text:
+        return raw
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    text = text.replace("\r\n", "\n").replace("\n", newline)
+    headings = list(re.finditer(r"(?m)^## ([^\r\n]+)", raw))
+    for i in range(len(headings) - 1, -1, -1):
+        heading = headings[i]
+        if _SECTION_ALIASES.get(heading[1].strip().lower()) != section:
+            continue
+        end = headings[i + 1].start() if i + 1 < len(headings) else len(raw)
+        if raw[heading.end():end].strip() == "（暂无）":
+            return raw[:heading.end()] + newline + text + newline * 2 + raw[end:]
+        separator = newline if raw[:end].endswith(newline) else newline * 2
+        return raw[:end] + separator + text + newline * 2 + raw[end:]
+    return raw + newline * 2 + f"## {section}" + newline + text + newline
+
+
+@contextmanager
+def _memory_write_lock(path: Path):
+    # Desktop native operations and the MCP service can update the same file.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _LOCK, path.with_suffix(".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 class WorkspaceMemoryStore:
     """Stores per-workspace structured progress Markdown under <state_dir>/workspace_memory/."""
 
@@ -179,22 +213,18 @@ class WorkspaceMemoryStore:
             raise ValueError("mode 必须为 'replace' 或 'append'。")
 
         path = self._memory_path(workspace_root)
-        with _LOCK:
-            sections = _parse_sections(path.read_text(encoding="utf-8", errors="replace")) if path.is_file() else {s: "" for s in SECTIONS}
-            prev = sections.get(sec, "").strip()
-            if prev == "（暂无）":
-                prev = ""
-            if op_mode == "append" and prev and text:
-                sections[sec] = f"{prev}\n{text}"
+        with _memory_write_lock(path):
+            raw = path.read_bytes().decode("utf-8", errors="replace") if path.is_file() else ""
+            if op_mode == "append" and raw:
+                rendered = _append_markdown(raw, sec, text)
             else:
+                sections = _parse_sections(raw)
                 sections[sec] = text
-
-            rendered = _render_markdown(workspace_root, sections)
+                rendered = _render_markdown(workspace_root, sections)
             encoded = rendered.encode("utf-8")
             if len(encoded) > MAX_MEMORY_BYTES:
                 raise ValueError(f"工作区进度记忆超过 {MAX_MEMORY_BYTES // 1024} KiB 上限，请先精简后再写入。")
 
-            path.parent.mkdir(parents=True, exist_ok=True)
             if path.is_file():
                 try:
                     bak = path.with_suffix(".md.bak")

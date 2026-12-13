@@ -111,6 +111,22 @@
     </div>
   </div>
 
+  <!-- AI Summary preview/copy/append-memory modal -->
+  <div class="hud-modal-backdrop hidden" id="hud-ai-summary-modal" role="dialog" aria-modal="true">
+    <div class="hud-modal-card hud-ai-summary-card">
+      <div class="hud-ai-summary-head">
+        <div class="hud-modal-title" id="hud-ai-summary-title" data-i18n="hud.aiSummaryTitle">AI 总结摘要</div>
+        <span class="pill hud-ai-summary-meta hidden" id="hud-ai-summary-meta"></span>
+      </div>
+      <div class="hud-ai-summary-body" id="hud-ai-summary-body"></div>
+      <div class="hud-modal-actions hud-ai-summary-actions">
+        <button type="button" class="btn btn-primary btn-xs" id="hud-ai-summary-copy" disabled data-i18n="hud.aiSummaryCopy">一键复制</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="hud-ai-summary-append" disabled data-i18n="hud.aiSummaryAppend">追加到工作区记忆</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="hud-ai-summary-close" data-i18n="hud.close">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Custom right-click context menu -->
   <div class="hud-ctx-menu hidden" id="hud-ctx-menu" role="menu"></div>
 

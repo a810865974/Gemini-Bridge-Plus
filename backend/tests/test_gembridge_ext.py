@@ -1255,6 +1255,105 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIn("完成插件页优化", handoff["markdown"])
             self.assertGreater(handoff["estimatedTokens"], 0)
 
+    def test_hud_ai_summary_gates_and_aggregates_scope_without_raw_logs(self):
+        from unittest.mock import patch
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import ai_reviewer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            request = {"v": 1, "op": "hud.ai_summary", "scope": "chat", "key": "chat-a", "chatId": "chat-a"}
+            with patch.object(ai_reviewer, "_call_llm") as llm:
+                gated = native_host.dispatch(request, directory=state)
+                self.assertEqual(gated["data"]["error"]["code"], "ai_model_not_ready")
+                self.assertFalse(gated["data"]["ok"])
+                llm.assert_not_called()
+            with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
+                self.assertTrue(ai_reviewer.test_review_connection(
+                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small"},
+                )["verified"])
+
+            (state / "desktop_prefs.json").write_text('{"hudMaxItems": 1}', encoding="utf-8")
+            store = Store(state / "control.sqlite3")
+            turns = [
+                ("chat-a", "turn-1", "核对首轮要求", "first", "首轮完成"),
+                ("chat-a", "turn-2", "核对第二轮要求", "second", "第二轮完成"),
+                ("chat-b", "turn-3", "其他对话内容", "other", "无关结果"),
+            ]
+            card_ids = []
+            with store.tx() as db:
+                db.execute("INSERT INTO connections(id,label) VALUES ('owner','Gemini')")
+                for chat, turn, prompt, job_id, _ in turns:
+                    call_id = store.start_tool_call(
+                        db, "host", "demo", "agent_delegate", chat_path=f"/app/{chat}", chat_title=chat,
+                        turn_id=turn, turn_prompt=prompt, connection_id="owner", job_id=job_id,
+                    )
+                    call = store.tool_call(db, "host", call_id)
+                    store.event(db, None, "owner", "demo", "agent_delegate", "succeeded", "派发工作",
+                                log="RAW-TERMINAL-LOG", call=call, call_id=call_id)
+                    card_ids.append("ops_" + str(db.execute("SELECT last_insert_rowid()").fetchone()[0]))
+            for _, _, _, job_id, reply in turns:
+                store.record_engine_usage({
+                    "jobId": job_id, "engine": "codex", "readonly": False, "projectId": "demo",
+                    "status": "completed", "changedFiles": [job_id + ".py"],
+                    "promptPreview": "[[GEMINI_TAKE]]仅显示的主持意见[[/GEMINI_TAKE]]\n派发正文 " + job_id,
+                    "assistantPreview": reply + "\n```python\nRAW-FENCED-CODE\n```" if job_id == "first" else "",
+                    "summaryPreview": reply + "\n\nDiff:\nRAW-DIFF\n\nVerify (exit=0):\nRAW-VERIFY",
+                })
+            markdown = "## 核心目标\n核对要求\n## 已完成改动\n已核对\n## 关键结论与踩坑\n无\n## 遗留与下一步\n待确认"
+            with patch.object(ai_reviewer, "_call_llm", return_value=json.dumps({"markdown": markdown})) as llm:
+                chat = native_host.dispatch(request, directory=state)["data"]
+                self.assertEqual(chat, {
+                    "ok": True, "scope": "chat", "markdown": markdown, "model": "small",
+                    "turnCount": 2, "estimatedTokens": chat["estimatedTokens"],
+                })
+                self.assertGreater(chat["estimatedTokens"], 0)
+                system, evidence = llm.call_args.args[1:3]
+                self.assertIn("核心目标、已完成改动、关键结论与踩坑、遗留与下一步", system)
+                for text in ("核对首轮要求", "核对第二轮要求", "派发正文 first", "首轮完成", "第二轮完成",
+                             "first.py", "second.py", "completed"):
+                    self.assertIn(text, evidence)
+                for text in ("其他对话内容", "other.py", "仅显示的主持意见", "RAW-"):
+                    self.assertNotIn(text, evidence)
+                self.assertLessEqual(len(evidence), 120_000)
+                card = native_host.dispatch(
+                    {**request, "scope": "card", "key": "turn-2", "cardId": card_ids[1]}, directory=state,
+                )["data"]
+                self.assertTrue(card["ok"])
+                self.assertEqual(card["turnCount"], 1)
+                self.assertIn("第二轮完成", llm.call_args.args[2])
+                self.assertNotIn("首轮完成", llm.call_args.args[2])
+                self.assertEqual(llm.call_count, 2)
+            legacy = handle_native_op("hud.handoff", {}, state)
+            self.assertIn("新对话上下文交接摘要", legacy["markdown"])
+
+    def test_hud_ai_summary_append_memory_preserves_handwritten_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            root = state / "project"
+            root.mkdir()
+            (state / "projects.json").write_text(
+                json.dumps({"projects": {"demo": {"root": str(root)}}}), encoding="utf-8",
+            )
+            memory = WorkspaceMemoryStore(state / "workspace_memory")
+            saved = memory.update(root, "已定决策", "原有手写决策")
+            path = Path(saved["path"])
+            original = path.read_text(encoding="utf-8") + "\n## 手写补充\n保留这段备注。\n"
+            path.write_text(original, encoding="utf-8")
+            for title in ("首轮复盘", "二轮复盘"):
+                reply = native_host.dispatch({
+                    "v": 1, "op": "hud.ai_summary.append_memory", "projectId": "demo",
+                    "markdown": "## 核心目标\n继续核对\n## 下一步\n执行复测", "title": title,
+                }, directory=state)
+                self.assertEqual(reply["data"], {"ok": True, "section": "已定决策"})
+            read = memory.read(root)
+            self.assertIn("原有手写决策", read["sections"]["已定决策"])
+            self.assertIn("## 手写补充\n保留这段备注。", read["markdown"])
+            self.assertIn("### 首轮复盘 · ", read["sections"]["已定决策"])
+            self.assertIn("### 二轮复盘 · ", read["sections"]["已定决策"])
+            self.assertIn("#### 下一步\n执行复测", read["sections"]["已定决策"])
+            self.assertNotIn("执行复测", read["sections"]["下一步"])
+
     def test_gemini_chat_probe_parsing(self) -> None:
         from gemini_bridge.gembridge_ext.gemini_chat_probe import (
             clean_gemini_chat_title,
@@ -4760,6 +4859,100 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertEqual(target["uiSummary"], summary)
                 self.assertEqual(target["uiSummaryModel"], "small")
                 self.assertEqual(target["uiSummaryStatus"], "ready")
+            await mgr.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(run(Path(tmp)))
+
+    def test_running_prompt_summaries_publish_before_terminal_and_run_without_two_slots(self):
+        import asyncio
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import ai_reviewer, config, hub_bridge
+        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        async def run(state):
+            mgr = manager.MultiEngineManager(state)
+            store = Store(state / "control.sqlite3")
+            config.save_token_policy(state, {"hudCardTitle": False})
+            with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
+                self.assertTrue(ai_reviewer.test_review_connection(
+                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small"},
+                )["verified"])
+            prompts = ["检查不同的派发要求。" * 80 + str(i) for i in range(3)]
+            started = [asyncio.Event() for _ in prompts]
+            release_models = [threading.Event() for _ in prompts]
+            release_jobs = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            events = []
+            watcher = desktop_ui.ApprovalWatcher(state, lambda _: None, lambda: None, on_state_change=events.append)
+
+            async def run_turn(**_options):
+                await release_jobs.wait()
+                return {"status": "completed", "assistantText": "已完成。"}
+
+            def summarize(_cfg, _system, text, *, max_tokens):
+                i = prompts.index(text)
+                loop.call_soon_threadsafe(started[i].set)
+                if not release_models[i].wait(8):
+                    raise TimeoutError("test did not release the model")
+                return json.dumps({"summary": f"提问摘要 {i}"})
+
+            async def read_ready():
+                while True:
+                    for job in store.list_live_engine_prompts():
+                        if job["promptUiSummary"] == "提问摘要 0":
+                            return job
+                    await asyncio.sleep(0.01)
+
+            with (
+                patch.object(mgr.codex, "run_turn", side_effect=run_turn),
+                patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
+                patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
+            ):
+                jobs = [
+                    asyncio.create_task(mgr.start_job(project_id="demo", project_root=state, prompt=prompt))
+                    for prompt in prompts
+                ]
+                try:
+                    await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started)), timeout=5)
+                    self.assertEqual(llm.call_count, 3)
+                    self.assertEqual(store.list_engine_usage(), [])
+                    watcher.poll_once()
+                    release_models[0].set()
+                    ready = await asyncio.wait_for(read_ready(), timeout=5)
+                    watcher.poll_once()
+                    self.assertEqual(events, [{"reason": "state"}])
+                    job_id = ready["jobId"]
+                    self.assertEqual(mgr.get_job(job_id)["status"], "running")
+                    self.assertEqual(mgr.get_job(job_id)["promptUiSummary"], "提问摘要 0")
+                    with patch.object(hub_bridge, "get_multi_engine_manager", return_value=manager.MultiEngineManager(state)):
+                        _, usage = hub_bridge._ops_activity(state, store)
+                    active = [{
+                        "id": "active-call", "action": "agent_consult", "jobId": job_id,
+                        "startedAt": datetime.now(timezone.utc).isoformat(),
+                    }]
+                    card, = build_ops_groups(active, [], engine_usage=usage)["items"]
+                    self.assertEqual(card["steps"][0]["promptUiSummary"], "提问摘要 0")
+                    release_jobs.set()
+                    await asyncio.gather(*jobs)
+                    records = {row["jobId"]: row for row in store.list_engine_usage()}
+                    self.assertEqual(records[job_id]["promptUiSummaryStatus"], "ready")
+                    self.assertEqual(records[job_id]["promptUiSummary"], "提问摘要 0")
+                    self.assertEqual(sum(row["promptUiSummaryStatus"] == "pending" for row in records.values()), 2)
+                    self.assertEqual(store.list_live_engine_prompts(), [])
+                finally:
+                    release_jobs.set()
+                    for event in release_models:
+                        event.set()
+                    await asyncio.gather(*jobs, return_exceptions=True)
+                    await asyncio.gather(*mgr._hud_summary_workers, return_exceptions=True)
+                self.assertEqual({row["promptUiSummary"] for row in store.list_engine_usage()},
+                                 {"提问摘要 0", "提问摘要 1", "提问摘要 2"})
+                self.assertEqual(store.list_live_engine_prompts(), [])
             await mgr.close()
 
         with tempfile.TemporaryDirectory() as tmp:

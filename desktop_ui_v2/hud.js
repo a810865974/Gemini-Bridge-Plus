@@ -41,6 +41,20 @@
       "hud.ctxArchiveChat": "归档整个对话",
       "hud.ctxDeleteChat": "删除整个对话",
       "hud.ctxViewArchive": "查看归档…",
+      "hud.ctxAiSummary": "AI 总结摘要",
+      "hud.aiSummaryTitle": "AI 总结摘要",
+      "hud.aiSummaryLoading": "正在调用轻量小模型生成总结摘要...",
+      "hud.aiSummaryCopy": "一键复制",
+      "hud.aiSummaryAppend": "追加到工作区记忆",
+      "hud.aiSummaryAppended": "已追加到记忆",
+      "hud.close": "关闭",
+      "hud.aiSummaryCopyOk": "已复制 AI 总结摘要（约 {tokens} tokens）",
+      "hud.aiSummaryAppendOk": "已追加到工作区记忆（{section}）",
+      "hud.aiSummaryAppendFail": "追加到工作区记忆失败",
+      "hud.aiSummaryFail": "生成 AI 总结摘要失败",
+      "hud.aiSummaryNotReady": "需先在控制台配置并测通 AI 小模型后才能使用此功能",
+      "hud.aiSummaryNoProject": "当前未选定工作区项目，无法追加到记忆",
+      "hud.aiSummaryMeta": "{model} · {turns} 轮 · 约 {tokens} tok",
       "hud.viewArchivedBtn": "查看已归档 ({count})",
       "hud.renamePromptPlaceholder": "留空则恢复默认自动标题",
       "hud.renameOk": "已更新标题",
@@ -158,6 +172,20 @@
       "hud.ctxArchiveChat": "Archive Conversation",
       "hud.ctxDeleteChat": "Delete Conversation",
       "hud.ctxViewArchive": "View Archive…",
+      "hud.ctxAiSummary": "AI Summary Digest",
+      "hud.aiSummaryTitle": "AI Summary Digest",
+      "hud.aiSummaryLoading": "Generating AI summary digest...",
+      "hud.aiSummaryCopy": "Copy",
+      "hud.aiSummaryAppend": "Append to Memory",
+      "hud.aiSummaryAppended": "Appended",
+      "hud.close": "Close",
+      "hud.aiSummaryCopyOk": "Copied AI summary digest (~{tokens} tokens)",
+      "hud.aiSummaryAppendOk": "Appended to workspace memory ({section})",
+      "hud.aiSummaryAppendFail": "Failed to append to workspace memory",
+      "hud.aiSummaryFail": "Failed to generate AI summary digest",
+      "hud.aiSummaryNotReady": "Please configure and test the AI model in the Console first",
+      "hud.aiSummaryNoProject": "No workspace project selected",
+      "hud.aiSummaryMeta": "{model} · {turns} turns · ~{tokens} tok",
       "hud.viewArchivedBtn": "View Archived ({count})",
       "hud.renamePromptPlaceholder": "Leave blank to restore auto title",
       "hud.renameOk": "Title updated",
@@ -707,6 +735,131 @@
       });
     }
 
+    // AI Summary modal state & controls
+    const aiSummaryModal = document.getElementById("hud-ai-summary-modal");
+    const aiSummaryTitleEl = document.getElementById("hud-ai-summary-title");
+    const aiSummaryMetaEl = document.getElementById("hud-ai-summary-meta");
+    const aiSummaryBodyEl = document.getElementById("hud-ai-summary-body");
+    const aiSummaryCopyBtn = document.getElementById("hud-ai-summary-copy");
+    const aiSummaryAppendBtn = document.getElementById("hud-ai-summary-append");
+    const aiSummaryCloseBtn = document.getElementById("hud-ai-summary-close");
+    const aiSummaryState = {
+      reqSeq: 0,
+      markdown: "",
+      projectId: "",
+      title: "",
+      estimatedTokens: 0,
+      appended: false,
+    };
+    const closeAiSummaryModal = () => {
+      aiSummaryState.reqSeq += 1;
+      if (aiSummaryModal) aiSummaryModal.classList.add("hidden");
+    };
+    const openAiSummaryModal = async (target) => {
+      if (!aiSummaryModal || !aiSummaryBodyEl) return;
+      const seq = ++aiSummaryState.reqSeq;
+      const proj = target.projectId || state.selectedProjectId || "";
+      aiSummaryState.markdown = "";
+      aiSummaryState.projectId = proj;
+      aiSummaryState.title = target.title || "";
+      aiSummaryState.estimatedTokens = 0;
+      aiSummaryState.appended = false;
+
+      if (aiSummaryTitleEl) {
+        aiSummaryTitleEl.textContent = target.title
+          ? `${t("hud.aiSummaryTitle")} · ${target.title}`
+          : t("hud.aiSummaryTitle");
+      }
+      if (aiSummaryMetaEl) {
+        aiSummaryMetaEl.textContent = "";
+        aiSummaryMetaEl.classList.add("hidden");
+      }
+      aiSummaryBodyEl.innerHTML = `<div class="hud-ai-summary-status">${esc(t("hud.aiSummaryLoading"))}</div>`;
+      if (aiSummaryCopyBtn) aiSummaryCopyBtn.disabled = true;
+      if (aiSummaryAppendBtn) {
+        aiSummaryAppendBtn.disabled = true;
+        aiSummaryAppendBtn.textContent = t("hud.aiSummaryAppend");
+        aiSummaryAppendBtn.removeAttribute("title");
+      }
+      aiSummaryModal.classList.remove("hidden");
+
+      const res = await dispatch("hud.ai_summary", {
+        scope: target.scope,
+        key: target.key,
+        cardId: target.cardId || "",
+        chatId: target.chatId || "",
+        title: target.title || "",
+        projectId: proj,
+        lang: state.lang,
+      });
+      if (seq !== aiSummaryState.reqSeq || aiSummaryModal.classList.contains("hidden")) return;
+
+      const data = res.ok ? res.data : null;
+      if (data && data.ok && data.markdown) {
+        aiSummaryState.markdown = String(data.markdown);
+        aiSummaryState.estimatedTokens = Number(data.estimatedTokens || 0);
+        aiSummaryBodyEl.innerHTML = `<pre class="hud-ai-summary-pre">${esc(aiSummaryState.markdown)}</pre>`;
+        if (aiSummaryMetaEl) {
+          const modelLabel = data.model
+            ? (window.formatModelLabel ? window.formatModelLabel({ model: data.model, lang: state.lang }) : String(data.model))
+            : "AI";
+          aiSummaryMetaEl.textContent = t("hud.aiSummaryMeta", {
+            model: modelLabel,
+            turns: Number(data.turnCount || 1),
+            tokens: fmtTok(aiSummaryState.estimatedTokens),
+          });
+          aiSummaryMetaEl.classList.remove("hidden");
+        }
+        if (aiSummaryCopyBtn) aiSummaryCopyBtn.disabled = false;
+        if (aiSummaryAppendBtn) {
+          if (aiSummaryState.projectId) {
+            aiSummaryAppendBtn.disabled = false;
+          } else {
+            aiSummaryAppendBtn.disabled = true;
+            aiSummaryAppendBtn.title = t("hud.aiSummaryNoProject");
+          }
+        }
+      } else {
+        const errCode = data?.error?.code || res.error?.code || "";
+        const errMsg = data?.error?.message
+          || res.error?.message
+          || (errCode === "ai_model_not_ready" ? t("hud.aiSummaryNotReady") : t("hud.aiSummaryFail"));
+        aiSummaryBodyEl.innerHTML = `<div class="hud-ai-summary-status is-error">${esc(errMsg)}</div>`;
+      }
+    };
+
+    aiSummaryCloseBtn?.addEventListener("click", closeAiSummaryModal);
+    aiSummaryModal?.addEventListener("click", (e) => {
+      if (e.target === aiSummaryModal) closeAiSummaryModal();
+    });
+    aiSummaryCopyBtn?.addEventListener("click", async () => {
+      if (!aiSummaryState.markdown) return;
+      const bridge = api();
+      const copyRes = bridge?.copy_text ? await bridge.copy_text(aiSummaryState.markdown) : null;
+      if (copyRes && copyRes.ok) {
+        toast(t("hud.aiSummaryCopyOk", { tokens: fmtTok(aiSummaryState.estimatedTokens) }));
+      } else {
+        toast(t("hud.copyFail"), true);
+      }
+    });
+    aiSummaryAppendBtn?.addEventListener("click", async () => {
+      if (!aiSummaryState.markdown || !aiSummaryState.projectId || aiSummaryState.appended) return;
+      aiSummaryAppendBtn.disabled = true;
+      const res = await dispatch("hud.ai_summary.append_memory", {
+        projectId: aiSummaryState.projectId,
+        markdown: aiSummaryState.markdown,
+        title: aiSummaryState.title || "",
+      });
+      if (res.ok && res.data && res.data.ok !== false) {
+        aiSummaryState.appended = true;
+        aiSummaryAppendBtn.textContent = t("hud.aiSummaryAppended");
+        toast(t("hud.aiSummaryAppendOk", { section: res.data.section || "已定决策" }));
+      } else {
+        aiSummaryAppendBtn.disabled = false;
+        toast(res.data?.error?.message || res.error?.message || t("hud.aiSummaryAppendFail"), true);
+      }
+    });
+
     // Custom right-click context menu for Level-1 chat headers, Level-2 cards, and empty list area
     const ctxMenu = document.getElementById("hud-ctx-menu");
     let ctxTarget = null;
@@ -742,6 +895,7 @@
           title: cardEl.dataset.ctxCardTitle || "",
           turnId: cardEl.dataset.ctxTurnId || "",
           chatId: cardEl.dataset.ctxChatId || "",
+          projectId: cardEl.dataset.ctxProjectId || state.selectedProjectId || "",
           actIds: (cardEl.dataset.ctxActIds || "").split(",").filter(Boolean),
           cpIds: (cardEl.dataset.ctxCpIds || "").split(",").filter(Boolean),
         };
@@ -749,6 +903,8 @@
           e.clientX,
           e.clientY,
           `
+          <button type="button" class="hud-ctx-item" data-ctx-action="ai-summary">${esc(t("hud.ctxAiSummary"))}</button>
+          <div class="hud-ctx-sep"></div>
           <button type="button" class="hud-ctx-item" data-ctx-action="rename">${esc(t("hud.ctxRenameCard"))}</button>
           <button type="button" class="hud-ctx-item" data-ctx-action="archive">${esc(t("hud.ctxArchiveCard"))}</button>
           <button type="button" class="hud-ctx-item danger" data-ctx-action="delete">${esc(t("hud.ctxDeleteCard"))}</button>
@@ -771,6 +927,7 @@
           e.clientY,
           `
           <button type="button" class="hud-ctx-item" data-ctx-action="handoff">${esc(t("hud.handoffBtn"))}</button>
+          <button type="button" class="hud-ctx-item" data-ctx-action="ai-summary">${esc(t("hud.ctxAiSummary"))}</button>
           <div class="hud-ctx-sep"></div>
           <button type="button" class="hud-ctx-item" data-ctx-action="rename">${esc(t("hud.ctxRenameChat"))}</button>
           <button type="button" class="hud-ctx-item" data-ctx-action="archive">${esc(t("hud.ctxArchiveChat"))}</button>
@@ -790,7 +947,12 @@
     });
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") hideCtxMenu();
+      if (e.key === "Escape") {
+        hideCtxMenu();
+        if (aiSummaryModal && !aiSummaryModal.classList.contains("hidden")) {
+          closeAiSummaryModal();
+        }
+      }
     });
     window.addEventListener("blur", hideCtxMenu);
     window.addEventListener("scroll", hideCtxMenu, true);
@@ -803,6 +965,10 @@
         const target = { ...ctxTarget };
         hideCtxMenu();
 
+        if (action === "ai-summary") {
+          openAiSummaryModal(target);
+          return;
+        }
         if (action === "handoff") {
           const proj = target.projectId || state.selectedProjectId || "";
           const res = await dispatch("hud.handoff", { projectId: proj });

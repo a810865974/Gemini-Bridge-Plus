@@ -1,5 +1,6 @@
 """Local owner control plane. SQLite write transactions arbitrate every approval decision."""
 
+import hashlib
 import json
 import re
 import secrets
@@ -12,6 +13,7 @@ from pathlib import Path
 from .command_policy import command_allow_options, command_prefix, valid_prefixes
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .note_routing import NoteRouting, Problem, stamp
+from .settings import read_json
 
 MODES = {"allow", "ai_auto", "ai_assist", "ask", "deny"}
 SESSION_MODES = {"inherit", "readonly", "ask", "disabled"}
@@ -93,9 +95,14 @@ class Store(NoteRouting):
                     prompt_ui_summary_status TEXT DEFAULT '',
                     ui_title TEXT DEFAULT '',
                     ui_title_model TEXT DEFAULT '',
-                    ui_title_status TEXT DEFAULT ''
+                    ui_title_status TEXT DEFAULT '',
+                    assistant_preview TEXT DEFAULT '',
+                    changed_files_json TEXT DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
+                CREATE TABLE IF NOT EXISTS engine_live_prompts(
+                    job_id TEXT PRIMARY KEY, runtime_key TEXT NOT NULL, projection_json TEXT NOT NULL
+                );
             """)
         with self.tx() as db:
             self.migrate_notes(db)
@@ -146,6 +153,7 @@ class Store(NoteRouting):
                 "ui_summary", "ui_summary_model", "ui_summary_status",
                 "prompt_ui_summary", "prompt_ui_summary_model", "prompt_ui_summary_status",
                 "ui_title", "ui_title_model", "ui_title_status",
+                "assistant_preview", "changed_files_json",
             ):
                 if column not in eu_cols:
                     db.execute(f"ALTER TABLE engine_usage_records ADD COLUMN {column} TEXT DEFAULT ''")
@@ -1054,6 +1062,9 @@ class Store(NoteRouting):
         summary_preview = str(record.get("summaryPreview") or "")[:24000]
         prompt_preview = str(record.get("promptPreview") or "")[:16000]
         full_log_path = str(record.get("fullLogPath") or "")[:500]
+        prompt_summary = tuple(str(record.get(key) or "") for key in (
+            "promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus",
+        ))
         with self.tx() as db:
             summary = db.execute(
                 """SELECT ui_summary, ui_summary_model, ui_summary_status,
@@ -1062,6 +1073,9 @@ class Store(NoteRouting):
                    FROM engine_usage_records WHERE job_id=?""",
                 (job_id,),
             ).fetchone()
+            summary_fields = list(summary or ("",) * 9)
+            if prompt_summary[2] and summary_fields[5] in ("", None, "pending"):
+                summary_fields[3:6] = prompt_summary
             db.execute(
                 """INSERT OR REPLACE INTO engine_usage_records(
                     job_id, started_ts, finished_ts, project_id, engine, model, effort,
@@ -1070,8 +1084,8 @@ class Store(NoteRouting):
                     quota_after_json, thread_id, summary_preview, prompt_preview, full_log_path,
                     ui_summary, ui_summary_model, ui_summary_status,
                     prompt_ui_summary, prompt_ui_summary_model, prompt_ui_summary_status,
-                    ui_title, ui_title_model, ui_title_status
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ui_title, ui_title_model, ui_title_status, assistant_preview, changed_files_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     job_id,
                     started_ts,
@@ -1094,9 +1108,12 @@ class Store(NoteRouting):
                     summary_preview,
                     prompt_preview,
                     full_log_path,
-                    *(summary or ("", "", "", "", "", "", "", "", "")),
+                    *summary_fields,
+                    str(record.get("assistantPreview") or "")[:24000],
+                    json.dumps(record.get("changedFiles") or [], ensure_ascii=False),
                 ),
             )
+            db.execute("DELETE FROM engine_live_prompts WHERE job_id=?", (job_id,))
 
     def update_engine_usage_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
         with self.tx() as db:
@@ -1108,12 +1125,45 @@ class Store(NoteRouting):
 
     def update_engine_usage_prompt_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
         with self.tx() as db:
-            return db.execute(
-                """UPDATE engine_usage_records
-                   SET prompt_ui_summary=?, prompt_ui_summary_model=?, prompt_ui_summary_status=?
-                   WHERE job_id=?""",
-                (summary, model, status, job_id),
-            ).rowcount > 0
+            return self._update_engine_usage_prompt_summary(db, job_id, summary, model, status)
+
+    @staticmethod
+    def _update_engine_usage_prompt_summary(db, job_id: str, summary: str, model: str, status: str) -> bool:
+        return db.execute(
+            """UPDATE engine_usage_records
+               SET prompt_ui_summary=?, prompt_ui_summary_model=?, prompt_ui_summary_status=?
+               WHERE job_id=?""",
+            (summary, model, status, job_id),
+        ).rowcount > 0
+
+    def engine_live_runtime_key(self) -> str:
+        runtime = read_json(self.directory / "runtime.json", {})
+        nonce = str(runtime.get("nonce") or "") if isinstance(runtime, dict) else ""
+        return hashlib.sha256(nonce.encode("utf-8")).hexdigest() if nonce else ""
+
+    def publish_engine_prompt_summary(self, projection: dict, runtime_key: str, call_id: str = "") -> None:
+        job_id = projection["jobId"]
+        with self.tx() as db:
+            if self._update_engine_usage_prompt_summary(
+                db, job_id, projection["promptUiSummary"], projection["promptUiSummaryModel"],
+                projection["promptUiSummaryStatus"],
+            ):
+                return
+            if runtime_key != self.engine_live_runtime_key():
+                return
+            db.execute("DELETE FROM engine_live_prompts WHERE runtime_key<>?", (runtime_key,))
+            db.execute(
+                "INSERT OR REPLACE INTO engine_live_prompts(job_id, runtime_key, projection_json) VALUES (?,?,?)",
+                (job_id, runtime_key, json.dumps(projection, ensure_ascii=False)),
+            )
+            if call_id:
+                db.execute("UPDATE active_tool_calls SET job_id=? WHERE id=? AND job_id IS NULL", (job_id, call_id))
+
+    def list_live_engine_prompts(self) -> list[dict]:
+        runtime_key = self.engine_live_runtime_key()
+        with self.read_snapshot() as db:
+            rows = db.execute("SELECT projection_json FROM engine_live_prompts WHERE runtime_key=?", (runtime_key,))
+            return [json.loads(row["projection_json"]) for row in rows]
 
     def update_engine_usage_title(self, job_id: str, title: str, model: str, status: str) -> bool:
         with self.tx() as db:
@@ -1123,11 +1173,26 @@ class Store(NoteRouting):
                 (title, model, status, job_id),
             ).rowcount > 0
 
-    def list_engine_usage(self, *, limit: int = 200, project_id: str | None = None) -> list[dict]:
+    def list_engine_usage(
+        self, *, limit: int = 200, project_id: str | None = None, job_ids: set[str] | None = None,
+        include_handoff_content: bool = False,
+    ) -> list[dict]:
         """List persisted multi-engine token usage & post-run remaining quota records (newest first)."""
         cap = max(1, min(1000, int(limit or 200)))
         with self.read_snapshot() as db:
-            if project_id:
+            if job_ids is not None:
+                rows = []
+                ids = sorted(job_ids)
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start:start + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    rows.extend(db.execute(
+                        f"SELECT * FROM engine_usage_records WHERE job_id IN ({marks})", chunk,
+                    ).fetchall())
+                rows.sort(key=lambda row: row["finished_ts"], reverse=True)
+                if project_id:
+                    rows = [row for row in rows if row["project_id"] == str(project_id)]
+            elif project_id:
                 rows = db.execute(
                     "SELECT * FROM engine_usage_records WHERE project_id=? ORDER BY finished_ts DESC LIMIT ?",
                     (str(project_id), cap),
@@ -1179,6 +1244,10 @@ class Store(NoteRouting):
                     "quotaAfter": quota_after,
                     "threadId": r["thread_id"] or "",
                     "summaryPreview": r["summary_preview"] or "",
+                    **({
+                        "assistantPreview": r["assistant_preview"] or "",
+                        "changedFiles": json.loads(r["changed_files_json"] or "[]"),
+                    } if include_handoff_content else {}),
                     "promptPreview": r["prompt_preview"] or "",
                     "fullLogPath": r["full_log_path"] or "",
                     "uiSummary": r["ui_summary"] or "",
