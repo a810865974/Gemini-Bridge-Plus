@@ -308,6 +308,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
       t("eng.guideRoundLimit", { limit: limitLabel }),
       t("eng.guideRoundtable", { codex: codex.shortName, agy: agy.shortName }),
       t("eng.guideSplitting"),
+      t("eng.guideEngineDivision", { codex: codex.shortName, agy: agy.shortName }),
     ].join("\n");
   }
 
