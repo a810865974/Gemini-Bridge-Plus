@@ -14,6 +14,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     flashLogDistill: true,
     diffSemanticDigest: true,
     hudChatSummary: true,
+    hudCardTitle: true,
   };
 
   function getTokenPolicy() {
@@ -34,6 +35,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       flashLogDistill: t("plugins.flashLogDistill"),
       diffSemanticDigest: t("plugins.diffSemanticDigest"),
       hudChatSummary: t("plugins.hudChatSummary"),
+      hudCardTitle: t("plugins.hudCardTitle"),
     };
     return map[key] || key;
   }
@@ -87,6 +89,14 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         title: t("plugins.hudChatSummary"),
         tag: t("plugins.independentTag"),
         desc: t("plugins.hudChatSummaryTip"),
+        requiresAiModel: true,
+        independent: true,
+      },
+      {
+        key: "hudCardTitle",
+        title: t("plugins.hudCardTitle"),
+        tag: t("plugins.independentTag"),
+        desc: t("plugins.hudCardTitleTip"),
         requiresAiModel: true,
         independent: true,
       },
@@ -699,7 +709,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         renderBuiltinPlugins();
         notifyBlockedByModelGate(res.data);
       } finally {
-        const gated = (key === "flashLogDistill" || key === "diffSemanticDigest" || key === "hudChatSummary") && !isAiModelReady();
+        const gated = (key === "flashLogDistill" || key === "diffSemanticDigest" || key === "hudChatSummary" || key === "hudCardTitle") && !isAiModelReady();
         tpItem.disabled = gated;
       }
       return;

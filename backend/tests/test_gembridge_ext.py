@@ -4556,14 +4556,18 @@ class TestGemBridgeExt(unittest.TestCase):
             ai_reviewer.save_review_config(state, {"baseUrl": "http://localhost:11434/v1", "model": "small"})
             result = handle_native_op("token_policy.save", {"config": {"hudChatSummary": True}}, state)
             self.assertEqual(result["blockedByModelGate"], ["hudChatSummary"])
-            config.save_token_policy(state, {"flashLogDistill": False, "hudChatSummary": False, "diffSemanticDigest": False})
+            config.save_token_policy(state, {
+                "flashLogDistill": False, "hudChatSummary": False, "hudCardTitle": False, "diffSemanticDigest": False,
+            })
             result = handle_native_op("token_policy.save", {"config": {
-                "flashLogDistill": True, "hudChatSummary": True, "diffSemanticDigest": True, "enabled": True,
+                "flashLogDistill": True, "hudChatSummary": True, "hudCardTitle": True,
+                "diffSemanticDigest": True, "enabled": True,
             }}, state)
             self.assertEqual(set(result["blockedByModelGate"]), config.FLASH_DEPENDENT_FEATURES)
             self.assertTrue(result["enabled"])
             self.assertFalse(config.get_token_policy(state)["flashLogDistill"])
             self.assertFalse(config.get_token_policy(state)["hudChatSummary"])
+            self.assertFalse(config.get_token_policy(state)["hudCardTitle"])
             self.assertFalse(config.get_token_policy(state)["diffSemanticDigest"])
 
             with patch.object(ai_reviewer, "_call_llm") as llm:
@@ -4582,9 +4586,16 @@ class TestGemBridgeExt(unittest.TestCase):
             result = config.save_token_policy(state, {"flashLogDistill": True, "hudChatSummary": True})
             self.assertNotIn("blockedByModelGate", result)
             self.assertTrue(config.is_token_saving_enabled("flashLogDistill", state))
-            config.save_token_policy(state, {"enabled": False})
+            self.assertNotIn("blockedByModelGate", config.save_token_policy(state, {
+                "enabled": False, "hudCardTitle": True,
+            }))
             self.assertFalse(config.is_token_saving_enabled("flashLogDistill", state))
             self.assertTrue(config.is_flash_feature_enabled("hudChatSummary", state))
+            self.assertTrue(config.is_flash_feature_enabled("hudCardTitle", state))
+            self.assertTrue(handle_native_op("token_policy.get", {}, state)["hudCardTitle"])
+            config.save_token_policy(state, {"hudCardTitle": False})
+            self.assertFalse(config.is_flash_feature_enabled("hudCardTitle", state))
+            config.save_token_policy(state, {"hudCardTitle": True})
 
             status = handle_native_op("hub.status", {}, state)
             self.assertTrue(status["ai_model_verified"])
@@ -4593,6 +4604,7 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(status["ai_model_verified_at"], tested["verifiedAt"])
             ai_reviewer.save_review_config(state, {"model": "changed"})
             self.assertFalse(config.is_flash_feature_enabled("hudChatSummary", state))
+            self.assertFalse(config.is_flash_feature_enabled("hudCardTitle", state))
 
     def test_engine_usage_summary_migration_preview_limits_and_notifications(self):
         from gemini_bridge.control_store import Store
@@ -4607,6 +4619,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 for column in (
                     "ui_summary", "ui_summary_model", "ui_summary_status",
                     "prompt_ui_summary", "prompt_ui_summary_model", "prompt_ui_summary_status",
+                    "ui_title", "ui_title_model", "ui_title_status",
                 ):
                     db.execute(f"ALTER TABLE engine_usage_records DROP COLUMN {column}")
             store = Store(path)
@@ -4618,6 +4631,8 @@ class TestGemBridgeExt(unittest.TestCase):
                              ("", "", ""))
             self.assertFalse(store.update_engine_usage_summary("missing", "", "", "pending"))
             self.assertFalse(store.update_engine_usage_prompt_summary("missing", "", "", "pending"))
+            self.assertEqual((saved["uiTitle"], saved["uiTitleModel"], saved["uiTitleStatus"]), ("", "", ""))
+            self.assertFalse(store.update_engine_usage_title("missing", "", "", "pending"))
 
             events = []
             watcher = desktop_ui.ApprovalWatcher(state, lambda _: None, lambda: None, on_state_change=events.append)
@@ -4634,25 +4649,35 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(store.update_engine_usage_prompt_summary("old-job", "补充需求。", "small", "ready"))
             watcher.poll_once()
             self.assertEqual(events, [{"reason": "state"}] * 5)
+            self.assertTrue(store.update_engine_usage_title("old-job", "", "", "pending"))
+            watcher.poll_once()
+            self.assertTrue(store.update_engine_usage_title("old-job", "检查卡片标题", "small", "ready"))
+            watcher.poll_once()
+            self.assertTrue(store.update_engine_usage_title("old-job", "更新卡片标题", "small", "ready"))
+            watcher.poll_once()
+            self.assertEqual(events, [{"reason": "state"}] * 8)
             store.record_engine_usage(record)
             saved, = store.list_engine_usage()
             self.assertEqual((saved["uiSummary"], saved["uiSummaryModel"], saved["uiSummaryStatus"]),
                              ("检查结果已确认。", "small", "ready"))
             self.assertEqual((saved["promptUiSummary"], saved["promptUiSummaryModel"], saved["promptUiSummaryStatus"]),
                              ("补充需求。", "small", "ready"))
+            self.assertEqual((saved["uiTitle"], saved["uiTitleModel"], saved["uiTitleStatus"]),
+                             ("更新卡片标题", "small", "ready"))
 
     def test_terminal_jobs_persist_hud_summary_and_project_it_to_ops(self):
         import asyncio
         from datetime import datetime, timezone
         from unittest.mock import AsyncMock, patch
         from gemini_bridge.control_store import Store
-        from gemini_bridge.gembridge_ext import ai_reviewer
+        from gemini_bridge.gembridge_ext import ai_reviewer, config
         from gemini_bridge.gembridge_ext.multi_engine import manager
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 
         async def run(state):
             mgr = manager.MultiEngineManager(state)
             store = Store(state / "control.sqlite3")
+            config.save_token_policy(state, {"hudCardTitle": False})
             with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
                 self.assertTrue(ai_reviewer.test_review_connection(
                     state, {"baseUrl": "http://localhost:11434/v1", "model": "small"},
@@ -4745,13 +4770,14 @@ class TestGemBridgeExt(unittest.TestCase):
         from datetime import datetime, timezone
         from unittest.mock import AsyncMock, patch
         from gemini_bridge.control_store import Store
-        from gemini_bridge.gembridge_ext import ai_reviewer
+        from gemini_bridge.gembridge_ext import ai_reviewer, config
         from gemini_bridge.gembridge_ext.multi_engine import manager
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 
         async def run(state):
             mgr = manager.MultiEngineManager(state)
             store = Store(state / "control.sqlite3")
+            config.save_token_policy(state, {"hudCardTitle": False})
             with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
                 self.assertTrue(ai_reviewer.test_review_connection(
                     state, {"baseUrl": "http://localhost:11434/v1", "model": "small"},
@@ -4844,6 +4870,155 @@ class TestGemBridgeExt(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(run(Path(tmp)))
+
+    def test_terminal_hud_titles_share_one_model_call_per_turn(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import ai_reviewer, config
+        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.permission_engine import executing_job
+
+        async def run(state):
+            mgr = manager.MultiEngineManager(state)
+            store = Store(state / "control.sqlite3")
+            self.assertTrue(config.get_token_policy(state)["hudCardTitle"])
+            config.save_token_policy(state, {"hudChatSummary": False})
+            with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
+                self.assertTrue(ai_reviewer.test_review_connection(
+                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small"},
+                )["verified"])
+
+            caller_started = asyncio.Event()
+            follower_started = asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+            long_title = "修复任务卡片标题并验证文件变更后的自动刷新及数据库迁移流程"
+            cached_text = mgr._get_cached_hud_text
+
+            def summarize(_cfg, _system, text, *, max_tokens):
+                evidence = json.loads(text)
+                if evidence["提问"] != "修复任务卡片标题":
+                    raise TimeoutError("upstream timeout")
+                loop.call_soon_threadsafe(caller_started.set)
+                if not release.wait(5):
+                    raise TimeoutError("test did not release the model call")
+                return json.dumps({"title": "“《" + long_title + "》。”"}, ensure_ascii=False)
+
+            async def observe_follower(text, digest, instruction, *, feature):
+                if mgr._hud_title_inflight:
+                    follower_started.set()
+                return await cached_text(text, digest, instruction, feature=feature)
+
+            async def finish(engine, turn_id, prompt, *, readonly=True):
+                with store.tx() as db:
+                    call_id = store.start_tool_call(
+                        db, "host", "demo", "agent_consult" if readonly else "agent_delegate",
+                        chat_path="/app/demo", chat_title="测试", turn_id=turn_id,
+                        turn_prompt="改进任务卡片标题", connection_id="owner",
+                    )
+                token = executing_job.set((call_id, None, "owner"))
+                try:
+                    return await mgr.start_job(
+                        project_id="demo", project_root=state, engine=engine, connection_id="owner",
+                        prompt=prompt, readonly=readonly,
+                    )
+                finally:
+                    executing_job.reset(token)
+
+            with (
+                patch.object(mgr.codex, "run_turn", new_callable=AsyncMock,
+                             return_value={"status": "completed", "assistantText": "\x1b[32m已完成标题迁移。\x1b[0m"}),
+                patch.object(manager, "run_agy_headless", new_callable=AsyncMock,
+                             return_value={"status": "completed", "assistantText": "已独立核对标题。"}),
+                patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
+                patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(manager, "capture_baselines", return_value={state: ("before", set())}),
+                patch.object(manager, "collect_changes", return_value=({"changedFiles": ["title.py"]}, [])),
+                patch.object(mgr, "_get_cached_hud_text", side_effect=observe_follower),
+                patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
+            ):
+                try:
+                    codex_job = await finish("codex", "turn-one", "[[GEMINI_TAKE]]侧窗评语[[/GEMINI_TAKE]]\n修复任务卡片标题",
+                                             readonly=False)
+                    self.assertEqual(codex_job["status"], "completed")
+                    await asyncio.wait_for(caller_started.wait(), timeout=5)
+                    agy_job = await finish("agy", "turn-one", "独立核对呈现结果")
+                    self.assertEqual(agy_job["status"], "completed")
+                    await asyncio.wait_for(follower_started.wait(), timeout=5)
+                    self.assertEqual([r["uiTitleStatus"] for r in store.list_engine_usage()], ["pending", "pending"])
+                    llm.assert_called_once()
+                    evidence = json.loads(llm.call_args.args[2])
+                    self.assertEqual(evidence["提问"], "修复任务卡片标题")
+                    self.assertEqual(evidence["助手回复"], "已完成标题迁移。")
+                    self.assertEqual(evidence["变更文件"], "title.py")
+                    self.assertIsNone(llm.call_args.kwargs["max_tokens"])
+                finally:
+                    release.set()
+                await asyncio.gather(*mgr._hud_summary_workers)
+                cached_job = await finish("codex", "turn-one", "复查边界情况")
+                await asyncio.gather(*mgr._hud_summary_workers)
+                llm.assert_called_once()
+                failed_job = await finish("agy", "turn-two", "独立核对呈现结果")
+                await asyncio.gather(*mgr._hud_summary_workers)
+                self.assertEqual(failed_job["status"], "completed")
+                self.assertEqual(llm.call_count, 2)
+
+            records = {row["jobId"]: row for row in store.list_engine_usage()}
+            for job in (codex_job, agy_job, cached_job):
+                for data in (records[job["jobId"]], mgr.get_job(job["jobId"])):
+                    self.assertEqual(data["uiTitle"], long_title[:24])
+                    self.assertEqual(data["uiTitleModel"], "small")
+                    self.assertEqual(data["uiTitleStatus"], "ready")
+                    self.assertEqual(data.get("uiSummaryStatus") or "", "")
+            self.assertEqual(records[failed_job["jobId"]]["uiTitleStatus"], "failed")
+            self.assertEqual(records[failed_job["jobId"]]["uiTitle"], "")
+            await mgr.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(run(Path(tmp)))
+
+    def test_hud_card_title_prefers_manual_alias_then_model_then_wide_prompt(self):
+        from gemini_bridge.gembridge_ext.gemini_chat_probe import summarize_turn_prompt
+        from gemini_bridge.gembridge_ext.hud_org import apply_hud_org
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+        from gemini_bridge.gembridge_ext.task_progress import build_unified_timeline
+
+        prompt = "完善侧窗任务卡片语义标题并保留鼠标悬停完整提问"
+        self.assertLessEqual(len(summarize_turn_prompt(prompt)), 10)
+        job_id = "me_1700000000000_abcdef"
+        card_context = {"turnId": "test-turn", "turnPrompt": prompt, "chatId": "test-chat"}
+        steps = [
+            {**card_context, "id": "delegate", "action": "agent_delegate", "jobId": job_id,
+             "createdAt": "2026-12-10T10:00:00Z"},
+            {**card_context, "id": "poll", "action": "agent_job_status", "jobId": job_id,
+             "createdAt": "2026-12-10T10:00:01Z"},
+        ]
+        pending = {"jobId": job_id, "status": "completed", "uiTitle": "", "uiTitleStatus": "pending"}
+        pending_card, = build_ops_groups([], steps, engine_usage=[pending])["items"]
+        self.assertEqual(pending_card["title"], prompt)
+        self.assertNotIn("autoTitle", pending_card)
+        ready = {**pending, "uiTitle": "完善侧窗任务卡片语义标题", "uiTitleModel": "small", "uiTitleStatus": "ready"}
+        model_card, = build_ops_groups([], steps, engine_usage=[pending, ready])["items"]
+        self.assertEqual(model_card["title"], ready["uiTitle"])
+        self.assertEqual(model_card["autoTitle"], ready["uiTitle"])
+        self.assertEqual(model_card["turnPrompt"], prompt)
+        delegate, poll = model_card["steps"]
+        for node in (delegate, poll, poll["jobRef"]):
+            for key in ("uiTitle", "uiTitleModel", "uiTitleStatus"):
+                self.assertEqual(node[key], ready[key])
+        aliased, _ = apply_hud_org([model_card], {"cardAliases": {"test-turn": "我的标题"}})
+        self.assertEqual(aliased[0]["title"], "我的标题")
+        self.assertEqual(aliased[0]["autoTitle"], ready["uiTitle"])
+        self.assertEqual(aliased[0]["turnPrompt"], prompt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            timeline = build_unified_timeline(Path(tmp), None, checkpoints=[{
+                **card_context, "id": "checkpoint", "createdAt": steps[0]["createdAt"], "action": "apply_patch",
+            }])
+            timeline_card, = timeline["items"]
+            self.assertEqual(timeline_card["title"], prompt)
+            self.assertEqual(timeline_card["turnPrompt"], prompt)
 
     def test_prompt_hygiene_verification_division_and_flash_log_distill(self):
         import json

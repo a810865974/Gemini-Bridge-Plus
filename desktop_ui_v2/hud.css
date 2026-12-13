@@ -515,9 +515,9 @@
 
 .tl-card-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: 8px;
 }
 
 .tl-card-chevron {
@@ -569,7 +569,9 @@
   font-weight: 650;
   line-height: 1.35;
   color: var(--text);
-  word-break: break-word;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   flex: 1;
   min-width: 0;
 }
@@ -579,7 +581,6 @@
   color: var(--muted);
   white-space: nowrap;
   flex-shrink: 0;
-  margin-top: 1px;
 }
 
 .tl-card-badges {

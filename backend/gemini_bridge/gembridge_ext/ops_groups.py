@@ -36,8 +36,9 @@ CHAT_PROPAGATE_BURST_SECONDS = 60.0
 _UI_SUMMARY_GROUPS = (
     ("uiSummary", "uiSummaryModel", "uiSummaryStatus"),
     ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus"),
+    ("uiTitle", "uiTitleModel", "uiTitleStatus"),
 )
-_UI_SUMMARY_FIELDS = (*_UI_SUMMARY_GROUPS[0], *_UI_SUMMARY_GROUPS[1])
+_UI_SUMMARY_FIELDS = tuple(field for fields in _UI_SUMMARY_GROUPS for field in fields)
 
 CLOSURE_KEYWORDS = ("commit", "push", "merge", "rebase", "提交", "推送")
 HIDDEN_OPS_ACTIONS = {"policy.save", "policy.update", "policy.reset"}
@@ -375,6 +376,10 @@ def _attach_engine_usage(
             turn_recs.values(),
             key=lambda r: float(r.get("finishedTs") or r.get("startedTs") or r.get("createdTs") or 0.0),
         )
+        for rec in ordered_recs:
+            if rec.get("uiTitleStatus") == "ready" and rec.get("uiTitle"):
+                g["autoTitle"] = g["title"] = rec["uiTitle"]
+                break
         for rec in ordered_recs:
             s_ts = float(rec.get("startedTs") or rec.get("createdTs") or 0.0)
             if s_ts > 0.0:
@@ -825,7 +830,7 @@ def build_ops_groups(
         g["createdAt"] = visible_steps[0]["createdAt"]
         g["updatedAt"] = visible_steps[-1]["createdAt"]
         g["stepCount"] = len(g["steps"])
-        turn_title = summarize_turn_prompt(g.get("turnPrompt") or "")
+        turn_title = summarize_turn_prompt(g.get("turnPrompt") or "", max_len=80, max_width=80)
         g["title"] = turn_title or derive_ops_title(visible_steps, lang=lang)
         g["hasError"] = any(_ERR_RE.search(str(s.get("status") or "")) for s in g["steps"])
         g["status"] = "in_progress" if g["isActive"] else ("failed" if g["hasError"] else "completed")

@@ -19,9 +19,10 @@ DEFAULT_TOKEN_POLICY: dict[str, bool] = {
     "inspectCompactLimits": True,
     "flashLogDistill": True,
     "hudChatSummary": True,
+    "hudCardTitle": True,
     "diffSemanticDigest": True,
 }
-FLASH_DEPENDENT_FEATURES = frozenset({"flashLogDistill", "hudChatSummary", "diffSemanticDigest"})
+FLASH_DEPENDENT_FEATURES = frozenset({"flashLogDistill", "hudChatSummary", "hudCardTitle", "diffSemanticDigest"})
 
 
 def get_token_policy(directory: Path | None = None) -> dict[str, bool]:
@@ -68,7 +69,7 @@ def is_flash_feature_enabled(feature: str, directory: Path | None = None) -> boo
     if not ai_reviewer.is_flash_model_ready(directory)[0] or feature not in FLASH_DEPENDENT_FEATURES:
         return False
     policy = get_token_policy(directory)
-    if feature == "hudChatSummary":
+    if feature in ("hudChatSummary", "hudCardTitle"):
         return policy.get(feature, True)
     return policy["enabled"] and policy.get(feature, True)
 
