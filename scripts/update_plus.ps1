@@ -95,7 +95,9 @@ if (-not (Test-Path $pythonExe)) {
     throw "安装完成后仍未找到虚拟环境 Python: $pythonExe"
 }
 
-$env:PYTHONPATH = Join-Path $repoRoot 'backend'
+# 清空指向仓库源码的 PYTHONPATH，确保自检和重启都加载 venv\site-packages 里的已安装包
+# 这样运行时自保护不会误锁开发仓库的 backend\gemini_bridge 目录
+Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 $pkgCheck = & $pythonExe -c "import importlib.metadata, gemini_bridge, pathlib; from gemini_bridge.gembridge_ext import config, hub_diagnostics; ver=importlib.metadata.version('gemini-bridge'); has_flash='flashLogDistill' in config.DEFAULT_TOKEN_POLICY; has_refresh=hasattr(hub_diagnostics, 'refresh_process_path'); print(f'{ver}|{pathlib.Path(gemini_bridge.__file__).parent}|{has_flash}|{has_refresh}')"
 if ($LASTEXITCODE -ne 0) {
     throw "安装后模块自检失败"
@@ -117,7 +119,7 @@ if (-not $NoRestart) {
     $runtimeFile = Join-Path $stateDir 'runtime.json'
     $launchStart = Get-Date
     $env:GEMINI_BRIDGE_STATE_DIR = $stateDir
-    $env:PYTHONPATH = Join-Path $repoRoot 'backend'
+    Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 
     $extraArgs = @()
     if (-not $NoHud) {

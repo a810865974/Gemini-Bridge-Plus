@@ -11,7 +11,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     engineL0Distill: true,
     commandAutoCompact: true,
     inspectCompactLimits: true,
-    flashLogDistill: false,
+    flashLogDistill: true,
   };
 
   function getTokenPolicy() {
