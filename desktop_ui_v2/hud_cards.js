@@ -36,10 +36,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     : !step.hiddenInSteps;
 
   function renderOpsGroups() {
-    const allGroups = (state.opsGroups || []).filter((g) => (g.steps || []).some(showOpsStep));
-    const groups = state.selectedProjectId
-      ? allGroups.filter((g) => !g.projectId || g.projectId === state.selectedProjectId)
-      : allGroups;
+    const groups = (state.opsGroups || []).filter((g) => (g.steps || []).some(showOpsStep));
 
     const list = document.getElementById("hud-ops-list");
     if (!list) return;
@@ -353,10 +350,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
   }
 
   function renderTimeline() {
-    const allItems = state.timeline || [];
-    const items = state.selectedProjectId
-      ? allItems.filter((c) => !c.project || c.project === state.selectedProjectId)
-      : allItems;
+    const items = state.timeline || [];
     const list = document.getElementById("hud-tl-list");
     if (!list) return;
     const signature = JSON.stringify([

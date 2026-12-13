@@ -479,24 +479,46 @@
     } catch (_) {}
   }
 
+  let _lastProjectsSig = "";
+
+  function syncProjects(projs) {
+    const list = Array.isArray(projs) ? projs : [];
+    const prevSelected = state.selectedProjectId;
+    state.projects = list;
+    const sel = document.getElementById("hud-proj");
+    if (!list.length) {
+      state.selectedProjectId = "";
+      const emptySig = `empty:${state.lang}`;
+      if (_lastProjectsSig !== emptySig) {
+        _lastProjectsSig = emptySig;
+        if (sel) sel.innerHTML = `<option value="">${esc(t("hud.noProjOpt"))}</option>`;
+        const treeEl = document.getElementById("hud-tree");
+        if (treeEl) treeEl.innerHTML = `<div class="empty-state">${esc(t("hud.noProjBody"))}</div>`;
+      }
+      return prevSelected !== "";
+    }
+    if (!state.selectedProjectId || !list.some((p) => p.id === state.selectedProjectId)) {
+      const def = list.find((p) => p.isDefault) || list[0];
+      state.selectedProjectId = def.id;
+    }
+    const nextSig = list.map((p) => p.id).join("\u0001");
+    if (_lastProjectsSig !== nextSig) {
+      _lastProjectsSig = nextSig;
+      if (sel) {
+        sel.innerHTML = list
+          .map((p) => `<option value="${esc(p.id)}"${p.id === state.selectedProjectId ? " selected" : ""}>${esc(p.id)}</option>`)
+          .join("");
+      }
+    } else if (sel && sel.value !== state.selectedProjectId) {
+      sel.value = state.selectedProjectId;
+    }
+    return prevSelected !== state.selectedProjectId;
+  }
+
   async function loadProjects() {
     const res = await dispatch("dashboard.get");
     const projs = (res.ok && res.data && res.data.projects) || [];
-    state.projects = projs;
-    const sel = document.getElementById("hud-proj");
-    if (!projs.length) {
-      sel.innerHTML = `<option value="">${esc(t("hud.noProjOpt"))}</option>`;
-      state.selectedProjectId = "";
-      document.getElementById("hud-tree").innerHTML = `<div class="empty-state">${esc(t("hud.noProjBody"))}</div>`;
-      return;
-    }
-    if (!state.selectedProjectId || !projs.some((p) => p.id === state.selectedProjectId)) {
-      const def = projs.find((p) => p.isDefault) || projs[0];
-      state.selectedProjectId = def.id;
-    }
-    sel.innerHTML = projs
-      .map((p) => `<option value="${esc(p.id)}"${p.id === state.selectedProjectId ? " selected" : ""}>${esc(p.id)}</option>`)
-      .join("");
+    syncProjects(projs);
     renderApprovals((res.ok && res.data && res.data.approvals) || []);
   }
 
@@ -1036,7 +1058,17 @@
         sections = { dashboard, approvals, ops, timeline };
       }
       const { dashboard, approvals, ops, timeline } = sections;
-      if (dashboard) state.activeCalls = dashboard.activeCalls || [];
+      if (dashboard) {
+        state.activeCalls = dashboard.activeCalls || [];
+        if (Array.isArray(dashboard.projects)) {
+          const projectChanged = syncProjects(dashboard.projects);
+          if (projectChanged) {
+            state.selectedPaths.clear();
+            state.expandedDirs.clear();
+            if (state.selectedProjectId) loadTree();
+          }
+        }
+      }
       if (ops) {
         state.opsGroups = ops.items || [];
         state.opsArchivedCount = Number(ops.archivedCount || 0);

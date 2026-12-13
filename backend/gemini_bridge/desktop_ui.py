@@ -864,6 +864,14 @@ class DesktopBridgeApi:
             return {"ok": False, "error": t("desktop.pairing_code_invalid", directory=directory)}
         return {"ok": True, "message": t("desktop.pairing_approved", directory=directory)}
 
+    def _notify_state_changed(self, reason: str = "state") -> None:
+        fn = self._hud_hooks.get("notify_state_change")
+        if callable(fn):
+            try:
+                fn({"reason": reason})
+            except Exception:
+                pass
+
     def add_folder_path(self, folder_path: str) -> dict:
         """将指定目录加入工作区白名单（服务在线时热添加，离线时直接写入配置）。"""
         directory = self.directory
@@ -874,6 +882,7 @@ class DesktopBridgeApi:
         reply = self.dispatch({"v": 1, "op": "projects.add", "path": cleaned})
         if reply.get("ok"):
             data = reply.get("data") or {}
+            self._notify_state_changed("projects")
             return {
                 "ok": True,
                 "projectId": data.get("projectId") or data.get("id") or Path(cleaned).name,
@@ -895,6 +904,7 @@ class DesktopBridgeApi:
             try:
                 with state_lock(directory):
                     project_id = edit_projects(directory, args)
+                self._notify_state_changed("projects")
                 return {"ok": True, "projectId": project_id, "path": cleaned}
             except (ValueError, OSError) as exc:
                 return {"ok": False, "error": t("desktop.add_folder_error", directory=directory, detail=exc)}
@@ -908,6 +918,7 @@ class DesktopBridgeApi:
             return {"ok": False, "error": t("desktop.no_workspace_selected", directory=directory)}
         reply = self.dispatch({"v": 1, "op": "projects.remove", "projectId": cleaned})
         if reply.get("ok"):
+            self._notify_state_changed("projects")
             return {"ok": True, **(reply.get("data") or {})}
         error = reply.get("error", {})
         if error.get("code") == "unavailable":
@@ -918,6 +929,7 @@ class DesktopBridgeApi:
                 with state_lock(directory):
                     edit_projects(directory, args)
                     latest = read_projects_config(directory)
+                self._notify_state_changed("projects")
                 return {
                     "ok": True,
                     "removedId": cleaned,
@@ -1168,7 +1180,12 @@ class ApprovalWatcher:
                                 usage_engine = str(u_row[1] or "").strip().lower() if u_row and len(u_row) > 1 else ""
                             except sqlite3.Error:
                                 usage_id = 0
-                            state_sig = (int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3), len(rows), usage_id)
+                            proj_path = self.directory / "projects.json"
+                            try:
+                                proj_mtime = proj_path.stat().st_mtime_ns if proj_path.is_file() else 0
+                            except OSError:
+                                proj_mtime = 0
+                            state_sig = (int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3), len(rows), usage_id, proj_mtime)
                         except sqlite3.Error:
                             state_sig = None
                 finally:
@@ -1632,6 +1649,7 @@ def run_desktop_companion(
         "state": get_hud_state,
         "open_task_detail": open_task_detail_window,
         "open_archive_viewer": open_archive_viewer_window,
+        "notify_state_change": lambda payload: broadcast_state_change(payload),
     })
 
     def show_window(*, focus_approvals: bool = False, force_top: bool = False):
