@@ -303,6 +303,13 @@
     return segs.join(" | ");
   };
 
+  function splitModeratorTake(raw) {
+    const text = String(raw || "");
+    const m = /^\[\[GEMINI_TAKE\]\]\r?\n([\s\S]*?)\r?\n\[\[\/GEMINI_TAKE\]\]\r?\n?([\s\S]*)$/.exec(text);
+    if (!m) return { take: "", prompt: text };
+    return { take: m[1].trim(), prompt: m[2].trim() };
+  }
+
   function render(steps, options) {
     const { ordinarySteps, turns } = groupSteps(steps);
     const { lang, esc, formatTime, formatAction, formatStatus, usage, renderStep } = options;
@@ -310,8 +317,9 @@
     const avatar = (kind, label) => `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><img class="td-chat-avatar-img" src="${avatarSrc[kind] || avatarSrc.codex}" alt="${esc(label)}" /></span>`;
     const turnTitle = (step) => [formatAction(step.action), formatTime(step.createdAt || "")]
       .filter(Boolean).join(" · ");
-    const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }) => {
+    const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }, { suppressRequest = false, suppressTake = false } = {}) => {
       const engine = first.engine || ref.engine;
+      const engineKey = engine === "agy" ? "agy" : "codex";
       const engineName = engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine || (en ? "Engine" : "引擎");
       const status = turnStatus(first, ref);
       const running = isRunning(status);
@@ -319,7 +327,8 @@
       const pillClass = running ? "info" : error ? "warn" : "ok";
       const statusText = formatStatus(status);
       const headerName = turnModel(first, ref, lang) || engineName;
-      const prompt = first.promptPreview || ref.promptPreview || first.summary;
+      const rawPrompt = first.promptPreview || ref.promptPreview || first.summary;
+      const { take, prompt } = splitModeratorTake(rawPrompt);
       const reply = cleanReply(first.responsePreview || ref.summaryPreview || first.log) || statusText;
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
       const tokens = first.tokenUsage || ref.tokenUsage;
@@ -339,17 +348,29 @@
       ].filter(Boolean).map((label) => `<span class="pill">${esc(label)}</span>`).join("");
       const notes = entries.filter((st) => isCancel(st) || isError(st.status))
         .map((st) => [formatAction(st.action), formatStatus(st.status), st.log].filter(Boolean).join(" · "));
-      return `<div class="td-chat-turn">
-        <div class="td-chat-message td-chat-request">
+      const reqHtml = suppressRequest ? "" : `<div class="td-chat-message td-chat-request">
           <div class="td-chat-bubble">
             ${renderStep ? "" : `<div class="td-chat-meta">${esc(turnTitle(first))}</div>`}
             ${prompt ? `<div class="td-chat-text">${esc(prompt)}</div>` : ""}
           </div>
           ${avatar("gemini", "Gemini")}
-        </div>
+        </div>`;
+      const takeHtml = (!suppressTake && take) ? `<div class="td-chat-message td-chat-request">
+          <div class="td-chat-bubble td-chat-take-bubble">
+            <div class="td-chat-head td-chat-meta">
+              <strong>${en ? "Gemini · Independent Take" : "Gemini · 独立建议"}</strong>
+              <span class="td-verify-local-tag">${en ? "Blind round · not leaked" : "盲审前判断 · 未透给子模型"}</span>
+            </div>
+            <div class="td-chat-text">${esc(take)}</div>
+          </div>
+          ${avatar("gemini", "Gemini")}
+        </div>` : "";
+      return `<div class="td-chat-turn">
+        ${reqHtml}
+        ${takeHtml}
         <div class="td-chat-message">
-          ${avatar(engine === "agy" ? "agy" : "codex", engineName)}
-          <div class="td-chat-bubble">
+          ${avatar(engineKey, engineName)}
+          <div class="td-chat-bubble td-chat-reply-${engineKey}">
             <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
             <div class="td-chat-text"${running && engine === "codex" ? " data-live-reply" : ""}>${esc(reply)}</div>
             ${running && (first.progress || ref.progress) && (first.progress || ref.progress) !== reply
@@ -454,9 +475,30 @@
       </div>`;
     };
     const chatTimeline = turns.length ? buildChatTimeline() : [];
-    const renderChatTimelineHtml = () => chatTimeline.map((node) => (
-      node.kind === "verify" ? renderVerifyBubble(node) : renderTurn(node.turn)
-    )).join("");
+    const distinctEngines = new Set(turns.map((t) => String(t.first.engine || t.jobRef?.engine || "").toLowerCase()).filter(Boolean));
+    const isGroupChat = distinctEngines.size >= 2;
+    const renderChatTimelineHtml = () => {
+      let lastPrompt = "";
+      let lastTake = "";
+      let lastTurnTs = -Infinity;
+      return chatTimeline.map((node) => {
+        if (node.kind === "verify") {
+          lastPrompt = "";
+          lastTake = "";
+          return renderVerifyBubble(node);
+        }
+        const rawPrompt = node.turn.first.promptPreview || node.turn.jobRef?.promptPreview || node.turn.first.summary;
+        const { take, prompt } = splitModeratorTake(rawPrompt);
+        const normPrompt = String(prompt || "").trim();
+        const withinParallelWindow = Math.abs(node.ts - lastTurnTs) <= 120;
+        const suppressRequest = Boolean(normPrompt && normPrompt === lastPrompt && withinParallelWindow);
+        const suppressTake = Boolean(take && take === lastTake && withinParallelWindow);
+        lastPrompt = normPrompt;
+        if (take) lastTake = take;
+        lastTurnTs = node.ts;
+        return renderTurn(node.turn, { suppressRequest, suppressTake });
+      }).join("");
+    };
     if (!renderStep) {
       const title = hasUsage ? usageTitle : en ? "Multi-model collaboration" : "多模型协作对话";
       const count = en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`;
@@ -494,7 +536,9 @@
       return `<details class="td-section-card td-usage-chat-card td-usage-chat-group" data-turn-key="chat:unified">
         ${sectionSummary(first, index, {
           icon: anyRunning ? "🔄" : anyFailed ? "⚠️" : "💬",
-          title: en ? "Multi-model collaboration dialog" : "多模型协作对话",
+          title: isGroupChat
+            ? (en ? "3-Model Roundtable Dialog" : "三方多模型群聊对话")
+            : (en ? "Multi-model collaboration dialog" : "多模型协作对话"),
           model: models,
           pill: `<span class="pill ${pillClass}">${esc(tokText)}</span>`,
           description: descParts.join(" · "),

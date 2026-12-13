@@ -474,12 +474,14 @@ def register_extensions(ctx, state: Path) -> None:
         conversation_id: str = "",
         target_files: list[str] | None = None,
         anchors: list[dict[str, Any]] | None = None,
+        relay_context: str = "",
+        moderator_take: str = "",
         timeout_sec: int | None = None,
         wait_sec: int | None = None,
         explicit_override: bool = False,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via official local Codex or AGY CLI (no workspace edits). Prefer passing `anchors` for known locations (auto-inlined locally) and reusing `conversation_id` on follow-ups to preserve prompt cache."""
+        """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via official local Codex or AGY CLI (no workspace edits). Prefer passing `anchors` for known locations (auto-inlined locally) and reusing `conversation_id` on follow-ups to preserve prompt cache. For 3-model roundtable discussions: pass `moderator_take` on Round 1 (recorded for group chat UI only, NOT leaked to Codex/AGY so Round 1 stays blind) and pass packed peer replies via `relay_context` on Round 2+ (sent to Codex/AGY, hidden from chat bubbles)."""
         project_id, _, root = ctx.projects.select(project, None)
         return await _start_agent_job(
             project_id=project_id,
@@ -492,6 +494,8 @@ def register_extensions(ctx, state: Path) -> None:
             conversation_id=conversation_id,
             target_files=target_files,
             anchors=anchors,
+            relay_context=relay_context,
+            moderator_take=moderator_take,
             timeout_sec=timeout_sec,
             wait_sec=wait_sec,
             explicit_override=explicit_override,

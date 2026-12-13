@@ -39,6 +39,20 @@ _WINDOWS_SCREENSHOT_INSTRUCTIONS = (
 )
 
 
+_COLLAB_BEST_PRACTICES = (
+    "\n\n【LocalPilot 高效协作约定】"
+    "1) 先摸清再派发：优先用 `project_inspect`/`search_files` 定位目标文件与大致行号，再派给子模型并传 `target_files`/`anchors` 与复用 `conversation_id`；"
+    "单点小改由主模型直接完成，大范围重构/复杂排错/评审再派子模型；多文件读写优先批量工具（`read_project_files`/`patch_project_files`）。"
+    "2) 本地验证与人工交接：子模型沙箱内不拉起 GUI 浏览器，改完由主模型在本机验证；若子模型要求的测试项主模型无法自动覆盖，"
+    "先尝试替代本地手段，仍无法覆盖时直接结束本轮，明确告知用户需手动测试的步骤与所需实测结果。"
+    "3) 公用轮次上限：自动回传修复与多模型讨论共用用户配置的轮次上限（见返回 `notes` 进度），达上限或需人工决策即收口。"
+    "4) 三人讨论（Gemini + Codex + AGY）：默认仅在用户明确要求时开启（疑难或高风险分歧可先建议、获批再开），全程只读（`agent_consult`），定案后再由单模型改代码。"
+    "第 1 轮先给主模型独立建议（传 `moderator_take`，不剧透给子模型）并并行盲审 Codex 与 AGY；"
+    "第 2 轮起将三方观点打包放进 `relay_context` 并行发给两模型互评（`prompt` 只写简短本轮焦点，界面自动隐藏传话上下文）；"
+    "达成共识或出现明显优胜解时直接拍板结束，剩余为主观权衡或达上限时收敛 2 个核心方案交由用户拍板。"
+)
+
+
 def server_instructions(platform: str | None = None) -> str:
     """按运行平台拼接全局 MCP 指令，仅在 Windows 下附带窗口截图说明。"""
     target_platform = sys.platform if platform is None else platform
@@ -62,6 +76,7 @@ def server_instructions(platform: str | None = None) -> str:
         "顶级 `_owner_messages` 按 `from` 区分：`owner` 为用户新指令（含 `interrupted_by_owner: true` 表示已叫停，请优先响应），其余为本机脚本回执。"
         "不得通过本机命令主动调用其他自主 AI Agent。"
         "聊天提供「会话编号」（如 GB-XXXX-XXXX-XXXX）后，每次调用均须原样传 `session_id`；若缺凭证，请用户点「填入凭证」后重试。"
+        f"{_COLLAB_BEST_PRACTICES}"
     )
 
 

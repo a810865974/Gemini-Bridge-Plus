@@ -1166,6 +1166,20 @@ mark.diff-hl-add {
   background: var(--subtle-bg);
 }
 
+.td-chat-take-bubble {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent, #2563eb) 7%, var(--card-bg, var(--bg)));
+}
+
+.td-chat-reply-codex {
+  border-left: 3px solid color-mix(in srgb, #10a37f 65%, var(--border));
+}
+
+.td-chat-reply-agy {
+  border-left: 3px solid color-mix(in srgb, #7c3aed 65%, var(--border));
+}
+
 .td-verify-local-tag {
   font-size: 11px;
   color: var(--muted);

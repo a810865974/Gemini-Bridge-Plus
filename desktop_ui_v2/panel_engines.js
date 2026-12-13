@@ -300,6 +300,40 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
     }
   }
 
+  function buildGeminiCollabGuidePrompt() {
+    const rawLimit = document.getElementById("me-max-retry-rounds")?.value || state.meConfig?.maxAutoRetryRounds || "2";
+    const limitLabel = rawLimit === "unlimited" ? "无限（直至收敛或验证通过）" : `${rawLimit} 轮`;
+    return [
+      "请记住以下使用 LocalPilot（Gemini Bridge Plus）本地协作插件的工作习惯，并在后续对话中自动遵循：",
+      "1. 高效调用与省额度：涉及本地代码任务时，先用只读工具摸清目录、定位精确文件与行号，再决定是否派发子模型；派发时尽量传精确文件路径/行号锚点并复用会话 ID。单点小改动直接主模型完成，大范围重构、复杂排错或评审再派给 Codex / AGY；多文件读写优先批量工具。",
+      "2. 沙箱验证与人工交接：子模型沙箱内不拉起 GUI 浏览器，改完后由主模型在本机实测验证。如果子模型要求的测试点你无法自动测到，先自己想替代办法；实在测不到就直接结束本轮，明确说明现状、需要我手动测什么以及需要我提供哪些结果。",
+      `3. 公用轮次上限：当前多轮协作与讨论上限设为「${limitLabel}」，自动回传修复和多模型讨论共用该上限，达上限或需人工拍板时果断收口。`,
+      "4. 三人讨论（Gemini + Codex + AGY）：仅在我明确要求时开启（遇到疑难排错或重大分歧时你可主动建议、等我确认再开），讨论阶段全程只读，拍板后再由单模型改代码。第 1 轮你先形成自己的独立建议（记录在 moderator_take 中，不剧透给子模型）并并行盲审 Codex 和 AGY；第 2 轮起把三方观点打包放进 relay_context 并行发给两人互评（prompt 只写简短本轮焦点，界面会隐藏传话内容呈现干净群聊）。达成共识或出现明显优胜解时直接拍板并说明淘汰理由，剩余为主观取舍或达上限时收敛 2 个核心方案交给我拍板。",
+    ].join("\n");
+  }
+
+  async function copyGeminiCollabGuide(btnEl) {
+    const text = buildGeminiCollabGuidePrompt();
+    try {
+      const api = window.pywebview?.api;
+      if (api?.copy_text) {
+        const res = await api.copy_text(text);
+        if (!res?.ok) throw new Error(res?.error || "复制失败");
+      } else {
+        await navigator.clipboard.writeText(text);
+      }
+      _meFlashStatus("已复制协作提示词 ✓");
+      toast("已复制 Gemini 协作提示词，直接发给 Gemini 记住或贴入 Gem 即可");
+      if (btnEl) {
+        const old = btnEl.textContent;
+        btnEl.textContent = "已复制 ✓";
+        setTimeout(() => { btnEl.textContent = old; }, 1600);
+      }
+    } catch (err) {
+      toast(err?.message || "复制协作提示词失败", true);
+    }
+  }
+
   function renderMultiEngineDrawerHtml() {
     return `<div class="me-drawer" id="me-drawer">
               <div class="me-drawer-head">
@@ -318,12 +352,12 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
                 </select>
               </div>
               <div class="me-mode-row">
-                <span class="me-row-label" data-gb-tip="当子模型改完代码但本地验证未通过时，主控端最多自动回传继续修复的轮次；达到上限后将暂停并交由你实测确认。">失败自动回传</span>
+                <span class="me-row-label" data-gb-tip="自动回传修复与多模型三人讨论共用的最大轮次上限；达到上限后将收敛结论或暂停交由你实测/拍板。">多轮协作上限</span>
                 <select class="input input-sm" id="me-max-retry-rounds">
                   <option value="1">1 轮（省额度）</option>
                   <option value="2">2 轮（默认）</option>
                   <option value="5">5 轮</option>
-                  <option value="unlimited">无限（直至验证通过）</option>
+                  <option value="unlimited">无限（直至收敛/通过）</option>
                 </select>
               </div>
               <div class="me-engine-grid" id="me-row-codex">
@@ -381,6 +415,15 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
                   <input type="checkbox" id="me-inject-repo-map" ${state.meConfig?.injectRepoMap !== false ? "checked" : ""} />
                   <span class="toggle-slider"></span>
                 </label>
+              </div>
+              <div class="tp-sub-row">
+                <div class="tp-sub-main" data-gb-tip="复制一份包含本插件最佳实践、本地验证交接与三人讨论约定的精简提示词，发给 Gemini 记住或贴入 Gem 即可开箱沿用（也可分享给其他使用本插件的人）。">
+                  <div class="tp-sub-title">
+                    <span>Gemini 协作约定提示词</span>
+                    <span class="pill pill-muted">一键同步</span>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-me-copy-guide">复制提示词</button>
               </div>
               <div class="me-test-result hidden" id="me-test-result"></div>
             </div>`;
@@ -442,6 +485,14 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
   }
 
   async function handleClick(e, next) {
+    const meCopyGuideBtn = e.target.closest("#btn-me-copy-guide");
+    if (meCopyGuideBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      copyGeminiCollabGuide(meCopyGuideBtn);
+      return;
+    }
+
     const meRefreshBtn = e.target.closest("#btn-me-refresh-models");
     if (meRefreshBtn) {
       e.preventDefault();

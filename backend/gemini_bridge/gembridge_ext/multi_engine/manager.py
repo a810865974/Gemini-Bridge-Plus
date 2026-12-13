@@ -699,6 +699,8 @@ class MultiEngineManager:
         conversation_id: str = "",
         target_files: list[str] | None = None,
         anchors: list[dict[str, Any]] | None = None,
+        relay_context: str = "",
+        moderator_take: str = "",
         verify_cmd: str = "",
         verify_cmds: list[str] | None = None,
         timeout_sec: int | None = None,
@@ -769,6 +771,8 @@ class MultiEngineManager:
         prev_turns = int((prev_sess or {}).get("turnCount") or 0) if effective_conv_id else 0
         current_turn = prev_turns + 1
         retry_round = prev_turns if (effective_conv_id and not readonly) else 0
+        relay_clean = str(relay_context or "").strip()
+        take_clean = str(moderator_take or "").strip()
         if not readonly and retry_round > 0:
             if retry_limit_raw == "unlimited":
                 prompt_notes.append(f"自动回传修复进度：第 {retry_round} 轮（上限：无限）")
@@ -783,10 +787,33 @@ class MultiEngineManager:
                     )
                 else:
                     prompt_notes.append(f"自动回传修复进度：{retry_round}/{limit_n}")
+        elif readonly and (effective_conv_id or relay_clean):
+            discuss_round = max(current_turn, 2 if relay_clean else current_turn)
+            if retry_limit_raw == "unlimited":
+                prompt_notes.append(f"多模型讨论进度：第 {discuss_round} 轮（上限：无限）")
+            else:
+                try:
+                    limit_n = max(1, int(retry_limit_raw))
+                except (TypeError, ValueError):
+                    limit_n = 2
+                if discuss_round >= limit_n:
+                    prompt_notes.append(
+                        f"多模型讨论进度：{discuss_round}/{limit_n}（已达上限，请直接拍板或收敛 2 个核心方案交由用户决定）"
+                    )
+                else:
+                    prompt_notes.append(f"多模型讨论进度：{discuss_round}/{limit_n}")
         prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
         prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
 
         def _build_prompt() -> str:
+            visible_part = str(prompt or "").strip()
+            body = visible_part
+            if readonly and relay_clean:
+                body = (
+                    f"{visible_part}\n\n"
+                    "[三方讨论互评上下文（仅供你参考并回应分歧点，回复时无需复述原文）]\n"
+                    f"{relay_clean}"
+                )
             full_prompt = build_hygiene_prefix(
                 readonly=readonly,
                 has_verify_cmd=bool(norm_verify_cmds and not readonly),
@@ -798,7 +825,7 @@ class MultiEngineManager:
                 project_root=project_root,
                 compact_prompt=compact_prompt,
                 inject_repo_map=inject_repo_map,
-            ) + str(prompt or "").strip()
+            ) + body
             if readonly and anchors and len(full_prompt) < prompt_max_chars:
                 full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root, max_chars=prompt_max_chars)
             return full_prompt
@@ -828,7 +855,11 @@ class MultiEngineManager:
             "threadId": effective_conv_id,
             "changedFiles": [],
             "checkpointId": "",
-            "promptPreview": str(prompt or "").strip()[:1200],
+            "promptPreview": (
+                f"[[GEMINI_TAKE]]\n{take_clean[:450]}\n[[/GEMINI_TAKE]]\n{str(prompt or '').strip()}"[:1200]
+                if (readonly and take_clean)
+                else str(prompt or "").strip()[:1200]
+            ),
             "digest": "",
             "fullLogPath": "",
             "verifyExitCode": None,
