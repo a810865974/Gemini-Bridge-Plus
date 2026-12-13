@@ -4005,6 +4005,68 @@ class TestGemBridgeExt(unittest.TestCase):
             )
             self.assertNotIn("Project structure & symbol outline", followup)
 
+    def test_project_inspect_sha256_glob_context_files_only_and_concurrent(self) -> None:
+        import hashlib
+        from unittest import mock
+        from gemini_bridge.gembridge_ext.power_pack import project_inspect_impl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / "src").mkdir(parents=True)
+            (root / "docs").mkdir(parents=True)
+            (root / "node_modules" / "dep").mkdir(parents=True)
+            py_file = root / "src" / "worker.py"
+            js_file = root / "src" / "view.js"
+            doc_file = root / "docs" / "notes.md"
+            dep_file = root / "node_modules" / "dep" / "worker.js"
+            py_text = "line1\nTARGET_TOKEN = 1\nline3\nOTHER_TOKEN = 2\nline5\n"
+            py_file.write_text(py_text, encoding="utf-8")
+            js_file.write_text("const TARGET_TOKEN = 2;\n", encoding="utf-8")
+            doc_file.write_text("TARGET_TOKEN in docs\n", encoding="utf-8")
+            dep_file.write_text("TARGET_TOKEN in vendor\n", encoding="utf-8")
+
+            # 1. read_items returns exact whole-file sha256; concurrent grep_queries + grep_glob filter; search_query skips node_modules
+            res = project_inspect_impl(
+                root,
+                search_query="worker",
+                grep_queries=["TARGET_TOKEN", "OTHER_TOKEN"],
+                grep_glob="*.py",
+                read_items=[{"path": "src/worker.py", "start_line": 1, "max_lines": 5}],
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["search_hits"], ["src/worker.py"])
+            self.assertEqual(list(res["grep"].keys()), ["TARGET_TOKEN", "OTHER_TOKEN"])
+            self.assertEqual([m["path"] for m in res["grep"]["TARGET_TOKEN"]], ["src/worker.py"])
+            self.assertEqual(res["reads"][0]["sha256"], hashlib.sha256(py_file.read_bytes()).hexdigest())
+
+            # 2. grep_files_only returns deduplicated file paths
+            res_files = project_inspect_impl(
+                root,
+                grep_queries=["TARGET_TOKEN"],
+                grep_glob="src/**",
+                grep_files_only=True,
+            )
+            self.assertEqual(sorted(res_files["grep"]["TARGET_TOKEN"]), ["src/view.js", "src/worker.py"])
+
+            # 3. grep_context includes surrounding lines marked with context=True (both rg and Python fallback)
+            for disable_rg in (False, True):
+                ctx_mgr = mock.patch("shutil.which", return_value=None) if disable_rg else mock.MagicMock()
+                with ctx_mgr:
+                    res_ctx = project_inspect_impl(
+                        root,
+                        grep_queries=["TARGET_TOKEN"],
+                        grep_glob="*.py",
+                        grep_context=1,
+                    )
+                rows = res_ctx["grep"]["TARGET_TOKEN"]
+                lines_by_no = {r["line"]: r for r in rows}
+                self.assertIn(1, lines_by_no)
+                self.assertTrue(lines_by_no[1].get("context"))
+                self.assertIn(2, lines_by_no)
+                self.assertNotIn("context", lines_by_no[2])
+                self.assertIn(3, lines_by_no)
+                self.assertTrue(lines_by_no[3].get("context"))
+
 
 if __name__ == "__main__":
     unittest.main()

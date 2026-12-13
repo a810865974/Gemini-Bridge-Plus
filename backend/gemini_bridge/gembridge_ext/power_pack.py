@@ -96,6 +96,106 @@ def _iter_project_files(base: Path, *, max_files: int = 4000):
             yield p
 
 
+def _normalize_rel_path(raw: str) -> str:
+    rel = raw.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return rel
+
+
+def _parse_grep_globs(grep_glob: str | None) -> list[str]:
+    if not grep_glob or not str(grep_glob).strip():
+        return []
+    return [g.strip() for g in str(grep_glob).split(",") if g.strip()]
+
+
+def _matches_globs(rel: str, name: str, globs: list[str]) -> bool:
+    if not globs:
+        return True
+    rel_low = rel.casefold()
+    name_low = name.casefold()
+    includes = [g for g in globs if not g.startswith("!")]
+    excludes = [g[1:] for g in globs if g.startswith("!") and g[1:]]
+
+    def _hit(pat: str) -> bool:
+        p = pat.replace("\\", "/").casefold()
+        if fnmatch.fnmatch(rel_low, p) or fnmatch.fnmatch(name_low, p):
+            return True
+        if p.endswith("/**") and rel_low.startswith(p[:-2]):
+            return True
+        if p.startswith("**/") and (fnmatch.fnmatch(rel_low, p[3:]) or fnmatch.fnmatch(name_low, p[3:])):
+            return True
+        return False
+
+    if excludes and any(_hit(e) for e in excludes):
+        return False
+    if includes and not any(_hit(i) for i in includes):
+        return False
+    return True
+
+
+def _search_files_fast(
+    base: Path,
+    query: str,
+    *,
+    search_limit: int,
+) -> tuple[list[str], bool] | None:
+    rg = shutil.which("rg")
+    fd = None if rg else shutil.which("fd")
+    if rg:
+        cmd = [rg, "--files", "--color", "never"]
+    elif fd:
+        cmd = [fd, "--type", "f", "--color", "never"]
+    else:
+        return None
+    q_low = query.casefold()
+    use_glob = any(ch in query for ch in "*?[")
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _collect(stream) -> tuple[list[str], bool]:
+        hits: list[str] = []
+        truncated = False
+        for raw_line in stream:
+            rel = _normalize_rel_path(raw_line.strip())
+            if not rel:
+                continue
+            parts = rel.split("/")
+            if any(pt in IGNORED_DIRS or pt.casefold() == ".git" or pt.endswith(".egg-info") for pt in parts[:-1]):
+                continue
+            name = parts[-1]
+            matched = (
+                fnmatch.fnmatch(rel.casefold(), q_low) or fnmatch.fnmatch(name.casefold(), q_low)
+                if use_glob
+                else (q_low in rel.casefold())
+            )
+            if matched:
+                if len(hits) >= search_limit:
+                    truncated = True
+                    break
+                hits.append(rel)
+        return hits, truncated
+
+    try:
+        extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
+        with subprocess.Popen(
+            cmd,
+            cwd=str(base),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            **extra,
+        ) as proc, ThreadPoolExecutor(max_workers=1) as reader:
+            fut = reader.submit(_collect, proc.stdout)
+            try:
+                return fut.result(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    except Exception:
+        return None
+
+
 def _grep_with_rg(
     base: Path,
     query: str,
@@ -104,21 +204,41 @@ def _grep_with_rg(
     max_matches: int,
     file_hit_limit: int = 8,
     line_len: int = 240,
-) -> tuple[list[dict[str, Any]], bool] | None:
+    globs: list[str] | None = None,
+    context_lines: int = 0,
+    files_only: bool = False,
+) -> tuple[list[Any], bool] | None:
     rg = shutil.which("rg")
     if not rg:
         return None
-    cmd = [rg, "--json", "--max-count", str(max(1, int(file_hit_limit))), "--max-filesize", "2M", "-n"]
+    if files_only:
+        cmd = [rg, "--files-with-matches", "--color", "never", "--max-filesize", "2M"]
+    else:
+        cmd = [rg, "--json", "--max-count", str(max(1, int(file_hit_limit))), "--max-filesize", "2M", "-n"]
+        if context_lines > 0:
+            cmd.extend(["-C", str(context_lines)])
     if not regex:
         cmd.append("-F")
-    cmd.extend(["-i", "--", query, str(base)])
+    cmd.extend(["-g", "!.git/**"])
+    for g in (globs or []):
+        cmd.extend(["-g", g])
+    cmd.extend(["-i", "--", query, "."])
     from concurrent.futures import ThreadPoolExecutor
     try:
         extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              encoding="utf-8", errors="replace", **extra) as proc, \
-                ThreadPoolExecutor(max_workers=1) as reader:
-            result = reader.submit(_rg_matches, proc.stdout, base, max_matches, line_len)
+        with subprocess.Popen(
+            cmd,
+            cwd=str(base),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            **extra,
+        ) as proc, ThreadPoolExecutor(max_workers=1) as reader:
+            if files_only:
+                result = reader.submit(_rg_files_only, proc.stdout, max_matches)
+            else:
+                result = reader.submit(_rg_matches, proc.stdout, max_matches, line_len, context_lines > 0)
             try:
                 return result.result(timeout=10)
             finally:
@@ -128,30 +248,48 @@ def _grep_with_rg(
         return None
 
 
-def _rg_matches(stream, base, max_matches, line_len: int = 240):
+def _rg_files_only(stream, max_matches: int) -> tuple[list[str], bool]:
+    files: list[str] = []
+    truncated = False
+    for raw_line in stream:
+        rel = _normalize_rel_path(raw_line.strip())
+        if not rel:
+            continue
+        if len(files) >= max_matches:
+            truncated = True
+            break
+        files.append(rel)
+    return files, truncated
+
+
+def _rg_matches(stream, max_matches: int, line_len: int = 240, include_context: bool = False):
     matches: list[dict[str, Any]] = []
+    match_count = 0
     truncated = False
     for line in stream:
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if ev.get("type") != "match":
+        ev_type = ev.get("type")
+        if ev_type != "match" and not (include_context and ev_type == "context"):
             continue
-        if len(matches) >= max_matches:
-            truncated = True
-            break
+        if ev_type == "match":
+            if match_count >= max_matches:
+                truncated = True
+                break
+            match_count += 1
         data = ev.get("data") or {}
         fpath = (data.get("path") or {}).get("text") or ""
-        try:
-            rel = str(Path(fpath).resolve().relative_to(base)).replace("\\", "/")
-        except Exception:
-            rel = fpath
-        matches.append({
+        rel = _normalize_rel_path(fpath)
+        item: dict[str, Any] = {
             "path": rel,
             "line": int(data.get("line_number") or 0),
             "text": ((data.get("lines") or {}).get("text") or "").rstrip("\r\n")[:line_len],
-        })
+        }
+        if ev_type == "context":
+            item["context"] = True
+        matches.append(item)
     return matches, truncated
 
 
@@ -164,17 +302,24 @@ def _grep_python(
     max_files: int = 4000,
     file_hit_limit: int = 8,
     line_len: int = 240,
-) -> tuple[list[dict[str, Any]], bool]:
+    globs: list[str] | None = None,
+    context_lines: int = 0,
+    files_only: bool = False,
+) -> tuple[list[Any], bool]:
     pattern = re.compile(query, re.IGNORECASE) if regex else None
     q_low = query.casefold()
     base_resolved = base.resolve()
-    matches: list[dict[str, Any]] = []
+    matches: list[Any] = []
+    match_count = 0
     truncated = False
     for p in _iter_project_files(base, max_files=max_files):
-        if len(matches) >= max_matches:
+        if match_count >= max_matches:
             truncated = True
             break
         if p.suffix.casefold() in BINARY_EXTS:
+            continue
+        rel = str(p.relative_to(base)).replace("\\", "/")
+        if globs and not _matches_globs(rel, p.name, globs):
             continue
         try:
             resolved_p = p.resolve()
@@ -188,19 +333,52 @@ def _grep_python(
             text = resolved_p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        rel = str(p.relative_to(base)).replace("\\", "/")
+        lines = text.splitlines()
         file_hits = 0
-        for idx, line in enumerate(text.splitlines(), 1):
+        hit_indices: list[int] = []
+        for idx, line in enumerate(lines, 1):
             hit = bool(pattern.search(line)) if pattern else (q_low in line.casefold())
             if hit:
-                if len(matches) >= max_matches:
+                if match_count >= max_matches:
                     truncated = True
                     break
-                matches.append({"path": rel, "line": idx, "text": line[:line_len]})
+                if files_only:
+                    matches.append(rel)
+                    match_count += 1
+                    break
+                hit_indices.append(idx)
+                match_count += 1
                 file_hits += 1
                 if file_hits >= file_hit_limit:
                     break
+        if files_only or not hit_indices:
+            continue
+        if context_lines > 0:
+            hit_set = set(hit_indices)
+            emitted: set[int] = set()
+            for hi in hit_indices:
+                lo = max(1, hi - context_lines)
+                up = min(len(lines), hi + context_lines)
+                for ln in range(lo, up + 1):
+                    if ln in emitted:
+                        continue
+                    emitted.add(ln)
+                    item: dict[str, Any] = {"path": rel, "line": ln, "text": lines[ln - 1][:line_len]}
+                    if ln not in hit_set:
+                        item["context"] = True
+                    matches.append(item)
+        else:
+            for hi in hit_indices:
+                matches.append({"path": rel, "line": hi, "text": lines[hi - 1][:line_len]})
     return matches, truncated
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _numbered_slice(path, start, count, max_chars: int = 18000):
@@ -225,6 +403,9 @@ def project_inspect_impl(
     search_query: str | None = None,
     grep_queries: list[str] | None = None,
     grep_regex: bool = False,
+    grep_glob: str | None = None,
+    grep_context: int = 0,
+    grep_files_only: bool = False,
     read_items: list[dict[str, Any]] | None = None,
     path_guard: Any = None,
     blocked_roots: tuple[Path, ...] = (),
@@ -275,33 +456,37 @@ def project_inspect_impl(
 
     if search_query and str(search_query).strip():
         q = str(search_query).strip()
-        q_low = q.casefold()
-        use_glob = any(ch in q for ch in "*?[")
-        hits: list[str] = []
-        search_truncated = False
-        for p in _iter_project_files(base, max_files=max_files):
-            rel = str(p.relative_to(base)).replace("\\", "/")
-            matched = (
-                fnmatch.fnmatch(rel.casefold(), q_low) or fnmatch.fnmatch(p.name.casefold(), q_low)
-                if use_glob
-                else (q_low in rel.casefold())
-            )
-            if matched:
-                if len(hits) >= search_limit:
-                    search_truncated = True
-                    break
-                hits.append(rel)
+        fast_res = _search_files_fast(base, q, search_limit=search_limit)
+        if fast_res is not None:
+            hits, search_truncated = fast_res
+        else:
+            q_low = q.casefold()
+            use_glob = any(ch in q for ch in "*?[")
+            hits = []
+            search_truncated = False
+            for p in _iter_project_files(base, max_files=max_files):
+                rel = str(p.relative_to(base)).replace("\\", "/")
+                matched = (
+                    fnmatch.fnmatch(rel.casefold(), q_low) or fnmatch.fnmatch(p.name.casefold(), q_low)
+                    if use_glob
+                    else (q_low in rel.casefold())
+                )
+                if matched:
+                    if len(hits) >= search_limit:
+                        search_truncated = True
+                        break
+                    hits.append(rel)
         result["search_hits"] = hits
         if search_truncated:
             result["search_truncated"] = True
 
     if grep_queries:
-        grep_out: dict[str, list[dict[str, Any]]] = {}
-        grep_truncated: list[str] = []
-        for raw_q in grep_queries[:6]:
-            q = str(raw_q or "").strip()
-            if not q:
-                continue
+        clean_queries = [str(raw_q or "").strip() for raw_q in grep_queries[:6]]
+        clean_queries = [q for q in clean_queries if q]
+        globs = _parse_grep_globs(grep_glob)
+        ctx_lines = max(0, min(5, int(grep_context or 0)))
+
+        def _run_one_grep(q: str) -> tuple[str, list[Any], bool]:
             rg_res = _grep_with_rg(
                 base,
                 q,
@@ -309,6 +494,9 @@ def project_inspect_impl(
                 max_matches=grep_limit,
                 file_hit_limit=file_hit_limit,
                 line_len=line_len,
+                globs=globs,
+                context_lines=ctx_lines,
+                files_only=bool(grep_files_only),
             )
             if rg_res is not None:
                 matches, trunc = rg_res
@@ -321,7 +509,22 @@ def project_inspect_impl(
                     max_files=max_files,
                     file_hit_limit=file_hit_limit,
                     line_len=line_len,
+                    globs=globs,
+                    context_lines=ctx_lines,
+                    files_only=bool(grep_files_only),
                 )
+            return q, matches, trunc
+
+        grep_out: dict[str, list[Any]] = {}
+        grep_truncated: list[str] = []
+        if len(clean_queries) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(4, len(clean_queries))) as pool:
+                rows = list(pool.map(_run_one_grep, clean_queries))
+        else:
+            rows = [_run_one_grep(q) for q in clean_queries]
+        for q, matches, trunc in rows:
             grep_out[q] = matches
             if trunc:
                 grep_truncated.append(q)
@@ -347,6 +550,7 @@ def project_inspect_impl(
                 end_idx = min(total, start_line - 1 + max_lines)
                 entry: dict[str, Any] = {
                     "path": str(p.relative_to(base)).replace("\\", "/"),
+                    "sha256": _file_sha256(p),
                     "total_lines": total,
                     "start_line": start_line,
                     "end_line": end_idx,

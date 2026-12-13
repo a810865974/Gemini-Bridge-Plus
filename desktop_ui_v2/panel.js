@@ -1256,11 +1256,6 @@ function renderRail() {
   badge.textContent = String(pending);
   badge.classList.toggle("hidden", pending === 0);
 
-  if (state.hub) {
-    const hb = document.getElementById("nav-badge-hub");
-    hb.textContent = String(state.hub.enabled_servers || 0);
-    hb.classList.toggle("hidden", !state.hub.enabled_servers);
-  }
   window.__geminiBridgeDesktopSyncPin(!!desk.alwaysOnTop);
 }
 

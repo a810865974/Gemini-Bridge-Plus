@@ -441,10 +441,13 @@ def register_extensions(ctx, state: Path) -> None:
         search_query: str | None = None,
         grep_queries: list[str] | None = None,
         grep_regex: bool = False,
+        grep_glob: str | None = None,
+        grep_context: int = 0,
+        grep_files_only: bool = False,
         read_items: list[dict[str, Any]] | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """1-step compound read-only project probe: list directories, search filenames, grep content (up to 6 queries), and read numbered file slices in a single call."""
+        """1-step compound read-only project probe: list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries, with optional glob/context/files_only), and read numbered file slices with sha256 in a single call."""
         _, _, root = ctx.projects.select(project, None)
         return project_inspect_impl(
             root,
@@ -452,6 +455,9 @@ def register_extensions(ctx, state: Path) -> None:
             search_query=search_query,
             grep_queries=grep_queries,
             grep_regex=grep_regex,
+            grep_glob=grep_glob,
+            grep_context=grep_context,
+            grep_files_only=grep_files_only,
             read_items=read_items,
             path_guard=getattr(ctx.projects, "path", None),
             blocked_roots=(state.resolve(),),
