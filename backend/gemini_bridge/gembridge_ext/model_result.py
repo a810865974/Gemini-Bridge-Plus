@@ -55,7 +55,11 @@ def project_result(name, raw):
     elif name == "search_files" and out.get("matches"):
         out["matches"] = _table(out["matches"])
     elif name == "project_inspect" and out.get("grep"):
-        out["grep"] = {k: _table(v) for k, v in out["grep"].items()}
+        def _align_grep(rows):
+            if isinstance(rows, list) and any(isinstance(r, dict) and r.get("context") for r in rows):
+                rows = [({**r, "context": bool(r.get("context"))} if isinstance(r, dict) else r) for r in rows]
+            return _table(rows)
+        out["grep"] = {k: _align_grep(v) for k, v in out["grep"].items()}
     elif name == "mcp_hub_search" and out.get("tools"):
         if all(t.get("tool") == t.get("name") for t in out["tools"]):
             out["tools"] = [{k: v for k, v in t.items() if k != "tool"} for t in out["tools"]]

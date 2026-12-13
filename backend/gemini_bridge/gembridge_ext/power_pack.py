@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -82,32 +83,84 @@ def _is_blocked_path(target: Path, blocked_roots: tuple[Path, ...]) -> bool:
 # 1. project_inspect: 1-step compound read-only exploration
 # ---------------------------------------------------------------------------
 
-def _iter_project_files(base: Path, *, max_files: int = 4000):
+def _inspect_target(base, raw, path_guard, blocked_roots) -> Path | None:
+    try:
+        if not raw or raw != raw.strip():
+            return None
+        return _safe_resolve_in_root(base, raw, path_guard=path_guard, blocked_roots=blocked_roots)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _blocked_prefixes(base: Path, blocked_roots: tuple[Path, ...]) -> list[str]:
+    return [root.relative_to(base).as_posix() for root in blocked_roots if root.is_relative_to(base)]
+
+
+def _iter_project_files(base: Path, *, max_files: int, blocked_roots: tuple[Path, ...]):
     count = 0
+    protected = set(blocked_roots)
     for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d not in IGNORED_DIRS and not d.endswith(".egg-info")
-        )
-        for fn in sorted(filenames):
+        directory = Path(dirpath)
+        safe_dirs = []
+        for name in sorted(dirnames):
+            path = directory / name
+            if name.casefold() in IGNORED_DIRS or name.endswith(".egg-info") or path in protected:
+                continue
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                continue
+            safe_dirs.append(name)
+        dirnames[:] = safe_dirs
+        for name in sorted(filenames):
             if count >= max_files:
+                yield None  # The walker found a candidate beyond its scan budget.
                 return
-            p = Path(dirpath) / fn
             count += 1
-            yield p
+            yield directory / name
 
 
 def _normalize_rel_path(raw: str) -> str:
-    rel = raw.replace("\\", "/")
+    rel = raw.replace("\\", "/") if os.name == "nt" else raw
     while rel.startswith("./"):
         rel = rel[2:]
     return rel
 
 
 def _parse_grep_globs(grep_glob: str | None) -> list[str]:
-    if not grep_glob or not str(grep_glob).strip():
-        return []
-    return [g.strip() for g in str(grep_glob).split(",") if g.strip()]
+    def split(value):
+        start = depth = 0
+        for idx, char in enumerate(value):
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth = max(0, depth - 1)
+            elif char == "," and depth == 0:
+                yield value[start:idx].strip()
+                start = idx + 1
+        yield value[start:].strip()
+
+    patterns = [part for part in split(grep_glob or "") if part]
+    expanded = []
+    patterns.reverse()
+    while patterns:
+        pattern = patterns.pop()
+        group = re.search(r"\{([^{}]*,[^{}]*)\}", pattern)
+        if group:
+            alternatives = group[1].split(",", 128)
+            if len(alternatives) + len(patterns) + len(expanded) > 128:
+                raise ValueError("grep_glob exceeds 128 patterns")
+            patterns.extend(
+                pattern[:group.start()] + alt.strip() + pattern[group.end():]
+                for alt in reversed(alternatives)
+            )
+        else:
+            expanded.append(pattern)
+        if len(patterns) + len(expanded) > 128:
+            raise ValueError("grep_glob exceeds 128 patterns")
+    return expanded
 
 
 def _matches_globs(rel: str, name: str, globs: list[str]) -> bool:
@@ -135,250 +188,271 @@ def _matches_globs(rel: str, name: str, globs: list[str]) -> bool:
     return True
 
 
-def _search_files_fast(
-    base: Path,
-    query: str,
-    *,
-    search_limit: int,
-) -> tuple[list[str], bool] | None:
-    rg = shutil.which("rg")
-    fd = None if rg else shutil.which("fd")
-    if rg:
-        cmd = [rg, "--files", "--color", "never"]
-    elif fd:
-        cmd = [fd, "--type", "f", "--color", "never"]
+_INSPECT_PROCESS_TIMEOUT = 10
+
+
+def _run_inspect_process(cmd, base, collect, *, no_match_code=None):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+    extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
+    env = os.environ.copy()
+    env.pop("RIPGREP_CONFIG_PATH", None)
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=str(base), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", errors="replace", env=env, **extra,
+        )
+    except OSError:
+        return None
+
+    def read_error():
+        prefix = proc.stderr.read(2048)
+        while proc.stderr.read(8192):
+            pass
+        return prefix.strip()
+
+    with proc, ThreadPoolExecutor(max_workers=2) as pool:
+        diagnostic = pool.submit(read_error)
+        future = pool.submit(collect, proc.stdout)
+        timed_out = False
+        try:
+            try:
+                rows, reason = future.result(timeout=_INSPECT_PROCESS_TIMEOUT)
+                if reason is None:
+                    proc.wait(timeout=1)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                timed_out = True
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        rows, reason = future.result()
+        proc.wait()
+        error = diagnostic.result()
+        if timed_out:
+            return rows, "timeout", None
+        if reason is None and proc.returncode not in (0, no_match_code):
+            return rows, None, error or f"Search process exited with code {proc.returncode}"
+        return rows, reason, None
+
+
+def _filename_match(rel, query, use_glob):
+    if use_glob:
+        return fnmatch.fnmatch(rel, query) or fnmatch.fnmatch(rel.rsplit("/", 1)[-1], query)
+    return query in rel
+
+
+def _literal_glob(path):
+    # The protected prefix is a path, even when its name contains glob metacharacters.
+    return "".join(f"[{char}]" if char in "*?[]{}" else char for char in path)
+
+
+def _rg_exclusions(prefixes):
+    args = []
+    for rel in prefixes:
+        literal = _literal_glob(rel)
+        args.extend(["-g", f"!/{literal}/**", "-g", f"!/{literal}"])
+    return args
+
+
+def _search_files_fast(base, query, *, search_limit, rg_bin, fd_bin, prefixes, allowed):
+    if rg_bin:
+        cmd = [rg_bin, "--files", "--color", "never", "--null", *_rg_exclusions(prefixes)]
+    elif fd_bin:
+        cmd = [fd_bin, "--type", "f", "--color", "never", "--print0"]
+        for rel in prefixes:
+            cmd.extend(["--exclude", f"/{_literal_glob(rel)}"])
     else:
         return None
+
     q_low = query.casefold()
     use_glob = any(ch in query for ch in "*?[")
-    from concurrent.futures import ThreadPoolExecutor
 
-    def _collect(stream) -> tuple[list[str], bool]:
-        hits: list[str] = []
-        truncated = False
-        for raw_line in stream:
-            rel = _normalize_rel_path(raw_line.strip())
-            if not rel:
-                continue
-            parts = rel.split("/")
-            if any(pt in IGNORED_DIRS or pt.casefold() == ".git" or pt.endswith(".egg-info") for pt in parts[:-1]):
-                continue
-            name = parts[-1]
-            matched = (
-                fnmatch.fnmatch(rel.casefold(), q_low) or fnmatch.fnmatch(name.casefold(), q_low)
-                if use_glob
-                else (q_low in rel.casefold())
-            )
-            if matched:
-                if len(hits) >= search_limit:
-                    truncated = True
-                    break
-                hits.append(rel)
-        return hits, truncated
+    def accept(rel):
+        parts = rel.split("/")
+        return (
+            not any(part.casefold() in IGNORED_DIRS or part.endswith(".egg-info") for part in parts[:-1])
+            and _filename_match(rel.casefold(), q_low, use_glob)
+            and allowed(rel)
+        )
 
-    try:
-        extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
-        with subprocess.Popen(
-            cmd,
-            cwd=str(base),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            encoding="utf-8",
-            errors="replace",
-            **extra,
-        ) as proc, ThreadPoolExecutor(max_workers=1) as reader:
-            fut = reader.submit(_collect, proc.stdout)
-            try:
-                return fut.result(timeout=10)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-    except Exception:
-        return None
+    return _run_inspect_process(
+        cmd, base, lambda stream: _collect_paths(stream, search_limit, accept),
+        no_match_code=1 if rg_bin else None,
+    )
 
 
 def _grep_with_rg(
-    base: Path,
-    query: str,
-    *,
-    regex: bool,
-    max_matches: int,
-    file_hit_limit: int = 8,
-    line_len: int = 240,
-    globs: list[str] | None = None,
-    context_lines: int = 0,
-    files_only: bool = False,
-) -> tuple[list[Any], bool] | None:
-    rg = shutil.which("rg")
-    if not rg:
+    base, query, *, regex, max_matches, file_hit_limit, line_len,
+    globs, context_lines, files_only, rg_bin, prefixes, allowed,
+):
+    if not rg_bin:
         return None
     if files_only:
-        cmd = [rg, "--files-with-matches", "--color", "never", "--max-filesize", "2M"]
+        cmd = [rg_bin, "--files-with-matches", "--null", "--color", "never", "--max-filesize", "2M"]
     else:
-        cmd = [rg, "--json", "--max-count", str(max(1, int(file_hit_limit))), "--max-filesize", "2M", "-n"]
-        if context_lines > 0:
+        cmd = [rg_bin, "--json", "--max-count", str(file_hit_limit), "--max-filesize", "2M", "-n"]
+        if context_lines:
             cmd.extend(["-C", str(context_lines)])
     if not regex:
         cmd.append("-F")
-    cmd.extend(["-g", "!.git/**"])
-    for g in (globs or []):
-        cmd.extend(["-g", g])
-    cmd.extend(["-i", "--", query, "."])
-    from concurrent.futures import ThreadPoolExecutor
-    try:
-        extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
-        with subprocess.Popen(
-            cmd,
-            cwd=str(base),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            encoding="utf-8",
-            errors="replace",
-            **extra,
-        ) as proc, ThreadPoolExecutor(max_workers=1) as reader:
-            if files_only:
-                result = reader.submit(_rg_files_only, proc.stdout, max_matches)
-            else:
-                result = reader.submit(_rg_matches, proc.stdout, max_matches, line_len, context_lines > 0)
-            try:
-                return result.result(timeout=10)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-    except Exception:
-        return None
+    for glob in sorted(globs, key=lambda pattern: pattern.startswith("!")):
+        cmd.extend(["-g", glob])
+    cmd.extend(["-g", "!**/.git/**", "-g", "!**/.git", *_rg_exclusions(prefixes), "-i", "--", query, "."])
+
+    def collect(stream):
+        if files_only:
+            return _collect_paths(stream, max_matches, allowed)
+        return _rg_matches(stream, max_matches, line_len, context_lines, allowed)
+
+    return _run_inspect_process(cmd, base, collect, no_match_code=1)
 
 
-def _rg_files_only(stream, max_matches: int) -> tuple[list[str], bool]:
-    files: list[str] = []
-    truncated = False
-    for raw_line in stream:
-        rel = _normalize_rel_path(raw_line.strip())
-        if not rel:
-            continue
-        if len(files) >= max_matches:
-            truncated = True
-            break
-        files.append(rel)
-    return files, truncated
+def _collect_paths(stream, limit, accept):
+    paths = []
+    pending = ""
+    while chunk := stream.read(4096):
+        records = (pending + chunk).split("\0")
+        pending = records.pop()
+        for raw in records:
+            rel = _normalize_rel_path(raw)
+            if rel and accept(rel):
+                if len(paths) >= limit:
+                    return paths, "hit_limit"
+                paths.append(rel)
+    return paths, None
 
 
-def _rg_matches(stream, max_matches: int, line_len: int = 240, include_context: bool = False):
-    matches: list[dict[str, Any]] = []
+def _hit_window(line, offset, line_len):
+    start = max(0, min(offset - line_len // 2, len(line) - line_len))
+    return line[start:start + line_len]
+
+
+def _rg_matches(stream, max_matches, line_len, context_lines, allowed):
+    matches = []
+    pending = []
     match_count = 0
-    truncated = False
+    last_path, last_line = "", 0
+    checked_path, accepted = None, False
     for line in stream:
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
         ev_type = ev.get("type")
-        if ev_type != "match" and not (include_context and ev_type == "context"):
+        if ev_type != "match" and not (context_lines and ev_type == "context"):
             continue
-        if ev_type == "match":
-            if match_count >= max_matches:
-                truncated = True
-                break
-            match_count += 1
-        data = ev.get("data") or {}
-        fpath = (data.get("path") or {}).get("text") or ""
-        rel = _normalize_rel_path(fpath)
-        item: dict[str, Any] = {
-            "path": rel,
-            "line": int(data.get("line_number") or 0),
-            "text": ((data.get("lines") or {}).get("text") or "").rstrip("\r\n")[:line_len],
-        }
+        data = ev["data"]
+        rel = _normalize_rel_path((data.get("path") or {}).get("text") or "")
+        if rel != checked_path:
+            checked_path, accepted = rel, bool(rel and allowed(rel))
+            pending.clear()
+        if not accepted:
+            continue
+        number = data["line_number"]
+        raw = data["lines"]
+        text = raw.get("text")
+        if text is None:
+            encoded = base64.b64decode(raw.get("bytes", ""))
+            text = encoded.decode("utf-8", errors="replace")
+        else:
+            encoded = text.encode("utf-8")
+        text = text.rstrip("\r\n")
+        item = {"path": rel, "line": number, "text": text[:line_len]}
         if ev_type == "context":
             item["context"] = True
+            if rel == last_path and 0 < number - last_line <= context_lines:
+                matches.append(item)
+            else:
+                pending.append(item)
+                pending = pending[-context_lines:]
+            continue
+        if match_count >= max_matches:
+            return matches, "hit_limit"
+        matches.extend(row for row in pending if 0 < number - row["line"] <= context_lines)
+        pending.clear()
+        submatches = data.get("submatches")
+        if submatches and len(text) > line_len:
+            offset = len(encoded[:submatches[0]["start"]].decode("utf-8", errors="replace"))
+            item["text"] = _hit_window(text, offset, line_len)
         matches.append(item)
-    return matches, truncated
+        match_count += 1
+        last_path, last_line = rel, number
+    return matches, None
 
 
 def _grep_python(
-    base: Path,
-    query: str,
-    *,
-    regex: bool,
-    max_matches: int,
-    max_files: int = 4000,
-    file_hit_limit: int = 8,
-    line_len: int = 240,
-    globs: list[str] | None = None,
-    context_lines: int = 0,
-    files_only: bool = False,
-) -> tuple[list[Any], bool]:
+    base, query, *, regex, max_matches, max_files, file_hit_limit, line_len,
+    globs, context_lines, files_only, blocked_roots, resolve_candidate,
+):
     pattern = re.compile(query, re.IGNORECASE) if regex else None
     q_low = query.casefold()
-    base_resolved = base.resolve()
-    matches: list[Any] = []
+    matches = []
     match_count = 0
-    truncated = False
-    for p in _iter_project_files(base, max_files=max_files):
-        if match_count >= max_matches:
-            truncated = True
+    reason = None
+    for path in _iter_project_files(base, max_files=max_files, blocked_roots=blocked_roots):
+        if path is None:
+            reason = "scan_limit"
             break
-        if p.suffix.casefold() in BINARY_EXTS:
+        rel = path.relative_to(base).as_posix()
+        if not _matches_globs(rel, path.name, globs):
             continue
-        rel = str(p.relative_to(base)).replace("\\", "/")
-        if globs and not _matches_globs(rel, p.name, globs):
+        target = resolve_candidate(rel)
+        if target is None:
             continue
         try:
-            resolved_p = p.resolve()
-            if not resolved_p.is_relative_to(base_resolved):
-                continue
-            rel_parts = resolved_p.relative_to(base_resolved).parts
-            if any(part.casefold() == ".git" for part in rel_parts):
-                continue
-            if resolved_p.stat().st_size > 2 * 1024 * 1024:
-                continue
-            text = resolved_p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            text, _ = _read_inspect_text(target, 2 * 1024 * 1024, hash_content=False)
+        except (OSError, ValueError):
             continue
         lines = text.splitlines()
-        file_hits = 0
-        hit_indices: list[int] = []
+        hits = {}
         for idx, line in enumerate(lines, 1):
-            hit = bool(pattern.search(line)) if pattern else (q_low in line.casefold())
-            if hit:
-                if match_count >= max_matches:
-                    truncated = True
-                    break
-                if files_only:
-                    matches.append(rel)
-                    match_count += 1
-                    break
-                hit_indices.append(idx)
-                match_count += 1
-                file_hits += 1
-                if file_hits >= file_hit_limit:
-                    break
-        if files_only or not hit_indices:
-            continue
-        if context_lines > 0:
-            hit_set = set(hit_indices)
-            emitted: set[int] = set()
-            for hi in hit_indices:
-                lo = max(1, hi - context_lines)
-                up = min(len(lines), hi + context_lines)
-                for ln in range(lo, up + 1):
-                    if ln in emitted:
-                        continue
-                    emitted.add(ln)
-                    item: dict[str, Any] = {"path": rel, "line": ln, "text": lines[ln - 1][:line_len]}
-                    if ln not in hit_set:
-                        item["context"] = True
-                    matches.append(item)
-        else:
-            for hi in hit_indices:
-                matches.append({"path": rel, "line": hi, "text": lines[hi - 1][:line_len]})
-    return matches, truncated
+            if pattern:
+                match = pattern.search(line)
+                offset = match.start() if match else -1
+            else:
+                folded = line.casefold()
+                offset = folded.find(q_low)
+                if offset >= 0 and len(folded) != len(line):
+                    folded_offset = offset
+                    offset = 0
+                    for char in line:
+                        folded_offset -= len(char.casefold())
+                        if folded_offset < 0:
+                            break
+                        offset += 1
+            if offset < 0:
+                continue
+            if match_count >= max_matches:
+                reason = "hit_limit"
+                break
+            match_count += 1
+            if files_only:
+                matches.append(rel)
+                break
+            hits[idx] = offset
+            if len(hits) >= file_hit_limit:
+                break
+        if hits:
+            last_emitted = 0
+            for idx in hits:
+                lo = max(1, idx - context_lines, last_emitted + 1)
+                hi = min(len(lines), idx + context_lines)
+                for number in range(lo, hi + 1):
+                    line = lines[number - 1]
+                    row = {"path": rel, "line": number, "text": line[:line_len]}
+                    if number in hits:
+                        row["text"] = _hit_window(line, hits[number], line_len)
+                    else:
+                        row["context"] = True
+                    matches.append(row)
+                last_emitted = hi
+        if reason:
+            break
+    return matches, reason, None
 
 
 def _outline_python_symbols(text: str, *, max_syms: int = 80) -> tuple[list[str], bool]:
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return [], False
+    tree = ast.parse(text)
     syms: list[str] = []
 
     def _span(node: ast.AST) -> str:
@@ -405,45 +479,74 @@ def _outline_python_symbols(text: str, *, max_syms: int = 80) -> tuple[list[str]
     return syms[:max_syms], truncated
 
 
-def _outline_file_symbols(text: str, ext: str, *, max_syms: int = 80) -> tuple[list[str], bool]:
-    ext_low = ext.casefold()
-    if ext_low == ".py":
-        return _outline_python_symbols(text, max_syms=max_syms)
-    if ext_low in (".md", ".markdown"):
-        headings: list[str] = []
+def _outline_file_symbols(text: str, ext: str, *, max_syms: int):
+    ext = ext.casefold()
+    if ext == ".py":
+        try:
+            symbols, truncated = _outline_python_symbols(text, max_syms=max_syms)
+        except SyntaxError:
+            return [], False, "syntax_error"
+        return symbols, truncated, None
+    if ext in (".md", ".markdown"):
+        headings = []
+        fence = ""
         for idx, line in enumerate(text.splitlines(), 1):
-            m = re.match(r"^(#{1,4})\s+(.+?)\s*#*$", line)
-            if m:
-                headings.append(f"{m.group(1)} {m.group(2).strip()[:80]}:L{idx}")
-        return headings[:max_syms], len(headings) > max_syms
-    from .multi_engine.prompt_hygiene import _extract_regex_symbols
+            marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+            if fence:
+                if marker and marker[1].startswith(fence) and not marker[2].strip():
+                    fence = ""
+                continue
+            if marker:
+                fence = marker[1]
+                continue
+            heading = re.match(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*$", line)
+            if heading:
+                headings.append(f"{heading[1]} {heading[2].strip()[:80]}:L{idx}")
+                if len(headings) > max_syms:
+                    break
+        return headings[:max_syms], len(headings) > max_syms, None
 
-    syms = _extract_regex_symbols(text, ext_low, max_syms=max_syms + 1)
-    truncated = len(syms) > max_syms
-    return syms[:max_syms], truncated
+    from .multi_engine.prompt_hygiene import _REPO_MAP_CODE_EXTS, _extract_regex_symbols
+
+    if ext not in _REPO_MAP_CODE_EXTS:
+        return [], False, "unsupported_ext"
+    symbols = _extract_regex_symbols(text, ext, max_syms=max_syms + 1, preserve_order=True)
+    return symbols[:max_syms], len(symbols) > max_syms, None
 
 
-def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def _read_inspect_text(path: Path, limit: int, *, hash_content: bool = True):
+    from ..platform_files import open_read
+
+    if path.suffix.casefold() in BINARY_EXTS:
+        raise ValueError("binary_file")
+    with os.fdopen(open_read(path), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("not_found")
+        if info.st_size > limit:
+            raise ValueError("file_too_large")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("file_too_large")
+    if b"\0" in data[:8192]:
+        raise ValueError("binary_file")
+    digest = hashlib.sha256(data).hexdigest() if hash_content else None
+    return data.decode("utf-8-sig", errors="replace"), digest
 
 
-def _numbered_slice(path, start, count, max_chars: int = 18000):
-    # TextIO translates CRLF/CR. Preserve splitlines() semantics for Unicode separators.
-    total = used = 0
+def _numbered_slice(lines, start, count, max_chars):
     chunks = []
-    with path.open(encoding="utf-8", errors="replace") as stream:
-        for physical in stream:
-            for line in physical.splitlines():
-                total += 1
-                if start <= total < start + count and used < max_chars:
-                    chunk = (("\n" if chunks else "") + f"{total}: {line}")[:max_chars - used]
-                    chunks.append(chunk)
-                    used += len(chunk)
-    return total, "".join(chunks)
+    used = 0
+    end = None
+    for number in range(start, min(len(lines) + 1, start + count)):
+        chunk = ("\n" if chunks else "") + f"{number}: {lines[number - 1]}"
+        if used + len(chunk) > max_chars:
+            out_end = end if chunks else (number if max_chars > 0 else None)
+            return "".join(chunks) + chunk[:max_chars - used], out_end, True
+        chunks.append(chunk)
+        used += len(chunk)
+        end = number
+    return "".join(chunks), end, end is not None and end < len(lines)
 
 
 def project_inspect_impl(
@@ -457,7 +560,7 @@ def project_inspect_impl(
     grep_context: int = 0,
     grep_files_only: bool = False,
     outline_files: list[str] | None = None,
-    read_items: list[dict[str, Any]] | None = None,
+    read_items: list[Any] | None = None,
     path_guard: Any = None,
     blocked_roots: tuple[Path, ...] = (),
     compact_limits: bool | None = None,
@@ -479,6 +582,18 @@ def project_inspect_impl(
 
     base = Path(root).resolve()
     result: dict[str, Any] = {"ok": True, "root": str(base)}
+    blocked_roots = tuple(path.resolve() for path in blocked_roots)
+    prefixes = _blocked_prefixes(base, blocked_roots)
+    scan_allowed = not any(base.is_relative_to(path) for path in blocked_roots)
+    rg_bin = shutil.which("rg") if scan_allowed and (search_query or grep_queries) else None
+    fd_bin = shutil.which("fd") if scan_allowed and search_query and not rg_bin else None
+
+    def resolve_candidate(rel):
+        target = _inspect_target(base, rel, path_guard, blocked_roots)
+        return target if target is not None and target.is_file() else None
+
+    def allowed(rel):
+        return resolve_candidate(rel) is not None
 
     if list_dirs:
         dirs_out: dict[str, Any] = {}
@@ -486,19 +601,22 @@ def project_inspect_impl(
         for raw in list_dirs[:8]:
             rel_key = str(raw or ".").strip() or "."
             try:
-                d = _safe_resolve_in_root(base, rel_key, path_guard=path_guard, blocked_roots=blocked_roots)
-                if not d.is_dir():
+                directory = _safe_resolve_in_root(base, rel_key, path_guard=path_guard, blocked_roots=blocked_roots)
+                if not directory.is_dir():
                     dirs_out[rel_key] = {"error": "not_a_directory"}
                     continue
                 entries = []
-                for ent in sorted(os.scandir(d), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower())):
-                    if ent.name in IGNORED_DIRS:
-                        continue
-                    if len(entries) >= dir_limit:
-                        truncated_dirs.append(rel_key)
-                        break
-                    is_d = ent.is_dir(follow_symlinks=False)
-                    entries.append(ent.name + ("/" if is_d else ""))
+                with os.scandir(directory) as iterator:
+                    ordered = sorted(iterator, key=lambda ent: (not ent.is_dir(follow_symlinks=False), ent.name.casefold()))
+                    for ent in ordered:
+                        if ent.name.casefold() in IGNORED_DIRS:
+                            continue
+                        if _inspect_target(base, ent.path, path_guard, blocked_roots) is None:
+                            continue
+                        if len(entries) >= dir_limit:
+                            truncated_dirs.append(rel_key)
+                            break
+                        entries.append(ent.name + ("/" if ent.is_dir(follow_symlinks=False) else ""))
                 dirs_out[rel_key] = entries
             except Exception as exc:
                 dirs_out[rel_key] = {"error": str(exc)}
@@ -507,145 +625,128 @@ def project_inspect_impl(
             result["truncated_dirs"] = truncated_dirs
 
     if search_query and str(search_query).strip():
-        q = str(search_query).strip()
-        fast_res = _search_files_fast(base, q, search_limit=search_limit)
-        if fast_res is not None:
-            hits, search_truncated = fast_res
-        else:
-            q_low = q.casefold()
-            use_glob = any(ch in q for ch in "*?[")
-            hits = []
-            search_truncated = False
-            for p in _iter_project_files(base, max_files=max_files):
-                rel = str(p.relative_to(base)).replace("\\", "/")
-                matched = (
-                    fnmatch.fnmatch(rel.casefold(), q_low) or fnmatch.fnmatch(p.name.casefold(), q_low)
-                    if use_glob
-                    else (q_low in rel.casefold())
-                )
-                if matched:
-                    if len(hits) >= search_limit:
-                        search_truncated = True
+        query = str(search_query).strip()
+        hits, reason, error = [], None, None
+        if scan_allowed:
+            fast = _search_files_fast(
+                base, query, search_limit=search_limit, rg_bin=rg_bin, fd_bin=fd_bin,
+                prefixes=prefixes, allowed=allowed,
+            )
+            if fast is not None:
+                hits, reason, error = fast
+            else:
+                q_low = query.casefold()
+                use_glob = any(ch in query for ch in "*?[")
+                for path in _iter_project_files(base, max_files=max_files, blocked_roots=blocked_roots):
+                    if path is None:
+                        reason = "scan_limit"
                         break
-                    hits.append(rel)
+                    rel = path.relative_to(base).as_posix()
+                    if _filename_match(rel.casefold(), q_low, use_glob) and allowed(rel):
+                        if len(hits) >= search_limit:
+                            reason = "hit_limit"
+                            break
+                        hits.append(rel)
         result["search_hits"] = hits
-        if search_truncated:
-            result["search_truncated"] = True
+        if reason:
+            result.update(search_truncated=True, search_truncated_reason=reason)
+        if error:
+            result["search_error"] = error
 
     if grep_queries:
-        clean_queries = [str(raw_q or "").strip() for raw_q in grep_queries[:6]]
-        clean_queries = [q for q in clean_queries if q]
-        globs = _parse_grep_globs(grep_glob)
+        clean_queries = list(dict.fromkeys(q for raw in grep_queries[:6] if (q := str(raw or "").strip())))
         ctx_lines = max(0, min(5, int(grep_context or 0)))
+        glob_error = None
+        try:
+            globs = _parse_grep_globs(grep_glob)
+        except ValueError as exc:
+            globs, glob_error = [], str(exc)
 
-        def _run_one_grep(q: str) -> tuple[str, list[Any], bool]:
-            rg_res = _grep_with_rg(
-                base,
-                q,
-                regex=grep_regex,
-                max_matches=grep_limit,
-                file_hit_limit=file_hit_limit,
-                line_len=line_len,
-                globs=globs,
-                context_lines=ctx_lines,
-                files_only=bool(grep_files_only),
+        def run_grep(query):
+            if glob_error or not scan_allowed:
+                return [], None, glob_error
+            options = dict(
+                regex=grep_regex, max_matches=grep_limit, file_hit_limit=file_hit_limit,
+                line_len=line_len, globs=globs, context_lines=ctx_lines, files_only=bool(grep_files_only),
             )
-            if rg_res is not None:
-                matches, trunc = rg_res
-            else:
-                matches, trunc = _grep_python(
-                    base,
-                    q,
-                    regex=grep_regex,
-                    max_matches=grep_limit,
-                    max_files=max_files,
-                    file_hit_limit=file_hit_limit,
-                    line_len=line_len,
-                    globs=globs,
-                    context_lines=ctx_lines,
-                    files_only=bool(grep_files_only),
+            try:
+                fast = _grep_with_rg(base, query, **options, rg_bin=rg_bin, prefixes=prefixes, allowed=allowed)
+                if fast is not None:
+                    return fast
+                return _grep_python(
+                    base, query, **options, max_files=max_files,
+                    blocked_roots=blocked_roots, resolve_candidate=resolve_candidate,
                 )
-            return q, matches, trunc
+            except (re.error, OSError, ValueError, RecursionError) as exc:
+                return [], None, str(exc)
 
-        grep_out: dict[str, list[Any]] = {}
-        grep_truncated: list[str] = []
         if len(clean_queries) > 1:
             from concurrent.futures import ThreadPoolExecutor
 
             with ThreadPoolExecutor(max_workers=min(4, len(clean_queries))) as pool:
-                rows = list(pool.map(_run_one_grep, clean_queries))
+                rows = list(pool.map(run_grep, clean_queries))
         else:
-            rows = [_run_one_grep(q) for q in clean_queries]
-        for q, matches, trunc in rows:
-            grep_out[q] = matches
-            if trunc:
-                grep_truncated.append(q)
-        result["grep"] = grep_out
-        if grep_truncated:
-            result["grep_truncated"] = grep_truncated
+            rows = [run_grep(query) for query in clean_queries]
+        grep = {query: matches for query, (matches, _, _) in zip(clean_queries, rows)}
+        result["grep"] = grep
+        reasons = {query: reason for query, (_, reason, _) in zip(clean_queries, rows) if reason}
+        errors = {query: error for query, (_, _, error) in zip(clean_queries, rows) if error}
+        if reasons:
+            result.update(grep_truncated=list(reasons), grep_truncated_reasons=reasons)
+        if errors:
+            result["grep_errors"] = errors
 
     if outline_files:
-        outlines_out: list[dict[str, Any]] = []
+        outlines = []
         for raw in outline_files[:8]:
             rel = str(raw or "").strip()
             if not rel:
                 continue
             try:
-                p = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
-                if not p.is_file():
-                    outlines_out.append({"path": rel, "error": "not_found"})
-                    continue
-                if p.suffix.casefold() in BINARY_EXTS:
-                    outlines_out.append({"path": rel, "error": "binary_file"})
-                    continue
-                if p.stat().st_size > 2 * 1024 * 1024:
-                    outlines_out.append({"path": rel, "error": "file_too_large"})
-                    continue
-                text = p.read_text(encoding="utf-8", errors="replace")
-                syms, sym_trunc = _outline_file_symbols(text, p.suffix, max_syms=outline_limit)
-                entry: dict[str, Any] = {
-                    "path": str(p.relative_to(base)).replace("\\", "/"),
-                    "sha256": _file_sha256(p),
-                    "total_lines": len(text.splitlines()),
-                    "symbols": syms,
+                path = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
+                if not path.is_file():
+                    raise ValueError("not_found")
+                content, digest = _read_inspect_text(path, 2 * 1024 * 1024)
+                symbols, truncated, status = _outline_file_symbols(content, path.suffix, max_syms=outline_limit)
+                entry = {
+                    "path": path.relative_to(base).as_posix(), "sha256": digest,
+                    "total_lines": len(content.splitlines()), "symbols": symbols,
                 }
-                if sym_trunc:
+                if truncated:
                     entry["truncated"] = True
-                outlines_out.append(entry)
+                if status:
+                    entry[status] = True
+                outlines.append(entry)
             except Exception as exc:
-                outlines_out.append({"path": rel, "error": str(exc)})
-        result["outlines"] = outlines_out
+                outlines.append({"path": rel, "error": str(exc)})
+        result["outlines"] = outlines
 
     if read_items:
-        reads_out: list[dict[str, Any]] = []
+        reads = []
         for item in read_items[:8]:
-            rel = str(item.get("path") or "").strip()
-            start_line = max(1, int(item.get("start_line") or 1))
-            max_lines = max(1, min(max_lines_cap, int(item.get("max_lines") or default_lines)))
+            rel = ""
             try:
-                p = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
-                if not p.is_file():
-                    reads_out.append({"path": rel, "error": "not_found"})
-                    continue
-                if p.suffix.casefold() in BINARY_EXTS:
-                    reads_out.append({"path": rel, "error": "binary_file"})
-                    continue
-                total, numbered = _numbered_slice(p, start_line, max_lines, max_chars=max_read_chars)
-                end_idx = min(total, start_line - 1 + max_lines)
-                entry: dict[str, Any] = {
-                    "path": str(p.relative_to(base)).replace("\\", "/"),
-                    "sha256": _file_sha256(p),
-                    "total_lines": total,
-                    "start_line": start_line,
-                    "end_line": end_idx,
-                    "content": numbered[:max_read_chars],
+                if not isinstance(item, dict):
+                    raise ValueError("read item must be an object")
+                rel = str(item.get("path") or "").strip()
+                start = max(1, int(item.get("start_line") or 1))
+                count = max(1, min(max_lines_cap, int(item.get("max_lines") or default_lines)))
+                path = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
+                if not path.is_file():
+                    raise ValueError("not_found")
+                content, digest = _read_inspect_text(path, 4 * 1024 * 1024)
+                lines = content.splitlines()
+                numbered, end, truncated = _numbered_slice(lines, start, count, max_read_chars)
+                entry = {
+                    "path": path.relative_to(base).as_posix(), "sha256": digest,
+                    "total_lines": len(lines), "start_line": start, "end_line": end, "content": numbered,
                 }
-                if len(numbered) >= max_read_chars or end_idx < total:
+                if truncated:
                     entry["truncated"] = True
-                reads_out.append(entry)
+                reads.append(entry)
             except Exception as exc:
-                reads_out.append({"path": rel, "error": str(exc)})
-        result["reads"] = reads_out
+                reads.append({"path": rel, "error": str(exc)})
+        result["reads"] = reads
 
     return result
 

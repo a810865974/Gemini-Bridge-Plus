@@ -44,7 +44,7 @@ def _project_inspect_summary(arguments: dict[str, Any]) -> str:
         entries = [value for value in entries if value]
         if not entries:
             return ""
-        names = [value.replace("\\\\", "/").rstrip("/") for value in entries] if paths else entries
+        names = [value.replace("\\", "/").rstrip("/") for value in entries] if paths else entries
         basenames = [name.rsplit("/", 1)[-1] or "." for name in names]
         shown = []
         for i, name in enumerate(basenames[:2]):
@@ -446,10 +446,10 @@ def register_extensions(ctx, state: Path) -> None:
         grep_context: int = 0,
         grep_files_only: bool = False,
         outline_files: list[str] | None = None,
-        read_items: list[dict[str, Any]] | None = None,
+        read_items: list[Any] | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """1-step compound read-only project probe: list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries, with optional glob/context/files_only), extract file symbol outlines with line ranges (outline_files), and read numbered file slices with sha256 in a single call."""
+        """1-step compound read-only project probe: list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries, with optional glob/context/files_only), extract file symbol outlines with line ranges (outline_files), and read numbered file slices with sha256 in a single call. Each read_items entry accepts path, start_line, and max_lines."""
         _, _, root = ctx.projects.select(project, None)
         return project_inspect_impl(
             root,

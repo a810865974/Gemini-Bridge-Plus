@@ -4094,5 +4094,183 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(outlines["docs/guide.md"]["symbols"], ["# Overview:L1", "## Usage:L3"])
 
 
+    def test_inspect_fallback_permissions_globs_and_regex_errors(self):
+        from unittest.mock import patch
+
+        from gemini_bridge.gembridge_ext.power_pack import project_inspect_impl
+
+        with tempfile.TemporaryDirectory() as tmp, patch("shutil.which", return_value=None):
+            root = Path(tmp)
+            protected = root / "state"
+            protected.mkdir()
+            (protected / "secret.ts").write_text("needle", encoding="utf-8")
+            for name in ("main.ts", "view.tsx", "skip.js", "skip.ts"):
+                (root / name).write_text("prefix " * 70 + "needle", encoding="utf-8")
+
+            def guard(base, rel):
+                path = base / rel
+                if path.name.startswith("skip"):
+                    raise PermissionError(rel)
+                return path
+
+            result = project_inspect_impl(
+                root, blocked_roots=(protected,), path_guard=guard, list_dirs=["."],
+                search_query="*.ts", grep_queries=["[", "needle"], grep_regex=True,
+                grep_glob="*.{ts,tsx}", compact_limits=True,
+            )
+            self.assertNotIn("state/", result["dirs"]["."])
+            self.assertEqual(result["search_hits"], ["main.ts"])
+            self.assertIn("[", result["grep_errors"])
+            self.assertEqual([row["path"] for row in result["grep"]["needle"]], ["main.ts", "view.tsx"])
+            self.assertTrue(all("needle" in row["text"] for row in result["grep"]["needle"]))
+
+    def test_inspect_external_timeout_and_invalid_regex(self):
+        import io
+        from threading import Event
+        from unittest.mock import patch
+
+        from gemini_bridge.gembridge_ext import power_pack
+
+        class Process:
+            def __init__(self, cmd, **kwargs):
+                self.done = Event()
+                self.returncode = None
+                self.stderr = io.StringIO("error: invalid regex" if "[" in cmd else "")
+                self.stdout = self
+                if "[" in cmd:
+                    self.stdout = io.StringIO()
+                    self.returncode = 2
+
+            def __iter__(self):
+                self.done.wait()
+                return iter(())
+
+            def read(self, size):
+                self.done.wait()
+                if not hasattr(self, "delivered"):
+                    self.delivered = True
+                    return "main.ts\0state/secret.ts\0"
+                return ""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -1
+                self.done.set()
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main.ts").write_text("code", encoding="utf-8")
+            state = root / "state"
+            state.mkdir()
+            (state / "secret.ts").write_text("secret", encoding="utf-8")
+            with (
+                patch.object(power_pack.shutil, "which", return_value="rg"),
+                patch.object(power_pack.subprocess, "Popen", side_effect=Process) as popen,
+                patch.object(power_pack, "_INSPECT_PROCESS_TIMEOUT", 0.01),
+                patch.object(power_pack, "_iter_project_files", side_effect=AssertionError("unexpected fallback")),
+            ):
+                result = power_pack.project_inspect_impl(
+                    root, search_query="*.ts", grep_queries=["[", "needle"], grep_regex=True,
+                    blocked_roots=(state,), read_items=[{"path": "main.ts"}], compact_limits=True,
+                )
+            self.assertEqual(result["search_hits"], ["main.ts"])
+            self.assertTrue(result["search_truncated"])
+            self.assertEqual(result["search_truncated_reason"], "timeout")
+            self.assertEqual(result["grep_errors"]["["], "error: invalid regex")
+            self.assertEqual(result["grep_truncated_reasons"]["needle"], "timeout")
+            self.assertIn("code", result["reads"][0]["content"])
+            self.assertIn("!/state/**", popen.call_args_list[0].args[0])
+
+    def test_inspect_read_limits_and_outline_order(self):
+        import hashlib
+
+        from gemini_bridge.gembridge_ext.power_pack import project_inspect_impl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            content = ("first\n" + "x" * 19_000 + "\nlast\n").encode("utf-8")
+            (root / "long.txt").write_bytes(content)
+            (root / "bin.txt").write_bytes(b"text\0more")
+            with (root / "large.txt").open("wb") as stream:
+                stream.truncate(4 * 1024 * 1024 + 1)
+            (root / "app.ts").write_text(
+                "const first = <T>(value: T): T => value;\n"
+                "class App {\n  exec<T>(value: T): T { return value; }\n}\n", encoding="utf-8",
+            )
+            (root / "guide.md").write_text("# Intro\n~~~js\n# hidden\n~~~\n## End\n", encoding="utf-8")
+            (root / "invalid.py").write_text("def :", encoding="utf-8")
+            result = project_inspect_impl(
+                root, compact_limits=True,
+                read_items=[
+                    {"path": "long.txt"}, {"path": "bin.txt"}, {"path": "large.txt"},
+                    {"path": "long.txt", "start_line": 100}, {"path": "long.txt", "max_lines": "oops"}, 42,
+                ],
+                outline_files=["app.ts", "guide.md", "invalid.py", "long.txt"],
+            )
+            clipped, binary, large, beyond, invalid_count, invalid_item = result["reads"]
+            self.assertEqual(clipped["end_line"], 1)
+            self.assertTrue(clipped["truncated"])
+            self.assertEqual(clipped["sha256"], hashlib.sha256(content).hexdigest())
+            self.assertEqual(binary["error"], "binary_file")
+            self.assertEqual(large["error"], "file_too_large")
+            self.assertIsNone(beyond["end_line"])
+            self.assertIn("error", invalid_count)
+            self.assertIn("error", invalid_item)
+            app, guide, invalid, unsupported = result["outlines"]
+            self.assertEqual(app["symbols"], ["fn first:L1", "class App:L2", "fn exec:L3"])
+            self.assertEqual(guide["symbols"], ["# Intro:L1", "## End:L5"])
+            self.assertTrue(invalid["syntax_error"])
+            self.assertTrue(unsupported["unsupported_ext"])
+
+    def test_inspect_rg_context_projection_and_windows_summary(self):
+        import json
+        from unittest.mock import patch
+
+        from gemini_bridge.gembridge_ext import power_pack
+        from gemini_bridge.gembridge_ext.hub_bridge import _project_inspect_summary
+        from gemini_bridge.gembridge_ext.model_result import project_result
+
+        def event(kind, line, text, offset=0):
+            return json.dumps({
+                "type": kind,
+                "data": {
+                    "path": {"text": "./src/main.ts"}, "line_number": line,
+                    "lines": {"text": text}, "submatches": [{"start": offset}],
+                },
+            })
+
+        stream = [event("context", 1, "before"), event("match", 2, "?" * 400 + "needle", 800)]
+        stream += [event("context", 3, "after"), event("context", 10, "orphan"), event("match", 11, "needle")]
+        rows, reason = power_pack._rg_matches(stream, 1, 240, 1, lambda rel: True)
+        self.assertEqual(reason, "hit_limit")
+        self.assertEqual([row["line"] for row in rows], [1, 2, 3])
+        self.assertIn("needle", rows[1]["text"])
+        summary = _project_inspect_summary({"read_items": [{"path": r"C:\work\src\main.ts"}]})
+        self.assertIn("main.ts", summary)
+        self.assertNotIn("work", summary)
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(power_pack.shutil, "which", return_value="rg"),
+                patch.object(power_pack, "_grep_with_rg", return_value=(rows, reason, None)),
+            ):
+                result = power_pack.project_inspect_impl(
+                    Path(tmp), grep_queries=["needle"], grep_context=1, compact_limits=True,
+                )
+        table = project_result("project_inspect", result)["grep"]["needle"]
+        col = table["columns"].index("context")
+        self.assertEqual([row[col] for row in table["rows"]], [True, False, True])
+
+
 if __name__ == "__main__":
     unittest.main()

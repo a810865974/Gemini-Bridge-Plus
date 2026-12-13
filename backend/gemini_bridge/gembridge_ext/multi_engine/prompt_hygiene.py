@@ -524,6 +524,21 @@ _JS_FUNC_RE = re.compile(
 _JS_ARROW_RE = re.compile(
     r"^\s*export\s+(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"
 )
+_JS_OUTLINE_FUNC_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s+"
+    r"([A-Za-z_$][\w$]*)(?:\s*<[^;{}]+>)?\s*\("
+)
+_JS_OUTLINE_ARROW_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)"
+    r"(?:\s*:[^=]+)?\s*=\s*(?:async\s+)?(?:<[^;{}]+>\s*)?"
+    r"(?:\([^)]*\)|[A-Za-z_$][\w$]*)(?:\s*:[^=;]+)?\s*=>"
+)
+_JS_OUTLINE_METHOD_RE = re.compile(
+    r"^\s+(?:(?:public|private|protected|static|override|async|get|set)\s+)*"
+    r"(?!if\b|for\b|while\b|switch\b|catch\b|with\b)"
+    r"([A-Za-z_$][\w$]*)(?:\s*<[^;{}]+>)?\s*\([^)]*\)"
+    r"(?:\s*:[^;{]+)?\s*\{"
+)
 _GO_TYPE_RE = re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+(struct|interface)\b")
 _GO_FUNC_RE = re.compile(r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\(")
 _RS_SYM_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait|type|fn)\s+([A-Za-z_]\w*)")
@@ -575,22 +590,27 @@ def _extract_python_symbols(text: str, *, max_syms: int = 8) -> list[str]:
     return ordered[:max_syms]
 
 
-def _extract_regex_symbols(text: str, ext: str, *, max_syms: int = 8) -> list[str]:
+def _extract_regex_symbols(
+    text: str, ext: str, *, max_syms: int = 8, preserve_order: bool = False,
+) -> list[str]:
     types_out: list[str] = []
-    funcs_out: list[str] = []
+    funcs_out: list[str] = types_out if preserve_order else []
+    limit = max_syms if preserve_order else max_syms * 2
     for idx, line in enumerate(text.splitlines(), start=1):
-        if len(types_out) + len(funcs_out) >= max_syms * 2:
+        if len(types_out) + (0 if preserve_order else len(funcs_out)) >= limit:
             break
         if ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
             m = _JS_TYPE_RE.match(line)
             if m:
                 types_out.append(f"{m.group(1)} {m.group(2)}:L{idx}")
                 continue
-            m = _JS_FUNC_RE.match(line)
+            m = (_JS_OUTLINE_FUNC_RE if preserve_order else _JS_FUNC_RE).match(line)
             if m:
                 funcs_out.append(f"fn {m.group(1)}:L{idx}")
                 continue
-            m = _JS_ARROW_RE.match(line)
+            m = (_JS_OUTLINE_ARROW_RE if preserve_order else _JS_ARROW_RE).match(line)
+            if not m and preserve_order:
+                m = _JS_OUTLINE_METHOD_RE.match(line)
             if m:
                 funcs_out.append(f"fn {m.group(1)}:L{idx}")
         elif ext == ".go":
@@ -625,7 +645,7 @@ def _extract_regex_symbols(text: str, ext: str, *, max_syms: int = 8) -> list[st
             m = _PROTO_MSG_RE.match(line)
             if m:
                 types_out.append(f"{m.group(1)} {m.group(2)}:L{idx}")
-    return (types_out + funcs_out)[:max_syms]
+    return types_out if preserve_order else (types_out + funcs_out)[:max_syms]
 
 
 def _build_repo_symbol_map(
