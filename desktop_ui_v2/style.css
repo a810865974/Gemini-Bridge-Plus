@@ -969,10 +969,75 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 .settings-card {
   padding: 18px 20px;
 }
+.settings-card + .settings-card {
+  margin-top: 16px;
+}
 .settings-card .card-head {
   padding-bottom: 12px;
   margin-bottom: 0;
   border-bottom: 1px solid var(--border);
+}
+.settings-card-sub {
+  margin: 3px 0 0;
+}
+.cli-restart-note {
+  margin-top: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  line-height: 1.45;
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+[data-theme="dark"] .cli-restart-note {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(251, 191, 36, 0.34);
+}
+.cli-row-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.cli-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.cli-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.me-cli-note {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-soft, rgba(128, 128, 128, 0.06));
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2, var(--muted));
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.me-cli-note-body {
+  min-width: 0;
+  flex: 1;
+}
+.me-cli-note-title {
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 2px;
 }
 .settings-list {
   display: flex;

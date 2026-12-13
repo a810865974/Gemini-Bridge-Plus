@@ -423,6 +423,13 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
                 </div>
                 <button type="button" class="btn btn-secondary btn-xs" id="btn-me-copy-guide">${esc(t("eng.copyGuide"))}</button>
               </div>
+              <div class="me-cli-note">
+                <div class="me-cli-note-body">
+                  <div class="me-cli-note-title">${esc(t("eng.cliNoteTitle"))}</div>
+                  <div>${esc(t("eng.cliNoteBody"))}</div>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" data-goto-cli-settings="1">${esc(t("eng.cliNoteAction"))}</button>
+              </div>
               <div class="me-test-result hidden" id="me-test-result"></div>
             </div>`;
   }

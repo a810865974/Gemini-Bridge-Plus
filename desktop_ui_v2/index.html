@@ -390,6 +390,21 @@
             </div>
           </div>
         </div>
+
+        <div class="card settings-card" id="settings-cli-card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="settings.cliTitle">常用 CLI 环境检测</h2>
+              <p class="muted small settings-card-sub" data-i18n="settings.cliSub">检测本机 AI 协作常用命令行工具，装全后可显著提升子模型代码检索与执行效率</p>
+            </div>
+            <div class="row-actions">
+              <span class="pill" id="set-cli-summary">-</span>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-cli-recheck" data-i18n="settings.cliRecheck">重新检测</button>
+            </div>
+          </div>
+          <div class="cli-restart-note hidden" id="set-cli-restart-hint" data-i18n="settings.cliRestartNote">检测到新安装的 CLI 尚未进入当前进程 PATH，重启桌面端后即可对所有子模型生效。</div>
+          <div class="settings-list" id="set-cli-list"></div>
+        </div>
       </section>
     </main>
   </div>

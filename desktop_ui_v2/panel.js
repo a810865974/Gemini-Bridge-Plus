@@ -72,6 +72,9 @@ const I18N = {
     "eng.guide": "Gemini 协作约定提示词",
     "eng.guideSync": "一键同步",
     "eng.copyGuide": "复制提示词",
+    "eng.cliNoteTitle": "推荐配套 CLI（rg / pwsh / fd / jq / gh）",
+    "eng.cliNoteBody": "推荐理由：这些是子模型在本地最高频调用的检索与脚本工具，装全后能大幅减少命令试错并节省额度。不装不影响基础使用，但子模型在 Windows 下易触发 rg 缺失报错并退回到较慢的搜索方式，或受 PowerShell 5.1 编码与语法限制多绕弯路。",
+    "eng.cliNoteAction": "去设置检测",
     "eng.collapse": "收起多模型协作配置",
     "eng.expand": "展开多模型协作配置",
     "plugins.turnOffCapability": "关闭此能力",
@@ -215,6 +218,25 @@ const I18N = {
     "settings.hudMaxRatioDesc": "点击侧窗最大化按钮时，Gemini 主窗口与伴随侧窗的宽度比例",
     "settings.saved": "设置已保存",
     "settings.saveFailed": "保存设置失败",
+    "settings.cliTitle": "常用 CLI 环境检测",
+    "settings.cliSub": "检测本机 AI 协作常用命令行工具，装全后可显著提升子模型代码检索与执行效率",
+    "settings.cliRecheck": "重新检测",
+    "settings.cliChecking": "检测中...",
+    "settings.cliSummary": "{ok}/{total} 就绪",
+    "settings.cliInstalled": "已安装",
+    "settings.cliMissing": "未安装",
+    "settings.cliNeedRestart": "需重启生效",
+    "settings.cliRestartNote": "检测到新安装的 CLI 尚未进入当前进程 PATH，重启桌面端后即可对所有子模型生效。",
+    "settings.cliCopyCmd": "复制安装命令",
+    "settings.cliCmdCopied": "已复制 {name} 安装命令到剪贴板",
+    "settings.cliCheckFailed": "检测常用 CLI 失败",
+    "settings.cliTagRec": "推荐",
+    "settings.cliTagOpt": "可选",
+    "settings.cliDesc.rg": "极速全文代码搜索主力；不装时子模型易先试 rg 报错再退回慢速搜索。",
+    "settings.cliDesc.pwsh": "PowerShell 7，原生支持 && 与 UTF-8；不装时 Windows 5.1 易遇编码与串联命令坑。",
+    "settings.cliDesc.fd": "极速文件查找，默认跳过 .git 与 node_modules；不装时需改用较慢的遍历命令。",
+    "settings.cliDesc.jq": "命令行 JSON 解析与筛选；不装时处理配置或接口返回需临时写脚本。",
+    "settings.cliDesc.gh": "GitHub CLI，便捷查看 PR/Issue 或拉取参考仓库；不装仅影响 GitHub 快捷操作。",
     "theme.light": "浅色",
     "theme.sage": "暖纸",
     "theme.dark": "深色",
@@ -445,6 +467,9 @@ const I18N = {
     "eng.guide": "Gemini collaboration prompt",
     "eng.guideSync": "Quick setup",
     "eng.copyGuide": "Copy prompt",
+    "eng.cliNoteTitle": "Recommended companion CLIs (rg / pwsh / fd / jq / gh)",
+    "eng.cliNoteBody": "Why install: submodels rely on these CLIs for fast code search and shell scripting, cutting retry loops and quota waste. Impact if missing: core features still work, but submodels on Windows often hit missing-rg retries, fall back to slower searches, or run into PowerShell 5.1 encoding and syntax quirks.",
+    "eng.cliNoteAction": "Check in Settings",
     "eng.collapse": "Collapse collaboration settings",
     "eng.expand": "Expand collaboration settings",
     "plugins.turnOffCapability": "Disable this capability",
@@ -588,6 +613,25 @@ const I18N = {
     "settings.hudMaxRatioDesc": "Width ratio between Gemini main window and Sidecar HUD when maximized",
     "settings.saved": "Settings saved",
     "settings.saveFailed": "Failed to save settings",
+    "settings.cliTitle": "Common CLI Check",
+    "settings.cliSub": "Check developer CLIs frequently used by AI submodels to speed up search and scripting",
+    "settings.cliRecheck": "Recheck",
+    "settings.cliChecking": "Checking...",
+    "settings.cliSummary": "{ok}/{total} ready",
+    "settings.cliInstalled": "Installed",
+    "settings.cliMissing": "Not installed",
+    "settings.cliNeedRestart": "Restart to apply",
+    "settings.cliRestartNote": "Newly installed CLIs were found in system PATH but not yet in this process. Restart the desktop app so submodels pick them up.",
+    "settings.cliCopyCmd": "Copy install cmd",
+    "settings.cliCmdCopied": "Copied install command for {name}",
+    "settings.cliCheckFailed": "Failed to check common CLIs",
+    "settings.cliTagRec": "Recommended",
+    "settings.cliTagOpt": "Optional",
+    "settings.cliDesc.rg": "Fast full-text code search; without it, submodels often retry missing-rg errors and fall back to slower search.",
+    "settings.cliDesc.pwsh": "PowerShell 7 with && and UTF-8 support; without it, Windows PowerShell 5.1 hits encoding and chaining quirks.",
+    "settings.cliDesc.fd": "Fast file finder ignoring .git and node_modules; without it, file discovery uses slower fallback commands.",
+    "settings.cliDesc.jq": "Command-line JSON parser and filter; without it, inspecting JSON requires ad-hoc scripts.",
+    "settings.cliDesc.gh": "GitHub CLI for PRs, issues, and reference repos; optional if you do not use GitHub CLI workflows.",
     "theme.light": "Light",
     "theme.sage": "Paper",
     "theme.dark": "Dark",
@@ -802,6 +846,7 @@ function applyLanguage(lang) {
   if (state.hub) renderHub();
   renderCheckpoints();
   renderActivity();
+  renderCliCheck();
 }
 
 const state = {
@@ -816,6 +861,8 @@ const state = {
   discovered: [],
   checkpoints: [],
   tasks: null,
+  cliCheck: null,
+  cliChecking: false,
   aiConfig: null,
   aiConfigLoaded: false,
   desktopNotify: true,
@@ -895,7 +942,96 @@ function switchView(view) {
   });
   if (view === "plugins") refreshHub();
   if (view === "checkpoints") refreshCheckpointsAndActivity();
-  if (view === "settings") loadConsoleSettings();
+  if (view === "settings") {
+    loadConsoleSettings();
+    if (!state.cliCheck && !state.cliChecking) loadCliCheck(false);
+  }
+}
+
+function renderCliCheck() {
+  const listEl = document.getElementById("set-cli-list");
+  const pillEl = document.getElementById("set-cli-summary");
+  const hintEl = document.getElementById("set-cli-restart-hint");
+  const btnEl = document.getElementById("btn-cli-recheck");
+  if (!listEl) return;
+
+  if (btnEl) {
+    btnEl.disabled = state.cliChecking;
+    btnEl.textContent = state.cliChecking ? t("settings.cliChecking") : t("settings.cliRecheck");
+  }
+  const data = state.cliCheck;
+  if (!data || !Array.isArray(data.items)) {
+    if (pillEl) {
+      pillEl.textContent = state.cliChecking ? t("settings.cliChecking") : "-";
+      pillEl.className = "pill";
+    }
+    if (hintEl) hintEl.classList.add("hidden");
+    listEl.innerHTML = `<div class="setting-row"><div class="setting-desc">${esc(state.cliChecking ? t("settings.cliChecking") : "")}</div></div>`;
+    return;
+  }
+
+  const okCount = Number(data.installedCount || 0);
+  const totalCount = Number(data.totalCount || data.items.length || 0);
+  if (pillEl) {
+    pillEl.textContent = t("settings.cliSummary", { ok: okCount, total: totalCount });
+    pillEl.className = okCount === totalCount && totalCount > 0 ? "pill ok" : "pill";
+  }
+  if (hintEl) {
+    hintEl.classList.toggle("hidden", !data.restartRecommended);
+  }
+
+  listEl.innerHTML = data.items.map((item) => {
+    const installed = Boolean(item.installed);
+    const needRestart = installed && item.inProcessPath === false;
+    const tagText = item.level === "recommended" ? t("settings.cliTagRec") : t("settings.cliTagOpt");
+    const desc = t(`settings.cliDesc.${item.id}`, {}, "");
+    const statusPill = installed
+      ? `<span class="pill ok">${esc(t("settings.cliInstalled"))}</span>`
+      : `<span class="pill pill-muted">${esc(t("settings.cliMissing"))}</span>`;
+    const restartPill = needRestart
+      ? `<span class="pill model-warn">${esc(t("settings.cliNeedRestart"))}</span>`
+      : "";
+    const metaText = installed
+      ? [item.version, item.path].filter(Boolean).join(" · ")
+      : (item.installCmd || "");
+    const actionHtml = !installed && item.installCmd
+      ? `<button type="button" class="btn btn-secondary btn-xs" data-copy-cli-cmd="${esc(item.installCmd)}" data-cli-name="${esc(item.name)}">${esc(t("settings.cliCopyCmd"))}</button>`
+      : "";
+    return `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="cli-row-title">
+            <span class="setting-label">${esc(item.name)}</span>
+            <span class="pill pill-muted">${esc(tagText)}</span>
+            ${statusPill}
+            ${restartPill}
+          </div>
+          ${desc ? `<div class="setting-desc">${esc(desc)}</div>` : ""}
+          ${metaText ? `<div class="cli-meta" title="${esc(metaText)}">${esc(metaText)}</div>` : ""}
+        </div>
+        ${actionHtml ? `<div class="cli-actions">${actionHtml}</div>` : ""}
+      </div>`;
+  }).join("");
+}
+
+async function loadCliCheck(showToast = false) {
+  if (state.cliChecking) return;
+  state.cliChecking = true;
+  renderCliCheck();
+  try {
+    const res = await dispatch("env.cli_check");
+    if (!res.ok || !res.data) {
+      if (showToast) toast(res.error?.message || t("settings.cliCheckFailed"), true);
+      return;
+    }
+    state.cliCheck = res.data;
+    if (showToast) {
+      toast(t("settings.cliSummary", { ok: res.data.installedCount || 0, total: res.data.totalCount || 0 }));
+    }
+  } finally {
+    state.cliChecking = false;
+    renderCliCheck();
+  }
 }
 
 function selectMaxItems(select, value) {
@@ -1396,6 +1532,41 @@ function bindEvents() {
       saveConsoleSettings({ hudMaxSplitRatio: maxRatioSelect.value });
     });
   }
+
+  document.getElementById("btn-cli-recheck")?.addEventListener("click", () => {
+    loadCliCheck(true);
+  });
+
+  document.body.addEventListener("click", async (e) => {
+    const gotoCli = e.target.closest("[data-goto-cli-settings]");
+    if (gotoCli) {
+      e.preventDefault();
+      e.stopPropagation();
+      switchView("settings");
+      return;
+    }
+    const copyCliBtn = e.target.closest("[data-copy-cli-cmd]");
+    if (copyCliBtn) {
+      e.preventDefault();
+      const cmd = copyCliBtn.getAttribute("data-copy-cli-cmd") || "";
+      const name = copyCliBtn.getAttribute("data-cli-name") || "CLI";
+      if (!cmd) return;
+      let ok = false;
+      try {
+        const bridge = api();
+        if (bridge && bridge.copy_text) {
+          const res = await bridge.copy_text(cmd);
+          ok = Boolean(res && res.ok);
+        } else if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(cmd);
+          ok = true;
+        }
+      } catch (_err) {
+        ok = false;
+      }
+      toast(ok ? t("settings.cliCmdCopied", { name }) : t("common.copyFailed"), !ok);
+    }
+  });
 
   document.getElementById("btn-svc-start").addEventListener("click", async () => {
     const res = await api().start_service(readServiceForm());

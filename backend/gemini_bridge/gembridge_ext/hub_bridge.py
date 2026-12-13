@@ -669,6 +669,7 @@ NATIVE_OPS = {
     "checkpoints.restore",
     "net.probe",
     "net.doctor",
+    "env.cli_check",
     "hud.tree",
     "hud.assemble",
     "hud.context_stats",
@@ -1013,6 +1014,8 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
             auth_mode=str(request.get("authMode") or "secret-url"),
             local_port=request.get("port"),
         )
+    if op == "env.cli_check":
+        return hub_diagnostics.probe_common_clis()
     if op in ("hud.tree", "hud.assemble", "hud.context_stats", "hud.handoff"):
         cfg = read_json(directory / "projects.json", {})
         raw_projs = cfg.get("projects") if isinstance(cfg, dict) else {}

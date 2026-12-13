@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import time
 from typing import Any
@@ -16,6 +18,145 @@ import urllib.request
 
 
 _SECRET_PATH_RE = re.compile(r"(/mcp/)[^/\s?#]+")
+
+COMMON_CLI_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "rg",
+        "name": "ripgrep (rg)",
+        "command": "rg",
+        "versionArgs": ["--version"],
+        "level": "recommended",
+        "installCmd": "winget install --exact --id BurntSushi.ripgrep.MSVC",
+    },
+    {
+        "id": "pwsh",
+        "name": "PowerShell 7 (pwsh)",
+        "command": "pwsh",
+        "versionArgs": ["--version"],
+        "level": "recommended",
+        "installCmd": "winget install --exact --id Microsoft.PowerShell",
+    },
+    {
+        "id": "fd",
+        "name": "fd",
+        "command": "fd",
+        "versionArgs": ["--version"],
+        "level": "recommended",
+        "installCmd": "winget install --exact --id sharkdp.fd",
+    },
+    {
+        "id": "jq",
+        "name": "jq",
+        "command": "jq",
+        "versionArgs": ["--version"],
+        "level": "optional",
+        "installCmd": "winget install --exact --id jqlang.jq",
+    },
+    {
+        "id": "gh",
+        "name": "GitHub CLI (gh)",
+        "command": "gh",
+        "versionArgs": ["--version"],
+        "level": "optional",
+        "installCmd": "winget install --exact --id GitHub.cli",
+    },
+)
+
+
+def _merged_system_path() -> str:
+    """Merge current process PATH with fresh Windows Registry Machine/User PATH."""
+    parts: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        for entry in str(raw or "").split(os.pathsep):
+            cleaned = os.path.expandvars(entry.strip().strip('"'))
+            if not cleaned:
+                continue
+            key = os.path.normcase(cleaned)
+            if key not in seen:
+                seen.add(key)
+                parts.append(cleaned)
+
+    _add(os.environ.get("PATH", ""))
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for root, subkey in (
+                (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                (winreg.HKEY_CURRENT_USER, r"Environment"),
+            ):
+                try:
+                    with winreg.OpenKey(root, subkey) as reg_key:
+                        val, _ = winreg.QueryValueEx(reg_key, "Path")
+                        if isinstance(val, str):
+                            _add(val)
+                except OSError:
+                    continue
+        except Exception:
+            pass
+    return os.pathsep.join(parts)
+
+
+def _read_cli_version(executable: str, version_args: list[str]) -> str:
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 2.5,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run([executable, *version_args], **kwargs)
+        output = (proc.stdout or proc.stderr or "").strip()
+        for line in output.splitlines():
+            trimmed = line.strip()
+            if trimmed:
+                return trimmed[:80]
+    except Exception:
+        pass
+    return ""
+
+
+def probe_common_clis() -> dict[str, Any]:
+    """Check installation status and version of common developer CLIs."""
+    merged_path = _merged_system_path()
+    items: list[dict[str, Any]] = []
+    installed_count = 0
+    restart_recommended = False
+
+    for spec in COMMON_CLI_SPECS:
+        cmd = str(spec["command"])
+        in_proc = shutil.which(cmd)
+        resolved = in_proc or shutil.which(cmd, path=merged_path)
+        installed = bool(resolved)
+        if installed:
+            installed_count += 1
+        in_process_path = bool(in_proc)
+        if installed and not in_process_path:
+            restart_recommended = True
+        version = _read_cli_version(resolved, list(spec.get("versionArgs") or ["--version"])) if resolved else ""
+        items.append({
+            "id": spec["id"],
+            "name": spec["name"],
+            "command": cmd,
+            "level": spec["level"],
+            "installed": installed,
+            "inProcessPath": in_process_path,
+            "version": version,
+            "path": resolved or "",
+            "installCmd": spec["installCmd"],
+        })
+
+    return {
+        "items": items,
+        "installedCount": installed_count,
+        "totalCount": len(items),
+        "restartRecommended": restart_recommended,
+    }
 
 
 def _redact_endpoint(text: str) -> str:
@@ -265,6 +406,23 @@ def run_doctor(
         "label": "Git 工具",
         "status": "ok" if git_bin else "warn",
         "detail": git_bin or "未找到 git（Git 只读/提交工具不可用）",
+    })
+
+    cli_snap = probe_common_clis()
+    cli_ok = int(cli_snap.get("installedCount") or 0)
+    cli_total = int(cli_snap.get("totalCount") or 0)
+    cli_missing = [str(item["command"]) for item in (cli_snap.get("items") or []) if not item.get("installed")]
+    if cli_missing:
+        cli_detail = f"{cli_ok}/{cli_total} 就绪，未安装：{', '.join(cli_missing)}（可在「设置」查看安装命令）"
+    elif cli_snap.get("restartRecommended"):
+        cli_detail = f"{cli_ok}/{cli_total} 就绪（部分新装工具需重启桌面端生效）"
+    else:
+        cli_detail = f"{cli_ok}/{cli_total} 全部就绪"
+    checks.append({
+        "id": "common_clis",
+        "label": "常用开发 CLI（rg / pwsh / fd / jq / gh）",
+        "status": "ok" if not cli_missing else "warn",
+        "detail": cli_detail,
     })
 
     # Import here because hub_bridge also uses these diagnostics.
