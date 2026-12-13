@@ -1172,12 +1172,31 @@ mark.diff-hl-add {
   background: color-mix(in srgb, var(--accent, #2563eb) 7%, var(--card-bg, var(--bg)));
 }
 
+.td-chat-request .td-chat-bubble:not(.td-chat-verify-bubble):not(.td-chat-take-bubble) {
+  border-right: 3px solid color-mix(in srgb, var(--accent, #2563eb) 65%, var(--border));
+}
+
+.td-chat-request .td-chat-bubble:not(.td-chat-verify-bubble):not(.td-chat-take-bubble)::before {
+  right: -7px;
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 65%, var(--border));
+}
+
 .td-chat-reply-codex {
   border-left: 3px solid color-mix(in srgb, #10a37f 65%, var(--border));
 }
 
+.td-chat-reply-codex::before {
+  left: -7px;
+  border-color: color-mix(in srgb, #10a37f 65%, var(--border));
+}
+
 .td-chat-reply-agy {
   border-left: 3px solid color-mix(in srgb, #7c3aed 65%, var(--border));
+}
+
+.td-chat-reply-agy::before {
+  left: -7px;
+  border-color: color-mix(in srgb, #7c3aed 65%, var(--border));
 }
 
 .td-verify-local-tag {

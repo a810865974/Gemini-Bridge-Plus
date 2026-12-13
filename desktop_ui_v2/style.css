@@ -447,18 +447,28 @@ html, body {
   gap: 3px;
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--card-bg);
-  color: var(--text-2);
+  border: 1px solid rgba(229, 72, 77, 0.34);
+  background: rgba(229, 72, 77, 0.08);
+  color: #cf2e33;
   font-size: 11px;
   white-space: nowrap;
   cursor: pointer;
   transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
 }
 .tool-remove-btn:hover {
-  border-color: rgba(229, 72, 77, 0.45);
-  background: rgba(229, 72, 77, 0.1);
+  border-color: rgba(229, 72, 77, 0.56);
+  background: rgba(229, 72, 77, 0.16);
   color: #e5484d;
+}
+[data-theme="dark"] .tool-remove-btn {
+  border-color: rgba(248, 113, 113, 0.36);
+  background: rgba(248, 113, 113, 0.14);
+  color: #fca5a5;
+}
+[data-theme="dark"] .tool-remove-btn:hover {
+  border-color: rgba(248, 113, 113, 0.6);
+  background: rgba(248, 113, 113, 0.24);
+  color: #fecaca;
 }
 .tool-remove-btn.is-armed {
   border-color: #e5484d;
