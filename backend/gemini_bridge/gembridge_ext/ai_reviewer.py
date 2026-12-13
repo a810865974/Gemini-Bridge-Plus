@@ -405,7 +405,13 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
-def _call_llm(cfg: dict[str, Any], system_prompt: str, user_prompt: str) -> str:
+def _call_llm(
+    cfg: dict[str, Any],
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    max_tokens: int | None = 400,
+) -> str:
     provider = cfg["provider"]
     base_url = cfg["baseUrl"].rstrip("/")
     model = cfg["model"]
@@ -422,8 +428,8 @@ def _call_llm(cfg: dict[str, Any], system_prompt: str, user_prompt: str) -> str:
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": {
                 "temperature": 0.1,
-                "maxOutputTokens": 400,
                 "responseMimeType": "application/json",
+                **({"maxOutputTokens": int(max_tokens)} if max_tokens is not None else {}),
             },
         }
         headers = {
@@ -435,7 +441,7 @@ def _call_llm(cfg: dict[str, Any], system_prompt: str, user_prompt: str) -> str:
         body = {
             "model": model,
             "temperature": 0.1,
-            "max_tokens": 400,
+            **({"max_tokens": int(max_tokens)} if max_tokens is not None else {}),
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},

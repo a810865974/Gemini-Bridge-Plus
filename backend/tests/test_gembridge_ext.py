@@ -4373,8 +4373,9 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(dist["flash_status"], "ok")
             self.assertIn("host exit_code=2", dist["summary"])
             self.assertIn("L2 [runtime]: RuntimeError: widget_cache exploded at key=42", dist["summary"])
-            # Timeout must be capped <= 5.0s
-            self.assertLessEqual(mock_llm.call_args.args[0]["timeoutSeconds"], 5.0)
+            # Timeout must allow >= 30.0s (no 5s hard cap) and no max_tokens truncation cap
+            self.assertGreaterEqual(mock_llm.call_args.args[0]["timeoutSeconds"], 30.0)
+            self.assertIsNone(mock_llm.call_args.kwargs.get("max_tokens"))
 
         hallucinated_json = json.dumps({
             "root_cause": "invented failure",
