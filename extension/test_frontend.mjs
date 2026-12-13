@@ -4622,4 +4622,388 @@ function makeDoc(...cards) {
   }
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt)");
+// ============================================================
+// 23. 持久化 connectNative 管道复用、断连重连、sendNativeMessage 降级、上下文失效与 background 轮询合并
+// ============================================================
+{
+  const origChrome = globalThis.chrome;
+  const origBrowser = globalThis.browser;
+  let connectCount = 0;
+  let activePort = null;
+  let shouldDropOnce = false;
+  let alwaysDrop = false;
+  let dropErrorMsg = "Native host has exited.";
+  let fallbackCalls = 0;
+
+  const makeMockPort = () => {
+    const msgListeners = [];
+    const discListeners = [];
+    const port = {
+      disconnected: false,
+      error: null,
+      onMessage: { addListener: (fn) => msgListeners.push(fn) },
+      onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+      postMessage(payload) {
+        if (alwaysDrop || shouldDropOnce) {
+          shouldDropOnce = false;
+          this.disconnected = true;
+          this.error = { message: dropErrorMsg };
+          setTimeout(() => {
+            for (const fn of [...discListeners]) fn();
+          }, 5);
+          return;
+        }
+        setTimeout(() => {
+          if (this.disconnected) return;
+          for (const fn of [...msgListeners]) {
+            fn({ v: 1, ok: true, data: { echoOp: payload.op, seq: connectCount } });
+          }
+        }, 5);
+      },
+      disconnect() {
+        this.disconnected = true;
+      },
+    };
+    activePort = port;
+    return port;
+  };
+
+  globalThis.browser = undefined;
+  globalThis.chrome = {
+    runtime: {
+      connectNative: () => {
+        connectCount += 1;
+        return makeMockPort();
+      },
+      sendNativeMessage: (_host, payload, cb) => {
+        fallbackCalls += 1;
+        setTimeout(() => cb({ v: 1, ok: true, data: { echoOp: payload.op, viaFallback: true } }), 5);
+      },
+    },
+  };
+
+  try {
+    const apiMod = await import(`./src/api.js?batch3a_pipe=${Date.now()}`);
+    // 23A. 并发发出 3 次请求：必须复用同一条 connectNative 长连接并按 FIFO 返回
+    const [r1, r2, r3] = await Promise.all([
+      apiMod.getDashboard(),
+      apiMod.listActivity(null),
+      apiMod.stopCall("call-1"),
+    ]);
+    assert.equal(connectCount, 1, "连续请求必须复用同一条 connectNative 长连接");
+    assert.equal(fallbackCalls, 0, "持久管道正常时不应触发 sendNativeMessage 降级");
+    assert.equal(r1.echoOp, "dashboard.get");
+    assert.equal(r2.echoOp, "activity.list");
+    assert.equal(r3.echoOp, "calls.stop");
+
+    // 23B. 已复用长连接被空闲回收断开：应自动静默重连重试 1 次并成功返回
+    shouldDropOnce = true;
+    const r4 = await apiMod.getDashboard();
+    assert.equal(connectCount, 2, "已复用长连接断开后应自动重连 1 次");
+    assert.equal(fallbackCalls, 0, "重连成功时不应触发降级");
+    assert.equal(r4.echoOp, "dashboard.get");
+
+    // 23C. 持久管道持续断开时应优雅降级到 sendNativeMessage
+    activePort?.disconnect?.();
+    alwaysDrop = true;
+    dropErrorMsg = "Native host has exited.";
+    const r5 = await apiMod.listActivity(null);
+    assert.equal(r5.viaFallback, true, "持久管道持续不可用时应降级回退到 sendNativeMessage");
+    assert.equal(fallbackCalls, 1);
+
+    // 23D. 扩展上下文失效时必须直接抛出 context_invalidated，不得回退或静默吞掉
+    dropErrorMsg = "Extension context invalidated.";
+    let ctxErr = null;
+    try {
+      await apiMod.getDashboard();
+    } catch (err) {
+      ctxErr = err;
+    }
+    assert.equal(ctxErr?.code, "context_invalidated", "扩展上下文失效必须返回 context_invalidated");
+    assert.equal(fallbackCalls, 1, "扩展上下文失效时不得回退到 sendNativeMessage");
+
+    // 23E. background.js 并发 dashboard.get 合并（按 chatPath 隔离）+ 写操作失效缓存
+    const baseApi = await import("./src/api.js");
+    baseApi.resetDashboardChatPathSupport?.();
+    let bgListener = null;
+    let bgNativeDashCalls = 0;
+    const seenChatPaths = [];
+    globalThis.chrome = {
+      runtime: {
+        id: "ext-batch3a",
+        onMessage: {
+          addListener: (fn) => {
+            bgListener = fn;
+          },
+        },
+        sendNativeMessage: (_host, payload, cb) => {
+          if (payload.op === "dashboard.get") {
+            bgNativeDashCalls += 1;
+            seenChatPaths.push(payload.chatPath ?? "");
+            setTimeout(() => cb({ v: 1, ok: true, data: { chatPath: payload.chatPath ?? "", seq: bgNativeDashCalls } }), 15);
+            return;
+          }
+          setTimeout(() => cb({ v: 1, ok: true, data: { updated: true } }), 5);
+        },
+      },
+    };
+    await import(`./src/background.js?batch3a_bg=${Date.now()}`);
+    assert.equal(typeof bgListener, "function", "background 应注册 runtime.onMessage 监听");
+    const callBg = (msg) =>
+      new Promise((resolve) => {
+        bgListener(
+          { channel: "gemini-bridge-v1", ...msg },
+          { id: "ext-batch3a", frameId: 0, url: "https://gemini.google.com/app/chat-a" },
+          resolve
+        );
+      });
+    const [d1, d2, d3] = await Promise.all([
+      callBg({ op: "dashboard.get", chatPath: "/app/chat-a" }),
+      callBg({ op: "dashboard.get", chatPath: "/app/chat-a" }),
+      callBg({ op: "dashboard.get", chatPath: "/app/chat-b" }),
+    ]);
+    assert.equal(d1.ok, true);
+    assert.equal(d2.ok, true);
+    assert.equal(d3.ok, true);
+    assert.equal(d1.data.seq, d2.data.seq, "同一 chatPath 并发 dashboard.get 应合并为 1 次本机请求");
+    assert.equal(d1.data.chatPath, "/app/chat-a");
+    assert.equal(d3.data.chatPath, "/app/chat-b", "不同 chatPath 不得串用缓存，确保按会话绑定工作区不被破坏");
+    assert.equal(bgNativeDashCalls, 2, "同路径合并后总计应仅发 2 次本机 dashboard.get");
+
+    // 写操作（session.project）应立即失效缓存
+    await callBg({ op: "session.project", cid: "c1", path: "/app/chat-a", project: "demo" });
+    const d4 = await callBg({ op: "dashboard.get", chatPath: "/app/chat-a" });
+    assert.equal(d4.ok, true);
+    assert.equal(bgNativeDashCalls, 3, "写操作后再次 dashboard.get 必须穿透缓存重新拉取");
+    activePort?.disconnect?.();
+  } finally {
+    globalThis.chrome = origChrome;
+    globalThis.browser = origBrowser;
+  }
+}
+
+// ============================================================
+// 24. 后台/隐藏标签页授权卡秒扫（无布局盒 rect 放行 + MutationObserver 立即扫描）
+// ============================================================
+{
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  const prevMO = globalThis.MutationObserver;
+  const prevGCS = globalThis.getComputedStyle;
+  let observerCb = null;
+
+  globalThis.MutationObserver = class {
+    constructor(cb) {
+      observerCb = cb;
+    }
+    observe() {}
+    disconnect() {}
+  };
+
+  const doc = makeDoc();
+  doc.hidden = true;
+  globalThis.document = doc;
+  globalThis.location = { pathname: "/app/hidden-consent" };
+  globalThis.getComputedStyle = (node) => ({
+    display: node?.style?.display || "block",
+    visibility: node?.style?.visibility || "visible",
+    opacity: node?.style?.opacity || "1",
+    backgroundColor: "rgb(14, 16, 21)",
+  });
+
+  // 24A. consent_detector: 隐藏标签页下按钮 rect 为 0x0 且祖先链可见时，必须成功识别
+  const zeroCard = new MockElement("div", { class: "consent-wrap" });
+  const heading = new MockElement("h3", {}, "Gemini Bridge");
+  const desc = new MockElement("p", {}, "是否允许 Gemini Bridge 执行读取文件？");
+  const denyBtn = makeBtn("拒绝");
+  const allowBtn = makeBtn("允许一次");
+  denyBtn._rect = { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
+  allowBtn._rect = { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
+  zeroCard.append(heading, desc, denyBtn, allowBtn);
+  doc.body.children[0].append(zeroCard);
+
+  const detectedHidden = scanGeminiConsentCards(doc);
+  assert.equal(detectedHidden.length, 1, "隐藏标签页中 rect 为 0x0 的授权卡应被立刻识别");
+  assert.equal(detectedHidden[0].source, "Gemini Bridge");
+
+  // 祖先被显式隐藏时，即使在隐藏标签页也绝不能误报
+  zeroCard.hidden = true;
+  assert.equal(scanGeminiConsentCards(doc).length, 0, "祖先 hidden=true 的卡片在隐藏标签页下仍应被过滤");
+  zeroCard.hidden = false;
+
+  // 24B. bridge_overlay: 隐藏标签页挂载授权卡后，MutationObserver 应同步立刻扫出并接管（不等定时器/切回前台）
+  zeroCard.remove();
+  let ov = null;
+  try {
+    ov = mountGeminiBridgeOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "extension",
+        defaultConnectorName: "Gemini Bridge",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.3", port: 47645, origin: "http://127.0.0.1:47645" },
+          enforcement: "active",
+          capabilities: {},
+          projects: [{ id: "p1", path: "/workspace/p1", tasks: [], isDefault: true }],
+          connections: [{ id: "c1", label: "Gemini" }],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+          lastToolCall: null,
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(typeof observerCb, "function", "overlay 应注册 MutationObserver");
+
+    doc.body.children[0].append(zeroCard);
+    observerCb([{ target: doc.body.children[0], addedNodes: [zeroCard] }]);
+    assert.equal(
+      zeroCard.getAttribute("data-gb-hijacked"),
+      "1",
+      "隐藏标签页收到确认卡 DOM 挂载时应通过 MutationObserver 同步立即扫出并接管"
+    );
+  } finally {
+    ov?.destroy();
+    globalThis.document = prevDoc;
+    globalThis.location = prevLoc;
+    globalThis.MutationObserver = prevMO;
+    globalThis.getComputedStyle = prevGCS;
+  }
+}
+
+// ============================================================
+// 25. 已激活会话每轮自动续挂 @<连接器名>（不重复插入、不影响未激活会话、同轮删掉不塞回）
+// ============================================================
+{
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  const prevLS = globalThis.localStorage;
+  const memStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (memStore.has(k) ? memStore.get(k) : null),
+    setItem: (k, v) => memStore.set(k, String(v)),
+    removeItem: (k) => memStore.delete(k),
+  };
+
+  const doc = makeDoc();
+  globalThis.document = doc;
+  globalThis.location = { pathname: "/app/auto-mention-chat" };
+
+  const pill = new MockElement("div", { "data-gemini-bridge-composer": "1" });
+  pill._rect = { left: 320, top: 760, width: 760, height: 64, right: 1080, bottom: 824 };
+  const editor = new MockElement("textarea", { "aria-label": "为 Gemini 输入提示" });
+  editor.value = "";
+  editor._rect = { left: 360, top: 770, width: 620, height: 40, right: 980, bottom: 810 };
+  pill.append(editor);
+  doc.body.children[0].append(pill);
+
+  let menuEl = null;
+  const picked = [];
+  const closeMenu = () => {
+    if (menuEl) {
+      menuEl.remove();
+      menuEl = null;
+    }
+  };
+  editor.addEventListener("input", () => {
+    const val = String(editor.value || "");
+    if (/^@(?:\s|$)/.test(val) && !menuEl) {
+      menuEl = new MockElement("div", { role: "menu" });
+      menuEl._rect = { left: 360, top: 420, width: 320, height: 200, right: 680, bottom: 620 };
+      const item = new MockElement("div", { role: "menuitem", "aria-label": "LocalPilot" }, "LocalPilot");
+      item._rect = { left: 400, top: 430, width: 240, height: 34, right: 640, bottom: 464 };
+      item.addEventListener("click", () => {
+        picked.push("LocalPilot");
+        editor.value = String(editor.value || "").replace(/^@\s?/, "\ufeffLocalPilot\ufeff ");
+        closeMenu();
+      });
+      menuEl.append(item);
+      doc.body.append(menuEl);
+    }
+  });
+
+  const dispatchDocClick = (target, isTrusted) => {
+    for (const fn of [...(doc._listeners.get("click") ?? [])]) {
+      fn({ target, isTrusted });
+    }
+  };
+
+  let ov = null;
+  try {
+    ov = mountGeminiBridgeOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "extension",
+        defaultConnectorName: "LocalPilot",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.3", port: 47645 },
+          enforcement: "active",
+          capabilities: {},
+          projects: [{ id: "p1", path: "/workspace/p1", tasks: [], isDefault: true }],
+          connections: [{ id: "c1", label: "Gemini" }],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+          lastToolCall: null,
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 25A. 未激活会话：即使已有对话轮次并真人点击空框，绝不自动插 @
+    doc.body.children[0].append(new MockElement("user-query", {}, "普通闲聊"));
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(picked, [], "未激活会话绝不能自动插入 @ 连接器");
+
+    // 25B. 激活后发出首轮消息，进入下一轮：伪造 click 不触发，真人 click 空框自动续挂 @LocalPilot
+    await ov.activateConnector("LocalPilot");
+    assert.deepEqual(picked, ["LocalPilot"]);
+    for (const fn of [...(doc._listeners.get("keydown") ?? [])]) {
+      fn({ key: "Enter", shiftKey: false, isComposing: false, target: editor, composedPath: () => [editor] });
+    }
+    doc.body.children[0].append(new MockElement("user-query", {}, "\ufeffLocalPilot\ufeff 检查目录"));
+    editor.value = "";
+
+    dispatchDocClick(editor, false);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(picked, ["LocalPilot"], "伪造非 isTrusted click 不得触发自动续挂");
+
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 240));
+    assert.deepEqual(picked, ["LocalPilot", "LocalPilot"], "已激活会话进入下一轮后真人点击空框应自动续挂 @LocalPilot");
+    assert.equal(hasConnectorMentionInEditor(editor, "LocalPilot"), true);
+
+    // 25C. 输入框已含芯片时再次点击绝不重复插入
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(picked, ["LocalPilot", "LocalPilot"], "输入框已含芯片时不得重复插入");
+
+    // 25D. 本轮手动清空后同轮再点击空框，绝不强行塞回
+    editor.value = "";
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(picked, ["LocalPilot", "LocalPilot"], "同轮手动删除芯片后再次点击空框不应重复塞回");
+
+    // 25E. 进入再下一轮后，真人点击空框再次自动续挂
+    doc.body.children[0].append(new MockElement("user-query", {}, "第三轮问题"));
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 240));
+    assert.deepEqual(picked, ["LocalPilot", "LocalPilot", "LocalPilot"], "进入新一轮后应再次自动续挂 @LocalPilot");
+  } finally {
+    ov?.destroy();
+    closeMenu();
+    globalThis.document = prevDoc;
+    globalThis.location = prevLoc;
+    globalThis.localStorage = prevLS;
+  }
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + batch3a_persistent_pipe_hidden_scan_auto_mention)");

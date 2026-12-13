@@ -551,15 +551,17 @@ def register_extensions(ctx, state: Path) -> None:
         edits: list[dict[str, Any]] | None = None,
         commands: list[dict[str, Any]] | None = None,
         stop_on_error: bool = True,
+        rollback_on_verify_fail: bool = False,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """1-step atomic multi-file edit (preflights in memory, captures a pre-mutation Checkpoint snapshot, and writes atomically) followed by bounded verification/build commands (capped at 25s each)."""
+        """1-step atomic multi-file edit (preflights in memory, captures a pre-mutation Checkpoint snapshot, and writes atomically) followed by bounded verification/build commands (capped at 25s each; optionally rolls back to Checkpoint on command failure)."""
         project_id, _, root = ctx.projects.select(project, None)
         return project_pipeline_impl(
             root,
             edits=edits,
             commands=commands,
             stop_on_error=stop_on_error,
+            rollback_on_verify_fail=rollback_on_verify_fail,
             cp_store=cp_store,
             task_store=task_store,
             project_id=project_id,

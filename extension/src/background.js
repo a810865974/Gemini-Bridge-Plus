@@ -205,11 +205,49 @@ function isAllowedSender(sender) {
   }
 }
 
+// 多标签页并发轮询合并：1.2s 内按 chatPath 复用同一份 dashboard 快照并合并在途请求，任何写操作立即失效缓存
+const DASHBOARD_CACHE_TTL_MS = 1200;
+const dashCache = new Map();
+const dashInFlight = new Map();
+let dashCacheEpoch = 0;
+
+function invalidateDashboardCache() {
+  dashCacheEpoch += 1;
+  dashCache.clear();
+}
+
+async function getDashboardCoalesced(chatPath) {
+  const key = typeof chatPath === "string" ? chatPath : "";
+  const now = Date.now();
+  const cached = dashCache.get(key);
+  if (cached && now - cached.at < DASHBOARD_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const existing = dashInFlight.get(key);
+  if (existing) return existing;
+  const epoch = dashCacheEpoch;
+  const req = getDashboard(key ? { chatPath: key } : {})
+    .then((data) => {
+      if (dashCacheEpoch === epoch) {
+        if (dashCache.size >= 24) dashCache.clear();
+        dashCache.set(key, { data, at: Date.now() });
+      }
+      return data;
+    })
+    .finally(() => {
+      if (dashInFlight.get(key) === req) {
+        dashInFlight.delete(key);
+      }
+    });
+  dashInFlight.set(key, req);
+  return req;
+}
+
 async function handleOperation(message, sender) {
   const op = message?.op;
   switch (op) {
     case "dashboard.get":
-      return getDashboard(message.chatPath);
+      return getDashboardCoalesced(message.chatPath);
     case "path.reveal":
       return revealPath(message.path, message.projectId);
     case "fileCards.resolve":
@@ -217,34 +255,44 @@ async function handleOperation(message, sender) {
     case "fileCards.reveal":
       return revealFileCard(message.fileRef, message.chatPath);
     case "projects.add":
+      invalidateDashboardCache();
       return addWorkspace(message.path, message.name, message.makeDefault);
     case "projects.remove":
+      invalidateDashboardCache();
       return removeWorkspace(message.projectId);
     case "policy.save":
+      invalidateDashboardCache();
       return saveProjectPolicy(message.projectId, message.policy, message.revision);
     case "approvals.list":
       return listApprovals();
     case "approvals.decide":
+      invalidateDashboardCache();
       return decideApproval(message.id, message.decision);
     case "activity.list":
       return listActivity(message.cursor ?? null);
     case "calls.stop":
+      invalidateDashboardCache();
       return stopCall(message.id);
     case "notes.enqueue":
+      invalidateDashboardCache();
       return enqueueNote(message.text, message.mode ?? "note", message.cid ?? "*", {
         sessionPath: message.sessionPath,
         scope: message.scope,
         from: message.from,
       });
     case "notes.cancel":
+      invalidateDashboardCache();
       return cancelNote(message.id);
     case "session.ticket":
       return chatTicket(message.cid, message.path, message.draftToken, message.lookupOnly);
     case "session.mode":
+      invalidateDashboardCache();
       return setSessionMode(message.cid, message.path, message.mode);
     case "session.project":
+      invalidateDashboardCache();
       return setSessionProject(message.cid, message.path, message.project);
     case "prefs.setLanguage":
+      invalidateDashboardCache();
       return setLanguage(message.lang);
     case "update.check":
       return checkRepoUpdate({ force: Boolean(message.force) });

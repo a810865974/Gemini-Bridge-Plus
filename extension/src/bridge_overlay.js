@@ -354,7 +354,7 @@ function isVisibleRect(rect, minW = 24, minH = 16) {
 
 function buttonCleanText(node) {
   if (!node) return "";
-  const raw = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+  const raw = (node.textContent || node.innerText || "").replace(/\s+/g, " ").trim();
   if (raw) return raw;
   return (node.getAttribute?.("aria-label") || "").trim();
 }
@@ -1109,7 +1109,7 @@ function extractEditorDraftText(editor) {
       return blocks.join("\n").replace(/\r\n?/g, "\n");
     }
   }
-  return String(editor.innerText ?? editor.textContent ?? "")
+  return String(editor.textContent ?? editor.innerText ?? "")
     .replace(/\u200b/g, "")
     .replace(/\r\n?/g, "\n");
 }
@@ -2147,6 +2147,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     connectorNameDraft: "",
     activatingConnector: false,
     connectorDraftActive: false, // 当前输入框内是否实时挂载着目标芯片
+    autoRementionTurnKey: "", // 已激活会话每轮自动续挂 @ 的轮次去重键（本轮手动删掉不重复塞回）
     activatedChatPaths: new Set(), // 当前已挂载过工具的会话路径（持久化至 localStorage）
     deactivatedChatPaths: new Set(), // 主动取消激活的会话路径（持久化至 localStorage，覆盖后端会话记录兜底）
     pendingHomeActivatedAt: 0, // 首页激活后等待首条消息跳转到具体会话时承接状态
@@ -2876,6 +2877,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
+  function countChatUserTurns(doc) {
+    if (!doc?.querySelectorAll) return 0;
+    const turns = doc.querySelectorAll("user-query, [data-message-author-role='user']");
+    return turns ? turns.length : 0;
+  }
+
   function hasSentConnectorInChat(doc, targetName) {
     if (!doc?.querySelectorAll) return false;
     const turns = doc.querySelectorAll("user-query, [data-message-author-role='user']");
@@ -3103,6 +3110,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       targetName,
     });
     state.connectorDraftActive = false;
+    state.autoRementionTurnKey = "";
     state.pendingHomeActivatedAt = 0;
     pendingHomeTicket = null;
     homeDraftKey = null;
@@ -3116,17 +3124,22 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return res;
   }
 
-  async function triggerActivateConnector(overrideName = "") {
+  let autoRementionPending = false;
+
+  async function triggerActivateConnector(overrideName = "", options = {}) {
     if (state.activatingConnector) return { status: "busy" };
+    const quietAuto = Boolean(options?.quietAuto);
     const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
     state.activatingConnector = true;
     const activationPath = location.pathname;
     const activationCid = state.selectedConnectionId;
-    state.connectorPicker = null;
-    renderBottom();
-    renderTop();
+    if (!quietAuto) {
+      state.connectorPicker = null;
+      renderBottom();
+      renderTop();
+    }
     try {
-      const shouldFillTicket = Boolean(state.dashboard?.capabilities?.sessionTickets && transport.chatTicket);
+      const shouldFillTicket = !quietAuto && Boolean(state.dashboard?.capabilities?.sessionTickets && transport.chatTicket);
       let ticketFilledInHook = false;
       const res = await activateGeminiConnector({
         doc: document,
@@ -3152,10 +3165,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         if (isHomeUrlPath(curPath)) {
           state.pendingHomeActivatedAt = Date.now();
         }
-        if (!wasActivated || res.status === "activated") {
+        if (!wasActivated || (!quietAuto && res.status === "activated")) {
           triggerActivateMorph();
         }
-        if (shouldFillTicket && !ticketFilledInHook) {
+        if (quietAuto) {
+          // 静默每轮自动续挂：不弹提示、不重复回填凭证
+        } else if (shouldFillTicket && !ticketFilledInHook) {
           await fillCurrentChatTicket(activationPath, activationCid);
         } else if (ticketFilledInHook) {
           // fillCurrentChatTicket 已提示「凭证已填入草稿，请检查后发送」
@@ -3166,33 +3181,67 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         } else {
           showToast(tr("overlay.toastActivated", { name: res.name }), "ok");
         }
-      } else if (res.status === "needs_choice") {
-        state.connectorPicker = {
-          candidates: res.candidates || [],
-          draft: effectiveConnectorName(),
-          error: "",
-        };
-        showToast(tr("overlay.toastMultipleConns"), "info");
-      } else if (res.status === "no_editor") {
-        showToast(tr("overlay.toastNoEditor"), "error");
-      } else if (res.status === "menu_timeout") {
-        showToast(tr("overlay.toastNoMentionMenu"), "error");
-      } else {
-        state.connectorPicker = {
-          candidates: [],
-          draft: effectiveConnectorName(),
-          error: tr("overlay.errConnNotInMenu", { name: targetName }),
-        };
+      } else if (!quietAuto) {
+        if (res.status === "needs_choice") {
+          state.connectorPicker = {
+            candidates: res.candidates || [],
+            draft: effectiveConnectorName(),
+            error: "",
+          };
+          showToast(tr("overlay.toastMultipleConns"), "info");
+        } else if (res.status === "no_editor") {
+          showToast(tr("overlay.toastNoEditor"), "error");
+        } else if (res.status === "menu_timeout") {
+          showToast(tr("overlay.toastNoMentionMenu"), "error");
+        } else {
+          state.connectorPicker = {
+            candidates: [],
+            draft: effectiveConnectorName(),
+            error: tr("overlay.errConnNotInMenu", { name: targetName }),
+          };
+        }
       }
       return res;
     } catch (err) {
-      if (!destroyed) showToast(err?.message || tr("overlay.toastActivateFailed"), "error");
+      if (!destroyed && !quietAuto) showToast(err?.message || tr("overlay.toastActivateFailed"), "error");
       return { status: "error", message: err?.message || "" };
     } finally {
       if (destroyed) return;
       state.activatingConnector = false;
       renderAll();
     }
+  }
+
+  function maybeAutoRementionInActivatedChat() {
+    if (destroyed || autoRementionPending || state.activatingConnector || state.drawerTab) return false;
+    if (isExtensionContextInvalidated(state.transportError)) return false;
+    const curPath = location.pathname || "/";
+    if (isHomeUrlPath(curPath) || state.deactivatedChatPaths.has(curPath)) return false;
+    if (!isConnectorActiveNow()) return false;
+
+    const targetName = effectiveConnectorName();
+    if (!targetName) return false;
+    const pillEl = cachedFound?.pill || findComposerPill(document)?.pill || null;
+    const editor = findComposerEditor(document, pillEl);
+    if (!editor) return false;
+    if (hasConnectorMentionInEditor(editor, targetName)) return false;
+    const draft = getEditorPlainText(editor).replace(/[\u200b-\u200d\ufeff]/g, "").trim();
+    if (draft.length > 0) return false;
+
+    const userTurns = countChatUserTurns(document);
+    if (userTurns < 1) return false;
+
+    const turnKey = `${curPath}#${userTurns}`;
+    if (state.autoRementionTurnKey === turnKey) return false;
+    state.autoRementionTurnKey = turnKey;
+    autoRementionPending = true;
+    Promise.resolve()
+      .then(() => triggerActivateConnector("", { quietAuto: true, reason: "per_turn" }))
+      .catch(() => {})
+      .finally(() => {
+        autoRementionPending = false;
+      });
+    return true;
   }
 
   function canAddWorkspace(dash = state.dashboard) {
@@ -8235,7 +8284,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           notes: (state.dashboard?.ownerNotes ?? []).map((n) => [n.id, n.status, n.from]),
           acts: state.activities.slice(0, 8).map((a) => `${a.id}:${a.status}`),
         });
-        if (!silent || nextSig !== lastSilentSig) {
+        const sigChanged = !silent || nextSig !== lastSilentSig;
+        if (sigChanged) {
           lastSilentSig = nextSig;
           if (silent && state.workspaceAddForm) {
             renderBottom();
@@ -8251,8 +8301,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             renderAll();
           }
         }
-        scanRevealablePaths();
-        scanFileCardBlocks();
+        if (!document.hidden && sigChanged) {
+          scanRevealablePaths();
+          scanFileCardBlocks();
+        }
         if (queuedRefresh) {
           const next = queuedRefresh;
           const resolve = queuedRefreshResolve;
@@ -8345,7 +8397,34 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       clearTimeout(islandHoverTimer);
       setIslandExpanded(false);
     }
+    // 已激活会话进入下一轮后，真人点击空输入框时自动续挂一次 @<连接器名>
+    if (transport.mode !== "extension" || event?.isTrusted === true) {
+      const pillEl = cachedFound?.pill || findComposerPill(document)?.pill || null;
+      const editor = findComposerEditor(document, pillEl);
+      if (editor && (target === editor || editor.contains?.(target))) {
+        maybeAutoRementionInActivatedChat();
+      }
+    }
     scheduleTrack(620, true);
+  };
+  const onFocusIn = (event) => {
+    const target = event?.target;
+    if (
+      !target ||
+      target === topHost ||
+      target === bottomHost ||
+      topHost.contains(target) ||
+      bottomHost.contains(target)
+    ) {
+      return;
+    }
+    if (transport.mode !== "extension" || event?.isTrusted === true) {
+      const pillEl = cachedFound?.pill || findComposerPill(document)?.pill || null;
+      const editor = findComposerEditor(document, pillEl);
+      if (editor && (target === editor || editor.contains?.(target))) {
+        maybeAutoRementionInActivatedChat();
+      }
+    }
   };
   window.addEventListener("resize", onResize, { passive: true });
   window.addEventListener("popstate", onPopState);
@@ -8354,9 +8433,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   window.addEventListener("beforeunload", onPageHide);
   document.addEventListener("transitionend", onTransitionEnd, true);
   document.addEventListener("click", onPageClick, true);
+  document.addEventListener("focusin", onFocusIn, true);
 
   let pendingVisibleRescan = false;
   let mutateTimer = null;
+  let hiddenConsentTimer = null;
+  let lastHiddenScanAt = 0;
 
   const onVisibilityChange = () => {
     if (destroyed) return;
@@ -8368,6 +8450,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       clearTimeout(mutateTimer);
       return;
     }
+    clearTimeout(hiddenConsentTimer);
+    hiddenConsentTimer = null;
     const hadPending = pendingVisibleRescan;
     pendingVisibleRescan = false;
     syncAnchors(true);
@@ -8397,6 +8481,22 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   const observer = new MutationObserver((records) => {
     if (document.hidden) {
       pendingVisibleRescan = true;
+      // MutationObserver 不受浏览器后台标签页 setTimeout 节流：超过 300ms 立即同步扫描确认卡，避免等到切回标签页才识别
+      const now = Date.now();
+      if (now - lastHiddenScanAt >= 300) {
+        lastHiddenScanAt = now;
+        clearTimeout(hiddenConsentTimer);
+        hiddenConsentTimer = null;
+        scanWebConsent();
+      } else if (!hiddenConsentTimer) {
+        hiddenConsentTimer = setTimeout(() => {
+          hiddenConsentTimer = null;
+          if (!destroyed && document.hidden) {
+            lastHiddenScanAt = Date.now();
+            scanWebConsent();
+          }
+        }, 320);
+      }
       return;
     }
     let external = false;
@@ -8547,6 +8647,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     window.removeEventListener("beforeunload", onPageHide);
     document.removeEventListener("transitionend", onTransitionEnd, true);
     document.removeEventListener("click", onPageClick, true);
+    document.removeEventListener("focusin", onFocusIn, true);
     document.removeEventListener("visibilitychange", onVisibilityChange);
     observer.disconnect();
     pillResizeObserver?.disconnect();
@@ -8570,6 +8671,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     hijackStyle?.remove();
     clearTimeout(toastTimer);
     clearTimeout(mutateTimer);
+    clearTimeout(hiddenConsentTimer);
+    hiddenConsentTimer = null;
     clearInterval(pollTimer);
     clearInterval(routeWatchTimer);
     clearTimeout(liveTimer);

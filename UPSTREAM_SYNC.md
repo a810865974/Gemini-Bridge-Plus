@@ -49,9 +49,9 @@ $env:GEMINI_BRIDGE_UI_LEGACY = "1"; gemini-bridge app
 - **Gemini 网页端工具确认卡（浏览器侧）**：由 Gemini 网页自身弹出，不进入本机审批队列，需在浏览器内确认或由扩展 `consent_detector` 扫描处理。
 - **Sidecar HUD 侧栏原则**：`desktop_ui_v2/hud.html` 在 3 个 Tab 上方已预留顶置审批区 `<section class="hud-approvals hidden" id="hud-approvals">`（平时隐藏零占位，有本机审批时直接顶置显示，无需切换 Tab）。后续若需增强提醒，优先给 `#hud-approvals` 加呼吸高亮边框、轻提示音或任务栏闪烁，**不要**把第 3 个「文件树」Tab 改成审批 Tab，也无需引入独立重型置顶弹窗（如 `SDAS123F` 的 `desktop_alert.py`）与现有侧栏重叠。
 
-### 4.2 暂缓 / 按需再做的第三批候选项
-以下项目已通过三方评审，当前暂缓实施，后续有明确痛点时可直接按需挑入：
-1. **自动 `@LocalPilot`**（参考 `SDAS123F` `fde217a`，2 文件 `+43/-16`）：已激活会话发送消息时自动附带连接器提及，防忘打 `@`。
-2. **后台标签页授权卡秒扫**（参考 `SDAS123F` `680eadd`，2 文件 `+19/-9`）：切到后台标签页时绕开定时器节流与隐藏 `rect` 拦截，及时扫出网页确认卡。
-3. **`connectNative` 持久管道 + 合并轮询**（参考 `SDAS123F` `88f9aba`，4 文件 `+319/-12`）：复用持久管道替代每次 `sendNativeMessage` 冷启 Python 进程，降低 Windows CPU 开销与延迟。
-4. **写后校验失败自动回滚 Checkpoint**（借鉴 `pip-hud` 思路自写，不抄 Apache-2.0 代码）：给 `project_pipeline` 增加可选 `rollback_on_verify_fail` 开关，复用本仓 `checkpoints.py` 原子回滚。
+### 4.2 第三批精简 4 项已合入清单（跳过独立置顶弹窗，不动侧栏 Tab）
+以下 4 项已完成合入与回归验证（保留 4.1 节侧栏 `#hud-approvals` 提醒备忘，待后续真遇到高频审批场景再增强提示效果）：
+1. **自动 `@LocalPilot`**（参考 `SDAS123F` `fde217a`）：已激活会话每轮自动续挂连接器提及（`bridge_overlay.js`），不重复插入、不影响未激活会话。
+2. **后台标签页授权卡秒扫**（参考 `SDAS123F` `680eadd`）：切到后台标签页时绕开定时器节流与隐藏 `rect` 拦截，及时扫出网页确认卡（`consent_detector.js` / `bridge_overlay.js`）。
+3. **`connectNative` 持久管道 + 合并轮询**（参考 `SDAS123F` `88f9aba`）：复用持久长连接（60s 空闲断开、断连自动重连并保留 `sendNativeMessage` 降级回退）+ 按 `chatPath` 合并并发 `dashboard.get` 轮询（`api.js` / `background.js` / `bridge_overlay.js`）。
+4. **写后校验失败自动回滚 Checkpoint**（借鉴 `pip-hud` 思路自写，不抄 Apache-2.0 代码）：`project_pipeline` 新增可选 `rollback_on_verify_fail: bool = False` 开关，校验命令失败时通过 `checkpoints.py`（及内存原件兜底）原子回滚（`power_pack.py` / `hub_bridge.py`）。

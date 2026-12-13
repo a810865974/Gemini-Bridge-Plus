@@ -282,5 +282,52 @@ class TestFirstDivergingLineHint(unittest.TestCase):
         self.assertIn("\\u00a0", msg)
 
 
+class TestPipelineRollbackOnVerifyFail(unittest.TestCase):
+    def test_rollback_on_verify_fail_restores_original_file(self) -> None:
+        from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
+        from gemini_bridge.gembridge_ext.power_pack import project_pipeline_impl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            root.mkdir()
+            state = Path(tmp) / "state"
+            state.mkdir()
+            target = root / "hello.py"
+            target.write_text("VALUE = 1\n", encoding="utf-8")
+            cp_store = CheckpointStore(state)
+
+            res = project_pipeline_impl(
+                root,
+                edits=[{"path": "hello.py", "old_text": "VALUE = 1", "new_text": "def broken(:"}],
+                commands=[{"name": "syntax", "command": "python hello.py"}],
+                rollback_on_verify_fail=True,
+                cp_store=cp_store,
+                project_id="proj",
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(res.get("rolled_back"))
+            self.assertEqual(target.read_text(encoding="utf-8"), "VALUE = 1\n")
+
+    def test_rollback_not_triggered_when_verify_passes_or_disabled(self) -> None:
+        from gemini_bridge.gembridge_ext.power_pack import project_pipeline_impl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            root.mkdir()
+            target = root / "hello.py"
+            target.write_text("VALUE = 1\n", encoding="utf-8")
+
+            res = project_pipeline_impl(
+                root,
+                edits=[{"path": "hello.py", "old_text": "VALUE = 1", "new_text": "def broken(:"}],
+                commands=[{"name": "syntax", "command": "python hello.py"}],
+                rollback_on_verify_fail=False,
+                project_id="proj",
+            )
+            self.assertFalse(res["ok"])
+            self.assertNotIn("rolled_back", res)
+            self.assertEqual(target.read_text(encoding="utf-8"), "def broken(:\n")
+
+
 if __name__ == "__main__":
     unittest.main()

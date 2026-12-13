@@ -780,6 +780,7 @@ def project_pipeline_impl(
     edits: list[dict[str, Any]] | None = None,
     commands: list[dict[str, Any]] | None = None,
     stop_on_error: bool = True,
+    rollback_on_verify_fail: bool = False,
     cp_store: Any = None,
     task_store: Any = None,
     project_id: str = "",
@@ -853,8 +854,9 @@ def project_pipeline_impl(
 
     # Phase 2: Capture pre-mutation Checkpoint + in-memory backup, then commit atomically
     cp_id: str | None = None
+    originals: dict[Path, bytes] = {}
     if staged:
-        originals: dict[Path, bytes] = {p: p.read_bytes() for p in staged}
+        originals = {p: p.read_bytes() for p in staged}
         if cp_store is not None:
             try:
                 cp_id = cp_store.capture(
@@ -1049,19 +1051,70 @@ def project_pipeline_impl(
             if stop_on_error:
                 break
 
+    rolled_back = False
+    rollback_error: str | None = None
+    if rollback_on_verify_fail and not all_cmd_ok and staged:
+        restored_via_cp = False
+        if cp_store is not None and cp_id:
+            try:
+                res = cp_store.restore(cp_id)
+                if isinstance(res, dict) and res.get("ok", True):
+                    restored_via_cp = True
+                    rolled_back = True
+            except Exception as exc:
+                rollback_error = str(exc)
+        if not restored_via_cp and originals:
+            import tempfile
+            residual_rb: list[str] = []
+            for rb_path, orig_bytes in originals.items():
+                rb_tmp: str | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        dir=str(rb_path.parent),
+                        prefix=f".{rb_path.name}.vrb_",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as rtf:
+                        rb_tmp = rtf.name
+                        rtf.write(orig_bytes)
+                        rtf.flush()
+                        os.fsync(rtf.fileno())
+                    os.replace(rb_tmp, rb_path)
+                    rb_tmp = None
+                except OSError as rb_exc:
+                    residual_rb.append(f"{rb_path}: {rb_exc}")
+                finally:
+                    if rb_tmp:
+                        try:
+                            os.unlink(rb_tmp)
+                        except OSError:
+                            pass
+            if not residual_rb:
+                rolled_back = True
+                rollback_error = None
+            else:
+                rollback_error = f"Fallback rollback residual: {residual_rb}"
+
     if task_store is not None:
         try:
-            msg = f"project_pipeline: 修改 {len(staged)} 个文件，执行 {len(cmd_results)} 条命令"
+            rb_note = "（校验失败已自动回滚）" if rolled_back else ""
+            msg = f"project_pipeline: 修改 {len(staged)} 个文件，执行 {len(cmd_results)} 条命令{rb_note}"
             task_store.report_progress(msg, phase="pipeline", project=project_id)
         except Exception:
             pass
 
-    return {
+    result_payload: dict[str, Any] = {
         "ok": all_cmd_ok,
         "checkpoint_id": cp_id,
         "edited_files": edit_summary,
         "commands": cmd_results,
     }
+    if rollback_on_verify_fail:
+        result_payload["rolled_back"] = rolled_back
+        if rollback_error:
+            result_payload["rollback_error"] = rollback_error
+    return result_payload
 
 
 # ---------------------------------------------------------------------------
