@@ -4,7 +4,7 @@
   const ENGINE_META = window.gbLabels?.ENGINE_META;
   const PLUGIN_LABELS = window.gbLabels?.PLUGIN_LABELS;
   const engineLabel = (engine, fallback = engine) => ENGINE_META?.[engine]?.shortName
-    || (engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : fallback);
+    || (engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine === "gemini_web" ? "Gemini" : fallback);
 
   const avatarSrc = {
     gemini: "icons/avatar-gemini.png",
@@ -65,8 +65,11 @@
       <button type="button" class="btn btn-secondary td-chat-log-button" data-reveal-path="${esc(path)}" title="${reveal}" aria-label="${reveal}" aria-live="polite">${logIcon("reveal")}</button>
     </div>`;
   }
-  const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate";
-  const isPoll = (st) => st.action === "agent_job_status";
+  const isGeminiWebPoll = (st) => st.action === "mcp_hub_call" && /分身轮询进度|poll_gemini_web_task/i.test(st.summary || "");
+  const isGeminiWebRoot = (st) => st.action === "mcp_hub_call" && !isGeminiWebPoll(st)
+    && (st.engine === "gemini_web" || st.jobRef?.engine === "gemini_web" || /分身派发|gemini_web:(submit_gemini_web_task|ask_gemini_web)/i.test(st.summary || ""));
+  const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate" || isGeminiWebRoot(st);
+  const isPoll = (st) => st.action === "agent_job_status" || isGeminiWebPoll(st);
   const isCancel = (st) => st.action === "agent_job_cancel";
   const isHiddenControl = (st) => (st.action === "ctl_report" || st.action === "ctl_todo") && !isError(st.status);
   const caret = '<span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 12 12" data-collapse-caret><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>';
@@ -78,7 +81,7 @@
   };
   const timestamp = (st) => Number(st.ts) || parseTsSec(st.createdAt);
   const jobId = (st) => st.jobId || st.jobRef?.jobId
-    || /\b(me_\d+_[0-9a-f]{4,12})\b/i.exec([st.summary, st.log].join(" "))?.[1].toLowerCase();
+    || /\b(me_\d+_[0-9a-f]{4,12}|gwb_[a-z0-9_]+)\b/i.exec([st.summary, st.log].join(" "))?.[1].toLowerCase();
 
   function groupSteps(steps) {
     const ordered = [...steps].sort((a, b) => timestamp(a) - timestamp(b));
@@ -335,8 +338,8 @@
     const turnTitle = (step) => [formatAction(step.action), formatTime(step.createdAt || "")]
       .filter(Boolean).join(" · ");
     const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }, { suppressRequest = false, suppressTake = false } = {}) => {
-      const engine = first.engine || ref.engine;
-      const engineKey = engine === "agy" ? "agy" : "codex";
+      const engine = first.engine || ref.engine || (isGeminiWebRoot(first) ? "gemini_web" : "");
+      const engineKey = engine === "agy" ? "agy" : engine === "gemini_web" ? "gemini" : "codex";
       const engineName = engineLabel(engine) || (en ? "Engine" : "引擎");
       const status = turnStatus(first, ref);
       const running = isRunning(status);
@@ -423,6 +426,19 @@
           </div>
           ${avatar("gemini", "Gemini")}
         </div>` : "";
+      const subSteps = Array.isArray(first.subSteps) && first.subSteps.length
+        ? first.subSteps
+        : (Array.isArray(ref.subSteps) ? ref.subSteps : []);
+      const subStepsHtml = subSteps.length
+        ? `<details class="td-chat-raw-fold td-chat-substeps">
+            <summary class="td-chat-raw-toggle">
+              ${caret}
+              <span class="td-chat-raw-label-closed">${en ? `Investigation steps (${subSteps.length})` : `调查过程（${subSteps.length} 步）`}</span>
+              <span class="td-chat-raw-label-open">${en ? `Collapse steps (${subSteps.length})` : `收起调查过程（${subSteps.length} 步）`}</span>
+            </summary>
+            <div class="td-chat-text td-chat-raw-body">${subSteps.map((s) => `<div>• ${esc([formatAction(s.action), s.summary].filter(Boolean).join(" · "))}</div>`).join("")}</div>
+          </details>`
+        : "";
       return `<div class="td-chat-turn">
         ${reqHtml}
         ${takeHtml}
@@ -430,6 +446,7 @@
           ${avatar(engineKey, engineName)}
           <div class="td-chat-bubble td-chat-reply-${engineKey}">
             <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
+            ${subStepsHtml}
             ${replyBodyHtml}
             ${running && progressText && progressText !== reply
               ? `<div class="td-chat-text td-chat-progress">${esc(progressText)}</div>` : ""}

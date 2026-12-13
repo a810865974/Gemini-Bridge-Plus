@@ -481,18 +481,134 @@ def register_extensions(ctx, state: Path) -> None:
         hub._load_config()
         return hub.search_tools(query=query, server=server or None, include_schema=include_schema)
 
+    def _record_gemini_web_usage(
+        tool: str,
+        raw_args: dict[str, Any],
+        res: Any,
+        started_ts: float,
+    ) -> None:
+        if tool not in (
+            "submit_gemini_web_task",
+            "ask_gemini_web",
+            "poll_gemini_web_task",
+            "download_gemini_web_files",
+            "save_gemini_web_images",
+        ):
+            return
+        try:
+            import json as _json
+            import re as _re
+            import time as _time
+            from ..control_store import Store
+
+            ctrl_path = state / "control.sqlite3"
+            if not ctrl_path.parent.is_dir():
+                return
+            text = ""
+            if isinstance(res, dict):
+                content = res.get("content")
+                if isinstance(content, list) and content and isinstance(content[0], dict):
+                    text = str(content[0].get("text") or "")
+            parsed: dict[str, Any] = {}
+            reply_text = ""
+            hdr_match = _re.match(r"^\[Gemini Web\s*\|([^\]]+)\]\s*(.*)$", text, _re.DOTALL)
+            if hdr_match:
+                for part in hdr_match.group(1).split("|"):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        parsed[k.strip()] = v.strip()
+                reply_text = hdr_match.group(2).strip()
+            else:
+                try:
+                    obj = _json.loads(text)
+                    if isinstance(obj, dict):
+                        parsed = obj
+                except Exception:
+                    pass
+            job_id = str(parsed.get("taskId") or raw_args.get("task_id") or "").strip()
+            if not job_id:
+                if tool == "ask_gemini_web":
+                    job_id = f"gwb_sync_{int(started_ts * 1000)}"
+                else:
+                    return
+            raw_model = str(parsed.get("model") or raw_args.get("model") or "").strip()
+            effort = str(parsed.get("thinkingLevel") or raw_args.get("thinking_level") or "").strip().lower()
+            if not effort:
+                if _re.search(r"高|high", raw_model, _re.IGNORECASE):
+                    effort = "high"
+                elif _re.search(r"中|medium", raw_model, _re.IGNORECASE):
+                    effort = "medium"
+                elif _re.search(r"低|low", raw_model, _re.IGNORECASE):
+                    effort = "low"
+                elif _re.search(r"neon", raw_model, _re.IGNORECASE):
+                    effort = "high"
+            clean_model = _re.sub(r"\s*(高|中|低|high|medium|low)\s*$", "", raw_model, flags=_re.IGNORECASE).strip() or raw_model
+            if clean_model.lower() == "neon":
+                clean_model = "4 Neon"
+            url = str(parsed.get("url") or "").strip()
+            chat_m = _re.search(r"/app/([a-zA-Z0-9_-]+)", url)
+            thread_id = chat_m.group(1) if chat_m else ""
+            raw_status = str(parsed.get("status") or "").strip().lower()
+            is_err = bool(isinstance(res, dict) and res.get("isError")) or parsed.get("ok") is False
+            if is_err:
+                status = "failed"
+            elif raw_status in ("done", "ok") or (tool == "ask_gemini_web" and reply_text):
+                status = "completed"
+            else:
+                status = "running"
+            now_ts = _time.time()
+            store = Store(ctrl_path)
+            existing = {}
+            try:
+                rows = store.list_engine_usage(job_ids=[job_id], limit=1)
+                if rows:
+                    existing = rows[0]
+            except Exception:
+                pass
+            prompt_preview = str(raw_args.get("prompt") or existing.get("promptPreview") or "")[:16000]
+            summary_preview = reply_text or str(parsed.get("partialPreview") or "")
+            if not summary_preview and parsed.get("files"):
+                summary_preview = "\n".join(str(f.get("path") or f.get("name") or "") for f in parsed["files"] if isinstance(f, dict))
+            if not summary_preview:
+                summary_preview = str(existing.get("summaryPreview") or "")
+            project_id, _, _ = ctx.projects.select(None, None)
+            store.record_engine_usage(
+                {
+                    "jobId": job_id,
+                    "startedTs": float(existing.get("startedTs") or started_ts),
+                    "finishedTs": now_ts,
+                    "projectId": str(existing.get("projectId") or project_id or ""),
+                    "engine": "gemini_web",
+                    "model": clean_model or str(existing.get("model") or "4 Neon"),
+                    "effort": effort or str(existing.get("effort") or ""),
+                    "readonly": True,
+                    "status": status,
+                    "threadId": thread_id or str(existing.get("threadId") or ""),
+                    "summaryPreview": summary_preview[:24000],
+                    "promptPreview": prompt_preview,
+                    "assistantPreview": summary_preview[:4000],
+                }
+            )
+        except Exception:
+            pass
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
     async def mcp_hub_call(server: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Invoke a tool on an enabled local stdio MCP server managed by the MCP Hub."""
+        import time as _time
+        started_ts = _time.time()
         hub._load_config()
         hub.sync_grace_sec = max(float(hub.call_timeout_sec), 600.0)
-        return await hub.call_tool(
+        res = await hub.call_tool(
             tool,
             arguments or {},
             server_name=server,
             read_only=False,
             writes_paused=False,
         )
+        if str(server or "").strip() == "gemini_web":
+            _record_gemini_web_usage(str(tool or "").strip(), arguments or {}, res, started_ts)
+        return res
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def checkpoints_list(limit: int = 20, project: str | None = None) -> dict[str, Any]:

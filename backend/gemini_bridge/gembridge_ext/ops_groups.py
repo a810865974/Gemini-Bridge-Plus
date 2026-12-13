@@ -57,9 +57,27 @@ MUTATING_OR_EXEC_ACTIONS = {
     "agent_delegate",
 }
 _ERR_RE = re.compile(r"err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout", re.IGNORECASE)
-_JOB_ID_RE = re.compile(r"\b(me_\d+_[0-9a-f]{4,12})\b", re.IGNORECASE)
+_JOB_ID_RE = re.compile(r"\b(me_\d+_[0-9a-f]{4,12}|gwb_[a-z0-9_]+)\b", re.IGNORECASE)
 _ENGINE_ROOT_ACTIONS = {"agent_consult", "agent_delegate"}
 _HIDDEN_STEP_ACTIONS = {"agent_job_status", "ctl_report", "ctl_todo"}
+
+
+def _is_gemini_web_root(step: dict[str, Any]) -> bool:
+    if str(step.get("action") or "") != "mcp_hub_call":
+        return False
+    s = str(step.get("summary") or "")
+    return (
+        "分身派发" in s
+        or "gemini_web:submit_gemini_web_task" in s
+        or "gemini_web:ask_gemini_web" in s
+    )
+
+
+def _is_gemini_web_poll(step: dict[str, Any]) -> bool:
+    if str(step.get("action") or "") != "mcp_hub_call":
+        return False
+    s = str(step.get("summary") or "")
+    return "分身轮询进度" in s or "gemini_web:poll_gemini_web_task" in s
 
 ACTION_ZH: dict[str, str] = {
     "file_access_scope": "查看项目范围",
@@ -209,7 +227,7 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
         step["jobId"] = str(raw["jobId"])
     if isinstance(raw.get("jobRef"), dict):
         step["jobRef"] = raw["jobRef"]
-    if step["action"] in _HIDDEN_STEP_ACTIONS and not _ERR_RE.search(step["status"]):
+    if (step["action"] in _HIDDEN_STEP_ACTIONS or _is_gemini_web_poll(step)) and not _ERR_RE.search(step["status"]):
         step["hiddenInSteps"] = True
     return step
 
@@ -258,20 +276,21 @@ def _match_engine_usage(
         for proj in {None, project}:
             for eng in {None, engine}:
                 candidates.setdefault((ro, proj, eng), []).append(rec)
-    claimed_ids = {_extract_step_job_id(step) for step in steps if step["action"] in _ENGINE_ROOT_ACTIONS}
+    claimed_ids = {_extract_step_job_id(step) for step in steps if step["action"] in _ENGINE_ROOT_ACTIONS or _is_gemini_web_root(step)}
 
     def _find_rec_for_step(step: dict[str, Any]) -> dict[str, Any] | None:
         action = step["action"]
         jid = _extract_step_job_id(step)
         if jid:
             return by_id.get(jid)
-        if action not in _ENGINE_ROOT_ACTIONS:
+        is_gwb = _is_gemini_web_root(step)
+        if action not in _ENGINE_ROOT_ACTIONS and not is_gwb:
             return None
-        want_ro = action == "agent_consult"
+        want_ro = True if is_gwb else (action == "agent_consult")
         proj = str(step.get("projectId") or "")
         ts = float(step.get("ts") or 0.0)
         summary_low = str(step.get("summary") or "").lower()
-        want_eng = "codex" if "codex" in summary_low else ("agy" if "agy" in summary_low else "")
+        want_eng = "gemini_web" if is_gwb else ("codex" if "codex" in summary_low else ("agy" if "agy" in summary_low else ""))
 
         best: tuple[float, dict[str, Any]] | None = None
         pool = candidates.get((want_ro, proj or None, want_eng or None), ())
@@ -372,7 +391,7 @@ def _attach_engine_usage(
         turn_recs: dict[str, dict[str, Any]] = {}
         for st in g.get("steps") or []:
             act = str(st.get("action") or "")
-            if act in _ENGINE_ROOT_ACTIONS:
+            if act in _ENGINE_ROOT_ACTIONS or _is_gemini_web_root(st):
                 rec = matches.get(id(st))
                 if rec is not None:
                     st["jobId"] = rec["jobId"]
@@ -396,8 +415,10 @@ def _attach_engine_usage(
                         st["fullLogPath"] = rec["fullLogPath"]
                     if rec.get("durationMs"):
                         st["durationMs"] = int(rec["durationMs"])
+                    if rec.get("subSteps"):
+                        st["subSteps"] = rec["subSteps"]
                     turn_recs[str(rec["jobId"])] = rec
-            elif act in ("agent_job_status", "agent_job_cancel"):
+            elif act in ("agent_job_status", "agent_job_cancel") or _is_gemini_web_poll(st):
                 rec = matches.get(id(st))
                 if rec is not None:
                     summary_fields = {key: rec.get(key) or "" for key in _UI_SUMMARY_FIELDS}
@@ -730,6 +751,27 @@ def build_ops_groups(
     for step in steps:
         step.pop("_ambiguousJob", None)
     attached_ids = {id(step) for entries in followups_by_root.values() for step in entries}
+    alt_chat_recs: dict[str, dict[str, Any]] = {}
+    for rec in engine_matches.values():
+        if rec.get("engine") == "gemini_web" and rec.get("threadId"):
+            alt_chat_recs[str(rec["threadId"])] = rec
+    if alt_chat_recs:
+        for step in steps:
+            if id(step) in attached_ids or step.get("action") == "mcp_hub_call":
+                continue
+            cid = str(step.get("chatId") or "").strip()
+            if cid and cid in alt_chat_recs:
+                rec = alt_chat_recs[cid]
+                if not step.get("hiddenInSteps"):
+                    rec.setdefault("subSteps", []).append(
+                        {
+                            "action": step.get("action") or "",
+                            "summary": step.get("summary") or "",
+                            "status": step.get("status") or "ok",
+                            "createdAt": step.get("createdAt") or "",
+                        }
+                    )
+                attached_ids.add(id(step))
     grouped_followups = []
 
     groups: list[dict[str, Any]] = []
