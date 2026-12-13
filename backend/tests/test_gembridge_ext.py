@@ -6010,6 +6010,302 @@ class TestGemBridgeExt(unittest.TestCase):
                         ctypes.windll.kernel32.CloseHandle(h_proc)
                 self.assertFalse(alive, f"Grandchild process {child_pid} leaked after pipeline timeout")
 
+    def test_gemini_web_ops_binding_changed_files_and_async_hud_summary(self):
+        import asyncio
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import ai_reviewer, config, hub_bridge
+        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        # 1. ops_groups binds gemini_web root + poll to gwb_* usage record, folds subSteps,
+        #    and extracts changedFiles from all 6 file-mutating tool actions.
+        t0 = 1765632000.0
+        iso = lambda dt: datetime.fromtimestamp(t0 + dt, timezone.utc).isoformat()
+        usage = [
+            {
+                "jobId": "gwb_20261213_01",
+                "startedTs": t0,
+                "finishedTs": t0 + 48.0,
+                "durationMs": 48000,
+                "projectId": "demo",
+                "engine": "gemini_web",
+                "model": "4 Neon",
+                "effort": "high",
+                "readonly": True,
+                "status": "completed",
+                "threadId": "subchat_99",
+                "promptPreview": "请排查 ops_groups 绑定问题并修复",
+                "summaryPreview": "已定位并修复 _match_engine_usage 过滤条件，补充 changedFiles 采集。",
+                "uiSummary": "已修复绑定并补充改动文件展示。",
+                "uiSummaryModel": "qwen3.8-flash",
+                "uiSummaryStatus": "ready",
+                "promptUiSummary": "排查并修复 gemini_web 气泡绑定。",
+                "promptUiSummaryModel": "qwen3.8-flash",
+                "promptUiSummaryStatus": "ready",
+            }
+        ]
+        acts = [
+            {
+                "id": "1",
+                "action": "mcp_hub_call",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "startedAt": iso(1),
+                "createdAt": iso(2),
+                "summary": "分身派发 [4 Neon] @Gemini Bridge：请排查 ops_groups 绑定问题",
+                "chatId": "main_chat",
+                "turnId": "main_turn_1",
+                "turnPrompt": "修复 gemini_web 气泡",
+            },
+            # Sub-agent steps executed in threadId="subchat_99"
+            {
+                "id": "2",
+                "action": "read_lines",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": iso(8),
+                "summary": "按行读取代码 · E:\\proj\\backend\\ops_groups.py",
+                "chatId": "subchat_99",
+                "turnId": "sub_turn_1",
+            },
+            {
+                "id": "3",
+                "action": "apply_patch",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": iso(14),
+                "summary": "精准修改项目文件。 · E:\\proj\\backend\\ops_groups.py · 成功",
+                "chatId": "subchat_99",
+                "turnId": "sub_turn_1",
+            },
+            {
+                "id": "4",
+                "action": "patch_project_files",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": iso(18),
+                "summary": "批量修改 2 个文件。 · E:\\proj\\backend\\ops_groups.py, E:\\proj\\desktop_ui_v2\\ops_chat.js",
+                "chatId": "subchat_99",
+                "turnId": "sub_turn_1",
+            },
+            {
+                "id": "5",
+                "action": "write_file",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": iso(22),
+                "summary": "写入 120 个utf8字符，允许覆盖=是。 · E:\\proj\\docs\\note.md",
+                "chatId": "subchat_99",
+                "turnId": "sub_turn_1",
+            },
+            {
+                "id": "6",
+                "action": "write_project_files",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": iso(25),
+                "summary": "批量写入 2 个文件。 · E:\\proj\\a.txt, E:\\proj\\b.txt",
+                "chatId": "subchat_99",
+                "turnId": "sub_turn_1",
+            },
+            {
+                "id": "7",
+                "action": "delete_file",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": iso(28),
+                "summary": "预览将文件移入回收站。 · E:\\proj\\preview_only.txt",
+                "chatId": "subchat_99",
+                "turnId": "sub_turn_1",
+            },
+            {
+                "id": "8",
+                "action": "delete_file",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": iso(30),
+                "summary": "将文件移入回收站。 · E:\\proj\\obsolete.txt",
+                "chatId": "subchat_99",
+                "turnId": "sub_turn_1",
+            },
+            {
+                "id": "9",
+                "action": "move_file",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": iso(33),
+                "summary": "移动文件或目录。 · E:\\proj\\old_name.py, E:\\proj\\new_name.py",
+                "chatId": "subchat_99",
+                "turnId": "sub_turn_1",
+            },
+            {
+                "id": "10",
+                "action": "apply_patch",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "failed",
+                "createdAt": iso(35),
+                "summary": "精准修改项目文件。 · E:\\proj\\failed_edit.py",
+                "chatId": "subchat_99",
+                "turnId": "sub_turn_1",
+            },
+            {
+                "id": "11",
+                "action": "mcp_hub_call",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": iso(40),
+                "summary": "分身轮询进度 (gwb_20261213_01)",
+                "chatId": "main_chat",
+                "turnId": "main_turn_1",
+            },
+            {
+                "id": "12",
+                "action": "mcp_hub_call",
+                "projectId": "demo",
+                "connectionId": "c1",
+                "status": "succeeded",
+                "createdAt": iso(49),
+                "summary": "分身轮询进度 (gwb_20261213_01)",
+                "chatId": "main_chat",
+                "turnId": "main_turn_1",
+            },
+        ]
+        grouped = build_ops_groups([], acts, engine_usage=usage, limit=10)
+        self.assertEqual(grouped["count"], 1)
+        card = grouped["items"][0]
+        self.assertEqual(card["chatId"], "main_chat")
+        self.assertEqual(card["displayStepCount"], 1)
+        root_step = card["steps"][0]
+        self.assertEqual(root_step["jobId"], "gwb_20261213_01")
+        self.assertEqual(root_step["engine"], "gemini_web")
+        self.assertEqual(root_step["model"], "4 Neon")
+        self.assertEqual(root_step["effort"], "high")
+        self.assertEqual(root_step["durationMs"], 48000)
+        self.assertEqual(root_step["promptPreview"], usage[0]["promptPreview"])
+        self.assertEqual(root_step["responsePreview"], usage[0]["summaryPreview"])
+        self.assertEqual(root_step["uiSummary"], usage[0]["uiSummary"])
+        self.assertEqual(root_step["promptUiSummary"], usage[0]["promptUiSummary"])
+        self.assertEqual(len(root_step["subSteps"]), 9)
+        expected_changed = [
+            "E:\\proj\\backend\\ops_groups.py",
+            "E:\\proj\\desktop_ui_v2\\ops_chat.js",
+            "E:\\proj\\docs\\note.md",
+            "E:\\proj\\a.txt",
+            "E:\\proj\\b.txt",
+            "E:\\proj\\obsolete.txt",
+            "E:\\proj\\old_name.py",
+            "E:\\proj\\new_name.py",
+        ]
+        self.assertEqual(root_step["changedFiles"], expected_changed)
+        # Consecutive polls for same gwb_* id fold into one poll step carrying jobRef
+        poll_steps = [s for s in card["steps"] if s.get("jobRef")]
+        self.assertEqual(len(poll_steps), 1)
+        self.assertEqual(poll_steps[0]["pollCount"], 2)
+        self.assertEqual(poll_steps[0]["jobRef"]["changedFiles"], expected_changed)
+        self.assertEqual(len(poll_steps[0]["jobRef"]["subSteps"]), 9)
+        # Caller's engine_usage input dict must not be mutated
+        self.assertNotIn("changedFiles", usage[0])
+
+        # 2. _record_gemini_web_usage_entry schedules async small-model summarization for prompt & terminal reply
+        async def run_summary_flow(state: Path) -> None:
+            mgr = manager.MultiEngineManager(state)
+            store = Store(state / "control.sqlite3")
+            config.save_token_policy(state, {"hudChatSummary": True, "hudCardTitle": False})
+            with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
+                self.assertTrue(ai_reviewer.test_review_connection(
+                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small-flash"},
+                )["verified"])
+
+            long_prompt = "请仔细检查整个项目中的 gemini_web 气泡绑定、摘要与改动文件展示。" * 30
+            long_reply = "已完成全部三项修复，并通过了前端与后端回归测试验证。" * 30
+            calls = []
+
+            def fake_llm(_cfg, system, text, *, max_tokens):
+                calls.append((system, text))
+                if "提问正文" in system:
+                    return json.dumps({"summary": "提问摘要：修复 gemini_web 气泡三项能力。"}, ensure_ascii=False)
+                return json.dumps({"summary": "回复摘要：三项修复均已落地并通过测试。"}, ensure_ascii=False)
+
+            with patch.object(ai_reviewer, "_call_llm", side_effect=fake_llm):
+                hub_bridge._record_gemini_web_usage_entry(
+                    state=state,
+                    project_id="demo",
+                    me_mgr=mgr,
+                    tool="submit_gemini_web_task",
+                    raw_args={"prompt": long_prompt, "model": "4 Neon 高"},
+                    res={"content": [{"type": "text", "text": json.dumps({
+                        "taskId": "gwb_async_42",
+                        "status": "running",
+                        "url": "https://gemini.google.com/app/thread_xyz",
+                    })}]},
+                    started_ts=1765633000.0,
+                )
+                if mgr._hud_summary_workers:
+                    await asyncio.gather(*list(mgr._hud_summary_workers))
+                row_running, = store.list_engine_usage(job_ids={"gwb_async_42"})
+                self.assertEqual(row_running["status"], "running")
+                self.assertEqual(row_running["model"], "4 Neon")
+                self.assertEqual(row_running["effort"], "high")
+                self.assertEqual(row_running["threadId"], "thread_xyz")
+                self.assertEqual(row_running["promptUiSummaryStatus"], "ready")
+                self.assertEqual(row_running["promptUiSummary"], "提问摘要：修复 gemini_web 气泡三项能力。")
+                self.assertEqual(row_running["uiSummaryStatus"], "")
+
+                hub_bridge._record_gemini_web_usage_entry(
+                    state=state,
+                    project_id="demo",
+                    me_mgr=mgr,
+                    tool="poll_gemini_web_task",
+                    raw_args={"task_id": "gwb_async_42"},
+                    res={"content": [{"type": "text", "text": (
+                        "[Gemini Web | taskId=gwb_async_42 | status=done | model=4 Neon 高 | "
+                        f"url=https://gemini.google.com/app/thread_xyz]\n{long_reply}"
+                    )}]},
+                    started_ts=1765633040.0,
+                )
+                if mgr._hud_summary_workers:
+                    await asyncio.gather(*list(mgr._hud_summary_workers))
+                row_done, = store.list_engine_usage(job_ids={"gwb_async_42"})
+                self.assertEqual(row_done["status"], "completed")
+                self.assertEqual(row_done["promptUiSummaryStatus"], "ready")
+                self.assertEqual(row_done["uiSummaryStatus"], "ready")
+                self.assertEqual(row_done["uiSummary"], "回复摘要：三项修复均已落地并通过测试。")
+                self.assertEqual(row_done["uiSummaryModel"], "small-flash")
+                self.assertEqual(len(calls), 2)
+
+                # Subsequent file download must not downgrade status or re-trigger summarization
+                hub_bridge._record_gemini_web_usage_entry(
+                    state=state,
+                    project_id="demo",
+                    me_mgr=mgr,
+                    tool="download_gemini_web_files",
+                    raw_args={"task_id": "gwb_async_42"},
+                    res={"content": [{"type": "text", "text": json.dumps({"ok": True, "files": []})}]},
+                    started_ts=1765633050.0,
+                )
+                if mgr._hud_summary_workers:
+                    await asyncio.gather(*list(mgr._hud_summary_workers))
+                row_after, = store.list_engine_usage(job_ids={"gwb_async_42"})
+                self.assertEqual(row_after["status"], "completed")
+                self.assertEqual(len(calls), 2)
+            await mgr.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(run_summary_flow(Path(tmp)))
+
 
 if __name__ == "__main__":
     unittest.main()

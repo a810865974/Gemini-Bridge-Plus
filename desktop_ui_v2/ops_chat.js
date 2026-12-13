@@ -31,6 +31,7 @@
 
   function stripEngineBadgePrefix(text) {
     return String(text || "").replace(/\r\n/g, "\n").trim()
+      .replace(/^\[Gemini Web\s*\|[^\]\n]*\][ \t]*(?:\n|$)/i, "").trim()
       .replace(/^\[(?:Codex|AGY)\b[^\]\n]*\][ \t]+status=[^\n]*(?:\n|$)/i, "").trim()
       .replace(/^\[(?:Codex|AGY)\b[^\]\n]*\][ \t]*/i, "").trim()
       .replace(/^(?:Codex|AGY)\s*[:：]\s*/i, "").trim();
@@ -360,7 +361,11 @@
       const hasPromptUiSummary = Boolean(prompt && promptUiSummary) && (promptUiSummaryStatus === "ready" || Boolean(promptUiSummary));
       const rawKey = jobId(first) || first.callId || first.id || `${first.createdAt || ""}:${engineKey}:${String(prompt || "").slice(0, 40)}`;
       const promptRawKey = `prompt:${rawKey}`;
-      const rawExpansion = (hasUiSummary || hasPromptUiSummary) ? readReplyRawExpansion() : null;
+      const subStepsRawKey = `substeps:${rawKey}`;
+      const subSteps = Array.isArray(first.subSteps) && first.subSteps.length
+        ? first.subSteps
+        : (Array.isArray(ref.subSteps) ? ref.subSteps : []);
+      const rawExpansion = (hasUiSummary || hasPromptUiSummary || subSteps.length) ? readReplyRawExpansion() : null;
       const formatSummaryModel = (modelName) => modelName
         ? (window.formatModelLabel ? window.formatModelLabel({ model: modelName, lang: lang === "zh" ? "zh-CN" : lang }) : modelName)
         : "";
@@ -426,11 +431,9 @@
           </div>
           ${avatar("gemini", "Gemini")}
         </div>` : "";
-      const subSteps = Array.isArray(first.subSteps) && first.subSteps.length
-        ? first.subSteps
-        : (Array.isArray(ref.subSteps) ? ref.subSteps : []);
+      const subStepsOpen = Boolean(rawExpansion && rawExpansion.get(subStepsRawKey) === true);
       const subStepsHtml = subSteps.length
-        ? `<details class="td-chat-raw-fold td-chat-substeps">
+        ? `<details class="td-chat-raw-fold td-chat-substeps" data-reply-raw-key="${esc(subStepsRawKey)}"${subStepsOpen ? " open" : ""}>
             <summary class="td-chat-raw-toggle">
               ${caret}
               <span class="td-chat-raw-label-closed">${en ? `Investigation steps (${subSteps.length})` : `调查过程（${subSteps.length} 步）`}</span>
@@ -438,6 +441,41 @@
             </summary>
             <div class="td-chat-text td-chat-raw-body">${subSteps.map((s) => `<div>• ${esc([formatAction(s.action), s.summary].filter(Boolean).join(" · "))}</div>`).join("")}</div>
           </details>`
+        : "";
+      const changedFiles = (() => {
+        const raw = [
+          ...(Array.isArray(first.changedFiles) ? first.changedFiles : []),
+          ...(Array.isArray(ref.changedFiles) ? ref.changedFiles : []),
+        ];
+        const seen = new Set();
+        const out = [];
+        for (const item of raw) {
+          const p = String(item || "").trim();
+          if (!p) continue;
+          const key = normalizedPath(p);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(p);
+        }
+        return out;
+      })();
+      const changedFilesHtml = changedFiles.length
+        ? (() => {
+          const rows = changedFiles.every(absolutePath)
+            ? fileRows(changedFiles, first.projectRoot)
+            : changedFiles.map((full) => {
+              const norm = normalizedPath(full);
+              const lastSlash = norm.lastIndexOf("/");
+              return { full, directory: norm.slice(0, lastSlash + 1), name: norm.slice(lastSlash + 1) };
+            });
+          const title = en ? `Changed files (${rows.length})` : `改动文件（${rows.length}）`;
+          return `<div class="td-chat-changed-files">
+            <div class="td-chat-changed-files-head td-chat-meta">${esc(title)}</div>
+            <ul class="td-summary-rows td-chat-changed-files-list">${rows.map((row) =>
+              `<li title="${esc(row.full)}">${row.directory ? `<span class="td-summary-path-prefix">${esc(row.directory)}</span>` : ""}<strong>${esc(row.name)}</strong></li>`
+            ).join("")}</ul>
+          </div>`;
+        })()
         : "";
       return `<div class="td-chat-turn">
         ${reqHtml}
@@ -448,6 +486,7 @@
             <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
             ${subStepsHtml}
             ${replyBodyHtml}
+            ${changedFilesHtml}
             ${running && progressText && progressText !== reply
               ? `<div class="td-chat-text td-chat-progress">${esc(progressText)}</div>` : ""}
             ${notes.map((note) => `<div class="td-chat-text td-chat-meta">${esc(note)}</div>`).join("")}

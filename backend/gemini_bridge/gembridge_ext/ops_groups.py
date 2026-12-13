@@ -63,8 +63,10 @@ _HIDDEN_STEP_ACTIONS = {"agent_job_status", "ctl_report", "ctl_todo"}
 
 
 def _is_gemini_web_root(step: dict[str, Any]) -> bool:
-    if str(step.get("action") or "") != "mcp_hub_call":
+    if str(step.get("action") or "") != "mcp_hub_call" or _is_gemini_web_poll(step):
         return False
+    if str(step.get("engine") or "").lower() == "gemini_web":
+        return True
     s = str(step.get("summary") or "")
     return (
         "分身派发" in s
@@ -78,6 +80,14 @@ def _is_gemini_web_poll(step: dict[str, Any]) -> bool:
         return False
     s = str(step.get("summary") or "")
     return "分身轮询进度" in s or "gemini_web:poll_gemini_web_task" in s
+
+
+def _is_engine_root(step: dict[str, Any]) -> bool:
+    return str(step.get("action") or "") in _ENGINE_ROOT_ACTIONS or _is_gemini_web_root(step)
+
+
+def _is_engine_followup(step: dict[str, Any]) -> bool:
+    return str(step.get("action") or "") in ("agent_job_status", "agent_job_cancel") or _is_gemini_web_poll(step)
 
 ACTION_ZH: dict[str, str] = {
     "file_access_scope": "查看项目范围",
@@ -256,7 +266,7 @@ def _match_engine_usage(
                 continue
             previous = merged.get(key)
             if key not in merged or (value and not previous and previous is not False):
-                merged[key] = value
+                merged[key] = list(value) if isinstance(value, list) else value
         status = str(rec.get("status") or "")
         if status:
             rank = (status.lower() not in {"running", "queued", "pending"}, finished_ts)
@@ -276,7 +286,7 @@ def _match_engine_usage(
         for proj in {None, project}:
             for eng in {None, engine}:
                 candidates.setdefault((ro, proj, eng), []).append(rec)
-    claimed_ids = {_extract_step_job_id(step) for step in steps if step["action"] in _ENGINE_ROOT_ACTIONS or _is_gemini_web_root(step)}
+    claimed_ids = {_extract_step_job_id(step) for step in steps if _is_engine_root(step)} - {""}
 
     def _find_rec_for_step(step: dict[str, Any]) -> dict[str, Any] | None:
         action = step["action"]
@@ -322,7 +332,7 @@ def _match_engine_usage(
     return {
         id(step): rec
         for step in steps
-        if step["action"] in _ENGINE_ROOT_ACTIONS or step["action"] in ("agent_job_status", "agent_job_cancel")
+        if _is_engine_root(step) or _is_engine_followup(step)
         if (rec := _find_rec_for_step(step)) is not None
     }
 
@@ -331,7 +341,65 @@ _FILE_EDIT_ACTIONS = frozenset({
     "apply_patch", "patch_project_files", "write_file",
     "write_project_files", "project_pipeline", "agent_delegate",
 })
+_GEMINI_WEB_FILE_MUTATING_ACTIONS = frozenset({
+    "apply_patch",
+    "patch_project_files",
+    "write_file",
+    "write_project_files",
+    "delete_file",
+    "move_file",
+})
+_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|/|\\\\[^\\]+\\[^\\]+)")
+_REL_PATH_RE = re.compile(
+    r"^[A-Za-z0-9_.\-\\/\u4e00-\u9fff]+(?:[\\/][A-Za-z0-9_.\-\u4e00-\u9fff]+|\.[A-Za-z0-9_]{1,12})$"
+)
+_INVALID_PATH_CHARS_RE = re.compile(r"[\r\n\"'<>|…]")
 _STEP_TARGET_RE = re.compile(r"([A-Za-z0-9_.\-]+(?:\.[A-Za-z0-9_]+)+)")
+
+
+def _looks_like_file_path(text: str) -> bool:
+    s = text.strip()
+    if not s or _INVALID_PATH_CHARS_RE.search(s):
+        return False
+    if _ABS_PATH_RE.match(s):
+        return True
+    return bool(_REL_PATH_RE.match(s))
+
+
+def _extract_step_changed_files(step: dict[str, Any]) -> list[str]:
+    action = str(step.get("action") or "").strip()
+    if action not in _GEMINI_WEB_FILE_MUTATING_ACTIONS:
+        return []
+    if step.get("running") or _ERR_RE.search(str(step.get("status") or "")):
+        return []
+    summary = str(step.get("summary") or "").strip()
+    if action == "delete_file" and ("预览" in summary or "preview" in summary.lower()):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_path: str) -> None:
+        p = str(raw_path or "").strip()
+        if not p:
+            return
+        key = p.replace("\\", "/")
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+
+    if isinstance(step.get("changedFiles"), list):
+        for item in step["changedFiles"]:
+            _add(str(item or ""))
+    if not summary:
+        return out
+    parts = [p.strip() for p in summary.split(" · ") if p.strip()]
+    segments = parts[1:] if len(parts) >= 2 else parts
+    for seg in segments:
+        candidates = [c.strip() for c in re.split(r",\s+", seg) if c.strip()]
+        if candidates and all(_looks_like_file_path(c) for c in candidates):
+            for c in candidates:
+                _add(c)
+    return out
 
 
 def _step_file_targets(step: dict[str, Any]) -> set[str]:
@@ -368,7 +436,7 @@ def _resolve_card_error_state(group: dict[str, Any]) -> None:
         if st.get("running"):
             continue
         act = str(st.get("action") or "")
-        eff = str(st.get("jobStatus") or st.get("status") or "") if act in _ENGINE_ROOT_ACTIONS else str(st.get("status") or "")
+        eff = str(st.get("jobStatus") or st.get("status") or "") if _is_engine_root(st) else str(st.get("status") or "")
         if _ERR_RE.search(eff):
             had_error = True
             unresolved.append(st)
@@ -417,8 +485,10 @@ def _attach_engine_usage(
                         st["durationMs"] = int(rec["durationMs"])
                     if rec.get("subSteps"):
                         st["subSteps"] = rec["subSteps"]
+                    if rec.get("changedFiles"):
+                        st["changedFiles"] = list(rec["changedFiles"])
                     turn_recs[str(rec["jobId"])] = rec
-            elif act in ("agent_job_status", "agent_job_cancel") or _is_gemini_web_poll(st):
+            elif _is_engine_followup(st):
                 rec = matches.get(id(st))
                 if rec is not None:
                     summary_fields = {key: rec.get(key) or "" for key in _UI_SUMMARY_FIELDS}
@@ -436,6 +506,10 @@ def _attach_engine_usage(
                         "durationMs": int(rec.get("durationMs") or 0),
                         **summary_fields,
                     }
+                    if rec.get("subSteps"):
+                        job_ref["subSteps"] = rec["subSteps"]
+                    if rec.get("changedFiles"):
+                        job_ref["changedFiles"] = list(rec["changedFiles"])
                     if include_heavy_previews:
                         job_ref["promptPreview"] = rec.get("promptPreview") or ""
                         job_ref["summaryPreview"] = rec.get("summaryPreview") or ""
@@ -549,16 +623,17 @@ def _index_engine_followups(
 ) -> dict[int, list[dict[str, Any]]]:
     roots: dict[str, list[dict[str, Any]]] = {}
     for step in steps:
-        if step["action"] in _ENGINE_ROOT_ACTIONS:
+        if _is_engine_root(step):
             job_id = _extract_step_job_id(step) or str(matches.get(id(step), {}).get("jobId") or "")
             if job_id:
                 roots.setdefault(job_id, []).append(step)
 
     followups: dict[int, list[dict[str, Any]]] = {}
     for step in steps:
-        if step["action"] not in ("agent_job_status", "agent_job_cancel"):
+        if not _is_engine_followup(step):
             continue
-        for root in roots.get(_extract_step_job_id(step), ()):
+        poll_jid = _extract_step_job_id(step) or str(matches.get(id(step), {}).get("jobId") or "")
+        for root in roots.get(poll_jid, ()):
             if all(not step[key] or not root[key] or step[key] == root[key]
                    for key in ("projectId", "connectionId", "chatId")):
                 followups.setdefault(id(root), []).append(step)
@@ -596,7 +671,7 @@ def _restore_root_context(steps, followups, source):
         for poll in related:
             if poll["ts"] > end + CHAT_PROPAGATE_BURST_SECONDS:
                 break
-            if (poll["ts"] < root["ts"] or poll["action"] != "agent_job_status"
+            if (poll["ts"] < root["ts"] or (poll["action"] != "agent_job_status" and not _is_gemini_web_poll(poll))
                     or not poll["chatId"] or _ERR_RE.search(poll["status"])
                     or permission_choice(poll["turnPrompt"])):
                 continue
@@ -628,10 +703,13 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
         folded: list[dict[str, Any]] = []
         changed = False
         for st in raw_steps:
+            st_is_poll = st.get("action") == "agent_job_status" or _is_gemini_web_poll(st)
+            prev_is_poll = bool(folded) and (folded[-1].get("action") == "agent_job_status" or _is_gemini_web_poll(folded[-1]))
             if (
                 folded
-                and st.get("action") == "agent_job_status"
-                and folded[-1].get("action") == "agent_job_status"
+                and st_is_poll
+                and prev_is_poll
+                and st.get("action") == folded[-1].get("action")
                 and not st.get("running")
                 and not folded[-1].get("running")
             ):
@@ -655,7 +733,7 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
                         merged["pollSpanSec"] = int(round(last_ts - first_ts))
                     if prev_ref := prev.get("jobRef"):
                         job_ref = dict(merged.get("jobRef") or prev_ref)
-                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter", *_UI_SUMMARY_FIELDS):
+                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter", "subSteps", "changedFiles", *_UI_SUMMARY_FIELDS):
                             if not job_ref.get(key) and prev_ref.get(key):
                                 job_ref[key] = prev_ref[key]
                         merged["jobRef"] = job_ref
@@ -678,17 +756,17 @@ _MERGE_DISPLAY_ACTIONS = {
 
 
 def _display_step_count(steps: list[dict[str, Any]]) -> int:
-    root_jobs = {_extract_step_job_id(step) for step in steps if step["action"] in _ENGINE_ROOT_ACTIONS} - {""}
+    root_jobs = {_extract_step_job_id(step) for step in steps if _is_engine_root(step)} - {""}
     count = 0
     previous = None
     for step in steps:
         action = step["action"]
-        if action in {"agent_job_status", "agent_job_cancel"} and _extract_step_job_id(step) in root_jobs:
+        if _is_engine_followup(step) and _extract_step_job_id(step) in root_jobs:
             continue
-        if action == "agent_job_status":
+        if action == "agent_job_status" or _is_gemini_web_poll(step):
             if not _ERR_RE.search(step["status"]):
                 continue
-        elif action not in _ENGINE_ROOT_ACTIONS and step.get("hiddenInSteps"):
+        elif not _is_engine_root(step) and step.get("hiddenInSteps"):
             continue
         merge_key = None
         if action in _MERGE_DISPLAY_ACTIONS and not step["running"] and step["status"].lower() in {
@@ -721,7 +799,7 @@ def build_ops_groups(
             if act in HIDDEN_OPS_ACTIONS:
                 continue
             step = _history_step(a)
-            if act in _ENGINE_ROOT_ACTIONS:
+            if _is_engine_root(step):
                 source[id(step)] = a
             if step["callId"]:
                 if step["callId"] in completed_call_ids:
@@ -734,7 +812,7 @@ def build_ops_groups(
             if act in HIDDEN_OPS_ACTIONS:
                 continue
             step = _normalize_step(c, running=True)
-            if act in _ENGINE_ROOT_ACTIONS:
+            if _is_engine_root(step):
                 source[id(step)] = c
             if step["callId"] not in completed_call_ids:
                 steps.append(step)
@@ -751,17 +829,42 @@ def build_ops_groups(
     for step in steps:
         step.pop("_ambiguousJob", None)
     attached_ids = {id(step) for entries in followups_by_root.values() for step in entries}
-    alt_chat_recs: dict[str, dict[str, Any]] = {}
+    alt_chat_recs: dict[str, list[dict[str, Any]]] = {}
+    seen_alt_jobs: set[tuple[str, str]] = set()
     for rec in engine_matches.values():
         if rec.get("engine") == "gemini_web" and rec.get("threadId"):
-            alt_chat_recs[str(rec["threadId"])] = rec
+            tid = str(rec["threadId"])
+            jid = str(rec.get("jobId") or "")
+            if (tid, jid) not in seen_alt_jobs:
+                seen_alt_jobs.add((tid, jid))
+                alt_chat_recs.setdefault(tid, []).append(rec)
+    for recs in alt_chat_recs.values():
+        recs.sort(key=lambda r: float(r.get("startedTs") or r.get("createdTs") or 0.0))
+
+    def _pick_alt_rec(recs: list[dict[str, Any]], step_ts: float) -> dict[str, Any]:
+        if len(recs) == 1:
+            return recs[0]
+        best_win: tuple[float, dict[str, Any]] | None = None
+        for r in recs:
+            s_ts = float(r.get("startedTs") or r.get("createdTs") or 0.0)
+            f_ts = float(r.get("finishedTs") or 0.0)
+            in_win = (s_ts <= 0.0 or step_ts >= s_ts - 5.0) and (f_ts <= 0.0 or step_ts <= f_ts + 15.0)
+            if in_win:
+                dist = abs(step_ts - s_ts) if s_ts > 0.0 else 0.0
+                if best_win is None or dist < best_win[0]:
+                    best_win = (dist, r)
+        if best_win is not None:
+            return best_win[1]
+        prior = [r for r in recs if float(r.get("startedTs") or r.get("createdTs") or 0.0) <= step_ts]
+        return prior[-1] if prior else recs[0]
+
     if alt_chat_recs:
         for step in steps:
             if id(step) in attached_ids or step.get("action") == "mcp_hub_call":
                 continue
             cid = str(step.get("chatId") or "").strip()
             if cid and cid in alt_chat_recs:
-                rec = alt_chat_recs[cid]
+                rec = _pick_alt_rec(alt_chat_recs[cid], float(step.get("ts") or 0.0))
                 if not step.get("hiddenInSteps"):
                     rec.setdefault("subSteps", []).append(
                         {
@@ -771,6 +874,11 @@ def build_ops_groups(
                             "createdAt": step.get("createdAt") or "",
                         }
                     )
+                for fp in _extract_step_changed_files(step):
+                    changed = rec.setdefault("changedFiles", [])
+                    norm_fp = fp.replace("\\", "/")
+                    if not any(str(existing).replace("\\", "/") == norm_fp for existing in changed):
+                        changed.append(fp)
                 attached_ids.add(id(step))
     grouped_followups = []
 
@@ -859,7 +967,7 @@ def build_ops_groups(
                     partial = bool(cur_cid) != bool(item_cid) or bool(cur_tid) != bool(item_tid)
                     outside_burst = gap > CHAT_PROPAGATE_BURST_SECONDS
                     unknown_root = (not cur_tid and cur["_hasRoot"]) or (
-                        not item_tid and item["action"] in _ENGINE_ROOT_ACTIONS)
+                        not item_tid and _is_engine_root(item))
                     if partial and (outside_burst or unknown_root):
                         can_join = False
                     elif cur["isActive"]:
@@ -876,7 +984,7 @@ def build_ops_groups(
 
         if can_join and cur is not None:
             cur["steps"].append(item)
-            cur["_hasRoot"] |= item["action"] in _ENGINE_ROOT_ACTIONS
+            cur["_hasRoot"] |= _is_engine_root(item)
             cur["_newestTs"] = max(cur["_newestTs"], item["ts"])
             if item["projectId"] and not cur["projectId"]:
                 cur["projectId"] = item["projectId"]
@@ -904,7 +1012,7 @@ def build_ops_groups(
                 "steps": [item],
                 "checkpoints": [],
                 "_oldestTs": item["ts"],
-                "_hasRoot": item["action"] in _ENGINE_ROOT_ACTIONS,
+                "_hasRoot": _is_engine_root(item),
                 "_newestTs": item["ts"],
                 "_hasSubstantive": item["action"] in MUTATING_OR_EXEC_ACTIONS,
                 "_softSealed": _is_soft_seal_step(item),

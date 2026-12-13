@@ -676,3 +676,141 @@ test("Gemini request bubble folds original prompt when promptUiSummary is presen
   assert.doesNotMatch(plainHtml, /td-chat-raw-fold/);
   assert.match(plainHtml, /class="td-chat-text">Original long prompt &lt;details><\/div>/);
 });
+
+test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps, and changedFiles", () => {
+  const window = {};
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+  const { entriesHtml } = window.opsChat.render([
+    {
+      action: "mcp_hub_call",
+      jobId: "gwb_20261213_01",
+      engine: "gemini_web",
+      model: "4 Neon",
+      effort: "high",
+      jobStatus: "completed",
+      status: "succeeded",
+      createdAt: "2026-12-13T14:00:00Z",
+      durationMs: 48000,
+      summary: "分身派发 [4 Neon] @Gemini Bridge：修复气泡",
+      promptPreview: "完整的分身提问正文 <prompt>",
+      responsePreview: "[Gemini Web | taskId=gwb_20261213_01 | status=done]\n详细的分身回复正文 <reply>",
+      promptUiSummary: "提问 AI 摘要：修复气泡展示。",
+      promptUiSummaryModel: "qwen3.8-flash",
+      promptUiSummaryStatus: "ready",
+      uiSummary: "回复 AI 摘要：已完成全部修改。",
+      uiSummaryModel: "qwen3.8-flash",
+      uiSummaryStatus: "ready",
+      subSteps: [
+        { action: "read_lines", summary: "按行读取代码 · E:\\proj\\ops_groups.py", status: "succeeded" },
+        { action: "apply_patch", summary: "精准修改项目文件。 · E:\\proj\\ops_groups.py", status: "succeeded" },
+      ],
+      changedFiles: [
+        "E:\\proj\\backend\\ops_groups.py",
+        "E:\\proj\\desktop_ui_v2\\ops_chat.js",
+      ],
+    },
+    {
+      action: "mcp_hub_call",
+      jobId: "gwb_20261213_01",
+      ts: 1797170450,
+      status: "succeeded",
+      summary: "分身轮询进度 (gwb_20261213_01)",
+      jobRef: {
+        jobId: "gwb_20261213_01",
+        engine: "gemini_web",
+        model: "4 Neon",
+        effort: "high",
+        status: "completed",
+        durationMs: 48000,
+      },
+    },
+  ], {
+    lang: "zh-CN",
+    esc: escapeHtml,
+    formatTime: (v) => v.slice(11, 19),
+    formatAction: (a) => window.gbLabels.formatActionLabel(a, "zh-CN"),
+    formatStatus: (s) => window.gbLabels.formatStepStatus(s, "zh-CN"),
+    renderStep: () => "",
+  });
+
+  assert.match(entriesHtml, /td-chat-reply-gemini/);
+  assert.match(entriesHtml, /<strong>4 Neon 高<\/strong><span class="pill ok">已完成<\/span>/);
+  assert.match(entriesHtml, /<span class="pill">48秒<\/span>/);
+  assert.match(entriesHtml, /提问 AI 摘要：修复气泡展示。/);
+  assert.match(entriesHtml, /完整的分身提问正文 &lt;prompt>/);
+  assert.match(entriesHtml, /回复 AI 摘要：已完成全部修改。/);
+  assert.match(entriesHtml, /详细的分身回复正文 &lt;reply>/);
+  assert.doesNotMatch(entriesHtml, /\[Gemini Web \|/);
+  assert.match(entriesHtml, /data-reply-raw-key="substeps:gwb_20261213_01"/);
+  assert.match(entriesHtml, /调查过程（2 步）/);
+  assert.match(entriesHtml, /按行读取代码 · E:\\proj\\ops_groups\.py/);
+  assert.match(entriesHtml, /class="td-chat-changed-files"/);
+  assert.match(entriesHtml, /改动文件（2）/);
+  assert.match(entriesHtml, /title="E:\\proj\\backend\\ops_groups\.py"><span class="td-summary-path-prefix">backend\/<\/span><strong>ops_groups\.py<\/strong>/);
+  assert.match(entriesHtml, /title="E:\\proj\\desktop_ui_v2\\ops_chat\.js"><span class="td-summary-path-prefix">desktop_ui_v2\/<\/span><strong>ops_chat\.js<\/strong>/);
+});
+
+test("Codex/AGY bubbles also render relative changedFiles and HUD highlights gemini_web cards", () => {
+  const hudSource = readFileSync(new URL("../desktop_ui_v2/hud_cards.js", import.meta.url), "utf8");
+  const window = { GeminiBridgeHud: {} };
+  const list = { innerHTML: "" };
+  const document = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: (id) => (id === "hud-ops-list" ? list : null),
+  };
+  runInNewContext([labelsSource, modelSource, source, hudSource].join("\n"), { window, document });
+
+  const codexHtml = window.opsChat.render([
+    {
+      action: "agent_delegate",
+      jobId: "me_1_abcd",
+      engine: "codex",
+      model: "gpt-6.2-sol",
+      effort: "high",
+      jobStatus: "completed",
+      responsePreview: "Updated backend logic.",
+      changedFiles: ["backend/ops_groups.py"],
+    },
+  ], {
+    lang: "en",
+    esc: escapeHtml,
+    formatTime: () => "",
+    formatAction: (a) => a,
+    formatStatus: (s) => s,
+    renderStep: () => "",
+  }).entriesHtml;
+  assert.match(codexHtml, /Changed files \(1\)/);
+  assert.match(codexHtml, /title="backend\/ops_groups\.py"><span class="td-summary-path-prefix">backend\/<\/span><strong>ops_groups\.py<\/strong>/);
+
+  window.GeminiBridgeHud.createCards({
+    state: {
+      lang: "zh-CN",
+      opsChatExpansion: new Map(),
+      opsCardExpansion: new Map(),
+      opsGroups: [
+        {
+          id: "g_gwb",
+          title: "分身任务",
+          hasError: false,
+          usageSummary: { byEngine: { gemini_web: { runs: 1, models: ["4 Neon"], efforts: ["high"] } } },
+          steps: [
+            {
+              action: "mcp_hub_call",
+              engine: "gemini_web",
+              model: "4 Neon",
+              effort: "high",
+              status: "succeeded",
+              summary: "分身派发 [4 Neon]：排查问题",
+            },
+          ],
+        },
+      ],
+    },
+    esc: escapeHtml,
+    t: (key) => ({ "hud.statusDone": "已完成", "hud.opsCountBadge": "1 次操作" }[key] || key),
+  }).renderOpsGroups();
+  assert.match(list.innerHTML, /class="pill model-done">已完成<\/span>/);
+  assert.match(list.innerHTML, /4 Neon 高/);
+  assert.match(list.innerHTML, /Gemini \(4 Neon 高\)/);
+});

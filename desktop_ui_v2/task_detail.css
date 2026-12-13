@@ -1295,6 +1295,32 @@ mark.diff-hl-add {
   border-color: color-mix(in srgb, #7c3aed 65%, var(--border));
 }
 
+.td-chat-reply-gemini {
+  border-left: 3px solid color-mix(in srgb, #6366f1 65%, var(--border));
+}
+
+.td-chat-reply-gemini::before {
+  left: -7px;
+  border-color: color-mix(in srgb, #6366f1 65%, var(--border));
+}
+
+.td-chat-changed-files {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.td-chat-changed-files-head {
+  margin-bottom: 4px;
+  font-weight: 500;
+}
+
+.td-chat-changed-files-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+}
+
 .td-verify-local-tag {
   font-size: 11px;
   color: var(--muted);

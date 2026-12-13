@@ -13,7 +13,7 @@
     }
     name = name.replace(/[-·\s]+/g, " ").trim();
     const provider = window.gbLabels?.ENGINE_META?.[engine]?.shortName
-      || (engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine);
+      || (engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine === "gemini_web" ? "Gemini" : engine);
     return [name || provider, lang === "zh-CN" ? effortLabels[level] || level : level].filter(Boolean).join(" ");
   }
 

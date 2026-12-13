@@ -128,7 +128,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       for (const ek of engKeys) {
         const eb = byEng[ek];
         if (!eb) continue;
-        const engine = ENGINE_META[ek]?.shortName || ek.toUpperCase();
+        const engine = ENGINE_META[ek]?.shortName || (ek === "gemini_web" ? "Gemini" : ek.toUpperCase());
         const models = eb.models?.map((model) => window.formatModelLabel({ model, lang: state.lang }));
         const efforts = eb.efforts?.map((effort) => window.formatModelLabel({ effort, lang: state.lang }));
         const config = [models?.join("/"), efforts?.join("/")].filter(Boolean).join(" ");
@@ -150,7 +150,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const base = String(st.summary || st.action || "").replace(/^\[(?:Codex|AGY)\s*·[^\]]*\]\s*/i, "").trim();
       if (base) lines.push(base);
       if (st.model || st.effort) {
-        const engine = ENGINE_META[st.engine]?.shortName || st.engine;
+        const engine = ENGINE_META[st.engine]?.shortName || (st.engine === "gemini_web" ? "Gemini" : st.engine);
         lines.push(window.formatModelLabel({ ...st, engine, lang: state.lang }));
       }
       if (st.tokenUsage && st.tokenUsage.totalTokens) {
@@ -162,7 +162,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       }
       if (st.action === "agent_job_status" && st.jobRef) {
         const ref = st.jobRef;
-        const engLabel = ENGINE_META[ref.engine]?.shortName || (ref.engine || "");
+        const engLabel = ENGINE_META[ref.engine]?.shortName || (ref.engine === "gemini_web" ? "Gemini" : (ref.engine || ""));
         const head = [window.formatModelLabel({ ...ref, engine: engLabel, lang: state.lang }), ref.status].filter(Boolean).join(" · ");
         if (head) lines.push(`关联任务：${head}`);
         if (ref.tokenUsage && ref.tokenUsage.totalTokens) {
@@ -182,9 +182,12 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const defaultOpen = active || Boolean(isLatestTurn);
       const expanded = state.opsCardExpansion.get(g.id) ?? defaultOpen;
       const entries = window.opsChat.displayEntries(g.steps || []);
-      const hasEngine = ["codex", "agy"].some((engine) => g.usageSummary?.byEngine?.[engine])
-        || (g.steps || []).some((step) => ["agent_consult", "agent_delegate"].includes(step.action)
-          && ["codex", "agy"].includes(step.engine || step.jobRef?.engine));
+      const hasEngine = ["codex", "agy", "gemini_web"].some((engine) => g.usageSummary?.byEngine?.[engine])
+        || (g.steps || []).some((step) => (["agent_consult", "agent_delegate"].includes(step.action)
+          && ["codex", "agy"].includes(step.engine || step.jobRef?.engine))
+          || step.engine === "gemini_web"
+          || step.jobRef?.engine === "gemini_web"
+          || (step.action === "mcp_hub_call" && /分身派发|gemini_web:(submit_gemini_web_task|ask_gemini_web)/i.test(step.summary || "")));
       const statusPill = active
         ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
         : g.hasError

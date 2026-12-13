@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -276,6 +277,152 @@ def _project_agent_job_list_item_for_model(item: dict[str, Any]) -> dict[str, An
     return {k: item[k] for k in _MODEL_JOB_LIST_KEYS if k in item}
 
 
+def _record_gemini_web_usage_entry(
+    *,
+    state: Path,
+    project_id: str,
+    me_mgr: Any,
+    tool: str,
+    raw_args: dict[str, Any],
+    res: Any,
+    started_ts: float,
+) -> None:
+    if tool not in (
+        "submit_gemini_web_task",
+        "ask_gemini_web",
+        "poll_gemini_web_task",
+        "download_gemini_web_files",
+        "save_gemini_web_images",
+    ):
+        return
+    try:
+        from ..control_store import Store
+
+        ctrl_path = state / "control.sqlite3"
+        if not ctrl_path.parent.is_dir():
+            return
+        text = ""
+        if isinstance(res, dict):
+            content = res.get("content")
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                text = str(content[0].get("text") or "")
+        parsed: dict[str, Any] = {}
+        reply_text = ""
+        hdr_match = re.match(r"^\[Gemini Web\s*\|([^\]]+)\]\s*(.*)$", text, re.DOTALL)
+        if hdr_match:
+            for part in hdr_match.group(1).split("|"):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    parsed[k.strip()] = v.strip()
+            reply_text = hdr_match.group(2).strip()
+        else:
+            try:
+                obj = json.loads(text)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except Exception:
+                pass
+        job_id = str(parsed.get("taskId") or raw_args.get("task_id") or "").strip()
+        if not job_id:
+            if tool == "ask_gemini_web":
+                job_id = f"gwb_sync_{int(started_ts * 1000)}"
+            else:
+                return
+        raw_model = str(parsed.get("model") or raw_args.get("model") or "").strip()
+        effort = str(parsed.get("thinkingLevel") or raw_args.get("thinking_level") or "").strip().lower()
+        if not effort:
+            if re.search(r"高|high", raw_model, re.IGNORECASE):
+                effort = "high"
+            elif re.search(r"中|medium", raw_model, re.IGNORECASE):
+                effort = "medium"
+            elif re.search(r"低|low", raw_model, re.IGNORECASE):
+                effort = "low"
+            elif re.search(r"neon", raw_model, re.IGNORECASE):
+                effort = "high"
+        clean_model = re.sub(r"\s*(高|中|低|high|medium|low)\s*$", "", raw_model, flags=re.IGNORECASE).strip() or raw_model
+        if clean_model.lower() == "neon":
+            clean_model = "4 Neon"
+        url = str(parsed.get("url") or "").strip()
+        chat_m = re.search(r"/app/([a-zA-Z0-9_-]+)", url)
+        thread_id = chat_m.group(1) if chat_m else ""
+        raw_status = str(parsed.get("status") or "").strip().lower()
+        is_err = bool(isinstance(res, dict) and res.get("isError")) or parsed.get("ok") is False
+        now_ts = time.time()
+        store = Store(ctrl_path)
+        existing: dict[str, Any] = {}
+        try:
+            rows = store.list_engine_usage(job_ids={job_id}, limit=1)
+            if rows:
+                existing = rows[0]
+        except Exception:
+            pass
+        if is_err or raw_status in ("failed", "error"):
+            status = "failed"
+        elif raw_status in ("cancelled", "canceled", "interrupted", "timed_out", "timeout"):
+            status = "interrupted"
+        elif raw_status in ("done", "ok", "completed", "succeeded") or (tool == "ask_gemini_web" and reply_text):
+            status = "completed"
+        elif tool in ("download_gemini_web_files", "save_gemini_web_images") and existing.get("status") in ("completed", "failed", "interrupted"):
+            status = str(existing["status"])
+        else:
+            status = "running"
+        prompt_preview = str(raw_args.get("prompt") or existing.get("promptPreview") or "")[:16000]
+        summary_preview = reply_text or str(parsed.get("partialPreview") or "")
+        if not summary_preview and parsed.get("files"):
+            summary_preview = "\n".join(str(f.get("path") or f.get("name") or "") for f in parsed["files"] if isinstance(f, dict))
+        if not summary_preview:
+            summary_preview = str(existing.get("summaryPreview") or "")
+        started_val = float(existing.get("startedTs") or started_ts)
+        resolved_model = clean_model or str(existing.get("model") or "4 Neon")
+        resolved_effort = effort or str(existing.get("effort") or "")
+        resolved_project = str(existing.get("projectId") or project_id or "")
+        store.record_engine_usage(
+            {
+                "jobId": job_id,
+                "startedTs": started_val,
+                "finishedTs": now_ts,
+                "projectId": resolved_project,
+                "engine": "gemini_web",
+                "model": resolved_model,
+                "effort": resolved_effort,
+                "readonly": True,
+                "status": status,
+                "threadId": thread_id or str(existing.get("threadId") or ""),
+                "summaryPreview": summary_preview[:24000],
+                "promptPreview": prompt_preview,
+                "assistantPreview": summary_preview[:4000],
+            }
+        )
+        if me_mgr is None:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        hud_job: dict[str, Any] = {
+            "jobId": job_id,
+            "engine": "gemini_web",
+            "model": resolved_model,
+            "effort": resolved_effort,
+            "readonly": True,
+            "projectId": resolved_project,
+            "createdAt": str(existing.get("createdAt") or ""),
+            "createdTs": started_val,
+            "promptPreview": prompt_preview,
+            "status": status,
+        }
+        if prompt_preview and existing.get("promptUiSummaryStatus") not in ("ready", "skipped_short"):
+            me_mgr._start_hud_worker(me_mgr._summarize_hud_text(hud_job, prompt_preview, is_prompt=True))
+        if (
+            status in ("completed", "failed", "interrupted")
+            and summary_preview
+            and existing.get("uiSummaryStatus") not in ("ready", "skipped_short")
+        ):
+            me_mgr._start_hud_worker(me_mgr._summarize_hud_text(hud_job, summary_preview))
+    except Exception:
+        pass
+
+
 def _run_coro_sync(coro):
     try:
         loop = asyncio.get_running_loop()
@@ -487,110 +634,16 @@ def register_extensions(ctx, state: Path) -> None:
         res: Any,
         started_ts: float,
     ) -> None:
-        if tool not in (
-            "submit_gemini_web_task",
-            "ask_gemini_web",
-            "poll_gemini_web_task",
-            "download_gemini_web_files",
-            "save_gemini_web_images",
-        ):
-            return
-        try:
-            import json as _json
-            import re as _re
-            import time as _time
-            from ..control_store import Store
-
-            ctrl_path = state / "control.sqlite3"
-            if not ctrl_path.parent.is_dir():
-                return
-            text = ""
-            if isinstance(res, dict):
-                content = res.get("content")
-                if isinstance(content, list) and content and isinstance(content[0], dict):
-                    text = str(content[0].get("text") or "")
-            parsed: dict[str, Any] = {}
-            reply_text = ""
-            hdr_match = _re.match(r"^\[Gemini Web\s*\|([^\]]+)\]\s*(.*)$", text, _re.DOTALL)
-            if hdr_match:
-                for part in hdr_match.group(1).split("|"):
-                    if "=" in part:
-                        k, v = part.split("=", 1)
-                        parsed[k.strip()] = v.strip()
-                reply_text = hdr_match.group(2).strip()
-            else:
-                try:
-                    obj = _json.loads(text)
-                    if isinstance(obj, dict):
-                        parsed = obj
-                except Exception:
-                    pass
-            job_id = str(parsed.get("taskId") or raw_args.get("task_id") or "").strip()
-            if not job_id:
-                if tool == "ask_gemini_web":
-                    job_id = f"gwb_sync_{int(started_ts * 1000)}"
-                else:
-                    return
-            raw_model = str(parsed.get("model") or raw_args.get("model") or "").strip()
-            effort = str(parsed.get("thinkingLevel") or raw_args.get("thinking_level") or "").strip().lower()
-            if not effort:
-                if _re.search(r"高|high", raw_model, _re.IGNORECASE):
-                    effort = "high"
-                elif _re.search(r"中|medium", raw_model, _re.IGNORECASE):
-                    effort = "medium"
-                elif _re.search(r"低|low", raw_model, _re.IGNORECASE):
-                    effort = "low"
-                elif _re.search(r"neon", raw_model, _re.IGNORECASE):
-                    effort = "high"
-            clean_model = _re.sub(r"\s*(高|中|低|high|medium|low)\s*$", "", raw_model, flags=_re.IGNORECASE).strip() or raw_model
-            if clean_model.lower() == "neon":
-                clean_model = "4 Neon"
-            url = str(parsed.get("url") or "").strip()
-            chat_m = _re.search(r"/app/([a-zA-Z0-9_-]+)", url)
-            thread_id = chat_m.group(1) if chat_m else ""
-            raw_status = str(parsed.get("status") or "").strip().lower()
-            is_err = bool(isinstance(res, dict) and res.get("isError")) or parsed.get("ok") is False
-            if is_err:
-                status = "failed"
-            elif raw_status in ("done", "ok") or (tool == "ask_gemini_web" and reply_text):
-                status = "completed"
-            else:
-                status = "running"
-            now_ts = _time.time()
-            store = Store(ctrl_path)
-            existing = {}
-            try:
-                rows = store.list_engine_usage(job_ids=[job_id], limit=1)
-                if rows:
-                    existing = rows[0]
-            except Exception:
-                pass
-            prompt_preview = str(raw_args.get("prompt") or existing.get("promptPreview") or "")[:16000]
-            summary_preview = reply_text or str(parsed.get("partialPreview") or "")
-            if not summary_preview and parsed.get("files"):
-                summary_preview = "\n".join(str(f.get("path") or f.get("name") or "") for f in parsed["files"] if isinstance(f, dict))
-            if not summary_preview:
-                summary_preview = str(existing.get("summaryPreview") or "")
-            project_id, _, _ = ctx.projects.select(None, None)
-            store.record_engine_usage(
-                {
-                    "jobId": job_id,
-                    "startedTs": float(existing.get("startedTs") or started_ts),
-                    "finishedTs": now_ts,
-                    "projectId": str(existing.get("projectId") or project_id or ""),
-                    "engine": "gemini_web",
-                    "model": clean_model or str(existing.get("model") or "4 Neon"),
-                    "effort": effort or str(existing.get("effort") or ""),
-                    "readonly": True,
-                    "status": status,
-                    "threadId": thread_id or str(existing.get("threadId") or ""),
-                    "summaryPreview": summary_preview[:24000],
-                    "promptPreview": prompt_preview,
-                    "assistantPreview": summary_preview[:4000],
-                }
-            )
-        except Exception:
-            pass
+        project_id, _, _ = ctx.projects.select(None, None)
+        _record_gemini_web_usage_entry(
+            state=state,
+            project_id=project_id,
+            me_mgr=me_mgr,
+            tool=tool,
+            raw_args=raw_args,
+            res=res,
+            started_ts=started_ts,
+        )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
     async def mcp_hub_call(server: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:

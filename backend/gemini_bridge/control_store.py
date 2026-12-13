@@ -1567,9 +1567,9 @@ class Store(NoteRouting):
                     "quotaAfter": quota_after,
                     "threadId": r["thread_id"] or "",
                     "summaryPreview": r["summary_preview"] or "",
+                    "changedFiles": json.loads(r["changed_files_json"] or "[]"),
                     **({
                         "assistantPreview": r["assistant_preview"] or "",
-                        "changedFiles": json.loads(r["changed_files_json"] or "[]"),
                     } if include_handoff_content else {}),
                     "promptPreview": r["prompt_preview"] or "",
                     "fullLogPath": r["full_log_path"] or "",
