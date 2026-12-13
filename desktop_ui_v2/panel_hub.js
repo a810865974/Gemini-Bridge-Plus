@@ -453,23 +453,41 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     presetsModal?.addEventListener("click", (ev) => {
       if (ev.target === presetsModal) closePresetsModal();
     });
-    document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && presetsModal?.classList.contains("is-open")) {
-        closePresetsModal();
-      }
+    const discoverModal = document.getElementById("hub-discover-modal");
+    const openDiscoverModal = () => {
+      if (!discoverModal) return;
+      discoverModal.classList.add("is-open");
+      discoverModal.setAttribute("aria-hidden", "false");
+    };
+    const closeDiscoverModal = () => {
+      if (!discoverModal) return;
+      discoverModal.classList.remove("is-open");
+      discoverModal.setAttribute("aria-hidden", "true");
+    };
+    document.getElementById("btn-close-discover")?.addEventListener("click", closeDiscoverModal);
+    discoverModal?.addEventListener("click", (ev) => {
+      if (ev.target === discoverModal) closeDiscoverModal();
     });
-    document.getElementById("btn-close-discover").addEventListener("click", () => {
-      document.getElementById("hub-discover-card").classList.add("hidden");
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        if (presetsModal?.classList.contains("is-open")) closePresetsModal();
+        if (discoverModal?.classList.contains("is-open")) closeDiscoverModal();
+      }
     });
 
     document.getElementById("btn-hub-discover").addEventListener("click", async () => {
-      toast("正在扫描本机编辑器 MCP 配置...");
-      const res = await dispatch("hub.discover");
-      if (!res.ok) return toast(res.error?.message || "扫描失败", true);
-      const items = res.data.discovered || [];
-      const card = document.getElementById("hub-discover-card");
       const list = document.getElementById("hub-discover-list");
-      card.classList.remove("hidden");
+      if (list) {
+        list.innerHTML = `<div class="empty-state">正在扫描本机编辑器 MCP 配置...</div>`;
+      }
+      openDiscoverModal();
+      const res = await dispatch("hub.discover");
+      if (!res.ok) {
+        const msg = res.error?.message || "扫描失败";
+        if (list) list.innerHTML = `<div class="empty-state">${esc(msg)}</div>`;
+        return toast(msg, true);
+      }
+      const items = res.data.discovered || [];
       if (!items.length) {
         list.innerHTML = `<div class="empty-state">未在 Cursor / Claude / Codex / Antigravity / VS Code 中发现可导入的 stdio MCP。</div>`;
         return;

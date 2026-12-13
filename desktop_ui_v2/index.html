@@ -290,14 +290,6 @@
             </div>
           </div>
 
-          <div class="hub-subpanel hidden" id="hub-discover-card">
-            <div class="hub-subpanel-head">
-              <strong data-i18n="plugins.discoverTitle">本机发现的 MCP 配置</strong>
-              <button type="button" class="btn btn-ghost btn-xs" id="btn-close-discover" data-i18n="common.collapse">收起</button>
-            </div>
-            <div id="hub-discover-list" class="stack"></div>
-          </div>
-
           <div id="hub-servers-wrap" class="hub-body">
             <div id="hub-servers-list" class="stack"></div>
           </div>
@@ -413,6 +405,21 @@
       </div>
       <div class="gb-modal-body">
         <div id="hub-presets-list" class="stack"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="gb-modal-backdrop" id="hub-discover-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="hub-discover-modal-title">
+    <div class="gb-modal-card">
+      <div class="gb-modal-head">
+        <div>
+          <h3 id="hub-discover-modal-title" data-i18n="plugins.discoverTitle">本机发现的 MCP 配置</h3>
+          <p class="muted small" style="margin:2px 0 0;">自动扫描本机 Cursor / Claude / Codex / Antigravity / VS Code 中的 stdio MCP 配置</p>
+        </div>
+        <button type="button" class="gb-modal-close" id="btn-close-discover" aria-label="关闭" title="关闭">×</button>
+      </div>
+      <div class="gb-modal-body">
+        <div id="hub-discover-list" class="stack"></div>
       </div>
     </div>
   </div>
