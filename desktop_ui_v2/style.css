@@ -3,6 +3,7 @@
   color-scheme: light dark;
   --rail-bg: #f3f3f4;
   --canvas-bg: #fafafa;
+  --bg: var(--canvas-bg);
   --card-bg: #ffffff;
   --subtle-bg: #f4f4f5;
   --hover-bg: #ebebee;
@@ -17,6 +18,11 @@
   --accent-hover: #27272a;
   --accent-fg: #fafafa;
   --ok-dot: #16a34a;
+  --warn-dot: #f59e0b;
+  --err-dot: #ef4444;
+  --badge-new-text: #e5484d;
+  --badge-new-bg: rgba(229, 72, 77, 0.14);
+  --badge-new-border: rgba(229, 72, 77, 0.34);
   --ok-text: #15803d;
   --ok-bg: #f0fdf4;
   --ok-border: #bbf7d0;
@@ -32,6 +38,12 @@
   --code-bg: #f4f4f5;
   --code-text: #18181b;
   --shadow-xs: 0 1px 2px rgba(9, 9, 11, 0.04);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.14);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.22);
+  --anim-fast: 140ms;
+  --anim-drawer: 200ms;
+  --anim-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --z-modal: 1200;
   --font-sans: "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, Consolas, monospace;
   --radius-sm: 6px;
@@ -135,8 +147,8 @@ html, body {
 }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
 .dot.ok { background: var(--ok-dot); box-shadow: 0 0 0 3px var(--ok-bg); }
-.dot.warn { background: #f59e0b; }
-.dot.err { background: #ef4444; }
+.dot.warn { background: var(--warn-dot); }
+.dot.err { background: var(--err-dot); }
 
 .nav { display: flex; flex-direction: column; gap: 3px; flex: 1; }
 .nav-item {
@@ -789,7 +801,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 .me-drawer-slot {
   display: grid;
   grid-template-rows: 0fr;
-  transition: grid-template-rows 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: grid-template-rows var(--anim-drawer) var(--anim-ease);
 }
 .me-drawer-clip {
   min-height: 0;
@@ -799,7 +811,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   grid-template-rows: 1fr;
 }
 #multi-engine-card .gb-chevron-svg {
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform var(--anim-drawer) var(--anim-ease);
 }
 @media (prefers-reduced-motion: reduce) {
   .me-drawer-slot,
@@ -840,9 +852,9 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   border-radius: 999px;
   font-size: 10.5px;
   font-weight: 700;
-  background: rgba(229, 72, 77, 0.14);
-  color: #e5484d;
-  border: 1px solid rgba(229, 72, 77, 0.32);
+  background: var(--badge-new-bg);
+  color: var(--badge-new-text);
+  border: 1px solid var(--badge-new-border);
   cursor: default;
   user-select: none;
 }
@@ -980,20 +992,56 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 .settings-card-sub {
   margin: 3px 0 0;
 }
+.cli-card-head {
+  cursor: pointer;
+  user-select: none;
+  border-bottom: 1px solid transparent !important;
+  padding-bottom: 0 !important;
+  transition: padding-bottom var(--anim-drawer) var(--anim-ease), border-color var(--anim-drawer) var(--anim-ease);
+}
+#settings-cli-card.is-expanded .cli-card-head {
+  padding-bottom: 12px !important;
+  border-bottom-color: var(--border) !important;
+}
+.cli-head-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#settings-cli-card .gb-chevron-svg {
+  transition: transform var(--anim-drawer) var(--anim-ease);
+}
+#settings-cli-card.is-expanded .gb-chevron-svg {
+  transform: rotate(90deg);
+}
+.cli-drawer-slot {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows var(--anim-drawer) var(--anim-ease);
+}
+#settings-cli-card.is-expanded > .cli-drawer-slot {
+  grid-template-rows: 1fr;
+}
+.cli-drawer-clip {
+  min-height: 0;
+  overflow: hidden;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cli-card-head,
+  .cli-drawer-slot,
+  #settings-cli-card .gb-chevron-svg {
+    transition: none;
+  }
+}
 .cli-restart-note {
   margin-top: 12px;
   padding: 8px 12px;
   border-radius: var(--radius-md);
   font-size: 12px;
   line-height: 1.45;
-  color: #92400e;
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.32);
-}
-[data-theme="dark"] .cli-restart-note {
-  color: #fde68a;
-  background: rgba(245, 158, 11, 0.14);
-  border-color: rgba(251, 191, 36, 0.34);
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
 }
 .cli-row-title {
   display: flex;
@@ -1110,7 +1158,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
     color: var(--text);
     padding: 4px;
     margin-top: 4px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+    box-shadow: var(--shadow-md);
     opacity: 0;
     transform: translateY(-4px);
     transition: opacity 0.13s ease, transform 0.13s ease, overlay 0.13s allow-discrete, display 0.13s allow-discrete;
@@ -1165,9 +1213,8 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 .gb-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1200;
+  z-index: var(--z-modal);
   background: rgba(15, 23, 42, 0.42);
-  backdrop-filter: blur(3px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1175,12 +1222,13 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.16s ease, visibility 0.16s ease;
+  transition: opacity var(--anim-fast) ease, visibility var(--anim-fast) ease;
 }
 .gb-modal-backdrop.is-open {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
+  backdrop-filter: blur(3px);
 }
 .gb-modal-card {
   width: min(620px, 100%);
@@ -1190,11 +1238,11 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   background: var(--card-bg);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+  box-shadow: var(--shadow-lg);
   overflow: hidden;
   opacity: 0;
   transform: translateY(10px) scale(0.965);
-  transition: opacity 0.16s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity var(--anim-fast) ease, transform var(--anim-drawer) var(--anim-ease);
 }
 .gb-modal-backdrop.is-open .gb-modal-card {
   opacity: 1;

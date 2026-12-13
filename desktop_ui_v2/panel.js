@@ -863,6 +863,7 @@ const state = {
   tasks: null,
   cliCheck: null,
   cliChecking: false,
+  cliExpanded: false,
   aiConfig: null,
   aiConfigLoaded: false,
   desktopNotify: true,
@@ -886,6 +887,7 @@ const hub = createHubPanel({
   state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
   renderMultiEngineCard: engines.renderMultiEngineCard,
   populateMultiEngineModelSelects: engines.populateMultiEngineModelSelects,
+  renderRail,
 });
 const { refreshHub, renderBuiltinPlugins, renderHub } = hub;
 const projects = createProjectsPanel({ state, api, dispatch, t, toast, esc, refreshAll });
@@ -940,12 +942,25 @@ function switchView(view) {
   document.querySelectorAll(".view").forEach((sec) => {
     sec.classList.toggle("active", sec.id === `view-${view}`);
   });
-  if (view === "plugins") refreshHub();
+  if (view === "plugins" && !state.hub) refreshHub();
   if (view === "checkpoints") refreshCheckpointsAndActivity();
   if (view === "settings") {
     loadConsoleSettings();
     if (!state.cliCheck && !state.cliChecking) loadCliCheck(false);
   }
+}
+
+function setCliExpanded(expanded) {
+  const next = Boolean(expanded);
+  state.cliExpanded = next;
+  const card = document.getElementById("settings-cli-card");
+  const head = document.getElementById("settings-cli-head");
+  const btn = document.getElementById("btn-cli-expand");
+  const drawer = document.getElementById("settings-cli-drawer");
+  if (card) card.classList.toggle("is-expanded", next);
+  if (head) head.setAttribute("aria-expanded", String(next));
+  if (btn) btn.setAttribute("aria-expanded", String(next));
+  if (drawer) drawer.inert = !next;
 }
 
 function renderCliCheck() {
@@ -1025,6 +1040,8 @@ async function loadCliCheck(showToast = false) {
       return;
     }
     state.cliCheck = res.data;
+    const hasIssue = (Number(res.data.installedCount || 0) < Number(res.data.totalCount || 0)) || Boolean(res.data.restartRecommended);
+    if (hasIssue && !state.cliExpanded) setCliExpanded(true);
     if (showToast) {
       toast(t("settings.cliSummary", { ok: res.data.installedCount || 0, total: res.data.totalCount || 0 }));
     }
@@ -1533,9 +1550,24 @@ function bindEvents() {
     });
   }
 
-  document.getElementById("btn-cli-recheck")?.addEventListener("click", () => {
+  document.getElementById("btn-cli-recheck")?.addEventListener("click", (e) => {
+    e.stopPropagation();
     loadCliCheck(true);
   });
+
+  const cliHead = document.getElementById("settings-cli-head");
+  if (cliHead) {
+    cliHead.addEventListener("click", (e) => {
+      if (e.target.closest("#btn-cli-recheck")) return;
+      setCliExpanded(!state.cliExpanded);
+    });
+    cliHead.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        setCliExpanded(!state.cliExpanded);
+      }
+    });
+  }
 
   document.body.addEventListener("click", async (e) => {
     const gotoCli = e.target.closest("[data-goto-cli-settings]");

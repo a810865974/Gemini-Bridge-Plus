@@ -1,5 +1,7 @@
-export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, renderMultiEngineCard, populateMultiEngineModelSelects }) {
+export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, renderMultiEngineCard, populateMultiEngineModelSelects, renderRail }) {
   let _lastBuiltinSig = "";
+  let _lastPresetsSig = "";
+  let _lastServersSig = "";
   let _armTimer = null;
   let _hubRefreshPromise = null;
 
@@ -141,6 +143,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         if (res.ok) {
           state.hub = res.data;
           renderHub();
+          renderRail?.();
         }
       } finally {
         _hubRefreshPromise = null;
@@ -322,19 +325,26 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     });
 
     const presetsEl = document.getElementById("hub-presets-list");
-    presetsEl.innerHTML = presets
-      .map((p) => {
-        const zh = PRESET_ZH_I18N[p.id];
-        const title = state.lang === "en" ? (p.title || p.id) : (zh ? zh.title : (p.title || p.id));
-        const desc = state.lang === "en"
-          ? (p.description || (zh && zh.desc) || "")
-          : (p.description_zh || (zh && zh.desc) || p.description || "");
-        const matched = serverByName.get(p.id) || serverByName.get(p.id.replace(/-/g, "_"));
-        const isAdded = Boolean(p.already_configured || matched);
-        const isEnabled = matched ? Boolean(matched.enabled) : false;
-        const srvName = matched ? matched.name : p.id;
-        const pillText = isAdded ? (isEnabled ? t("plugins.enabled") : t("plugins.disabled")) : t("plugins.quickAdd");
-        return `
+    const presetsSig = JSON.stringify({
+      lang: state.lang,
+      presets: presets.map((p) => [p.id, Boolean(p.already_configured)]),
+      servers: servers.map((s) => [s.name, Boolean(s.enabled)]),
+    });
+    if (presetsSig !== _lastPresetsSig) {
+      _lastPresetsSig = presetsSig;
+      presetsEl.innerHTML = presets
+        .map((p) => {
+          const zh = PRESET_ZH_I18N[p.id];
+          const title = state.lang === "en" ? (p.title || p.id) : (zh ? zh.title : (p.title || p.id));
+          const desc = state.lang === "en"
+            ? (p.description || (zh && zh.desc) || "")
+            : (p.description_zh || (zh && zh.desc) || p.description || "");
+          const matched = serverByName.get(p.id) || serverByName.get(p.id.replace(/-/g, "_"));
+          const isAdded = Boolean(p.already_configured || matched);
+          const isEnabled = matched ? Boolean(matched.enabled) : false;
+          const srvName = matched ? matched.name : p.id;
+          const pillText = isAdded ? (isEnabled ? t("plugins.enabled") : t("plugins.disabled")) : t("plugins.quickAdd");
+          return `
     <div class="row-item plugin-row ${isAdded && !isEnabled ? "is-disabled" : ""}">
       <div class="row-main">
         <div class="row-title">
@@ -350,10 +360,22 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         </label>
       </div>
     </div>`;
-      })
-      .join("");
+        })
+        .join("");
+    }
 
     const srvEl = document.getElementById("hub-servers-list");
+    const serversSig = JSON.stringify({
+      lang: state.lang,
+      armed: state.armedHubRemove || "",
+      expanded: Array.from(state.expandedHubServers).sort(),
+      details: Array.from(state.expandedToolDetails).sort(),
+      servers: servers.map((s) => [s.name, Boolean(s.enabled), s.tool_count, (s.tools || []).length, s.last_error || "", s.command || "", s.args || []]),
+    });
+    if (serversSig === _lastServersSig) {
+      return;
+    }
+    _lastServersSig = serversSig;
     if (!servers.length) {
       srvEl.innerHTML = `<div class="empty-state">${esc(t("plugins.serversEmpty"))}</div>`;
     } else {

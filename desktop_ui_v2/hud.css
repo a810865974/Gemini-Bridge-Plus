@@ -54,7 +54,7 @@
     color: var(--text);
     padding: 4px;
     margin-top: 4px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+    box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.14));
   }
   .hud-proj-select option {
     border-radius: var(--radius-sm, 6px);
@@ -94,7 +94,7 @@
   font-weight: 600;
   color: var(--muted);
   line-height: 1.3;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: background var(--anim-fast, 140ms) ease, color var(--anim-fast, 140ms) ease;
 }
 
 .hud-width-toggle .width-chip.active {
@@ -137,9 +137,9 @@
   border-radius: 999px;
   font-size: 10.5px;
   font-weight: 700;
-  background: rgba(229, 72, 77, 0.14);
-  color: #e5484d;
-  border: 1px solid rgba(229, 72, 77, 0.34);
+  background: var(--badge-new-bg, rgba(229, 72, 77, 0.14));
+  color: var(--badge-new-text, #e5484d);
+  border: 1px solid var(--badge-new-border, rgba(229, 72, 77, 0.34));
   cursor: default;
   user-select: none;
   flex-shrink: 0;
@@ -166,7 +166,7 @@
   min-width: 0;
   padding: 1px 4px;
   border-radius: 6px;
-  transition: background 0.14s ease;
+  transition: background var(--anim-fast, 140ms) ease;
 }
 
 .hud-q-item:hover {

@@ -2,7 +2,21 @@
 (() => {
   "use strict";
 
-  const timing = { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" };
+  const DEFAULT_DURATION = 200;
+  const DEFAULT_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
+  function getTiming() {
+    try {
+      const cs = getComputedStyle(document.documentElement);
+      const rawDur = cs.getPropertyValue("--anim-drawer").trim();
+      const rawEase = cs.getPropertyValue("--anim-ease").trim();
+      let duration = DEFAULT_DURATION;
+      if (rawDur.endsWith("ms")) duration = parseFloat(rawDur) || DEFAULT_DURATION;
+      else if (rawDur.endsWith("s")) duration = (parseFloat(rawDur) * 1000) || DEFAULT_DURATION;
+      return { duration, easing: rawEase || DEFAULT_EASE, fill: "forwards" };
+    } catch (_e) {
+      return { duration: DEFAULT_DURATION, easing: DEFAULT_EASE, fill: "forwards" };
+    }
+  }
   const running = new WeakMap();
   const detailTargets = new WeakMap();
   const canAnimate = (element) => element?.animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -22,7 +36,7 @@
 
   function animate(element, from, to, done) {
     running.get(element)?.cancel();
-    const animation = element.animate([from, to], timing);
+    const animation = element.animate([from, to], getTiming());
     running.set(element, animation);
     animation.onfinish = () => {
       running.delete(element);
@@ -36,9 +50,10 @@
     running.get(caret)?.cancel();
     const to = getComputedStyle(caret).transform;
     if (from !== to) {
+      const t = getTiming();
       const animation = caret.animate([{ transform: from }, { transform: to }], {
-        duration: timing.duration,
-        easing: timing.easing,
+        duration: t.duration,
+        easing: t.easing,
       });
       running.set(caret, animation);
       animation.onfinish = () => running.delete(caret);

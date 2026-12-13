@@ -49,7 +49,7 @@
   border: 1px solid var(--card-border, var(--border));
   cursor: pointer;
   user-select: none;
-  transition: border-color 0.14s ease;
+  transition: border-color var(--anim-fast, 140ms) ease;
 }
 
 .av-chat-head:hover {
@@ -64,7 +64,7 @@
   justify-content: center;
   color: var(--muted);
   flex-shrink: 0;
-  transition: transform 0.14s ease, color 0.14s ease;
+  transition: transform var(--anim-drawer, 200ms) var(--anim-ease, cubic-bezier(0.22, 1, 0.36, 1)), color var(--anim-fast, 140ms) ease;
 }
 
 .av-chat-chevron svg {
@@ -127,7 +127,7 @@
   display: flex;
   flex-direction: column;
   gap: 3px;
-  transition: border-color 0.14s ease, background 0.14s ease;
+  transition: border-color var(--anim-fast, 140ms) ease, background var(--anim-fast, 140ms) ease;
 }
 
 .av-turn-btn:hover {

@@ -392,9 +392,14 @@
         </div>
 
         <div class="card settings-card" id="settings-cli-card">
-          <div class="card-head">
+          <div class="card-head cli-card-head" id="settings-cli-head" role="button" tabindex="0" aria-expanded="false" aria-controls="settings-cli-drawer">
             <div>
-              <h2 data-i18n="settings.cliTitle">常用 CLI 环境检测</h2>
+              <div class="cli-head-title-row">
+                <button type="button" class="me-expand-btn" id="btn-cli-expand" aria-expanded="false" aria-controls="settings-cli-drawer" tabindex="-1">
+                  <svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>
+                </button>
+                <h2 data-i18n="settings.cliTitle">常用 CLI 环境检测</h2>
+              </div>
               <p class="muted small settings-card-sub" data-i18n="settings.cliSub">检测本机 AI 协作常用命令行工具，装全后可显著提升子模型代码检索与执行效率</p>
             </div>
             <div class="row-actions">
@@ -402,8 +407,12 @@
               <button type="button" class="btn btn-secondary btn-xs" id="btn-cli-recheck" data-i18n="settings.cliRecheck">重新检测</button>
             </div>
           </div>
-          <div class="cli-restart-note hidden" id="set-cli-restart-hint" data-i18n="settings.cliRestartNote">检测到新安装的 CLI 尚未进入当前进程 PATH，重启桌面端后即可对所有子模型生效。</div>
-          <div class="settings-list" id="set-cli-list"></div>
+          <div class="cli-drawer-slot" id="settings-cli-drawer" inert>
+            <div class="cli-drawer-clip">
+              <div class="cli-restart-note hidden" id="set-cli-restart-hint" data-i18n="settings.cliRestartNote">检测到新安装的 CLI 尚未进入当前进程 PATH，重启桌面端后即可对所有子模型生效。</div>
+              <div class="settings-list" id="set-cli-list"></div>
+            </div>
+          </div>
         </div>
       </section>
     </main>
