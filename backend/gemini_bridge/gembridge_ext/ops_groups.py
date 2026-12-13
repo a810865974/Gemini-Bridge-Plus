@@ -59,6 +59,7 @@ MUTATING_OR_EXEC_ACTIONS = {
 _ERR_RE = re.compile(r"err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout", re.IGNORECASE)
 _JOB_ID_RE = re.compile(r"\b(me_\d+_[0-9a-f]{4,12})\b", re.IGNORECASE)
 _ENGINE_ROOT_ACTIONS = {"agent_consult", "agent_delegate"}
+_HIDDEN_STEP_ACTIONS = {"agent_job_status", "ctl_report", "ctl_todo"}
 
 ACTION_ZH: dict[str, str] = {
     "file_access_scope": "查看项目范围",
@@ -208,7 +209,7 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
         step["jobId"] = str(raw["jobId"])
     if isinstance(raw.get("jobRef"), dict):
         step["jobRef"] = raw["jobRef"]
-    if step["action"] == "agent_job_status" and not _ERR_RE.search(step["status"]):
+    if step["action"] in _HIDDEN_STEP_ACTIONS and not _ERR_RE.search(step["status"]):
         step["hiddenInSteps"] = True
     return step
 

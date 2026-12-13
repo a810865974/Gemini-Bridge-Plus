@@ -31,9 +31,10 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
   }
 
   const isOpsError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
+  const isHiddenControl = (step) => (step.action === "ctl_report" || step.action === "ctl_todo") && !isOpsError(step.status);
   const showOpsStep = (step) => step.action === "agent_job_status"
     ? isOpsError(step.status)
-    : !step.hiddenInSteps;
+    : (!step.hiddenInSteps && !isHiddenControl(step));
 
   function renderOpsGroups() {
     const groups = (state.opsGroups || []).filter((g) => (g.steps || []).some(showOpsStep));

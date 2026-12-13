@@ -68,6 +68,7 @@
   const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate";
   const isPoll = (st) => st.action === "agent_job_status";
   const isCancel = (st) => st.action === "agent_job_cancel";
+  const isHiddenControl = (st) => (st.action === "ctl_report" || st.action === "ctl_todo") && !isError(st.status);
   const caret = '<span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 12 12" data-collapse-caret><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>';
   const isRunning = (status) => /^(running|queued|pending)$/i.test(status || "");
   const isError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
@@ -109,7 +110,7 @@
       }
     }
     const ordinarySteps = steps.map((st, idx) => ({ st, idx }))
-      .filter(({ st }) => !isRoot(st) && !attached.has(st) && (!isPoll(st) ? !st.hiddenInSteps : isError(st.status)));
+      .filter(({ st }) => !isRoot(st) && !attached.has(st) && (!isPoll(st) ? (!st.hiddenInSteps && !isHiddenControl(st)) : isError(st.status)));
     return { ordinarySteps, turns };
   }
 
