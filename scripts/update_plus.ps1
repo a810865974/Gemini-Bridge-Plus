@@ -192,4 +192,6 @@ if (-not $NoRestart) {
     Write-Host "  运行状态  : 已跳过重启 (-NoRestart)" -ForegroundColor Yellow
 }
 Write-Host "==================================================" -ForegroundColor DarkGreen
+Write-Host ""
+Write-Host "[完成] 按任意键关闭窗口..." -ForegroundColor Green
 exit 0
