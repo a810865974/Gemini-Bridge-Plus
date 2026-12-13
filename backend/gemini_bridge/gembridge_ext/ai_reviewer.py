@@ -7,7 +7,11 @@ never allowing an LLM to downgrade a critical local-rule block.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
 import json
+import os
 import re
 import time
 import urllib.error
@@ -16,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from ..settings import read_json, write_json
+from ..settings import read_json, state_dir, write_json
 
 CONFIG_FILENAME = "ai_review.json"
 VALID_PROVIDERS = {"openai", "gemini", "ollama"}
@@ -29,6 +33,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "apiKey": "",
     "model": "gpt-4o-mini",
     "timeoutSeconds": 12.0,
+    "configVersion": 1,
+    "verifiedFingerprint": "",
+    "verifiedAt": "",
+    "verifiedLatencyMs": 0,
 }
 
 _CRITICAL_CMD_RE = re.compile(
@@ -118,8 +126,8 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         if provider == "gemini"
         else DEFAULT_CONFIG["baseUrl"]
     )
-    base_url = str(src.get("baseUrl") if "baseUrl" in src else prev.get("baseUrl") or default_url).strip().rstrip("/")
-    model = str(src.get("model") if "model" in src else prev.get("model") or "").strip()
+    base_url = str(src.get("baseUrl", prev.get("baseUrl", default_url)) or "").strip().rstrip("/")
+    model = str(src.get("model", prev.get("model")) or "").strip()
 
     if src.get("clearApiKey"):
         api_key = ""
@@ -144,6 +152,27 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     }
 
 
+def compute_config_fingerprint(cfg: dict[str, Any]) -> str:
+    normalized = _sanitize_config(cfg)
+    fields = [normalized[key] for key in ("provider", "baseUrl", "model", "apiKey")]
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode("utf-8")).hexdigest()[:24]
+
+
+@contextmanager
+def _review_config_lock(directory: Path):
+    """Serialize atomic read/modify/write operations across local bridge processes."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / "ai_review.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def _mask_secret(secret: str) -> str:
     s = str(secret or "").strip()
     if not s:
@@ -155,15 +184,32 @@ def _mask_secret(secret: str) -> str:
 
 def load_review_config(directory: Path) -> dict[str, Any]:
     raw = read_json(directory / CONFIG_FILENAME, {})
-    return _sanitize_config(raw)
+    raw = raw if isinstance(raw, dict) else {}
+    cfg = _sanitize_config(raw)
+    for key in ("configVersion", "verifiedFingerprint", "verifiedAt", "verifiedLatencyMs"):
+        default = DEFAULT_CONFIG[key]
+        value = raw.get(key)
+        cfg[key] = value if type(value) is type(default) else default
+    cfg["configVersion"] = max(1, cfg["configVersion"])
+    cfg["verifiedLatencyMs"] = max(0, cfg["verifiedLatencyMs"])
+    return cfg
+
+
+def _merge_config(existing: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    updated = {**existing, **_sanitize_config(payload, existing=existing)}
+    if compute_config_fingerprint(updated) != compute_config_fingerprint(existing):
+        updated.update(
+            configVersion=existing["configVersion"] + 1,
+            verifiedFingerprint="", verifiedAt="", verifiedLatencyMs=0,
+        )
+    return updated
 
 
 def save_review_config(directory: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    existing = read_json(directory / CONFIG_FILENAME, {})
-    cleaned = _sanitize_config(payload, existing=existing)
-    write_json(directory / CONFIG_FILENAME, cleaned)
-    return get_public_review_config(directory)
+    with _review_config_lock(directory):
+        cleaned = _merge_config(load_review_config(directory), payload)
+        write_json(directory / CONFIG_FILENAME, cleaned)
+    return get_public_review_config(cleaned)
 
 
 def is_config_ready(cfg: dict[str, Any]) -> tuple[bool, str]:
@@ -176,17 +222,41 @@ def is_config_ready(cfg: dict[str, Any]) -> tuple[bool, str]:
         return False, "Missing or invalid Base URL"
     if not model:
         return False, "Missing model name"
-    parsed = urllib.parse.urlsplit(base_url)
-    host = (parsed.hostname or "").lower()
+    try:
+        host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if not host:
+        return False, "Missing or invalid Base URL"
     is_local = host in ("127.0.0.1", "localhost", "::1")
     if provider != "ollama" and not is_local and not api_key:
         return False, "Missing API Key"
     return True, ""
 
 
-def get_public_review_config(directory: Path) -> dict[str, Any]:
-    cfg = load_review_config(directory)
+def is_config_verified(cfg: dict[str, Any]) -> tuple[bool, str]:
     ready, reason = is_config_ready(cfg)
+    if not ready:
+        return False, reason
+    fingerprint = cfg.get("verifiedFingerprint")
+    if not fingerprint:
+        return False, "not_tested"
+    if fingerprint != compute_config_fingerprint(cfg):
+        return False, "config_changed"
+    return True, ""
+
+
+def is_flash_model_ready(directory: Path | None = None) -> tuple[bool, dict[str, Any] | None, str]:
+    cfg = load_review_config(directory if directory is not None else state_dir())
+    verified, reason = is_config_verified(cfg)
+    return verified, cfg if verified else None, reason
+
+
+def get_public_review_config(cfg: dict[str, Any] | Path) -> dict[str, Any]:
+    if isinstance(cfg, Path):
+        cfg = load_review_config(cfg)
+    ready, reason = is_config_ready(cfg)
+    verified, verified_reason = is_config_verified(cfg)
     return {
         "provider": cfg["provider"],
         "baseUrl": cfg["baseUrl"],
@@ -195,8 +265,13 @@ def get_public_review_config(directory: Path) -> dict[str, Any]:
         "hasApiKey": bool(cfg["apiKey"]),
         "apiKeyMasked": _mask_secret(cfg["apiKey"]),
         "configured": ready,
-        "engineMode": "llm+rules" if ready else "local-rules",
+        "engineMode": "llm+rules" if verified else "local-rules",
         "configHint": reason,
+        "verified": verified,
+        "verifiedAt": cfg.get("verifiedAt", ""),
+        "verifiedReason": verified_reason,
+        "verifiedLatencyMs": cfg.get("verifiedLatencyMs", 0),
+        "configVersion": cfg.get("configVersion", 1),
     }
 
 
@@ -476,51 +551,84 @@ def _call_llm(
     return str(content or "").strip()
 
 
-def test_review_connection(directory: Path, override: dict[str, Any] | None = None) -> dict[str, Any]:
-    existing = read_json(directory / CONFIG_FILENAME, {})
-    cfg = _sanitize_config(override, existing=existing) if isinstance(override, dict) else _sanitize_config(existing)
-    ready, reason = is_config_ready(cfg)
-    if not ready:
-        return {"ok": False, "model": cfg["model"], "message": reason}
-
-    t0 = time.monotonic()
+def _is_connection_reply(raw: str) -> bool:
+    raw = raw.strip()
+    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.DOTALL | re.IGNORECASE)
+    if fence:
+        raw = fence.group(1)
+    if raw.lower() == "pong":
+        return True
     try:
-        raw = _call_llm(
-            cfg,
-            'Return strict JSON: {"ok": true, "pong": "ready"}',
-            "Reply with JSON now.",
-        )
-        ms = max(1, int((time.monotonic() - t0) * 1000))
-        parsed = _extract_json_object(raw)
-        if parsed is not None or raw:
-            return {
-                "ok": True,
-                "latencyMs": ms,
-                "model": cfg["model"],
-                "message": f"Connected ({ms} ms · {cfg['model']})",
-            }
-        return {"ok": False, "latencyMs": ms, "model": cfg["model"], "message": "Empty response from model"}
-    except urllib.error.HTTPError as exc:
-        ms = max(1, int((time.monotonic() - t0) * 1000))
-        detail = ""
+        parsed = json.loads(raw)
+    except ValueError:
+        return False
+    if isinstance(parsed, dict):
+        pong = parsed.get("pong")
+        return parsed.get("ok") is True or pong is True or pong in ("ready", "pong")
+    return isinstance(parsed, str) and parsed.strip().lower() == "pong"
+
+
+def test_review_connection(directory: Path, override: dict[str, Any] | None = None) -> dict[str, Any]:
+    existing = load_review_config(directory)
+    patch = override if isinstance(override, dict) else {}
+    cfg = _merge_config(existing, patch)
+    fingerprint = compute_config_fingerprint(cfg)
+    ready, message = is_config_ready(cfg)
+    ok = False
+    ms = 0
+    if ready:
+        t0 = time.monotonic()
         try:
-            detail = exc.read(512).decode("utf-8", errors="replace").strip()
-        except Exception:
-            pass
-        return {
-            "ok": False,
-            "latencyMs": ms,
-            "model": cfg["model"],
-            "message": f"HTTP {exc.code}: {detail[:180] or exc.reason}",
-        }
-    except Exception as exc:
+            raw = _call_llm(
+                cfg,
+                'Return strict JSON: {"ok": true, "pong": "ready"}',
+                "Reply with JSON now.",
+            )
+            ok = _is_connection_reply(raw)
+            message = "Model did not return a valid connection test response"
+        except urllib.error.HTTPError as exc:
+            message = f"HTTP {exc.code}: {exc.reason}"
+        except Exception as exc:
+            message = str(exc)
         ms = max(1, int((time.monotonic() - t0) * 1000))
-        return {
-            "ok": False,
-            "latencyMs": ms,
-            "model": cfg["model"],
-            "message": str(exc)[:200],
-        }
+
+    with _review_config_lock(directory):
+        current = load_review_config(directory)
+        if (
+            current["configVersion"] != existing["configVersion"]
+            or compute_config_fingerprint(current) != compute_config_fingerprint(existing)
+        ):
+            ok = False
+            message = "Configuration changed during the connection test"
+        elif ok:
+            updated = _merge_config(current, patch)
+            if updated["timeoutSeconds"] != current["timeoutSeconds"]:
+                updated["configVersion"] = current["configVersion"] + 1
+            current = updated
+            current.update(
+                verifiedFingerprint=fingerprint,
+                verifiedAt=datetime.now(timezone.utc).isoformat(),
+                verifiedLatencyMs=ms,
+            )
+            write_json(directory / CONFIG_FILENAME, current)
+            message = f"Connected ({ms} ms · {cfg['model']})"
+        elif current["verifiedFingerprint"] and compute_config_fingerprint(current) == fingerprint:
+            current["verifiedFingerprint"] = ""
+            write_json(directory / CONFIG_FILENAME, current)
+
+    if cfg["apiKey"]:
+        message = message.replace(cfg["apiKey"], "***")
+        message = message.replace(urllib.parse.quote(cfg["apiKey"], safe=""), "***")
+    public = get_public_review_config(current)
+    return {
+        "ok": ok,
+        "verified": ok and public["verified"],
+        "verifiedAt": public["verifiedAt"] if ok else "",
+        "latencyMs": ms,
+        "model": cfg["model"],
+        "message": message[:200],
+        "config": public,
+    }
 
 
 def _compact_args(args: dict[str, Any] | None) -> str:
@@ -564,9 +672,8 @@ def review_action(
 
     cfg = load_review_config(directory)
     is_zh = str(lang or "zh-CN").lower().startswith("zh")
-    ready, _reason = is_config_ready(cfg)
-    if not ready:
-        # Zero-key mode: built-in local deterministic rule engine handles review directly.
+    verified, _reason = is_config_verified(cfg)
+    if not verified:
         return rule_res
 
     reply_lang = "Simplified Chinese" if is_zh else "English"

@@ -1,5 +1,7 @@
 from __future__ import annotations
 import hashlib
+from .. import ai_reviewer
+from .. import config as token_config
 from ..config import is_token_saving_enabled
 from ..raw_log import RawLog, current_log, read_tail
 from .common import *  # noqa
@@ -20,6 +22,8 @@ from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
 # ---------------------------------------------------------------------------
 # Unified Multi-Engine Orchestrator & Job Manager
 # ---------------------------------------------------------------------------
+
+_HUD_SUMMARY_LIMIT = asyncio.Semaphore(2)
 
 def preview_delta(item, previous):
     """Empty version opts in. Only omit fields whose job-specific digest matches."""
@@ -100,6 +104,8 @@ class MultiEngineManager:
         self.codex = CodexRpcClient()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._workers: set[asyncio.Task] = set()
+        self._hud_summary_workers: set[asyncio.Task] = set()
+        self._hud_summary_keys: dict[str, set[str]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._done_events: dict[str, asyncio.Event] = {}
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
@@ -194,6 +200,7 @@ class MultiEngineManager:
                 self._jobs.pop(jid, None)
                 self._cancel_events.pop(jid, None)
                 self._done_events.pop(jid, None)
+                self._hud_summary_keys.pop(jid, None)
 
     def get_job_project_id(self, job_id: str) -> str | None:
         j = self._jobs.get(str(job_id or "").strip())
@@ -233,12 +240,15 @@ class MultiEngineManager:
                 "quotaAfter": j.get("quotaAfter"),
                 "promptPreview": str(j.get("promptPreview") or ""),
                 "summaryPreview": (
-                    str(j.get("digest") or "")[:LIVE_PREVIEW_CHARS]
+                    str(j.get("digest") or "")[:24000]
                     or j.get("liveText")
                     or (j.get("progress") if j["status"] == "running" else "")
                     or ""
                 ),
                 "fullLogPath": str(j.get("fullLogPath") or ""),
+                "uiSummary": j.get("uiSummary") or "",
+                "uiSummaryModel": j.get("uiSummaryModel") or "",
+                "uiSummaryStatus": j.get("uiSummaryStatus") or "",
             }
             for j in visible
         ]
@@ -856,9 +866,9 @@ class MultiEngineManager:
             "changedFiles": [],
             "checkpointId": "",
             "promptPreview": (
-                f"[[GEMINI_TAKE]]\n{take_clean[:450]}\n[[/GEMINI_TAKE]]\n{str(prompt or '').strip()}"[:1200]
+                f"[[GEMINI_TAKE]]\n{take_clean[:4000]}\n[[/GEMINI_TAKE]]\n{str(prompt or '').strip()}"[:16000]
                 if (readonly and take_clean)
-                else str(prompt or "").strip()[:1200]
+                else str(prompt or "").strip()[:16000]
             ),
             "digest": "",
             "fullLogPath": "",
@@ -1069,11 +1079,12 @@ class MultiEngineManager:
                 finally:
                     if acquired and write_lock is not None:
                         write_lock.release()
+                    assistant_text = str(res.get("assistantText") or "")
                     if not final_digest or job["changedFiles"]:
                         try:
                             final_digest = self._build_l0_digest(
                                 job={**job, "status": final_status},
-                                assistant_text=str(res.get("assistantText") or ""),
+                                assistant_text=assistant_text,
                                 diff_info=diff_info, verify_summary=verify_summary,
                             )
                         except Exception as exc:
@@ -1088,6 +1099,10 @@ class MultiEngineManager:
                     finally:
                         job.update(terminal)
                         done_ev.set()
+                    if final_status in ("completed", "failed", "interrupted"):
+                        task = asyncio.create_task(self._summarize_hud_reply(job, assistant_text))
+                        self._hud_summary_workers.add(task)
+                        task.add_done_callback(self._hud_summary_workers.discard)
 
         worker = asyncio.create_task(_worker())
         self._workers.add(worker)
@@ -1192,11 +1207,62 @@ class MultiEngineManager:
                     "tokenUsage": job.get("tokenUsage"),
                     "quotaAfter": job.get("quotaAfter"),
                     "threadId": job.get("threadId") or "",
-                    "summaryPreview": str(job.get("digest") or "")[:2400],
-                    "promptPreview": str(job.get("promptPreview") or "")[:1200],
+                    "summaryPreview": str(job.get("digest") or "")[:24000],
+                    "promptPreview": str(job.get("promptPreview") or "")[:16000],
                     "fullLogPath": str(job.get("fullLogPath") or "")[:500],
                 }
             )
+        except Exception:
+            pass
+
+    async def _summarize_hud_reply(self, job: dict[str, Any], assistant_text: str) -> None:
+        from ...control_store import Store
+
+        try:
+            if not token_config.is_flash_feature_enabled("hudChatSummary", self.state):
+                return
+            clean_text = _ANSI_RE.sub("", assistant_text).replace("\x00", "").strip()
+            digest = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
+            job_id = job["jobId"]
+            seen = self._hud_summary_keys.setdefault(job_id, set())
+            if digest in seen:
+                return
+            seen.add(digest)
+            store = await asyncio.to_thread(Store, self.state / "control.sqlite3")
+
+            async def set_summary(status: str, summary: str = "", model: str = "") -> bool:
+                written = await asyncio.to_thread(store.update_engine_usage_summary, job_id, summary, model, status)
+                if written:
+                    job.update(uiSummary=summary, uiSummaryModel=model, uiSummaryStatus=status)
+                return written
+
+            if len(clean_text) < 500 and sum(bool(line.strip()) for line in clean_text.splitlines()) < 10:
+                await set_summary("skipped_short")
+                return
+            if not await set_summary("pending"):
+                return
+
+            try:
+                async with _HUD_SUMMARY_LIMIT:
+                    ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
+                    if not ready or cfg is None or not token_config.get_token_policy(self.state)["hudChatSummary"]:
+                        raise ValueError("HUD summary is no longer enabled")
+                    call_cfg = {**cfg, "timeoutSeconds": max(float(cfg["timeoutSeconds"]), 30.0)}
+                    raw = await asyncio.to_thread(
+                        ai_reviewer._call_llm,
+                        call_cfg,
+                        '将助手回复概括成 1 至 2 句简体中文，目标 50 至 100 字，保留关键结论。'
+                        '仅概括回复中的内容。请输出 JSON 对象 {"summary":"…"}。',
+                        clean_text,
+                        max_tokens=None,
+                    )
+                    parsed = ai_reviewer._extract_json_object(raw)
+                    summary = parsed.get("summary") if parsed else None
+                    if not isinstance(summary, str) or not summary.strip():
+                        raise ValueError("Missing HUD summary")
+                await set_summary("ready", summary.strip(), cfg["model"])
+            except (Exception, asyncio.CancelledError):
+                await set_summary("failed")
         except Exception:
             pass
 
@@ -1324,6 +1390,11 @@ class MultiEngineManager:
                    and task is not asyncio.current_task()]
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
+        summaries = [task for task in self._hud_summary_workers if task.get_loop() is asyncio.get_running_loop()]
+        for task in summaries:
+            task.cancel()
+        if summaries:
+            await asyncio.gather(*summaries, return_exceptions=True)
         await self.codex.close()
 
 

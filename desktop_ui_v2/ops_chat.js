@@ -346,6 +346,32 @@
       const rawPrompt = first.promptPreview || ref.promptPreview || first.summary;
       const { take, prompt } = splitModeratorTake(rawPrompt);
       const reply = cleanReply(first.responsePreview || ref.summaryPreview || first.log) || statusText;
+      const uiSummary = String(first.uiSummary || ref.uiSummary || "").trim();
+      const uiSummaryStatus = String(first.uiSummaryStatus || ref.uiSummaryStatus || "").trim();
+      const uiSummaryModel = String(first.uiSummaryModel || ref.uiSummaryModel || "").trim();
+      const hasUiSummary = !running && Boolean(uiSummary) && (uiSummaryStatus === "ready" || Boolean(uiSummary));
+      const rawKey = jobId(first) || first.callId || first.id || `${first.createdAt || ""}:${engineKey}:${String(prompt || "").slice(0, 40)}`;
+      const rawExpanded = hasUiSummary && readReplyRawExpansion().get(rawKey) === true;
+      const summaryModelText = uiSummaryModel
+        ? (window.formatModelLabel ? window.formatModelLabel({ model: uiSummaryModel, lang: lang === "zh" ? "zh-CN" : lang }) : uiSummaryModel)
+        : "";
+      const replyBodyHtml = hasUiSummary
+        ? `<div class="td-chat-summary-block">
+            <div class="td-chat-summary-head">
+              <span class="td-chat-summary-badge">${en ? "AI Summary" : "AI 总结"}</span>
+              ${summaryModelText ? `<span class="td-chat-summary-model">${esc(summaryModelText)}</span>` : ""}
+            </div>
+            <div class="td-chat-text td-chat-summary-text">${esc(uiSummary)}</div>
+          </div>
+          <details class="td-chat-raw-fold" data-reply-raw-key="${esc(rawKey)}"${rawExpanded ? " open" : ""}>
+            <summary class="td-chat-raw-toggle">
+              ${caret}
+              <span class="td-chat-raw-label-closed">${en ? "Expand original" : "展开原文"}</span>
+              <span class="td-chat-raw-label-open">${en ? "Collapse original" : "收起原文"}</span>
+            </summary>
+            <div class="td-chat-text td-chat-raw-body">${esc(reply)}</div>
+          </details>`
+        : `<div class="td-chat-text"${running && engine === "codex" ? " data-live-reply" : ""}>${esc(reply)}</div>`;
       const progressText = cleanProgress(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
       const tokens = first.tokenUsage || ref.tokenUsage;
@@ -389,7 +415,7 @@
           ${avatar(engineKey, engineName)}
           <div class="td-chat-bubble td-chat-reply-${engineKey}">
             <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
-            <div class="td-chat-text"${running && engine === "codex" ? " data-live-reply" : ""}>${esc(reply)}</div>
+            ${replyBodyHtml}
             ${running && progressText && progressText !== reply
               ? `<div class="td-chat-text td-chat-progress">${esc(progressText)}</div>` : ""}
             ${notes.map((note) => `<div class="td-chat-text td-chat-meta">${esc(note)}</div>`).join("")}
@@ -495,23 +521,44 @@
     const distinctEngines = new Set(turns.map((t) => String(t.first.engine || t.jobRef?.engine || "").toLowerCase()).filter(Boolean));
     const isGroupChat = distinctEngines.size >= 2;
     const renderChatTimelineHtml = () => {
+      const normalizeText = (text) => String(text || "").replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim();
+      const isDuplicateParallelPrompt = (a, b, dtSec, diffEngine) => {
+        if (!a || !b) return false;
+        if (a === b && dtSec <= 120) return true;
+        if (diffEngine && dtSec <= 30) {
+          const minLen = Math.min(a.length, b.length);
+          if (minLen >= 80 && (a.startsWith(b) || b.startsWith(a))) return true;
+        }
+        return false;
+      };
       let lastPrompt = "";
       let lastTake = "";
+      let lastEngine = "";
       let lastTurnTs = -Infinity;
       return chatTimeline.map((node) => {
         if (node.kind === "verify") {
           lastPrompt = "";
           lastTake = "";
+          lastEngine = "";
+          lastTurnTs = -Infinity;
           return renderVerifyBubble(node);
         }
         const rawPrompt = node.turn.first.promptPreview || node.turn.jobRef?.promptPreview || node.turn.first.summary;
         const { take, prompt } = splitModeratorTake(rawPrompt);
-        const normPrompt = String(prompt || "").trim();
-        const withinParallelWindow = Math.abs(node.ts - lastTurnTs) <= 120;
-        const suppressRequest = Boolean(normPrompt && normPrompt === lastPrompt && withinParallelWindow);
-        const suppressTake = Boolean(take && take === lastTake && withinParallelWindow);
-        lastPrompt = normPrompt;
-        if (take) lastTake = take;
+        const normPrompt = normalizeText(prompt);
+        const normTake = normalizeText(take);
+        const curEngine = String(node.turn.first.engine || node.turn.jobRef?.engine || "").toLowerCase();
+        const dtSec = Math.abs(node.ts - lastTurnTs);
+        const diffEngine = Boolean(curEngine && lastEngine && curEngine !== lastEngine);
+        const suppressRequest = isDuplicateParallelPrompt(normPrompt, lastPrompt, dtSec, diffEngine);
+        const suppressTake = Boolean(normTake && normTake === lastTake && dtSec <= 120);
+        if (suppressRequest) {
+          if (normPrompt.length > lastPrompt.length) lastPrompt = normPrompt;
+        } else {
+          lastPrompt = normPrompt;
+        }
+        if (normTake) lastTake = normTake;
+        lastEngine = curEngine;
         lastTurnTs = node.ts;
         return renderTurn(node.turn, { suppressRequest, suppressTake });
       }).join("");
@@ -593,12 +640,50 @@
   }
 
   const expansionStorageKey = "gb_plus_task_card_expansion";
+  const replyRawExpansionStorageKey = "gb_plus_reply_raw_expansion";
   function readExpansion() {
     try {
       return new Map(JSON.parse(window.localStorage.getItem(expansionStorageKey) || "[]"));
     } catch {
       return new Map();
     }
+  }
+
+  function readReplyRawExpansion() {
+    try {
+      return new Map(JSON.parse(window.localStorage.getItem(replyRawExpansionStorageKey) || "[]"));
+    } catch {
+      return new Map();
+    }
+  }
+
+  function writeReplyRawExpansion(rawKey, isOpen) {
+    if (!rawKey) return;
+    const entries = readReplyRawExpansion();
+    entries.delete(rawKey);
+    entries.set(rawKey, Boolean(isOpen));
+    try {
+      window.localStorage.setItem(replyRawExpansionStorageKey, JSON.stringify([...entries].slice(-200)));
+    } catch {
+      // Storage may be unavailable in the webview.
+    }
+  }
+
+  function bindReplyRawFold(fold, previousOpen) {
+    const rawKey = fold.dataset?.replyRawKey;
+    if (!rawKey) return;
+    const stored = readReplyRawExpansion();
+    let lastOpen = stored.has(rawKey)
+      ? stored.get(rawKey) === true
+      : previousOpen.has(rawKey)
+        ? previousOpen.get(rawKey) === true
+        : Boolean(fold.open);
+    fold.open = lastOpen;
+    fold.addEventListener("toggle", () => {
+      if (fold.open === lastOpen) return;
+      lastOpen = Boolean(fold.open);
+      writeReplyRawExpansion(rawKey, lastOpen);
+    });
   }
 
   function restoreExpansion(card, taskId) {
@@ -648,6 +733,7 @@
     }
     state.lastHtml = skipUnchanged ? html : null;
     const previous = new Map();
+    const previousRawOpen = new Map();
     if (sameCard) {
       for (const card of mainEl.querySelectorAll(selector)) {
         const scroll = card.querySelector(".td-chat-scroll");
@@ -658,6 +744,9 @@
           nearBottom: card.open && scroll.scrollHeight - scroll.clientHeight - scrollTop <= 32,
           live: !!card.querySelector("[data-live-reply]"),
         });
+      }
+      for (const fold of mainEl.querySelectorAll("details.td-chat-raw-fold[data-reply-raw-key]")) {
+        if (fold.dataset?.replyRawKey) previousRawOpen.set(fold.dataset.replyRawKey, Boolean(fold.open));
       }
     }
     const outerTop = sameCard ? mainEl.scrollTop : 0;
@@ -685,6 +774,9 @@
     });
     for (const card of mainEl.querySelectorAll(".td-step-group[data-turn-key]")) {
       restoreExpansion(card, taskId);
+    }
+    for (const fold of mainEl.querySelectorAll("details.td-chat-raw-fold[data-reply-raw-key]")) {
+      bindReplyRawFold(fold, previousRawOpen);
     }
     if (sameCard) mainEl.scrollTop = outerTop;
     for (const button of mainEl.querySelectorAll("[data-copy-path], [data-reveal-path], [data-copy-summary]")) {

@@ -88,6 +88,12 @@ const I18N = {
     "plugins.inspectCompactTip": "开启后按保守上限截断（搜索 30 条 / 读取 120 行）；关闭则放宽上限（两种模式均附带截断标记）。",
     "plugins.flashLogDistill": "失败日志小模型二级蒸馏",
     "plugins.flashLogDistillTip": "可选：复用「AI 安全审批」已配置的快模型（如 Qwen3.8-Flash），仅在命令失败且为非标准日志或超 4KB 落盘日志时做抽取式语义蒸馏（严格子串校验，异常时静默回退规则压缩）。",
+    "plugins.hudChatSummary": "长对话完成自动总结并折叠",
+    "plugins.hudChatSummaryTip": "独立于省流总开关：复用已测通的轻量小模型，在多模型长回复完成后自动生成精简摘要并默认折叠原文（点击可展开原文）。",
+    "plugins.independentTag": "独立生效",
+    "plugins.needAiModelBadge": "需先配置并测通小模型",
+    "plugins.goConfigureAi": "去配置",
+    "plugins.blockedByModelGate": "需先配置并测通 AI 小模型后才能开启：{items}",
     "plugins.saveGemini": "省 Gemini",
     "plugins.saveGeminiRounds": "省 Gemini 轮次",
     "plugins.tokenItemOff": "关闭此项省流",
@@ -310,6 +316,9 @@ const I18N = {
     "ai.testing": "测试中...",
     "ai.configured": "本地规则 + {model}",
     "ai.notConfigured": "当前使用：内置本地规则引擎（免 Key）",
+    "ai.dirtyHint": "配置已修改，需重新测试连接",
+    "ai.verifiedStatus": "已测通：{model}",
+    "ai.unverifiedStatus": "未测通：{model}（需点击测试连接）",
     "ai.risk.low": "AI 低危",
     "ai.risk.medium": "AI 中危",
     "ai.risk.high": "AI 高危",
@@ -487,6 +496,12 @@ const I18N = {
     "plugins.inspectCompactTip": "Use lower limits of 30 search matches and 120 read lines. Both modes mark truncated results.",
     "plugins.flashLogDistill": "Secondary Flash distillation for failed logs",
     "plugins.flashLogDistillTip": "Optional: reuse the configured AI Review fast model (e.g. Qwen3.8-Flash) only on non-zero failures with generic or >4 KB spilled logs (verified exact excerpts with automatic fallback to rule compaction).",
+    "plugins.hudChatSummary": "Auto-summarize & fold long replies",
+    "plugins.hudChatSummaryTip": "Independent of token saving: uses your verified lightweight model to summarize completed long replies and collapse the original text by default.",
+    "plugins.independentTag": "Always active",
+    "plugins.needAiModelBadge": "Requires verified AI model",
+    "plugins.goConfigureAi": "Configure",
+    "plugins.blockedByModelGate": "Configure and test the AI model before enabling: {items}",
     "plugins.saveGemini": "Save Gemini tokens",
     "plugins.saveGeminiRounds": "Save Gemini turns",
     "plugins.tokenItemOff": "Disable this optimization",
@@ -709,6 +724,9 @@ const I18N = {
     "ai.testing": "Testing...",
     "ai.configured": "Local Rules + {model}",
     "ai.notConfigured": "Active: Built-in Local Rules (Zero-Key)",
+    "ai.dirtyHint": "Config modified — re-test connection required",
+    "ai.verifiedStatus": "Verified: {model}",
+    "ai.unverifiedStatus": "Unverified: {model} (click Test Connection)",
     "ai.risk.low": "AI Low Risk",
     "ai.risk.medium": "AI Medium Risk",
     "ai.risk.high": "AI High Risk",
@@ -873,6 +891,7 @@ const state = {
   cliExpanded: false,
   aiConfig: null,
   aiConfigLoaded: false,
+  aiConfigDirty: false,
   desktopNotify: true,
   armedApprovalIds: new Set(),
   armedHubRemove: null,
@@ -894,6 +913,7 @@ const hub = createHubPanel({
   state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
   renderMultiEngineCard: engines.renderMultiEngineCard,
   populateMultiEngineModelSelects: engines.populateMultiEngineModelSelects,
+  openAiConfig: openAiConfigCard,
 });
 const { refreshHub, renderBuiltinPlugins, renderHub } = hub;
 const projects = createProjectsPanel({ state, api, dispatch, t, toast, esc, refreshAll });
@@ -1193,32 +1213,69 @@ function renderHudButton() {
   }
 }
 
+function openAiConfigCard() {
+  switchView("approvals");
+  const aiCard = document.getElementById("ai-review-card");
+  if (aiCard) {
+    aiCard.classList.remove("hidden");
+    loadAiConfig();
+    aiCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+function syncAiModelToHub(cfg) {
+  if (!cfg || typeof cfg !== "object") return;
+  state.aiConfig = cfg;
+  if (state.hub) {
+    state.hub = {
+      ...state.hub,
+      ai_model_verified: Boolean(cfg.verified),
+      ai_model_name: cfg.model || "",
+      ai_model_reason: cfg.verifiedReason || "",
+      ai_model_verified_at: cfg.verifiedAt || "",
+    };
+  }
+  renderAiConfigStatus();
+  renderBuiltinPlugins();
+}
+
 async function loadAiConfig() {
   const res = await dispatch("review.config.get");
   if (!res.ok || !res.data) return;
-  state.aiConfig = res.data;
+  const cfg = res.data.config || res.data;
   state.aiConfigLoaded = true;
+  state.aiConfigDirty = false;
   const prov = document.getElementById("ai-provider");
   const url = document.getElementById("ai-base-url");
   const model = document.getElementById("ai-model");
   const key = document.getElementById("ai-api-key");
-  if (prov) prov.value = res.data.provider || "openai";
-  if (url) url.value = res.data.baseUrl || "";
-  if (model) model.value = res.data.model || "";
+  if (prov) prov.value = cfg.provider || "openai";
+  if (url) url.value = cfg.baseUrl || "";
+  if (model) model.value = cfg.model || "";
   if (key) {
     key.value = "";
-    key.placeholder = res.data.hasApiKey ? res.data.apiKeyMasked : "sk-...";
+    key.placeholder = cfg.hasApiKey ? cfg.apiKeyMasked : "sk-...";
   }
-  renderAiConfigStatus();
+  syncAiModelToHub(cfg);
 }
 
 function renderAiConfigStatus() {
   const el = document.getElementById("ai-cfg-status");
-  if (!el || !state.aiConfig) return;
-  el.style.color = "var(--ok-text, #1b7f4b)";
-  if (state.aiConfig.configured) {
-    el.textContent = t("ai.configured", { model: window.formatModelLabel({ model: state.aiConfig.model }) });
+  if (!el) return;
+  if (state.aiConfigDirty) {
+    el.style.color = "var(--warn-text, #b45309)";
+    el.textContent = t("ai.dirtyHint");
+    return;
+  }
+  if (!state.aiConfig) return;
+  if (state.aiConfig.verified) {
+    el.style.color = "var(--ok-text, #1b7f4b)";
+    el.textContent = t("ai.verifiedStatus", { model: window.formatModelLabel({ model: state.aiConfig.model }) });
+  } else if (state.aiConfig.configured) {
+    el.style.color = "var(--warn-text, #b45309)";
+    el.textContent = t("ai.unverifiedStatus", { model: window.formatModelLabel({ model: state.aiConfig.model }) });
   } else {
+    el.style.color = "var(--muted)";
     el.textContent = t("ai.notConfigured");
   }
 }
@@ -1820,18 +1877,41 @@ function bindEvents() {
     apiKey: document.getElementById("ai-api-key")?.value.trim() || "",
   });
 
+  const checkAiFormDirty = () => {
+    const form = readAiForm();
+    const saved = state.aiConfig || {};
+    const dirty = Boolean(
+      form.apiKey
+      || form.provider !== (saved.provider || "openai")
+      || form.baseUrl !== (saved.baseUrl || "")
+      || form.model !== (saved.model || "")
+    );
+    if (state.aiConfigDirty !== dirty) {
+      state.aiConfigDirty = dirty;
+      renderAiConfigStatus();
+      renderBuiltinPlugins();
+    }
+  };
+
+  for (const fieldId of ["ai-provider", "ai-base-url", "ai-model", "ai-api-key"]) {
+    const fieldEl = document.getElementById(fieldId);
+    fieldEl?.addEventListener("input", checkAiFormDirty);
+    fieldEl?.addEventListener("change", checkAiFormDirty);
+  }
+
   engines.bindEvents();
 
   document.getElementById("btn-ai-save")?.addEventListener("click", async () => {
     const res = await dispatch("review.config.save", { config: readAiForm() });
     if (!res.ok) return toast(res.error?.message || t("ai.saveFailed"), true);
-    state.aiConfig = res.data;
+    const cfg = res.data?.config || res.data;
+    state.aiConfigDirty = false;
     const keyEl = document.getElementById("ai-api-key");
     if (keyEl) {
       keyEl.value = "";
-      keyEl.placeholder = res.data.hasApiKey ? res.data.apiKeyMasked : "sk-...";
+      keyEl.placeholder = cfg.hasApiKey ? cfg.apiKeyMasked : "sk-...";
     }
-    renderAiConfigStatus();
+    syncAiModelToHub(cfg);
     toast(t("ai.saved"));
   });
 
@@ -1844,6 +1924,30 @@ function bindEvents() {
     try {
       const res = await dispatch("review.config.test", { config: readAiForm() });
       const data = res.ok ? res.data : null;
+      if (data?.config) {
+        const cfg = {
+          ...data.config,
+          verified: typeof data.config.verified === "boolean" ? data.config.verified : Boolean(data.verified ?? data.ok),
+          verifiedAt: data.config.verifiedAt || data.verifiedAt || "",
+        };
+        if (data.ok || cfg.verified) {
+          state.aiConfigDirty = false;
+          const keyEl = document.getElementById("ai-api-key");
+          if (keyEl) {
+            keyEl.value = "";
+            keyEl.placeholder = cfg.hasApiKey ? cfg.apiKeyMasked : "sk-...";
+          }
+        }
+        syncAiModelToHub(cfg);
+      } else if (data && data.ok) {
+        state.aiConfigDirty = false;
+        syncAiModelToHub({
+          ...(state.aiConfig || {}),
+          ...readAiForm(),
+          verified: Boolean(data.verified ?? true),
+          verifiedAt: data.verifiedAt || "",
+        });
+      }
       if (data && data.ok) {
         toast(data.message || (t("ai.connected")));
       } else {

@@ -214,6 +214,7 @@
         hasError: Boolean(g.hasError),
         project: g.projectId || "",
         updatedAt: g.updatedAt || g.createdAt || "",
+        uiSummary: g.uiSummary || "",
         steps: g.steps || [],
         usageSummary: g.usageSummary,
         files: g.files || [],
@@ -259,7 +260,8 @@
     return state.items.filter((it) => {
       if (state.projectFilter && it.project && it.project !== state.projectFilter) return false;
       if (kw) {
-        const hay = `${it.chatTitleFull} ${it.title} ${it.turnPrompt} ${it.project}`.toLowerCase();
+        const summaries = (it.steps || []).map((st) => st?.uiSummary || st?.jobRef?.uiSummary || "").filter(Boolean).join(" ");
+        const hay = `${it.chatTitleFull} ${it.title} ${it.turnPrompt} ${it.uiSummary || ""} ${summaries} ${it.project}`.toLowerCase();
         if (!hay.includes(kw)) return false;
       }
       return true;
@@ -336,6 +338,8 @@
             ${b.turns.map((it) => {
               const tipParts = [it.title];
               if (it.turnPrompt && it.turnPrompt !== it.title) tipParts.push(it.turnPrompt);
+              const latestSummary = it.uiSummary || [...(it.steps || [])].reverse().map((st) => st?.uiSummary || st?.jobRef?.uiSummary || "").find(Boolean);
+              if (latestSummary) tipParts.push(latestSummary);
               tipParts.push(`${it.project || "—"} · ${it.steps.length} 步 · ${it.files.length} 个文件 · ${fmtFullTime(it.updatedAt)}`);
               const tipText = tipParts.join("\n");
               return `

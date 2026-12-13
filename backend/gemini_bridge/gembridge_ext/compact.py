@@ -323,10 +323,9 @@ def _distill_failure_with_flash(
     from . import ai_reviewer
 
     directory = (state_directory if state_directory is not None else state_dir()).resolve()
-    cfg = ai_reviewer.load_review_config(directory)
-    ready, reason = ai_reviewer.is_config_ready(cfg)
-    if not ready:
-        return None, f"unconfigured:{reason}"
+    ready, cfg, reason = ai_reviewer.is_flash_model_ready(directory)
+    if not ready or cfg is None:
+        return None, f"unverified:{reason}"
 
     call_cfg = dict(cfg)
     call_cfg["timeoutSeconds"] = max(float(cfg.get("timeoutSeconds") or 0.0), _FLASH_DISTILL_MIN_TIMEOUT_SEC)

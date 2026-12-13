@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 from ..settings import read_json, state_dir, write_json
+from . import ai_reviewer
 
 TOKEN_POLICY_FILENAME = "token_policy.json"
 DEFAULT_TOKEN_POLICY: dict[str, bool] = {
@@ -17,7 +18,9 @@ DEFAULT_TOKEN_POLICY: dict[str, bool] = {
     "commandAutoCompact": True,
     "inspectCompactLimits": True,
     "flashLogDistill": True,
+    "hudChatSummary": True,
 }
+FLASH_DEPENDENT_FEATURES = frozenset({"flashLogDistill", "hudChatSummary"})
 
 
 def get_token_policy(directory: Path | None = None) -> dict[str, bool]:
@@ -32,24 +35,41 @@ def get_token_policy(directory: Path | None = None) -> dict[str, bool]:
     return out
 
 
-def save_token_policy(directory: Path | None, patch: dict[str, object]) -> dict[str, bool]:
+def save_token_policy(directory: Path | None, patch: dict[str, object]) -> dict[str, bool | list[str]]:
     """Persist partial or full updates to the token-saving policy."""
     base = (directory if directory is not None else state_dir()).resolve()
     cur = get_token_policy(base)
+    blocked = []
     if isinstance(patch, dict):
+        requested = [k for k in DEFAULT_TOKEN_POLICY if k in FLASH_DEPENDENT_FEATURES and patch.get(k)]
+        if requested and not ai_reviewer.is_flash_model_ready(base)[0]:
+            blocked = requested
         for k in DEFAULT_TOKEN_POLICY:
-            if k in patch:
+            if k in patch and k not in blocked:
                 cur[k] = bool(patch[k])
     p = base / TOKEN_POLICY_FILENAME
     p.parent.mkdir(parents=True, exist_ok=True)
     write_json(p, cur)
+    if blocked:
+        return {**cur, "blockedByModelGate": blocked}
     return cur
 
 
 def is_token_saving_enabled(feature: str, directory: Path | None = None) -> bool:
-    """Return True only when master token-saving mode AND the named sub-feature are both enabled."""
+    """Check the effective policy for the named feature."""
+    if feature in FLASH_DEPENDENT_FEATURES:
+        return is_flash_feature_enabled(feature, directory)
     pol = get_token_policy(directory)
     return bool(pol.get("enabled", False) and pol.get(feature, False))
+
+
+def is_flash_feature_enabled(feature: str, directory: Path | None = None) -> bool:
+    if not ai_reviewer.is_flash_model_ready(directory)[0] or feature not in FLASH_DEPENDENT_FEATURES:
+        return False
+    policy = get_token_policy(directory)
+    if feature == "hudChatSummary":
+        return policy.get(feature, True)
+    return policy["enabled"] and policy.get(feature, True)
 
 _SECRET_PATTERNS = (
     re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),

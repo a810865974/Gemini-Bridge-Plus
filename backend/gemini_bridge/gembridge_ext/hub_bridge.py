@@ -739,6 +739,11 @@ def _status_with_presets(hub: McpHub, directory: Path | None = None) -> dict[str
     snap["presets"] = hub.list_presets()
     snap["disabled_builtin_plugins"] = sorted(get_disabled_builtin_plugins(directory))
     snap["token_policy"] = get_token_policy(directory)
+    review = get_public_review_config(directory if directory is not None else state_dir())
+    snap["ai_model_verified"] = review["verified"]
+    snap["ai_model_name"] = review["model"]
+    snap["ai_model_reason"] = review["verifiedReason"]
+    snap["ai_model_verified_at"] = review["verifiedAt"]
     return snap
 
 

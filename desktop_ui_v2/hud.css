@@ -623,6 +623,16 @@
   text-overflow: ellipsis;
 }
 
+.tl-card-files.tl-card-ui-summary {
+  font-family: inherit;
+  color: var(--text-2);
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  line-height: 1.4;
+}
+
 .tl-active-steps {
   display: flex;
   flex-direction: column;

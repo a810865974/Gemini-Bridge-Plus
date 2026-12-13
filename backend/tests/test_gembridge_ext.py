@@ -876,7 +876,8 @@ class TestGemBridgeExt(unittest.TestCase):
             )
             self.assertTrue(saved["ok"], saved)
             self.assertTrue(saved["data"]["configured"])
-            self.assertEqual(saved["data"]["engineMode"], "llm+rules")
+            self.assertEqual(saved["data"]["engineMode"], "local-rules")
+            self.assertEqual(saved["data"]["verifiedReason"], "not_tested")
             self.assertTrue(saved["data"]["hasApiKey"])
             self.assertEqual(saved["data"]["apiKeyMasked"], "sk-t...abcd")
 
@@ -892,6 +893,82 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(saved2["ok"], saved2)
             self.assertEqual(saved2["data"]["model"], "gpt-4.1-mini")
             self.assertTrue(saved2["data"]["hasApiKey"])
+
+    def test_review_connection_verifies_effective_config_and_rejects_stale_results(self):
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext import ai_reviewer as reviewer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            override = {
+                "provider": " OPENAI ", "baseUrl": " https://example.invalid/v1/// ",
+                "model": " small ", "apiKey": " secret ",
+            }
+            normalized = {**override, "provider": "openai", "baseUrl": "https://example.invalid/v1",
+                          "model": "small", "apiKey": "secret"}
+            fingerprint = reviewer.compute_config_fingerprint(override)
+            self.assertRegex(fingerprint, r"^[0-9a-f]{24}$")
+            self.assertEqual(fingerprint, reviewer.compute_config_fingerprint(normalized))
+            self.assertEqual(reviewer.load_review_config(state)["configVersion"], 1)
+
+            for invalid in ("garbled", '{"ok": 1}', '{"ok": false}', '{"unrelated": true}', 'prefix {"ok": true}'):
+                with self.subTest(invalid=invalid), patch.object(reviewer, "_call_llm", return_value=invalid):
+                    self.assertFalse(reviewer.test_review_connection(state, override)["verified"])
+                    self.assertEqual(reviewer.load_review_config(state)["configVersion"], 1)
+
+            with patch.object(reviewer, "_call_llm", return_value='{"ok": true}'):
+                result = reviewer.test_review_connection(state, override)
+            self.assertTrue(result["verified"])
+            self.assertTrue(result["verifiedAt"])
+            public = result["config"]
+            self.assertEqual(public["engineMode"], "llm+rules")
+            self.assertEqual(public["configVersion"], 2)
+            self.assertEqual(public["verifiedLatencyMs"], result["latencyMs"])
+            self.assertNotIn("apiKey", public)
+            self.assertNotIn("verifiedFingerprint", public)
+            cfg = reviewer.load_review_config(state)
+            self.assertEqual(cfg["verifiedFingerprint"], fingerprint)
+            self.assertEqual(reviewer.is_config_verified({**cfg, "model": "changed"}), (False, "config_changed"))
+            saved = reviewer.save_review_config(state, {**override, "apiKey": "", "timeoutSeconds": 16})
+            self.assertEqual(saved["verifiedAt"], result["verifiedAt"])
+            self.assertEqual(saved["configVersion"], 2)
+            self.assertEqual(reviewer.load_review_config(state)["apiKey"], "secret")
+
+            for change in ({"baseUrl": "https://other.invalid/v1"}, {"model": "other"}, {"apiKey": "new-secret"}):
+                with self.subTest(change=change):
+                    with patch.object(reviewer, "_call_llm", return_value='{"pong": "ready"}'):
+                        before = reviewer.test_review_connection(state, override)["config"]
+                    saved = reviewer.save_review_config(state, change)
+                    self.assertEqual(saved["configVersion"], before["configVersion"] + 1)
+                    self.assertEqual(saved["verifiedReason"], "not_tested")
+                    self.assertEqual(saved["verifiedAt"], "")
+                    self.assertEqual(saved["verifiedLatencyMs"], 0)
+                    with patch.object(reviewer, "_call_llm") as llm:
+                        self.assertEqual(reviewer.review_action(state, action="list_directory", project="demo")["source"], "rules")
+                        llm.assert_not_called()
+
+            with patch.object(reviewer, "_call_llm", return_value='"pong"'):
+                self.assertTrue(reviewer.test_review_connection(state, override)["verified"])
+            with patch.object(reviewer, "_call_llm", return_value="garbled"):
+                self.assertTrue(reviewer.test_review_connection(state, {"model": "draft"})["config"]["verified"])
+                self.assertFalse(reviewer.test_review_connection(state)["config"]["verified"])
+            self.assertEqual(reviewer.load_review_config(state)["verifiedFingerprint"], "")
+
+            def save_while_testing(*_args, **_kwargs):
+                reviewer.save_review_config(state, {"model": "newer"})
+                reviewer.save_review_config(state, {"model": "small"})
+                return '{"ok": true}'
+
+            before_version = reviewer.load_review_config(state)["configVersion"]
+            with patch.object(reviewer, "_call_llm", side_effect=save_while_testing):
+                stale = reviewer.test_review_connection(state, {"model": "obsolete"})
+            self.assertFalse(stale["ok"])
+            self.assertFalse(stale["config"]["verified"])
+            self.assertEqual(stale["config"]["model"], "small")
+            self.assertEqual(stale["config"]["configVersion"], before_version + 2)
+            cleared = reviewer.save_review_config(state, {"apiKey": "ignored", "clearApiKey": True})
+            self.assertFalse(cleared["hasApiKey"])
+            self.assertEqual(cleared["verifiedReason"], "Missing API Key")
 
     def test_task_progress_store_and_unified_timeline(self):
         from gemini_bridge.gembridge_ext.task_progress import TaskProgressStore
@@ -3495,9 +3572,9 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(snapshot["summaryPreview"], "")
             self.assertEqual(snapshot["fullLogPath"], "logs/consult.log")
 
-            job.update(status="completed", digest="x" * 2500)
+            job.update(status="completed", digest="x" * 25000)
             snapshot, = manager.list_jobs()
-            self.assertEqual(snapshot["summaryPreview"], "x" * 2400)
+            self.assertEqual(snapshot["summaryPreview"], "x" * 24000)
 
     def test_ops_group_merges_job_usage_and_displays_terminal_status(self) -> None:
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
@@ -4350,6 +4427,182 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertNotIn("PowerShell 7 (`pwsh`)", no_pwsh)
             self.assertIn("PowerShell 5.1", no_pwsh)
 
+    def test_token_policy_and_compact_enforce_verified_model_gate(self):
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext import ai_reviewer, compact, config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            ai_reviewer.save_review_config(state, {"baseUrl": "http://localhost:11434/v1", "model": "small"})
+            result = handle_native_op("token_policy.save", {"config": {"hudChatSummary": True}}, state)
+            self.assertEqual(result["blockedByModelGate"], ["hudChatSummary"])
+            config.save_token_policy(state, {"flashLogDistill": False, "hudChatSummary": False})
+            result = handle_native_op("token_policy.save", {"config": {
+                "flashLogDistill": True, "hudChatSummary": True, "enabled": True,
+            }}, state)
+            self.assertEqual(set(result["blockedByModelGate"]), config.FLASH_DEPENDENT_FEATURES)
+            self.assertTrue(result["enabled"])
+            self.assertFalse(config.get_token_policy(state)["flashLogDistill"])
+            self.assertFalse(config.get_token_policy(state)["hudChatSummary"])
+
+            with patch.object(ai_reviewer, "_call_llm") as llm:
+                out = compact.compact_command_output(
+                    "RuntimeError: widget failed", "", exit_code=2,
+                    enable_flash_distill=True, state_directory=state,
+                )
+                self.assertFalse(out["flash_distilled"])
+                self.assertEqual(out["flash_status"], "unverified:not_tested")
+                self.assertIn("widget failed", out["summary"])
+                llm.assert_not_called()
+
+            with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
+                tested = ai_reviewer.test_review_connection(state)
+            self.assertTrue(tested["verified"])
+            result = config.save_token_policy(state, {"flashLogDistill": True, "hudChatSummary": True})
+            self.assertNotIn("blockedByModelGate", result)
+            self.assertTrue(config.is_token_saving_enabled("flashLogDistill", state))
+            config.save_token_policy(state, {"enabled": False})
+            self.assertFalse(config.is_token_saving_enabled("flashLogDistill", state))
+            self.assertTrue(config.is_flash_feature_enabled("hudChatSummary", state))
+
+            status = handle_native_op("hub.status", {}, state)
+            self.assertTrue(status["ai_model_verified"])
+            self.assertEqual(status["ai_model_name"], "small")
+            self.assertEqual(status["ai_model_reason"], "")
+            self.assertEqual(status["ai_model_verified_at"], tested["verifiedAt"])
+            ai_reviewer.save_review_config(state, {"model": "changed"})
+            self.assertFalse(config.is_flash_feature_enabled("hudChatSummary", state))
+
+    def test_engine_usage_summary_migration_preview_limits_and_notifications(self):
+        from gemini_bridge.control_store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            path = state / "control.sqlite3"
+            store = Store(path)
+            record = {"jobId": "old-job", "promptPreview": "研" * 17000, "summaryPreview": "结" * 25000}
+            store.record_engine_usage(record)
+            with store.tx() as db:
+                for column in ("ui_summary", "ui_summary_model", "ui_summary_status"):
+                    db.execute(f"ALTER TABLE engine_usage_records DROP COLUMN {column}")
+            store = Store(path)
+            saved, = Store(path).list_engine_usage()
+            self.assertEqual(saved["promptPreview"], "研" * 16000)
+            self.assertEqual(saved["summaryPreview"], "结" * 24000)
+            self.assertEqual((saved["uiSummary"], saved["uiSummaryModel"], saved["uiSummaryStatus"]), ("", "", ""))
+            self.assertFalse(store.update_engine_usage_summary("missing", "", "", "pending"))
+
+            events = []
+            watcher = desktop_ui.ApprovalWatcher(state, lambda _: None, lambda: None, on_state_change=events.append)
+            watcher.poll_once()
+            self.assertTrue(store.update_engine_usage_summary("old-job", "", "", "pending"))
+            watcher.poll_once()
+            self.assertTrue(store.update_engine_usage_summary("old-job", "检查结果已确认。", "small", "ready"))
+            watcher.poll_once()
+            self.assertEqual(events, [{"reason": "state"}, {"reason": "state"}])
+            store.record_engine_usage(record)
+            saved, = store.list_engine_usage()
+            self.assertEqual((saved["uiSummary"], saved["uiSummaryModel"], saved["uiSummaryStatus"]),
+                             ("检查结果已确认。", "small", "ready"))
+
+    def test_terminal_jobs_persist_hud_summary_and_project_it_to_ops(self):
+        import asyncio
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import ai_reviewer
+        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+
+        async def run(state):
+            mgr = manager.MultiEngineManager(state)
+            store = Store(state / "control.sqlite3")
+            with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
+                self.assertTrue(ai_reviewer.test_review_connection(
+                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small"},
+                )["verified"])
+
+            started = asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+            long_reply = "独立建议及理由。" * 4000
+            summary = "建议保留现有方案，并补充回归验证以确认终态更新。"
+            reply = AsyncMock()
+
+            def summarize(_cfg, _system, text, *, max_tokens):
+                if text != long_reply:
+                    raise TimeoutError("upstream timeout")
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(5):
+                    raise TimeoutError("test did not release the model call")
+                return json.dumps({"summary": summary}, ensure_ascii=False)
+
+            async def finish(status, text, **options):
+                reply.return_value = {"status": status, "assistantText": text}
+                return await mgr.start_job(project_id="demo", project_root=state, prompt="提" * 17000, **options)
+
+            with (
+                patch.object(mgr.codex, "run_turn", reply),
+                patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
+                patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
+            ):
+                try:
+                    completed = await finish("completed", "\x1b[32m" + long_reply + "\x1b[0m", moderator_take="评" * 5000)
+                    self.assertEqual(completed["status"], "completed")
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    job_id = completed["jobId"]
+                    job = mgr._jobs[job_id]
+                    pending, = store.list_engine_usage()
+                    self.assertEqual(pending["uiSummaryStatus"], "pending")
+                    self.assertEqual(pending["promptPreview"], (
+                        "[[GEMINI_TAKE]]\n" + "评" * 4000 + "\n[[/GEMINI_TAKE]]\n" + "提" * 17000
+                    )[:16000])
+                    self.assertEqual(len(pending["summaryPreview"]), 24000)
+                    await mgr._summarize_hud_reply(job, long_reply)
+                    llm.assert_called_once()
+                    self.assertGreaterEqual(llm.call_args.args[0]["timeoutSeconds"], 30.0)
+                    self.assertIsNone(llm.call_args.kwargs["max_tokens"])
+                finally:
+                    release.set()
+                await asyncio.gather(*mgr._hud_summary_workers)
+                self.assertEqual(mgr.get_job(job_id)["uiSummaryStatus"], "ready")
+                self.assertEqual(mgr.get_job(job_id)["uiSummary"], summary)
+
+                short = await finish("interrupted", "简短回复")
+                await asyncio.gather(*mgr._hud_summary_workers)
+                self.assertEqual(mgr.get_job(short["jobId"])["uiSummaryStatus"], "skipped_short")
+                llm.assert_called_once()
+
+                failed = await finish("failed", "\n".join(["一行回复"] * 10))
+                await asyncio.gather(*mgr._hud_summary_workers)
+                self.assertEqual(failed["status"], "failed")
+                self.assertEqual(llm.call_count, 2)
+                records = {row["jobId"]: row for row in store.list_engine_usage()}
+                self.assertEqual(records[short["jobId"]]["uiSummaryStatus"], "skipped_short")
+                self.assertEqual(records[failed["jobId"]]["uiSummaryStatus"], "failed")
+                self.assertEqual(records[failed["jobId"]]["uiSummary"], "")
+
+            saved = records[job_id]
+            ts = saved["startedTs"]
+            activity = [
+                {"id": "consult", "action": "agent_consult", "jobId": job_id, "status": "ok",
+                 "createdAt": datetime.fromtimestamp(ts, timezone.utc).isoformat()},
+                {"id": "poll", "action": "agent_job_status", "jobId": job_id, "status": "ok",
+                 "createdAt": datetime.fromtimestamp(ts + 1, timezone.utc).isoformat()},
+            ]
+            stale_live = {**saved, "uiSummary": "", "uiSummaryModel": "", "uiSummaryStatus": "pending"}
+            grouped = build_ops_groups([], activity, engine_usage=[stale_live, saved])
+            steps = {step["id"]: step for card in grouped["items"] for step in card["steps"]}
+            for target in (steps["consult"], steps["poll"], steps["poll"]["jobRef"]):
+                self.assertEqual(target["uiSummary"], summary)
+                self.assertEqual(target["uiSummaryModel"], "small")
+                self.assertEqual(target["uiSummaryStatus"], "ready")
+            await mgr.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(run(Path(tmp)))
+
     def test_prompt_hygiene_verification_division_and_flash_log_distill(self):
         import json
         from unittest.mock import patch
@@ -4402,7 +4655,7 @@ class TestGemBridgeExt(unittest.TestCase):
             "next_check": "Inspect widget_cache lookup for key=42",
         })
         with (
-            patch.object(ai_reviewer, "load_review_config", return_value=fake_cfg),
+            patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, fake_cfg, "")),
             patch.object(ai_reviewer, "_call_llm", return_value=good_json) as mock_llm,
         ):
             dist = compact.compact_command_output(sample_log, "", exit_code=2, enable_flash_distill=True)
@@ -4420,7 +4673,7 @@ class TestGemBridgeExt(unittest.TestCase):
             "next_check": "none",
         })
         with (
-            patch.object(ai_reviewer, "load_review_config", return_value=fake_cfg),
+            patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, fake_cfg, "")),
             patch.object(ai_reviewer, "_call_llm", return_value=hallucinated_json),
         ):
             fb = compact.compact_command_output(sample_log, "", exit_code=2, enable_flash_distill=True)

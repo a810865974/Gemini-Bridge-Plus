@@ -1,4 +1,4 @@
-export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, renderMultiEngineCard, populateMultiEngineModelSelects }) {
+export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, renderMultiEngineCard, populateMultiEngineModelSelects, openAiConfig }) {
   let _lastBuiltinSig = "";
   let _lastPresetsSig = "";
   let _lastServersSig = "";
@@ -12,6 +12,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     commandAutoCompact: true,
     inspectCompactLimits: true,
     flashLogDistill: true,
+    hudChatSummary: true,
   };
 
   function getTokenPolicy() {
@@ -19,8 +20,33 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     return { ...DEFAULT_TOKEN_POLICY, ...raw };
   }
 
+  function isAiModelReady() {
+    if (state.aiConfigDirty) return false;
+    if (state.hub && typeof state.hub.ai_model_verified === "boolean") {
+      return state.hub.ai_model_verified;
+    }
+    return Boolean(state.aiConfig && state.aiConfig.verified);
+  }
+
+  function tokenPolicyKeyLabel(key) {
+    const map = {
+      flashLogDistill: t("plugins.flashLogDistill"),
+      hudChatSummary: t("plugins.hudChatSummary"),
+    };
+    return map[key] || key;
+  }
+
+  function notifyBlockedByModelGate(data) {
+    const blocked = Array.isArray(data?.blockedByModelGate) ? data.blockedByModelGate : [];
+    if (!blocked.length) return false;
+    const labels = blocked.map(tokenPolicyKeyLabel).join(" / ");
+    toast(t("plugins.blockedByModelGate", { items: labels }), true);
+    return true;
+  }
+
   function renderTokenPolicyDrawerHtml(policy, pipelinePlugin, isPipelineOn) {
     const masterOn = Boolean(policy.enabled);
+    const aiReady = isAiModelReady();
     const items = [
       {
         key: "engineL0Distill",
@@ -45,23 +71,38 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         title: t("plugins.flashLogDistill"),
         tag: t("plugins.saveGemini"),
         desc: t("plugins.flashLogDistillTip"),
+        requiresAiModel: true,
+      },
+      {
+        key: "hudChatSummary",
+        title: t("plugins.hudChatSummary"),
+        tag: t("plugins.independentTag"),
+        desc: t("plugins.hudChatSummaryTip"),
+        requiresAiModel: true,
+        independent: true,
       },
     ];
     const subRowsHtml = items
       .map((it) => {
-        const checked = Boolean(policy[it.key]);
+        const gated = Boolean(it.requiresAiModel && !aiReady);
+        const checked = gated ? false : Boolean(policy[it.key]);
+        const paused = !it.independent && !masterOn;
         return `
-      <div class="tp-sub-row${masterOn ? "" : " is-paused"}">
+      <div class="tp-sub-row${paused ? " is-paused" : ""}${gated ? " is-gated" : ""}">
         <div class="tp-sub-main" data-gb-tip="${esc(it.desc)}">
           <div class="tp-sub-title">
             <span>${esc(it.title)}</span>
             <span class="pill pill-muted">${esc(it.tag)}</span>
+            ${gated ? `<span class="pill warn tp-gate-badge">${esc(t("plugins.needAiModelBadge"))}</span>` : ""}
           </div>
         </div>
-        <label class="toggle-switch toggle-switch-sm" title="${esc(checked ? t("plugins.tokenItemOff") : t("plugins.tokenItemOn"))}">
-          <input type="checkbox" data-token-policy-key="${esc(it.key)}" ${checked ? "checked" : ""} />
-          <span class="toggle-slider"></span>
-        </label>
+        <div class="tp-sub-actions">
+          ${gated ? `<button type="button" class="btn btn-secondary btn-xs tp-go-cfg-btn" data-go-ai-config="1">${esc(t("plugins.goConfigureAi"))}</button>` : ""}
+          <label class="toggle-switch toggle-switch-sm" title="${esc(gated ? t("plugins.needAiModelBadge") : (checked ? t("plugins.tokenItemOff") : t("plugins.tokenItemOn")))}">
+            <input type="checkbox" data-token-policy-key="${esc(it.key)}" ${checked ? "checked" : ""} ${gated ? "disabled" : ""} />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
       </div>`;
       })
       .join("");
@@ -272,6 +313,8 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       lang: state.lang,
       tpExpanded: Boolean(state.tokenPolicyExpanded),
       policy,
+      aiModelReady: isAiModelReady(),
+      aiModelDirty: Boolean(state.aiConfigDirty),
       isPipelineOn,
       items: corePlugins.map((pl) => [pl.id, !disabledSet.has(pl.id)]),
     });
@@ -623,7 +666,9 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           }
         }
         renderBuiltinPlugins();
-        toast(enabled ? t("plugins.tokenEnabled") : t("plugins.tokenDisabled"));
+        if (!notifyBlockedByModelGate(res.data)) {
+          toast(enabled ? t("plugins.tokenEnabled") : t("plugins.tokenDisabled"));
+        }
       } finally {
         tpMaster.disabled = false;
       }
@@ -643,8 +688,10 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         }
         state.hub = { ...state.hub, token_policy: res.data };
         renderBuiltinPlugins();
+        notifyBlockedByModelGate(res.data);
       } finally {
-        tpItem.disabled = false;
+        const gated = (key === "flashLogDistill" || key === "hudChatSummary") && !isAiModelReady();
+        tpItem.disabled = gated;
       }
       return;
     }
@@ -790,6 +837,14 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       } else {
         toast(t("plugins.probeDone", { name: targetName, n: cnt }));
       }
+      return;
+    }
+
+    const goAiBtn = e.target.closest("[data-go-ai-config]");
+    if (goAiBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openAiConfig?.();
       return;
     }
 

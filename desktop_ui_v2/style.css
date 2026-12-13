@@ -895,6 +895,21 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 .tp-sub-row.is-paused {
   opacity: 0.54;
 }
+.tp-sub-row.is-gated {
+  border-style: dashed;
+}
+.tp-sub-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.tp-gate-badge {
+  font-size: 11px;
+}
+.tp-go-cfg-btn {
+  white-space: nowrap;
+}
 .tp-sub-main {
   min-width: 0;
   flex: 1;

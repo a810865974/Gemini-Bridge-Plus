@@ -84,7 +84,10 @@ class Store(NoteRouting):
                     thread_id TEXT,
                     summary_preview TEXT,
                     prompt_preview TEXT,
-                    full_log_path TEXT
+                    full_log_path TEXT,
+                    ui_summary TEXT DEFAULT '',
+                    ui_summary_model TEXT DEFAULT '',
+                    ui_summary_status TEXT DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
             """)
@@ -133,6 +136,9 @@ class Store(NoteRouting):
                 db.execute("ALTER TABLE engine_usage_records ADD COLUMN prompt_preview TEXT")
             if "full_log_path" not in eu_cols:
                 db.execute("ALTER TABLE engine_usage_records ADD COLUMN full_log_path TEXT")
+            for column in ("ui_summary", "ui_summary_model", "ui_summary_status"):
+                if column not in eu_cols:
+                    db.execute(f"ALTER TABLE engine_usage_records ADD COLUMN {column} TEXT DEFAULT ''")
 
     @contextmanager
     def tx(self):
@@ -1035,17 +1041,22 @@ class Store(NoteRouting):
         if cache_hit_pct is None and input_tok > 0:
             cache_hit_pct = round((cached_tok / input_tok) * 100.0, 1)
         quota_json = json.dumps(quota_after, ensure_ascii=False) if quota_after else None
-        summary_preview = str(record.get("summaryPreview") or "")[:2400]
-        prompt_preview = str(record.get("promptPreview") or "")[:1200]
+        summary_preview = str(record.get("summaryPreview") or "")[:24000]
+        prompt_preview = str(record.get("promptPreview") or "")[:16000]
         full_log_path = str(record.get("fullLogPath") or "")[:500]
         with self.tx() as db:
+            summary = db.execute(
+                "SELECT ui_summary, ui_summary_model, ui_summary_status FROM engine_usage_records WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
             db.execute(
                 """INSERT OR REPLACE INTO engine_usage_records(
                     job_id, started_ts, finished_ts, project_id, engine, model, effort,
                     readonly, status, duration_ms, input_tokens, cached_input_tokens,
                     output_tokens, reasoning_tokens, total_tokens, cache_hit_pct,
-                    quota_after_json, thread_id, summary_preview, prompt_preview, full_log_path
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    quota_after_json, thread_id, summary_preview, prompt_preview, full_log_path,
+                    ui_summary, ui_summary_model, ui_summary_status
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     job_id,
                     started_ts,
@@ -1068,8 +1079,17 @@ class Store(NoteRouting):
                     summary_preview,
                     prompt_preview,
                     full_log_path,
+                    *(summary or ("", "", "")),
                 ),
             )
+
+    def update_engine_usage_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
+        with self.tx() as db:
+            return db.execute(
+                """UPDATE engine_usage_records SET ui_summary=?, ui_summary_model=?, ui_summary_status=?
+                   WHERE job_id=?""",
+                (summary, model, status, job_id),
+            ).rowcount > 0
 
     def list_engine_usage(self, *, limit: int = 200, project_id: str | None = None) -> list[dict]:
         """List persisted multi-engine token usage & post-run remaining quota records (newest first)."""
@@ -1129,6 +1149,9 @@ class Store(NoteRouting):
                     "summaryPreview": r["summary_preview"] or "",
                     "promptPreview": r["prompt_preview"] or "",
                     "fullLogPath": r["full_log_path"] or "",
+                    "uiSummary": r["ui_summary"] or "",
+                    "uiSummaryModel": r["ui_summary_model"] or "",
+                    "uiSummaryStatus": r["ui_summary_status"] or "",
                 }
             )
         return out

@@ -253,17 +253,30 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
             .join("")}</div>`
         : "";
 
+      const latestUiSummary = (() => {
+        if (g.uiSummary && String(g.uiSummary).trim()) return String(g.uiSummary).trim();
+        const steps = g.steps || [];
+        for (let i = steps.length - 1; i >= 0; i--) {
+          const st = steps[i];
+          const s = String(st?.uiSummary || st?.jobRef?.uiSummary || "").trim();
+          if (s) return s;
+        }
+        return "";
+      })();
+
       const collapsedPreview = !expanded && entries.length
-        ? `<div class="tl-card-files">${esc(
-            entries
-              .slice(-3)
-              .map(({ st: step, items }) => {
-                const st = step || items[items.length - 1].st;
-                return st.action === "project_inspect" && items?.length === 1 && st.summary
-                  ? st.summary : window.gbLabels.formatActionLabel(st.action, state.lang);
-              })
-              .join(" → ")
-          )}</div>`
+        ? (latestUiSummary
+          ? `<div class="tl-card-files tl-card-ui-summary" title="${esc(latestUiSummary)}">${esc(latestUiSummary)}</div>`
+          : `<div class="tl-card-files">${esc(
+              entries
+                .slice(-3)
+                .map(({ st: step, items }) => {
+                  const st = step || items[items.length - 1].st;
+                  return st.action === "project_inspect" && items?.length === 1 && st.summary
+                    ? st.summary : window.gbLabels.formatActionLabel(st.action, state.lang);
+                })
+                .join(" → ")
+            )}</div>`)
         : "";
 
       const usageTip = buildTurnUsageTooltip(g.usageSummary);

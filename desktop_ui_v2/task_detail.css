@@ -1143,6 +1143,98 @@ mark.diff-hl-add {
   color: var(--muted);
 }
 
+.td-chat-summary-block {
+  margin-top: 4px;
+}
+
+.td-chat-summary-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+
+.td-chat-summary-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ok-text, #15803d);
+  background: var(--ok-bg, rgba(22, 163, 74, 0.12));
+  border: 1px solid var(--ok-border, rgba(22, 163, 74, 0.25));
+}
+
+.td-chat-summary-model {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.td-chat-summary-text {
+  margin: 4px 0 2px;
+}
+
+.td-chat-raw-fold {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.td-chat-raw-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm, 6px);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background var(--anim-fast, 0.14s) ease, border-color var(--anim-fast, 0.14s) ease, color var(--anim-fast, 0.14s) ease;
+}
+
+.td-chat-raw-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.td-chat-raw-toggle:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  border-color: var(--muted);
+  color: var(--text);
+}
+
+.td-chat-raw-fold[open] > .td-chat-raw-toggle .td-usage-chat-caret svg {
+  transform: rotate(90deg);
+}
+
+.td-chat-raw-fold > .td-chat-raw-toggle .td-chat-raw-label-open {
+  display: none;
+}
+
+.td-chat-raw-fold[open] > .td-chat-raw-toggle .td-chat-raw-label-closed {
+  display: none;
+}
+
+.td-chat-raw-fold[open] > .td-chat-raw-toggle .td-chat-raw-label-open {
+  display: inline;
+}
+
+.td-chat-raw-body {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--card-bg, var(--bg));
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
 .td-chat-bubble::before {
   content: "";
   position: absolute;

@@ -1228,12 +1228,22 @@ class ApprovalWatcher:
                                 usage_engine = str(u_row[1] or "").strip().lower() if u_row and len(u_row) > 1 else ""
                             except sqlite3.Error:
                                 usage_id = 0
+                            try:
+                                summary_counts = tuple(conn.execute(
+                                    "SELECT ui_summary_status, COUNT(*) FROM engine_usage_records "
+                                    "WHERE ui_summary_status <> '' GROUP BY ui_summary_status ORDER BY ui_summary_status"
+                                ))
+                            except sqlite3.Error:
+                                summary_counts = ()
                             proj_path = self.directory / "projects.json"
                             try:
                                 proj_mtime = proj_path.stat().st_mtime_ns if proj_path.is_file() else 0
                             except OSError:
                                 proj_mtime = 0
-                            state_sig = (int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3), len(rows), usage_id, proj_mtime)
+                            state_sig = (
+                                int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3),
+                                len(rows), usage_id, proj_mtime, summary_counts,
+                            )
                         except sqlite3.Error:
                             state_sig = None
                 finally:

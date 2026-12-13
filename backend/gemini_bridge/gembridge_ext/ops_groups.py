@@ -33,6 +33,7 @@ from .gemini_chat_probe import (
 OPS_IDLE_GAP_SECONDS = 600.0
 SEALED_IDLE_GAP_SECONDS = 90.0
 CHAT_PROPAGATE_BURST_SECONDS = 60.0
+_UI_SUMMARY_FIELDS = ("uiSummary", "uiSummaryModel", "uiSummaryStatus")
 
 CLOSURE_KEYWORDS = ("commit", "push", "merge", "rebase", "提交", "推送")
 HIDDEN_OPS_ACTIONS = {"policy.save", "policy.update", "policy.reset"}
@@ -222,8 +223,11 @@ def _match_engine_usage(
         merged = by_id.setdefault(jid, {})
         finished_ts = float(rec.get("finishedTs") or 0.0)
         merged["finishedTs"] = max(merged.get("finishedTs", 0.0), finished_ts)
+        summary_status = rec.get("uiSummaryStatus")
+        if summary_status and merged.get("uiSummaryStatus") in (None, "pending"):
+            merged.update({key: rec.get(key) or "" for key in _UI_SUMMARY_FIELDS})
         for key, value in rec.items():
-            if key in ("status", "finishedTs"):
+            if key in ("status", "finishedTs") or key in _UI_SUMMARY_FIELDS:
                 continue
             previous = merged.get(key)
             if key not in merged or (value and not previous and previous is not False):
@@ -325,6 +329,7 @@ def _attach_engine_usage(
                         st["promptPreview"] = rec["promptPreview"]
                     if rec.get("summaryPreview"):
                         st["responsePreview"] = rec["summaryPreview"]
+                    st.update({key: rec.get(key) or "" for key in _UI_SUMMARY_FIELDS})
                     if st["jobStatus"] == "running" and rec.get("progress"):
                         st["progress"] = rec["progress"]
                     if rec.get("fullLogPath"):
@@ -335,6 +340,8 @@ def _attach_engine_usage(
             elif act in ("agent_job_status", "agent_job_cancel"):
                 rec = matches.get(id(st))
                 if rec is not None:
+                    summary_fields = {key: rec.get(key) or "" for key in _UI_SUMMARY_FIELDS}
+                    st.update(summary_fields)
                     st["jobRef"] = {
                         "jobId": rec["jobId"],
                         "engine": rec.get("engine") or "",
@@ -348,6 +355,7 @@ def _attach_engine_usage(
                         "progress": rec.get("progress") if rec.get("status") == "running" else "",
                         "fullLogPath": rec.get("fullLogPath") or "",
                         "durationMs": int(rec.get("durationMs") or 0),
+                        **summary_fields,
                     }
                     turn_recs[str(rec["jobId"])] = rec
 
@@ -560,7 +568,7 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
                         merged["pollSpanSec"] = int(round(last_ts - first_ts))
                     if prev_ref := prev.get("jobRef"):
                         job_ref = dict(merged.get("jobRef") or prev_ref)
-                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter"):
+                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter", *_UI_SUMMARY_FIELDS):
                             if not job_ref.get(key) and prev_ref.get(key):
                                 job_ref[key] = prev_ref[key]
                         merged["jobRef"] = job_ref
