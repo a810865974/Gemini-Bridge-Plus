@@ -200,9 +200,9 @@
     if (typeof summary !== "string" || !summary.trim()) return null;
     if (step.action === "git_exec") return gitSummary(summary, en);
     if (step.action === "project_inspect") {
-      const groups = summary.split("；").map((section) => /^(读|搜|列) (.+)$/.exec(section));
+      const groups = summary.split("；").map((section) => /^(读|搜|列|纲) (.+)$/.exec(section));
       if (!groups.every(Boolean)) return null;
-      const labels = en ? { 读: "Read", 搜: "Search", 列: "Directories" } : { 读: "读", 搜: "搜", 列: "列目录" };
+      const labels = en ? { 读: "Read", 搜: "Search", 列: "Directories", 纲: "Outline" } : { 读: "读", 搜: "搜", 列: "列目录", 纲: "大纲" };
       return { rows: groups.map(([, kind, text]) => ({ label: labels[kind], items: text.split("、") })) };
     }
     if (step.action === "run_command") {

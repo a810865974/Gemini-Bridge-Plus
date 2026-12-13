@@ -59,6 +59,7 @@ def _project_inspect_summary(arguments: dict[str, Any]) -> str:
 
     parts = [
         preview("读", [clean(item.get("path")) for item in values("read_items")[:8] if isinstance(item, dict)], paths=True),
+        preview("纲", [clean(item) for item in values("outline_files")[:8]], paths=True),
         preview("列", [clean(item) for item in values("list_dirs")[:8]], paths=True),
         preview("搜", [clean(arguments.get("search_query")), *[clean(item) for item in values("grep_queries")[:6]]], quoted=True),
     ]
@@ -444,10 +445,11 @@ def register_extensions(ctx, state: Path) -> None:
         grep_glob: str | None = None,
         grep_context: int = 0,
         grep_files_only: bool = False,
+        outline_files: list[str] | None = None,
         read_items: list[dict[str, Any]] | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """1-step compound read-only project probe: list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries, with optional glob/context/files_only), and read numbered file slices with sha256 in a single call."""
+        """1-step compound read-only project probe: list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries, with optional glob/context/files_only), extract file symbol outlines with line ranges (outline_files), and read numbered file slices with sha256 in a single call."""
         _, _, root = ctx.projects.select(project, None)
         return project_inspect_impl(
             root,
@@ -458,6 +460,7 @@ def register_extensions(ctx, state: Path) -> None:
             grep_glob=grep_glob,
             grep_context=grep_context,
             grep_files_only=grep_files_only,
+            outline_files=outline_files,
             read_items=read_items,
             path_guard=getattr(ctx.projects, "path", None),
             blocked_roots=(state.resolve(),),

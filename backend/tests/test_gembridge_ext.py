@@ -4067,6 +4067,32 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertIn(3, lines_by_no)
                 self.assertTrue(lines_by_no[3].get("context"))
 
+            # 4. outline_files extracts Python AST classes/methods/functions with line spans, JS symbols, and Markdown headings
+            (root / "src" / "service.py").write_text(
+                "class JobRunner:\n    def run(self):\n        return 1\n\nasync def fetch_data():\n    return 2\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "app.js").write_text(
+                "export class Panel {}\nexport function initPanel() {}\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "guide.md").write_text(
+                "# Overview\nintro\n## Usage\nbody\n",
+                encoding="utf-8",
+            )
+            res_out = project_inspect_impl(
+                root,
+                outline_files=["src/service.py", "src/app.js", "docs/guide.md"],
+            )
+            outlines = {o["path"]: o for o in res_out["outlines"]}
+            self.assertIn("class JobRunner:L1-L3", outlines["src/service.py"]["symbols"])
+            self.assertIn("  JobRunner.run:L2-L3", outlines["src/service.py"]["symbols"])
+            self.assertIn("async def fetch_data:L5-L6", outlines["src/service.py"]["symbols"])
+            self.assertTrue(outlines["src/service.py"]["sha256"])
+            self.assertIn("class Panel:L1", outlines["src/app.js"]["symbols"])
+            self.assertIn("fn initPanel:L2", outlines["src/app.js"]["symbols"])
+            self.assertEqual(outlines["docs/guide.md"]["symbols"], ["# Overview:L1", "## Usage:L3"])
+
 
 if __name__ == "__main__":
     unittest.main()

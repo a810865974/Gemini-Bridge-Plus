@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import ast
 import base64
 import difflib
 import fnmatch
@@ -373,6 +374,55 @@ def _grep_python(
     return matches, truncated
 
 
+def _outline_python_symbols(text: str, *, max_syms: int = 80) -> tuple[list[str], bool]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return [], False
+    syms: list[str] = []
+
+    def _span(node: ast.AST) -> str:
+        start = getattr(node, "lineno", 0) or 0
+        end = getattr(node, "end_lineno", None)
+        return f"L{start}-L{end}" if end and end > start else f"L{start}"
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            bases = [
+                getattr(b, "id", None) or getattr(b, "attr", None) or ""
+                for b in node.bases[:2]
+            ]
+            base_s = f"({','.join(b for b in bases if b)})" if any(bases) else ""
+            syms.append(f"class {node.name}{base_s}:{_span(node)}")
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    prefix = "async " if isinstance(child, ast.AsyncFunctionDef) else ""
+                    syms.append(f"  {prefix}{node.name}.{child.name}:{_span(child)}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+            syms.append(f"{prefix} {node.name}:{_span(node)}")
+    truncated = len(syms) > max_syms
+    return syms[:max_syms], truncated
+
+
+def _outline_file_symbols(text: str, ext: str, *, max_syms: int = 80) -> tuple[list[str], bool]:
+    ext_low = ext.casefold()
+    if ext_low == ".py":
+        return _outline_python_symbols(text, max_syms=max_syms)
+    if ext_low in (".md", ".markdown"):
+        headings: list[str] = []
+        for idx, line in enumerate(text.splitlines(), 1):
+            m = re.match(r"^(#{1,4})\s+(.+?)\s*#*$", line)
+            if m:
+                headings.append(f"{m.group(1)} {m.group(2).strip()[:80]}:L{idx}")
+        return headings[:max_syms], len(headings) > max_syms
+    from .multi_engine.prompt_hygiene import _extract_regex_symbols
+
+    syms = _extract_regex_symbols(text, ext_low, max_syms=max_syms + 1)
+    truncated = len(syms) > max_syms
+    return syms[:max_syms], truncated
+
+
 def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -406,6 +456,7 @@ def project_inspect_impl(
     grep_glob: str | None = None,
     grep_context: int = 0,
     grep_files_only: bool = False,
+    outline_files: list[str] | None = None,
     read_items: list[dict[str, Any]] | None = None,
     path_guard: Any = None,
     blocked_roots: tuple[Path, ...] = (),
@@ -421,6 +472,7 @@ def project_inspect_impl(
     grep_limit = 30 if compact_limits else 120
     file_hit_limit = 8 if compact_limits else 30
     line_len = 240 if compact_limits else 500
+    outline_limit = 80 if compact_limits else 200
     default_lines = 120 if compact_limits else 250
     max_lines_cap = 300 if compact_limits else 800
     max_read_chars = 18_000 if compact_limits else 60_000
@@ -531,6 +583,38 @@ def project_inspect_impl(
         result["grep"] = grep_out
         if grep_truncated:
             result["grep_truncated"] = grep_truncated
+
+    if outline_files:
+        outlines_out: list[dict[str, Any]] = []
+        for raw in outline_files[:8]:
+            rel = str(raw or "").strip()
+            if not rel:
+                continue
+            try:
+                p = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
+                if not p.is_file():
+                    outlines_out.append({"path": rel, "error": "not_found"})
+                    continue
+                if p.suffix.casefold() in BINARY_EXTS:
+                    outlines_out.append({"path": rel, "error": "binary_file"})
+                    continue
+                if p.stat().st_size > 2 * 1024 * 1024:
+                    outlines_out.append({"path": rel, "error": "file_too_large"})
+                    continue
+                text = p.read_text(encoding="utf-8", errors="replace")
+                syms, sym_trunc = _outline_file_symbols(text, p.suffix, max_syms=outline_limit)
+                entry: dict[str, Any] = {
+                    "path": str(p.relative_to(base)).replace("\\", "/"),
+                    "sha256": _file_sha256(p),
+                    "total_lines": len(text.splitlines()),
+                    "symbols": syms,
+                }
+                if sym_trunc:
+                    entry["truncated"] = True
+                outlines_out.append(entry)
+            except Exception as exc:
+                outlines_out.append({"path": rel, "error": str(exc)})
+        result["outlines"] = outlines_out
 
     if read_items:
         reads_out: list[dict[str, Any]] = []
