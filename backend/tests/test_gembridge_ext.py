@@ -4313,6 +4313,83 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertNotIn("PowerShell 7 (`pwsh`)", no_pwsh)
             self.assertIn("PowerShell 5.1", no_pwsh)
 
+    def test_prompt_hygiene_verification_division_and_flash_log_distill(self):
+        import json
+        from unittest.mock import patch
+
+        from gemini_bridge.gembridge_ext import ai_reviewer, compact
+        from gemini_bridge.gembridge_ext.multi_engine import prompt_hygiene
+
+        # 1. Edit mode with verify_cmds includes host plan, 1-command no-disk-write cap, blocker circuit-breaker, engine discipline
+        p_codex = prompt_hygiene.build_hygiene_prefix(
+            readonly=False,
+            has_verify_cmd=True,
+            verify_cmds=["python -m unittest backend.tests.test_gembridge_ext -k inspect"],
+            engine="codex",
+        )
+        self.assertIn("Host verification plan:", p_codex)
+        self.assertIn("ast.parse", p_codex)
+        self.assertIn("Unverified Gaps", p_codex)
+        self.assertIn("Codex edit discipline:", p_codex)
+
+        # 2. Edit mode without verify_cmds uses branch B + AGY discipline
+        p_agy = prompt_hygiene.build_hygiene_prefix(
+            readonly=False,
+            has_verify_cmd=False,
+            engine="agy",
+        )
+        self.assertIn("host verification not configured", p_agy)
+        self.assertIn("AGY edit discipline:", p_agy)
+
+        # 3. Follow-up edit turn includes 1-line anti-amnesia reminder; read-only follow-up stays empty without anchors
+        p_follow_edit = prompt_hygiene.build_hygiene_prefix(
+            readonly=False, has_verify_cmd=True, engine="codex", is_followup=True
+        )
+        self.assertIn("Verification reminder:", p_follow_edit)
+        self.assertIn("verify_cmds", p_follow_edit)
+        self.assertEqual(
+            prompt_hygiene.build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="codex", is_followup=True),
+            "",
+        )
+
+        # 4. compact.py Flash secondary distillation: skipped on exit_code=0, verified on generic failure, fallback on hallucinated excerpt
+        sample_log = "line one boot\nRuntimeError: widget_cache exploded at key=42\ndone\n"
+        ok_res = compact.compact_command_output(sample_log, "", exit_code=0, enable_flash_distill=True)
+        self.assertFalse(ok_res["flash_distilled"])
+        self.assertEqual(ok_res["flash_status"], "skipped_success")
+
+        fake_cfg = {"provider": "openai", "baseUrl": "https://example.invalid/v1", "apiKey": "k", "model": "qwen3.8-flash", "timeoutSeconds": 12.0}
+        good_json = json.dumps({
+            "root_cause": "widget_cache crashed on key 42",
+            "failures": [{"line": 2, "excerpt": "RuntimeError: widget_cache exploded at key=42", "category": "runtime"}],
+            "next_check": "Inspect widget_cache lookup for key=42",
+        })
+        with (
+            patch.object(ai_reviewer, "load_review_config", return_value=fake_cfg),
+            patch.object(ai_reviewer, "_call_llm", return_value=good_json) as mock_llm,
+        ):
+            dist = compact.compact_command_output(sample_log, "", exit_code=2, enable_flash_distill=True)
+            self.assertTrue(dist["flash_distilled"])
+            self.assertEqual(dist["flash_status"], "ok")
+            self.assertIn("host exit_code=2", dist["summary"])
+            self.assertIn("L2 [runtime]: RuntimeError: widget_cache exploded at key=42", dist["summary"])
+            # Timeout must be capped <= 5.0s
+            self.assertLessEqual(mock_llm.call_args.args[0]["timeoutSeconds"], 5.0)
+
+        hallucinated_json = json.dumps({
+            "root_cause": "invented failure",
+            "failures": [{"line": 2, "excerpt": "THIS STRING DOES NOT EXIST IN LOG", "category": "runtime"}],
+            "next_check": "none",
+        })
+        with (
+            patch.object(ai_reviewer, "load_review_config", return_value=fake_cfg),
+            patch.object(ai_reviewer, "_call_llm", return_value=hallucinated_json),
+        ):
+            fb = compact.compact_command_output(sample_log, "", exit_code=2, enable_flash_distill=True)
+            self.assertFalse(fb["flash_distilled"])
+            self.assertEqual(fb["flash_status"], "verification_failed")
+            self.assertIn("RuntimeError: widget_cache exploded", fb["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

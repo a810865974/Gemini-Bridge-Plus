@@ -778,6 +778,15 @@ def build_hygiene_prefix(
 ) -> str:
     if is_followup:
         lines: list[str] = []
+        if not readonly:
+            if has_verify_cmd or verify_cmds:
+                lines.append(
+                    "- Verification reminder: Host will re-run `verify_cmds` automatically after this turn. Keep fixes minimal on failing anchors, run at most 1 combined no-disk-write syntax + targeted `git diff --check` command, and report any sandbox `EPERM`/missing-venv blocker under `Unverified Gaps`."
+                )
+            else:
+                lines.append(
+                    "- Verification reminder: Host verification is not configured. Run at most 1 combined syntax + targeted single-file check + `git diff --check` command, and report any sandbox `EPERM`/missing-venv blocker under `Unverified Gaps`."
+                )
         if target_files:
             scoped = ", ".join(str(f).strip() for f in target_files[:12] if str(f).strip())
             if scoped:
@@ -852,9 +861,30 @@ def build_hygiene_prefix(
         lines.append(
             "- Mode: Workspace edit. Read enough context before editing, keep changes minimal and strictly within scope, and report changed files plus any unverified gaps."
         )
+        eng_low = str(engine or "").strip().lower()
         if has_verify_cmd or verify_cmds:
+            cmd_preview = "; ".join(str(c).strip()[:100] for c in (verify_cmds or [])[:3] if str(c).strip())
+            plan_hint = f" ({cmd_preview})" if cmd_preview else ""
             lines.append(
-                "- Verification will be executed locally by the Bridge at zero token cost right after your turn. Do NOT run the full test/build suite yourself; only run a targeted single-file check if strictly necessary."
+                f"- Host verification plan: Bridge will run `verify_cmds` locally at zero token cost with the host venv right after your turn{plan_hint}. Do NOT run `unittest`, `pytest`, full test/build suites, or disk-writing typecheckers yourself."
+            )
+            lines.append(
+                "- Optional self-check cap (<= 1 command): After edits, you may run at most ONE combined shell command for no-disk-write syntax validation (e.g. Python in-memory `ast.parse`/`compile` instead of `py_compile` to avoid `.pyc` EPERM, or `node --check`) AND targeted `git diff --check -- <files>`, reporting both outcomes separately and combining exit status without short-circuiting. Never split into multiple fragmented self-check turns."
+            )
+        else:
+            lines.append(
+                "- Host verification plan: Not configured for this turn. Run at most ONE combined shell command covering no-disk-write syntax validation, targeted `git diff --check -- <files>`, and at most 1 targeted single-file test (no unbounded full-repo suites), and note 'host verification not configured' in your summary."
+            )
+        lines.append(
+            "- Sandbox blocker circuit-breaker: If any edit or self-check hits `EPERM`, `Access Denied`, missing venv/interpreter, or tool restriction, do NOT run `pip`/`npm install`, retry alternative paths, or mutate upstream contracts to work around it; stop immediately and report the exact blocker under `Unverified Gaps`."
+        )
+        if eng_low == "codex":
+            lines.append(
+                "- Codex edit discipline: Stay within the 1-command self-check cap; verify exit-code propagation, Windows quoting/paths, and avoid implicit disk writes."
+            )
+        elif eng_low == "agy":
+            lines.append(
+                "- AGY edit discipline: Double-check cross-file imports and symbol definitions before finishing, and keep any shell self-check within the 1-command cap."
             )
     if project_root is not None:
         injected_map = False

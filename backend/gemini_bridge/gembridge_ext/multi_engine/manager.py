@@ -1013,7 +1013,19 @@ class MultiEngineManager:
                         final_status = "interrupted"
                     job["verifyExitCode"] = v_rc
                     distill_on = is_token_saving_enabled("engineL0Distill", self.state)
-                    compacted = compact_command_output(v_out, "", exit_code=v_rc, max_chars=1200 if distill_on else 8000)
+                    verify_spill = (
+                        spill_long_output(v_out, "", log_dir=self.state / "cmd_logs", threshold=4000)
+                        if v_rc != 0
+                        else None
+                    )
+                    compacted = compact_command_output(
+                        v_out,
+                        "",
+                        exit_code=v_rc,
+                        max_chars=1200 if distill_on else 8000,
+                        state_directory=self.state,
+                        spill_info=verify_spill,
+                    )
                     verify_summary = str(compacted.get("summary") or "") if isinstance(compacted, dict) else str(compacted or "")
 
                 if res.get("rawLog"):

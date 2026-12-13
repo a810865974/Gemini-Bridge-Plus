@@ -10,6 +10,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     engineL0Distill: true,
     commandAutoCompact: true,
     inspectCompactLimits: true,
+    flashLogDistill: false,
   };
 
   function getTokenPolicy() {
@@ -37,6 +38,12 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         title: t("plugins.inspectCompact"),
         tag: t("plugins.saveGemini"),
         desc: t("plugins.inspectCompactTip"),
+      },
+      {
+        key: "flashLogDistill",
+        title: t("plugins.flashLogDistill"),
+        tag: t("plugins.saveGemini"),
+        desc: t("plugins.flashLogDistillTip"),
       },
     ];
     const subRowsHtml = items

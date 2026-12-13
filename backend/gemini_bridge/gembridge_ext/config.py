@@ -16,6 +16,7 @@ DEFAULT_TOKEN_POLICY: dict[str, bool] = {
     "engineL0Distill": True,
     "commandAutoCompact": True,
     "inspectCompactLimits": True,
+    "flashLogDistill": False,
 }
 
 
