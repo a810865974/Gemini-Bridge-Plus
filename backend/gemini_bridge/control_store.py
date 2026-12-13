@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import closing, contextmanager
@@ -20,148 +22,210 @@ SESSION_MODES = {"inherit", "readonly", "ask", "disabled"}
 KEYS = {"read", "write", "delete", "push", "power"}
 TTL = 600
 
+_STORE_SCHEMA_LOCK = threading.Lock()
+_STORE_SCHEMA_CACHE: dict[tuple[str, int], int] = {}
+
+
+def _sqlite_file_key(path) -> tuple[str, int] | None:
+    raw = str(path or "")
+    if not raw or raw == ":memory:" or raw.startswith("file:"):
+        return None
+    try:
+        resolved = Path(raw).resolve()
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+    return (str(resolved), int(st.st_ino))
+
 
 class Store(NoteRouting):
     def __init__(self, path, *, note_instance=""):
         self.note_instance = note_instance
         self.path = path
         self.directory = Path(path).parent
-        with self.tx() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS connections(id TEXT PRIMARY KEY,label TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS catalogs(instance TEXT PRIMARY KEY,data TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS current_links(instance TEXT,cid TEXT,PRIMARY KEY(instance,cid));
-                CREATE TABLE IF NOT EXISTS chat_sessions(
-                    cid TEXT NOT NULL, chat_path TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
-                    mode TEXT NOT NULL DEFAULT 'inherit', revision INTEGER NOT NULL DEFAULT 1,
-                    PRIMARY KEY(cid,chat_path));
-                CREATE TABLE IF NOT EXISTS policies(cid TEXT,project TEXT,revision INTEGER,data TEXT,
-                    PRIMARY KEY(cid,project));
-                CREATE TABLE IF NOT EXISTS approvals(
-                    id TEXT PRIMARY KEY, instance TEXT, cid TEXT, project TEXT, action TEXT,
-                    targets TEXT, impact TEXT, diff TEXT, args TEXT, snapshot TEXT, revision INTEGER,
-                    created REAL, expires REAL, status TEXT, result TEXT);
-                CREATE INDEX IF NOT EXISTS approvals_state ON approvals(instance,status);
-                CREATE TABLE IF NOT EXISTS owner_notes(
-                    id TEXT PRIMARY KEY, cid TEXT NOT NULL, text TEXT NOT NULL, mode TEXT NOT NULL,
-                    status TEXT NOT NULL, created_at REAL NOT NULL, delivered_at REAL, delivered_tool TEXT,
-                    sender TEXT NOT NULL DEFAULT 'owner');
-                CREATE INDEX IF NOT EXISTS owner_notes_queue ON owner_notes(status,created_at);
-                CREATE TABLE IF NOT EXISTS activity(
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, cid TEXT, project TEXT,
-                    action TEXT, status TEXT, created REAL, summary TEXT, log TEXT);
-                CREATE TABLE IF NOT EXISTS active_tool_calls(
-                    instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
-                    action TEXT NOT NULL, started REAL NOT NULL, summary TEXT, chat_path TEXT,
-                    PRIMARY KEY(instance,id));
-                CREATE TABLE IF NOT EXISTS local_job_controls(
-                    instance TEXT, id TEXT, approval_id TEXT, cid TEXT, requested INTEGER DEFAULT 0,
-                    finished REAL, outcome TEXT, PRIMARY KEY(instance,id));
-                CREATE TABLE IF NOT EXISTS last_tool_calls(
-                    instance TEXT PRIMARY KEY, id TEXT NOT NULL, project TEXT NOT NULL,
-                    action TEXT NOT NULL, status TEXT NOT NULL, finished REAL NOT NULL, summary TEXT, chat_path TEXT);
-                CREATE TABLE IF NOT EXISTS handles(
-                    id TEXT, kind TEXT, cid TEXT, project TEXT, permission TEXT, target TEXT,
-                    PRIMARY KEY(id,kind));
-                CREATE TABLE IF NOT EXISTS window_captures(
-                    path TEXT PRIMARY KEY, cid TEXT NOT NULL, project TEXT NOT NULL, expires REAL NOT NULL);
-                CREATE TABLE IF NOT EXISTS engine_usage_records(
-                    job_id TEXT PRIMARY KEY,
-                    started_ts REAL NOT NULL,
-                    finished_ts REAL NOT NULL,
-                    project_id TEXT,
-                    engine TEXT NOT NULL,
-                    model TEXT,
-                    effort TEXT,
-                    readonly INTEGER NOT NULL DEFAULT 1,
-                    status TEXT NOT NULL,
-                    duration_ms INTEGER NOT NULL DEFAULT 0,
-                    input_tokens INTEGER NOT NULL DEFAULT 0,
-                    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
-                    output_tokens INTEGER NOT NULL DEFAULT 0,
-                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
-                    total_tokens INTEGER NOT NULL DEFAULT 0,
-                    cache_hit_pct REAL,
-                    quota_after_json TEXT,
-                    thread_id TEXT,
-                    summary_preview TEXT,
-                    prompt_preview TEXT,
-                    full_log_path TEXT,
-                    ui_summary TEXT DEFAULT '',
-                    ui_summary_model TEXT DEFAULT '',
-                    ui_summary_status TEXT DEFAULT '',
-                    prompt_ui_summary TEXT DEFAULT '',
-                    prompt_ui_summary_model TEXT DEFAULT '',
-                    prompt_ui_summary_status TEXT DEFAULT '',
-                    ui_title TEXT DEFAULT '',
-                    ui_title_model TEXT DEFAULT '',
-                    ui_title_status TEXT DEFAULT '',
-                    assistant_preview TEXT DEFAULT '',
-                    changed_files_json TEXT DEFAULT ''
-                );
-                CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
-                CREATE TABLE IF NOT EXISTS engine_live_prompts(
-                    job_id TEXT PRIMARY KEY, runtime_key TEXT NOT NULL, projection_json TEXT NOT NULL
-                );
-            """)
-        with self.tx() as db:
-            self.migrate_notes(db)
-            cols = {row["name"] for row in db.execute("PRAGMA table_info(chat_sessions)").fetchall()}
-            if "mode" not in cols:
-                db.execute("ALTER TABLE chat_sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'inherit'")
-            if "revision" not in cols:
-                db.execute("ALTER TABLE chat_sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
-            for tbl in ("active_tool_calls", "last_tool_calls"):
-                tcols = {row["name"] for row in db.execute(f"PRAGMA table_info({tbl})").fetchall()}
-                if "summary" not in tcols:
-                    db.execute(f"ALTER TABLE {tbl} ADD COLUMN summary TEXT")
-                if "chat_path" not in tcols:
-                    db.execute(f"ALTER TABLE {tbl} ADD COLUMN chat_path TEXT")
-            act_cols = {row["name"] for row in db.execute("PRAGMA table_info(active_tool_calls)").fetchall()}
-            for column in ("connection_id", "job_id", "observed_chat_id"):
-                if column not in act_cols:
-                    db.execute(f"ALTER TABLE active_tool_calls ADD COLUMN {column} TEXT")
-            if "chat_title" not in act_cols:
-                db.execute("ALTER TABLE active_tool_calls ADD COLUMN chat_title TEXT")
-            if "turn_id" not in act_cols:
-                db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_id TEXT")
-            if "turn_prompt" not in act_cols:
-                db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_prompt TEXT")
-            if "compact_result" not in {row["name"] for row in db.execute("PRAGMA table_info(approvals)")}:
-                db.execute("ALTER TABLE approvals ADD COLUMN compact_result INTEGER NOT NULL DEFAULT 0")
-            acols = {row["name"] for row in db.execute("PRAGMA table_info(activity)").fetchall()}
-            if "job_id" not in acols:
-                db.execute("ALTER TABLE activity ADD COLUMN job_id TEXT")
-            if "chat_id" not in acols:
-                db.execute("ALTER TABLE activity ADD COLUMN chat_id TEXT")
-            if "chat_title" not in acols:
-                db.execute("ALTER TABLE activity ADD COLUMN chat_title TEXT")
-            if "turn_id" not in acols:
-                db.execute("ALTER TABLE activity ADD COLUMN turn_id TEXT")
-            if "turn_prompt" not in acols:
-                db.execute("ALTER TABLE activity ADD COLUMN turn_prompt TEXT")
-            if "call_id" not in acols:
-                db.execute("ALTER TABLE activity ADD COLUMN call_id TEXT")
-            if "started" not in acols:
-                db.execute("ALTER TABLE activity ADD COLUMN started REAL")
-            eu_cols = {row["name"] for row in db.execute("PRAGMA table_info(engine_usage_records)").fetchall()}
-            if "prompt_preview" not in eu_cols:
-                db.execute("ALTER TABLE engine_usage_records ADD COLUMN prompt_preview TEXT")
-            if "full_log_path" not in eu_cols:
-                db.execute("ALTER TABLE engine_usage_records ADD COLUMN full_log_path TEXT")
-            for column in (
-                "ui_summary", "ui_summary_model", "ui_summary_status",
-                "prompt_ui_summary", "prompt_ui_summary_model", "prompt_ui_summary_status",
-                "ui_title", "ui_title_model", "ui_title_status",
-                "assistant_preview", "changed_files_json",
-            ):
-                if column not in eu_cols:
-                    db.execute(f"ALTER TABLE engine_usage_records ADD COLUMN {column} TEXT DEFAULT ''")
+        self._ensure_schema()
+
+    def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA synchronous=NORMAL")
+        if readonly:
+            db.execute("PRAGMA query_only=ON")
+        return db
+
+    def _is_schema_current(self, key: tuple[str, int] | None) -> bool:
+        if key is None:
+            return False
+        cached_ver = _STORE_SCHEMA_CACHE.get(key)
+        if cached_ver is None:
+            return False
+        try:
+            with closing(self._connect(readonly=True)) as db:
+                cur_ver = int(db.execute("PRAGMA schema_version").fetchone()[0] or 0)
+            return cur_ver > 0 and cur_ver == cached_ver
+        except sqlite3.Error:
+            return False
+
+    def _ensure_schema(self) -> None:
+        key = _sqlite_file_key(self.path)
+        if self._is_schema_current(key):
+            return
+        with _STORE_SCHEMA_LOCK:
+            key = _sqlite_file_key(self.path)
+            if self._is_schema_current(key):
+                return
+            with closing(self._connect(readonly=False)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS state_meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE IF NOT EXISTS connections(id TEXT PRIMARY KEY,label TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS catalogs(instance TEXT PRIMARY KEY,data TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS current_links(instance TEXT,cid TEXT,PRIMARY KEY(instance,cid));
+                    CREATE TABLE IF NOT EXISTS chat_sessions(
+                        cid TEXT NOT NULL, chat_path TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
+                        mode TEXT NOT NULL DEFAULT 'inherit', revision INTEGER NOT NULL DEFAULT 1,
+                        PRIMARY KEY(cid,chat_path));
+                    CREATE TABLE IF NOT EXISTS policies(cid TEXT,project TEXT,revision INTEGER,data TEXT,
+                        PRIMARY KEY(cid,project));
+                    CREATE TABLE IF NOT EXISTS approvals(
+                        id TEXT PRIMARY KEY, instance TEXT, cid TEXT, project TEXT, action TEXT,
+                        targets TEXT, impact TEXT, diff TEXT, args TEXT, snapshot TEXT, revision INTEGER,
+                        created REAL, expires REAL, status TEXT, result TEXT);
+                    CREATE INDEX IF NOT EXISTS approvals_state ON approvals(instance,status);
+                    CREATE TABLE IF NOT EXISTS owner_notes(
+                        id TEXT PRIMARY KEY, cid TEXT NOT NULL, text TEXT NOT NULL, mode TEXT NOT NULL,
+                        status TEXT NOT NULL, created_at REAL NOT NULL, delivered_at REAL, delivered_tool TEXT,
+                        sender TEXT NOT NULL DEFAULT 'owner');
+                    CREATE INDEX IF NOT EXISTS owner_notes_queue ON owner_notes(status,created_at);
+                    CREATE TABLE IF NOT EXISTS activity(
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, cid TEXT, project TEXT,
+                        action TEXT, status TEXT, created REAL, summary TEXT, log TEXT);
+                    CREATE TABLE IF NOT EXISTS active_tool_calls(
+                        instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
+                        action TEXT NOT NULL, started REAL NOT NULL, summary TEXT, chat_path TEXT,
+                        PRIMARY KEY(instance,id));
+                    CREATE TABLE IF NOT EXISTS local_job_controls(
+                        instance TEXT, id TEXT, approval_id TEXT, cid TEXT, requested INTEGER DEFAULT 0,
+                        finished REAL, outcome TEXT, PRIMARY KEY(instance,id));
+                    CREATE TABLE IF NOT EXISTS last_tool_calls(
+                        instance TEXT PRIMARY KEY, id TEXT NOT NULL, project TEXT NOT NULL,
+                        action TEXT NOT NULL, status TEXT NOT NULL, finished REAL NOT NULL, summary TEXT, chat_path TEXT);
+                    CREATE TABLE IF NOT EXISTS handles(
+                        id TEXT, kind TEXT, cid TEXT, project TEXT, permission TEXT, target TEXT,
+                        PRIMARY KEY(id,kind));
+                    CREATE TABLE IF NOT EXISTS window_captures(
+                        path TEXT PRIMARY KEY, cid TEXT NOT NULL, project TEXT NOT NULL, expires REAL NOT NULL);
+                    CREATE TABLE IF NOT EXISTS engine_usage_records(
+                        job_id TEXT PRIMARY KEY,
+                        started_ts REAL NOT NULL,
+                        finished_ts REAL NOT NULL,
+                        project_id TEXT,
+                        engine TEXT NOT NULL,
+                        model TEXT,
+                        effort TEXT,
+                        readonly INTEGER NOT NULL DEFAULT 1,
+                        status TEXT NOT NULL,
+                        duration_ms INTEGER NOT NULL DEFAULT 0,
+                        input_tokens INTEGER NOT NULL DEFAULT 0,
+                        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                        output_tokens INTEGER NOT NULL DEFAULT 0,
+                        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                        total_tokens INTEGER NOT NULL DEFAULT 0,
+                        cache_hit_pct REAL,
+                        quota_after_json TEXT,
+                        thread_id TEXT,
+                        summary_preview TEXT,
+                        prompt_preview TEXT,
+                        full_log_path TEXT,
+                        ui_summary TEXT DEFAULT '',
+                        ui_summary_model TEXT DEFAULT '',
+                        ui_summary_status TEXT DEFAULT '',
+                        prompt_ui_summary TEXT DEFAULT '',
+                        prompt_ui_summary_model TEXT DEFAULT '',
+                        prompt_ui_summary_status TEXT DEFAULT '',
+                        ui_title TEXT DEFAULT '',
+                        ui_title_model TEXT DEFAULT '',
+                        ui_title_status TEXT DEFAULT '',
+                        assistant_preview TEXT DEFAULT '',
+                        changed_files_json TEXT DEFAULT ''
+                    );
+                    CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
+                    CREATE TABLE IF NOT EXISTS engine_live_prompts(
+                        job_id TEXT PRIMARY KEY, runtime_key TEXT NOT NULL, projection_json TEXT NOT NULL
+                    );
+                """)
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    self.migrate_notes(db)
+                    cols = {row["name"] for row in db.execute("PRAGMA table_info(chat_sessions)").fetchall()}
+                    if "mode" not in cols:
+                        db.execute("ALTER TABLE chat_sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'inherit'")
+                    if "revision" not in cols:
+                        db.execute("ALTER TABLE chat_sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+                    for tbl in ("active_tool_calls", "last_tool_calls"):
+                        tcols = {row["name"] for row in db.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                        if "summary" not in tcols:
+                            db.execute(f"ALTER TABLE {tbl} ADD COLUMN summary TEXT")
+                        if "chat_path" not in tcols:
+                            db.execute(f"ALTER TABLE {tbl} ADD COLUMN chat_path TEXT")
+                    act_cols = {row["name"] for row in db.execute("PRAGMA table_info(active_tool_calls)").fetchall()}
+                    for column in ("connection_id", "job_id", "observed_chat_id"):
+                        if column not in act_cols:
+                            db.execute(f"ALTER TABLE active_tool_calls ADD COLUMN {column} TEXT")
+                    if "chat_title" not in act_cols:
+                        db.execute("ALTER TABLE active_tool_calls ADD COLUMN chat_title TEXT")
+                    if "turn_id" not in act_cols:
+                        db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_id TEXT")
+                    if "turn_prompt" not in act_cols:
+                        db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_prompt TEXT")
+                    if "compact_result" not in {row["name"] for row in db.execute("PRAGMA table_info(approvals)")}:
+                        db.execute("ALTER TABLE approvals ADD COLUMN compact_result INTEGER NOT NULL DEFAULT 0")
+                    acols = {row["name"] for row in db.execute("PRAGMA table_info(activity)").fetchall()}
+                    if "job_id" not in acols:
+                        db.execute("ALTER TABLE activity ADD COLUMN job_id TEXT")
+                    if "chat_id" not in acols:
+                        db.execute("ALTER TABLE activity ADD COLUMN chat_id TEXT")
+                    if "chat_title" not in acols:
+                        db.execute("ALTER TABLE activity ADD COLUMN chat_title TEXT")
+                    if "turn_id" not in acols:
+                        db.execute("ALTER TABLE activity ADD COLUMN turn_id TEXT")
+                    if "turn_prompt" not in acols:
+                        db.execute("ALTER TABLE activity ADD COLUMN turn_prompt TEXT")
+                    if "call_id" not in acols:
+                        db.execute("ALTER TABLE activity ADD COLUMN call_id TEXT")
+                    if "started" not in acols:
+                        db.execute("ALTER TABLE activity ADD COLUMN started REAL")
+                    eu_cols = {row["name"] for row in db.execute("PRAGMA table_info(engine_usage_records)").fetchall()}
+                    if "prompt_preview" not in eu_cols:
+                        db.execute("ALTER TABLE engine_usage_records ADD COLUMN prompt_preview TEXT")
+                    if "full_log_path" not in eu_cols:
+                        db.execute("ALTER TABLE engine_usage_records ADD COLUMN full_log_path TEXT")
+                    for column in (
+                        "ui_summary", "ui_summary_model", "ui_summary_status",
+                        "prompt_ui_summary", "prompt_ui_summary_model", "prompt_ui_summary_status",
+                        "ui_title", "ui_title_model", "ui_title_status",
+                        "assistant_preview", "changed_files_json",
+                    ):
+                        if column not in eu_cols:
+                            db.execute(f"ALTER TABLE engine_usage_records ADD COLUMN {column} TEXT DEFAULT ''")
+                schema_ver = int(db.execute("PRAGMA schema_version").fetchone()[0] or 0)
+            new_key = _sqlite_file_key(self.path)
+            if new_key is not None and schema_ver > 0:
+                _STORE_SCHEMA_CACHE[new_key] = schema_ver
+
+    @staticmethod
+    def _bump_state_meta(db, key: str = "ui_meta") -> None:
+        db.execute(
+            "INSERT INTO state_meta(k, v) VALUES (?, 1) ON CONFLICT(k) DO UPDATE SET v = v + 1",
+            (key,),
+        )
 
     @contextmanager
     def tx(self):
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
+        db = self._connect(readonly=False)
         try:
             with db:
                 db.execute("BEGIN IMMEDIATE")
@@ -313,7 +377,7 @@ class Store(NoteRouting):
         return None
 
     def check_chat_ticket(self, cid, token):
-        with self.tx() as db:
+        with self.read_snapshot() as db:
             if token is None and not db.execute("SELECT 1 FROM chat_sessions WHERE cid=? LIMIT 1", (cid,)).fetchone():
                 return None
             if session := self.resolve_chat_session(db, cid, token):
@@ -346,7 +410,7 @@ class Store(NoteRouting):
             return {"cid": cid, "path": path, "mode": row["mode"], "revision": row["revision"]}
 
     def list_chat_sessions(self, instance):
-        with self.tx() as db:
+        with self.read_snapshot() as db:
             rows = db.execute(
                 "SELECT cid, chat_path, mode, revision FROM chat_sessions "
                 "WHERE cid IN (SELECT cid FROM current_links WHERE instance=?) "
@@ -404,7 +468,7 @@ class Store(NoteRouting):
                     self.stale_approvals(db, cid, row["project"])
 
     def catalog(self, instance):
-        with self.tx() as db:
+        with self.read_snapshot() as db:
             row = db.execute("SELECT data FROM catalogs WHERE instance=?", (instance,)).fetchone()
         if not row:
             raise Problem("unavailable", self._text("approval.catalog_unavailable"))
@@ -814,7 +878,7 @@ class Store(NoteRouting):
                        (instance, call_id, approval_id, cid))
 
     def requested_stops(self, instance):
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect(readonly=True)) as db:
             return {row[0] for row in db.execute(
                 "SELECT id FROM local_job_controls WHERE instance=? AND requested=1 AND outcome IS NULL",
                 (instance,),
@@ -834,7 +898,7 @@ class Store(NoteRouting):
             if not changed:
                 raise Problem("not_found", self._text("activity.call_not_stoppable"))
         deadline = time.monotonic() + 8
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect(readonly=True)) as db:
             while time.monotonic() < deadline:
                 row = db.execute("SELECT outcome FROM local_job_controls WHERE instance=? AND id=?",
                                  (instance, call_id)).fetchone()
@@ -884,82 +948,108 @@ class Store(NoteRouting):
             (instance, call_id, row["project"], row["action"], status, finished, row["summary"], row["chat_path"]),
         )
 
+    @staticmethod
+    def _has_expired_approvals(db, now: float) -> bool:
+        return (
+            db.execute(
+                "SELECT 1 FROM approvals WHERE expires<=? AND status IN ('pending','approved') LIMIT 1",
+                (now,),
+            ).fetchone()
+            is not None
+        )
+
+    def _read_dashboard(self, db, instance):
+        last = db.execute("SELECT * FROM last_tool_calls WHERE instance=?", (instance,)).fetchone()
+        return {
+            "activeCalls": [
+                {
+                    "id": row["id"], "action": row["action"], "projectId": row["project"],
+                    "startedAt": stamp(row["started"]),
+                    **({"connectionId": row["connection_id"]} if row["connection_id"] else {}),
+                    **({"jobId": row["job_id"]} if row["job_id"] else {}),
+                    **({"summary": row["summary"]} if row["summary"] else {}),
+                    **({"sessionPath": row["chat_path"]} if row["chat_path"] else {}),
+                    **self._active_context(row),
+                    **({"stoppable": True} if row["stoppable"] else {}),
+                    **({"approvalId": row["approval_id"]} if row["approval_id"] else {}),
+                }
+                for row in db.execute(
+                    "SELECT a.*, j.id IS NOT NULL AS stoppable, j.approval_id FROM active_tool_calls a "
+                    "LEFT JOIN local_job_controls j USING(instance,id) WHERE a.instance=? ORDER BY a.started DESC,a.id",
+                    (instance,),
+                )
+            ],
+            "lastToolCall": {
+                "id": last["id"], "action": last["action"], "projectId": last["project"],
+                "status": last["status"], "createdAt": stamp(last["finished"]),
+                **({"summary": last["summary"]} if last["summary"] else {}),
+                **({"sessionPath": last["chat_path"]} if last["chat_path"] else {}),
+            } if last is not None else None,
+            "connections": [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM connections WHERE id IN (SELECT cid FROM current_links) ORDER BY label,id"
+                )
+            ],
+            "policies": [
+                {
+                    "projectId": r["project"],
+                    "policy": json.loads(r["data"]),
+                    "revision": r["revision"],
+                }
+                for r in db.execute(
+                    "SELECT * FROM policies WHERE cid IN (SELECT cid FROM current_links)"
+                )
+            ],
+            "pendingCount": db.execute(
+                "SELECT count(*) FROM approvals WHERE status='pending'"
+            ).fetchone()[0],
+        }
+
     def dashboard(self, instance):
+        now = time.time()
+        with self.read_snapshot() as db:
+            if not self._has_expired_approvals(db, now):
+                return self._read_dashboard(db, instance)
         with self.tx() as db:
             self.expire(db)
-            last = db.execute("SELECT * FROM last_tool_calls WHERE instance=?", (instance,)).fetchone()
-            return {
-                "activeCalls": [
-                    {
-                        "id": row["id"], "action": row["action"], "projectId": row["project"],
-                        "startedAt": stamp(row["started"]),
-                        **({"connectionId": row["connection_id"]} if row["connection_id"] else {}),
-                        **({"jobId": row["job_id"]} if row["job_id"] else {}),
-                        **({"summary": row["summary"]} if row["summary"] else {}),
-                        **({"sessionPath": row["chat_path"]} if row["chat_path"] else {}),
-                        **self._active_context(row),
-                        **({"stoppable": True} if row["stoppable"] else {}),
-                        **({"approvalId": row["approval_id"]} if row["approval_id"] else {}),
-                    }
-                    for row in db.execute(
-                        "SELECT a.*, j.id IS NOT NULL AS stoppable, j.approval_id FROM active_tool_calls a "
-                        "LEFT JOIN local_job_controls j USING(instance,id) WHERE a.instance=? ORDER BY a.started DESC,a.id",
-                        (instance,),
-                    )
-                ],
-                "lastToolCall": {
-                    "id": last["id"], "action": last["action"], "projectId": last["project"],
-                    "status": last["status"], "createdAt": stamp(last["finished"]),
-                    **({"summary": last["summary"]} if last["summary"] else {}),
-                    **({"sessionPath": last["chat_path"]} if last["chat_path"] else {}),
-                } if last is not None else None,
-                "connections": [
-                    dict(r)
-                    for r in db.execute(
-                        "SELECT * FROM connections WHERE id IN (SELECT cid FROM current_links) ORDER BY label,id"
-                    )
-                ],
-                "policies": [
-                    {
-                        "projectId": r["project"],
-                        "policy": json.loads(r["data"]),
-                        "revision": r["revision"],
-                    }
-                    for r in db.execute(
-                        "SELECT * FROM policies WHERE cid IN (SELECT cid FROM current_links)"
-                    )
-                ],
-                "pendingCount": db.execute(
-                    "SELECT count(*) FROM approvals WHERE status='pending'"
-                ).fetchone()[0],
-            }
+        with self.read_snapshot() as db:
+            return self._read_dashboard(db, instance)
+
+    def _read_approvals(self, db, bound: int):
+        items, size, last = [], 0, None
+        rows = db.execute(
+            """WITH recent AS (
+            SELECT rowid AS seq,id,cid,project,action,targets,diff,impact,created,expires,status,
+                   json_extract(snapshot,'$.replyNotice') AS reply_notice,
+                   json_extract(snapshot,'$.displayImpact') AS display_impact,
+                   json_extract(snapshot,'$.allowOptions') AS allow_options,
+                   json_extract(snapshot,'$.aiReview') AS ai_review,
+                   CASE WHEN action='run_command' THEN args END AS args FROM approvals
+            ORDER BY (status IN ('pending','approved','running')) DESC,created DESC LIMIT 80)
+            SELECT r.*,c.label FROM recent r JOIN connections c ON c.id=r.cid
+            WHERE r.seq<? ORDER BY r.seq DESC""",
+            (bound,),
+        )
+        for row in rows:
+            item = self.item(row)
+            size += len(json.dumps(item))
+            if size > 800_000 and items:
+                return {"items": items, "nextCursor": last}
+            items.append(item)
+            last = str(row["seq"])
+        return {"items": items, "nextCursor": None}
 
     def approvals(self, cursor=None):
         bound = self.cursor_bound(cursor, directory=self.directory)
-        items, size, last = [], 0, None
+        now = time.time()
+        with self.read_snapshot() as db:
+            if not self._has_expired_approvals(db, now):
+                return self._read_approvals(db, bound)
         with self.tx() as db:
             self.expire(db)
-            rows = db.execute(
-                """WITH recent AS (
-                SELECT rowid AS seq,id,cid,project,action,targets,diff,impact,created,expires,status,
-                       json_extract(snapshot,'$.replyNotice') AS reply_notice,
-                       json_extract(snapshot,'$.displayImpact') AS display_impact,
-                       json_extract(snapshot,'$.allowOptions') AS allow_options,
-                       json_extract(snapshot,'$.aiReview') AS ai_review,
-                       CASE WHEN action='run_command' THEN args END AS args FROM approvals
-                ORDER BY (status IN ('pending','approved','running')) DESC,created DESC LIMIT 80)
-                SELECT r.*,c.label FROM recent r JOIN connections c ON c.id=r.cid
-                WHERE r.seq<? ORDER BY r.seq DESC""",
-                (bound,),
-            )
-            for row in rows:
-                item = self.item(row)
-                size += len(json.dumps(item))
-                if size > 800_000 and items:
-                    return {"items": items, "nextCursor": last}
-                items.append(item)
-                last = str(row["seq"])
-        return {"items": items, "nextCursor": None}
+        with self.read_snapshot() as db:
+            return self._read_approvals(db, bound)
 
     @staticmethod
     def cursor_bound(cursor, *, directory=None):
@@ -974,11 +1064,15 @@ class Store(NoteRouting):
 
     @contextmanager
     def read_snapshot(self):
-        with closing(sqlite3.connect(self.path, timeout=5)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA query_only=ON")
+        with closing(self._connect(readonly=True)) as db:
             db.execute("BEGIN")
-            yield db
+            try:
+                yield db
+            finally:
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    pass
 
     def activity(self, cursor, limit=30, *, snapshot=None):
         if snapshot is None:
@@ -1114,27 +1208,34 @@ class Store(NoteRouting):
                 ),
             )
             db.execute("DELETE FROM engine_live_prompts WHERE job_id=?", (job_id,))
+            self._bump_state_meta(db)
 
     def update_engine_usage_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
         with self.tx() as db:
-            return db.execute(
+            updated = db.execute(
                 """UPDATE engine_usage_records SET ui_summary=?, ui_summary_model=?, ui_summary_status=?
                    WHERE job_id=?""",
                 (summary, model, status, job_id),
             ).rowcount > 0
+            if updated:
+                self._bump_state_meta(db)
+            return updated
 
     def update_engine_usage_prompt_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
         with self.tx() as db:
             return self._update_engine_usage_prompt_summary(db, job_id, summary, model, status)
 
-    @staticmethod
-    def _update_engine_usage_prompt_summary(db, job_id: str, summary: str, model: str, status: str) -> bool:
-        return db.execute(
+    @classmethod
+    def _update_engine_usage_prompt_summary(cls, db, job_id: str, summary: str, model: str, status: str) -> bool:
+        updated = db.execute(
             """UPDATE engine_usage_records
                SET prompt_ui_summary=?, prompt_ui_summary_model=?, prompt_ui_summary_status=?
                WHERE job_id=?""",
             (summary, model, status, job_id),
         ).rowcount > 0
+        if updated:
+            cls._bump_state_meta(db)
+        return updated
 
     def engine_live_runtime_key(self) -> str:
         runtime = read_json(self.directory / "runtime.json", {})
@@ -1158,6 +1259,7 @@ class Store(NoteRouting):
             )
             if call_id:
                 db.execute("UPDATE active_tool_calls SET job_id=? WHERE id=? AND job_id IS NULL", (job_id, call_id))
+            self._bump_state_meta(db)
 
     def list_live_engine_prompts(self) -> list[dict]:
         runtime_key = self.engine_live_runtime_key()
@@ -1167,11 +1269,14 @@ class Store(NoteRouting):
 
     def update_engine_usage_title(self, job_id: str, title: str, model: str, status: str) -> bool:
         with self.tx() as db:
-            return db.execute(
+            updated = db.execute(
                 """UPDATE engine_usage_records SET ui_title=?, ui_title_model=?, ui_title_status=?
                    WHERE job_id=?""",
                 (title, model, status, job_id),
             ).rowcount > 0
+            if updated:
+                self._bump_state_meta(db)
+            return updated
 
     def list_engine_usage(
         self, *, limit: int = 200, project_id: str | None = None, job_ids: set[str] | None = None,

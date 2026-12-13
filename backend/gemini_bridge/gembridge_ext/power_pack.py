@@ -935,38 +935,106 @@ def project_pipeline_impl(
     all_cmd_ok = True
     for cmd_str, sub_cwd, timeout_s, name in validated_cmds:
         t0 = time.monotonic()
-        try:
-            if sys.platform == "win32":
-                proc = subprocess.run(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd_str],
+        if sys.platform == "win32":
+            from .. import windows_jobs
+
+            win_job, argv = windows_jobs.powershell_job(cmd_str)
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    argv,
                     cwd=str(sub_cwd),
-                    capture_output=True,
+                    env=windows_jobs.environment(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=timeout_s,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    creationflags=(
+                        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    ),
                 )
-            else:
-                proc = subprocess.run(
-                    cmd_str,
-                    shell=True,
-                    cwd=str(sub_cwd),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_s,
+                try:
+                    out_raw, err_raw = proc.communicate(timeout=timeout_s)
+                    rc = int(proc.returncode if proc.returncode is not None else 0)
+                    out_tail = (out_raw or "")[-4000:]
+                    err_tail = (err_raw or "")[-4000:]
+                    timed_out = False
+                except subprocess.TimeoutExpired as exc:
+                    timed_out = True
+                    rc = -1
+                    try:
+                        win_job.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        out_rest, _ = proc.communicate(timeout=2.0)
+                    except Exception:
+                        out_rest = ""
+                    part_out = (
+                        exc.stdout.decode("utf-8", errors="replace")
+                        if isinstance(exc.stdout, bytes)
+                        else (exc.stdout or "")
+                    )
+                    out_tail = f"{part_out}{out_rest or ''}"[-4000:]
+                    err_tail = f"Timed out after {timeout_s:.1f}s"
+            finally:
+                try:
+                    win_job.terminate()
+                except Exception:
+                    pass
+                try:
+                    win_job.close()
+                except Exception:
+                    pass
+        else:
+            import signal
+
+            proc = subprocess.Popen(
+                cmd_str,
+                shell=True,
+                cwd=str(sub_cwd),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+            )
+            try:
+                out_raw, err_raw = proc.communicate(timeout=timeout_s)
+                rc = int(proc.returncode if proc.returncode is not None else 0)
+                out_tail = (out_raw or "")[-4000:]
+                err_tail = (err_raw or "")[-4000:]
+                timed_out = False
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                rc = -1
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    out_rest, _ = proc.communicate(timeout=2.0)
+                except Exception:
+                    out_rest = ""
+                part_out = (
+                    exc.stdout.decode("utf-8", errors="replace")
+                    if isinstance(exc.stdout, bytes)
+                    else (exc.stdout or "")
                 )
-            rc = int(proc.returncode)
-            out_tail = (proc.stdout or "")[-4000:]
-            err_tail = (proc.stderr or "")[-4000:]
-            timed_out = False
-        except subprocess.TimeoutExpired as exc:
-            rc = -1
-            out_tail = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))[-4000:]
-            err_tail = f"Timed out after {timeout_s:.1f}s"
-            timed_out = True
+                out_tail = f"{part_out}{out_rest or ''}"[-4000:]
+                err_tail = f"Timed out after {timeout_s:.1f}s"
         elapsed = round(time.monotonic() - t0, 2)
         cmd_results.append({
             "name": name,

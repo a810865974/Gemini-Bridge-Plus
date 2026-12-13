@@ -856,9 +856,29 @@ class Win32DockFollower:
 
             gap = 0
             last_pos: tuple[int, int] | None = None
+            drag_start = time.monotonic()
+            max_drag_sec = float(getattr(self, "_DRAG_MAX_DURATION_SEC", 30.0))
+            SM_SWAPBUTTON = 23
+            VK_LBUTTON = 0x01
+            VK_RBUTTON = 0x02
+            primary_vk = VK_RBUTTON if bool(user32.GetSystemMetrics(SM_SWAPBUTTON)) else VK_LBUTTON
+            button_up_ticks = 0
+            aborted_movesize = False
             try:
                 while self._target_in_movesize and self._enabled.is_set() and not self._stop.is_set():
+                    elapsed = time.monotonic() - drag_start
+                    if elapsed >= max_drag_sec:
+                        aborted_movesize = True
+                        break
+                    if (user32.GetAsyncKeyState(primary_vk) & 0x8000) == 0:
+                        button_up_ticks += 1
+                        if elapsed >= 0.05 and button_up_ticks >= 8:
+                            aborted_movesize = True
+                            break
+                    else:
+                        button_up_ticks = 0
                     if not user32.GetWindowRect(th_w, ctypes.byref(t_rect)):
+                        aborted_movesize = True
                         break
                     # Live visual edges (0-frame lag vs DwmGetWindowAttribute)
                     tr = t_rect.right - tr_in
@@ -876,13 +896,20 @@ class Win32DockFollower:
                         last_pos = pos
                     time.sleep(0.003)
             except Exception:
-                pass
+                aborted_movesize = True
             finally:
                 if winmm is not None:
                     try:
                         winmm.timeEndPeriod(1)
                     except Exception:
                         pass
+                if aborted_movesize and self._target_in_movesize:
+                    self._target_in_movesize = False
+                    self._target_movesize_end_ts = time.perf_counter()
+                    self._set_hud_minimize_box(True)
+                    self._last_hud_outer = None
+                    if self._enabled.is_set() and not self._stop.is_set():
+                        self._schedule_vsync_align(target_hwnd, force=True)
 
         threading.Thread(target=_drag_loop, daemon=True).start()
 

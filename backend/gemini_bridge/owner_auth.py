@@ -1,9 +1,12 @@
 from contextlib import closing, contextmanager
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -58,6 +61,24 @@ def ensure_secret_url_token(directory, *, rotate: bool = False) -> str:
     return token
 
 
+_AUTH_SCHEMA_LOCK = threading.Lock()
+_AUTH_SCHEMA_CACHE: dict[tuple[str, int], int] = {}
+
+
+def _auth_file_key(path) -> tuple[str, int] | None:
+    raw = str(path or "")
+    if not raw or raw == ":memory:" or raw.startswith("file:"):
+        return None
+    try:
+        resolved = Path(raw).resolve()
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+    return (str(resolved), int(st.st_ino))
+
+
 class OwnerAuth:
     def __init__(self, database, issuer, scope_hint, *, extra_connections=None):
         self.database = database
@@ -66,18 +87,64 @@ class OwnerAuth:
         self.scope_hint = scope_hint
         self.ticket_binding = None
         self.extra_connections = dict(extra_connections or {})
-        with self.tx() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS records(
-                kind TEXT, k TEXT, client TEXT, expiry INTEGER, data TEXT,
-                PRIMARY KEY(kind,k))""")
+        self._ensure_schema()
 
-    def db(self):
-        return sqlite3.connect(self.database, timeout=5)
+    def db(self, *, readonly: bool = False):
+        conn = sqlite3.connect(self.database, timeout=5)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        if readonly:
+            conn.execute("PRAGMA query_only=ON")
+        return conn
+
+    def _is_schema_current(self, key: tuple[str, int] | None) -> bool:
+        if key is None:
+            return False
+        cached_ver = _AUTH_SCHEMA_CACHE.get(key)
+        if cached_ver is None:
+            return False
+        try:
+            with closing(self.db(readonly=True)) as conn:
+                cur_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0] or 0)
+            return cur_ver > 0 and cur_ver == cached_ver
+        except sqlite3.Error:
+            return False
+
+    def _ensure_schema(self) -> None:
+        key = _auth_file_key(self.database)
+        if self._is_schema_current(key):
+            return
+        with _AUTH_SCHEMA_LOCK:
+            key = _auth_file_key(self.database)
+            if self._is_schema_current(key):
+                return
+            with closing(self.db(readonly=False)) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                with conn:
+                    conn.execute("""CREATE TABLE IF NOT EXISTS records(
+                        kind TEXT, k TEXT, client TEXT, expiry INTEGER, data TEXT,
+                        PRIMARY KEY(kind,k))""")
+                schema_ver = int(conn.execute("PRAGMA schema_version").fetchone()[0] or 0)
+            new_key = _auth_file_key(self.database)
+            if new_key is not None and schema_ver > 0:
+                _AUTH_SCHEMA_CACHE[new_key] = schema_ver
 
     @contextmanager
     def tx(self):
-        with closing(self.db()) as db, db:
+        with closing(self.db(readonly=False)) as db, db:
             yield db
+
+    @contextmanager
+    def read_db(self):
+        with closing(self.db(readonly=True)) as db:
+            db.execute("BEGIN")
+            try:
+                yield db
+            finally:
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    pass
 
     @staticmethod
     def put(db, kind, key, client, ttl, data):
@@ -102,7 +169,7 @@ class OwnerAuth:
             self.put(db, "client", info.client_id, info.client_id, 365 * 86400, info.model_dump_json())
 
     async def get_client(self, client_id):
-        with self.tx() as db:
+        with self.read_db() as db:
             row = self.get(db, "client", client_id)
         return OAuthClientInformationFull.model_validate_json(row[0]) if row else None
 
@@ -188,7 +255,7 @@ class OwnerAuth:
         )
 
     async def load_authorization_code(self, client, authorization_code):
-        with self.tx() as db:
+        with self.read_db() as db:
             row = self.get(db, "code", digest(authorization_code))
         code = AuthorizationCode.model_validate_json(row[0]) if row else None
         return code if code and code.client_id == client.client_id and code.resource in (None, self.resource) else None
@@ -216,7 +283,7 @@ class OwnerAuth:
             return self.issue(db, client.client_id)
 
     async def load_refresh_token(self, client, refresh_token):
-        with self.tx() as db:
+        with self.read_db() as db:
             row = self.get(db, "refresh", digest(refresh_token))
         token = RefreshToken.model_validate_json(row[0]) if row else None
         if token and token.client_id == client.client_id and str(token.resource) == self.resource:
@@ -238,7 +305,7 @@ class OwnerAuth:
         return "link-" + digest(self.issuer + "/" + refresh_key)[:32]
 
     def connections(self):
-        with self.tx() as db:
+        with self.read_db() as db:
             rows = db.execute("""SELECT k FROM records WHERE kind='refresh' AND expiry>? AND json_extract(data,'$.resource')=?""",
                               (time.time(), self.resource)).fetchall()
         result = dict(self.extra_connections)
@@ -248,7 +315,7 @@ class OwnerAuth:
         return result
 
     async def load_access_token(self, token):
-        with self.tx() as db:
+        with self.read_db() as db:
             row = self.get(db, "access", digest(token))
         access = AccessToken.model_validate_json(row[0]) if row else None
         return access if access and str(access.resource) == self.resource else None

@@ -307,8 +307,64 @@ def _match_engine_usage(
     }
 
 
+_FILE_EDIT_ACTIONS = frozenset({
+    "apply_patch", "patch_project_files", "write_file",
+    "write_project_files", "project_pipeline", "agent_delegate",
+})
+_STEP_TARGET_RE = re.compile(r"([A-Za-z0-9_.\-]+(?:\.[A-Za-z0-9_]+)+)")
+
+
+def _step_file_targets(step: dict[str, Any]) -> set[str]:
+    summary = str(step.get("summary") or "")
+    if not summary:
+        return set()
+    return {m.group(1).lower() for m in _STEP_TARGET_RE.finditer(summary)}
+
+
+def _step_recovers_failure(failed_step: dict[str, Any], later_step: dict[str, Any]) -> bool:
+    if _is_soft_seal_step(later_step):
+        return True
+    f_act = str(failed_step.get("action") or "")
+    l_act = str(later_step.get("action") or "")
+    if f_act in ("agent_job_status", "agent_job_cancel"):
+        return l_act == f_act and bool(_extract_step_job_id(failed_step)) and (
+            _extract_step_job_id(failed_step) == _extract_step_job_id(later_step)
+        )
+    if f_act in _FILE_EDIT_ACTIONS and l_act in _FILE_EDIT_ACTIONS:
+        if l_act in ("project_pipeline", "agent_delegate") or f_act in ("project_pipeline", "agent_delegate"):
+            return True
+        f_targets = _step_file_targets(failed_step)
+        l_targets = _step_file_targets(later_step)
+        if f_targets and l_targets:
+            return bool(f_targets & l_targets)
+        return True
+    return l_act == f_act
+
+
+def _resolve_card_error_state(group: dict[str, Any]) -> None:
+    unresolved: list[dict[str, Any]] = []
+    had_error = False
+    for st in group.get("steps") or []:
+        if st.get("running"):
+            continue
+        act = str(st.get("action") or "")
+        eff = str(st.get("jobStatus") or st.get("status") or "") if act in _ENGINE_ROOT_ACTIONS else str(st.get("status") or "")
+        if _ERR_RE.search(eff):
+            had_error = True
+            unresolved.append(st)
+        elif eff and eff.lower() not in {"running", "queued", "pending"} and unresolved:
+            unresolved = [f for f in unresolved if not _step_recovers_failure(f, st)]
+    group["hasError"] = bool(unresolved)
+    if had_error and not unresolved:
+        group["recoveredError"] = True
+    group["status"] = "in_progress" if group["isActive"] else ("failed" if group["hasError"] else "completed")
+
+
 def _attach_engine_usage(
-    groups: list[dict[str, Any]], matches: dict[int, dict[str, Any]],
+    groups: list[dict[str, Any]],
+    matches: dict[int, dict[str, Any]],
+    *,
+    include_heavy_previews: bool = True,
 ) -> None:
     """Attach per-step job information and aggregate each group's usage."""
     for g in groups:
@@ -320,10 +376,6 @@ def _attach_engine_usage(
                 if rec is not None:
                     st["jobId"] = rec["jobId"]
                     st["jobStatus"] = rec.get("status") or ""
-                    if _ERR_RE.search(st["jobStatus"]):
-                        g["hasError"] = True
-                        if not g["isActive"]:
-                            g["status"] = "failed"
                     st["engine"] = rec.get("engine") or ""
                     st["model"] = rec.get("model") or ""
                     st["effort"] = rec.get("effort") or ""
@@ -331,10 +383,11 @@ def _attach_engine_usage(
                         st["tokenUsage"] = rec["tokenUsage"]
                     if rec.get("quotaAfter"):
                         st["quotaAfter"] = rec["quotaAfter"]
-                    if rec.get("promptPreview"):
-                        st["promptPreview"] = rec["promptPreview"]
-                    if rec.get("summaryPreview"):
-                        st["responsePreview"] = rec["summaryPreview"]
+                    if include_heavy_previews:
+                        if rec.get("promptPreview"):
+                            st["promptPreview"] = rec["promptPreview"]
+                        if rec.get("summaryPreview"):
+                            st["responsePreview"] = rec["summaryPreview"]
                     st.update({key: rec.get(key) or "" for key in _UI_SUMMARY_FIELDS})
                     if st["jobStatus"] == "running" and rec.get("progress"):
                         st["progress"] = rec["progress"]
@@ -348,7 +401,7 @@ def _attach_engine_usage(
                 if rec is not None:
                     summary_fields = {key: rec.get(key) or "" for key in _UI_SUMMARY_FIELDS}
                     st.update(summary_fields)
-                    st["jobRef"] = {
+                    job_ref = {
                         "jobId": rec["jobId"],
                         "engine": rec.get("engine") or "",
                         "model": rec.get("model") or "",
@@ -356,13 +409,15 @@ def _attach_engine_usage(
                         "status": rec.get("status") or "",
                         "tokenUsage": rec.get("tokenUsage"),
                         "quotaAfter": rec.get("quotaAfter"),
-                        "promptPreview": rec.get("promptPreview") or "",
-                        "summaryPreview": rec.get("summaryPreview") or "",
                         "progress": rec.get("progress") if rec.get("status") == "running" else "",
                         "fullLogPath": rec.get("fullLogPath") or "",
                         "durationMs": int(rec.get("durationMs") or 0),
                         **summary_fields,
                     }
+                    if include_heavy_previews:
+                        job_ref["promptPreview"] = rec.get("promptPreview") or ""
+                        job_ref["summaryPreview"] = rec.get("summaryPreview") or ""
+                    st["jobRef"] = job_ref
                     turn_recs[str(rec["jobId"])] = rec
 
         if not turn_recs:
@@ -632,6 +687,7 @@ def build_ops_groups(
     engine_usage: list[dict[str, Any]] | None = None,
     limit: int = 40,
     lang: str = "zh-CN",
+    include_heavy_previews: bool = True,
 ) -> dict[str, Any]:
     """Group active calls & completed activity into task cards (Scheme A)."""
     steps: list[dict[str, Any]] = []
@@ -832,12 +888,12 @@ def build_ops_groups(
         g["stepCount"] = len(g["steps"])
         turn_title = summarize_turn_prompt(g.get("turnPrompt") or "", max_len=80, max_width=80)
         g["title"] = turn_title or derive_ops_title(visible_steps, lang=lang)
-        g["hasError"] = any(_ERR_RE.search(str(s.get("status") or "")) for s in g["steps"])
-        g["status"] = "in_progress" if g["isActive"] else ("failed" if g["hasError"] else "completed")
         g["softSealed"] = bool(g["_softSealed"])
         g["stoppableCall"] = next((s for s in visible_steps if s["running"] and s["stoppable"]), None)
 
-    _attach_engine_usage(groups, engine_matches)
+    _attach_engine_usage(groups, engine_matches, include_heavy_previews=include_heavy_previews)
+    for g in groups:
+        _resolve_card_error_state(g)
 
     # Attach matching checkpoints (non-undo) to ops groups by project + time window.
     # Account for older activity rows that only recorded completion time.

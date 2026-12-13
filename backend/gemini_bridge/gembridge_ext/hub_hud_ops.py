@@ -118,6 +118,7 @@ def hud_batch(
             grouped = build_ops_groups(
                 (status or {}).get("activeCalls") or [], activity, checkpoints=checkpoints,
                 engine_usage=usage, limit=fetch_limit, lang=str(request.get("lang") or "zh-CN"),
+                include_heavy_previews=False,
             )
             return _hud_cards(grouped, org, limit)
 
@@ -213,7 +214,10 @@ def read_ops(
     org = load_hud_org(directory)
     if op == "ops.groups":
         limit, fetch_limit = _resolve_hud_limit(directory, request)
-        grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=fetch_limit, lang=lang)
+        grouped = build_ops_groups(
+            active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage,
+            limit=fetch_limit, lang=lang, include_heavy_previews=False,
+        )
         return _hud_cards(grouped, org, limit)
     if op == "hud.archive.list":
         grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)

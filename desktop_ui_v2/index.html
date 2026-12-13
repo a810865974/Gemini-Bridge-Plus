@@ -208,13 +208,14 @@
               <input type="text" class="input" id="ai-base-url" placeholder="https://api.openai.com/v1" />
             </label>
             <label class="field">
-              <span data-i18n="ai.apiKey">API Key（本地加密留存，留空保持不变）</span>
+              <span data-i18n="ai.apiKey">API Key（选填；已存时留空保持不变，未配置则使用内置本地规则）</span>
               <input type="password" class="input" id="ai-api-key" placeholder="sk-..." />
             </label>
           </div>
           <div class="card-foot">
             <button type="button" class="btn btn-primary btn-sm" id="btn-ai-save" data-i18n="ai.save">保存配置</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-ai-test" data-i18n="ai.test">测试连接</button>
+            <button type="button" class="btn btn-danger-soft btn-sm hidden" id="btn-ai-clear-key" data-i18n="ai.clearKey">清除已存 Key</button>
             <span class="small muted" id="ai-cfg-status"></span>
           </div>
         </div>

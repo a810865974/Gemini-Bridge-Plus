@@ -1012,14 +1012,12 @@ def _hud_ai_turns(
             prompt = _hud_ai_excerpt(card.get("turnPrompt"), prompt=True, limit=prompt_limit)
             if prompt and prompt not in prompts:
                 prompts.append(prompt)
-            c_state = str(card.get("status") or "").lower()
-            if not c_state or c_state in _HUD_AI_OK_STATUSES:
-                files.update(
-                    str(file["path"])
-                    for cp in card.get("checkpoints") or []
-                    for file in cp.get("files") or []
-                    if isinstance(file, dict) and file.get("path")
-                )
+            files.update(
+                str(file["path"])
+                for cp in card.get("checkpoints") or []
+                for file in cp.get("files") or []
+                if isinstance(file, dict) and file.get("path")
+            )
             for step in card.get("steps") or []:
                 ref = step.get("jobRef") or {}
                 job_id = links.get(step["id"]) or next(

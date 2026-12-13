@@ -1173,6 +1173,76 @@ class SingleInstanceGuard:
         self.acquired = False
 
 
+class StateBroadcastCoalescer:
+    """Non-blocking coalescing JS dispatcher so slow WebView2 evaluate_js calls never stall 0.35s polling."""
+
+    def __init__(self, collect_targets, *, exiting: threading.Event | None = None):
+        self._collect_targets = collect_targets
+        self._exiting = exiting or threading.Event()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
+        self._pending: dict | None = None
+        self._thread: threading.Thread | None = None
+
+    @staticmethod
+    def _merge_payload(prev: dict | None, incoming: dict) -> dict:
+        if prev is None:
+            return dict(incoming)
+        merged = dict(incoming)
+        if prev.get("reason") == "quota" or incoming.get("reason") == "quota":
+            merged["reason"] = "quota"
+            p_eng = str(prev.get("engine") or "").strip().lower() if prev.get("reason") == "quota" else ""
+            n_eng = str(incoming.get("engine") or "").strip().lower() if incoming.get("reason") == "quota" else ""
+            if p_eng and n_eng and p_eng != n_eng:
+                merged.pop("engine", None)
+            elif n_eng:
+                merged["engine"] = n_eng
+            elif p_eng:
+                merged["engine"] = p_eng
+        return merged
+
+    def submit(self, payload: dict) -> None:
+        if self._exiting.is_set() or self._stop.is_set():
+            return
+        with self._lock:
+            self._pending = self._merge_payload(self._pending, payload or {"reason": "state"})
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._loop, daemon=True)
+                self._thread.start()
+            self._wake.set()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set() and not self._exiting.is_set():
+            self._wake.wait(timeout=0.5)
+            with self._lock:
+                payload = self._pending
+                self._pending = None
+                self._wake.clear()
+            if payload is None or self._stop.is_set() or self._exiting.is_set():
+                continue
+            payload_json = json.dumps(payload, ensure_ascii=False)
+            js = (
+                f"(window.__gbOnStateChanged ? window.__gbOnStateChanged({payload_json})"
+                " : (window.__gbRefreshArchive && window.__gbRefreshArchive()))"
+            )
+            try:
+                targets = list(self._collect_targets() or ())
+            except Exception:
+                targets = []
+            for win in targets:
+                if self._stop.is_set() or self._exiting.is_set():
+                    break
+                try:
+                    win.evaluate_js(js)
+                except Exception:
+                    pass
+
+
 class ApprovalWatcher:
     """后台监测本地待审批队列、状态变更与单实例唤醒信号，及时推送前端刷新并自动唤起待审批窗口。"""
 
@@ -1210,6 +1280,7 @@ class ApprovalWatcher:
                 now_ts = time.time()
                 conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
                 try:
+                    conn.execute("PRAGMA busy_timeout=1000")
                     rows = conn.execute(
                         "SELECT id FROM approvals WHERE status='pending' AND expires>?",
                         (now_ts,),
@@ -1228,34 +1299,37 @@ class ApprovalWatcher:
                                 usage_engine = str(u_row[1] or "").strip().lower() if u_row and len(u_row) > 1 else ""
                             except sqlite3.Error:
                                 usage_id = 0
+                            ui_meta_ver = -1
                             try:
-                                summary_counts = tuple(conn.execute(
-                                    "SELECT ui_summary_status, COUNT(*) FROM engine_usage_records "
-                                    "WHERE ui_summary_status <> '' GROUP BY ui_summary_status ORDER BY ui_summary_status"
-                                ))
+                                m_row = conn.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()
+                                ui_meta_ver = int(m_row[0] or 0) if m_row else 0
                             except sqlite3.Error:
-                                summary_counts = ()
+                                ui_meta_ver = -1
+                            if ui_meta_ver < 0:
+                                try:
+                                    fb = conn.execute(
+                                        "SELECT COALESCE(SUM("
+                                        "LENGTH(ui_summary) * 131 + COALESCE(UNICODE(ui_summary), 0) + "
+                                        "LENGTH(ui_summary_status) * 17 + "
+                                        "LENGTH(prompt_ui_summary) * 257 + COALESCE(UNICODE(prompt_ui_summary), 0) + "
+                                        "LENGTH(prompt_ui_summary_status) * 31 + "
+                                        "LENGTH(ui_title) * 521 + COALESCE(UNICODE(ui_title), 0) + "
+                                        "LENGTH(ui_title_status) * 43"
+                                        "), 0) FROM ("
+                                        "SELECT ui_summary, ui_summary_status, prompt_ui_summary, "
+                                        "prompt_ui_summary_status, ui_title, ui_title_status "
+                                        "FROM engine_usage_records ORDER BY rowid DESC LIMIT 32)"
+                                    ).fetchone()
+                                    ui_meta_ver = int(fb[0] or 0) if fb else 0
+                                except sqlite3.Error:
+                                    ui_meta_ver = 0
                             try:
-                                prompt_summaries = tuple(conn.execute(
-                                    "SELECT job_id, prompt_ui_summary_status, prompt_ui_summary, prompt_ui_summary_model "
-                                    "FROM engine_usage_records WHERE prompt_ui_summary_status <> '' "
-                                    "OR prompt_ui_summary <> '' ORDER BY rowid"
-                                ))
+                                lp_row = conn.execute(
+                                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts"
+                                ).fetchone()
+                                live_sig = (int(lp_row[0] or 0), int(lp_row[1] or 0)) if lp_row else (0, 0)
                             except sqlite3.Error:
-                                prompt_summaries = ()
-                            try:
-                                live_prompts = tuple(conn.execute(
-                                    "SELECT job_id, projection_json FROM engine_live_prompts ORDER BY job_id"
-                                ))
-                            except sqlite3.Error:
-                                live_prompts = ()
-                            try:
-                                ui_titles = tuple(conn.execute(
-                                    "SELECT job_id, ui_title_status, ui_title, ui_title_model "
-                                    "FROM engine_usage_records WHERE ui_title_status <> '' OR ui_title <> '' ORDER BY rowid"
-                                ))
-                            except sqlite3.Error:
-                                ui_titles = ()
+                                live_sig = (0, 0)
                             proj_path = self.directory / "projects.json"
                             try:
                                 proj_mtime = proj_path.stat().st_mtime_ns if proj_path.is_file() else 0
@@ -1263,7 +1337,7 @@ class ApprovalWatcher:
                                 proj_mtime = 0
                             state_sig = (
                                 int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3),
-                                len(rows), usage_id, proj_mtime, summary_counts, prompt_summaries, live_prompts, ui_titles,
+                                len(rows), usage_id, proj_mtime, ui_meta_ver, live_sig,
                             )
                         except sqlite3.Error:
                             state_sig = None
@@ -1502,7 +1576,7 @@ def run_desktop_companion(
     from .gembridge_ext.hud_support import Win32DockFollower, get_pywebview_hwnd
 
     hud_holder: dict = {"window": None, "visible": False}
-    detail_holder: dict = {"window": None}
+    detail_holder: dict = {"window": None, "visible": False}
     archive_holder: dict = {"window": None, "visible": False}
     hud_lock = threading.Lock()
     dock_follower = Win32DockFollower(
@@ -1645,6 +1719,7 @@ def run_desktop_companion(
                 try:
                     dw.show()
                     dw.restore()
+                    detail_holder["visible"] = True
                     if tid:
                         dw.evaluate_js(
                             f"window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)})"
@@ -1652,6 +1727,7 @@ def run_desktop_companion(
                     return {"ok": True, "created": False}
                 except Exception:
                     detail_holder["window"] = None
+                    detail_holder["visible"] = False
             detail_title = _plus_window_title("Task Details" if lang == "en" else "任务详情")
             dw = webview.create_window(
                 title=detail_title,
@@ -1664,6 +1740,7 @@ def run_desktop_companion(
             )
 
             def _on_detail_closing():
+                detail_holder["visible"] = False
                 if not exiting.is_set():
                     try:
                         dw.hide()
@@ -1674,6 +1751,7 @@ def run_desktop_companion(
 
             dw.events.closing += _on_detail_closing
             detail_holder["window"] = dw
+            detail_holder["visible"] = True
             return {"ok": True, "created": True}
 
     def open_archive_viewer_window() -> dict:
@@ -1772,6 +1850,7 @@ def run_desktop_companion(
         exiting.set()
         dock_follower.stop()
         watcher.stop()
+        state_broadcaster.stop()
         if tray_holder["icon"] is not None:
             try:
                 tray_holder["icon"].stop()
@@ -1875,10 +1954,7 @@ def run_desktop_companion(
         except Exception:
             pass
 
-    def broadcast_state_change(payload: dict) -> None:
-        if exiting.is_set():
-            return
-        js = f"window.__gbOnStateChanged && window.__gbOnStateChanged({json.dumps(payload, ensure_ascii=False)})"
+    def _collect_broadcast_targets() -> list:
         targets = []
         if window is not None and main_visible_holder.get("visible", True):
             targets.append(window)
@@ -1887,13 +1963,17 @@ def run_desktop_companion(
             if hw is not None and hud_holder.get("visible"):
                 targets.append(hw)
             dw = detail_holder.get("window")
-            if dw is not None:
+            if dw is not None and detail_holder.get("visible"):
                 targets.append(dw)
-        for win in targets:
-            try:
-                win.evaluate_js(js)
-            except Exception:
-                pass
+            aw = archive_holder.get("window")
+            if aw is not None and archive_holder.get("visible"):
+                targets.append(aw)
+        return targets
+
+    state_broadcaster = StateBroadcastCoalescer(_collect_broadcast_targets, exiting=exiting)
+
+    def broadcast_state_change(payload: dict) -> None:
+        state_broadcaster.submit(payload)
 
     watcher = ApprovalWatcher(
         directory,
@@ -2013,6 +2093,7 @@ def run_desktop_companion(
         exiting.set()
         dock_follower.stop()
         watcher.stop()
+        state_broadcaster.stop()
         if tray_holder["icon"] is not None:
             try:
                 tray_holder["icon"].stop()

@@ -5723,6 +5723,290 @@ class TestGemBridgeExt(unittest.TestCase):
             )
             self.assertEqual(high_with_cmd["risk"], "high")
 
+    def test_audit_batch2_and_batch3_sqlite_watcher_hud_retry_and_process_cleanup(self):
+        import asyncio
+        from contextlib import closing
+        import sqlite3
+        import sys
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.desktop_ui import ApprovalWatcher, StateBroadcastCoalescer
+        from gemini_bridge.gembridge_ext import hub_bridge
+        from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
+        from gemini_bridge.gembridge_ext.power_pack import project_pipeline_impl
+        from gemini_bridge.owner_auth import OwnerAuth
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            proj = root / "proj"
+            state.mkdir()
+            proj.mkdir()
+            (state / "runtime.json").write_text(json.dumps({"nonce": "batch23-nonce"}), encoding="utf-8")
+
+            # 1. SQLite WAL + deduplicated schema init + pure reads without BEGIN IMMEDIATE write locks
+            ctrl_path = state / "control.sqlite3"
+            store = Store(ctrl_path, note_instance="host")
+            store.sync_links("host", {"owner": "Gemini · local"})
+            store.register_catalog("host", {"projects": {"demo": {"root": str(proj)}}, "plugins": []}, {"owner": "Gemini · local"})
+
+            with closing(sqlite3.connect(ctrl_path)) as check_conn:
+                mode = str(check_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            self.assertEqual(mode, "wal")
+
+            with patch.object(Store, "migrate_notes", wraps=store.migrate_notes) as mig_spy:
+                _store2 = Store(ctrl_path, note_instance="host")
+                self.assertEqual(mig_spy.call_count, 0)
+
+            auth_path = state / "auth.sqlite3"
+            auth = OwnerAuth(auth_path, "http://127.0.0.1:47645", "local")
+            with closing(sqlite3.connect(auth_path)) as check_auth_conn:
+                auth_mode = str(check_auth_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            self.assertEqual(auth_mode, "wal")
+            _auth2 = OwnerAuth(auth_path, "http://127.0.0.1:47645", "local")
+
+            # Hold active BEGIN IMMEDIATE write locks and prove read methods do not contend for write locks
+            writer = sqlite3.connect(ctrl_path, timeout=0.2)
+            auth_writer = sqlite3.connect(auth_path, timeout=0.2)
+            try:
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute(
+                    "INSERT INTO activity(aid,cid,project,action,status,created,summary) VALUES (?,?,?,?,?,?,?)",
+                    (None, "owner", "demo", "read_file", "succeeded", time.time(), "uncommitted write"),
+                )
+                auth_writer.execute("BEGIN IMMEDIATE")
+                t_read = time.monotonic()
+                dash = store.dashboard("host")
+                apprs = store.approvals()
+                cat = store.catalog("host")
+                sessions = store.list_chat_sessions("host")
+                self.assertIsNone(store.check_chat_ticket("owner", None))
+                conns = auth.connections()
+                self.assertIsNone(asyncio.run(auth.get_client("missing-client")))
+                self.assertLess(time.monotonic() - t_read, 1.0)
+                self.assertIn("activeCalls", dash)
+                self.assertEqual(apprs["items"], [])
+                self.assertIn("demo", cat["projects"])
+                self.assertEqual(sessions, [])
+                self.assertEqual(conns, {})
+            finally:
+                writer.rollback()
+                writer.close()
+                auth_writer.rollback()
+                auth_writer.close()
+
+            # Deleting and recreating DB at same path must re-initialize schema cleanly
+            recreate_path = state / "recreate.sqlite3"
+            s_first = Store(recreate_path)
+            s_first.sync_links("host", {"c1": "Gemini"})
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(str(recreate_path) + suffix)
+                if p.exists():
+                    p.unlink()
+            s_second = Store(recreate_path)
+            self.assertEqual(s_second.dashboard("host")["connections"], [])
+
+            # 2. ApprovalWatcher lightweight scalar watermark + StateBroadcastCoalescer visibility & non-blocking
+            events: list[dict] = []
+            watcher = ApprovalWatcher(
+                state,
+                on_new_pending=lambda _ids: None,
+                on_all_cleared=lambda: None,
+                on_state_change=events.append,
+            )
+            watcher.poll_once()
+            self.assertEqual(events, [])
+            store.record_engine_usage({
+                "jobId": "me_1700000088888_abcd12",
+                "engine": "codex",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "readonly": False,
+                "projectId": "demo",
+                "status": "completed",
+                "promptPreview": "Q" * 16000,
+                "summaryPreview": "A" * 24000,
+                "startedTs": 1700000088.0,
+                "finishedTs": 1700000090.0,
+            })
+            watcher.poll_once()
+            self.assertEqual(events[-1], {"reason": "quota", "engine": "codex"})
+            # Ensure no heavy text strings are stored inside watcher._last_state_sig
+            self.assertTrue(all(not isinstance(part, str) for part in (watcher._last_state_sig or ())))
+
+            self.assertTrue(store.update_engine_usage_title("me_1700000088888_abcd12", "旧五字标题", "small", "ready"))
+            watcher.poll_once()
+            self.assertEqual(events[-1], {"reason": "state"})
+            # Same-length title edit with unchanged status must still trigger state change via state_meta watermark
+            self.assertTrue(store.update_engine_usage_title("me_1700000088888_abcd12", "新五字标题", "small", "ready"))
+            watcher.poll_once()
+            self.assertEqual(events[-1], {"reason": "state"})
+
+            runtime_key = store.engine_live_runtime_key()
+            store.publish_engine_prompt_summary(
+                {
+                    "jobId": "me_1700000099999_live01",
+                    "promptUiSummary": "实时提问摘要",
+                    "promptUiSummaryModel": "small",
+                    "promptUiSummaryStatus": "ready",
+                },
+                runtime_key,
+            )
+            watcher.poll_once()
+            self.assertEqual(len(events), 4)
+
+            eval_calls: list[tuple[str, str]] = []
+            done_push = threading.Event()
+
+            def make_win(name: str, delay: float = 0.0):
+                def _eval(js: str):
+                    if delay:
+                        time.sleep(delay)
+                    eval_calls.append((name, js))
+                    if name == "archive":
+                        done_push.set()
+                return SimpleNamespace(evaluate_js=_eval)
+
+            main_w = make_win("main", delay=0.12)
+            detail_hidden_w = make_win("detail_hidden")
+            archive_w = make_win("archive")
+            detail_holder = {"window": detail_hidden_w, "visible": False}
+            archive_holder = {"window": archive_w, "visible": True}
+
+            def _targets():
+                out = [main_w]
+                if detail_holder["visible"]:
+                    out.append(detail_holder["window"])
+                if archive_holder["visible"]:
+                    out.append(archive_holder["window"])
+                return out
+
+            coalescer = StateBroadcastCoalescer(_targets)
+            try:
+                t_sub = time.monotonic()
+                coalescer.submit({"reason": "quota", "engine": "codex"})
+                coalescer.submit({"reason": "state"})
+                submit_elapsed = time.monotonic() - t_sub
+                self.assertLess(submit_elapsed, 0.05)
+                self.assertTrue(done_push.wait(timeout=2.0))
+            finally:
+                coalescer.stop()
+            pushed_names = [name for name, _ in eval_calls]
+            self.assertIn("main", pushed_names)
+            self.assertIn("archive", pushed_names)
+            self.assertNotIn("detail_hidden", pushed_names)
+            self.assertTrue(any('"reason": "quota"' in js and "__gbRefreshArchive" in js for _, js in eval_calls))
+
+            # 3. HUD batch & ops.groups omit 16KB/24KB heavy previews while ops.detail retains them
+            with store.tx() as db:
+                store.event(
+                    db, None, "owner", "demo", "agent_delegate", "succeeded",
+                    "Codex 改码 me_1700000088888_abcd12",
+                    chat_id="chat-b23", chat_title="性能优化", turn_id="turn-b23-1", turn_prompt="优化 HUD 载荷",
+                )
+            with patch("gemini_bridge.native_host.health", return_value=("host", False)):
+                batch_data = hub_bridge.handle_native_op("hud.batch", {"lang": "zh-CN"}, state)
+                list_card = batch_data["ops"]["items"][0]
+                list_step = list_card["steps"][0]
+                self.assertNotIn("promptPreview", list_step)
+                self.assertNotIn("responsePreview", list_step)
+
+                detail_data = hub_bridge.handle_native_op("ops.detail", {"groupId": list_card["id"], "lang": "zh-CN"}, state)
+            detail_step = detail_data["card"]["steps"][0]
+            self.assertEqual(len(detail_step["promptPreview"]), 16000)
+            self.assertEqual(len(detail_step["responsePreview"]), 24000)
+
+            # 4. Card status retry recovery + failed card checkpoint files retained in _hud_ai_turns
+            retry_grouped = build_ops_groups(
+                [],
+                [
+                    {
+                        "id": "101", "action": "apply_patch", "status": "failed", "projectId": "demo",
+                        "connectionId": "owner", "chatId": "c1", "turnId": "t_retry", "turnPrompt": "修复行号偏移",
+                        "summary": "修改文件 · E:\\proj\\foo.py", "createdAt": "2026-12-13T10:00:01Z",
+                    },
+                    {
+                        "id": "102", "action": "apply_patch", "status": "succeeded", "projectId": "demo",
+                        "connectionId": "owner", "chatId": "c1", "turnId": "t_retry", "turnPrompt": "修复行号偏移",
+                        "summary": "修改文件 · E:\\proj\\foo.py", "createdAt": "2026-12-13T10:00:03Z",
+                    },
+                ],
+            )
+            retry_card = retry_grouped["items"][0]
+            self.assertFalse(retry_card["hasError"])
+            self.assertTrue(retry_card.get("recoveredError"))
+            self.assertEqual(retry_card["status"], "completed")
+
+            cp_file = proj / "landed_before_fail.py"
+            cp_file.write_text("v = 1\n", encoding="utf-8")
+            cp_store = CheckpointStore(state / "checkpoints")
+            cp_id = cp_store.capture(
+                [cp_file], action="apply_patch", project="demo", chat_id="chat-partial", turn_id="t_partial_fail",
+            )
+            self.assertIsNotNone(cp_id)
+            cp_file.write_text("v = 2\n", encoding="utf-8")
+
+            with store.tx() as db:
+                store.event(
+                    db, None, "owner", "demo", "apply_patch", "succeeded",
+                    f"修改文件 · {cp_file}",
+                    chat_id="chat-partial", chat_title="部分失败测试", turn_id="t_partial_fail", turn_prompt="修改并跑单测",
+                )
+                store.event(
+                    db, None, "owner", "demo", "run_command", "failed",
+                    f"pytest · {proj}",
+                    chat_id="chat-partial", chat_title="部分失败测试", turn_id="t_partial_fail", turn_prompt="修改并跑单测",
+                )
+            with patch("gemini_bridge.native_host.health", return_value=("host", False)):
+                all_cards, by_job, links = hub_bridge._hud_ai_cards(state, "zh-CN")
+            ai_cards = [c for c in all_cards if c.get("turnId") == "t_partial_fail"]
+            self.assertEqual(ai_cards[0]["status"], "failed")
+            evidence_blocks, _ = hub_bridge._hud_ai_turns(ai_cards, by_job, links, scope="card")
+            self.assertIn("landed_before_fail.py", "\n".join(evidence_blocks))
+
+            # 5. project_pipeline_impl timeout terminates child process tree cleanly via powershell_job
+            pid_marker = proj / "orphan_pid.txt"
+            spawner = proj / "spawn_child.py"
+            spawner.write_text(
+                "import pathlib, subprocess, sys, time\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(45)'])\n"
+                "pathlib.Path('orphan_pid.txt').write_text(str(p.pid), encoding='utf-8')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            t_pipe = time.monotonic()
+            pipe_res = project_pipeline_impl(
+                root=proj,
+                project_id="demo",
+                cp_store=cp_store,
+                task_store=None,
+                edits=[],
+                commands=[{"command": "python spawn_child.py", "timeout_seconds": 3}],
+            )
+            pipe_elapsed = time.monotonic() - t_pipe
+            self.assertLess(pipe_elapsed, 12.0)
+            self.assertFalse(pipe_res["ok"])
+            self.assertTrue(pipe_res["commands"][0]["timed_out"])
+            self.assertTrue(pid_marker.is_file(), "spawn_child.py did not start grandchild process")
+            child_pid = int(pid_marker.read_text(encoding="utf-8").strip())
+            time.sleep(0.25)
+            if sys.platform == "win32":
+                import ctypes
+                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                STILL_ACTIVE = 259
+                h_proc = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, child_pid)
+                alive = False
+                if h_proc:
+                    try:
+                        code = ctypes.c_ulong(0)
+                        if ctypes.windll.kernel32.GetExitCodeProcess(h_proc, ctypes.byref(code)):
+                            alive = int(code.value) == STILL_ACTIVE
+                    finally:
+                        ctypes.windll.kernel32.CloseHandle(h_proc)
+                self.assertFalse(alive, f"Grandchild process {child_pid} leaked after pipeline timeout")
+
 
 if __name__ == "__main__":
     unittest.main()

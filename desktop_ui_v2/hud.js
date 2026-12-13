@@ -290,6 +290,8 @@
     opsChatExpansion: new Map(),
     timelineChatExpansion: new Map(),
     lastLatestActivityKey: "",
+    activeTab: "ops",
+    treeDirty: true,
   };
 
   const { createQuota, createTree, createCards } = window.GeminiBridgeHud;
@@ -543,11 +545,23 @@
     return prevSelected !== state.selectedProjectId;
   }
 
+  async function refreshTreeNow() {
+    state.treeDirty = false;
+    await loadTree();
+  }
+
+  function invalidateTree({ reloadIfActive = true } = {}) {
+    state.treeDirty = true;
+    if (reloadIfActive && state.activeTab === "tree") {
+      return refreshTreeNow();
+    }
+    return Promise.resolve();
+  }
+
   async function loadProjects() {
     const res = await dispatch("dashboard.get");
     const projs = (res.ok && res.data && res.data.projects) || [];
     syncProjects(projs);
-    renderApprovals((res.ok && res.data && res.data.approvals) || []);
   }
 
   function renderApprovals(approvals) {
@@ -610,10 +624,12 @@
   function bindEvents() {
     document.querySelectorAll(".hud-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const tab = btn.dataset.hudTab;
+        const tab = btn.dataset.hudTab || "ops";
+        state.activeTab = tab;
         document.querySelectorAll(".hud-tab").forEach((b) => b.classList.toggle("active", b === btn));
         document.querySelectorAll(".hud-pane").forEach((p) => p.classList.toggle("active", p.id === `hud-pane-${tab}`));
         if (tab === "timeline") loadTimeline();
+        else if (tab === "tree" && state.treeDirty) refreshTreeNow();
       });
     });
 
@@ -623,7 +639,7 @@
       state.expandedDirs.clear();
       renderOpsGroups();
       renderTimeline();
-      loadTree();
+      invalidateTree();
     });
 
     document.getElementById("hud-filter").addEventListener("input", (e) => setTreeFilter(e.target.value));
@@ -632,7 +648,7 @@
 
     document.getElementById("btn-tree-refresh").addEventListener("click", async () => {
       await loadProjects();
-      await loadTree();
+      await refreshTreeNow();
       toast(t("hud.treeRefreshed", { count: state.fileIndex.size }));
     });
 
@@ -646,7 +662,11 @@
     const refreshAllBtn = document.getElementById("btn-hud-refresh");
     if (refreshAllBtn) {
       refreshAllBtn.addEventListener("click", async () => {
-        await Promise.all([loadTree(), pollLoop(), loadDualQuota(true)]);
+        await Promise.all([
+          state.activeTab === "tree" ? refreshTreeNow() : invalidateTree({ reloadIfActive: false }),
+          pollLoop(),
+          loadDualQuota(true),
+        ]);
         toast(t("hud.tlRefreshed", { count: state.timeline.length }));
       });
     }
@@ -1103,7 +1123,7 @@
           decision: decBtn.dataset.decision,
         });
         toast(res.ok ? t("hud.approvalDone") : res.error?.message || t("hud.approvalFail"), !res.ok);
-        await loadProjects();
+        await pollLoop();
         return;
       }
 
@@ -1179,7 +1199,7 @@
     if (sel) sel.value = targetProj;
     state.selectedPaths.clear();
     state.expandedDirs.clear();
-    loadTree();
+    invalidateTree();
     return true;
   }
 
@@ -1231,7 +1251,7 @@
           if (projectChanged) {
             state.selectedPaths.clear();
             state.expandedDirs.clear();
-            if (state.selectedProjectId) loadTree();
+            if (state.selectedProjectId) invalidateTree();
           }
         }
       }
@@ -1248,7 +1268,6 @@
       renderOpsGroups();
       renderTimeline();
       if (approvals) renderApprovals(approvals.items || []);
-      else if (dashboard) renderApprovals(dashboard.approvals || []);
     syncDockStatus().catch(() => {});
   }
 
@@ -1293,7 +1312,6 @@
       if (e.key === "gb_plus_theme") applyThemeFromStorage();
     });
     await loadProjects();
-    await loadTree();
     await pollLoop();
     loadDualQuota({ force: true }).catch(() => {});
     document.addEventListener("visibilitychange", () => {

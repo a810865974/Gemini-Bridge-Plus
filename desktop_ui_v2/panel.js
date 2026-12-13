@@ -314,8 +314,10 @@ const I18N = {
     "ai.providerOllama": "本地 Ollama（免 Key）",
     "ai.model": "审核模型（选填，推荐轻量快模型）",
     "ai.baseUrl": "API Base URL",
-    "ai.apiKey": "API Key（选填，留空则使用内置本地规则引擎）",
+    "ai.apiKey": "API Key（选填；已存时留空保持不变，未配置则使用内置本地规则）",
     "ai.save": "保存配置",
+    "ai.clearKey": "清除已存 Key",
+    "ai.keyCleared": "已清除保存的 API Key",
     "ai.test": "测试连接",
     "ai.testing": "测试中...",
     "ai.configured": "本地规则 + {model}",
@@ -726,8 +728,10 @@ const I18N = {
     "ai.providerOllama": "Local Ollama (No Key)",
     "ai.model": "Review Model (optional, fast lightweight model)",
     "ai.baseUrl": "API Base URL",
-    "ai.apiKey": "API Key (optional; blank uses built-in local rules)",
+    "ai.apiKey": "API Key (optional; blank keeps saved key, unset uses built-in local rules)",
     "ai.save": "Save Config",
+    "ai.clearKey": "Clear Saved Key",
+    "ai.keyCleared": "Saved API key cleared",
     "ai.test": "Test Connection",
     "ai.testing": "Testing...",
     "ai.configured": "Local Rules + {model}",
@@ -1243,6 +1247,7 @@ function syncAiModelToHub(cfg) {
       ai_model_verified_at: cfg.verifiedAt || "",
     };
   }
+  document.getElementById("btn-ai-clear-key")?.classList.toggle("hidden", !cfg.hasApiKey);
   renderAiConfigStatus();
   renderBuiltinPlugins();
 }
@@ -1921,6 +1926,22 @@ function bindEvents() {
     }
     syncAiModelToHub(cfg);
     toast(t("ai.saved"));
+  });
+
+  document.getElementById("btn-ai-clear-key")?.addEventListener("click", async () => {
+    const res = await dispatch("review.config.save", {
+      config: { ...readAiForm(), apiKey: "", clearApiKey: true },
+    });
+    if (!res.ok) return toast(res.error?.message || t("ai.saveFailed"), true);
+    const cfg = res.data?.config || res.data;
+    state.aiConfigDirty = false;
+    const keyEl = document.getElementById("ai-api-key");
+    if (keyEl) {
+      keyEl.value = "";
+      keyEl.placeholder = cfg.hasApiKey ? cfg.apiKeyMasked : "sk-...";
+    }
+    syncAiModelToHub(cfg);
+    toast(t("ai.keyCleared"));
   });
 
   document.getElementById("btn-ai-test")?.addEventListener("click", async () => {

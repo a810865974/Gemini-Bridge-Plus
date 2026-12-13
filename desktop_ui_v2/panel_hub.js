@@ -3,7 +3,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   let _lastPresetsSig = "";
   let _lastServersSig = "";
   let _armTimer = null;
-  let _hubRefreshPromise = null;
+  let _hubRefreshSeq = 0;
   let _hubLoadMessage = "plugins.hubLoading";
 
   const DEFAULT_TOKEN_POLICY = {
@@ -204,35 +204,32 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   }
 
   async function refreshHub() {
-    if (_hubRefreshPromise) return _hubRefreshPromise;
-    _hubRefreshPromise = (async () => {
-      const previousHub = state.hub;
-      try {
-        // Give the view a paint before starting bridge work and before applying the result.
-        await afterViewPaint();
-        _hubLoadMessage = "plugins.hubLoading";
-        if (!state.hub) renderHub();
-        let res = await dispatch("hub.status", { background: "refresh" });
-        while (res.ok && res.data.pending) {
-          await new Promise((resolve) => setTimeout(resolve, 150));
-          res = await dispatch("hub.status", { background: "poll" });
-        }
-        if (!res.ok) throw new Error(res.error?.message);
-        await afterViewPaint();
-        if (state.hub === previousHub) {
-          state.hub = res.data.snapshot;
-          renderHub();
-        }
-      } catch (err) {
-        console.error("Hub status refresh failed", err);
-        _hubLoadMessage = "plugins.hubLoadFailed";
-        if (state.hub) toast(t(_hubLoadMessage), true);
-        else renderHub();
-      } finally {
-        _hubRefreshPromise = null;
+    const seq = ++_hubRefreshSeq;
+    try {
+      // Give the view a paint before starting bridge work and before applying the result.
+      await afterViewPaint();
+      if (seq !== _hubRefreshSeq) return;
+      _hubLoadMessage = "plugins.hubLoading";
+      if (!state.hub) renderHub();
+      let res = await dispatch("hub.status", { background: "refresh" });
+      while (seq === _hubRefreshSeq && res.ok && res.data.pending) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        if (seq !== _hubRefreshSeq) return;
+        res = await dispatch("hub.status", { background: "poll" });
       }
-    })();
-    return _hubRefreshPromise;
+      if (seq !== _hubRefreshSeq) return;
+      if (!res.ok) throw new Error(res.error?.message);
+      await afterViewPaint();
+      if (seq !== _hubRefreshSeq) return;
+      state.hub = res.data.snapshot;
+      renderHub();
+    } catch (err) {
+      if (seq !== _hubRefreshSeq) return;
+      console.error("Hub status refresh failed", err);
+      _hubLoadMessage = "plugins.hubLoadFailed";
+      if (state.hub) toast(t(_hubLoadMessage), true);
+      else renderHub();
+    }
   }
 
   function afterViewPaint() {
