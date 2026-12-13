@@ -11,6 +11,9 @@
     "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
     "write_file", "write_project_files", "run_command", "run_task", "project_pipeline", "web_audit",
   ]);
+  const verifyActions = new Set([
+    "run_command", "web_audit", "window_screenshot", "git_read", "run_task", "command_status", "task_status",
+  ]);
   const canMerge = (st) => mergeActions.has(st.action) && !st.running
     && /^(ok|success|succeeded|completed)$/i.test(st.status || "");
   const logIcons = {
@@ -382,14 +385,86 @@
       ${!hasUsage ? `<span class="td-ops-meta">${en ? "No usage data yet" : "暂无用量数据"}</span>` : ""}
     </span>`;
     const summaryHtml = usage ? `<div class="td-section-card td-usage-summary">${heading(usageTitle)}</div>` : "";
+    const firstTurnTs = turns.length ? timestamp(turns[0].first) : Infinity;
+    const verifyInChat = [];
+    const remainingOrdinarySteps = [];
+    for (const item of ordinarySteps) {
+      if (turns.length && verifyActions.has(item.st.action) && timestamp(item.st) >= firstTurnTs) {
+        verifyInChat.push(item);
+      } else {
+        remainingOrdinarySteps.push(item);
+      }
+    }
+    const buildChatTimeline = () => {
+      const raw = [
+        ...turns.map((turn, idx) => ({ kind: "turn", ts: timestamp(turn.first), order: idx, turn })),
+        ...verifyInChat.map((item, idx) => ({ kind: "verify", ts: timestamp(item.st), order: turns.length + idx, item })),
+      ].sort((a, b) => a.ts - b.ts || a.order - b.order);
+      const timeline = [];
+      for (const node of raw) {
+        const prev = timeline[timeline.length - 1];
+        if (node.kind === "verify" && prev?.kind === "verify") {
+          prev.items.push(node.item);
+        } else if (node.kind === "verify") {
+          timeline.push({ kind: "verify", ts: node.ts, items: [node.item] });
+        } else {
+          timeline.push(node);
+        }
+      }
+      return timeline;
+    };
+    const renderVerifyBubble = (group) => {
+      const items = group.items || [];
+      if (!items.length) return "";
+      const hasRunning = items.some(({ st }) => st.running || isRunning(st.status));
+      const hasFail = items.some(({ st }) => isError(st.status));
+      const pillClass = hasRunning ? "info" : hasFail ? "warn" : "ok";
+      const statusText = hasRunning
+        ? (en ? "Verifying" : "验证中")
+        : hasFail
+          ? (en ? "Issues found" : "含失败")
+          : (en ? "Passed" : "通过");
+      const countText = en ? `${items.length} ${items.length === 1 ? "step" : "steps"}` : `${items.length} 步`;
+      const localTag = en ? "Local only · not sent" : "本地记录 · 未发给子模型";
+      const rowsHtml = items.map(({ st }) => {
+        const icon = (st.running || isRunning(st.status)) ? "🔄" : isError(st.status) ? "⚠️" : "✅";
+        const label = formatAction(st.action);
+        const brief = String(st.summary || st.title || "").trim();
+        return `<div class="td-verify-item">
+          <div class="td-verify-item-head"><span>${icon}</span><strong>${esc(label)}</strong><span class="td-ops-meta">${formatStepMeta(st, options)}</span></div>
+          ${brief ? `<div class="td-verify-item-summary">${esc(brief)}</div>` : ""}
+        </div>`;
+      }).join("");
+      return `<div class="td-chat-turn td-chat-verify-turn">
+        <div class="td-chat-message td-chat-request">
+          <div class="td-chat-bubble td-chat-verify-bubble">
+            <div class="td-chat-head td-chat-meta">
+              <strong>${en ? "Gemini · Local Verification" : "Gemini · 本地验证"}</strong>
+              <span class="pill ${pillClass}">${esc(statusText)}</span>
+              <span class="pill">${esc(countText)}</span>
+              <span class="td-verify-local-tag">${esc(localTag)}</span>
+            </div>
+            <details class="td-verify-fold">
+              <summary>${en ? "View verification steps" : "展开验证步骤详情"}</summary>
+              <div class="td-verify-list">${rowsHtml}</div>
+            </details>
+          </div>
+          ${avatar("gemini", "Gemini")}
+        </div>
+      </div>`;
+    };
+    const chatTimeline = turns.length ? buildChatTimeline() : [];
+    const renderChatTimelineHtml = () => chatTimeline.map((node) => (
+      node.kind === "verify" ? renderVerifyBubble(node) : renderTurn(node.turn)
+    )).join("");
     if (!renderStep) {
       const title = hasUsage ? usageTitle : en ? "Multi-model collaboration" : "多模型协作对话";
       const count = en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`;
       const chatHtml = turns.length ? `<details class="td-section-card td-usage-chat-card td-usage-chat-group" open>
         <summary>${heading(title, caret)}<span class="pill td-usage-chat-toggle">${count}</span></summary>
-        <div class="td-chat-scroll" tabindex="0">${turns.map(renderTurn).join("")}</div>
+        <div class="td-chat-scroll" tabindex="0">${renderChatTimelineHtml()}</div>
       </details>` : summaryHtml;
-      return { ordinarySteps, chatHtml };
+      return { ordinarySteps: remainingOrdinarySteps, chatHtml };
     }
     const sectionSummary = (step, index, { icon, title, model, pill, description }) => `
       <summary class="td-fold-summary">
@@ -404,29 +479,34 @@
         ${description ? `<span class="td-ops-summary td-fold-description">${esc(description)}</span>` : ""}
       </summary>`;
     const successPill = `<span class="pill ok">${esc(formatStatus("ok"))}</span>`;
-    const renderTurnCard = (turn, index) => {
-      const { first, jobRef: ref } = turn;
-      const key = first.callId || first.id || jobId(first) || index;
-      const tokens = first.tokenUsage || ref.tokenUsage;
-      const quota = fmtQuota(first.quotaAfter || ref.quotaAfter || usage?.byEngine?.[first.engine || ref.engine]?.quotaAfter || usage?.quotaAfter);
-      const status = turnStatus(first, ref);
-      const running = first.running || isRunning(status);
-      const failed = isError(status);
-      const pillClass = running ? "info" : failed ? "warn" : "ok";
-      const pillText = tokens?.totalTokens ? `${fmtTok(tokens.totalTokens)} tok` : formatStatus(status);
-      return `<details class="td-section-card td-usage-chat-card" data-turn-key="${esc("turn:" + key)}">
+    const renderUnifiedChatCard = (index) => {
+      const first = turns[0].first;
+      const anyRunning = turns.some((t) => t.first.running || isRunning(turnStatus(t.first, t.jobRef)));
+      const anyFailed = turns.some((t) => isError(turnStatus(t.first, t.jobRef)));
+      const pillClass = anyRunning ? "info" : anyFailed ? "warn" : "ok";
+      const turnLabel = en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮对话`;
+      const tokText = usage?.totalTokens ? `${fmtTok(usage.totalTokens)} tok` : turnLabel;
+      const models = [...new Set(turns.map((t) => turnModel(t.first, t.jobRef, lang)).filter(Boolean))].join(" · ");
+      const descParts = [
+        turns.length > 1 || verifyInChat.length ? (en ? `${turns.length} turns${verifyInChat.length ? ` · ${verifyInChat.length} local checks` : ""}` : `${turns.length} 轮协作${verifyInChat.length ? ` · 含 ${verifyInChat.length} 步本地验证` : ""}`) : "",
+        quota || "",
+      ].filter(Boolean);
+      return `<details class="td-section-card td-usage-chat-card td-usage-chat-group" data-turn-key="chat:unified">
         ${sectionSummary(first, index, {
-          icon: running ? "🔄" : failed ? "⚠️" : "✅",
-          title: formatAction(first.action),
-          model: turnModel(first, ref, lang),
-          pill: `<span class="pill ${pillClass}">${esc(pillText)}</span>`,
-          description: [fmtTokDetail(tokens, { includeTotal: false }), quota].filter(Boolean).join(" · "),
+          icon: anyRunning ? "🔄" : anyFailed ? "⚠️" : "💬",
+          title: en ? "Multi-model collaboration dialog" : "多模型协作对话",
+          model: models,
+          pill: `<span class="pill ${pillClass}">${esc(tokText)}</span>`,
+          description: descParts.join(" · "),
         })}
-        <div class="td-chat-scroll" tabindex="0">${renderTurn(turn)}</div>
+        <div class="td-chat-scroll" tabindex="0">${renderChatTimelineHtml()}</div>
       </details>`;
     };
-    const entriesHtml = displayEntries(steps, { ordinarySteps, turns }).map(({ st, turn, items }, index) => {
-      if (turn) return renderTurnCard(turn, index);
+    const groupedForList = turns.length
+      ? { ordinarySteps: remainingOrdinarySteps, turns: [turns[0]] }
+      : { ordinarySteps: remainingOrdinarySteps, turns: [] };
+    const entriesHtml = displayEntries(steps, groupedForList).map(({ st, turn, items }, index) => {
+      if (turn) return renderUnifiedChatCard(index);
       if (!items) return renderStep(st, index);
       const first = items[0];
       if (items.length === 1) return renderStep(first.st, index);

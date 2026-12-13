@@ -765,6 +765,24 @@ class MultiEngineManager:
 
         compact_prompt = bool(cfg.get("promptHygiene", False))
         inject_repo_map = bool(cfg.get("injectRepoMap", True))
+        retry_limit_raw = str(cfg.get("maxAutoRetryRounds") or "2").strip().lower()
+        prev_turns = int((prev_sess or {}).get("turnCount") or 0) if effective_conv_id else 0
+        current_turn = prev_turns + 1
+        retry_round = prev_turns if (effective_conv_id and not readonly) else 0
+        if not readonly and retry_round > 0:
+            if retry_limit_raw == "unlimited":
+                prompt_notes.append(f"自动回传修复进度：第 {retry_round} 轮（上限：无限）")
+            else:
+                try:
+                    limit_n = max(1, int(retry_limit_raw))
+                except (TypeError, ValueError):
+                    limit_n = 2
+                if retry_round >= limit_n:
+                    prompt_notes.append(
+                        f"自动回传修复进度：{retry_round}/{limit_n}（已达上限，如验证仍未通过请停止自动回传并向用户汇报实测）"
+                    )
+                else:
+                    prompt_notes.append(f"自动回传修复进度：{retry_round}/{limit_n}")
         prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
         prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
 
@@ -952,6 +970,7 @@ class MultiEngineManager:
                         "engine": eng, "model": mdl, "readonly": readonly,
                         "projectId": project_id, "projectRoot": project_root_key,
                         "connectionId": norm_cid, "updatedTs": time.time(),
+                        "turnCount": current_turn,
                         **usage.session_fields(),
                     })
 

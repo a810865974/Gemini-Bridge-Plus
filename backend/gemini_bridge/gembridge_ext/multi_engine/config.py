@@ -67,6 +67,14 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         quota_ttl = 150
     quota_ttl = max(30, min(900, quota_ttl))
 
+    raw_retry = str(_pick("maxAutoRetryRounds", DEFAULT_CONFIG["maxAutoRetryRounds"]) or "2").strip().lower()
+    if raw_retry in {"0", "inf", "infinite", "unlimited"}:
+        max_auto_retry = "unlimited"
+    elif raw_retry in VALID_AUTO_RETRY_ROUNDS:
+        max_auto_retry = raw_retry
+    else:
+        max_auto_retry = DEFAULT_CONFIG["maxAutoRetryRounds"]
+
     return {
         "mode": mode,
         "codexEnabled": codex_enabled,
@@ -81,6 +89,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "agyHeavyModel": _clean_model(_pick("agyHeavyModel", DEFAULT_CONFIG["agyHeavyModel"]), DEFAULT_CONFIG["agyHeavyModel"]),
         "promptHygiene": bool(_pick("promptHygiene", DEFAULT_CONFIG["promptHygiene"])),
         "injectRepoMap": bool(_pick("injectRepoMap", DEFAULT_CONFIG["injectRepoMap"])),
+        "maxAutoRetryRounds": max_auto_retry,
         "defaultTimeoutSec": timeout_sec,
         "syncGraceSec": grace_sec,
         "quotaCacheTtlSec": quota_ttl,

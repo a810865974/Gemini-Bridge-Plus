@@ -56,6 +56,7 @@ VALID_MODES = {"auto", "off"}
 VALID_ENGINES = {"codex", "agy"}
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra"}
 VALID_EFFORT_POLICIES = {"auto", "low", "medium", "high", "xhigh", "max", "ultra"}
+VALID_AUTO_RETRY_ROUNDS = {"1", "2", "5", "unlimited"}
 AGY_EFFORT_ORDER = ("low", "medium", "high", "xhigh")
 _EFFORT_SCALE = ("low", "medium", "high", "xhigh", "max")
 _POWERSHELL_SYNTAX_RE = re.compile(
@@ -87,6 +88,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "agyHeavyModel": "gemini-4-carbon-high",
     "promptHygiene": False,
     "injectRepoMap": True,
+    "maxAutoRetryRounds": "2",
     "defaultTimeoutSec": DEFAULT_TURN_TIMEOUT_SEC,
     "syncGraceSec": 45,
     "quotaCacheTtlSec": 150,

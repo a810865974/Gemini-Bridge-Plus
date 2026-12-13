@@ -141,6 +141,8 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
     if (pHyg) pHyg.checked = Boolean(cfg.promptHygiene);
     const repoMap = document.getElementById("me-inject-repo-map");
     if (repoMap) repoMap.checked = cfg.injectRepoMap !== false;
+    const retrySel = document.getElementById("me-max-retry-rounds");
+    if (retrySel) retrySel.value = String(cfg.maxAutoRetryRounds || "2");
 
     const codexSel = document.getElementById("me-codex-model");
     const agySel = document.getElementById("me-agy-model");
@@ -258,6 +260,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
       agyEffortPolicy: document.getElementById("me-agy-effort")?.value || "auto",
       promptHygiene: Boolean(document.getElementById("me-prompt-hygiene")?.checked),
       injectRepoMap: document.getElementById("me-inject-repo-map") ? Boolean(document.getElementById("me-inject-repo-map").checked) : (state.meConfig?.injectRepoMap !== false),
+      maxAutoRetryRounds: document.getElementById("me-max-retry-rounds")?.value || state.meConfig?.maxAutoRetryRounds || "2",
     };
     state.meConfig = { ...(state.meConfig || {}), ...payload };
     updateMultiEngineSummaryPill();
@@ -312,6 +315,15 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
                 <select class="input input-sm" id="me-mode">
                   <option value="auto">自动（Auto · 按启用引擎智能调度）</option>
                   <option value="off">关闭（Off · 仅对话中显式点名时调用）</option>
+                </select>
+              </div>
+              <div class="me-mode-row">
+                <span class="me-row-label" data-gb-tip="当子模型改完代码但本地验证未通过时，主控端最多自动回传继续修复的轮次；达到上限后将暂停并交由你实测确认。">失败自动回传</span>
+                <select class="input input-sm" id="me-max-retry-rounds">
+                  <option value="1">1 轮（省额度）</option>
+                  <option value="2">2 轮（默认）</option>
+                  <option value="5">5 轮</option>
+                  <option value="unlimited">无限（直至验证通过）</option>
                 </select>
               </div>
               <div class="me-engine-grid" id="me-row-codex">
@@ -423,7 +435,7 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
         autoSaveMultiEngineConfig();
         return;
       }
-      if (id === "me-mode" || id === "me-codex-enabled" || id === "me-codex-effort" || id === "me-agy-enabled" || id === "me-agy-effort" || id === "me-prompt-hygiene" || id === "me-inject-repo-map") {
+      if (id === "me-mode" || id === "me-max-retry-rounds" || id === "me-codex-enabled" || id === "me-codex-effort" || id === "me-agy-enabled" || id === "me-agy-effort" || id === "me-prompt-hygiene" || id === "me-inject-repo-map") {
         autoSaveMultiEngineConfig();
       }
     });
