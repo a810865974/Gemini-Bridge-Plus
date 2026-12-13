@@ -767,7 +767,7 @@ class MultiEngineManager:
 
         compact_prompt = bool(cfg.get("promptHygiene", False))
         inject_repo_map = bool(cfg.get("injectRepoMap", True))
-        retry_limit_raw = str(cfg.get("maxAutoRetryRounds") or "2").strip().lower()
+        retry_limit_raw = str(cfg.get("maxAutoRetryRounds") or DEFAULT_CONFIG["maxAutoRetryRounds"]).strip().lower()
         prev_turns = int((prev_sess or {}).get("turnCount") or 0) if effective_conv_id else 0
         current_turn = prev_turns + 1
         retry_round = prev_turns if (effective_conv_id and not readonly) else 0
@@ -780,7 +780,7 @@ class MultiEngineManager:
                 try:
                     limit_n = max(1, int(retry_limit_raw))
                 except (TypeError, ValueError):
-                    limit_n = 2
+                    limit_n = int(DEFAULT_CONFIG["maxAutoRetryRounds"])
                 if retry_round >= limit_n:
                     prompt_notes.append(
                         f"自动回传修复进度：{retry_round}/{limit_n}（已达上限，如验证仍未通过请停止自动回传并向用户汇报实测）"
@@ -795,7 +795,7 @@ class MultiEngineManager:
                 try:
                     limit_n = max(1, int(retry_limit_raw))
                 except (TypeError, ValueError):
-                    limit_n = 2
+                    limit_n = int(DEFAULT_CONFIG["maxAutoRetryRounds"])
                 if discuss_round >= limit_n:
                     prompt_notes.append(
                         f"多模型讨论进度：{discuss_round}/{limit_n}（已达上限，请直接拍板或收敛 2 个核心方案交由用户决定）"

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="light dark" />
-  <title>Gemini Bridge Plus</title>
+  <title data-app-title></title>
   <link rel="icon" href="icons/icon-32.png" />
   <link rel="stylesheet" href="style.css" />
 </head>
@@ -14,7 +14,7 @@
       <div class="brand">
         <img class="brand-icon" src="icons/icon-48.png" alt="Gemini Bridge" />
         <div class="brand-text">
-          <div class="brand-name">Gemini Bridge Plus</div>
+          <div class="brand-name" data-app-name></div>
           <div class="brand-sub">Desktop Console</div>
         </div>
       </div>
@@ -258,7 +258,7 @@
       <section class="view" id="view-plugins">
         <header class="view-head">
           <div>
-            <h1 data-i18n="plugins.title">插件与本地 MCP 聚合</h1>
+            <h1 data-i18n="plugins.title"></h1>
             <p class="muted" data-i18n="plugins.sub">统一管理 Gemini-Bridge 内置插件与 GemBridge 本地 stdio MCP 聚合服务</p>
           </div>
           <div class="head-actions">
@@ -280,7 +280,7 @@
         <div class="card">
           <div class="card-head">
             <div>
-              <h2 data-i18n="plugins.hubCardTitle">本地 MCP 聚合</h2>
+              <h2 data-i18n="plugins.hubCardTitle"></h2>
               <p class="muted small" style="margin:2px 0 0;" data-i18n="plugins.hubCardSub">聚合本机 stdio MCP 服务到当前连接，可按服务独立启停</p>
             </div>
             <div class="row-actions">
@@ -401,7 +401,7 @@
           <h3 id="hub-presets-modal-title" data-i18n="plugins.presetsTitle">常用 MCP 预设</h3>
           <p class="muted small" style="margin:2px 0 0;" data-i18n="plugins.presetsSub">拨动开关即可自动添加并启用，关闭将暂停服务并保留配置</p>
         </div>
-        <button type="button" class="gb-modal-close" id="btn-close-presets" aria-label="关闭" title="关闭">×</button>
+        <button type="button" class="gb-modal-close" id="btn-close-presets" data-i18n-aria-label="common.close" data-i18n-title="common.close">×</button>
       </div>
       <div class="gb-modal-body">
         <div id="hub-presets-list" class="stack"></div>
@@ -414,9 +414,9 @@
       <div class="gb-modal-head">
         <div>
           <h3 id="hub-discover-modal-title" data-i18n="plugins.discoverTitle">本机发现的 MCP 配置</h3>
-          <p class="muted small" style="margin:2px 0 0;">自动扫描本机 Cursor / Claude / Codex / Antigravity / VS Code 中的 stdio MCP 配置</p>
+          <p class="muted small" style="margin:2px 0 0;" data-i18n="plugins.discoverSub"></p>
         </div>
-        <button type="button" class="gb-modal-close" id="btn-close-discover" aria-label="关闭" title="关闭">×</button>
+        <button type="button" class="gb-modal-close" id="btn-close-discover" data-i18n-aria-label="common.close" data-i18n-title="common.close">×</button>
       </div>
       <div class="gb-modal-body">
         <div id="hub-discover-list" class="stack"></div>
@@ -425,6 +425,7 @@
   </div>
 
   <div class="toast-wrap" id="toast-wrap"></div>
+  <script src="shared_labels.js"></script>
   <script src="tooltip.js"></script>
   <script src="collapse_anim.js"></script>
   <script src="model_label.js"></script>

@@ -267,6 +267,9 @@ def run_doctor(
         "detail": git_bin or "未找到 git（Git 只读/提交工具不可用）",
     })
 
+    # Import here because hub_bridge also uses these diagnostics.
+    from .hub_bridge import BUILTIN_PLUGIN_META, HUB_PLUGIN_ID
+
     hub = get_hub(directory)
     hub._load_config()
     snap = hub.get_ui_summary()
@@ -274,8 +277,8 @@ def run_doctor(
     enabled_servers = int(snap.get("enabled_servers", 0))
     cached_tools = int(snap.get("total_bridged_tools", 0))
     checks.append({
-        "id": "mcp_hub",
-        "label": "本地 MCP 聚合",
+        "id": HUB_PLUGIN_ID,
+        "label": BUILTIN_PLUGIN_META[HUB_PLUGIN_ID]["name"],
         "status": "ok",
         "detail": f"已配置 {total_servers} 个服务，启用 {enabled_servers} 个，已缓存 {cached_tools} 个工具",
     })

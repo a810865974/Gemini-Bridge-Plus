@@ -107,92 +107,6 @@
     },
   };
 
-  const ACTION_ZH = {
-    file_access_scope: "查看项目范围",
-    list_directory: "列出项目目录",
-    search_files: "搜索项目文件",
-    read_file: "读取本地文件",
-    read_lines: "按行读取代码",
-    read_project_files: "批量读取代码",
-    apply_patch: "精准修改文件",
-    patch_project_files: "批量修改文件",
-    write_file: "写入本地文件",
-    write_project_files: "批量写入文件",
-    delete_file: "删除文件到回收站",
-    move_file: "移动/重命名文件",
-    git_read: "查看 Git 状态",
-    git_exec: "执行 Git 操作",
-    run_command: "运行本地命令",
-    run_task: "运行项目任务",
-    project_inspect: "复合项目探针",
-    permission_confirm: "权限确认",
-    project_pipeline: "原子编辑流水线",
-    parse_doc: "解析本地文档",
-    web_audit: "本地前端自检",
-    mcp_hub_search: "检索本地 MCP",
-    mcp_hub_call: "调用本地 MCP",
-    workspace_memory_read: "读取工作区记忆",
-    workspace_memory_update: "更新工作区记忆",
-    ctl_todo: "更新任务清单",
-    ctl_report: "上报任务进度",
-    checkpoints_list: "查看时光机快照",
-    checkpoints_restore: "回滚时光机快照",
-    list_windows: "列出桌面窗口",
-    window_screenshot: "截取窗口画面",
-    read_image: "查看本地图片",
-    create_directory: "创建本地目录",
-    create_download_url: "生成下载链接",
-    create_download_urls: "批量生成下载链接",
-    create_upload_url: "生成上传链接",
-    approval_status: "查询审批状态",
-    cancel_approval: "取消审批请求",
-    command_status: "查看命令状态",
-    stop_command: "停止本地命令",
-    task_status: "查看任务状态",
-    cancel_task: "取消项目任务",
-    agent_consult: "多模型只读协同",
-    agent_delegate: "多模型代码执行",
-    agent_job_status: "查询协同任务",
-    agent_job_cancel: "中止协同任务",
-  };
-
-  const STEP_STATUS_ZH = {
-    succeeded: "成功",
-    success: "成功",
-    ok: "成功",
-    completed: "已完成",
-    done: "已完成",
-    failed: "失败",
-    error: "出错",
-    running: "执行中",
-    in_progress: "执行中",
-    pending: "等待审批",
-    approved: "已批准",
-    allow_once: "已允许",
-    allowed: "已允许",
-    denied: "已拒绝",
-    rejected: "已拒绝",
-    cancelled: "已取消",
-    canceled: "已取消",
-    timed_out: "已超时",
-    timeout: "已超时",
-    expired: "已过期",
-    interrupted: "已中断",
-  };
-
-  function formatActionLabel(act) {
-    if (act === "permission_confirm" && state.lang === "en") return "Permission confirmation";
-    const key = String(act || "").trim();
-    if (state.lang === "en") return key || "tool";
-    return ACTION_ZH[key] || key || "本地操作";
-  }
-
-  function formatStepStatus(st) {
-    const raw = String(st || "ok").trim();
-    if (state.lang === "en") return raw || "ok";
-    return STEP_STATUS_ZH[raw.toLowerCase()] || raw || "成功";
-  }
-
   const state = {
     lang: localStorage.getItem("gb_plus_lang") === "en" ? "en" : "zh-CN",
     diffMode: localStorage.getItem("gb_plus_diff_mode") === "split" ? "split" : "unified",
@@ -337,7 +251,7 @@
     const c = state.card;
     titleEl.textContent = c.title || c.id;
     titleEl.title = c.title || c.id;
-    document.title = `${c.title || t("td.defaultTitle")} · Gemini Bridge Plus`;
+    document.title = `${c.title || t("td.defaultTitle")} · ${window.gbLabels.APP_NAME}`;
 
     const isActive = c.status === "in_progress" || runningJobIds(c).length > 0;
     const isFailed = c.status === "failed" || Boolean(c.hasError);
@@ -475,7 +389,8 @@
       const { summaryHtml, entriesHtml } = render(steps, {
         usage: c.usageSummary,
         lang: state.lang, esc, formatTime: formatLocalTime,
-        formatAction: formatActionLabel, formatStatus: formatStepStatus,
+        formatAction: (action) => window.gbLabels.formatActionLabel(action, state.lang),
+        formatStatus: (status) => window.gbLabels.formatStepStatus(status, state.lang),
         renderStep(st, idx) {
           const isErr = /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(st.status || "");
           const icon = st.running ? "🔄" : isErr ? "⚠️" : "✅";
@@ -488,9 +403,9 @@
                 <div class="td-ops-head-left">
                   <span class="td-ops-idx">#${idx + 1}</span>
                   <span>${icon}</span>
-                  <strong title="${esc(st.action || "")}">${esc(formatActionLabel(st.action))}</strong>
+                  <strong title="${esc(st.action || "")}">${esc(window.gbLabels.formatActionLabel(st.action, state.lang))}</strong>
                 </div>
-                <span class="pill ${pillCls}">${esc(formatStepStatus(st.status))}</span>
+                <span class="pill ${pillCls}">${esc(window.gbLabels.formatStepStatus(st.status, state.lang))}</span>
               </div>
               <div class="td-ops-meta">
                 ${formatStepMeta(st, { esc, formatTime: formatLocalTime }, [tokStr, qStr])}

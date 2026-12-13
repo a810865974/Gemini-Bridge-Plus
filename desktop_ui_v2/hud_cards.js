@@ -1,61 +1,7 @@
 "use strict";
 
 window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispatch, api, toast }) {
-  const ACTION_ZH = {
-    file_access_scope: "查看项目范围",
-    list_directory: "列出项目目录",
-    search_files: "搜索项目文件",
-    read_file: "读取本地文件",
-    read_lines: "按行读取代码",
-    read_project_files: "批量读取代码",
-    apply_patch: "精准修改文件",
-    patch_project_files: "批量修改文件",
-    write_file: "写入本地文件",
-    write_project_files: "批量写入文件",
-    delete_file: "删除文件到回收站",
-    move_file: "移动/重命名文件",
-    git_read: "查看 Git 状态",
-    git_exec: "执行 Git 操作",
-    run_command: "运行本地命令",
-    run_task: "运行项目任务",
-    project_inspect: "复合项目探针",
-    permission_confirm: "权限确认",
-    project_pipeline: "原子编辑流水线",
-    parse_doc: "解析本地文档",
-    web_audit: "本地前端自检",
-    mcp_hub_search: "检索本地 MCP",
-    mcp_hub_call: "调用本地 MCP",
-    workspace_memory_read: "读取工作区记忆",
-    workspace_memory_update: "更新工作区记忆",
-    ctl_todo: "更新任务清单",
-    ctl_report: "上报任务进度",
-    checkpoints_list: "查看时光机快照",
-    checkpoints_restore: "回滚时光机快照",
-    list_windows: "列出桌面窗口",
-    window_screenshot: "截取窗口画面",
-    read_image: "查看本地图片",
-    create_directory: "创建本地目录",
-    create_download_url: "生成下载链接",
-    create_download_urls: "批量生成下载链接",
-    create_upload_url: "生成上传链接",
-    approval_status: "查询审批状态",
-    cancel_approval: "取消审批请求",
-    command_status: "查看命令状态",
-    stop_command: "停止本地命令",
-    task_status: "查看任务状态",
-    cancel_task: "取消项目任务",
-    agent_consult: "多模型只读协同",
-    agent_delegate: "多模型代码执行",
-    agent_job_status: "查询协同任务",
-    agent_job_cancel: "中止协同任务",
-  };
-
-  function formatActionLabel(act) {
-    if (act === "permission_confirm" && state.lang === "en") return "Permission confirmation";
-    const key = String(act || "").trim();
-    if (state.lang === "en") return key || "tool";
-    return ACTION_ZH[key] ? `${ACTION_ZH[key]}` : (key || "本地操作");
-  }
+  const { ENGINE_META } = window.gbLabels;
 
   const hudListSignatures = new WeakMap();
   const lastMarkup = new WeakMap();
@@ -168,11 +114,11 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const codexParts = [];
       if (typeof qa.codex5h === "number") codexParts.push(`5h ${qa.codex5h}%`);
       if (typeof qa.codex7d === "number") codexParts.push(`7d ${qa.codex7d}%`);
-      if (codexParts.length) segs.push(`Codex ${codexParts.join(" / ")}`);
+      if (codexParts.length) segs.push(`${ENGINE_META.codex.shortName} ${codexParts.join(" / ")}`);
       const agyParts = [];
       if (typeof qa.agy5h === "number") agyParts.push(`5h ${qa.agy5h}%`);
       if (typeof qa.agy7d === "number") agyParts.push(`7d ${qa.agy7d}%`);
-      if (agyParts.length) segs.push(`AGY ${agyParts.join(" / ")}`);
+      if (agyParts.length) segs.push(`${ENGINE_META.agy.shortName} ${agyParts.join(" / ")}`);
       return segs.length ? `剩余余量：${segs.join(" | ")}` : "";
     };
 
@@ -184,7 +130,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       for (const ek of engKeys) {
         const eb = byEng[ek];
         if (!eb) continue;
-        const engine = ek === "codex" ? "Codex" : ek === "agy" ? "AGY" : ek.toUpperCase();
+        const engine = ENGINE_META[ek]?.shortName || ek.toUpperCase();
         const models = eb.models?.map((model) => window.formatModelLabel({ model, lang: state.lang }));
         const efforts = eb.efforts?.map((effort) => window.formatModelLabel({ effort, lang: state.lang }));
         const config = [models?.join("/"), efforts?.join("/")].filter(Boolean).join(" ");
@@ -206,7 +152,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const base = String(st.summary || st.action || "").replace(/^\[(?:Codex|AGY)\s*·[^\]]*\]\s*/i, "").trim();
       if (base) lines.push(base);
       if (st.model || st.effort) {
-        const engine = st.engine === "codex" ? "Codex" : st.engine === "agy" ? "AGY" : st.engine;
+        const engine = ENGINE_META[st.engine]?.shortName || st.engine;
         lines.push(window.formatModelLabel({ ...st, engine, lang: state.lang }));
       }
       if (st.tokenUsage && st.tokenUsage.totalTokens) {
@@ -218,7 +164,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       }
       if (st.action === "agent_job_status" && st.jobRef) {
         const ref = st.jobRef;
-        const engLabel = ref.engine === "codex" ? "Codex" : ref.engine === "agy" ? "AGY" : (ref.engine || "");
+        const engLabel = ENGINE_META[ref.engine]?.shortName || (ref.engine || "");
         const head = [window.formatModelLabel({ ...ref, engine: engLabel, lang: state.lang }), ref.status].filter(Boolean).join(" · ");
         if (head) lines.push(`关联任务：${head}`);
         if (ref.tokenUsage && ref.tokenUsage.totalTokens) {
@@ -266,7 +212,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               const icon = st.running ? "🔄" : isOpsError(st.status) ? "⚠️" : "✅";
               const rawSummary = String(st.summary || "");
               const engMatch = rawSummary.match(/^\[(Codex|AGY)\s*·\s*([^\]]+)\]\s*(.*)$/);
-              const actionLabel = formatActionLabel(st.action);
+              const actionLabel = window.gbLabels.formatActionLabel(st.action, state.lang);
               let labelHtml = "";
               const id = st.jobId || st.jobRef?.jobId;
               const ref = { ...refsByJob.get(id), ...st.jobRef };
@@ -285,9 +231,9 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
                   effort: st.effort || ref.effort || legacyEffort,
                   engine, lang: state.lang,
                 });
-                const iconPath = engine === "codex" ? "icons/avatar-gpt.png" : "icons/avatar-agy.png";
+                const { avatar, color, background } = ENGINE_META[engine];
                 const rest = engMatch?.[3] ? ` · ${engMatch[3].slice(0, 48)}` : "";
-                labelHtml = `<span class="ops-engine-tag eng-${engine}" title="${esc(modelTip)}" aria-label="${esc(modelTip)}"><img src="${iconPath}" alt="" /><span>${esc(modelTip)}</span></span><span class="ops-step-brief">${esc(actionLabel + rest)}</span>`;
+                labelHtml = `<span class="ops-engine-tag eng-${engine}" style="color:${color};background:${background}" title="${esc(modelTip)}" aria-label="${esc(modelTip)}"><img src="${avatar}" alt="" /><span>${esc(modelTip)}</span></span><span class="ops-step-brief">${esc(actionLabel + rest)}</span>`;
               } else {
                 let cleanSummary = rawSummary.trim();
                 if (actionLabel && cleanSummary.startsWith(actionLabel)) {
@@ -317,7 +263,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               .map(({ st: step, items }) => {
                 const st = step || items[items.length - 1].st;
                 return st.action === "project_inspect" && items?.length === 1 && st.summary
-                  ? st.summary : formatActionLabel(st.action);
+                  ? st.summary : window.gbLabels.formatActionLabel(st.action, state.lang);
               })
               .join(" → ")
           )}</div>`

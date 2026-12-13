@@ -1,10 +1,15 @@
 (() => {
   "use strict";
 
+  const ENGINE_META = window.gbLabels?.ENGINE_META;
+  const PLUGIN_LABELS = window.gbLabels?.PLUGIN_LABELS;
+  const engineLabel = (engine, fallback = engine) => ENGINE_META?.[engine]?.shortName
+    || (engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : fallback);
+
   const avatarSrc = {
     gemini: "icons/avatar-gemini.png",
-    codex: "icons/avatar-gpt.png",
-    agy: "icons/avatar-agy.png",
+    codex: ENGINE_META?.codex?.avatar || "icons/avatar-gpt.png",
+    agy: ENGINE_META?.agy?.avatar || "icons/avatar-agy.png",
   };
   const mergeActions = new Set([
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
@@ -295,11 +300,11 @@
     const cp = [];
     if (typeof qa.codex5h === "number") cp.push(`5h ${qa.codex5h}%`);
     if (typeof qa.codex7d === "number") cp.push(`7d ${qa.codex7d}%`);
-    if (cp.length) segs.push(`Codex 剩余 ${cp.join(" / ")}`);
+    if (cp.length) segs.push(`${engineLabel("codex")} 剩余 ${cp.join(" / ")}`);
     const ap = [];
     if (typeof qa.agy5h === "number") ap.push(`5h ${qa.agy5h}%`);
     if (typeof qa.agy7d === "number") ap.push(`7d ${qa.agy7d}%`);
-    if (ap.length) segs.push(`AGY 剩余 ${ap.join(" / ")}`);
+    if (ap.length) segs.push(`${engineLabel("agy")} 剩余 ${ap.join(" / ")}`);
     return segs.join(" | ");
   };
 
@@ -314,13 +319,14 @@
     const { ordinarySteps, turns } = groupSteps(steps);
     const { lang, esc, formatTime, formatAction, formatStatus, usage, renderStep } = options;
     const en = lang === "en";
+    const labelLang = en ? "en" : "zh";
     const avatar = (kind, label) => `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><img class="td-chat-avatar-img" src="${avatarSrc[kind] || avatarSrc.codex}" alt="${esc(label)}" /></span>`;
     const turnTitle = (step) => [formatAction(step.action), formatTime(step.createdAt || "")]
       .filter(Boolean).join(" · ");
     const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }, { suppressRequest = false, suppressTake = false } = {}) => {
       const engine = first.engine || ref.engine;
       const engineKey = engine === "agy" ? "agy" : "codex";
-      const engineName = engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine || (en ? "Engine" : "引擎");
+      const engineName = engineLabel(engine) || (en ? "Engine" : "引擎");
       const status = turnStatus(first, ref);
       const running = isRunning(status);
       const error = isError(status);
@@ -383,7 +389,7 @@
     };
     const engines = Object.entries(usage?.byEngine || {}).filter(([, entry]) => entry);
     const rows = engines.map(([key, entry]) => {
-      const engine = key === "codex" ? "Codex" : key === "agy" ? "AGY" : key.toUpperCase();
+      const engine = engineLabel(key, key.toUpperCase());
       const models = entry.models?.map((model) => window.formatModelLabel({ model, lang }));
       const efforts = entry.efforts?.map((effort) => window.formatModelLabel({ effort, lang }));
       const config = [models?.join("/"), efforts?.join("/")].filter(Boolean).join(" ");
@@ -500,7 +506,8 @@
       }).join("");
     };
     if (!renderStep) {
-      const title = hasUsage ? usageTitle : en ? "Multi-model collaboration" : "多模型协作对话";
+      const title = hasUsage ? usageTitle : PLUGIN_LABELS?.collabChatTitle?.[labelLang]
+        || (en ? "Multi-model collaboration" : "多模型协作对话");
       const count = en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`;
       const chatHtml = turns.length ? `<details class="td-section-card td-usage-chat-card td-usage-chat-group" open>
         <summary>${heading(title, caret)}<span class="pill td-usage-chat-toggle">${count}</span></summary>
@@ -538,7 +545,7 @@
           icon: anyRunning ? "🔄" : anyFailed ? "⚠️" : "💬",
           title: isGroupChat
             ? (en ? "3-Model Roundtable Dialog" : "三方多模型群聊对话")
-            : (en ? "Multi-model collaboration dialog" : "多模型协作对话"),
+            : (PLUGIN_LABELS?.collabChatDialog?.[labelLang] || (en ? "Multi-model collaboration dialog" : "多模型协作对话")),
           model: models,
           pill: `<span class="pill ${pillClass}">${esc(tokText)}</span>`,
           description: descParts.join(" · "),

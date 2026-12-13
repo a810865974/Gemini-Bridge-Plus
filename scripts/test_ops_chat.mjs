@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../desktop_ui_v2/ops_chat.js", import.meta.url), "utf8");
 
+const labelsSource = readFileSync(new URL("../desktop_ui_v2/shared_labels.js", import.meta.url), "utf8");
 const modelSource = readFileSync(new URL("../desktop_ui_v2/model_label.js", import.meta.url), "utf8");
 const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", import.meta.url), "utf8");
 
@@ -203,7 +204,7 @@ test("reply strips digest wrappers and renders compact localized pills and log a
     durationMs: 116600,
     jobRef: { durationMs: 31000 },
   });
-  assert.match(html, /data-collapse-caret[\s\S]*#1[\s\S]*✅[\s\S]*Execute[\s\S]*233\.6k tok[\s\S]*class="td-ops-meta"><span>23:44:01<\/span>[\s\S]*<\/summary>/);
+  assert.match(html, /data-collapse-caret[\s\S]*#1[\s\S]*💬[\s\S]*多模型协作对话[\s\S]*1 轮对话[\s\S]*class="td-ops-meta"><span>23:44:01<\/span>[\s\S]*<\/summary>/);
   assert.match(html, /<strong>gpt 6\.2 sol 中<\/strong><span class="pill ok">completed/);
   assert.doesNotMatch(html, /<strong>Codex<\/strong>/);
   assert.match(html, /<span class="pill">233\.6k tok<\/span>/);
@@ -322,7 +323,7 @@ test("normal poll logs stay out of chat notes even when there is no reply previe
   assert.match(result.entriesHtml, /Cancelled by user/);
 });
 
-test("tool steps and individually collapsible engine turns render in timestamp order with usage in each summary", () => {
+test("tool steps and grouped engine turns render in timestamp order with usage in the chat summary", () => {
   const { summaryHtml, entriesHtml } = renderPollingSteps([
     { action: "agent_delegate", jobId: "second", ts: 40, summary: "Second request" },
     { action: "run_command", ts: 30, summary: "Between requests" },
@@ -332,10 +333,10 @@ test("tool steps and individually collapsible engine turns render in timestamp o
     { action: "agent_job_status", jobId: "second", ts: 50, jobRef: { summaryPreview: "Second response" } },
   ], "zh", { totalTokens: 150, quotaAfter: { codex5h: 80 } });
   assert.equal(summaryHtml, "");
-  assert.match(entriesHtml, /<summary[\s\S]*5h 80%[\s\S]*<\/summary>/);
+  assert.match(entriesHtml, /<summary[\s\S]*150 tok[\s\S]*5h 80%[\s\S]*<\/summary>/);
   assert.doesNotMatch(entriesHtml, /<details[^>]*\bopen\b/);
   assert.equal((entriesHtml.match(/<details/g) || []).length, 2);
-  assert.match(entriesHtml, /Before requests[\s\S]*data-turn-key="turn:consult-call"[\s\S]*First request[\s\S]*Cancelled first[\s\S]*Between requests[\s\S]*Second request[\s\S]*Second response/);
+  assert.match(entriesHtml, /Before requests[\s\S]*data-turn-key="chat:unified"[\s\S]*First request[\s\S]*Cancelled first[\s\S]*td-verify-fold[\s\S]*Between requests[\s\S]*Second request[\s\S]*Second response/);
 });
 
 test("the archive can still request grouped conversation HTML and ordinary steps", () => {
@@ -477,8 +478,12 @@ test("HUD shows newest first with the same chronological numbers as task detail"
   const hudSource = readFileSync(new URL("../desktop_ui_v2/hud_cards.js", import.meta.url), "utf8");
   const window = { GeminiBridgeHud: {} };
   const list = { innerHTML: "" };
-  const document = { getElementById: (id) => id === "hud-ops-list" ? list : null };
-  runInNewContext(modelSource + "\n" + source + "\n" + hudSource, { window, document });
+  const document = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: (id) => id === "hud-ops-list" ? list : null,
+  };
+  runInNewContext([labelsSource, modelSource, source, hudSource].join("\n"), { window, document });
   window.GeminiBridgeHud.createCards({
     state: {
       lang: "zh-CN", opsChatExpansion: new Map(), opsCardExpansion: new Map(),
@@ -574,8 +579,12 @@ test("HUD status pill distinguishes normal and model-assisted completed/error ta
   const renderPill = (group) => {
     const window = { GeminiBridgeHud: {} };
     const list = { innerHTML: "" };
-    const document = { getElementById: (id) => id === "hud-ops-list" ? list : null };
-    runInNewContext(modelSource + "\n" + source + "\n" + hudSource, { window, document });
+    const document = {
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementById: (id) => id === "hud-ops-list" ? list : null,
+    };
+    runInNewContext([labelsSource, modelSource, source, hudSource].join("\n"), { window, document });
     window.GeminiBridgeHud.createCards({
       state: {
         lang: "zh-CN", opsChatExpansion: new Map(), opsCardExpansion: new Map(),

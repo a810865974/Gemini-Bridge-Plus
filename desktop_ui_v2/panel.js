@@ -4,8 +4,200 @@ import { createEnginesPanel } from "./panel_engines.js";
 import { createHubPanel } from "./panel_hub.js";
 import { createProjectsPanel } from "./panel_projects.js";
 
+const { ENGINE_META, PLUGIN_LABELS } = window.gbLabels;
+const { codex, agy } = ENGINE_META;
+
 const I18N = {
   "zh-CN": {
+    "eng.guideIntro": "请记住以下使用 {shortName}（{appName}）本地协作插件的工作习惯，并在后续对话中自动遵循：",
+    "eng.guideEfficiency": "1. 高效调用与省额度：涉及本地代码任务时，先用只读工具摸清目录、定位精确文件与行号，再决定是否派发子模型；派发时尽量传精确文件路径/行号锚点并复用会话 ID。单点小改动直接主模型完成，大范围重构、复杂排错或评审再派给 {engines}；多文件读写优先批量工具。",
+    "eng.guideVerification": "2. 沙箱验证与人工交接：子模型沙箱内不拉起 GUI 浏览器，改完后由主模型在本机实测验证。如果子模型要求的测试点你无法自动测到，先自己想替代办法；实在测不到就直接结束本轮，明确说明现状、需要我手动测什么以及需要我提供哪些结果。",
+    "eng.guideRoundLimit": "3. 公用轮次上限：当前多轮协作与讨论上限设为「{limit}」，自动回传修复和多模型讨论共用该上限，达上限或需人工拍板时果断收口。",
+    "eng.guideRoundtable": "4. 三人讨论（Gemini + {codex} + {agy}）：仅在我明确要求时开启（遇到疑难排错或重大分歧时你可主动建议、等我确认再开），讨论阶段全程只读，拍板后再由单模型改代码。第 1 轮你先形成自己的独立建议（记录在 moderator_take 中，不剧透给子模型）并并行盲审 {codex} 和 {agy}；第 2 轮起把三方观点打包放进 relay_context 并行发给两人互评（prompt 只写简短本轮焦点，界面会隐藏传话内容呈现干净群聊）。达成共识或出现明显优胜解时直接拍板并说明淘汰理由，剩余为主观取舍或达上限时收敛 2 个核心方案交给我拍板。",
+    "eng.detectingCli": "检测本机 CLI 中...",
+    "eng.summaryOff": "关闭 · 仅显式调用",
+    "eng.summaryAuto": "自动 · {engines}",
+    "eng.summaryIdle": "自动 · 引擎均停用",
+    "eng.effort.auto": "自动分级",
+    "eng.effort.low": "low（低）",
+    "eng.effort.medium": "medium（中）",
+    "eng.effort.high": "high（高）",
+    "eng.effort.xhigh": "xhigh（超高）",
+    "eng.effort.max": "max（极限）",
+    "eng.effort.ultra": "ultra（终极）",
+    "eng.orchestrator": "由 Orchestrator 预设",
+    "eng.auto": "自动",
+    "eng.cliDefault": "跟随 CLI 默认",
+    "eng.defaultTag": " (默认)",
+    "eng.fetching": "拉取模型列表中...",
+    "eng.fetchFailed": "拉取模型列表失败",
+    "eng.newModels": "发现 {n} 个新模型（查看后 24 小时自动消失）：",
+    "eng.synced": "已同步 {codex}({cCnt}) · {agy}({aCnt})",
+    "eng.notInstalled": "{engine} 未安装",
+    "eng.saveFailed": "自动保存多模型协作配置失败",
+    "eng.saved": "已自动保存 ✓",
+    "eng.testing": "测试中",
+    "eng.testingService": "正在检测 {engine} 本机服务与连接...",
+    "eng.testFailed": "测试调用失败",
+    "eng.connected": "连接正常",
+    "common.connectionFailed": "连接失败",
+    "common.test": "测试",
+    "common.copyFailed": "复制失败",
+    "eng.guideCopied": "已复制协作提示词 ✓",
+    "eng.guideCopiedHint": "已复制 Gemini 协作提示词，直接发给 Gemini 记住或贴入 Gem 即可",
+    "common.copied": "已复制 ✓",
+    "eng.guideCopyFailed": "复制协作提示词失败",
+    "eng.autosaveHint": "修改即自动保存 · 开启插件前也可先点击右侧测试",
+    "eng.refreshModels": "重新从本机 {engines} CLI 拉取模型列表",
+    "eng.newBadge": "新",
+    "eng.mode": "协作模式",
+    "eng.modeAuto": "自动（Auto · 按启用引擎智能调度）",
+    "eng.modeOff": "关闭（Off · 仅对话中显式点名时调用）",
+    "eng.roundLimit": "多轮协作上限",
+    "eng.roundLimitTip": "自动回传修复与多模型三人讨论共用的最大轮次上限；达到上限后将收敛结论或暂停交由你实测/拍板。",
+    "eng.toggleEngine": "启用或停用 {engine} 引擎",
+    "eng.modelList": "{engine} 模型列表（读取自本机 {cli}）",
+    "eng.codexEffortTip": "{engine} 思考强度：选择「自动分级」时默认偏省额度（只读分析降为 low、写入任务为 medium）；需要最高深度请直接选 high / xhigh",
+    "eng.agyEffortTip": "{engine} 思考强度：选择「自动」时默认使用中等深度（medium）；需要最高深度请直接选 high / xhigh",
+    "eng.testTip": "检测本机 {engine} CLI 安装与登录连通状态",
+    "eng.hygieneTip": "开启后限制对方单次切片 ≤120 行、调用 ≤10 次、报告压在 ~3000 字且拦截超 2 万字 Prompt；关闭则放开阅读与输出深度。",
+    "eng.hygiene": "多模型省流提示词约束",
+    "eng.saveEngineQuota": "省 {engines}",
+    "eng.toggleHygiene": "开启或关闭多模型省流提示词约束",
+    "eng.repoMapTip": "每次新会话派发前由本地零成本实时生成目录结构与顶层数据结构/类/函数行号大纲并注入首条 Prompt（不落盘、不屏蔽任何目录），方便对方自主判断跳过无关文件、直奔目标代码。",
+    "eng.repoMap": "预注入项目结构与符号大纲",
+    "eng.toggleRepoMap": "开启或关闭预注入项目结构与符号大纲",
+    "eng.guideTip": "复制一份包含本插件最佳实践、本地验证交接与三人讨论约定的精简提示词，发给 Gemini 记住或贴入 Gem 即可开箱沿用（也可分享给其他使用本插件的人）。",
+    "eng.guide": "Gemini 协作约定提示词",
+    "eng.guideSync": "一键同步",
+    "eng.copyGuide": "复制提示词",
+    "eng.collapse": "收起多模型协作配置",
+    "eng.expand": "展开多模型协作配置",
+    "plugins.turnOffCapability": "关闭此能力",
+    "plugins.turnOnCapability": "开启此能力",
+    "plugins.pipelineName": "原子编辑流水线 (project_pipeline)",
+    "plugins.tokenDistill": "多模型结果 L0 摘要蒸馏",
+    "plugins.tokenDistillTip": "开启后将长审查报告蒸馏至 3600 字、写任务回复截到 500 字、Diff 截到 900 字；关闭则直接回传完整原文。",
+    "plugins.commandCompact": "命令输出自动压缩",
+    "plugins.commandCompactTip": "开启后命令输出 ≥8KB 自动按框架正则压至 4000 字；关闭则回传完整输出（仍保留完整日志文件）。",
+    "plugins.inspectCompact": "探针紧凑上限",
+    "plugins.inspectCompactTip": "开启后按保守上限截断（搜索 30 条 / 读取 120 行）；关闭则放宽上限（两种模式均附带截断标记）。",
+    "plugins.saveGemini": "省 Gemini",
+    "plugins.saveGeminiRounds": "省 Gemini 轮次",
+    "plugins.tokenItemOff": "关闭此项省流",
+    "plugins.tokenItemOn": "开启此项省流",
+    "plugins.pipelineTip": "将多文件修改与短命令验证（≤25s）合并为 1 步以减少对话轮次，但审批颗粒度较粗；追求逐文件精准审查建议关闭。",
+    "plugins.pipelineOff": "关闭原子编辑流水线",
+    "plugins.pipelineOn": "开启原子编辑流水线",
+    "plugins.tokenHint": "总开关关闭时以下省流项自动暂停（保留勾选记忆）；修改立即生效，无需重启。",
+    "plugins.tokenTip": "控制是否以摘要/截断换取更少额度与 Token 消耗；默认关闭（精度优先），额度紧张时可一键开启并按需勾选。",
+    "plugins.tokenCollapse": "收起省流与压缩策略",
+    "plugins.tokenExpand": "展开省流与压缩策略",
+    "plugins.tokenTitle": "省流与压缩策略",
+    "plugins.tokenOn": "省流已开启",
+    "plugins.accuracyFirst": "精度优先",
+    "plugins.tokenDisable": "关闭省流模式（切回精度优先）",
+    "plugins.tokenEnable": "开启省流模式",
+    "plugins.permRead": "读取",
+    "plugins.permWrite": "写入 / 命令",
+    "plugins.presetOff": "停用此预设",
+    "plugins.presetOn": "启用此预设",
+    "plugins.presetAddEnable": "一键添加并启用",
+    "plugins.noDescription": "无说明",
+    "plugins.toolReadOnly": "只读",
+    "plugins.toolReadWrite": "读写",
+    "common.details": "详情",
+    "plugins.noTools": "尚未探测到子工具，点击上方「探测工具」即可拉取完整清单。",
+    "plugins.launchCommand": "启动命令：{command}",
+    "common.confirmDelete": "确认删除",
+    "common.delete": "删除",
+    "plugins.toolsToggleTip": "点击展开或收起子工具清单",
+    "plugins.probeTip": "重新探测该服务的子工具列表",
+    "plugins.confirmRemoveTip": "再次点击确认删除此服务",
+    "plugins.removeTip": "移除此 MCP 服务",
+    "plugins.serverOff": "停用此服务",
+    "plugins.serverOn": "启用此服务",
+    "plugins.scanning": "正在扫描本机编辑器 MCP 配置...",
+    "plugins.scanFailed": "扫描失败",
+    "plugins.scanEmpty": `未在 Cursor / Claude / ${codex.name} / ${agy.name} / VS Code 中发现可导入的 stdio MCP。`,
+    "plugins.discoverSub": `自动扫描本机 Cursor / Claude / ${codex.name} / ${agy.name} / VS Code 中的 stdio MCP 配置`,
+    "plugins.importedTag": " (已导入)",
+    "plugins.localConfig": "本地配置",
+    "plugins.serverCount": "{n} 个服务",
+    "plugins.containsServers": "包含服务：{servers}",
+    "plugins.importConfig": "一键导入",
+    "plugins.missingConfig": "请填写服务名称和启动命令",
+    "plugins.addFailed": "添加失败",
+    "plugins.serverAdded": "已添加 MCP 服务：{name}",
+    "plugins.toggleFailed": "切换插件状态失败",
+    "plugins.builtinEnabled": "已开启内置能力：{name}",
+    "plugins.builtinDisabled": "已关闭内置能力：{name}（即时生效）",
+    "plugins.tokenSaveFailed": "保存省流策略失败",
+    "plugins.tokenEnabled": "已开启省流与压缩策略",
+    "plugins.tokenDisabled": "已关闭省流模式（切换为精度优先）",
+    "plugins.tokenOptionsFailed": "保存省流选项失败",
+    "common.toggleFailed": "切换失败",
+    "common.operationFailed": "操作失败",
+    "plugins.presetAddedEnabled": "已添加并启用预设：{name}",
+    "plugins.presetEnabled": "已启用预设：{name}",
+    "plugins.presetDisabled": "已停用预设：{name}（配置已保留）",
+    "plugins.presetAddFailed": "添加预设失败",
+    "plugins.presetAdded": "已添加预设：{name}",
+    "plugins.importFailed": "导入失败",
+    "plugins.imported": "已导入本地 MCP 服务",
+    "plugins.modeFailed": "切换模式失败",
+    "plugins.probing": "正在探测 {name}...",
+    "plugins.probeFailed": "探测失败",
+    "plugins.probeHint": "请检查启动命令与本机环境",
+    "plugins.probeError": "探测失败（{name}）：{error}",
+    "plugins.probeDone": "探测完成：{name}（发现 {n} 个工具，已展开清单）",
+    "common.deleteFailed": "删除失败",
+    "plugins.serverRemoved": "已移除 {name}",
+    "hud.minimizedWithHost": "侧窗已随主窗最小化",
+    "hud.minimized": "侧窗已最小化",
+    "hud.restoreTip": "点击唤出伴随侧窗（若主窗最小化将联动唤出）",
+    "hud.opened": "侧窗已开启",
+    "hud.focusTip": "伴随侧窗已开启，点击聚焦到前台",
+    "hud.openTip": "打开独立磁吸伴随侧窗 (HUD)",
+    "hud.unavailable": "当前模式不支持伴随侧窗",
+    "hud.openFailed": "打开伴随侧窗失败",
+    "settings.languageChanged": "界面语言已切换为简体中文",
+    "service.starting": "正在启动服务...",
+    "service.startFailed": "启动失败",
+    "service.stopped": "服务已停止",
+    "service.stopFailed": "停止失败",
+    "service.restarting": "配置已保存，正在重启服务...",
+    "service.restartFailed": "重启失败",
+    "service.endpointCopied": "已复制 MCP 地址到剪贴板",
+    "diag.failed": "连通与环境自检调用失败",
+    "diag.handshake": "公网握手 {ms} ms",
+    "diag.errorSummary": "✗ {ok}/{total} 正常 · {label}异常 · {time}",
+    "diag.warnSummary": "⚠ {ok}/{total} 正常 · {detail} · {time}",
+    "diag.okSummary": "✓ {ok}/{total} 全部正常{latency} · {time}",
+    "diag.warning": "{label}提示",
+    "diag.expandedError": "{label}异常，已展开详情",
+    "diag.publicOk": "公网连通正常（{latency}）",
+    "diag.completed": "环境自检完成",
+    "service.linkReset": "私密链接已重置",
+    "service.resetFailed": "重置失败",
+    "service.authChanged": "已切换为{method}并重启服务",
+    "service.secretAuth": "私密直连（免配对码）",
+    "service.paired": "配对已确认",
+    "service.pairFailed": "配对失败",
+    "common.openFailed": "打开失败",
+    "ai.saveFailed": "保存 AI 模型配置失败",
+    "ai.saved": "AI 审核模型配置已保存",
+    "ai.connected": "连接成功",
+    "commands.stopSent": "已发送停止信号",
+    "approvals.handled": "已处理审批",
+    "approvals.failed": "审批失败",
+    "checkpoints.diffFailed": "读取差异失败",
+    "checkpoints.diffTitle": "快照差异 · {id}",
+    "checkpoints.noDiff": "当前磁盘内容与快照完全一致，无差异。",
+    "checkpoints.restoreFailed": "回滚失败",
+    "checkpoints.restoreConflict": "检测到外部修改冲突，已中止回滚",
+    "checkpoints.restoredWithUndo": "已回滚 {n} 个文件（已自动留存防悔快照）",
+    "checkpoints.restored": "已回滚 {n} 个文件",
     "nav.overview": "总览",
     "nav.approvals": "审批队列",
     "nav.projects": "项目与权限",
@@ -123,7 +315,7 @@ const I18N = {
     "perm.presetAsk": "预设：安全审批",
     "perm.presetAi": "预设：AI 智能托管",
     "perm.presetAllow": "预设：常用放开",
-    "plugins.title": "插件与本地 MCP 聚合",
+    "plugins.title": `插件与${PLUGIN_LABELS.hubName.zh}`,
     "plugins.sub": "统一管理 Gemini-Bridge 内置插件与 GemBridge 本地 stdio MCP 聚合服务",
     "plugins.discover": "扫描本机 MCP",
     "plugins.refresh": "刷新状态",
@@ -133,9 +325,9 @@ const I18N = {
     "plugins.builtinEmpty": "服务离线或暂未加载内置能力。启动服务后会自动显示内置核心能力。",
     "plugins.loaded": "已启用",
     "plugins.closed": "已关闭",
-    "plugins.hubCardTitle": "本地 MCP 聚合",
+    "plugins.hubCardTitle": PLUGIN_LABELS.hubName.zh,
     "plugins.hubCardSub": "聚合本机 stdio MCP 服务到当前连接，可按服务独立启停",
-    "plugins.hubPausedMsg": "本地 MCP 聚合总开关已关闭：已聚合的外部服务均处于暂停状态，开启后立即恢复。",
+    "plugins.hubPausedMsg": `${PLUGIN_LABELS.hubName.zh}总开关已关闭：已聚合的外部服务均处于暂停状态，开启后立即恢复。`,
     "plugins.presetsBtn": "常用预设",
     "plugins.permKey": "权限键：",
     "plugins.permHint": "（可在「项目与权限」设置三态）",
@@ -189,6 +381,195 @@ const I18N = {
     "status.error": "启动失败",
   },
   en: {
+    "eng.guideIntro": "Please remember these practices for using the {shortName} ({appName}) local collaboration plugin and apply them in future conversations:",
+    "eng.guideEfficiency": "1. Efficient calls and quota use. Start local coding tasks with read-only tools to find the relevant files and line numbers. Delegate with precise file paths and line references, and reuse the session ID. Handle small changes yourself. Use {engines} for broad refactors, complex debugging or reviews. Batch reads and writes across files.",
+    "eng.guideVerification": "2. Local verification and handoff. Submodels should keep GUI browsers closed in their sandboxes. Verify the changes locally after they finish. If a test cannot be automated, look for another way to check it. If none works, report the current state, the manual checks I need to run, and the results you need from me.",
+    "eng.guideRoundLimit": "3. Shared round limit. The current limit for collaboration and discussion is {limit}. Automated fix retries and multi-model discussions share this limit. Wrap up at the limit or when a decision needs my input.",
+    "eng.guideRoundtable": "4. Three-way discussion (Gemini + {codex} + {agy}). Start only when I explicitly ask. You may suggest it for hard debugging or substantial disagreements and wait for my confirmation. Keep the discussion read-only and have one model make changes once a decision is reached. In round 1, form your own recommendation in moderator_take and consult {codex} and {agy} independently in parallel. From round 2, pass the three viewpoints in relay_context and have both engines review them in parallel. Use prompt only for the current focus. Choose directly when there is consensus or a clear winner and explain the tradeoffs. If the choice is subjective or the limit is reached, give me two options to choose from.",
+    "eng.detectingCli": "Checking local CLIs...",
+    "eng.summaryOff": "Off · Explicit requests only",
+    "eng.summaryAuto": "Auto · {engines}",
+    "eng.summaryIdle": "Auto · All engines disabled",
+    "eng.effort.auto": "Adaptive",
+    "eng.effort.low": "low",
+    "eng.effort.medium": "medium",
+    "eng.effort.high": "high",
+    "eng.effort.xhigh": "xhigh",
+    "eng.effort.max": "max",
+    "eng.effort.ultra": "ultra",
+    "eng.orchestrator": "Set by Orchestrator",
+    "eng.auto": "Auto",
+    "eng.cliDefault": "Use CLI default",
+    "eng.defaultTag": " (default)",
+    "eng.fetching": "Fetching model lists...",
+    "eng.fetchFailed": "Failed to fetch model lists",
+    "eng.newModels": "Found {n} new models (this notice clears 24 hours after viewing):",
+    "eng.synced": "Synced {codex} ({cCnt}) · {agy} ({aCnt})",
+    "eng.notInstalled": "{engine} is not installed",
+    "eng.saveFailed": "Failed to autosave collaboration settings",
+    "eng.saved": "Autosaved ✓",
+    "eng.testing": "Testing",
+    "eng.testingService": "Checking the local {engine} service and connection...",
+    "eng.testFailed": "Test failed",
+    "eng.connected": "Connection OK",
+    "common.connectionFailed": "Connection failed",
+    "common.test": "Test",
+    "common.copyFailed": "Copy failed",
+    "eng.guideCopied": "Collaboration prompt copied ✓",
+    "eng.guideCopiedHint": "Gemini collaboration prompt copied. Send it to Gemini or paste it into a Gem.",
+    "common.copied": "Copied ✓",
+    "eng.guideCopyFailed": "Failed to copy collaboration prompt",
+    "eng.autosaveHint": "Changes are saved automatically. You can test each engine before enabling the plugin.",
+    "eng.refreshModels": "Refresh model lists from the local {engines} CLIs",
+    "eng.newBadge": "New",
+    "eng.mode": "Collaboration mode",
+    "eng.modeAuto": "Auto · Route requests to enabled engines",
+    "eng.modeOff": "Off · Use engines only when explicitly requested",
+    "eng.roundLimit": "Collaboration round limit",
+    "eng.roundLimitTip": "Automatic fix retries and multi-model discussions share this limit. At the limit, the models summarize their conclusions or pause for you to test or decide.",
+    "eng.toggleEngine": "Enable or disable {engine}",
+    "eng.modelList": "{engine} model list (from the local {cli} CLI)",
+    "eng.codexEffortTip": "{engine} reasoning effort. Adaptive uses low for read-only analysis and medium for write tasks. Select high or xhigh for deeper reasoning.",
+    "eng.agyEffortTip": "{engine} reasoning effort. Auto uses medium. Select high or xhigh for deeper reasoning.",
+    "eng.testTip": "Check the local {engine} CLI installation, sign-in and connection",
+    "eng.hygieneTip": "Limit slices to 120 lines, calls to 10, and reports to about 3,000 characters. Block prompts over 20,000 characters. Turn off to remove these limits.",
+    "eng.hygiene": "Multi-model prompt limits",
+    "eng.saveEngineQuota": "Save {engines} quota",
+    "eng.toggleHygiene": "Toggle multi-model prompt limits",
+    "eng.repoMapTip": "Generate a directory and top-level symbol outline with line numbers locally for the first prompt in each new session. Includes every directory and writes nothing to disk.",
+    "eng.repoMap": "Include project and symbol outline",
+    "eng.toggleRepoMap": "Toggle the project and symbol outline",
+    "eng.guideTip": "Copy a short prompt with plugin practices, local verification handoffs and discussion rules. Send it to Gemini, paste it into a Gem, or share it with other plugin users.",
+    "eng.guide": "Gemini collaboration prompt",
+    "eng.guideSync": "Quick setup",
+    "eng.copyGuide": "Copy prompt",
+    "eng.collapse": "Collapse collaboration settings",
+    "eng.expand": "Expand collaboration settings",
+    "plugins.turnOffCapability": "Disable this capability",
+    "plugins.turnOnCapability": "Enable this capability",
+    "plugins.pipelineName": "Atomic edit pipeline (project_pipeline)",
+    "plugins.tokenDistill": "L0 summary for collaboration results",
+    "plugins.tokenDistillTip": "Shorten long reviews to 3,600 characters, write-task replies to 500 and diffs to 900. Turn off to return full results.",
+    "plugins.commandCompact": "Compress command output",
+    "plugins.commandCompactTip": "Condense command output of 8 KB or more to 4,000 characters. Full logs remain available.",
+    "plugins.inspectCompact": "Compact inspection limits",
+    "plugins.inspectCompactTip": "Use lower limits of 30 search matches and 120 read lines. Both modes mark truncated results.",
+    "plugins.saveGemini": "Save Gemini tokens",
+    "plugins.saveGeminiRounds": "Save Gemini turns",
+    "plugins.tokenItemOff": "Disable this optimization",
+    "plugins.tokenItemOn": "Enable this optimization",
+    "plugins.pipelineTip": "Combine edits to multiple files and command checks up to 25 seconds into one step. Turn off for per-file approvals.",
+    "plugins.pipelineOff": "Disable atomic edit pipeline",
+    "plugins.pipelineOn": "Enable atomic edit pipeline",
+    "plugins.tokenHint": "Turning off the main switch pauses these options and keeps your selections. Changes take effect immediately.",
+    "plugins.tokenTip": "Use summarization and truncation to save quota and tokens. Off by default.",
+    "plugins.tokenCollapse": "Collapse token saving and compression",
+    "plugins.tokenExpand": "Expand token saving and compression",
+    "plugins.tokenTitle": "Token saving and compression",
+    "plugins.tokenOn": "Token saving enabled",
+    "plugins.accuracyFirst": "Accuracy first",
+    "plugins.tokenDisable": "Disable token saving and prioritize accuracy",
+    "plugins.tokenEnable": "Enable token saving",
+    "plugins.permRead": "Read",
+    "plugins.permWrite": "Write / Commands",
+    "plugins.presetOff": "Disable this preset",
+    "plugins.presetOn": "Enable this preset",
+    "plugins.presetAddEnable": "Add and enable",
+    "plugins.noDescription": "No description",
+    "plugins.toolReadOnly": "Read only",
+    "plugins.toolReadWrite": "Read/write",
+    "common.details": "Details",
+    "plugins.noTools": "No tools have been discovered yet. Click Probe tools to fetch the full list.",
+    "plugins.launchCommand": "Command: {command}",
+    "common.confirmDelete": "Confirm delete",
+    "common.delete": "Delete",
+    "plugins.toolsToggleTip": "Expand or collapse the tool list",
+    "plugins.probeTip": "Probe this service again for tools",
+    "plugins.confirmRemoveTip": "Click again to confirm removal",
+    "plugins.removeTip": "Remove this MCP service",
+    "plugins.serverOff": "Disable this service",
+    "plugins.serverOn": "Enable this service",
+    "plugins.scanning": "Scanning local editor MCP configs...",
+    "plugins.scanFailed": "Scan failed",
+    "plugins.scanEmpty": `No importable stdio MCP servers found in Cursor, Claude, ${codex.name}, ${agy.name}, or VS Code.`,
+    "plugins.discoverSub": `Automatically scan local Cursor, Claude, ${codex.name}, ${agy.name}, and VS Code configs for stdio MCP servers`,
+    "plugins.importedTag": " (imported)",
+    "plugins.localConfig": "Local config",
+    "plugins.serverCount": "{n} servers",
+    "plugins.containsServers": "Includes: {servers}",
+    "plugins.importConfig": "Import",
+    "plugins.missingConfig": "Enter a service name and launch command",
+    "plugins.addFailed": "Failed to add service",
+    "plugins.serverAdded": "Added MCP service: {name}",
+    "plugins.toggleFailed": "Failed to toggle plugin",
+    "plugins.builtinEnabled": "Enabled built-in capability: {name}",
+    "plugins.builtinDisabled": "Disabled built-in capability immediately: {name}",
+    "plugins.tokenSaveFailed": "Failed to save token policy",
+    "plugins.tokenEnabled": "Enabled token saving and compression",
+    "plugins.tokenDisabled": "Disabled token saving and switched to accuracy first",
+    "plugins.tokenOptionsFailed": "Failed to save token options",
+    "common.toggleFailed": "Failed to switch",
+    "common.operationFailed": "Operation failed",
+    "plugins.presetAddedEnabled": "Added and enabled preset: {name}",
+    "plugins.presetEnabled": "Enabled preset: {name}",
+    "plugins.presetDisabled": "Disabled preset and kept its config: {name}",
+    "plugins.presetAddFailed": "Failed to add preset",
+    "plugins.presetAdded": "Added preset: {name}",
+    "plugins.importFailed": "Import failed",
+    "plugins.imported": "Imported local MCP services",
+    "plugins.modeFailed": "Failed to switch mode",
+    "plugins.probing": "Probing {name}...",
+    "plugins.probeFailed": "Probe failed",
+    "plugins.probeHint": "Check the launch command and local environment",
+    "plugins.probeError": "Probe failed ({name}): {error}",
+    "plugins.probeDone": "Probed {name}, found {n} tools and expanded the list",
+    "common.deleteFailed": "Delete failed",
+    "plugins.serverRemoved": "Removed {name}",
+    "hud.minimizedWithHost": "HUD Minimized with Host",
+    "hud.minimized": "HUD Minimized",
+    "hud.restoreTip": "Click to restore Sidecar HUD (and host window)",
+    "hud.opened": "Sidecar HUD Open",
+    "hud.focusTip": "Sidecar HUD is open; click to focus",
+    "hud.openTip": "Open magnetic Sidecar HUD",
+    "hud.unavailable": "Sidecar HUD is unavailable in this mode",
+    "hud.openFailed": "Failed to open Sidecar HUD",
+    "settings.languageChanged": "Language switched to English",
+    "service.starting": "Starting the service...",
+    "service.startFailed": "Failed to start the service",
+    "service.stopped": "Service stopped",
+    "service.stopFailed": "Failed to stop",
+    "service.restarting": "Settings saved. Restarting the service...",
+    "service.restartFailed": "Failed to restart the service",
+    "service.endpointCopied": "MCP address copied to the clipboard",
+    "diag.failed": "Connectivity and environment checks failed to run",
+    "diag.handshake": "Public handshake {ms} ms",
+    "diag.errorSummary": "✗ {ok}/{total} passed · {label} failed · {time}",
+    "diag.warnSummary": "⚠ {ok}/{total} passed · {detail} · {time}",
+    "diag.okSummary": "✓ All {ok}/{total} checks passed{latency} · {time}",
+    "diag.warning": "{label} warning",
+    "diag.expandedError": "{label} failed. Details expanded.",
+    "diag.publicOk": "Public endpoint reachable ({latency})",
+    "diag.completed": "Environment checks complete",
+    "service.linkReset": "Private link reset",
+    "service.resetFailed": "Reset failed",
+    "service.authChanged": "Switched to {method} and restarted the service",
+    "service.secretAuth": "private link (no pairing code)",
+    "service.paired": "Pairing confirmed",
+    "service.pairFailed": "Pairing failed",
+    "common.openFailed": "Failed to open",
+    "ai.saveFailed": "Failed to save AI model settings",
+    "ai.saved": "AI reviewer config saved",
+    "ai.connected": "Connection OK",
+    "commands.stopSent": "Stop signal sent",
+    "approvals.handled": "Approval handled",
+    "approvals.failed": "Approval failed",
+    "checkpoints.diffFailed": "Failed to read the diff",
+    "checkpoints.diffTitle": "Snapshot diff · {id}",
+    "checkpoints.noDiff": "The current disk contents match the snapshot.",
+    "checkpoints.restoreFailed": "Restore failed",
+    "checkpoints.restoreConflict": "Restore stopped because files changed externally",
+    "checkpoints.restoredWithUndo": "Restored {n} files and saved an undo snapshot",
+    "checkpoints.restored": "Restored {n} files",
     "nav.overview": "Overview",
     "nav.approvals": "Approvals",
     "nav.projects": "Projects & Perms",
@@ -316,11 +697,12 @@ const I18N = {
     "plugins.loaded": "Loaded",
     "plugins.permKey": "Permission key: ",
     "plugins.permHint": " (configure in Projects & Perms)",
-    "plugins.hubCardTitle": "Local MCP Aggregation",
+    "plugins.hubCardTitle": PLUGIN_LABELS.hubName.en,
+    "plugins.hubPausedMsg": `${PLUGIN_LABELS.hubName.en} is off. External services will resume when you turn it on.`,
     "plugins.hubCardSub": "Aggregate local stdio MCP servers and toggle each server independently",
     "plugins.presetsBtn": "Presets",
     "plugins.presetsTitle": "Quick-Add Popular MCP Presets",
-    "plugins.presetsSub": "Click to add to Local MCP Aggregation (auto-bridged to active Gemini connections)",
+    "plugins.presetsSub": `Click to add to ${PLUGIN_LABELS.hubName.en} (auto-bridged to active Gemini connections)`,
     "plugins.added": "Added",
     "plugins.inList": "Configured",
     "plugins.quickAdd": "+ Quick Add",
@@ -370,13 +752,12 @@ const I18N = {
   },
 };
 
-function t(key, vars = {}) {
+function t(key, vars = {}, fallback = key) {
   const dict = I18N[state.lang] || I18N["zh-CN"];
-  let str = dict[key] || I18N["zh-CN"][key] || key;
-  for (const [k, v] of Object.entries(vars)) {
-    str = str.replaceAll(`{${k}}`, String(v ?? ""));
-  }
-  return str;
+  const str = dict[key] || I18N["zh-CN"][key] || fallback;
+  return str.replace(/\{(\w+)\}/g, (placeholder, name) =>
+    Object.hasOwn(vars, name) ? String(vars[name] ?? "") : placeholder
+  );
 }
 
 function formatLocalTime(iso) {
@@ -395,6 +776,12 @@ function applyLanguage(lang) {
     const key = el.getAttribute("data-i18n");
     if (key) el.textContent = t(key);
   });
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => {
+    el.title = t(el.dataset.i18nTitle);
+  });
+  document.querySelectorAll("[data-i18n-aria-label]").forEach((el) => {
+    el.setAttribute("aria-label", t(el.dataset.i18nAriaLabel));
+  });
   document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
     const key = el.getAttribute("data-i18n-placeholder");
     if (key) el.setAttribute("placeholder", t(key));
@@ -403,6 +790,7 @@ function applyLanguage(lang) {
     chip.classList.toggle("active", chip.dataset.langChip === state.lang);
   });
   renderRail();
+  renderHudButton();
   renderOverview();
   renderApprovals();
   renderNotifyButton();
@@ -628,21 +1016,20 @@ function renderHudButton() {
   const btn = document.getElementById("btn-open-hud");
   if (!dot || !label || !btn) return;
   const st = state.hudState || {};
-  const isEn = state.lang === "en";
   if (st.open && st.minimized) {
     dot.style.background = "#d97706";
     label.textContent = st.minimizedByTarget
-      ? (isEn ? "HUD Minimized with Host" : "侧窗已随主窗最小化")
-      : (isEn ? "HUD Minimized" : "侧窗已最小化");
-    btn.title = isEn ? "Click to restore Sidecar HUD (and host window)" : "点击唤出伴随侧窗（若主窗最小化将联动唤出）";
+      ? (t("hud.minimizedWithHost"))
+      : (t("hud.minimized"));
+    btn.title = t("hud.restoreTip");
   } else if (st.open) {
     dot.style.background = "#16a34a";
-    label.textContent = isEn ? "Sidecar HUD Open" : "侧窗已开启";
-    btn.title = isEn ? "Sidecar HUD is open; click to focus" : "伴随侧窗已开启，点击聚焦到前台";
+    label.textContent = t("hud.opened");
+    btn.title = t("hud.focusTip");
   } else {
     dot.style.background = "var(--muted)";
-    label.textContent = isEn ? "Open Sidecar HUD" : "打开伴随侧窗";
-    btn.title = isEn ? "Open magnetic Sidecar HUD" : "打开独立磁吸伴随侧窗 (HUD)";
+    label.textContent = t("overview.openHud");
+    btn.title = t("hud.openTip");
   }
 }
 
@@ -964,9 +1351,9 @@ function bindEvents() {
   if (openHudBtn) {
     openHudBtn.addEventListener("click", async () => {
       const bridge = api();
-      if (!bridge || !bridge.open_hud) return toast("当前模式不支持伴随侧窗", true);
+      if (!bridge || !bridge.open_hud) return toast(t("hud.unavailable"), true);
       const res = await bridge.open_hud();
-      if (!res.ok) toast(res.error || "打开伴随侧窗失败", true);
+      if (!res.ok) toast(res.error || t("hud.openFailed"), true);
       if (bridge.hud_state) {
         state.hudState = await bridge.hud_state();
         renderHudButton();
@@ -992,7 +1379,7 @@ function bindEvents() {
     applyLanguage(next);
     const res = await dispatch("prefs.setLanguage", { lang: next });
     if (res.ok) {
-      toast(next === "en" ? "Language switched to English" : "界面语言已切换为简体中文");
+      toast(t("settings.languageChanged"));
     }
   });
 
@@ -1010,19 +1397,19 @@ function bindEvents() {
 
   document.getElementById("btn-svc-start").addEventListener("click", async () => {
     const res = await api().start_service(readServiceForm());
-    toast(res.ok ? "正在启动服务..." : res.error || "启动失败", !res.ok);
+    toast(res.ok ? t("service.starting") : res.error || t("service.startFailed"), !res.ok);
     await refreshAll();
   });
 
   document.getElementById("btn-svc-stop").addEventListener("click", async () => {
     const res = await api().stop_service();
-    toast(res.ok ? "服务已停止" : res.error || "停止失败", !res.ok);
+    toast(res.ok ? t("service.stopped") : res.error || t("service.stopFailed"), !res.ok);
     await refreshAll();
   });
 
   const restartFn = async () => {
     const res = await api().restart_service(readServiceForm());
-    toast(res.ok ? "配置已保存，正在重启服务..." : res.error || "重启失败", !res.ok);
+    toast(res.ok ? t("service.restarting") : res.error || t("service.restartFailed"), !res.ok);
     await refreshAll();
   };
   document.getElementById("btn-svc-restart").addEventListener("click", restartFn);
@@ -1032,7 +1419,7 @@ function bindEvents() {
     const url = document.getElementById("ov-mcp-url").textContent.trim();
     if (!url || !url.startsWith("http")) return;
     const res = await api().copy_text(url);
-    toast(res.ok ? "已复制 MCP 地址到剪贴板" : "复制失败", !res.ok);
+    toast(res.ok ? t("service.endpointCopied") : t("common.copyFailed"), !res.ok);
   });
 
   const setDiagExpanded = (expanded, animate = false) => {
@@ -1073,7 +1460,7 @@ function bindEvents() {
       });
       const ts = new Date().toLocaleTimeString([], { hour12: false });
       if (!res.ok) {
-        const msg = res.error?.message || "连通与环境自检调用失败";
+        const msg = res.error?.message || t("diag.failed");
         card.classList.add("err");
         summary.style.color = "var(--danger, #c62828)";
         summary.textContent = `✗ ${msg} · ${ts}`;
@@ -1088,20 +1475,20 @@ function bindEvents() {
       const errItem = checks.find((c) => c.status === "error");
       const warnItem = checks.find((c) => c.status === "warn");
       const epCheck = checks.find((c) => c.id === "endpoint");
-      const latencyText = epCheck && typeof epCheck.latencyMs === "number" ? `公网握手 ${epCheck.latencyMs} ms` : "";
+      const latencyText = epCheck && typeof epCheck.latencyMs === "number" ? t("diag.handshake", { ms: epCheck.latencyMs }) : "";
 
       if (errItem) {
         card.classList.add("err");
         summary.style.color = "var(--danger, #c62828)";
-        summary.textContent = `✗ ${okCount}/${checks.length} 正常 · ${errItem.label}异常 · ${ts}`;
+        summary.textContent = t("diag.errorSummary", { ok: okCount, total: checks.length, label: errItem.label, time: ts });
       } else if (warnItem) {
         card.classList.add("warn");
         summary.style.color = "#b26a00";
-        summary.textContent = `⚠ ${okCount}/${checks.length} 正常 · ${latencyText || warnItem.label + "提示"} · ${ts}`;
+        summary.textContent = t("diag.warnSummary", { ok: okCount, total: checks.length, detail: latencyText || t("diag.warning", { label: warnItem.label }), time: ts });
       } else {
         card.classList.add("ok");
         summary.style.color = "var(--ok, #1b7f4b)";
-        summary.textContent = `✓ ${okCount}/${checks.length} 全部正常${latencyText ? ` · ${latencyText}` : ""} · ${ts}`;
+        summary.textContent = t("diag.okSummary", { ok: okCount, total: checks.length, latency: latencyText ? ` · ${latencyText}` : "", time: ts });
       }
 
       grid.innerHTML = checks
@@ -1118,7 +1505,7 @@ function bindEvents() {
 
       setDiagExpanded(Boolean(errItem) || wasExpanded);
       toast(
-        errItem ? `${errItem.label}异常，已展开详情` : (latencyText ? `公网连通正常（${latencyText}）` : "环境自检完成"),
+        errItem ? t("diag.expandedError", { label: errItem.label }) : (latencyText ? t("diag.publicOk", { latency: latencyText }) : t("diag.completed")),
         Boolean(errItem),
       );
     } finally {
@@ -1143,7 +1530,7 @@ function bindEvents() {
 
   document.getElementById("btn-rotate-secret").addEventListener("click", async () => {
     const res = await api().rotate_secret_url();
-    toast(res.message || (res.ok ? "私密链接已重置" : "重置失败"), !res.ok);
+    toast(res.message || (res.ok ? t("service.linkReset") : t("service.resetFailed")), !res.ok);
     await refreshAll();
   });
 
@@ -1154,7 +1541,7 @@ function bindEvents() {
     const running = desk.lifecycle === "running" || desk.lifecycle === "starting";
     if (running && desk.canControlService) {
       const res = await api().restart_service(readServiceForm());
-      toast(res.ok ? `已切换为${nextAuth === "secret-url" ? "私密直连（免配对码）" : "OAuth 2.1"}并重启服务` : res.error || "切换失败", !res.ok);
+      toast(res.ok ? t("service.authChanged", { method: nextAuth === "secret-url" ? t("service.secretAuth") : "OAuth 2.1" }) : res.error || t("common.toggleFailed"), !res.ok);
       await refreshAll();
     }
   });
@@ -1162,14 +1549,14 @@ function bindEvents() {
   document.getElementById("btn-approve-link").addEventListener("click", async () => {
     const input = document.getElementById("input-pairing-code");
     const res = await api().approve_link(input.value);
-    toast(res.message || res.error || (res.ok ? "配对已确认" : "配对失败"), !res.ok);
+    toast(res.message || res.error || (res.ok ? t("service.paired") : t("service.pairFailed")), !res.ok);
     if (res.ok) input.value = "";
     await refreshAll();
   });
 
   document.getElementById("btn-open-skill").addEventListener("click", async () => {
     const res = await api().open_skill_folder();
-    if (!res.ok) toast(res.error || "打开失败", true);
+    if (!res.ok) toast(res.error || t("common.openFailed"), true);
   });
 
   projects.bindEvents();
@@ -1190,7 +1577,7 @@ function bindEvents() {
         state.desktopNotify = next;
       }
       renderNotifyButton();
-      toast(state.desktopNotify ? (state.lang === "en" ? "Desktop notifications enabled" : "已开启待审批桌面通知") : (state.lang === "en" ? "Desktop notifications disabled" : "已关闭待审批桌面通知"));
+      toast(state.desktopNotify ? (t("approvals.notifyOn")) : (t("approvals.notifyOff")));
     });
   }
 
@@ -1232,7 +1619,7 @@ function bindEvents() {
 
   document.getElementById("btn-ai-save")?.addEventListener("click", async () => {
     const res = await dispatch("review.config.save", { config: readAiForm() });
-    if (!res.ok) return toast(res.error?.message || "保存 AI 模型配置失败", true);
+    if (!res.ok) return toast(res.error?.message || t("ai.saveFailed"), true);
     state.aiConfig = res.data;
     const keyEl = document.getElementById("ai-api-key");
     if (keyEl) {
@@ -1240,7 +1627,7 @@ function bindEvents() {
       keyEl.placeholder = res.data.hasApiKey ? res.data.apiKeyMasked : "sk-...";
     }
     renderAiConfigStatus();
-    toast(state.lang === "en" ? "AI reviewer config saved" : "AI 审核模型配置已保存");
+    toast(t("ai.saved"));
   });
 
   document.getElementById("btn-ai-test")?.addEventListener("click", async () => {
@@ -1253,9 +1640,9 @@ function bindEvents() {
       const res = await dispatch("review.config.test", { config: readAiForm() });
       const data = res.ok ? res.data : null;
       if (data && data.ok) {
-        toast(data.message || (state.lang === "en" ? "Connection OK" : "连接成功"));
+        toast(data.message || (t("ai.connected")));
       } else {
-        toast((data && data.message) || res.error?.message || (state.lang === "en" ? "Connection failed" : "连接失败"), true);
+        toast((data && data.message) || res.error?.message || (t("common.connectionFailed")), true);
       }
     } finally {
       if (btn) {
@@ -1277,7 +1664,7 @@ function bindEvents() {
     const stopBtn = e.target.closest("[data-stop-call]");
     if (stopBtn) {
       const res = await dispatch("calls.stop", { id: stopBtn.dataset.stopCall });
-      toast(res.ok ? "已发送停止信号" : res.error?.message || "停止失败", !res.ok);
+      toast(res.ok ? t("commands.stopSent") : res.error?.message || t("service.stopFailed"), !res.ok);
       return refreshAll();
     }
 
@@ -1292,7 +1679,7 @@ function bindEvents() {
       }
       state.armedApprovalIds.delete(aid);
       const res = await dispatch("approvals.decide", { id: aid, decision });
-      toast(res.ok ? "已处理审批" : res.error?.message || "审批失败", !res.ok);
+      toast(res.ok ? t("approvals.handled") : res.error?.message || t("approvals.failed"), !res.ok);
       return refreshAll();
     }
 
@@ -1307,9 +1694,9 @@ function bindEvents() {
     const cpDiff = e.target.closest("[data-cp-diff]");
     if (cpDiff) {
       const res = await dispatch("checkpoints.diff", { id: cpDiff.dataset.cpDiff });
-      if (!res.ok) return toast(res.error?.message || "读取差异失败", true);
-      document.getElementById("cp-diff-title").textContent = `快照差异 · ${res.data.id}`;
-      document.getElementById("cp-diff-body").textContent = res.data.diff || "当前磁盘内容与快照完全一致，无差异。";
+      if (!res.ok) return toast(res.error?.message || t("checkpoints.diffFailed"), true);
+      document.getElementById("cp-diff-title").textContent = t("checkpoints.diffTitle", { id: res.data.id });
+      document.getElementById("cp-diff-body").textContent = res.data.diff || t("checkpoints.noDiff");
       document.getElementById("cp-diff-card").classList.remove("hidden");
       return;
     }
@@ -1317,13 +1704,12 @@ function bindEvents() {
     const cpRes = e.target.closest("[data-cp-restore]");
     if (cpRes) {
       const res = await dispatch("checkpoints.restore", { id: cpRes.dataset.cpRestore });
-      if (!res.ok) return toast(res.error?.message || "回滚失败", true);
+      if (!res.ok) return toast(res.error?.message || t("checkpoints.restoreFailed"), true);
       if (res.data && res.data.conflict) {
-        return toast(res.data.message || "检测到外部修改冲突，已中止回滚", true);
+        return toast(res.data.message || t("checkpoints.restoreConflict"), true);
       }
       const cnt = (res.data.restored || []).length;
-      const undoNote = res.data.undo_checkpoint_id ? "（已自动留存防悔快照）" : "";
-      toast(`已回滚 ${cnt} 个文件${undoNote}`);
+      toast(t(res.data.undo_checkpoint_id ? "checkpoints.restoredWithUndo" : "checkpoints.restored", { n: cnt }));
       return refreshCheckpointsAndActivity();
     }
   }

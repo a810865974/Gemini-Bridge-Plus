@@ -67,13 +67,14 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         quota_ttl = 150
     quota_ttl = max(30, min(900, quota_ttl))
 
-    raw_retry = str(_pick("maxAutoRetryRounds", DEFAULT_CONFIG["maxAutoRetryRounds"]) or "2").strip().lower()
+    default_retry = DEFAULT_CONFIG["maxAutoRetryRounds"]
+    raw_retry = str(_pick("maxAutoRetryRounds", default_retry) or default_retry).strip().lower()
     if raw_retry in {"0", "inf", "infinite", "unlimited"}:
         max_auto_retry = "unlimited"
     elif raw_retry in VALID_AUTO_RETRY_ROUNDS:
         max_auto_retry = raw_retry
     else:
-        max_auto_retry = DEFAULT_CONFIG["maxAutoRetryRounds"]
+        max_auto_retry = default_retry
 
     return {
         "mode": mode,

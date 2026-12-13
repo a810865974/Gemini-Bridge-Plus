@@ -26,7 +26,7 @@ description: >-
 4. **可控命令执行**：常规读写和 Git 查询优先使用专用文件与 Git 工具；确需运行测试、构建或脚本时调用 `run_command` 或 `run_task`，超时或后台任务使用 `command_status` 查看输出，必要时调用 `stop_command` 停止。
 5. **清晰配合本机审批**：若写文件、删除、Git 变更或运行命令返回 `status="pending"`，先简明说明将修改哪个本机项目路径或执行哪条命令，请用户在本机 Gemini Bridge 审批卡片中确认，再凭返回的请求 ID 调用 `approval_status` 获取结果。
 
-## 双引擎自动分流与省 Token 规则
+## 多模型自动分流与省 Token 规则
 
 当环境已启用 `agent_consult` / `agent_delegate`（Codex / AGY）时，按以下原则自动决策，避免“杀鸡用牛刀”和长线程 Token 浪费：
 

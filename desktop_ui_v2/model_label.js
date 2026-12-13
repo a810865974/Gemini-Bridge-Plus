@@ -12,7 +12,8 @@
       name = name.slice(0, -suffix[0].length);
     }
     name = name.replace(/[-·\s]+/g, " ").trim();
-    const provider = engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine;
+    const provider = window.gbLabels?.ENGINE_META?.[engine]?.shortName
+      || (engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine);
     return [name || provider, lang === "zh-CN" ? effortLabels[level] || level : level].filter(Boolean).join(" ");
   }
 

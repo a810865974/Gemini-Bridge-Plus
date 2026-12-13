@@ -222,16 +222,6 @@
   vertical-align: middle;
 }
 
-.ops-engine-tag.eng-codex {
-  background: rgba(16, 163, 127, 0.14);
-  color: #0f8a6a;
-}
-
-.ops-engine-tag.eng-agy {
-  background: rgba(59, 130, 246, 0.14);
-  color: #2563eb;
-}
-
 .hud-min-opt {
   display: inline-flex;
   align-items: center;

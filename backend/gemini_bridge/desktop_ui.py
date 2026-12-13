@@ -31,9 +31,20 @@ from .settings import read_json, state_dir, state_lock, write_json
 
 logger = logging.getLogger(__name__)
 
+APP_NAME_PLUS = "Gemini Bridge Plus"
+APP_NAME_BASE = "Gemini Bridge"
+
 ALLOWED_STATIC_EXTS = {".html", ".js", ".css", ".svg", ".png", ".ico"}
 OWNER_URL_TICKET_RE = re.compile(r"/owner/([A-Za-z0-9_-]{32}|[0-9a-f]{48})(?:[/?#]|$)")
 APPROVE_CMD_TICKET_RE = re.compile(r"\bapprove\s+(?:--\s+)?([A-Za-z0-9_-]{32}|[0-9a-f]{48})\b")
+
+
+def _desktop_window_title(base_title: str, *, plus: bool) -> str:
+    return base_title.replace(APP_NAME_BASE, APP_NAME_PLUS, 1) if plus else base_title
+
+
+def _plus_window_title(section: str) -> str:
+    return f"{APP_NAME_PLUS} · {section}"
 
 
 def extract_approval_code(raw: str) -> str | None:
@@ -1378,7 +1389,7 @@ def run_desktop_companion(
 
     is_v2_ui = ui_dir.name == "desktop_ui_v2"
     base_title = t("desktop.window_title", lang=lang)
-    window_title = base_title.replace("Gemini Bridge", "Gemini Bridge Plus", 1) if is_v2_ui else base_title
+    window_title = _desktop_window_title(base_title, plus=is_v2_ui)
     window = webview.create_window(
         title=window_title,
         url=assets.index_url,
@@ -1476,7 +1487,7 @@ def run_desktop_companion(
                     hud_holder["window"] = None
                     hud_holder["visible"] = False
             hw = webview.create_window(
-                title="Gemini Bridge Plus · Sidecar HUD",
+                title=_plus_window_title("Sidecar HUD"),
                 url=assets.hud_url,
                 js_api=api,
                 width=340,
@@ -1544,11 +1555,7 @@ def run_desktop_companion(
                     return {"ok": True, "created": False}
                 except Exception:
                     detail_holder["window"] = None
-            detail_title = (
-                "Gemini Bridge Plus · Task Details"
-                if lang == "en"
-                else "Gemini Bridge Plus · 任务详情"
-            )
+            detail_title = _plus_window_title("Task Details" if lang == "en" else "任务详情")
             dw = webview.create_window(
                 title=detail_title,
                 url=assets.task_detail_url(tid),
@@ -1587,11 +1594,7 @@ def run_desktop_companion(
                 except Exception:
                     archive_holder["window"] = None
                     archive_holder["visible"] = False
-            arch_title = (
-                "Gemini Bridge Plus · Archived Activity"
-                if lang == "en"
-                else "Gemini Bridge Plus · 已归档记录"
-            )
+            arch_title = _plus_window_title("Archived Activity" if lang == "en" else "已归档记录")
             aw = webview.create_window(
                 title=arch_title,
                 url=assets.archive_viewer_url,
@@ -1751,7 +1754,7 @@ def run_desktop_companion(
             icon.update_menu()
             tray_lang = lang
         base_t = t("desktop.window_title", lang=lang)
-        title = base_t.replace("Gemini Bridge", "Gemini Bridge Plus", 1) if is_v2_ui else base_t
+        title = _desktop_window_title(base_t, plus=is_v2_ui)
         if window.events.loaded.is_set() and window.title != title:
             window.title = title
 
@@ -1765,7 +1768,7 @@ def run_desktop_companion(
             if icon is None or not getattr(icon, "visible", False):
                 return
             count = len(new_ids)
-            title = "Gemini Bridge Plus"
+            title = APP_NAME_PLUS
             if lang == "zh-CN":
                 body = f"收到 {count} 条待审批操作，请在控制台确认。"
             else:
@@ -1881,7 +1884,7 @@ def run_desktop_companion(
         ])
         menu = pystray.Menu(*items)
         tray_name = "gemini-bridge-plus" if is_v2_ui else "gemini-bridge"
-        tray_title = "Gemini Bridge Plus" if is_v2_ui else "Gemini Bridge"
+        tray_title = APP_NAME_PLUS if is_v2_ui else APP_NAME_BASE
         icon = pystray.Icon(tray_name, _load_tray_image(ui_dir), tray_title, menu)
         tray_holder["icon"] = icon
         threading.Thread(target=icon.run, daemon=True).start()
