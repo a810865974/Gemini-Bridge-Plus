@@ -1315,12 +1315,14 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertIn("当前阶段与最终状态、已落地能力与关键契约、已定决策与已否决方案、当前真实遗留与下一步", system)
                 for text in (
                     "[T01/2", "[T02/2", "核对首轮要求", "核对第二轮要求", "派发正文 first",
+                    "主模型独立建议(Gemini)：仅显示的主持意见",
                     "首轮完成", "第二轮完成", "first.py", "second.py", "delegate(改盘)/completed",
                     '{"schema": "ok"}', "[代码块已省略]",
                 ):
                     self.assertIn(text, evidence)
-                for text in ("其他对话内容", "other.py", "仅显示的主持意见", "RAW-"):
+                for text in ("其他对话内容", "other.py", "[[GEMINI_TAKE]]", "RAW-"):
                     self.assertNotIn(text, evidence)
+                self.assertEqual(evidence.count("主模型独立建议(Gemini)：仅显示的主持意见"), 2)
                 self.assertLessEqual(len(evidence), 56_000)
                 card = native_host.dispatch(
                     {**request, "scope": "card", "key": "turn-2", "cardId": card_ids[1]}, directory=state,
@@ -1329,6 +1331,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertEqual(card["turnCount"], 1)
                 card_system, card_evidence = llm.call_args.args[1:3]
                 self.assertIn("核心目标、实际改动与实现细节、验证与已知缺口、遗留与下一步", card_system)
+                self.assertIn("主模型独立建议(Gemini)：仅显示的主持意见", card_evidence)
                 self.assertIn("第二轮完成", card_evidence)
                 self.assertNotIn("首轮完成", card_evidence)
                 self.assertEqual(llm.call_count, 2)
