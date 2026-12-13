@@ -1297,10 +1297,13 @@ class TestGemBridgeExt(unittest.TestCase):
                     "jobId": job_id, "engine": "codex", "readonly": False, "projectId": "demo",
                     "status": "completed", "changedFiles": [job_id + ".py"],
                     "promptPreview": "[[GEMINI_TAKE]]仅显示的主持意见[[/GEMINI_TAKE]]\n派发正文 " + job_id,
-                    "assistantPreview": reply + "\n```python\nRAW-FENCED-CODE\n```" if job_id == "first" else "",
+                    "assistantPreview": (
+                        reply + '\n```json\n{"schema": "ok"}\n```\n```diff\nRAW-FENCED-DIFF\n```'
+                        if job_id == "first" else ""
+                    ),
                     "summaryPreview": reply + "\n\nDiff:\nRAW-DIFF\n\nVerify (exit=0):\nRAW-VERIFY",
                 })
-            markdown = "## 核心目标\n核对要求\n## 已完成改动\n已核对\n## 关键结论与踩坑\n无\n## 遗留与下一步\n待确认"
+            markdown = "## 当前阶段与最终状态\n已完成\n## 已落地能力与关键契约\n已核对\n## 已定决策与已否决方案\n无\n## 当前真实遗留与下一步\n无"
             with patch.object(ai_reviewer, "_call_llm", return_value=json.dumps({"markdown": markdown})) as llm:
                 chat = native_host.dispatch(request, directory=state)["data"]
                 self.assertEqual(chat, {
@@ -1309,23 +1312,88 @@ class TestGemBridgeExt(unittest.TestCase):
                 })
                 self.assertGreater(chat["estimatedTokens"], 0)
                 system, evidence = llm.call_args.args[1:3]
-                self.assertIn("核心目标、已完成改动、关键结论与踩坑、遗留与下一步", system)
-                for text in ("核对首轮要求", "核对第二轮要求", "派发正文 first", "首轮完成", "第二轮完成",
-                             "first.py", "second.py", "completed"):
+                self.assertIn("当前阶段与最终状态、已落地能力与关键契约、已定决策与已否决方案、当前真实遗留与下一步", system)
+                for text in (
+                    "[T01/2", "[T02/2", "核对首轮要求", "核对第二轮要求", "派发正文 first",
+                    "首轮完成", "第二轮完成", "first.py", "second.py", "delegate(改盘)/completed",
+                    '{"schema": "ok"}', "[代码块已省略]",
+                ):
                     self.assertIn(text, evidence)
                 for text in ("其他对话内容", "other.py", "仅显示的主持意见", "RAW-"):
                     self.assertNotIn(text, evidence)
-                self.assertLessEqual(len(evidence), 120_000)
+                self.assertLessEqual(len(evidence), 56_000)
                 card = native_host.dispatch(
                     {**request, "scope": "card", "key": "turn-2", "cardId": card_ids[1]}, directory=state,
                 )["data"]
                 self.assertTrue(card["ok"])
                 self.assertEqual(card["turnCount"], 1)
-                self.assertIn("第二轮完成", llm.call_args.args[2])
-                self.assertNotIn("首轮完成", llm.call_args.args[2])
+                card_system, card_evidence = llm.call_args.args[1:3]
+                self.assertIn("核心目标、实际改动与实现细节、验证与已知缺口、遗留与下一步", card_system)
+                self.assertIn("第二轮完成", card_evidence)
+                self.assertNotIn("首轮完成", card_evidence)
                 self.assertEqual(llm.call_count, 2)
             legacy = handle_native_op("hud.handoff", {}, state)
             self.assertIn("新对话上下文交接摘要", legacy["markdown"])
+
+    def test_hud_ai_summary_recency_divider_and_failed_readonly_isolation(self):
+        from unittest.mock import patch
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import ai_reviewer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
+                self.assertTrue(ai_reviewer.test_review_connection(
+                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small"},
+                )["verified"])
+
+            store = Store(state / "control.sqlite3")
+            with store.tx() as db:
+                db.execute("INSERT INTO connections(id,label) VALUES ('owner','Gemini')")
+                for idx in range(1, 11):
+                    job_id = f"job-{idx:02d}"
+                    call_id = store.start_tool_call(
+                        db, "host", "demo", "agent_delegate", chat_path="/app/chat-long", chat_title="long",
+                        turn_id=f"turn-{idx:02d}", turn_prompt=f"第{idx}轮提问", connection_id="owner", job_id=job_id,
+                    )
+                    call = store.tool_call(db, "host", call_id)
+                    store.event(db, None, "owner", "demo", "agent_delegate", "succeeded", "派发",
+                                call=call, call_id=call_id)
+                    ev_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                    ts = 1797148800.0 + idx * 60.0
+                    db.execute("UPDATE activity SET created=?, started=? WHERE rowid=?", (ts, ts, ev_id))
+            for idx in range(1, 11):
+                job_id = f"job-{idx:02d}"
+                is_readonly = idx == 2
+                status = "failed" if idx == 3 else "completed"
+                store.record_engine_usage({
+                    "jobId": job_id, "engine": "codex", "readonly": is_readonly, "projectId": "demo",
+                    "status": status, "changedFiles": [f"file_{idx:02d}.py"],
+                    "promptPreview": f"冗长原始派活-{idx:02d}",
+                    "assistantPreview": f"详细产出-{idx:02d}",
+                })
+                store.update_engine_usage_prompt_summary(job_id, f"精简目标-{idx:02d}", "small", "ready")
+                store.update_engine_usage_summary(job_id, f"短摘要-{idx:02d}", "small", "ready")
+            with patch.object(ai_reviewer, "_call_llm", return_value=json.dumps({"markdown": "## 当前阶段与最终状态\nOK"})) as llm:
+                res = native_host.dispatch(
+                    {"v": 1, "op": "hud.ai_summary", "scope": "chat", "key": "chat-long", "chatId": "chat-long"},
+                    directory=state,
+                )["data"]
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["turnCount"], 10)
+                evidence = llm.call_args.args[2]
+                self.assertIn("=== 以下为近期最新进展（与早期冲突时以最新轮次为准） ===", evidence)
+                self.assertIn("精简目标-01", evidence)
+                self.assertNotIn("冗长原始派活-01", evidence)
+                # Older turns (T01..T04) prefer uiSummary; recent turns (T05..T10) prefer assistantPreview.
+                self.assertIn("短摘要-01", evidence)
+                self.assertIn("详细产出-10", evidence)
+                # Readonly consult and failed jobs must not leak changedFiles into landed changes.
+                self.assertIn("consult(只读)/completed", evidence)
+                self.assertIn("delegate(改盘)/failed", evidence)
+                self.assertNotIn("file_02.py", evidence)
+                self.assertNotIn("file_03.py", evidence)
+                self.assertIn("file_10.py", evidence)
 
     def test_hud_ai_summary_append_memory_preserves_handwritten_sections(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1343,7 +1411,7 @@ class TestGemBridgeExt(unittest.TestCase):
             for title in ("首轮复盘", "二轮复盘"):
                 reply = native_host.dispatch({
                     "v": 1, "op": "hud.ai_summary.append_memory", "projectId": "demo",
-                    "markdown": "## 核心目标\n继续核对\n## 下一步\n执行复测", "title": title,
+                    "markdown": "## 核心目标\n继续核对\n## 当前真实遗留与下一步\n临时待办\n## 下一步\n执行复测", "title": title,
                 }, directory=state)
                 self.assertEqual(reply["data"], {"ok": True, "section": "已定决策"})
             read = memory.read(root)
@@ -1351,7 +1419,9 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIn("## 手写补充\n保留这段备注。", read["markdown"])
             self.assertIn("### 首轮复盘 · ", read["sections"]["已定决策"])
             self.assertIn("### 二轮复盘 · ", read["sections"]["已定决策"])
-            self.assertIn("#### 下一步\n执行复测", read["sections"]["已定决策"])
+            self.assertIn("#### 核心目标\n继续核对", read["sections"]["已定决策"])
+            self.assertNotIn("临时待办", read["sections"]["已定决策"])
+            self.assertNotIn("执行复测", read["sections"]["已定决策"])
             self.assertNotIn("执行复测", read["sections"]["下一步"])
 
     def test_gemini_chat_probe_parsing(self) -> None:
