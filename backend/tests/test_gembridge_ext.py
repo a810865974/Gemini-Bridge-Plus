@@ -414,6 +414,43 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(cps["ok"], cps)
             self.assertEqual(cps["data"]["items"], [])
 
+    def test_desktop_hub_status_returns_snapshot_during_background_refresh(self):
+        from unittest.mock import patch
+
+        api = desktop_ui.DesktopBridgeApi(directory=Path("state"), skill_dir=Path("skills"))
+        entered = threading.Event()
+        release = threading.Event()
+        workers = []
+
+        def collect(request, directory):
+            workers.append(threading.current_thread())
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("Test did not release Hub status collection")
+            return {"v": 1, "ok": True, "data": {"enabled_servers": len(workers)}}
+
+        request = {"v": 1, "op": "hub.status"}
+        cold = {"pending": True, "snapshot": None}
+        warm = {"pending": True, "snapshot": {"enabled_servers": 1}}
+        with patch.object(native_host, "dispatch", side_effect=collect) as dispatch:
+            for expected in (cold, warm):
+                entered.clear()
+                release.clear()
+                try:
+                    self.assertEqual(api.dispatch({**request, "background": "refresh"})["data"], expected)
+                    self.assertTrue(entered.wait(5))
+                    self.assertEqual(api.dispatch({**request, "background": "refresh"})["data"], expected)
+                    self.assertEqual(api.dispatch({**request, "background": "poll"})["data"], cold)
+                finally:
+                    release.set()
+                    if workers:
+                        workers[-1].join(5)
+                self.assertEqual(api.dispatch({**request, "background": "poll"})["data"], {
+                    "pending": False, "snapshot": {"enabled_servers": len(workers)},
+                })
+            self.assertEqual(dispatch.call_count, 2)
+            dispatch.assert_called_with(request, directory=Path("state"))
+
     def test_desktop_ui_v2_resolution_and_legacy_fallback(self):
         prev_ui = os.environ.pop("GEMINI_BRIDGE_UI_DIR", None)
         prev_legacy = os.environ.pop("GEMINI_BRIDGE_UI_LEGACY", None)

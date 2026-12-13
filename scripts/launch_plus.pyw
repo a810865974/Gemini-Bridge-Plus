@@ -19,5 +19,5 @@ if str(BACKEND_DIR) not in sys.path:
 from gemini_bridge.cli import main
 
 if __name__ == "__main__":
-    sys.argv = ["gemini_bridge.cli", "app"]
+    sys.argv = ["gemini_bridge.cli", "app", *sys.argv[1:]]
     raise SystemExit(main())

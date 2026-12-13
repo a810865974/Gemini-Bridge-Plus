@@ -725,6 +725,10 @@ class DesktopBridgeApi:
         self._window = None
         self._user_pinned = False
         self._hud_hooks: dict = {}
+        self._hub_status_lock = threading.Lock()
+        self._hub_status_pending = False
+        self._hub_status_snapshot: dict | None = None
+        self._hub_status_error: dict | None = None
 
     def attach_window(self, window) -> None:
         self._window = window
@@ -788,8 +792,46 @@ class DesktopBridgeApi:
         return self._user_pinned
 
     def dispatch(self, request: dict) -> dict:
-        """与浏览器 Native Messaging 完全一致的控制面分发（显式传递状态目录，无全局 env 竞态）。"""
+        """Forward native operations and support background Hub status for the desktop panel."""
+        if (
+            isinstance(request, dict)
+            and type(request.get("v")) is int
+            and request["v"] == 1
+            and request.get("op") == "hub.status"
+            and request.get("background") in ("refresh", "poll")
+        ):
+            return self._hub_status(request["background"] == "refresh")
         return native_host.dispatch(request, directory=self._directory)
+
+    def _hub_status(self, refresh: bool) -> dict:
+        with self._hub_status_lock:
+            if refresh and not self._hub_status_pending:
+                self._hub_status_pending = True
+                try:
+                    threading.Thread(target=self._collect_hub_status, name="desktop-hub-status", daemon=True).start()
+                except RuntimeError:
+                    self._hub_status_pending = False
+                    raise
+            if not self._hub_status_pending and self._hub_status_error is not None:
+                return self._hub_status_error
+            snapshot = self._hub_status_snapshot if refresh or not self._hub_status_pending else None
+            return {
+                "v": 1,
+                "ok": True,
+                "data": {"pending": self._hub_status_pending, "snapshot": snapshot},
+            }
+
+    def _collect_hub_status(self) -> None:
+        try:
+            reply = native_host.dispatch({"v": 1, "op": "hub.status"}, directory=self._directory)
+        except Exception:
+            logger.exception("Failed to collect desktop Hub status")
+            reply = native_host.error("unavailable", "MCP Hub status unavailable")
+        with self._hub_status_lock:
+            if reply["ok"]:
+                self._hub_status_snapshot = reply["data"]
+            self._hub_status_error = None if reply["ok"] else reply
+            self._hub_status_pending = False
 
     def get_desktop_info(self) -> dict:
         directory = self.directory
@@ -1383,6 +1425,7 @@ def run_desktop_companion(
     controller: ServiceController | None = None,
     use_tray: bool = True,
     start_hidden: bool = False,
+    open_hud: bool = False,
     on_shutdown=None,
     restart_state: dict | None = None,
 ) -> None:
@@ -1916,14 +1959,18 @@ def run_desktop_companion(
     def on_loaded():
         watcher.start()
         start_tray()
+        hud_opened = False
         if pending_restart is not None:
             clear_restart_state(directory)
             if pending_restart.get("userPinned"):
                 api.set_always_on_top(True)
             if is_v2_ui and pending_restart.get("hudOpen"):
                 open_hud_window()
+                hud_opened = True
             if is_v2_ui and pending_restart.get("archiveOpen"):
                 open_archive_viewer_window()
+        if open_hud and is_v2_ui and not hud_opened:
+            open_hud_window()
 
     try:
         webview.start(

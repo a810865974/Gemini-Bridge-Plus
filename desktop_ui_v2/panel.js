@@ -364,6 +364,8 @@ const I18N = {
     "plugins.discoverTitle": "本机发现的 MCP 配置",
     "plugins.serversTitle": "已聚合的本地 MCP 服务",
     "plugins.hubSummary": "{enabled} 启用 · {tools} 工具",
+    "plugins.hubLoading": "正在加载插件状态…",
+    "plugins.hubLoadFailed": "加载失败，请点击「刷新状态」重试。",
     "plugins.serversEmpty": "尚未添加任何本地 stdio MCP 服务。可点击上方「常用预设」或「扫描本机 MCP」。",
     "plugins.enabled": "已启用",
     "plugins.disabled": "已停用",
@@ -759,6 +761,8 @@ const I18N = {
     "plugins.discoverTitle": "Discovered Local MCP Configs",
     "plugins.serversTitle": "Aggregated Local MCP Servers",
     "plugins.hubSummary": "{enabled} enabled · {tools} tools",
+    "plugins.hubLoading": "Loading plugin status…",
+    "plugins.hubLoadFailed": "Could not load plugin status. Select Refresh Status to try again.",
     "plugins.serversEmpty": "No local stdio MCP servers configured yet. Click 'Scan Local MCP' or add a preset above.",
     "plugins.enabled": "Enabled",
     "plugins.disabled": "Disabled",
@@ -846,8 +850,7 @@ function applyLanguage(lang) {
   renderNotifyButton();
   renderAiConfigStatus();
   renderProjects();
-  renderBuiltinPlugins();
-  if (state.hub) renderHub();
+  renderHub();
   renderCheckpoints();
   renderActivity();
   renderCliCheck();
@@ -891,7 +894,6 @@ const hub = createHubPanel({
   state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
   renderMultiEngineCard: engines.renderMultiEngineCard,
   populateMultiEngineModelSelects: engines.populateMultiEngineModelSelects,
-  renderRail,
 });
 const { refreshHub, renderBuiltinPlugins, renderHub } = hub;
 const projects = createProjectsPanel({ state, api, dispatch, t, toast, esc, refreshAll });
@@ -1160,7 +1162,6 @@ async function refreshAll() {
     renderNotifyButton();
     renderProjects();
     renderBuiltinPlugins();
-    if (state.view === "plugins" && !state.hub) await refreshHub();
     if (state.view === "checkpoints") await refreshCheckpointsAndActivity();
   } catch (err) {
     console.error("refreshAll failed", err);
@@ -1936,7 +1937,7 @@ function boot() {
   bindEvents();
   const startPolling = () => {
     refreshAll();
-    refreshHub();
+    if (state.view === "plugins" && !state.hub) refreshHub();
     engines.loadMultiEngineConfig();
     engines.loadMultiEngineModels(false);
     loadConsoleSettings({ applySavedTheme: true });

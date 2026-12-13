@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param(
-    [switch]$NoRestart
+    [switch]$NoRestart,
+    [switch]$NoHud
 )
 
 $ErrorActionPreference = 'Stop'
@@ -118,13 +119,21 @@ if (-not $NoRestart) {
     $env:GEMINI_BRIDGE_STATE_DIR = $stateDir
     $env:PYTHONPATH = Join-Path $repoRoot 'backend'
 
+    $extraArgs = @()
+    if (-not $NoHud) {
+        $extraArgs += '--open-hud'
+    }
+
     if ((Test-Path $pythonwExe) -and (Test-Path $launcherScript)) {
-        $proc = Start-Process -FilePath $pythonwExe -ArgumentList "`"$launcherScript`"" -WorkingDirectory $repoRoot -PassThru
+        $launchArgs = @("`"$launcherScript`"") + $extraArgs
+        $proc = Start-Process -FilePath $pythonwExe -ArgumentList $launchArgs -WorkingDirectory $repoRoot -PassThru
     } else {
-        $proc = Start-Process -FilePath $pythonExe -ArgumentList '-m', 'gemini_bridge.cli', 'app' -WorkingDirectory $repoRoot -WindowStyle Hidden -PassThru
+        $launchArgs = @('-m', 'gemini_bridge.cli', 'app') + $extraArgs
+        $proc = Start-Process -FilePath $pythonExe -ArgumentList $launchArgs -WorkingDirectory $repoRoot -WindowStyle Hidden -PassThru
     }
     $newPid = $proc.Id
-    Write-Host "已拉起新进程 PID=$newPid，正在等待服务就绪..." -ForegroundColor Gray
+    $hudNote = if (-not $NoHud) { '（默认打开侧栏 --open-hud）' } else { '' }
+    Write-Host "已拉起新进程 PID=$newPid$hudNote，正在等待服务就绪..." -ForegroundColor Gray
 
     $waitDeadline = (Get-Date).AddSeconds(15)
     while ((Get-Date) -lt $waitDeadline) {

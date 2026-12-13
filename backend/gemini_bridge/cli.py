@@ -680,6 +680,7 @@ def run_app(directory, args):
             controller=controller,
             use_tray=not args.no_tray,
             start_hidden=args.start_hidden,
+            open_hud=bool(getattr(args, "open_hud", False)),
             on_shutdown=controller.stop,
             restart_state=restart_state,
         )
@@ -728,6 +729,7 @@ def main(argv=None):
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
     desktop.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
     desktop.add_argument("--start-hidden", action="store_true", help="Start minimized in system tray")
+    desktop.add_argument("--open-hud", action="store_true", help="Open the Sidecar HUD window automatically on startup")
     for name in ("serve", "tunnel", "app"):
         help_text = {
             "serve": "Serve MCP locally",
@@ -762,6 +764,7 @@ def main(argv=None):
                                help="Open the desktop companion without auto-starting the MCP service")
             serve.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
             serve.add_argument("--start-hidden", action="store_true", help="Start minimized in system tray")
+            serve.add_argument("--open-hud", action="store_true", help="Open the Sidecar HUD window automatically on startup")
     argv = list(sys.argv[1:] if argv is None else argv)
     # Older installations issued 32-character base64url codes, including leading hyphens.
     if len(argv) == 2 and argv[0] == "approve" and re.fullmatch(r"-[A-Za-z0-9_-]{31}", argv[1]):
@@ -796,6 +799,7 @@ def main(argv=None):
                 directory,
                 use_tray=not args.no_tray,
                 start_hidden=args.start_hidden,
+                open_hud=bool(getattr(args, "open_hud", False)),
             )
         elif args.command == "app":
             prior = signal.signal(signal.SIGTERM, terminate)

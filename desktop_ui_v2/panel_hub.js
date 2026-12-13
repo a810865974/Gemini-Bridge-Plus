@@ -1,9 +1,10 @@
-export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, renderMultiEngineCard, populateMultiEngineModelSelects, renderRail }) {
+export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, renderMultiEngineCard, populateMultiEngineModelSelects }) {
   let _lastBuiltinSig = "";
   let _lastPresetsSig = "";
   let _lastServersSig = "";
   let _armTimer = null;
   let _hubRefreshPromise = null;
+  let _hubLoadMessage = "plugins.hubLoading";
 
   const DEFAULT_TOKEN_POLICY = {
     enabled: false,
@@ -145,18 +146,37 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   async function refreshHub() {
     if (_hubRefreshPromise) return _hubRefreshPromise;
     _hubRefreshPromise = (async () => {
+      const previousHub = state.hub;
       try {
-        const res = await dispatch("hub.status");
-        if (res.ok) {
-          state.hub = res.data;
-          renderHub();
-          renderRail?.();
+        // Give the view a paint before starting bridge work and before applying the result.
+        await afterViewPaint();
+        _hubLoadMessage = "plugins.hubLoading";
+        if (!state.hub) renderHub();
+        let res = await dispatch("hub.status", { background: "refresh" });
+        while (res.ok && res.data.pending) {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          res = await dispatch("hub.status", { background: "poll" });
         }
+        if (!res.ok) throw new Error(res.error?.message);
+        await afterViewPaint();
+        if (state.hub === previousHub) {
+          state.hub = res.data.snapshot;
+          renderHub();
+        }
+      } catch (err) {
+        console.error("Hub status refresh failed", err);
+        _hubLoadMessage = "plugins.hubLoadFailed";
+        if (state.hub) toast(t(_hubLoadMessage), true);
+        else renderHub();
       } finally {
         _hubRefreshPromise = null;
       }
     })();
     return _hubRefreshPromise;
+  }
+
+  function afterViewPaint() {
+    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   }
 
   const PRESET_ZH_I18N = {
@@ -262,8 +282,8 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   }
 
   function renderBuiltinPlugins() {
-    const dash = state.dashboard || {};
-    const allPlugins = dash.plugins || [];
+    if (!state.dashboard || !state.hub) return;
+    const allPlugins = state.dashboard.plugins || [];
     const disabledSet = getDisabledBuiltinSet();
 
     // Block 1 lists all built-in plugins EXCEPT mcp_hub (Block 2) and builtin_project_pipeline (inside Token Policy drawer)
@@ -320,7 +340,12 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   }
 
   function renderHub() {
-    const hub = state.hub || { servers: [], presets: [] };
+    const hub = state.hub;
+    if (!hub) {
+      document.getElementById("hub-servers-list").innerHTML =
+        `<div class="empty-state" role="status">${esc(t(_hubLoadMessage))}</div>`;
+      return;
+    }
     const presets = hub.presets || [];
     const servers = hub.servers || [];
     const serverByName = new Map(servers.map((s) => [s.name, s]));
@@ -571,8 +596,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           builtinToggle.checked = !enabled;
           return toast(res.error?.message || t("plugins.toggleFailed"), true);
         }
-        state.hub = state.hub || { servers: [], presets: [] };
-        state.hub.disabled_builtin_plugins = res.data.disabled_builtin_plugins || [];
+        state.hub = { ...state.hub, disabled_builtin_plugins: res.data.disabled_builtin_plugins || [] };
         renderBuiltinPlugins();
         toast(enabled ? t("plugins.builtinEnabled", { name: pluginId }) : t("plugins.builtinDisabled", { name: pluginId }));
       } finally {
@@ -591,12 +615,11 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           tpMaster.checked = !enabled;
           return toast(res.error?.message || t("plugins.tokenSaveFailed"), true);
         }
-        state.hub = state.hub || { servers: [], presets: [] };
-        state.hub.token_policy = res.data;
+        state.hub = { ...state.hub, token_policy: res.data };
         if (!enabled && !getDisabledBuiltinSet().has("builtin_project_pipeline")) {
           const pRes = await dispatch("plugins.toggle", { pluginId: "builtin_project_pipeline", enabled: false });
           if (pRes.ok) {
-            state.hub.disabled_builtin_plugins = pRes.data.disabled_builtin_plugins || [];
+            state.hub = { ...state.hub, disabled_builtin_plugins: pRes.data.disabled_builtin_plugins || [] };
           }
         }
         renderBuiltinPlugins();
@@ -618,8 +641,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           tpItem.checked = !checked;
           return toast(res.error?.message || t("plugins.tokenOptionsFailed"), true);
         }
-        state.hub = state.hub || { servers: [], presets: [] };
-        state.hub.token_policy = res.data;
+        state.hub = { ...state.hub, token_policy: res.data };
         renderBuiltinPlugins();
       } finally {
         tpItem.disabled = false;
