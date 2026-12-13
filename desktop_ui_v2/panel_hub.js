@@ -12,6 +12,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     commandAutoCompact: true,
     inspectCompactLimits: true,
     flashLogDistill: true,
+    diffSemanticDigest: true,
     hudChatSummary: true,
   };
 
@@ -31,6 +32,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   function tokenPolicyKeyLabel(key) {
     const map = {
       flashLogDistill: t("plugins.flashLogDistill"),
+      diffSemanticDigest: t("plugins.diffSemanticDigest"),
       hudChatSummary: t("plugins.hudChatSummary"),
     };
     return map[key] || key;
@@ -71,6 +73,13 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         title: t("plugins.flashLogDistill"),
         tag: t("plugins.saveGemini"),
         desc: t("plugins.flashLogDistillTip"),
+        requiresAiModel: true,
+      },
+      {
+        key: "diffSemanticDigest",
+        title: t("plugins.diffSemanticDigest"),
+        tag: t("plugins.saveGemini"),
+        desc: t("plugins.diffSemanticDigestTip"),
         requiresAiModel: true,
       },
       {
@@ -690,7 +699,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         renderBuiltinPlugins();
         notifyBlockedByModelGate(res.data);
       } finally {
-        const gated = (key === "flashLogDistill" || key === "hudChatSummary") && !isAiModelReady();
+        const gated = (key === "flashLogDistill" || key === "diffSemanticDigest" || key === "hudChatSummary") && !isAiModelReady();
         tpItem.disabled = gated;
       }
       return;

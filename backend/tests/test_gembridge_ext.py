@@ -688,7 +688,38 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertNotIn("pre-existing", info["diffSummary"])
             self.assertNotIn("outside.txt", info["diffSummary"])
             self.assertNotIn("do not include", info["diffSummary"])
+            self.assertEqual(info["fileStats"], {
+                "a.txt": {"status": "M", "added": 1, "deleted": 1},
+                ".gitignore": {"status": "D", "added": 0, "deleted": 1},
+            })
+            self.assertEqual(info["diffForFlash"], info["diffSummary"])
             self.assertEqual(private.read_bytes(), b"pre-existing\n")
+
+    def test_git_baseline_collects_binary_and_rename_stats_with_bounded_patch(self):
+        import subprocess
+        from gemini_bridge.gembridge_ext.multi_engine.git_baseline import capture_baselines, collect_changes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "before.txt").write_bytes(b"content preserved across rename\n")
+            notes = []
+            baselines = capture_baselines(root, [], notes)
+            (root / "before.txt").rename(root / "after file.txt")
+            (root / "image.bin").write_bytes(b"\x00binary")
+            (root / "z-large.txt").write_bytes(b"long content\n" * 4000)
+            info, _ = collect_changes(root, baselines, None, notes)
+            self.assertEqual(notes, [])
+            self.assertEqual(info["fileStats"], {
+                "after file.txt": {"status": "R", "added": 0, "deleted": 0},
+                "before.txt": {"status": "D", "added": 0, "deleted": 1},
+                "image.bin": {"status": "A", "added": None, "deleted": None},
+                "z-large.txt": {"status": "A", "added": 4000, "deleted": 0},
+            })
+            self.assertCountEqual(info["changedFiles"], info["fileStats"])
+            self.assertTrue(info["diffTruncated"])
+            self.assertEqual(len(info["diffForFlash"]), 40_000)
+            self.assertTrue(info["diffForFlash"].startswith(info["diffSummary"].split("\n... [diff truncated]")[0]))
 
     def test_repo_discovery_prioritizes_deep_targets_and_bounds_siblings(self):
         import subprocess
@@ -4427,6 +4458,95 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertNotIn("PowerShell 7 (`pwsh`)", no_pwsh)
             self.assertIn("PowerShell 5.1", no_pwsh)
 
+    def test_diff_semantic_digest_preserves_local_file_rows_and_falls_back(self):
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext import ai_reviewer, config
+        from gemini_bridge.gembridge_ext.multi_engine import manager
+
+        changed = ["src/first.py", "assets/image.bin", "src/last.py"]
+        diff = {
+            "changedFiles": changed,
+            "diffSummary": "original diff " * 120,
+            "diffForFlash": "raw patch " + "x" * 40_000,
+            "fileStats": {
+                changed[0]: {"status": "M", "added": 3, "deleted": 2},
+                changed[1]: {"status": "A", "added": None, "deleted": None},
+                changed[2]: {"status": "R", "added": 0, "deleted": 0},
+            },
+        }
+        response = json.dumps({"files": [
+            {"path": changed[2], "intent": "保留文件内容并更名"},
+            {"path": "invented.py", "intent": "幻觉条目"},
+            {"path": changed[0], "intent": "更新行为" * 900},
+            {"path": changed[0], "intent": "重复条目"},
+        ]}, ensure_ascii=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.assertTrue(config.get_token_policy(state)["diffSemanticDigest"])
+            ai_reviewer.save_review_config(state, {"baseUrl": "http://localhost:11434/v1", "model": "small"})
+            config.save_token_policy(state, {"enabled": True})
+            with patch.object(ai_reviewer, "_call_llm") as llm:
+                self.assertIsNone(manager._distill_diff_with_flash(changed, diff, state))
+                llm.assert_not_called()
+            with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
+                self.assertTrue(ai_reviewer.test_review_connection(state)["verified"])
+            for key in ("enabled", "engineL0Distill", "diffSemanticDigest"):
+                with self.subTest(disabled=key), patch.object(ai_reviewer, "_call_llm") as llm:
+                    config.save_token_policy(state, {key: False})
+                    self.assertIsNone(manager._distill_diff_with_flash(changed, diff, state))
+                    llm.assert_not_called()
+                    config.save_token_policy(state, {key: True})
+            with (
+                patch.object(config, "is_flash_feature_enabled", return_value=True),
+                patch.object(ai_reviewer, "is_flash_model_ready", return_value=(False, None, "config_changed")),
+                patch.object(ai_reviewer, "_call_llm") as llm,
+            ):
+                self.assertIsNone(manager._distill_diff_with_flash(changed, diff, state))
+                llm.assert_not_called()
+
+            with patch.object(ai_reviewer, "_call_llm", return_value=response) as llm:
+                semantic = manager._distill_diff_with_flash(changed, diff, state)
+                self.assertIsNotNone(semantic)
+                self.assertGreaterEqual(llm.call_args.args[0]["timeoutSeconds"], 30.0)
+                self.assertIsNone(llm.call_args.kwargs["max_tokens"])
+                self.assertEqual(llm.call_args.args[2].split("\nGit 补丁：\n", 1)[1], diff["diffForFlash"][:40_000])
+            header, first, second, last = semantic.splitlines()
+            self.assertEqual(header, "[Flash语义索引 (small); 修改或审查细节前请以实际文件为准]")
+            self.assertTrue(first.startswith("- src/first.py [M +3/-2]: 更新行为"))
+            self.assertEqual(second, "- assets/image.bin [A +?/-?]: —")
+            self.assertEqual(last, "- src/last.py [R +0/-0]: 保留文件内容并更名")
+            self.assertNotIn("invented.py", semantic)
+            self.assertNotIn("重复条目", semantic)
+            self.assertLessEqual(len(semantic), 2400)
+            with patch.object(ai_reviewer, "_call_llm") as llm:
+                oversized = [f"folder/{i:03d}/long_path.py" for i in range(100)]
+                self.assertIsNone(manager._distill_diff_with_flash(oversized, diff, state))
+                llm.assert_not_called()
+
+            mgr = manager.MultiEngineManager(state)
+            job = {"badge": "Codex", "status": "completed", "readonly": False, "notes": ["N" * 5000]}
+            digest = mgr._build_l0_digest(
+                job=job, assistant_text="A" * 2000, diff_info={**diff, "diffSemanticDigest": semantic},
+                verify_summary="OK",
+            )
+            self.assertIn("Diff:\n" + semantic, digest)
+            self.assertNotIn(diff["diffSummary"][:900], digest)
+            for failure in (TimeoutError("timeout"), "invalid JSON", '{"files": [{"path": "invented.py", "intent": "x"}]}'):
+                with self.subTest(failure=failure), patch.object(ai_reviewer, "_call_llm") as llm:
+                    if isinstance(failure, Exception):
+                        llm.side_effect = failure
+                    else:
+                        llm.return_value = failure
+                    fallback = manager._distill_diff_with_flash(changed, diff, state)
+                    self.assertIsNone(fallback)
+                    digest = mgr._build_l0_digest(
+                        job={**job, "notes": []}, assistant_text="", diff_info={**diff, "diffSemanticDigest": fallback},
+                        verify_summary="OK",
+                    )
+                    self.assertIn("Diff:\n" + diff["diffSummary"][:900] + "\n\nVerify", digest)
+                    self.assertNotIn("Flash语义索引", digest)
+
     def test_token_policy_and_compact_enforce_verified_model_gate(self):
         from unittest.mock import patch
         from gemini_bridge.gembridge_ext import ai_reviewer, compact, config
@@ -4436,14 +4556,15 @@ class TestGemBridgeExt(unittest.TestCase):
             ai_reviewer.save_review_config(state, {"baseUrl": "http://localhost:11434/v1", "model": "small"})
             result = handle_native_op("token_policy.save", {"config": {"hudChatSummary": True}}, state)
             self.assertEqual(result["blockedByModelGate"], ["hudChatSummary"])
-            config.save_token_policy(state, {"flashLogDistill": False, "hudChatSummary": False})
+            config.save_token_policy(state, {"flashLogDistill": False, "hudChatSummary": False, "diffSemanticDigest": False})
             result = handle_native_op("token_policy.save", {"config": {
-                "flashLogDistill": True, "hudChatSummary": True, "enabled": True,
+                "flashLogDistill": True, "hudChatSummary": True, "diffSemanticDigest": True, "enabled": True,
             }}, state)
             self.assertEqual(set(result["blockedByModelGate"]), config.FLASH_DEPENDENT_FEATURES)
             self.assertTrue(result["enabled"])
             self.assertFalse(config.get_token_policy(state)["flashLogDistill"])
             self.assertFalse(config.get_token_policy(state)["hudChatSummary"])
+            self.assertFalse(config.get_token_policy(state)["diffSemanticDigest"])
 
             with patch.object(ai_reviewer, "_call_llm") as llm:
                 out = compact.compact_command_output(

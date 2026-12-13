@@ -13,6 +13,7 @@ from .common import CREATE_NO_WINDOW, MAX_DIFF_CHARS, _utf8_env
 from ..checkpoints import CheckpointStore, MAX_FILE_BYTES
 
 _MAX_REPOS = 12
+MAX_FLASH_DIFF_CHARS = 40_000
 _Baselines = dict[Path, tuple[str, set[Path] | None]]
 
 
@@ -138,12 +139,42 @@ def _read_blob(repo: Path, tree: str, rel: str) -> bytes | None:
     return data if not rc and len(data) == int(size) else None
 
 
+def _collect_numstat(repo: Path, args: list[str], paths: dict[str, dict[str, Any]], *,
+                     renames: bool = False) -> None:
+    rc, raw, _ = _git_bytes(repo, args)
+    if rc:
+        return
+    parts = iter(raw.split(b"\0")[:-1])
+    for record in parts:
+        fields = record.split(b"\t", 2)
+        if len(fields) != 3:
+            continue
+        added, deleted, name = fields
+        if not name:
+            # With -z, Git emits a rename as counts, then two NUL-delimited names.
+            old_name = next(parts, b"")
+            name = next(parts, b"")
+            if os.fsdecode(old_name) not in paths or os.fsdecode(name) not in paths:
+                continue
+            paths[os.fsdecode(name)]["status"] = "R"
+        elif renames:
+            continue
+        stats = paths.get(os.fsdecode(name))
+        if stats is not None:
+            stats.update(
+                added=int(added) if added.isdigit() else None,
+                deleted=int(deleted) if deleted.isdigit() else None,
+            )
+
+
 def collect_changes(root: Path, baselines: _Baselines, store: CheckpointStore | None,
                     notes: list[str]) -> tuple[dict[str, Any], list[tuple[Path, bytes | None]]]:
     """Compare once after verification. Use the same trees for display and rollback."""
     changed: list[str] = []
     preimages: list[tuple[Path, bytes | None]] = []
     summary = ""
+    diff_for_flash = ""
+    file_stats: dict[str, dict[str, Any]] = {}
     for repo, (tree, ignored) in baselines.items():
         if not CheckpointStore._path_within_root(str(repo), root):
             continue
@@ -161,6 +192,7 @@ def collect_changes(root: Path, baselines: _Baselines, store: CheckpointStore | 
             continue
         parts = iter(raw.split(b"\0")[:-1])
         excluded = []
+        repo_stats: dict[str, dict[str, Any]] = {}
         for meta in parts:
             name = next(parts)
             old, new, _, _, status = meta[1:].split()
@@ -172,7 +204,11 @@ def collect_changes(root: Path, baselines: _Baselines, store: CheckpointStore | 
                     or (status == b"A" and ignored is not None and Path(rel) in ignored)):
                 excluded.append(":(exclude,literal)" + rel)
                 continue
-            changed.append(path.relative_to(root).as_posix())
+            display_path = path.relative_to(root).as_posix()
+            changed.append(display_path)
+            stats = {"status": status.decode("ascii") if status in (b"A", b"D") else "M",
+                     "added": None, "deleted": None}
+            repo_stats[rel] = file_stats[display_path] = stats
             if not store or not store.can_snapshot(path, root):
                 continue
             if status == b"A" and new.startswith(b"100"):
@@ -184,17 +220,33 @@ def collect_changes(root: Path, baselines: _Baselines, store: CheckpointStore | 
                     preimages.append((path, data))
                 else:
                     notes.append(f"{rel}: 原文件过大或读取失败，未自动补录")
-        if len(summary) <= MAX_DIFF_CHARS:
+        diff_scope = [*scope, *excluded]
+        if repo_stats:
+            _collect_numstat(repo, [*args, "--numstat", "-z", *diff_scope], repo_stats)
+            statuses = {stats["status"] for stats in repo_stats.values()}
+            if {"A", "D"} <= statuses:
+                # Keep both paths for checkpoint rollback and mark the rename destination for display.
+                _collect_numstat(repo, [*args, "--find-renames", "--numstat", "-z", *diff_scope],
+                                 repo_stats, renames=True)
+        if len(summary) <= MAX_DIFF_CHARS or len(diff_for_flash) < MAX_FLASH_DIFF_CHARS:
             prefix = "" if repo == root else repo.relative_to(root).as_posix() + "/"
             rc, patch, _ = _run_git(repo, [*args, "-p", "-U2", f"--src-prefix=a/{prefix}",
-                                           f"--dst-prefix=b/{prefix}", *scope, *excluded])
+                                           f"--dst-prefix=b/{prefix}", *diff_scope])
             if not rc:
-                summary += patch[:MAX_DIFF_CHARS + 1]
-            else:
+                if len(summary) <= MAX_DIFF_CHARS:
+                    summary += patch[:MAX_DIFF_CHARS + 1]
+                diff_for_flash += patch[:MAX_FLASH_DIFF_CHARS - len(diff_for_flash)]
+            elif len(summary) <= MAX_DIFF_CHARS:
                 notes.append(f"{repo.name}: Git 补丁摘要读取失败")
     truncated = len(summary) > MAX_DIFF_CHARS
     if truncated:
         summary = summary[:MAX_DIFF_CHARS] + "\n... [diff truncated]"
-    return {"changedFiles": changed, "diffSummary": summary, "diffTruncated": truncated}, preimages
+    return {
+        "changedFiles": changed,
+        "diffSummary": summary,
+        "diffTruncated": truncated,
+        "fileStats": file_stats,
+        "diffForFlash": diff_for_flash,
+    }, preimages
 
 

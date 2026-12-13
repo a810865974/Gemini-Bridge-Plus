@@ -19,8 +19,9 @@ DEFAULT_TOKEN_POLICY: dict[str, bool] = {
     "inspectCompactLimits": True,
     "flashLogDistill": True,
     "hudChatSummary": True,
+    "diffSemanticDigest": True,
 }
-FLASH_DEPENDENT_FEATURES = frozenset({"flashLogDistill", "hudChatSummary"})
+FLASH_DEPENDENT_FEATURES = frozenset({"flashLogDistill", "hudChatSummary", "diffSemanticDigest"})
 
 
 def get_token_policy(directory: Path | None = None) -> dict[str, bool]:
