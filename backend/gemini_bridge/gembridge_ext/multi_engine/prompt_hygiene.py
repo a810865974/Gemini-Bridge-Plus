@@ -786,6 +786,9 @@ def build_hygiene_prefix(
         )
     if not env_info.get("rgAvailable"):
         lines.append("- `rg` (ripgrep) is NOT installed. Do NOT run `rg`; use `git grep`, Python, or PowerShell `Select-String` instead.")
+    lines.append(
+        "- Sandbox browser restriction: Do NOT launch Chrome, Edge, Playwright, Puppeteer, or other GUI browser processes inside this CLI sandbox (nested GPU/sandbox processes fail with STATUS_ACCESS_DENIED); leave live browser/WebView2 verification to the host side."
+    )
     has_scope = bool(anchors or target_files)
     if readonly:
         if compact_prompt:

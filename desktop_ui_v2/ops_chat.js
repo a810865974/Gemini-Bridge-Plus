@@ -372,7 +372,7 @@
     const quota = fmtQuota(usage?.quotaAfter);
     const hasEngineQuota = engines.some(([, entry]) => fmtQuota(entry.quotaAfter));
     const hasUsage = usage?.totalTokens || quota || hasEngineQuota || engines.some(([, entry]) => entry.totalTokens);
-    const usageTitle = en ? "Engine Token & Remaining Quota" : "双引擎 Token 消耗与剩余余量";
+    const usageTitle = en ? "Engine Token & Remaining Quota" : "多模型 Token 消耗与剩余余量";
     const heading = (title, icon = "") => `<span class="td-usage-chat-heading">
       <span class="td-usage-chat-title">${icon}${title}
         ${usage?.totalTokens ? `<span class="pill ok">${esc(fmtTok(usage.totalTokens))} tok</span>` : ""}

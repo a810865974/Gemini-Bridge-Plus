@@ -150,8 +150,8 @@
     stop_command: "停止本地命令",
     task_status: "查看任务状态",
     cancel_task: "取消项目任务",
-    agent_consult: "双引擎只读协同",
-    agent_delegate: "双引擎代码执行",
+    agent_consult: "多模型只读协同",
+    agent_delegate: "多模型代码执行",
     agent_job_status: "查询协同任务",
     agent_job_cancel: "中止协同任务",
   };
