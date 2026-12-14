@@ -45,6 +45,22 @@ COMMON_CLI_SPECS: tuple[dict[str, Any], ...] = (
         "installCmd": "winget install --exact --id sharkdp.fd",
     },
     {
+        "id": "ast-grep",
+        "name": "ast-grep (sg)",
+        "command": "ast-grep",
+        "versionArgs": ["--version"],
+        "level": "recommended",
+        "installCmd": "winget install --exact --id ast-grep.ast-grep",
+    },
+    {
+        "id": "rtk",
+        "name": "RTK (Rust Token Killer)",
+        "command": "rtk",
+        "versionArgs": ["--version"],
+        "level": "recommended",
+        "installCmd": "irm https://raw.githubusercontent.com/rtk-ai/rtk/master/install.ps1 | iex",
+    },
+    {
         "id": "jq",
         "name": "jq",
         "command": "jq",
