@@ -18,6 +18,13 @@ from .codex_rpc import CodexRpcClient
 from .runtime import _terminate_subprocess_tree
 from .usage import TurnUsage, _compute_codex_usage_delta
 from .config import get_multi_engine_config,save_multi_engine_config
+from .delegate_guard import (
+    HANDOFF_DIGEST_MAX_CHARS,
+    SESSION_READ_FILES_CAP,
+    evaluate_delegate_guard,
+    format_pilot_guard_watermark,
+    resolve_effective_files,
+)
 from .git_baseline import MAX_FLASH_DIFF_CHARS, capture_baselines, collect_changes
 from .prompt_hygiene import (_compact_raw_log,_compute_agy_usage_delta,_distill_readonly_text,_inline_anchor_slices,_normalize_token_usage,_resolve_cli_binary,_resolve_supported_effort,build_hygiene_prefix,probe_local_env)
 from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
@@ -196,6 +203,7 @@ class MultiEngineManager:
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._done_events: dict[str, asyncio.Event] = {}
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
+        self._latest_5h_quota: dict[str, int] = {}
         self._quota_file_lock = threading.Lock()
         self._models_cache: tuple[float, dict[str, Any]] | None = None
         self._models_guard = threading.Lock()
@@ -439,11 +447,45 @@ class MultiEngineManager:
     def _save_quota_cache(self, snap: dict[str, Any]) -> None:
         with self._quota_file_lock:
             self._quota_cache = (time.monotonic(), dict(snap))
+            for eng_k, slot_k in (("codex", "gpt5h"), ("agy", "agy5h")):
+                rem = (snap.get(slot_k) or {}).get("remaining") if isinstance(snap.get(slot_k), dict) else None
+                if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+                    self._latest_5h_quota[eng_k] = int(rem)
             try:
                 self._quota_cache_path().parent.mkdir(parents=True, exist_ok=True)
                 write_json(self._quota_cache_path(), snap)
             except Exception:
                 pass
+
+    def _get_latest_5h_quotas(self) -> dict[str, int | None]:
+        out: dict[str, int | None] = {
+            "codex": self._latest_5h_quota.get("codex"),
+            "agy": self._latest_5h_quota.get("agy"),
+        }
+        if out["codex"] is None or out["agy"] is None:
+            snap = (
+                dict(self._quota_cache[1])
+                if self._quota_cache is not None
+                else self._load_quota_disk_cache()
+            )
+            if isinstance(snap, dict):
+                for eng_k, slot_k in (("codex", "gpt5h"), ("agy", "agy5h")):
+                    if out[eng_k] is None:
+                        info = snap.get(slot_k)
+                        rem = info.get("remaining") if isinstance(info, dict) else None
+                        if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+                            out[eng_k] = int(rem)
+        return out
+
+    def get_pilot_guard_watermark(self, cfg: dict[str, Any] | None = None) -> str:
+        active_cfg = cfg if isinstance(cfg, dict) else get_multi_engine_config(self.state)
+        quotas = self._get_latest_5h_quotas()
+        return format_pilot_guard_watermark(
+            codex_5h=quotas.get("codex"),
+            agy_5h=quotas.get("agy"),
+            codex_enabled=bool(active_cfg.get("codexEnabled", True)),
+            agy_enabled=bool(active_cfg.get("agyEnabled", active_cfg.get("allowAgyInAuto", True))),
+        )
 
     def _merge_quota_snapshot(
         self,
@@ -907,6 +949,39 @@ class MultiEngineManager:
                     prompt_notes.append(f"模型已从 {prev_sess['model']} 切换为 {mdl}，已自动新开会话。")
         usage = TurnUsage(eng, prev_sess if effective_conv_id else None)
 
+        quotas_5h = self._get_latest_5h_quotas()
+        quota_before_5h = quotas_5h.get(eng)
+        auto_outline_block = ""
+        tracked_files: list[str] = []
+        if not readonly and bool(cfg.get("delegateGuardrails", True)):
+            guard_decision = evaluate_delegate_guard(
+                engine=eng,
+                prompt=str(prompt or ""),
+                project_root=project_root,
+                target_files=target_files,
+                anchors=anchors,
+                effort=eff,
+                effort_policy=str(cfg.get(f"{eng}EffortPolicy") or "auto"),
+                prev_sess=prev_sess if effective_conv_id else None,
+                effective_conv_id=effective_conv_id,
+                quotas_5h=quotas_5h,
+                enabled_engines={
+                    "codex": bool(cfg.get("codexEnabled", True)),
+                    "agy": bool(cfg.get("agyEnabled", cfg.get("allowAgyInAuto", True))),
+                },
+            )
+            eff = guard_decision.effort
+            prompt_notes.extend(guard_decision.notes)
+            auto_outline_block = guard_decision.auto_outline_block
+            tracked_files = guard_decision.effective_files
+        else:
+            tracked_files = resolve_effective_files(
+                prompt=str(prompt or ""),
+                project_root=project_root,
+                target_files=target_files,
+                anchors=anchors,
+            )
+
         norm_verify_cmds: list[str] = []
         if verify_cmds:
             norm_verify_cmds = [str(c).strip() for c in verify_cmds if str(c).strip()]
@@ -969,7 +1044,7 @@ class MultiEngineManager:
                     "[三方讨论互评上下文（仅供你参考并回应分歧点，回复时无需复述原文）]\n"
                     f"{relay_clean}"
                 )
-            full_prompt = build_hygiene_prefix(
+            prefix = build_hygiene_prefix(
                 readonly=readonly,
                 has_verify_cmd=bool(norm_verify_cmds and not readonly),
                 target_files=target_files,
@@ -980,7 +1055,10 @@ class MultiEngineManager:
                 project_root=project_root,
                 compact_prompt=compact_prompt,
                 inject_repo_map=inject_repo_map,
-            ) + body
+            )
+            if auto_outline_block:
+                prefix = prefix.rstrip() + "\n" + auto_outline_block + "\n\n"
+            full_prompt = prefix + body
             if readonly and anchors and len(full_prompt) < prompt_max_chars:
                 full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root, max_chars=prompt_max_chars)
             return full_prompt
@@ -1067,6 +1145,57 @@ class MultiEngineManager:
             if eng == "codex":
                 return await self.codex.run_turn(thread_id=session_id, **options)
             return await run_agy_headless(conversation_id=session_id, **options)
+
+        def _persist_session_state(
+            tid: str,
+            *,
+            digest_text: str = "",
+            quota_after: dict[str, Any] | None = None,
+            changed_files: list[str] | None = None,
+        ) -> None:
+            if not tid:
+                return
+            turn_u = job.get("tokenUsage") if isinstance(job.get("tokenUsage"), dict) else {}
+            if eng == "agy":
+                last_turn_inp = int(turn_u.get("inputTokens") or 0) + int(turn_u.get("cachedInputTokens") or 0)
+            else:
+                last_turn_inp = int(turn_u.get("inputTokens") or 0) or int(turn_u.get("totalTokens") or 0)
+
+            after_key = "codex5h" if eng == "codex" else "agy5h"
+            after_5h = (quota_after or {}).get(after_key) if isinstance(quota_after, dict) else None
+            if isinstance(quota_before_5h, (int, float)) and isinstance(after_5h, (int, float)):
+                last_delta_5h = round(max(0.0, float(quota_before_5h) - float(after_5h)), 2)
+            else:
+                last_delta_5h = 0.0
+            prev_cum = float((prev_sess or {}).get("cumDelta5h") or 0.0) if (effective_conv_id and tid == effective_conv_id) else 0.0
+            cum_delta_5h = round(prev_cum + last_delta_5h, 2)
+
+            prev_read = (
+                [str(p).replace("\\", "/") for p in ((prev_sess or {}).get("readFiles") or []) if str(p).strip()]
+                if (effective_conv_id and tid == effective_conv_id)
+                else []
+            )
+            merged_files: list[str] = []
+            seen_f: set[str] = set()
+            for p in [*prev_read, *tracked_files, *(changed_files or [])]:
+                np = str(p or "").replace("\\", "/").strip()
+                if np and np.lower() not in seen_f:
+                    seen_f.add(np.lower())
+                    merged_files.append(np)
+            merged_files = merged_files[-SESSION_READ_FILES_CAP:]
+
+            self._save_session_entry(tid, {
+                "engine": eng, "model": mdl, "readonly": readonly,
+                "projectId": project_id, "projectRoot": project_root_key,
+                "connectionId": norm_cid, "updatedTs": time.time(),
+                "turnCount": current_turn,
+                "lastTurnInputTokens": last_turn_inp,
+                "lastDelta5h": last_delta_5h,
+                "cumDelta5h": cum_delta_5h,
+                "lastDigest": str(digest_text or "")[:HANDOFF_DIGEST_MAX_CHARS],
+                "readFiles": merged_files,
+                **usage.session_fields(),
+            })
 
         async def _worker() -> None:
             nonlocal usage, cumulative
@@ -1155,13 +1284,10 @@ class MultiEngineManager:
                 if usage.total:
                     job["cumulativeTokenUsage"] = usage.total
                 if final_tid:
-                    self._save_session_entry(final_tid, {
-                        "engine": eng, "model": mdl, "readonly": readonly,
-                        "projectId": project_id, "projectRoot": project_root_key,
-                        "connectionId": norm_cid, "updatedTs": time.time(),
-                        "turnCount": current_turn,
-                        **usage.session_fields(),
-                    })
+                    _persist_session_state(
+                        final_tid,
+                        digest_text=str(res.get("assistantText") or ""),
+                    )
 
                 # Optional local verification command(s) (sequential, short-circuit on failure)
                 if norm_verify_cmds and not readonly and final_status == "completed":
@@ -1247,6 +1373,13 @@ class MultiEngineManager:
                                     finishedAt=_now_iso(), finishedTs=time.time())
                     if final_status != "failed":
                         terminal["progress"] = f"[{badge}] {final_status}"
+                    if terminal.get("threadId"):
+                        _persist_session_state(
+                            str(terminal["threadId"]),
+                            digest_text=final_digest or assistant_text,
+                            quota_after=terminal.get("quotaAfter"),
+                            changed_files=terminal.get("changedFiles") or [],
+                        )
                     try:
                         self._persist_usage_record(terminal, assistant_text=assistant_text)
                     finally:
@@ -1262,6 +1395,7 @@ class MultiEngineManager:
         self._workers.add(worker)
         worker.add_done_callback(self._workers.discard)
 
+        watermark = self.get_pilot_guard_watermark(cfg)
         try:
             await asyncio.wait_for(done_ev.wait(), timeout=float(grace))
         except asyncio.TimeoutError:
@@ -1274,6 +1408,7 @@ class MultiEngineManager:
                 "effort": eff,
                 "progress": job["progress"],
                 "message": f"[{badge}] 任务仍在后台运行（已等待 {grace}s），请稍后调用 agent_job_status 查询结果或 agent_job_cancel 中止。",
+                "pilotGuard": watermark,
             }
 
         return {
@@ -1293,6 +1428,7 @@ class MultiEngineManager:
             "error": job["error"],
             "errorKind": job.get("errorKind", ""),
             "digest": job["digest"],
+            "pilotGuard": self.get_pilot_guard_watermark(cfg),
         }
 
     async def _capture_post_run_quota(self, engine: str) -> dict[str, Any] | None:

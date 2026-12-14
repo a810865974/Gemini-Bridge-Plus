@@ -737,7 +737,10 @@ def register_extensions(ctx, state: Path) -> None:
         # Neither Codex nor AGY accepts an MCP wall-clock deadline;
         # both rely on live streaming events/tokens and watchdogs instead.
         del timeout_sec
-        return await me_mgr.start_job(timeout_sec=None, **params)
+        res = await me_mgr.start_job(timeout_sec=None, **params)
+        if isinstance(res, dict) and "pilotGuard" not in res:
+            res["pilotGuard"] = me_mgr.get_pilot_guard_watermark()
+        return res
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def agent_consult(
@@ -844,10 +847,18 @@ def register_extensions(ctx, state: Path) -> None:
                 return {"ok": False, "error": f"未找到任务或无权访问: {job_id}"}
             from .multi_engine.manager import preview_delta
             projected = item if include_log_tail else preview_delta(item, preview_version)
-            return {"ok": True, "job": _project_agent_job_for_model(projected)}
+            return {
+                "ok": True,
+                "job": _project_agent_job_for_model(projected),
+                "pilotGuard": me_mgr.get_pilot_guard_watermark(),
+            }
         project_id, _, _ = ctx.projects.select(project, None)
         raw_jobs = me_mgr.list_jobs(limit=limit, project_id=project_id)
-        return {"ok": True, "jobs": [_project_agent_job_list_item_for_model(j) for j in raw_jobs]}
+        return {
+            "ok": True,
+            "jobs": [_project_agent_job_list_item_for_model(j) for j in raw_jobs],
+            "pilotGuard": me_mgr.get_pilot_guard_watermark(),
+        }
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     def agent_job_cancel(job_id: str, project: str | None = None) -> dict[str, Any]:

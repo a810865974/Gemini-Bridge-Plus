@@ -89,6 +89,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "agyHeavyModel": "gemini-4-carbon-high",
     "promptHygiene": False,
     "injectRepoMap": True,
+    "delegateGuardrails": True,
     "maxAutoRetryRounds": "2",
     "defaultTimeoutSec": DEFAULT_TURN_TIMEOUT_SEC,
     "syncGraceSec": 45,

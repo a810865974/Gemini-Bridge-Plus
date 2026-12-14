@@ -90,6 +90,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "agyHeavyModel": _clean_model(_pick("agyHeavyModel", DEFAULT_CONFIG["agyHeavyModel"]), DEFAULT_CONFIG["agyHeavyModel"]),
         "promptHygiene": bool(_pick("promptHygiene", DEFAULT_CONFIG["promptHygiene"])),
         "injectRepoMap": bool(_pick("injectRepoMap", DEFAULT_CONFIG["injectRepoMap"])),
+        "delegateGuardrails": bool(_pick("delegateGuardrails", DEFAULT_CONFIG["delegateGuardrails"])),
         "maxAutoRetryRounds": max_auto_retry,
         "defaultTimeoutSec": timeout_sec,
         "syncGraceSec": grace_sec,
