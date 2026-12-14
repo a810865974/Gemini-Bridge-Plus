@@ -1282,6 +1282,114 @@ class DesktopBridgeApi:
         except OSError as exc:
             return {"ok": False, "error": t("desktop.open_skill_folder_error", directory=self.directory, detail=exc)}
 
+    def _iter_skill_files(self) -> list[tuple[str, Path]]:
+        if not self._skill_dir:
+            return []
+        found: list[tuple[str, Path]] = []
+        seen: set[Path] = set()
+        roots: list[Path] = []
+        if self._skill_dir.is_dir():
+            if (self._skill_dir / "SKILL.md").is_file():
+                roots.append(self._skill_dir.parent)
+            else:
+                roots.append(self._skill_dir)
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+                if not entry.is_dir():
+                    continue
+                skill_md = entry / "SKILL.md"
+                if skill_md.is_file():
+                    resolved = skill_md.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        found.append((entry.name, resolved))
+        return found
+
+    @staticmethod
+    def _parse_skill_frontmatter(raw: str) -> tuple[str, str]:
+        name = ""
+        desc_lines: list[str] = []
+        lines = raw.splitlines()
+        if not lines or lines[0].strip() != "---":
+            return "", ""
+        in_desc_block = False
+        for line in lines[1:]:
+            stripped = line.strip()
+            if stripped == "---":
+                break
+            if in_desc_block:
+                if line.startswith((" ", "\t")):
+                    desc_lines.append(stripped)
+                    continue
+                in_desc_block = False
+            if line.lower().startswith("name:"):
+                name = line.split(":", 1)[1].strip().strip("\"'")
+            elif line.lower().startswith("description:"):
+                val = line.split(":", 1)[1].strip()
+                if val in (">", ">-", "|", "|-"):
+                    in_desc_block = True
+                elif val:
+                    desc_lines.append(val.strip("\"'"))
+        return name, " ".join(x for x in desc_lines if x).strip()
+
+    def list_local_skills(self) -> dict:
+        items: list[dict] = []
+        for skill_id, skill_md in self._iter_skill_files():
+            try:
+                raw = skill_md.read_text(encoding="utf-8")
+                st = skill_md.stat()
+            except OSError:
+                continue
+            name, desc = self._parse_skill_frontmatter(raw)
+            items.append(
+                {
+                    "id": skill_id,
+                    "name": name or skill_id,
+                    "description": desc,
+                    "path": str(skill_md),
+                    "size": int(st.st_size),
+                    "mtime": int(st.st_mtime),
+                    "content": raw,
+                }
+            )
+        return {
+            "ok": True,
+            "skillDir": str(self._skill_dir) if self._skill_dir else "",
+            "skills": items,
+        }
+
+    def save_local_skill(self, skill_id: str, content: str) -> dict:
+        sid = str(skill_id or "").strip()
+        if not sid or "/" in sid or "\\" in sid or ".." in sid:
+            return {"ok": False, "error": "Invalid skill_id"}
+        target: Path | None = None
+        for found_id, skill_md in self._iter_skill_files():
+            if found_id == sid:
+                target = skill_md
+                break
+        if target is None:
+            return {"ok": False, "error": f"Skill not found: {sid}"}
+        text = str(content or "")
+        if not text.strip():
+            return {"ok": False, "error": "Skill content cannot be empty"}
+        try:
+            target.write_text(text, encoding="utf-8")
+            st = target.stat()
+            name, desc = self._parse_skill_frontmatter(text)
+            return {
+                "ok": True,
+                "id": sid,
+                "name": name or sid,
+                "description": desc,
+                "path": str(target),
+                "size": int(st.st_size),
+                "mtime": int(st.st_mtime),
+            }
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+
 
 @functools.lru_cache(maxsize=1)
 def _win32_kernel32():
