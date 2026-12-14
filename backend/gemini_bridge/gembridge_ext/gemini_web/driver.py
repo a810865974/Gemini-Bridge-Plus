@@ -231,6 +231,7 @@ async def _submit(cdp, task_id, prompt, pool, result):
     if not focused:
         raise CdpError("Cannot focus Gemini editor")
     await cdp.send("Input.insertText", {"text": prompt})
+    await asyncio.sleep(0.15)
     for _ in range(40):
         point = await cdp.eval(_js("""
             return point(first('button.send-button, button[data-test-id="send-button"], button[aria-label="Send message"], button[aria-label="Send"], button[aria-label="发送消息"], button[aria-label="发送"], button[aria-label="傳送"], button[aria-label="送信"]'));
@@ -398,12 +399,15 @@ class GeminiWebDriver:
             if now - changed >= (90 if result.text or media else 150):
                 result.status, result.error = "stalled", "Gemini response stopped progressing"
                 return
-            if (turn.get("sawRequest") or turn.get("sawActivity") or turn.get("done")
-                    or any(cur) or state.get("generating") or not state.get("nonempty")):
+            bg_handshake = turn.get("protocol") == "process_session" and not turn.get("chunkCount")
+            if (((turn.get("sawRequest") or turn.get("sawActivity")) and not bg_handshake)
+                    or turn.get("done") or any(cur) or state.get("generating") or not state.get("nonempty")):
                 pending = False
             if pending and now >= fallback_at:
                 pending = False
-                if state.get("nonempty") and turn.get("sawRequest") is False:
+                if state.get("nonempty") and not fresh and not state.get("generating") and (
+                    turn.get("sawRequest") is False or bg_handshake
+                ):
                     self.pool.check_cooldown()
                     await _enter(cdp)
                     self.pool.mark_sent()
