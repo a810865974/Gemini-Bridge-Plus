@@ -14,6 +14,15 @@ from .cdp_client import (
     list_gemini_tabs,
     list_targets,
 )
+from .chrome_pool import (
+    ChromePoolConfig,
+    ChromeTabPool,
+    RateLimitedError,
+    TabLease,
+    ensure_chrome_running,
+    find_chrome_executable,
+)
+from .driver import GeminiWebDriver, GeminiWebResult
 from .net_tap import (
     NET_TAP_VERSION,
     begin_net_tap_turn,
@@ -30,6 +39,14 @@ __all__ = [
     "CdpError",
     "CdpSession",
     "CdpSessionPool",
+    "ChromePoolConfig",
+    "ChromeTabPool",
+    "GeminiWebDriver",
+    "GeminiWebResult",
+    "RateLimitedError",
+    "TabLease",
+    "ensure_chrome_running",
+    "find_chrome_executable",
     "NET_TAP_VERSION",
     "activate_tab",
     "begin_net_tap_turn",

@@ -729,12 +729,14 @@ function createNetTapRuntime(version = 4) {
       turn.done = true
       if (!turn.doneAt) turn.doneAt = now
       turn.lastChunkAt = now
-    } else if (ev.end && turn.text.length > 0) {
+    } else if (ev.end && (turn.text.length > 0 || turn.sawActivity)) {
       // Un-RID'd end frames from a prior-generation GET must not prematurely finalize a new turn.
       if (!frameRid && !isSameGen) return
-      turn.done = true
       turn.end = true
-      if (!turn.doneAt) turn.doneAt = now
+      if (turn.text.length > 0) {
+        turn.done = true
+        if (!turn.doneAt) turn.doneAt = now
+      }
       turn.lastChunkAt = now
     }
   }
@@ -855,10 +857,14 @@ function createNetTapRuntime(version = 4) {
                   if (!cancelled && boundTurn.streamReqSeq === streamSeq) {
                     parser.push(decoder.decode())
                     parser.flush()
-                    if (!boundTurn.error && !boundTurn.incomplete && !parser.isOverflowed() && boundTurn.text.length > 0) {
-                      boundTurn.done = true
-                      boundTurn.end = true
-                      if (!boundTurn.doneAt) boundTurn.doneAt = Date.now()
+                    if (!boundTurn.error && !boundTurn.incomplete && !parser.isOverflowed()) {
+                      if (boundTurn.text.length > 0) {
+                        boundTurn.done = true
+                        boundTurn.end = true
+                        if (!boundTurn.doneAt) boundTurn.doneAt = Date.now()
+                      } else if (boundTurn.sawActivity) {
+                        boundTurn.end = true
+                      }
                     }
                   }
                 } catch (err) {
@@ -976,10 +982,14 @@ function createNetTapRuntime(version = 4) {
           }
           consume()
           parser.flush()
-          if (!boundTurn.error && !boundTurn.incomplete && !parser.isOverflowed() && boundTurn.text.length > 0) {
-            boundTurn.done = true
-            boundTurn.end = true
-            if (!boundTurn.doneAt) boundTurn.doneAt = Date.now()
+          if (!boundTurn.error && !boundTurn.incomplete && !parser.isOverflowed()) {
+            if (boundTurn.text.length > 0) {
+              boundTurn.done = true
+              boundTurn.end = true
+              if (!boundTurn.doneAt) boundTurn.doneAt = Date.now()
+            } else if (boundTurn.sawActivity) {
+              boundTurn.end = true
+            }
           }
         }
         const onErr = () => {
