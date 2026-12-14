@@ -92,6 +92,19 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         quota_ttl = 150
     quota_ttl = max(30, min(900, quota_ttl))
 
+    def _parse_bool(val: Any, default: bool) -> bool:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)) and val in (0, 1):
+            return bool(val)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"true", "1", "on", "yes"}:
+                return True
+            if low in {"false", "0", "off", "no"}:
+                return False
+        return default
+
     default_retry = DEFAULT_CONFIG["maxAutoRetryRounds"]
     raw_retry = str(_pick("maxAutoRetryRounds", default_retry) or default_retry).strip().lower()
     if raw_retry in {"0", "inf", "infinite", "unlimited"}:
@@ -116,6 +129,10 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "geminiWebIdleReloadMin": _web_int("geminiWebIdleReloadMin", 1, 10080, allow_zero=True),
         "geminiWebReuseChatLimit": _web_choice("geminiWebReuseChatLimit", {"1", "5", "20", "auto"}),
         "geminiWebMaxTabs": _web_int("geminiWebMaxTabs", 1, 4),
+        "geminiWebClosedLoopReview": _parse_bool(
+            _pick("geminiWebClosedLoopReview", DEFAULT_CONFIG["geminiWebClosedLoopReview"]),
+            bool(DEFAULT_CONFIG["geminiWebClosedLoopReview"]),
+        ),
         "geminiWebMinSendIntervalSec": _web_int("geminiWebMinSendIntervalSec", 3, 60),
         "geminiWebCooldownSec": _web_int("geminiWebCooldownSec", 30, 600),
         "geminiWebTimeoutSec": _web_int("geminiWebTimeoutSec", 30, 1800, allow_zero=True),
@@ -137,11 +154,16 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     }
 
 
-def get_multi_engine_config(directory: Path | None = None) -> dict[str, Any]:
+def get_multi_engine_config(
+    directory: Path | None = None,
+    *,
+    include_env: bool = True,
+) -> dict[str, Any]:
     with _CFG_LOCK:
         raw = read_json(_config_path(directory), {})
         cfg = _sanitize_config(raw)
-    cfg["env"] = probe_local_env()
+    if include_env:
+        cfg["env"] = probe_local_env()
     return cfg
 
 

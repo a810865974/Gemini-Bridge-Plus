@@ -1749,6 +1749,17 @@ class MultiEngineManager:
                             )
                         if eff_note:
                             job["notes"].append(eff_note)
+                    if (
+                        not readonly
+                        and final_status == "completed"
+                        and job.get("verifyExitCode") in (None, 0)
+                        and job["changedFiles"]
+                    ):
+                        latest_cfg = get_multi_engine_config(self.state, include_env=False)
+                        if latest_cfg.get("geminiWebEnabled", True) and latest_cfg.get("geminiWebClosedLoopReview", True):
+                            job["notes"].append(
+                                "[闭环审查] 已开启网页端 0 额度闭环审查：请用 gemini_web 盲审本次改动并在修复后同会话复审至无 P0/P1/P2。"
+                            )
                     assistant_text = str(res.get("assistantText") or "")
                     if not final_digest or job["changedFiles"]:
                         try:

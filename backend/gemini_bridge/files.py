@@ -244,12 +244,23 @@ def add_file_tools(
                 " web_open for a browser session, and web_interact for page interactions."
                 " These tools access local loopback addresses."
             )
-        result["skillGuard"] = (
+        skill_guard = (
             "改源码必用 apply_patch/patch_project_files（禁 python - 覆写）；"
             "路由不唯文件数，按风险×特长×写审分离×额度：常规/脚本/机械批改直做，"
             "核心/并发/安全优先自写+异构盲审（架构/看图 AGY，终端/安全 Codex）；"
             "派活给 anchors、不传 timeout_sec。"
         )
+        try:
+            from .gembridge_ext.multi_engine.config import get_multi_engine_config
+            me_cfg = get_multi_engine_config(bridge_dir, include_env=False)
+            if me_cfg.get("geminiWebEnabled", True) and me_cfg.get("geminiWebClosedLoopReview", True):
+                skill_guard += (
+                    "改后闭环审查已开启：改完代码默认走 gemini_web 0额度盲审（附 anchors），"
+                    "有 P0/P1/P2 修复后同会话传 git diff 复审至通过。"
+                )
+        except Exception:
+            pass
+        result["skillGuard"] = skill_guard
         try:
             checkout_root = Path(result["filesystem_root"])
             gemini_md = checkout_root / "GEMINI.md"
