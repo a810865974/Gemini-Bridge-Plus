@@ -139,12 +139,20 @@ class Projects:
             trees = self.checkouts(self.guard(spec["root"]))
         else:
             head, branch, changes, trees = None, None, [], {}
+        instructions = [str(self.path(path, p)) for p in spec["instructions"]]
+        if (path / "GEMINI.md").is_file():
+            try:
+                gemini_md = str(self.path(path, "GEMINI.md"))
+            except (OSError, PermissionError, ValueError):
+                gemini_md = None
+            if gemini_md and not any(os.path.normcase(x) == os.path.normcase(gemini_md) for x in instructions):
+                instructions.append(gemini_md)
         return {"project": name, "registered_projects": list(self.config["projects"]),
                 "checkout": str(path), "default_checkout": spec["root"], "branch": branch, "head": head,
                 "changes": changes[:80], "change_count": len(changes),
                 "worktrees": [{"path": str(p), "branch": b} for p, b in list(trees.items())[:64]],
                 "worktree_count": len(trees),
-                "instructions": [str(self.path(path, p)) for p in spec["instructions"]],
+                "instructions": instructions,
                 "tasks": {k: {"timeout_seconds": v["timeout"]} for k, v in spec["tasks"].items()},
                 "path_rule": "read_lines/apply_patch use this checkout for relative paths. "
                              "Pass the same explicit worktree to each project tool; selection is not shared."}

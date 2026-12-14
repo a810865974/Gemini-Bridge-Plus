@@ -6306,6 +6306,246 @@ class TestGemBridgeExt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(run_summary_flow(Path(tmp)))
 
+    def test_gemini_web_usage_timeout_needs_human_and_nul_preview_cleanup(self) -> None:
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import hub_bridge
+
+        self.assertEqual(hub_bridge._clean_gemini_web_preview("\x000"), "")
+        self.assertEqual(hub_bridge._clean_gemini_web_preview("正文内容\x002"), "正文内容")
+        self.assertEqual(hub_bridge._clean_gemini_web_preview("a\x00b\x001 "), "ab")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            store = Store(state / "control.sqlite3")
+
+            # 1. ok=False + status=timeout + "\x000" partialPreview -> interrupted & falls back to message
+            hub_bridge._record_gemini_web_usage_entry(
+                state=state,
+                project_id="demo",
+                me_mgr=None,
+                tool="poll_gemini_web_task",
+                raw_args={"task_id": "gwb_timeout_1"},
+                res={"content": [{"type": "text", "text": json.dumps({
+                    "ok": False,
+                    "taskId": "gwb_timeout_1",
+                    "status": "timeout",
+                    "partialPreview": "\x000",
+                    "message": "Timed out after 180s",
+                })}]},
+                started_ts=1765634000.0,
+            )
+            row_to, = store.list_engine_usage(job_ids={"gwb_timeout_1"})
+            self.assertEqual(row_to["status"], "interrupted")
+            self.assertEqual(row_to["summaryPreview"], "Timed out after 180s")
+
+            # 2. partialPreview with trailing "\x002" keeps clean text only
+            hub_bridge._record_gemini_web_usage_entry(
+                state=state,
+                project_id="demo",
+                me_mgr=None,
+                tool="poll_gemini_web_task",
+                raw_args={"task_id": "gwb_timeout_2"},
+                res={"content": [{"type": "text", "text": json.dumps({
+                    "ok": False,
+                    "taskId": "gwb_timeout_2",
+                    "status": "timeout",
+                    "partialPreview": "已完成前两步分析\x002",
+                    "message": "Timed out",
+                })}]},
+                started_ts=1765634010.0,
+            )
+            row_to2, = store.list_engine_usage(job_ids={"gwb_timeout_2"})
+            self.assertEqual(row_to2["status"], "interrupted")
+            self.assertEqual(row_to2["summaryPreview"], "已完成前两步分析")
+
+            # 3. needs_human & needs_login map to interrupted
+            for jid, raw_st, msg in (
+                ("gwb_human_1", "needs_human", "等待网页端确认弹窗"),
+                ("gwb_login_1", "needs_login", "请先登录 Gemini"),
+            ):
+                hub_bridge._record_gemini_web_usage_entry(
+                    state=state,
+                    project_id="demo",
+                    me_mgr=None,
+                    tool="poll_gemini_web_task",
+                    raw_args={"task_id": jid},
+                    res={"isError": True, "content": [{"type": "text", "text": json.dumps({
+                        "ok": False,
+                        "taskId": jid,
+                        "status": raw_st,
+                        "message": msg,
+                    })}]},
+                    started_ts=1765634020.0,
+                )
+                row_h, = store.list_engine_usage(job_ids={jid})
+                self.assertEqual(row_h["status"], "interrupted")
+                self.assertEqual(row_h["summaryPreview"], msg)
+
+            # 4. Polluted historical summaryPreview ("\x000") is cleaned on subsequent poll
+            store.record_engine_usage({
+                "jobId": "gwb_legacy_nul",
+                "startedTs": 1765634030.0,
+                "finishedTs": 1765634035.0,
+                "projectId": "demo",
+                "engine": "gemini_web",
+                "model": "4 Neon",
+                "status": "running",
+                "summaryPreview": "\x000",
+            })
+            hub_bridge._record_gemini_web_usage_entry(
+                state=state,
+                project_id="demo",
+                me_mgr=None,
+                tool="poll_gemini_web_task",
+                raw_args={"task_id": "gwb_legacy_nul"},
+                res={"content": [{"type": "text", "text": json.dumps({
+                    "ok": False,
+                    "taskId": "gwb_legacy_nul",
+                    "status": "timeout",
+                    "partialPreview": "\x000",
+                    "message": "超时已中止",
+                })}]},
+                started_ts=1765634040.0,
+            )
+            row_leg, = store.list_engine_usage(job_ids={"gwb_legacy_nul"})
+            self.assertEqual(row_leg["status"], "interrupted")
+            self.assertEqual(row_leg["summaryPreview"], "超时已中止")
+
+            # 5. Genuine error still maps to failed
+            hub_bridge._record_gemini_web_usage_entry(
+                state=state,
+                project_id="demo",
+                me_mgr=None,
+                tool="poll_gemini_web_task",
+                raw_args={"task_id": "gwb_fail_1"},
+                res={"isError": True, "content": [{"type": "text", "text": json.dumps({
+                    "ok": False,
+                    "taskId": "gwb_fail_1",
+                    "status": "failed",
+                    "error": "browser crashed",
+                })}]},
+                started_ts=1765634050.0,
+            )
+            row_fail, = store.list_engine_usage(job_ids={"gwb_fail_1"})
+            self.assertEqual(row_fail["status"], "failed")
+            self.assertEqual(row_fail["summaryPreview"], "browser crashed")
+
+    def test_allow_all_composite_command_permissions(self) -> None:
+        from gemini_bridge.control_store import KEYS, Problem, Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "control.sqlite3")
+            instance = "inst-1"
+            cid = "conn-1"
+            project = "demo"
+            store.sync_links(instance, {cid: "Gemini"})
+
+            def _seed_and_enqueue(policy_data: dict | None, action: str, permissions: tuple[str, ...]) -> str:
+                with store.tx() as db:
+                    db.execute("DELETE FROM policies WHERE cid=? AND project=?", (cid, project))
+                    db.execute("DELETE FROM approvals")
+                    rev = 0
+                    if policy_data is not None:
+                        rev = 1
+                        db.execute(
+                            "INSERT INTO policies VALUES (?,?,?,?)",
+                            (cid, project, rev, json.dumps(policy_data)),
+                        )
+                    return store.enqueue(
+                        db, instance, cid, project, action, [], "impact", None, {},
+                        {"permissions": list(permissions)}, rev,
+                    )
+
+            # 1. Composite ("write", "command") with both in "ask"
+            base_policy = {**dict.fromkeys(KEYS, "deny"), "write": "ask", "command": "ask",
+                           "connectionId": cid, "tasks": {}, "plugins": {}, "commandAllowPrefixes": []}
+            aid = _seed_and_enqueue(base_policy, "project_pipeline", ("write", "command"))
+            res = store.decide(aid, "allow_all", instance=instance)
+            self.assertEqual(res["status"], "running")
+            with store.read_snapshot() as db:
+                _, saved = store.policy(db, cid, project)
+            self.assertEqual(saved["write"], "allow")
+            self.assertEqual(saved["command"], "allow")
+
+            # 2. Missing "command" key in existing policy (defaults to "ask")
+            no_cmd_policy = {**dict.fromkeys(KEYS, "deny"), "write": "ask",
+                             "connectionId": cid, "tasks": {}, "plugins": {}}
+            aid2 = _seed_and_enqueue(no_cmd_policy, "agent_delegate", ("write", "command"))
+            store.decide(aid2, "allow_all", instance=instance)
+            with store.read_snapshot() as db:
+                _, saved2 = store.policy(db, cid, project)
+            self.assertEqual(saved2["write"], "allow")
+            self.assertEqual(saved2["command"], "allow")
+            self.assertEqual(saved2["commandAllowPrefixes"], [])
+
+            # 3. Empty policy (revision=0) with ("command",) e.g. agent_job_cancel
+            aid3 = _seed_and_enqueue(None, "agent_job_cancel", ("command",))
+            store.decide(aid3, "allow_all", instance=instance)
+            with store.read_snapshot() as db:
+                _, saved3 = store.policy(db, cid, project)
+            self.assertEqual(saved3["command"], "allow")
+            self.assertEqual(saved3["connectionId"], cid)
+            self.assertTrue(KEYS <= set(saved3))
+
+            # 4. Partial already allowed: write="allow", command="ask"
+            partial_policy = {**base_policy, "write": "allow", "command": "ask"}
+            aid4 = _seed_and_enqueue(partial_policy, "project_pipeline", ("write", "command"))
+            store.decide(aid4, "allow_all", instance=instance)
+            with store.read_snapshot() as db:
+                _, saved4 = store.policy(db, cid, project)
+            self.assertEqual(saved4["command"], "allow")
+
+            # 5. Deny protection: command="deny" must raise revision_conflict
+            deny_policy = {**base_policy, "write": "allow", "command": "deny"}
+            aid5 = _seed_and_enqueue(deny_policy, "project_pipeline", ("write", "command"))
+            with self.assertRaises(Problem) as ctx_deny:
+                store.decide(aid5, "allow_all", instance=instance)
+            self.assertEqual(ctx_deny.exception.code, "revision_conflict")
+
+            # 6. allow_similar on non-run_command still rejected
+            aid6 = _seed_and_enqueue(base_policy, "project_pipeline", ("write", "command"))
+            with self.assertRaises(Problem) as ctx_sim:
+                store.decide(aid6, "allow_similar", instance=instance)
+            self.assertEqual(ctx_sim.exception.code, "invalid_decision")
+
+    def test_project_registry_describe_auto_discovers_gemini_md(self) -> None:
+        from gemini_bridge.project_registry import Projects
+
+        with tempfile.TemporaryDirectory(dir=str(Path(__file__).resolve().parent)) as tmp:
+            base = Path(tmp).resolve()
+            proj_dir = base / "workspace"
+            proj_dir.mkdir()
+            state_dir = base / "state"
+            state_dir.mkdir()
+            cfg = state_dir / "projects.json"
+
+            def _make_projects(instructions: list[str]) -> Projects:
+                cfg.write_text(
+                    json.dumps({
+                        "default": "ws",
+                        "projects": {
+                            "ws": {
+                                "root": str(proj_dir),
+                                "instructions": instructions,
+                                "tasks": {},
+                            }
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                return Projects(cfg, base, state_dir)
+
+            # Without GEMINI.md -> empty instructions
+            self.assertEqual(_make_projects([]).describe()["instructions"], [])
+
+            # With GEMINI.md -> auto-discovered
+            gemini_md = proj_dir / "GEMINI.md"
+            gemini_md.write_text("# Rules\n", encoding="utf-8")
+            self.assertEqual(_make_projects([]).describe()["instructions"], [str(gemini_md.resolve())])
+
+            # Already configured -> no duplicate
+            self.assertEqual(_make_projects(["GEMINI.md"]).describe()["instructions"], [str(gemini_md.resolve())])
+
 
 if __name__ == "__main__":
     unittest.main()

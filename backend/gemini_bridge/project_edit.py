@@ -685,9 +685,10 @@ def add_edit_tools(mcp, projects):
         dry_run: bool = False, project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
         """Patch 1–8 local UTF-8 files (8 MiB/file, 1–12 edits/file, 36 edits total).
+        Prefer 1–3 related files per call; split cross-module edits into smaller batches to avoid long generation and full-batch retries.
         Use expected_sha256 and exact old_text. dry_run previews only.
         Report all invalid files without writing; attempt rollback on publish failure.
-        批量补丁：1–8 个本机 UTF-8 文件，每个最多 8 MiB、1–12 处修改，合计最多 36 处。
+        批量补丁：支持 1–8 个本机 UTF-8 文件（建议单次 1–3 个关联文件，跨模块分批提交，避免单步耗时过长或单处校验失败整批重来）；每个最多 8 MiB、1–12 处修改，合计最多 36 处。
         校验失败汇总报错、不写盘；替换中途失败尽力回滚。"""
         return await asyncio.to_thread(_patch_batch, projects, files, dry_run, project, worktree)
 

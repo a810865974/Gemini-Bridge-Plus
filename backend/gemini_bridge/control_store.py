@@ -987,12 +987,17 @@ class Store(NoteRouting):
         elif decision == "allow_similar":
             raise Problem("invalid_decision", self._text("approval.simple_commands_only"))
         else:
+            if "command" in snapshot["permissions"]:
+                policy = {
+                    **dict.fromkeys(KEYS, "deny"), "connectionId": cid, "tasks": {},
+                    "plugins": {}, "command": "ask", "commandAllowPrefixes": [], **policy,
+                }
             for permission in dict.fromkeys(snapshot["permissions"]):
                 if permission.startswith("task:"):
                     modes, key = policy["tasks"], permission[5:]
                 elif permission.startswith("plugin:"):
                     modes, key = policy["plugins"], permission[7:]
-                elif permission in KEYS:
+                elif permission in KEYS or permission == "command":
                     modes, key = policy, permission
                 else:
                     raise Problem("invalid_policy", self._text("approval.unknown_permission"))

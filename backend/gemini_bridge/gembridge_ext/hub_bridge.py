@@ -277,6 +277,12 @@ def _project_agent_job_list_item_for_model(item: dict[str, Any]) -> dict[str, An
     return {k: item[k] for k in _MODEL_JOB_LIST_KEYS if k in item}
 
 
+def _clean_gemini_web_preview(value: Any) -> str:
+    text = str(value or "")
+    text = re.sub(r"\x00\d+\s*$", "", text)
+    return text.replace("\x00", "").strip()
+
+
 def _record_gemini_web_usage_entry(
     *,
     state: Path,
@@ -356,10 +362,18 @@ def _record_gemini_web_usage_entry(
                 existing = rows[0]
         except Exception:
             pass
-        if is_err or raw_status in ("failed", "error"):
-            status = "failed"
-        elif raw_status in ("cancelled", "canceled", "interrupted", "timed_out", "timeout"):
+        if raw_status in (
+            "cancelled",
+            "canceled",
+            "interrupted",
+            "timed_out",
+            "timeout",
+            "needs_human",
+            "needs_login",
+        ):
             status = "interrupted"
+        elif is_err or raw_status in ("failed", "error"):
+            status = "failed"
         elif raw_status in ("done", "ok", "completed", "succeeded") or (tool == "ask_gemini_web" and reply_text):
             status = "completed"
         elif tool in ("download_gemini_web_files", "save_gemini_web_images") and existing.get("status") in ("completed", "failed", "interrupted"):
@@ -367,11 +381,16 @@ def _record_gemini_web_usage_entry(
         else:
             status = "running"
         prompt_preview = str(raw_args.get("prompt") or existing.get("promptPreview") or "")[:16000]
-        summary_preview = reply_text or str(parsed.get("partialPreview") or "")
+        summary_preview = (
+            _clean_gemini_web_preview(reply_text)
+            or _clean_gemini_web_preview(parsed.get("partialPreview"))
+        )
         if not summary_preview and parsed.get("files"):
             summary_preview = "\n".join(str(f.get("path") or f.get("name") or "") for f in parsed["files"] if isinstance(f, dict))
         if not summary_preview:
-            summary_preview = str(existing.get("summaryPreview") or "")
+            summary_preview = _clean_gemini_web_preview(existing.get("summaryPreview"))
+        if not summary_preview:
+            summary_preview = _clean_gemini_web_preview(parsed.get("message") or parsed.get("error"))
         started_val = float(existing.get("startedTs") or started_ts)
         resolved_model = clean_model or str(existing.get("model") or "4 Neon")
         resolved_effort = effort or str(existing.get("effort") or "")
