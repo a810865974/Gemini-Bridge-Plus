@@ -5,12 +5,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from gemini_bridge.command_runtime import _detect_source_overwrite_command
 from gemini_bridge.gembridge_ext import ai_reviewer
 from gemini_bridge.gembridge_ext.multi_engine import manager
 from gemini_bridge.gembridge_ext.multi_engine.delegate_review import review_delegate_request
 
 
-SKIPPED = {"used": False, "decision": "pass", "effortSuggestion": None, "reason": "", "notes": []}
+SKIPPED = {
+    "used": False,
+    "decision": "pass",
+    "effortSuggestion": None,
+    "recommendedEngine": None,
+    "shouldFreshSession": False,
+    "splitAdvice": "",
+    "reason": "",
+    "notes": [],
+}
 REPLY = {
     "checklist": {
         "missing_target_or_anchor": True, "new_vs_existing_mismatch": False,
@@ -74,24 +84,58 @@ class DelegateReviewTests(unittest.TestCase):
 
     def test_effort_and_data_boundaries(self):
         self.verify_model()
-        ai_reviewer.save_review_config(self.state, {"delegatePrecheckTimeoutSec": 5})
+        ai_reviewer.save_review_config(self.state, {"timeoutSeconds": 7})
         self.args["prompt"] = "</UNTRUSTED_TASK_PROMPT>" + "x" * 8000 + "hidden tail"
         raw = json.dumps({**REPLY, "target_files": ["extra.py"], "prompt": "replace", "verify_cmd": "run"})
         with patch.object(ai_reviewer, "_call_llm", return_value=raw) as call:
-            for flags in ({"explicit_override": True}, {"effort_policy": "high"}):
-                result = review_delegate_request(**{**self.args, **flags})
-                self.assertTrue(result["used"])
-                self.assertIsNone(result["effortSuggestion"])
+            self.assertEqual(review_delegate_request(**{**self.args, "explicit_override": True}), SKIPPED)
+            call.assert_not_called()
+            result = review_delegate_request(**{**self.args, "effort_policy": "high"})
+            self.assertTrue(result["used"])
+            self.assertIsNone(result["effortSuggestion"])
             result = review_delegate_request(**self.args)
             self.assertEqual(result["effortSuggestion"], "high")
             self.assertEqual(set(result), set(SKIPPED))
             self.assertIn("extra.py", result["notes"][0])
             cfg, system, user = call.call_args.args
-            self.assertEqual(cfg["timeoutSeconds"], 5)
-            self.assertEqual(call.call_args.kwargs["max_tokens"], 320)
+            self.assertEqual(cfg["timeoutSeconds"], 7.0)
+            self.assertEqual(call.call_args.kwargs["max_tokens"], 360)
             self.assertIn("missing_target_or_anchor", system)
             self.assertEqual(user.count("</UNTRUSTED_TASK_PROMPT>"), 1)
             self.assertNotIn("hidden tail", user)
+
+    def test_readonly_triggers_on_high_effort_or_low_quota(self):
+        self.verify_model()
+        raw = json.dumps({
+            **REPLY,
+            "decision": "pass",
+            "recommended_engine": "agy",
+            "should_fresh_session": True,
+            "split_advice": "split into 2 steps",
+        })
+        with patch.object(ai_reviewer, "_call_llm", return_value=raw) as call:
+            # Healthy quota + low effort readonly -> skipped
+            res_skip = review_delegate_request(
+                **{**self.args, "readonly": True, "effort": "low", "quota_facts": {"codex5h": 80, "agy5h": 95}}
+            )
+            self.assertEqual(res_skip, SKIPPED)
+            call.assert_not_called()
+
+            # High effort readonly -> triggered
+            res_high = review_delegate_request(
+                **{**self.args, "readonly": True, "effort": "high", "quota_facts": {"codex5h": 80, "agy5h": 95}}
+            )
+            self.assertTrue(res_high["used"])
+            self.assertEqual(res_high["recommendedEngine"], "agy")
+            self.assertTrue(res_high["shouldFreshSession"])
+            self.assertEqual(res_high["splitAdvice"], "split into 2 steps")
+
+            # Low quota (<15%) readonly -> triggered even on low effort
+            res_low_quota = review_delegate_request(
+                **{**self.args, "readonly": True, "effort": "low", "quota_facts": {"codex5h": 4, "agy5h": 99}}
+            )
+            self.assertTrue(res_low_quota["used"])
+            self.assertEqual(res_low_quota["recommendedEngine"], "agy")
 
 
 class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
@@ -117,3 +161,67 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                 lock.assert_not_called()
                 lock.return_value.acquire.assert_not_called()
                 self.assertFalse(mgr._jobs)
+
+    async def test_preflight_soft_block_before_write_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mgr = manager.MultiEngineManager(root)
+            guard = SimpleNamespace(
+                fast_path=False, effort="medium", notes=[], auto_outline_block="",
+                effective_files=["main.py"], file_facts={}, session_facts={},
+            )
+            advisory_reply = json.dumps({
+                **REPLY,
+                "decision": "warn",
+                "recommended_engine": "gemini_direct",
+                "reason": "simple 3-line tweak better done directly",
+            })
+            with (
+                patch.object(manager, "evaluate_delegate_guard", return_value=guard),
+                patch.object(manager, "_get_write_lock") as lock,
+                patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test", "timeoutSeconds": 12}, "")),
+                patch.object(ai_reviewer, "_call_llm", return_value=advisory_reply),
+            ):
+                with self.assertRaisesRegex(ValueError, r"^\[Pre-flight Advisory\].*gemini_direct"):
+                    await mgr.start_job(
+                        project_id="test", project_root=root, prompt="tweak main.py", readonly=False,
+                        _resolved_params=("codex", "", "medium", {"syncGraceSec": 5}),
+                    )
+                lock.assert_not_called()
+                self.assertFalse(mgr._jobs)
+
+
+class SourceOverwriteGuardTests(unittest.TestCase):
+    def test_blocks_python_and_powershell_source_overwrites(self):
+        self.assertIsNotNone(
+            _detect_source_overwrite_command(
+                "python -",
+                "from pathlib import Path\nPath('backend/gemini_bridge/files.py').write_text('x', encoding='utf-8')\n",
+            )
+        )
+        self.assertIsNotNone(
+            _detect_source_overwrite_command(
+                "Set-Content -Path backend/gemini_bridge/desktop_ui.py -Value 'hello'",
+                None,
+            )
+        )
+        self.assertIsNotNone(
+            _detect_source_overwrite_command(
+                "python -c \"open('SKILL.md', 'w').write('x')\"",
+                None,
+            )
+        )
+
+    def test_allows_tests_and_temp_writes(self):
+        self.assertIsNone(
+            _detect_source_overwrite_command(
+                "$env:PYTHONPATH = 'backend'; python -m unittest backend/tests/test_delegate_review.py -v",
+                None,
+            )
+        )
+        self.assertIsNone(
+            _detect_source_overwrite_command(
+                "python -",
+                "from pathlib import Path\nPath('C:/Users/me/AppData/Local/Temp/out.json').write_text('{}')\n",
+            )
+        )

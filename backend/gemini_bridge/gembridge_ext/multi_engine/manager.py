@@ -956,12 +956,15 @@ class MultiEngineManager:
                     prompt_notes.append(f"模型已从 {prev_sess['model']} 切换为 {mdl}，已自动新开会话。")
         usage = TurnUsage(eng, prev_sess if effective_conv_id else None)
 
-        quota_before_5h = self._get_latest_5h_quotas().get(eng)
+        quotas_5h = self._get_latest_5h_quotas()
+        quota_before_5h = quotas_5h.get(eng)
+        quota_facts = {"codex5h": quotas_5h.get("codex"), "agy5h": quotas_5h.get("agy")}
         auto_outline_block = ""
         tracked_files: list[str] = []
-        guard_enabled = not readonly and bool(cfg.get("delegateGuardrails", True))
-        if guard_enabled:
-            effort_policy = str(cfg.get(f"{eng}EffortPolicy") or "auto").strip().lower()
+        guard_enabled = bool(cfg.get("delegateGuardrails", True))
+        effort_policy = str(cfg.get(f"{eng}EffortPolicy") or "auto").strip().lower()
+        guard_decision = None
+        if not readonly and guard_enabled:
             guard_decision = evaluate_delegate_guard(
                 engine=eng,
                 prompt=str(prompt or ""),
@@ -977,37 +980,6 @@ class MultiEngineManager:
             prompt_notes.extend(guard_decision.notes)
             auto_outline_block = guard_decision.auto_outline_block
             tracked_files = guard_decision.effective_files
-            if not guard_decision.fast_path:
-                try:
-                    review_cfg = ai_reviewer.load_review_config(self.state)
-                    review = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            review_delegate_request,
-                            state_dir=self.state, engine=eng, prompt=str(prompt or ""),
-                            effort=eff, effort_policy=effort_policy, explicit_override=explicit_override,
-                            file_facts=getattr(guard_decision, "file_facts", {
-                                "effective_files": tracked_files, "anchor_count": len(anchors or []),
-                            }),
-                            session_facts=getattr(guard_decision, "session_facts", {
-                                "requested": bool(conversation_id), "reusing": bool(effective_conv_id),
-                            }),
-                            fast_path=guard_decision.fast_path, readonly=readonly, guard_enabled=guard_enabled,
-                        ),
-                        timeout=review_cfg["delegatePrecheckTimeoutSec"] + 1.0,
-                    )
-                except (asyncio.TimeoutError, OSError, ValueError):
-                    review = None
-                if review:
-                    reason = review["reason"]
-                    if review["decision"] == "block":
-                        raise ValueError(f"[Delegate Precheck] {reason}")
-                    if review["decision"] == "warn":
-                        prompt_notes.append(f"[Delegate Precheck] {reason}")
-                    prompt_notes.extend(review["notes"])
-                    suggestion = review["effortSuggestion"]
-                    if effort_policy == "auto" and not explicit_override and suggestion in ("low", "medium", "high"):
-                        eff = (_resolve_supported_effort(suggestion, mdl, cached_codex_models)
-                               if eng == "codex" else suggestion)
         else:
             tracked_files = resolve_effective_files(
                 prompt=str(prompt or ""),
@@ -1015,6 +987,85 @@ class MultiEngineManager:
                 target_files=target_files,
                 anchors=anchors,
             )
+
+        consult_needs_precheck = bool(
+            readonly
+            and guard_enabled
+            and not explicit_override
+            and (eff == "high" or (isinstance(quota_before_5h, (int, float)) and quota_before_5h < 15))
+        )
+        delegate_needs_precheck = bool(
+            not readonly
+            and guard_enabled
+            and not explicit_override
+            and guard_decision is not None
+            and not guard_decision.fast_path
+        )
+        if delegate_needs_precheck or consult_needs_precheck:
+            try:
+                review_cfg = ai_reviewer.load_review_config(self.state)
+                shared_timeout = float(review_cfg.get("timeoutSeconds") or 12.0)
+                review = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        review_delegate_request,
+                        state_dir=self.state, engine=eng, prompt=str(prompt or ""),
+                        effort=eff, effort_policy=effort_policy, explicit_override=explicit_override,
+                        file_facts=getattr(guard_decision, "file_facts", {
+                            "effective_files": tracked_files, "anchor_count": len(anchors or []),
+                        }),
+                        session_facts=getattr(guard_decision, "session_facts", {
+                            "requested": bool(conversation_id), "reusing": bool(effective_conv_id),
+                        }),
+                        fast_path=bool(guard_decision.fast_path) if guard_decision is not None else False,
+                        readonly=readonly, guard_enabled=guard_enabled,
+                        quota_facts=quota_facts,
+                    ),
+                    timeout=shared_timeout + 1.0,
+                )
+            except (asyncio.TimeoutError, OSError, ValueError):
+                review = None
+            if review and review.get("used"):
+                reason = review["reason"]
+                rec_eng = review.get("recommendedEngine")
+                should_fresh = bool(review.get("shouldFreshSession"))
+                split_advice = str(review.get("splitAdvice") or "").strip()
+                suggestion = review["effortSuggestion"]
+
+                if review["decision"] == "block":
+                    raise ValueError(f"[Delegate Precheck] {reason}")
+
+                # Pre-flight Soft-Block on clear routing/session conflicts (0 sub-model quota burned).
+                routing_conflict = (
+                    (rec_eng == "gemini_direct")
+                    or (
+                        rec_eng in ("agy", "codex")
+                        and rec_eng != eng
+                        and isinstance(quota_before_5h, (int, float))
+                        and quota_before_5h < 15
+                    )
+                    or (should_fresh and bool(effective_conv_id))
+                )
+                if routing_conflict and not explicit_override:
+                    parts = [f"[Pre-flight Advisory] {reason or '检测到更优调度方案，已暂缓启动子模型（未消耗额度）。'}"]
+                    if rec_eng:
+                        parts.append(f"建议引擎={rec_eng}")
+                    if suggestion:
+                        parts.append(f"建议档位={suggestion}")
+                    if should_fresh and effective_conv_id:
+                        parts.append("建议新开会话（勿复用旧 conversation_id）")
+                    if split_advice:
+                        parts.append(f"拆批建议={split_advice}")
+                    parts.append("如确需按原参数执行，请传 explicit_override=true 跳过复审。")
+                    raise ValueError(" | ".join(parts))
+
+                if review["decision"] == "warn" and reason:
+                    prompt_notes.append(f"[Delegate Precheck] {reason}")
+                if split_advice:
+                    prompt_notes.append(f"[Delegate Precheck] 拆批建议：{split_advice}")
+                prompt_notes.extend(review["notes"])
+                if effort_policy == "auto" and not explicit_override and suggestion in ("low", "medium", "high"):
+                    eff = (_resolve_supported_effort(suggestion, mdl, cached_codex_models)
+                           if eng == "codex" else suggestion)
 
         norm_verify_cmds: list[str] = []
         if verify_cmds:

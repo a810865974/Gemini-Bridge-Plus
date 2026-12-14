@@ -244,6 +244,18 @@ def add_file_tools(
                 " web_open for a browser session, and web_interact for page interactions."
                 " These tools access local loopback addresses."
             )
+        result["skillGuard"] = (
+            "改源码必用 apply_patch/patch_project_files（禁 python - 覆写）；"
+            "小改/单文件脚本直做，长文并行用内置子智能体，看图用 AGY，重型多文件才用 Codex；"
+            "派活给 anchors、不传 timeout_sec。"
+        )
+        try:
+            checkout_root = Path(result["filesystem_root"])
+            gemini_md = checkout_root / "GEMINI.md"
+            if gemini_md.is_file() and gemini_md.stat().st_size <= 2048:
+                result["project_instructions"] = gemini_md.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
         return result
 
     @mcp.tool(annotations=read_only)

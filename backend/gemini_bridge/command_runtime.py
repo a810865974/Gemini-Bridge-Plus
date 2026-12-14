@@ -33,6 +33,38 @@ WINDOWS_DRAIN_TIMEOUT = 1.5
 
 _NESTED_SHELL_RE = re.compile(r"^\s*(?:powershell|pwsh|cmd)(?:\.exe)?\b", re.IGNORECASE)
 _INLINE_SCRIPT_RE = re.compile(r"\b(?:python|python3|py|node)\b[^\n]*\s-(?:c|e)\b", re.IGNORECASE)
+_SOURCE_EXT_RE = re.compile(
+    r"""['"`]?[^\s'"`]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|html|css|scss|vue|svelte|md|toml|yaml|yml|rs|go|java|cs|cpp|c|h)\b""",
+    re.IGNORECASE,
+)
+_PY_WRITE_RE = re.compile(
+    r"""(?:\.write_text\s*\(|\.write_bytes\s*\(|\bopen\s*\([^)\n]*,\s*['"][wa][b+]*['"]\s*\))""",
+    re.IGNORECASE,
+)
+_PS_WRITE_RE = re.compile(
+    r"""\b(?:Set-Content|Out-File|Add-Content)\b""",
+    re.IGNORECASE,
+)
+_EXEMPT_PATH_RE = re.compile(
+    r"""(?:tempfile|TemporaryDirectory|[/\\](?:tmp|temp|_work_[^/\\]*|\.runs|artifacts)[/\\]|AppData[/\\])""",
+    re.IGNORECASE,
+)
+
+
+def _detect_source_overwrite_command(command: str, stdin: str | None) -> str | None:
+    """Block obvious shell/python source-file overwrites so edits go through apply_patch/write_file."""
+    cmd = str(command or "").strip()
+    body = str(stdin or "")
+    combined = f"{cmd}\n{body}" if body else cmd
+    if not combined:
+        return None
+    if _EXEMPT_PATH_RE.search(combined):
+        return None
+    if _PY_WRITE_RE.search(combined) or _PS_WRITE_RE.search(combined):
+        m_ext = _SOURCE_EXT_RE.search(combined)
+        if m_ext:
+            return m_ext.group(0).strip("'\"`")
+    return None
 
 
 def _windows_shell_hint() -> tuple[str, str]:
@@ -444,6 +476,13 @@ def register_commands(ctx):
                           project: str | None = None,
                           worktree: str | None = None) -> CommandResult:
         """Run an owner-approved local shell command in a local project directory."""
+        overwrite_target = _detect_source_overwrite_command(command, stdin)
+        if overwrite_target:
+            raise ValueError(
+                f"检测到通过终端直接覆写项目源码（{overwrite_target}）。"
+                "请改用专用文件工具 apply_patch / patch_project_files / write_file，"
+                "以保留 Sidecar 变更文件统计、Diff 预览与时光机 Checkpoint。"
+            )
         cid, scope, _ = ctx.current_call()
         checkout = None
         if getattr(ctx, "projects", None) is not None:
