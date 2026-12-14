@@ -85,8 +85,6 @@ def _merge_replay_usage(
         + (_n(c, "reasoningTokens") or _n(c, "reasoningOutputTokens"))
     )
     total = _n(p, "totalTokens") + _n(c, "totalTokens")
-    if total == 0 and (inp or out or reasoning):
-        total = inp + out + reasoning
 
     def _is_disjoint(d: dict[str, Any]) -> bool:
         di = _n(d, "inputTokens")
@@ -101,6 +99,8 @@ def _merge_replay_usage(
         return False
 
     disjoint = _is_disjoint(p) or _is_disjoint(c) or (cached > inp)
+    if total == 0 and (inp or cached or out or reasoning):
+        total = ((inp + cached) if disjoint else inp) + out + reasoning
     denom = (inp + cached) if disjoint else inp
     cache_hit_pct = min(100.0, round((cached / denom) * 100.0, 1)) if denom > 0 else None
     merged: dict[str, Any] = {
@@ -1091,12 +1091,13 @@ class MultiEngineManager:
             "effective_files": tracked_files, "anchor_count": len(anchors or []),
         })
         high_risk = is_high_risk_task(str(prompt or ""), file_facts_for_check)
+        eff_rank_pre = _EFFORT_RANK.get(str(eff or "medium").strip().lower(), 2)
         consult_needs_precheck = bool(
             readonly
             and eng != "gemini_web"
             and guard_enabled
             and not explicit_override
-            and (eff == "high" or low_quota or reusing_session or (eff == "medium" and high_risk))
+            and (eff_rank_pre >= 3 or low_quota or reusing_session or (eff == "medium" and high_risk))
         )
         delegate_needs_precheck = bool(
             not readonly
@@ -1105,7 +1106,7 @@ class MultiEngineManager:
             and guard_decision is not None
             and (
                 not guard_decision.fast_path
-                or eff == "high"
+                or eff_rank_pre >= 3
                 or low_quota
                 or reusing_session
                 or high_risk
@@ -1130,9 +1131,10 @@ class MultiEngineManager:
                     if isinstance(prev_sess.get("lastCumulativeUsage"), dict)
                     else {}
                 )
+                cum_total_in = extract_total_input_tokens(cum_usage) if cum_usage else 0
                 total_inp = (
-                    cum_usage.get("inputTokens")
-                    if isinstance(cum_usage.get("inputTokens"), int) and cum_usage.get("inputTokens") >= 0
+                    cum_total_in
+                    if cum_total_in > 0
                     else prev_sess.get("turnConsumedInputTokens")
                 )
                 if isinstance(total_inp, int) and total_inp >= 0:
@@ -1221,13 +1223,15 @@ class MultiEngineManager:
                     prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] {reason}")
                 else:
                     prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] 审计通过")
-                # Iron Law: strictly downward-only clamping (never silently upgrade, never clamp on low confidence).
-                if effort_policy == "auto" and not explicit_override and is_downgrade and confidence in ("high", "medium"):
+                # Iron Law: strictly downward-only clamping (high confidence pauses above; medium clamps silently; low never clamps).
+                if effort_policy == "auto" and not explicit_override and is_downgrade and confidence == "medium":
                     eff = (
                         _resolve_supported_effort(suggestion, mdl, cached_codex_models)
                         if eng == "codex"
                         else suggestion
                     )
+                    if eng == "agy" and mdl and _AGY_EFFORT_SUFFIX_RE.search(mdl):
+                        mdl = _AGY_EFFORT_SUFFIX_RE.sub(f"-{eff}", mdl)
 
         norm_verify_cmds: list[str] = []
         if verify_cmds:

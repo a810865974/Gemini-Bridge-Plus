@@ -11,7 +11,7 @@ from .. import ai_reviewer
 from .delegate_guard import _normalize_repo_rel_path
 
 
-_EFFORT_RANK = {"low": 1, "medium": 2, "high": 3}
+_EFFORT_RANK = {"low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5, "ultra": 6}
 
 _HIGH_RISK_RE = re.compile(
     r"(?:lock|mutex|race|concurren|async|state[_\s-]?machine|auth|token|secret|security|perm|sandbox|guard|"
@@ -63,17 +63,17 @@ def _data(value: Any) -> str:
 def _sample_prompt_for_review(prompt: str, limit: int = 6000) -> tuple[str, bool]:
     if len(prompt) <= limit:
         return prompt, False
+    marker = "\n...[系统已省略中间内容，非用户截断]...\n"
+    if limit <= len(marker) + 2:
+        return prompt[:limit], True
     if limit >= 6000:
         head, tail = 3600, 2000
     else:
         head = max(1, int(limit * 0.6))
-        tail = max(1, int(limit * 0.33))
-    return (
-        prompt[:head]
-        + "\n...[系统已省略中间内容，非用户截断]...\n"
-        + prompt[-tail:],
-        True,
-    )
+        tail = max(1, limit - head - len(marker))
+        if head + tail + len(marker) > limit:
+            head = max(1, limit - len(marker) - tail)
+    return (prompt[:head] + marker + prompt[-tail:], True)
 
 
 def _norm_path_key(raw: Any) -> str:
@@ -148,12 +148,13 @@ def review_delegate_request(
     low_quota = isinstance(eng_q, (int, float)) and eng_q < 15
     reusing_session = bool((session_facts or {}).get("reusing"))
     high_risk = is_high_risk_task(prompt, file_facts)
+    effort_rank = _EFFORT_RANK.get(str(effort or "medium").strip().lower(), 2)
     if not readonly and fast_path:
-        if effort != "high" and not low_quota and not reusing_session and not high_risk:
+        if effort_rank < 3 and not low_quota and not reusing_session and not high_risk:
             return skipped
     if readonly:
         if (
-            effort != "high"
+            effort_rank < 3
             and not low_quota
             and not reusing_session
             and not (effort == "medium" and high_risk)
