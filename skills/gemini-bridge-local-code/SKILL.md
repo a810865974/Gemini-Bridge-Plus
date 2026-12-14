@@ -21,9 +21,9 @@ description: >-
 ## 推荐调用顺序
 
 1. **先确认范围**：每次新对话首次访问或切换项目时，先调用 `file_access_scope` 获取默认本机项目目录、Git 分支、未提交改动、项目说明文件和可用预设任务。
-2. **只读探查优先**：使用 `search_files`、`list_directory`、`read_lines`、`read_project_files`、`read_file` 或 `git_read` 读取真实内容后再给方案或动手改代码。
-3. **精准修改代码**：修改已有文本/代码文件时优先使用 `apply_patch`（传入读取得到的 `expected_sha256`），新建或整文件写入再使用 `write_file`。
-4. **可控命令执行**：常规读写和 Git 查询优先使用专用文件与 Git 工具；确需运行测试、构建或脚本时调用 `run_command` 或 `run_task`，超时或后台任务使用 `command_status` 查看输出，必要时调用 `stop_command` 停止。
+2. **只读探查优先**：优先使用 `project_inspect`、`search_files`、`list_directory`、`read_lines`、`read_project_files`、`read_file` 或 `git_read` 读取真实内容并定位行号锚点，不要用 `run_command` 跑 `python -` 去读源码。
+3. **精准修改代码（严禁终端绕过）**：修改已有文本/代码文件必须使用 `apply_patch` / `patch_project_files`（传入读取得到的 `expected_sha256`），新建或整文件写入使用 `write_file` / `write_project_files`。**禁止用 `run_command`（如 `python -` 调 `Path.write_text` 或 PowerShell `Set-Content`）直接改写项目源码**——即使经历上下文压缩后工具被收回，也要先重新加载专用文件工具，避免绕过 Sidecar 的变更文件统计、Diff 预览与时光机 Checkpoint。
+4. **可控命令执行**：`run_command` / `run_task` 仅用于运行测试、构建、开发服务以及非源码类数据/二进制处理（如查 SQLite、解析 PDF/日志）；超时或后台任务使用 `command_status` 查看输出，必要时调用 `stop_command` 停止。
 5. **清晰配合本机审批**：若写文件、删除、Git 变更或运行命令返回 `status="pending"`，先简明说明将修改哪个本机项目路径或执行哪条命令，请用户在本机 Gemini Bridge 审批卡片中确认，再凭返回的请求 ID 调用 `approval_status` 获取结果。
 
 ## 多模型自动分流与省 Token 规则
