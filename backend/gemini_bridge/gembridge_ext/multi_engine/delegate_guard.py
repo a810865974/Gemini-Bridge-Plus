@@ -71,6 +71,7 @@ class DelegateGuardDecision:
     notes: list[str] = field(default_factory=list)
     auto_outline_block: str = ""
     policy: EngineWaterPolicy | None = None
+    normalized_plan: list[dict[str, Any]] = field(default_factory=list)
 
 
 def resolve_engine_water_policy(engine: str, remaining_5h: int | float | None) -> EngineWaterPolicy:
@@ -365,6 +366,169 @@ def _build_handoff_digest(prev_sess: dict[str, Any], max_chars: int = HANDOFF_DI
 
 
 # ---------------------------------------------------------------------------
+# Structured Execution Plan Validation (Anti-Pseudo-Coupling)
+# ---------------------------------------------------------------------------
+
+_EXEC_PLAN_MAX_PHASES = 3
+_EXEC_PLAN_MAX_FILES_PER_PHASE = 6
+_NO_DEP_TOKENS = frozenset({"", "none", "null", "n/a", "na", "无", "independent", "独立", "-"})
+
+
+def _file_stem_core(rel_path: str) -> str:
+    name = rel_path.lower().rsplit("/", 1)[-1]
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    for prefix in ("test_",):
+        if stem.startswith(prefix):
+            stem = stem[len(prefix):]
+    for suffix in (".test", ".spec", "_test", "_spec"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+    return stem
+
+
+def _dir_prefixes(rel_path: str) -> set[str]:
+    parts = [p for p in rel_path.lower().split("/")[:-1] if p]
+    out: set[str] = set()
+    cur = ""
+    for part in parts:
+        cur = f"{cur}/{part}" if cur else part
+        out.add(cur)
+    return out
+
+
+def validate_execution_plan(
+    execution_plan: Any,
+    *,
+    project_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """0-Token structural & coupling validation for multi-phase `execution_plan`."""
+    if not isinstance(execution_plan, list) or not execution_plan:
+        raise ValueError(
+            "[Delegate Guard] `execution_plan` 不能为空；请提供 1–3 个阶段，每阶段包含 `files`（1–6 个）与 `intent`。"
+        )
+    if len(execution_plan) > _EXEC_PLAN_MAX_PHASES:
+        raise ValueError(
+            f"[Delegate Guard] `execution_plan` 总阶段数（{len(execution_plan)}）超过上限 {_EXEC_PLAN_MAX_PHASES}；"
+            "请先只派发前序阶段。"
+        )
+
+    normalized: list[dict[str, Any]] = []
+    prior_phase_tokens: set[str] = set()
+    prior_files: list[str] = []
+    prior_dirs: set[str] = set()
+    prior_stems: set[str] = set()
+
+    for idx, raw_phase in enumerate(execution_plan):
+        phase_num = idx + 1
+        if not isinstance(raw_phase, dict):
+            raise ValueError(f"[Delegate Guard] `execution_plan` 第 {phase_num} 阶段必须为对象。")
+
+        raw_files = raw_phase.get("files")
+        if not isinstance(raw_files, list) or not raw_files:
+            raise ValueError(f"[Delegate Guard] `execution_plan` 第 {phase_num} 阶段缺少非空 `files` 列表。")
+        phase_files: list[str] = []
+        for rf in raw_files:
+            rel = _normalize_repo_rel_path(str(rf or ""), project_root)
+            if rel:
+                phase_files.append(rel)
+        phase_files = _dedup_paths(phase_files)
+        if not phase_files:
+            raise ValueError(f"[Delegate Guard] `execution_plan` 第 {phase_num} 阶段 `files` 中无有效仓库路径。")
+        if len(phase_files) > _EXEC_PLAN_MAX_FILES_PER_PHASE:
+            raise ValueError(
+                f"[Delegate Guard] `execution_plan` 第 {phase_num} 阶段包含 {len(phase_files)} 个文件，"
+                f"超过单阶段上限 {_EXEC_PLAN_MAX_FILES_PER_PHASE}；请继续拆分。"
+            )
+
+        intent = str(raw_phase.get("intent") or raw_phase.get("summary") or "").strip()
+        if not intent:
+            raise ValueError(f"[Delegate Guard] `execution_plan` 第 {phase_num} 阶段缺少 `intent`/`summary`。")
+
+        phase_id = str(raw_phase.get("id") or raw_phase.get("name") or f"phase_{phase_num}").strip()
+
+        raw_deps = raw_phase.get("depends_on")
+        deps_list: list[str] = []
+        if isinstance(raw_deps, (str, int)):
+            s = str(raw_deps).strip()
+            if s:
+                deps_list = [s]
+        elif isinstance(raw_deps, list):
+            deps_list = [str(x).strip() for x in raw_deps if str(x or "").strip()]
+
+        if idx >= 1:
+            clean_deps = [d for d in deps_list if d.lower() not in _NO_DEP_TOKENS]
+            if not clean_deps:
+                raise ValueError(
+                    f"[Delegate Guard] 检测到伪耦合多需求打包：`execution_plan` 第 {phase_num} 阶段未声明有效 `depends_on`。"
+                    "若各阶段彼此独立，请勿合并派发，先只执行 Phase 1。"
+                )
+
+            prior_files_lower = {f.lower() for f in prior_files}
+            valid_dep_ref = False
+            explicit_file_or_stem_ref = False
+            for d in clean_deps:
+                dl = d.lower().replace("\\", "/")
+                if dl in prior_phase_tokens:
+                    valid_dep_ref = True
+                if dl in prior_files_lower or any(pf.endswith("/" + dl) or pf == dl for pf in prior_files_lower):
+                    valid_dep_ref = True
+                    explicit_file_or_stem_ref = True
+                elif any(len(st) >= 3 and st in dl for st in prior_stems):
+                    valid_dep_ref = True
+                    explicit_file_or_stem_ref = True
+
+            if not valid_dep_ref:
+                raise ValueError(
+                    f"[Delegate Guard] `execution_plan` 第 {phase_num} 阶段的 `depends_on`（{clean_deps}）"
+                    "未指向任何前序阶段或前序文件，判定为伪耦合打包；请先只派发 Phase 1。"
+                )
+
+            cur_dirs: set[str] = set()
+            cur_stems: set[str] = set()
+            for pf in phase_files:
+                cur_dirs.update(_dir_prefixes(pf))
+                st = _file_stem_core(pf)
+                if len(st) >= 3:
+                    cur_stems.add(st)
+
+            has_file_overlap = bool({f.lower() for f in phase_files} & prior_files_lower)
+            has_dir_coupling = bool(cur_dirs & prior_dirs)
+            has_stem_coupling = bool(cur_stems & prior_stems)
+
+            if not (has_file_overlap or has_dir_coupling or has_stem_coupling or explicit_file_or_stem_ref):
+                raise ValueError(
+                    f"[Delegate Guard] 检测到伪耦合多需求打包：`execution_plan` 第 {phase_num} 阶段（{', '.join(phase_files[:4])}）"
+                    "与前序阶段既无共同目录/模块也无显式文件/符号依赖关联；请拆分为独立派发，先只执行 Phase 1。"
+                )
+            deps_list = clean_deps
+
+        normalized.append({
+            "phase": phase_num,
+            "id": phase_id,
+            "intent": intent,
+            "files": phase_files,
+            "depends_on": deps_list,
+        })
+
+        prior_phase_tokens.update({
+            str(phase_num),
+            f"phase_{phase_num}",
+            f"phase {phase_num}",
+            f"phase-{phase_num}",
+            f"p{phase_num}",
+            phase_id.lower(),
+        })
+        prior_files.extend(phase_files)
+        for pf in phase_files:
+            prior_dirs.update(_dir_prefixes(pf))
+            st = _file_stem_core(pf)
+            if len(st) >= 3:
+                prior_stems.add(st)
+
+    return normalized
+
+
+# ---------------------------------------------------------------------------
 # Main Guardrail Evaluator
 # ---------------------------------------------------------------------------
 
@@ -381,8 +545,9 @@ def evaluate_delegate_guard(
     effective_conv_id: str,
     quotas_5h: dict[str, int | None] | None = None,
     enabled_engines: dict[str, bool] | None = None,
+    execution_plan: list[dict[str, Any]] | None = None,
 ) -> DelegateGuardDecision:
-    """Evaluate all Phase-1 delegate guardrails. Raises ValueError on hard-block."""
+    """Evaluate all delegate guardrails. Raises ValueError on hard-block."""
     eng = str(engine or "codex").strip().lower()
     other_eng = "agy" if eng == "codex" else "codex"
     qmap = quotas_5h or {}
@@ -398,25 +563,43 @@ def evaluate_delegate_guard(
     eff = str(effort or "medium").strip().lower()
     epolicy = str(effort_policy or "auto").strip().lower()
     notes: list[str] = []
+    normalized_plan: list[dict[str, Any]] = []
 
-    # 1. File count hard guardrail (with 0-token suggested_batches, no bypass flag)
+    if execution_plan is not None and policy.tier != "redline":
+        normalized_plan = validate_execution_plan(execution_plan, project_root=project_root)
+        plan_files = _dedup_paths([f for ph in normalized_plan for f in ph["files"]])
+        if plan_files:
+            effective_files = _dedup_paths(effective_files + plan_files)
+
+    # 1. File count hard guardrail (bypassed only via validated execution_plan outside redline)
     if len(effective_files) > policy.max_files:
-        batches = build_suggested_batches(effective_files, policy.max_files)
-        batches_json = json.dumps(batches, ensure_ascii=False)
-        quota_hint = f"{policy.remaining_5h}%" if policy.remaining_5h is not None else "未知(按丰水期)"
-        switch_hint = ""
-        if policy.tier == "redline" and emap.get(other_eng, True):
-            other_q = qmap.get(other_eng)
-            if other_q is None or other_q >= 30:
-                other_q_str = f"{other_q}%" if other_q is not None else "丰水"
-                switch_hint = f" 当前 {eng} 已进入红线期（5h 剩余 {quota_hint}），建议直接改派 {other_eng}（5h 剩余 {other_q_str}）。"
-        raise ValueError(
-            f"[Delegate Guard] {eng} 当前处于「{policy.tier}」水位（5h 剩余 {quota_hint}），"
-            f"单轮写盘上限为 {policy.max_files} 个文件，本次涉及 {len(effective_files)} 个文件，已本地拦截（0 Token）。"
-            f"{switch_hint}\n"
-            f"请先只派发 Batch 1（不要重试全部文件），建议拆批如下：\n"
-            f"suggested_batches={batches_json}"
-        )
+        if normalized_plan and policy.tier != "redline":
+            notes.append(
+                f"已通过 `execution_plan` 强耦合分阶段校验（共 {len(normalized_plan)} 阶段，{len(effective_files)} 文件），"
+                "将由服务端串行分阶段执行并启用中途油表闸门。"
+            )
+        else:
+            batches = build_suggested_batches(effective_files, policy.max_files)
+            batches_json = json.dumps(batches, ensure_ascii=False)
+            quota_hint = f"{policy.remaining_5h}%" if policy.remaining_5h is not None else "未知(按丰水期)"
+            switch_hint = ""
+            if policy.tier == "redline" and emap.get(other_eng, True):
+                other_q = qmap.get(other_eng)
+                if other_q is None or other_q >= 30:
+                    other_q_str = f"{other_q}%" if other_q is not None else "丰水"
+                    switch_hint = f" 当前 {eng} 已进入红线期（5h 剩余 {quota_hint}），建议直接改派 {other_eng}（5h 剩余 {other_q_str}）。"
+            plan_hint = (
+                ""
+                if policy.tier == "redline"
+                else "\n若确为强耦合跨文件改动，可提供分阶段 `execution_plan`（每段 1–6 文件并从第 2 阶段起标明 `depends_on`）。"
+            )
+            raise ValueError(
+                f"[Delegate Guard] {eng} 当前处于「{policy.tier}」水位（5h 剩余 {quota_hint}），"
+                f"单轮写盘上限为 {policy.max_files} 个文件，本次涉及 {len(effective_files)} 个文件，已本地拦截（0 Token）。"
+                f"{switch_hint}\n"
+                f"请先只派发 Batch 1（不要重试全部文件），建议拆批如下：\n"
+                f"suggested_batches={batches_json}{plan_hint}"
+            )
 
     # 2. Smart session reuse gate (only when resuming an existing session)
     if effective_conv_id and isinstance(prev_sess, dict):
@@ -497,6 +680,7 @@ def evaluate_delegate_guard(
         notes=notes,
         auto_outline_block=auto_outline_block,
         policy=policy,
+        normalized_plan=normalized_plan,
     )
 
 

@@ -25,6 +25,11 @@ from .delegate_guard import (
     format_pilot_guard_watermark,
     resolve_effective_files,
 )
+from .progress_watchdog import (
+    ProgressLeaseWatchdog,
+    TripDecision,
+    format_budget_hint,
+)
 from .git_baseline import MAX_FLASH_DIFF_CHARS, capture_baselines, collect_changes
 from .prompt_hygiene import (_compact_raw_log,_compute_agy_usage_delta,_distill_readonly_text,_inline_anchor_slices,_normalize_token_usage,_resolve_cli_binary,_resolve_supported_effort,build_hygiene_prefix,probe_local_env)
 from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
@@ -900,6 +905,7 @@ class MultiEngineManager:
         moderator_take: str = "",
         verify_cmd: str = "",
         verify_cmds: list[str] | None = None,
+        execution_plan: list[dict[str, Any]] | None = None,
         timeout_sec: int | None = None,
         wait_sec: int | None = None,
         explicit_override: bool = False,
@@ -953,7 +959,9 @@ class MultiEngineManager:
         quota_before_5h = quotas_5h.get(eng)
         auto_outline_block = ""
         tracked_files: list[str] = []
-        if not readonly and bool(cfg.get("delegateGuardrails", True)):
+        normalized_plan: list[dict[str, Any]] = []
+        guard_enabled = not readonly and bool(cfg.get("delegateGuardrails", True))
+        if guard_enabled:
             guard_decision = evaluate_delegate_guard(
                 engine=eng,
                 prompt=str(prompt or ""),
@@ -969,11 +977,13 @@ class MultiEngineManager:
                     "codex": bool(cfg.get("codexEnabled", True)),
                     "agy": bool(cfg.get("agyEnabled", cfg.get("allowAgyInAuto", True))),
                 },
+                execution_plan=execution_plan,
             )
             eff = guard_decision.effort
             prompt_notes.extend(guard_decision.notes)
             auto_outline_block = guard_decision.auto_outline_block
             tracked_files = guard_decision.effective_files
+            normalized_plan = guard_decision.normalized_plan
         else:
             tracked_files = resolve_effective_files(
                 prompt=str(prompt or ""),
@@ -1058,6 +1068,8 @@ class MultiEngineManager:
             )
             if auto_outline_block:
                 prefix = prefix.rstrip() + "\n" + auto_outline_block + "\n\n"
+            if guard_enabled:
+                prefix = prefix.rstrip() + "\n" + format_budget_hint(tracked_files) + "\n\n"
             full_prompt = prefix + body
             if readonly and anchors and len(full_prompt) < prompt_max_chars:
                 full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root, max_chars=prompt_max_chars)
@@ -1110,9 +1122,27 @@ class MultiEngineManager:
         self._prune_jobs()
         self._start_hud_worker(self._summarize_hud_text(job, visible_prompt, is_prompt=True))
 
+        active_watchdog: ProgressLeaseWatchdog | None = None
+        trip_decision: TripDecision | None = None
+
+        def _handle_watchdog_trip(dec: TripDecision) -> None:
+            nonlocal trip_decision
+            if not dec.tripped or trip_decision is not None:
+                return
+            trip_decision = dec
+            cancel_ev.set()
+            job["progress"] = f"[{badge}] 熔断中止: {dec.reason}"
+            job["notes"].append(
+                f"[Progress-Lease 熔断:{dec.reason}] {dec.detail}（已保留现场改动与 Checkpoint，未自动回滚）"
+            )
+
         def _on_progress(msg: str) -> None:
             job["progress"] = f"[{badge}] {msg}"
             job["lastEventTs"] = time.time()
+            if active_watchdog is not None and not cancel_ev.is_set():
+                dec = active_watchdog.observe_progress_message(msg, project_root=project_root)
+                if dec.tripped:
+                    _handle_watchdog_trip(dec)
 
         cumulative = None
 
@@ -1126,6 +1156,10 @@ class MultiEngineManager:
 
         def _on_stderr(lines):
             job["stderrTail"] = lines
+            if active_watchdog is not None and not cancel_ev.is_set():
+                dec = active_watchdog.observe_stderr_lines(lines)
+                if dec.tripped:
+                    _handle_watchdog_trip(dec)
 
         def _on_event(_mono_ts: float) -> None:
             job["lastEventTs"] = time.time()
@@ -1198,7 +1232,7 @@ class MultiEngineManager:
             })
 
         async def _worker() -> None:
-            nonlocal usage, cumulative
+            nonlocal usage, cumulative, active_watchdog, trip_decision
             final_status = "interrupted"
             final_digest = ""
             capture = RawLog(self.state / "cmd_logs")
@@ -1222,7 +1256,17 @@ class MultiEngineManager:
                     if cp_store is not None:
                         context = await asyncio.to_thread(cp_store.active_context)
                     targets = []
-                    for f in target_files or ():
+                    snapshot_candidates = list(target_files or ())
+                    if not snapshot_candidates and tracked_files:
+                        snapshot_candidates = list(tracked_files)
+                    elif normalized_plan:
+                        seen_sc = {str(x).replace("\\", "/").lower() for x in snapshot_candidates}
+                        for ph in normalized_plan:
+                            for pf in ph.get("files") or ():
+                                if pf.lower() not in seen_sc:
+                                    seen_sc.add(pf.lower())
+                                    snapshot_candidates.append(pf)
+                    for f in snapshot_candidates:
                         raw_f = str(f or "").strip()
                         if not raw_f:
                             continue
@@ -1245,37 +1289,111 @@ class MultiEngineManager:
 
                 _on_progress("执行中...")
                 session_id = effective_conv_id
-                res = await _run(session_id, full_prompt)
-                if res.get("idleTimedOut") and not cancel_ev.is_set():
-                    if not readonly:
-                        res["error"] = (
-                            f"{res.get('error') or '上游连接静默超时'}；"
-                            "写盘任务未自动重跑，请检查 git diff 后决定继续或回滚。"
-                        )
-                    else:
-                        job["idleRetried"] = True
-                        _on_progress("上游连接静默超时，正在重建连接自动续跑 (1/1)...")
+                captured_quota_after: dict[str, Any] | None = None
+                if not readonly and len(normalized_plan) >= 2:
+                    phase_quota_before = quota_before_5h
+                    phase_texts: list[str] = []
+                    after_key = "codex5h" if eng == "codex" else "agy5h"
+                    for p_idx, phase in enumerate(normalized_plan):
+                        p_num = p_idx + 1
+                        p_files = list(phase.get("files") or [])
+                        p_intent = str(phase.get("intent") or "").strip()
+                        if guard_enabled:
+                            active_watchdog = ProgressLeaseWatchdog(declared_targets=p_files)
+                            await asyncio.to_thread(active_watchdog.seed_workspace_hashes, project_root)
+                        else:
+                            active_watchdog = None
+                        if p_idx == 0:
+                            phase_prompt = (
+                                f"{full_prompt}\n\n"
+                                f"[Execution Plan — Phase 1/{len(normalized_plan)}]\n"
+                                f"- Focus ONLY on Phase 1 files: {', '.join(p_files)}\n"
+                                f"- Intent: {p_intent}\n"
+                                "- Complete Phase 1 cleanly and stop; subsequent phases will run automatically in follow-up turns."
+                            )
+                        else:
+                            deps_txt = ", ".join(phase.get("depends_on") or [])
+                            phase_prompt = (
+                                f"[Execution Plan — Phase {p_num}/{len(normalized_plan)}]\n"
+                                f"- Depends on: {deps_txt}\n"
+                                f"- Focus files: {', '.join(p_files)}\n"
+                                f"- Intent: {p_intent}\n"
+                                f"- Continue from Phase {p_idx}'s changes on this thread and complete Phase {p_num}."
+                            )
+                        job["progress"] = f"[{badge}] Phase {p_num}/{len(normalized_plan)} 执行中..."
+                        res = await _run(session_id, phase_prompt)
                         session_id = str(res.get("threadId") or session_id).strip()
-                        if session_id:
-                            try:
-                                res = await _run(session_id, (
-                                    "The previous upstream connection stalled after tool execution. "
-                                    "Continue from the latest tool output and provide your concise final response."
-                                ))
-                            except Exception:
-                                if cancel_ev.is_set():
-                                    raise
-                                session_id = ""
-                        if not session_id:
-                            usage = TurnUsage(eng, None)
-                            cumulative = None
-                            res = await _run("", full_prompt)
+                        p_txt = str(res.get("assistantText") or "").strip()
+                        if p_txt:
+                            phase_texts.append(f"[Phase {p_num}/{len(normalized_plan)}] {p_txt}")
+                        p_status = str(res.get("status") or "completed")
+                        if p_idx + 1 < len(normalized_plan):
+                            captured_quota_after = await self._capture_post_run_quota(eng)
+                            mid_5h = (captured_quota_after or {}).get(after_key) if isinstance(captured_quota_after, dict) else None
+                            if isinstance(phase_quota_before, (int, float)) and isinstance(mid_5h, (int, float)):
+                                phase_delta_5h = round(max(0.0, float(phase_quota_before) - float(mid_5h)), 2)
+                            else:
+                                phase_delta_5h = 0.0
+                            if p_status != "completed" or trip_decision is not None or cancel_ev.is_set() or phase_delta_5h >= 8.0:
+                                if phase_delta_5h >= 8.0:
+                                    gate_reason = f"Phase {p_num} 掉血 {phase_delta_5h:.1f}% >= 8.0%"
+                                elif trip_decision is not None:
+                                    gate_reason = f"触发熔断 ({trip_decision.reason})"
+                                else:
+                                    gate_reason = f"状态={p_status}"
+                                job["notes"].append(
+                                    f"[中途油表闸门] Phase {p_num}/{len(normalized_plan)} 完成后暂停后续阶段"
+                                    f"（{gate_reason}；已保留 Phase {p_num} 改动与 Checkpoint）。"
+                                )
+                                break
+                            if isinstance(mid_5h, (int, float)):
+                                phase_quota_before = mid_5h
+                            captured_quota_after = None
+                            job["progress"] = (
+                                f"[{badge}] Phase {p_num} 通过油表闸门（Δ5h={phase_delta_5h:.1f}%），"
+                                f"续跑 Phase {p_num + 1}/{len(normalized_plan)}..."
+                            )
+                    if phase_texts:
+                        res = dict(res, assistantText="\n\n".join(phase_texts))
+                else:
+                    if guard_enabled:
+                        active_watchdog = ProgressLeaseWatchdog(declared_targets=tracked_files)
+                        await asyncio.to_thread(active_watchdog.seed_workspace_hashes, project_root)
+                    res = await _run(session_id, full_prompt)
+                    if res.get("idleTimedOut") and not cancel_ev.is_set():
+                        if not readonly:
+                            res["error"] = (
+                                f"{res.get('error') or '上游连接静默超时'}；"
+                                "写盘任务未自动重跑，请检查 git diff 后决定继续或回滚。"
+                            )
+                        else:
+                            job["idleRetried"] = True
+                            _on_progress("上游连接静默超时，正在重建连接自动续跑 (1/1)...")
+                            session_id = str(res.get("threadId") or session_id).strip()
+                            if session_id:
+                                try:
+                                    res = await _run(session_id, (
+                                        "The previous upstream connection stalled after tool execution. "
+                                        "Continue from the latest tool output and provide your concise final response."
+                                    ))
+                                except Exception:
+                                    if cancel_ev.is_set():
+                                        raise
+                                    session_id = ""
+                            if not session_id:
+                                usage = TurnUsage(eng, None)
+                                cumulative = None
+                                res = await _run("", full_prompt)
 
                 final_tid = str(res.get("threadId") or session_id)
                 job["threadId"] = final_tid
                 final_status = str(res.get("status") or "completed")
                 job["error"] = str(res.get("error") or "")
                 job["errorKind"] = res.get("errorKind") or ""
+                if trip_decision is not None:
+                    final_status = "interrupted"
+                    job["errorKind"] = "watchdog_tripped"
+                    job["error"] = f"Progress-Lease 熔断（{trip_decision.reason}）：{trip_decision.detail}"
                 if isinstance(res.get("stderrTail"), list):
                     job["stderrTail"] = res["stderrTail"][-10:]
                 if final_tid and effective_conv_id and final_tid != effective_conv_id:
@@ -1317,7 +1435,7 @@ class MultiEngineManager:
                 job["fullLogPath"] = await asyncio.to_thread(capture.finish, 1) or ""
 
                 job["progress"] = f"[{badge}] finalizing"
-                job["quotaAfter"] = await self._capture_post_run_quota(eng)
+                job["quotaAfter"] = captured_quota_after if captured_quota_after is not None else await self._capture_post_run_quota(eng)
             except Exception as exc:
                 final_status = "failed"
                 job["error"] = str(exc) or type(exc).__name__

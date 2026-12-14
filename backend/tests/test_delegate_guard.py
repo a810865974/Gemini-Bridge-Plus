@@ -157,7 +157,7 @@ class TestDelegateGuard(unittest.TestCase):
             )
         msg = str(ctx.exception)
         self.assertIn("suggested_batches=", msg)
-        raw_json = msg.split("suggested_batches=", 1)[1].strip()
+        raw_json = msg.split("suggested_batches=", 1)[1].splitlines()[0].strip()
         batches = json.loads(raw_json)
         self.assertTrue(len(batches) >= 2)
         self.assertTrue(all(len(b["files"]) <= 6 for b in batches))
