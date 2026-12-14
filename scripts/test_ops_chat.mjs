@@ -477,7 +477,7 @@ test("refresh matches each engine turn by key and preserves collapse and live sc
   assert.equal(Number(refreshed.scroll.dataset.savedScrollTop), 40);
 });
 
-test("successful adjacent steps merge while failures and singletons stay flat", () => {
+test("adjacent mergeable steps stay grouped across mid-group errors and badge only real errors", () => {
   const steps = ["ok", "completed", "denied", "ok"].map((status, i) => ({
     id: String(i), action: "project_inspect", status, ts: i + 1,
     summary: ["读 hud.js", '读 ops_chat.js；搜 "loadProjects" +1', "Denied", "Read alone"][i],
@@ -486,7 +486,8 @@ test("successful adjacent steps merge while failures and singletons stay flat", 
   assert.match(summaryHtml, /4 tok/);
   assert.equal((entriesHtml.match(/<details/g) || []).length, 1);
   assert.doesNotMatch(entriesHtml, /<details[^>]*\bopen\b/);
-  assert.match(entriesHtml, /project_inspect 2 次[\s\S]*读 hud\.js[\s\S]*<\/details>[\s\S]*Denied[\s\S]*Read alone/);
+  assert.match(entriesHtml, /td-group-err-badge">含 1 项异常<\/span>/);
+  assert.match(entriesHtml, /project_inspect 4 次[\s\S]*读 hud\.js[\s\S]*Denied[\s\S]*Read alone[\s\S]*<\/details>/);
 });
 
 test("card expansion persists by task and key and restores closed state", () => {
@@ -903,7 +904,7 @@ test("Codex/AGY bubbles also render relative changedFiles and HUD highlights gem
   }).renderOpsGroups();
   assert.match(list.innerHTML, /class="pill model-done">已完成<\/span>/);
   assert.match(list.innerHTML, /4 Neon 高/);
-  assert.match(list.innerHTML, /Gemini \(4 Neon 高\)/);
+  assert.match(list.innerHTML, /Gemini(?: Web)? \(4 Neon 高\)/);
 });
 
 test("applyLive merges promptUiSummary non-destructively during running jobs", () => {
@@ -973,4 +974,238 @@ test("applyLive merges promptUiSummary non-destructively during running jobs", (
   assert.equal(state.card.steps[0].jobRef.promptUiSummary, "总结：修复实时折叠");
   assert.equal(state.card.steps[0].responsePreview, "partial output");
   assert.equal(rendered, 2);
+
+  // 3. takeUiSummary merges non-destructively too
+  applyLive([{
+    jobId: "me_live_1",
+    status: "running",
+    progress: "summarizing take",
+    liveText: "partial output",
+    summaryPreview: "partial output",
+    takeUiSummary: "独立建议摘要：先收窄范围",
+    takeUiSummaryModel: "qwen3.8-flash",
+    takeUiSummaryStatus: "ready",
+  }]);
+  assert.equal(state.card.steps[0].takeUiSummary, "独立建议摘要：先收窄范围");
+  assert.equal(state.card.steps[0].jobRef.takeUiSummary, "独立建议摘要：先收窄范围");
+  applyLive([{
+    jobId: "me_live_1",
+    status: "running",
+    progress: "still running",
+    liveText: "partial output 2",
+    summaryPreview: "partial output 2",
+    takeUiSummary: "",
+    takeUiSummaryModel: "",
+    takeUiSummaryStatus: "",
+  }]);
+  assert.equal(state.card.steps[0].takeUiSummary, "独立建议摘要：先收窄范围");
+  assert.equal(state.card.steps[0].takeUiSummaryStatus, "ready");
+});
+
+test("gemini_web reply bubble renders review status bar for running, interrupted, pass, issues, and analysis", () => {
+  const window = {};
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+  const renderOne = (step) => window.opsChat.render([
+    {
+      action: "mcp_hub_call",
+      jobId: "gwb_rev",
+      engine: "gemini_web",
+      model: "4 Neon",
+      createdAt: "2026-12-15T07:00:00Z",
+      ...step,
+    },
+  ], {
+    lang: "zh-CN",
+    esc: escapeHtml,
+    formatTime: () => "07:00:00",
+    formatAction: (a) => a,
+    formatStatus: (s) => s,
+    renderStep: () => "",
+  }).entriesHtml;
+
+  assert.match(renderOne({ jobStatus: "running", status: "running", responsePreview: "正在读取..." }),
+    /td-chat-review-status td-chat-review-running[\s\S]*审核中…/);
+  assert.match(renderOne({ jobStatus: "failed", status: "failed", responsePreview: "timeout" }),
+    /td-chat-review-status td-chat-review-error[\s\S]*审核中断/);
+  assert.match(renderOne({ jobStatus: "completed", status: "succeeded", responsePreview: "复审通过（无 P0/P1/P2），可直接提交。" }),
+    /td-chat-review-status td-chat-review-pass[\s\S]*审核通过（无 P0\/P1\/P2）/);
+  assert.match(renderOne({
+    jobStatus: "completed",
+    status: "succeeded",
+    responsePreview: "审核意见：\n- [P1] 缺少空值保护\n- [P1] 状态未持久化\n- [P2] 命名可优化\nP0: 无",
+  }), /td-chat-review-status td-chat-review-issues[\s\S]*发现 2 个 P1 · 1 个 P2/);
+  assert.match(renderOne({ jobStatus: "completed", status: "succeeded", responsePreview: "复审通过（无 P0/P1/P2）\n上一轮指出的 2 个 P1 和 3 个 P2 已全部修复。" }),
+    /td-chat-review-status td-chat-review-pass[\s\S]*审核通过（无 P0\/P1\/P2）/);
+  assert.match(renderOne({ jobStatus: "completed", status: "succeeded", responsePreview: "基于源码审阅，无 P0，确认存在 2 个 P1 和 3 个 P2 问题：\n### P1\n1. 问题A" }),
+    /td-chat-review-status td-chat-review-issues[\s\S]*发现 2 个 P1 · 3 个 P2/);
+  assert.match(renderOne({ jobStatus: "completed", status: "succeeded", responsePreview: "该文件负责前端任务详情渲染与状态同步。" }),
+    /td-chat-review-status td-chat-review-done[\s\S]*分身分析完成/);
+});
+
+test("GEMINI_TAKE bubble folds with takeUiSummary and respects persisted expansion", () => {
+  const store = new Map();
+  const window = {
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+    },
+  };
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+  const steps = [{
+    action: "agent_consult",
+    jobId: "me_take_1",
+    engine: "codex",
+    status: "completed",
+    promptPreview: "[[GEMINI_TAKE]]\n这是很长的独立判断原文，包含多个设计权衡。\n[[/GEMINI_TAKE]]\n请帮我盲审方案",
+    takeUiSummary: "精简判断：优先保持无破坏合并。",
+    takeUiSummaryModel: "qwen3.8-flash",
+    takeUiSummaryStatus: "ready",
+    responsePreview: "Codex 回复",
+  }];
+  const opts = {
+    lang: "zh-CN", esc: escapeHtml, formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "",
+  };
+  const collapsed = window.opsChat.render(steps, opts).entriesHtml;
+  assert.match(collapsed, /td-chat-take-bubble[\s\S]*精简判断：优先保持无破坏合并。/);
+  assert.match(collapsed, /data-reply-raw-key="take:me_take_1"/);
+  assert.doesNotMatch(collapsed, /data-reply-raw-key="take:me_take_1" open/);
+
+  store.set("gb_plus_reply_raw_expansion", JSON.stringify([["take:me_take_1", true]]));
+  const expanded = window.opsChat.render(steps, opts).entriesHtml;
+  assert.match(expanded, /data-reply-raw-key="take:me_take_1" open/);
+});
+
+test("multi-engine prompt deduplication survives verify nodes and matches substring or promptUiSummary within 180s", () => {
+  const window = {};
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+  const sharedLong = "请检查 desktop_ui_v2/ops_chat.js 中多方讨论去重与连续步骤合并的边界条件，并确认不会破坏现有卡片展开态。";
+  const { entriesHtml } = window.opsChat.render([
+    {
+      action: "agent_consult",
+      jobId: "me_c1",
+      engine: "codex",
+      ts: 100,
+      status: "completed",
+      promptPreview: sharedLong,
+      promptUiSummary: "审查 ops_chat 去重与合并边界",
+      responsePreview: "Codex 观点",
+    },
+    {
+      action: "run_command",
+      ts: 110,
+      status: "ok",
+      summary: "node --check desktop_ui_v2/ops_chat.js",
+    },
+    {
+      action: "agent_consult",
+      jobId: "me_a1",
+      engine: "agy",
+      ts: 140,
+      status: "completed",
+      promptPreview: sharedLong + " 额外附注：请一并核对 hud_cards.js。",
+      responsePreview: "AGY 观点",
+    },
+    {
+      action: "mcp_hub_call",
+      jobId: "gwb_1",
+      engine: "gemini_web",
+      ts: 220,
+      status: "completed",
+      promptPreview: "完全不同的改写提示词",
+      promptUiSummary: "审查 ops_chat 去重与合并边界",
+      responsePreview: "分身观点",
+    },
+  ], {
+    lang: "zh-CN", esc: escapeHtml, formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "",
+  });
+  const nonVerifyRequests = entriesHtml.match(/class="td-chat-bubble">\s*(?:<div class="td-chat-meta">[^<]*<\/div>\s*)?(?:<div class="td-chat-summary-block"|<div class="td-chat-text">)/g) || [];
+  assert.equal(nonVerifyRequests.length, 1);
+  assert.match(entriesHtml, /Codex 观点[\s\S]*td-verify-fold[\s\S]*AGY 观点[\s\S]*分身观点/);
+});
+
+test("extended mergeActions, empty projectId, running steps, and soft_miss vs real_error classification", () => {
+  const hudSource = readFileSync(new URL("../desktop_ui_v2/hud_cards.js", import.meta.url), "utf8");
+  const window = { GeminiBridgeHud: {} };
+  const list = { innerHTML: "" };
+  const document = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: (id) => (id === "hud-ops-list" ? list : null),
+  };
+  runInNewContext([labelsSource, modelSource, source, hudSource].join("\n"), { window, document });
+
+  assert.equal(window.opsChat.classifyStepOutcome({ action: "read_file", status: "error", summary: "File not found: foo.js" }), "soft_miss");
+  assert.equal(window.opsChat.classifyStepOutcome({ action: "search_files", status: "failed", log: "无匹配结果" }), "soft_miss");
+  assert.equal(window.opsChat.classifyStepOutcome({ action: "delete_file", status: "error", summary: "File not found" }), "real_error");
+  assert.equal(window.opsChat.classifyStepOutcome({ action: "read_file", status: "running", running: true }), "running");
+
+  const steps = [
+    { id: "1", action: "read_file", status: "ok", ts: 1, projectId: "p1", summary: "读取 a.js" },
+    { id: "2", action: "read_file", status: "error", ts: 2, projectId: "", summary: "未找到 b.js" },
+    { id: "3", action: "read_file", status: "ok", ts: 3, projectId: "p1", summary: "读取 c.js" },
+    { id: "4", action: "delete_file", status: "ok", ts: 4, projectId: "p1", summary: "删除 x.tmp" },
+    { id: "5", action: "delete_file", status: "error", ts: 5, projectId: "p1", summary: "permission denied" },
+    { id: "6", action: "delete_file", status: "running", running: true, ts: 6, projectId: "", summary: "删除 z.tmp" },
+  ];
+  const entries = window.opsChat.displayEntries(steps);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].items.length, 3);
+  assert.equal(entries[1].items.length, 3);
+
+  const { entriesHtml } = window.opsChat.render(steps, {
+    lang: "zh-CN", esc: escapeHtml, formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "",
+  });
+  const [readCard, delCard] = entriesHtml.split("</details>");
+  assert.doesNotMatch(readCard, /td-group-err-badge/);
+  assert.match(delCard, /🔄[\s\S]*td-group-err-badge">含 1 项异常<\/span>/);
+
+  window.GeminiBridgeHud.createCards({
+    state: {
+      lang: "zh-CN", opsChatExpansion: new Map(), opsCardExpansion: new Map(),
+      opsGroups: [{ id: "g_mix", title: "Mix", steps }],
+    },
+    esc: escapeHtml,
+    t: (key, vars) => key === "hud.opsCountBadge" ? `${vars.count} 次操作` : key,
+  }).renderOpsGroups();
+  assert.match(list.innerHTML, /td-group-err-badge">含 1 项异常<\/span>/);
+  assert.equal((list.innerHTML.match(/td-group-err-badge/g) || []).length, 1);
+});
+
+test("verify fold persists open state across replaceCard and data-live-reply covers codex, agy, and gemini", () => {
+  const store = new Map();
+  const window = {
+    collapseAnim: { isOpen: (el) => el._animOpen ?? el.open },
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+    },
+  };
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+
+  const html = window.opsChat.render([
+    { action: "agent_consult", jobId: "me_a", engine: "agy", ts: 1, jobStatus: "running", responsePreview: "AGY stream" },
+    { action: "run_command", callId: "ver_1", ts: 2, status: "running", running: true, summary: "npm test" },
+    { action: "mcp_hub_call", jobId: "gwb_s", engine: "gemini_web", ts: 3, jobStatus: "running", responsePreview: "Gemini stream" },
+  ], {
+    lang: "zh-CN", esc: escapeHtml, formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "",
+  }).entriesHtml;
+  assert.equal((html.match(/data-live-reply/g) || []).length, 2);
+  assert.match(html, /class="td-verify-fold" data-verify-key="ver_1"/);
+
+  const oldFold = { dataset: { verifyKey: "ver_1" }, open: false, _animOpen: true, addEventListener() {} };
+  const newFold = { dataset: { verifyKey: "ver_1" }, open: false, addEventListener(_t, cb) { this.onToggle = cb; } };
+  let phase = 0;
+  const main = {
+    dataset: { opsChatId: "ops_v1" },
+    scrollTop: 0,
+    set innerHTML(_v) { phase = 1; },
+    querySelectorAll(sel) {
+      if (sel.includes("td-verify-fold")) return phase === 0 ? [oldFold] : [newFold];
+      return [];
+    },
+    addEventListener() {},
+  };
+  window.opsChat.replaceCard(main, "ops_v1", html);
+  assert.equal(newFold.open, true);
+  assert.match(store.get("gb_plus_verify_fold_expansion") || "", /ver_1/);
 });

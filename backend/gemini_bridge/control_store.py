@@ -164,6 +164,9 @@ class Store(NoteRouting):
                         prompt_ui_summary TEXT DEFAULT '',
                         prompt_ui_summary_model TEXT DEFAULT '',
                         prompt_ui_summary_status TEXT DEFAULT '',
+                        take_ui_summary TEXT NOT NULL DEFAULT '',
+                        take_ui_summary_model TEXT NOT NULL DEFAULT '',
+                        take_ui_summary_status TEXT NOT NULL DEFAULT '',
                         ui_title TEXT DEFAULT '',
                         ui_title_model TEXT DEFAULT '',
                         ui_title_status TEXT DEFAULT '',
@@ -229,11 +232,12 @@ class Store(NoteRouting):
                     for column in (
                         "ui_summary", "ui_summary_model", "ui_summary_status",
                         "prompt_ui_summary", "prompt_ui_summary_model", "prompt_ui_summary_status",
+                        "take_ui_summary", "take_ui_summary_model", "take_ui_summary_status",
                         "ui_title", "ui_title_model", "ui_title_status",
                         "assistant_preview", "changed_files_json",
                     ):
                         if column not in eu_cols:
-                            db.execute(f"ALTER TABLE engine_usage_records ADD COLUMN {column} TEXT DEFAULT ''")
+                            db.execute(f"ALTER TABLE engine_usage_records ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
                 schema_ver = int(db.execute("PRAGMA schema_version").fetchone()[0] or 0)
             new_key = _sqlite_file_key(self.path)
             if new_key is not None and schema_ver > 0:
@@ -1382,17 +1386,23 @@ class Store(NoteRouting):
         prompt_summary = tuple(str(record.get(key) or "") for key in (
             "promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus",
         ))
+        take_summary = tuple(str(record.get(key) or "") for key in (
+            "takeUiSummary", "takeUiSummaryModel", "takeUiSummaryStatus",
+        ))
         with self.tx() as db:
             summary = db.execute(
                 """SELECT ui_summary, ui_summary_model, ui_summary_status,
                           prompt_ui_summary, prompt_ui_summary_model, prompt_ui_summary_status,
+                          take_ui_summary, take_ui_summary_model, take_ui_summary_status,
                           ui_title, ui_title_model, ui_title_status
                    FROM engine_usage_records WHERE job_id=?""",
                 (job_id,),
             ).fetchone()
-            summary_fields = list(summary or ("",) * 9)
+            summary_fields = list(summary or ("",) * 12)
             if prompt_summary[2] and summary_fields[5] in ("", None, "pending"):
                 summary_fields[3:6] = prompt_summary
+            if take_summary[2] and summary_fields[8] in ("", None, "pending"):
+                summary_fields[6:9] = take_summary
             db.execute(
                 """INSERT OR REPLACE INTO engine_usage_records(
                     job_id, started_ts, finished_ts, project_id, engine, model, effort,
@@ -1401,8 +1411,9 @@ class Store(NoteRouting):
                     quota_after_json, thread_id, summary_preview, prompt_preview, full_log_path,
                     ui_summary, ui_summary_model, ui_summary_status,
                     prompt_ui_summary, prompt_ui_summary_model, prompt_ui_summary_status,
+                    take_ui_summary, take_ui_summary_model, take_ui_summary_status,
                     ui_title, ui_title_model, ui_title_status, assistant_preview, changed_files_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     job_id,
                     started_ts,
@@ -1453,8 +1464,24 @@ class Store(NoteRouting):
         updated = db.execute(
             """UPDATE engine_usage_records
                SET prompt_ui_summary=?, prompt_ui_summary_model=?, prompt_ui_summary_status=?
-               WHERE job_id=?""",
-            (summary, model, status, job_id),
+               WHERE job_id=? AND (prompt_ui_summary_status IN ('', 'pending') OR ? != 'pending')""",
+            (summary, model, status, job_id, status),
+        ).rowcount > 0
+        if updated:
+            cls._bump_state_meta(db)
+        return updated
+
+    def update_engine_usage_take_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
+        with self.tx() as db:
+            return self._update_engine_usage_take_summary(db, job_id, summary, model, status)
+
+    @classmethod
+    def _update_engine_usage_take_summary(cls, db, job_id: str, summary: str, model: str, status: str) -> bool:
+        updated = db.execute(
+            """UPDATE engine_usage_records
+               SET take_ui_summary=?, take_ui_summary_model=?, take_ui_summary_status=?
+               WHERE job_id=? AND (take_ui_summary_status IN ('', 'pending') OR ? != 'pending')""",
+            (summary, model, status, job_id, status),
         ).rowcount > 0
         if updated:
             cls._bump_state_meta(db)
@@ -1467,18 +1494,69 @@ class Store(NoteRouting):
 
     def publish_engine_prompt_summary(self, projection: dict, runtime_key: str, call_id: str = "") -> None:
         job_id = projection["jobId"]
+        has_prompt = "promptUiSummaryStatus" in projection
+        has_take = "takeUiSummaryStatus" in projection
         with self.tx() as db:
-            if self._update_engine_usage_prompt_summary(
-                db, job_id, projection["promptUiSummary"], projection["promptUiSummaryModel"],
-                projection["promptUiSummaryStatus"],
-            ):
+            exists_in_usage = db.execute(
+                "SELECT 1 FROM engine_usage_records WHERE job_id=?",
+                (job_id,),
+            ).fetchone() is not None
+            if exists_in_usage:
+                if has_prompt:
+                    self._update_engine_usage_prompt_summary(
+                        db,
+                        job_id,
+                        str(projection.get("promptUiSummary") or ""),
+                        str(projection.get("promptUiSummaryModel") or ""),
+                        str(projection.get("promptUiSummaryStatus") or ""),
+                    )
+                if has_take:
+                    self._update_engine_usage_take_summary(
+                        db,
+                        job_id,
+                        str(projection.get("takeUiSummary") or ""),
+                        str(projection.get("takeUiSummaryModel") or ""),
+                        str(projection.get("takeUiSummaryStatus") or ""),
+                    )
                 return
             if runtime_key != self.engine_live_runtime_key():
                 return
             db.execute("DELETE FROM engine_live_prompts WHERE runtime_key<>?", (runtime_key,))
+            existing_row = db.execute(
+                "SELECT projection_json FROM engine_live_prompts WHERE job_id=? AND runtime_key=?",
+                (job_id, runtime_key),
+            ).fetchone()
+            merged: dict = {}
+            if existing_row and existing_row["projection_json"]:
+                try:
+                    parsed = json.loads(existing_row["projection_json"])
+                    if isinstance(parsed, dict):
+                        merged = parsed
+                except Exception:
+                    merged = {}
+            summary_keys = {
+                "promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus",
+                "takeUiSummary", "takeUiSummaryModel", "takeUiSummaryStatus",
+            }
+            for k, v in projection.items():
+                if k in summary_keys:
+                    continue
+                if k not in merged or v not in (None, ""):
+                    merged[k] = v
+            for fields in (
+                ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus"),
+                ("takeUiSummary", "takeUiSummaryModel", "takeUiSummaryStatus"),
+            ):
+                status_key = fields[2]
+                if status_key in projection:
+                    new_status = str(projection.get(status_key) or "")
+                    old_status = str(merged.get(status_key) or "")
+                    if new_status and (old_status in ("", "pending") or new_status != "pending"):
+                        for fk in fields:
+                            merged[fk] = str(projection.get(fk) or "")
             db.execute(
                 "INSERT OR REPLACE INTO engine_live_prompts(job_id, runtime_key, projection_json) VALUES (?,?,?)",
-                (job_id, runtime_key, json.dumps(projection, ensure_ascii=False)),
+                (job_id, runtime_key, json.dumps(merged, ensure_ascii=False)),
             )
             if call_id:
                 db.execute("UPDATE active_tool_calls SET job_id=? WHERE id=? AND job_id IS NULL", (job_id, call_id))
@@ -1629,6 +1707,9 @@ class Store(NoteRouting):
                     "promptUiSummary": r["prompt_ui_summary"] or "",
                     "promptUiSummaryModel": r["prompt_ui_summary_model"] or "",
                     "promptUiSummaryStatus": r["prompt_ui_summary_status"] or "",
+                    "takeUiSummary": r["take_ui_summary"] or "",
+                    "takeUiSummaryModel": r["take_ui_summary_model"] or "",
+                    "takeUiSummaryStatus": r["take_ui_summary_status"] or "",
                     "uiTitle": r["ui_title"] or "",
                     "uiTitleModel": r["ui_title_model"] or "",
                     "uiTitleStatus": r["ui_title_status"] or "",

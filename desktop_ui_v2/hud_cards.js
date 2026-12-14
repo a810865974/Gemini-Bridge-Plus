@@ -210,7 +210,14 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
             .map(({ st: step, items }, idx) => {
               const st = step || items[items.length - 1].st;
               const groupCount = items?.length || 1;
-              const icon = st.running ? "🔄" : isOpsError(st.status) ? "⚠️" : "✅";
+              const classify = window.opsChat?.classifyStepOutcome;
+              const groupHasRunning = groupCount > 1
+                ? items.some(({ st: item }) => (classify ? classify(item) === "running" : Boolean(item.running)))
+                : Boolean(st.running);
+              const groupRealErrors = groupCount > 1
+                ? items.filter(({ st: item }) => (classify ? classify(item) === "real_error" : isOpsError(item.status))).length
+                : (classify ? (classify(st) === "real_error" ? 1 : 0) : (isOpsError(st.status) ? 1 : 0));
+              const icon = groupHasRunning ? "🔄" : groupRealErrors > 0 ? "⚠️" : "✅";
               const rawSummary = String(st.summary || "");
               const engMatch = rawSummary.match(/^\[(Codex|AGY)\s*·\s*([^\]]+)\]\s*(.*)$/);
               const actionLabel = window.gbLabels.formatActionLabel(st.action, state.lang);
@@ -227,7 +234,10 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               let modelTip = "";
               if (groupCount > 1) {
                 const count = state.lang === "en" ? `${groupCount} times` : `${groupCount} 次`;
-                labelHtml = esc(`${actionLabel} · ${count}`);
+                const errBadge = groupRealErrors > 0
+                  ? ` <span class="td-group-err-badge">${state.lang === "en" ? `${groupRealErrors} ${groupRealErrors === 1 ? "error" : "errors"}` : `含 ${groupRealErrors} 项异常`}</span>`
+                  : "";
+                labelHtml = `${esc(`${actionLabel} · ${count}`)}${errBadge}`;
               } else if (hasBadge) {
                 const badgeEngine = isGeminiWebStep ? "gemini_web" : engine;
                 modelTip = window.formatModelLabel({

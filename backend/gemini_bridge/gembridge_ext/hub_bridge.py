@@ -336,6 +336,11 @@ def _record_gemini_web_usage_entry(
         }
         if prompt_preview and existing.get("promptUiSummaryStatus") not in ("ready", "skipped_short"):
             me_mgr._start_hud_worker(me_mgr._summarize_hud_text(hud_job, prompt_preview, is_prompt=True))
+        if prompt_preview and existing.get("takeUiSummaryStatus") not in ("ready", "skipped_short"):
+            take_match = _HUD_AI_GEMINI_TAKE.search(prompt_preview)
+            take_text = take_match.group(1).strip() if take_match else ""
+            if take_text:
+                me_mgr._start_hud_worker(me_mgr._summarize_hud_text(hud_job, take_text, is_take=True))
         if (
             status in ("completed", "failed", "interrupted")
             and summary_preview

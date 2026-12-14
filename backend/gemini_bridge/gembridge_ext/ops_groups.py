@@ -36,6 +36,7 @@ CHAT_PROPAGATE_BURST_SECONDS = 60.0
 _UI_SUMMARY_GROUPS = (
     ("uiSummary", "uiSummaryModel", "uiSummaryStatus"),
     ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus"),
+    ("takeUiSummary", "takeUiSummaryModel", "takeUiSummaryStatus"),
     ("uiTitle", "uiTitleModel", "uiTitleStatus"),
 )
 _UI_SUMMARY_FIELDS = tuple(field for fields in _UI_SUMMARY_GROUPS for field in fields)

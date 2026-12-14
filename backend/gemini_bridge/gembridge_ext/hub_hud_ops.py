@@ -180,7 +180,11 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
             src = lp
         else:
             src = job
-            if src.get("promptUiSummaryStatus") not in ("ready", "skipped_short"):
+            has_take_pending = src.get("takeUiSummaryStatus") == "pending" or (
+                "[[GEMINI_TAKE]]" in str(src.get("promptPreview") or "")
+                and src.get("takeUiSummaryStatus") not in ("ready", "skipped_short")
+            )
+            if src.get("promptUiSummaryStatus") not in ("ready", "skipped_short") or has_take_pending:
                 lp = _get_live_prompts().get(job_id)
         started = src.get("startedTs") or src.get("createdTs") or 0.0
         finished = src.get("finishedTs") or 0.0
@@ -197,6 +201,13 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
             p_status = str(lp.get("promptUiSummaryStatus") or "")
             p_summary = str(lp.get("promptUiSummary") or "")
             p_model = str(lp.get("promptUiSummaryModel") or "")
+        t_status = str(src.get("takeUiSummaryStatus") or "")
+        t_summary = str(src.get("takeUiSummary") or "")
+        t_model = str(src.get("takeUiSummaryModel") or "")
+        if lp is not None and lp.get("takeUiSummaryStatus") and t_status in ("", "pending"):
+            t_status = str(lp.get("takeUiSummaryStatus") or "")
+            t_summary = str(lp.get("takeUiSummary") or "")
+            t_model = str(lp.get("takeUiSummaryModel") or "")
         jobs.append({
             "jobId": job_id,
             "engine": src.get("engine") or "",
@@ -215,6 +226,9 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
             "promptUiSummary": p_summary,
             "promptUiSummaryModel": p_model,
             "promptUiSummaryStatus": p_status,
+            "takeUiSummary": t_summary,
+            "takeUiSummaryModel": t_model,
+            "takeUiSummaryStatus": t_status,
         })
     return {"groupId": request.get("groupId"), "jobs": jobs, "needsFullRefresh": needs_full_refresh}
 

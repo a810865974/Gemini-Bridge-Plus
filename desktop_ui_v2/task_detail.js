@@ -491,6 +491,7 @@
   function mergeSummaryFields(target, source) {
     const groups = [
       ["promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus"],
+      ["takeUiSummary", "takeUiSummaryModel", "takeUiSummaryStatus"],
       ["uiSummary", "uiSummaryModel", "uiSummaryStatus"],
     ];
     for (const [textKey, modelKey, statusKey] of groups) {
@@ -522,6 +523,9 @@
         promptUiSummary,
         promptUiSummaryModel,
         promptUiSummaryStatus,
+        takeUiSummary,
+        takeUiSummaryModel,
+        takeUiSummaryStatus,
         uiSummary,
         uiSummaryModel,
         uiSummaryStatus,

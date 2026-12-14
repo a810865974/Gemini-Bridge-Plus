@@ -15,12 +15,18 @@
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
     "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
     "write_file", "write_project_files", "run_command", "run_task", "project_pipeline", "web_audit",
+    "file_access_scope", "delete_file", "move_file", "create_directory", "parse_doc",
+    "window_screenshot", "read_image", "checkpoints_list", "checkpoints_restore",
   ]);
   const verifyActions = new Set([
     "run_command", "web_audit", "window_screenshot", "git_read", "run_task", "command_status", "task_status",
   ]);
-  const canMerge = (st) => mergeActions.has(st.action) && !st.running
-    && /^(ok|success|succeeded|completed)$/i.test(st.status || "");
+  const readOnlyProbeActions = new Set([
+    "read_file", "read_lines", "read_project_files", "search_files",
+    "list_directory", "project_inspect", "git_read", "file_access_scope",
+  ]);
+  const softMissRe = /not found|no such file|not exist|不存在|未找到|no matches|无匹配/i;
+  const canMerge = (st) => mergeActions.has(st.action);
   const logIcons = {
     copy: '<path d="M9 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3"/><rect x="9" y="3" width="6" height="4" rx="1"/>',
     reveal: '<path d="M3 17V6a2 2 0 0 1 2-2h4l2 3h7a2 2 0 0 1 2 2v2M3 17l3-6h16l-3 8H5a2 2 0 0 1-2-2Z"/>',
@@ -76,6 +82,16 @@
   const caret = '<span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 12 12" data-collapse-caret><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>';
   const isRunning = (status) => /^(running|queued|pending)$/i.test(status || "");
   const isError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
+  function classifyStepOutcome(st) {
+    if (!st) return "ok";
+    if (st.running || isRunning(st.status)) return "running";
+    if (!isError(st.status)) return "ok";
+    if (readOnlyProbeActions.has(st.action)) {
+      const text = [st.error, st.errorMessage, st.summary, st.log, st.message].filter(Boolean).join("\n");
+      if (softMissRe.test(text)) return "soft_miss";
+    }
+    return "real_error";
+  }
   const parseTsSec = (iso) => {
     const ms = Date.parse(iso || "");
     return Number.isFinite(ms) ? ms / 1000 : 0;
@@ -129,12 +145,18 @@
     for (const entry of ordered) {
       const previous = entries[entries.length - 1];
       if (!entry.turn && canMerge(entry.st) && previous?.items
-          && previous.items[0].st.action === entry.st.action
-          && previous.items[0].st.projectId === entry.st.projectId) {
-        previous.items.push(entry);
-      } else {
-        entries.push(!entry.turn && canMerge(entry.st) ? { items: [entry] } : entry);
+          && previous.items[0].st.action === entry.st.action) {
+        const groupPid = previous.projectId || "";
+        const entryPid = entry.st.projectId || "";
+        if (!groupPid || !entryPid || groupPid === entryPid) {
+          previous.items.push(entry);
+          if (!groupPid && entryPid) previous.projectId = entryPid;
+          continue;
+        }
       }
+      entries.push(!entry.turn && canMerge(entry.st)
+        ? { items: [entry], projectId: entry.st.projectId || "" }
+        : entry);
     }
     return entries;
   }
@@ -330,6 +352,81 @@
     return { take: m[1].trim(), prompt: m[2].trim() };
   }
 
+  function extractGeminiWebReviewStatus(turn, { en = false } = {}) {
+    const first = turn?.first || turn || {};
+    const ref = turn?.jobRef || first.jobRef || {};
+    const engine = first.engine || ref.engine || (isGeminiWebRoot(first) ? "gemini_web" : "");
+    if (engine !== "gemini_web") return null;
+    const status = turnStatus(first, ref);
+    if (first.running || isRunning(status)) {
+      return { kind: "running", icon: "🔄", label: en ? "Reviewing…" : "审核中…" };
+    }
+    if (isError(status)) {
+      return { kind: "error", icon: "⚠️", label: en ? "Review interrupted" : "审核中断" };
+    }
+    const replyRaw = cleanReply(first.responsePreview || ref.summaryPreview || first.log || "");
+    const uiSummary = String(first.uiSummary || ref.uiSummary || "").trim();
+    const combined = [replyRaw, uiSummary].filter(Boolean).join("\n");
+    const scanText = replyRaw || uiSummary;
+    const counts = { P0: 0, P1: 0, P2: 0 };
+    const negatedRe = /(?:无|没有|未发现|零|0\s*(?:个|项|处)?|cleared|resolved|fixed|已修复|已解决)\s*(?:未解决的?\s*)?(?:P[012](?:\s*\/\s*P[012])*)/i;
+    const zeroValueRe = /P[012]\s*[:：]\s*(?:无|0|none|暂无|未发现)(?:$|[\s，。,.;；)）\]】])/i;
+    const findingLineRe = /(?:^|[\s*•\-–—\d.)(\[【])(P[012])(?!\s*\/)(?:\s*[\]】\)：:、\-–—]|\s+(?:问题|缺陷|风险|阻断|严重|高危|中危|建议|bug|issue))/i;
+    const headingRe = /^#{1,6}\s+/;
+    const resolvedLineRe = /(?:已修复|已解决|已收口|上一轮|resolved|fixed)/i;
+    const passRe = /(?:复审通过|审核通过|无\s*P0\s*\/\s*P1\s*\/\s*P2|零问题|(?:review|re-?review)\s+passed|no\s+P0\/P1\/P2)/i;
+    for (const rawLine of scanText.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || headingRe.test(line) || negatedRe.test(line) || zeroValueRe.test(line)) continue;
+      const m = findingLineRe.exec(line);
+      if (m) {
+        const sev = m[1].toUpperCase();
+        if (sev in counts) counts[sev]++;
+      }
+    }
+    if (counts.P0 === 0 && counts.P1 === 0 && counts.P2 === 0 && passRe.test(combined)) {
+      return {
+        kind: "pass",
+        icon: "✅",
+        label: en ? "Review passed (no P0/P1/P2)" : "审核通过（无 P0/P1/P2）",
+      };
+    }
+    if (counts.P0 === 0 && counts.P1 === 0 && counts.P2 === 0) {
+      const explicitCountRe = /(\d+)\s*(?:个|项|处)?\s*(P[012])(?!\s*\/)\b/gi;
+      for (const rawLine of scanText.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || resolvedLineRe.test(line)) continue;
+        for (const clause of line.split(/[，。,.;；]+/)) {
+          if (!clause || negatedRe.test(clause) || zeroValueRe.test(clause)) continue;
+          explicitCountRe.lastIndex = 0;
+          let match;
+          while ((match = explicitCountRe.exec(clause)) !== null) {
+            const num = Number(match[1]);
+            const sev = match[2].toUpperCase();
+            if (num > 0 && sev in counts) counts[sev] += num;
+          }
+        }
+      }
+    }
+    const totalIssues = counts.P0 + counts.P1 + counts.P2;
+    if (totalIssues > 0) {
+      const parts = ["P0", "P1", "P2"]
+        .filter((k) => counts[k] > 0)
+        .map((k) => (en ? `${counts[k]} ${k}` : `${counts[k]} 个 ${k}`));
+      return {
+        kind: "issues",
+        icon: "⚠️",
+        label: en ? `Found ${parts.join(" · ")}` : `发现 ${parts.join(" · ")}`,
+        counts,
+      };
+    }
+    return {
+      kind: "done",
+      icon: "✨",
+      label: en ? "Gemini Web analysis done" : "分身分析完成",
+    };
+  }
+
   function render(steps, options) {
     const { ordinarySteps, turns } = groupSteps(steps);
     const { lang, esc, formatTime, formatAction, formatStatus, usage, renderStep } = options;
@@ -359,13 +456,18 @@
       const promptUiSummaryStatus = String(first.promptUiSummaryStatus || ref.promptUiSummaryStatus || "").trim();
       const promptUiSummaryModel = String(first.promptUiSummaryModel || ref.promptUiSummaryModel || "").trim();
       const hasPromptUiSummary = Boolean(prompt && promptUiSummary) && (promptUiSummaryStatus === "ready" || Boolean(promptUiSummary));
+      const takeUiSummary = String(first.takeUiSummary || ref.takeUiSummary || "").trim();
+      const takeUiSummaryStatus = String(first.takeUiSummaryStatus || ref.takeUiSummaryStatus || "").trim();
+      const takeUiSummaryModel = String(first.takeUiSummaryModel || ref.takeUiSummaryModel || "").trim();
+      const hasTakeUiSummary = Boolean(take && takeUiSummary) && (takeUiSummaryStatus === "ready" || Boolean(takeUiSummary));
       const rawKey = jobId(first) || first.callId || first.id || `${first.createdAt || ""}:${engineKey}:${String(prompt || "").slice(0, 40)}`;
       const promptRawKey = `prompt:${rawKey}`;
+      const takeRawKey = `take:${rawKey}`;
       const subStepsRawKey = `substeps:${rawKey}`;
       const subSteps = Array.isArray(first.subSteps) && first.subSteps.length
         ? first.subSteps
         : (Array.isArray(ref.subSteps) ? ref.subSteps : []);
-      const rawExpansion = (hasUiSummary || hasPromptUiSummary || subSteps.length) ? readReplyRawExpansion() : null;
+      const rawExpansion = (hasUiSummary || hasPromptUiSummary || hasTakeUiSummary || subSteps.length) ? readReplyRawExpansion() : null;
       const formatSummaryModel = (modelName) => modelName
         ? (window.formatModelLabel ? window.formatModelLabel({ model: modelName, lang: lang === "zh" ? "zh-CN" : lang }) : modelName)
         : "";
@@ -394,7 +496,7 @@
           : `<div class="td-chat-text">${esc(prompt)}</div>`;
       const replyBodyHtml = hasUiSummary
         ? renderSummaryFold(uiSummary, uiSummaryModel, reply, rawKey, rawExpansion.get(rawKey) === true)
-        : `<div class="td-chat-text"${running && engine === "codex" ? " data-live-reply" : ""}>${esc(reply)}</div>`;
+        : `<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini") ? " data-live-reply" : ""}>${esc(reply)}</div>`;
       const progressText = cleanProgress(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
       const tokens = first.tokenUsage || ref.tokenUsage;
@@ -421,13 +523,18 @@
           </div>
           ${avatar("gemini", "Gemini")}
         </div>`;
+      const takeBodyHtml = !take
+        ? ""
+        : hasTakeUiSummary
+          ? renderSummaryFold(takeUiSummary, takeUiSummaryModel, take, takeRawKey, rawExpansion.get(takeRawKey) === true)
+          : `<div class="td-chat-text">${esc(take)}</div>`;
       const takeHtml = (!suppressTake && take) ? `<div class="td-chat-message td-chat-request">
           <div class="td-chat-bubble td-chat-take-bubble">
             <div class="td-chat-head td-chat-meta">
               <strong>${en ? "Gemini · Independent Take" : "Gemini · 独立建议"}</strong>
               <span class="td-verify-local-tag">${en ? "Blind round · not leaked" : "盲审前判断 · 未透给子模型"}</span>
             </div>
-            <div class="td-chat-text">${esc(take)}</div>
+            ${takeBodyHtml}
           </div>
           ${avatar("gemini", "Gemini")}
         </div>` : "";
@@ -477,6 +584,12 @@
           </div>`;
         })()
         : "";
+      const reviewStatus = engineKey === "gemini"
+        ? extractGeminiWebReviewStatus({ first, steps: entries, jobRef: ref }, { en })
+        : null;
+      const reviewStatusHtml = reviewStatus
+        ? `<div class="td-chat-review-status td-chat-review-${esc(reviewStatus.kind)}"><span class="td-chat-review-icon" aria-hidden="true">${reviewStatus.icon}</span><span>${esc(reviewStatus.label)}</span></div>`
+        : "";
       return `<div class="td-chat-turn">
         ${reqHtml}
         ${takeHtml}
@@ -491,6 +604,7 @@
               ? `<div class="td-chat-text td-chat-progress">${esc(progressText)}</div>` : ""}
             ${notes.map((note) => `<div class="td-chat-text td-chat-meta">${esc(note)}</div>`).join("")}
             ${fullLogPath ? renderLog(fullLogPath, en, esc) : ""}
+            ${reviewStatusHtml}
           </div>
         </div>
       </div>`;
@@ -548,7 +662,8 @@
       }
       return timeline;
     };
-    const renderVerifyBubble = (group) => {
+    const verifyExpansion = readVerifyFoldExpansion();
+    const renderVerifyBubble = (group, verifyIndex) => {
       const items = group.items || [];
       if (!items.length) return "";
       const hasRunning = items.some(({ st }) => st.running || isRunning(st.status));
@@ -561,6 +676,9 @@
           : (en ? "Passed" : "通过");
       const countText = en ? `${items.length} ${items.length === 1 ? "step" : "steps"}` : `${items.length} 步`;
       const localTag = en ? "Local only · not sent" : "本地记录 · 未发给子模型";
+      const firstItem = items[0]?.st || {};
+      const verifyKey = firstItem.callId || firstItem.id || `verify:${firstItem.createdAt || group.ts || verifyIndex}`;
+      const verifyOpen = verifyExpansion.get(verifyKey) === true;
       const rowsHtml = items.map(({ st }) => {
         const icon = (st.running || isRunning(st.status)) ? "🔄" : isError(st.status) ? "⚠️" : "✅";
         const label = formatAction(st.action);
@@ -579,7 +697,7 @@
               <span class="pill">${esc(countText)}</span>
               <span class="td-verify-local-tag">${esc(localTag)}</span>
             </div>
-            <details class="td-verify-fold">
+            <details class="td-verify-fold" data-verify-key="${esc(verifyKey)}"${verifyOpen ? " open" : ""}>
               <summary>${en ? "View verification steps" : "展开验证步骤详情"}</summary>
               <div class="td-verify-list">${rowsHtml}</div>
             </details>
@@ -593,44 +711,46 @@
     const isGroupChat = distinctEngines.size >= 2;
     const renderChatTimelineHtml = () => {
       const normalizeText = (text) => String(text || "").replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim();
-      const isDuplicateParallelPrompt = (a, b, dtSec, diffEngine) => {
-        if (!a || !b) return false;
-        if (a === b && dtSec <= 120) return true;
-        if (diffEngine && dtSec <= 30) {
-          const minLen = Math.min(a.length, b.length);
-          if (minLen >= 80 && (a.startsWith(b) || b.startsWith(a))) return true;
-        }
+      const isDuplicatePrompt = (curPrompt, curSummary, curTs, curEngine, prev) => {
+        const hasTs = curTs > 0 && prev.ts > 0;
+        if (hasTs && Math.abs(curTs - prev.ts) > 180) return false;
+        if (curPrompt && prev.normPrompt && curPrompt === prev.normPrompt) return true;
+        if (!hasTs) return false;
+        const diffEngine = Boolean(curEngine && prev.engine && curEngine !== prev.engine);
+        if (diffEngine && curSummary && prev.normSummary && curSummary === prev.normSummary) return true;
+        if (!curPrompt || !prev.normPrompt) return false;
+        const minLen = Math.min(curPrompt.length, prev.normPrompt.length);
+        if (minLen >= 40 && (curPrompt.includes(prev.normPrompt) || prev.normPrompt.includes(curPrompt))) return true;
         return false;
       };
-      let lastPrompt = "";
+      const recentPrompts = [];
       let lastTake = "";
-      let lastEngine = "";
-      let lastTurnTs = -Infinity;
+      let lastTakeTs = -Infinity;
+      let verifyIndex = 0;
       return chatTimeline.map((node) => {
         if (node.kind === "verify") {
-          lastPrompt = "";
-          lastTake = "";
-          lastEngine = "";
-          lastTurnTs = -Infinity;
-          return renderVerifyBubble(node);
+          return renderVerifyBubble(node, verifyIndex++);
         }
         const rawPrompt = node.turn.first.promptPreview || node.turn.jobRef?.promptPreview || node.turn.first.summary;
         const { take, prompt } = splitModeratorTake(rawPrompt);
         const normPrompt = normalizeText(prompt);
+        const normSummary = normalizeText(node.turn.first.promptUiSummary || node.turn.jobRef?.promptUiSummary || "");
         const normTake = normalizeText(take);
         const curEngine = String(node.turn.first.engine || node.turn.jobRef?.engine || "").toLowerCase();
-        const dtSec = Math.abs(node.ts - lastTurnTs);
-        const diffEngine = Boolean(curEngine && lastEngine && curEngine !== lastEngine);
-        const suppressRequest = isDuplicateParallelPrompt(normPrompt, lastPrompt, dtSec, diffEngine);
-        const suppressTake = Boolean(normTake && normTake === lastTake && dtSec <= 120);
-        if (suppressRequest) {
-          if (normPrompt.length > lastPrompt.length) lastPrompt = normPrompt;
-        } else {
-          lastPrompt = normPrompt;
+        const matched = recentPrompts.find((prev) => isDuplicatePrompt(normPrompt, normSummary, node.ts, curEngine, prev));
+        const suppressRequest = Boolean(matched);
+        const suppressTake = Boolean(normTake && normTake === lastTake && Math.abs(node.ts - lastTakeTs) <= 180);
+        if (matched) {
+          if (normPrompt.length > matched.normPrompt.length) matched.normPrompt = normPrompt;
+          if (!matched.normSummary && normSummary) matched.normSummary = normSummary;
+        } else if (normPrompt || normSummary) {
+          recentPrompts.push({ normPrompt, normSummary, ts: node.ts, engine: curEngine });
+          if (recentPrompts.length > 6) recentPrompts.shift();
         }
-        if (normTake) lastTake = normTake;
-        lastEngine = curEngine;
-        lastTurnTs = node.ts;
+        if (normTake) {
+          lastTake = normTake;
+          lastTakeTs = node.ts;
+        }
         return renderTurn(node.turn, { suppressRequest, suppressTake });
       }).join("");
     };
@@ -644,12 +764,13 @@
       </details>` : summaryHtml;
       return { ordinarySteps: remainingOrdinarySteps, chatHtml };
     }
-    const sectionSummary = (step, index, { icon, title, model, pill, description }) => `
+    const sectionSummary = (step, index, { icon, title, model, badge, pill, description }) => `
       <summary class="td-fold-summary">
         <span class="td-ops-head">
           <span class="td-ops-head-left">${caret}<span class="td-ops-idx">#${index + 1}</span>
             <span>${icon}</span><strong>${esc(title)}</strong>
             ${model ? `<strong class="td-fold-model">${esc(model)}</strong>` : ""}
+            ${badge || ""}
           </span>
           ${pill}
         </span>
@@ -693,18 +814,35 @@
       const title = formatAction(first.st.action);
       const count = en ? `${items.length} times` : `${items.length} 次`;
       const key = first.st.callId || first.st.id || `${first.st.createdAt}:${first.idx}`;
+      const hasRunning = items.some(({ st }) => classifyStepOutcome(st) === "running");
+      const realErrorCount = items.filter(({ st }) => classifyStepOutcome(st) === "real_error").length;
+      const groupIcon = hasRunning ? "🔄" : realErrorCount > 0 ? "⚠️" : "✅";
+      const groupPill = hasRunning
+        ? `<span class="pill info">${esc(formatStatus("running"))}</span>`
+        : realErrorCount > 0
+          ? `<span class="pill warn">${esc(formatStatus("error"))}</span>`
+          : successPill;
+      const errBadge = realErrorCount > 0
+        ? `<span class="td-group-err-badge">${en ? `${realErrorCount} ${realErrorCount === 1 ? "error" : "errors"}` : `含 ${realErrorCount} 项异常`}</span>`
+        : "";
       return `<details class="td-section-card td-step-group" data-turn-key="${esc("group:" + key)}">
         ${sectionSummary(items[items.length - 1].st, index, {
-          icon: "✅", title, pill: successPill, description: `${title} ${count}`,
+          icon: groupIcon, title, badge: errBadge, pill: groupPill, description: `${title} ${count}`,
         })}
-        <div class="td-ops-list">${items.map(({ st }) => `
+        <div class="td-ops-list">${items.map(({ st }) => {
+          const outcome = classifyStepOutcome(st);
+          const childIcon = outcome === "running" ? "🔄" : isError(st.status) ? "⚠️" : "✅";
+          const childPillCls = outcome === "running" ? "info" : isError(st.status) ? "warn" : "ok";
+          const childStatus = st.status || (st.running ? "running" : "ok");
+          return `
           <div class="td-ops-step td-merged-step">
             <div class="td-ops-head">
-              <div class="td-ops-meta"><span>✅</span>${formatStepMeta(st, options, [st.callId])}</div>
-              ${successPill}
+              <div class="td-ops-meta"><span>${childIcon}</span>${formatStepMeta(st, options, [st.callId])}</div>
+              <span class="pill ${childPillCls}">${esc(formatStatus(childStatus))}</span>
             </div>
             <div>${stepContent(st, esc, lang)}</div>
-          </div>`).join("")}</div>
+          </div>`;
+        }).join("")}</div>
       </details>`;
     }).join("");
     return { summaryHtml: turns.length ? "" : summaryHtml, entriesHtml };
@@ -712,6 +850,9 @@
 
   const expansionStorageKey = "gb_plus_task_card_expansion";
   const replyRawExpansionStorageKey = "gb_plus_reply_raw_expansion";
+  const verifyFoldExpansionStorageKey = "gb_plus_verify_fold_expansion";
+  const isDetailsOpen = (el) => Boolean(window.collapseAnim?.isOpen ? window.collapseAnim.isOpen(el) : el?.open);
+
   function readExpansion() {
     try {
       return new Map(JSON.parse(window.localStorage.getItem(expansionStorageKey) || "[]"));
@@ -740,20 +881,65 @@
     }
   }
 
+  function readVerifyFoldExpansion() {
+    try {
+      return new Map(JSON.parse(window.localStorage.getItem(verifyFoldExpansionStorageKey) || "[]"));
+    } catch {
+      return new Map();
+    }
+  }
+
+  function writeVerifyFoldExpansion(verifyKey, isOpen) {
+    if (!verifyKey) return;
+    const entries = readVerifyFoldExpansion();
+    entries.delete(verifyKey);
+    entries.set(verifyKey, Boolean(isOpen));
+    try {
+      window.localStorage.setItem(verifyFoldExpansionStorageKey, JSON.stringify([...entries].slice(-200)));
+    } catch {
+      // Storage may be unavailable in the webview.
+    }
+  }
+
   function bindReplyRawFold(fold, previousOpen) {
     const rawKey = fold.dataset?.replyRawKey;
     if (!rawKey) return;
     const stored = readReplyRawExpansion();
-    let lastOpen = stored.has(rawKey)
-      ? stored.get(rawKey) === true
-      : previousOpen.has(rawKey)
-        ? previousOpen.get(rawKey) === true
+    let lastOpen = previousOpen.has(rawKey)
+      ? previousOpen.get(rawKey) === true
+      : stored.has(rawKey)
+        ? stored.get(rawKey) === true
         : Boolean(fold.open);
     fold.open = lastOpen;
-    fold.addEventListener("toggle", () => {
-      if (fold.open === lastOpen) return;
-      lastOpen = Boolean(fold.open);
+    if (previousOpen.has(rawKey) && stored.get(rawKey) !== lastOpen) {
       writeReplyRawExpansion(rawKey, lastOpen);
+    }
+    fold.addEventListener("toggle", () => {
+      const nextOpen = isDetailsOpen(fold);
+      if (nextOpen === lastOpen) return;
+      lastOpen = nextOpen;
+      writeReplyRawExpansion(rawKey, lastOpen);
+    });
+  }
+
+  function bindVerifyFold(fold, previousOpen) {
+    const verifyKey = fold.dataset?.verifyKey;
+    if (!verifyKey) return;
+    const stored = readVerifyFoldExpansion();
+    let lastOpen = previousOpen.has(verifyKey)
+      ? previousOpen.get(verifyKey) === true
+      : stored.has(verifyKey)
+        ? stored.get(verifyKey) === true
+        : Boolean(fold.open);
+    fold.open = lastOpen;
+    if (previousOpen.has(verifyKey) && stored.get(verifyKey) !== lastOpen) {
+      writeVerifyFoldExpansion(verifyKey, lastOpen);
+    }
+    fold.addEventListener("toggle", () => {
+      const nextOpen = isDetailsOpen(fold);
+      if (nextOpen === lastOpen) return;
+      lastOpen = nextOpen;
+      writeVerifyFoldExpansion(verifyKey, lastOpen);
     });
   }
 
@@ -762,8 +948,9 @@
     let lastOpen = readExpansion().get(key) === true;
     card.open = lastOpen;
     card.addEventListener("toggle", () => {
-      if (card.open === lastOpen) return;
-      lastOpen = card.open;
+      const nextOpen = isDetailsOpen(card);
+      if (nextOpen === lastOpen) return;
+      lastOpen = nextOpen;
       const entries = readExpansion();
       entries.delete(key);
       entries.set(key, lastOpen);
@@ -804,20 +991,29 @@
     }
     state.lastHtml = skipUnchanged ? html : null;
     const previous = new Map();
+    const previousGroupOpen = new Map();
     const previousRawOpen = new Map();
+    const previousVerifyOpen = new Map();
     if (sameCard) {
       for (const card of mainEl.querySelectorAll(selector)) {
         const scroll = card.querySelector(".td-chat-scroll");
+        const openNow = isDetailsOpen(card);
         const scrollTop = card.open ? scroll.scrollTop : Number(scroll.dataset.savedScrollTop) || 0;
         previous.set(card.dataset.turnKey, {
-          open: window.collapseAnim.isOpen(card),
+          open: openNow,
           scrollTop,
           nearBottom: card.open && scroll.scrollHeight - scroll.clientHeight - scrollTop <= 32,
           live: !!card.querySelector("[data-live-reply]"),
         });
       }
+      for (const group of mainEl.querySelectorAll(".td-step-group[data-turn-key]")) {
+        if (group.dataset?.turnKey) previousGroupOpen.set(group.dataset.turnKey, isDetailsOpen(group));
+      }
       for (const fold of mainEl.querySelectorAll("details.td-chat-raw-fold[data-reply-raw-key]")) {
-        if (fold.dataset?.replyRawKey) previousRawOpen.set(fold.dataset.replyRawKey, Boolean(fold.open));
+        if (fold.dataset?.replyRawKey) previousRawOpen.set(fold.dataset.replyRawKey, isDetailsOpen(fold));
+      }
+      for (const fold of mainEl.querySelectorAll("details.td-verify-fold[data-verify-key]")) {
+        if (fold.dataset?.verifyKey) previousVerifyOpen.set(fold.dataset.verifyKey, isDetailsOpen(fold));
       }
     }
     const outerTop = sameCard ? mainEl.scrollTop : 0;
@@ -845,9 +1041,15 @@
     });
     for (const card of mainEl.querySelectorAll(".td-step-group[data-turn-key]")) {
       restoreExpansion(card, taskId);
+      if (previousGroupOpen.has(card.dataset.turnKey)) {
+        card.open = previousGroupOpen.get(card.dataset.turnKey);
+      }
     }
     for (const fold of mainEl.querySelectorAll("details.td-chat-raw-fold[data-reply-raw-key]")) {
       bindReplyRawFold(fold, previousRawOpen);
+    }
+    for (const fold of mainEl.querySelectorAll("details.td-verify-fold[data-verify-key]")) {
+      bindVerifyFold(fold, previousVerifyOpen);
     }
     if (sameCard) mainEl.scrollTop = outerTop;
     for (const button of mainEl.querySelectorAll("[data-copy-path], [data-reveal-path], [data-copy-summary]")) {
@@ -1009,5 +1211,5 @@
     return true;
   }
 
-  window.opsChat = { displayEntries, formatStepMeta, stepContent, displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
+  window.opsChat = { displayEntries, classifyStepOutcome, extractGeminiWebReviewStatus, formatStepMeta, stepContent, displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
 })();

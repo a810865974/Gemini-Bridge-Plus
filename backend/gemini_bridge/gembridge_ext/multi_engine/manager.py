@@ -425,6 +425,9 @@ class MultiEngineManager:
                 "promptUiSummary": j.get("promptUiSummary") or "",
                 "promptUiSummaryModel": j.get("promptUiSummaryModel") or "",
                 "promptUiSummaryStatus": j.get("promptUiSummaryStatus") or "",
+                "takeUiSummary": j.get("takeUiSummary") or "",
+                "takeUiSummaryModel": j.get("takeUiSummaryModel") or "",
+                "takeUiSummaryStatus": j.get("takeUiSummaryStatus") or "",
                 "uiTitle": j.get("uiTitle") or "",
                 "uiTitleModel": j.get("uiTitleModel") or "",
                 "uiTitleStatus": j.get("uiTitleStatus") or "",
@@ -475,6 +478,9 @@ class MultiEngineManager:
         if project_id and str(j.get("projectId") or "") != project_id:
             return None
         out = dict(j)
+        out.setdefault("takeUiSummary", j.get("takeUiSummary") or "")
+        out.setdefault("takeUiSummaryModel", j.get("takeUiSummaryModel") or "")
+        out.setdefault("takeUiSummaryStatus", j.get("takeUiSummaryStatus") or "")
         last_ev = out.get("lastEventTs")
         if isinstance(last_ev, (int, float)) and last_ev > 0:
             out["lastEventAgeSec"] = round(max(0.0, time.time() - float(last_ev)), 1)
@@ -1362,6 +1368,8 @@ class MultiEngineManager:
         self._done_events[job_id] = done_ev
         self._prune_jobs()
         self._start_hud_worker(self._summarize_hud_text(job, visible_prompt, is_prompt=True))
+        if readonly and take_clean:
+            self._start_hud_worker(self._summarize_hud_text(job, take_clean, is_take=True))
 
         active_watchdog: ProgressLeaseWatchdog | None = None
         trip_decision: TripDecision | None = None
@@ -1912,6 +1920,9 @@ class MultiEngineManager:
                     "promptUiSummary": job.get("promptUiSummary") or "",
                     "promptUiSummaryModel": job.get("promptUiSummaryModel") or "",
                     "promptUiSummaryStatus": job.get("promptUiSummaryStatus") or "",
+                    "takeUiSummary": job.get("takeUiSummary") or "",
+                    "takeUiSummaryModel": job.get("takeUiSummaryModel") or "",
+                    "takeUiSummaryStatus": job.get("takeUiSummaryStatus") or "",
                 }
             )
         except Exception:
@@ -1922,34 +1933,42 @@ class MultiEngineManager:
         self._hud_summary_workers.add(task)
         task.add_done_callback(self._hud_summary_workers.discard)
 
-    async def _summarize_hud_text(self, job: dict[str, Any], text: str, *, is_prompt: bool = False) -> None:
+    async def _summarize_hud_text(
+        self, job: dict[str, Any], text: str, *, is_prompt: bool = False, is_take: bool = False,
+    ) -> None:
         from ...control_store import Store
 
         try:
             if not token_config.is_flash_feature_enabled("hudChatSummary", self.state):
                 return
-            clean_text = _clean_hud_text(text, is_prompt=is_prompt)
+            clean_text = _clean_hud_text(text, is_prompt=(is_prompt and not is_take))
             digest = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
             job_id = job["jobId"]
             seen = self._hud_summary_keys.setdefault(job_id, set())
-            job_key = (is_prompt, digest)
+            mode = "take" if is_take else ("prompt" if is_prompt else "reply")
+            job_key = (mode, digest)
             if job_key in seen:
                 return
             seen.add(job_key)
             store = await asyncio.to_thread(Store, self.state / "control.sqlite3")
-            if is_prompt:
+            is_live = is_prompt or is_take
+            if is_live:
                 from ...permission_engine import executing_job
 
                 call = executing_job.get()
                 call_id = call[0] if call else ""
                 runtime_key = store.engine_live_runtime_key()
-                fields = ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus")
+                fields = (
+                    ("takeUiSummary", "takeUiSummaryModel", "takeUiSummaryStatus")
+                    if is_take
+                    else ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus")
+                )
             else:
                 fields = ("uiSummary", "uiSummaryModel", "uiSummaryStatus")
 
             async def set_summary(status: str, summary: str = "", model: str = "") -> bool:
                 values = dict(zip(fields, (summary, model, status)))
-                if is_prompt:
+                if is_live:
                     job.update(values)
                     projection = {key: job.get(key) for key in (
                         "jobId", "engine", "model", "effort", "readonly", "projectId", "createdAt", "promptPreview",
@@ -1962,14 +1981,21 @@ class MultiEngineManager:
                     job.update(values)
                 return written
 
-            if len(clean_text) < 500 and sum(bool(line.strip()) for line in clean_text.splitlines()) < 10:
+            if len(clean_text) < 50:
                 await set_summary("skipped_short")
                 return
             if not await set_summary("pending"):
                 return
 
             try:
-                if is_prompt:
+                if is_take:
+                    summary, model = await self._get_cached_hud_text(
+                        clean_text,
+                        f"take:{digest}",
+                        "精简提炼 Gemini 的独立观点与核心判断，保留关键结论和分歧点，仅使用原文内容。",
+                        feature="hudChatSummary",
+                    )
+                elif is_prompt:
                     summary, model = await self._get_hud_prompt_summary(clean_text, digest)
                 else:
                     summary, model = await self._generate_hud_text(
