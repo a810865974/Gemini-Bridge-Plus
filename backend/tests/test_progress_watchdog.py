@@ -157,5 +157,25 @@ class TestProgressWatchdog(unittest.TestCase):
         self.assertEqual(progress_msgs, [])
 
 
+    def test_powershell_long_wrapper_different_commands_do_not_trip_repeat_loop(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import _summarize_command
+
+        wd = ProgressLeaseWatchdog(declared_targets=[], repeat_loop_limit=6)
+        wrapper = '"C:\\Users\\008\\AppData\\Local\\Microsoft\\WindowsApps\\Microsoft.PowerShell_8wekyb3d8bbwe\\pwsh.exe" -NoLogo -NoProfile -Command '
+        shared_prefix = "python -c \"import fitz, json; doc = fitz.open(r'E:\\job\\references\\sample_magazine_2018_2019.pdf'); "
+        for idx in range(8):
+            cmd = f'{wrapper}"{shared_prefix}print(doc[{idx}].get_text())\""'
+            msg = f"运行命令: {_summarize_command(cmd)}"
+            self.assertNotIn("microsoft.powersh", msg.lower())
+            dec = wd.observe_progress_message(msg)
+            self.assertFalse(dec.tripped, f"Unexpected trip on distinct command #{idx}: {dec.detail}")
+
+        # Truly identical PowerShell command repeated 6x must still trip repeat_loop.
+        same_cmd = f'{wrapper}"python -c \"print(123)\""'
+        same_msg = f"运行命令: {_summarize_command(same_cmd)}"
+        for _ in range(5):
+            self.assertFalse(wd.observe_progress_message(same_msg).tripped)
+        self.assertEqual(wd.observe_progress_message(same_msg).reason, "repeat_loop")
+
 if __name__ == "__main__":
     unittest.main()

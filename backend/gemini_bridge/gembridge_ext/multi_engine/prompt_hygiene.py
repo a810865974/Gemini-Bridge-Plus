@@ -211,11 +211,32 @@ def _distill_readonly_text(text: str, max_chars: int = MAX_READONLY_SUMMARY_CHAR
     return "\n".join(out_lines).strip(), True
 
 
+_SHELL_WRAPPER_RE = re.compile(
+    r'^\s*(?:"[^"]*(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?"|\S*(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?)'
+    r'(?:\s+(?:-(?:NoLogo|NoProfile|NonInteractive|WindowStyle\s+\S+|ExecutionPolicy\s+\S+|InputFormat\s+\S+|OutputFormat\s+\S+|l|i)|/[qsk]))*'
+    r'\s+(?:-(?:Command|EncodedCommand|c|lc)|/c)\s+',
+    re.IGNORECASE,
+)
+
+
+def _strip_shell_wrapper(cmd_str: str) -> str:
+    """Strip verbose Windows/POSIX shell wrapper prefixes (e.g. Microsoft Store pwsh.exe)."""
+    s = str(cmd_str or "").strip()
+    m = _SHELL_WRAPPER_RE.match(s)
+    if not m:
+        return s
+    inner = s[m.end():].strip()
+    if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
+        inner = inner[1:-1].strip()
+    return inner or s
+
+
 def _summarize_command(cmd_str: str) -> str:
     """Extract readable action/target from verbose Windows PowerShell wrapper commands."""
-    s = str(cmd_str or "").strip()
-    if not s:
+    raw = str(cmd_str or "").strip()
+    if not raw:
         return ""
+    s = _strip_shell_wrapper(raw)
     m_cmd = re.search(r"\b(?:Get-Content|gc|cat|type|Select-String)\b(.*)$", s, re.IGNORECASE)
     if m_cmd:
         tail = re.split(r"[|;\r\n]", m_cmd.group(1), maxsplit=1)[0]
@@ -243,7 +264,11 @@ def _summarize_command(cmd_str: str) -> str:
     m_git = re.search(r"\bgit\s+(grep|diff|status|log|show)\b([^\n|;]{0,60})", s, re.IGNORECASE)
     if m_git:
         return f"git {m_git.group(1)}{m_git.group(2)}".strip()[:80]
-    return s[:100]
+    collapsed = " ".join(s.split())
+    if len(collapsed) <= 100:
+        return collapsed
+    digest = hashlib.sha1(collapsed.encode("utf-8", errors="ignore")).hexdigest()[:6]
+    return f"{collapsed[:86]}… [{digest}]"
 
 
 _summarize_codex_command = _summarize_command
