@@ -30,11 +30,18 @@ from .delegate_guard import (
     format_pilot_guard_watermark,
     resolve_effective_files,
 )
-from .delegate_review import is_high_risk_task, review_delegate_request
+from .delegate_review import (
+    _EFFORT_RANK,
+    is_high_risk_task,
+    review_delegate_request,
+    verify_missing_paths,
+)
 from .progress_watchdog import (
     ProgressLeaseWatchdog,
     TripDecision,
+    extract_total_input_tokens,
     format_budget_hint,
+    format_efficiency_summary_line,
 )
 from .git_baseline import MAX_FLASH_DIFF_CHARS, capture_baselines, collect_changes
 from .prompt_hygiene import (_compact_raw_log,_compute_agy_usage_delta,_distill_readonly_text,_inline_anchor_slices,_normalize_token_usage,_resolve_cli_binary,_resolve_supported_effort,build_hygiene_prefix,probe_local_env)
@@ -48,6 +55,65 @@ _HUD_TEXT_CACHE_SIZE = 32
 _GEMINI_TAKE_BLOCK = re.compile(r"\[\[GEMINI_TAKE\]\].*?\[\[/GEMINI_TAKE\]\]", re.DOTALL)
 _HUD_TITLE_QUOTES = str.maketrans("", "", "\"'‘’“”「」『』《》〈〉\x60")
 _MAX_DIFF_DIGEST_CHARS = 2400
+
+
+def _merge_replay_usage(
+    prior: dict[str, Any] | None,
+    current: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Combine token usage across readonly fallback retries without dropping prior-attempt counts."""
+    p = prior if isinstance(prior, dict) and prior else None
+    c = current if isinstance(current, dict) and current else None
+    if p is None and c is None:
+        return None
+    if p is None:
+        return dict(c)  # type: ignore[arg-type]
+    if c is None:
+        return dict(p)
+
+    def _n(d: dict[str, Any], key: str) -> int:
+        v = d.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return max(0, int(round(float(v))))
+        return 0
+
+    inp = _n(p, "inputTokens") + _n(c, "inputTokens")
+    cached = _n(p, "cachedInputTokens") + _n(c, "cachedInputTokens")
+    out = _n(p, "outputTokens") + _n(c, "outputTokens")
+    reasoning = (
+        (_n(p, "reasoningTokens") or _n(p, "reasoningOutputTokens"))
+        + (_n(c, "reasoningTokens") or _n(c, "reasoningOutputTokens"))
+    )
+    total = _n(p, "totalTokens") + _n(c, "totalTokens")
+    if total == 0 and (inp or out or reasoning):
+        total = inp + out + reasoning
+
+    def _is_disjoint(d: dict[str, Any]) -> bool:
+        di = _n(d, "inputTokens")
+        dc = _n(d, "cachedInputTokens")
+        if dc > di:
+            return True
+        pct = d.get("cacheHitPct")
+        if isinstance(pct, (int, float)) and not isinstance(pct, bool) and di > 0 and dc > 0:
+            inc_err = abs((dc / di) * 100.0 - float(pct))
+            disj_err = abs((dc / (di + dc)) * 100.0 - float(pct))
+            return disj_err + 0.2 < inc_err
+        return False
+
+    disjoint = _is_disjoint(p) or _is_disjoint(c) or (cached > inp)
+    denom = (inp + cached) if disjoint else inp
+    cache_hit_pct = min(100.0, round((cached / denom) * 100.0, 1)) if denom > 0 else None
+    merged: dict[str, Any] = {
+        "inputTokens": inp,
+        "cachedInputTokens": cached,
+        "outputTokens": out,
+        "reasoningTokens": reasoning,
+        "totalTokens": total,
+        "cacheHitPct": cache_hit_pct,
+    }
+    if p.get("includesPriorMissingTurn") or c.get("includesPriorMissingTurn"):
+        merged["includesPriorMissingTurn"] = True
+    return merged
 
 
 def _distill_diff_with_flash(changed: list[str], diff_info: dict[str, Any], state_dir: Path) -> str | None:
@@ -1046,6 +1112,37 @@ class MultiEngineManager:
             )
         )
         if delegate_needs_precheck or consult_needs_precheck:
+            session_facts_for_check = dict(
+                getattr(guard_decision, "session_facts", None)
+                or {"requested": bool(conversation_id), "reusing": reusing_session}
+            )
+            session_facts_for_check.setdefault("requested", bool(conversation_id))
+            session_facts_for_check["reusing"] = reusing_session
+            if reusing_session and isinstance(prev_sess, dict):
+                if "knownFiles" not in session_facts_for_check:
+                    session_facts_for_check["knownFiles"] = list(prev_sess.get("readFiles") or [])
+                turns_val = prev_sess.get("turnCount")
+                if isinstance(turns_val, int) and turns_val >= 0:
+                    session_facts_for_check["turns"] = turns_val
+                last_usage = prev_sess.get("lastUsage") if isinstance(prev_sess.get("lastUsage"), dict) else {}
+                cum_usage = (
+                    prev_sess.get("lastCumulativeUsage")
+                    if isinstance(prev_sess.get("lastCumulativeUsage"), dict)
+                    else {}
+                )
+                total_inp = (
+                    cum_usage.get("inputTokens")
+                    if isinstance(cum_usage.get("inputTokens"), int) and cum_usage.get("inputTokens") >= 0
+                    else prev_sess.get("turnConsumedInputTokens")
+                )
+                if isinstance(total_inp, int) and total_inp >= 0:
+                    session_facts_for_check["totalInputTokens"] = total_inp
+                cache_pct = last_usage.get("cacheHitPct")
+                if not isinstance(cache_pct, (int, float)):
+                    cache_pct = cum_usage.get("cacheHitPct")
+                if isinstance(cache_pct, (int, float)):
+                    session_facts_for_check["cacheHitPct"] = round(float(cache_pct), 1)
+            root_path = Path(project_root) if project_root else None
             try:
                 review_cfg = ai_reviewer.load_review_config(self.state)
                 shared_timeout = float(review_cfg.get("timeoutSeconds") or 12.0)
@@ -1055,41 +1152,58 @@ class MultiEngineManager:
                         state_dir=self.state, engine=eng, prompt=str(prompt or ""),
                         effort=eff, effort_policy=effort_policy, explicit_override=explicit_override,
                         file_facts=file_facts_for_check,
-                        session_facts=getattr(guard_decision, "session_facts", {
-                            "requested": bool(conversation_id), "reusing": reusing_session,
-                        }),
+                        session_facts=session_facts_for_check,
                         fast_path=bool(guard_decision.fast_path) if guard_decision is not None else False,
                         readonly=readonly, guard_enabled=guard_enabled,
                         quota_facts=quota_facts,
+                        project_root=root_path,
                     ),
                     timeout=shared_timeout + 1.0,
                 )
-            except (asyncio.TimeoutError, OSError, ValueError):
+            except asyncio.CancelledError:
+                raise
+            except Exception:
                 review = None
             if review and review.get("used"):
+                decision = review["decision"]
                 reason = review["reason"]
                 rec_eng = review.get("recommendedEngine")
                 should_fresh = bool(review.get("shouldFreshSession"))
                 split_advice = str(review.get("splitAdvice") or "").strip()
                 suggestion = review["effortSuggestion"]
+                confidence = str(review.get("confidence") or "medium").strip().lower()
+                risk_note = str(review.get("riskNote") or "").strip()
+                rework_warn = bool(review.get("reworkUpgradeWarn"))
                 elapsed_ms = int(review.get("elapsedMs") or 0)
 
-                if review["decision"] == "block":
-                    raise ValueError(f"[Delegate Precheck] {reason}")
+                if decision == "block":
+                    verified_missing = verify_missing_paths(review.get("missingPaths") or [], root_path)
+                    if verified_missing:
+                        raise ValueError(f"[Delegate Precheck] {reason or '目标文件不存在'}")
+                    decision = "warn"
 
-                # Pre-flight Soft-Block ONLY on severe quota mismatch or session-reuse conflict
-                # (routine routing/write-review/split advice stays non-blocking warn).
-                severe_conflict = (
-                    (
-                        rec_eng in ("agy", "codex")
-                        and rec_eng != eng
-                        and low_quota
-                    )
-                    or (should_fresh and reusing_session)
+                eff_norm = str(eff or "medium").strip().lower()
+                eff_rank = _EFFORT_RANK.get(eff_norm, 2)
+                sugg_rank = _EFFORT_RANK.get(suggestion, 99) if suggestion else 99
+                is_downgrade = bool(suggestion and sugg_rank < eff_rank)
+
+                # Condition-based advisory pause (max 1 pause before launching Codex/AGY):
+                # 1) Concrete high-confidence cost-saving opportunity or overwrite mismatch
+                # 2) Narrow rework warning on readonly=False & effort=="low"
+                should_pause = (
+                    (should_fresh and reusing_session and confidence in ("high", "medium"))
+                    or (rec_eng in ("agy", "codex") and rec_eng != eng and low_quota)
+                    or (confidence == "high" and rec_eng in ("gemini_web", "gemini_direct"))
+                    or (confidence == "high" and is_downgrade)
+                    or (not readonly and eff_norm == "low" and rework_warn)
+                    or bool(review.get("newVsExistingMismatch"))
                 )
-                if severe_conflict and not explicit_override:
-                    parts = [f"[Pre-flight Advisory | {elapsed_ms}ms] {reason or '检测到严重额度错配或旧会话串题，已暂缓启动子模型（未消耗额度）。'}"]
-                    if rec_eng:
+                if should_pause and not explicit_override:
+                    parts = [
+                        f"[Pre-flight Cost Audit | {elapsed_ms}ms] "
+                        f"{reason or '检测到可省额度优化或低档返工风险，已暂缓启动子模型（未消耗额度）。'}"
+                    ]
+                    if rec_eng and rec_eng != eng:
                         parts.append(f"建议引擎={rec_eng}")
                     if suggestion:
                         parts.append(f"建议档位={suggestion}")
@@ -1097,21 +1211,23 @@ class MultiEngineManager:
                         parts.append("建议新开会话（勿复用旧 conversation_id）")
                     if split_advice:
                         parts.append(f"拆批/写审建议={split_advice}")
-                    parts.append("如确需按原参数执行，请传 explicit_override=true 跳过复审。")
+                    if risk_note:
+                        parts.append(f"风险提示={risk_note}")
+                    parts.append(f"置信度={confidence}")
+                    parts.append("如确认按原参数执行，请传 explicit_override=true 直接放行。")
                     raise ValueError(" | ".join(parts))
 
-                if review["decision"] == "warn" and reason:
+                if decision == "warn" and reason:
                     prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] {reason}")
-                elif elapsed_ms:
-                    prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] 预审通过")
-                if rec_eng and rec_eng != eng:
-                    prompt_notes.append(f"[Delegate Precheck] 路由建议：推荐引擎={rec_eng}")
-                if split_advice:
-                    prompt_notes.append(f"[Delegate Precheck] 拆批/写审建议：{split_advice}")
-                prompt_notes.extend(review["notes"])
-                if effort_policy == "auto" and not explicit_override and suggestion in ("low", "medium", "high"):
-                    eff = (_resolve_supported_effort(suggestion, mdl, cached_codex_models)
-                           if eng == "codex" else suggestion)
+                else:
+                    prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] 审计通过")
+                # Iron Law: strictly downward-only clamping (never silently upgrade, never clamp on low confidence).
+                if effort_policy == "auto" and not explicit_override and is_downgrade and confidence in ("high", "medium"):
+                    eff = (
+                        _resolve_supported_effort(suggestion, mdl, cached_codex_models)
+                        if eng == "codex"
+                        else suggestion
+                    )
 
         norm_verify_cmds: list[str] = []
         if verify_cmds:
@@ -1266,14 +1382,29 @@ class MultiEngineManager:
                     _handle_watchdog_trip(dec)
 
         cumulative = None
+        replay_prior_usage: dict[str, Any] | None = None
 
         def _on_cumulative_usage(raw):
             nonlocal cumulative
             cumulative = raw
 
         def _on_token_usage(raw_usage: Any) -> None:
-            job["tokenUsage"] = usage.update(raw_usage, cumulative)
+            cur_usage = usage.update(raw_usage, cumulative)
+            merged_usage = _merge_replay_usage(replay_prior_usage, cur_usage)
+            job["tokenUsage"] = merged_usage
             job["lastEventTs"] = time.time()
+            if active_watchdog is not None and not cancel_ev.is_set() and isinstance(merged_usage, dict):
+                raw_cached = int(merged_usage.get("cachedInputTokens") or 0)
+                total_in = extract_total_input_tokens(merged_usage)
+                dec, warn_note = active_watchdog.record_token_usage(
+                    total_in,
+                    cached_input_tokens=raw_cached,
+                    readonly=readonly,
+                )
+                if warn_note:
+                    job["notes"].append(warn_note)
+                if dec.tripped:
+                    _handle_watchdog_trip(dec)
 
         def _on_stderr(lines):
             job["stderrTail"] = lines
@@ -1377,7 +1508,7 @@ class MultiEngineManager:
             })
 
         async def _worker() -> None:
-            nonlocal usage, cumulative, active_watchdog, trip_decision
+            nonlocal usage, cumulative, replay_prior_usage, active_watchdog, trip_decision
             final_status = "interrupted"
             final_digest = ""
             capture = RawLog(self.state / "cmd_logs")
@@ -1425,7 +1556,10 @@ class MultiEngineManager:
                 _on_progress("执行中...")
                 session_id = effective_conv_id
                 if guard_enabled:
-                    active_watchdog = ProgressLeaseWatchdog(declared_targets=tracked_files)
+                    active_watchdog = ProgressLeaseWatchdog(
+                        declared_targets=tracked_files,
+                        error_loop_limit=2 if not readonly else 3,
+                    )
                 res = await _run(session_id, full_prompt)
                 if res.get("idleTimedOut") and not cancel_ev.is_set():
                     if not readonly:
@@ -1448,6 +1582,12 @@ class MultiEngineManager:
                                     raise
                                 session_id = ""
                         if not session_id:
+                            attempt_usage = (
+                                usage.update(res.get("tokenUsage"), res.get("cumulativeTokenUsage"))
+                                or usage.turn_usage
+                                or usage.last
+                            )
+                            replay_prior_usage = _merge_replay_usage(replay_prior_usage, attempt_usage)
                             usage = TurnUsage(eng, None)
                             cumulative = None
                             res = await _run("", full_prompt)
@@ -1476,6 +1616,12 @@ class MultiEngineManager:
                                 raise
                             session_id = ""
                     if not session_id:
+                        attempt_usage = (
+                            usage.update(res.get("tokenUsage"), res.get("cumulativeTokenUsage"))
+                            or usage.turn_usage
+                            or usage.last
+                        )
+                        replay_prior_usage = _merge_replay_usage(replay_prior_usage, attempt_usage)
                         usage = TurnUsage(eng, None)
                         cumulative = None
                         res = await _run("", full_prompt + "\n\n" + correction_prompt)
@@ -1495,7 +1641,8 @@ class MultiEngineManager:
                     job["stderrTail"] = res["stderrTail"][-10:]
                 if final_tid and effective_conv_id and final_tid != effective_conv_id:
                     usage = TurnUsage(eng, None)
-                job["tokenUsage"] = usage.update(res.get("tokenUsage"), res.get("cumulativeTokenUsage"))
+                cur_usage = usage.update(res.get("tokenUsage"), res.get("cumulativeTokenUsage"))
+                job["tokenUsage"] = _merge_replay_usage(replay_prior_usage, cur_usage)
                 if usage.total:
                     job["cumulativeTokenUsage"] = usage.total
                 if final_tid:
@@ -1571,6 +1718,33 @@ class MultiEngineManager:
                         job["quotaAfter"] = await self._capture_post_run_quota(eng)
                     except (Exception, asyncio.CancelledError):
                         job["quotaAfter"] = None
+                    if eng in ("codex", "agy") and (job.get("tokenUsage") or active_watchdog is not None):
+                        duration_s = max(0.0, time.time() - float(job.get("createdTs") or time.time()))
+                        after_key = "codex5h" if eng == "codex" else "agy5h"
+                        after_5h = (
+                            (job.get("quotaAfter") or {}).get(after_key)
+                            if isinstance(job.get("quotaAfter"), dict)
+                            else None
+                        )
+                        quota_delta_5h = (
+                            round(max(0.0, float(quota_before_5h) - float(after_5h)), 2)
+                            if isinstance(quota_before_5h, (int, float)) and isinstance(after_5h, (int, float))
+                            else None
+                        )
+                        if active_watchdog is not None:
+                            eff_note = active_watchdog.format_efficiency_summary(
+                                duration_s=duration_s,
+                                token_usage=job.get("tokenUsage"),
+                                quota_delta_5h=quota_delta_5h,
+                            )
+                        else:
+                            eff_note = format_efficiency_summary_line(
+                                duration_s=duration_s,
+                                token_usage=job.get("tokenUsage"),
+                                quota_delta_5h=quota_delta_5h,
+                            )
+                        if eff_note:
+                            job["notes"].append(eff_note)
                     assistant_text = str(res.get("assistantText") or "")
                     if not final_digest or job["changedFiles"]:
                         try:

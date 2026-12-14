@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import re
+import time
+from typing import Any
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _TIMESTAMP_RE = re.compile(
@@ -23,6 +25,88 @@ _TEMP_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _LINE_NUM_RE = re.compile(r"(?::\d+(?::\d+)?\b|\bline\s+\d+\b|\bL\d+(?:-L?\d+)?\b)", re.IGNORECASE)
+_READ_OP_RE = re.compile(
+    r"\b(?:read_file|read_slices|read|view|open|cat|get-content|select-string|search|batch_search|grep|rg|glob|find|list_dir|outline|quick_outline)\b"
+    r"|读取|查看|检索|搜索",
+    re.IGNORECASE,
+)
+
+
+def _extract_token_display_stats(token_usage: dict[str, Any] | None, *, fallback_input_tokens: int = 0) -> tuple[int, int, float | None]:
+    """Return (cumulative_input_tokens, net_new_input_tokens, cache_hit_pct)."""
+    if isinstance(token_usage, dict):
+        def _num(key: str) -> int:
+            v = token_usage.get(key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return max(0, int(round(float(v))))
+            return 0
+
+        inp = _num("inputTokens")
+        cached = _num("cachedInputTokens")
+        raw_pct = token_usage.get("cacheHitPct")
+        pct_val = float(raw_pct) if isinstance(raw_pct, (int, float)) and not isinstance(raw_pct, bool) else None
+
+        disjoint = cached > inp
+        if not disjoint and pct_val is not None and inp > 0 and cached > 0:
+            inc_err = abs((cached / inp) * 100.0 - pct_val)
+            disj_err = abs((cached / (inp + cached)) * 100.0 - pct_val)
+            disjoint = disj_err + 0.2 < inc_err
+
+        total_in = (inp + cached) if disjoint else inp
+        net_in = inp if disjoint else max(0, inp - cached)
+        if total_in > 0:
+            cache_pct = pct_val if pct_val is not None else (
+                min(100.0, round((cached / total_in) * 100.0, 1)) if cached > 0 else 0.0
+            )
+            return total_in, net_in, cache_pct
+
+    fb = max(0, int(fallback_input_tokens or 0))
+    return fb, fb, None
+
+
+def extract_total_input_tokens(token_usage: dict[str, Any] | None) -> int:
+    """Single source of truth for cumulative input tokens across inclusive (Codex) and disjoint (AGY) formats."""
+    total_in, _, _ = _extract_token_display_stats(token_usage)
+    return total_in
+
+
+def format_efficiency_summary_line(
+    *,
+    duration_s: float,
+    token_usage: dict[str, Any] | None,
+    quota_delta_5h: int | float | None = None,
+    steps: int | None = None,
+    read_ops_total: int = 0,
+    read_ops_unique: int = 0,
+    fallback_input_tokens: int = 0,
+) -> str:
+    """Format a crisp 1-line execution efficiency telemetry note."""
+    parts = [f"耗时 {max(0.0, float(duration_s)):.1f}s"]
+    total_in, net_in, cache_pct = _extract_token_display_stats(
+        token_usage,
+        fallback_input_tokens=fallback_input_tokens,
+    )
+    if total_in > 0:
+        if cache_pct is not None:
+            parts.append(f"累计输入 {total_in:,}（净增 {net_in:,}，缓存 {cache_pct:.1f}%）")
+        else:
+            parts.append(f"累计输入 {total_in:,}")
+    if steps is not None and steps > 0:
+        parts.append(f"工具步数 {int(steps)}")
+    if read_ops_total >= 4:
+        dup_reads = max(0, int(read_ops_total) - int(read_ops_unique))
+        if dup_reads > 0:
+            dup_pct = round((dup_reads / int(read_ops_total)) * 100.0, 1)
+            parts.append(f"重复读取率 {dup_pct:.1f}% ({dup_reads}/{int(read_ops_total)})")
+    if isinstance(quota_delta_5h, (int, float)) and not isinstance(quota_delta_5h, bool):
+        delta = float(quota_delta_5h)
+        if delta > 0:
+            parts.append(f"5h额度参考 -{delta:g}%")
+        elif delta < 0:
+            parts.append(f"5h额度参考 {delta:g}%")
+        else:
+            parts.append("5h额度参考 0%")
+    return "[效率体检] " + " | ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -73,6 +157,11 @@ class ProgressLeaseWatchdog:
         error_loop_limit: int = 3,
         repeat_loop_limit: int = 6,
         churn_limit: int = 6,
+        warn_input_tokens: int = 120_000,
+        soft_trip_input_tokens: int = 200_000,
+        hard_trip_input_tokens: int = 300_000,
+        stall_steps_limit: int = 5,
+        edit_grace_sec: float = 30.0,
     ) -> None:
         norm_targets: list[str] = []
         seen: set[str] = set()
@@ -85,9 +174,20 @@ class ProgressLeaseWatchdog:
         self.error_loop_limit: int = max(2, int(error_loop_limit))
         self.repeat_loop_limit: int = max(2, int(repeat_loop_limit))
         self.churn_limit: int = max(2, int(churn_limit))
+        self.warn_input_tokens: int = max(1, int(warn_input_tokens))
+        self.soft_trip_input_tokens: int = max(1, int(soft_trip_input_tokens))
+        self.hard_trip_input_tokens: int = max(1, int(hard_trip_input_tokens))
+        self.stall_steps_limit: int = max(1, int(stall_steps_limit))
+        self.edit_grace_sec: float = max(0.0, float(edit_grace_sec))
         self.hard_step_fuse: int = max(40, 10 + 4 * max(1, len(self.declared_targets)))
 
         self.steps: int = 0
+        self.steps_since_change: int = 0
+        self.last_change_mono: float = 0.0
+        self.token_warned: bool = False
+        self.last_input_tokens: int = 0
+        self.read_ops_total: int = 0
+        self.read_ops_unique: set[str] = set()
         self.change_revision: int = 0
         self.file_edit_counts: dict[str, int] = {}
         self.file_hash_history: dict[str, list[str]] = {}
@@ -117,13 +217,21 @@ class ProgressLeaseWatchdog:
         """No-op compatibility stub (disk hash polling removed)."""
         del project_root
 
-    def record_file_change(self, path: str, *, content_hash: str | None = None) -> TripDecision:
+    def record_file_change(
+        self,
+        path: str,
+        *,
+        content_hash: str | None = None,
+        now: float | None = None,
+    ) -> TripDecision:
         if self.tripped_decision is not None:
             return self.tripped_decision
         rel = _norm_rel(path)
         if not rel:
             return TripDecision(False)
         self.steps += 1
+        self.steps_since_change = 0
+        self.last_change_mono = time.monotonic() if now is None else float(now)
         self.change_revision += 1
         self._last_error_key = None
         self.consecutive_same_error = 0
@@ -146,6 +254,7 @@ class ProgressLeaseWatchdog:
         if self.tripped_decision is not None:
             return self.tripped_decision
         self.steps += 1
+        self.steps_since_change += 1
         rc = int(exit_code)
         if rc == 0:
             self._last_error_key = None
@@ -174,8 +283,12 @@ class ProgressLeaseWatchdog:
         if str(kind or "").strip().lower() == "reasoning":
             return TripDecision(False)
         self.steps += 1
+        self.steps_since_change += 1
         sig = " ".join(str(signature or "").split()).strip().lower()
         if sig:
+            if _READ_OP_RE.search(sig):
+                self.read_ops_total += 1
+                self.read_ops_unique.add(sig)
             if sig == self._last_op_sig and self._last_op_rev == self.change_revision:
                 self.consecutive_same_op += 1
             else:
@@ -198,3 +311,72 @@ class ProgressLeaseWatchdog:
         if not text or "正在深度推理" in text or "命令已完成" in text or "工具已完成" in text or "正在编辑工作区文件" in text:
             return TripDecision(False)
         return self.record_operation(text, kind="progress")
+
+    def record_token_usage(
+        self,
+        input_tokens: int,
+        *,
+        cached_input_tokens: int = 0,
+        readonly: bool = False,
+        now: float | None = None,
+    ) -> tuple[TripDecision, str]:
+        """Graded execution-time token budget watchdog (warn -> soft stall w/ grace -> hard cap)."""
+        del cached_input_tokens
+        inp = int(input_tokens or 0)
+        if inp <= 0:
+            return (self.tripped_decision or TripDecision(False), "")
+        self.last_input_tokens = max(self.last_input_tokens, inp)
+        if self.tripped_decision is not None:
+            return (self.tripped_decision, "")
+
+        warning_note = ""
+        if inp >= self.warn_input_tokens and not self.token_warned:
+            self.token_warned = True
+            warning_note = (
+                f"[Token 预警] 本次任务累计输入已达 {inp:,} tokens"
+                f"（阈值 {self.warn_input_tokens:,}）"
+            )
+
+        if inp >= self.hard_trip_input_tokens:
+            dec = self._trip(
+                "token_hard_cap",
+                f"本次任务累计输入达到硬上限（{inp:,}/{self.hard_trip_input_tokens:,} tokens），"
+                "已强制熔断并保留当前改动与 Checkpoint。",
+            )
+            return (dec, warning_note)
+
+        if (
+            not readonly
+            and inp >= self.soft_trip_input_tokens
+            and self.steps_since_change >= self.stall_steps_limit
+        ):
+            cur = time.monotonic() if now is None else float(now)
+            if self.last_change_mono > 0.0 and (cur - self.last_change_mono) < self.edit_grace_sec:
+                return (TripDecision(False), warning_note)
+            dec = self._trip(
+                "token_stall",
+                f"本次任务累计输入已达 {inp:,} tokens（阈值 {self.soft_trip_input_tokens:,}）"
+                f"且连续 {self.steps_since_change} 个工具步数无文件改动（阈值 {self.stall_steps_limit}），"
+                "已触发软熔断并保留当前改动与 Checkpoint。",
+            )
+            return (dec, warning_note)
+
+        return (TripDecision(False), warning_note)
+
+    def format_efficiency_summary(
+        self,
+        *,
+        duration_s: float,
+        token_usage: dict[str, Any] | None,
+        quota_delta_5h: int | float | None = None,
+    ) -> str:
+        """Return a 1-line execution efficiency summary including duplicate-read rate when relevant."""
+        return format_efficiency_summary_line(
+            duration_s=duration_s,
+            token_usage=token_usage,
+            quota_delta_5h=quota_delta_5h,
+            steps=self.steps,
+            read_ops_total=self.read_ops_total,
+            read_ops_unique=len(self.read_ops_unique),
+            fallback_input_tokens=self.last_input_tokens,
+        )

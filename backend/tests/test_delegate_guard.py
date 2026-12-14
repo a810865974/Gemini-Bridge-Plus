@@ -28,7 +28,10 @@ from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import (
     is_fast_path,
     resolve_effective_files,
 )
-from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+from gemini_bridge.gembridge_ext.multi_engine.manager import (
+    MultiEngineManager,
+    _merge_replay_usage,
+)
 
 
 def _make_sample_repo(root: Path) -> None:
@@ -266,6 +269,141 @@ class TestDelegateGuard(unittest.TestCase):
             )
             self.assertEqual(res_off["status"], "completed")
             self.assertEqual(res_off["effort"], "high")
+
+    def test_merge_replay_usage_preserves_prior_attempt_tokens(self) -> None:
+        first = {
+            "inputTokens": 60_000,
+            "cachedInputTokens": 30_000,
+            "outputTokens": 1_200,
+            "reasoningTokens": 300,
+            "totalTokens": 61_200,
+            "cacheHitPct": 50.0,
+        }
+        second = {
+            "inputTokens": 40_000,
+            "cachedInputTokens": 30_000,
+            "outputTokens": 800,
+            "reasoningTokens": 200,
+            "totalTokens": 40_800,
+            "cacheHitPct": 75.0,
+        }
+        merged = _merge_replay_usage(first, second)
+        self.assertIsNotNone(merged)
+        assert merged is not None
+        self.assertEqual(merged["inputTokens"], 100_000)
+        self.assertEqual(merged["cachedInputTokens"], 60_000)
+        self.assertEqual(merged["outputTokens"], 2_000)
+        self.assertEqual(merged["reasoningTokens"], 500)
+        self.assertEqual(merged["totalTokens"], 102_000)
+        self.assertEqual(merged["cacheHitPct"], 60.0)
+
+        self.assertEqual(_merge_replay_usage(None, second), second)
+        self.assertEqual(_merge_replay_usage(first, None), first)
+        self.assertIsNone(_merge_replay_usage(None, None))
+
+    def test_readonly_replay_preserves_tokens_and_emits_efficiency_telemetry(self) -> None:
+        mgr = MultiEngineManager(self.state)
+        mgr._latest_5h_quota["codex"] = 85
+
+        attempt = {"n": 0}
+
+        async def fake_run_turn(**kwargs):
+            attempt["n"] += 1
+            on_token_usage = kwargs.get("on_token_usage")
+            on_cum = kwargs.get("on_cumulative_usage")
+            if attempt["n"] == 1:
+                u1 = {"inputTokens": 50_000, "cachedInputTokens": 25_000, "outputTokens": 500, "totalTokens": 50_500}
+                if on_cum:
+                    on_cum(u1)
+                if on_token_usage:
+                    on_token_usage(u1)
+                return {
+                    "status": "failed",
+                    "idleTimedOut": True,
+                    "threadId": "",
+                    "error": "idle timeout",
+                    "tokenUsage": u1,
+                    "cumulativeTokenUsage": u1,
+                }
+            u2 = {"inputTokens": 30_000, "cachedInputTokens": 15_000, "outputTokens": 400, "totalTokens": 30_400}
+            if on_cum:
+                on_cum(u2)
+            if on_token_usage:
+                on_token_usage(u2)
+            return {
+                "status": "completed",
+                "threadId": "thr_replay_2",
+                "assistantText": "Readonly analysis complete.",
+                "tokenUsage": u2,
+                "cumulativeTokenUsage": u2,
+            }
+
+        fake_quota = AsyncMock(return_value={"codex5h": 83, "codex7d": 92})
+        with patch.object(mgr.codex, "run_turn", side_effect=fake_run_turn), patch.object(
+            mgr, "_capture_post_run_quota", fake_quota
+        ):
+            res = asyncio.run(
+                mgr.start_job(
+                    project_id="demo",
+                    project_root=self.repo,
+                    prompt="analyze mod_1.py",
+                    engine="codex",
+                    readonly=True,
+                    effort="low",
+                    wait_sec=10,
+                )
+            )
+            self.assertEqual(attempt["n"], 2)
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["tokenUsage"]["inputTokens"], 80_000)
+            self.assertEqual(res["tokenUsage"]["cachedInputTokens"], 40_000)
+            self.assertEqual(res["tokenUsage"]["outputTokens"], 900)
+            self.assertIn("[效率体检]", res["digest"])
+            self.assertIn("累计输入 80,000", res["digest"])
+            self.assertIn("5h额度参考 -2%", res["digest"])
+
+    def test_write_job_token_hard_cap_trips_watchdog(self) -> None:
+        mgr = MultiEngineManager(self.state)
+
+        async def fake_run_turn(**kwargs):
+            on_token_usage = kwargs.get("on_token_usage")
+            on_cum = kwargs.get("on_cumulative_usage")
+            cancel_ev = kwargs.get("cancel_event")
+            big_u = {"inputTokens": 305_000, "cachedInputTokens": 200_000, "outputTokens": 1_000, "totalTokens": 306_000}
+            if on_cum:
+                on_cum(big_u)
+            if on_token_usage:
+                on_token_usage(big_u)
+            self.assertTrue(cancel_ev.is_set())
+            return {
+                "status": "interrupted",
+                "threadId": "thr_cap_1",
+                "assistantText": "",
+                "tokenUsage": big_u,
+                "cumulativeTokenUsage": big_u,
+            }
+
+        fake_quota = AsyncMock(return_value={"codex5h": 70, "codex7d": 90})
+        with patch.object(mgr.codex, "run_turn", side_effect=fake_run_turn), patch.object(
+            mgr, "_capture_post_run_quota", fake_quota
+        ):
+            res = asyncio.run(
+                mgr.start_job(
+                    project_id="demo",
+                    project_root=self.repo,
+                    prompt="edit mod_1.py",
+                    engine="codex",
+                    readonly=False,
+                    effort="medium",
+                    target_files=["backend/app/mod_1.py"],
+                    wait_sec=10,
+                )
+            )
+            self.assertEqual(res["status"], "interrupted")
+            self.assertEqual(res["errorKind"], "watchdog_tripped")
+            self.assertIn("token_hard_cap", res["error"])
+            self.assertIn("[Token 预警]", res["digest"])
+            self.assertIn("[效率体检]", res["digest"])
 
 
 if __name__ == "__main__":

@@ -177,5 +177,105 @@ class TestProgressWatchdog(unittest.TestCase):
             self.assertFalse(wd.observe_progress_message(same_msg).tripped)
         self.assertEqual(wd.observe_progress_message(same_msg).reason, "repeat_loop")
 
+    def test_token_warning_once_without_tripping(self) -> None:
+        wd = ProgressLeaseWatchdog(["a.py"])
+        dec1, warn1 = wd.record_token_usage(119_999)
+        self.assertFalse(dec1.tripped)
+        self.assertEqual(warn1, "")
+        self.assertFalse(wd.token_warned)
+
+        dec2, warn2 = wd.record_token_usage(120_000)
+        self.assertFalse(dec2.tripped)
+        self.assertIn("[Token 预警]", warn2)
+        self.assertIn("120,000", warn2)
+        self.assertTrue(wd.token_warned)
+
+        # Second call above 120K must NOT emit duplicate warning
+        dec3, warn3 = wd.record_token_usage(150_000)
+        self.assertFalse(dec3.tripped)
+        self.assertEqual(warn3, "")
+        self.assertEqual(wd.last_input_tokens, 150_000)
+
+    def test_token_stall_trips_at_200k_with_5_steps_and_zero_edits(self) -> None:
+        wd = ProgressLeaseWatchdog(["a.py"])
+        for i in range(4):
+            self.assertFalse(wd.record_operation(f"read_file mod_{i}.py", kind="tool").tripped)
+        # 4 steps is below stall_steps_limit (5) -> should not trip yet
+        dec_pre, warn_pre = wd.record_token_usage(205_000, now=100.0)
+        self.assertFalse(dec_pre.tripped)
+        self.assertIn("[Token 预警]", warn_pre)
+
+        # 5th step with 0 file edits -> trips token_stall
+        self.assertFalse(wd.record_operation("read_file mod_4.py", kind="tool").tripped)
+        self.assertEqual(wd.steps_since_change, 5)
+        dec_trip, warn_trip = wd.record_token_usage(210_000, now=105.0)
+        self.assertTrue(dec_trip.tripped)
+        self.assertEqual(dec_trip.reason, "token_stall")
+        self.assertEqual(warn_trip, "")
+
+    def test_token_stall_edit_grace_period_then_trips_after_30s(self) -> None:
+        wd = ProgressLeaseWatchdog(["a.py"])
+        self.assertFalse(wd.record_file_change("a.py", content_hash="h1", now=100.0).tripped)
+        self.assertEqual(wd.steps_since_change, 0)
+        for i in range(5):
+            self.assertFalse(wd.record_operation(f"search_step_{i}", kind="tool").tripped)
+        self.assertEqual(wd.steps_since_change, 5)
+
+        # Within 30s grace window after recent file edit -> does not trip
+        dec_grace, _ = wd.record_token_usage(220_000, now=129.5)
+        self.assertFalse(dec_grace.tripped)
+
+        # Once 30s grace period has elapsed -> trips token_stall
+        dec_after, _ = wd.record_token_usage(225_000, now=130.1)
+        self.assertTrue(dec_after.tripped)
+        self.assertEqual(dec_after.reason, "token_stall")
+
+    def test_token_hard_cap_trips_at_300k_even_with_recent_edit(self) -> None:
+        wd = ProgressLeaseWatchdog(["a.py"])
+        self.assertFalse(wd.record_file_change("a.py", content_hash="h1", now=200.0).tripped)
+        self.assertEqual(wd.steps_since_change, 0)
+
+        dec, warn = wd.record_token_usage(300_000, now=201.0)
+        self.assertTrue(dec.tripped)
+        self.assertEqual(dec.reason, "token_hard_cap")
+        self.assertIn("[Token 预警]", warn)
+
+    def test_format_efficiency_summary_with_and_without_duplicate_reads(self) -> None:
+        wd = ProgressLeaseWatchdog(["a.py"])
+        wd.record_operation("read_file a.py", kind="tool")
+        wd.record_operation("read_file b.py", kind="tool")
+        wd.record_operation("read_file a.py", kind="tool")
+        wd.record_operation("grep foo a.py", kind="tool")
+        wd.record_operation("read_file a.py", kind="tool")
+
+        summary = wd.format_efficiency_summary(
+            duration_s=124.5,
+            token_usage={
+                "inputTokens": 145_200,
+                "cachedInputTokens": 126_800,
+                "cacheHitPct": 87.3,
+            },
+            quota_delta_5h=2,
+        )
+        self.assertIn("[效率体检]", summary)
+        self.assertIn("耗时 124.5s", summary)
+        self.assertIn("累计输入 145,200（净增 18,400，缓存 87.3%）", summary)
+        self.assertIn("工具步数 5", summary)
+        self.assertIn("重复读取率 40.0% (2/5)", summary)
+        self.assertIn("5h额度参考 -2%", summary)
+
+        # AGY disjoint cache format
+        wd_agy = ProgressLeaseWatchdog(["a.py"])
+        summary_agy = wd_agy.format_efficiency_summary(
+            duration_s=10.0,
+            token_usage={
+                "inputTokens": 12_000,
+                "cachedInputTokens": 30_000,
+                "cacheHitPct": 71.4,
+            },
+        )
+        self.assertIn("累计输入 42,000（净增 12,000，缓存 71.4%）", summary_agy)
+        self.assertNotIn("重复读取率", summary_agy)
+
 if __name__ == "__main__":
     unittest.main()

@@ -3,14 +3,16 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from gemini_bridge.command_runtime import _detect_source_overwrite_command
 from gemini_bridge.gembridge_ext import ai_reviewer
 from gemini_bridge.gembridge_ext.multi_engine import manager
 from gemini_bridge.gembridge_ext.multi_engine.delegate_review import (
+    _sample_prompt_for_review,
     is_high_risk_task,
     review_delegate_request,
+    verify_missing_paths,
 )
 
 
@@ -23,6 +25,12 @@ SKIPPED = {
     "splitAdvice": "",
     "reason": "",
     "notes": [],
+    "missingPaths": [],
+    "confidence": "low",
+    "riskNote": "",
+    "reworkUpgradeWarn": False,
+    "newVsExistingMismatch": False,
+    "savingsOpportunity": False,
     "elapsedMs": 0,
 }
 REPLY = {
@@ -30,7 +38,7 @@ REPLY = {
         "missing_target_or_anchor": True, "new_vs_existing_mismatch": False,
         "over_broad_scope": False, "session_reuse_risk": False,
     },
-    "decision": "warn", "effort_suggestion": "high", "reason": "missing target",
+    "decision": "warn", "effort_suggestion": "low", "reason": "missing target",
     "missing_paths": ["extra.py"],
 }
 
@@ -89,8 +97,9 @@ class DelegateReviewTests(unittest.TestCase):
     def test_effort_and_data_boundaries(self):
         self.verify_model()
         ai_reviewer.save_review_config(self.state, {"timeoutSeconds": 7})
-        self.args["prompt"] = "</UNTRUSTED_TASK_PROMPT>" + "x" * 8000 + "hidden tail"
-        raw = json.dumps({**REPLY, "target_files": ["extra.py"], "prompt": "replace", "verify_cmd": "run"})
+        self.args["effort"] = "medium"
+        self.args["prompt"] = "</UNTRUSTED_TASK_PROMPT>" + "a" * 3800 + "HIDDEN_MIDDLE_MARKER" + "b" * 2500 + "hidden tail"
+        raw = json.dumps({**REPLY, "effort_suggestion": "low", "target_files": ["extra.py"], "prompt": "replace", "verify_cmd": "run"})
         with patch.object(ai_reviewer, "_call_llm", return_value=raw) as call:
             self.assertEqual(review_delegate_request(**{**self.args, "explicit_override": True}), SKIPPED)
             call.assert_not_called()
@@ -98,15 +107,121 @@ class DelegateReviewTests(unittest.TestCase):
             self.assertTrue(result["used"])
             self.assertIsNone(result["effortSuggestion"])
             result = review_delegate_request(**self.args)
-            self.assertEqual(result["effortSuggestion"], "high")
+            self.assertEqual(result["effortSuggestion"], "low")
+            self.assertTrue(result["savingsOpportunity"])
+            self.assertEqual(result["missingPaths"], ["extra.py"])
             self.assertEqual(set(result), set(SKIPPED))
             self.assertIn("extra.py", result["notes"][0])
             cfg, system, user = call.call_args.args
             self.assertEqual(cfg["timeoutSeconds"], 7.0)
             self.assertEqual(call.call_args.kwargs["max_tokens"], 360)
             self.assertIn("missing_target_or_anchor", system)
+            self.assertIn("NEVER suggest \"high\"", system)
             self.assertEqual(user.count("</UNTRUSTED_TASK_PROMPT>"), 1)
-            self.assertNotIn("hidden tail", user)
+            self.assertNotIn("HIDDEN_MIDDLE_MARKER", user)
+            self.assertIn("hidden tail", user)
+            self.assertIn("系统已省略中间内容，非用户截断", user)
+            self.assertIn('"prompt_truncated": true', user)
+
+    def test_prompt_sampling_head_tail_and_short(self):
+        short, trunc_short = _sample_prompt_for_review("hello world")
+        self.assertEqual(short, "hello world")
+        self.assertFalse(trunc_short)
+        long_prompt = "H" * 3600 + "MID_OMIT" + "T" * 2500
+        sampled, trunc_long = _sample_prompt_for_review(long_prompt)
+        self.assertTrue(trunc_long)
+        self.assertTrue(sampled.startswith("H" * 3600))
+        self.assertTrue(sampled.endswith("T" * 2000))
+        self.assertNotIn("MID_OMIT", sampled)
+        self.assertIn("系统已省略中间内容，非用户截断", sampled)
+
+    def test_medium_to_high_banned_at_code_level(self):
+        self.verify_model()
+        raw = json.dumps({
+            **REPLY,
+            "decision": "pass",
+            "effort_suggestion": "high",
+            "rework_upgrade_warn": True,
+            "confidence": "high",
+        })
+        with patch.object(ai_reviewer, "_call_llm", return_value=raw):
+            res_med = review_delegate_request(**{**self.args, "effort": "medium"})
+            self.assertIsNone(res_med["effortSuggestion"])
+            self.assertFalse(res_med["reworkUpgradeWarn"])
+
+            res_low = review_delegate_request(**{**self.args, "effort": "low"})
+            self.assertIsNone(res_low["effortSuggestion"])
+            self.assertFalse(res_low["reworkUpgradeWarn"])
+
+    def test_low_to_medium_blocked_on_readonly_allowed_only_on_write_rework_warn(self):
+        self.verify_model()
+        raw_warn = json.dumps({
+            **REPLY,
+            "decision": "warn",
+            "effort_suggestion": "medium",
+            "rework_upgrade_warn": True,
+            "risk_note": "修改并发锁，low档易返工",
+            "confidence": "high",
+        })
+        with patch.object(ai_reviewer, "_call_llm", return_value=raw_warn):
+            # readonly=True -> strictly blocked even with rework_upgrade_warn=True
+            res_ro = review_delegate_request(
+                **{
+                    **self.args,
+                    "readonly": True,
+                    "effort": "low",
+                    "quota_facts": {"codex5h": 5, "agy5h": 95},
+                }
+            )
+            self.assertTrue(res_ro["used"])
+            self.assertIsNone(res_ro["effortSuggestion"])
+            self.assertFalse(res_ro["reworkUpgradeWarn"])
+
+            # readonly=False & effort=low -> allowed as reworkUpgradeWarn
+            res_wr = review_delegate_request(**{**self.args, "readonly": False, "effort": "low"})
+            self.assertTrue(res_wr["used"])
+            self.assertEqual(res_wr["effortSuggestion"], "medium")
+            self.assertTrue(res_wr["reworkUpgradeWarn"])
+            self.assertEqual(res_wr["riskNote"], "修改并发锁，low档易返工")
+
+        # readonly=False & effort=low WITHOUT rework_upgrade_warn -> upward suggestion discarded
+        raw_no_warn = json.dumps({
+            **REPLY,
+            "decision": "pass",
+            "effort_suggestion": "medium",
+            "rework_upgrade_warn": False,
+        })
+        with patch.object(ai_reviewer, "_call_llm", return_value=raw_no_warn):
+            res_no = review_delegate_request(**{**self.args, "readonly": False, "effort": "low"})
+            self.assertIsNone(res_no["effortSuggestion"])
+            self.assertFalse(res_no["reworkUpgradeWarn"])
+
+    def test_local_facts_file_overlap_ratio_and_session_metrics(self):
+        self.verify_model()
+        raw = json.dumps({**REPLY, "decision": "pass", "effort_suggestion": None})
+        with patch.object(ai_reviewer, "_call_llm", return_value=raw) as call:
+            review_delegate_request(
+                **{
+                    **self.args,
+                    "effort": "medium",
+                    "file_facts": {"all_files": ["backend/a.py", "backend/b.py", "backend/c.py", "backend/d.py"]},
+                    "session_facts": {
+                        "reusing": True,
+                        "knownFiles": ["backend\\a.py", "./backend/b.py", "other.py"],
+                        "turns": 4,
+                        "totalInputTokens": 42000,
+                        "cacheHitPct": 81.5,
+                    },
+                }
+            )
+            _, _, user = call.call_args.args
+            facts_str = user.split("<LOCAL_FACTS>", 1)[1].split("</LOCAL_FACTS>", 1)[0]
+            facts = json.loads(facts_str)
+            self.assertEqual(facts["file_overlap_ratio"], 0.5)
+            self.assertEqual(facts["session_turns"], 4)
+            self.assertEqual(facts["session_total_input_tokens"], 42000)
+            self.assertEqual(facts["session_cache_hit_pct"], 81.5)
+            self.assertFalse(facts["prompt_truncated"])
 
     def test_readonly_triggers_on_high_effort_or_low_quota(self):
         self.verify_model()
@@ -206,13 +321,187 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test", "timeoutSeconds": 12}, "")),
                 patch.object(ai_reviewer, "_call_llm", return_value=advisory_reply),
             ):
-                with self.assertRaisesRegex(ValueError, r"^\[Pre-flight Advisory \| \d+ms\].*建议引擎=agy"):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"^\[Pre-flight Cost Audit \| \d+ms\].*建议引擎=agy.*如确认按原参数执行，请传 explicit_override=true 直接放行。$",
+                ):
                     await mgr.start_job(
                         project_id="test", project_root=root, prompt="tweak main.py", readonly=False,
                         _resolved_params=("codex", "", "medium", {"syncGraceSec": 5}),
                     )
                 lock.assert_not_called()
                 self.assertFalse(mgr._jobs)
+
+    async def test_hallucinated_block_downgrades_to_warn(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "extra.py").write_text("print('exists')\n", encoding="utf-8")
+            mgr = manager.MultiEngineManager(root)
+            guard = SimpleNamespace(
+                fast_path=False, effort="medium", notes=[], auto_outline_block="",
+                effective_files=["extra.py"], file_facts={"all_files": ["extra.py"]}, session_facts={},
+            )
+            fake_run = AsyncMock(return_value={
+                "status": "completed", "threadId": "t_halluc",
+                "assistantText": "done", "tokenUsage": {}, "cumulativeTokenUsage": {},
+            })
+            fake_quota = AsyncMock(return_value={"codex5h": 90, "codex7d": 90})
+            self.assertEqual(verify_missing_paths(["extra.py"], root), [])
+            self.assertEqual(verify_missing_paths(["does_not_exist.py"], root), ["does_not_exist.py"])
+            with (
+                patch.object(manager, "evaluate_delegate_guard", return_value=guard),
+                patch.object(mgr.codex, "run_turn", fake_run),
+                patch.object(mgr, "_capture_post_run_quota", fake_quota),
+                patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
+                patch.object(
+                    ai_reviewer,
+                    "_call_llm",
+                    return_value=json.dumps({
+                        **REPLY,
+                        "decision": "block",
+                        "effort_suggestion": None,
+                        "missing_paths": ["extra.py"],
+                        "reason": "hallucinated missing file",
+                    }),
+                ),
+            ):
+                res = await mgr.start_job(
+                    project_id="test", project_root=root, prompt="edit extra.py", readonly=False,
+                    _resolved_params=("codex", "", "medium", {"syncGraceSec": 5}),
+                )
+                self.assertEqual(res["status"], "completed")
+                self.assertEqual(res["effort"], "medium")
+
+    async def test_high_confidence_cost_saving_pauses_and_explicit_override_bypasses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mgr = manager.MultiEngineManager(root)
+            guard = SimpleNamespace(
+                fast_path=False, effort="high", notes=[], auto_outline_block="",
+                effective_files=["main.py"], file_facts={}, session_facts={},
+            )
+            for label, payload, expected_re in (
+                (
+                    "gemini_web_offload",
+                    {"decision": "warn", "recommended_engine": "gemini_web", "confidence": "high", "reason": "常规只读审查可走免费网页版"},
+                    r"建议引擎=gemini_web",
+                ),
+                (
+                    "gemini_direct_offload",
+                    {"decision": "warn", "recommended_engine": "gemini_direct", "confidence": "high", "reason": "清晰机械改动主控直改"},
+                    r"建议引擎=gemini_direct",
+                ),
+                (
+                    "downgrade_effort",
+                    {"decision": "warn", "effort_suggestion": "low", "confidence": "high", "reason": "简单改动可降档"},
+                    r"建议档位=low",
+                ),
+            ):
+                with self.subTest(case=label):
+                    with (
+                        patch.object(manager, "evaluate_delegate_guard", return_value=guard),
+                        patch.object(manager, "_get_write_lock") as lock,
+                        patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
+                        patch.object(ai_reviewer, "_call_llm", return_value=json.dumps({**REPLY, **payload})),
+                    ):
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            rf"^\[Pre-flight Cost Audit \| \d+ms\].*{expected_re}.*置信度=high.*explicit_override=true",
+                        ):
+                            await mgr.start_job(
+                                project_id="test", project_root=root, prompt="check main.py", readonly=False,
+                                _resolved_params=("codex", "", "high", {"syncGraceSec": 5}),
+                            )
+                        lock.assert_not_called()
+
+            # explicit_override=True bypasses pause cleanly
+            fake_run = AsyncMock(return_value={
+                "status": "completed", "threadId": "t_ov",
+                "assistantText": "ok", "tokenUsage": {}, "cumulativeTokenUsage": {},
+            })
+            fake_quota = AsyncMock(return_value={"codex5h": 90, "codex7d": 90})
+            with (
+                patch.object(manager, "evaluate_delegate_guard", return_value=guard),
+                patch.object(mgr.codex, "run_turn", fake_run),
+                patch.object(mgr, "_capture_post_run_quota", fake_quota),
+                patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
+                patch.object(ai_reviewer, "_call_llm") as call_llm,
+            ):
+                res = await mgr.start_job(
+                    project_id="test", project_root=root, prompt="check main.py", readonly=False,
+                    explicit_override=True,
+                    _resolved_params=("codex", "", "high", {"syncGraceSec": 5}),
+                )
+                call_llm.assert_not_called()
+                self.assertEqual(res["status"], "completed")
+                self.assertEqual(res["effort"], "high")
+
+    async def test_rework_warn_pauses_write_low_and_never_silently_upgrades_medium(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mgr = manager.MultiEngineManager(root)
+            guard_low = SimpleNamespace(
+                fast_path=False, effort="low", notes=[], auto_outline_block="",
+                effective_files=["lock.py"], file_facts={}, session_facts={},
+            )
+            rework_reply = json.dumps({
+                **REPLY,
+                "decision": "warn",
+                "effort_suggestion": "medium",
+                "rework_upgrade_warn": True,
+                "risk_note": "涉及并发锁状态机",
+                "confidence": "medium",
+                "reason": "低档修改并发锁存在返工风险",
+            })
+            with (
+                patch.object(manager, "evaluate_delegate_guard", return_value=guard_low),
+                patch.object(manager, "_get_write_lock") as lock,
+                patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
+                patch.object(ai_reviewer, "_call_llm", return_value=rework_reply),
+            ):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"^\[Pre-flight Cost Audit \| \d+ms\].*建议档位=medium.*风险提示=涉及并发锁状态机",
+                ):
+                    await mgr.start_job(
+                        project_id="test", project_root=root, prompt="fix concurrency lock", readonly=False,
+                        _resolved_params=("codex", "", "low", {"syncGraceSec": 5}),
+                    )
+                lock.assert_not_called()
+
+            # Iron Law: medium effort NEVER silently upgrades to high, and medium-confidence downgrade clamps down
+            guard_high = SimpleNamespace(
+                fast_path=False, effort="high", notes=[], auto_outline_block="",
+                effective_files=["main.py"], file_facts={}, session_facts={},
+            )
+            fake_run = AsyncMock(return_value={
+                "status": "completed", "threadId": "t_clamp",
+                "assistantText": "ok", "tokenUsage": {}, "cumulativeTokenUsage": {},
+            })
+            fake_quota = AsyncMock(return_value={"codex5h": 90, "codex7d": 90})
+            with (
+                patch.object(manager, "evaluate_delegate_guard", return_value=guard_high),
+                patch.object(mgr.codex, "run_turn", fake_run),
+                patch.object(mgr, "_capture_post_run_quota", fake_quota),
+                patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
+                patch.object(
+                    ai_reviewer,
+                    "_call_llm",
+                    return_value=json.dumps({
+                        **REPLY,
+                        "decision": "pass",
+                        "effort_suggestion": "medium",
+                        "confidence": "medium",
+                        "reason": "",
+                    }),
+                ),
+            ):
+                res = await mgr.start_job(
+                    project_id="test", project_root=root, prompt="edit main.py", readonly=False,
+                    _resolved_params=("codex", "", "high", {"syncGraceSec": 5}),
+                )
+                self.assertEqual(res["status"], "completed")
+                self.assertEqual(res["effort"], "medium")
 
 
 class SourceOverwriteGuardTests(unittest.TestCase):
