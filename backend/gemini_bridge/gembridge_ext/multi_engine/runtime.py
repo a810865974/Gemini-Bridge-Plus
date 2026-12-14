@@ -131,7 +131,8 @@ def tool_label(name, params):
 
 class TurnRuntime:
     def __init__(self, engine, session, model, *, on_text, on_progress, on_event,
-                 on_token_usage, on_stderr=None, on_cumulative_usage=None):
+                 on_token_usage, on_stderr=None, on_cumulative_usage=None,
+                 on_tool_result=None, on_file_changed=None):
         self.engine = engine
         self.label = "Codex" if engine == "codex" else "AGY"
         self.session = session
@@ -143,6 +144,8 @@ class TurnRuntime:
         self.on_token_usage = on_token_usage
         self.on_cumulative_usage = on_cumulative_usage
         self.on_stderr = on_stderr
+        self.on_tool_result = on_tool_result
+        self.on_file_changed = on_file_changed
         self.capture = current_log.get()
         self.raw: list[str] = []
         self.stderr: list[str] = []
@@ -218,6 +221,30 @@ class TurnRuntime:
         else:
             message = f"{self.label}: {tool_label(name or 'tool', params)}"
         _emit(self.on_progress, message)
+
+    def tool_result(
+        self,
+        *,
+        kind: str = "tool",
+        name: str = "",
+        command: str = "",
+        exit_code: int | None = None,
+        output: str = "",
+        params: Any = None,
+    ) -> None:
+        _emit(self.on_tool_result, {
+            "kind": str(kind or "tool"),
+            "name": str(name or ""),
+            "command": str(command or ""),
+            "exitCode": exit_code,
+            "output": str(output or ""),
+            "params": params,
+        })
+
+    def file_changed(self, path: str, *, content_hash: str | None = None) -> None:
+        rel = str(path or "").strip()
+        if rel:
+            _emit(self.on_file_changed, {"path": rel, "contentHash": content_hash})
 
     def finish(self, status, error=None, *, kind="upstream"):
         if isinstance(error, dict):

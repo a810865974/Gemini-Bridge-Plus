@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from pathlib import Path
 import sys
 import tempfile
@@ -23,7 +22,11 @@ from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import (
     evaluate_delegate_guard,
     extract_verified_repo_paths,
     format_pilot_guard_watermark,
-    resolve_engine_water_policy,
+    check_hard_limits,
+    collect_file_facts,
+    collect_session_facts,
+    is_fast_path,
+    resolve_effective_files,
 )
 from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
 
@@ -62,280 +65,105 @@ class TestDelegateGuard(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_asymmetric_file_limits_codex_6_vs_agy_12(self) -> None:
-        files_6 = [f"backend/app/mod_{i}.py" for i in range(1, 7)]
-        files_7 = [f"backend/app/mod_{i}.py" for i in range(1, 8)]
-        files_12 = [f"backend/app/mod_{i}.py" for i in range(1, 13)]
-        files_13 = [f"backend/app/mod_{i}.py" for i in range(1, 14)]
+    def test_low_quota_and_session_deltas_do_not_change_effort_or_files(self) -> None:
+        files = [f"backend/app/mod_{i}.py" for i in range(1, 14)]
+        for engine in ("codex", "agy"):
+            with self.subTest(engine=engine):
+                decision = evaluate_delegate_guard(
+                    engine=engine, prompt="edit backend/app/mod_14.py", project_root=self.repo,
+                    target_files=files, anchors=None, effort="high", effort_policy="auto",
+                    prev_sess={"cumDelta5h": 90, "lastDelta5h": 30, "readFiles": ["other.js"]},
+                    effective_conv_id="session", quotas_5h={"codex": 5, "agy": 5},
+                    enabled_engines={"codex": False}, execution_plan=[{"files": ["ignored.py"]}],
+                )
+                self.assertEqual(decision.effort, "high")
+                self.assertEqual(decision.effective_files, files + ["backend/app/mod_14.py"])
+                self.assertEqual(decision.file_facts["all_files"], decision.effective_files)
+                self.assertEqual(decision.session_facts["knownFiles"], ["other.js"])
+                self.assertFalse(decision.fast_path)
+                self.assertEqual(decision.notes, [])
 
-        # Codex allows 6, blocks 7 under abundant quota
-        dec_c6 = evaluate_delegate_guard(
-            engine="codex",
-            prompt="update 6 files",
-            project_root=self.repo,
-            target_files=files_6,
-            anchors=None,
-            effort="medium",
-            effort_policy="auto",
-            prev_sess=None,
-            effective_conv_id="",
-            quotas_5h={"codex": 80, "agy": 80},
+    def test_file_sources_are_additive_and_keep_missing_paths(self) -> None:
+        first, second = "backend/app/mod_1.py", "backend/app/mod_2.py"
+        new, missing = "backend/app/new.py", "absent/ghost.py"
+        args = dict(
+            project_root=self.repo, target_files=[first],
+            anchors=[{"path": first}, {"path": new}],
+            prompt=f"edit {second}, {first}, {missing}. See https://example.com/fake.py",
         )
-        self.assertEqual(len(dec_c6.effective_files), 6)
-        self.assertEqual(dec_c6.effort, "medium")
+        facts = collect_file_facts(**args)
+        self.assertEqual(facts["declared_targets"], [first])
+        self.assertEqual(facts["anchor_files"], [first, new])
+        self.assertEqual(facts["mentioned_files"], [second, first, missing])
+        self.assertEqual(facts["all_files"], [first, new, second, missing])
+        self.assertEqual(resolve_effective_files(**args), facts["all_files"])
+        self.assertEqual(extract_verified_repo_paths(args["prompt"], self.repo), [second, first])
+        self.assertEqual([f["status"] for f in facts["files"]],
+                         ["existing", "new_candidate", "existing", "missing"])
+        self.assertEqual(facts["files"][0]["lines"], 2)
+        self.assertEqual(facts["files"][0]["symbols"], ["def func_1:L1"])
+        self.assertEqual(facts["out_of_root"], [])
 
-        with self.assertRaises(ValueError) as ctx_c7:
-            evaluate_delegate_guard(
-                engine="codex",
-                prompt="update 7 files",
-                project_root=self.repo,
-                target_files=files_7,
-                anchors=None,
-                effort="medium",
-                effort_policy="auto",
-                prev_sess=None,
-                effective_conv_id="",
-                quotas_5h={"codex": 80, "agy": 80},
-            )
-        self.assertIn("suggested_batches=", str(ctx_c7.exception))
-
-        # AGY allows 12, blocks 13 under abundant quota
-        dec_a12 = evaluate_delegate_guard(
-            engine="agy",
-            prompt="update 12 files",
-            project_root=self.repo,
-            target_files=files_12,
-            anchors=None,
-            effort="high",
-            effort_policy="auto",
-            prev_sess=None,
-            effective_conv_id="",
-            quotas_5h={"codex": 80, "agy": 80},
+    def test_out_of_root_from_every_source(self) -> None:
+        outside = str(self.tmp_path / "outside.py")
+        facts = collect_file_facts(
+            prompt=r"edit ../prompt.py and ..\other.py", project_root=self.repo,
+            target_files=["../target.py"], anchors=[{"path": outside}],
         )
-        self.assertEqual(len(dec_a12.effective_files), 12)
-        self.assertEqual(dec_a12.effort, "high")
+        self.assertEqual(facts["all_files"], [])
+        self.assertCountEqual(facts["out_of_root"], ["../target.py", outside, "../prompt.py", r"..\other.py"])
+        with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
+            check_hard_limits(facts, 0, {})
 
-        with self.assertRaises(ValueError) as ctx_a13:
-            evaluate_delegate_guard(
-                engine="agy",
-                prompt="update 13 files",
-                project_root=self.repo,
-                target_files=files_13,
-                anchors=None,
-                effort="medium",
-                effort_policy="auto",
-                prev_sess=None,
-                effective_conv_id="",
-                quotas_5h={"codex": 80, "agy": 80},
-            )
-        self.assertIn("suggested_batches=", str(ctx_a13.exception))
-
-    def test_prompt_path_extraction_prevents_omitted_target_files_bypass(self) -> None:
-        prompt = (
-            "Please refactor https://example.com/fake.py and non_existent/ghost.py plus these real files: "
-            "backend/app/mod_1.py, backend/app/mod_2.py, backend/app/mod_3.py, "
-            "backend/app/mod_4.py, backend/app/mod_5.py, "
-            "desktop_ui_v2/view_1.js, desktop_ui_v2/view_2.js, "
-            "backend/tests/test_mod_1.py, backend/tests/test_mod_2.py."
+    def test_file_and_prompt_limits_do_not_truncate(self) -> None:
+        paths = [f"backend/app/item_{i}.py" for i in range(21)]
+        facts = collect_file_facts(
+            prompt=paths[-1], project_root=self.repo, target_files=paths[:-1], anchors=None,
         )
-        extracted = extract_verified_repo_paths(prompt, self.repo)
-        self.assertEqual(len(extracted), 9)
-        self.assertNotIn("non_existent/ghost.py", extracted)
+        self.assertEqual(facts["all_files"], paths)
+        self.assertEqual(len(facts["files"]), 21)
+        with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
+            check_hard_limits(facts, 0, {})
+        at_limit = {"all_files": paths[:-1]}
+        check_hard_limits(at_limit, 120_000, {"lastCallInputTokens": 160_000})
+        with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
+            check_hard_limits(at_limit, 120_001, {})
 
-        with self.assertRaises(ValueError) as ctx:
-            evaluate_delegate_guard(
-                engine="codex",
-                prompt=prompt,
-                project_root=self.repo,
-                target_files=None,
-                anchors=None,
-                effort="medium",
-                effort_policy="auto",
-                prev_sess=None,
-                effective_conv_id="",
-                quotas_5h={"codex": 90, "agy": 90},
-            )
-        msg = str(ctx.exception)
-        self.assertIn("suggested_batches=", msg)
-        raw_json = msg.split("suggested_batches=", 1)[1].splitlines()[0].strip()
-        batches = json.loads(raw_json)
-        self.assertTrue(len(batches) >= 2)
-        self.assertTrue(all(len(b["files"]) <= 6 for b in batches))
-        groups = {b["group"] for b in batches}
-        self.assertIn("frontend", groups)
-        self.assertIn("tests", groups)
+    def test_only_real_call_sample_limits_live_input(self) -> None:
+        files = {"all_files": []}
+        session = {"lastTurnInputTokens": 300_000, "lastUsage": {"inputTokens": 400_000}}
+        legacy = collect_session_facts(session, "id", "codex")
+        self.assertIsNone(legacy["lastCallInputTokens"])
+        self.assertEqual(legacy["turnConsumedInputTokens"], 300_000)
+        check_hard_limits(files, 0, legacy)
+        session.update(lastCallInputTokens=160_001, turnConsumedInputTokens=250_000)
+        codex = collect_session_facts(session, "id", "codex")
+        self.assertEqual(codex["turnConsumedInputTokens"], 250_000)
+        with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
+            check_hard_limits(files, 0, codex)
+        agy = collect_session_facts(session, "id", "agy")
+        self.assertIsNone(agy["lastCallInputTokens"])
+        check_hard_limits(files, 0, agy)
 
-    def test_four_tier_water_pressure_and_codex_high_effort_clamping(self) -> None:
-        # Tier 1 (>55%): Codex high allowed for <=4 files, clamped for 5 files
-        dec_hi_ok = evaluate_delegate_guard(
-            engine="codex",
-            prompt="edit 4",
-            project_root=self.repo,
-            target_files=[f"backend/app/mod_{i}.py" for i in range(1, 5)],
-            anchors=None,
-            effort="high",
-            effort_policy="auto",
-            prev_sess=None,
-            effective_conv_id="",
-            quotas_5h={"codex": 70, "agy": 80},
-        )
-        self.assertEqual(dec_hi_ok.effort, "high")
+    def test_fast_path_boundaries(self) -> None:
+        def fast(paths: list[str], effort: str = "medium", live: int | None = None) -> bool:
+            facts = collect_file_facts(prompt="", project_root=self.repo, target_files=paths, anchors=None)
+            return is_fast_path(facts, effort, {"lastCallInputTokens": live})
 
-        dec_hi_clamp_5f = evaluate_delegate_guard(
-            engine="codex",
-            prompt="edit 5",
-            project_root=self.repo,
-            target_files=[f"backend/app/mod_{i}.py" for i in range(1, 6)],
-            anchors=None,
-            effort="high",
-            effort_policy="auto",
-            prev_sess=None,
-            effective_conv_id="",
-            quotas_5h={"codex": 70, "agy": 80},
-        )
-        self.assertEqual(dec_hi_clamp_5f.effort, "medium")
-        self.assertTrue(any("钳位为 medium" in n for n in dec_hi_clamp_5f.notes))
-
-        # Tier 2 (30%-55%): Codex max 4 files, clamps high -> medium even for 2 files
-        dec_caution = evaluate_delegate_guard(
-            engine="codex",
-            prompt="edit 2",
-            project_root=self.repo,
-            target_files=["backend/app/mod_1.py", "backend/app/mod_2.py"],
-            anchors=None,
-            effort="high",
-            effort_policy="auto",
-            prev_sess=None,
-            effective_conv_id="",
-            quotas_5h={"codex": 53, "agy": 80},
-        )
-        self.assertEqual(dec_caution.effort, "medium")
-
-        with self.assertRaises(ValueError):
-            evaluate_delegate_guard(
-                engine="codex",
-                prompt="edit 5 in caution",
-                project_root=self.repo,
-                target_files=[f"backend/app/mod_{i}.py" for i in range(1, 6)],
-                anchors=None,
-                effort="medium",
-                effort_policy="auto",
-                prev_sess=None,
-                effective_conv_id="",
-                quotas_5h={"codex": 40, "agy": 80},
-            )
-
-        # Tier 3 (15%-30%): Codex max 3 files, live prefix 40_000
-        p_surv = resolve_engine_water_policy("codex", 20)
-        self.assertEqual((p_surv.tier, p_surv.max_files, p_surv.max_live_input_tokens, p_surv.cum_delta_5h_seal),
-                         ("survival", 3, 40_000, 2.0))
-
-        # Tier 4 (<15% redline): max 2 files, suggests switching to abundant other engine
-        with self.assertRaises(ValueError) as ctx_red:
-            evaluate_delegate_guard(
-                engine="codex",
-                prompt="edit 3 in redline",
-                project_root=self.repo,
-                target_files=["backend/app/mod_1.py", "backend/app/mod_2.py", "backend/app/mod_3.py"],
-                anchors=None,
-                effort="medium",
-                effort_policy="auto",
-                prev_sess=None,
-                effective_conv_id="",
-                quotas_5h={"codex": 10, "agy": 78},
-                enabled_engines={"codex": True, "agy": True},
-            )
-        self.assertIn("改派 agy", str(ctx_red.exception))
-
-    def test_session_reuse_seal_with_handoff_and_agy_hot_cache_allowed(self) -> None:
-        # Codex cumDelta5h >= 6.0% blocks multi-file reuse and includes handoff_digest
-        heavy_codex_sess = {
-            "turnCount": 3,
-            "lastTurnInputTokens": 85_000,
-            "cumDelta5h": 6.5,
-            "lastDelta5h": 3.5,
-            "readFiles": ["backend/app/mod_1.py", "backend/app/mod_2.py"],
-            "lastDigest": "Confirmed root cause in mod_1.py L42; plan is to add guard.",
-        }
-        with self.assertRaises(ValueError) as ctx_seal:
-            evaluate_delegate_guard(
-                engine="codex",
-                prompt="continue editing 3 files",
-                project_root=self.repo,
-                target_files=["backend/app/mod_1.py", "backend/app/mod_2.py", "backend/app/mod_3.py"],
-                anchors=None,
-                effort="medium",
-                effort_policy="auto",
-                prev_sess=heavy_codex_sess,
-                effective_conv_id="sess_codex_1",
-                quotas_5h={"codex": 80, "agy": 80},
-            )
-        err = str(ctx_seal.exception)
-        self.assertIn("handoff_digest:", err)
-        self.assertIn("Confirmed root cause in mod_1.py L42", err)
-
-        # Micro-fix (<=2 files, medium) on heavy session is allowed with soft note
-        dec_micro = evaluate_delegate_guard(
-            engine="codex",
-            prompt="tiny follow-up fix",
-            project_root=self.repo,
-            target_files=["backend/app/mod_1.py"],
-            anchors=None,
-            effort="medium",
-            effort_policy="auto",
-            prev_sess=heavy_codex_sess,
-            effective_conv_id="sess_codex_1",
-            quotas_5h={"codex": 80, "agy": 80},
-        )
-        self.assertTrue(any("微修" in n for n in dec_micro.notes))
-
-        # AGY hot cache (3% + 3% = 6% < 10%, 120K < 160K, overlapping files) is ALLOWED!
-        agy_hot_sess = {
-            "turnCount": 2,
-            "lastTurnInputTokens": 120_000,
-            "cumDelta5h": 6.0,
-            "lastDelta5h": 3.0,
-            "readFiles": ["backend/app/mod_1.py", "backend/app/mod_2.py", "backend/app/mod_3.py"],
-            "lastDigest": "AGY hot cache analysis",
-        }
-        dec_agy = evaluate_delegate_guard(
-            engine="agy",
-            prompt="implement on hot cache",
-            project_root=self.repo,
-            target_files=["backend/app/mod_1.py", "backend/app/mod_2.py", "backend/app/mod_3.py"],
-            anchors=None,
-            effort="medium",
-            effort_policy="auto",
-            prev_sess=agy_hot_sess,
-            effective_conv_id="sess_agy_1",
-            quotas_5h={"codex": 80, "agy": 80},
-        )
-        self.assertEqual(dec_agy.effort, "medium")
-        self.assertEqual(dec_agy.notes, [])
-
-        # Disjoint readFiles on >=3 files triggers fresh-session block
-        disjoint_sess = {
-            "turnCount": 1,
-            "lastTurnInputTokens": 20_000,
-            "cumDelta5h": 1.0,
-            "lastDelta5h": 1.0,
-            "readFiles": ["desktop_ui_v2/view_1.js"],
-            "lastDigest": "UI inspection",
-        }
-        with self.assertRaises(ValueError) as ctx_disjoint:
-            evaluate_delegate_guard(
-                engine="agy",
-                prompt="edit unrelated backend files",
-                project_root=self.repo,
-                target_files=["backend/app/mod_1.py", "backend/app/mod_2.py", "backend/app/mod_3.py"],
-                anchors=None,
-                effort="medium",
-                effort_policy="auto",
-                prev_sess=disjoint_sess,
-                effective_conv_id="sess_agy_2",
-                quotas_5h={"codex": 80, "agy": 80},
-            )
-        self.assertIn("交集为 0", str(ctx_disjoint.exception))
+        pair = ["backend/app/mod_1.py", "backend/app/mod_2.py"]
+        path = self.repo / pair[0]
+        path.write_text("# line\n" * 1198, encoding="utf-8")
+        self.assertTrue(fast(pair))
+        self.assertTrue(fast(pair, live=80_000))
+        self.assertFalse(fast(pair, live=80_001))
+        for effort in ("high", "xhigh", "max", "ultra"):
+            self.assertFalse(fast(pair, effort))
+        self.assertFalse(fast([]))
+        self.assertFalse(fast(["backend/app/new.py"]))
+        self.assertFalse(fast(["absent/missing.py"]))
+        self.assertFalse(fast([f"backend/app/mod_{i}.py" for i in range(2, 5)]))
+        path.write_text("# line\n" * 1199, encoding="utf-8")
+        self.assertFalse(fast(pair))
 
     def test_auto_outline_injection_for_large_files_capped_at_2500_chars(self) -> None:
         # Create 4 large Python files (>300 lines each) with many functions
@@ -361,14 +189,20 @@ class TestDelegateGuard(unittest.TestCase):
         self.assertIn("def very_descriptive_function_name_2_1:L1", block)
         self.assertLessEqual(len(block), AUTO_OUTLINE_MAX_CHARS)
 
-    def test_watermark_format(self) -> None:
-        wm = format_pilot_guard_watermark(codex_5h=53, agy_5h=78, codex_enabled=True, agy_enabled=True)
-        self.assertEqual(
-            wm,
-            "[PILOT_GUARD | codex5h=53% (<=4f, med) | agy5h=78% (<=12f, hot-cache OK)]",
+        facts = collect_file_facts(
+            prompt="", project_root=self.repo, target_files=large_files, anchors=None,
         )
-        wm_red = format_pilot_guard_watermark(codex_5h=10, agy_5h=80, codex_enabled=True, agy_enabled=False)
-        self.assertEqual(wm_red, "[PILOT_GUARD | codex5h=10% (<=2f, REDLINE)]")
+        self.assertEqual(len(facts["files"][0]["symbols"]), 8)
+        self.assertEqual(facts["files"][0]["lines"], 419)
+
+    def test_watermark_format(self) -> None:
+        self.assertEqual(
+            format_pilot_guard_watermark(codex_5h=45, agy_5h=70),
+            "[PILOT_GUARD | codex5h=45% | agy5h=70%]",
+        )
+        self.assertEqual(format_pilot_guard_watermark(codex_5h=5, agy_enabled=False),
+                         "[PILOT_GUARD | codex5h=5%]")
+        self.assertEqual(format_pilot_guard_watermark(codex_enabled=False), "[PILOT_GUARD | agy5h=?]")
 
     def test_config_switch_and_manager_end_to_end_delta_persistence(self) -> None:
         cfg_default = get_multi_engine_config(self.state)
@@ -414,7 +248,6 @@ class TestDelegateGuard(unittest.TestCase):
             self.assertIn("backend/app/mod_1.py", sess["readFiles"])
             self.assertTrue(bool(sess["lastDigest"]))
 
-        # Disabling delegateGuardrails allows >6 files on Codex
         save_multi_engine_config(self.state, {"delegateGuardrails": False})
         with patch.object(mgr.codex, "run_turn", fake_run), patch.object(
             mgr, "_capture_post_run_quota", fake_quota

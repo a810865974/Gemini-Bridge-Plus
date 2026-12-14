@@ -107,6 +107,12 @@ def _summarize_agy_tool_step(nested_step: dict[str, Any], st_type: str) -> str:
     return f"AGY: {tool_label(tname, tinfo.get('parameters'))}"
 
 
+_AGY_FILE_TOOLS = {
+    "write_to_file", "replace_file_content", "multi_replace_file_content",
+    "write_file", "edit_file", "create_file", "write", "edit", "multi_edit",
+}
+
+
 def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
     kind = str(event.get("event") or event.get("type") or "").lower()
     result = event["result"] if isinstance(event.get("result"), dict) else {}
@@ -140,10 +146,13 @@ def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
         state = str(step.get("state") or "").upper()
         info = step["tool_info"] if isinstance(step.get("tool_info"), dict) else {}
         params = info.get("parameters")
-        name = str(step.get("tool_name") or step.get("name") or typ).strip()
-        command = (params.get("CommandLine") or params.get("command")) if isinstance(params, dict) else None
-        if state == "ERROR":
-            error = info.get("error") or step.get("error")
+        args = params if isinstance(params, dict) else {}
+        name = str(step.get("tool_name") or info.get("name") or step.get("name") or typ).strip()
+        command = args.get("CommandLine") or args.get("command") or args.get("command_line")
+        completed = state in ("COMPLETED", "DONE", "FINISHED", "SUCCESS")
+        failed = state in ("ERROR", "FAILED")
+        error = info.get("error") or step.get("error")
+        if failed:
             if isinstance(error, dict):
                 error = error.get("message")
             if error:
@@ -152,13 +161,35 @@ def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
             turn.text(step.get("text_delta") or step.get("text"))
         elif typ == "thinking" or step.get("thinking_delta"):
             turn.progress("reasoning")
-        elif command or name in ("run_command", "command_execution"):
-            if state in ("COMPLETED", "DONE", "FINISHED", "ERROR", "SUCCESS"):
+        elif command or name.lower() in ("run_command", "command_execution", "run_shell_command"):
+            if completed or failed:
                 turn.progress("command_done")
+                result_data = info.get("result") or step.get("result") or info.get("output")
+                data = result_data if isinstance(result_data, dict) else {}
+                sources = (data, info, step)
+                code = next((src[k] for src in sources for k in ("exit_code", "exitCode", "ExitCode")
+                             if src.get(k) is not None), None)
+                try:
+                    exit_code = int(code)
+                except (ValueError, TypeError):
+                    exit_code = 1 if failed or error else 0
+                output = next((src[k] for src in sources for k in ("output", "stderr", "stdout")
+                               if isinstance(src.get(k), str) and src[k]), None)
+                turn.tool_result(
+                    kind="command", name=name, command=command or name, exit_code=exit_code,
+                    output=output or error or result_data or "",
+                )
             else:
                 turn.progress("command", command=command or name, started=not turn.commands)
-        elif typ not in ("", "user_input", "system_message") and state != "ERROR":
-            turn.progress("tool", name=name, params=params)
+        elif not failed:
+            if completed and not error and name.lower() in _AGY_FILE_TOOLS:
+                for key in ("TargetFile", "file_path", "path", "Path", "FilePath", "filePath", "target_file"):
+                    path = args.get(key)
+                    if isinstance(path, str) and path.strip():
+                        turn.file_changed(path=path)
+                        break
+            if typ not in ("", "user_input", "system_message"):
+                turn.progress("tool", name=name, params=params)
     elif kind in ("assistant", "message", "delta", "text"):
         piece = event.get("delta") or event.get("text") or event.get("content")
         if isinstance(piece, list):
@@ -189,6 +220,8 @@ async def run_agy_headless(
     idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC,
     on_stderr: Any = None,
     on_cumulative_usage: Any = None,
+    on_tool_result: Any = None,
+    on_file_changed: Any = None,
 ) -> dict[str, Any]:
     agy_bin = _facade_attr("_resolve_cli_binary", _resolve_cli_binary)("agy")
     if not agy_bin:
@@ -227,7 +260,8 @@ async def run_agy_headless(
 
     turn = TurnRuntime("agy", conversation_id, model, on_progress=on_progress, on_text=on_text,
                        on_token_usage=on_token_usage, on_event=on_event,
-                       on_stderr=on_stderr, on_cumulative_usage=on_cumulative_usage)
+                       on_stderr=on_stderr, on_cumulative_usage=on_cumulative_usage,
+                       on_tool_result=on_tool_result, on_file_changed=on_file_changed)
 
     async def spawn():
         return await spawn_cli(agy_bin, args, cwd=cwd, env={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"})

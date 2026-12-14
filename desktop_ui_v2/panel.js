@@ -322,6 +322,9 @@ const I18N = {
     "ai.model": "审核模型（选填，推荐轻量快模型）",
     "ai.baseUrl": "API Base URL",
     "ai.apiKey": "API Key（选填；已存时留空保持不变，未配置则使用内置本地规则）",
+    "ai.delegatePrecheck": "启用委派任务预检",
+    "ai.delegatePrecheckHint": "在委派任务前检查任务内容是否存在安全风险。",
+    "ai.delegatePrecheckTimeout": "预检超时时间",
     "ai.save": "保存配置",
     "ai.clearKey": "清除已存 Key",
     "ai.keyCleared": "已清除保存的 API Key",
@@ -752,6 +755,9 @@ const I18N = {
     "ai.model": "Review Model (optional, fast lightweight model)",
     "ai.baseUrl": "API Base URL",
     "ai.apiKey": "API Key (optional; blank keeps saved key, unset uses built-in local rules)",
+    "ai.delegatePrecheck": "Enable task delegation precheck",
+    "ai.delegatePrecheckHint": "Check the task for security risks before delegating it.",
+    "ai.delegatePrecheckTimeout": "Precheck timeout",
     "ai.save": "Save Config",
     "ai.clearKey": "Clear Saved Key",
     "ai.keyCleared": "Saved API key cleared",
@@ -1382,6 +1388,10 @@ function syncAiModelToHub(cfg) {
   if (state.view === "plugins") renderBuiltinPlugins();
 }
 
+function normalizeDelegatePrecheckTimeout(seconds) {
+  return [5, 10, 30].includes(seconds) ? seconds : 10;
+}
+
 async function loadAiConfig() {
   const res = await dispatch("review.config.get");
   if (!res.ok || !res.data) return;
@@ -1392,6 +1402,10 @@ async function loadAiConfig() {
   const url = document.getElementById("ai-base-url");
   const model = document.getElementById("ai-model");
   const key = document.getElementById("ai-api-key");
+  const precheck = document.getElementById("ai-delegate-precheck");
+  const timeout = document.getElementById("ai-delegate-precheck-timeout");
+  if (precheck) precheck.checked = cfg.delegatePrecheck !== false;
+  if (timeout) timeout.value = String(normalizeDelegatePrecheckTimeout(cfg.delegatePrecheckTimeoutSec));
   if (prov) prov.value = cfg.provider || "openai";
   if (url) url.value = cfg.baseUrl || "";
   if (model) model.value = cfg.model || "";
@@ -2036,6 +2050,10 @@ function bindEvents() {
     baseUrl: document.getElementById("ai-base-url")?.value.trim() || "",
     model: document.getElementById("ai-model")?.value.trim() || "",
     apiKey: document.getElementById("ai-api-key")?.value.trim() || "",
+    delegatePrecheck: document.getElementById("ai-delegate-precheck")?.checked ?? true,
+    delegatePrecheckTimeoutSec: normalizeDelegatePrecheckTimeout(
+      Number(document.getElementById("ai-delegate-precheck-timeout")?.value)
+    ),
   });
 
   const checkAiFormDirty = () => {

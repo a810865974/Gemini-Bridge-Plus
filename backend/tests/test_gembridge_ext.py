@@ -5149,7 +5149,7 @@ class TestGemBridgeExt(unittest.TestCase):
             config.save_token_policy(state, {"hudCardTitle": False})
             with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
                 self.assertTrue(ai_reviewer.test_review_connection(
-                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small"},
+                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small", "delegatePrecheck": False},
                 )["verified"])
 
             prompt = "核对方案并补充边界条件。" * 1600
@@ -5255,7 +5255,7 @@ class TestGemBridgeExt(unittest.TestCase):
             config.save_token_policy(state, {"hudChatSummary": False})
             with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
                 self.assertTrue(ai_reviewer.test_review_connection(
-                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small"},
+                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small", "delegatePrecheck": False},
                 )["verified"])
 
             caller_started = asyncio.Event()

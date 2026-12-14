@@ -17,6 +17,15 @@ def _codex_item(turn, item, method, item_id):
             turn.record(f"[item:{kind or 'unknown'}]")
             if kind == "commandExecution":
                 turn.progress("command_done")
+                turn.tool_result(
+                    kind="command", name="commandExecution", command=item.get("command") or "",
+                    exit_code=item.get("exitCode"),
+                    output=item.get("aggregatedOutput") or item.get("output") or item.get("error") or "",
+                )
+            elif kind == "fileChange" and item.get("status", "completed") == "completed":
+                for change in item.get("changes") or ():
+                    if isinstance(change, dict) and change.get("path"):
+                        turn.file_changed(path=change["path"])
             error = item.get("error")
             if error:
                 turn.tool_error = str(error.get("message") if isinstance(error, dict) else error)[:180]
@@ -284,11 +293,14 @@ class CodexRpcClient:
         on_text: Any = None,
         on_stderr: Any = None,
         on_cumulative_usage: Any = None,
+        on_tool_result: Any = None,
+        on_file_changed: Any = None,
     ) -> dict[str, Any]:
         cwd_str = str(cwd.resolve())
         turn = TurnRuntime("codex", str(thread_id or "").strip(), model, on_progress=on_progress,
                            on_text=on_text, on_token_usage=on_token_usage, on_event=on_event,
-                           on_stderr=on_stderr, on_cumulative_usage=on_cumulative_usage)
+                           on_stderr=on_stderr, on_cumulative_usage=on_cumulative_usage,
+                           on_tool_result=on_tool_result, on_file_changed=on_file_changed)
         done = asyncio.Event()
         active = starting = recycle = False
 

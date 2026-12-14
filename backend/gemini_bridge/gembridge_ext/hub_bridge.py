@@ -797,7 +797,12 @@ def register_extensions(ctx, state: Path) -> None:
         explicit_override: bool = False,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Delegate workspace code editing/refactoring to official local Codex or AGY CLI with write-mutex protection, pre-edit Checkpoint snapshot, zero-intrusion Git diff, optional local verification (`verify_cmds` runs locally at zero token cost), and L0 digest return. Pass `target_files`/`anchors` to scope reads and reuse `conversation_id` on follow-ups."""
+        """Delegate one workspace edit to the local Codex or AGY CLI with a write lock, Checkpoint, Git diff and L0 digest.
+
+        Scope reads with `target_files` and `anchors`. Reuse `conversation_id` for follow-ups.
+        Optional `verify_cmds` run locally at zero token cost. The legacy `execution_plan`
+        parameter is ignored. The task runs once without splitting into phases.
+        """
         project_id, _, root = ctx.projects.select(project, None)
         return await _start_agent_job(
             project_id=project_id,
@@ -812,7 +817,6 @@ def register_extensions(ctx, state: Path) -> None:
             anchors=anchors,
             verify_cmd=verify_cmd,
             verify_cmds=verify_cmds,
-            execution_plan=execution_plan,
             timeout_sec=timeout_sec,
             wait_sec=wait_sec,
             explicit_override=explicit_override,

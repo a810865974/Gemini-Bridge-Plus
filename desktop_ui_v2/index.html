@@ -212,6 +212,23 @@
               <input type="password" class="input" id="ai-api-key" placeholder="sk-..." />
             </label>
           </div>
+          <div class="ai-cfg-grid">
+            <div>
+              <label class="field-check">
+                <input type="checkbox" id="ai-delegate-precheck" aria-describedby="ai-delegate-precheck-hint" checked />
+                <span data-i18n="ai.delegatePrecheck">启用委派任务预检</span>
+              </label>
+              <div class="small muted" id="ai-delegate-precheck-hint" data-i18n="ai.delegatePrecheckHint">在委派任务前检查任务内容是否存在安全风险。</div>
+            </div>
+            <label class="field">
+              <span data-i18n="ai.delegatePrecheckTimeout">预检超时时间</span>
+              <select class="input" id="ai-delegate-precheck-timeout">
+                <option value="5">5s</option>
+                <option value="10" selected>10s</option>
+                <option value="30">30s</option>
+              </select>
+            </label>
+          </div>
           <div class="card-foot">
             <button type="button" class="btn btn-primary btn-sm" id="btn-ai-save" data-i18n="ai.save">保存配置</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-ai-test" data-i18n="ai.test">测试连接</button>
