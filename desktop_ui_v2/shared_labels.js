@@ -100,6 +100,10 @@
       name: "Antigravity", shortName: "AGY", cli: "agy", avatar: "icons/avatar-agy.png",
       color: "#2563eb", background: "rgba(59, 130, 246, 0.14)",
     }),
+    gemini_web: Object.freeze({
+      name: "Gemini Web", shortName: "Gemini Web", readonly: true, avatar: "icons/avatar-gemini.png",
+      color: "#7c3aed", background: "rgba(124, 58, 237, 0.14)",
+    }),
   });
 
   const DEFAULT_COLLAB_ROUNDS = "2";

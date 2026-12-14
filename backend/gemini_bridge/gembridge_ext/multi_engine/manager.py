@@ -847,7 +847,11 @@ class MultiEngineManager:
             }
 
         if eng == "gemini_web":
-            return await get_gemini_web_status()
+            cfg = get_multi_engine_config(self.state)
+            return await get_gemini_web_status(
+                port=cfg["geminiWebPort"],
+                chrome_path=cfg.get("geminiWebChromePath") or "",
+            )
 
         return {"ok": False, "engine": eng, "binary": "", "message": f"未知引擎：{eng}"}
 
@@ -861,36 +865,32 @@ class MultiEngineManager:
         explicit_override: bool,
     ) -> tuple[str, str, str, dict[str, Any]]:
         cfg = get_multi_engine_config(self.state)
+        eng = str(engine or "codex").strip().lower()
+        if eng == "gemini_web" and not cfg.get("geminiWebEnabled", True):
+            raise ValueError("Gemini Web 引擎已在设置中关闭")
         if cfg["mode"] == "off" and not explicit_override:
             raise RuntimeError("多模型协作当前处于「关闭」档位。如需本次强制调用，请在调用时标明用户显式要求（explicit_override=True）或在控制台切换为「自动」。")
 
         codex_on = bool(cfg.get("codexEnabled", True))
         agy_on = bool(cfg.get("agyEnabled", cfg.get("allowAgyInAuto", True)))
-        gemini_web_on = bool(cfg.get("geminiWebEnabled", True))
-
-        eng = str(engine or "codex").strip().lower()
         if eng not in VALID_ENGINES:
             eng = "codex"
         if eng == "gemini_web" and not readonly:
             raise ValueError("gemini_web 引擎仅支持只读咨询/审查（agent_consult），不支持直接写盘（agent_delegate）。")
-        if not explicit_override:
-            if eng == "gemini_web":
-                if not gemini_web_on:
-                    raise RuntimeError("Gemini Web 引擎已关闭，请在控制台启用或在调用时标明 explicit_override=True。")
-            else:
-                if not codex_on and not agy_on:
-                    raise RuntimeError("Codex 与 AGY 开关均已关闭，请在控制台启用至少一个引擎，或在对话中显式点名调用。")
-                if eng == "agy" and not agy_on:
-                    eng = "codex"
-                elif eng == "codex" and not codex_on:
-                    eng = "agy"
+        if not explicit_override and eng != "gemini_web":
+            if not codex_on and not agy_on:
+                raise RuntimeError("Codex 与 AGY 开关均已关闭，请在控制台启用至少一个引擎，或在对话中显式点名调用。")
+            if eng == "agy" and not agy_on:
+                eng = "codex"
+            elif eng == "codex" and not codex_on:
+                eng = "agy"
 
         eff = str(effort or "").strip().lower()
         policy_key = "geminiWebEffortPolicy" if eng == "gemini_web" else f"{eng}EffortPolicy"
         policy = str(cfg.get(policy_key) or "auto").strip().lower()
         if policy != "auto" and not explicit_override:
             eff = policy
-        elif eff not in VALID_EFFORTS:
+        elif eff not in VALID_EFFORTS and not (eng == "gemini_web" and eff in ("auto", "follow_web")):
             eff = "low" if (eng in ("codex", "gemini_web") and readonly) else "medium"
         mdl = "" if eng == "gemini_web" else str(model or cfg.get(f"{eng}Model") or "").strip()
         if eng == "agy" and mdl and not _is_orchestrator_model(mdl) and not _AGY_EFFORT_SUFFIX_RE.search(mdl):
@@ -1313,7 +1313,8 @@ class MultiEngineManager:
                     prompt=request_prompt,
                     effort=eff,
                     conversation_id=session_id,
-                    timeout_sec=t_sec or 180,
+                    timeout_sec=timeout_sec,
+                    config=cfg,
                     cancel_event=cancel_ev,
                     on_progress=_on_progress,
                     on_text=_on_text,

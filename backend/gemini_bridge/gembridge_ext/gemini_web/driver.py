@@ -6,6 +6,7 @@ import json
 import re
 import tempfile
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
@@ -139,7 +140,7 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
         navigated = True
         state = {}
     for attempt in range(2):
-        if attempt or navigated or lease.idle_seconds <= cfg.idle_reload_s:
+        if attempt or navigated or cfg.idle_reload_s <= 0 or lease.idle_seconds <= cfg.idle_reload_s:
             deadline = monotonic() + 10
             while True:
                 if state.get("ready") and (not new_chat or _is_new_chat_url(result.url)):
@@ -167,6 +168,8 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
 
 
 async def _select_level(cdp, level, result):
+    if level in ("", "auto", "follow_web"):
+        return
     if level in _LEVELS:
         script = "const pattern = new RegExp(" + json.dumps(_LEVELS[level]) + ",'i');" + _MODE
         try:
@@ -286,7 +289,7 @@ class GeminiWebDriver:
         self.config = config or self.pool.config
 
     async def ask(self, prompt, *, thinking_level="low", new_chat=False, tab_id=None,
-                  files=None, download_media=False, timeout_s=180.0,
+                  files=None, download_media=False, timeout_s=180.0, reuse_chat_limit: str | None = None,
                   cancel_event: asyncio.Event | None = None) -> GeminiWebResult:
         start = monotonic()
         result = GeminiWebResult(False, "")
@@ -297,7 +300,10 @@ class GeminiWebDriver:
                 cdp = lease.cdp
                 result.tab_id = lease.tab_id
                 try:
-                    await _ready(lease, self.config, result, new_chat)
+                    reset = new_chat
+                    if reuse_chat_limit is not None and not tab_id:
+                        reset = self.pool.decide_new_chat(lease.tab_id, reuse_chat_limit, False)
+                    await _ready(lease, self.config, result, reset)
                     await _select_level(cdp, thinking_level, result)
                     if files:
                         upload = await cdp.set_file_input_files(
@@ -312,6 +318,8 @@ class GeminiWebDriver:
                         await _submit(cdp, task_id, prompt, self.pool, result)
                         self.pool.mark_sent()
                     await self._stream(cdp, task_id, result, baseline, download_media, cancel_event)
+                    if result.status == "ok":
+                        self.pool.record_turn(lease.tab_id, reset)
                 except Exception as exc:
                     if isinstance(exc, RateLimitedError) or _LIMIT.search(str(exc)):
                         if not isinstance(exc, RateLimitedError) or exc.remaining_s == 0:
@@ -323,7 +331,8 @@ class GeminiWebDriver:
                     await clear_net_tap_turn(cdp, task_id)
 
         try:
-            async with asyncio.timeout(timeout_s):
+            deadline = asyncio.timeout(timeout_s) if timeout_s is not None and timeout_s > 0 else nullcontext()
+            async with deadline:
                 if cancel_event is None:
                     await run()
                 elif cancel_event.is_set():
@@ -396,7 +405,10 @@ class GeminiWebDriver:
                     async with self.pool.download_lock:
                         await _download(cdp, result, state["downloads"])
                 return
-            if now - changed >= (90 if result.text or media else 150):
+            stall_s = self.config.stall_timeout_s
+            if not (result.text or media):
+                stall_s = max(self.config.no_output_stall_s, stall_s + 60.0)
+            if now - changed >= stall_s:
                 result.status, result.error = "stalled", "Gemini response stopped progressing"
                 return
             bg_handshake = turn.get("protocol") == "process_session" and not turn.get("chunkCount")

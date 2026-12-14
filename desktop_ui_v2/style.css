@@ -902,6 +902,97 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 .me-engine-grid.me-row-disabled select {
   opacity: 0.52;
 }
+.me-gw-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background: var(--subtle-bg);
+  transition: opacity 0.14s ease;
+}
+.me-gw-card.me-row-disabled .me-gw-grid,
+.me-gw-card.me-row-disabled .me-gw-advanced {
+  opacity: 0.52;
+}
+.me-gw-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.me-gw-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.me-gw-readonly-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-color: transparent;
+}
+.me-gw-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.me-gw-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 10px;
+}
+.me-gw-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.me-gw-field > span {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.me-gw-field-wide {
+  grid-column: span 2;
+}
+.me-gw-advanced {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+.me-gw-advanced > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+.me-gw-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+.me-gw-advanced > summary::before {
+  content: "▸";
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform var(--anim-fast) var(--anim-ease);
+}
+.me-gw-advanced[open] > summary::before {
+  transform: rotate(90deg);
+}
+.me-gw-advanced-grid {
+  margin-top: 8px;
+}
 .tp-drawer-list {
   gap: 8px;
 }
@@ -1008,8 +1099,12 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 }
 @media (max-width: 680px) {
   .me-mode-row,
-  .me-engine-grid {
+  .me-engine-grid,
+  .me-gw-grid {
     grid-template-columns: 1fr;
+  }
+  .me-gw-field-wide {
+    grid-column: span 1;
   }
   .me-test-btn {
     width: auto;

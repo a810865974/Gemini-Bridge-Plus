@@ -9,6 +9,18 @@ from unittest.mock import AsyncMock, Mock, patch
 from gemini_bridge.gembridge_ext.gemini_web import (
     ChromePoolConfig, ChromeTabPool, GeminiWebDriver, RateLimitedError, chrome_pool, driver,
 )
+from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner
+
+
+class LaunchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_start_minimized_unless_foreground(self):
+        for foreground in (False, True):
+            with self.subTest(foreground=foreground), patch.object(
+                chrome_pool, "_cdp_available", side_effect=[False, True]
+            ), patch.object(chrome_pool.subprocess, "Popen") as popen:
+                cfg = ChromePoolConfig(chrome_path="chrome.exe", foreground=foreground)
+                await chrome_pool.ensure_chrome_running(cfg)
+                self.assertEqual("--start-minimized" in popen.call_args.args[0], not foreground)
 
 
 class BrowserMock(unittest.IsolatedAsyncioTestCase):
@@ -154,11 +166,34 @@ class DriverTests(BrowserMock):
     async def test_idle_reload_once(self):
         async with self.pool.lease_tab():
             pass
-        self.advance(1201)
+        self.advance(3601)
         result = await self.driver.ask("hello")
         self.assertTrue(result.ok, result.error)
         self.assertEqual(self.events("Page.reload"), [{"ignoreCache": False}])
         self.install.assert_awaited_once_with(self.cdp)
+
+    async def test_idle_reload_disabled(self):
+        self.pool.config.idle_reload_s = 0
+        async with self.pool.lease_tab():
+            pass
+        self.advance(86400)
+        result = await self.driver.ask("hello")
+        self.assertTrue(result.ok, result.error)
+        self.assertFalse(self.events("Page.reload"))
+
+    async def test_runner_counts_only_successful_turns_on_leased_tab(self):
+        cfg = {"geminiWebReuseChatLimit": "5"}
+        with patch.object(gemini_web_runner, "get_gemini_web_driver", return_value=self.driver):
+            for _ in range(4):
+                await gemini_web_runner.run_gemini_web_consult(prompt="hello", config=cfg)
+            self.read.side_effect = TimeoutError()
+            failed = await gemini_web_runner.run_gemini_web_consult(prompt="fail", config=cfg)
+            self.assertEqual(failed["status"], "failed")
+            self.read.side_effect = None
+            await gemini_web_runner.run_gemini_web_consult(prompt="fifth", config=cfg)
+            self.assertFalse(self.events("Page.navigate"))
+            await gemini_web_runner.run_gemini_web_consult(prompt="sixth", config=cfg)
+            self.assertEqual(self.events("Page.navigate"), [{"url": chrome_pool.APP_URL}])
 
     async def test_never_ready(self):
         self.state.update(ready=False)

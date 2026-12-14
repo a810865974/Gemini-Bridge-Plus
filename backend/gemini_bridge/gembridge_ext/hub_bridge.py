@@ -948,6 +948,8 @@ NATIVE_OPS = {
     "token_policy.save",
     "multi_engine.config.get",
     "multi_engine.config.save",
+    "multi_engine.gemini_web.show_window",
+    "multi_engine.gemini_web.restart_chrome",
     "multi_engine.quota.get",
     "multi_engine.models.list",
     "multi_engine.models.seen",
@@ -1440,7 +1442,19 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         return get_multi_engine_config(directory)
     if op == "multi_engine.config.save":
         cfg = request.get("config") if isinstance(request.get("config"), dict) else request
-        return save_multi_engine_config(directory, cfg)
+        saved = save_multi_engine_config(directory, cfg)
+        try:
+            from .multi_engine.gemini_web_runner import sync_gemini_web_config
+
+            sync_gemini_web_config(saved)
+        except Exception:
+            pass  # The settings were persisted even if live refresh failed.
+        return saved
+    if op in ("multi_engine.gemini_web.show_window", "multi_engine.gemini_web.restart_chrome"):
+        from .multi_engine.gemini_web_runner import restart_gemini_web_chrome, show_gemini_web_window
+
+        action = show_gemini_web_window if op.endswith(".show_window") else restart_gemini_web_chrome
+        return _run_coro_sync(action(get_multi_engine_config(directory)))
     if op == "multi_engine.quota.get":
         disabled = get_disabled_builtin_plugins(directory)
         if "builtin_multi_engine" in disabled:

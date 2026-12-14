@@ -49,8 +49,29 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     gemini_web_effort_policy = str(
         _pick("geminiWebEffortPolicy", DEFAULT_CONFIG["geminiWebEffortPolicy"]) or "auto"
     ).strip().lower()
-    if gemini_web_effort_policy not in VALID_EFFORT_POLICIES:
+    if gemini_web_effort_policy not in VALID_EFFORT_POLICIES | {"follow_web"}:
         gemini_web_effort_policy = "auto"
+
+    def _web_int(key: str, low: int, high: int, *, allow_zero: bool = False) -> int:
+        default = DEFAULT_CONFIG[key]
+        raw_value = _pick(key, default)
+        if isinstance(raw_value, bool):
+            return default
+        try:
+            value = int(raw_value)
+        except (TypeError, ValueError, OverflowError):
+            return default
+        if allow_zero and value == 0:
+            return 0
+        return max(low, min(high, value))
+
+    def _web_choice(key: str, choices: set[str]) -> str:
+        value = str(_pick(key, DEFAULT_CONFIG[key])).strip().lower()
+        return value if value in choices else DEFAULT_CONFIG[key]
+
+    def _web_path(key: str) -> str:
+        value = _pick(key, DEFAULT_CONFIG[key])
+        return value.strip()[:400].rstrip() if isinstance(value, str) else ""
 
     def _clean_model(val: Any, fallback: str) -> str:
         s = str(val if val is not None else fallback).strip()
@@ -93,6 +114,17 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "agyEffortPolicy": agy_effort_policy,
         "geminiWebEnabled": gemini_web_enabled,
         "geminiWebEffortPolicy": gemini_web_effort_policy,
+        "geminiWebWindowMode": _web_choice("geminiWebWindowMode", {"minimized", "foreground"}),
+        "geminiWebIdleReloadMin": _web_int("geminiWebIdleReloadMin", 1, 10080, allow_zero=True),
+        "geminiWebReuseChatLimit": _web_choice("geminiWebReuseChatLimit", {"1", "5", "20", "auto"}),
+        "geminiWebMaxTabs": _web_int("geminiWebMaxTabs", 1, 4),
+        "geminiWebMinSendIntervalSec": _web_int("geminiWebMinSendIntervalSec", 3, 60),
+        "geminiWebCooldownSec": _web_int("geminiWebCooldownSec", 30, 600),
+        "geminiWebTimeoutSec": _web_int("geminiWebTimeoutSec", 30, 1800, allow_zero=True),
+        "geminiWebStallTimeoutSec": _web_int("geminiWebStallTimeoutSec", 30, 600),
+        "geminiWebPort": _web_int("geminiWebPort", 1024, 65535),
+        "geminiWebProfileDir": _web_path("geminiWebProfileDir"),
+        "geminiWebChromePath": _web_path("geminiWebChromePath"),
         "allowAgyInAuto": agy_enabled,
         "agyDailyModel": _clean_model(_pick("agyDailyModel", DEFAULT_CONFIG["agyDailyModel"]), DEFAULT_CONFIG["agyDailyModel"]),
         "agyOrchestratorModel": _clean_model(_pick("agyOrchestratorModel", DEFAULT_CONFIG["agyOrchestratorModel"]), DEFAULT_CONFIG["agyOrchestratorModel"]),

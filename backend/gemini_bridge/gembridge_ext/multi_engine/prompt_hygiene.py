@@ -73,6 +73,11 @@ def probe_local_env(*, force: bool = False) -> dict[str, Any]:
     search_path = _fresh_system_path(force=force) or None
     codex_bin = _resolve_cli_binary("codex")
     agy_bin = _resolve_cli_binary("agy")
+    try:
+        from ..gemini_web import find_chrome_executable
+        gemini_web_available = bool(find_chrome_executable())
+    except (ImportError, OSError):
+        gemini_web_available = False
     git_bin = shutil.which("git", path=search_path)
     rg_bin = shutil.which("rg", path=search_path)
     pwsh_bin = shutil.which("pwsh", path=search_path)
@@ -88,6 +93,7 @@ def probe_local_env(*, force: bool = False) -> dict[str, Any]:
         "codexAvailable": bool(codex_bin),
         "codexPath": codex_bin or "",
         "agyAvailable": bool(agy_bin),
+        "geminiWebAvailable": gemini_web_available,
         "agyPath": agy_bin or "",
         "gitAvailable": bool(git_bin),
         "rgAvailable": bool(rg_bin),

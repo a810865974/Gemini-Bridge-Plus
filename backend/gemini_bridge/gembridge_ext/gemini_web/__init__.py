@@ -19,8 +19,10 @@ from .chrome_pool import (
     ChromeTabPool,
     RateLimitedError,
     TabLease,
+    bring_chrome_to_front,
     ensure_chrome_running,
     find_chrome_executable,
+    restart_chrome,
 )
 from .driver import GeminiWebDriver, GeminiWebResult
 from .net_tap import (
@@ -45,8 +47,10 @@ __all__ = [
     "GeminiWebResult",
     "RateLimitedError",
     "TabLease",
+    "bring_chrome_to_front",
     "ensure_chrome_running",
     "find_chrome_executable",
+    "restart_chrome",
     "NET_TAP_VERSION",
     "activate_tab",
     "begin_net_tap_turn",

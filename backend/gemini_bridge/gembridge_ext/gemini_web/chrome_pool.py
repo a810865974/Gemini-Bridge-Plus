@@ -5,9 +5,10 @@ import asyncio
 import os
 import subprocess
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic
+from typing import Any
 
 import httpx
 
@@ -38,11 +39,13 @@ class ChromePoolConfig:
     port: int = DEFAULT_CDP_PORT
     profile_dir: Path = field(default_factory=_default_profile_dir)
     chrome_path: str | None = None
-    max_tabs: int = 4
+    max_tabs: int = 2
     min_send_interval_s: float = 4.0
     cooldown_s: float = 120.0
-    idle_reload_s: float = 20 * 60.0
+    idle_reload_s: float = 60 * 60.0
     foreground: bool = False
+    stall_timeout_s: float = 90.0
+    no_output_stall_s: float = 150.0
 
 
 def find_chrome_executable() -> str | None:
@@ -59,21 +62,29 @@ def find_chrome_executable() -> str | None:
     return None
 
 
-async def ensure_chrome_running(cfg: ChromePoolConfig) -> None:
+async def _cdp_available(port: int) -> bool:
     try:
-        await get_cdp_version(cfg.port)
-        return
+        await get_cdp_version(port)
+        return True
     except (httpx.HTTPError, OSError, CdpError, ValueError):
-        pass
+        return False
+
+
+async def ensure_chrome_running(cfg: ChromePoolConfig) -> None:
+    if await _cdp_available(cfg.port):
+        return
     exe = cfg.chrome_path or find_chrome_executable()
     if not exe:
         raise FileNotFoundError("Set GEMINI_CHROME_PATH to a Chromium executable")
     args = [
         exe, f"--remote-debugging-port={cfg.port}", "--remote-debugging-address=127.0.0.1",
-        f"--user-data-dir={cfg.profile_dir}", "--window-size=1280,900",
+        f"--user-data-dir={Path(cfg.profile_dir).expanduser().absolute()}", "--window-size=1280,900",
         "--no-first-run", "--no-default-browser-check", "--disable-background-timer-throttling",
-        "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", APP_URL,
+        "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
     ]
+    if not cfg.foreground:
+        args.append("--start-minimized")
+    args.append(APP_URL)
     streams = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if os.name == "nt":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -84,12 +95,129 @@ async def ensure_chrome_running(cfg: ChromePoolConfig) -> None:
     else:
         subprocess.Popen(args, start_new_session=True, **streams)
     async with asyncio.timeout(15):
-        while True:
-            try:
-                await get_cdp_version(cfg.port)
-                return
-            except (httpx.HTTPError, OSError, CdpError, ValueError):
-                await asyncio.sleep(0.25)
+        while not await _cdp_available(cfg.port):
+            await asyncio.sleep(0.25)
+
+
+def _matches_browser(args: list[str], cfg: ChromePoolConfig, *, require_profile: bool = False) -> bool:
+    # Match whole switches only, never a substring of a URL, path or longer port.
+    switches = {}
+    for arg in args[1:]:
+        if arg == "--":
+            break
+        key, _, value = arg.partition("=")
+        switches[key] = value
+    if "--type" in switches:
+        return False  # Only the browser process owns the profile and its windows.
+    profile = switches.get("--user-data-dir")
+    profile_matches = bool(
+        profile and cfg.profile_dir and os.path.isabs(profile)
+        and os.path.normcase(os.path.normpath(profile)) ==
+        os.path.normcase(os.path.abspath(os.path.expanduser(cfg.profile_dir)))
+    )
+    if require_profile:
+        return profile_matches
+    if switches.get("--remote-debugging-port") == str(cfg.port):
+        return True
+    return profile_matches
+
+
+def _windows_browser_action(cfg: ChromePoolConfig, *, terminate: bool) -> int:
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    user = ct.WinDLL("user32", use_last_error=True)
+    kernel.OpenProcess.restype = wt.HANDLE
+    split_args = ct.WinDLL("shell32").CommandLineToArgvW
+    split_args.argtypes = [wt.LPCWSTR, ct.POINTER(ct.c_int)]
+    split_args.restype = ct.POINTER(wt.LPWSTR)
+    query = ct.WinDLL("ntdll").NtQueryInformationProcess
+    names = {"chrome.exe", "msedge.exe", "brave.exe", "chromium.exe"}
+    pids = (wt.DWORD * 1024)()
+    size = wt.DWORD()
+    while True:
+        if not kernel.K32EnumProcesses(pids, ct.sizeof(pids), ct.byref(size)):
+            raise ct.WinError(ct.get_last_error())
+        if size.value < ct.sizeof(pids):
+            break
+        pids = (wt.DWORD * (2 * len(pids)))()
+
+    def matches(handle):
+        image = ct.create_unicode_buffer(32768)
+        length = wt.DWORD(len(image))
+        if not kernel.QueryFullProcessImageNameW(handle, 0, image, ct.byref(length)):
+            return False
+        if Path(image.value).name.lower() not in names:
+            return False
+        # ProcessCommandLineInformation (60) returns a UNICODE_STRING followed by its data.
+        buf = ct.create_string_buffer(65536 + 2 * ct.sizeof(ct.c_void_p))
+        if query(handle, 60, buf, ct.sizeof(buf), None) != 0:
+            return False
+        cmd = wt.LPWSTR.from_buffer(buf, ct.sizeof(ct.c_void_p)).value
+        if not cmd:
+            return False
+        count = ct.c_int()
+        argv = split_args(cmd, ct.byref(count))
+        if not argv:
+            return False
+        try:
+            return _matches_browser(argv[:count.value], cfg, require_profile=terminate)
+        finally:
+            kernel.LocalFree(argv)
+
+    affected = 0
+    current_pid = wt.DWORD()
+
+    @ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def restore(hwnd, pid):
+        nonlocal affected
+        window = wt.HWND(hwnd)
+        user.GetWindowThreadProcessId(window, ct.byref(current_pid))
+        if current_pid.value == pid and user.IsWindowVisible(window):
+            name = ct.create_unicode_buffer(256)
+            user.GetClassNameW(window, name, len(name))
+            if name.value.startswith("Chrome_WidgetWin_"):
+                user.ShowWindow(window, 9)  # SW_RESTORE
+                user.SetForegroundWindow(window)
+                affected += 1
+        return True
+
+    # Keep the verified handle open through the action to prevent PID reuse.
+    for pid in pids[:size.value // ct.sizeof(wt.DWORD)]:
+        handle = wt.HANDLE(kernel.OpenProcess(0x1000, False, pid))  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            continue
+        try:
+            if not matches(handle):
+                continue
+            if terminate:
+                target = wt.HANDLE(kernel.OpenProcess(0x100001, False, pid))  # SYNCHRONIZE | TERMINATE
+                if not target:
+                    raise ct.WinError(ct.get_last_error())
+                try:
+                    if not kernel.TerminateProcess(target, 0):
+                        raise ct.WinError(ct.get_last_error())
+                    if kernel.WaitForSingleObject(target, 3000) != 0:
+                        raise TimeoutError("Chrome process did not exit")
+                    affected += 1
+                finally:
+                    kernel.CloseHandle(target)
+            elif not user.EnumWindows(restore, pid):
+                raise ct.WinError(ct.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+    return affected
+
+
+async def bring_chrome_to_front(cfg: ChromePoolConfig) -> dict[str, Any]:
+    if not await _cdp_available(cfg.port):
+        await ensure_chrome_running(replace(cfg, foreground=True))
+        return {"ok": True, "launched": True, "restored": 0}
+    restored = 0
+    if os.name == "nt":
+        restored = await asyncio.to_thread(_windows_browser_action, cfg, terminate=False)
+    return {"ok": bool(restored), "launched": False, "restored": restored}
 
 
 @dataclass
@@ -110,6 +238,7 @@ class ChromeTabPool:
         self._sessions = CdpSessionPool()
         self._busy: dict[str, TabLease] = {}
         self._released: dict[str, float] = {}
+        self._tab_turns: dict[str, int] = {}
         self._lock = asyncio.Lock()
         self._changed = asyncio.Event()
         self._pacing = asyncio.Lock()
@@ -118,6 +247,23 @@ class ChromeTabPool:
         self.cooldown_until = 0.0
         self._reason = ""
         self.download_lock = asyncio.Lock()
+
+    def record_turn(self, tab_id: str, new_chat: bool) -> None:
+        self._tab_turns[tab_id] = 1 if new_chat else self._tab_turns.get(tab_id, 0) + 1
+
+    def decide_new_chat(self, tab_id: str, reuse_chat_limit: str,
+                        has_explicit_conversation_id: bool) -> bool:
+        if has_explicit_conversation_id:
+            return False
+        turns = self._tab_turns.get(tab_id, 0)
+        if reuse_chat_limit == "1":
+            return True
+        if reuse_chat_limit in ("5", "20"):
+            return turns >= int(reuse_chat_limit)
+        lease = self._busy.get(tab_id)
+        now = monotonic()
+        idle = lease.idle_seconds if lease else now - self._released.get(tab_id, now)
+        return turns >= 10 or idle >= 3600
 
     def cooldown_remaining_s(self) -> float:
         return max(0.0, self.cooldown_until - monotonic())
@@ -154,6 +300,9 @@ class ChromeTabPool:
                 if len(self._busy) < cfg.max_tabs:
                     await ensure_chrome_running(cfg)
                     tabs = await list_gemini_tabs(cfg.port)
+                    for stale in self._tab_turns.keys() - self._busy.keys() - {t["id"] for t in tabs}:
+                        self._tab_turns.pop(stale, None)
+                        self._released.pop(stale, None)
                     free = [t for t in tabs if t["id"] not in self._busy]
                     ordered = (
                         [t for t in free if t["id"] == preferred_tab_id]
@@ -214,4 +363,19 @@ class ChromeTabPool:
             await self._sessions.close_all()
             self._busy.clear()
             self._released.clear()
+            self._tab_turns.clear()
             self._changed.set()
+
+
+async def restart_chrome(pool: ChromeTabPool, cfg: ChromePoolConfig) -> dict[str, Any]:
+    await pool.close_all()
+    terminated = 0
+    if os.name == "nt":
+        terminated = await asyncio.to_thread(_windows_browser_action, cfg, terminate=True)
+    async with asyncio.timeout(5):
+        while await _cdp_available(cfg.port):
+            if not terminated:
+                return {"ok": False, "error": "No matching Chrome process", "terminated": 0}
+            await asyncio.sleep(0.15)
+    await ensure_chrome_running(cfg)
+    return {"ok": True, "terminated": terminated}

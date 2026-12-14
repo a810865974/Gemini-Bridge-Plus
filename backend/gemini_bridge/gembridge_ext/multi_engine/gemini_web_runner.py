@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 from typing import Any
 
 from ..gemini_web import (
@@ -10,12 +11,17 @@ from ..gemini_web import (
     ChromePoolConfig,
     ChromeTabPool,
     GeminiWebDriver,
+    bring_chrome_to_front,
     find_chrome_executable,
     get_cdp_version,
     list_gemini_tabs,
+    restart_chrome,
 )
+from .config import _sanitize_config
 
 _EFFORT_TO_LEVEL = {
+    "auto": "auto",
+    "follow_web": "auto",
     "low": "low",
     "medium": "medium",
     "high": "high",
@@ -27,6 +33,70 @@ _EFFORT_TO_LEVEL = {
 _DRIVER_LOOP: asyncio.AbstractEventLoop | None = None
 _DRIVER_LOCK: asyncio.Lock | None = None
 _DRIVER: GeminiWebDriver | None = None
+
+
+def build_chrome_pool_config(cfg: dict[str, Any] | None) -> ChromePoolConfig:
+    return _pool_config_from_settings(_sanitize_config(cfg))
+
+
+def _pool_config_from_settings(settings: dict[str, Any]) -> ChromePoolConfig:
+    config = ChromePoolConfig(
+        foreground=settings["geminiWebWindowMode"] == "foreground",
+        idle_reload_s=settings["geminiWebIdleReloadMin"] * 60,
+        max_tabs=settings["geminiWebMaxTabs"],
+        min_send_interval_s=settings["geminiWebMinSendIntervalSec"],
+        cooldown_s=settings["geminiWebCooldownSec"],
+        stall_timeout_s=settings["geminiWebStallTimeoutSec"],
+        port=settings["geminiWebPort"],
+        chrome_path=settings["geminiWebChromePath"] or None,
+    )
+    if settings["geminiWebProfileDir"]:
+        config.profile_dir = Path(settings["geminiWebProfileDir"])
+    return config
+
+
+def _schedule_pool_close(drv: GeminiWebDriver | None, loop: asyncio.AbstractEventLoop | None, *, wait_sec: float = 0.0) -> None:
+    if drv is None or loop is None or loop.is_closed() or not loop.is_running():
+        return
+    try:
+        fut = asyncio.run_coroutine_threadsafe(drv.pool.close_all(), loop)
+        if wait_sec > 0:
+            fut.result(timeout=wait_sec)
+    except Exception:
+        pass
+
+
+def sync_gemini_web_config(cfg: dict[str, Any]) -> None:
+    global _DRIVER
+    drv = _DRIVER
+    if drv is None:
+        return
+    new = build_chrome_pool_config(cfg)
+    old = drv.config
+    if (old.port, old.profile_dir, old.chrome_path) != (new.port, new.profile_dir, new.chrome_path):
+        _DRIVER = None
+        _schedule_pool_close(drv, _DRIVER_LOOP)
+        return
+    vars(old).update(vars(new))
+    drv.pool.config = old
+
+
+async def show_gemini_web_window(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    return await bring_chrome_to_front(build_chrome_pool_config(cfg))
+
+
+async def restart_gemini_web_chrome(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    global _DRIVER
+    new_cfg = build_chrome_pool_config(cfg)
+    drv = _DRIVER
+    old_loop = _DRIVER_LOOP
+    _DRIVER = None
+    cur_loop = asyncio.get_running_loop()
+    if drv is not None and old_loop is cur_loop:
+        return await restart_chrome(drv.pool, new_cfg)
+    if drv is not None:
+        await asyncio.to_thread(_schedule_pool_close, drv, old_loop, wait_sec=3.0)
+    return await restart_chrome(ChromeTabPool(new_cfg), new_cfg)
 
 
 def _ensure_loop_lock() -> asyncio.Lock:
@@ -65,11 +135,15 @@ async def close_gemini_web_driver() -> None:
         await drv.pool.close_all()
 
 
-async def get_gemini_web_status(port: int = DEFAULT_CDP_PORT) -> dict[str, Any]:
+async def get_gemini_web_status(
+    port: int = DEFAULT_CDP_PORT,
+    chrome_path: str = "",
+) -> dict[str, Any]:
     t0 = time.monotonic()
-    exe = find_chrome_executable() or ""
+    custom_exe = str(chrome_path or "").strip()
+    exe = custom_exe if (custom_exe and Path(custom_exe).is_file()) else (find_chrome_executable() or "")
     pool_status = _DRIVER.pool.get_status() if _DRIVER is not None else {
-        "max_tabs": 4,
+        "max_tabs": ChromePoolConfig.max_tabs,
         "busy": 0,
         "tab_ids": [],
         "cooldown_remaining_s": 0.0,
@@ -121,18 +195,21 @@ async def run_gemini_web_consult(
     prompt: str,
     effort: str = "low",
     conversation_id: str = "",
-    timeout_sec: int | None = 180,
+    timeout_sec: int | None = None,
     cancel_event: asyncio.Event | None = None,
     on_progress: Any = None,
     on_text: Any = None,
     on_event: Any = None,
     driver: GeminiWebDriver | None = None,
+    config: dict[str, Any] | None = None,
     **_unused: Any,
 ) -> dict[str, Any]:
     """Execute a read-only Gemini Web turn and return a MultiEngineManager-compatible dict."""
     level = _EFFORT_TO_LEVEL.get(str(effort or "low").strip().lower(), "low")
-    eff_timeout = float(timeout_sec) if (timeout_sec is not None and int(timeout_sec) > 0) else 180.0
-    drv = driver or await get_gemini_web_driver()
+    settings = _sanitize_config(config)
+    if timeout_sec is None:
+        timeout_sec = settings["geminiWebTimeoutSec"]
+    drv = driver or await get_gemini_web_driver(_pool_config_from_settings(settings))
 
     if callable(on_progress):
         on_progress(f"连接 Gemini Web（{level}）...")
@@ -140,13 +217,18 @@ async def run_gemini_web_consult(
         on_event(time.monotonic())
 
     tab_id = str(conversation_id or "").strip() or None
+    reuse = {}
+    if tab_id is None and driver is None:
+        # Only the driver knows which free tab was actually leased.
+        reuse["reuse_chat_limit"] = settings["geminiWebReuseChatLimit"]
     res = await drv.ask(
         prompt,
         thinking_level=level,
         new_chat=tab_id is None,
         tab_id=tab_id,
-        timeout_s=eff_timeout,
+        timeout_s=float(timeout_sec),
         cancel_event=cancel_event,
+        **reuse,
     )
 
     if callable(on_event):
