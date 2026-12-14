@@ -886,13 +886,19 @@ class MultiEngineManager:
                 eng = "agy"
 
         eff = str(effort or "").strip().lower()
-        policy_key = "geminiWebEffortPolicy" if eng == "gemini_web" else f"{eng}EffortPolicy"
-        policy = str(cfg.get(policy_key) or "auto").strip().lower()
+        if eng == "gemini_web":
+            mdl = str(model or "").strip()
+            if not mdl or mdl.lower() == "auto":
+                mdl = cfg["geminiWebModelPolicy"]
+            if eff not in ("low", "medium", "high", "xhigh", "max", "ultra"):
+                eff = cfg["geminiWebEffortPolicy"]
+            return eng, mdl, eff, cfg
+        policy = str(cfg.get(f"{eng}EffortPolicy") or "auto").strip().lower()
         if policy != "auto" and not explicit_override:
             eff = policy
-        elif eff not in VALID_EFFORTS and not (eng == "gemini_web" and eff in ("auto", "follow_web")):
-            eff = "low" if (eng in ("codex", "gemini_web") and readonly) else "medium"
-        mdl = "" if eng == "gemini_web" else str(model or cfg.get(f"{eng}Model") or "").strip()
+        elif eff not in VALID_EFFORTS:
+            eff = "low" if eng == "codex" and readonly else "medium"
+        mdl = str(model or cfg.get(f"{eng}Model") or "").strip()
         if eng == "agy" and mdl and not _is_orchestrator_model(mdl) and not _AGY_EFFORT_SUFFIX_RE.search(mdl):
             if eff in AGY_EFFORT_ORDER:
                 mdl = f"{mdl}-{eff}"
@@ -974,7 +980,7 @@ class MultiEngineManager:
                 if prev_eng != eng or not prev_root or prev_root != project_root_key or cid_mismatch:
                     effective_conv_id = ""
                     prompt_notes.append("传入的会话 ID 与当前连接/项目/引擎归属不匹配，已自动新开会话。")
-                elif mdl and prev_sess.get("model") and prev_sess["model"] != mdl:
+                elif eng != "gemini_web" and mdl and prev_sess.get("model") and prev_sess["model"] != mdl:
                     effective_conv_id = ""
                     prompt_notes.append(f"模型已从 {prev_sess['model']} 切换为 {mdl}，已自动新开会话。")
         usage = TurnUsage(eng, prev_sess if effective_conv_id else None)
@@ -1311,7 +1317,9 @@ class MultiEngineManager:
             if eng == "gemini_web":
                 return await run_gemini_web_consult(
                     prompt=request_prompt,
-                    effort=eff,
+                    routing_prompt=visible_prompt,
+                    explicit_model=model,
+                    explicit_effort=effort,
                     conversation_id=session_id,
                     timeout_sec=timeout_sec,
                     config=cfg,

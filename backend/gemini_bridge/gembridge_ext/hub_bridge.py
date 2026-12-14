@@ -949,6 +949,7 @@ NATIVE_OPS = {
     "multi_engine.config.get",
     "multi_engine.config.save",
     "multi_engine.gemini_web.show_window",
+    "multi_engine.gemini_web.probe_modes",
     "multi_engine.gemini_web.restart_chrome",
     "multi_engine.quota.get",
     "multi_engine.models.list",
@@ -1450,6 +1451,12 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         except Exception:
             pass  # The settings were persisted even if live refresh failed.
         return saved
+    if op == "multi_engine.gemini_web.probe_modes":
+        from .multi_engine.gemini_web_runner import probe_gemini_web_modes
+
+        return _run_coro_sync(probe_gemini_web_modes(
+            get_multi_engine_config(directory), launch_if_needed=request.get("launch") is True,
+        ))
     if op in ("multi_engine.gemini_web.show_window", "multi_engine.gemini_web.restart_chrome"):
         from .multi_engine.gemini_web_runner import restart_gemini_web_chrome, show_gemini_web_window
 

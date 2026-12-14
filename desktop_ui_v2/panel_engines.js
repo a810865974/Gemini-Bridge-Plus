@@ -5,7 +5,7 @@ const AUTO_SAVE_IDS = new Set([
   "me-mode", "me-max-retry-rounds", "me-codex-enabled", "me-codex-effort",
   "me-agy-enabled", "me-agy-effort", "me-prompt-hygiene", "me-inject-repo-map",
   "me-gw-enabled", "me-gw-window-mode", "me-gw-idle-reload", "me-gw-reuse-limit",
-  "me-gw-effort", "me-gw-max-tabs", "me-gw-min-interval", "me-gw-cooldown",
+  "me-gw-model", "me-gw-effort", "me-gw-max-tabs", "me-gw-min-interval", "me-gw-cooldown",
   "me-gw-timeout", "me-gw-stall-timeout", "me-gw-port", "me-gw-profile-dir",
   "me-gw-chrome-path",
 ]);
@@ -144,6 +144,105 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     effSel.value = efforts.includes(curVal) || curVal === "auto" ? curVal : "auto";
   }
 
+  function getInitialGeminiWebProbe() {
+    const candidates = [
+      state.meGwProbe,
+      state.status?.engines?.gemini_web,
+      state.dashboard?.engines?.gemini_web,
+      state.meConfig?.env?.geminiWebModes,
+    ];
+    for (const item of candidates) {
+      if (item && (Array.isArray(item.models) || item.currentMode || item.currentThinkingLevel)) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  function renderGeminiWebModelOptions(models, selectedValue) {
+    const sel = document.getElementById("me-gw-model");
+    if (!sel) return;
+    const targetVal = (selectedValue !== undefined && selectedValue !== null && String(selectedValue).trim() !== "")
+      ? String(selectedValue).trim()
+      : (sel.value || "auto");
+    sel.innerHTML = "";
+
+    const appendOpt = (value, text, disabled = false) => {
+      const opt = document.createElement("option");
+      opt.value = value;
+      opt.textContent = text;
+      opt.disabled = Boolean(disabled);
+      sel.appendChild(opt);
+    };
+
+    appendOpt("auto", t("eng.gw.modelAuto"), false);
+    appendOpt("web_auto", t("eng.gw.modelWebAuto"), false);
+
+    const seen = new Set(["auto", "web_auto"]);
+    let resolvedVal = targetVal;
+    const targetLower = targetVal.toLowerCase();
+    for (const item of (Array.isArray(models) ? models : [])) {
+      if (!item || item.isWebAuto) continue;
+      let val = String(item.subtitle || item.title || item.testId || "").trim();
+      if (!val) continue;
+      if (seen.has(val) && item.testId && !seen.has(String(item.testId).trim())) {
+        val = String(item.testId).trim();
+      }
+      if (seen.has(val)) continue;
+      seen.add(val);
+      const baseText = String(item.subtitle || item.title || val).trim();
+      const label = item.locked ? `${baseText} (${t("eng.gw.modelLocked")})` : baseText;
+      const aliases = [val, item.subtitle, item.title, item.label, item.testId]
+        .map((s) => String(s || "").trim().toLowerCase())
+        .filter(Boolean);
+      const isTargetMatch = Boolean(targetLower && aliases.includes(targetLower));
+      if (isTargetMatch) resolvedVal = val;
+      appendOpt(val, label, Boolean(item.locked));
+    }
+
+    if (resolvedVal && !seen.has(resolvedVal)) {
+      appendOpt(resolvedVal, resolvedVal, false);
+    }
+    sel.value = resolvedVal;
+    if (sel.value !== resolvedVal) {
+      sel.value = "auto";
+    }
+  }
+
+  function updateGeminiWebLiveHint(probeData) {
+    const hintEl = document.getElementById("me-gw-live-hint");
+    if (!hintEl) return;
+    if (!probeData || (!probeData.currentMode && !probeData.currentThinkingLevel)) {
+      hintEl.classList.add("hidden");
+      hintEl.textContent = "";
+      return;
+    }
+    const mode = String(probeData.currentMode || "-");
+    const level = String(probeData.currentThinkingLevel || "-");
+    hintEl.textContent = t("eng.gw.liveCurrent", { mode, level });
+    hintEl.classList.remove("hidden");
+  }
+
+  function applyGeminiWebProbe(data) {
+    if (!data || typeof data !== "object") return;
+    const hasModels = Array.isArray(data.models);
+    const hasCurrent = Boolean(data.currentMode || data.currentThinkingLevel);
+    if (!hasModels && !hasCurrent) return;
+    const prev = state.meGwProbe || {};
+    state.meGwProbe = {
+      ...prev,
+      ...(hasModels ? { models: data.models } : {}),
+      ...(data.currentMode !== undefined ? { currentMode: data.currentMode } : {}),
+      ...(data.currentThinkingLevel !== undefined ? { currentThinkingLevel: data.currentThinkingLevel } : {}),
+      ...(Array.isArray(data.thinkingLevels) ? { thinkingLevels: data.thinkingLevels } : {}),
+      ...(data.hasThinkingSubmenu !== undefined ? { hasThinkingSubmenu: data.hasThinkingSubmenu } : {}),
+    };
+    const sel = document.getElementById("me-gw-model");
+    const selectedValue = sel ? sel.value : (state.meConfig?.geminiWebModelPolicy || "auto");
+    renderGeminiWebModelOptions(state.meGwProbe.models, selectedValue);
+    updateGeminiWebLiveHint(state.meGwProbe);
+  }
+
   function populateMultiEngineModelSelects() {
     const cfg = state.meConfig || {};
     const data = state.meModels || {};
@@ -223,7 +322,13 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     setControlVal("me-gw-window-mode", cfg.geminiWebWindowMode, "minimized");
     setControlVal("me-gw-idle-reload", cfg.geminiWebIdleReloadMin, 60);
     setControlVal("me-gw-reuse-limit", cfg.geminiWebReuseChatLimit, "auto");
-    setControlVal("me-gw-effort", cfg.geminiWebEffortPolicy, "auto");
+    const gwProbe = getInitialGeminiWebProbe();
+    if (gwProbe && !state.meGwProbe) state.meGwProbe = gwProbe;
+    renderGeminiWebModelOptions(gwProbe?.models, cfg.geminiWebModelPolicy || "auto");
+    updateGeminiWebLiveHint(gwProbe);
+    const rawGwEffort = cfg.geminiWebEffortPolicy;
+    const normalizedGwEffort = rawGwEffort === "follow_web" ? "auto" : rawGwEffort;
+    setControlVal("me-gw-effort", normalizedGwEffort, "auto");
     setControlVal("me-gw-max-tabs", cfg.geminiWebMaxTabs, 2);
     setControlVal("me-gw-min-interval", cfg.geminiWebMinSendIntervalSec, 4);
     setControlVal("me-gw-cooldown", cfg.geminiWebCooldownSec, 120);
@@ -297,7 +402,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   }
 
   async function autoSaveMultiEngineConfig() {
-    const prev = state.meConfig || {};
+    if (!state.meConfig) return;
+    const prev = state.meConfig;
     const parseIntSafe = (id, fallback, { min = 0, max = 100000 } = {}) => {
       const raw = document.getElementById(id)?.value;
       if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
@@ -322,7 +428,11 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       injectRepoMap: document.getElementById("me-inject-repo-map") ? Boolean(document.getElementById("me-inject-repo-map").checked) : (prev.injectRepoMap !== false),
       maxAutoRetryRounds: document.getElementById("me-max-retry-rounds")?.value || prev.maxAutoRetryRounds || DEFAULT_COLLAB_ROUNDS,
       geminiWebEnabled: document.getElementById("me-gw-enabled") ? Boolean(document.getElementById("me-gw-enabled").checked) : (prev.geminiWebEnabled !== false),
-      geminiWebEffortPolicy: document.getElementById("me-gw-effort")?.value || prev.geminiWebEffortPolicy || "auto",
+      geminiWebModelPolicy: document.getElementById("me-gw-model")?.value || prev.geminiWebModelPolicy || "auto",
+      geminiWebEffortPolicy: (() => {
+        const val = document.getElementById("me-gw-effort")?.value || prev.geminiWebEffortPolicy || "auto";
+        return val === "follow_web" ? "auto" : val;
+      })(),
       geminiWebWindowMode: document.getElementById("me-gw-window-mode")?.value || prev.geminiWebWindowMode || "minimized",
       geminiWebIdleReloadMin: parseIntSafe("me-gw-idle-reload", prev.geminiWebIdleReloadMin ?? 60, { min: 0, max: 10080 }),
       geminiWebReuseChatLimit: document.getElementById("me-gw-reuse-limit")?.value || prev.geminiWebReuseChatLimit || "auto",
@@ -363,6 +473,28 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     }
   }
 
+  async function probeGeminiWebModes(btnEl) {
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = t("eng.gw.refreshingModes");
+    }
+    try {
+      const res = await dispatch("multi_engine.gemini_web.probe_modes", {});
+      const data = (res.ok && res.data) ? res.data : { ok: false, message: res.error?.message || t("eng.gw.refreshModesFailed") };
+      if (data.ok !== false) {
+        applyGeminiWebProbe(data);
+        toast(data.message || t("eng.gw.refreshModesOk"), false);
+      } else {
+        toast(data.message || t("eng.gw.refreshModesFailed"), true);
+      }
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = t("eng.gw.refreshModes");
+      }
+    }
+  }
+
   async function runMultiEngineTest(engine, btnEl) {
     const box = document.getElementById("me-test-result");
     if (btnEl) {
@@ -376,6 +508,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     try {
       const res = await dispatch("multi_engine.engine.test", { engine });
       const data = (res.ok && res.data) ? res.data : { ok: false, message: res.error?.message || t("eng.testFailed") };
+      if (engine === "gemini_web") applyGeminiWebProbe(data);
       if (box) {
         box.className = `me-test-result ${data.ok ? "ok" : "err"}`;
         const pathHint = data.binary ? ` · ${data.binary}` : "";
@@ -499,10 +632,12 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   </div>
                   <div class="me-gw-actions">
                     <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="gemini_web" title="${esc(t("eng.gw.testTip"))}">${esc(t("common.test"))}</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-probe" title="${esc(t("eng.gw.refreshModesTip"))}">${esc(t("eng.gw.refreshModes"))}</button>
                     <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-show" title="${esc(t("eng.gw.showWindowTip"))}">${esc(t("eng.gw.showWindow"))}</button>
                     <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-restart" title="${esc(t("eng.gw.restartChromeTip"))}">${esc(t("eng.gw.restartChrome"))}</button>
                   </div>
                 </div>
+                <div class="me-gw-live-hint hidden" id="me-gw-live-hint"></div>
                 <div class="me-gw-grid">
                   <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.windowModeTip"))}">
                     <span>${esc(t("eng.gw.windowMode"))}</span>
@@ -527,6 +662,13 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       <option value="5">${esc(t("eng.gw.reuse5"))}</option>
                       <option value="20">${esc(t("eng.gw.reuse20"))}</option>
                       <option value="auto" selected>${esc(t("eng.gw.reuseAuto"))}</option>
+                    </select>
+                  </label>
+                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.modelTip"))}">
+                    <span>${esc(t("eng.gw.model"))}</span>
+                    <select class="input input-sm" id="me-gw-model">
+                      <option value="auto" selected>${esc(t("eng.gw.modelAuto"))}</option>
+                      <option value="web_auto">${esc(t("eng.gw.modelWebAuto"))}</option>
                     </select>
                   </label>
                   <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.effortTip"))}">
@@ -714,6 +856,14 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       e.preventDefault();
       e.stopPropagation();
       loadMultiEngineModels(true);
+      return;
+    }
+
+    const meGwProbeBtn = e.target.closest("#btn-me-gw-probe");
+    if (meGwProbeBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      probeGeminiWebModes(meGwProbeBtn);
       return;
     }
 

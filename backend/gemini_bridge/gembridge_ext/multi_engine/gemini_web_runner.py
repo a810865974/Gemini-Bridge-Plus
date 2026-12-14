@@ -8,6 +8,7 @@ from typing import Any
 
 from ..gemini_web import (
     DEFAULT_CDP_PORT,
+    CdpSession,
     ChromePoolConfig,
     ChromeTabPool,
     GeminiWebDriver,
@@ -15,20 +16,11 @@ from ..gemini_web import (
     find_chrome_executable,
     get_cdp_version,
     list_gemini_tabs,
+    probe_mode_menu,
+    resolve_gemini_web_route,
     restart_chrome,
 )
 from .config import _sanitize_config
-
-_EFFORT_TO_LEVEL = {
-    "auto": "auto",
-    "follow_web": "auto",
-    "low": "low",
-    "medium": "medium",
-    "high": "high",
-    "xhigh": "high",
-    "max": "high",
-    "ultra": "high",
-}
 
 _DRIVER_LOOP: asyncio.AbstractEventLoop | None = None
 _DRIVER_LOCK: asyncio.Lock | None = None
@@ -135,6 +127,64 @@ async def close_gemini_web_driver() -> None:
         await drv.pool.close_all()
 
 
+async def _probe_existing_tab(port, tabs):
+    busy = set()
+    drv = _DRIVER
+    if drv and drv.config.port == port:
+        busy.update(drv.pool.get_status()["tab_ids"])
+    for tab in tabs:
+        ws = tab.get("wsUrl") or tab.get("webSocketDebuggerUrl")
+        if not ws or tab.get("id") in busy:
+            continue
+        cdp = CdpSession(ws)
+        try:
+            await cdp.connect(timeout=1.0)
+            if drv and tab.get("id") in drv.pool.get_status()["tab_ids"]:
+                continue
+            return await probe_mode_menu(cdp)
+        finally:
+            await cdp.close()
+    raise RuntimeError("没有空闲的 Gemini 标签页")
+
+
+async def probe_gemini_web_modes(
+    cfg: dict[str, Any] | None = None, *, launch_if_needed: bool = False,
+) -> dict[str, Any]:
+    config = build_chrome_pool_config(cfg)
+    running = False
+    try:
+        try:
+            await get_cdp_version(config.port, timeout=1.0)
+            running = True
+        except Exception:
+            if not launch_if_needed:
+                return {"ok": False, "cdpRunning": False, "models": [], "thinkingLevels": [],
+                        "message": f"Gemini Web CDP 未启动（端口 {config.port}）"}
+        tabs = await list_gemini_tabs(config.port, timeout=1.5) if running else []
+        if tabs or not launch_if_needed:
+            async with asyncio.timeout(4):
+                info = await _probe_existing_tab(config.port, tabs)
+        else:
+            # Native operations may run on a temporary loop. Leave the consult pool intact.
+            pool = ChromeTabPool(config)
+            try:
+                async with asyncio.timeout(25), pool.lease_tab() as lease:
+                    running = True
+                    for _ in range(40):
+                        if await lease.cdp.eval(
+                            """!!document.querySelector('button[data-test-id="bard-mode-menu-button"], button.input-area-switch')"""
+                        ):
+                            break
+                        await asyncio.sleep(0.25)
+                    info = await probe_mode_menu(lease.cdp)
+            finally:
+                await pool.close_all()
+        return {**info, "cdpRunning": True}
+    except Exception as exc:
+        return {"ok": False, "cdpRunning": running, "models": [], "thinkingLevels": [],
+                "message": str(exc) or "Gemini Web 模式探测超时"}
+
+
 async def get_gemini_web_status(
     port: int = DEFAULT_CDP_PORT,
     chrome_path: str = "",
@@ -151,6 +201,16 @@ async def get_gemini_web_status(
     try:
         version = await get_cdp_version(port, timeout=2.5)
         tabs = await list_gemini_tabs(port, timeout=2.5)
+        modes = {}
+        if tabs:
+            try:
+                async with asyncio.timeout(2.5):
+                    info = await _probe_existing_tab(port, tabs)
+                    modes = {key: info[key] for key in (
+                        "currentMode", "currentThinkingLevel", "models", "thinkingLevels", "hasThinkingSubmenu"
+                    ) if key in info}
+            except Exception:
+                pass  # Menu readiness is independent of CDP health.
         ms = int((time.monotonic() - t0) * 1000)
         cd = float(pool_status.get("cooldown_remaining_s") or 0.0)
         cd_note = f"，冷却剩余 {cd:.0f}s" if cd > 0 else ""
@@ -161,6 +221,7 @@ async def get_gemini_web_status(
             "port": port,
             "browser": str(version.get("Browser") or ""),
             "geminiTabs": len(tabs),
+            **modes,
             "pool": pool_status,
             "latencyMs": ms,
             "message": f"Gemini Web CDP 已就绪（{ms}ms，{len(tabs)} 个 Gemini 标签页{cd_note}）",
@@ -193,7 +254,10 @@ async def get_gemini_web_status(
 async def run_gemini_web_consult(
     *,
     prompt: str,
-    effort: str = "low",
+    effort: str = "auto",
+    explicit_model: str = "",
+    explicit_effort: str = "",
+    routing_prompt: str | None = None,
     conversation_id: str = "",
     timeout_sec: int | None = None,
     cancel_event: asyncio.Event | None = None,
@@ -205,8 +269,15 @@ async def run_gemini_web_consult(
     **_unused: Any,
 ) -> dict[str, Any]:
     """Execute a read-only Gemini Web turn and return a MultiEngineManager-compatible dict."""
-    level = _EFFORT_TO_LEVEL.get(str(effort or "low").strip().lower(), "low")
     settings = _sanitize_config(config)
+    explicit_effort = str(explicit_effort or effort or "").strip().lower()
+    explicit_model = str(explicit_model or "").strip()
+    route = resolve_gemini_web_route(
+        prompt if routing_prompt is None else routing_prompt,
+        model_policy=settings["geminiWebModelPolicy"], effort_policy=settings["geminiWebEffortPolicy"],
+        explicit_model=explicit_model, explicit_effort=explicit_effort,
+    )
+    level = route["effort"]
     if timeout_sec is None:
         timeout_sec = settings["geminiWebTimeoutSec"]
     drv = driver or await get_gemini_web_driver(_pool_config_from_settings(settings))
@@ -223,7 +294,11 @@ async def run_gemini_web_consult(
         reuse["reuse_chat_limit"] = settings["geminiWebReuseChatLimit"]
     res = await drv.ask(
         prompt,
+        model=route["model"],
         thinking_level=level,
+        complexity=route["complexity"],
+        skip_if_followup=(tab_id is not None and explicit_model.lower() in ("", "auto")
+                          and explicit_effort in ("", "auto", "follow_web")),
         new_chat=tab_id is None,
         tab_id=tab_id,
         timeout_s=float(timeout_sec),
@@ -247,9 +322,13 @@ async def run_gemini_web_consult(
         error_kind = res.status or "execution"
 
     raw_parts = [
-        f"[gemini_web] status={res.status} level={res.thinking_level_applied or level} "
+        f"[gemini_web] status={res.status} level={res.thinking_level_applied or '-'} "
+        f"targetModel={route['model']} targetLevel={level} "
+        f"complexity={route['complexity']} modelApplied={res.model_applied or '-'} "
         f"protocol={res.protocol or '-'} elapsed={res.elapsed_s:.1f}s tab={res.tab_id or '-'}",
     ]
+    if res.model_warning:
+        raw_parts.append(f"[warning] modelWarning={res.model_warning}")
     if res.thinking_level_warning:
         raw_parts.append(f"[warning] {res.thinking_level_warning}")
     if res.thoughts:
@@ -273,6 +352,9 @@ async def run_gemini_web_consult(
             "rcid": res.rcid,
             "protocol": res.protocol,
             "source": res.source,
+            "complexity": route["complexity"],
+            "modelApplied": res.model_applied,
+            "modelWarning": res.model_warning,
             "thinkingLevelApplied": res.thinking_level_applied,
             "thinkingLevelWarning": res.thinking_level_warning,
             "elapsedS": round(res.elapsed_s, 2),

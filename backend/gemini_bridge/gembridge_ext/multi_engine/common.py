@@ -84,6 +84,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "agyModel": "",
     "agyEffortPolicy": "auto",
     "geminiWebEnabled": True,
+    "geminiWebModelPolicy": "auto",
     "geminiWebEffortPolicy": "auto",
     "geminiWebWindowMode": "minimized",
     "geminiWebIdleReloadMin": 60,

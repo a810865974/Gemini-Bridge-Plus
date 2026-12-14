@@ -46,11 +46,8 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         agy_effort_policy = "auto"
 
     gemini_web_enabled = bool(_pick("geminiWebEnabled", DEFAULT_CONFIG["geminiWebEnabled"]))
-    gemini_web_effort_policy = str(
-        _pick("geminiWebEffortPolicy", DEFAULT_CONFIG["geminiWebEffortPolicy"]) or "auto"
-    ).strip().lower()
-    if gemini_web_effort_policy not in VALID_EFFORT_POLICIES | {"follow_web"}:
-        gemini_web_effort_policy = "auto"
+    web_model = _pick("geminiWebModelPolicy", DEFAULT_CONFIG["geminiWebModelPolicy"])
+    web_model = web_model.strip()[:120].rstrip() if isinstance(web_model, str) else ""
 
     def _web_int(key: str, low: int, high: int, *, allow_zero: bool = False) -> int:
         default = DEFAULT_CONFIG[key]
@@ -113,7 +110,8 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "agyModel": _clean_model(_pick("agyModel", ""), ""),
         "agyEffortPolicy": agy_effort_policy,
         "geminiWebEnabled": gemini_web_enabled,
-        "geminiWebEffortPolicy": gemini_web_effort_policy,
+        "geminiWebModelPolicy": web_model or "auto",
+        "geminiWebEffortPolicy": _web_choice("geminiWebEffortPolicy", {"auto", "low", "medium", "high"}),
         "geminiWebWindowMode": _web_choice("geminiWebWindowMode", {"minimized", "foreground"}),
         "geminiWebIdleReloadMin": _web_int("geminiWebIdleReloadMin", 1, 10080, allow_zero=True),
         "geminiWebReuseChatLimit": _web_choice("geminiWebReuseChatLimit", {"1", "5", "20", "auto"}),

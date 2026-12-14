@@ -69,6 +69,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("gemini_web", VALID_ENGINES)
         cfg = get_multi_engine_config(self.state_dir)
         self.assertTrue(cfg["geminiWebEnabled"])
+        self.assertEqual(cfg["geminiWebModelPolicy"], "auto")
         self.assertEqual(cfg["geminiWebEffortPolicy"], "auto")
 
         updated = save_multi_engine_config(
@@ -77,6 +78,23 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(updated["geminiWebEnabled"])
         self.assertEqual(updated["geminiWebEffortPolicy"], "medium")
+
+    def test_web_model_policy_and_legacy_effort(self):
+        for value, expected in ((" 4 Neon ", "4 Neon"), ("web_auto", "web_auto"),
+                                ("bard-mode-option-1", "bard-mode-option-1"),
+                                ("x" * 121, "x" * 120), (" ", "auto"), (False, "auto")):
+            save_multi_engine_config(self.state_dir, {
+                "geminiWebModelPolicy": value, "geminiWebEffortPolicy": "follow_web",
+            })
+            cfg = get_multi_engine_config(self.state_dir)
+            self.assertEqual(cfg["geminiWebModelPolicy"], expected)
+            self.assertEqual(cfg["geminiWebEffortPolicy"], "auto")
+        for effort in ("max", "ultra", "xhigh"):
+            cfg = save_multi_engine_config(self.state_dir, {"geminiWebEffortPolicy": effort})
+            self.assertEqual(cfg["geminiWebEffortPolicy"], "auto")
+        self.assertEqual(self.mgr._resolve_params(
+            engine="gemini_web", readonly=True, effort="", model="", explicit_override=False,
+        )[1:3], ("auto", "auto"))
 
     def test_web_settings_round_trip_and_pool_conversion(self) -> None:
         settings = {
@@ -163,6 +181,60 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
                 action.assert_awaited_once()
                 self.assertEqual(action.await_args.args[0]["geminiWebPort"], 9333)
 
+    def test_hub_mode_probe_launch_is_opt_in(self):
+        op = "multi_engine.gemini_web.probe_modes"
+        self.assertIn(op, hub_bridge.NATIVE_OPS)
+        save_multi_engine_config(self.state_dir, {"geminiWebPort": 9333})
+        for request, launch in (({}, False), ({"launch": True}, True), ({"launch": "false"}, False)):
+            with patch.object(runner, "probe_gemini_web_modes", return_value={"ok": True}) as action:
+                self.assertEqual(hub_bridge.handle_native_op(op, request, self.state_dir), {"ok": True})
+                self.assertEqual(action.await_args.args[0]["geminiWebPort"], 9333)
+                self.assertEqual(action.await_args.kwargs["launch_if_needed"], launch)
+
+    async def test_offline_probe_never_launches(self):
+        with patch.object(runner, "get_cdp_version", side_effect=OSError), patch.object(
+            runner, "ChromeTabPool"
+        ) as pool, patch.object(runner, "list_gemini_tabs") as tabs:
+            info = await runner.probe_gemini_web_modes()
+            self.assertFalse(info["ok"])
+            self.assertFalse(info["cdpRunning"])
+            self.assertEqual((info["models"], info["thinkingLevels"]), ([], []))
+            pool.assert_not_called()
+            tabs.assert_not_awaited()
+
+    async def test_opt_in_launch_uses_temporary_pool(self):
+        with patch.object(runner, "get_cdp_version", side_effect=OSError), patch.object(
+            runner, "ChromeTabPool", autospec=True
+        ) as factory, patch.object(runner, "probe_mode_menu", return_value={"ok": True}) as probe:
+            pool = factory.return_value
+            cdp = AsyncMock()
+            pool.lease_tab.return_value.__aenter__.return_value.cdp = cdp
+            info = await runner.probe_gemini_web_modes(launch_if_needed=True)
+            self.assertTrue(info["ok"], info)
+            probe.assert_awaited_once_with(cdp)
+            pool.close_all.assert_awaited_once()
+
+    async def test_existing_tab_probe_and_status_failure_isolation(self):
+        modes = {"ok": True, "models": [{"subtitle": "4 Neon"}], "thinkingLevels": [],
+                 "currentMode": "Neon", "currentThinkingLevel": "", "hasThinkingSubmenu": False}
+        tabs = [{"id": "busy", "wsUrl": "ws://busy"}, {"id": "free", "wsUrl": "ws://free"}]
+        with patch.object(runner, "get_cdp_version", return_value={}), patch.object(
+            runner, "list_gemini_tabs", return_value=tabs
+        ), patch.object(runner, "CdpSession", return_value=AsyncMock()) as session, patch.object(
+            runner, "probe_mode_menu", return_value=modes
+        ) as probe, patch.object(runner, "_DRIVER") as drv:
+            drv.config.port = 9333
+            drv.pool.get_status.return_value = {"tab_ids": ["busy"]}
+            info = await runner.probe_gemini_web_modes({"geminiWebPort": 9333})
+            session.assert_called_once_with("ws://free")
+            session.return_value.close.assert_awaited_once()
+            self.assertEqual(info, {**modes, "cdpRunning": True})
+            status = await runner.get_gemini_web_status(9333)
+            for key in modes:
+                self.assertEqual(status[key], modes[key])
+            probe.side_effect = TimeoutError()
+            self.assertTrue((await runner.get_gemini_web_status(9333))["ok"])
+
     async def test_restart_clears_driver_on_failure(self) -> None:
         drv = await runner.get_gemini_web_driver()
         with patch.object(runner, "restart_chrome", side_effect=TimeoutError) as restart:
@@ -179,7 +251,8 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
                 engine="gemini_web", readonly=True, effort=effort, model="", explicit_override=False)
             await run_gemini_web_consult(prompt="hello", effort=resolved, timeout_sec=timeout,
                                          config={"geminiWebTimeoutSec": 0}, driver=fake)
-            self.assertEqual(fake.calls[-1]["thinking_level"], "high" if effort == "high" else "auto")
+            self.assertEqual(fake.calls[-1]["thinking_level"], "high" if effort == "high" else "medium")
+            self.assertEqual(fake.calls[-1]["model"], "hydrogen")
             self.assertEqual(fake.calls[-1]["timeout_s"], expected)
 
     def test_rejects_write_delegate_on_gemini_web(self) -> None:
@@ -211,6 +284,17 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(fake.calls[1]["new_chat"])
         self.assertEqual(fake.calls[1]["tab_id"], "tab-abc")
 
+    async def test_route_metadata_and_followup_policy(self):
+        fake = _FakeDriver(GeminiWebResult(True, "ok", model_applied="4 Neon", model_warning="Carbon 已上锁"))
+        res = await run_gemini_web_consult(prompt="audit", driver=fake)
+        for key, expected in (("modelApplied", "4 Neon"), ("modelWarning", "Carbon 已上锁"), ("complexity", "heavy")):
+            self.assertEqual(res["geminiWebMeta"][key], expected)
+            self.assertIn(f"{key}={expected}", res["rawLog"])
+        await run_gemini_web_consult(prompt="more", conversation_id="a", driver=fake,
+                                     config={"geminiWebModelPolicy": "web_auto", "geminiWebEffortPolicy": "low"})
+        self.assertTrue(fake.calls[-1]["skip_if_followup"])
+        self.assertEqual((fake.calls[-1]["model"], fake.calls[-1]["thinking_level"]), ("web_auto", "low"))
+
     async def test_manager_start_job_consult_and_followup(self) -> None:
         save_multi_engine_config(self.state_dir, {"geminiWebTimeoutSec": 0})
         fake = _FakeDriver()
@@ -230,15 +314,19 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r1["status"], "completed")
             self.assertEqual(fake.calls[0]["timeout_s"], 0)
+            self.assertEqual((fake.calls[0]["model"], fake.calls[0]["thinking_level"]), ("carbon", "low"))
             self.assertEqual(r1["badge"], "Gemini Web · low")
             self.assertEqual(r1["threadId"], "tab-abc")
             self.assertIn("Native Gemini Web reply!", r1["digest"])
 
+            save_multi_engine_config(self.state_dir, {"geminiWebModelPolicy": "4 Carbon",
+                                                       "geminiWebEffortPolicy": "high"})
             r2 = await self.mgr.start_job(
                 project_id="proj",
                 project_root=self.project_dir,
                 prompt="Second question",
                 engine="gemini_web",
+                model="4 Neon",
                 readonly=True,
                 effort="medium",
                 conversation_id="tab-abc",
@@ -247,6 +335,9 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r2["status"], "completed")
             self.assertFalse(fake.calls[1]["new_chat"])
+            self.assertEqual((fake.calls[1]["model"], fake.calls[1]["thinking_level"]), ("4 Neon", "medium"))
+            self.assertEqual(fake.calls[1]["complexity"], "light")
+            self.assertFalse(fake.calls[1]["skip_if_followup"])
             self.assertEqual(fake.calls[1]["tab_id"], "tab-abc")
 
     async def test_manager_propagates_rate_limited_and_cancel(self) -> None:

@@ -10,7 +10,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from .cdp_client import CdpError, CdpSession
@@ -36,6 +36,43 @@ class GeminiWebResult:
     thinking_level_warning: str = ""
     media_paths: list[str] = field(default_factory=list)
     elapsed_s: float = 0.0
+    model_applied: str = ""
+    model_warning: str = ""
+
+
+_HEAVY = re.compile(
+    r"评审|盲审|审计|架构|排错|根因|严格检查|深度分析|推导|证明|重构方案|对比权衡|"
+    r"code\s*review|blind\s*review|audit|architecture|root\s*cause|deep\s*analysis|proof", re.I,
+)
+_ROUTES = {"light": ("hydrogen", "medium"), "standard": ("neon", "medium"), "heavy": ("carbon", "high")}
+
+
+def classify_gemini_web_complexity(prompt: str) -> Literal["light", "standard", "heavy"]:
+    text = prompt.strip()
+    if len(text) > 1500 or _HEAVY.search(text):
+        return "heavy"
+    return "light" if len(text) < 300 else "standard"
+
+
+def resolve_gemini_web_route(
+    prompt: str, *, model_policy: str = "auto", effort_policy: str = "auto",
+    explicit_model: str = "", explicit_effort: str = "",
+) -> dict[str, str]:
+    complexity = classify_gemini_web_complexity(prompt)
+    default_model, default_effort = _ROUTES[complexity]
+    model = (explicit_model or "").strip()
+    if not model or model.lower() == "auto":
+        model = (model_policy or "").strip()
+    if not model or model.lower() == "auto":
+        model = default_model
+    effort = (explicit_effort or "").strip().lower()
+    if effort in ("xhigh", "max", "ultra"):
+        effort = "high"
+    if effort not in ("low", "medium", "high"):
+        effort = (effort_policy or "").strip().lower()
+    if effort not in ("low", "medium", "high"):
+        effort = default_effort
+    return {"complexity": complexity, "model": model, "effort": effort}
 
 
 # Expressions run in an IIFE. Never keep DOM nodes on the page's global object.
@@ -78,11 +115,54 @@ return {
     generating: !!first('button.stop-button, button[aria-label*="Stop response" i], button[aria-label*="停止回答"]')
 };
 """)
-_MODE = """
-const trigger = first('button.input-area-switch, button[data-test-id="bard-mode-menu-button"], button[data-test-id="model-switcher"], model-switcher button, button[aria-label*="model" i], button[aria-label*="模型"], button[aria-label*="模式"]');
-const matches = e => e && pattern.test(e.innerText || e.getAttribute('aria-label') || '');
+_MENU = r"""
+const trigger = first('button[data-test-id="bard-mode-menu-button"], button.input-area-switch');
+const items = role => [...document.querySelectorAll('gem-menu-item[role="'+role+'"]')].filter(visible);
+const lines = e => (e.innerText || e.getAttribute('aria-label') || '').split(/\n+/)
+    .map(s => s.trim()).filter(s => s && !/^(check|lock|arrow_right)$/.test(s));
+const thinking = items('menuitem').find(e => /^(思考等级|thinking level)$/i.test(lines(e)[0]));
+const radios = items('menuitemradio').map(e => {
+    const [title = '', ...rest] = lines(e);
+    const subtitle = rest.join(' '), label = [title, subtitle].filter(Boolean).join(' ');
+    const testId = e.getAttribute('data-test-id') || e.getAttribute('testId') || '';
+    const selected = e.getAttribute('aria-checked') === 'true' || !!e.querySelector('mat-icon[fonticon="check"]');
+    const locked = !!e.querySelector('mat-icon[fonticon="lock"]') || testId.includes('upsell_')
+        || e.matches('[aria-disabled="true"], [disabled]') || !!e.disabled;
+    const level = ({'低':'low','中':'medium','高':'high',low:'low',medium:'medium',high:'high'})[title.toLowerCase()];
+    return {e, level, data:{testId, title, subtitle, label, selected, locked, isWebAuto:/^(自动|auto)$/i.test(title)}};
+});
 """
-_LEVELS = {"low": r"\bFast\b|快速", "medium": r"\bThinking\b|思考", "high": r"\bPro\b|专业"}
+_OPEN_MENU = _js(_MENU + """
+if (!trigger) return null;
+const text = trigger.innerText.trim(), aria = trigger.getAttribute('aria-label') || '';
+if (!radios.length) trigger.click();
+return {text, aria};
+""")
+_READ_MODELS = _js(_MENU + """
+return {models: radios.filter(r => !r.level).map(r => r.data), hasThinkingSubmenu: !!thinking};
+""")
+_OPEN_THINKING = _js(_MENU + """
+if (!thinking) return false;
+if (!radios.some(r => r.level)) thinking.click();
+return true;
+""")
+_READ_LEVELS = _js(_MENU + """
+return radios.filter(r => r.level).map(({level, data}) => ({
+    level, label:data.title, subtitle:data.subtitle, selected:data.selected, locked:data.locked
+}));
+""")
+
+
+def _pick_script(item):
+    return _js(_MENU + "const target = " + json.dumps(item) + ";" + """
+const row = radios.find(({level, data}) => target.level ? level === target.level :
+    !level && (target.testId ? data.testId === target.testId : data.label === target.label));
+if (!row || row.data.locked) return false;
+if (!row.data.selected) row.e.click();
+return true;
+""")
+
+
 _LIMIT = re.compile(r"HTTP\s*(?:403|429)|status[^0-9]{0,8}(?:403|429)|rate[_ -]limited|too many requests", re.I)
 _NEW_CHAT_PATH_RE = re.compile(r"(?:/u/\d+)?/app/?$")
 _DOWNLOAD_FILE_TIMEOUT_S = 30.0
@@ -167,41 +247,127 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
     raise TimeoutError("Gemini editor did not become ready")
 
 
-async def _select_level(cdp, level, result):
-    if level in ("", "auto", "follow_web"):
-        return
-    if level in _LEVELS:
-        script = "const pattern = new RegExp(" + json.dumps(_LEVELS[level]) + ",'i');" + _MODE
+class _ModeMenu:
+    def __init__(self, cdp: CdpSession):
+        self.cdp = cdp
+        self.depth = 0
+        self.current = ""
+
+    async def models(self):
+        trigger = await self.cdp.eval(_OPEN_MENU)
+        if not trigger:
+            raise CdpError("找不到 Gemini 模式选择器")
+        self.depth = max(self.depth, 1)
+        self.current = trigger["text"] or trigger["aria"]
+        await asyncio.sleep(0.35)
+        menu = await self.cdp.eval(_READ_MODELS)
+        if not menu["models"]:
+            raise CdpError("未读取到 Gemini 模型选项")
+        return menu
+
+    async def levels(self):
+        if not await self.cdp.eval(_OPEN_THINKING):
+            return []
+        self.depth = 2
+        await asyncio.sleep(0.35)
+        return await self.cdp.eval(_READ_LEVELS)
+
+    async def pick(self, item):
+        if not await self.cdp.eval(_pick_script(item)):
+            raise CdpError("选项已失效或上锁")
+        await asyncio.sleep(0.35)
+
+    async def close(self):
         try:
-            change = await cdp.eval(_js(script + """
-                if (matches(trigger)) return 'selected';
-                if (!trigger) return 'missing';
-                trigger.click();
-                return 'opened';
-            """))
-            if change == "opened":
-                await asyncio.sleep(0.25)
-                picked = await cdp.eval(_js(script + """
-                    const item = [...document.querySelectorAll(
-                        '[role=menuitem], [role=menuitemradio], [role=option], button[data-test-id*="mode-option"]'
-                    )].find(e => visible(e) && matches(e));
-                    if (item) { item.click(); return true; }
-                    if (trigger?.getAttribute('aria-expanded') === 'true') trigger.click();
-                    return false;
-                """))
-                if not picked:
-                    for kind in ("keyDown", "keyUp"):
-                        await cdp.send("Input.dispatchKeyEvent", {
-                            "type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27,
-                        })
-                await asyncio.sleep(0.25)
-            if await cdp.eval(_js(script + "return !!matches(trigger);")) is True:
-                result.thinking_level_applied = level
-                return
-        except CdpError as exc:
-            if _LIMIT.search(str(exc)):
-                raise
-    result.thinking_level_warning = f"Could not confirm Gemini mode for {level}"
+            for _ in range(self.depth):
+                for kind in ("keyDown", "keyUp"):
+                    await self.cdp.send("Input.dispatchKeyEvent", {
+                        "type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27,
+                    }, timeout=1.0)
+        except Exception:
+            pass
+
+
+async def probe_mode_menu(cdp: CdpSession) -> dict[str, Any]:
+    menu = _ModeMenu(cdp)
+    try:
+        info = await menu.models()
+        levels = await menu.levels() if info["hasThinkingSubmenu"] else []
+        return {
+            "ok": True, "currentMode": menu.current, **info, "thinkingLevels": levels,
+            "currentThinkingLevel": next((x["level"] for x in levels if x["selected"]), ""),
+        }
+    finally:
+        await menu.close()
+
+
+def _model_label(item):
+    return item["title"] if item["isWebAuto"] else item["subtitle"] or item["label"]
+
+
+def _choose_model(models, target, result):
+    key = target.casefold()
+    if key == "web_auto":
+        match = next((m for m in models if m["isWebAuto"]), None)
+    else:
+        match = next((m for m in models if m["testId"] == target), None)
+        if not match:
+            match = next((m for m in models if any(
+                key in m[field].casefold() for field in ("subtitle", "title", "label")
+            )), None)
+    if match and not match["locked"]:
+        return match
+    reason = f"{_model_label(match)} 已上锁" if match else f"未找到模型 {target}"
+    available = [m for m in reversed(models) if not m["locked"]]
+    fallback = next((m for m in available if not m["isWebAuto"]), available[0] if available else None)
+    result.model_warning = reason + (f"，已自动降级为 {_model_label(fallback)}" if fallback else "，无可用模型")
+    return fallback
+
+
+async def _select_mode_and_level(cdp, *, target_model: str, target_effort: str,
+                                 result: GeminiWebResult, skip_if_followup: bool = False):
+    if skip_if_followup:
+        return
+    menu = _ModeMenu(cdp)
+    try:
+        info = await menu.models()
+        model = _choose_model(info["models"], target_model, result)
+        if not model:
+            result.thinking_level_warning = "未选择可用模型，跳过思考等级"
+            return
+        if not model["selected"]:
+            await menu.pick(model)
+            info = await menu.models()
+        selected = next((m for m in info["models"] if m["selected"]), None)
+        if selected:
+            result.model_applied = _model_label(selected)
+        if not selected or _model_label(selected) != _model_label(model):
+            warning = f"无法确认已切换为 {_model_label(model)}，当前模式为 {menu.current}"
+            result.model_warning = "，".join(filter(None, (result.model_warning, warning)))
+        if not info["hasThinkingSubmenu"]:
+            result.thinking_level_warning = "当前模式没有思考等级子菜单"
+            return
+        levels = await menu.levels()
+        choice = next((x for x in levels if x["level"] == target_effort and not x["locked"]), None)
+        if choice and not choice["selected"]:
+            await menu.pick(choice)
+            # A selection can close either just the submenu or both menus.
+            levels = await cdp.eval(_READ_LEVELS)
+            if not levels:
+                await menu.models()
+                levels = await menu.levels()
+        if choice and any(x["selected"] and x["level"] == target_effort for x in levels):
+            result.thinking_level_applied = target_effort
+        else:
+            result.thinking_level_warning = f"无法确认思考等级 {target_effort}"
+    except CdpError as exc:
+        if _LIMIT.search(str(exc)):
+            raise
+        if not result.model_applied:
+            result.model_warning = "，".join(filter(None, (result.model_warning, str(exc))))
+        result.thinking_level_warning = f"无法确认思考等级 {target_effort}（{exc}）"
+    finally:
+        await menu.close()
 
 
 async def _click(cdp, point):
@@ -287,13 +453,21 @@ class GeminiWebDriver:
     def __init__(self, pool: ChromeTabPool | None = None, config: ChromePoolConfig | None = None):
         self.pool = pool or ChromeTabPool(config)
         self.config = config or self.pool.config
+        self._tab_modes: dict[str, tuple[str, str, str]] = {}
 
-    async def ask(self, prompt, *, thinking_level="low", new_chat=False, tab_id=None,
+    async def ask(self, prompt, *, thinking_level="auto", model="auto", new_chat=False, tab_id=None,
+                  complexity=None, skip_if_followup=None,
                   files=None, download_media=False, timeout_s=180.0, reuse_chat_limit: str | None = None,
                   cancel_event: asyncio.Event | None = None) -> GeminiWebResult:
         start = monotonic()
         result = GeminiWebResult(False, "")
         task_id = uuid.uuid4().hex
+        if skip_if_followup is None:
+            skip_if_followup = (str(model or "").strip().lower() in ("", "auto")
+                                and str(thinking_level or "").strip().lower() in ("", "auto", "follow_web"))
+        if complexity is None:
+            route = resolve_gemini_web_route(prompt, explicit_model=model, explicit_effort=thinking_level)
+            model, thinking_level, complexity = route["model"], route["effort"], route["complexity"]
 
         async def run():
             async with self.pool.lease_tab(tab_id, new_chat) as lease:
@@ -304,7 +478,21 @@ class GeminiWebDriver:
                     if reuse_chat_limit is not None and not tab_id:
                         reset = self.pool.decide_new_chat(lease.tab_id, reuse_chat_limit, False)
                     await _ready(lease, self.config, result, reset)
-                    await _select_level(cdp, thinking_level, result)
+                    previous = self._tab_modes.get(lease.tab_id)
+                    # An attached tab may predate this driver. Only force heavy requests in that case.
+                    rank = tuple(_ROUTES)
+                    escalated = rank.index(complexity) > rank.index(previous[0] if previous else "standard")
+                    skip = bool(skip_if_followup and tab_id == lease.tab_id and not reset and not escalated)
+                    if skip and previous:
+                        _, result.model_applied, result.thinking_level_applied = previous
+                    await _select_mode_and_level(
+                        cdp, target_model=model, target_effort=thinking_level,
+                        result=result, skip_if_followup=skip,
+                    )
+                    if not skip or not previous:
+                        self._tab_modes[lease.tab_id] = (
+                            complexity, result.model_applied, result.thinking_level_applied,
+                        )
                     if files:
                         upload = await cdp.set_file_input_files(
                             'input[type="file"]', [str(Path(f).resolve()) for f in files]

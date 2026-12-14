@@ -2,14 +2,62 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from gemini_bridge.gembridge_ext.gemini_web import (
     ChromePoolConfig, ChromeTabPool, GeminiWebDriver, RateLimitedError, chrome_pool, driver,
+    GeminiWebResult, classify_gemini_web_complexity, probe_mode_menu, resolve_gemini_web_route,
 )
 from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner
+
+
+class RouteTests(unittest.TestCase):
+    def test_complexity_and_defaults(self):
+        for size, complexity, model, effort in (
+            (299, "light", "hydrogen", "medium"), (300, "standard", "neon", "medium"),
+            (1500, "standard", "neon", "medium"), (1501, "heavy", "carbon", "high"),
+        ):
+            self.assertEqual(resolve_gemini_web_route("  " + "a" * size + "\n"), {
+                "complexity": complexity, "model": model, "effort": effort,
+            })
+        for word in ("盲审", "对比权衡", "Code\nReview", "blindreview", "ROOT Cause", "Proof", "架构"):
+            self.assertEqual(classify_gemini_web_complexity(word), "heavy")
+
+    def test_independent_overrides(self):
+        for alias in ("xhigh", "max", "ULTRA"):
+            self.assertEqual(resolve_gemini_web_route(
+                "hi", model_policy="4 Hydrogen", effort_policy="low",
+                explicit_model=" web_auto ", explicit_effort=alias,
+            ), {"complexity": "light", "model": "web_auto", "effort": "high"})
+        self.assertEqual(resolve_gemini_web_route(
+            "audit", model_policy="web_auto", effort_policy="low", explicit_effort="auto",
+        ), {"complexity": "heavy", "model": "web_auto", "effort": "low"})
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for DOM expression test")
+    def test_dom_lock_signals(self):
+        script = r"""
+const getComputedStyle = () => ({visibility:'visible'});
+const rows = ['auto','plain','icon','upsell_carbon','aria','disabled'].map(id => ({
+    innerText: id === 'auto' ? '自动\n根据需求调整回答' : '代码和复杂工作\n4 Carbon',
+    getClientRects: () => [1],
+    getAttribute: key => ({'data-test-id':id,'aria-disabled':String(id === 'aria')}[key]),
+    matches: selector => (id === 'aria' && selector.includes('[aria-disabled="true"]'))
+        || (id === 'disabled' && selector.includes('[disabled]')),
+    querySelector: selector => id === 'icon' && selector === 'mat-icon[fonticon="lock"]'
+}));
+const document = {querySelectorAll:s => s === 'gem-menu-item[role="menuitemradio"]' ? rows : []};
+console.log(JSON.stringify(""" + driver._READ_MODELS + "));"
+        proc = subprocess.run(["node", "-"], input=script, encoding="utf-8", capture_output=True, timeout=5)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        models = json.loads(proc.stdout)["models"]
+        self.assertTrue(models[0]["isWebAuto"])
+        self.assertEqual(models[1]["subtitle"], "4 Carbon")
+        self.assertEqual([m["locked"] for m in models], [False, False, True, True, True, True])
 
 
 class LaunchTests(unittest.IsolatedAsyncioTestCase):
@@ -61,10 +109,8 @@ class BrowserMock(unittest.IsolatedAsyncioTestCase):
             return {"x": 10, "y": 20}
         if "return document.activeElement === box" in script:
             return True
-        if "return !!matches(trigger)" in script:
-            return False
-        if "return 'opened'" in script:
-            return "missing"
+        if script == driver._OPEN_MENU:
+            return None
         raise AssertionError(script)
 
     def events(self, method):
@@ -123,6 +169,108 @@ class PoolTests(BrowserMock):
         self.sleep.side_effect = late_enter
         await self.pool.wait_pacing()
         self.assertEqual(self.now, 105)
+
+
+class ModeMenuTests(BrowserMock):
+    def setUp(self):
+        super().setUp()
+        self.models = [
+            dict(testId=f"id-{i}", title=title, subtitle=sub, label=f"{title} {sub}",
+                 selected=i == 1, locked=i == 3, isWebAuto=i == 0)
+            for i, (title, sub) in enumerate((
+                ("自动", "根据需求调整回答"), ("日常帮助", "4 Hydrogen"),
+                ("更深入的分析", "4 Neon"), ("代码和复杂工作", "4 Carbon"),
+            ))
+        ]
+        self.levels = [dict(level=level, label=label, subtitle="", locked=False, selected=i == 1)
+                       for i, (level, label) in enumerate((("low", "低"), ("medium", "中"), ("high", "高")))]
+        self.picks = []
+        self.depth = 0
+        self.opens = 0
+
+    def evaluate(self, script):
+        if script == driver._OPEN_MENU:
+            self.depth = 1
+            self.opens += 1
+            return {"text": "Hydrogen", "aria": ""}
+        if script == driver._READ_MODELS:
+            self.assertEqual(self.depth, 1)
+            return {"models": self.models, "hasThinkingSubmenu": not self.models[0]["selected"]}
+        if script == driver._OPEN_THINKING:
+            self.assertEqual(self.depth, 1)
+            self.depth = 2
+            return True
+        if script == driver._READ_LEVELS:
+            return self.levels if self.depth == 2 else []
+        if "const target = " in script:
+            rows = self.models if self.depth == 1 else self.levels
+            choice = next(row for row in rows if script == driver._pick_script(row))
+            self.assertFalse(choice["locked"])
+            self.picks.append(choice["label"])
+            for row in rows:
+                row["selected"] = row is choice
+            self.depth = 0
+            return True
+        return super().evaluate(script)
+
+    async def test_read_only_probe(self):
+        info = await probe_mode_menu(self.cdp)
+        self.assertEqual((info["currentMode"], info["currentThinkingLevel"]), ("Hydrogen", "medium"))
+        self.assertTrue(info["hasThinkingSubmenu"])
+        self.assertEqual((info["models"], info["thinkingLevels"]), (self.models, self.levels))
+        self.assertFalse(self.picks)
+        self.assertEqual([e["key"] for e in self.events("Input.dispatchKeyEvent")], ["Escape"] * 4)
+
+    async def test_probe_closes_both_menus_on_error(self):
+        def fail_levels(script):
+            if script == driver._READ_LEVELS:
+                raise driver.CdpError("read failed")
+            return self.evaluate(script)
+
+        self.cdp.eval.side_effect = fail_levels
+        with self.assertRaisesRegex(driver.CdpError, "read failed"):
+            await probe_mode_menu(self.cdp)
+        self.assertEqual([e["type"] for e in self.events("Input.dispatchKeyEvent")], ["keyDown", "keyUp"] * 2)
+
+    async def test_locked_and_renamed_fallback_and_reopen(self):
+        result = await self.driver.ask("code review")
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual((result.model_applied, result.thinking_level_applied), ("4 Neon", "high"))
+        self.assertEqual(self.picks, ["更深入的分析 4 Neon", "高"])
+        self.assertIn("4 Carbon 已上锁", result.model_warning)
+        self.assertIn("4 Neon", result.model_warning)
+        self.assertEqual(self.opens, 3)
+        result = await self.driver.ask("hi", model="retired", thinking_level="high")
+        self.assertEqual(result.model_applied, "4 Neon")
+        self.assertIn("retired", result.model_warning)
+
+    async def test_web_auto_without_thinking(self):
+        result = await self.driver.ask("hi", model="web_auto")
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.model_applied, "自动")
+        self.assertEqual(result.thinking_level_applied, "")
+        self.assertTrue(result.thinking_level_warning)
+        self.assertEqual(len(self.events("Input.dispatchKeyEvent")), 2)
+
+    async def test_followup_skip_escalation_and_explicit_choices(self):
+        first = await self.driver.ask("hi")
+        self.assertTrue(first.ok, first.error)
+        skipped = await self.driver.ask("more", tab_id=first.tab_id)
+        self.assertTrue(skipped.ok, skipped.error)
+        self.assertEqual(self.opens, 1)
+        self.assertEqual(skipped.model_applied, "4 Hydrogen")
+        harder = await self.driver.ask("a" * 300, tab_id=first.tab_id)
+        self.assertEqual(harder.model_applied, "4 Neon")
+        forced = await self.driver.ask("hi", tab_id=first.tab_id, model="id-1", thinking_level="low")
+        self.assertEqual((forced.model_applied, forced.thinking_level_applied), ("4 Hydrogen", "low"))
+
+    async def test_locked_level_is_not_applied(self):
+        self.levels[2]["locked"] = True
+        result = GeminiWebResult(False, "")
+        await driver._select_mode_and_level(self.cdp, target_model="hydrogen", target_effort="high", result=result)
+        self.assertFalse(self.picks)
+        self.assertEqual(result.thinking_level_applied, "")
+        self.assertTrue(result.thinking_level_warning)
 
 
 class DriverTests(BrowserMock):
@@ -260,5 +408,6 @@ class DriverTests(BrowserMock):
     def test_no_device_override_or_permission_actions(self):
         for module in (chrome_pool, driver):
             source = Path(module.__file__).read_text(encoding="utf-8").lower()
-            for forbidden in ("emulation.setdevicemetricsoverride", "always allow", "始终允许"):
+            for forbidden in ("emulation.setdevicemetricsoverride", "runtime.enable", "page.enable",
+                              "always allow", "始终允许"):
                 self.assertNotIn(forbidden, source)

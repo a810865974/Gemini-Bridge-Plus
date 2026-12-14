@@ -24,7 +24,13 @@ from .chrome_pool import (
     find_chrome_executable,
     restart_chrome,
 )
-from .driver import GeminiWebDriver, GeminiWebResult
+from .driver import (
+    GeminiWebDriver,
+    GeminiWebResult,
+    classify_gemini_web_complexity,
+    probe_mode_menu,
+    resolve_gemini_web_route,
+)
 from .net_tap import (
     NET_TAP_VERSION,
     begin_net_tap_turn,
@@ -45,6 +51,9 @@ __all__ = [
     "ChromeTabPool",
     "GeminiWebDriver",
     "GeminiWebResult",
+    "classify_gemini_web_complexity",
+    "probe_mode_menu",
+    "resolve_gemini_web_route",
     "RateLimitedError",
     "TabLease",
     "bring_chrome_to_front",
