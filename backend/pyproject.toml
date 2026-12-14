@@ -23,3 +23,7 @@ gemini-bridge-native-host = "gemini_bridge.native_host:main"
 where = ["."]
 include = ["gemini_bridge", "gemini_bridge.*"]
 namespaces = false
+
+[tool.setuptools.package-data]
+"gemini_bridge.gembridge_ext.gemini_web" = ["*.js"]
+
