@@ -30,9 +30,6 @@ def _default_profile_dir() -> Path:
     override = os.getenv("GEMINI_PROFILE_DIR")
     if override:
         return Path(override)
-    legacy = Path.home() / ".local" / "share" / "gemini-web-bot" / "chrome-profile"
-    if legacy.is_dir():
-        return legacy
     return Path.home() / ".gemini-web-profile"
 
 
