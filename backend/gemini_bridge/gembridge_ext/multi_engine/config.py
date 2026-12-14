@@ -59,7 +59,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         grace_sec = int(_pick("syncGraceSec", DEFAULT_CONFIG["syncGraceSec"]))
     except (TypeError, ValueError):
         grace_sec = DEFAULT_CONFIG["syncGraceSec"]
-    grace_sec = max(5, min(45, grace_sec))
+    grace_sec = max(5, min(40, grace_sec))
 
     try:
         quota_ttl = int(_pick("quotaCacheTtlSec", DEFAULT_CONFIG["quotaCacheTtlSec"]))

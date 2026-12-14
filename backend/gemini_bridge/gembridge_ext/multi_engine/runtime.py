@@ -214,6 +214,9 @@ class TurnRuntime:
             if self.commands:
                 return
             message = "命令已完成，等待模型响应..."
+        elif kind == "tool_done":
+            short = str(name or "").strip()
+            message = f"工具已完成（{short}），模型深度思考/生成中..." if short else "工具已完成，模型深度思考/生成中..."
         elif kind == "reasoning":
             message = "正在深度推理"
         elif kind == "edit":

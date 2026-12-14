@@ -3966,12 +3966,95 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.assertEqual(card["steps"][1]["jobRef"]["summaryPreview"], "Review complete")
                     self.assertEqual(card["usageSummary"]["totalTokens"], 42)
 
-    def test_sync_grace_defaults_to_45_seconds(self) -> None:
+    def test_sync_grace_defaults_to_40_seconds(self) -> None:
         from gemini_bridge.gembridge_ext.multi_engine.config import _sanitize_config
 
-        self.assertEqual(_sanitize_config({})["syncGraceSec"], 45)
-        self.assertEqual(_sanitize_config({"syncGraceSec": "invalid"})["syncGraceSec"], 45)
+        self.assertEqual(_sanitize_config({})["syncGraceSec"], 40)
+        self.assertEqual(_sanitize_config({"syncGraceSec": "invalid"})["syncGraceSec"], 40)
+        self.assertEqual(_sanitize_config({"syncGraceSec": 120})["syncGraceSec"], 40)
         self.assertEqual(_sanitize_config({}, {"syncGraceSec": 35})["syncGraceSec"], 35)
+
+    def test_agy_tool_done_progress_and_watchdog_ignore(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.agy_runner import _agy_event
+        from gemini_bridge.gembridge_ext.multi_engine.progress_watchdog import ProgressLeaseWatchdog
+        from gemini_bridge.gembridge_ext.multi_engine.runtime import TurnRuntime
+
+        seen: list[str] = []
+        turn = TurnRuntime(
+            "AGY",
+            "",
+            "gemini-4-neon-medium",
+            on_progress=seen.append,
+            on_text=None,
+            on_event=None,
+            on_token_usage=None,
+        )
+        _agy_event(
+            turn,
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "tool",
+                    "state": "ACTIVE",
+                    "tool_name": "mcp_agy-fast_fast_batch_search",
+                },
+            },
+        )
+        _agy_event(
+            turn,
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_type": "tool",
+                    "state": "DONE",
+                    "tool_name": "mcp_agy-fast_fast_batch_search",
+                },
+            },
+        )
+        self.assertEqual(len(seen), 2)
+        self.assertIn("mcp_agy-fast_fast_batch_search", seen[0])
+        self.assertIn("工具已完成", seen[1])
+        wd = ProgressLeaseWatchdog(declared_targets=[])
+        wd.observe_progress_message(seen[0])
+        wd.observe_progress_message(seen[1])
+        self.assertEqual(wd.steps, 1)
+
+    def test_reap_stale_gemini_web_usage_closes_old_running_rows(self) -> None:
+        import tempfile
+        import time
+        from pathlib import Path
+        from gemini_bridge.control_store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "control.sqlite3")
+            old_ts = time.time() - 3600.0
+            store.record_engine_usage({
+                "jobId": "gwb_stale_done",
+                "startedTs": old_ts - 60.0,
+                "finishedTs": old_ts,
+                "engine": "gemini_web",
+                "status": "running",
+                "summaryPreview": "Final answer text",
+            })
+            store.record_engine_usage({
+                "jobId": "gwb_stale_empty",
+                "startedTs": old_ts - 60.0,
+                "finishedTs": old_ts,
+                "engine": "gemini_web",
+                "status": "running",
+                "summaryPreview": "",
+            })
+            items = {item["jobId"]: item["status"] for item in store.list_engine_usage(limit=10)}
+            self.assertEqual(items["gwb_stale_done"], "completed")
+            self.assertEqual(items["gwb_stale_empty"], "interrupted")
+
+    def test_ps_syntax_hint_appended_on_parser_error(self) -> None:
+        from gemini_bridge.command_runtime import _maybe_append_ps_hint
+
+        if os.name == "nt":
+            out = _maybe_append_ps_hint("The token '&&' is not a valid statement separator in this version.", 1)
+            self.assertIn("[Hint] Host shell is Windows PowerShell", out)
+            self.assertEqual(_maybe_append_ps_hint("normal test failure", 1), "normal test failure")
 
     def test_job_status_poll_fold_backfills_partial_job_ref(self) -> None:
         from gemini_bridge.gembridge_ext.ops_groups import _fold_job_status_polls

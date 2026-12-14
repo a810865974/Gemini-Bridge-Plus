@@ -1501,12 +1501,36 @@ class Store(NoteRouting):
                 self._bump_state_meta(db)
             return updated
 
+    def reap_stale_gemini_web_usage(self, *, max_age_sec: float = 1800.0) -> int:
+        """Close out stale gemini_web rows stuck in 'running' past max_age_sec."""
+        cutoff = time.time() - max(60.0, float(max_age_sec or 1800.0))
+        with self.tx() as db:
+            cur = db.execute(
+                """
+                UPDATE engine_usage_records
+                   SET status = CASE
+                                    WHEN trim(coalesce(summary_preview, '')) != '' THEN 'completed'
+                                    ELSE 'interrupted'
+                                END
+                 WHERE engine = 'gemini_web'
+                   AND status = 'running'
+                   AND finished_ts > 0
+                   AND finished_ts < ?
+                """,
+                (cutoff,),
+            )
+            updated = int(cur.rowcount or 0)
+            if updated:
+                self._bump_state_meta(db)
+            return updated
+
     def list_engine_usage(
         self, *, limit: int = 200, project_id: str | None = None, job_ids: set[str] | None = None,
         include_handoff_content: bool = False,
     ) -> list[dict]:
         """List persisted multi-engine token usage & post-run remaining quota records (newest first)."""
         cap = max(1, min(1000, int(limit or 200)))
+        now_ts = time.time()
         with self.read_snapshot() as db:
             if job_ids is not None:
                 rows = []
@@ -1530,8 +1554,29 @@ class Store(NoteRouting):
                     "SELECT * FROM engine_usage_records ORDER BY finished_ts DESC LIMIT ?",
                     (cap,),
                 ).fetchall()
+        has_stale_gw = any(
+            (r["engine"] or "") == "gemini_web"
+            and (r["status"] or "") == "running"
+            and float(r["finished_ts"] or 0.0) > 0.0
+            and (now_ts - float(r["finished_ts"] or 0.0)) > 1800.0
+            for r in rows
+        )
+        if has_stale_gw:
+            try:
+                self.reap_stale_gemini_web_usage(max_age_sec=1800.0)
+            except Exception:
+                pass
         out: list[dict] = []
         for r in rows:
+            row_status = r["status"] or ""
+            if (
+                has_stale_gw
+                and (r["engine"] or "") == "gemini_web"
+                and row_status == "running"
+                and float(r["finished_ts"] or 0.0) > 0.0
+                and (now_ts - float(r["finished_ts"] or 0.0)) > 1800.0
+            ):
+                row_status = "completed" if str(r["summary_preview"] or "").strip() else "interrupted"
             quota_after = None
             if r["quota_after_json"]:
                 try:
@@ -1566,7 +1611,7 @@ class Store(NoteRouting):
                     "model": r["model"] or "",
                     "effort": r["effort"] or "",
                     "readonly": bool(r["readonly"]),
-                    "status": r["status"] or "",
+                    "status": row_status,
                     "durationMs": int(r["duration_ms"] or 0),
                     "tokenUsage": token_usage,
                     "quotaAfter": quota_after,

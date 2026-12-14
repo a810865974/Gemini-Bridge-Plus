@@ -92,7 +92,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "delegateGuardrails": True,
     "maxAutoRetryRounds": "2",
     "defaultTimeoutSec": DEFAULT_TURN_TIMEOUT_SEC,
-    "syncGraceSec": 45,
+    "syncGraceSec": 40,
     "quotaCacheTtlSec": 150,
 }
 

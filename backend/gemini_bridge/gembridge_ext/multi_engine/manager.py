@@ -376,7 +376,7 @@ class MultiEngineManager:
             return None
         if project_id and str(j.get("projectId") or "") != project_id:
             return None
-        w = max(0, min(120, int(wait_sec or 0)))
+        w = max(0, min(40, int(wait_sec or 0)))
         ev = self._done_events.get(jid)
         if w > 0 and ev is not None and not ev.is_set():
             try:
@@ -1023,7 +1023,7 @@ class MultiEngineManager:
             norm_verify_cmds = [str(verify_cmd).strip()]
 
         t_sec = max(0, int(timeout_sec or DEFAULT_TURN_TIMEOUT_SEC))
-        grace = max(5, min(45, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
+        grace = max(5, min(40, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
         badge = self._format_badge(eng, mdl, eff)
         job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
         cancel_ev = asyncio.Event()
@@ -1340,6 +1340,34 @@ class MultiEngineManager:
                             usage = TurnUsage(eng, None)
                             cumulative = None
                             res = await _run("", full_prompt)
+                elif (
+                    readonly
+                    and eng == "agy"
+                    and res.get("errorKind") == "permission_denied"
+                    and not cancel_ev.is_set()
+                ):
+                    job["permissionRetried"] = True
+                    _on_progress("AGY 只读模式触发权限拒绝，正在自动纠偏续跑 (1/1)...")
+                    denied_note = str(res.get("error") or "headless permission denied").splitlines()[0][:200]
+                    session_id = str(res.get("threadId") or session_id).strip()
+                    correction_prompt = (
+                        f"Your previous tool call was denied in headless read-only mode ({denied_note}). "
+                        "Do NOT call any external MCP tool, do NOT run shell/Bash/PowerShell commands, "
+                        "and do NOT read any path outside the workspace root. "
+                        "Use ONLY already-declared native read-only file/search tools inside the workspace "
+                        "to complete the analysis and return your concise final response."
+                    )
+                    if session_id:
+                        try:
+                            res = await _run(session_id, correction_prompt)
+                        except Exception:
+                            if cancel_ev.is_set():
+                                raise
+                            session_id = ""
+                    if not session_id:
+                        usage = TurnUsage(eng, None)
+                        cumulative = None
+                        res = await _run("", full_prompt + "\n\n" + correction_prompt)
 
                 final_tid = str(res.get("threadId") or session_id)
                 job["threadId"] = final_tid

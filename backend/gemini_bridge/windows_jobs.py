@@ -43,7 +43,28 @@ def _resolve_powershell():
             candidate = os.path.join(base, "PowerShell", "7", "pwsh.exe")
             if os.path.isfile(candidate):
                 return candidate
-    return shutil.which("pwsh") or shutil.which("powershell.exe")
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        winapps_pwsh = os.path.join(local_app, "Microsoft", "WindowsApps", "pwsh.exe")
+        if os.path.isfile(winapps_pwsh):
+            return winapps_pwsh
+    search_path = os.environ.get("PATH")
+    try:
+        from .gembridge_ext.hub_diagnostics import merged_system_path
+        merged = merged_system_path()
+        if merged:
+            search_path = merged
+    except Exception:
+        pass
+    return shutil.which("pwsh", path=search_path) or shutil.which("powershell.exe", path=search_path)
+
+
+def powershell_shell_flavor() -> str:
+    """Return 'pwsh' if PowerShell 7+ is resolved, else 'powershell51'."""
+    binary = _resolve_powershell()
+    if binary and os.path.basename(binary).casefold() == "pwsh.exe":
+        return "pwsh"
+    return "powershell51"
 
 
 def powershell_job(command):

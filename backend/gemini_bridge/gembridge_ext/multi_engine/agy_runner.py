@@ -181,14 +181,17 @@ def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
                 )
             else:
                 turn.progress("command", command=command or name, started=not turn.commands)
-        elif not failed:
+        else:
             if completed and not error and name.lower() in _AGY_FILE_TOOLS:
                 for key in ("TargetFile", "file_path", "path", "Path", "FilePath", "filePath", "target_file"):
                     path = args.get(key)
                     if isinstance(path, str) and path.strip():
                         turn.file_changed(path=path)
                         break
-            if typ not in ("", "user_input", "system_message"):
+            if completed or failed:
+                if typ not in ("", "user_input", "system_message"):
+                    turn.progress("tool_done", name=name)
+            elif typ not in ("", "user_input", "system_message"):
                 turn.progress("tool", name=name, params=params)
     elif kind in ("assistant", "message", "delta", "text"):
         piece = event.get("delta") or event.get("text") or event.get("content")

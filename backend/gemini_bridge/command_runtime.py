@@ -30,6 +30,45 @@ WINDOWS_TERMINATE_TIMEOUT = 3.0
 WINDOWS_DRAIN_TIMEOUT = 1.5
 
 
+def _windows_shell_hint() -> tuple[str, str]:
+    """Return (tool_description_suffix, stderr_syntax_hint) for Windows PowerShell."""
+    if os.name != "nt":
+        return "", ""
+    flavor = "powershell51"
+    try:
+        from .windows_jobs import powershell_shell_flavor
+        flavor = powershell_shell_flavor()
+    except Exception:
+        pass
+    if flavor == "pwsh":
+        return (
+            " Host shell: Windows PowerShell 7 (pwsh, UTF-8; supports && and ||; for multi-line scripts or complex quotes use PowerShell here-strings @' ... '@ piped to stdin rather than bash \\\" escaping).",
+            "[Hint] Host shell is Windows PowerShell 7 (pwsh): for multi-line code or nested quotes, use a single-quoted here-string (@' ... '@ | python -) instead of bash-style escaping.",
+        )
+    return (
+        " Host shell: Windows PowerShell 5.1 (UTF-8; do NOT use && or || — use ';' or separate lines with $LASTEXITCODE checks; for multi-line scripts use single-quoted here-strings @' ... '@ piped to stdin).",
+        "[Hint] Host shell is Windows PowerShell 5.1: '&&'/'||' are invalid syntax (use ';' or newlines), and for multi-line scripts/quotes use a single-quoted here-string (@' ... '@ | python -).",
+    )
+
+
+def _maybe_append_ps_hint(err_text: str, returncode: int | None) -> str:
+    if os.name != "nt" or not returncode or not err_text:
+        return err_text
+    markers = (
+        "is not a valid statement separator",
+        "ParserError",
+        "TerminatorExpectedAtEndOfString",
+        "MissingEndCurlyBrace",
+        "UnexpectedToken",
+    )
+    if not any(m in err_text for m in markers):
+        return err_text
+    _, hint = _windows_shell_hint()
+    if not hint or hint in err_text:
+        return err_text
+    return err_text.rstrip() + "\n" + hint
+
+
 async def signal_tree(pid, sig):
     try:
         os.killpg(pid, sig)
@@ -120,6 +159,8 @@ class Job:
                     compacted["auto_compacted"] = True
                 out = ""
                 err = ""
+        if self.done.is_set() and not compacted:
+            err = _maybe_append_ps_hint(err, self.proc.returncode)
         return CommandResult(
             job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
             exit_code=self.proc.returncode if self.done.is_set() else None,
@@ -312,7 +353,19 @@ def register_commands(ctx):
                      command_prefix=command_prefix(command), impact_key="approval.impact.run_command",
                      impact_args={"cwd": str(cwd)})
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
+    _shell_suffix, _ = _windows_shell_hint()
+    _run_cmd_desc = (
+        "Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). "
+        "The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. "
+        "Supply background=true for a local dev server. Set compact=true to distill verbose test/build logs. "
+        "If it outlives the foreground wait, use command_status or stop_command with job_id."
+        + _shell_suffix
+    )
+
+    @mcp.tool(
+        description=_run_cmd_desc,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True),
+    )
     async def run_command(command: Annotated[str, Field(min_length=1, max_length=4000)],
                           cwd: str = ".",
                           timeout_seconds: Annotated[float, Field(
@@ -321,7 +374,7 @@ def register_commands(ctx):
                           background: bool = False, compact: bool = False,
                           project: str | None = None,
                           worktree: str | None = None) -> CommandResult:
-        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. Supply background=true for a local dev server. Set compact=true to distill verbose test/build logs. If it outlives the foreground wait, use command_status or stop_command with job_id."""
+        """Run an owner-approved local shell command in a local project directory."""
         cid, scope, _ = ctx.current_call()
         return await jobs.run(command, Path(scope.targets[0]), cid, scope.project, timeout_seconds, background,
                               bind_job=getattr(ctx.mcp.permissions, "bind_job", None),

@@ -279,8 +279,9 @@ def _record_gemini_web_usage_entry(
             status = "failed"
         elif raw_status in ("done", "ok", "completed", "succeeded") or (tool == "ask_gemini_web" and reply_text):
             status = "completed"
-        elif tool in ("download_gemini_web_files", "save_gemini_web_images") and existing.get("status") in ("completed", "failed", "interrupted"):
-            status = str(existing["status"])
+        elif tool in ("download_gemini_web_files", "save_gemini_web_images"):
+            prev_st = str(existing.get("status") or "")
+            status = prev_st if prev_st in ("completed", "failed", "interrupted") else "completed"
         else:
             status = "running"
         prompt_preview = str(raw_args.get("prompt") or existing.get("promptPreview") or "")[:16000]
@@ -574,13 +575,23 @@ def register_extensions(ctx, state: Path) -> None:
         started_ts = _time.time()
         hub._load_config()
         hub.sync_grace_sec = max(float(hub.call_timeout_sec), 600.0)
-        res = await hub.call_tool(
-            tool,
-            arguments or {},
-            server_name=server,
-            read_only=False,
-            writes_paused=False,
-        )
+        try:
+            res = await hub.call_tool(
+                tool,
+                arguments or {},
+                server_name=server,
+                read_only=False,
+                writes_paused=False,
+            )
+        except Exception as exc:
+            if str(server or "").strip() == "gemini_web":
+                _record_gemini_web_usage(
+                    str(tool or "").strip(),
+                    arguments or {},
+                    {"isError": True, "error": str(exc)},
+                    started_ts,
+                )
+            raise
         if str(server or "").strip() == "gemini_web":
             _record_gemini_web_usage(str(tool or "").strip(), arguments or {}, res, started_ts)
         return res
@@ -834,7 +845,7 @@ def register_extensions(ctx, state: Path) -> None:
         project: str | None = None,
         preview_version: str | None = None,
     ) -> dict[str, Any]:
-        """Check status and retrieve L0 digest of a Codex/AGY collaboration job (pass wait_sec up to 120s to wait server-side instead of polling; set include_log_tail=true to read full log tail), or list recent jobs if job_id is omitted."""
+        """Check status and retrieve L0 digest of a Codex/AGY collaboration job (pass wait_sec up to 40s to wait server-side instead of polling; set include_log_tail=true to read full log tail), or list recent jobs if job_id is omitted."""
         if job_id.strip():
             owner_pid = me_mgr.get_job_project_id(job_id)
             scoped_pid = None
