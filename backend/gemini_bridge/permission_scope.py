@@ -10,7 +10,17 @@ from functools import cache
 from pathlib import Path
 
 from .i18n import t
-from .project_edit import Edit, PatchFile, batch_paths, batch_write_data, make_edit, plan_patches, read_text, unified
+from .project_edit import (
+    Edit,
+    PatchFile,
+    batch_paths,
+    batch_write_data,
+    make_edit,
+    matches_expected_sha256,
+    plan_patches,
+    read_text,
+    unified,
+)
 from .project_registry import git
 
 current_session = contextvars.ContextVar("bridge_current_session", default=None)
@@ -138,7 +148,10 @@ def batch_edit_diff(action, args, paths, signature, *, lang=None, allow_hints=Fa
     parts = [t("approval.diff.file_list", lang=lang, names=", ".join(names)) + "\n"]
     if action == "patch_project_files":
         files = [PatchFile(**item) for item in args["files"]]
-        for plan, name in zip(plan_patches(paths, files, args["dry_run"], include_hints=allow_hints), names):
+        plans = plan_patches(paths, files, args["dry_run"], include_hints=allow_hints)
+        # Bind every approval to the full digest of the bytes used for its diff.
+        for plan, name, entry in zip(plans, names, signature, strict=True):
+            entry.append(plan.before_sha256)
             parts.append(unified(plan.before, plan.after, name))
     else:
         for path, item, (_, stamp) in zip(paths, args["files"], signature):
@@ -210,7 +223,8 @@ def preview(action, args, scope, *, lang=None, allow_hints=False):
     paths = [Path(p) for p in scope.targets]
     signature = [[str(p), file_stamp(p)] for p in paths]
     if action in BATCH_EDIT_TOOLS:
-        return signature, batch_edit_diff(action, args, paths, signature, lang=lang, allow_hints=allow_hints)
+        diff = batch_edit_diff(action, args, paths, signature, lang=lang, allow_hints=allow_hints)
+        return signature, diff
     if action == "project_pipeline":
         return signature, pipeline_edit_diff(args, paths, lang=lang)
     for p, entry in zip(paths, signature):
@@ -227,10 +241,11 @@ def preview(action, args, scope, *, lang=None, allow_hints=False):
     diff = None
     if action == "apply_patch":
         sha, before = read_text(paths[0])
-        if sha != args["expected_sha256"]:
+        if not matches_expected_sha256(sha, args.get("expected_sha256")):
             if allow_hints:
                 raise ValueError(t("approval.diff.stale_sha_current", lang=lang, sha256=sha))
             raise ValueError(t("approval.diff.stale_sha", lang=lang))
+        signature[0].append(sha)
         diff = unified(
             before,
             make_edit(before, [Edit(**e) for e in args["edits"]], include_hints=allow_hints),

@@ -291,12 +291,27 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
                 expected_sha256=current_sha,
                 edits=[{"old_text": "def compute(value):\n    return value + 99", "new_text": "pass"}],
             )
-        with self.assertRaisesRegex(ValueError, r"Found match at line\(s\) 2 instead of start_line 4"):
+        dup_src = self.checkout / "dup_code.py"
+        dup_content = "\n".join([
+            "def compute(value):",
+            "    return value + 1",
+            "line3 = 3",
+            "line4 = 4",
+            "line5 = 5",
+            "line6 = 6",
+            "line7 = 7",
+            "line8 = 8",
+            "line9 = 9",
+            "def compute(value):",
+            "    return value + 2",
+        ]) + "\n"
+        dup_src.write_bytes(dup_content.encode("utf-8"))
+        with self.assertRaisesRegex(ValueError, r"Found match at line\(s\) 1, 10 instead of start_line 5"):
             await self.call(
                 "apply_patch",
-                path="code.py",
-                expected_sha256=current_sha,
-                edits=[{"old_text": "def compute(value):", "new_text": "def compute(x):", "start_line": 4}],
+                path="dup_code.py",
+                expected_sha256=sha(dup_content),
+                edits=[{"old_text": "def compute(value):", "new_text": "def compute(x):", "start_line": 5}],
             )
 
         # With read="ask", write="ask": preview must NOT leak current sha256 or file snippets
@@ -385,3 +400,231 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(Path, "lstat", return_value=FakeStat(999)):
                 second_tree = tree_stamp(self.checkout)
             self.assertEqual(first_tree, second_tree)
+
+    def test_soft_anchor_past_eof_and_trailing_whitespace(self):
+        for offset in range(1, 6):
+            with self.subTest(offset=offset):
+                change = project_edit.Edit(old_text="alpha\nbeta", new_text="done", start_line=1 + offset)
+                self.assertEqual(project_edit.make_edit("alpha  \r\nbeta", [change]), "done")
+
+    async def test_start_line_soft_anchor_auto_adjusts_unique_match(self):
+        self.policy()
+        target = self.checkout / "unique_anchor.py"
+        content = "\n".join([
+            "line1 = 1",
+            "target_val = 2",
+            "line3 = 3",
+            "line4 = 4",
+            "line5 = 5",
+            "line6 = 6",
+            "line7 = 7",
+            "line8 = 8",
+        ]) + "\n"
+        target.write_bytes(content.encode("utf-8"))
+
+        # Offset by 5 lines, unique in file -> auto-adjusts and records note
+        res = await self.call(
+            "apply_patch",
+            path="unique_anchor.py",
+            edits=[{"old_text": "target_val = 2", "new_text": "target_val = 20", "start_line": 7}],
+        )
+        self.assertTrue(res["written"])
+        self.assertIn("target_val = 20\n", target.read_text(encoding="utf-8"))
+        self.assertTrue(res.get("notes"))
+        self.assertIn("auto-adjusted to line 2", res["notes"][0])
+
+        # Offset by 1 line, unique in file -> auto-adjusts
+        res2 = await self.call(
+            "apply_patch",
+            path="unique_anchor.py",
+            edits=[{"old_text": "target_val = 20", "new_text": "target_val = 21", "start_line": 3}],
+        )
+        self.assertTrue(res2["written"])
+        self.assertIn("target_val = 21\n", target.read_text(encoding="utf-8"))
+
+        # Tier 3 indentation tolerance must NOT snap across lines when start_line is wrong
+        indented_file = self.checkout / "indent_anchor.py"
+        indented_file.write_bytes(b"a = 1\n    if ok:\n        run()\nb = 2\nc = 3\n")
+        with self.assertRaisesRegex(ToolError, r"Found match at line\(s\) 2 instead of start_line 4"):
+            await self.call(
+                "apply_patch",
+                path="indent_anchor.py",
+                edits=[{"old_text": "if ok:\n    run()", "new_text": "if ok:\n    stop()", "start_line": 4}],
+            )
+
+    async def test_start_line_soft_anchor_disambiguates_window_and_rejects_ambiguous(self):
+        self.policy()
+        target = self.checkout / "dup_anchor.py"
+        lines = [
+            "h1 = 1",
+            "item = 1",  # line 2
+            "h3 = 3",
+            "h4 = 4",
+            "h5 = 5",
+            "h6 = 6",
+            "h7 = 7",
+            "h8 = 8",
+            "h9 = 9",
+            "item = 1",  # line 10
+            "h11 = 11",
+            "item = 1",  # line 12
+        ]
+        target.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+        # start_line=5 includes line 2 at the lower boundary.
+        res = await self.call(
+            "apply_patch",
+            path="dup_anchor.py",
+            edits=[{"old_text": "item = 1", "new_text": "item = 2", "start_line": 5}],
+        )
+        self.assertTrue(res["written"])
+        updated = target.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(updated[1], "item = 2")
+        self.assertEqual(updated[9], "item = 1")
+        self.assertEqual(updated[11], "item = 1")
+        self.assertTrue(res.get("notes"))
+        self.assertIn("auto-adjusted to line 2", res["notes"][0])
+
+        # Restore line 2 for outside-window and multi-in-window rejection tests
+        target.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+        for anchor in (7, 10):
+            # Line 10 is at the upper boundary for 7, and wins over nearby line 12 for 10.
+            change = project_edit.Edit(old_text="item = 1", new_text="item = 9", start_line=anchor)
+            result = project_edit.make_edit("\n".join(lines), [change])
+            self.assertEqual(result.splitlines(), lines[:9] + ["item = 9"] + lines[10:])
+
+        # start_line=6 -> window [3, 9] has 0 hits -> hard reject with candidate line numbers
+        with self.assertRaisesRegex(ToolError, r"Found match at line\(s\) 2, 10, 12 instead of start_line 6"):
+            await self.call(
+                "apply_patch",
+                path="dup_anchor.py",
+                edits=[{"old_text": "item = 1", "new_text": "item = 9", "start_line": 6}],
+            )
+
+        # start_line=11 -> window [8, 14] has 2 hits (lines 10 and 12) -> hard reject as ambiguous
+        with self.assertRaisesRegex(ToolError, r"old_text is ambiguous \(matches lines 10, 12\)"):
+            await self.call(
+                "apply_patch",
+                path="dup_anchor.py",
+                edits=[{"old_text": "item = 1", "new_text": "item = 9", "start_line": 11}],
+            )
+
+    async def test_expected_sha256_optional_and_prefix_validation(self):
+        self.policy()
+        self.assertTrue(project_edit.matches_expected_sha256(sha("old a\n"), ""))
+        for invalid in ("   ", "a" * 65):
+            with self.assertRaises(ValueError):
+                project_edit.normalize_expected_sha256(invalid)
+        # Omitted expected_sha256 succeeds for apply_patch and patch_project_files
+        res_single = await self.call(
+            "apply_patch",
+            path="a.txt",
+            edits=[{"old_text": "old a", "new_text": "v1 a"}],
+        )
+        self.assertTrue(res_single["written"])
+        self.assertEqual(self.a.read_bytes(), b"v1 a\n")
+
+        res_batch = await self.call(
+            "patch_project_files",
+            files=[
+                {"path": "a.txt", "edits": [{"old_text": "v1 a", "new_text": "v2 a"}]},
+                {"path": "b.txt", "expected_sha256": None, "edits": [{"old_text": "old b", "new_text": "v1 b"}]},
+            ],
+        )
+        self.assertTrue(res_batch["written"])
+        self.assertEqual((self.a.read_bytes(), self.b.read_bytes()), (b"v2 a\n", b"v1 b\n"))
+
+        # 12-char uppercase/whitespace-padded prefix succeeds
+        sha_a = sha("v2 a\n")
+        res_p12 = await self.call(
+            "apply_patch",
+            path="a.txt",
+            expected_sha256=f"  {sha_a[:12].upper()}  ",
+            edits=[{"old_text": "v2 a", "new_text": "v3 a"}],
+        )
+        self.assertTrue(res_p12["written"])
+
+        # 16-char prefix succeeds in batch
+        sha_b = sha("v1 b\n")
+        res_p16 = await self.call(
+            "patch_project_files",
+            files=[{
+                "path": "b.txt",
+                "expected_sha256": sha_b[:16].upper(),
+                "edits": [{"old_text": "v1 b", "new_text": "v2 b"}],
+            }],
+        )
+        self.assertTrue(res_p16["written"])
+
+        # Wrong 12-char prefix fails with stale sha256
+        wrong_prefix = ("0" if sha("v3 a\n")[0] != "0" else "1") * 12
+        with self.assertRaisesRegex(ToolError, r"Stale sha256"):
+            await self.call(
+                "apply_patch",
+                path="a.txt",
+                expected_sha256=wrong_prefix,
+                edits=[{"old_text": "v3 a", "new_text": "v4 a"}],
+            )
+
+        # Prefix shorter than 12 chars fails validation
+        with self.assertRaises((ToolError, ValueError)):
+            await self.call(
+                "apply_patch",
+                path="a.txt",
+                expected_sha256=sha("v3 a\n")[:11],
+                edits=[{"old_text": "v3 a", "new_text": "v4 a"}],
+            )
+
+        # Non-hex prefix fails validation
+        with self.assertRaises((ToolError, ValueError)):
+            await self.call(
+                "apply_patch",
+                path="a.txt",
+                expected_sha256="z" * 12,
+                edits=[{"old_text": "v3 a", "new_text": "v4 a"}],
+            )
+
+    async def test_preview_binds_full_sha256_in_signature_when_expected_sha256_omitted(self):
+        self.policy(write="ask")
+        orig_sha_a = sha("old a\n")
+        orig_sha_b = sha("old b\n")
+
+        # apply_patch without expected_sha256 still binds full sha256 into preview signature
+        single_args = {"path": "a.txt", "edits": [{"old_text": "old", "new_text": "new"}], "dry_run": False}
+        single_scope = self.engine.resolver.resolve(self.cid, "apply_patch", single_args)
+        with patch("gemini_bridge.permission_scope.file_stamp", return_value=[1, 2, 3, 6, 100]):
+            sig_before, _ = preview("apply_patch", single_args, single_scope)
+            self.assertIn(orig_sha_a, sig_before[0])
+
+            # Same-length content change with identical mocked file_stamp must still change signature
+            self.a.write_bytes(b"old x\n")
+            new_sha_a = sha("old x\n")
+            sig_after, _ = preview("apply_patch", single_args, single_scope)
+            self.assertIn(new_sha_a, sig_after[0])
+            self.assertNotEqual(sig_before, sig_after)
+
+        # Restore a.txt and test patch_project_files without expected_sha256
+        self.a.write_bytes(b"old a\n")
+        batch_args = {
+            "files": [
+                {"path": "a.txt", "edits": [{"old_text": "old a", "new_text": "new a"}]},
+                {"path": "b.txt", "edits": [{"old_text": "old", "new_text": "new"}]},
+            ],
+            "dry_run": False,
+        }
+        batch_scope = self.engine.resolver.resolve(self.cid, "patch_project_files", batch_args)
+        with patch("gemini_bridge.permission_scope.file_stamp", return_value=[1, 2, 3, 6, 100]):
+            sig_batch, _ = preview("patch_project_files", batch_args, batch_scope)
+            self.assertEqual([entry[-1] for entry in sig_batch], [orig_sha_a, orig_sha_b])
+            self.b.write_bytes(b"old y\n")
+            changed, _ = preview("patch_project_files", batch_args, batch_scope)
+            self.assertEqual(changed[0], sig_batch[0])
+            self.assertEqual(changed[1][-1], sha("old y\n"))
+            self.assertNotEqual(changed, sig_batch)
+
+        # End-to-end approval without expected_sha256 turns stale on external content change
+        with patch("gemini_bridge.permission_scope.file_stamp", return_value=[1, 2, 3, 6, 100]):
+            receipt = await self.call("apply_patch", **single_args)
+            self.a.write_bytes(b"old z\n")
+            self.assertEqual((await self.approve(receipt["id"]))["status"], "stale")
+        self.assertEqual(self.a.read_bytes(), b"old z\n")

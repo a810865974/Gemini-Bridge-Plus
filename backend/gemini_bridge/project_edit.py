@@ -8,7 +8,7 @@ import stat
 import tempfile
 import threading
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -37,6 +37,25 @@ def read_text(path):
     return hashlib.sha256(raw).hexdigest(), raw.decode("utf-8")
 
 
+_EXPECTED_SHA256_RE = re.compile(r"^[0-9a-f]{12,64}$")
+
+
+def normalize_expected_sha256(val: str | None) -> str | None:
+    if val is None or val == "":
+        return None
+    if not isinstance(val, str):
+        raise ValueError("expected_sha256 must be a string of 12–64 hexadecimal characters.")
+    norm = val.strip().lower()
+    if not _EXPECTED_SHA256_RE.fullmatch(norm):
+        raise ValueError("expected_sha256 must be 12–64 hexadecimal characters.")
+    return norm
+
+
+def matches_expected_sha256(actual_sha: str, expected_sha: str | None) -> bool:
+    norm = normalize_expected_sha256(expected_sha)
+    return norm is None or actual_sha.startswith(norm)
+
+
 class Edit(BaseModel, extra="forbid"):
     old_text: Annotated[str, Field(min_length=1, max_length=96_000)]
     new_text: Annotated[str, Field(max_length=96_000)]
@@ -51,7 +70,7 @@ class FilePage(BaseModel, extra="forbid"):
 
 class PatchFile(BaseModel, extra="forbid"):
     path: str
-    expected_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    expected_sha256: Annotated[str | None, AfterValidator(normalize_expected_sha256)] = None
     edits: Annotated[list[Edit], Field(min_length=1, max_length=12)]
 
 
@@ -372,7 +391,7 @@ def _closest_lines_hint(original, offsets, needle, exact_pattern, fallback_patte
     return ""
 
 
-def make_edit(original, edits, *, include_hints=True):
+def make_edit(original, edits, *, include_hints=True, notes: list[str] | None = None):
     offsets = [0] + [m.end() for m in re.finditer("\n", original)]
     spans = []
     for i, edit in enumerate(edits, 1):
@@ -380,11 +399,11 @@ def make_edit(original, edits, *, include_hints=True):
         pattern = re.compile(r"\r?\n".join(re.escape(s) for s in needle.split("\n")))
         fallback = None
         beg, end = 0, len(original)
-        if edit.start_line is not None:
-            if edit.start_line > len(offsets):
-                raise ValueError(f"Edit {i}: start_line outside document.")
+        if edit.start_line is not None and edit.start_line <= len(offsets):
             beg = offsets[edit.start_line - 1]
             end = offsets[edit.start_line] if edit.start_line < len(offsets) else len(original)
+        elif edit.start_line is not None:
+            beg = end
         active_pattern = pattern
         match = pattern.search(original, beg)
         if not match or (edit.start_line is not None and match.start() >= end):
@@ -397,8 +416,36 @@ def make_edit(original, edits, *, include_hints=True):
         span_start = span_end = None
         indented_mismatch_line = None
         replacement_text = edit.new_text.replace("\r\n", "\n")
-        if match and (edit.start_line is None or match.start() < end):
-            second = active_pattern.search(original, match.start() + 1)
+        reason = None
+        unique_in_file = False
+        if edit.start_line is not None and (not match or match.start() >= end):
+            # Retry globally, narrowing repeated matches by their starting line only.
+            active_pattern = pattern
+            match = pattern.search(original)
+            if not match and fallback is not None:
+                active_pattern = fallback
+                match = fallback.search(original)
+            if match:
+                beg, end = 0, len(original)
+                unique_in_file = active_pattern.search(original, match.start() + 1) is None
+                if unique_in_file:
+                    reason = "unique match in file"
+                else:
+                    lo = max(0, edit.start_line - 1 - 3)
+                    hi = edit.start_line + 3
+                    beg = offsets[lo] if lo < len(offsets) else len(original)
+                    end = offsets[hi] if hi < len(offsets) else len(original)
+                    match = active_pattern.search(original, beg)
+                    if not match or match.start() >= end:
+                        hint = ""
+                        if include_hints:
+                            lines = _match_line_numbers(active_pattern, original, offsets)
+                            locs = ", ".join(map(str, lines))
+                            hint = f" Found match at line(s) {locs} instead of start_line {edit.start_line}."
+                        raise ValueError(f"Edit {i}: old_text does not match; read_lines again.{hint}")
+                    reason = "unique match within ±3 lines"
+        if match:
+            second = None if unique_in_file else active_pattern.search(original, match.start() + 1)
             if second and (edit.start_line is None or second.start() < end):
                 if include_hints:
                     line_nums = _match_line_numbers(
@@ -414,7 +461,11 @@ def make_edit(original, edits, *, include_hints=True):
                     locs = ""
                 raise ValueError(f"Edit {i}: old_text is ambiguous{locs}; include context or a start_line.")
             span_start, span_end = match.start(), match.end()
+            if notes is not None and reason:
+                actual_line = bisect.bisect_right(offsets, span_start)
+                notes.append(f"Edit {i}: start_line {edit.start_line} auto-adjusted to line {actual_line} ({reason}).")
         else:
+            # Tier 3: indentation tolerance only on exact start_line or whole-file unique when start_line is omitted.
             indented = _find_indented_block_matches(
                 original, offsets, needle, edit.start_line, limit=5
             )
@@ -471,11 +522,12 @@ def unified(before, after, name):
 
 
 def patch_at(path, name, expected, edits, dry_run, *, project: str = "", directory: Path | None = None):
+    notes: list[str] = []
     with _writers, pin_parents(path):
         sha, before = read_text(path)
-        if sha != expected:
+        if not matches_expected_sha256(sha, expected):
             raise ValueError(f"Stale sha256. Current sha256={sha}; re-read before editing.")
-        after = make_edit(before, edits)
+        after = make_edit(before, edits, notes=notes)
         data = after.encode("utf-8")
         if len(data) > MAX_FILE:
             raise ValueError("Result would exceed the 8 MiB project text limit.")
@@ -498,9 +550,12 @@ def patch_at(path, name, expected, edits, dry_run, *, project: str = "", directo
                 commit_temp_file(tmp, path, exists=True, overwrite=True)
             finally:
                 Path(tmp).unlink(missing_ok=True)
-    return {"path": str(path), "before_sha256": sha, "after_sha256": hashlib.sha256(data).hexdigest(),
-            "changed": changed, "written": changed and not dry_run,
-            "diff": diff[:RESPONSE_LIMIT], "diff_truncated": len(diff) > RESPONSE_LIMIT}
+    result = {"path": str(path), "before_sha256": sha, "after_sha256": hashlib.sha256(data).hexdigest(),
+              "changed": changed, "written": changed and not dry_run,
+              "diff": diff[:RESPONSE_LIMIT], "diff_truncated": len(diff) > RESPONSE_LIMIT}
+    if notes:
+        result["notes"] = notes
+    return result
 
 
 @dataclass
@@ -511,6 +566,7 @@ class PlannedPatch:
     before_sha256: str
     after_sha256: str
     mode: int | None
+    notes: list[str] = field(default_factory=list)
 
 
 def plan_patches(paths, files, dry_run, *, include_hints=True):
@@ -518,11 +574,12 @@ def plan_patches(paths, files, dry_run, *, include_hints=True):
     for path, item in zip(paths, files):
         try:
             sha, before = read_text(path)
-            if sha != item.expected_sha256:
+            if not matches_expected_sha256(sha, item.expected_sha256):
                 if include_hints:
                     raise ValueError(f"Stale sha256. Current sha256={sha}; re-read before editing.")
                 raise ValueError("Stale sha256; re-read before editing.")
-            after = make_edit(before, item.edits, include_hints=include_hints)
+            notes: list[str] = []
+            after = make_edit(before, item.edits, include_hints=include_hints, notes=notes)
             data = after.encode("utf-8")
             if len(data) > MAX_FILE:
                 raise ValueError("Result would exceed the 8 MiB project text limit.")
@@ -531,7 +588,7 @@ def plan_patches(paths, files, dry_run, *, include_hints=True):
             mode = None
             if after != before and not dry_run:
                 _, mode = prepare_write_target(path, overwrite=True)
-            plans.append(PlannedPatch(path, before, after, sha, hashlib.sha256(data).hexdigest(), mode))
+            plans.append(PlannedPatch(path, before, after, sha, hashlib.sha256(data).hexdigest(), mode, notes))
         except (OSError, ValueError) as exc:
             errors.append(f"{item.path}: {exc}")
     if errors:
@@ -601,7 +658,8 @@ def _patch_batch(projects, files, dry_run, project, worktree):
         written = not dry_run and _publish_patches(plans)
     return {"checkout": str(checkout), "written": written,
             "files": [{"path": str(plan.path), "before_sha256": plan.before_sha256,
-                       "after_sha256": plan.after_sha256, "changed": plan.before != plan.after} for plan in plans],
+                       "after_sha256": plan.after_sha256, "changed": plan.before != plan.after,
+                       **({"notes": plan.notes} if plan.notes else {})} for plan in plans],
             "diff": diff[:RESPONSE_LIMIT], "diff_truncated": len(diff) > RESPONSE_LIMIT}
 
 
@@ -670,10 +728,10 @@ def add_edit_tools(mcp, projects):
         return await asyncio.to_thread(_read_batch, projects, files, project, worktree)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
-    def apply_patch(path: str, expected_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")],
-                    edits: Annotated[list[Edit], Field(min_length=1, max_length=24)],
+    def apply_patch(path: str, edits: Annotated[list[Edit], Field(min_length=1, max_length=24)],
+                    expected_sha256: Annotated[str | None, AfterValidator(normalize_expected_sha256)] = None,
                     dry_run: bool = False, project: str | None = None, worktree: str | None = None) -> dict:
-        """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Rejects stale hashes, ambiguous or overlapping matches. Optional start_line disambiguates; dry_run previews the unified diff."""
+        """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Both expected_sha256 (optional; accepts 12–64 hex prefix when provided) and start_line (optional soft anchor for disambiguation) may be omitted when old_text is unambiguous. Rejects stale hashes, ambiguous or overlapping matches; dry_run previews the unified diff."""
         project_id, _, checkout = projects.select(project, worktree)
         dest = projects.path(checkout, path)
         return patch_at(dest, str(dest.relative_to(checkout)), expected_sha256, edits, dry_run,
@@ -686,9 +744,9 @@ def add_edit_tools(mcp, projects):
     ) -> dict[str, Any]:
         """Patch 1–8 local UTF-8 files (8 MiB/file, 1–12 edits/file, 36 edits total).
         Prefer 1–3 related files per call; split cross-module edits into smaller batches to avoid long generation and full-batch retries.
-        Use expected_sha256 and exact old_text. dry_run previews only.
+        Use exact old_text; expected_sha256 (optional, 12–64 hex prefix when provided) and start_line may be omitted when unambiguous. dry_run previews only.
         Report all invalid files without writing; attempt rollback on publish failure.
-        批量补丁：支持 1–8 个本机 UTF-8 文件（建议单次 1–3 个关联文件，跨模块分批提交，避免单步耗时过长或单处校验失败整批重来）；每个最多 8 MiB、1–12 处修改，合计最多 36 处。
+        批量补丁：支持 1–8 个本机 UTF-8 文件（建议单次 1–3 个关联文件，跨模块分批提交，避免单步耗时过长或单处校验失败整批重来）；每个最多 8 MiB、1–12 处修改，合计最多 36 处。无歧义时可省略 start_line 与 expected_sha256（传入时支持 12–64 位十六进制前缀）。
         校验失败汇总报错、不写盘；替换中途失败尽力回滚。"""
         return await asyncio.to_thread(_patch_batch, projects, files, dry_run, project, worktree)
 
