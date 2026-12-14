@@ -5,6 +5,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   let _armTimer = null;
   let _hubRefreshSeq = 0;
   let _hubLoadMessage = "plugins.hubLoading";
+  let _openingGeminiWeb = false;
 
   const DEFAULT_TOKEN_POLICY = {
     enabled: false,
@@ -398,44 +399,34 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     populateMultiEngineModelSelects();
   }
 
-  function renderHub() {
+  function renderHubPresets() {
     const hub = state.hub;
-    if (!hub) {
-      document.getElementById("hub-servers-list").innerHTML =
-        `<div class="empty-state" role="status">${esc(t(_hubLoadMessage))}</div>`;
-      return;
-    }
+    if (!hub) return;
     const presets = hub.presets || [];
     const servers = hub.servers || [];
     const serverByName = new Map(servers.map((s) => [s.name, s]));
-    renderBuiltinPlugins();
-
-    document.getElementById("hub-summary-pill").textContent = t("plugins.hubSummary", {
-      enabled: hub.enabled_servers || 0,
-      tools: hub.total_bridged_tools || 0,
-    });
-
     const presetsEl = document.getElementById("hub-presets-list");
+    if (!presetsEl) return;
     const presetsSig = JSON.stringify({
       lang: state.lang,
       presets: presets.map((p) => [p.id, Boolean(p.already_configured)]),
       servers: servers.map((s) => [s.name, Boolean(s.enabled)]),
     });
-    if (presetsSig !== _lastPresetsSig) {
-      _lastPresetsSig = presetsSig;
-      presetsEl.innerHTML = presets
-        .map((p) => {
-          const zh = PRESET_ZH_I18N[p.id];
-          const title = state.lang === "en" ? (p.title || p.id) : (zh ? zh.title : (p.title || p.id));
-          const desc = state.lang === "en"
-            ? (p.description || (zh && zh.desc) || "")
-            : (p.description_zh || (zh && zh.desc) || p.description || "");
-          const matched = serverByName.get(p.id) || serverByName.get(p.id.replace(/-/g, "_"));
-          const isAdded = Boolean(p.already_configured || matched);
-          const isEnabled = matched ? Boolean(matched.enabled) : false;
-          const srvName = matched ? matched.name : p.id;
-          const pillText = isAdded ? (isEnabled ? t("plugins.enabled") : t("plugins.disabled")) : t("plugins.quickAdd");
-          return `
+    if (presetsSig === _lastPresetsSig) return;
+    _lastPresetsSig = presetsSig;
+    presetsEl.innerHTML = presets
+      .map((p) => {
+        const zh = PRESET_ZH_I18N[p.id];
+        const title = state.lang === "en" ? (p.title || p.id) : (zh ? zh.title : (p.title || p.id));
+        const desc = state.lang === "en"
+          ? (p.description || (zh && zh.desc) || "")
+          : (p.description_zh || (zh && zh.desc) || p.description || "");
+        const matched = serverByName.get(p.id) || serverByName.get(p.id.replace(/-/g, "_"));
+        const isAdded = Boolean(p.already_configured || matched);
+        const isEnabled = matched ? Boolean(matched.enabled) : false;
+        const srvName = matched ? matched.name : p.id;
+        const pillText = isAdded ? (isEnabled ? t("plugins.enabled") : t("plugins.disabled")) : t("plugins.quickAdd");
+        return `
     <div class="row-item plugin-row ${isAdded && !isEnabled ? "is-disabled" : ""}">
       <div class="row-main">
         <div class="row-title">
@@ -451,14 +442,34 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         </label>
       </div>
     </div>`;
-        })
-        .join("");
+      })
+      .join("");
+  }
+
+  function renderHub() {
+    const hub = state.hub;
+    if (!hub) {
+      document.getElementById("hub-servers-list").innerHTML =
+        `<div class="empty-state" role="status">${esc(t(_hubLoadMessage))}</div>`;
+      return;
+    }
+    const servers = hub.servers || [];
+    renderBuiltinPlugins();
+
+    document.getElementById("hub-summary-pill").textContent = t("plugins.hubSummary", {
+      enabled: hub.enabled_servers || 0,
+      tools: hub.total_bridged_tools || 0,
+    });
+
+    if (document.getElementById("hub-presets-modal")?.classList.contains("is-open")) {
+      renderHubPresets();
     }
 
     const srvEl = document.getElementById("hub-servers-list");
     const serversSig = JSON.stringify({
       lang: state.lang,
       armed: state.armedHubRemove || "",
+      openingGeminiWeb: _openingGeminiWeb,
       expanded: Array.from(state.expandedHubServers).sort(),
       details: Array.from(state.expandedToolDetails).sort(),
       servers: servers.map((s) => [s.name, Boolean(s.enabled), s.tool_count, (s.tools || []).length, s.last_error || "", s.command || "", s.args || []]),
@@ -528,6 +539,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
             <div class="row-title">
               <span>${esc(title)}</span>
               <span class="pill ${s.enabled ? "ok" : ""}">${esc(s.enabled ? t("plugins.enabled") : t("plugins.disabled"))}</span>
+              ${s.name === "gemini_web" ? `<button type="button" class="tool-open-btn" data-hub-open-gemini-web="1" ${_openingGeminiWeb ? "disabled" : ""} title="${esc(s.enabled ? t("plugins.openGeminiWebTip") : t("plugins.openGeminiWebNeedEnable"))}">${esc(t("plugins.openGeminiWeb"))}</button>` : ""}
               <button type="button" class="tool-count-btn${isExpanded ? " is-expanded" : ""}" data-hub-tools-toggle="${esc(s.name)}" title="${esc(t("plugins.toolsToggleTip"))}">${chevronSvg}<span>${esc(t("plugins.toolsCount", { n: toolCount }))}</span></button>
               <button type="button" class="tool-probe-btn" data-hub-probe="${esc(s.name)}" title="${esc(t("plugins.probeTip"))}">${esc(t("plugins.probeBtn"))}</button>
               <button type="button" class="tool-remove-btn${isArmed ? " is-armed" : ""}" data-hub-remove="${esc(s.name)}" title="${esc(isArmed ? t("plugins.confirmRemoveTip") : t("plugins.removeTip"))}">${esc(removeLabel)}</button>
@@ -553,6 +565,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     const presetsModal = document.getElementById("hub-presets-modal");
     const openPresetsModal = () => {
       if (!presetsModal) return;
+      renderHubPresets();
       presetsModal.classList.add("is-open");
       presetsModal.setAttribute("aria-hidden", "false");
     };
@@ -826,6 +839,34 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         state.expandedHubServers.add(targetName);
       }
       window.collapseAnim.redraw(() => document.querySelector(`[data-hub-tools-toggle="${CSS.escape(targetName)}"]`)?.closest(".hub-server-card"), renderHub, state.expandedHubServers.has(targetName));
+      return;
+    }
+
+    const openGeminiWebBtn = e.target.closest("[data-hub-open-gemini-web]");
+    if (openGeminiWebBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const srv = ((state.hub && state.hub.servers) || []).find((item) => item.name === "gemini_web");
+      if (!srv || !srv.enabled) {
+        return toast(t("plugins.openGeminiWebNeedEnable"), true);
+      }
+      if (_openingGeminiWeb) return;
+      _openingGeminiWeb = true;
+      renderHub();
+      toast(t("plugins.openingGeminiWeb"));
+      try {
+        const res = await dispatch("hub.gemini_web.open");
+        if (!res.ok || res.data?.ok === false) {
+          const msg = res.data?.error === "not_enabled"
+            ? t("plugins.openGeminiWebNeedEnable")
+            : (res.data?.message || res.error?.message || t("plugins.openGeminiWebFailed"));
+          return toast(msg, true);
+        }
+        toast(res.data?.message || t("plugins.openGeminiWebOk"));
+      } finally {
+        _openingGeminiWeb = false;
+        renderHub();
+      }
       return;
     }
 

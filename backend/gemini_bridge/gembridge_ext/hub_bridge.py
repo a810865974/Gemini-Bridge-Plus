@@ -979,6 +979,7 @@ NATIVE_OPS = {
     "hub.toggle",
     "hub.remove",
     "hub.probe",
+    "hub.gemini_web.open",
     "checkpoints.list",
     "checkpoints.diff",
     "checkpoints.restore",
@@ -1042,9 +1043,9 @@ def run_doctor(
     )
 
 
-def _status_with_presets(hub: McpHub, directory: Path | None = None) -> dict[str, Any]:
+def _status_with_presets(hub: McpHub, directory: Path | None = None, *, probe_cdp: bool = False) -> dict[str, Any]:
     snap = hub.get_ui_summary()
-    snap["presets"] = hub.list_presets()
+    snap["presets"] = hub.list_presets(probe_cdp=probe_cdp)
     snap["disabled_builtin_plugins"] = sorted(get_disabled_builtin_plugins(directory))
     snap["token_policy"] = get_token_policy(directory)
     review = get_public_review_config(directory if directory is not None else state_dir())
@@ -1924,5 +1925,60 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
             raise ValueError("Server name is required.")
         res = _run_coro_sync(hub.probe_server(name))
         return {"probe": res, "status": _status_with_presets(hub, directory)}
+
+    if op == "hub.gemini_web.open":
+        with hub._config_lock:
+            entry = hub._servers.get("gemini_web")
+            is_enabled = bool(entry and entry.get("enabled", False))
+        if not is_enabled:
+            return {
+                "ok": False,
+                "error": "not_enabled",
+                "message": "gemini_web 插件未启用，请先启用后再打开网页 Gemini。",
+            }
+        loop = hub._loop
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(
+                hub.call_tool(
+                    "start_gemini_web_chrome",
+                    {},
+                    server_name="gemini_web",
+                    timeout_sec=25.0,
+                    wait_sec=20.0,
+                ),
+                loop,
+            )
+            res = fut.result(timeout=25)
+        else:
+            async def _open_with_temp_hub() -> dict[str, Any]:
+                # Never kill_tree_fn on temporary hub shutdown so a freshly launched
+                # Chrome window is never terminated with the MCP stdio child.
+                tmp_hub = McpHub(home_dir=directory, kill_tree_fn=lambda _pid: None)
+                try:
+                    return await tmp_hub.call_tool(
+                        "start_gemini_web_chrome",
+                        {},
+                        server_name="gemini_web",
+                        timeout_sec=25.0,
+                        wait_sec=20.0,
+                    )
+                finally:
+                    await tmp_hub.close_all()
+
+            res = _run_coro_sync(_open_with_temp_hub())
+        text = ""
+        if isinstance(res, dict):
+            content = res.get("content")
+            if isinstance(content, list):
+                parts = [
+                    str(item.get("text") or "").strip()
+                    for item in content
+                    if isinstance(item, dict) and item.get("type") == "text" and item.get("text")
+                ]
+                text = "\n".join(parts).strip()
+        is_err = bool(isinstance(res, dict) and res.get("isError"))
+        if is_err:
+            return {"ok": False, "error": text or "open_failed", "message": text or "无法打开网页 Gemini"}
+        return {"ok": True, "message": text or "已打开网页 Gemini"}
 
     raise ValueError(f"Unsupported extension op: {op}")

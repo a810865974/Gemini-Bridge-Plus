@@ -424,6 +424,8 @@ class McpHub:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._reaper_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._config_loaded = False
+        self._config_file_sig: tuple[int, int] | None = None
 
         self._load_config()
 
@@ -626,10 +628,20 @@ class McpHub:
         except Exception as exc:
             log.warning("on_tools_changed callback error: %s", exc)
 
+    def _current_config_file_sig(self) -> tuple[int, int] | None:
+        try:
+            st = self.config_path.stat()
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
+
     def _load_config(self) -> None:
         with self._config_lock:
+            sig = self._current_config_file_sig()
+            if self._config_loaded and sig == self._config_file_sig:
+                return
             self._servers = {}
-            if self.config_path.is_file():
+            if sig is not None:
                 try:
                     raw = json.loads(self.config_path.read_text(encoding="utf-8-sig", errors="replace"))
                     if isinstance(raw, dict) and isinstance(raw.get("servers"), dict):
@@ -645,16 +657,22 @@ class McpHub:
                 except Exception as exc:
                     log.warning("Failed to load %s: %s", self.config_path, exc)
             self._rebuild_exposed_index_locked()
+            self._config_file_sig = sig
+            self._config_loaded = True
 
     def _save_config_locked(self) -> None:
         payload = {"servers": self._servers}
         _atomic_write_json(self.config_path, payload)
         self._rebuild_exposed_index_locked()
         self._tools_generation += 1
+        self._config_file_sig = self._current_config_file_sig()
+        self._config_loaded = True
 
     def _persist_config_metadata_locked(self) -> None:
         """Persist non-schema metadata (e.g. TTL/mtime freshness) without bumping tools_generation."""
         _atomic_write_json(self.config_path, {"servers": self._servers})
+        self._config_file_sig = self._current_config_file_sig()
+        self._config_loaded = True
 
     def _rebuild_exposed_index_locked(self) -> None:
         index: dict[str, tuple[str, str]] = {}
@@ -820,11 +838,11 @@ class McpHub:
     # Public Discovery & Config Management API
     # -----------------------------------------------------------------------
 
-    def list_presets(self) -> list[dict[str, Any]]:
+    def list_presets(self, *, probe_cdp: bool = True) -> list[dict[str, Any]]:
         """Return curated opt-in desktop/browser MCP presets annotated with local availability and already_added status."""
         with self._config_lock:
             existing_names = list(self._servers.keys())
-        return list_presets(existing_names, env=self._safe_env_fn())
+        return list_presets(existing_names, env=self._safe_env_fn(), probe_cdp=probe_cdp)
 
     def build_preset_config(
         self,

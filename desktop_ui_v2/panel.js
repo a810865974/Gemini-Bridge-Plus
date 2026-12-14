@@ -388,6 +388,12 @@ const I18N = {
     "plugins.serversEmpty": "尚未添加任何本地 stdio MCP 服务。可点击上方「常用预设」或「扫描本机 MCP」。",
     "plugins.enabled": "已启用",
     "plugins.disabled": "已停用",
+    "plugins.openGeminiWeb": "打开网页 Gemini",
+    "plugins.openGeminiWebTip": "启动或唤起网页版 Gemini 浏览器窗口",
+    "plugins.openingGeminiWeb": "正在打开网页 Gemini...",
+    "plugins.openGeminiWebOk": "已打开网页 Gemini",
+    "plugins.openGeminiWebFailed": "打开网页 Gemini 失败",
+    "plugins.openGeminiWebNeedEnable": "请先启用 gemini_web 插件",
     "plugins.modeDirectShort": "直出",
     "plugins.modeCatalogShort": "目录",
     "plugins.toolsCount": "{n} 工具",
@@ -804,6 +810,12 @@ const I18N = {
     "plugins.serversEmpty": "No local stdio MCP servers configured yet. Click 'Scan Local MCP' or add a preset above.",
     "plugins.enabled": "Enabled",
     "plugins.disabled": "Disabled",
+    "plugins.openGeminiWeb": "Open Gemini Web",
+    "plugins.openGeminiWebTip": "Launch or focus the Gemini Web browser window",
+    "plugins.openingGeminiWeb": "Opening Gemini Web...",
+    "plugins.openGeminiWebOk": "Gemini Web opened",
+    "plugins.openGeminiWebFailed": "Failed to open Gemini Web",
+    "plugins.openGeminiWebNeedEnable": "Enable the gemini_web plugin first",
     "plugins.modeDirectShort": "Direct",
     "plugins.modeCatalogShort": "Catalog",
     "plugins.toolsCount": "{n} tools",
@@ -980,6 +992,14 @@ function applyTheme(theme) {
   });
 }
 
+let _enginesBooted = false;
+function ensureEnginesLoaded() {
+  if (_enginesBooted) return;
+  _enginesBooted = true;
+  engines.loadMultiEngineConfig();
+  engines.loadMultiEngineModels(false);
+}
+
 function switchView(view) {
   state.view = view;
   document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -988,7 +1008,10 @@ function switchView(view) {
   document.querySelectorAll(".view").forEach((sec) => {
     sec.classList.toggle("active", sec.id === `view-${view}`);
   });
-  if (view === "plugins" && !state.hub) refreshHub();
+  if (view === "plugins") {
+    ensureEnginesLoaded();
+    if (!state.hub) refreshHub();
+  }
   if (view === "checkpoints") refreshCheckpointsAndActivity();
   if (view === "settings") {
     loadConsoleSettings();
@@ -2091,9 +2114,12 @@ function boot() {
   bindEvents();
   const startPolling = () => {
     refreshAll();
-    if (state.view === "plugins" && !state.hub) refreshHub();
-    engines.loadMultiEngineConfig();
-    engines.loadMultiEngineModels(false);
+    if (state.view === "plugins") {
+      ensureEnginesLoaded();
+      if (!state.hub) refreshHub();
+    } else {
+      setTimeout(ensureEnginesLoaded, 600);
+    }
     loadConsoleSettings({ applySavedTheme: true });
     if (!state.polling) {
       state.polling = setInterval(() => {

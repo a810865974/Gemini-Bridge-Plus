@@ -2211,9 +2211,23 @@ def run_desktop_companion(
         tray_holder["icon"] = icon
         threading.Thread(target=icon.run, daemon=True).start()
 
+    hub_prewarm_timer: dict[str, threading.Timer | None] = {"timer": None}
+
+    def _prewarm_hub_status():
+        if exiting.is_set():
+            return
+        try:
+            api._hub_status(refresh=True)
+        except Exception:
+            pass
+
     def on_loaded():
         watcher.start()
         start_tray()
+        timer = threading.Timer(0.5, _prewarm_hub_status)
+        timer.daemon = True
+        hub_prewarm_timer["timer"] = timer
+        timer.start()
         hud_opened = False
         if pending_restart is not None:
             clear_restart_state(directory)
@@ -2235,6 +2249,8 @@ def run_desktop_companion(
         )
     finally:
         exiting.set()
+        if hub_prewarm_timer["timer"] is not None:
+            hub_prewarm_timer["timer"].cancel()
         dock_follower.stop()
         watcher.stop()
         state_broadcaster.stop()

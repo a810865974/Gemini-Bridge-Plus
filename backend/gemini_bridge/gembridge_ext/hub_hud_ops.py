@@ -145,6 +145,26 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
     jobs = []
     needs_full_refresh = False
     now = time.time()
+    live_prompts_by_id: dict[str, dict[str, Any]] | None = None
+
+    def _get_live_prompts() -> dict[str, dict[str, Any]]:
+        nonlocal live_prompts_by_id
+        if live_prompts_by_id is not None:
+            return live_prompts_by_id
+        live_prompts_by_id = {}
+        ctrl_path = directory / "control.sqlite3"
+        if ctrl_path.is_file():
+            try:
+                from ..control_store import Store
+
+                for row in Store(ctrl_path).list_live_engine_prompts():
+                    jid = str(row.get("jobId") or "").strip()
+                    if jid:
+                        live_prompts_by_id[jid] = row
+            except Exception:
+                pass
+        return live_prompts_by_id
+
     for job_id in job_ids:
         job = manager.get_job(job_id)
         running = bool(job and job.get("status") == "running" and not job.get("finishedTs"))
@@ -152,31 +172,49 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
             if requested is None:
                 continue
             needs_full_refresh = True
+        lp: dict[str, Any] | None = None
         if job is None:
-            continue
-        started = job.get("startedTs") or job.get("createdTs") or 0.0
-        finished = job.get("finishedTs") or 0.0
-        duration = job.get("durationMs")
+            lp = _get_live_prompts().get(job_id)
+            if lp is None:
+                continue
+            src = lp
+        else:
+            src = job
+            if src.get("promptUiSummaryStatus") not in ("ready", "skipped_short"):
+                lp = _get_live_prompts().get(job_id)
+        started = src.get("startedTs") or src.get("createdTs") or 0.0
+        finished = src.get("finishedTs") or 0.0
+        duration = src.get("durationMs")
         if duration is None:
             duration = max(0, int(((finished or now) - started) * 1000)) if started else 0
-        progress = job.get("progress") or ""
-        live_text = job.get("liveText") or ""
-        summary = str(job.get("summaryPreview") or job.get("digest") or "")[:LIVE_PREVIEW_CHARS]
+        progress = src.get("progress") or ""
+        live_text = src.get("liveText") or ""
+        summary = str(src.get("summaryPreview") or src.get("digest") or "")[:LIVE_PREVIEW_CHARS]
+        p_status = str(src.get("promptUiSummaryStatus") or "")
+        p_summary = str(src.get("promptUiSummary") or "")
+        p_model = str(src.get("promptUiSummaryModel") or "")
+        if lp is not None and lp.get("promptUiSummaryStatus") and p_status in ("", "pending"):
+            p_status = str(lp.get("promptUiSummaryStatus") or "")
+            p_summary = str(lp.get("promptUiSummary") or "")
+            p_model = str(lp.get("promptUiSummaryModel") or "")
         jobs.append({
             "jobId": job_id,
-            "engine": job.get("engine") or "",
-            "model": job.get("model") or "",
-            "effort": job.get("effort") or "",
-            "status": job.get("status") or "",
+            "engine": src.get("engine") or "",
+            "model": src.get("model") or "",
+            "effort": src.get("effort") or "",
+            "status": src.get("status") or "",
             "progress": progress,
             "liveText": live_text,
             "summaryPreview": summary or live_text or (progress if running else ""),
             "durationMs": duration,
-            "tokenUsage": job.get("tokenUsage"),
-            "quotaAfter": job.get("quotaAfter"),
-            "fullLogPath": job.get("fullLogPath") or "",
+            "tokenUsage": src.get("tokenUsage"),
+            "quotaAfter": src.get("quotaAfter"),
+            "fullLogPath": src.get("fullLogPath") or "",
             "startedTs": started,
             "finishedTs": finished,
+            "promptUiSummary": p_summary,
+            "promptUiSummaryModel": p_model,
+            "promptUiSummaryStatus": p_status,
         })
     return {"groupId": request.get("groupId"), "jobs": jobs, "needsFullRefresh": needs_full_refresh}
 

@@ -259,7 +259,7 @@ def _match_engine_usage(
         merged["finishedTs"] = max(merged.get("finishedTs", 0.0), finished_ts)
         for fields in _UI_SUMMARY_GROUPS:
             status_key = fields[-1]
-            if rec.get(status_key) and merged.get(status_key) in (None, "pending"):
+            if rec.get(status_key) and merged.get(status_key) in (None, "", "pending"):
                 merged.update({key: rec.get(key) or "" for key in fields})
         for key, value in rec.items():
             if key in ("status", "finishedTs") or key in _UI_SUMMARY_FIELDS:

@@ -33,6 +33,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import time
 import tomllib
 from typing import Any, Iterable, Sequence
 
@@ -945,6 +946,21 @@ _PRESET_ORDER: tuple[str, ...] = (
     "sequential-thinking",
 )
 
+_NPX_WHICH_TTL_SEC = 30.0
+_NPX_WHICH_CACHE: dict[str, tuple[float, bool]] = {}
+
+
+def _is_npx_available(search_path: str) -> bool:
+    now = time.monotonic()
+    cached = _NPX_WHICH_CACHE.get(search_path)
+    if cached is not None and (now - cached[0]) < _NPX_WHICH_TTL_SEC:
+        return cached[1]
+    avail = bool(shutil.which("npx", path=search_path))
+    if len(_NPX_WHICH_CACHE) >= 16:
+        _NPX_WHICH_CACHE.clear()
+    _NPX_WHICH_CACHE[search_path] = (now, avail)
+    return avail
+
 
 def _probe_chrome_cdp(
     host: str = CHROME_CDP_HOST,
@@ -972,9 +988,10 @@ def _build_preset_entry(
     search_path: str,
     existing_set: set[str],
     cdp_detected: bool | None = None,
+    npx_available: bool | None = None,
 ) -> dict[str, Any]:
     pid = str(preset_id or "").strip().lower()
-    npx_avail = bool(shutil.which("npx", path=search_path))
+    npx_avail = _is_npx_available(search_path) if npx_available is None else bool(npx_available)
     cdp_url_default = f"http://{CHROME_CDP_HOST}:{CHROME_CDP_PORT}"
 
     if pid == "chrome-devtools":
@@ -1111,20 +1128,23 @@ def list_presets(
     existing_names: Iterable[str] = (),
     *,
     env: dict[str, str] | None = None,
+    probe_cdp: bool = True,
 ) -> list[dict[str, Any]]:
     """
     Return the 5 curated opt-in MCP Hub desktop/browser presets with local runtime probes
-    (zero external network calls; includes <=150ms loopback Chrome CDP probe on 127.0.0.1:9222).
+    (zero external network calls; optional <=150ms loopback Chrome CDP probe on 127.0.0.1:9222).
     """
     existing_set = {str(n).strip() for n in existing_names if str(n).strip()}
     search_path = (env.get("PATH") if env and env.get("PATH") else os.environ.get("PATH", ""))
-    cdp_detected = _probe_chrome_cdp()
+    npx_avail = _is_npx_available(search_path)
+    cdp_detected = _probe_chrome_cdp() if probe_cdp else False
     return [
         _build_preset_entry(
             pid,
             search_path=search_path,
             existing_set=existing_set,
             cdp_detected=cdp_detected if pid == "chrome-devtools" else False,
+            npx_available=npx_avail,
         )
         for pid in _PRESET_ORDER
     ]

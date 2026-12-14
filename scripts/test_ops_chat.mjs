@@ -814,3 +814,72 @@ test("Codex/AGY bubbles also render relative changedFiles and HUD highlights gem
   assert.match(list.innerHTML, /4 Neon 高/);
   assert.match(list.innerHTML, /Gemini \(4 Neon 高\)/);
 });
+
+test("applyLive merges promptUiSummary non-destructively during running jobs", () => {
+  const detail = readFileSync(new URL("../desktop_ui_v2/task_detail.js", import.meta.url), "utf8");
+  const body = detail.slice(detail.indexOf("  function mergeSummaryFields("), detail.indexOf("  async function loadFull("));
+  const state = {
+    selectedView: "overview",
+    card: {
+      steps: [
+        {
+          action: "agent_delegate",
+          jobId: "me_live_1",
+          jobStatus: "running",
+          promptPreview: "Long prompt",
+          promptUiSummary: "",
+          promptUiSummaryModel: "",
+          promptUiSummaryStatus: "pending",
+          jobRef: {
+            jobId: "me_live_1",
+            status: "running",
+            promptUiSummary: "",
+            promptUiSummaryModel: "",
+            promptUiSummaryStatus: "pending",
+          },
+        },
+      ],
+    },
+  };
+  let rendered = 0;
+  const applyLive = runInNewContext(body + "\napplyLive", {
+    state,
+    renderHeader() {},
+    renderMain() { rendered++; },
+  });
+
+  // 1. Live tick brings ready promptUiSummary
+  applyLive([{
+    jobId: "me_live_1",
+    status: "running",
+    progress: "writing file",
+    liveText: "",
+    summaryPreview: "writing file",
+    promptUiSummary: "总结：修复实时折叠",
+    promptUiSummaryModel: "qwen3.8-flash",
+    promptUiSummaryStatus: "ready",
+  }]);
+  assert.equal(state.card.steps[0].promptUiSummary, "总结：修复实时折叠");
+  assert.equal(state.card.steps[0].promptUiSummaryModel, "qwen3.8-flash");
+  assert.equal(state.card.steps[0].promptUiSummaryStatus, "ready");
+  assert.equal(state.card.steps[0].jobRef.promptUiSummary, "总结：修复实时折叠");
+  assert.equal(rendered, 1);
+
+  // 2. Subsequent tick with empty promptUiSummary must NOT clobber existing summary
+  applyLive([{
+    jobId: "me_live_1",
+    status: "running",
+    progress: "still running",
+    liveText: "partial output",
+    summaryPreview: "partial output",
+    promptUiSummary: "",
+    promptUiSummaryModel: "",
+    promptUiSummaryStatus: "",
+  }]);
+  assert.equal(state.card.steps[0].promptUiSummary, "总结：修复实时折叠");
+  assert.equal(state.card.steps[0].promptUiSummaryModel, "qwen3.8-flash");
+  assert.equal(state.card.steps[0].promptUiSummaryStatus, "ready");
+  assert.equal(state.card.steps[0].jobRef.promptUiSummary, "总结：修复实时折叠");
+  assert.equal(state.card.steps[0].responsePreview, "partial output");
+  assert.equal(rendered, 2);
+});

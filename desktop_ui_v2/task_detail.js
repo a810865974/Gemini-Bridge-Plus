@@ -488,19 +488,55 @@
     renderMain();
   }
 
+  function mergeSummaryFields(target, source) {
+    const groups = [
+      ["promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus"],
+      ["uiSummary", "uiSummaryModel", "uiSummaryStatus"],
+    ];
+    for (const [textKey, modelKey, statusKey] of groups) {
+      const nextText = String(source[textKey] || "").trim();
+      const nextStatus = String(source[statusKey] || "").trim();
+      const curText = String(target[textKey] || "").trim();
+      const curStatus = String(target[statusKey] || "").trim();
+      const terminal = nextStatus === "ready" || nextStatus === "skipped_short" || nextStatus === "failed";
+      if (nextText) {
+        target[textKey] = source[textKey];
+        if (source[modelKey]) target[modelKey] = source[modelKey];
+        if (nextStatus) target[statusKey] = nextStatus;
+      } else if (terminal && !curText && (!curStatus || curStatus === "pending")) {
+        target[statusKey] = nextStatus;
+        if (source[modelKey]) target[modelKey] = source[modelKey];
+      }
+    }
+  }
+
   function applyLive(jobs) {
     if (!jobs.length) return;
     const byId = new Map(jobs.map((job) => [job.jobId, job]));
     for (const step of state.card?.steps || []) {
       const job = byId.get(step.jobId || step.jobRef?.jobId);
       if (!job) continue;
-      if (step.jobRef) Object.assign(step.jobRef, job);
+      const {
+        status,
+        summaryPreview,
+        promptUiSummary,
+        promptUiSummaryModel,
+        promptUiSummaryStatus,
+        uiSummary,
+        uiSummaryModel,
+        uiSummaryStatus,
+        ...fields
+      } = job;
+      if (step.jobRef) {
+        Object.assign(step.jobRef, fields, { status, summaryPreview });
+        mergeSummaryFields(step.jobRef, job);
+      }
       if (step.jobId) {
-        const { status, summaryPreview, ...fields } = job;
         Object.assign(step, fields, {
           jobStatus: status,
           responsePreview: (status === "running" && job.liveText) || summaryPreview,
         });
+        mergeSummaryFields(step, job);
       }
     }
     renderHeader();

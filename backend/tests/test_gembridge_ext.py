@@ -6546,6 +6546,193 @@ class TestGemBridgeExt(unittest.TestCase):
             # Already configured -> no duplicate
             self.assertEqual(_make_projects(["GEMINI.md"]).describe()["instructions"], [str(gemini_md.resolve())])
 
+    def test_hub_gemini_web_open_not_enabled_and_loop_dispatch(self) -> None:
+        import asyncio
+        import threading
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.gembridge_ext import hub_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            hub_bridge._HUB_CACHE.pop(str(state.resolve()), None)
+            try:
+                # 1. Missing / disabled gemini_web returns structured not_enabled
+                res_missing = hub_bridge.handle_native_op("hub.gemini_web.open", {}, state)
+                self.assertFalse(res_missing["ok"])
+                self.assertEqual(res_missing["error"], "not_enabled")
+
+                hub = hub_bridge.get_hub(state)
+                hub.upsert_server("gemini_web", command="python", args=["-V"], enabled=False, mode="catalog")
+                res_disabled = hub_bridge.handle_native_op("hub.gemini_web.open", {}, state)
+                self.assertFalse(res_disabled["ok"])
+                self.assertEqual(res_disabled["error"], "not_enabled")
+
+                # 2. Enabled gemini_web with running hub._loop dispatches onto hub._loop
+                hub.toggle_server("gemini_web", enabled=True)
+                loop = asyncio.new_event_loop()
+                ready_ev = threading.Event()
+
+                def _run_loop() -> None:
+                    asyncio.set_event_loop(loop)
+                    ready_ev.set()
+                    loop.run_forever()
+
+                t = threading.Thread(target=_run_loop, daemon=True)
+                t.start()
+                ready_ev.wait(timeout=2.0)
+                hub.bind_loop(loop)
+                observed_loops: list[asyncio.AbstractEventLoop] = []
+
+                async def _fake_call_tool(tool_name, arguments=None, **kwargs):
+                    observed_loops.append(asyncio.get_running_loop())
+                    self.assertEqual(tool_name, "start_gemini_web_chrome")
+                    self.assertEqual(kwargs.get("server_name"), "gemini_web")
+                    return {"content": [{"type": "text", "text": "Chrome ready"}], "isError": False}
+
+                try:
+                    with patch.object(hub, "call_tool", new=AsyncMock(side_effect=_fake_call_tool)):
+                        res_ok = hub_bridge.handle_native_op("hub.gemini_web.open", {}, state)
+                    self.assertTrue(res_ok["ok"], res_ok)
+                    self.assertEqual(res_ok["message"], "Chrome ready")
+                    self.assertEqual(observed_loops, [loop])
+                finally:
+                    loop.call_soon_threadsafe(loop.stop)
+                    t.join(timeout=2.0)
+                    loop.close()
+            finally:
+                hub_bridge._HUB_CACHE.pop(str(state.resolve()), None)
+
+    def test_presets_skip_cdp_probe_and_mcp_hub_config_fingerprint_cache(self) -> None:
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext import mcp_discovery
+        from gemini_bridge.gembridge_ext.mcp_hub import McpHub
+
+        # 1. list_presets(probe_cdp=False) skips _probe_chrome_cdp and caches shutil.which("npx")
+        mcp_discovery._NPX_WHICH_CACHE.clear()
+        with patch.object(mcp_discovery, "_probe_chrome_cdp", side_effect=AssertionError("should not probe CDP")):
+            with patch.object(mcp_discovery.shutil, "which", return_value="C:\\node\\npx.cmd") as mock_which:
+                presets = mcp_discovery.list_presets([], env={"PATH": "C:\\node"}, probe_cdp=False)
+                self.assertEqual(len(presets), 5)
+                self.assertEqual(mock_which.call_count, 1)
+                # Second call within TTL hits cache
+                mcp_discovery.list_presets([], env={"PATH": "C:\\node"}, probe_cdp=False)
+                self.assertEqual(mock_which.call_count, 1)
+
+        # 2. McpHub._load_config() skips re-reading mcp_hub.json when (mtime_ns, size) is unchanged
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            cfg_path = state / "mcp_hub.json"
+            cfg_path.write_text(json.dumps({"servers": {"demo": {"command": "python", "args": [], "enabled": True}}}), encoding="utf-8")
+            hub = McpHub(home_dir=state)
+            self.assertIn("demo", hub._servers)
+            with patch.object(Path, "read_text", side_effect=AssertionError("should hit fingerprint cache")):
+                hub._load_config()
+            # Mutating file invalidates cache and reloads
+            cfg_path.write_text(
+                json.dumps({"servers": {"demo2": {"command": "python", "args": ["-V"], "enabled": True}}}),
+                encoding="utf-8",
+            )
+            hub._load_config()
+            self.assertIn("demo2", hub._servers)
+            self.assertNotIn("demo", hub._servers)
+
+    def test_read_ops_live_prompt_summary_sqlite_fallback_and_ops_groups_empty_status(self) -> None:
+        import time
+        from unittest.mock import patch
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext import hub_hud_ops
+        from gemini_bridge.gembridge_ext.ops_groups import _match_engine_usage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            (state / "runtime.json").write_text(json.dumps({"nonce": "test_nonce_123"}), encoding="utf-8")
+            store = Store(state / "control.sqlite3")
+            runtime_key = store.engine_live_runtime_key()
+            now_ts = time.time()
+            store.publish_engine_prompt_summary(
+                {
+                    "jobId": "me_live_pending",
+                    "engine": "codex",
+                    "model": "gpt-6.2-sol",
+                    "effort": "high",
+                    "readonly": True,
+                    "projectId": "demo",
+                    "status": "running",
+                    "startedTs": now_ts - 70.0,
+                    "promptUiSummary": "来自 SQLite 的提问摘要",
+                    "promptUiSummaryModel": "qwen3.8-flash",
+                    "promptUiSummaryStatus": "ready",
+                },
+                runtime_key,
+            )
+
+            class _FakeMgr:
+                def __init__(self, jobs):
+                    self._jobs = jobs
+
+                def get_job(self, jid):
+                    return self._jobs.get(jid)
+
+                def list_jobs(self, **_kwargs):
+                    return list(self._jobs.values())
+
+            # 1. Memory job already ready -> does not query SQLite
+            ready_mgr = _FakeMgr({
+                "me_live_ready": {
+                    "jobId": "me_live_ready",
+                    "engine": "codex",
+                    "status": "running",
+                    "createdTs": now_ts - 20.0,
+                    "finishedTs": 0.0,
+                    "promptUiSummary": "内存已就绪摘要",
+                    "promptUiSummaryModel": "qwen3.8-flash",
+                    "promptUiSummaryStatus": "ready",
+                }
+            })
+            with patch.object(Store, "list_live_engine_prompts", side_effect=AssertionError("should not hit SQLite")):
+                out_ready = hub_hud_ops.read_ops_live(
+                    state, {"groupId": "ops_1", "jobIds": ["me_live_ready"]}, get_multi_engine_manager=lambda _d: ready_mgr,
+                )
+            self.assertEqual(len(out_ready["jobs"]), 1)
+            self.assertEqual(out_ready["jobs"][0]["promptUiSummary"], "内存已就绪摘要")
+            self.assertEqual(out_ready["jobs"][0]["promptUiSummaryStatus"], "ready")
+
+            # 2. Memory job still pending -> falls back to SQLite engine_live_prompts
+            pending_mgr = _FakeMgr({
+                "me_live_pending": {
+                    "jobId": "me_live_pending",
+                    "engine": "codex",
+                    "status": "running",
+                    "createdTs": now_ts - 70.0,
+                    "finishedTs": 0.0,
+                    "promptUiSummary": "",
+                    "promptUiSummaryModel": "",
+                    "promptUiSummaryStatus": "pending",
+                }
+            })
+            out_fb = hub_hud_ops.read_ops_live(
+                state, {"groupId": "ops_1", "jobIds": ["me_live_pending"]}, get_multi_engine_manager=lambda _d: pending_mgr,
+            )
+            self.assertEqual(len(out_fb["jobs"]), 1)
+            self.assertEqual(out_fb["jobs"][0]["promptUiSummary"], "来自 SQLite 的提问摘要")
+            self.assertEqual(out_fb["jobs"][0]["promptUiSummaryModel"], "qwen3.8-flash")
+            self.assertEqual(out_fb["jobs"][0]["promptUiSummaryStatus"], "ready")
+
+            # 3. ops_groups._match_engine_usage overwrites empty-string status with ready
+            step = {"action": "agent_consult", "jobId": "me_empty_1", "ts": now_ts}
+            matches = _match_engine_usage(
+                [step],
+                [
+                    {"jobId": "me_empty_1", "status": "running", "promptUiSummaryStatus": ""},
+                    {"jobId": "me_empty_1", "status": "running", "promptUiSummary": "总结完成", "promptUiSummaryModel": "flash", "promptUiSummaryStatus": "ready"},
+                ],
+            )
+            self.assertEqual(matches[id(step)]["promptUiSummary"], "总结完成")
+            self.assertEqual(matches[id(step)]["promptUiSummaryStatus"], "ready")
+
 
 if __name__ == "__main__":
     unittest.main()

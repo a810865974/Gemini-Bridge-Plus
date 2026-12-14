@@ -504,7 +504,8 @@ html, body {
   font-size: 13px;
 }
 .tool-count-btn,
-.tool-probe-btn {
+.tool-probe-btn,
+.tool-open-btn {
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -516,15 +517,28 @@ html, body {
   font-size: 11px;
   white-space: nowrap;
   cursor: pointer;
-  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease, opacity 0.14s ease;
 }
 .tool-probe-btn {
   color: var(--text-2);
+}
+.tool-open-btn {
+  border-color: var(--info-border);
+  background: var(--info-bg);
+  color: var(--info-text);
+  font-weight: 550;
+}
+.tool-open-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
 }
 .tool-count-btn:hover,
 .tool-probe-btn:hover {
   border-color: var(--accent);
   color: var(--text);
+}
+.tool-open-btn:hover:not(:disabled) {
+  border-color: var(--info-text);
 }
 .hub-tools-drawer {
   border-top: 1px solid var(--border);
