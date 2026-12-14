@@ -822,6 +822,8 @@ def build_hygiene_prefix(
             )
     if not env_info.get("rgAvailable"):
         lines.append("- `rg` (ripgrep) is NOT installed. Do NOT run `rg`; use `git grep`, Python, or PowerShell `Select-String` instead.")
+    elif env_info.get("platform") == "nt":
+        lines.append("- If a shell command (such as `rg`) fails with CommandNotFoundException inside the Windows sandbox, switch immediately to `Select-String`, `git grep`, or Python instead of retrying the missing command.")
     lines.append(
         "- Sandbox browser restriction: Do NOT launch Chrome, Edge, Playwright, Puppeteer, or other GUI browser processes inside this CLI sandbox (nested GPU/sandbox processes fail with STATUS_ACCESS_DENIED); leave live browser/WebView2 verification to the host side."
     )

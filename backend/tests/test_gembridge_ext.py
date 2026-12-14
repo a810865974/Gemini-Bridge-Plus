@@ -213,7 +213,10 @@ class TestGemBridgeExt(unittest.TestCase):
             text = _inline_anchor_slices("prompt", anchors, root)
             self.assertEqual(text.count("60: row-60"), 1)
             self.assertIn("100: row-100", text)
-            self.assertEqual(_numbered_slice(p, 99, 10), (100, "99: row-99\n100: row-100"))
+            self.assertEqual(
+                _numbered_slice(p.read_text(encoding="utf-8").splitlines(), 99, 10, 200),
+                ("99: row-99\n100: row-100", 100, False),
+            )
 
     def test_exact_timeline_lookup_including_archive(self):
         from unittest.mock import patch

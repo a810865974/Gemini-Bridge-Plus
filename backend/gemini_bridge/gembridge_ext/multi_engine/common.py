@@ -121,10 +121,47 @@ def _now_iso() -> str:
 
 _FRESH_PATH_CACHE: tuple[float, str] | None = None
 _FRESH_PATH_LOCK = threading.Lock()
+_RG_REAL_DIR_CACHE: str | None = None
+
+
+def _resolve_rg_real_dir(search_path: str = "") -> str:
+    """Resolve the physical directory of rg.exe on Windows (avoiding WinGet reparse links in sandboxes)."""
+    global _RG_REAL_DIR_CACHE
+    if sys.platform != "win32":
+        return ""
+    if _RG_REAL_DIR_CACHE is not None:
+        return _RG_REAL_DIR_CACHE
+    resolved_dir = ""
+    candidates: list[Path] = []
+    found = shutil.which("rg", path=search_path or None)
+    if found:
+        candidates.append(Path(found))
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    if local_app:
+        la = Path(local_app)
+        for pattern in (
+            "OpenAI/Codex/bin/*/rg.exe",
+            "Microsoft/WinGet/Packages/*ripgrep*/*/rg.exe",
+            "Microsoft/WinGet/Packages/*ripgrep*/rg.exe",
+        ):
+            try:
+                candidates.extend(la.glob(pattern))
+            except OSError:
+                pass
+    for cand in candidates:
+        try:
+            real = cand.resolve(strict=True)
+            if real.is_file() and "winget\\links" not in str(real.parent).lower():
+                resolved_dir = str(real.parent)
+                break
+        except OSError:
+            continue
+    _RG_REAL_DIR_CACHE = resolved_dir
+    return resolved_dir
 
 
 def _fresh_system_path(*, force: bool = False, ttl_sec: float = 30.0) -> str:
-    """Return process PATH merged with fresh Windows Registry PATH (short TTL cache)."""
+    """Return process PATH merged with fresh Windows Registry PATH and physical rg.exe dir."""
     global _FRESH_PATH_CACHE
     if sys.platform != "win32":
         return os.environ.get("PATH", "")
@@ -133,6 +170,11 @@ def _fresh_system_path(*, force: bool = False, ttl_sec: float = 30.0) -> str:
         if not force and _FRESH_PATH_CACHE is not None and (now - _FRESH_PATH_CACHE[0]) < ttl_sec:
             return _FRESH_PATH_CACHE[1]
         merged = merged_system_path()
+        rg_dir = _resolve_rg_real_dir(merged)
+        if rg_dir:
+            cur_parts = [p for p in merged.split(os.pathsep) if p]
+            if not any(p.rstrip("\\/").lower() == rg_dir.rstrip("\\/").lower() for p in cur_parts):
+                merged = os.pathsep.join([rg_dir, *cur_parts])
         _FRESH_PATH_CACHE = (now, merged)
         return merged
 

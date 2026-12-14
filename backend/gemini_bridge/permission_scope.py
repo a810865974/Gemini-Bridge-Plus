@@ -315,6 +315,12 @@ def scoped_git(a, checkout, projects, *, directory=None):
         return ("write",), paths
     if sub in ("add", "rm", "restore") and not flags and names:
         return (("delete",) if sub == "rm" else ("write",)), paths
+    if sub in ("add", "rm", "restore") and args and all(x and not x.startswith("-") for x in args):
+        for name in args:
+            if name[0] == ":" or any(c in name for c in "*?[") or ".." in Path(name).parts:
+                raise ValueError(t("approval.scope.explicit_git_paths", directory=directory))
+            paths.append(projects.path(checkout, name))
+        return (("delete",) if sub == "rm" else ("write",)), paths
     if sub == "init" and not args:
         return ("write",), paths
     if sub in ("tag", "branch") and len(args) in (1, 2) and all(ref(x) for x in args):
