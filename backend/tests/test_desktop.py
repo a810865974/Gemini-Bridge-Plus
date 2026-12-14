@@ -1047,6 +1047,35 @@ class PortFallbackTests(unittest.TestCase):
                 # Background key was stripped before forwarding to native_host.dispatch
                 self.assertTrue(all("background" not in r for r in seen_requests))
 
+    def test_hub_status_reuses_fresh_prewarm_and_refreshes_when_stale(self):
+        api = DesktopBridgeApi(Path("state"), skill_dir=Path("skills"))
+        request = {"v": 1, "op": "hub.status", "background": "refresh"}
+        snapshot = {"servers": [], "enabled_servers": 0}
+        with patch("gemini_bridge.desktop_ui.threading.Thread") as worker, \
+             patch("gemini_bridge.desktop_ui.time.monotonic", return_value=100) as clock, \
+             patch("gemini_bridge.desktop_ui.native_host.dispatch", return_value={"ok": True, "data": snapshot}):
+            api._hub_status(refresh=True)
+            collector = worker.call_args.kwargs
+            self.assertTrue(api.dispatch(request)["data"]["pending"])
+            worker.assert_called_once()
+            collector["target"](*collector["args"])
+            self.assertEqual(api.dispatch(request)["data"], {"pending": False, "snapshot": snapshot, "version": 1})
+            worker.assert_called_once()
+            clock.return_value += api._HUB_STATUS_TTL
+            self.assertEqual(api.dispatch(request)["data"], {"pending": True, "snapshot": snapshot, "version": 1})
+            self.assertEqual(worker.call_count, 2)
+
+    def test_tasks_clear_notifies_hud_only_after_success(self):
+        api = DesktopBridgeApi(Path("state"), skill_dir=Path("skills"))
+        notices = []
+        api.attach_hud_hooks({"notify_state_change": notices.append})
+        request = {"v": 1, "op": "tasks.clear", "completedOnly": False}
+        with patch("gemini_bridge.desktop_ui.native_host.dispatch", side_effect=[{"ok": False}, {"ok": True}]):
+            self.assertFalse(api.dispatch(request)["ok"])
+            self.assertEqual(notices, [])
+            self.assertTrue(api.dispatch(request)["ok"])
+            self.assertEqual(notices, [{"reason": "state"}])
+
 
 if __name__ == "__main__":
     unittest.main()

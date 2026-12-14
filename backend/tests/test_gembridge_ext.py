@@ -414,6 +414,30 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(cps["ok"], cps)
             self.assertEqual(cps["data"]["items"], [])
 
+    def test_hub_summary_and_paginated_tools_preserve_full_status(self):
+        from gemini_bridge.gembridge_ext.mcp_hub import HUB_CONFIG_FILENAME
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            tools = [{"name": f"tool_{i}", "description": "long description", "inputSchema": {"type": "object"}}
+                     for i in range(30)]
+            (state / HUB_CONFIG_FILENAME).write_text(json.dumps({"servers": {
+                "example": {"command": "example", "mode": "direct", "cached_tools": tools},
+            }}), encoding="utf-8")
+            with patch("gemini_bridge.gembridge_ext.mcp_hub.McpHub.list_presets", side_effect=AssertionError):
+                summary = handle_native_op("hub.status", {"summaryOnly": True}, state)
+                self.assertNotIn("presets", summary)
+                self.assertEqual(summary["servers"][0]["tool_count"], 30)
+                self.assertNotIn("tools", summary["servers"][0])
+                first = handle_native_op("hub.server_tools", {"name": "example", "limit": 500}, state)
+                last = handle_native_op("hub.server_tools", {"name": "example", "offset": first["nextOffset"]}, state)
+            self.assertEqual(len(first["tools"]), 25)
+            self.assertIsNone(last["nextOffset"])
+            full = handle_native_op("hub.status", {}, state)
+            self.assertEqual(full["servers"][0]["tools"], first["tools"] + last["tools"])
+            self.assertTrue(handle_native_op("hub.presets", {}, state)["presets"])
+
     def test_desktop_hub_status_returns_snapshot_during_background_refresh(self):
         from unittest.mock import patch
 
@@ -430,14 +454,14 @@ class TestGemBridgeExt(unittest.TestCase):
             return {"v": 1, "ok": True, "data": {"enabled_servers": len(workers)}}
 
         request = {"v": 1, "op": "hub.status"}
-        cold = {"pending": True, "snapshot": None}
-        warm = {"pending": True, "snapshot": {"enabled_servers": 1}}
         with patch.object(native_host, "dispatch", side_effect=collect) as dispatch:
-            for expected in (cold, warm):
+            for version in (0, 1):
+                cold = {"pending": True, "snapshot": None, "version": version}
+                expected = {**cold, "snapshot": {"enabled_servers": version}} if version else cold
                 entered.clear()
                 release.clear()
                 try:
-                    self.assertEqual(api.dispatch({**request, "background": "refresh"})["data"], expected)
+                    self.assertEqual(api.dispatch({**request, "background": "refresh", "force": True})["data"], expected)
                     self.assertTrue(entered.wait(5))
                     self.assertEqual(api.dispatch({**request, "background": "refresh"})["data"], expected)
                     self.assertEqual(api.dispatch({**request, "background": "poll"})["data"], cold)
@@ -447,9 +471,71 @@ class TestGemBridgeExt(unittest.TestCase):
                         workers[-1].join(5)
                 self.assertEqual(api.dispatch({**request, "background": "poll"})["data"], {
                     "pending": False, "snapshot": {"enabled_servers": len(workers)},
+                    "version": version + 1,
                 })
             self.assertEqual(dispatch.call_count, 2)
-            dispatch.assert_called_with(request, directory=Path("state"))
+            dispatch.assert_called_with({**request, "summaryOnly": True}, directory=Path("state"))
+
+    def test_models_refresh_joins_across_threads_and_event_loops(self):
+        import asyncio
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=2) as pool:
+            manager = MultiEngineManager(Path(tmp))
+            entered, release, both_joined = threading.Event(), threading.Event(), threading.Event()
+            original_start = manager.start_models_refresh
+            seen = []
+            expected = {"codexModels": [{"id": "test-model"}]}
+
+            async def fetch(_cached):
+                entered.set()
+                self.assertTrue(await asyncio.to_thread(release.wait, 4))
+                return expected
+
+            def start(*, force=False):
+                future = original_start(force=force)
+                seen.append(future)
+                if len(seen) == 2:
+                    both_joined.set()
+                return future
+
+            def refresh(force):
+                async def run():
+                    return await asyncio.wait_for(manager.list_available_models(force=force), 5)
+                return asyncio.run(run(), debug=True)
+
+            with patch.object(manager, "start_models_refresh", side_effect=start), patch.object(manager, "_fetch_models", side_effect=fetch) as probe:
+                first = pool.submit(refresh, False)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    second = pool.submit(refresh, True)
+                    self.assertTrue(both_joined.wait(2))
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=5), expected)
+                self.assertEqual(second.result(timeout=5), expected)
+                self.assertIs(seen[0], seen[1])
+                probe.assert_awaited_once()
+
+    def test_models_refresh_timeout_returns_expired_snapshot(self):
+        import asyncio
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext.multi_engine import manager as models
+
+        async def stalled(_cached):
+            await asyncio.Future()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = models.MultiEngineManager(Path(tmp))
+            cached = {"fetchedTs": 1, "agyModels": [{"id": "cached"}]}
+            manager._models_cache_path().write_text(json.dumps(cached), encoding="utf-8")
+            with patch.object(manager, "_fetch_models", side_effect=stalled), patch.object(models, "_MODEL_PROBE_TIMEOUT", 0.01):
+                snapshot = asyncio.run(manager.list_available_models())
+            self.assertTrue(snapshot["stale"])
+            self.assertEqual(snapshot["agyModels"], cached["agyModels"])
+            self.assertEqual(json.loads(manager._models_cache_path().read_text(encoding="utf-8")), cached)
 
     def test_desktop_ui_v2_resolution_and_legacy_fallback(self):
         prev_ui = os.environ.pop("GEMINI_BRIDGE_UI_DIR", None)
@@ -1087,6 +1173,22 @@ class TestGemBridgeExt(unittest.TestCase):
 
             cleared = native_host.dispatch({"v": 1, "op": "tasks.clear", "completedOnly": True}, directory=state)
             self.assertTrue(cleared["ok"], cleared)
+
+    def test_tasks_clear_all_persists_empty_progress(self):
+        from gemini_bridge.gembridge_ext.task_progress import TaskProgressStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            store = TaskProgressStore(state)
+            store.update_todos([{"content": "unfinished", "status": "in_progress"}])
+            store.report_progress(message="progress note", progress=80)
+            self.assertIsNotNone(store.get_progress()["latestReport"])
+            reply = native_host.dispatch({"v": 1, "op": "tasks.clear", "completedOnly": False}, directory=state)
+            self.assertTrue(reply["ok"], reply)
+            saved = TaskProgressStore(state).get_state()
+            self.assertEqual(saved["tasks"], [])
+            self.assertEqual(saved["todos"], [])
+            self.assertIsNone(saved["latestReport"])
 
     def test_power_pack_inspect_pipeline_doc_and_web_audit(self) -> None:
         import zipfile

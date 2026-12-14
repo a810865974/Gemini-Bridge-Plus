@@ -757,7 +757,22 @@ class McpHub:
             return {str(k): self._redact_value(v, extra_secrets) for k, v in obj.items()}
         return obj
 
-    def _mask_server_entry(self, name: str, entry: dict[str, Any]) -> dict[str, Any]:
+    def _summarize_tools(self, name: str, entry: dict[str, Any], tools: list[dict]) -> list[dict[str, Any]]:
+        is_direct = entry.get("mode") == "direct"
+        return [
+            {
+                "name": str(t.get("name", "")),
+                "exposed_name": (
+                    self._reverse_exposed_index.get((name, str(t.get("name", ""))))
+                    or make_exposed_tool_name(name, str(t.get("name", "")))
+                ) if is_direct else "",
+                "description": str(t.get("description", ""))[:2000],
+                "read_only": _is_bridged_tool_readonly(entry, t),
+            }
+            for t in tools
+        ]
+
+    def _mask_server_entry(self, name: str, entry: dict[str, Any], *, include_tools: bool = True) -> dict[str, Any]:
         """Return server metadata with masked env keys ONLY (never raw env values)."""
         rt = self._runtimes.get(name)
         now = time.monotonic()
@@ -779,24 +794,22 @@ class McpHub:
             status = "stopped"
 
         cached_tools = entry.get("cached_tools", [])
-        is_direct = entry.get("mode") == "direct"
-        tools_summary = [
-            {
-                "name": str(t.get("name", "")),
-                "exposed_name": (
-                    self._reverse_exposed_index.get((name, str(t.get("name", ""))))
-                    or make_exposed_tool_name(name, str(t.get("name", "")))
-                )
-                if is_direct
-                else "",
-                "description": str(t.get("description", ""))[:2000],
-                "read_only": _is_bridged_tool_readonly(entry, t),
-            }
-            for t in cached_tools
-        ]
         cached_updated_at = entry.get("cached_tools_updated_at")
         if not isinstance(cached_updated_at, (int, float)) or isinstance(cached_updated_at, bool):
             cached_updated_at = None
+        if not include_tools:
+            return {
+                "name": name,
+                "enabled": bool(entry["enabled"]),
+                "mode": entry["mode"],
+                "read_only": bool(entry["read_only"]),
+                "status": status,
+                "tool_count": len(cached_tools),
+                "cached_tools_updated_at": cached_updated_at,
+                "command": entry["command"],
+                "args_preview": " ".join(entry["args"])[:1024],
+                "last_error": rt.last_error[:1024] if rt else "",
+            }
         cache_age_sec = (
             max(0.0, time.time() - float(cached_updated_at))
             if cached_updated_at is not None
@@ -826,7 +839,7 @@ class McpHub:
             "running": running,
             "pid": rt.pid if (rt and running) else None,
             "tool_count": len(cached_tools),
-            "tools": tools_summary,
+            "tools": self._summarize_tools(name, entry, cached_tools),
             "last_error": rt.last_error if rt else "",
             "stderr_tail": rt.get_stderr_tail() if rt else "",
             "last_probe_at": rt.last_probe_at if rt else None,
@@ -1523,10 +1536,13 @@ class McpHub:
             "summary": self.get_ui_summary(),
         }
 
-    def get_ui_summary(self) -> dict[str, Any]:
+    def get_ui_summary(self, *, include_tools: bool = True) -> dict[str, Any]:
         """Return UI-safe summary (`servers` with masked env_keys only, plus exposed vs total tool counts)."""
         with self._config_lock:
-            servers = [self._mask_server_entry(name, entry) for name, entry in self._servers.items()]
+            servers = [
+                self._mask_server_entry(name, entry, include_tools=include_tools)
+                for name, entry in self._servers.items()
+            ]
             total_bridged = sum(
                 len(entry.get("cached_tools", []))
                 for entry in self._servers.values()
@@ -1552,6 +1568,18 @@ class McpHub:
             "enabled_servers": enabled_count,
             "catalog_servers": catalog_count,
         }
+
+    def get_server_tools(self, name: str, *, offset: int = 0, limit: int = 25) -> dict[str, Any]:
+        name = validate_server_name(name)
+        offset, limit = max(0, offset), max(1, min(25, limit))
+        with self._config_lock:
+            entry = self._servers[name]
+            cached = entry.get("cached_tools", [])
+            end = offset + limit
+            return {
+                "tools": self._summarize_tools(name, entry, cached[offset:end]),
+                "nextOffset": end if end < len(cached) else None,
+            }
 
     _EXT_MEMORY_SERVER_RE = re.compile(
         r"(?:^|[-_])(memory|mem0|openmemory|magpie|zep|supermemory|graphiti|basic-memory)(?:$|[-_])",

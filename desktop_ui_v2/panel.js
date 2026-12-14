@@ -125,6 +125,9 @@ const I18N = {
     "plugins.toolReadWrite": "读写",
     "common.details": "详情",
     "plugins.noTools": "尚未探测到子工具，点击上方「探测工具」即可拉取完整清单。",
+    "plugins.toolsLoading": "正在加载工具…",
+    "plugins.toolsMore": "加载更多工具",
+    "plugins.toolsRetry": "重试加载工具",
     "plugins.launchCommand": "启动命令：{command}",
     "common.confirmDelete": "确认删除",
     "common.delete": "删除",
@@ -335,6 +338,9 @@ const I18N = {
     "ai.risk.critical": "AI 极高危",
     "ai.doubleConfirmTag": "需二次确认",
     "overview.taskProgress": "当前任务进度",
+    "overview.taskClear": "清除",
+    "overview.taskCleared": "已清除任务进度",
+    "overview.taskClearFailed": "清除任务进度失败",
     "projects.title": "项目与权限",
     "projects.sub": "登记允许 Gemini 访问的本机目录，并按项目配置五态权限",
     "projects.add": "+ 添加工作区目录",
@@ -549,6 +555,9 @@ const I18N = {
     "plugins.toolReadWrite": "Read/write",
     "common.details": "Details",
     "plugins.noTools": "No tools have been discovered yet. Click Probe tools to fetch the full list.",
+    "plugins.toolsLoading": "Loading tools…",
+    "plugins.toolsMore": "Load more tools",
+    "plugins.toolsRetry": "Retry loading tools",
     "plugins.launchCommand": "Command: {command}",
     "common.confirmDelete": "Confirm delete",
     "common.delete": "Delete",
@@ -759,6 +768,9 @@ const I18N = {
     "ai.risk.critical": "AI Critical Risk",
     "ai.doubleConfirmTag": "Double Confirm",
     "overview.taskProgress": "Current Task Progress",
+    "overview.taskClear": "Clear",
+    "overview.taskCleared": "Task progress cleared",
+    "overview.taskClearFailed": "Could not clear task progress",
     "projects.title": "Projects & Permissions",
     "projects.sub": "Register local folders and configure 5-state per-project permissions",
     "projects.add": "+ Add Workspace",
@@ -940,9 +952,10 @@ const GB_CHEVRON_SVG = `<svg class="gb-chevron-svg" data-collapse-caret viewBox=
 
 const engines = createEnginesPanel({
   state, dispatch, dispatchBackground, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
+  getViewSignal: () => _viewController.signal,
 });
 const hub = createHubPanel({
-  state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
+  state, dispatch, dispatchBackground, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
   renderMultiEngineCard: engines.renderMultiEngineCard,
   populateMultiEngineModelSelects: engines.populateMultiEngineModelSelects,
   openAiConfig: openAiConfigCard,
@@ -965,19 +978,45 @@ function afterViewPaint() {
   return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 }
 
-async function dispatchBackground(op, extra = {}, { isCurrent = () => true } = {}) {
-  let res = await dispatch(op, { ...extra, background: "refresh" });
-  while (isCurrent() && res.ok && res.data && res.data.pending) {
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    if (!isCurrent()) return { ok: false, cancelled: true };
-    res = await dispatch(op, { ...extra, background: "poll" });
+async function dispatchBackground(op, extra = {}, { signal, onSnapshot, timeoutMs = 30000 } = {}) {
+  const cancelled = { ok: false, cancelled: true };
+  if (signal?.aborted) return cancelled;
+  let stopped = false;
+  let timeout;
+  let abort;
+  let snapshot;
+  const stop = new Promise((resolve) => {
+    abort = () => resolve(cancelled);
+    signal?.addEventListener("abort", abort, { once: true });
+    timeout = setTimeout(() => resolve(
+      snapshot == null ? { ok: false, timedOut: true } : { ok: true, data: snapshot, timedOut: true }
+    ), timeoutMs);
+  });
+  const poll = async () => {
+    let background = "refresh";
+    while (!stopped && !signal?.aborted) {
+      const res = await dispatch(op, { ...extra, background });
+      if (stopped || signal?.aborted) return cancelled;
+      if (!res.ok || !res.data || !Object.hasOwn(res.data, "snapshot")) return res;
+      if (res.data.snapshot != null) {
+        snapshot = res.data.snapshot;
+        onSnapshot?.(snapshot, res.data.version);
+      }
+      if (!res.data.pending) return { ok: true, data: snapshot };
+      background = "poll";
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return cancelled;
+  };
+  try {
+    return await Promise.race([stop, poll()]);
+  } catch (error) {
+    return { ok: false, error: { message: error?.message } };
+  } finally {
+    stopped = true;
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", abort);
   }
-  if (!isCurrent()) return { ok: false, cancelled: true };
-  if (!res.ok) return res;
-  if (res.data && Object.prototype.hasOwnProperty.call(res.data, "snapshot")) {
-    return { ok: true, data: res.data.snapshot };
-  }
-  return res;
 }
 
 function toast(msg, isError = false) {
@@ -1011,15 +1050,16 @@ function applyTheme(theme) {
   });
 }
 
-let _enginesBooted = false;
-function ensureEnginesLoaded() {
-  if (_enginesBooted) return;
-  _enginesBooted = true;
-  engines.loadMultiEngineConfig();
-  engines.loadMultiEngineModels(false);
-}
-
 let _viewSwitchSeq = 0;
+let _viewController = new AbortController();
+
+function loadPluginView() {
+  hub.loadBuiltinPlugins();
+  refreshHub();
+  if (!state.aiConfigLoaded) loadAiConfig();
+  if (!state.meConfig) engines.loadMultiEngineConfig();
+  if (state.meExpanded && !state.meModels) engines.loadMultiEngineModels();
+}
 
 function renderActiveView(view) {
   if (view === "overview") renderOverview();
@@ -1033,6 +1073,10 @@ function renderActiveView(view) {
 
 function switchView(view) {
   const seq = ++_viewSwitchSeq;
+  if (state.view !== view) {
+    _viewController.abort();
+    _viewController = new AbortController();
+  }
   state.view = view;
   if (view !== "plugins") hub.cancelHubRefresh?.();
   document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -1041,12 +1085,13 @@ function switchView(view) {
   document.querySelectorAll(".view").forEach((sec) => {
     sec.classList.toggle("active", sec.id === `view-${view}`);
   });
-  renderActiveView(view);
   afterViewPaint().then(() => {
     if (seq !== _viewSwitchSeq || state.view !== view) return;
+    renderActiveView(view);
     if (view === "plugins") {
-      ensureEnginesLoaded();
-      if (!state.hub) refreshHub();
+      loadPluginView();
+    } else if (view === "approvals" && !state.aiConfigLoaded) {
+      loadAiConfig();
     } else if (view === "checkpoints") {
       refreshCheckpointsAndActivity();
     } else if (view === "settings") {
@@ -1140,9 +1185,9 @@ async function loadCliCheck(showToast = false) {
   state.cliChecking = true;
   renderCliCheck();
   try {
-    const res = await dispatchBackground("env.cli_check");
+    const res = await dispatchBackground("env.cli_check", {}, { signal: _viewController.signal });
     if (!res.ok || !res.data) {
-      if (showToast) toast(res.error?.message || t("settings.cliCheckFailed"), true);
+      if (showToast && !res.cancelled) toast(res.error?.message || t("settings.cliCheckFailed"), true);
       return;
     }
     state.cliCheck = res.data;
@@ -1237,17 +1282,20 @@ window.__geminiBridgeDesktopSyncPin = (pinned) => {
 };
 
 let _refreshInFlight = false;
+let _taskRevision = 0;
+let _clearingTasks = false;
 
 async function refreshAll() {
   const bridge = api();
   if (!bridge || _refreshInFlight) return;
   _refreshInFlight = true;
+  const taskRevision = _taskRevision;
   try {
     const [desk, dashRes, appRes, taskRes, hudSt] = await Promise.all([
       bridge.get_desktop_info(),
       dispatch("dashboard.get"),
       dispatch("approvals.list"),
-      dispatch("tasks.get"),
+      _clearingTasks ? Promise.resolve(null) : dispatch("tasks.get", { summaryOnly: true }),
       bridge.hud_state ? bridge.hud_state() : Promise.resolve(null),
     ]);
     state.desktop = desk;
@@ -1257,10 +1305,7 @@ async function refreshAll() {
     }
     if (dashRes.ok) state.dashboard = dashRes.data;
     if (appRes.ok) state.approvals = appRes.data.items || [];
-    if (taskRes.ok) state.tasks = taskRes.data;
-    if (!state.aiConfigLoaded) {
-      await loadAiConfig();
-    }
+    if (taskRes?.ok && taskRevision === _taskRevision) state.tasks = taskRes.data;
     renderRail();
     renderHudButton();
     renderNotifyButton();
@@ -1273,6 +1318,26 @@ async function refreshAll() {
     console.error("refreshAll failed", err);
   } finally {
     _refreshInFlight = false;
+  }
+}
+
+async function clearTaskProgress() {
+  if (_clearingTasks) return;
+  _clearingTasks = true;
+  _taskRevision++;
+  const previous = state.tasks;
+  state.tasks = null;
+  renderTaskProgress();
+  try {
+    const res = await dispatch("tasks.clear", { completedOnly: false });
+    if (!res.ok) throw new Error(res.error?.message);
+    toast(t("overview.taskCleared"));
+  } catch (error) {
+    state.tasks = previous;
+    if (state.view === "overview") renderTaskProgress();
+    toast(error?.message || t("overview.taskClearFailed"), true);
+  } finally {
+    _clearingTasks = false;
   }
 }
 
@@ -1312,18 +1377,9 @@ function openAiConfigCard() {
 function syncAiModelToHub(cfg) {
   if (!cfg || typeof cfg !== "object") return;
   state.aiConfig = cfg;
-  if (state.hub) {
-    state.hub = {
-      ...state.hub,
-      ai_model_verified: Boolean(cfg.verified),
-      ai_model_name: cfg.model || "",
-      ai_model_reason: cfg.verifiedReason || "",
-      ai_model_verified_at: cfg.verifiedAt || "",
-    };
-  }
   document.getElementById("btn-ai-clear-key")?.classList.toggle("hidden", !cfg.hasApiKey);
   renderAiConfigStatus();
-  renderBuiltinPlugins();
+  if (state.view === "plugins") renderBuiltinPlugins();
 }
 
 async function loadAiConfig() {
@@ -1484,6 +1540,19 @@ function renderOverview() {
       .join("");
   }
 
+  renderTaskProgress();
+
+  const projects = (dash.projects || []).length;
+  const conns = (dash.connections || []).length;
+  const plugins = (dash.plugins || []).length;
+  document.getElementById("ov-stats").innerHTML = `
+    <div class="stat-box"><div class="stat-val">${projects}</div><div class="stat-lbl">${esc(t("overview.statProjects"))}</div></div>
+    <div class="stat-box"><div class="stat-val">${conns}</div><div class="stat-lbl">${esc(t("overview.statConns"))}</div></div>
+    <div class="stat-box"><div class="stat-val">${plugins}</div><div class="stat-lbl">${esc(t("overview.statPlugins"))}</div></div>
+  `;
+}
+
+function renderTaskProgress() {
   const progBox = document.getElementById("ov-task-progress");
   const tk = state.tasks;
   if (progBox) {
@@ -1498,9 +1567,12 @@ function renderOverview() {
     } else {
       progBox.classList.remove("hidden");
       progBox.innerHTML = `
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-          <span class="small" style="font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(title)}">${esc(title)}</span>
-          ${total ? `<span class="pill ok" style="flex-shrink:0;">${completed}/${total} · ${pct}%</span>` : ""}
+        <div class="ov-progress-head">
+          <span class="small ov-progress-title" title="${esc(title)}">${esc(title)}</span>
+          <div class="ov-progress-actions">
+            ${total ? `<span class="pill ok">${completed}/${total} · ${pct}%</span>` : ""}
+            <button type="button" class="btn btn-secondary btn-xs" data-task-progress-clear>${esc(t("overview.taskClear"))}</button>
+          </div>
         </div>
         ${total ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : ""}
         ${latest ? `<div class="small muted">${latest.phase ? `<strong>[${esc(latest.phase)}]</strong> ` : ""}${esc(latest.message || "")}</div>` : ""}
@@ -1508,14 +1580,6 @@ function renderOverview() {
     }
   }
 
-  const projects = (dash.projects || []).length;
-  const conns = (dash.connections || []).length;
-  const plugins = (dash.plugins || []).length;
-  document.getElementById("ov-stats").innerHTML = `
-    <div class="stat-box"><div class="stat-val">${projects}</div><div class="stat-lbl">${esc(t("overview.statProjects"))}</div></div>
-    <div class="stat-box"><div class="stat-val">${conns}</div><div class="stat-lbl">${esc(t("overview.statConns"))}</div></div>
-    <div class="stat-box"><div class="stat-val">${plugins}</div><div class="stat-lbl">${esc(t("overview.statPlugins"))}</div></div>
-  `;
 }
 
 function renderApprovals() {
@@ -1627,6 +1691,9 @@ function readServiceForm() {
 }
 
 function bindEvents() {
+  document.getElementById("ov-task-progress").addEventListener("click", (event) => {
+    if (event.target.closest("[data-task-progress-clear]")) clearTaskProgress();
+  });
   document.getElementById("main-nav").addEventListener("click", (e) => {
     const btn = e.target.closest(".nav-item");
     if (btn && btn.dataset.view) switchView(btn.dataset.view);
@@ -2151,12 +2218,7 @@ function boot() {
   bindEvents();
   const startPolling = () => {
     refreshAll();
-    if (state.view === "plugins") {
-      ensureEnginesLoaded();
-      if (!state.hub) refreshHub();
-    } else {
-      setTimeout(ensureEnginesLoaded, 600);
-    }
+    if (state.view === "plugins") loadPluginView();
     loadConsoleSettings({ applySavedTheme: true });
     if (!state.polling) {
       state.polling = setInterval(() => {

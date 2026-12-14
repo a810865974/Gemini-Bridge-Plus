@@ -1301,7 +1301,7 @@
     }, 180);
   };
 
-  async function boot() {
+  function boot() {
     applyThemeFromStorage();
     syncSavedTheme();
     bindEvents();
@@ -1311,17 +1311,25 @@
       if (e.key === "gb_plus_lang") applyHudLanguage(e.newValue || "zh-CN");
       if (e.key === "gb_plus_theme") applyThemeFromStorage();
     });
-    await loadProjects();
-    await pollLoop();
-    loadDualQuota({ force: true }).catch(() => {});
+    let initialQuota = true;
+    const refreshVisible = () => {
+      if (document.hidden) return;
+      pollLoop().then(() => {
+        if (initialQuota && !document.hidden) {
+          initialQuota = false;
+          return loadDualQuota({ force: false });
+        }
+      }).catch(() => {});
+    };
+    requestAnimationFrame(() => setTimeout(refreshVisible, 750));
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
-        pollLoop();
+        refreshVisible();
         flushPendingQuotaRefresh();
       }
     });
     setInterval(() => {
-      if (!document.hidden) pollLoop();
+      refreshVisible();
     }, 10000);
   }
 

@@ -814,6 +814,8 @@ class DesktopBridgeApi:
         self._hub_status_pending = False
         self._hub_status_snapshot: dict | None = None
         self._hub_status_error: dict | None = None
+        self._hub_status_at = 0.0
+        self._hub_status_version = 0
         self._bg_ops_lock = threading.Lock()
         self._bg_ops: dict[str, dict] = {}
 
@@ -883,6 +885,7 @@ class DesktopBridgeApi:
         "multi_engine.models.list",
         "env.cli_check",
     })
+    _HUB_STATUS_TTL = 5.0
 
     def dispatch(self, request: dict) -> dict:
         """Forward native operations and support non-blocking background probes for the desktop panel."""
@@ -894,21 +897,34 @@ class DesktopBridgeApi:
         ):
             op = request.get("op")
             if op == "hub.status":
-                return self._hub_status(request["background"] == "refresh")
+                return self._hub_status(request["background"] == "refresh", force=request.get("force") is True)
             if op in self._BACKGROUND_OPS:
                 return self._background_op(op, request)
-        return native_host.dispatch(request, directory=self._directory)
+        reply = native_host.dispatch(request, directory=self._directory)
+        if isinstance(request, dict) and reply.get("ok"):
+            op = request.get("op")
+            if op == "tasks.clear":
+                notify = self._hud_hooks.get("notify_state_change")
+                if callable(notify):
+                    notify({"reason": "state"})
+            if op in ("hub.import", "hub.upsert", "hub.toggle", "hub.remove", "hub.probe"):
+                with self._hub_status_lock:
+                    self._hub_status_version += 1
+                    status = reply["data"].get("status") if request.get("summaryOnly") is True else None
+                    self._hub_status_snapshot = status
+                    self._hub_status_error = None
+                    self._hub_status_at = time.monotonic() if status is not None else 0.0
+        return reply
 
     def _background_op(self, op: str, request: dict) -> dict:
         refresh = request.get("background") == "refresh"
-        force = bool(request.get("force", False))
         inner = {k: v for k, v in request.items() if k != "background"}
         with self._bg_ops_lock:
             slot = self._bg_ops.setdefault(
                 op,
                 {"pending": False, "snapshot": None, "error": None, "seq": 0},
             )
-            should_start = refresh and (not slot["pending"] or force)
+            should_start = refresh and not slot["pending"]
             if should_start:
                 slot["pending"] = True
                 slot["error"] = None
@@ -948,12 +964,17 @@ class DesktopBridgeApi:
             slot["error"] = None if reply.get("ok") else reply
             slot["pending"] = False
 
-    def _hub_status(self, refresh: bool) -> dict:
+    def _hub_status(self, refresh: bool, *, force: bool = False) -> dict:
         with self._hub_status_lock:
-            if refresh and not self._hub_status_pending:
+            fresh = self._hub_status_snapshot is not None and time.monotonic() - self._hub_status_at < self._HUB_STATUS_TTL
+            if refresh and not self._hub_status_pending and (force or not fresh):
                 self._hub_status_pending = True
+                self._hub_status_error = None
                 try:
-                    threading.Thread(target=self._collect_hub_status, name="desktop-hub-status", daemon=True).start()
+                    threading.Thread(
+                        target=self._collect_hub_status, args=(self._hub_status_version,),
+                        name="desktop-hub-status", daemon=True,
+                    ).start()
                 except RuntimeError:
                     self._hub_status_pending = False
                     raise
@@ -963,20 +984,24 @@ class DesktopBridgeApi:
             return {
                 "v": 1,
                 "ok": True,
-                "data": {"pending": self._hub_status_pending, "snapshot": snapshot},
+                "data": {"pending": self._hub_status_pending, "snapshot": snapshot, "version": self._hub_status_version},
             }
 
-    def _collect_hub_status(self) -> None:
+    def _collect_hub_status(self, version: int) -> None:
         try:
-            reply = native_host.dispatch({"v": 1, "op": "hub.status"}, directory=self._directory)
+            reply = native_host.dispatch({"v": 1, "op": "hub.status", "summaryOnly": True}, directory=self._directory)
         except Exception:
             logger.exception("Failed to collect desktop Hub status")
             reply = native_host.error("unavailable", "MCP Hub status unavailable")
         with self._hub_status_lock:
+            self._hub_status_pending = False
+            if version != self._hub_status_version:
+                return
             if reply["ok"]:
                 self._hub_status_snapshot = reply["data"]
+                self._hub_status_at = time.monotonic()
+                self._hub_status_version += 1
             self._hub_status_error = None if reply["ok"] else reply
-            self._hub_status_pending = False
 
     def get_desktop_info(self) -> dict:
         directory = self.directory

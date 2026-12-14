@@ -111,12 +111,32 @@ def dispatch(request, directory=None):
             "prefs.setLanguage": {"lang"},
         }
         op = request.get("op")
-        from .gembridge_ext.hub_bridge import NATIVE_OPS as _EXT_OPS, handle_native_op as _handle_ext_op
+        if op == "plugins.toggles.get":
+            from .gembridge_ext.builtin_plugins import get_builtin_plugin_settings
 
-        if isinstance(op, str) and op in _EXT_OPS:
-            data = _handle_ext_op(op, request, directory)
+            data = get_builtin_plugin_settings(directory, include_catalog=request.get("includeCatalog") is True)
+            return {"v": 1, "ok": True, "data": data}
+        if op == "review.config.get":
+            from .gembridge_ext.ai_reviewer import get_public_review_config
+
+            return {"v": 1, "ok": True, "data": get_public_review_config(directory)}
+        if op in ("tasks.get", "tasks.clear"):
+            from .gembridge_ext.task_progress import TaskProgressStore
+
+            tasks = TaskProgressStore(directory)
+            if op == "tasks.clear":
+                data = tasks.clear(completed_only=bool(request.get("completedOnly", True)))
+            elif request.get("summaryOnly") is True:
+                data = tasks.get_progress()
+            else:
+                data = tasks.get_state()
             return {"v": 1, "ok": True, "data": data}
         if not isinstance(op, str) or op not in fields:
+            if isinstance(op, str) and "." in op:
+                from .gembridge_ext.hub_bridge import NATIVE_OPS, handle_native_op
+
+                if op in NATIVE_OPS:
+                    return {"v": 1, "ok": True, "data": handle_native_op(op, request, directory)}
             return error("unsupported", t("native.unsupported", directory=directory))
         if op == "dashboard.get" and "chatPath" in request:
             fields[op].add("chatPath")

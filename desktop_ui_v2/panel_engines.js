@@ -2,7 +2,7 @@ const { APP_NAME, APP_SHORT_NAME, ENGINE_META, COLLAB_ROUND_OPTIONS, DEFAULT_COL
 const { codex, agy } = ENGINE_META;
 const engineNames = [codex.shortName, agy.shortName].join(" / ");
 
-export function createEnginesPanel({ state, dispatch, dispatchBackground, t, toast, esc, chevronSvg }) {
+export function createEnginesPanel({ state, dispatch, dispatchBackground, getViewSignal = () => undefined, t, toast, esc, chevronSvg }) {
   const bgDispatch = dispatchBackground || dispatch;
   let _meEnv = null;
   let _meFlashTimer = null;
@@ -211,15 +211,17 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, t, toa
     if (envEl && force) envEl.textContent = t("eng.fetching");
     _meModelsRequest = (async () => {
       try {
-        const res = await bgDispatch("multi_engine.models.list", { force });
+        const res = await bgDispatch("multi_engine.models.list", { force }, { signal: getViewSignal() });
         if (!res.ok || !res.data) {
-          if (force) toast(res.error?.message || t("eng.fetchFailed"), true);
+          if (force && !res.cancelled) toast(res.error?.message || t("eng.fetchFailed"), true);
           return;
         }
         state.meModels = res.data;
         if (state.view === "plugins") populateMultiEngineModelSelects();
         if (state.meExpanded && state.view === "plugins") markNewModelsSeen();
-        if (force) {
+        if (force && res.data.stale) {
+          toast(res.data.codexError || res.data.agyError || t("eng.fetchFailed"), true);
+        } else if (force) {
           const cCnt = (res.data.codexModels || []).length;
           const aCnt = (res.data.agyModels || []).length;
           _meFlashStatus(t("eng.synced", { codex: codex.shortName, agy: agy.shortName, cCnt, aCnt }));
@@ -238,7 +240,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, t, toa
   }
 
   async function loadMultiEngineConfig() {
-    const res = await bgDispatch("multi_engine.config.get");
+    const res = await bgDispatch("multi_engine.config.get", {}, { signal: getViewSignal() });
     if (!res.ok || !res.data) return;
     const d = res.data;
     state.meConfig = d;
@@ -534,7 +536,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, t, toa
       if (expanded) {
         // Give the disclosure a frame before asking the desktop bridge for models.
         requestAnimationFrame(() => requestAnimationFrame(() => {
-          if (!state.meExpanded) return;
+          if (state.view !== "plugins" || !state.meExpanded) return;
           if (state.meModels) markNewModelsSeen();
           else loadMultiEngineModels();
         }));

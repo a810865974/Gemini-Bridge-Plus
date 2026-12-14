@@ -1,9 +1,14 @@
-export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, renderMultiEngineCard, populateMultiEngineModelSelects, openAiConfig }) {
+export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, esc, chevronSvg, renderMultiEngineCard, populateMultiEngineModelSelects, openAiConfig }) {
   let _lastBuiltinSig = "";
   let _lastPresetsSig = "";
   let _lastServersSig = "";
   let _armTimer = null;
-  let _hubRefreshSeq = 0;
+  let _hubRefresh;
+  let _hubVersion;
+  let _builtinRequest;
+  let _builtin = {};
+  let _presets;
+  const _toolPages = new Map();
   let _hubLoadMessage = "plugins.hubLoading";
   let _openingGeminiWeb = false;
 
@@ -19,16 +24,13 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   };
 
   function getTokenPolicy() {
-    const raw = (state.hub && state.hub.token_policy) || {};
+    const raw = _builtin.token_policy || state.hub?.token_policy || {};
     return { ...DEFAULT_TOKEN_POLICY, ...raw };
   }
 
   function isAiModelReady() {
     if (state.aiConfigDirty) return false;
-    if (state.hub && typeof state.hub.ai_model_verified === "boolean") {
-      return state.hub.ai_model_verified;
-    }
-    return Boolean(state.aiConfig && state.aiConfig.verified);
+    return Boolean(state.aiConfig?.verified ?? state.hub?.ai_model_verified);
   }
 
   function tokenPolicyKeyLabel(key) {
@@ -194,7 +196,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     nextSlot.className = "collapse-slot";
     nextSlot.setAttribute("data-collapse-body", "");
     if (exp) {
-      const allPlugins = (state.dashboard && state.dashboard.plugins) || [];
+      const allPlugins = getBuiltinPlugins();
       const disabledSet = getDisabledBuiltinSet();
       const pipelinePlugin = allPlugins.find((pl) => pl.id === "builtin_project_pipeline") || null;
       const isPipelineOn = pipelinePlugin ? !disabledSet.has("builtin_project_pipeline") : false;
@@ -205,40 +207,112 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   }
 
   function cancelHubRefresh() {
-    _hubRefreshSeq++;
-  }
-
-  async function refreshHub() {
-    const seq = ++_hubRefreshSeq;
-    try {
-      // Give the view a paint before starting bridge work and before applying the result.
-      await afterViewPaint();
-      if (seq !== _hubRefreshSeq || state.view !== "plugins") return;
-      _hubLoadMessage = "plugins.hubLoading";
-      if (!state.hub) renderHub();
-      let res = await dispatch("hub.status", { background: "refresh" });
-      while (seq === _hubRefreshSeq && state.view === "plugins" && res.ok && res.data.pending) {
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        if (seq !== _hubRefreshSeq || state.view !== "plugins") return;
-        res = await dispatch("hub.status", { background: "poll" });
-      }
-      if (seq !== _hubRefreshSeq || state.view !== "plugins") return;
-      if (!res.ok) throw new Error(res.error?.message);
-      await afterViewPaint();
-      if (seq !== _hubRefreshSeq || state.view !== "plugins") return;
-      state.hub = res.data.snapshot;
-      renderHub();
-    } catch (err) {
-      if (seq !== _hubRefreshSeq || state.view !== "plugins") return;
-      console.error("Hub status refresh failed", err);
-      _hubLoadMessage = "plugins.hubLoadFailed";
-      if (state.hub) toast(t(_hubLoadMessage), true);
-      else renderHub();
+    _hubRefresh?.abort();
+    for (const id of ["hub-presets-modal", "hub-discover-modal"]) {
+      const modal = document.getElementById(id);
+      modal?.classList.remove("is-open");
+      modal?.setAttribute("aria-hidden", "true");
     }
   }
 
-  function afterViewPaint() {
-    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  async function refreshHub({ force = false } = {}) {
+    _hubRefresh?.abort();
+    const controller = new AbortController();
+    _hubRefresh = controller;
+    try {
+      if (state.view !== "plugins") return;
+      _hubLoadMessage = "plugins.hubLoading";
+      if (!state.hub) renderHub();
+      const res = await dispatchBackground("hub.status", { force }, {
+        signal: controller.signal,
+        timeoutMs: 12000,
+        onSnapshot(snapshot, version) {
+          if (state.view !== "plugins" || (state.hub && version != null && version === _hubVersion)) return;
+          _hubVersion = version;
+          applyHubStatus(snapshot);
+        },
+      });
+      if (controller.signal.aborted || (res.ok && !res.timedOut)) return;
+      _hubLoadMessage = "plugins.hubLoadFailed";
+      if (state.hub) toast(t(_hubLoadMessage), true);
+      else renderHub();
+    } finally {
+      if (_hubRefresh === controller) _hubRefresh = null;
+    }
+  }
+
+  function loadBuiltinPlugins() {
+    if (_builtinRequest) return _builtinRequest;
+    const previous = _builtin;
+    _builtinRequest = dispatch("plugins.toggles.get", { includeCatalog: true }).then((res) => {
+      if (!res.ok) return;
+      _builtin = {
+        ...res.data,
+        disabled_builtin_plugins: previous.disabled_builtin_plugins === _builtin.disabled_builtin_plugins
+          ? res.data.disabled_builtin_plugins : _builtin.disabled_builtin_plugins,
+        token_policy: previous.token_policy === _builtin.token_policy ? res.data.token_policy : _builtin.token_policy,
+      };
+      if (state.view === "plugins") renderBuiltinPlugins();
+    }).catch((error) => console.error("Plugin directory unavailable", error)).finally(() => {
+      _builtinRequest = null;
+    });
+    return _builtinRequest;
+  }
+
+  function getBuiltinPlugins() {
+    const plugins = new Map((_builtin.plugins || []).map((plugin) => [plugin.id, plugin]));
+    for (const plugin of state.dashboard?.plugins || []) plugins.set(plugin.id, plugin);
+    return [...plugins.values()];
+  }
+
+  function applyHubStatus(snapshot, changedName) {
+    const serverByName = new Map((snapshot.servers || []).map((server) => [server.name, server]));
+    for (const [name, page] of _toolPages) {
+      const server = serverByName.get(name);
+      if (!server || name === changedName || toolRevision(server) !== page.revision) _toolPages.delete(name);
+    }
+    state.hub = snapshot;
+    if (state.view !== "plugins") return;
+    renderHub();
+    for (const name of state.expandedHubServers) {
+      if (serverByName.has(name) && !_toolPages.has(name)) loadServerTools(name);
+    }
+  }
+
+  function toolRevision(server) {
+    return JSON.stringify([server.cached_tools_updated_at, server.tool_count, server.mode, server.read_only]);
+  }
+
+  async function loadServerTools(name) {
+    const server = state.hub?.servers?.find((item) => item.name === name);
+    if (!server || !server.tool_count || state.view !== "plugins") return;
+    const page = _toolPages.get(name) || { tools: [], nextOffset: 0, revision: toolRevision(server) };
+    if (page.pending || page.nextOffset == null) return;
+    page.pending = true;
+    page.failed = false;
+    _toolPages.set(name, page);
+    renderHub();
+    try {
+      const res = await dispatch("hub.server_tools", { name, offset: page.nextOffset });
+      if (!res.ok) throw new Error(res.error?.message);
+      page.tools.push(...res.data.tools);
+      page.nextOffset = res.data.nextOffset;
+    } catch (_error) {
+      page.failed = true;
+    } finally {
+      page.pending = false;
+      if (state.view === "plugins" && _toolPages.get(name) === page) renderHub();
+    }
+  }
+
+  async function mutateHub(op, extra) {
+    const res = await dispatch(op, { ...extra, summaryOnly: true });
+    if (res.ok) {
+      _hubRefresh?.abort();
+      _hubVersion = undefined;
+      applyHubStatus(res.data.status, extra.name);
+    }
+    return res;
   }
 
   const PRESET_ZH_I18N = {
@@ -317,13 +391,12 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   }
 
   function getDisabledBuiltinSet() {
-    const arr = (state.hub && state.hub.disabled_builtin_plugins) || [];
+    const arr = _builtin.disabled_builtin_plugins || state.hub?.disabled_builtin_plugins || [];
     return new Set(arr);
   }
 
   function computeBuiltinSig() {
-    const dash = state.dashboard || {};
-    const allPlugins = dash.plugins || [];
+    const allPlugins = getBuiltinPlugins();
     const disabledSet = getDisabledBuiltinSet();
     const pipelinePlugin = allPlugins.find((pl) => pl.id === "builtin_project_pipeline") || null;
     const isPipelineOn = pipelinePlugin ? !disabledSet.has("builtin_project_pipeline") : false;
@@ -346,8 +419,8 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   }
 
   function renderBuiltinPlugins() {
-    if (!state.dashboard || !state.hub) return;
-    const allPlugins = state.dashboard.plugins || [];
+    const allPlugins = getBuiltinPlugins();
+    if (!_builtin.plugins && !allPlugins.length) return;
     const disabledSet = getDisabledBuiltinSet();
 
     // Block 1 lists all built-in plugins EXCEPT mcp_hub (Block 2) and builtin_project_pipeline (inside Token Policy drawer)
@@ -404,10 +477,9 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   }
 
   function renderHubPresets() {
-    const hub = state.hub;
-    if (!hub) return;
-    const presets = hub.presets || [];
-    const servers = hub.servers || [];
+    const presets = _presets || state.hub?.presets;
+    if (!presets) return;
+    const servers = state.hub?.servers || [];
     const serverByName = new Map(servers.map((s) => [s.name, s]));
     const presetsEl = document.getElementById("hub-presets-list");
     if (!presetsEl) return;
@@ -426,7 +498,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           ? (p.description || (zh && zh.desc) || "")
           : (p.description_zh || (zh && zh.desc) || p.description || "");
         const matched = serverByName.get(p.id) || serverByName.get(p.id.replace(/-/g, "_"));
-        const isAdded = Boolean(p.already_configured || matched);
+          const isAdded = Boolean(matched || (!state.hub && (p.already_added || p.already_configured)));
         const isEnabled = matched ? Boolean(matched.enabled) : false;
         const srvName = matched ? matched.name : p.id;
         const pillText = isAdded ? (isEnabled ? t("plugins.enabled") : t("plugins.disabled")) : t("plugins.quickAdd");
@@ -451,6 +523,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   }
 
   function renderHub() {
+    renderBuiltinPlugins();
     const hub = state.hub;
     if (!hub) {
       document.getElementById("hub-servers-list").innerHTML =
@@ -458,7 +531,6 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       return;
     }
     const servers = hub.servers || [];
-    renderBuiltinPlugins();
 
     document.getElementById("hub-summary-pill").textContent = t("plugins.hubSummary", {
       enabled: hub.enabled_servers || 0,
@@ -476,7 +548,11 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       openingGeminiWeb: _openingGeminiWeb,
       expanded: Array.from(state.expandedHubServers).sort(),
       details: Array.from(state.expandedToolDetails).sort(),
-      servers: servers.map((s) => [s.name, Boolean(s.enabled), s.tool_count, (s.tools || []).length, s.last_error || "", s.command || "", s.args || []]),
+      servers: servers.map((s) => {
+        const page = _toolPages.get(s.name);
+        return [s.name, Boolean(s.enabled), s.mode, s.tool_count, s.cached_tools_updated_at,
+          page?.tools.length, page?.pending, page?.failed, page?.nextOffset, s.last_error, s.command, s.args_preview ?? s.args];
+      }),
     });
     if (serversSig === _lastServersSig) {
       return;
@@ -490,7 +566,8 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           const zh = PRESET_ZH_I18N[s.name] || PRESET_ZH_I18N[String(s.name || "").replace(/_/g, "-")];
           const title = state.lang === "en" ? s.name : (zh ? zh.title : s.name);
           const desc = state.lang === "en" ? "" : (zh ? zh.desc : "");
-          const tools = Array.isArray(s.tools) ? s.tools : [];
+          const page = _toolPages.get(s.name);
+          const tools = page?.tools || s.tools || [];
           const toolCount = Number.isFinite(s.tool_count) ? s.tool_count : tools.length;
           const isExpanded = state.expandedHubServers.has(s.name);
           const toolsHtml = isExpanded
@@ -524,12 +601,14 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
                   </div>`;
                         })
                         .join("")
-                    : `<div class="small muted">${esc(t("plugins.noTools"))}</div>`
+                    : !toolCount ? `<div class="small muted">${esc(t("plugins.noTools"))}</div>` : ""
                 }
+                ${page?.pending ? `<div class="small muted" role="status">${esc(t("plugins.toolsLoading"))}</div>` : ""}
+                ${page && !page.pending && page.nextOffset != null ? `<button type="button" class="btn btn-secondary btn-xs" data-hub-tools-more="${esc(s.name)}">${esc(t(page.failed ? "plugins.toolsRetry" : "plugins.toolsMore"))}</button>` : ""}
             </div>`
             : "";
           const isArmed = state.armedHubRemove === s.name;
-          const cmdLine = [s.command, ...(s.args || [])].filter(Boolean).join(" ").trim();
+          const cmdLine = [s.command, s.args_preview ?? (s.args || []).join(" ")].filter(Boolean).join(" ").trim();
           const rowTip = [desc, cmdLine ? t("plugins.launchCommand", { command: cmdLine }) : ""]
             .filter(Boolean)
             .join("\n");
@@ -565,13 +644,20 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
   }
 
   function bindEvents() {
-    document.getElementById("btn-hub-refresh").addEventListener("click", refreshHub);
+    document.getElementById("btn-hub-refresh").addEventListener("click", () => refreshHub({ force: true }));
     const presetsModal = document.getElementById("hub-presets-modal");
-    const openPresetsModal = () => {
+    const openPresetsModal = async () => {
       if (!presetsModal) return;
       renderHubPresets();
       presetsModal.classList.add("is-open");
       presetsModal.setAttribute("aria-hidden", "false");
+      const list = document.getElementById("hub-presets-list");
+      if (!_presets) list.innerHTML = `<div class="empty-state" role="status">${esc(t("plugins.hubLoading"))}</div>`;
+      const res = await dispatch("hub.presets").catch(() => ({ ok: false }));
+      if (res.ok) _presets = res.data.presets;
+      if (!presetsModal.classList.contains("is-open")) return;
+      if (res.ok) renderHubPresets();
+      else if (!_presets) list.textContent = t("plugins.hubLoadFailed");
     };
     const closePresetsModal = () => {
       if (!presetsModal) return;
@@ -647,12 +733,10 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       const command = document.getElementById("hub-add-cmd").value.trim();
       const argsRaw = document.getElementById("hub-add-args").value.trim();
       if (!name || !command) return toast(t("plugins.missingConfig"), true);
-      const res = await dispatch("hub.upsert", {
+      const res = await mutateHub("hub.upsert", {
         server: { name, command, args: argsRaw ? argsRaw.split(/\s+/) : [], mode: "catalog", enabled: true },
       });
       if (!res.ok) return toast(res.error?.message || t("plugins.addFailed"), true);
-      state.hub = res.data.status;
-      renderHub();
       document.getElementById("hub-add-name").value = "";
       document.getElementById("hub-add-cmd").value = "";
       document.getElementById("hub-add-args").value = "";
@@ -672,7 +756,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           builtinToggle.checked = !enabled;
           return toast(res.error?.message || t("plugins.toggleFailed"), true);
         }
-        state.hub = { ...state.hub, disabled_builtin_plugins: res.data.disabled_builtin_plugins || [] };
+        _builtin = { ..._builtin, disabled_builtin_plugins: res.data.disabled_builtin_plugins || [] };
         renderBuiltinPlugins();
         toast(enabled ? t("plugins.builtinEnabled", { name: pluginId }) : t("plugins.builtinDisabled", { name: pluginId }));
       } finally {
@@ -691,11 +775,11 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           tpMaster.checked = !enabled;
           return toast(res.error?.message || t("plugins.tokenSaveFailed"), true);
         }
-        state.hub = { ...state.hub, token_policy: res.data };
+        _builtin = { ..._builtin, token_policy: res.data };
         if (!enabled && !getDisabledBuiltinSet().has("builtin_project_pipeline")) {
           const pRes = await dispatch("plugins.toggle", { pluginId: "builtin_project_pipeline", enabled: false });
           if (pRes.ok) {
-            state.hub = { ...state.hub, disabled_builtin_plugins: pRes.data.disabled_builtin_plugins || [] };
+            _builtin = { ..._builtin, disabled_builtin_plugins: pRes.data.disabled_builtin_plugins || [] };
           }
         }
         renderBuiltinPlugins();
@@ -719,7 +803,7 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
           tpItem.checked = !checked;
           return toast(res.error?.message || t("plugins.tokenOptionsFailed"), true);
         }
-        state.hub = { ...state.hub, token_policy: res.data };
+        _builtin = { ..._builtin, token_policy: res.data };
         renderBuiltinPlugins();
         notifyBlockedByModelGate(res.data);
       } finally {
@@ -735,13 +819,11 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       const enabled = Boolean(hubSrvSwitch.checked);
       hubSrvSwitch.disabled = true;
       try {
-        const res = await dispatch("hub.toggle", { name: srvName, enabled });
+        const res = await mutateHub("hub.toggle", { name: srvName, enabled });
         if (!res.ok) {
           hubSrvSwitch.checked = !enabled;
           return toast(res.error?.message || t("common.toggleFailed"), true);
         }
-        state.hub = res.data.status;
-        renderHub();
       } finally {
         hubSrvSwitch.disabled = false;
       }
@@ -758,16 +840,14 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
       try {
         let res;
         if (!isAdded && enabled) {
-          res = await dispatch("hub.upsert", { server: { preset: pid, enabled: true, mode: "catalog" } });
+          res = await mutateHub("hub.upsert", { server: { preset: pid, enabled: true, mode: "catalog" } });
         } else {
-          res = await dispatch("hub.toggle", { name: srvName, enabled });
+          res = await mutateHub("hub.toggle", { name: srvName, enabled });
         }
         if (!res.ok) {
           presetToggle.checked = !enabled;
           return toast(res.error?.message || t("common.operationFailed"), true);
         }
-        state.hub = res.data.status;
-        renderHub();
         if (!isAdded && enabled) {
           toast(t("plugins.presetAddedEnabled", { name: srvName }));
         } else {
@@ -786,39 +866,31 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     const presetBtn = e.target.closest("[data-hub-add-preset]");
     if (presetBtn) {
       const pid = presetBtn.dataset.hubAddPreset;
-      const res = await dispatch("hub.upsert", { server: { preset: pid, enabled: true, mode: "catalog" } });
+      const res = await mutateHub("hub.upsert", { server: { preset: pid, enabled: true, mode: "catalog" } });
       if (!res.ok) return toast(res.error?.message || t("plugins.presetAddFailed"), true);
-      state.hub = res.data.status;
-      renderHub();
       toast(t("plugins.presetAdded", { name: pid }));
       return;
     }
 
     const impBtn = e.target.closest("[data-hub-import]");
     if (impBtn) {
-      const res = await dispatch("hub.import", { sourcePath: impBtn.dataset.hubImport, mode: "catalog" });
+      const res = await mutateHub("hub.import", { sourcePath: impBtn.dataset.hubImport, mode: "catalog" });
       if (!res.ok) return toast(res.error?.message || t("plugins.importFailed"), true);
-      state.hub = res.data.status;
-      renderHub();
       toast(t("plugins.imported"));
       return;
     }
 
     const togBtn = e.target.closest("[data-hub-toggle]");
     if (togBtn) {
-      const res = await dispatch("hub.toggle", { name: togBtn.dataset.hubToggle, enabled: togBtn.dataset.nextEnabled === "1" });
+      const res = await mutateHub("hub.toggle", { name: togBtn.dataset.hubToggle, enabled: togBtn.dataset.nextEnabled === "1" });
       if (!res.ok) return toast(res.error?.message || t("common.toggleFailed"), true);
-      state.hub = res.data.status;
-      renderHub();
       return;
     }
 
     const modeBtn = e.target.closest("[data-hub-mode]");
     if (modeBtn) {
-      const res = await dispatch("hub.toggle", { name: modeBtn.dataset.hubMode, mode: modeBtn.dataset.nextMode });
+      const res = await mutateHub("hub.toggle", { name: modeBtn.dataset.hubMode, mode: modeBtn.dataset.nextMode });
       if (!res.ok) return toast(res.error?.message || t("plugins.modeFailed"), true);
-      state.hub = res.data.status;
-      renderHub();
       return;
     }
 
@@ -843,6 +915,13 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         state.expandedHubServers.add(targetName);
       }
       window.collapseAnim.redraw(() => document.querySelector(`[data-hub-tools-toggle="${CSS.escape(targetName)}"]`)?.closest(".hub-server-card"), renderHub, state.expandedHubServers.has(targetName));
+      if (state.expandedHubServers.has(targetName) && !_toolPages.has(targetName)) loadServerTools(targetName);
+      return;
+    }
+
+    const nextTools = e.target.closest("[data-hub-tools-more]");
+    if (nextTools) {
+      loadServerTools(nextTools.dataset.hubToolsMore);
       return;
     }
 
@@ -878,20 +957,18 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     if (probeBtn) {
       const targetName = probeBtn.dataset.hubProbe;
       toast(t("plugins.probing", { name: targetName }));
-      const res = await dispatch("hub.probe", { name: targetName });
+      const res = await mutateHub("hub.probe", { name: targetName });
       if (!res.ok) return toast(res.error?.message || t("plugins.probeFailed"), true);
-      state.hub = res.data.status;
       const probe = res.data.probe || {};
       const cnt = probe.tool_count ?? (probe.tools || []).length ?? 0;
-      if (probe.ok !== false && cnt > 0 && !state.expandedHubServers.has(targetName)) {
+      if (state.view === "plugins" && probe.ok !== false && cnt > 0 && !state.expandedHubServers.has(targetName)) {
         state.expandedHubServers.add(targetName);
         window.collapseAnim.redraw(
           () => document.querySelector(`[data-hub-tools-toggle="${CSS.escape(targetName)}"]`)?.closest(".hub-server-card"),
           renderHub,
           true,
         );
-      } else {
-        renderHub();
+        loadServerTools(targetName);
       }
       if (probe.ok === false) {
         toast(t("plugins.probeError", { name: targetName, error: probe.error || t("plugins.probeHint") }), true);
@@ -938,10 +1015,8 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
         _armTimer = null;
       }
       state.armedHubRemove = null;
-      const res = await dispatch("hub.remove", { name: targetName });
+      const res = await mutateHub("hub.remove", { name: targetName });
       if (!res.ok) return toast(res.error?.message || t("common.deleteFailed"), true);
-      state.hub = res.data.status;
-      renderHub();
       toast(t("plugins.serverRemoved", { name: targetName }));
       return;
     }
@@ -949,5 +1024,5 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     return next(e);
   }
 
-  return { bindEvents, cancelHubRefresh, handleChange, handleClick, refreshHub, renderBuiltinPlugins, renderHub };
+  return { bindEvents, cancelHubRefresh, handleChange, handleClick, loadBuiltinPlugins, refreshHub, renderBuiltinPlugins, renderHub };
 }

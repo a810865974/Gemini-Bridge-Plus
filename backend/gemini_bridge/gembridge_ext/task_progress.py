@@ -153,6 +153,10 @@ class TaskProgressStore:
         with _LOCK:
             return self._build_state(self._load())
 
+    def get_progress(self) -> dict[str, Any]:
+        state = self.get_state()
+        return {key: state[key] for key in ("title", "stats", "latestReport")}
+
     def update_todos(
         self,
         todos: list[dict[str, Any]],

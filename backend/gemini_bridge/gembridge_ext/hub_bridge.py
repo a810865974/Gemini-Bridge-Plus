@@ -17,6 +17,10 @@ from ..permission_scope import Scope
 from ..settings import read_json, state_dir
 from . import ai_reviewer, hub_diagnostics, hub_hud_ops
 from .ai_reviewer import get_public_review_config, save_review_config, test_review_connection
+from .builtin_plugins import (
+    BUILTIN_PLUGIN_META, BUILTIN_PLUGIN_TOOL_MAP, HUB_ACTIONS, HUB_PLUGIN_ID, HUB_PLUGIN_KEY, MULTI_ENGINE_ACTIONS,
+    get_builtin_plugin_settings, get_disabled_builtin_plugins, list_builtin_plugins, set_builtin_plugin_enabled,
+)
 from .checkpoints import CheckpointStore
 from .config import get_token_policy, redact_secrets, save_token_policy
 from .hud_org import apply_hud_org, load_hud_org, mark_hud_deleted, rename_hud_item, set_hud_archived
@@ -70,111 +74,10 @@ def _project_inspect_summary(arguments: dict[str, Any]) -> str:
     return "；".join(filter(None, parts)) or "复合项目探针"
 
 
-HUB_PLUGIN_ID = "mcp_hub"
-HUB_PLUGIN_KEY = "mcp_hub"
-HUB_ACTIONS = {"mcp_hub_search", "mcp_hub_call"}
 CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
 MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
 POWER_PACK_ACTIONS = {"project_inspect", "project_pipeline", "parse_doc", "web_audit"}
-MULTI_ENGINE_ACTIONS = {"agent_consult", "agent_delegate", "agent_job_status", "agent_job_cancel"}
-
-BUILTIN_PLUGIN_META: dict[str, dict[str, Any]] = {
-    HUB_PLUGIN_ID: {
-        "actions": HUB_ACTIONS,
-        "name": "本地 MCP 聚合",
-        "description": "扫描并聚合本机 stdio MCP 服务（Playwright、Chrome DevTools、Context7 等）到当前连接",
-        "permissionKey": HUB_PLUGIN_KEY,
-        "risk": "normal",
-    },
-    "builtin_project_inspect": {
-        "actions": {"project_inspect"},
-        "name": "复合项目探针 (project_inspect)",
-        "description": "1 步同时完成目录列举、文件名搜索、正文检索（最多 6 条，优先 ripgrep）与批量按行号读代码，大幅减少多轮对话步数。",
-        "permissionKey": "read",
-        "permissionLabel": "复用基础「读取」权限",
-        "builtinCore": True,
-        "risk": "normal",
-    },
-    "builtin_project_pipeline": {
-        "actions": {"project_pipeline"},
-        "name": "原子编辑流水线 (project_pipeline)",
-        "description": "1 步完成多文件内存预检原子编辑与有界命令验证（单条 ≤25s 防 60s 断连）；落盘前自动写入时光机 Checkpoint 快照并上报任务时间线。",
-        "permissionKey": "write / command",
-        "permissionLabel": "复用基础「写入 / 命令」权限",
-        "builtinCore": True,
-        "risk": "high",
-    },
-    "builtin_parse_doc": {
-        "actions": {"parse_doc"},
-        "name": "本地办公文档直读 (parse_doc)",
-        "description": "直接抽取本地 .docx / .xlsx / .pptx / .pdf 中的文字与 Markdown 表格（免手动上传，自动屏蔽 Bridge 凭据目录；少量含图表或扫描件 PDF 建议直接拖入对话窗口）。",
-        "permissionKey": "read",
-        "permissionLabel": "复用基础「读取」权限",
-        "builtinCore": True,
-        "risk": "normal",
-    },
-    "builtin_web_audit": {
-        "actions": {"web_audit"},
-        "name": "本地前端自检 (web_audit)",
-        "description": "零 Playwright 依赖，复用本机 Chrome / Edge 无头 CDP 检测 localhost / 127.0.0.1 页面的白屏、Console 报错、失败网络请求、裂图与横向溢出元素。",
-        "permissionKey": "read",
-        "permissionLabel": "复用基础「读取」权限",
-        "builtinCore": True,
-        "risk": "normal",
-    },
-    "builtin_multi_engine": {
-        "actions": MULTI_ENGINE_ACTIONS,
-        "name": "多模型协作 (Codex / AGY)",
-        "description": "通过本机官方 Codex / AGY CLI 实现只读协同、代码委派、写盘互斥、改前快照联动与摘要回传（自动 / 关闭两档）。",
-        "permissionKey": "write / command",
-        "permissionLabel": "复用基础「读取 / 写入 / 命令」权限",
-        "builtinCore": True,
-        "risk": "high",
-    },
-}
-
-BUILTIN_PLUGIN_TOOL_MAP: dict[str, tuple[str, set[str]]] = {
-    plugin_id: (meta["name"], set(meta["actions"]))
-    for plugin_id, meta in BUILTIN_PLUGIN_META.items()
-}
-
-
-def list_builtin_plugins() -> list[dict[str, Any]]:
-    return [
-        {"id": plugin_id, **{key: value for key, value in meta.items() if key != "actions"}}
-        for plugin_id, meta in BUILTIN_PLUGIN_META.items()
-    ]
-
-
-def _builtin_toggles_path(directory: Path | None) -> Path:
-    base = (directory if directory is not None else state_dir()).resolve()
-    return base / "builtin_plugins.json"
-
-
-def get_disabled_builtin_plugins(directory: Path | None = None) -> set[str]:
-    data = read_json(_builtin_toggles_path(directory), {})
-    raw = data.get("disabled") if isinstance(data, dict) else []
-    if not isinstance(raw, list):
-        return set()
-    return {str(x) for x in raw if str(x) in BUILTIN_PLUGIN_TOOL_MAP}
-
-
-def set_builtin_plugin_enabled(directory: Path | None, plugin_id: str, enabled: bool) -> list[str]:
-    pid = str(plugin_id or "").strip()
-    if pid not in BUILTIN_PLUGIN_TOOL_MAP:
-        raise ValueError(f"Unknown built-in plugin: {pid!r}")
-    disabled = get_disabled_builtin_plugins(directory)
-    if enabled:
-        disabled.discard(pid)
-    else:
-        disabled.add(pid)
-    ordered = sorted(disabled)
-    p = _builtin_toggles_path(directory)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"disabled": ordered}, ensure_ascii=False, indent=2), encoding="utf-8")
-    return ordered
-
 
 def get_disabled_tool_map(directory: Path | None = None) -> dict[str, str]:
     """Return {tool_name: plugin_display_name} for all currently disabled built-in plugins."""
@@ -973,6 +876,8 @@ def register_extensions(ctx, state: Path) -> None:
 
 NATIVE_OPS = {
     "hub.status",
+    "hub.server_tools",
+    "hub.presets",
     "hub.discover",
     "hub.import",
     "hub.upsert",
@@ -1043,17 +948,27 @@ def run_doctor(
     )
 
 
-def _status_with_presets(hub: McpHub, directory: Path | None = None, *, probe_cdp: bool = False) -> dict[str, Any]:
-    snap = hub.get_ui_summary()
-    snap["presets"] = hub.list_presets(probe_cdp=probe_cdp)
+def _ui_status(hub: McpHub, directory: Path, *, summary_only: bool) -> dict[str, Any]:
+    snap = hub.get_ui_summary(include_tools=not summary_only)
+    if summary_only:
+        return snap
+    snap["presets"] = hub.list_presets(probe_cdp=False)
     snap["disabled_builtin_plugins"] = sorted(get_disabled_builtin_plugins(directory))
     snap["token_policy"] = get_token_policy(directory)
-    review = get_public_review_config(directory if directory is not None else state_dir())
+    review = get_public_review_config(directory)
     snap["ai_model_verified"] = review["verified"]
     snap["ai_model_name"] = review["model"]
     snap["ai_model_reason"] = review["verifiedReason"]
     snap["ai_model_verified_at"] = review["verifiedAt"]
     return snap
+
+
+def _ui_mutation(result: dict, hub: McpHub, directory: Path, *, summary_only: bool, key: str = "result") -> dict:
+    status = _ui_status(hub, directory, summary_only=summary_only)
+    if summary_only and isinstance(result.get("server"), dict):
+        name = result["server"].get("name")
+        result = {**result, "server": next((server for server in status["servers"] if server["name"] == name), None)}
+    return {key: result, "status": status}
 
 
 # Resolve HUD dependencies here so callers can replace the existing bridge bindings.
@@ -1469,8 +1384,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
     if op == "hud.ai_summary.append_memory":
         return _append_hud_ai_summary(directory, request)
     if op == "plugins.toggles.get":
-        disabled = sorted(get_disabled_builtin_plugins(directory))
-        return {"disabled": disabled, "disabled_builtin_plugins": disabled}
+        return get_builtin_plugin_settings(directory, include_catalog=request.get("includeCatalog") is True)
     if op == "plugins.toggle":
         pid = str(request.get("pluginId") or "").strip()
         enabled = bool(request.get("enabled", True))
@@ -1508,20 +1422,8 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         mgr = get_multi_engine_manager(directory)
         snap = _run_coro_sync(mgr.get_dual_quota(force=force, engine=engine))
         nm_status = mgr.get_new_models_status()
-        if nm_status.get("stale") and not getattr(mgr, "_models_bg_refreshing", False):
-            mgr._models_bg_refreshing = True
-
-            def _bg_refresh_models(m=mgr) -> None:
-                try:
-                    _run_coro_sync(m.list_available_models(force=False))
-                except Exception:
-                    pass
-                finally:
-                    m._models_bg_refreshing = False
-
-            import threading as _threading
-
-            _threading.Thread(target=_bg_refresh_models, daemon=True, name="gb-models-refresh").start()
+        if nm_status.get("stale"):
+            mgr.start_models_refresh()
         snap["pluginEnabled"] = True
         snap["newModels"] = nm_status.get("newModels") or []
         snap["newModelsSeenAt"] = nm_status.get("newModelsSeenAt")
@@ -1848,9 +1750,18 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
 
     hub = get_hub(directory)
     hub._load_config()
+    summary_only = request.get("summaryOnly") is True
 
     if op == "hub.status":
-        return _status_with_presets(hub, directory)
+        return _ui_status(hub, directory, summary_only=summary_only)
+
+    if op == "hub.server_tools":
+        return hub.get_server_tools(
+            str(request.get("name") or ""), offset=int(request.get("offset", 0)), limit=int(request.get("limit", 25)),
+        )
+
+    if op == "hub.presets":
+        return {"presets": hub.list_presets(probe_cdp=False)}
 
     if op == "hub.discover":
         found = hub.discover_local_configs()
@@ -1863,7 +1774,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
         if not source_path:
             raise ValueError("sourcePath is required.")
         res = hub.import_from_source(source_path, names=server_names, default_mode=mode)
-        return {"result": res, "status": _status_with_presets(hub, directory)}
+        return _ui_mutation(res, hub, directory, summary_only=summary_only)
 
     if op == "hub.upsert":
         payload = request.get("server") or {}
@@ -1898,7 +1809,7 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
                 mode=str(payload.get("mode") or "catalog"),
                 read_only=bool(payload.get("read_only", False)),
             )
-        return {"result": res, "status": _status_with_presets(hub, directory)}
+        return _ui_mutation(res, hub, directory, summary_only=summary_only)
 
     if op == "hub.toggle":
         name = str(request.get("name") or "").strip()
@@ -1910,21 +1821,21 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
             mode=request.get("mode"),
             read_only=request.get("read_only"),
         )
-        return {"result": res, "status": _status_with_presets(hub, directory)}
+        return _ui_mutation(res, hub, directory, summary_only=summary_only)
 
     if op == "hub.remove":
         name = str(request.get("name") or "").strip()
         if not name:
             raise ValueError("Server name is required.")
         res = _run_coro_sync(hub.delete_server(name))
-        return {"result": res, "status": _status_with_presets(hub, directory)}
+        return _ui_mutation(res, hub, directory, summary_only=summary_only)
 
     if op == "hub.probe":
         name = str(request.get("name") or "").strip()
         if not name:
             raise ValueError("Server name is required.")
         res = _run_coro_sync(hub.probe_server(name))
-        return {"probe": res, "status": _status_with_presets(hub, directory)}
+        return _ui_mutation(res, hub, directory, summary_only=summary_only, key="probe")
 
     if op == "hub.gemini_web.open":
         with hub._config_lock:

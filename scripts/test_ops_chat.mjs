@@ -8,6 +8,97 @@ const source = readFileSync(new URL("../desktop_ui_v2/ops_chat.js", import.meta.
 const labelsSource = readFileSync(new URL("../desktop_ui_v2/shared_labels.js", import.meta.url), "utf8");
 const modelSource = readFileSync(new URL("../desktop_ui_v2/model_label.js", import.meta.url), "utf8");
 const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", import.meta.url), "utf8");
+const panelSource = readFileSync(new URL("../desktop_ui_v2/panel.js", import.meta.url), "utf8");
+const hubPanelSource = readFileSync(new URL("../desktop_ui_v2/panel_hub.js", import.meta.url), "utf8");
+
+function makeBackgroundDispatch(dispatch) {
+  const body = panelSource.slice(panelSource.indexOf("async function dispatchBackground("), panelSource.indexOf("function toast("));
+  return runInNewContext(body + "\ndispatchBackground", { dispatch, setTimeout, clearTimeout });
+}
+
+test("plugin view paints the warm snapshot while the refresh is pending and stops polling on exit", async () => {
+  const snapshot = { servers: [], enabled_servers: 0 };
+  const phases = [];
+  let painted;
+  const paint = new Promise((resolve) => { painted = resolve; });
+  const dispatchBackground = makeBackgroundDispatch(async (_op, { background }) => {
+    phases.push(background);
+    return { ok: true, data: { snapshot, pending: true, version: 1 } };
+  });
+  const state = { view: "plugins", hub: null, expandedHubServers: new Set(), expandedToolDetails: new Set() };
+  const servers = { set innerHTML(value) { if (value.includes("plugins.serversEmpty")) painted(); } };
+  const createHubPanel = runInNewContext(hubPanelSource.replace("export function", "function") + "\ncreateHubPanel", {
+    AbortController,
+    document: { getElementById: (id) => id === "hub-servers-list" ? servers : id === "hub-summary-pill" ? {} : null },
+  });
+  const panel = createHubPanel({ state, dispatchBackground, t: (key) => key, esc: (text) => text });
+  const refresh = panel.refreshHub();
+  await Promise.race([paint, refresh]);
+  assert.equal(state.hub, snapshot);
+  state.view = "overview";
+  panel.cancelHubRefresh();
+  await refresh;
+  await new Promise((resolve) => setTimeout(resolve, 275));
+  assert.deepEqual(phases, ["refresh"]);
+});
+
+test("built-in plugin directory renders without dashboard or Hub status", async () => {
+  const state = { view: "plugins", dashboard: null, hub: null };
+  const elements = { "builtin-plugins-list": {}, "builtin-plugin-count": {} };
+  const createHubPanel = runInNewContext(hubPanelSource.replace("export function", "function") + "\ncreateHubPanel", {
+    document: { getElementById: (id) => elements[id] },
+  });
+  const panel = createHubPanel({
+    state, t: (key) => key, esc: (value) => value, populateMultiEngineModelSelects() {},
+    dispatch(op, extra) {
+      assert.equal(op, "plugins.toggles.get");
+      assert.equal(extra.includeCatalog, true);
+      return Promise.resolve({ ok: true, data: { plugins: [{ id: "example", name: "Example plugin", permissionKey: "read" }] } });
+    },
+  });
+  await panel.loadBuiltinPlugins();
+  assert.match(elements["builtin-plugins-list"].innerHTML, /Example plugin/);
+});
+
+test("desktop polling times out even if a bridge call never settles", async () => {
+  const dispatchBackground = makeBackgroundDispatch(() => new Promise(() => {}));
+  const result = await dispatchBackground("multi_engine.models.list", {}, { timeoutMs: 5 });
+  assert.equal(result.ok, false);
+  assert.equal(result.timedOut, true);
+});
+
+test("clear task progress hides it immediately and prevents applying an older read", async () => {
+  const start = panelSource.indexOf("let _refreshInFlight");
+  const end = panelSource.indexOf("function renderHudButton()", start);
+  const state = { view: "overview", tasks: { title: "Old task" } };
+  const renders = [];
+  const toasts = [];
+  let reply;
+  let oldRead;
+  const { clearTaskProgress, refreshAll } = runInNewContext(panelSource.slice(start, end)
+    + "\n({ clearTaskProgress, refreshAll })", {
+    state, renderTaskProgress: () => renders.push(state.tasks), t: (key) => key,
+    api: () => ({ get_desktop_info: () => ({}) }),
+    renderRail() {}, renderHudButton() {}, renderNotifyButton() {}, renderOverview() {},
+    toast: (message) => toasts.push(message),
+    dispatch(op, extra) {
+      if (op === "tasks.get") return new Promise((resolve) => { oldRead = resolve; });
+      if (op !== "tasks.clear") return { ok: false };
+      assert.equal(op, "tasks.clear");
+      assert.equal(extra.completedOnly, false);
+      return new Promise((resolve) => { reply = resolve; });
+    },
+  });
+  const refresh = refreshAll();
+  const pending = clearTaskProgress();
+  assert.deepEqual(renders, [null]);
+  reply({ ok: true });
+  await pending;
+  oldRead({ ok: true, data: { title: "Old task" } });
+  await refresh;
+  assert.equal(state.tasks, null);
+  assert.deepEqual(toasts, ["overview.taskCleared"]);
+});
 
 test("missing explicit timeline ID cannot select another checkpoint", async () => {
   const detail = readFileSync(new URL("../desktop_ui_v2/task_detail.js", import.meta.url), "utf8");

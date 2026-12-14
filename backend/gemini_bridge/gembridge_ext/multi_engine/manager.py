@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections import OrderedDict
+from concurrent.futures import Future
 import hashlib
 from .. import ai_reviewer
 from .. import config as token_config
@@ -24,6 +25,7 @@ from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
 # Unified Multi-Engine Orchestrator & Job Manager
 # ---------------------------------------------------------------------------
 
+_MODEL_PROBE_TIMEOUT = 25.0
 _HUD_TEXT_CACHE_SIZE = 32
 _GEMINI_TAKE_BLOCK = re.compile(r"\[\[GEMINI_TAKE\]\].*?\[\[/GEMINI_TAKE\]\]", re.DOTALL)
 _HUD_TITLE_QUOTES = str.maketrans("", "", "\"'‘’“”「」『』《》〈〉\x60")
@@ -196,7 +198,8 @@ class MultiEngineManager:
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._quota_file_lock = threading.Lock()
         self._models_cache: tuple[float, dict[str, Any]] | None = None
-        self._models_lock = asyncio.Lock()
+        self._models_guard = threading.Lock()
+        self._models_inflight: Future | None = None
         self._sessions_lock = threading.Lock()
         self._sessions_index: dict[str, dict[str, Any]] = self._load_sessions_index()
         self._cooldowns: dict[str, dict[str, Any]] = self._load_cooldowns()
@@ -550,7 +553,8 @@ class MultiEngineManager:
         return raw
 
     def get_new_models_status(self) -> dict[str, Any]:
-        cached = self._load_models_disk_cache() or {}
+        with self._models_guard:
+            cached = self._load_models_disk_cache() or {}
         new_models = cached.get("newModels") if isinstance(cached.get("newModels"), list) else []
         seen_at = cached.get("newModelsSeenAt")
         fetched_ts = cached.get("fetchedTs")
@@ -562,100 +566,150 @@ class MultiEngineManager:
         }
 
     def mark_new_models_seen(self) -> dict[str, Any]:
-        cached = self._load_models_disk_cache()
-        if not isinstance(cached, dict):
-            return {"ok": True, "newModels": [], "newModelsSeenAt": None}
-        new_models = cached.get("newModels") if isinstance(cached.get("newModels"), list) else []
-        if new_models and not cached.get("newModelsSeenAt"):
-            cached["newModelsSeenAt"] = time.time()
-            try:
-                self._models_cache_path().parent.mkdir(parents=True, exist_ok=True)
-                write_json(self._models_cache_path(), cached)
-            except Exception:
-                pass
-            if self._models_cache is not None:
-                self._models_cache = (self._models_cache[0], dict(cached))
+        with self._models_guard:
+            cached = self._load_models_disk_cache() or {}
+            new_models = cached.get("newModels") if isinstance(cached.get("newModels"), list) else []
+            if new_models and not cached.get("newModelsSeenAt"):
+                cached["newModelsSeenAt"] = time.time()
+                try:
+                    write_json(self._models_cache_path(), cached)
+                except Exception:
+                    pass
+                if self._models_cache is not None:
+                    self._models_cache = (self._models_cache[0], dict(cached))
         return {
             "ok": True,
             "newModels": new_models,
             "newModelsSeenAt": cached.get("newModelsSeenAt"),
         }
 
+    @staticmethod
+    def _model_fallback(error: str, cached: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **cached,
+            "codexModels": cached.get("codexModels") or [],
+            "agyModels": cached.get("agyModels") or [],
+            "codexOk": False,
+            "agyOk": False,
+            "codexError": error,
+            "agyError": error,
+            "stale": True,
+        }
+
+    def start_models_refresh(self, *, force: bool = False) -> Future:
+        with self._models_guard:
+            if self._models_inflight is not None and not self._models_inflight.done():
+                return self._models_inflight
+            cached = self._load_models_disk_cache() or {}
+            fetched = cached.get("fetchedTs")
+            result = Future()
+            if cached:
+                self._models_cache = (time.monotonic(), dict(cached))
+            if not force and isinstance(fetched, (int, float)) and time.time() - fetched < MODELS_CACHE_TTL_SEC:
+                result.set_result(cached)
+                return result
+            worker = threading.Thread(
+                target=self._run_models_refresh, args=(result, cached),
+                name="gb-models-refresh", daemon=True,
+            )
+            self._models_inflight = result
+            try:
+                worker.start()
+            except RuntimeError:
+                self._models_inflight = None
+                raise
+            return result
+
+    def _run_models_refresh(self, result: Future, cached: dict[str, Any]) -> None:
+        async def run():
+            return await asyncio.wait_for(self._fetch_models(cached), timeout=_MODEL_PROBE_TIMEOUT)
+
+        try:
+            snapshot = asyncio.run(run())
+        except TimeoutError:
+            snapshot = self._model_fallback("Model discovery timed out", cached)
+        except Exception as exc:
+            snapshot = self._model_fallback(str(exc), cached)
+        result.set_result(snapshot)
+
     async def list_available_models(self, *, force: bool = False) -> dict[str, Any]:
-        now_wall = time.time()
-        if not force:
-            disk = self._load_models_disk_cache()
-            if disk and isinstance(disk.get("fetchedTs"), (int, float)):
-                if (now_wall - float(disk["fetchedTs"])) < MODELS_CACHE_TTL_SEC:
-                    self._models_cache = (time.monotonic(), dict(disk))
-                    return dict(disk)
+        future = self.start_models_refresh(force=force)
+        try:
+            snapshot = await asyncio.wait_for(
+                asyncio.shield(asyncio.wrap_future(future)), timeout=_MODEL_PROBE_TIMEOUT + 1.0,
+            )
+        except TimeoutError:
+            # A deadline must not wait on the worker's cache write or retry disk I/O.
+            cached = self._models_cache[1] if self._models_cache is not None else {}
+            return self._model_fallback("Model discovery timed out", cached)
+        return dict(snapshot)
 
-        async with self._models_lock:
-            now_wall2 = time.time()
-            prev_disk = self._load_models_disk_cache()
-            if not force and prev_disk and isinstance(prev_disk.get("fetchedTs"), (int, float)):
-                if (now_wall2 - float(prev_disk["fetchedTs"])) < MODELS_CACHE_TTL_SEC:
-                    self._models_cache = (time.monotonic(), dict(prev_disk))
-                    return dict(prev_disk)
+    async def _fetch_models(self, prev_disk: dict[str, Any]) -> dict[str, Any]:
+        async def _read_codex_models() -> dict[str, Any]:
+            try:
+                items = await self._run_codex_probe(lambda c: c.list_models())
+                return {"ok": True, "models": items, "error": ""}
+            except Exception as exc:
+                return {"ok": False, "models": [], "error": str(exc)}
 
-            async def _read_codex_models() -> dict[str, Any]:
-                try:
-                    items = await self._run_codex_probe(lambda c: c.list_models())
-                    return {"ok": True, "models": items, "error": ""}
-                except Exception as exc:
-                    return {"ok": False, "models": [], "error": str(exc)}
-
-            codex_res, agy_res = await asyncio.gather(_read_codex_models(), _fetch_agy_models_official())
-            codex_models = codex_res.get("models") or []
-            agy_models = agy_res.get("models") or []
-
-            # Diff against previous baseline to detect genuinely new models (skip on very first fetch)
-            new_models: list[dict[str, str]] = []
-            seen_at = prev_disk.get("newModelsSeenAt") if isinstance(prev_disk, dict) else None
-            if isinstance(prev_disk, dict):
-                prev_new = prev_disk.get("newModels") if isinstance(prev_disk.get("newModels"), list) else []
-                new_models = [x for x in prev_new if isinstance(x, dict)]
-                prev_c_ids = {str(m.get("id")) for m in (prev_disk.get("codexModels") or []) if isinstance(m, dict) and m.get("id")}
-                prev_a_ids = {str(m.get("id")) for m in (prev_disk.get("agyModels") or []) if isinstance(m, dict) and m.get("id")}
-                existing_new_keys = {(str(x.get("engine")), str(x.get("id"))) for x in new_models}
-                added_any = False
-                if prev_c_ids and codex_res.get("ok"):
-                    for m in codex_models:
-                        mid = str(m.get("id") or "")
-                        if mid and mid not in prev_c_ids and ("codex", mid) not in existing_new_keys:
-                            new_models.append({"engine": "Codex", "id": mid, "displayName": str(m.get("displayName") or mid)})
-                            existing_new_keys.add(("codex", mid))
-                            added_any = True
-                if prev_a_ids and agy_res.get("ok"):
-                    for m in agy_models:
-                        mid = str(m.get("id") or "")
-                        if mid and mid not in prev_a_ids and ("agy", mid) not in existing_new_keys:
-                            new_models.append({"engine": "AGY", "id": mid, "displayName": str(m.get("displayName") or mid)})
-                            existing_new_keys.add(("agy", mid))
-                            added_any = True
-                if added_any:
-                    seen_at = None
-
-            snap = {
-                "fetchedAt": _now_iso(),
-                "fetchedTs": time.time(),
-                "codexOk": bool(codex_res.get("ok")),
+        codex_res, agy_res = await asyncio.gather(_read_codex_models(), _fetch_agy_models_official())
+        if not (codex_res.get("ok") or agy_res.get("ok")):
+            return {
+                **self._model_fallback("Model discovery failed", prev_disk),
                 "codexError": str(codex_res.get("error") or ""),
-                "codexModels": codex_models,
-                "agyOk": bool(agy_res.get("ok")),
                 "agyError": str(agy_res.get("error") or ""),
-                "agyModels": agy_models,
-                "newModels": new_models,
-                "newModelsSeenAt": seen_at,
             }
-            if snap["codexOk"] or snap["agyOk"]:
-                try:
-                    self._models_cache_path().parent.mkdir(parents=True, exist_ok=True)
-                    write_json(self._models_cache_path(), snap)
-                except Exception:
-                    pass
+        codex_models = (codex_res.get("models") if codex_res.get("ok") else prev_disk.get("codexModels")) or []
+        agy_models = (agy_res.get("models") if agy_res.get("ok") else prev_disk.get("agyModels")) or []
+
+        # Diff against previous baseline to detect genuinely new models (skip on very first fetch)
+        new_models: list[dict[str, str]] = []
+        added_any = False
+        if isinstance(prev_disk, dict):
+            prev_new = prev_disk.get("newModels") if isinstance(prev_disk.get("newModels"), list) else []
+            new_models = [x for x in prev_new if isinstance(x, dict)]
+            prev_c_ids = {str(m.get("id")) for m in (prev_disk.get("codexModels") or []) if isinstance(m, dict) and m.get("id")}
+            prev_a_ids = {str(m.get("id")) for m in (prev_disk.get("agyModels") or []) if isinstance(m, dict) and m.get("id")}
+            existing_new_keys = {(str(x.get("engine")), str(x.get("id"))) for x in new_models}
+            if prev_c_ids and codex_res.get("ok"):
+                for m in codex_models:
+                    mid = str(m.get("id") or "")
+                    if mid and mid not in prev_c_ids and ("codex", mid) not in existing_new_keys:
+                        new_models.append({"engine": "Codex", "id": mid, "displayName": str(m.get("displayName") or mid)})
+                        existing_new_keys.add(("codex", mid))
+                        added_any = True
+            if prev_a_ids and agy_res.get("ok"):
+                for m in agy_models:
+                    mid = str(m.get("id") or "")
+                    if mid and mid not in prev_a_ids and ("agy", mid) not in existing_new_keys:
+                        new_models.append({"engine": "AGY", "id": mid, "displayName": str(m.get("displayName") or mid)})
+                        existing_new_keys.add(("agy", mid))
+                        added_any = True
+
+        snap = {
+            "fetchedAt": _now_iso(),
+            "fetchedTs": time.time(),
+            "codexOk": bool(codex_res.get("ok")),
+            "codexError": str(codex_res.get("error") or ""),
+            "codexModels": codex_models,
+            "agyOk": bool(agy_res.get("ok")),
+            "agyError": str(agy_res.get("error") or ""),
+            "agyModels": agy_models,
+            "newModels": new_models,
+            "newModelsSeenAt": None,
+        }
+        with self._models_guard:
+            try:
+                if not added_any:
+                    latest = self._load_models_disk_cache() or prev_disk
+                    snap["newModels"] = latest.get("newModels") or []
+                    snap["newModelsSeenAt"] = latest.get("newModelsSeenAt")
+                self._models_cache_path().parent.mkdir(parents=True, exist_ok=True)
+                write_json(self._models_cache_path(), snap)
+            except Exception:
+                pass
             self._models_cache = (time.monotonic(), dict(snap))
-            return dict(snap)
+        return dict(snap)
 
     async def test_engine(self, engine: str) -> dict[str, Any]:
         """Diagnostic connectivity test for Codex or AGY (works even when plugin is disabled)."""
@@ -1661,13 +1715,15 @@ class MultiEngineManager:
 
 
 _MANAGER_CACHE: dict[str, MultiEngineManager] = {}
+_MANAGER_CACHE_LOCK = threading.Lock()
 
 
 def get_multi_engine_manager(directory: Path | None = None) -> MultiEngineManager:
     base = (directory if directory is not None else state_dir()).resolve()
     key = str(base)
-    mgr = _MANAGER_CACHE.get(key)
-    if mgr is None:
-        mgr = MultiEngineManager(base)
-        _MANAGER_CACHE[key] = mgr
+    with _MANAGER_CACHE_LOCK:
+        mgr = _MANAGER_CACHE.get(key)
+        if mgr is None:
+            mgr = MultiEngineManager(base)
+            _MANAGER_CACHE[key] = mgr
     return mgr
