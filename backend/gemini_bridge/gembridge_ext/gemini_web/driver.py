@@ -67,7 +67,8 @@ const signIn = !box && (first('a[href*="accounts.google.com/ServiceLogin"], a[hr
 return {
     url: location.href,
     ready: document.readyState === 'complete' && !!box && location.hostname === 'gemini.google.com',
-    login: location.hostname === 'accounts.google.com' || !!signIn,
+    login: location.hostname === 'accounts.google.com',
+    sign_in_prompt: !!signIn,
     rate_limited: /rate_limited|too many requests|rate limit|HTTP\s*(403|429)|请求过于频繁|达到.*上限/i.test(alert),
     nonempty: !!(box?.value ?? box?.innerText ?? '').trim(),
     count: responses.length,
@@ -77,7 +78,7 @@ return {
 };
 """)
 _MODE = """
-const trigger = first('button.input-area-switch, button[data-test-id="model-switcher"], model-switcher button, button[aria-label*="model" i], button[aria-label*="模型"]');
+const trigger = first('button.input-area-switch, button[data-test-id="bard-mode-menu-button"], button[data-test-id="model-switcher"], model-switcher button, button[aria-label*="model" i], button[aria-label*="模型"], button[aria-label*="模式"]');
 const matches = e => e && pattern.test(e.innerText || e.getAttribute('aria-label') || '');
 """
 _LEVELS = {"low": r"\bFast\b|快速", "medium": r"\bThinking\b|思考", "high": r"\bPro\b|专业"}
@@ -156,8 +157,12 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
                     if "context" not in str(exc).lower() or _LIMIT.search(str(exc)):
                         raise
         if not attempt:
+            if state.get("sign_in_prompt"):
+                raise _LoginRequired("Gemini sign-in required")
             _check(await cdp.send("Page.reload", {"ignoreCache": False}))
             state = {}
+    if state.get("sign_in_prompt"):
+        raise _LoginRequired("Gemini sign-in required")
     raise TimeoutError("Gemini editor did not become ready")
 
 
@@ -173,13 +178,19 @@ async def _select_level(cdp, level, result):
             """))
             if change == "opened":
                 await asyncio.sleep(0.25)
-                await cdp.eval(_js(script + """
+                picked = await cdp.eval(_js(script + """
                     const item = [...document.querySelectorAll(
                         '[role=menuitem], [role=menuitemradio], [role=option], button[data-test-id*="mode-option"]'
                     )].find(e => visible(e) && matches(e));
-                    if (item) item.click();
-                    else if (trigger?.getAttribute('aria-expanded') === 'true') trigger.click();
+                    if (item) { item.click(); return true; }
+                    if (trigger?.getAttribute('aria-expanded') === 'true') trigger.click();
+                    return false;
                 """))
+                if not picked:
+                    for kind in ("keyDown", "keyUp"):
+                        await cdp.send("Input.dispatchKeyEvent", {
+                            "type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27,
+                        })
                 await asyncio.sleep(0.25)
             if await cdp.eval(_js(script + "return !!matches(trigger);")) is True:
                 result.thinking_level_applied = level
@@ -222,7 +233,7 @@ async def _submit(cdp, task_id, prompt, pool, result):
     await cdp.send("Input.insertText", {"text": prompt})
     for _ in range(40):
         point = await cdp.eval(_js("""
-            return point(first('button.send-button, button[data-test-id="send-button"], button[aria-label="Send message"], button[aria-label="发送消息"]'));
+            return point(first('button.send-button, button[data-test-id="send-button"], button[aria-label="Send message"], button[aria-label="Send"], button[aria-label="发送消息"], button[aria-label="发送"], button[aria-label="傳送"], button[aria-label="送信"]'));
         """))
         if point:
             pool.check_cooldown()

@@ -26,12 +26,20 @@ class RateLimitedError(RuntimeError):
         super().__init__(f"{reason} (cooldown {remaining_s:.1f}s)")
 
 
+def _default_profile_dir() -> Path:
+    override = os.getenv("GEMINI_PROFILE_DIR")
+    if override:
+        return Path(override)
+    legacy = Path.home() / ".local" / "share" / "gemini-web-bot" / "chrome-profile"
+    if legacy.is_dir():
+        return legacy
+    return Path.home() / ".gemini-web-profile"
+
+
 @dataclass
 class ChromePoolConfig:
     port: int = DEFAULT_CDP_PORT
-    profile_dir: Path = field(default_factory=lambda: Path(
-        os.getenv("GEMINI_PROFILE_DIR") or Path.home() / ".gemini-web-profile"
-    ))
+    profile_dir: Path = field(default_factory=_default_profile_dir)
     chrome_path: str | None = None
     max_tabs: int = 4
     min_send_interval_s: float = 4.0
