@@ -25,7 +25,7 @@ from .delegate_guard import (
     format_pilot_guard_watermark,
     resolve_effective_files,
 )
-from .delegate_review import review_delegate_request
+from .delegate_review import is_high_risk_task, review_delegate_request
 from .progress_watchdog import (
     ProgressLeaseWatchdog,
     TripDecision,
@@ -988,18 +988,30 @@ class MultiEngineManager:
                 anchors=anchors,
             )
 
+        low_quota = isinstance(quota_before_5h, (int, float)) and quota_before_5h < 15
+        reusing_session = bool(effective_conv_id)
+        file_facts_for_check = getattr(guard_decision, "file_facts", {
+            "effective_files": tracked_files, "anchor_count": len(anchors or []),
+        })
+        high_risk = is_high_risk_task(str(prompt or ""), file_facts_for_check)
         consult_needs_precheck = bool(
             readonly
             and guard_enabled
             and not explicit_override
-            and (eff == "high" or (isinstance(quota_before_5h, (int, float)) and quota_before_5h < 15))
+            and (eff == "high" or low_quota or reusing_session or (eff == "medium" and high_risk))
         )
         delegate_needs_precheck = bool(
             not readonly
             and guard_enabled
             and not explicit_override
             and guard_decision is not None
-            and not guard_decision.fast_path
+            and (
+                not guard_decision.fast_path
+                or eff == "high"
+                or low_quota
+                or reusing_session
+                or high_risk
+            )
         )
         if delegate_needs_precheck or consult_needs_precheck:
             try:
@@ -1010,11 +1022,9 @@ class MultiEngineManager:
                         review_delegate_request,
                         state_dir=self.state, engine=eng, prompt=str(prompt or ""),
                         effort=eff, effort_policy=effort_policy, explicit_override=explicit_override,
-                        file_facts=getattr(guard_decision, "file_facts", {
-                            "effective_files": tracked_files, "anchor_count": len(anchors or []),
-                        }),
+                        file_facts=file_facts_for_check,
                         session_facts=getattr(guard_decision, "session_facts", {
-                            "requested": bool(conversation_id), "reusing": bool(effective_conv_id),
+                            "requested": bool(conversation_id), "reusing": reusing_session,
                         }),
                         fast_path=bool(guard_decision.fast_path) if guard_decision is not None else False,
                         readonly=readonly, guard_enabled=guard_enabled,
@@ -1030,38 +1040,42 @@ class MultiEngineManager:
                 should_fresh = bool(review.get("shouldFreshSession"))
                 split_advice = str(review.get("splitAdvice") or "").strip()
                 suggestion = review["effortSuggestion"]
+                elapsed_ms = int(review.get("elapsedMs") or 0)
 
                 if review["decision"] == "block":
                     raise ValueError(f"[Delegate Precheck] {reason}")
 
-                # Pre-flight Soft-Block on clear routing/session conflicts (0 sub-model quota burned).
-                routing_conflict = (
-                    (rec_eng == "gemini_direct")
-                    or (
+                # Pre-flight Soft-Block ONLY on severe quota mismatch or session-reuse conflict
+                # (routine routing/write-review/split advice stays non-blocking warn).
+                severe_conflict = (
+                    (
                         rec_eng in ("agy", "codex")
                         and rec_eng != eng
-                        and isinstance(quota_before_5h, (int, float))
-                        and quota_before_5h < 15
+                        and low_quota
                     )
-                    or (should_fresh and bool(effective_conv_id))
+                    or (should_fresh and reusing_session)
                 )
-                if routing_conflict and not explicit_override:
-                    parts = [f"[Pre-flight Advisory] {reason or '检测到更优调度方案，已暂缓启动子模型（未消耗额度）。'}"]
+                if severe_conflict and not explicit_override:
+                    parts = [f"[Pre-flight Advisory | {elapsed_ms}ms] {reason or '检测到严重额度错配或旧会话串题，已暂缓启动子模型（未消耗额度）。'}"]
                     if rec_eng:
                         parts.append(f"建议引擎={rec_eng}")
                     if suggestion:
                         parts.append(f"建议档位={suggestion}")
-                    if should_fresh and effective_conv_id:
+                    if should_fresh and reusing_session:
                         parts.append("建议新开会话（勿复用旧 conversation_id）")
                     if split_advice:
-                        parts.append(f"拆批建议={split_advice}")
+                        parts.append(f"拆批/写审建议={split_advice}")
                     parts.append("如确需按原参数执行，请传 explicit_override=true 跳过复审。")
                     raise ValueError(" | ".join(parts))
 
                 if review["decision"] == "warn" and reason:
-                    prompt_notes.append(f"[Delegate Precheck] {reason}")
+                    prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] {reason}")
+                elif elapsed_ms:
+                    prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] 预审通过")
+                if rec_eng and rec_eng != eng:
+                    prompt_notes.append(f"[Delegate Precheck] 路由建议：推荐引擎={rec_eng}")
                 if split_advice:
-                    prompt_notes.append(f"[Delegate Precheck] 拆批建议：{split_advice}")
+                    prompt_notes.append(f"[Delegate Precheck] 拆批/写审建议：{split_advice}")
                 prompt_notes.extend(review["notes"])
                 if effort_policy == "auto" and not explicit_override and suggestion in ("low", "medium", "high"):
                     eff = (_resolve_supported_effort(suggestion, mdl, cached_codex_models)

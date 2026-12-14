@@ -246,7 +246,8 @@ def add_file_tools(
             )
         result["skillGuard"] = (
             "改源码必用 apply_patch/patch_project_files（禁 python - 覆写）；"
-            "小改/单文件脚本直做，长文并行用内置子智能体，看图用 AGY，重型多文件才用 Codex；"
+            "路由不唯文件数，按风险×特长×写审分离×额度：常规/脚本/机械批改直做，"
+            "核心/并发/安全优先自写+异构盲审（架构/看图 AGY，终端/安全 Codex）；"
             "派活给 anchors、不传 timeout_sec。"
         )
         try:

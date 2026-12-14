@@ -8,7 +8,10 @@ from unittest.mock import patch
 from gemini_bridge.command_runtime import _detect_source_overwrite_command
 from gemini_bridge.gembridge_ext import ai_reviewer
 from gemini_bridge.gembridge_ext.multi_engine import manager
-from gemini_bridge.gembridge_ext.multi_engine.delegate_review import review_delegate_request
+from gemini_bridge.gembridge_ext.multi_engine.delegate_review import (
+    is_high_risk_task,
+    review_delegate_request,
+)
 
 
 SKIPPED = {
@@ -20,6 +23,7 @@ SKIPPED = {
     "splitAdvice": "",
     "reason": "",
     "notes": [],
+    "elapsedMs": 0,
 }
 REPLY = {
     "checklist": {
@@ -136,6 +140,25 @@ class DelegateReviewTests(unittest.TestCase):
             )
             self.assertTrue(res_low_quota["used"])
             self.assertEqual(res_low_quota["recommendedEngine"], "agy")
+            self.assertIsInstance(res_low_quota["elapsedMs"], int)
+
+    def test_high_risk_triggers_on_fast_path_and_medium_readonly(self):
+        self.verify_model()
+        self.assertTrue(is_high_risk_task("fix concurrency lock in worker.py"))
+        self.assertFalse(is_high_risk_task("rename typo in README.md", {"effective_files": ["README.md"]}))
+        raw = json.dumps({**REPLY, "decision": "warn", "recommended_engine": "gemini_direct", "split_advice": "主控写+AGY盲审并发"})
+        with patch.object(ai_reviewer, "_call_llm", return_value=raw) as call:
+            res_fast = review_delegate_request(
+                **{**self.args, "fast_path": True, "prompt": "修复并发锁竞态问题", "quota_facts": {"codex5h": 90, "agy5h": 90}}
+            )
+            self.assertTrue(res_fast["used"])
+            self.assertEqual(res_fast["splitAdvice"], "主控写+AGY盲审并发")
+
+            res_ro_med = review_delegate_request(
+                **{**self.args, "readonly": True, "effort": "medium", "prompt": "audit auth token guard", "quota_facts": {"codex5h": 90, "agy5h": 90}}
+            )
+            self.assertTrue(res_ro_med["used"])
+            self.assertEqual(call.call_count, 2)
 
 
 class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
@@ -173,16 +196,17 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
             advisory_reply = json.dumps({
                 **REPLY,
                 "decision": "warn",
-                "recommended_engine": "gemini_direct",
-                "reason": "simple 3-line tweak better done directly",
+                "recommended_engine": "agy",
+                "reason": "codex5h low, switch to agy",
             })
             with (
                 patch.object(manager, "evaluate_delegate_guard", return_value=guard),
                 patch.object(manager, "_get_write_lock") as lock,
+                patch.object(mgr, "_get_latest_5h_quotas", return_value={"codex": 4, "agy": 98}),
                 patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test", "timeoutSeconds": 12}, "")),
                 patch.object(ai_reviewer, "_call_llm", return_value=advisory_reply),
             ):
-                with self.assertRaisesRegex(ValueError, r"^\[Pre-flight Advisory\].*gemini_direct"):
+                with self.assertRaisesRegex(ValueError, r"^\[Pre-flight Advisory \| \d+ms\].*建议引擎=agy"):
                     await mgr.start_job(
                         project_id="test", project_root=root, prompt="tweak main.py", readonly=False,
                         _resolved_params=("codex", "", "medium", {"syncGraceSec": 5}),
