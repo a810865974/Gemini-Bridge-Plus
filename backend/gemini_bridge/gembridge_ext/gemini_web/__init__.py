@@ -1,0 +1,48 @@
+"""Native Python asyncio Gemini Web CDP client & network tap (Route B)."""
+from .cdp_client import (
+    CDP_HOST,
+    DEFAULT_CDP_PORT,
+    CdpError,
+    CdpSession,
+    CdpSessionPool,
+    activate_tab,
+    cdp_base_url,
+    close_tab,
+    create_tab,
+    get_cdp_version,
+    is_gemini_page_url,
+    list_gemini_tabs,
+    list_targets,
+)
+from .net_tap import (
+    NET_TAP_VERSION,
+    begin_net_tap_turn,
+    build_net_tap_install_script,
+    clear_net_tap_turn,
+    install_net_tap,
+    is_net_tap_enabled,
+    read_net_tap_turn,
+)
+
+__all__ = [
+    "CDP_HOST",
+    "DEFAULT_CDP_PORT",
+    "CdpError",
+    "CdpSession",
+    "CdpSessionPool",
+    "NET_TAP_VERSION",
+    "activate_tab",
+    "begin_net_tap_turn",
+    "build_net_tap_install_script",
+    "cdp_base_url",
+    "clear_net_tap_turn",
+    "close_tab",
+    "create_tab",
+    "get_cdp_version",
+    "install_net_tap",
+    "is_gemini_page_url",
+    "is_net_tap_enabled",
+    "list_gemini_tabs",
+    "list_targets",
+    "read_net_tap_turn",
+]
