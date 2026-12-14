@@ -45,6 +45,13 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     if agy_effort_policy not in VALID_EFFORT_POLICIES:
         agy_effort_policy = "auto"
 
+    gemini_web_enabled = bool(_pick("geminiWebEnabled", DEFAULT_CONFIG["geminiWebEnabled"]))
+    gemini_web_effort_policy = str(
+        _pick("geminiWebEffortPolicy", DEFAULT_CONFIG["geminiWebEffortPolicy"]) or "auto"
+    ).strip().lower()
+    if gemini_web_effort_policy not in VALID_EFFORT_POLICIES:
+        gemini_web_effort_policy = "auto"
+
     def _clean_model(val: Any, fallback: str) -> str:
         s = str(val if val is not None else fallback).strip()
         return s[:120]
@@ -84,6 +91,8 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "agyEnabled": agy_enabled,
         "agyModel": _clean_model(_pick("agyModel", ""), ""),
         "agyEffortPolicy": agy_effort_policy,
+        "geminiWebEnabled": gemini_web_enabled,
+        "geminiWebEffortPolicy": gemini_web_effort_policy,
         "allowAgyInAuto": agy_enabled,
         "agyDailyModel": _clean_model(_pick("agyDailyModel", DEFAULT_CONFIG["agyDailyModel"]), DEFAULT_CONFIG["agyDailyModel"]),
         "agyOrchestratorModel": _clean_model(_pick("agyOrchestratorModel", DEFAULT_CONFIG["agyOrchestratorModel"]), DEFAULT_CONFIG["agyOrchestratorModel"]),

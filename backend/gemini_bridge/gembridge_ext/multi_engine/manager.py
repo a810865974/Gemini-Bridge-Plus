@@ -15,6 +15,11 @@ from .agy_runner import (
     run_agy_headless,
 )
 from .codex_rpc import CodexRpcClient
+from .gemini_web_runner import (
+    close_gemini_web_driver,
+    get_gemini_web_status,
+    run_gemini_web_consult,
+)
 from .runtime import _terminate_subprocess_tree
 from .usage import TurnUsage, _compute_codex_usage_delta
 from .config import get_multi_engine_config,save_multi_engine_config
@@ -537,7 +542,12 @@ class MultiEngineManager:
     async def get_dual_quota(self, *, force: bool = False, engine: str | None = None) -> dict[str, Any]:
         cfg = get_multi_engine_config(self.state)
         target_eng = str(engine or "").strip().lower()
-        if target_eng not in VALID_ENGINES:
+        if target_eng == "gemini_web":
+            disk = self._load_quota_disk_cache()
+            mem = dict(self._quota_cache[1]) if self._quota_cache is not None else None
+            snap = self._merge_quota_snapshot(disk or mem, cfg=cfg)
+            return dict(snap)
+        if target_eng not in ("codex", "agy"):
             target_eng = ""
 
         disk = self._load_quota_disk_cache()
@@ -836,6 +846,9 @@ class MultiEngineManager:
                 "message": f"AGY 已安装但连通测试失败：{res.get('error') or '请确认已在终端登录 agy 账号'}",
             }
 
+        if eng == "gemini_web":
+            return await get_gemini_web_status()
+
         return {"ok": False, "engine": eng, "binary": "", "message": f"未知引擎：{eng}"}
 
     def _resolve_params(
@@ -853,25 +866,33 @@ class MultiEngineManager:
 
         codex_on = bool(cfg.get("codexEnabled", True))
         agy_on = bool(cfg.get("agyEnabled", cfg.get("allowAgyInAuto", True)))
+        gemini_web_on = bool(cfg.get("geminiWebEnabled", True))
 
         eng = str(engine or "codex").strip().lower()
         if eng not in VALID_ENGINES:
             eng = "codex"
+        if eng == "gemini_web" and not readonly:
+            raise ValueError("gemini_web 引擎仅支持只读咨询/审查（agent_consult），不支持直接写盘（agent_delegate）。")
         if not explicit_override:
-            if not codex_on and not agy_on:
-                raise RuntimeError("Codex 与 AGY 开关均已关闭，请在控制台启用至少一个引擎，或在对话中显式点名调用。")
-            if eng == "agy" and not agy_on:
-                eng = "codex"
-            elif eng == "codex" and not codex_on:
-                eng = "agy"
+            if eng == "gemini_web":
+                if not gemini_web_on:
+                    raise RuntimeError("Gemini Web 引擎已关闭，请在控制台启用或在调用时标明 explicit_override=True。")
+            else:
+                if not codex_on and not agy_on:
+                    raise RuntimeError("Codex 与 AGY 开关均已关闭，请在控制台启用至少一个引擎，或在对话中显式点名调用。")
+                if eng == "agy" and not agy_on:
+                    eng = "codex"
+                elif eng == "codex" and not codex_on:
+                    eng = "agy"
 
         eff = str(effort or "").strip().lower()
-        policy = str(cfg.get(f"{eng}EffortPolicy") or "auto").strip().lower()
+        policy_key = "geminiWebEffortPolicy" if eng == "gemini_web" else f"{eng}EffortPolicy"
+        policy = str(cfg.get(policy_key) or "auto").strip().lower()
         if policy != "auto" and not explicit_override:
             eff = policy
         elif eff not in VALID_EFFORTS:
-            eff = "low" if eng == "codex" and readonly else "medium"
-        mdl = str(model or cfg.get(f"{eng}Model") or "").strip()
+            eff = "low" if (eng in ("codex", "gemini_web") and readonly) else "medium"
+        mdl = "" if eng == "gemini_web" else str(model or cfg.get(f"{eng}Model") or "").strip()
         if eng == "agy" and mdl and not _is_orchestrator_model(mdl) and not _AGY_EFFORT_SUFFIX_RE.search(mdl):
             if eff in AGY_EFFORT_ORDER:
                 mdl = f"{mdl}-{eff}"
@@ -880,6 +901,8 @@ class MultiEngineManager:
     def _format_badge(self, engine: str, model: str, effort: str) -> str:
         if engine == "codex":
             return f"Codex · {effort}"
+        if engine == "gemini_web":
+            return f"Gemini Web · {effort}"
         short_model = model or "AGY"
         for prefix in ("gemini-4-", "gemini-3.8-", "gemini-3."):
             if short_model.lower().startswith(prefix):
@@ -962,7 +985,9 @@ class MultiEngineManager:
         auto_outline_block = ""
         tracked_files: list[str] = []
         guard_enabled = bool(cfg.get("delegateGuardrails", True))
-        effort_policy = str(cfg.get(f"{eng}EffortPolicy") or "auto").strip().lower()
+        effort_policy = str(
+            cfg.get("geminiWebEffortPolicy" if eng == "gemini_web" else f"{eng}EffortPolicy") or "auto"
+        ).strip().lower()
         guard_decision = None
         if not readonly and guard_enabled:
             guard_decision = evaluate_delegate_guard(
@@ -996,6 +1021,7 @@ class MultiEngineManager:
         high_risk = is_high_risk_task(str(prompt or ""), file_facts_for_check)
         consult_needs_precheck = bool(
             readonly
+            and eng != "gemini_web"
             and guard_enabled
             and not explicit_override
             and (eff == "high" or low_quota or reusing_session or (eff == "medium" and high_risk))
@@ -1282,6 +1308,17 @@ class MultiEngineManager:
             )
             if eng == "codex":
                 return await self.codex.run_turn(thread_id=session_id, **options)
+            if eng == "gemini_web":
+                return await run_gemini_web_consult(
+                    prompt=request_prompt,
+                    effort=eff,
+                    conversation_id=session_id,
+                    timeout_sec=t_sec or 180,
+                    cancel_event=cancel_ev,
+                    on_progress=_on_progress,
+                    on_text=_on_text,
+                    on_event=_on_event,
+                )
             return await run_agy_headless(conversation_id=session_id, **options)
 
         def _persist_session_state(
@@ -1439,6 +1476,8 @@ class MultiEngineManager:
                 final_status = str(res.get("status") or "completed")
                 job["error"] = str(res.get("error") or "")
                 job["errorKind"] = res.get("errorKind") or ""
+                if isinstance(res.get("geminiWebMeta"), dict):
+                    job["geminiWebMeta"] = res["geminiWebMeta"]
                 if trip_decision is not None:
                     final_status = "interrupted"
                     job["errorKind"] = "watchdog_tripped"
@@ -2018,6 +2057,10 @@ class MultiEngineManager:
         if summaries:
             await asyncio.gather(*summaries, return_exceptions=True)
         await self.codex.close()
+        try:
+            await close_gemini_web_driver()
+        except Exception:
+            pass
 
 
 _MANAGER_CACHE: dict[str, MultiEngineManager] = {}
