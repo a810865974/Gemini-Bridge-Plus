@@ -365,7 +365,8 @@ def rule_review_action(
 
     # 3. Shell command analysis
     if action == "run_command":
-        if _CRITICAL_CMD_RE.search(cmd):
+        stdin_text = str((args or {}).get("stdin") or "")
+        if _CRITICAL_CMD_RE.search(cmd) or (stdin_text and _CRITICAL_CMD_RE.search(stdin_text)):
             return _pack(
                 "critical",
                 "检测到高破坏性或远程执行命令",
@@ -375,7 +376,7 @@ def rule_review_action(
             )
         low_cmd = cmd.lower()
         has_chain = bool(_SHELL_CHAIN_RE.search(cmd))
-        has_dynamic_or_script = bool(_DYNAMIC_OR_SCRIPT_CMD_RE.search(cmd))
+        has_dynamic_or_script = bool(_DYNAMIC_OR_SCRIPT_CMD_RE.search(cmd)) or bool(stdin_text)
         if (
             not has_chain
             and not has_dynamic_or_script

@@ -6921,6 +6921,87 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(matches[id(step)]["promptUiSummary"], "总结完成")
             self.assertEqual(matches[id(step)]["promptUiSummaryStatus"], "ready")
 
+    def test_run_command_stdin_utf8_and_ps_hints(self) -> None:
+        import asyncio
+        import sys
+        from gemini_bridge.command_runtime import CommandJobs, _maybe_append_ps_hint
+
+        async def _run() -> object:
+            jobs = CommandJobs()
+            script = (
+                "import sys\n"
+                "msg = \"It's $HOME & 中文测试\"\n"
+                "print(msg)\n"
+            )
+            py_cmd = f'& "{sys.executable}" -' if os.name == "nt" else f'"{sys.executable}" -'
+            return await jobs.run(py_cmd, Path(__file__).resolve().parent, "cid_stdin", "demo", 30, False, stdin=script)
+
+        res = asyncio.run(_run())
+        self.assertEqual(res.state, "succeeded")
+        self.assertEqual(res.exit_code, 0)
+        self.assertIn("It's $HOME & 中文测试", res.stdout_tail)
+
+        if os.name == "nt":
+            h_nest = _maybe_append_ps_hint("err", 1, command="powershell -NoProfile -Command 'echo hi'")
+            self.assertIn("without wrapping in powershell/pwsh/cmd /c", h_nest)
+            h_quote = _maybe_append_ps_hint("SyntaxError: Unexpected end of input", 1, command="node -e 'console.log('\\''hi'\\'')'")
+            self.assertIn("stdin", h_quote)
+
+    def test_windows_jobs_environment_path_and_project_venv(self) -> None:
+        if os.name != "nt":
+            return
+        from gemini_bridge import windows_jobs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            # Outer venv outside checkout must NOT be picked up
+            outer_venv = base / ".venv"
+            (outer_venv / "Scripts").mkdir(parents=True)
+            (outer_venv / "pyvenv.cfg").write_text("home = C:\\Python\n", encoding="utf-8")
+            (outer_venv / "Scripts" / "python.exe").write_bytes(b"")
+
+            checkout = base / "proj"
+            sub = checkout / "sub"
+            sub.mkdir(parents=True)
+            self.assertIsNone(windows_jobs._detect_project_venv(sub, checkout))
+
+            # Project-local .venv inside checkout IS picked up
+            proj_venv = checkout / ".venv"
+            (proj_venv / "Scripts").mkdir(parents=True)
+            (proj_venv / "pyvenv.cfg").write_text("home = C:\\Python\n", encoding="utf-8")
+            (proj_venv / "Scripts" / "python.exe").write_bytes(b"")
+            self.assertEqual(windows_jobs._detect_project_venv(sub, checkout), proj_venv)
+
+            env = windows_jobs.environment(cwd=sub, checkout=checkout)
+            self.assertEqual(env.get("VIRTUAL_ENV"), str(proj_venv))
+            self.assertTrue(env.get("PATH", "").startswith(str(proj_venv / "Scripts")))
+            self.assertEqual(env.get("PYTHONUTF8"), "1")
+
+    def test_ai_reviewer_run_command_with_stdin_risk(self) -> None:
+        from gemini_bridge.gembridge_ext.ai_reviewer import review_action
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            res_high = review_action(
+                state,
+                action="run_command",
+                project="demo",
+                targets=[],
+                impact="command",
+                args={"command": "python -", "stdin": "print('hello')"},
+            )
+            self.assertEqual(res_high["risk"], "high")
+
+            res_crit = review_action(
+                state,
+                action="run_command",
+                project="demo",
+                targets=[],
+                impact="command",
+                args={"command": "python -", "stdin": "import os; os.system('rm -rf /tmp/foo')"},
+            )
+            self.assertEqual(res_crit["risk"], "critical")
+
 
 if __name__ == "__main__":
     unittest.main()

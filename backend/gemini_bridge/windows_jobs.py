@@ -1,6 +1,7 @@
 """Contain a Windows command and all descendants in a kill-on-close job."""
 import base64
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -12,11 +13,47 @@ import win32event
 import win32job
 
 
-def environment():
+def _detect_project_venv(cwd=None, checkout=None):
+    """Find a validated .venv/venv between cwd and checkout without crossing project bounds."""
+    if not cwd or not checkout:
+        return None
+    try:
+        cur = Path(cwd).resolve()
+        root = Path(checkout).resolve()
+    except OSError:
+        return None
+    if cur != root and root not in cur.parents:
+        return None
+    while True:
+        for name in (".venv", "venv"):
+            cand = cur / name
+            if (cand / "pyvenv.cfg").is_file() and (cand / "Scripts" / "python.exe").is_file():
+                return cand
+        if cur == root or cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def environment(cwd=None, checkout=None):
     keys = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "PATH", "TEMP", "TMP",
             "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
-            "PROGRAMFILES(X86)", "PSMODULEPATH", "HOMEDRIVE", "HOMEPATH")
+            "PROGRAMFILES(X86)", "PROGRAMW6432", "PSMODULEPATH", "HOMEDRIVE", "HOMEPATH")
     env = {key: os.environ[key] for key in keys if key in os.environ}
+    try:
+        from .gembridge_ext.hub_diagnostics import merged_system_path
+        fresh_path = merged_system_path()
+        if fresh_path:
+            env["PATH"] = fresh_path
+    except Exception:
+        pass
+    venv_dir = _detect_project_venv(cwd, checkout)
+    if venv_dir is not None and not env.get("VIRTUAL_ENV"):
+        scripts_dir = str(venv_dir / "Scripts")
+        cur_path = env.get("PATH", "")
+        env["PATH"] = f"{scripts_dir}{os.pathsep}{cur_path}" if cur_path else scripts_dir
+        env["VIRTUAL_ENV"] = str(venv_dir)
+        env.pop("PYTHONHOME", None)
     return env | {"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
 
 
@@ -81,7 +118,7 @@ def powershell_job(command):
     script = (
         f"& '{python}' -I '{jobs_script}' --join-shell {name} $PID\n"
         "if (!$? -or $LASTEXITCODE -ne 0) { [Console]::Error.WriteLine('Cannot supervise PowerShell.'); exit 125 }\n"
-        "[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+        "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
         f"$source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}'))\n"
         "$LASTEXITCODE = 0\n"
         ". ([ScriptBlock]::Create($source))\n"
@@ -169,7 +206,6 @@ if __name__ == "__main__":
     sys.exit(
         subprocess.call(
             sys.argv[2:],
-            stdin=subprocess.DEVNULL,
             startupinfo=startupinfo,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

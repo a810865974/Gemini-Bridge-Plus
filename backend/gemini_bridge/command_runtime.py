@@ -5,6 +5,7 @@ import contextlib
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 from .gembridge_ext.raw_log import RawLog
 import shutil
 import signal
@@ -30,6 +31,10 @@ WINDOWS_TERMINATE_TIMEOUT = 3.0
 WINDOWS_DRAIN_TIMEOUT = 1.5
 
 
+_NESTED_SHELL_RE = re.compile(r"^\s*(?:powershell|pwsh|cmd)(?:\.exe)?\b", re.IGNORECASE)
+_INLINE_SCRIPT_RE = re.compile(r"\b(?:python|python3|py|node)\b[^\n]*\s-(?:c|e)\b", re.IGNORECASE)
+
+
 def _windows_shell_hint() -> tuple[str, str]:
     """Return (tool_description_suffix, stderr_syntax_hint) for Windows PowerShell."""
     if os.name != "nt":
@@ -42,31 +47,66 @@ def _windows_shell_hint() -> tuple[str, str]:
         pass
     if flavor == "pwsh":
         return (
-            " Host shell: Windows PowerShell 7 (pwsh, UTF-8; supports && and ||; for multi-line scripts or complex quotes use PowerShell here-strings @' ... '@ piped to stdin rather than bash \\\" escaping).",
-            "[Hint] Host shell is Windows PowerShell 7 (pwsh): for multi-line code or nested quotes, use a single-quoted here-string (@' ... '@ | python -) instead of bash-style escaping.",
+            " Host shell: Windows PowerShell 7 (pwsh, UTF-8; supports && and ||). "
+            "Commands already run directly in PowerShell — do NOT wrap in 'powershell -Command', 'pwsh -Command', or 'cmd /c'. "
+            "For multi-line Python/Node/scripts or complex quotes, pass raw source via the 'stdin' parameter "
+            "(e.g. command='python -' or 'node -', stdin='...') instead of -c/-e or bash escaping.",
+            "[Hint] Host shell is Windows PowerShell 7 (pwsh): avoid bash escaping ('\\''), -c/-e quoting traps, "
+            "or wrapping in powershell/cmd. Pass multi-line scripts via the 'stdin' parameter with command='python -' or 'node -'.",
         )
     return (
-        " Host shell: Windows PowerShell 5.1 (UTF-8; do NOT use && or || — use ';' or separate lines with $LASTEXITCODE checks; for multi-line scripts use single-quoted here-strings @' ... '@ piped to stdin).",
-        "[Hint] Host shell is Windows PowerShell 5.1: '&&'/'||' are invalid syntax (use ';' or newlines), and for multi-line scripts/quotes use a single-quoted here-string (@' ... '@ | python -).",
+        " Host shell: Windows PowerShell 5.1 (UTF-8; do NOT use && or || — use ';' or newlines). "
+        "Commands already run directly in PowerShell — do NOT wrap in 'powershell -Command' or 'cmd /c'. "
+        "For multi-line Python/Node/scripts or complex quotes, pass raw source via the 'stdin' parameter "
+        "(e.g. command='python -' or 'node -', stdin='...').",
+        "[Hint] Host shell is Windows PowerShell 5.1: '&&'/'||' are invalid syntax (use ';' or newlines), "
+        "and for multi-line scripts/quotes pass raw code via the 'stdin' parameter (e.g. command='python -', stdin='...').",
     )
 
 
-def _maybe_append_ps_hint(err_text: str, returncode: int | None) -> str:
-    if os.name != "nt" or not returncode or not err_text:
-        return err_text
-    markers = (
+def _compute_ps_hint(err_text: str, returncode: int | None, command: str = "") -> str:
+    if os.name != "nt" or not returncode:
+        return ""
+    if command and _NESTED_SHELL_RE.match(command):
+        return (
+            "[Hint] Command already runs inside Windows PowerShell. "
+            "Run the inner command directly without wrapping in powershell/pwsh/cmd /c."
+        )
+    if not err_text:
+        return ""
+    syntax_markers = (
+        "SyntaxError",
+        "ParserError",
+        "TerminatorExpectedAtEndOfString",
+        "MissingEndCurlyBrace",
+        "MissingExpressionAfterOperator",
+        "UnexpectedToken",
+        "Unterminated",
+    )
+    if command and ("'\\''" in command or _INLINE_SCRIPT_RE.search(command)):
+        if any(m in err_text for m in syntax_markers):
+            return (
+                "[Hint] Avoid bash-style escaping ('\\'') or inline -c/-e quoting in PowerShell; "
+                "pass raw source via the 'stdin' parameter (e.g. command='python -' or 'node -', stdin='...')."
+            )
+    ps_markers = (
         "is not a valid statement separator",
         "ParserError",
         "TerminatorExpectedAtEndOfString",
         "MissingEndCurlyBrace",
         "UnexpectedToken",
     )
-    if not any(m in err_text for m in markers):
-        return err_text
+    if not any(m in err_text for m in ps_markers):
+        return ""
     _, hint = _windows_shell_hint()
+    return hint
+
+
+def _maybe_append_ps_hint(err_text: str, returncode: int | None, command: str = "") -> str:
+    hint = _compute_ps_hint(err_text, returncode, command)
     if not hint or hint in err_text:
         return err_text
-    return err_text.rstrip() + "\n" + hint
+    return (err_text.rstrip() + "\n" + hint) if err_text else hint
 
 
 async def signal_tree(pid, sig):
@@ -157,10 +197,13 @@ class Job:
                 )
                 if auto_compact:
                     compacted["auto_compacted"] = True
+                hint = _compute_ps_hint(full_err, self.proc.returncode, self.command)
+                if hint:
+                    compacted["hint"] = hint
                 out = ""
                 err = ""
         if self.done.is_set() and not compacted:
-            err = _maybe_append_ps_hint(err, self.proc.returncode)
+            err = _maybe_append_ps_hint(err, self.proc.returncode, self.command)
         return CommandResult(
             job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
             exit_code=self.proc.returncode if self.done.is_set() else None,
@@ -184,7 +227,7 @@ class CommandJobs:
             raise PermissionError("Unknown command job for this connection.")
         return job
 
-    async def run(self, command, cwd, cid, project, timeout, background, bind_job=None, prepare_command=None, *, compact=False):
+    async def run(self, command, cwd, cid, project, timeout, background, bind_job=None, prepare_command=None, *, compact=False, stdin=None, checkout=None):
         active = self.starting + sum(not job.done.is_set() for job in self.jobs.values())
         if active >= MAX_ACTIVE:
             raise ValueError("Too many commands are running. Stop a job and retry.")
@@ -209,14 +252,16 @@ class CommandJobs:
                         "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP
                         | getattr(subprocess, "CREATE_NO_WINDOW", 0)
                     }
-                    env = windows_jobs.environment()
+                    env = windows_jobs.environment(cwd=cwd, checkout=checkout)
                 env.update(reply_env)
+                stdin_bytes = stdin.encode("utf-8") if stdin is not None else None
+                stdin_pipe = asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL
                 # Register the spawned process even if cancellation arrives during startup.
                 with anyio.CancelScope(shield=True):
                     try:
                         proc = await asyncio.create_subprocess_exec(
                             *argv, cwd=cwd, env=env, **options,
-                            stdin=asyncio.subprocess.DEVNULL,
+                            stdin=stdin_pipe,
                             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                         )
                     except BaseException:
@@ -225,7 +270,7 @@ class CommandJobs:
                         raise
                     job = Job(uuid.uuid4().hex, cid, project, cwd, proc, windows_job=handle, command=command)
                     self.jobs[job.id] = job
-                    watch_task = asyncio.create_task(self.watch(job))
+                    watch_task = asyncio.create_task(self.watch(job, stdin_bytes=stdin_bytes))
                     self._watch_tasks.add(watch_task)
                     watch_task.add_done_callback(self._watch_tasks.discard)
                     if bind_job:
@@ -247,14 +292,30 @@ class CommandJobs:
                     await self.stop(job)
             raise
 
-    async def watch(self, job):
+    async def watch(self, job, *, stdin_bytes: bytes | None = None):
         async def capture(stream, buffer):
             while chunk := await stream.read(8192):
                 job.log.write(chunk, buffer is job.stderr)
                 buffer.extend(chunk)
                 del buffer[:-LOG_LIMIT]
 
-        drains = asyncio.gather(capture(job.proc.stdout, job.stdout), capture(job.proc.stderr, job.stderr))
+        async def feed_stdin():
+            if stdin_bytes is None or job.proc.stdin is None:
+                return
+            try:
+                job.proc.stdin.write(stdin_bytes)
+                await job.proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                with contextlib.suppress(Exception):
+                    job.proc.stdin.close()
+
+        drains = asyncio.gather(
+            capture(job.proc.stdout, job.stdout),
+            capture(job.proc.stderr, job.stderr),
+            feed_stdin(),
+        )
         try:
             while job.proc.returncode is None:
                 await asyncio.sleep(.05)
@@ -349,8 +410,12 @@ def register_commands(ctx):
         cwd = resolver.projects.path(checkout, arguments["cwd"])
         if not cwd.is_dir() or resolver.owner(cwd) != project:
             raise PermissionError("Command working directory must belong to the registered project.")
-        return Scope(project, ("command",), [str(cwd)], f"{action} · {cwd}"[:1800],
-                     command_prefix=command_prefix(command), impact_key="approval.impact.run_command",
+        stdin_val = arguments.get("stdin")
+        has_stdin = stdin_val is not None
+        summary_suffix = f" [stdin {len(stdin_val)}B]" if has_stdin else ""
+        return Scope(project, ("command",), [str(cwd)], f"{action} · {cwd}{summary_suffix}"[:1800],
+                     command_prefix=None if has_stdin else command_prefix(command),
+                     impact_key="approval.impact.run_command",
                      impact_args={"cwd": str(cwd)})
 
     _shell_suffix, _ = _windows_shell_hint()
@@ -372,14 +437,24 @@ def register_commands(ctx):
                               gt=0, le=1800, description="Foreground wait in seconds. For long tests, request up to 1800 (30 minutes)."
                           )] = 60,
                           background: bool = False, compact: bool = False,
+                          stdin: Annotated[str | None, Field(
+                              max_length=65536,
+                              description="Optional raw UTF-8 text piped to process stdin then EOF. For multi-line Python/Node scripts, use command='python -' or 'node -' and put raw source here.",
+                          )] = None,
                           project: str | None = None,
                           worktree: str | None = None) -> CommandResult:
         """Run an owner-approved local shell command in a local project directory."""
         cid, scope, _ = ctx.current_call()
+        checkout = None
+        if getattr(ctx, "projects", None) is not None:
+            try:
+                _, _, checkout = ctx.projects.select(project, worktree)
+            except Exception:
+                checkout = None
         return await jobs.run(command, Path(scope.targets[0]), cid, scope.project, timeout_seconds, background,
                               bind_job=getattr(ctx.mcp.permissions, "bind_job", None),
                               prepare_command=getattr(ctx.mcp.permissions, "prepare_command", None),
-                              compact=compact)
+                              compact=compact, stdin=stdin, checkout=checkout)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def command_status(job_id: str, tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000,
