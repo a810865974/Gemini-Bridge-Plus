@@ -134,33 +134,36 @@ def _read_cli_version(executable: str, version_args: list[str]) -> str:
 
 def probe_common_clis() -> dict[str, Any]:
     """Check installation status and version of common developer CLIs."""
-    merged_path = _merged_system_path()
-    items: list[dict[str, Any]] = []
-    installed_count = 0
-    restart_recommended = False
+    from concurrent.futures import ThreadPoolExecutor
 
+    merged_path = _merged_system_path()
+    resolved_entries: list[tuple[dict[str, Any], str | None, bool]] = []
     for spec in COMMON_CLI_SPECS:
         cmd = str(spec["command"])
         in_proc = shutil.which(cmd)
         resolved = in_proc or shutil.which(cmd, path=merged_path)
-        installed = bool(resolved)
-        if installed:
-            installed_count += 1
-        in_process_path = bool(in_proc)
-        if installed and not in_process_path:
-            restart_recommended = True
+        resolved_entries.append((spec, resolved, bool(in_proc)))
+
+    def _probe_one(entry: tuple[dict[str, Any], str | None, bool]) -> dict[str, Any]:
+        spec, resolved, in_process_path = entry
         version = _read_cli_version(resolved, list(spec.get("versionArgs") or ["--version"])) if resolved else ""
-        items.append({
+        return {
             "id": spec["id"],
             "name": spec["name"],
-            "command": cmd,
+            "command": str(spec["command"]),
             "level": spec["level"],
-            "installed": installed,
+            "installed": bool(resolved),
             "inProcessPath": in_process_path,
             "version": version,
             "path": resolved or "",
             "installCmd": spec["installCmd"],
-        })
+        }
+
+    with ThreadPoolExecutor(max_workers=min(5, max(1, len(resolved_entries)))) as pool:
+        items = list(pool.map(_probe_one, resolved_entries))
+
+    installed_count = sum(1 for item in items if item["installed"])
+    restart_recommended = any(item["installed"] and not item["inProcessPath"] for item in items)
 
     return {
         "items": items,

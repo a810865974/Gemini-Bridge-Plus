@@ -101,8 +101,8 @@ def get_multi_engine_config(directory: Path | None = None) -> dict[str, Any]:
     with _CFG_LOCK:
         raw = read_json(_config_path(directory), {})
         cfg = _sanitize_config(raw)
-        cfg["env"] = probe_local_env()
-        return cfg
+    cfg["env"] = probe_local_env()
+    return cfg
 
 
 def save_multi_engine_config(directory: Path | None, patch: dict[str, Any]) -> dict[str, Any]:
@@ -113,7 +113,7 @@ def save_multi_engine_config(directory: Path | None, patch: dict[str, Any]) -> d
         p.parent.mkdir(parents=True, exist_ok=True)
         write_json(p, merged)
         out = dict(merged)
-        out["env"] = probe_local_env()
-        return out
+    out["env"] = probe_local_env()
+    return out
 
 

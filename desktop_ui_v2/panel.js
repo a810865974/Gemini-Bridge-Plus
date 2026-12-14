@@ -939,7 +939,7 @@ const state = {
 const GB_CHEVRON_SVG = `<svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>`;
 
 const engines = createEnginesPanel({
-  state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
+  state, dispatch, dispatchBackground, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
 });
 const hub = createHubPanel({
   state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
@@ -959,6 +959,25 @@ async function dispatch(op, extra = {}) {
   const bridge = api();
   if (!bridge) return { ok: false, error: { message: "Desktop bridge API unavailable" } };
   return await bridge.dispatch({ v: 1, op, ...extra });
+}
+
+function afterViewPaint() {
+  return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+}
+
+async function dispatchBackground(op, extra = {}, { isCurrent = () => true } = {}) {
+  let res = await dispatch(op, { ...extra, background: "refresh" });
+  while (isCurrent() && res.ok && res.data && res.data.pending) {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    if (!isCurrent()) return { ok: false, cancelled: true };
+    res = await dispatch(op, { ...extra, background: "poll" });
+  }
+  if (!isCurrent()) return { ok: false, cancelled: true };
+  if (!res.ok) return res;
+  if (res.data && Object.prototype.hasOwnProperty.call(res.data, "snapshot")) {
+    return { ok: true, data: res.data.snapshot };
+  }
+  return res;
 }
 
 function toast(msg, isError = false) {
@@ -1000,23 +1019,41 @@ function ensureEnginesLoaded() {
   engines.loadMultiEngineModels(false);
 }
 
+let _viewSwitchSeq = 0;
+
+function renderActiveView(view) {
+  if (view === "overview") renderOverview();
+  else if (view === "approvals") renderApprovals();
+  else if (view === "projects") renderProjects();
+  else if (view === "plugins") {
+    if (state.hub) renderHub();
+    else renderBuiltinPlugins();
+  }
+}
+
 function switchView(view) {
+  const seq = ++_viewSwitchSeq;
   state.view = view;
+  if (view !== "plugins") hub.cancelHubRefresh?.();
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === view);
   });
   document.querySelectorAll(".view").forEach((sec) => {
     sec.classList.toggle("active", sec.id === `view-${view}`);
   });
-  if (view === "plugins") {
-    ensureEnginesLoaded();
-    if (!state.hub) refreshHub();
-  }
-  if (view === "checkpoints") refreshCheckpointsAndActivity();
-  if (view === "settings") {
-    loadConsoleSettings();
-    if (!state.cliCheck && !state.cliChecking) loadCliCheck(false);
-  }
+  renderActiveView(view);
+  afterViewPaint().then(() => {
+    if (seq !== _viewSwitchSeq || state.view !== view) return;
+    if (view === "plugins") {
+      ensureEnginesLoaded();
+      if (!state.hub) refreshHub();
+    } else if (view === "checkpoints") {
+      refreshCheckpointsAndActivity();
+    } else if (view === "settings") {
+      loadConsoleSettings();
+      if (!state.cliCheck && !state.cliChecking) loadCliCheck(false);
+    }
+  });
 }
 
 function setCliExpanded(expanded) {
@@ -1103,7 +1140,7 @@ async function loadCliCheck(showToast = false) {
   state.cliChecking = true;
   renderCliCheck();
   try {
-    const res = await dispatch("env.cli_check");
+    const res = await dispatchBackground("env.cli_check");
     if (!res.ok || !res.data) {
       if (showToast) toast(res.error?.message || t("settings.cliCheckFailed"), true);
       return;
@@ -1226,12 +1263,12 @@ async function refreshAll() {
     }
     renderRail();
     renderHudButton();
-    renderOverview();
-    renderApprovals();
     renderNotifyButton();
-    renderProjects();
-    renderBuiltinPlugins();
-    if (state.view === "checkpoints") await refreshCheckpointsAndActivity();
+    if (state.view === "overview") renderOverview();
+    else if (state.view === "approvals") renderApprovals();
+    else if (state.view === "projects") renderProjects();
+    else if (state.view === "plugins") renderBuiltinPlugins();
+    else if (state.view === "checkpoints") await refreshCheckpointsAndActivity();
   } catch (err) {
     console.error("refreshAll failed", err);
   } finally {

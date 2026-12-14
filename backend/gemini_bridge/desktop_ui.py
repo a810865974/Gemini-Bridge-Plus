@@ -814,6 +814,8 @@ class DesktopBridgeApi:
         self._hub_status_pending = False
         self._hub_status_snapshot: dict | None = None
         self._hub_status_error: dict | None = None
+        self._bg_ops_lock = threading.Lock()
+        self._bg_ops: dict[str, dict] = {}
 
     def attach_window(self, window) -> None:
         self._window = window
@@ -876,17 +878,75 @@ class DesktopBridgeApi:
     def user_pinned(self) -> bool:
         return self._user_pinned
 
+    _BACKGROUND_OPS = frozenset({
+        "multi_engine.config.get",
+        "multi_engine.models.list",
+        "env.cli_check",
+    })
+
     def dispatch(self, request: dict) -> dict:
-        """Forward native operations and support background Hub status for the desktop panel."""
+        """Forward native operations and support non-blocking background probes for the desktop panel."""
         if (
             isinstance(request, dict)
             and type(request.get("v")) is int
             and request["v"] == 1
-            and request.get("op") == "hub.status"
             and request.get("background") in ("refresh", "poll")
         ):
-            return self._hub_status(request["background"] == "refresh")
+            op = request.get("op")
+            if op == "hub.status":
+                return self._hub_status(request["background"] == "refresh")
+            if op in self._BACKGROUND_OPS:
+                return self._background_op(op, request)
         return native_host.dispatch(request, directory=self._directory)
+
+    def _background_op(self, op: str, request: dict) -> dict:
+        refresh = request.get("background") == "refresh"
+        force = bool(request.get("force", False))
+        inner = {k: v for k, v in request.items() if k != "background"}
+        with self._bg_ops_lock:
+            slot = self._bg_ops.setdefault(
+                op,
+                {"pending": False, "snapshot": None, "error": None, "seq": 0},
+            )
+            should_start = refresh and (not slot["pending"] or force)
+            if should_start:
+                slot["pending"] = True
+                slot["error"] = None
+                slot["seq"] += 1
+                seq = slot["seq"]
+                try:
+                    threading.Thread(
+                        target=self._collect_background_op,
+                        args=(op, inner, seq),
+                        name=f"desktop-bg-{op}",
+                        daemon=True,
+                    ).start()
+                except RuntimeError:
+                    slot["pending"] = False
+                    raise
+            if not slot["pending"] and slot["error"] is not None:
+                return slot["error"]
+            snapshot = slot["snapshot"] if refresh or not slot["pending"] else None
+            return {
+                "v": 1,
+                "ok": True,
+                "data": {"pending": slot["pending"], "snapshot": snapshot},
+            }
+
+    def _collect_background_op(self, op: str, inner_request: dict, seq: int) -> None:
+        try:
+            reply = native_host.dispatch(inner_request, directory=self._directory)
+        except Exception:
+            logger.exception("Failed to collect desktop background op %s", op)
+            reply = native_host.error("unavailable", f"{op} unavailable")
+        with self._bg_ops_lock:
+            slot = self._bg_ops.get(op)
+            if slot is None or slot["seq"] != seq:
+                return
+            if reply.get("ok"):
+                slot["snapshot"] = reply.get("data")
+            slot["error"] = None if reply.get("ok") else reply
+            slot["pending"] = False
 
     def _hub_status(self, refresh: bool) -> dict:
         with self._hub_status_lock:

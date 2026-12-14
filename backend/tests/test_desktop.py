@@ -1006,6 +1006,47 @@ class PortFallbackTests(unittest.TestCase):
             self.assertEqual(reloaded["hudMaxSplitRatio"], "3.5:1")
             self.assertTrue(reloaded["skipSessionTicket"])
 
+    def test_background_dispatch_ops_do_not_block_and_return_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            api = DesktopBridgeApi(sd)
+            started = threading.Event()
+            release = threading.Event()
+            seen_requests: list[dict] = []
+
+            def fake_dispatch(req, directory=None):
+                seen_requests.append(dict(req))
+                if req.get("op") in ("multi_engine.config.get", "multi_engine.models.list", "env.cli_check"):
+                    started.set()
+                    release.wait(timeout=2.0)
+                    return {"v": 1, "ok": True, "data": {"op": req["op"], "ready": True}}
+                return {"v": 1, "ok": True, "data": {"fast": True}}
+
+            with patch("gemini_bridge.desktop_ui.native_host.dispatch", side_effect=fake_dispatch):
+                # 1. Slow op with background="refresh" returns immediately as pending
+                r1 = api.dispatch({"v": 1, "op": "multi_engine.models.list", "force": False, "background": "refresh"})
+                self.assertTrue(r1["ok"])
+                self.assertTrue(r1["data"]["pending"])
+                self.assertTrue(started.wait(timeout=1.0))
+
+                # 2. Concurrent lightweight op on another tab is not blocked
+                fast = api.dispatch({"v": 1, "op": "tasks.get"})
+                self.assertEqual(fast, {"v": 1, "ok": True, "data": {"fast": True}})
+
+                # 3. Release background worker -> poll returns completed snapshot
+                release.set()
+                polled = None
+                for _ in range(40):
+                    polled = api.dispatch({"v": 1, "op": "multi_engine.models.list", "background": "poll"})
+                    if polled["ok"] and not polled["data"]["pending"]:
+                        break
+                    threading.Event().wait(0.02)
+                self.assertIsNotNone(polled)
+                self.assertFalse(polled["data"]["pending"])
+                self.assertEqual(polled["data"]["snapshot"], {"op": "multi_engine.models.list", "ready": True})
+                # Background key was stripped before forwarding to native_host.dispatch
+                self.assertTrue(all("background" not in r for r in seen_requests))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,8 @@ const { APP_NAME, APP_SHORT_NAME, ENGINE_META, COLLAB_ROUND_OPTIONS, DEFAULT_COL
 const { codex, agy } = ENGINE_META;
 const engineNames = [codex.shortName, agy.shortName].join(" / ");
 
-export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg }) {
+export function createEnginesPanel({ state, dispatch, dispatchBackground, t, toast, esc, chevronSvg }) {
+  const bgDispatch = dispatchBackground || dispatch;
   let _meEnv = null;
   let _meFlashTimer = null;
   let _meModelsRequest = null;
@@ -210,14 +211,14 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
     if (envEl && force) envEl.textContent = t("eng.fetching");
     _meModelsRequest = (async () => {
       try {
-        const res = await dispatch("multi_engine.models.list", { force });
+        const res = await bgDispatch("multi_engine.models.list", { force });
         if (!res.ok || !res.data) {
           if (force) toast(res.error?.message || t("eng.fetchFailed"), true);
           return;
         }
         state.meModels = res.data;
-        populateMultiEngineModelSelects();
-        if (state.meExpanded) markNewModelsSeen();
+        if (state.view === "plugins") populateMultiEngineModelSelects();
+        if (state.meExpanded && state.view === "plugins") markNewModelsSeen();
         if (force) {
           const cCnt = (res.data.codexModels || []).length;
           const aCnt = (res.data.agyModels || []).length;
@@ -237,12 +238,12 @@ export function createEnginesPanel({ state, dispatch, t, toast, esc, chevronSvg 
   }
 
   async function loadMultiEngineConfig() {
-    const res = await dispatch("multi_engine.config.get");
+    const res = await bgDispatch("multi_engine.config.get");
     if (!res.ok || !res.data) return;
     const d = res.data;
     state.meConfig = d;
     if (d.env) _meEnv = d.env;
-    populateMultiEngineModelSelects();
+    if (state.view === "plugins") populateMultiEngineModelSelects();
   }
 
   async function autoSaveMultiEngineConfig() {

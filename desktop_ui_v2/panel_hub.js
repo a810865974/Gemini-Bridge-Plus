@@ -204,28 +204,32 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     syncBuiltinSig();
   }
 
+  function cancelHubRefresh() {
+    _hubRefreshSeq++;
+  }
+
   async function refreshHub() {
     const seq = ++_hubRefreshSeq;
     try {
       // Give the view a paint before starting bridge work and before applying the result.
       await afterViewPaint();
-      if (seq !== _hubRefreshSeq) return;
+      if (seq !== _hubRefreshSeq || state.view !== "plugins") return;
       _hubLoadMessage = "plugins.hubLoading";
       if (!state.hub) renderHub();
       let res = await dispatch("hub.status", { background: "refresh" });
-      while (seq === _hubRefreshSeq && res.ok && res.data.pending) {
+      while (seq === _hubRefreshSeq && state.view === "plugins" && res.ok && res.data.pending) {
         await new Promise((resolve) => setTimeout(resolve, 150));
-        if (seq !== _hubRefreshSeq) return;
+        if (seq !== _hubRefreshSeq || state.view !== "plugins") return;
         res = await dispatch("hub.status", { background: "poll" });
       }
-      if (seq !== _hubRefreshSeq) return;
+      if (seq !== _hubRefreshSeq || state.view !== "plugins") return;
       if (!res.ok) throw new Error(res.error?.message);
       await afterViewPaint();
-      if (seq !== _hubRefreshSeq) return;
+      if (seq !== _hubRefreshSeq || state.view !== "plugins") return;
       state.hub = res.data.snapshot;
       renderHub();
     } catch (err) {
-      if (seq !== _hubRefreshSeq) return;
+      if (seq !== _hubRefreshSeq || state.view !== "plugins") return;
       console.error("Hub status refresh failed", err);
       _hubLoadMessage = "plugins.hubLoadFailed";
       if (state.hub) toast(t(_hubLoadMessage), true);
@@ -945,5 +949,5 @@ export function createHubPanel({ state, dispatch, t, toast, esc, chevronSvg, ren
     return next(e);
   }
 
-  return { bindEvents, handleChange, handleClick, refreshHub, renderBuiltinPlugins, renderHub };
+  return { bindEvents, cancelHubRefresh, handleChange, handleClick, refreshHub, renderBuiltinPlugins, renderHub };
 }
