@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import tempfile
 import uuid
@@ -23,7 +24,7 @@ class GeminiWebResult:
     ok: bool
     text: str
     thoughts: str = ""
-    status: Literal["ok", "rate_limited", "login_required", "stalled", "timeout", "cancelled", "error"] = "ok"
+    status: Literal["ok", "rate_limited", "login_required", "stalled", "timeout", "cancelled", "refused", "error"] = "ok"
     error: str = ""
     source: str = ""
     protocol: str = ""
@@ -39,6 +40,11 @@ class GeminiWebResult:
     model_applied: str = ""
     model_warning: str = ""
     retry_after_sec: float | None = None
+    connector_activated: bool | None = None
+    connector_warning: str = ""
+    input_method: str = ""
+    tab_reset_reason: str = ""
+    refusal_retried: bool = False
 
 
 _HEAVY = re.compile(
@@ -167,6 +173,72 @@ return true;
 _LIMIT = re.compile(r"HTTP\s*(?:403|429)|status[^0-9]{0,8}(?:403|429)|rate[_ -]limited|too many requests", re.I)
 _NEW_CHAT_PATH_RE = re.compile(r"(?:/u/\d+)?/app/?$")
 _DOWNLOAD_FILE_TIMEOUT_S = 30.0
+_CONNECTOR_PREFIX_RE = re.compile(
+    r"^\s*@Gemini[ \t]+Bridge(?=$|\s|[:：,-])(?:[ \t]*[:：,-])?[ \t]*(?:\r?\n)*",
+    re.I,
+)
+_CANNED_REFUSAL_RE = re.compile(
+    r"^(?:(?:抱歉|对不起|很抱歉)[，,：:\s]*)?(?:"
+    r"请恕我爱莫能助|我只是一个语言模型|由于程序代码的局限[，,]?我没法办到|作为一个语言模型[，,]?我无法"
+    r")|^(?:(?:sorry|apologies)[,:\s]+)?(?:"
+    r"i'?m\s+just\s+a\s+language\s+model|i\s+am\s+just\s+a\s+language\s+model|"
+    r"as\s+a\s+language\s+model,\s*i\s+can'?t|i\s+can'?t\s+help\s+with\s+that"
+    r")",
+    re.I,
+)
+_REFUSAL_QUOTE_OR_ANALYSIS_RE = re.compile(r'["“”「」『』`]|日志|复审|模板|建议|引用')
+_PASTE_THRESHOLD_CHARS = 500
+_PASTE_THRESHOLD_NEWLINES = 10
+_CHUNK_MAX_CHARS = 512
+_CHUNK_MAX_LINES = 20
+
+
+def _is_canned_refusal(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s or len(s) > 260:
+        return False
+    if _REFUSAL_QUOTE_OR_ANALYSIS_RE.search(s):
+        return False
+    return bool(_CANNED_REFUSAL_RE.match(s))
+
+
+def _split_connector_prefix(prompt: str) -> tuple[str | None, str]:
+    m = _CONNECTOR_PREFIX_RE.match(prompt or "")
+    if not m:
+        return None, prompt
+    return "Gemini Bridge", (prompt or "")[m.end():]
+
+
+def _normalize_editor_text(text: str) -> str:
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\u00a0", " ").replace("\ufeff", "").strip()
+
+
+def _chunk_text(text: str) -> list[str]:
+    if not text:
+        return []
+    chunks: list[str] = []
+    buf: list[str] = []
+    buf_chars = 0
+    buf_lines = 0
+    for piece in text.splitlines(keepends=True):
+        while piece:
+            if len(piece) > _CHUNK_MAX_CHARS:
+                if buf:
+                    chunks.append("".join(buf))
+                    buf, buf_chars, buf_lines = [], 0, 0
+                chunks.append(piece[:_CHUNK_MAX_CHARS])
+                piece = piece[_CHUNK_MAX_CHARS:]
+                continue
+            if buf and (buf_chars + len(piece) > _CHUNK_MAX_CHARS or buf_lines >= _CHUNK_MAX_LINES):
+                chunks.append("".join(buf))
+                buf, buf_chars, buf_lines = [], 0, 0
+            buf.append(piece)
+            buf_chars += len(piece)
+            buf_lines += 1
+            piece = ""
+    if buf:
+        chunks.append("".join(buf))
+    return chunks
 
 
 def _is_new_chat_url(url: str) -> bool:
@@ -404,32 +476,301 @@ async def _click(cdp, point):
         })
 
 
+def _inspect_connector_pill_js(name: str) -> str:
+    return _js(
+        "const target = " + json.dumps(name.strip().lower()) + ";"
+        """
+        if (!box) return {hasPill: false, bodyText: ''};
+        if ('value' in box && box.tagName === 'TEXTAREA') {
+            const v = String(box.value || '');
+            const hasPill = v.toLowerCase().includes('\\ufeff' + target + '\\ufeff');
+            const body = hasPill ? v.replace(new RegExp('\\ufeff' + target.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '\\ufeff', 'ig'), '') : v;
+            return {hasPill, bodyText: body.replace(/[\\ufeff\\u00a0]/g, ' ').trim()};
+        }
+        const norm = s => (s || '').replace(/[\\ufeff@]/g, '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const raw = (box.textContent || '');
+        const rawLower = raw.toLowerCase();
+        const chips = [...box.querySelectorAll('[contenteditable="false"], .ql-mention, [data-mention], span.mention')];
+        const matchedChips = new Set(chips.filter(el => norm(el.textContent) === target));
+        const hasPill = rawLower.includes('\\ufeff' + target + '\\ufeff') || matchedChips.size > 0;
+        const blocks = new Set(['P', 'DIV', 'LI', 'PRE', 'BLOCKQUOTE']);
+        const pillRe = new RegExp('\\ufeff' + target.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&') + '\\ufeff', 'ig');
+        const walk = node => {
+            if (!node) return '';
+            if (node.nodeType === 3) return (node.nodeValue || '').replace(pillRe, '').replace(/\\ufeff/g, '');
+            if (node.nodeType !== 1) return '';
+            if (matchedChips.has(node)) return '';
+            if (node.tagName === 'BR') return '\\n';
+            const parts = [];
+            for (const ch of node.childNodes) {
+                if (ch.nodeType === 1 && blocks.has(ch.tagName)) {
+                    const sub = walk(ch).replace(/\\n$/, '');
+                    parts.push({block: true, text: sub});
+                } else {
+                    parts.push({block: false, text: walk(ch)});
+                }
+            }
+            let out = '';
+            for (let i = 0; i < parts.length; i++) {
+                if (i > 0 && (parts[i].block || parts[i - 1].block)) out += '\\n';
+                out += parts[i].text;
+            }
+            return out;
+        };
+        const body = walk(box).replace(/\\u00a0/g, ' ').trim();
+        return {hasPill, bodyText: body};
+        """
+    )
+
+
+def _find_connector_option_js(name: str, skip_keys: list[str]) -> str:
+    return _js(
+        "const target = " + json.dumps(name.strip().lower()) + ";"
+        "const skip = new Set(" + json.dumps(skip_keys) + ");"
+        """
+        const nonConnectorRe = /^(upload|google drive|photos|image|file|上传|图片|文件|云端硬盘|相册)/i;
+        const norm = s => (s || '').replace(/^@+/, '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        const els = [...document.querySelectorAll('[role="menuitem"], [role="option"]')].filter(e => {
+            if (!visible(e)) return false;
+            if (e.closest('footer, nav, [role="navigation"]')) return false;
+            return true;
+        });
+        for (const e of els) {
+            const txt = (e.innerText || e.getAttribute('aria-label') || '').trim();
+            if (!txt) continue;
+            const firstLine = txt.split(/\\n+/)[0].trim();
+            const key = norm(firstLine);
+            if (!key || skip.has(key) || nonConnectorRe.test(firstLine)) continue;
+            if (key === target) {
+                const pt = point(e);
+                if (pt) return pt;
+            }
+        }
+        return null;
+        """
+    )
+
+
+def _pill_state(raw: object) -> tuple[bool, str]:
+    if isinstance(raw, dict):
+        return bool(raw.get("hasPill")), str(raw.get("bodyText") or "")
+    return bool(raw), ""
+
+
+async def _clear_editor(cdp) -> bool:
+    return bool(await cdp.eval(_js("""
+        if (!box || location.hostname !== 'gemini.google.com') return false;
+        box.focus();
+        if (box.select) {
+            box.value = '';
+        } else {
+            const range = document.createRange();
+            range.selectNodeContents(box);
+            const sel = getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+            try { document.execCommand('delete', false); } catch {}
+            const caret = document.createRange();
+            caret.setStart(box, 0);
+            caret.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(caret);
+        }
+        return document.activeElement === box;
+    """)))
+
+
+async def _focus_after_pill(cdp) -> bool:
+    return bool(await cdp.eval(_js("""
+        if (!box || location.hostname !== 'gemini.google.com') return false;
+        box.focus();
+        if (!box.select) {
+            const range = document.createRange();
+            const lastNode = box.lastElementChild || box;
+            range.selectNodeContents(lastNode);
+            range.collapse(false);
+            const sel = getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+        }
+        return document.activeElement === box;
+    """)))
+
+
+async def _activate_connector(cdp, connector_name: str, result: GeminiWebResult) -> None:
+    has_pill, body_text = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
+    if has_pill and not body_text:
+        result.connector_activated = True
+        return
+    # Dismiss any open menu and clear editor so '@' is typed at offset 0 (also clears stale draft body).
+    has_menu = await cdp.eval(_js("return !!first('[role=\"menu\"]');"))
+    if has_menu:
+        for kind in ("keyDown", "keyUp"):
+            await cdp.send("Input.dispatchKeyEvent", {
+                "type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27,
+            }, timeout=1.5)
+        await asyncio.sleep(0.08)
+    pre_keys = await cdp.eval(_js("""
+        const norm = s => (s || '').replace(/^@+/, '').replace(/\\s+/g, ' ').trim().toLowerCase();
+        return [...document.querySelectorAll('[role="menuitem"], [role="option"]')]
+            .filter(visible)
+            .map(e => norm((e.innerText || e.getAttribute('aria-label') || '').split(/\\n+/)[0]))
+            .filter(Boolean);
+    """)) or []
+    if not await _clear_editor(cdp):
+        raise CdpError("Cannot focus Gemini editor for connector activation")
+    await cdp.send("Input.insertText", {"text": "@"})
+    deadline = monotonic() + 1.8
+    poked = False
+    matched_pt = None
+    start_t = monotonic()
+    while monotonic() < deadline:
+        matched_pt = await cdp.eval(_find_connector_option_js(connector_name, pre_keys))
+        if matched_pt:
+            break
+        if not poked and monotonic() - start_t >= 0.25:
+            poked = True
+            await cdp.eval(_js("""
+                if (!box) return;
+                box.focus();
+                try { box.dispatchEvent(new InputEvent('input', {inputType: 'insertText', data: '@', bubbles: true})); } catch {}
+                try { document.dispatchEvent(new Event('selectionchange')); } catch {}
+                try { box.dispatchEvent(new KeyboardEvent('keyup', {key: '@', bubbles: true})); } catch {}
+            """))
+        await asyncio.sleep(0.12)
+    if matched_pt:
+        await _click(cdp, matched_pt)
+        mount_deadline = monotonic() + 0.45
+        while monotonic() < mount_deadline:
+            mounted, _ = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
+            if mounted:
+                result.connector_activated = True
+                return
+            await asyncio.sleep(0.08)
+    # Fail-fast: clean up stray '@' and dismiss menu so we don't send plain text.
+    try:
+        for kind in ("keyDown", "keyUp"):
+            await cdp.send("Input.dispatchKeyEvent", {
+                "type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27,
+            }, timeout=1.0)
+        await _clear_editor(cdp)
+    except Exception:
+        pass
+    result.connector_activated = False
+    result.connector_warning = (
+        f"未检测到 {connector_name} 扩展菜单/胶囊（请确认该 Chrome Profile 已登录并启用 {connector_name} 关联应用）"
+    )
+    raise CdpError(result.connector_warning)
+
+
+def _body_matches_expected(actual_body: str, expected: str) -> bool:
+    return _normalize_editor_text(actual_body) == _normalize_editor_text(expected)
+
+
+async def _read_editor_body(cdp, connector_name: str | None) -> str | None:
+    if connector_name:
+        raw = await cdp.eval(_inspect_connector_pill_js(connector_name))
+        if not isinstance(raw, dict) or not raw.get("hasPill"):
+            return None
+        return str(raw.get("bodyText") or "")
+    raw = await cdp.eval(_js("if (!box) return null; return String(box.value ?? box.innerText ?? box.textContent ?? '');"))
+    return raw if isinstance(raw, str) else None
+
+
+async def _insert_prompt_text(
+    cdp, text: str, result: GeminiWebResult, *, connector_name: str | None = None
+) -> None:
+    norm = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not norm:
+        result.input_method = "empty"
+        return
+    if len(norm) < _PASTE_THRESHOLD_CHARS and norm.count("\n") < _PASTE_THRESHOLD_NEWLINES:
+        await cdp.send("Input.insertText", {"text": norm})
+        result.input_method = "insert_text"
+        return
+    paste_res = await cdp.eval(_js(
+        "const payload = " + json.dumps(norm) + ";"
+        """
+        if (!box) return {dispatched: false};
+        box.focus();
+        try {
+            const dt = new DataTransfer();
+            dt.setData('text/plain', payload);
+            const ev = new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true});
+            box.dispatchEvent(ev);
+        } catch (e) {
+            return {dispatched: false};
+        }
+        return {dispatched: true};
+        """
+    ))
+    if isinstance(paste_res, dict) and paste_res.get("dispatched"):
+        # Poll briefly for Quill async paste handling and verify full text integrity (and pill presence).
+        for _ in range(5):
+            body_now = await _read_editor_body(cdp, connector_name)
+            if body_now is not None and _body_matches_expected(body_now, norm):
+                result.input_method = "paste_event"
+                return
+            await asyncio.sleep(0.05)
+        # Paste failed or only partially wrote -> clean editor before chunked fallback to avoid duplication.
+        if not await _clear_editor(cdp):
+            raise CdpError("Cannot reset editor after incomplete paste")
+        if connector_name:
+            await _activate_connector(cdp, connector_name, result)
+            if not await _focus_after_pill(cdp):
+                raise CdpError("Cannot focus Gemini editor after connector re-activation")
+    chunks = _chunk_text(norm)
+    for idx, chunk in enumerate(chunks):
+        await cdp.send("Input.insertText", {"text": chunk})
+        if idx + 1 < len(chunks):
+            await asyncio.sleep(0.03)
+    body_after = await _read_editor_body(cdp, connector_name)
+    if body_after is None or not _body_matches_expected(body_after, norm):
+        raise CdpError("Chunked prompt insertion verification failed (incomplete editor text or missing connector pill)")
+    result.input_method = "chunked_insert_text"
+
+
 async def _submit(cdp, task_id, prompt, pool, result):
     turn = await begin_net_tap_turn(cdp, task_id)
     _check(turn)
     if not turn.get("ok"):
         raise CdpError("Cannot start network tap turn")
-    focused = await cdp.eval(_js("""
-        if (!box || location.hostname !== 'gemini.google.com') return false;
-        box.focus();
-        if (box.select) box.select();
-        else {
-            const range = document.createRange();
-            range.selectNodeContents(box);
-            getSelection().removeAllRanges();
-            getSelection().addRange(range);
-        }
-        return document.activeElement === box;
-    """))
-    if not focused:
-        raise CdpError("Cannot focus Gemini editor")
-    await cdp.send("Input.insertText", {"text": prompt})
+    connector_name, body = _split_connector_prefix(prompt)
+    if connector_name:
+        await _activate_connector(cdp, connector_name, result)
+        # Collapse caret to the end after the mention pill; NEVER selectAll over the pill.
+        if not await _focus_after_pill(cdp):
+            raise CdpError("Cannot focus Gemini editor after connector activation")
+        text_to_write = (" " + body) if body and not body[0].isspace() else body
+        await _insert_prompt_text(cdp, text_to_write, result, connector_name=connector_name)
+    else:
+        focused = await cdp.eval(_js("""
+            if (!box || location.hostname !== 'gemini.google.com') return false;
+            box.focus();
+            if (box.select) box.select();
+            else {
+                const range = document.createRange();
+                range.selectNodeContents(box);
+                getSelection().removeAllRanges();
+                getSelection().addRange(range);
+            }
+            return document.activeElement === box;
+        """))
+        if not focused:
+            raise CdpError("Cannot focus Gemini editor")
+        await _insert_prompt_text(cdp, prompt, result)
     await asyncio.sleep(0.15)
     for _ in range(40):
         point = await cdp.eval(_js("""
             return point(first('button.send-button, button[data-test-id="send-button"], button[aria-label="Send message"], button[aria-label="Send"], button[aria-label="发送消息"], button[aria-label="发送"], button[aria-label="傳送"], button[aria-label="送信"]'));
         """))
         if point:
+            if connector_name:
+                has_pill, _ = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
+                if not has_pill:
+                    result.connector_activated = False
+                    result.connector_warning = f"提交前检测到 {connector_name} 扩展胶囊丢失，已中止发送"
+                    raise CdpError(result.connector_warning)
             pool.check_cooldown()
             await _click(cdp, point)
             return
@@ -494,14 +835,26 @@ class GeminiWebDriver:
             model, thinking_level, complexity = route["model"], route["effort"], route["complexity"]
 
         async def run():
+            cur_task_id = task_id
             async with self.pool.lease_tab(tab_id, new_chat) as lease:
                 cdp = lease.cdp
                 result.tab_id = lease.tab_id
+                submit_in_progress = False
                 try:
+                    was_dirty = self.pool.is_dirty(lease.tab_id)
                     reset = new_chat
-                    if reuse_chat_limit is not None and not tab_id:
+                    if was_dirty:
+                        reset = True
+                        result.tab_reset_reason = "dirty_tab"
+                    elif reuse_chat_limit is not None and not tab_id:
                         reset = self.pool.decide_new_chat(lease.tab_id, reuse_chat_limit, False)
+                        if reset:
+                            result.tab_reset_reason = f"reuse_limit:{reuse_chat_limit}"
+                    elif new_chat:
+                        result.tab_reset_reason = "new_chat"
                     await _ready(lease, self.config, result, reset)
+                    if was_dirty:
+                        self.pool.consume_dirty(lease.tab_id)
                     previous = self._tab_modes.get(lease.tab_id)
                     # An attached tab may predate this driver. Only force heavy requests in that case.
                     rank = tuple(_ROUTES)
@@ -533,11 +886,99 @@ class GeminiWebDriver:
                     async with self.pool.send_lock:
                         await self.pool.wait_pacing()
                         baseline = (await _state(cdp, result)).get("count", 0)
-                        await _submit(cdp, task_id, prompt, self.pool, result)
+                        submit_in_progress = True
+                        await _submit(cdp, cur_task_id, prompt, self.pool, result)
+                        submit_in_progress = False
                         self.pool.mark_sent()
-                    await self._stream(cdp, task_id, result, baseline, download_media, cancel_event)
+                    connector_name, _ = _split_connector_prefix(prompt)
+
+                    async def _stream_guarded(tid: str, *, active_connector: str | None = None) -> None:
+                        try:
+                            await self._stream(
+                                cdp, tid, result, baseline, download_media, cancel_event,
+                                connector_name=active_connector,
+                            )
+                        except asyncio.CancelledError:
+                            self.pool.mark_dirty(lease.tab_id)
+                            raise
+                        except Exception:
+                            # R3-02: Mark dirty on connector loss or unless page is confirmed ready & idle.
+                            if result.connector_activated is False:
+                                self.pool.mark_dirty(lease.tab_id)
+                            else:
+                                try:
+                                    st = await cdp.eval(_STATE)
+                                    if (
+                                        not isinstance(st, dict)
+                                        or st.get("ready") is not True
+                                        or bool(st.get("generating"))
+                                    ):
+                                        self.pool.mark_dirty(lease.tab_id)
+                                except Exception:
+                                    self.pool.mark_dirty(lease.tab_id)
+                            raise
+
+                    await _stream_guarded(cur_task_id, active_connector=connector_name)
+                    if (
+                        result.status == "ok"
+                        and _is_canned_refusal(result.text)
+                        and not result.refusal_retried
+                        and result.connector_activated is not False
+                    ):
+                        delay = random.uniform(2.0, 3.0)
+                        if cancel_event is None:
+                            await asyncio.sleep(delay)
+                        else:
+                            try:
+                                await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+                                result.status = "cancelled"
+                            except TimeoutError:
+                                pass
+                        if result.status == "ok":
+                            did_retry = False
+                            async with self.pool.send_lock:
+                                await self.pool.wait_pacing()
+                                retry_pt = await cdp.eval(_js("""
+                                    const scope = last || document;
+                                    const btn = [...scope.querySelectorAll(
+                                        'button[aria-label*="Redo" i], button[aria-label*="Regenerate" i], '
+                                        + 'button[aria-label*="重试"], button[aria-label*="重新生成"], '
+                                        + 'button[data-test-id*="regenerate"], button[data-test-id*="redo"]'
+                                    )].find(visible);
+                                    return point(btn);
+                                """))
+                                if retry_pt:
+                                    submit_in_progress = True
+                                    await clear_net_tap_turn(cdp, cur_task_id)
+                                    cur_task_id = uuid.uuid4().hex
+                                    retry_turn = await begin_net_tap_turn(cdp, cur_task_id)
+                                    _check(retry_turn)
+                                    if not retry_turn.get("ok"):
+                                        raise CdpError("Cannot start network tap turn for refusal retry")
+                                    result.text = ""
+                                    result.thoughts = ""
+                                    self.pool.check_cooldown()
+                                    await _click(cdp, retry_pt)
+                                    submit_in_progress = False
+                                    result.refusal_retried = True
+                                    self.pool.mark_sent()
+                                    did_retry = True
+                            if did_retry:
+                                await _stream_guarded(cur_task_id)
+                    if result.status == "ok" and _is_canned_refusal(result.text):
+                        result.status = "refused"
+                        result.error = (
+                            "Gemini Web 返回模型套话拒答（已安全重试 1 次仍被拒答）"
+                            if result.refusal_retried
+                            else "Gemini Web 返回模型套话拒答"
+                        )
+                    if result.status in ("cancelled", "stalled", "refused"):
+                        self.pool.mark_dirty(lease.tab_id)
                     if result.status == "ok":
                         self.pool.record_turn(lease.tab_id, reset)
+                except asyncio.CancelledError:
+                    self.pool.mark_dirty(lease.tab_id)
+                    raise
                 except Exception as exc:
                     if isinstance(exc, RateLimitedError) or _LIMIT.search(str(exc)):
                         if not isinstance(exc, RateLimitedError) or exc.remaining_s == 0:
@@ -552,7 +993,9 @@ class GeminiWebDriver:
                     else:
                         raise
                 finally:
-                    await clear_net_tap_turn(cdp, task_id)
+                    if submit_in_progress:
+                        self.pool.mark_dirty(lease.tab_id)
+                    await clear_net_tap_turn(cdp, cur_task_id)
 
         try:
             deadline = asyncio.timeout(timeout_s) if timeout_s is not None and timeout_s > 0 else nullcontext()
@@ -595,7 +1038,10 @@ class GeminiWebDriver:
         result.elapsed_s = monotonic() - start
         return result
 
-    async def _stream(self, cdp: CdpSession, task_id, result, baseline, download_media, cancel_event):
+    async def _stream(
+        self, cdp: CdpSession, task_id, result, baseline, download_media, cancel_event,
+        *, connector_name: str | None = None,
+    ):
         prev = (0, 0, 0)
         changed = monotonic()
         fallback_at = changed + 0.95
@@ -648,6 +1094,12 @@ class GeminiWebDriver:
                 if state.get("nonempty") and not fresh and not state.get("generating") and (
                     turn.get("sawRequest") is False or bg_handshake
                 ):
+                    if connector_name:
+                        has_pill, _ = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
+                        if not has_pill:
+                            result.connector_activated = False
+                            result.connector_warning = f"兜底回车发送前检测到 {connector_name} 扩展胶囊丢失，已中止发送"
+                            raise CdpError(result.connector_warning)
                     self.pool.check_cooldown()
                     await _enter(cdp)
                     self.pool.mark_sent()

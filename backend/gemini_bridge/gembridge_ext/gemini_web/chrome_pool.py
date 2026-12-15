@@ -79,7 +79,8 @@ async def ensure_chrome_running(cfg: ChromePoolConfig) -> None:
     args = [
         exe, f"--remote-debugging-port={cfg.port}", "--remote-debugging-address=127.0.0.1",
         f"--user-data-dir={Path(cfg.profile_dir).expanduser().absolute()}", "--window-size=1280,900",
-        "--no-first-run", "--no-default-browser-check", "--disable-background-timer-throttling",
+        "--no-first-run", "--no-default-browser-check", "--disable-blink-features=AutomationControlled",
+        "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
     ]
     if not cfg.foreground:
@@ -239,6 +240,7 @@ class ChromeTabPool:
         self._busy: dict[str, TabLease] = {}
         self._released: dict[str, float] = {}
         self._tab_turns: dict[str, int] = {}
+        self._dirty_tabs: set[str] = set()
         self._lock = asyncio.Lock()
         self._changed = asyncio.Event()
         self._pacing = asyncio.Lock()
@@ -249,10 +251,27 @@ class ChromeTabPool:
         self.download_lock = asyncio.Lock()
 
     def record_turn(self, tab_id: str, new_chat: bool) -> None:
+        if new_chat:
+            self._dirty_tabs.discard(tab_id)
         self._tab_turns[tab_id] = 1 if new_chat else self._tab_turns.get(tab_id, 0) + 1
+
+    def mark_dirty(self, tab_id: str) -> None:
+        if tab_id:
+            self._dirty_tabs.add(tab_id)
+
+    def is_dirty(self, tab_id: str) -> bool:
+        return tab_id in self._dirty_tabs
+
+    def consume_dirty(self, tab_id: str) -> bool:
+        if tab_id in self._dirty_tabs:
+            self._dirty_tabs.discard(tab_id)
+            return True
+        return False
 
     def decide_new_chat(self, tab_id: str, reuse_chat_limit: str,
                         has_explicit_conversation_id: bool) -> bool:
+        if tab_id in self._dirty_tabs:
+            return True
         if has_explicit_conversation_id:
             return False
         turns = self._tab_turns.get(tab_id, 0)
@@ -300,9 +319,11 @@ class ChromeTabPool:
                 if len(self._busy) < cfg.max_tabs:
                     await ensure_chrome_running(cfg)
                     tabs = await list_gemini_tabs(cfg.port)
-                    for stale in self._tab_turns.keys() - self._busy.keys() - {t["id"] for t in tabs}:
+                    live_ids = {t["id"] for t in tabs}
+                    for stale in (self._tab_turns.keys() | self._dirty_tabs) - self._busy.keys() - live_ids:
                         self._tab_turns.pop(stale, None)
                         self._released.pop(stale, None)
+                        self._dirty_tabs.discard(stale)
                     free = [t for t in tabs if t["id"] not in self._busy]
                     ordered = (
                         [t for t in free if t["id"] == preferred_tab_id]
@@ -364,6 +385,7 @@ class ChromeTabPool:
             self._busy.clear()
             self._released.clear()
             self._tab_turns.clear()
+            self._dirty_tabs.clear()
             self._changed.set()
 
 

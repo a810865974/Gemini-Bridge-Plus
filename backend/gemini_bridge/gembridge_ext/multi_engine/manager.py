@@ -1314,8 +1314,14 @@ class MultiEngineManager:
                 inject_repo_map=inject_repo_map,
                 project_name=project_id,
             )
-            if eng == "gemini_web" and prefix.startswith("@Gemini Bridge "):
-                body = re.sub(r"^\s*@gemini\s+bridge(?:\s*[:：,-])?\s*", "", body, count=1, flags=re.IGNORECASE)
+            if eng == "gemini_web" and re.match(r"^@gemini[ \t]+bridge(?=$|\s|[:：,-])", prefix, re.IGNORECASE):
+                body = re.sub(
+                    r"^\s*@gemini[ \t]+bridge(?=$|\s|[:：,-])(?:[ \t]*[:：,-])?[ \t]*(?:\r?\n)*",
+                    "",
+                    body,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
             if auto_outline_block and eng != "gemini_web":
                 prefix = prefix.rstrip() + "\n" + auto_outline_block + "\n\n"
             if guard_enabled and eng != "gemini_web":

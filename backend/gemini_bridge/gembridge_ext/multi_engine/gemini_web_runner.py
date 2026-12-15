@@ -327,12 +327,16 @@ async def run_gemini_web_consult(
         f"[gemini_web] status={res.status} level={res.thinking_level_applied or '-'} "
         f"targetModel={route['model']} targetLevel={level} "
         f"complexity={route['complexity']} modelApplied={res.model_applied or '-'} "
-        f"protocol={res.protocol or '-'} elapsed={res.elapsed_s:.1f}s tab={res.tab_id or '-'}",
+        f"protocol={res.protocol or '-'} elapsed={res.elapsed_s:.1f}s tab={res.tab_id or '-'} "
+        f"connector={res.connector_activated} input={res.input_method or '-'} "
+        f"reset={res.tab_reset_reason or '-'} refusalRetried={res.refusal_retried} promptChars={len(prompt)}",
     ]
     if res.model_warning:
         raw_parts.append(f"[warning] modelWarning={res.model_warning}")
     if res.thinking_level_warning:
         raw_parts.append(f"[warning] {res.thinking_level_warning}")
+    if res.connector_warning:
+        raw_parts.append(f"[warning] connectorWarning={res.connector_warning}")
     if res.thoughts:
         raw_parts.append(f"\n[thoughts]\n{res.thoughts}")
     if res.text:
@@ -359,6 +363,12 @@ async def run_gemini_web_consult(
             "modelWarning": res.model_warning,
             "thinkingLevelApplied": res.thinking_level_applied,
             "thinkingLevelWarning": res.thinking_level_warning,
+            "connectorActivated": res.connector_activated,
+            "connectorWarning": res.connector_warning,
+            "inputMethod": res.input_method,
+            "tabResetReason": res.tab_reset_reason,
+            "refusalRetried": res.refusal_retried,
+            "promptChars": len(prompt),
             "elapsedS": round(res.elapsed_s, 2),
             "retryAfterSec": res.retry_after_sec,
         },
