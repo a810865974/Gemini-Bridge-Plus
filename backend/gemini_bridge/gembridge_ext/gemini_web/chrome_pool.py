@@ -62,16 +62,16 @@ def find_chrome_executable() -> str | None:
     return None
 
 
-async def _cdp_available(port: int) -> bool:
+async def _cdp_available(port: int, *, timeout: float = 0.35) -> bool:
     try:
-        await get_cdp_version(port)
+        await get_cdp_version(port, timeout=timeout)
         return True
     except (httpx.HTTPError, OSError, CdpError, ValueError):
         return False
 
 
-async def ensure_chrome_running(cfg: ChromePoolConfig) -> bool:
-    if await _cdp_available(cfg.port):
+async def ensure_chrome_running(cfg: ChromePoolConfig, *, skip_initial_probe: bool = False) -> bool:
+    if not skip_initial_probe and await _cdp_available(cfg.port):
         return False
     exe = cfg.chrome_path or find_chrome_executable()
     if not exe:
@@ -214,7 +214,7 @@ def _windows_browser_action(cfg: ChromePoolConfig, *, terminate: bool) -> int:
 
 async def bring_chrome_to_front(cfg: ChromePoolConfig) -> dict[str, Any]:
     if not await _cdp_available(cfg.port):
-        await ensure_chrome_running(replace(cfg, foreground=True))
+        await ensure_chrome_running(replace(cfg, foreground=True), skip_initial_probe=True)
         return {"ok": True, "launched": True, "restored": 0}
     restored = 0
     if os.name == "nt":

@@ -79,8 +79,21 @@ class ChromePoolHardeningTests(unittest.TestCase):
                 launched_again = await chrome_pool.ensure_chrome_running(cfg)
             self.assertFalse(launched_again)
 
+            # bring_chrome_to_front must not double-probe _cdp_available before Popen.
+            probe_calls = {"n": 0}
+
+            async def fake_probe(_port: int) -> bool:
+                probe_calls["n"] += 1
+                return probe_calls["n"] >= 2
+
+            with patch.object(chrome_pool, "_cdp_available", side_effect=fake_probe), \
+                 patch.object(chrome_pool.subprocess, "Popen", side_effect=fake_popen):
+                res = await chrome_pool.bring_chrome_to_front(cfg)
+            self.assertTrue(res["ok"] and res["launched"])
+            self.assertEqual(probe_calls["n"], 2)  # 1 initial check + 1 post-Popen readiness check
+
         asyncio.run(run())
-        self.assertEqual(len(captured), 1)
+        self.assertEqual(len(captured), 2)
         self.assertNotIn("--enable-automation", captured[0])
         self.assertNotIn("--disable-blink-features=AutomationControlled", captured[0])
 
