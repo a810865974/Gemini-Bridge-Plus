@@ -70,9 +70,9 @@ async def _cdp_available(port: int) -> bool:
         return False
 
 
-async def ensure_chrome_running(cfg: ChromePoolConfig) -> None:
+async def ensure_chrome_running(cfg: ChromePoolConfig) -> bool:
     if await _cdp_available(cfg.port):
-        return
+        return False
     exe = cfg.chrome_path or find_chrome_executable()
     if not exe:
         raise FileNotFoundError("Set GEMINI_CHROME_PATH to a Chromium executable")
@@ -98,6 +98,7 @@ async def ensure_chrome_running(cfg: ChromePoolConfig) -> None:
     async with asyncio.timeout(15):
         while not await _cdp_available(cfg.port):
             await asyncio.sleep(0.25)
+    return True
 
 
 def _matches_browser(args: list[str], cfg: ChromePoolConfig, *, require_profile: bool = False) -> bool:
@@ -317,7 +318,7 @@ class ChromeTabPool:
             async with self._lock:
                 self.check_cooldown()
                 if len(self._busy) < cfg.max_tabs:
-                    await ensure_chrome_running(cfg)
+                    just_launched = (await ensure_chrome_running(cfg)) is True
                     tabs = await list_gemini_tabs(cfg.port)
                     live_ids = {t["id"] for t in tabs}
                     for stale in (self._tab_turns.keys() | self._dirty_tabs) - self._busy.keys() - live_ids:
@@ -338,7 +339,13 @@ class ChromeTabPool:
                             continue
                         try:
                             cdp = await self._sessions.acquire(cand_key, cand_ws)
-                            key, ws, reused = cand_key, cand_ws, True
+                            cand_url = str(cand.get("url") or "")
+                            fresh_cold_tab = just_launched and (
+                                not cand_url
+                                or cand_url.rstrip("/") == APP_URL.rstrip("/")
+                                or "/app/" not in cand_url
+                            )
+                            key, ws, reused = cand_key, cand_ws, not fresh_cold_tab
                             break
                         except Exception:
                             await self._sessions.close_tab(cand_key)

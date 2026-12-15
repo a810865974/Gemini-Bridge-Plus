@@ -72,12 +72,41 @@ class ChromePoolHardeningTests(unittest.TestCase):
 
             with patch.object(chrome_pool, "_cdp_available", side_effect=fake_avail), \
                  patch.object(chrome_pool.subprocess, "Popen", side_effect=fake_popen):
-                await chrome_pool.ensure_chrome_running(cfg)
+                launched = await chrome_pool.ensure_chrome_running(cfg)
+            self.assertTrue(launched)
+
+            with patch.object(chrome_pool, "_cdp_available", new=AsyncMock(return_value=True)):
+                launched_again = await chrome_pool.ensure_chrome_running(cfg)
+            self.assertFalse(launched_again)
 
         asyncio.run(run())
         self.assertEqual(len(captured), 1)
         self.assertNotIn("--enable-automation", captured[0])
         self.assertNotIn("--disable-blink-features=AutomationControlled", captured[0])
+
+    def test_acquire_tab_cold_launch_not_marked_reused(self) -> None:
+        async def run() -> None:
+            pool = ChromeTabPool(ChromePoolConfig(port=9234))
+            fake_cdp = _FakeCdp()
+            with patch.object(chrome_pool, "ensure_chrome_running", new=AsyncMock(return_value=True)), \
+                 patch.object(chrome_pool, "list_gemini_tabs", new=AsyncMock(return_value=[
+                     {"id": "cold_1", "wsUrl": "ws://127.0.0.1:9234/cold_1", "url": chrome_pool.APP_URL},
+                 ])), \
+                 patch.object(pool._sessions, "acquire", new=AsyncMock(return_value=fake_cdp)):
+                lease = await pool.acquire_tab(new_chat=True)
+                self.assertFalse(lease.reused)
+                await pool.release_tab(lease)
+
+            with patch.object(chrome_pool, "ensure_chrome_running", new=AsyncMock(return_value=False)), \
+                 patch.object(chrome_pool, "list_gemini_tabs", new=AsyncMock(return_value=[
+                     {"id": "cold_1", "wsUrl": "ws://127.0.0.1:9234/cold_1", "url": chrome_pool.APP_URL},
+                 ])), \
+                 patch.object(pool._sessions, "acquire", new=AsyncMock(return_value=fake_cdp)):
+                lease2 = await pool.acquire_tab(new_chat=True)
+                self.assertTrue(lease2.reused)
+                await pool.release_tab(lease2)
+
+        asyncio.run(run())
 
 
 class InputAndRefusalHelperTests(unittest.TestCase):
