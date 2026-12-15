@@ -109,6 +109,13 @@ class InputAndRefusalHelperTests(unittest.TestCase):
         expected = "if ready:\n    execute()\nfinish()"
         self.assertTrue(driver._body_matches_expected("if ready:\r\n    execute()\r\nfinish()\n", expected))
         self.assertFalse(driver._body_matches_expected("if ready: execute() finish()", expected))
+        self.assertFalse(driver._body_matches_expected("if ready:\nexecute()\nfinish()", expected))
+        # Rich-editor Quill auto-list conversion strips '- ' / '1. ' prefixes and collapses blank lines.
+        md_prompt = "请分析以下文件：\n\n- 超大文件 Top 2：\n  1. a.py (9000 行)\n  2. b.py (7600 行)\n"
+        quill_dom = "请分析以下文件：\n超大文件 Top 2：\na.py (9000 行)\nb.py (7600 行)"
+        self.assertTrue(driver._body_matches_expected(quill_dom, md_prompt))
+        # Missing/truncated list item MUST still fail.
+        self.assertFalse(driver._body_matches_expected("请分析以下文件：\n超大文件 Top 2：\na.py (9000 行)", md_prompt))
 
     def test_insert_prompt_text_integrity_partial_paste_and_chunked_fallback(self) -> None:
         async def run() -> None:
@@ -416,6 +423,44 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
                     res5 = await drv5.ask("review code", tab_id="tab_1", new_chat=False)
                 self.assertFalse(res5.ok)
                 self.assertTrue(pool5.is_dirty("tab_1"))
+
+        asyncio.run(run())
+
+    def test_ready_waits_for_new_document_and_mode_hydration_after_reload(self) -> None:
+        async def run() -> None:
+            states = iter([
+                # Initial pre-navigate state
+                {"url": "https://gemini.google.com/app/old", "ready": True, "stale_page": False, "mode_ready": True},
+                # Right after Page.navigate: stale_page is still True (old doc not unloaded yet)
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": True, "mode_ready": True},
+                # New doc loaded, box exists, but Angular mode selector not hydrated yet
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "mode_ready": False},
+                # Fully hydrated
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "mode_ready": True},
+            ])
+            eval_count = {"state": 0, "marked": 0}
+
+            def eval_handler(expr: str):
+                if "window.__gbPreReload = 1" in expr:
+                    eval_count["marked"] += 1
+                    return 1
+                if "stale_page" in expr:
+                    eval_count["state"] += 1
+                    return next(states)
+                return None
+
+            cdp = _FakeCdp(eval_handler=eval_handler)
+            lease = chrome_pool.TabLease(
+                tab_id="tab_1", ws_url="ws://127.0.0.1:9222/tab_1", cdp=cdp, created_at=0.0, reused=True, idle_seconds=0.0,
+            )
+            cfg = chrome_pool.ChromePoolConfig()
+            res = driver.GeminiWebResult(False, "")
+            with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                await driver._ready(lease, cfg, res, new_chat=True)
+            self.assertEqual(eval_count["marked"], 1)
+            self.assertEqual(eval_count["state"], 4)
+            self.assertTrue(any(m == "Page.navigate" for m, _ in cdp.calls))
 
         asyncio.run(run())
 

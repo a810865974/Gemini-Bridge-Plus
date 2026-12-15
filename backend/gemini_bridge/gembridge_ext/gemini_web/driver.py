@@ -112,6 +112,8 @@ const signIn = !box && (first('a[href*="accounts.google.com/ServiceLogin"], a[hr
 return {
     url: location.href,
     ready: document.readyState === 'complete' && !!box && location.hostname === 'gemini.google.com',
+    stale_page: !!window.__gbPreReload,
+    mode_ready: !!first('button[data-test-id="bard-mode-menu-button"], button.input-area-switch'),
     login: location.hostname === 'accounts.google.com',
     sign_in_prompt: !!signIn,
     rate_limited: /rate_limited|too many requests|rate limit|HTTP\s*(403|429)|请求过于频繁|达到.*上限/i.test(alert),
@@ -191,6 +193,12 @@ _PASTE_THRESHOLD_CHARS = 500
 _PASTE_THRESHOLD_NEWLINES = 10
 _CHUNK_MAX_CHARS = 512
 _CHUNK_MAX_LINES = 20
+_READY_TIMEOUT_S = 10.0
+_RELOAD_READY_TIMEOUT_S = 20.0
+_HYDRATION_GRACE_S = 6.0
+_STALE_NAV_GRACE_S = 3.0
+_POST_LOAD_SETTLE_S = 0.35
+_MARKDOWN_LIST_PREFIX_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+(.*)$")
 
 
 def _is_canned_refusal(text: str) -> bool:
@@ -276,6 +284,13 @@ async def _state(cdp, result):
     return state
 
 
+async def _mark_pre_reload(cdp) -> None:
+    try:
+        await cdp.eval("window.__gbPreReload = 1")
+    except Exception:
+        pass
+
+
 async def _ready(lease: TabLease, cfg, result, new_chat):
     cdp = lease.cdp
     try:
@@ -285,23 +300,51 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
             raise
         state = {}
     navigated = False
+    did_load = False
     if new_chat and lease.reused:
+        await _mark_pre_reload(cdp)
         nav = await cdp.send("Page.navigate", {"url": APP_URL})
         _check(nav)
         if nav.get("errorText"):
             raise CdpError(nav["errorText"])
         navigated = True
+        did_load = True
         state = {}
     for attempt in range(2):
         if attempt or navigated or cfg.idle_reload_s <= 0 or lease.idle_seconds <= cfg.idle_reload_s:
-            deadline = monotonic() + 10
+            loop_start = monotonic()
+            deadline = loop_start + (_RELOAD_READY_TIMEOUT_S if did_load else _READY_TIMEOUT_S)
+            first_ready_at: float | None = None
             while True:
-                if state.get("ready") and (not new_chat or _is_new_chat_url(result.url)):
-                    installed = await install_net_tap(cdp)
-                    _check(installed)
-                    if not installed.get("installed"):
-                        raise CdpError(installed.get("error") or "Network tap unavailable")
-                    return
+                base_ready = (
+                    bool(state.get("ready"))
+                    and not state.get("stale_page")
+                    and (not new_chat or _is_new_chat_url(result.url))
+                )
+                if base_ready:
+                    mode_ready = state.get("mode_ready")
+                    if mode_ready is not False:
+                        if did_load:
+                            await asyncio.sleep(_POST_LOAD_SETTLE_S)
+                        installed = await install_net_tap(cdp)
+                        _check(installed)
+                        if not installed.get("installed"):
+                            raise CdpError(installed.get("error") or "Network tap unavailable")
+                        return
+                    now_t = monotonic()
+                    if first_ready_at is None:
+                        first_ready_at = now_t
+                    elif now_t - first_ready_at >= _HYDRATION_GRACE_S:
+                        if did_load:
+                            await asyncio.sleep(_POST_LOAD_SETTLE_S)
+                        installed = await install_net_tap(cdp)
+                        _check(installed)
+                        if not installed.get("installed"):
+                            raise CdpError(installed.get("error") or "Network tap unavailable")
+                        return
+                elif did_load and state.get("stale_page") and monotonic() - loop_start >= _STALE_NAV_GRACE_S:
+                    # Same-URL Page.navigate did not trigger an actual document unload; fall through to Page.reload.
+                    break
                 if monotonic() >= deadline:
                     break
                 await asyncio.sleep(0.2)
@@ -313,7 +356,9 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
         if not attempt:
             if state.get("sign_in_prompt"):
                 raise _LoginRequired("Gemini sign-in required")
+            await _mark_pre_reload(cdp)
             _check(await cdp.send("Page.reload", {"ignoreCache": False}))
+            did_load = True
             state = {}
     if state.get("sign_in_prompt"):
         raise _LoginRequired("Gemini sign-in required")
@@ -664,7 +709,25 @@ async def _activate_connector(cdp, connector_name: str, result: GeminiWebResult)
 
 
 def _body_matches_expected(actual_body: str, expected: str) -> bool:
-    return _normalize_editor_text(actual_body) == _normalize_editor_text(expected)
+    norm_actual = _normalize_editor_text(actual_body)
+    norm_expected = _normalize_editor_text(expected)
+    if norm_actual == norm_expected:
+        return True
+    # Rich-editor tolerance: Quill/ProseMirror auto-converts Markdown list prefixes
+    # ("- item", "  1. item") into <ul><li>/<ol><li> and may collapse blank lines between blocks,
+    # while still preserving every line's content and non-list indentation.
+    actual_lines = [ln for ln in norm_actual.split("\n") if ln.strip()]
+    expected_lines = [ln for ln in norm_expected.split("\n") if ln.strip()]
+    if len(actual_lines) != len(expected_lines):
+        return False
+    for a_line, e_line in zip(actual_lines, expected_lines):
+        if a_line.rstrip() == e_line.rstrip():
+            continue
+        m_exp = _MARKDOWN_LIST_PREFIX_RE.match(e_line)
+        if m_exp and a_line.strip() == m_exp.group(1).strip():
+            continue
+        return False
+    return True
 
 
 async def _read_editor_body(cdp, connector_name: str | None) -> str | None:
@@ -724,10 +787,13 @@ async def _insert_prompt_text(
         await cdp.send("Input.insertText", {"text": chunk})
         if idx + 1 < len(chunks):
             await asyncio.sleep(0.03)
-    body_after = await _read_editor_body(cdp, connector_name)
-    if body_after is None or not _body_matches_expected(body_after, norm):
-        raise CdpError("Chunked prompt insertion verification failed (incomplete editor text or missing connector pill)")
-    result.input_method = "chunked_insert_text"
+    for _ in range(4):
+        body_after = await _read_editor_body(cdp, connector_name)
+        if body_after is not None and _body_matches_expected(body_after, norm):
+            result.input_method = "chunked_insert_text"
+            return
+        await asyncio.sleep(0.05)
+    raise CdpError("Chunked prompt insertion verification failed (incomplete editor text or missing connector pill)")
 
 
 async def _submit(cdp, task_id, prompt, pool, result):
