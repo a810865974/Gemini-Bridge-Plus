@@ -820,7 +820,12 @@ async def _submit(cdp, task_id, prompt, pool, result):
         # Collapse caret to the end after the mention pill; NEVER selectAll over the pill.
         if not await _focus_after_pill(cdp):
             raise CdpError("Cannot focus Gemini editor after connector activation")
-        text_to_write = (" " + body) if body and not body[0].isspace() else body
+        # Keep the @mention pill on its own plain paragraph when body starts with a Markdown list
+        # marker ("- ", "1. "), otherwise Quill converts the pill's <p> into a <li> ("- @Gemini Bridge ...").
+        if body and _MARKDOWN_LIST_PREFIX_RE.match(body.split("\n", 1)[0]):
+            text_to_write = "\n" + body
+        else:
+            text_to_write = (" " + body) if body and not body[0].isspace() else body
         await _insert_prompt_text(cdp, text_to_write, result, connector_name=connector_name)
     else:
         focused = await cdp.eval(_js("""

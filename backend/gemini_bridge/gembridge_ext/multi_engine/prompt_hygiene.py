@@ -839,11 +839,11 @@ def build_hygiene_prefix(
         proj_label = str(project_name or (project_root.name if project_root is not None else "")).strip()
         gw_lines = ["@Gemini Bridge"]
         if proj_label:
-            gw_lines.append(f"- 项目：{proj_label}")
+            gw_lines.append(f"项目：{proj_label}")
         if scoped:
-            gw_lines.append(f"- 关注文件：{scoped}")
+            gw_lines.append(f"关注文件：{scoped}")
         if anchor_lines:
-            gw_lines.append("- 目标文件与行号：")
+            gw_lines.append("目标文件与行号：")
             gw_lines.extend(anchor_lines)
         return "\n".join(gw_lines) + "\n\n"
 
