@@ -132,7 +132,7 @@ def tool_label(name, params):
 class TurnRuntime:
     def __init__(self, engine, session, model, *, on_text, on_progress, on_event,
                  on_token_usage, on_stderr=None, on_cumulative_usage=None,
-                 on_tool_result=None, on_file_changed=None):
+                 on_tool_result=None, on_file_changed=None, on_file_read=None):
         self.engine = engine
         self.label = "Codex" if engine == "codex" else "AGY"
         self.session = session
@@ -146,6 +146,7 @@ class TurnRuntime:
         self.on_stderr = on_stderr
         self.on_tool_result = on_tool_result
         self.on_file_changed = on_file_changed
+        self.on_file_read = on_file_read
         self.capture = current_log.get()
         self.raw: list[str] = []
         self.stderr: list[str] = []
@@ -178,11 +179,16 @@ class TurnRuntime:
         _emit(self.on_stderr, list(lines))
 
     def tokens(self, last, total=None):
-        if _normalize_token_usage(total):
+        has_last = bool(_normalize_token_usage(last))
+        has_total = bool(_normalize_token_usage(total))
+        if has_total:
             self.total = total
-        sample = last if _normalize_token_usage(last) else total
+        if has_last:
+            self.usage = last
+        elif has_total and self.usage is None:
+            self.usage = total
+        sample = last if has_last else (total if has_total else None)
         if isinstance(sample, dict):
-            self.usage = sample
             _emit(self.on_cumulative_usage, self.total)
             _emit(self.on_token_usage, sample)
 
@@ -248,6 +254,11 @@ class TurnRuntime:
         rel = str(path or "").strip()
         if rel:
             _emit(self.on_file_changed, {"path": rel, "contentHash": content_hash})
+
+    def file_read(self, path: str) -> None:
+        rel = str(path or "").strip()
+        if rel:
+            _emit(self.on_file_read, {"path": rel})
 
     def finish(self, status, error=None, *, kind="upstream"):
         if isinstance(error, dict):

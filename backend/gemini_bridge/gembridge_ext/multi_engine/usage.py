@@ -93,19 +93,24 @@ class TurnUsage:
         self.gap = session.get("usageGap", False)
         self.last = self.total = None
         self._reliable_last = None
+        self._first_call_usage: dict[str, Any] | None = None
+        self._first_call_reliable: bool = False
         self.turn_usage = None
 
     def update(self, raw, cumulative=None):
         norm_last = _normalize_token_usage(raw)
         norm_total = _normalize_token_usage(cumulative)
         if norm_last is not None:
-            self.last = norm_last
-            if not self.disjoint and raw is not cumulative:
+            if raw is not cumulative:
+                self.last = norm_last
                 self._reliable_last = norm_last
+                if not self.new and self._first_call_usage is None:
+                    self._first_call_usage = dict(norm_last)
+                    self._first_call_reliable = True
+            elif self._reliable_last is None:
+                self.last = norm_last
         if norm_total is not None:
             self.total = norm_total
-        elif self.disjoint and self.last is not None:
-            self.total = self.last
         usage = _usage_delta(self.total, self.previous, disjoint_cache=self.disjoint,
                              is_new_thread=self.new) or self.last
         self.turn_usage = usage
@@ -115,10 +120,20 @@ class TurnUsage:
 
     @property
     def last_call_input_tokens(self) -> int | None:
-        if self.disjoint or not isinstance(self._reliable_last, dict):
+        if not isinstance(self._reliable_last, dict):
             return None
         inp = int(self._reliable_last.get("inputTokens") or 0)
+        if self.disjoint:
+            inp += int(self._reliable_last.get("cachedInputTokens") or 0)
         return inp if inp > 0 else None
+
+    @property
+    def context_source(self) -> str:
+        return "observed" if self.last_call_input_tokens is not None else "unknown"
+
+    @property
+    def context_confidence(self) -> str:
+        return "high" if self.last_call_input_tokens is not None else "low"
 
     @property
     def turn_consumed_input_tokens(self) -> int | None:
@@ -131,10 +146,28 @@ class TurnUsage:
         return inp if inp > 0 else None
 
     def session_fields(self):
+        first_input: int | None = None
+        first_cached: int | None = None
+        first_hit_pct: float | None = None
+        if self._first_call_reliable and isinstance(self._first_call_usage, dict):
+            fi = int(self._first_call_usage.get("inputTokens") or 0)
+            fc = int(self._first_call_usage.get("cachedInputTokens") or 0)
+            if self.disjoint:
+                fi += fc
+            first_input = fi if fi > 0 else None
+            first_cached = fc
+            raw_pct = self._first_call_usage.get("cacheHitPct")
+            first_hit_pct = float(raw_pct) if isinstance(raw_pct, (int, float)) else None
         return {
             "lastUsage": self.last or (self.previous if self.disjoint else None),
             "lastCumulativeUsage": self.total or self.previous,
             "usageGap": self.total is None,
             "lastCallInputTokens": self.last_call_input_tokens,
             "turnConsumedInputTokens": self.turn_consumed_input_tokens,
+            "contextSource": self.context_source,
+            "contextConfidence": self.context_confidence,
+            "firstCallInputTokens": first_input,
+            "firstCallCachedInputTokens": first_cached,
+            "firstCallCacheHitPct": first_hit_pct,
+            "firstCallUsageReliable": self._first_call_reliable,
         }

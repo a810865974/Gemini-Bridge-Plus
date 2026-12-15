@@ -772,6 +772,7 @@ def register_extensions(ctx, state: Path) -> None:
         timeout_sec: int | None = None,
         wait_sec: int | None = None,
         explicit_override: bool = False,
+        session_policy: str = "auto",
         project: str | None = None,
     ) -> dict[str, Any]:
         """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via official local Codex or AGY CLI (no workspace edits). Prefer passing `anchors` for known locations (auto-inlined locally) and reusing `conversation_id` on follow-ups to preserve prompt cache. For 3-model roundtable discussions: pass `moderator_take` on Round 1 (recorded for group chat UI only, NOT leaked to Codex/AGY so Round 1 stays blind) and pass packed peer replies via `relay_context` on Round 2+ (sent to Codex/AGY, hidden from chat bubbles)."""
@@ -792,6 +793,7 @@ def register_extensions(ctx, state: Path) -> None:
             timeout_sec=timeout_sec,
             wait_sec=wait_sec,
             explicit_override=explicit_override,
+            session_policy=session_policy,
             cp_store=None,
             connection_id=_current_connection_id(),
         )
@@ -811,6 +813,7 @@ def register_extensions(ctx, state: Path) -> None:
         timeout_sec: int | None = None,
         wait_sec: int | None = None,
         explicit_override: bool = False,
+        session_policy: str = "auto",
         project: str | None = None,
     ) -> dict[str, Any]:
         """Delegate one workspace edit to the local Codex or AGY CLI with a write lock, Checkpoint, Git diff and L0 digest.
@@ -836,6 +839,7 @@ def register_extensions(ctx, state: Path) -> None:
             timeout_sec=timeout_sec,
             wait_sec=wait_sec,
             explicit_override=explicit_override,
+            session_policy=session_policy,
             cp_store=cp_store,
             connection_id=_current_connection_id(),
         )

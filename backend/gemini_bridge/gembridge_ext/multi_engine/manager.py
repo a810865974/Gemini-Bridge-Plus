@@ -2,6 +2,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import Future
 import hashlib
+import stat
 from .. import ai_reviewer
 from .. import config as token_config
 from ..config import is_token_saving_enabled
@@ -22,6 +23,8 @@ from .gemini_web_runner import (
 )
 from .runtime import _terminate_subprocess_tree
 from .usage import TurnUsage, _compute_codex_usage_delta
+
+VALID_SESSION_POLICIES = {"auto", "resume", "fresh_with_handoff", "fresh_clean"}
 from .config import get_multi_engine_config,save_multi_engine_config
 from .delegate_guard import (
     HANDOFF_DIGEST_MAX_CHARS,
@@ -1011,10 +1014,14 @@ class MultiEngineManager:
         timeout_sec: int | None = None,
         wait_sec: int | None = None,
         explicit_override: bool = False,
+        session_policy: str = "auto",
         cp_store: CheckpointStore | None = None,
         connection_id: str = "",
         _resolved_params: tuple[str, str, str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        norm_session_policy = str(session_policy or "auto").strip().lower()
+        if norm_session_policy not in VALID_SESSION_POLICIES:
+            norm_session_policy = "auto"
         eng, mdl, eff, cfg = _resolved_params or self._resolve_params(
             engine=engine,
             readonly=readonly,
@@ -1373,6 +1380,7 @@ class MultiEngineManager:
             "lastEventTs": time.time(),
             "stderrTail": [],
             "idleRetried": False,
+            "sessionPolicy": norm_session_policy,
         }
         self._jobs[job_id] = job
         self._cancel_events[job_id] = cancel_ev
@@ -1443,6 +1451,33 @@ class MultiEngineManager:
             if dec.tripped:
                 _handle_watchdog_trip(dec)
 
+        observed_read_meta: dict[str, dict[str, Any]] = {}
+
+        def _on_file_read(evt: dict[str, Any]) -> None:
+            raw_path = str((evt or {}).get("path") or "").strip()
+            if not raw_path:
+                return
+            try:
+                p = Path(raw_path)
+                root_p = Path(project_root_key)
+                if not p.is_absolute():
+                    p = root_p / p
+                resolved = p.resolve()
+                if not CheckpointStore._path_within_root(str(resolved), root_p):
+                    return
+                rel_path = resolved.relative_to(root_p).as_posix()
+                if not rel_path or rel_path == ".":
+                    return
+                st = os.stat(resolved)
+                if not stat.S_ISREG(st.st_mode):
+                    return
+                observed_read_meta[rel_path] = {
+                    "mtimeNs": str(st.st_mtime_ns),
+                    "size": int(st.st_size),
+                }
+            except Exception:
+                pass
+
         def _on_file_changed(evt: dict[str, Any]) -> None:
             if active_watchdog is None or cancel_ev.is_set():
                 return
@@ -1475,14 +1510,14 @@ class MultiEngineManager:
                     explicit_model=model,
                     explicit_effort=effort,
                     conversation_id=session_id,
-                    timeout_sec=timeout_sec,
+                    timeout_sec=t_sec,
                     config=cfg,
                     cancel_event=cancel_ev,
                     on_progress=_on_progress,
                     on_text=_on_text,
                     on_event=_on_event,
                 )
-            return await run_agy_headless(conversation_id=session_id, **options)
+            return await run_agy_headless(conversation_id=session_id, on_file_read=_on_file_read, **options)
 
         def _persist_session_state(
             tid: str,
@@ -1490,10 +1525,12 @@ class MultiEngineManager:
             digest_text: str = "",
             quota_after: dict[str, Any] | None = None,
             changed_files: list[str] | None = None,
+            last_status: str = "",
         ) -> None:
             if not tid:
                 return
             usage_fields = usage.session_fields()
+            is_resumed = bool(effective_conv_id and tid == effective_conv_id and isinstance(prev_sess, dict))
             after_key = "codex5h" if eng == "codex" else "agy5h"
             after_5h = (quota_after or {}).get(after_key) if isinstance(quota_after, dict) else None
             if isinstance(quota_before_5h, (int, float)) and isinstance(after_5h, (int, float)):
@@ -1517,6 +1554,44 @@ class MultiEngineManager:
                     merged_files.append(np)
             merged_files = merged_files[-SESSION_READ_FILES_CAP:]
 
+            lineage_id = (
+                str(prev_sess.get("lineageId") or effective_conv_id)
+                if is_resumed
+                else tid
+            )
+            prev_retry_round = int(prev_sess.get("lineageRetryRound") or 0) if is_resumed else 0
+            prev_discuss_round = int(prev_sess.get("lineageDiscussRound") or 0) if is_resumed else 0
+            lineage_retry_round = (
+                prev_retry_round + 1
+                if (is_resumed and not readonly)
+                else prev_retry_round
+            )
+            lineage_discuss_round = (
+                (prev_discuss_round + 1 if is_resumed else 1)
+                if (readonly and (is_resumed or bool(relay_clean)))
+                else prev_discuss_round
+            )
+            resume_idle_seconds: float | None = None
+            if is_resumed:
+                raw_prev_ts = prev_sess.get("updatedTs")
+                if isinstance(raw_prev_ts, (int, float)) and not isinstance(raw_prev_ts, bool):
+                    resume_idle_seconds = round(max(0.0, float(job["createdTs"]) - float(raw_prev_ts)), 1)
+
+            merged_observed: dict[str, dict[str, Any]] = {}
+            if is_resumed and isinstance(prev_sess.get("observedReadFiles"), dict):
+                for k, v in prev_sess["observedReadFiles"].items():
+                    nk = str(k or "").replace("\\", "/").strip()
+                    if nk and isinstance(v, dict):
+                        merged_observed[nk] = dict(v)
+            for k, v in observed_read_meta.items():
+                nk = str(k or "").replace("\\", "/").strip()
+                if nk and isinstance(v, dict):
+                    merged_observed.pop(nk, None)
+                    merged_observed[nk] = dict(v)
+            if len(merged_observed) > SESSION_READ_FILES_CAP:
+                keep_keys = list(merged_observed.keys())[-SESSION_READ_FILES_CAP:]
+                merged_observed = {k: merged_observed[k] for k in keep_keys}
+
             self._save_session_entry(tid, {
                 "engine": eng, "model": mdl, "readonly": readonly,
                 "projectId": project_id, "projectRoot": project_root_key,
@@ -1527,6 +1602,15 @@ class MultiEngineManager:
                 "cumDelta5h": cum_delta_5h,
                 "lastDigest": str(digest_text or "")[:HANDOFF_DIGEST_MAX_CHARS],
                 "readFiles": merged_files,
+                "lineageId": lineage_id,
+                "lineageRetryRound": lineage_retry_round,
+                "lineageDiscussRound": lineage_discuss_round,
+                "rotatedFrom": "",
+                "resumeIdleSeconds": resume_idle_seconds,
+                "lastTurnSteps": active_watchdog.steps if active_watchdog is not None else None,
+                "lastStatus": last_status,
+                "declaredFiles": list(tracked_files),
+                "observedReadFiles": merged_observed,
                 **usage_fields,
             })
 
@@ -1613,6 +1697,7 @@ class MultiEngineManager:
                             replay_prior_usage = _merge_replay_usage(replay_prior_usage, attempt_usage)
                             usage = TurnUsage(eng, None)
                             cumulative = None
+                            observed_read_meta.clear()
                             res = await _run("", full_prompt)
                 elif (
                     readonly
@@ -1647,6 +1732,7 @@ class MultiEngineManager:
                         replay_prior_usage = _merge_replay_usage(replay_prior_usage, attempt_usage)
                         usage = TurnUsage(eng, None)
                         cumulative = None
+                        observed_read_meta.clear()
                         res = await _run("", full_prompt + "\n\n" + correction_prompt)
 
                 final_tid = str(res.get("threadId") or session_id)
@@ -1674,6 +1760,7 @@ class MultiEngineManager:
                     _persist_session_state(
                         final_tid,
                         digest_text=str(res.get("assistantText") or ""),
+                        last_status=final_status,
                     )
 
                 # Optional local verification command(s) (sequential, short-circuit on failure)
@@ -1807,6 +1894,7 @@ class MultiEngineManager:
                             digest_text=final_digest or assistant_text,
                             quota_after=terminal.get("quotaAfter"),
                             changed_files=terminal.get("changedFiles") or [],
+                            last_status=final_status,
                         )
                     try:
                         self._persist_usage_record(terminal, assistant_text=assistant_text)
