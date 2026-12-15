@@ -91,6 +91,7 @@ class BrowserMock(unittest.IsolatedAsyncioTestCase):
         for module in (driver, chrome_pool):
             self.enterContext(patch.object(module, "monotonic", side_effect=lambda: self.now))
         self.sleep = self.enterContext(patch.object(asyncio, "sleep", side_effect=self.advance))
+        self.enterContext(patch.object(driver, "_human_sleep", side_effect=lambda lo, hi: self.advance(lo)))
         self.install = self.enterContext(patch.object(driver, "install_net_tap", return_value={"installed": True}))
         self.begin = self.enterContext(patch.object(driver, "begin_net_tap_turn", return_value={"ok": True}))
         self.read = self.enterContext(patch.object(driver, "read_net_tap_turn", return_value={
@@ -394,7 +395,10 @@ class DriverTests(BrowserMock):
         keys = self.events("Input.dispatchKeyEvent")
         self.assertEqual([k["type"] for k in keys], ["keyDown", "keyUp"])
         self.assertEqual(len(self.events("Input.insertText")), 1)
-        self.assertEqual(len(self.events("Input.dispatchMouseEvent")), 3)
+        mouse = self.events("Input.dispatchMouseEvent")
+        self.assertGreaterEqual(len(mouse), 3)
+        self.assertEqual([m["type"] for m in mouse[-2:]], ["mousePressed", "mouseReleased"])
+        self.assertTrue(all(m["type"] == "mouseMoved" for m in mouse[:-2]))
 
     async def test_timeout_no_resubmission(self):
         self.read.side_effect = TimeoutError()

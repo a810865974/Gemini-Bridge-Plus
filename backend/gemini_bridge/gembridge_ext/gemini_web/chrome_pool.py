@@ -475,32 +475,31 @@ class ChromeTabPool:
                     if self._closed:
                         return
                     if not self._busy:
+                        await self._close_all_locked()
                         self._closed = True
-                        break
+                        self._changed.set()
+                        return
                     self._changed.clear()
                 await self._changed.wait()
-        except BaseException:
+        finally:
             async with self._lock:
                 self._drain_waiters = max(0, self._drain_waiters - 1)
                 if self._drain_waiters == 0 and not self._closed:
                     self._draining = False
                     self._changed.set()
-            raise
-        try:
-            await self.close_all()
-        finally:
-            async with self._lock:
-                self._drain_waiters = max(0, self._drain_waiters - 1)
+
+    async def _close_all_locked(self) -> None:
+        # Disconnect CDP without closing the user's browser tabs.
+        await self._sessions.close_all()
+        self._busy.clear()
+        self._released.clear()
+        self._tab_turns.clear()
+        self._dirty_tabs.clear()
+        self._changed.set()
 
     async def close_all(self) -> None:
-        # Disconnect CDP without closing the user's browser tabs.
         async with self._lock:
-            await self._sessions.close_all()
-            self._busy.clear()
-            self._released.clear()
-            self._tab_turns.clear()
-            self._dirty_tabs.clear()
-            self._changed.set()
+            await self._close_all_locked()
 
 
 async def restart_chrome(pool: ChromeTabPool, cfg: ChromePoolConfig) -> dict[str, Any]:

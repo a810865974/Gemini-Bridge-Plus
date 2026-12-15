@@ -312,6 +312,8 @@ class CdpSession:
             raise CdpError(f"CDP {method} send error: {exc}") from exc
         finally:
             self._pending.pop(msg_id, None)
+            if fut.done() and not fut.cancelled():
+                fut.exception()
 
     async def eval(
         self,

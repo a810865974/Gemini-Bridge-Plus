@@ -674,7 +674,7 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
 const fs = require('fs');
 const src = fs.readFileSync({json.dumps(str(runtime_path))}, 'utf8');
 const factory = eval('(' + src + ')');
-const rt = factory(4);
+const rt = factory(5);
 
 // 1) P0 #1: createProcessSessionParser.drain() must trigger onOverflow on >8MB incomplete length-prefixed frame
 let overflowed = false;
@@ -930,14 +930,14 @@ function makeStreamResp(rid, rcid, text) {{
             fake_cdp = SimpleNamespace(is_connected=True)
             lease = TabLease("tab_a", "ws://a", fake_cdp, True, 0.0, 0.0)
             drv_a.pool._busy["tab_a"] = lease
-            orig_close = drv_a.pool.close_all
+            orig_close = drv_a.pool._close_all_locked
 
             async def wrapped_close():
                 await orig_close()
                 order.append("closed_a")
                 closed_a.set()
 
-            drv_a.pool.close_all = wrapped_close
+            drv_a.pool._close_all_locked = wrapped_close
             ready_a.set()
             await asyncio.to_thread(release_a.wait, 5.0)
             order.append("releasing_a")
@@ -965,20 +965,31 @@ function makeStreamResp(rid, rcid, text) {{
             self.assertEqual(order, ["releasing_a", "closed_a", "acquired_b"])
             await runner.close_gemini_web_driver()
 
-            # When _DRIVER is None, _probe_existing_tab must lease via shared pool (marking _busy).
-            seen_busy: list[bool] = []
-            fake_cdp = SimpleNamespace(is_connected=True)
+            # When _DRIVER is None, _probe_existing_tab must NOT pollute _DRIVER with default config;
+            # it runs the fallback probe path guarded by _FALLBACK_PROBES[port].
+            seen_fallback: list[tuple[bool, int]] = []
+
+            class _FakeCdp:
+                def __init__(self, _ws: str):
+                    pass
+
+                async def connect(self, timeout: float = 1.0):
+                    return None
+
+                async def close(self):
+                    return None
 
             async def fake_probe_menu(_cdp):
-                seen_busy.append("tab_p" in runner._DRIVER.pool._busy)
+                seen_fallback.append((runner._DRIVER is None, runner._FALLBACK_PROBES.get(9555, 0)))
                 return {"ok": True}
 
-            with patch.object(chrome_pool.CdpSessionPool, "acquire", new=AsyncMock(return_value=fake_cdp)), \
+            with patch.object(runner, "CdpSession", _FakeCdp), \
                  patch.object(runner, "probe_mode_menu", side_effect=fake_probe_menu):
                 info = await runner._probe_existing_tab(9555, [{"id": "tab_p", "wsUrl": "ws://p"}])
             self.assertTrue(info["ok"])
-            self.assertEqual(seen_busy, [True])
-            await runner.close_gemini_web_driver()
+            self.assertEqual(seen_fallback, [(True, 1)])
+            self.assertIsNone(runner._DRIVER)
+            self.assertEqual(runner._FALLBACK_PROBES.get(9555, 0), 0)
 
         try:
             asyncio.run(run_b())
@@ -1107,6 +1118,104 @@ function makeStreamResp(rid, rcid, text) {{
             await runner.close_gemini_web_driver()
 
         asyncio.run(run())
+
+    def test_connector_long_text_skips_paste_and_human_click(self) -> None:
+        async def run() -> None:
+            sent: list[tuple[str, dict]] = []
+            evals: list[str] = []
+            long_body = "line\n" * 60 + "x" * 900
+
+            class _FakeCdp:
+                async def send(self, method: str, params: dict, **_kw):
+                    sent.append((method, dict(params)))
+                    return {}
+
+                async def eval(self, script: str, **_kw):
+                    evals.append(script)
+                    if "hasPill" in script:
+                        return {"hasPill": True, "bodyText": long_body}
+                    return True
+
+            cdp = _FakeCdp()
+            res = driver.GeminiWebResult(ok=True, text="")
+            with patch.object(driver, "_human_sleep", new=AsyncMock()):
+                await driver._insert_prompt_text(cdp, long_body, res, connector_name="Gemini Bridge")
+            self.assertEqual(res.input_method, "chunked_insert_text")
+            self.assertFalse(any("ClipboardEvent" in s for s in evals))
+            self.assertTrue(any(m == "Input.insertText" for m, _ in sent))
+
+            # Human-like _click must never pass width/height to CDP and must emit move -> press -> release.
+            sent.clear()
+            with patch.object(driver, "_human_sleep", new=AsyncMock()):
+                await driver._click(cdp, {"x": 400, "y": 300, "width": 40, "height": 40}, profile="menu")
+                await driver._click(cdp, {"x": 600, "y": 500, "width": 48, "height": 48}, profile="button")
+            mouse_events = [p for m, p in sent if m == "Input.dispatchMouseEvent"]
+            self.assertGreaterEqual(len(mouse_events), 8)
+            for ev in mouse_events:
+                self.assertNotIn("width", ev)
+                self.assertNotIn("height", ev)
+            self.assertIn(cdp, driver._LAST_MOUSE_POS)
+            driver._clear_mouse_pos(cdp)
+            self.assertNotIn(cdp, driver._LAST_MOUSE_POS)
+
+            # Cancellation between mousePressed and mouseReleased must still emit mouseReleased.
+            sent.clear()
+            cancel_on_press = [0]
+
+            async def flaky_sleep(_lo: float, _hi: float):
+                if any(p.get("type") == "mousePressed" for _, p in sent):
+                    cancel_on_press[0] += 1
+                    raise asyncio.CancelledError()
+
+            with patch.object(driver, "_human_sleep", side_effect=flaky_sleep):
+                with self.assertRaises(asyncio.CancelledError):
+                    await driver._click(cdp, {"x": 100, "y": 200}, profile="button")
+            self.assertEqual(cancel_on_press[0], 1)
+            types = [p["type"] for m, p in sent if m == "Input.dispatchMouseEvent"]
+            self.assertEqual(types[-2:], ["mousePressed", "mouseReleased"])
+
+        asyncio.run(run())
+
+    def test_drain_and_close_waits_for_close_all_and_no_waiter_leak(self) -> None:
+        async def run() -> None:
+            pool = ChromeTabPool(ChromePoolConfig(max_tabs=1))
+            close_started = asyncio.Event()
+            allow_finish = asyncio.Event()
+            order: list[str] = []
+
+            async def slow_close():
+                close_started.set()
+                await allow_finish.wait()
+                order.append("sessions_closed")
+
+            pool._sessions.close_all = slow_close
+
+            async def waiter(name: str):
+                await pool.drain_and_close()
+                order.append(f"{name}_done")
+
+            t1 = asyncio.create_task(waiter("w1"))
+            await close_started.wait()
+            t2 = asyncio.create_task(waiter("w2"))
+            await asyncio.sleep(0.02)
+            # Neither waiter may return before _close_all_locked completes.
+            self.assertFalse(t1.done())
+            self.assertFalse(t2.done())
+
+            allow_finish.set()
+            await asyncio.gather(t1, t2)
+            self.assertEqual(order[0], "sessions_closed")
+            self.assertEqual(pool._drain_waiters, 0)
+            self.assertTrue(pool._closed)
+
+        asyncio.run(run())
+
+    def test_redo_selector_supports_chinese_and_scoped_refresh_icon(self) -> None:
+        src = Path(driver.__file__).read_text(encoding="utf-8")
+        self.assertIn('button[aria-label*="重做"]', src)
+        self.assertIn('button[aria-label*="重試"]', src)
+        self.assertIn('if (!btn && last)', src)
+        self.assertIn('last.querySelectorAll(\'button:has(mat-icon[fonticon="refresh"])\')', src)
 
 
 if __name__ == "__main__":

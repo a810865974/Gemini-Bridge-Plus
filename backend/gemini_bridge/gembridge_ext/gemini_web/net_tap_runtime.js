@@ -1,7 +1,7 @@
 // Dual-protocol read-only network stream tap for Gemini Web (StreamGenerate + processSession WebChannel).
 // Adapted from gemini-web-bot (MIT License, Copyright (c) 2026 M0tasy).
-// v4: Symbol-hidden host/API (zero window.__gwb* globals), WeakMap XHR metadata,
-// stale-GET error timestamp guard, strict cross-turn rid isolation, and resilient Base64/Protobuf/CJK framing.
+// v5: Symbol-hidden host/API (zero window.__gwb* globals), WeakMap XHR metadata,
+// stale-GET error timestamp guard, strict cross-turn rid/rcid isolation, overflow guard, and resilient Base64/Protobuf/CJK framing.
 function createNetTapRuntime(version = 5) {
   const MAX_TURNS = 16
   const MAX_COMPLETED_RIDS = 16
@@ -498,7 +498,7 @@ function createNetTapRuntime(version = 5) {
 
     return {
       push(chunk) {
-        if (!chunk) return
+        if (!chunk || overflowed) return
         buf += chunk
         drain()
       },
@@ -536,6 +536,7 @@ function createNetTapRuntime(version = 5) {
       cid: null,
       rid: null,
       rcid: null,
+      allowRid: null,
       ignoreRcid: null,
       done: false,
       end: false,

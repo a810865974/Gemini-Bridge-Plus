@@ -4,10 +4,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import random
 import re
 import tempfile
 import uuid
+import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -97,7 +99,7 @@ const point = e => {
     if (!e || e.disabled || e.getAttribute('aria-disabled') === 'true') return null;
     e.scrollIntoView({block:'center',behavior:'instant'});
     const r = e.getBoundingClientRect(), x = r.x+r.width/2, y = r.y+r.height/2;
-    return e.contains(document.elementFromPoint(x,y)) ? {x,y} : null;
+    return e.contains(document.elementFromPoint(x,y)) ? {x, y, width: r.width, height: r.height} : null;
 };
 """
 
@@ -319,6 +321,7 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
         _check(nav)
         if nav.get("errorText"):
             raise CdpError(nav["errorText"])
+        _clear_mouse_pos(cdp)
         navigated = True
         did_load = True
         state = {}
@@ -364,6 +367,7 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
                 raise _LoginRequired("Gemini sign-in required")
             await _mark_pre_reload(cdp)
             _check(await cdp.send("Page.reload", {"ignoreCache": False}))
+            _clear_mouse_pos(cdp)
             did_load = True
             state = {}
     if state.get("sign_in_prompt"):
@@ -383,7 +387,7 @@ class _ModeMenu:
             raise CdpError("找不到 Gemini 模式选择器")
         self.depth = max(self.depth, 1)
         self.current = trigger["text"] or trigger["aria"]
-        await asyncio.sleep(0.35)
+        await _human_sleep(0.28, 0.45)
         menu = await self.cdp.eval(_READ_MODELS)
         if not menu["models"]:
             raise CdpError("未读取到 Gemini 模型选项")
@@ -393,13 +397,13 @@ class _ModeMenu:
         if not await self.cdp.eval(_OPEN_THINKING):
             return []
         self.depth = 2
-        await asyncio.sleep(0.35)
+        await _human_sleep(0.28, 0.45)
         return await self.cdp.eval(_READ_LEVELS)
 
     async def pick(self, item):
         if not await self.cdp.eval(_pick_script(item)):
             raise CdpError("选项已失效或上锁")
-        await asyncio.sleep(0.35)
+        await _human_sleep(0.28, 0.45)
 
     async def close(self):
         try:
@@ -528,14 +532,113 @@ async def _press_key(cdp, key: str, vk: int, *, timeout: float | None = None) ->
         }, **kwargs)
 
 
-async def _click(cdp, point):
+_LAST_MOUSE_POS: weakref.WeakKeyDictionary[Any, tuple[float, float]] = weakref.WeakKeyDictionary()
+
+
+def _clear_mouse_pos(cdp: Any) -> None:
+    try:
+        _LAST_MOUSE_POS.pop(cdp, None)
+    except TypeError:
+        pass
+
+
+async def _human_sleep(lo: float, hi: float) -> None:
+    await asyncio.sleep(random.uniform(lo, hi))
+
+
+async def _click(cdp, point, *, profile: Literal["button", "menu"] = "button"):
     if not point:
         raise CdpError("Button unavailable or obscured")
-    await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", **point})
-    for kind in ("mousePressed", "mouseReleased"):
+    tx = float(point["x"])
+    ty = float(point["y"])
+    w = point.get("width")
+    h = point.get("height")
+    if isinstance(w, (int, float)) and isinstance(h, (int, float)) and w > 0 and h > 0:
+        jx = min(float(w) * 0.12, 5.0)
+        jy = min(float(h) * 0.12, 5.0)
+        tx += random.uniform(-jx, jx)
+        ty += random.uniform(-jy, jy)
+
+    if profile == "menu":
+        theta = random.uniform(0.0, 2.0 * math.pi)
+        dist = random.uniform(25.0, 60.0)
+        sx = max(0.0, tx + math.cos(theta) * dist)
+        sy = max(0.0, ty + math.sin(theta) * dist)
+        steps = random.randint(2, 3)
+        step_delay = (0.025, 0.040)
+        hover_delay = (0.040, 0.070)
+        press_delay = (0.045, 0.080)
+    else:
+        try:
+            prev = _LAST_MOUSE_POS.get(cdp)
+        except TypeError:
+            prev = None
+        if prev is not None:
+            dx = prev[0] - tx
+            dy = prev[1] - ty
+            d = math.hypot(dx, dy)
+            if d < 1.0:
+                theta = random.uniform(0.0, 2.0 * math.pi)
+                dist = random.uniform(60.0, 150.0)
+                sx = max(0.0, tx + math.cos(theta) * dist)
+                sy = max(0.0, ty + math.sin(theta) * dist)
+            else:
+                clamped = min(max(d, 60.0), 150.0)
+                scale = clamped / d
+                sx = max(0.0, tx + dx * scale)
+                sy = max(0.0, ty + dy * scale)
+        else:
+            theta = random.uniform(0.0, 2.0 * math.pi)
+            dist = random.uniform(60.0, 150.0)
+            sx = max(0.0, tx + math.cos(theta) * dist)
+            sy = max(0.0, ty + math.sin(theta) * dist)
+        steps = random.randint(4, 6)
+        step_delay = (0.030, 0.055)
+        hover_delay = (0.060, 0.120)
+        press_delay = (0.050, 0.095)
+
+    arc = random.uniform(-0.15, 0.15)
+    cx = (sx + tx) / 2.0 - (ty - sy) * arc
+    cy = (sy + ty) / 2.0 + (tx - sx) * arc
+    for i in range(1, steps + 1):
+        if i == steps:
+            px, py = tx, ty
+        else:
+            u = i / steps
+            t = 1.0 - (1.0 - u) ** 2
+            omt = 1.0 - t
+            px = max(0.0, omt * omt * sx + 2.0 * omt * t * cx + t * t * tx)
+            py = max(0.0, omt * omt * sy + 2.0 * omt * t * cy + t * t * ty)
         await cdp.send("Input.dispatchMouseEvent", {
-            "type": kind, **point, "button": "left", "clickCount": 1,
+            "type": "mouseMoved", "x": round(px, 2), "y": round(py, 2),
         })
+        if i < steps:
+            await _human_sleep(*step_delay)
+
+    await _human_sleep(*hover_delay)
+    final_x, final_y = round(tx, 2), round(ty, 2)
+    await cdp.send("Input.dispatchMouseEvent", {
+        "type": "mousePressed", "x": final_x, "y": final_y, "button": "left", "clickCount": 1,
+    })
+    released = False
+    try:
+        await _human_sleep(*press_delay)
+        await cdp.send("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": final_x, "y": final_y, "button": "left", "clickCount": 1,
+        })
+        released = True
+    finally:
+        if not released:
+            try:
+                await cdp.send("Input.dispatchMouseEvent", {
+                    "type": "mouseReleased", "x": final_x, "y": final_y, "button": "left", "clickCount": 1,
+                })
+            except BaseException:
+                pass
+    try:
+        _LAST_MOUSE_POS[cdp] = (final_x, final_y)
+    except TypeError:
+        pass
 
 
 def _inspect_connector_pill_js(name: str) -> str:
@@ -699,7 +802,7 @@ async def _activate_connector(cdp, connector_name: str, result: GeminiWebResult)
                 """))
             await asyncio.sleep(0.12)
         if matched_pt:
-            await _click(cdp, matched_pt)
+            await _click(cdp, matched_pt, profile="menu")
             mount_deadline = monotonic() + 0.45
             while monotonic() < mount_deadline:
                 mounted, _ = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
@@ -770,22 +873,26 @@ async def _insert_prompt_text(
         await cdp.send("Input.insertText", {"text": norm})
         result.input_method = "insert_text"
         return
-    paste_res = await cdp.eval(_js(
-        "const payload = " + json.dumps(norm) + ";"
-        """
-        if (!box) return {dispatched: false};
-        box.focus();
-        try {
-            const dt = new DataTransfer();
-            dt.setData('text/plain', payload);
-            const ev = new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true});
-            box.dispatchEvent(ev);
-        } catch (e) {
-            return {dispatched: false};
-        }
-        return {dispatched: true};
-        """
-    ))
+    # Skip synthetic ClipboardEvent('paste') when a @connector pill is mounted:
+    # untrusted paste events can corrupt Quill/Angular mention-blot metadata and stall submission.
+    paste_res = None
+    if not connector_name:
+        paste_res = await cdp.eval(_js(
+            "const payload = " + json.dumps(norm) + ";"
+            """
+            if (!box) return {dispatched: false};
+            box.focus();
+            try {
+                const dt = new DataTransfer();
+                dt.setData('text/plain', payload);
+                const ev = new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true});
+                box.dispatchEvent(ev);
+            } catch (e) {
+                return {dispatched: false};
+            }
+            return {dispatched: true};
+            """
+        ))
     if isinstance(paste_res, dict) and paste_res.get("dispatched"):
         # Poll briefly for Quill async paste handling and verify full text integrity (and pill presence).
         for _ in range(5):
@@ -797,17 +904,13 @@ async def _insert_prompt_text(
         # Paste failed or only partially wrote -> clean editor before chunked fallback to avoid duplication.
         if not await _clear_editor(cdp):
             raise CdpError("Cannot reset editor after incomplete paste")
-        if connector_name:
-            await _activate_connector(cdp, connector_name, result)
-            if not await _focus_after_pill(cdp):
-                raise CdpError("Cannot focus Gemini editor after connector re-activation")
     chunks = _chunk_text(norm)
     for idx, chunk in enumerate(chunks):
         if idx > 0:
             await _focus_after_pill(cdp)
         await cdp.send("Input.insertText", {"text": chunk})
         if idx + 1 < len(chunks):
-            await asyncio.sleep(0.08)
+            await _human_sleep(0.20, 0.45)
     for _ in range(4):
         body_after = await _read_editor_body(cdp, connector_name)
         if body_after is not None and _body_matches_expected(body_after, norm):
@@ -827,6 +930,8 @@ async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str,
         await _activate_connector(cdp, connector_name, result)
         if submit_state is not None:
             submit_state["in_progress"] = True
+        # Wait for Angular/Quill pill reflow to settle before placing caret after the pill.
+        await _human_sleep(0.50, 0.90)
         # Collapse caret to the end after the mention pill; NEVER selectAll over the pill.
         if not await _focus_after_pill(cdp):
             raise CdpError("Cannot focus Gemini editor after connector activation")
@@ -855,7 +960,7 @@ async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str,
         if not focused:
             raise CdpError("Cannot focus Gemini editor")
         await _insert_prompt_text(cdp, prompt, result)
-    await asyncio.sleep(0.15)
+    await _human_sleep(0.50, 1.00)
     for _ in range(40):
         point = await cdp.eval(_js("""
             return point(first('button.send-button, button[data-test-id="send-button"], button[aria-label="Send message"], button[aria-label="Send"], button[aria-label="发送消息"], button[aria-label="发送"], button[aria-label="傳送"], button[aria-label="送信"]'));
@@ -868,7 +973,7 @@ async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str,
                     result.connector_warning = f"提交前检测到 {connector_name} 扩展胶囊丢失，已中止发送"
                     raise CdpError(result.connector_warning)
             pool.check_cooldown()
-            await _click(cdp, point)
+            await _click(cdp, point, profile="button")
             return
         await _state(cdp, result)
         await asyncio.sleep(0.25)
@@ -909,7 +1014,7 @@ async def _download(cdp, result, count):
             point = await cdp.eval(_js(f"return point(downloads()[{index}]);"))
             if not point:
                 continue
-            await _click(cdp, point)
+            await _click(cdp, point, profile="button")
             dl_deadline = monotonic() + _DOWNLOAD_FILE_TIMEOUT_S
             while monotonic() < dl_deadline:
                 await asyncio.sleep(0.25)
@@ -1055,11 +1160,15 @@ class GeminiWebDriver:
                                 await self.pool.wait_pacing()
                                 retry_pt = await cdp.eval(_js("""
                                     const scope = last || document;
-                                    const btn = [...scope.querySelectorAll(
+                                    let btn = [...scope.querySelectorAll(
                                         'button[aria-label*="Redo" i], button[aria-label*="Regenerate" i], '
+                                        + 'button[aria-label*="重做"], button[aria-label*="重試"], '
                                         + 'button[aria-label*="重试"], button[aria-label*="重新生成"], '
                                         + 'button[data-test-id*="regenerate"], button[data-test-id*="redo"]'
                                     )].find(visible);
+                                    if (!btn && last) {
+                                        btn = [...last.querySelectorAll('button:has(mat-icon[fonticon="refresh"])')].find(visible);
+                                    }
                                     return point(btn);
                                 """))
                                 if retry_pt:
@@ -1080,7 +1189,7 @@ class GeminiWebDriver:
                                     result.rcid = ""
                                     result.protocol = ""
                                     self.pool.check_cooldown()
-                                    await _click(cdp, retry_pt)
+                                    await _click(cdp, retry_pt, profile="button")
                                     submit_state["in_progress"] = False
                                     result.refusal_retried = True
                                     self.pool.mark_sent()

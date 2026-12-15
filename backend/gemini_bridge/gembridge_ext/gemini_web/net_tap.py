@@ -1,9 +1,10 @@
-"""Python bridge for the dual-protocol Gemini Web network stream tap (v4).
+"""Python bridge for the dual-protocol Gemini Web network stream tap (v5).
 
-v4 improvements over upstream v3:
+v5 improvements over v4/v3:
 - Hides host & API state behind non-enumerable `Symbol.for(...)` keys (no `window.__gwb*`).
 - Stores XHR metadata in WeakMap instead of mutating `xhr.__gwb*` properties.
 - Isolates stale WebChannel GET >=400 errors via monotonic turn generation.
+- Supports targeted Redo retry filtering (`allowRid` / `ignoreRcid`) and buffer overflow protection.
 - Uses `CdpSession.install_script_once` on persistent per-tab sessions to prevent
   `Page.addScriptToEvaluateOnNewDocument` script accumulation, and surfaces
   persistence registration status explicitly.
