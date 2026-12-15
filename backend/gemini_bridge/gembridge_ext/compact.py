@@ -4,6 +4,7 @@ Zero external dependencies (Python 3.11+ stdlib only).
 """
 from __future__ import annotations
 
+import html
 from pathlib import Path
 import os
 import re
@@ -17,6 +18,38 @@ MAX_COMPACT_OUTPUT_CHARS = 4000
 AUTO_COMPACT_THRESHOLD = 8000
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _AUTO_COMPACT_EXEMPT_RE = re.compile(r"(?:^|[;&|]\s*)git\s+(?:-\S+\s+)*(?:diff|show)\b", re.I)
+_CLIXML_HEADER_RE = re.compile(r"^[ \t]*#<\s*CLIXML\b", re.I | re.M)
+_CLIXML_BLOCK_RE = re.compile(
+    r"^[ \t]*#<\s*CLIXML\b[^\n]*(?:\r?\n)?.*?(?:</Objs>|(?=\r?\n[ \t]*#<\s*CLIXML\b)|\Z)",
+    re.I | re.S | re.M,
+)
+_CLIXML_STREAM_RE = re.compile(
+    r'<S\s+[^>]*\bS=["\'](Error|Warning|Verbose)["\'][^>]*>(.*?)(?:</S>|(?=<(?:S|Obj|Objs)\b)|$)',
+    re.I | re.S,
+)
+_CLIXML_XML_TAG_RE = re.compile(r"</?(?:Objs|Obj|S|PR|ToString|Props|MS|TN|B|I32|I64|N)\b", re.I)
+_CLIXML_HEX_ESCAPE_RE = re.compile(r"_x([0-9A-Fa-f]{4})_")
+_CLIXML_DANGLING_CLOSE_RE = re.compile(r"</S?$", re.I)
+_REDACT_TOKEN_RE = re.compile(r"\[REDACTED(?:_SECRET)?\]")
+
+_PS_HINT_PRESENT_RE = re.compile(
+    r"\[Hint\][^\n]*PowerShell|Host shell is Windows PowerShell|PowerShell\s+(?:5\.1|7)[^\n]*hint",
+    re.I,
+)
+_MISSING_PYTEST_RE = re.compile(
+    r"(?:No module named\s+['\"]?pytest(?![\w.])['\"]?"
+    r"|The term ['\"]?pytest['\"]? is not recognized"
+    r"|['\"]?pytest['\"]?\s+is not recognized as an internal or external command"
+    r"|(?:^|\s)pytest:\s*(?:command )?not found\b)",
+    re.I | re.M,
+)
+_MISSING_LINTER_RE = re.compile(
+    r"(?:No module named\s+['\"]?(?P<m1>ruff|mypy|flake8)(?![\w.])['\"]?"
+    r"|The term ['\"]?(?P<m2>ruff|mypy|flake8)['\"]? is not recognized"
+    r"|['\"]?(?P<m3>ruff|mypy|flake8)['\"]?\s+is not recognized as an internal or external command"
+    r"|(?:^|\s)(?P<m4>ruff|mypy|flake8):\s*(?:command )?not found\b)",
+    re.I | re.M,
+)
 
 
 def auto_compact_threshold() -> int:
@@ -39,10 +72,62 @@ def should_auto_compact(command: str, output_len: int) -> bool:
     return True
 
 
+def _decode_clixml_text(raw: str) -> str:
+    text = _CLIXML_DANGLING_CLOSE_RE.sub("", raw)
+    text = html.unescape(text)
+    text = text.replace("_x000D__x000A_", "\n").replace("_x000d__x000a_", "\n")
+
+    def _replace_hex(match: re.Match[str]) -> str:
+        code = int(match.group(1), 16)
+        if code == 0:
+            return ""
+        if code in (0x0A, 0x0D):
+            return "\n"
+        if code == 0x09:
+            return "\t"
+        return chr(code)
+
+    text = _CLIXML_HEX_ESCAPE_RE.sub(_replace_hex, text)
+    return _ANSI_RE.sub("", text)
+
+
+def _clean_clixml_block(block: str) -> str:
+    xml_part = block
+    trailing_plain = ""
+    if "</objs>" not in block.lower():
+        first_nl = block.find("\n")
+        body = block[first_nl + 1 :] if first_nl != -1 else ""
+        if not body or not _CLIXML_XML_TAG_RE.search(body):
+            return body.rstrip("\r\n")
+        body_lines = body.splitlines()
+        last_xml_idx = -1
+        for i, ln in enumerate(body_lines):
+            if _CLIXML_XML_TAG_RE.search(ln):
+                last_xml_idx = i
+        if last_xml_idx >= 0 and last_xml_idx + 1 < len(body_lines):
+            xml_part = "\n".join(body_lines[: last_xml_idx + 1])
+            trailing_plain = "\n".join(body_lines[last_xml_idx + 1 :]).rstrip("\r\n")
+    parts: list[str] = []
+    for match in _CLIXML_STREAM_RE.finditer(xml_part):
+        seg = _decode_clixml_text(match.group(2))
+        if not seg:
+            continue
+        if parts and not parts[-1].endswith("\n") and not seg.startswith("\n"):
+            parts.append("\n")
+        parts.append(seg)
+    extracted = "".join(parts).rstrip("\r\n")
+    if extracted and trailing_plain:
+        return f"{extracted}\n{trailing_plain}"
+    return extracted or trailing_plain
+
+
 def clean_terminal_output(raw: str) -> str:
     if not raw:
         return ""
-    return _ANSI_RE.sub("", raw)
+    cleaned = _ANSI_RE.sub("", raw)
+    if not _CLIXML_HEADER_RE.search(cleaned):
+        return cleaned
+    return _CLIXML_BLOCK_RE.sub(lambda m: _clean_clixml_block(m.group(0)), cleaned)
 
 
 def _clean_lines(raw: str) -> list[str]:
@@ -69,19 +154,191 @@ def _detect_framework(tool: str, combined: str) -> str:
     return "generic"
 
 
-def _join_bounded(lines: list[str], max_chars: int) -> str:
-    out: list[str] = []
-    total = 0
-    for ln in lines:
-        add = len(ln) + (1 if out else 0)
-        if total + add > max_chars:
-            rem = max_chars - total - (1 if out else 0)
-            if rem > 40:
-                out.append(ln[: rem - 16] + "... [compacted]")
+def _safe_prefix_cut(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    cut = limit
+    for m in _REDACT_TOKEN_RE.finditer(text):
+        if m.start() < cut < m.end():
+            cut = m.start()
             break
-        out.append(ln)
-        total += add
-    return "\n".join(out).strip()
+        if m.start() >= cut:
+            break
+    return text[:cut]
+
+
+def _safe_suffix_cut(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    start = len(text) - limit
+    for m in _REDACT_TOKEN_RE.finditer(text):
+        if m.start() < start < m.end():
+            start = m.end()
+            break
+        if m.start() >= start:
+            break
+    return text[start:]
+
+
+def _cap_line(line: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(line) <= max_chars:
+        return line
+    suffix = "... [compacted]" if max_chars >= 40 else "..."
+    if max_chars <= len(suffix):
+        return _safe_prefix_cut(line, max_chars)
+    avail = max_chars - len(suffix)
+    return _safe_prefix_cut(line, avail) + suffix
+
+
+def _cap_tail_line(line: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(line) <= max_chars:
+        return line
+    prefix = "... [compacted] " if max_chars >= 40 else "..."
+    if max_chars <= len(prefix):
+        return _safe_suffix_cut(line, max_chars)
+    avail = max_chars - len(prefix)
+    return prefix + _safe_suffix_cut(line, avail)
+
+
+def _cap_head_tail_line(line: str, max_chars: int, *, head_ratio: float = 0.35) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(line) <= max_chars:
+        return line
+    marker = " ... [compacted] ... " if max_chars >= 60 else " ... "
+    if max_chars <= len(marker) + 8:
+        return _cap_tail_line(line, max_chars)
+    avail = max_chars - len(marker)
+    head_len = int(avail * max(0.0, min(0.8, float(head_ratio))))
+    tail_len = avail - head_len
+    head = _safe_prefix_cut(line, head_len)
+    tail = _safe_suffix_cut(line, tail_len)
+    return f"{head}{marker}{tail}"
+
+
+def _join_head_tail_bounded(
+    lines: list[str],
+    max_chars: int,
+    *,
+    head_ratio: float = 0.35,
+) -> str:
+    if not lines or max_chars <= 0:
+        return ""
+    full = "\n".join(lines).strip()
+    if len(full) <= max_chars:
+        return full
+    if len(lines) == 1:
+        return _cap_head_tail_line(lines[0], max_chars, head_ratio=head_ratio).strip()
+
+    marker_reserve = 36
+    if max_chars <= marker_reserve + 16:
+        return _cap_tail_line(lines[-1], max_chars).strip()
+
+    avail = max_chars - marker_reserve
+    ratio = max(0.0, min(0.8, float(head_ratio)))
+    head_budget = int(avail * ratio)
+    tail_budget = avail - head_budget
+
+    tail: list[str] = []
+    tail_used = 0
+    tail_start_idx = len(lines)
+    for idx in range(len(lines) - 1, -1, -1):
+        ln = lines[idx]
+        add = len(ln) + (1 if tail else 0)
+        if tail_used + add <= tail_budget:
+            tail.append(ln)
+            tail_used += add
+            tail_start_idx = idx
+        else:
+            if not tail and tail_budget > 0:
+                capped = _cap_tail_line(ln, tail_budget)
+                if capped:
+                    tail.append(capped)
+                    tail_used += len(capped)
+                    tail_start_idx = idx
+            break
+    tail.reverse()
+
+    head: list[str] = []
+    head_used = 0
+    head_end_idx = 0
+    effective_head_budget = max(0, avail - tail_used)
+    for idx in range(0, tail_start_idx):
+        ln = lines[idx]
+        add = len(ln) + (1 if head else 0)
+        if head_used + add <= effective_head_budget:
+            head.append(ln)
+            head_used += add
+            head_end_idx = idx + 1
+        else:
+            if not head and effective_head_budget >= 20:
+                capped = _cap_line(ln, effective_head_budget)
+                if capped:
+                    head.append(capped)
+                    head_used += len(capped)
+                    head_end_idx = idx + 1
+            break
+
+    omitted = max(0, tail_start_idx - head_end_idx)
+    parts: list[str] = []
+    if head:
+        parts.append("\n".join(head))
+    if omitted > 0:
+        parts.append(f"... ({omitted} lines omitted) ...")
+    if tail:
+        parts.append("\n".join(tail))
+    result = "\n".join(parts).strip()
+    if len(result) > max_chars:
+        result = _safe_suffix_cut(result, max_chars).strip()
+    return result
+
+
+def _join_bounded(lines: list[str], max_chars: int) -> str:
+    return _join_head_tail_bounded(lines, max_chars)
+
+
+def infer_exec_failure_hint(
+    text: str,
+    exit_code: int = 1,
+    *,
+    existing_hint: str = "",
+) -> str:
+    """Return a zero-cost one-line hint when a command fails due to a missing runner."""
+    if not exit_code or not text:
+        return ""
+    haystack = f"{text}\n{existing_hint}" if existing_hint else text
+    if _PS_HINT_PRESENT_RE.search(haystack):
+        return ""
+    hint_lines = "\n".join(
+        line for line in haystack.splitlines() if "[hint]" in line.lower()
+    ).lower()
+
+    if _MISSING_PYTEST_RE.search(text):
+        hint = "[Hint] pytest is unavailable in this environment; retry with 'python -m unittest' instead."
+        if "python -m unittest" in hint_lines or hint in haystack:
+            return ""
+        return hint
+
+    m = _MISSING_LINTER_RE.search(text)
+    if m:
+        tool_name = (m.group("m1") or m.group("m2") or m.group("m3") or m.group("m4") or "linter").lower()
+        hint = (
+            f"[Hint] {tool_name} is unavailable in this environment; "
+            "use 'python -m py_compile' or 'ast.parse' for syntax checks."
+        )
+        if "python -m py_compile" in hint_lines or "ast.parse" in hint_lines or hint in haystack:
+            return ""
+        return hint
+
+    return ""
 
 
 def _compact_pytest(lines: list[str], exit_code: int, max_chars: int) -> str:
@@ -369,8 +626,27 @@ def _distill_failure_with_flash(
         out_parts.append(f"Full log: {log_path}")
     distilled = "\n".join(out_parts)
     if len(distilled) > max_chars:
-        distilled = distilled[: max(128, max_chars - 32)].rstrip() + "\n... (distilled output truncated)"
+        distilled = _join_head_tail_bounded(out_parts, max_chars)
     return distilled, "ok"
+
+
+def _run_framework_compactor(
+    framework: str,
+    lines: list[str],
+    exit_code: int,
+    bound: int,
+) -> str:
+    if framework == "pytest":
+        return _compact_pytest(lines, exit_code, bound)
+    if framework == "unittest":
+        return _compact_unittest(lines, exit_code, bound)
+    if framework == "go_test":
+        return _compact_go_test(lines, exit_code, bound)
+    if framework == "cargo":
+        return _compact_cargo(lines, exit_code, bound)
+    if framework in ("tsc", "npm"):
+        return _compact_tsc_or_npm(lines, exit_code, bound)
+    return _compact_generic(lines, exit_code, bound)
 
 
 def compact_command_output(
@@ -388,22 +664,30 @@ def compact_command_output(
     out_s = stdout or ""
     err_s = stderr or ""
     raw_chars = len(out_s) + len(err_s)
-    combined = (out_s + ("\n" + err_s if err_s else "")).strip()
-    framework = _detect_framework(tool, combined)
-    lines = _clean_lines(combined)
+    out_lines = _clean_lines(out_s)
+    err_lines = _clean_lines(err_s)
+    lines = out_lines + err_lines
+    cleaned_combined = "\n".join(lines).strip()
+    framework = _detect_framework(tool, cleaned_combined)
     bound = max(256, min(int(max_chars or MAX_COMPACT_OUTPUT_CHARS), 16000))
-    if framework == "pytest":
-        summary = _compact_pytest(lines, exit_code, bound)
-    elif framework == "unittest":
-        summary = _compact_unittest(lines, exit_code, bound)
-    elif framework == "go_test":
-        summary = _compact_go_test(lines, exit_code, bound)
-    elif framework == "cargo":
-        summary = _compact_cargo(lines, exit_code, bound)
-    elif framework in ("tsc", "npm"):
-        summary = _compact_tsc_or_npm(lines, exit_code, bound)
-    else:
-        summary = _compact_generic(lines, exit_code, bound)
+    summary = _run_framework_compactor(framework, lines, exit_code, bound)
+
+    out_non_empty = [ln for ln in out_lines if ln.strip()]
+    err_non_empty = [ln for ln in err_lines if ln.strip()]
+    if out_non_empty and err_non_empty:
+        err_tail_probe = err_non_empty[-1].strip()
+        if err_tail_probe and err_tail_probe not in summary:
+            err_raw_len = len("\n".join(err_non_empty))
+            err_budget = min(err_raw_len, max(120, int(bound * 0.4)))
+            err_part = _join_head_tail_bounded(err_non_empty, err_budget)
+            out_budget = max(80, bound - len(err_part) - 1)
+            out_part = _run_framework_compactor(framework, out_lines, exit_code, out_budget)
+            if out_part and err_part:
+                summary = f"{out_part}\n{err_part}"
+            else:
+                summary = err_part or out_part
+            if len(summary) > bound:
+                summary = _join_head_tail_bounded(summary.splitlines(), bound)
 
     flash_distilled = False
     flash_status = "disabled"
@@ -433,6 +717,17 @@ def compact_command_output(
             flash_status = "skipped_below_threshold"
     elif use_flash and exit_code == 0:
         flash_status = "skipped_success"
+
+    if exit_code != 0:
+        hint = infer_exec_failure_hint(cleaned_combined, exit_code, existing_hint=summary)
+        if hint:
+            if not summary:
+                summary = _cap_line(hint, bound)
+            elif len(summary) + 1 + len(hint) <= bound:
+                summary = f"{summary}\n{hint}"
+            else:
+                trimmed = _join_head_tail_bounded(summary.splitlines(), max(32, bound - len(hint) - 1))
+                summary = f"{trimmed}\n{hint}" if trimmed else _cap_line(hint, bound)
 
     return {
         "framework": framework,

@@ -168,10 +168,12 @@ class CheckpointStore:
             if callable(is_junc) and is_junc():
                 return True
             st = os.lstat(p)
-            if getattr(st, "st_reparse_tag", 0):
+            if config.is_name_surrogate_reparse_stat(st):
                 return True
-        except OSError:
+        except FileNotFoundError:
             return False
+        except OSError:
+            return True
         return False
 
     @classmethod
@@ -273,7 +275,7 @@ class CheckpointStore:
         with self._summary_lock:
             stat = path.lstat()
             # A link can change its target without changing its own metadata.
-            cacheable = S_ISREG(stat.st_mode) and not getattr(stat, "st_reparse_tag", 0)
+            cacheable = S_ISREG(stat.st_mode) and not config.is_name_surrogate_reparse_stat(stat)
             stamp = (stat.st_mtime_ns, stat.st_size)
             cached = self._summary_cache.get(path)
             if cacheable and cached is not None and cached[0] == stamp:

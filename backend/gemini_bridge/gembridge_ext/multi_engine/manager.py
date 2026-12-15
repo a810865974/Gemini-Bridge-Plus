@@ -1648,6 +1648,8 @@ class MultiEngineManager:
                 job["errorKind"] = res.get("errorKind") or ""
                 if isinstance(res.get("geminiWebMeta"), dict):
                     job["geminiWebMeta"] = res["geminiWebMeta"]
+                if res.get("retryAfterSec") is not None:
+                    job["retryAfterSec"] = res["retryAfterSec"]
                 if trip_decision is not None:
                     final_status = "interrupted"
                     job["errorKind"] = "watchdog_tripped"
@@ -1829,7 +1831,7 @@ class MultiEngineManager:
                 "pilotGuard": watermark,
             }
 
-        return {
+        resp: dict[str, Any] = {
             "jobId": job_id,
             "status": job["status"],
             "badge": badge,
@@ -1848,6 +1850,9 @@ class MultiEngineManager:
             "digest": job["digest"],
             "pilotGuard": self.get_pilot_guard_watermark(cfg),
         }
+        if job.get("retryAfterSec") is not None:
+            resp["retryAfterSec"] = job["retryAfterSec"]
+        return resp
 
     async def _capture_post_run_quota(self, engine: str) -> dict[str, Any] | None:
         """Best-effort post-run remaining quota snapshot for the active engine only (never blocks or fails a job)."""

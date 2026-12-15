@@ -38,6 +38,7 @@ class GeminiWebResult:
     elapsed_s: float = 0.0
     model_applied: str = ""
     model_warning: str = ""
+    retry_after_sec: float | None = None
 
 
 _HEAVY = re.compile(
@@ -305,19 +306,29 @@ def _model_label(item):
     return item["title"] if item["isWebAuto"] else item["subtitle"] or item["label"]
 
 
-def _choose_model(models, target, result):
+def _choose_model(models, target, result, *, strict: bool = False):
     key = target.casefold()
     if key == "web_auto":
         match = next((m for m in models if m["isWebAuto"]), None)
     else:
         match = next((m for m in models if m["testId"] == target), None)
         if not match:
-            match = next((m for m in models if any(
-                key in m[field].casefold() for field in ("subtitle", "title", "label")
-            )), None)
+            if strict:
+                exact = [
+                    m for m in models
+                    if any(m[field].strip().casefold() == key for field in ("subtitle", "title", "label"))
+                ]
+                match = exact[0] if len(exact) == 1 else None
+            else:
+                match = next((m for m in models if any(
+                    key in m[field].casefold() for field in ("subtitle", "title", "label")
+                )), None)
     if match and not match["locked"]:
         return match
     reason = f"{_model_label(match)} 已上锁" if match else f"未找到模型 {target}"
+    if strict:
+        result.model_warning = reason
+        return None
     available = [m for m in reversed(models) if not m["locked"]]
     fallback = next((m for m in available if not m["isWebAuto"]), available[0] if available else None)
     result.model_warning = reason + (f"，已自动降级为 {_model_label(fallback)}" if fallback else "，无可用模型")
@@ -325,14 +336,18 @@ def _choose_model(models, target, result):
 
 
 async def _select_mode_and_level(cdp, *, target_model: str, target_effort: str,
-                                 result: GeminiWebResult, skip_if_followup: bool = False):
-    if skip_if_followup:
+                                 result: GeminiWebResult, skip_if_followup: bool = False,
+                                 strict_model: bool = False):
+    if skip_if_followup and not strict_model:
         return
     menu = _ModeMenu(cdp)
+    model_confirmed = False
     try:
         info = await menu.models()
-        model = _choose_model(info["models"], target_model, result)
+        model = _choose_model(info["models"], target_model, result, strict=strict_model)
         if not model:
+            if strict_model:
+                raise CdpError(result.model_warning or f"指定模型 {target_model} 不可用")
             result.thinking_level_warning = "未选择可用模型，跳过思考等级"
             return
         if not model["selected"]:
@@ -341,9 +356,18 @@ async def _select_mode_and_level(cdp, *, target_model: str, target_effort: str,
         selected = next((m for m in info["models"] if m["selected"]), None)
         if selected:
             result.model_applied = _model_label(selected)
-        if not selected or _model_label(selected) != _model_label(model):
+        expected_id = model.get("testId") or ""
+        if strict_model:
+            confirmed = bool(expected_id and selected and selected.get("testId") == expected_id)
+        else:
+            confirmed = bool(selected and _model_label(selected) == _model_label(model))
+        if not confirmed:
             warning = f"无法确认已切换为 {_model_label(model)}，当前模式为 {menu.current}"
             result.model_warning = "，".join(filter(None, (result.model_warning, warning)))
+            if strict_model:
+                raise CdpError(warning)
+        else:
+            model_confirmed = True
         if not info["hasThinkingSubmenu"]:
             result.thinking_level_warning = "当前模式没有思考等级子菜单"
             return
@@ -361,7 +385,7 @@ async def _select_mode_and_level(cdp, *, target_model: str, target_effort: str,
         else:
             result.thinking_level_warning = f"无法确认思考等级 {target_effort}"
     except CdpError as exc:
-        if _LIMIT.search(str(exc)):
+        if _LIMIT.search(str(exc)) or (strict_model and not model_confirmed):
             raise
         if not result.model_applied:
             result.model_warning = "，".join(filter(None, (result.model_warning, str(exc))))
@@ -456,7 +480,7 @@ class GeminiWebDriver:
         self._tab_modes: dict[str, tuple[str, str, str]] = {}
 
     async def ask(self, prompt, *, thinking_level="auto", model="auto", new_chat=False, tab_id=None,
-                  complexity=None, skip_if_followup=None,
+                  complexity=None, skip_if_followup=None, strict_model: bool = False,
                   files=None, download_media=False, timeout_s=180.0, reuse_chat_limit: str | None = None,
                   cancel_event: asyncio.Event | None = None) -> GeminiWebResult:
         start = monotonic()
@@ -482,12 +506,18 @@ class GeminiWebDriver:
                     # An attached tab may predate this driver. Only force heavy requests in that case.
                     rank = tuple(_ROUTES)
                     escalated = rank.index(complexity) > rank.index(previous[0] if previous else "standard")
-                    skip = bool(skip_if_followup and tab_id == lease.tab_id and not reset and not escalated)
+                    skip = bool(
+                        not strict_model
+                        and skip_if_followup
+                        and tab_id == lease.tab_id
+                        and not reset
+                        and not escalated
+                    )
                     if skip and previous:
                         _, result.model_applied, result.thinking_level_applied = previous
                     await _select_mode_and_level(
                         cdp, target_model=model, target_effort=thinking_level,
-                        result=result, skip_if_followup=skip,
+                        result=result, skip_if_followup=skip, strict_model=strict_model,
                     )
                     if not skip or not previous:
                         self._tab_modes[lease.tab_id] = (
@@ -512,6 +542,12 @@ class GeminiWebDriver:
                     if isinstance(exc, RateLimitedError) or _LIMIT.search(str(exc)):
                         if not isinstance(exc, RateLimitedError) or exc.remaining_s == 0:
                             self.pool.trigger_cooldown(str(exc))
+                        rem = (
+                            exc.remaining_s
+                            if (isinstance(exc, RateLimitedError) and exc.remaining_s > 0)
+                            else self.pool.cooldown_remaining_s()
+                        )
+                        result.retry_after_sec = round(float(rem), 1) if rem and rem > 0 else None
                         result.status, result.error = "rate_limited", str(exc)
                     else:
                         raise
@@ -539,6 +575,8 @@ class GeminiWebDriver:
                         stop.cancel()
                         await asyncio.gather(worker, stop, return_exceptions=True)
         except RateLimitedError as exc:
+            rem = exc.remaining_s if exc.remaining_s > 0 else self.pool.cooldown_remaining_s()
+            result.retry_after_sec = round(float(rem), 1) if rem and rem > 0 else None
             result.status, result.error = "rate_limited", str(exc)
         except _LoginRequired as exc:
             result.status, result.error = "login_required", str(exc)
@@ -548,6 +586,8 @@ class GeminiWebDriver:
             result.error = str(exc)
             if _LIMIT.search(result.error):
                 self.pool.trigger_cooldown(result.error)
+                rem = self.pool.cooldown_remaining_s()
+                result.retry_after_sec = round(float(rem), 1) if rem and rem > 0 else None
                 result.status = "rate_limited"
             else:
                 result.status = "error"

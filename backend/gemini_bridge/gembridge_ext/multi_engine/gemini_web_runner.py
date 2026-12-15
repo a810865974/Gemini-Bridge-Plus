@@ -292,6 +292,7 @@ async def run_gemini_web_consult(
     if tab_id is None and driver is None:
         # Only the driver knows which free tab was actually leased.
         reuse["reuse_chat_limit"] = settings["geminiWebReuseChatLimit"]
+    strict_model = explicit_model.lower() not in ("", "auto", "web_auto")
     res = await drv.ask(
         prompt,
         model=route["model"],
@@ -299,6 +300,7 @@ async def run_gemini_web_consult(
         complexity=route["complexity"],
         skip_if_followup=(tab_id is not None and explicit_model.lower() in ("", "auto")
                           and explicit_effort in ("", "auto", "follow_web")),
+        strict_model=strict_model,
         new_chat=tab_id is None,
         tab_id=tab_id,
         timeout_s=float(timeout_sec),
@@ -338,7 +340,7 @@ async def run_gemini_web_consult(
     if res.error:
         raw_parts.append(f"\n[error] {res.error}")
 
-    return {
+    out: dict[str, Any] = {
         "status": status,
         "threadId": res.tab_id or "",
         "assistantText": res.text or "",
@@ -358,5 +360,9 @@ async def run_gemini_web_consult(
             "thinkingLevelApplied": res.thinking_level_applied,
             "thinkingLevelWarning": res.thinking_level_warning,
             "elapsedS": round(res.elapsed_s, 2),
+            "retryAfterSec": res.retry_after_sec,
         },
     }
+    if res.retry_after_sec is not None:
+        out["retryAfterSec"] = res.retry_after_sec
+    return out

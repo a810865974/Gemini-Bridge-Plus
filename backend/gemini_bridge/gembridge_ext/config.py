@@ -134,6 +134,26 @@ def is_hardlinked_file(path: Path) -> bool:
         return False
 
 
+_WIN_REPARSE_NAME_SURROGATE_BIT = 0x20000000
+
+
+def is_name_surrogate_reparse_stat(st: os.stat_result) -> bool:
+    """Return True if a Windows stat_result is a name-surrogate reparse point (symlink/junction/WSL link).
+
+    Allows benign non-surrogate reparse points such as OneDrive Files On-Demand (0x9000xxxx)
+    and CompactOS WOF (0x80000017), while failing closed when FILE_ATTRIBUTE_REPARSE_POINT is set
+    but st_reparse_tag is 0/unavailable.
+    """
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    attrs = getattr(st, "st_file_attributes", 0)
+    tag = getattr(st, "st_reparse_tag", 0)
+    if tag:
+        return bool(tag & _WIN_REPARSE_NAME_SURROGATE_BIT)
+    if attrs & reparse_attr:
+        return True
+    return False
+
+
 def is_link_or_junction(path: Path, *, check_hardlink: bool = False) -> bool:
     """Detect POSIX symlinks, Windows symlinks / NTFS junctions, and optionally hardlinked regular files."""
     try:
@@ -141,14 +161,14 @@ def is_link_or_junction(path: Path, *, check_hardlink: bool = False) -> bool:
             return True
         if os.name == "nt":
             st = os.lstat(path)
-            reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-            attrs = getattr(st, "st_file_attributes", 0)
-            if bool(attrs & reparse):
+            if is_name_surrogate_reparse_stat(st):
                 return True
         if check_hardlink and is_hardlinked_file(path):
             return True
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True
     return False
 
 
