@@ -601,10 +601,13 @@ async def _warmup_mouse_if_fresh(cdp: Any) -> None:
     dist = random.uniform(160.0, 280.0)
     sx = max(5.0, tx + math.cos(theta) * dist)
     sy = max(5.0, ty + math.sin(theta) * dist)
-    await _move_mouse_smooth(
-        cdp, sx, sy, max(5.0, tx), max(5.0, ty),
-        steps=random.randint(18, 26), step_delay=(0.010, 0.015),
-    )
+    try:
+        await _move_mouse_smooth(
+            cdp, sx, sy, max(5.0, tx), max(5.0, ty),
+            steps=random.randint(18, 26), step_delay=(0.010, 0.015),
+        )
+    except Exception:
+        pass
 
 
 async def _click(cdp, point, *, profile: Literal["button", "menu"] = "button"):
