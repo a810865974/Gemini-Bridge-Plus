@@ -188,10 +188,11 @@ _CONNECTOR_PREFIX_RE = re.compile(
 )
 _CANNED_REFUSAL_RE = re.compile(
     r"^(?:(?:抱歉|对不起|很抱歉)[，,：:\s]*)?(?:"
-    r"请恕我爱莫能助|我只?是一个(?:语言模型|文本\s*AI)|这超出了我的能力范围|"
+    r"请恕我爱莫能助|我只?是一个(?:语言模型|文本\s*AI)|我只会生成文本|这超出了我的能力范围|"
     r"由于程序代码的局限[，,]?我没法办到|作为一个语言模型[，,]?我无法"
     r")|^(?:(?:sorry|apologies)[,:\s]+)?(?:"
     r"i(?:'m|\s+am)\s+(?:just\s+)?a\s+(?:language\s+model|text-based\s+ai)|"
+    r"i\s+(?:can\s+)?only\s+generate\s+text|"
     r"as\s+a\s+language\s+model,\s*i\s+can'?t|i\s+can'?t\s+help\s+with\s+that"
     r")",
     re.I,
@@ -547,6 +548,65 @@ async def _human_sleep(lo: float, hi: float) -> None:
     await asyncio.sleep(random.uniform(lo, hi))
 
 
+async def _move_mouse_smooth(
+    cdp: Any,
+    sx: float,
+    sy: float,
+    tx: float,
+    ty: float,
+    *,
+    steps: int,
+    step_delay: tuple[float, float],
+) -> tuple[float, float]:
+    arc = random.uniform(-0.18, 0.18)
+    cx = (sx + tx) / 2.0 - (ty - sy) * arc
+    cy = (sy + ty) / 2.0 + (tx - sx) * arc
+    for i in range(1, steps + 1):
+        if i == steps:
+            px, py = tx, ty
+        else:
+            u = i / steps
+            t = u * u * (3.0 - 2.0 * u)
+            omt = 1.0 - t
+            px = max(0.0, omt * omt * sx + 2.0 * omt * t * cx + t * t * tx + random.uniform(-0.8, 0.8))
+            py = max(0.0, omt * omt * sy + 2.0 * omt * t * cy + t * t * ty + random.uniform(-0.8, 0.8))
+        await cdp.send("Input.dispatchMouseEvent", {
+            "type": "mouseMoved", "x": round(px, 2), "y": round(py, 2), "pointerType": "mouse",
+        })
+        if i < steps:
+            await _human_sleep(*step_delay)
+    final_x, final_y = round(tx, 2), round(ty, 2)
+    try:
+        _LAST_MOUSE_POS[cdp] = (final_x, final_y)
+    except TypeError:
+        pass
+    return final_x, final_y
+
+
+async def _warmup_mouse_if_fresh(cdp: Any) -> None:
+    try:
+        if cdp in _LAST_MOUSE_POS:
+            return
+    except TypeError:
+        return
+    try:
+        box_pt = await cdp.eval(_js("return box ? point(box) : null;"))
+    except Exception:
+        return
+    if not isinstance(box_pt, dict) or not isinstance(box_pt.get("width"), (int, float)):
+        return
+    tx = float(box_pt["x"]) + random.uniform(-25.0, 25.0)
+    ty = float(box_pt["y"]) + random.uniform(-10.0, 10.0)
+    theta = random.uniform(0.0, 2.0 * math.pi)
+    dist = random.uniform(160.0, 280.0)
+    sx = max(5.0, tx + math.cos(theta) * dist)
+    sy = max(5.0, ty + math.sin(theta) * dist)
+    await _move_mouse_smooth(
+        cdp, sx, sy, max(5.0, tx), max(5.0, ty),
+        steps=random.randint(18, 26), step_delay=(0.010, 0.015),
+    )
+
+
 async def _click(cdp, point, *, profile: Literal["button", "menu"] = "button"):
     if not point:
         raise CdpError("Button unavailable or obscured")
@@ -560,86 +620,73 @@ async def _click(cdp, point, *, profile: Literal["button", "menu"] = "button"):
         tx += random.uniform(-jx, jx)
         ty += random.uniform(-jy, jy)
 
+    try:
+        prev = _LAST_MOUSE_POS.get(cdp)
+    except TypeError:
+        prev = None
+
     if profile == "menu":
-        theta = random.uniform(0.0, 2.0 * math.pi)
-        dist = random.uniform(25.0, 60.0)
-        sx = max(0.0, tx + math.cos(theta) * dist)
-        sy = max(0.0, ty + math.sin(theta) * dist)
-        steps = random.randint(2, 3)
-        step_delay = (0.025, 0.040)
-        hover_delay = (0.040, 0.070)
-        press_delay = (0.045, 0.080)
+        if prev is not None and 20.0 <= math.hypot(prev[0] - tx, prev[1] - ty) <= 220.0:
+            sx, sy = prev
+        else:
+            theta = random.uniform(0.0, 2.0 * math.pi)
+            dist = random.uniform(40.0, 100.0)
+            sx = max(0.0, tx + math.cos(theta) * dist)
+            sy = max(0.0, ty + math.sin(theta) * dist)
+        steps = random.randint(14, 22)
+        step_delay = (0.010, 0.015)
+        hover_delay = (0.045, 0.085)
+        press_delay = (0.050, 0.090)
     else:
-        try:
-            prev = _LAST_MOUSE_POS.get(cdp)
-        except TypeError:
-            prev = None
         if prev is not None:
             dx = prev[0] - tx
             dy = prev[1] - ty
             d = math.hypot(dx, dy)
             if d < 1.0:
                 theta = random.uniform(0.0, 2.0 * math.pi)
-                dist = random.uniform(60.0, 150.0)
+                dist = random.uniform(120.0, 240.0)
                 sx = max(0.0, tx + math.cos(theta) * dist)
                 sy = max(0.0, ty + math.sin(theta) * dist)
             else:
-                clamped = min(max(d, 60.0), 150.0)
+                clamped = min(max(d, 100.0), 260.0)
                 scale = clamped / d
                 sx = max(0.0, tx + dx * scale)
                 sy = max(0.0, ty + dy * scale)
         else:
             theta = random.uniform(0.0, 2.0 * math.pi)
-            dist = random.uniform(60.0, 150.0)
+            dist = random.uniform(120.0, 240.0)
             sx = max(0.0, tx + math.cos(theta) * dist)
             sy = max(0.0, ty + math.sin(theta) * dist)
-        steps = random.randint(4, 6)
-        step_delay = (0.030, 0.055)
+        steps = random.randint(24, 38)
+        step_delay = (0.010, 0.016)
         hover_delay = (0.060, 0.120)
-        press_delay = (0.050, 0.095)
+        press_delay = (0.055, 0.100)
 
-    arc = random.uniform(-0.15, 0.15)
-    cx = (sx + tx) / 2.0 - (ty - sy) * arc
-    cy = (sy + ty) / 2.0 + (tx - sx) * arc
-    for i in range(1, steps + 1):
-        if i == steps:
-            px, py = tx, ty
-        else:
-            u = i / steps
-            t = 1.0 - (1.0 - u) ** 2
-            omt = 1.0 - t
-            px = max(0.0, omt * omt * sx + 2.0 * omt * t * cx + t * t * tx)
-            py = max(0.0, omt * omt * sy + 2.0 * omt * t * cy + t * t * ty)
-        await cdp.send("Input.dispatchMouseEvent", {
-            "type": "mouseMoved", "x": round(px, 2), "y": round(py, 2),
-        })
-        if i < steps:
-            await _human_sleep(*step_delay)
-
+    final_x, final_y = await _move_mouse_smooth(
+        cdp, sx, sy, tx, ty, steps=steps, step_delay=step_delay,
+    )
     await _human_sleep(*hover_delay)
-    final_x, final_y = round(tx, 2), round(ty, 2)
     await cdp.send("Input.dispatchMouseEvent", {
-        "type": "mousePressed", "x": final_x, "y": final_y, "button": "left", "clickCount": 1,
+        "type": "mousePressed", "x": final_x, "y": final_y,
+        "button": "left", "buttons": 1, "clickCount": 1, "pointerType": "mouse",
     })
     released = False
     try:
         await _human_sleep(*press_delay)
         await cdp.send("Input.dispatchMouseEvent", {
-            "type": "mouseReleased", "x": final_x, "y": final_y, "button": "left", "clickCount": 1,
+            "type": "mouseReleased", "x": final_x, "y": final_y,
+            "button": "left", "buttons": 0, "clickCount": 1, "pointerType": "mouse",
         })
         released = True
     finally:
         if not released:
             try:
                 await cdp.send("Input.dispatchMouseEvent", {
-                    "type": "mouseReleased", "x": final_x, "y": final_y, "button": "left", "clickCount": 1,
+                    "type": "mouseReleased", "x": final_x, "y": final_y,
+                    "button": "left", "buttons": 0, "clickCount": 1, "pointerType": "mouse",
                 })
             except BaseException:
                 pass
-    try:
-        _LAST_MOUSE_POS[cdp] = (final_x, final_y)
-    except TypeError:
-        pass
 
 
 def _inspect_connector_pill_js(name: str) -> str:
@@ -926,6 +973,7 @@ async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str,
     _check(turn)
     if not turn.get("ok"):
         raise CdpError("Cannot start network tap turn")
+    await _warmup_mouse_if_fresh(cdp)
     connector_name, body = _split_connector_prefix(prompt)
     if connector_name:
         await _activate_connector(cdp, connector_name, result)
@@ -1195,17 +1243,23 @@ class GeminiWebDriver:
                                     # click the secondary "重试" / "Try again" item when that menu appears.
                                     await _human_sleep(0.25, 0.45)
                                     confirm_pt = None
-                                    for _ in range(4):
+                                    for _ in range(6):
                                         confirm_pt = await cdp.eval(_js("""
-                                            const items = [...document.querySelectorAll(
-                                                'gem-menu-item[role="menuitem"][data-test-id="regenerate-option"], '
-                                                + '[role="menuitem"], .mat-mdc-menu-content button'
-                                            )].filter(visible);
-                                            const match = items.find(e => {
+                                            const isRetryItem = e => {
                                                 const txt = (e.innerText || e.getAttribute('aria-label') || '').trim();
                                                 const hasRefresh = !!e.querySelector('mat-icon[fonticon="refresh"]');
                                                 return hasRefresh || /^(?:重试|重試|try again|retry|regenerate|redo)$/i.test(txt);
-                                            });
+                                            };
+                                            const primary = [...document.querySelectorAll(
+                                                'gem-menu-item[role="menuitem"][data-test-id="regenerate-option"]'
+                                            )].filter(visible);
+                                            let match = primary.find(isRetryItem);
+                                            if (!match) {
+                                                const fallback = [...document.querySelectorAll(
+                                                    '[role="menuitem"], .mat-mdc-menu-content button'
+                                                )].filter(visible);
+                                                match = fallback.find(isRetryItem);
+                                            }
                                             return point(match);
                                         """))
                                         if confirm_pt:

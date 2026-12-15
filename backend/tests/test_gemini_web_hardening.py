@@ -1218,6 +1218,7 @@ function makeStreamResp(rid, rcid, text) {{
         self.assertIn('last.querySelectorAll(\'button:has(mat-icon[fonticon="refresh"])\')', src)
         self.assertIn('gem-menu-item[role="menuitem"][data-test-id="regenerate-option"]', src)
         self.assertTrue(driver._is_canned_refusal("我是一个文本 AI，这超出了我的能力范围。"))
+        self.assertTrue(driver._is_canned_refusal("我只会生成文本，你提出的问题超出了我的程序逻辑范畴。"))
         self.assertTrue(driver._is_canned_refusal("I'm a text-based AI, and that is outside of my capabilities."))
 
 
