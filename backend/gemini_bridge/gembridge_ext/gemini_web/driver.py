@@ -191,8 +191,8 @@ _CANNED_REFUSAL_RE = re.compile(
 _REFUSAL_QUOTE_OR_ANALYSIS_RE = re.compile(r'["“”「」『』`]|日志|复审|模板|建议|引用')
 _PASTE_THRESHOLD_CHARS = 500
 _PASTE_THRESHOLD_NEWLINES = 10
-_CHUNK_MAX_CHARS = 512
-_CHUNK_MAX_LINES = 20
+_CHUNK_MAX_CHARS = 4000
+_CHUNK_MAX_LINES = 120
 _READY_TIMEOUT_S = 10.0
 _RELOAD_READY_TIMEOUT_S = 20.0
 _HYDRATION_GRACE_S = 6.0
@@ -291,16 +291,23 @@ async def _mark_pre_reload(cdp) -> None:
         pass
 
 
+def _is_transient_ready_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    if _LIMIT.search(msg):
+        return False
+    return "context" in msg or "timed out" in msg or "timeout" in msg
+
+
 async def _ready(lease: TabLease, cfg, result, new_chat):
     cdp = lease.cdp
     try:
         state = await _state(cdp, result)
     except CdpError as exc:
-        if "context" not in str(exc).lower() or _LIMIT.search(str(exc)):
+        if not _is_transient_ready_error(exc):
             raise
         state = {}
     navigated = False
-    did_load = False
+    did_load = not lease.reused
     if new_chat and lease.reused:
         await _mark_pre_reload(cdp)
         nav = await cdp.send("Page.navigate", {"url": APP_URL})
@@ -351,7 +358,7 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
                 try:
                     state = await _state(cdp, result)
                 except CdpError as exc:
-                    if "context" not in str(exc).lower() or _LIMIT.search(str(exc)):
+                    if not _is_transient_ready_error(exc):
                         raise
         if not attempt:
             if state.get("sign_in_prompt"):
@@ -784,9 +791,11 @@ async def _insert_prompt_text(
                 raise CdpError("Cannot focus Gemini editor after connector re-activation")
     chunks = _chunk_text(norm)
     for idx, chunk in enumerate(chunks):
+        if idx > 0:
+            await _focus_after_pill(cdp)
         await cdp.send("Input.insertText", {"text": chunk})
         if idx + 1 < len(chunks):
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.08)
     for _ in range(4):
         body_after = await _read_editor_body(cdp, connector_name)
         if body_after is not None and _body_matches_expected(body_after, norm):
