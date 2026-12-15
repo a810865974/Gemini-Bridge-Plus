@@ -424,16 +424,28 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
             self.assertTrue(pool3.is_dirty("tab_1"))
 
             # Scenario D: R2-03 _stream exception while page is still generating -> marks tab dirty
+            calls_d = {"submitted": False}
+
             def eval_generating(expr: str):
                 if "ready:" in expr:
-                    return {"url": "https://gemini.google.com/app", "ready": True, "count": 1, "generating": True, "nonempty": False}
+                    return {
+                        "url": "https://gemini.google.com/app",
+                        "ready": True,
+                        "count": 1,
+                        "generating": calls_d["submitted"],
+                        "nonempty": False,
+                    }
                 return eval_handler(expr)
+
+            async def begin_d(*_a, **_kw):
+                calls_d["submitted"] = True
+                return {"ok": True}
 
             cdp4 = _FakeCdp(eval_handler=eval_generating)
             pool4 = _FakePool(cdp4)
             drv4 = driver.GeminiWebDriver(pool=pool4)
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
-                 patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "begin_net_tap_turn", side_effect=begin_d), \
                  patch.object(driver, "read_net_tap_turn", new=AsyncMock(side_effect=CdpError("tap lost"))), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
@@ -1220,6 +1232,107 @@ function makeStreamResp(rid, rcid, text) {{
         self.assertTrue(driver._is_canned_refusal("我是一个文本 AI，这超出了我的能力范围。"))
         self.assertTrue(driver._is_canned_refusal("我只会生成文本，你提出的问题超出了我的程序逻辑范畴。"))
         self.assertTrue(driver._is_canned_refusal("I'm a text-based AI, and that is outside of my capabilities."))
+
+    def test_no_default_hard_timeout_and_stop_generating_before_reset(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.common import DEFAULT_CONFIG
+        import inspect
+
+        self.assertNotIn("geminiWebTimeoutSec", DEFAULT_CONFIG)
+        self.assertEqual(DEFAULT_CONFIG["defaultTimeoutSec"], 0)
+        sig = inspect.signature(driver.GeminiWebDriver.ask)
+        self.assertEqual(sig.parameters["timeout_s"].default, 0.0)
+
+        async def run() -> None:
+            events: list[str] = []
+            generating_flag = {"active": True}
+
+            def eval_handler(expr: str):
+                if "ready:" in expr:
+                    return {
+                        "url": "https://gemini.google.com/app",
+                        "ready": True,
+                        "count": 1,
+                        "generating": generating_flag["active"],
+                        "nonempty": False,
+                    }
+                if "button.stop-button" in expr:
+                    return {"x": 42, "y": 42}
+                return None
+
+            cdp = _FakeCdp(eval_handler=eval_handler)
+            orig_send = cdp.send
+
+            async def wrapped_send(method: str, params=None, **kw):
+                if method == "Page.navigate":
+                    events.append("navigate")
+                return await orig_send(method, params, **kw)
+
+            cdp.send = wrapped_send  # type: ignore[method-assign]
+            lease = TabLease(
+                tab_id="tab_1",
+                ws_url="ws://fake",
+                cdp=cdp,
+                created_at=0.0,
+                reused=True,
+                idle_seconds=0.0,
+            )
+            res = driver.GeminiWebResult(False, "")
+
+            async def fake_click(_cdp, _pt, **kw):
+                events.append(f"stop_click:{kw.get('profile')}")
+                generating_flag["active"] = False
+
+            with patch.object(driver, "_click", side_effect=fake_click), \
+                 patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                await driver._ready(lease, ChromePoolConfig(), res, new_chat=True)
+
+            self.assertEqual(events[:2], ["stop_click:menu", "navigate"])
+
+            # new_chat=False while page is generating must also stop before returning ready
+            events.clear()
+            generating_flag["active"] = True
+            with patch.object(driver, "_click", side_effect=fake_click), \
+                 patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                await driver._ready(lease, ChromePoolConfig(), res, new_chat=False)
+
+            self.assertEqual(events, ["stop_click:menu"])
+
+            # ask() exiting via CancelledError after submission must attempt to stop generation
+            stop_mock = AsyncMock(return_value=True)
+            cdp2 = _FakeCdp(eval_handler=lambda expr: (
+                {"url": "https://gemini.google.com/app", "ready": True, "count": 1, "generating": False, "nonempty": False}
+                if "ready:" in expr else None
+            ))
+            pool2 = _FakePool(cdp2)
+            drv2 = driver.GeminiWebDriver(pool=pool2)
+            with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
+                 patch.object(driver, "_submit", new=AsyncMock()), \
+                 patch.object(driver, "_try_stop_generation", new=stop_mock), \
+                 patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(drv2, "_stream", new=AsyncMock(side_effect=asyncio.CancelledError())):
+                with self.assertRaises(asyncio.CancelledError):
+                    await drv2.ask("review code", tab_id="tab_1", new_chat=False)
+            stop_mock.assert_awaited_once_with(cdp2, check_state=True)
+            self.assertTrue(pool2.is_dirty("tab_1"))
+
+            # ask() exiting via CdpError after submission must also attempt to stop generation
+            stop_mock2 = AsyncMock(return_value=True)
+            pool3 = _FakePool(cdp2)
+            drv3 = driver.GeminiWebDriver(pool=pool3)
+            with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
+                 patch.object(driver, "_submit", new=AsyncMock()), \
+                 patch.object(driver, "_try_stop_generation", new=stop_mock2), \
+                 patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(drv3, "_stream", new=AsyncMock(side_effect=CdpError("tap lost"))):
+                res3 = await drv3.ask("review code", tab_id="tab_1", new_chat=False)
+            self.assertFalse(res3.ok)
+            stop_mock2.assert_awaited_once_with(cdp2, check_state=True)
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

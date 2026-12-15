@@ -101,7 +101,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             "geminiWebWindowMode": "foreground", "geminiWebIdleReloadMin": 12,
             "geminiWebReuseChatLimit": "20", "geminiWebMaxTabs": 3,
             "geminiWebMinSendIntervalSec": 7, "geminiWebCooldownSec": 80,
-            "geminiWebTimeoutSec": 0, "geminiWebStallTimeoutSec": 70,
+            "geminiWebStallTimeoutSec": 70,
             "geminiWebPort": 9333, "geminiWebProfileDir": r"C:\Web Profile",
             "geminiWebChromePath": r"C:\Browser\chrome.exe",
         }
@@ -119,7 +119,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
         bounds = {
             "geminiWebIdleReloadMin": (1, 10080), "geminiWebMaxTabs": (1, 4),
             "geminiWebMinSendIntervalSec": (3, 60), "geminiWebCooldownSec": (30, 600),
-            "geminiWebTimeoutSec": (30, 1800), "geminiWebStallTimeoutSec": (30, 600),
+            "geminiWebStallTimeoutSec": (30, 600),
             "geminiWebPort": (1024, 65535),
         }
         for index, value in enumerate((-1, 100000)):
@@ -129,11 +129,12 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
         for mode in ("hidden", "headless"):
             cfg = save_multi_engine_config(self.state_dir, {
                 "geminiWebWindowMode": mode, "geminiWebIdleReloadMin": 0,
-                "geminiWebTimeoutSec": 0, "geminiWebReuseChatLimit": "invalid",
+                "geminiWebTimeoutSec": 180, "geminiWebReuseChatLimit": "invalid",
             })
             self.assertEqual(cfg["geminiWebWindowMode"], "minimized")
             self.assertEqual(cfg["geminiWebReuseChatLimit"], "1")
-            self.assertEqual(cfg["geminiWebTimeoutSec"], 0)
+            self.assertNotIn("geminiWebTimeoutSec", cfg)
+            self.assertEqual(cfg["defaultTimeoutSec"], 0)
             self.assertEqual(runner.build_chrome_pool_config(cfg).idle_reload_s, 0)
 
     def test_reuse_chat_limits(self) -> None:
@@ -250,7 +251,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             _, _, resolved, _ = self.mgr._resolve_params(
                 engine="gemini_web", readonly=True, effort=effort, model="", explicit_override=False)
             await run_gemini_web_consult(prompt="hello", effort=resolved, timeout_sec=timeout,
-                                         config={"geminiWebTimeoutSec": 0}, driver=fake)
+                                         config={"geminiWebTimeoutSec": 180}, driver=fake)
             self.assertEqual(fake.calls[-1]["thinking_level"], "high" if effort == "high" else "medium")
             self.assertEqual(fake.calls[-1]["model"], "hydrogen")
             self.assertEqual(fake.calls[-1]["timeout_s"], expected)
@@ -296,7 +297,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((fake.calls[-1]["model"], fake.calls[-1]["thinking_level"]), ("web_auto", "low"))
 
     async def test_manager_start_job_consult_and_followup(self) -> None:
-        save_multi_engine_config(self.state_dir, {"geminiWebTimeoutSec": 0})
+        save_multi_engine_config(self.state_dir, {"geminiWebTimeoutSec": 180})
         fake = _FakeDriver()
         with patch(
             "gemini_bridge.gembridge_ext.multi_engine.gemini_web_runner.get_gemini_web_driver",

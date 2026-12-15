@@ -329,7 +329,8 @@ function createNetTapRuntime(version = 5) {
       if (rF) rid = pbUtf8Strict(bytes, rF.s, rF.e)
     }
 
-    const cand5 = innerFields.find((x) => x.f === 5 && x.t === 2)
+    const cand5List = innerFields.filter((x) => x.f === 5 && x.t === 2)
+    const cand5 = cand5List[0]
     if (cand5) {
       const cSub = pbParseFields(bytes, cand5.s, cand5.e) || []
       const rcF = cSub.find((x) => x.f === 1 && x.t === 2)
@@ -351,10 +352,15 @@ function createNetTapRuntime(version = 5) {
 
     const rawText = textParts.join('\n')
     const text = cleanGeminiText(rawText)
+    let pbDiag = null
+    if (!text) {
+      const innerNums = innerFields.map((x) => x.f).slice(0, 12).join(',')
+      pbDiag = `pb(in=[${innerNums}],c5=${cand5List.length},th=${thoughts.length})`
+    }
     const parsed = cid || rid || rcid || text || thoughts
-      ? { cid, rid, rcid, rawText, text, thoughts }
+      ? { cid, rid, rcid, rawText, text, thoughts, pbDiag }
       : null
-    return { done, parsed }
+    return { done, parsed, pbDiag }
   }
 
   function classifyWebChannelPayload(payload) {
@@ -545,8 +551,17 @@ function createNetTapRuntime(version = 5) {
       errorAt: 0,
       httpStatus: 0,
       doneAt: 0,
+      diag: [],
       _cancelReader: null,
     }
+  }
+
+  function pushDiag(turn, msg) {
+    if (!turn || !Array.isArray(turn.diag) || !msg) return
+    const item = String(msg).slice(0, 140)
+    if (turn.diag.length > 0 && turn.diag[turn.diag.length - 1] === item) return
+    turn.diag.push(item)
+    if (turn.diag.length > 24) turn.diag.shift()
   }
 
   const turns = new Map()
@@ -667,6 +682,7 @@ function createNetTapRuntime(version = 5) {
       doneAt: turn.doneAt,
       doneAgeMs: turn.doneAt ? Math.max(0, now - turn.doneAt) : 0,
       textQuietMs: turn.lastTextAt ? Math.max(0, now - turn.lastTextAt) : 0,
+      diag: summaryOnly ? undefined : turn.diag.slice(),
     }
   }
 
@@ -760,18 +776,34 @@ function createNetTapRuntime(version = 5) {
 
     const frameRid = ev.parsed?.rid || null
     if (frameRid) {
-      if (completedRids.includes(frameRid) && frameRid !== turn.allowRid) return
-      if (turn.rid && frameRid !== turn.rid) return
+      if (completedRids.includes(frameRid) && frameRid !== turn.allowRid) {
+        pushDiag(turn, `drop_done_rid:${frameRid.slice(-8)}`)
+        return
+      }
+      if (turn.rid && frameRid !== turn.rid) {
+        pushDiag(turn, `drop_rid:${frameRid.slice(-8)}!=${turn.rid.slice(-8)}`)
+        return
+      }
     }
-    if (turn.ignoreRcid && ev.parsed?.rcid && ev.parsed.rcid === turn.ignoreRcid) return
+    if (turn.ignoreRcid && ev.parsed?.rcid && ev.parsed.rcid === turn.ignoreRcid) {
+      pushDiag(turn, `drop_rcid:${ev.parsed.rcid.slice(-8)}`)
+      return
+    }
 
     if (ev.parsed) {
       const hasIdentity = Boolean(frameRid || (isSameGen && (ev.parsed.text || ev.parsed.thoughts)))
-      if (!isSameGen && !frameRid) return
+      if (!isSameGen && !frameRid) {
+        pushDiag(turn, `drop_gen:t=${(ev.parsed.text || '').length}`)
+        return
+      }
       turn.protocol = 'process_session'
       applyPayloadToTurn(turn, ev.parsed, Boolean(ev.done))
+      if (ev.parsed.pbDiag) pushDiag(turn, `${ev.parsed.pbDiag},rid=${(frameRid || '').slice(-6)},done=${ev.done ? 1 : 0}`)
+      else pushDiag(turn, `ok:t=${(ev.parsed.text || '').length},rid=${(frameRid || '').slice(-6)},done=${ev.done ? 1 : 0}`)
       if (ctx && hasIdentity) ctx.boundGen = turn.gen
       if (hasIdentity) isSameGen = true
+    } else if (ev.pbDiag) {
+      pushDiag(turn, `${ev.pbDiag},noparse,done=${ev.done ? 1 : 0}`)
     }
 
     if (ev.done && (turn.text.length > 0 || ev.parsed?.text)) {

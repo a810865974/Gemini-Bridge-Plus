@@ -48,6 +48,7 @@ class GeminiWebResult:
     input_method: str = ""
     tab_reset_reason: str = ""
     refusal_retried: bool = False
+    net_tap_diag: list[str] = field(default_factory=list)
 
 
 _HEAVY = re.compile(
@@ -307,6 +308,37 @@ def _is_transient_ready_error(exc: Exception) -> bool:
     return "context" in msg or "timed out" in msg or "timeout" in msg
 
 
+_STOP_BTN_SEL = 'button.stop-button, button[aria-label*="Stop response" i], button[aria-label*="停止回答"]'
+
+
+async def _try_stop_generation(cdp: CdpSession, *, check_state: bool = False) -> bool:
+    try:
+        if check_state:
+            st0 = await asyncio.wait_for(cdp.eval(_STATE), timeout=1.0)
+            if isinstance(st0, dict) and not st0.get("generating"):
+                return False
+        pt = await asyncio.wait_for(
+            cdp.eval(_js(f"return point(first({_STOP_BTN_SEL!r}));")),
+            timeout=1.5,
+        )
+        if not pt:
+            return False
+        await asyncio.wait_for(_click(cdp, pt, profile="menu"), timeout=4.0)
+        deadline = monotonic() + 1.5
+        while monotonic() < deadline:
+            await asyncio.sleep(0.15)
+            try:
+                st = await asyncio.wait_for(cdp.eval(_STATE), timeout=1.0)
+                if isinstance(st, dict) and not st.get("generating"):
+                    return True
+            except Exception:
+                break
+        return True
+    except Exception:
+        pass
+    return False
+
+
 async def _ready(lease: TabLease, cfg, result, new_chat):
     cdp = lease.cdp
     try:
@@ -318,6 +350,8 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
     navigated = False
     did_load = not lease.reused
     if new_chat and lease.reused:
+        if state.get("generating"):
+            await _try_stop_generation(cdp)
         await _mark_pre_reload(cdp)
         nav = await cdp.send("Page.navigate", {"url": APP_URL})
         _check(nav)
@@ -327,6 +361,14 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
         navigated = True
         did_load = True
         state = {}
+    elif not new_chat and state.get("generating"):
+        await _try_stop_generation(cdp)
+        try:
+            state = await _state(cdp, result)
+        except CdpError as exc:
+            if not _is_transient_ready_error(exc):
+                raise
+            state = {}
     for attempt in range(2):
         if attempt or navigated or cfg.idle_reload_s <= 0 or lease.idle_seconds <= cfg.idle_reload_s:
             loop_start = monotonic()
@@ -336,6 +378,7 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
                 base_ready = (
                     bool(state.get("ready"))
                     and not state.get("stale_page")
+                    and not state.get("generating")
                     and (not new_chat or _is_new_chat_url(result.url))
                 )
                 if base_ready:
@@ -367,6 +410,8 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
         if not attempt:
             if state.get("sign_in_prompt"):
                 raise _LoginRequired("Gemini sign-in required")
+            if state.get("generating"):
+                await _try_stop_generation(cdp)
             await _mark_pre_reload(cdp)
             _check(await cdp.send("Page.reload", {"ignoreCache": False}))
             _clear_mouse_pos(cdp)
@@ -1091,7 +1136,7 @@ class GeminiWebDriver:
 
     async def ask(self, prompt, *, thinking_level="auto", model="auto", new_chat=False, tab_id=None,
                   complexity=None, skip_if_followup=None, strict_model: bool = False,
-                  files=None, download_media=False, timeout_s=180.0, reuse_chat_limit: str | None = None,
+                  files=None, download_media=False, timeout_s=0.0, reuse_chat_limit: str | None = None,
                   cancel_event: asyncio.Event | None = None) -> GeminiWebResult:
         start = monotonic()
         result = GeminiWebResult(False, "")
@@ -1108,7 +1153,8 @@ class GeminiWebDriver:
             async with self.pool.lease_tab(tab_id, new_chat) as lease:
                 cdp = lease.cdp
                 result.tab_id = lease.tab_id
-                submit_state = {"in_progress": False}
+                submit_state = {"in_progress": False, "submitted": False}
+                aborted_err = False
                 try:
                     was_dirty = self.pool.is_dirty(lease.tab_id)
                     reset = new_chat
@@ -1159,6 +1205,7 @@ class GeminiWebDriver:
                     async with self.pool.send_lock:
                         await self.pool.wait_pacing()
                         baseline = (await _state(cdp, result)).get("count", 0)
+                        submit_state["submitted"] = True
                         await _submit(cdp, cur_task_id, prompt, self.pool, result, submit_state=submit_state)
                         submit_state["in_progress"] = False
                         self.pool.mark_sent()
@@ -1288,12 +1335,22 @@ class GeminiWebDriver:
                     if result.status == "ok":
                         self.pool.record_turn(lease.tab_id, reset)
                 except asyncio.CancelledError:
+                    aborted_err = True
                     self.pool.mark_dirty(lease.tab_id)
+                    raise
+                except Exception:
+                    aborted_err = True
                     raise
                 finally:
                     if submit_state["in_progress"]:
                         self.pool.mark_dirty(lease.tab_id)
-                    await clear_net_tap_turn(cdp, cur_task_id)
+                    try:
+                        if submit_state["submitted"] and (
+                            aborted_err or result.status in ("cancelled", "stalled", "timeout")
+                        ):
+                            await _try_stop_generation(cdp, check_state=True)
+                    finally:
+                        await clear_net_tap_turn(cdp, cur_task_id)
 
         try:
             deadline = asyncio.timeout(timeout_s) if timeout_s is not None and timeout_s > 0 else nullcontext()
@@ -1347,6 +1404,9 @@ class GeminiWebDriver:
                 val = payload.get(key)
                 if val:
                     setattr(result, key, val)
+            diag = payload.get("diag")
+            if isinstance(diag, list) and diag:
+                result.net_tap_diag = [str(x) for x in diag[-24:]]
 
         async def _hydrate_full_if_needed(turn_snap: dict[str, Any], text_len: int, thoughts_len: int) -> None:
             needs_full = bool(
@@ -1373,7 +1433,7 @@ class GeminiWebDriver:
                     await asyncio.sleep(0.15)
             raise CdpError(last_err or "Full network tap read failed")
 
-        prev = (0, 0, 0)
+        prev = (0, 0, 0, 0)
         changed = monotonic()
         fallback_at = changed + 1.5
         pending = True
@@ -1403,9 +1463,10 @@ class GeminiWebDriver:
                 if isinstance(turn.get("thoughtsLength"), int)
                 else len(result.thoughts)
             )
+            chunk_count = int(turn.get("chunkCount") or 0)
             fresh = state.get("count", 0) > baseline
             media = state.get("media", 0) if fresh else 0
-            cur = (text_len, thoughts_len, media)
+            cur = (text_len, thoughts_len, media, chunk_count)
             now = monotonic()
             if cur != prev:
                 prev, changed = cur, now
@@ -1426,6 +1487,13 @@ class GeminiWebDriver:
                 if text_len > 0 or thoughts_len > 0:
                     try:
                         await _hydrate_full_if_needed(turn, text_len, thoughts_len)
+                    except Exception:
+                        pass
+                elif turn.get("protocol") == "process_session":
+                    try:
+                        full = await _read_turn(cdp, task_id, summary_only=False)
+                        if isinstance(full, dict):
+                            _apply_turn_fields(full)
                     except Exception:
                         pass
                 result.status, result.error = "stalled", "Gemini response stopped progressing"

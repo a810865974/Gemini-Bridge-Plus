@@ -437,7 +437,7 @@ async def run_gemini_web_consult(
     )
     level = route["effort"]
     if timeout_sec is None:
-        timeout_sec = settings["geminiWebTimeoutSec"]
+        timeout_sec = settings["defaultTimeoutSec"]
     drv = driver or await get_gemini_web_driver(_pool_config_from_settings(settings))
 
     if callable(on_progress):
@@ -495,6 +495,8 @@ async def run_gemini_web_consult(
         raw_parts.append(f"[warning] {res.thinking_level_warning}")
     if res.connector_warning:
         raw_parts.append(f"[warning] connectorWarning={res.connector_warning}")
+    if res.net_tap_diag and not res.ok:
+        raw_parts.append("[net_tap_diag] " + " | ".join(res.net_tap_diag))
     if res.thoughts:
         raw_parts.append(f"\n[thoughts]\n{res.thoughts}")
     if res.text:

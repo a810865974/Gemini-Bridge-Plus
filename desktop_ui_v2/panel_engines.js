@@ -6,7 +6,7 @@ const AUTO_SAVE_IDS = new Set([
   "me-agy-enabled", "me-agy-effort", "me-prompt-hygiene", "me-inject-repo-map",
   "me-gw-enabled", "me-gw-window-mode", "me-gw-idle-reload", "me-gw-reuse-limit",
   "me-gw-model", "me-gw-effort", "me-gw-max-tabs", "me-gw-closed-loop", "me-gw-min-interval", "me-gw-cooldown",
-  "me-gw-timeout", "me-gw-stall-timeout", "me-gw-port", "me-gw-profile-dir",
+  "me-gw-stall-timeout", "me-gw-port", "me-gw-profile-dir",
   "me-gw-chrome-path",
 ]);
 
@@ -333,7 +333,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     setControlVal("me-gw-closed-loop", cfg.geminiWebClosedLoopReview !== false ? "on" : "off", "on");
     setControlVal("me-gw-min-interval", cfg.geminiWebMinSendIntervalSec, 4);
     setControlVal("me-gw-cooldown", cfg.geminiWebCooldownSec, 120);
-    setControlVal("me-gw-timeout", cfg.geminiWebTimeoutSec, 180);
     setControlVal("me-gw-stall-timeout", cfg.geminiWebStallTimeoutSec, 90);
     setControlVal("me-gw-port", cfg.geminiWebPort, 9222);
     setControlVal("me-gw-profile-dir", cfg.geminiWebProfileDir, "");
@@ -441,7 +440,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       geminiWebClosedLoopReview: document.getElementById("me-gw-closed-loop") ? document.getElementById("me-gw-closed-loop").value !== "off" : (prev.geminiWebClosedLoopReview !== false),
       geminiWebMinSendIntervalSec: parseIntSafe("me-gw-min-interval", prev.geminiWebMinSendIntervalSec ?? 4, { min: 3, max: 60 }),
       geminiWebCooldownSec: parseIntSafe("me-gw-cooldown", prev.geminiWebCooldownSec ?? 120, { min: 30, max: 600 }),
-      geminiWebTimeoutSec: parseIntSafe("me-gw-timeout", prev.geminiWebTimeoutSec ?? 180, { min: 0, max: 1800 }),
       geminiWebStallTimeoutSec: parseIntSafe("me-gw-stall-timeout", prev.geminiWebStallTimeoutSec ?? 90, { min: 30, max: 600 }),
       geminiWebPort: gwPort,
       geminiWebProfileDir: document.getElementById("me-gw-profile-dir") ? document.getElementById("me-gw-profile-dir").value.trim() : (prev.geminiWebProfileDir ?? ""),
@@ -717,15 +715,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                         <option value="60">60s</option>
                         <option value="120" selected>${esc(t("eng.gw.cooldown120"))}</option>
                         <option value="300">300s</option>
-                      </select>
-                    </label>
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.timeoutTip"))}">
-                      <span>${esc(t("eng.gw.timeout"))}</span>
-                      <select class="input input-sm" id="me-gw-timeout">
-                        <option value="180" selected>${esc(t("eng.gw.timeout180"))}</option>
-                        <option value="300">300s</option>
-                        <option value="600">600s</option>
-                        <option value="0">${esc(t("eng.gw.timeout0"))}</option>
                       </select>
                     </label>
                     <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.stallTimeoutTip"))}">

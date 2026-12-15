@@ -135,7 +135,6 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         ),
         "geminiWebMinSendIntervalSec": _web_int("geminiWebMinSendIntervalSec", 3, 60),
         "geminiWebCooldownSec": _web_int("geminiWebCooldownSec", 30, 600),
-        "geminiWebTimeoutSec": _web_int("geminiWebTimeoutSec", 30, 1800, allow_zero=True),
         "geminiWebStallTimeoutSec": _web_int("geminiWebStallTimeoutSec", 30, 600),
         "geminiWebPort": _web_int("geminiWebPort", 1024, 65535),
         "geminiWebProfileDir": _web_path("geminiWebProfileDir"),

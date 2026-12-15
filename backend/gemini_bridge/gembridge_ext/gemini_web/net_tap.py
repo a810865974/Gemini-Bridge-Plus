@@ -19,7 +19,7 @@ from typing import Any
 
 from .cdp_client import CdpSession
 
-NET_TAP_VERSION = 5
+NET_TAP_VERSION = 6
 _API_SYM_EXPR = "globalThis[Symbol.for('__lp_nt_api__')]"
 _RUNTIME_JS_PATH = Path(__file__).with_name("net_tap_runtime.js")
 

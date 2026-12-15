@@ -93,7 +93,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "geminiWebClosedLoopReview": True,
     "geminiWebMinSendIntervalSec": 4,
     "geminiWebCooldownSec": 120,
-    "geminiWebTimeoutSec": 180,
     "geminiWebStallTimeoutSec": 90,
     "geminiWebPort": 9222,
     "geminiWebProfileDir": "",
