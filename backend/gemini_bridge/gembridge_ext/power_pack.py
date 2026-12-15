@@ -1057,10 +1057,12 @@ def project_pipeline_impl(
         restored_via_cp = False
         if cp_store is not None and cp_id:
             try:
-                res = cp_store.restore(cp_id)
-                if isinstance(res, dict) and res.get("ok", True):
+                res = cp_store.restore_checkpoint(cp_id, force=True, allowed_root=base)
+                if isinstance(res, dict) and bool(res.get("ok")):
                     restored_via_cp = True
                     rolled_back = True
+                elif isinstance(res, dict) and res.get("error"):
+                    rollback_error = str(res.get("error"))
             except Exception as exc:
                 rollback_error = str(exc)
         if not restored_via_cp and originals:

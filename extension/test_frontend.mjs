@@ -32,6 +32,7 @@ import {
   compareReleaseVersions,
   parseFileCardsBlock,
   deactivateGeminiConnector,
+  dismissFloatingMenus,
   extractConnectorMenuCandidates,
   extractRevealableLocalPath,
   fillChatTicketDraft,
@@ -39,6 +40,7 @@ import {
   isBridgeConsentCard,
   isCodeInModelReply,
   isExtensionContextInvalidated,
+  isGeminiGeneratingInDoc,
   mountGeminiBridgeOverlay,
   parseMentionMenuItem,
   pickAutoWebConsentButton,
@@ -5006,4 +5008,451 @@ function makeDoc(...cards) {
   }
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + batch3a_persistent_pipe_hidden_scan_auto_mention)");
+// ============================================================
+// 26. P0 浏览器扩展加固：生成期防误发 Escape、浮窗事件隔离、多标签页增量同步、5重活跃门禁与捕获期 Enter
+// ============================================================
+{
+  // 26A. 防生成期误发 Escape（isGeminiGeneratingInDoc + dismissFloatingMenus）
+  const prevKE = globalThis.KeyboardEvent;
+  if (typeof globalThis.KeyboardEvent !== "function") {
+    globalThis.KeyboardEvent = class MockKeyboardEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.key = init.key || "";
+        this.code = init.code || "";
+        this.bubbles = Boolean(init.bubbles);
+      }
+    };
+  }
+  try {
+    const dispatched = [];
+    const body = {
+      dispatchEvent(ev) {
+        dispatched.push(ev);
+      },
+    };
+    const makeGeneratingDoc = (matchMap) => ({
+      body,
+      activeElement: body,
+      querySelector(sel) {
+        return matchMap[sel] ?? null;
+      },
+    });
+    const visibleNode = { getBoundingClientRect: () => ({ left: 10, top: 10, width: 32, height: 32, right: 42, bottom: 42 }) };
+    const hiddenNode = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }) };
+
+    // 空闲态应正常派发 Escape
+    const idleDoc = makeGeneratingDoc({});
+    assert.equal(isGeminiGeneratingInDoc(idleDoc), false);
+    dismissFloatingMenus(idleDoc);
+    assert.equal(dispatched.length, 1, "非生成期应派发 Escape 关闭浮层");
+    assert.equal(dispatched[0].key, "Escape");
+
+    // 不可见的停止按钮不视为生成期
+    const hiddenStopDoc = makeGeneratingDoc({ 'button[aria-label*="Stop" i]': hiddenNode });
+    assert.equal(isGeminiGeneratingInDoc(hiddenStopDoc), false);
+    dismissFloatingMenus(hiddenStopDoc);
+    assert.equal(dispatched.length, 2, "不可见 Stop 按钮不应拦截 Escape");
+
+    // 可见 Stop / 停止 / aria-busy="true" 均应视为生成期并跳过 Escape
+    for (const sel of [
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="停止"]',
+      'model-response[aria-busy="true"]',
+    ]) {
+      const busyDoc = makeGeneratingDoc({ [sel]: visibleNode });
+      assert.equal(isGeminiGeneratingInDoc(busyDoc), true, `可见 ${sel} 应判定为生成中`);
+      dismissFloatingMenus(busyDoc);
+      assert.equal(dispatched.length, 2, `生成中（${sel}）严禁派发 Escape`);
+    }
+  } finally {
+    globalThis.KeyboardEvent = prevKE;
+  }
+}
+
+{
+  // 26B. 隔离浮窗点击/指针冒泡，但保留非编辑态 keydown（Escape 仍可冒泡关闭抽屉/菜单）
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  const doc = makeDoc();
+  globalThis.document = doc;
+  globalThis.location = { pathname: "/app/isolate-events" };
+  let ov = null;
+  try {
+    ov = mountGeminiBridgeOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "extension",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.3", port: 47645 },
+          enforcement: "active",
+          capabilities: {},
+          projects: [],
+          connections: [],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+          lastToolCall: null,
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const topRoot = doc.querySelector('[data-gemini-bridge-host="top"]')._shadow.querySelector(".gb-root");
+    const bottomRoot = doc.querySelector('[data-gemini-bridge-host="bottom"]')._shadow.querySelector(".gb-root");
+
+    for (const root of [topRoot, bottomRoot]) {
+      for (const evType of ["click", "pointerdown", "pointerup", "mousedown", "mouseup"]) {
+        let stopped = false;
+        const listeners = root._listeners?.get(evType) ?? [];
+        assert.ok(listeners.length > 0, `浮窗根节点应监听 ${evType} 以阻止冒泡`);
+        for (const fn of listeners) {
+          fn({ type: evType, target: root, stopPropagation() { stopped = true; } });
+        }
+        assert.equal(stopped, true, `浮窗内 ${evType} 应调用 stopPropagation()`);
+      }
+
+      // 非编辑态 Escape 不得被吞掉
+      let nonEditableStopped = false;
+      const nonEditableBtn = new MockElement("button", {}, "关闭");
+      for (const fn of root._listeners?.get("keydown") ?? []) {
+        fn({
+          type: "keydown",
+          key: "Escape",
+          target: nonEditableBtn,
+          composedPath: () => [nonEditableBtn, root],
+          stopPropagation() { nonEditableStopped = true; },
+        });
+      }
+      assert.equal(nonEditableStopped, false, "非编辑态 keydown（如 Escape）不得被阻止冒泡");
+
+      // 编辑态输入按键仍需阻止冒泡
+      let editableStopped = false;
+      const inputEl = new MockElement("input");
+      for (const fn of root._listeners?.get("keydown") ?? []) {
+        fn({
+          type: "keydown",
+          key: "a",
+          target: inputEl,
+          composedPath: () => [inputEl, root],
+          stopPropagation() { editableStopped = true; },
+        });
+      }
+      assert.equal(editableStopped, true, "编辑态输入框 keydown 应阻止冒泡");
+    }
+  } finally {
+    ov?.destroy();
+    globalThis.document = prevDoc;
+    globalThis.location = prevLoc;
+  }
+}
+
+{
+  // 26C. 多标签页 localStorage 单路径增量同步：B 标签页旧内存不得复活 A 标签页已取消激活的路径
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  const prevLS = globalThis.localStorage;
+  const memStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (memStore.has(k) ? memStore.get(k) : null),
+    setItem: (k, v) => memStore.set(k, String(v)),
+    removeItem: (k) => memStore.delete(k),
+  };
+
+  const makeTabScene = (pathname) => {
+    const doc = makeDoc();
+    const pill = new MockElement("div", { "data-gemini-bridge-composer": "1" });
+    pill._rect = { left: 320, top: 760, width: 760, height: 64, right: 1080, bottom: 824 };
+    const editor = new MockElement("textarea", { "aria-label": "为 Gemini 输入提示" });
+    editor.value = "";
+    editor._rect = { left: 360, top: 770, width: 620, height: 40, right: 980, bottom: 810 };
+    pill.append(editor);
+    doc.body.children[0].append(pill);
+    let menuEl = null;
+    editor.addEventListener("input", () => {
+      if (/^@(?:\s|$)/.test(String(editor.value || "")) && !menuEl) {
+        menuEl = new MockElement("div", { role: "menu" });
+        menuEl._rect = { left: 360, top: 420, width: 320, height: 200, right: 680, bottom: 620 };
+        const item = new MockElement("div", { role: "menuitem", "aria-label": "LocalPilot" }, "LocalPilot");
+        item._rect = { left: 400, top: 430, width: 240, height: 34, right: 640, bottom: 464 };
+        item.addEventListener("click", () => {
+          editor.value = String(editor.value || "").replace(/^@\s?/, "\ufeffLocalPilot\ufeff ");
+          menuEl.remove();
+          menuEl = null;
+        });
+        menuEl.append(item);
+        doc.body.append(menuEl);
+      }
+    });
+    return { doc, editor, pathname };
+  };
+
+  const makeTransport = () => ({
+    mode: "extension",
+    defaultConnectorName: "LocalPilot",
+    getDashboard: async () => ({
+      service: { state: "ready", version: "0.2.3", port: 47645 },
+      enforcement: "active",
+      capabilities: {},
+      projects: [{ id: "p1", path: "/workspace/p1", tasks: [], isDefault: true }],
+      connections: [{ id: "c1", label: "Gemini" }],
+      policies: [],
+      plugins: [],
+      pendingCount: 0,
+      activeCalls: [],
+      lastToolCall: null,
+    }),
+    listApprovals: async () => ({ items: [] }),
+    listActivity: async () => ({ items: [], nextCursor: null }),
+  });
+
+  let ovA = null;
+  let ovB = null;
+  try {
+    // Tab A 激活 /app/tab-a 并通过 Enter 提交持久化
+    const tabA = makeTabScene("/app/tab-a");
+    globalThis.document = tabA.doc;
+    globalThis.location = { pathname: tabA.pathname };
+    ovA = mountGeminiBridgeOverlay({ shadowMode: "open", transport: makeTransport() });
+    await new Promise((r) => setTimeout(r, 20));
+    await ovA.activateConnector("LocalPilot");
+    for (const fn of [...(tabA.doc._listeners.get("keydown") ?? [])]) {
+      fn({ key: "Enter", shiftKey: false, isComposing: false, target: tabA.editor, composedPath: () => [tabA.editor] });
+    }
+
+    // Tab B 启动时读入磁盘中的 /app/tab-a 到其内存 Set
+    const tabB = makeTabScene("/app/tab-b");
+    globalThis.document = tabB.doc;
+    globalThis.location = { pathname: tabB.pathname };
+    ovB = mountGeminiBridgeOverlay({ shadowMode: "open", transport: makeTransport() });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Tab A 取消激活 /app/tab-a
+    globalThis.document = tabA.doc;
+    globalThis.location = { pathname: tabA.pathname };
+    ovA.deactivateConnector();
+
+    // Tab B（此时内存里仍有旧的 /app/tab-a）激活 /app/tab-b 并提交
+    globalThis.document = tabB.doc;
+    globalThis.location = { pathname: tabB.pathname };
+    await ovB.activateConnector("LocalPilot");
+    for (const fn of [...(tabB.doc._listeners.get("keydown") ?? [])]) {
+      fn({ key: "Enter", shiftKey: false, isComposing: false, target: tabB.editor, composedPath: () => [tabB.editor] });
+    }
+
+    const activatedKey = [...memStore.keys()].find((k) => k.includes("activated") && !k.includes("deactivated"));
+    const deactivatedKey = [...memStore.keys()].find((k) => k.includes("deactivated"));
+    assert.ok(activatedKey && deactivatedKey, "应同时写入激活与取消激活路径键");
+    const activatedArr = JSON.parse(memStore.get(activatedKey) || "[]");
+    const deactivatedArr = JSON.parse(memStore.get(deactivatedKey) || "[]");
+    assert.ok(activatedArr.includes("/app/tab-b"), "Tab B 激活的路径应写入 localStorage");
+    assert.equal(activatedArr.includes("/app/tab-a"), false, "Tab B 不得用旧内存复活 Tab A 已取消激活的路径");
+    assert.ok(deactivatedArr.includes("/app/tab-a"), "Tab A 已取消激活的路径应保留在 deactivated 列表中");
+  } finally {
+    ovA?.destroy();
+    ovB?.destroy();
+    globalThis.document = prevDoc;
+    globalThis.location = prevLoc;
+    globalThis.localStorage = prevLS;
+  }
+}
+
+{
+  // 26D. 自动续挂 5 重活跃门禁 + isConnected 校验 + 捕获期 Enter 补录与销毁解绑
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  const prevLS = globalThis.localStorage;
+  const memStore = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (memStore.has(k) ? memStore.get(k) : null),
+    setItem: (k, v) => memStore.set(k, String(v)),
+    removeItem: (k) => memStore.delete(k),
+  };
+
+  const doc = makeDoc();
+  const captureListeners = new Map();
+  const origAdd = doc.addEventListener.bind(doc);
+  const origRemove = doc.removeEventListener.bind(doc);
+  doc.addEventListener = (type, fn, capture) => {
+    origAdd(type, fn);
+    if (capture === true) {
+      if (!captureListeners.has(type)) captureListeners.set(type, new Set());
+      captureListeners.get(type).add(fn);
+    }
+  };
+  doc.removeEventListener = (type, fn, capture) => {
+    origRemove(type, fn);
+    if (capture === true) {
+      captureListeners.get(type)?.delete(fn);
+    }
+  };
+
+  // 支持 isGeminiGeneratingInDoc 查询 Stop 按钮
+  let mockGeneratingStopNode = null;
+  const origQS = doc.querySelector.bind(doc);
+  doc.querySelector = (sel) => {
+    if (sel === 'button[aria-label*="Stop" i]') return mockGeneratingStopNode;
+    return origQS(sel);
+  };
+
+  globalThis.document = doc;
+  globalThis.location = { pathname: "/app/p0-gate-chat" };
+
+  const pill = new MockElement("div", { "data-gemini-bridge-composer": "1" });
+  pill._rect = { left: 320, top: 760, width: 760, height: 64, right: 1080, bottom: 824 };
+  const editor = new MockElement("textarea", { "aria-label": "为 Gemini 输入提示" });
+  editor.value = "";
+  editor._rect = { left: 360, top: 770, width: 620, height: 40, right: 980, bottom: 810 };
+  pill.append(editor);
+  doc.body.children[0].append(pill);
+
+  let menuEl = null;
+  const picked = [];
+  editor.addEventListener("input", () => {
+    if (/^@(?:\s|$)/.test(String(editor.value || "")) && !menuEl) {
+      menuEl = new MockElement("div", { role: "menu" });
+      menuEl._rect = { left: 360, top: 420, width: 320, height: 200, right: 680, bottom: 620 };
+      const item = new MockElement("div", { role: "menuitem", "aria-label": "LocalPilot" }, "LocalPilot");
+      item._rect = { left: 400, top: 430, width: 240, height: 34, right: 640, bottom: 464 };
+      item.addEventListener("click", () => {
+        picked.push("LocalPilot");
+        editor.value = String(editor.value || "").replace(/^@\s?/, "\ufeffLocalPilot\ufeff ");
+        menuEl.remove();
+        menuEl = null;
+      });
+      menuEl.append(item);
+      doc.body.append(menuEl);
+    }
+  });
+
+  const dispatchDocClick = (target, isTrusted) => {
+    for (const fn of [...(doc._listeners.get("click") ?? [])]) {
+      fn({ target, isTrusted });
+    }
+  };
+
+  let mockApprovals = [];
+  let mockActiveCalls = [];
+  let ov = null;
+  try {
+    ov = mountGeminiBridgeOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "extension",
+        defaultConnectorName: "LocalPilot",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.3", port: 47645 },
+          enforcement: "active",
+          capabilities: {},
+          projects: [{ id: "p1", path: "/workspace/p1", tasks: [], isDefault: true }],
+          connections: [{ id: "c1", label: "Gemini" }],
+          policies: [],
+          plugins: [],
+          pendingCount: mockApprovals.length,
+          activeCalls: mockActiveCalls,
+          lastToolCall: null,
+        }),
+        listApprovals: async () => ({ items: mockApprovals }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // 确认已挂载捕获期 keydown 监听器
+    const capKeyDowns = [...(captureListeners.get("keydown") ?? [])];
+    assert.equal(capKeyDowns.length, 1, "应单独挂载 1 个捕获期 keydown 监听器用于 Enter 补录");
+
+    // 激活草稿，仅触发捕获期监听器（模拟宿主页吞掉冒泡期 Enter）
+    await ov.activateConnector("LocalPilot");
+    assert.deepEqual(picked, ["LocalPilot"]);
+    // Shift+Enter / 输入法组合中不得提交
+    capKeyDowns[0]({ key: "Enter", shiftKey: true, isComposing: false, target: editor });
+    capKeyDowns[0]({ key: "Enter", shiftKey: false, isComposing: true, target: editor });
+    const activatedKeyBefore = [...memStore.keys()].find((k) => k.includes("activated") && !k.includes("deactivated"));
+    assert.equal(activatedKeyBefore, undefined, "Shift+Enter 与 isComposing 不应提交草稿激活");
+
+    // 正常 Enter 在捕获期即完成持久化补录
+    capKeyDowns[0]({ key: "Enter", shiftKey: false, isComposing: false, target: editor });
+    const activatedKey = [...memStore.keys()].find((k) => k.includes("activated") && !k.includes("deactivated"));
+    assert.ok(activatedKey && JSON.parse(memStore.get(activatedKey)).includes("/app/p0-gate-chat"), "捕获期 Enter 应补录会话激活状态");
+
+    // 模拟已发送首轮并清空输入框
+    doc.body.children[0].append(new MockElement("user-query", {}, "\ufeffLocalPilot\ufeff 首轮消息"));
+    editor.value = "";
+
+    // 门禁 1：document.hidden
+    doc.hidden = true;
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(picked.length, 1, "document.hidden 为真时应拦截自动续挂");
+    doc.hidden = false;
+
+    // 门禁 2：isGeminiGenerating
+    mockGeneratingStopNode = { getBoundingClientRect: () => ({ left: 10, top: 10, width: 32, height: 32, right: 42, bottom: 42 }) };
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(picked.length, 1, "Gemini 正在生成时应拦截自动续挂");
+    mockGeneratingStopNode = null;
+
+    // 门禁 3：activeApprovals().length > 0
+    mockApprovals = [{ id: "appr-1", status: "pending", action: "write_file", projectId: "p1", summary: "write", sessionPath: "/app/p0-gate-chat", createdAt: Date.now() }];
+    await ov.refresh();
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(picked.length, 1, "存在待处理审批时应拦截自动续挂");
+    mockApprovals = [];
+    await ov.refresh();
+
+    // 门禁 4：state.detectedConsentCards.length > 0
+    const consentCard = new MockElement("remy-confirmation-card-v2", { "data-preview-consent-card": "1" }).append(
+      new MockElement("h3", {}, "LocalPilot"),
+      new MockElement("p", {}, "要允许 LocalPilot 使用“write_file”吗？"),
+      makeBtn("不允许"),
+      makeBtn("允许一次"),
+      makeBtn("始终允许")
+    );
+    doc.body.children[0].append(consentCard);
+    ov.rescanConsent();
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(picked.length, 1, "存在网页确认卡时应拦截自动续挂");
+    consentCard.remove();
+    ov.rescanConsent();
+
+    // 门禁 5：当前会话存在 activeCalls
+    mockActiveCalls = [{ id: "call-1", tool: "read_file", sessionPath: "/app/p0-gate-chat" }];
+    await ov.refresh();
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(picked.length, 1, "当前会话存在活跃 activeCalls 时应拦截自动续挂");
+    mockActiveCalls = [];
+    await ov.refresh();
+
+    // isConnected === false 校验（真实脱离 DOM 再挂回）
+    editor.remove();
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(picked.length, 1, "已脱离 DOM 的 editor（isConnected=false）应拦截自动续挂");
+    pill.append(editor);
+
+    // 全部门禁解除后，真人点击空输入框应成功自动续挂
+    dispatchDocClick(editor, true);
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(picked.length, 2, "所有门禁解除且节点在 DOM 中时应正常自动续挂");
+
+    // destroyOverlay 应解绑捕获期 keydown 监听器
+    ov.destroy();
+    ov = null;
+    assert.equal(captureListeners.get("keydown")?.size ?? 0, 0, "destroyOverlay 必须解绑捕获期 keydown 监听器");
+  } finally {
+    ov?.destroy();
+    if (menuEl) menuEl.remove();
+    globalThis.document = prevDoc;
+    globalThis.location = prevLoc;
+    globalThis.localStorage = prevLS;
+  }
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + batch3a_persistent_pipe_hidden_scan_auto_mention + p0_overlay_hardening)");

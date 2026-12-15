@@ -7299,6 +7299,68 @@ class TestGemBridgeExt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(run(Path(tmp)))
 
+    def test_p0_redact_secrets_glued_and_pipeline_restore_checkpoint(self) -> None:
+        import sys
+        from gemini_bridge.gembridge_ext import config, power_pack
+
+        # 1. Chinese-glued, URL-encoded, JSON-escaped secret redaction + clean text fast-path
+        glued = (
+            "密钥sk-ant-api03-1234567890abcdefgh已失效 "
+            "AAAAsk-proj-1234567890abcdefgh "
+            "%3Dghp_1234567890abcdefghij12345 "
+            "AIzaSyD1234567890abcdefghij已过期 "
+            'OPENAI_API_KEY=openai_env_secret_123456 '
+            '{\\"MY_API_KEY\\": \\"json_escaped_secret_123456\\"}'
+        )
+        redacted = config.redact_secrets(glued)
+        for leaked in (
+            "sk-ant-api03-1234567890abcdefgh",
+            "sk-proj-1234567890abcdefgh",
+            "ghp_1234567890abcdefghij12345",
+            "AIzaSyD1234567890abcdefghij",
+            "openai_env_secret_123456",
+            "json_escaped_secret_123456",
+        ):
+            self.assertNotIn(leaked, redacted)
+        # Non-secret identifier with 'sk-' substring inside an ASCII word must not be touched
+        clean = "task-1234567890abcdefghij normal_text_without_secrets"
+        self.assertEqual(config.redact_secrets(clean), clean)
+
+        # 2. project_pipeline_impl calls restore_checkpoint(cp_id, force=True, allowed_root=base)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "sample.txt"
+            target.write_text("before\n", encoding="utf-8")
+
+            calls: list[tuple[str, dict[str, object]]] = []
+
+            class _FakeCpStore:
+                def capture(self, *_args, **_kwargs):
+                    return "cp_test_1"
+
+                def record_after_edit(self, *_args, **_kwargs):
+                    return None
+
+                def restore_checkpoint(self, cp_id, **kwargs):
+                    calls.append((cp_id, kwargs))
+                    target.write_text("before\n", encoding="utf-8")
+                    return {"ok": True}
+
+            res = power_pack.project_pipeline_impl(
+                root,
+                edits=[{"path": "sample.txt", "old_text": "before", "new_text": "after"}],
+                commands=[{"command": "python -m unittest nonexistent_module_for_rollback_test"}],
+                rollback_on_verify_fail=True,
+                cp_store=_FakeCpStore(),
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(res.get("rolled_back"))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "cp_test_1")
+            self.assertTrue(calls[0][1].get("force"))
+            self.assertEqual(calls[0][1].get("allowed_root"), root.resolve())
+            self.assertEqual(target.read_text(encoding="utf-8"), "before\n")
+
 
 if __name__ == "__main__":
     unittest.main()

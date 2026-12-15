@@ -1355,10 +1355,24 @@ function dispatchSafeClick(elNode) {
   elNode.click();
 }
 
-function dismissFloatingMenus(doc) {
+export function isGeminiGeneratingInDoc(doc) {
+  if (!doc?.querySelector) return false;
+  for (const sel of [
+    'button[aria-label*="Stop" i]',
+    'button[aria-label*="停止"]',
+    'model-response[aria-busy="true"]',
+  ]) {
+    const node = doc.querySelector(sel);
+    if (node && isVisibleRect(node.getBoundingClientRect?.(), 8, 8)) return true;
+  }
+  return false;
+}
+
+export function dismissFloatingMenus(doc) {
+  if (isGeminiGeneratingInDoc(doc)) return;
   const esc = makeKeyEvent("keydown", "Escape", "Escape", false);
   if (esc) {
-    const target = doc.activeElement || doc.body;
+    const target = doc?.activeElement || doc?.body;
     target?.dispatchEvent?.(esc);
   }
 }
@@ -2345,8 +2359,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   topShadow.append(topStyle, topRoot);
   bottomShadow.append(bottomStyle, bottomRoot);
 
-  // 阻止浮窗内输入框按键继续向宿主页冒泡（防止关闭态 Shadow DOM 触发宿主页快捷键抢焦点）
-  const isolateEditableKeys = (rootNode) => {
+  // 阻止浮窗内输入框按键及指针/点击事件继续向宿主页冒泡（防止触发宿主页快捷键抢焦点或误触页面点击处理）
+  const isolateOverlayEvents = (rootNode) => {
     if (!rootNode?.addEventListener) return;
     const stopIfEditable = (ev) => {
       const path = typeof ev.composedPath === "function" ? ev.composedPath() : [ev.target];
@@ -2354,12 +2368,20 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         ev.stopPropagation?.();
       }
     };
+    const stopBubble = (ev) => {
+      ev.stopPropagation?.();
+    };
     rootNode.addEventListener("keydown", stopIfEditable);
     rootNode.addEventListener("keypress", stopIfEditable);
     rootNode.addEventListener("keyup", stopIfEditable);
+    rootNode.addEventListener("click", stopBubble);
+    rootNode.addEventListener("pointerdown", stopBubble);
+    rootNode.addEventListener("pointerup", stopBubble);
+    rootNode.addEventListener("mousedown", stopBubble);
+    rootNode.addEventListener("mouseup", stopBubble);
   };
-  isolateEditableKeys(topRoot);
-  isolateEditableKeys(bottomRoot);
+  isolateOverlayEvents(topRoot);
+  isolateOverlayEvents(bottomRoot);
 
   let toastTimer = null;
   let pollTimer = null;
@@ -2848,33 +2870,83 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     state.activatedChatPaths.delete(p);
   }
 
-  function persistPathSet(key, targetSet, maxItems = 100) {
+  function readStoredPathList(key, fallback = null) {
+    const res = [];
     try {
-      const arr = [...targetSet].slice(-maxItems);
-      globalThis.localStorage?.setItem(key, JSON.stringify(arr));
+      const raw = globalThis.localStorage?.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const p of parsed) {
+            if (typeof p === "string" && p.startsWith("/") && !res.includes(p)) {
+              res.push(p);
+            }
+          }
+        }
+      }
+      return res;
+    } catch {
+      return fallback ? [...fallback] : res;
+    }
+  }
+
+  function writeStoredPathList(key, list, maxItems = 100) {
+    try {
+      globalThis.localStorage?.setItem(key, JSON.stringify(list.slice(-maxItems)));
     } catch {}
+  }
+
+  function updateStoredChatPaths(pathname, action, maxItems = 100) {
+    const hasStorage =
+      typeof globalThis.localStorage?.getItem === "function" &&
+      typeof globalThis.localStorage?.setItem === "function";
+    let activatedList = hasStorage ? readStoredPathList(ACTIVATED_PATHS_KEY, state.activatedChatPaths) : [...state.activatedChatPaths];
+    let deactivatedList = hasStorage ? readStoredPathList(DEACTIVATED_PATHS_KEY, state.deactivatedChatPaths) : [...state.deactivatedChatPaths];
+
+    if (action === "activate") {
+      const nextDeactivated = deactivatedList.filter((p) => p !== pathname);
+      const deactivatedChanged = nextDeactivated.length !== deactivatedList.length;
+      deactivatedList = nextDeactivated;
+      const activatedChanged = !activatedList.includes(pathname);
+      if (activatedChanged) {
+        activatedList = [...activatedList, pathname].slice(-maxItems);
+      }
+      if (hasStorage) {
+        if (deactivatedChanged) writeStoredPathList(DEACTIVATED_PATHS_KEY, deactivatedList, maxItems);
+        if (activatedChanged) writeStoredPathList(ACTIVATED_PATHS_KEY, activatedList, maxItems);
+      }
+    } else if (action === "deactivate") {
+      const isHome = isHomeUrlPath(pathname);
+      const deactivatedChanged = !isHome && !deactivatedList.includes(pathname);
+      if (deactivatedChanged) {
+        deactivatedList = [...deactivatedList, pathname].slice(-maxItems);
+      }
+      const nextActivated = activatedList.filter((p) => p !== pathname);
+      const activatedChanged = nextActivated.length !== activatedList.length;
+      activatedList = nextActivated;
+      if (hasStorage) {
+        if (deactivatedChanged) writeStoredPathList(DEACTIVATED_PATHS_KEY, deactivatedList, maxItems);
+        if (activatedChanged) writeStoredPathList(ACTIVATED_PATHS_KEY, activatedList, maxItems);
+      }
+    }
+
+    const deactivatedSet = new Set(deactivatedList);
+    state.deactivatedChatPaths.clear();
+    for (const p of deactivatedList) state.deactivatedChatPaths.add(p);
+    state.activatedChatPaths.clear();
+    for (const p of activatedList) {
+      if (!deactivatedSet.has(p)) state.activatedChatPaths.add(p);
+    }
   }
 
   function markChatPathActivated(pathname) {
     if (!pathname || isHomeUrlPath(pathname)) return;
-    if (state.deactivatedChatPaths.delete(pathname)) {
-      persistPathSet(DEACTIVATED_PATHS_KEY, state.deactivatedChatPaths);
-    }
-    if (!state.activatedChatPaths.has(pathname)) {
-      state.activatedChatPaths.add(pathname);
-      persistPathSet(ACTIVATED_PATHS_KEY, state.activatedChatPaths);
-    }
+    updateStoredChatPaths(pathname, "activate");
   }
 
   function unmarkChatPathActivated(pathname) {
     if (!pathname) return;
-    if (!isHomeUrlPath(pathname) && !state.deactivatedChatPaths.has(pathname)) {
-      state.deactivatedChatPaths.add(pathname);
-      persistPathSet(DEACTIVATED_PATHS_KEY, state.deactivatedChatPaths);
-    }
-    if (state.activatedChatPaths.delete(pathname)) {
-      persistPathSet(ACTIVATED_PATHS_KEY, state.activatedChatPaths);
-    }
+    updateStoredChatPaths(pathname, "deactivate");
   }
 
   function countChatUserTurns(doc) {
@@ -3101,12 +3173,19 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return next;
   }
 
+  function getLiveComposerPill() {
+    if (cachedFound?.pill && cachedFound.pill.isConnected !== false) {
+      return cachedFound.pill;
+    }
+    return findComposerPill(document)?.pill || null;
+  }
+
   function triggerDeactivateConnector() {
     const targetName = effectiveConnectorName();
     const curPath = location.pathname || "/";
     const res = deactivateGeminiConnector({
       doc: document,
-      pillEl: cachedFound?.pill || findComposerPill(document)?.pill || null,
+      pillEl: getLiveComposerPill(),
       targetName,
     });
     state.connectorDraftActive = false;
@@ -3143,7 +3222,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       let ticketFilledInHook = false;
       const res = await activateGeminiConnector({
         doc: document,
-        pillEl: cachedFound?.pill || findComposerPill(document)?.pill || null,
+        pillEl: getLiveComposerPill(),
         targetName,
         beforeRestore: shouldFillTicket
           ? async ({ stashedDraft }) => {
@@ -3214,6 +3293,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   function maybeAutoRementionInActivatedChat() {
     if (destroyed || autoRementionPending || state.activatingConnector || state.drawerTab) return false;
+    if (document.hidden) return false;
+    if (isGeminiGenerating(document)) return false;
+    if (state.domMcpCalling) return false;
+    if (activeApprovals().length > 0) return false;
+    if (state.detectedConsentCards.length > 0) return false;
+    if (state.dashboard?.activeCalls?.some((call) => call && isCurrentSessionItem(call))) return false;
     if (isExtensionContextInvalidated(state.transportError)) return false;
     const curPath = location.pathname || "/";
     if (isHomeUrlPath(curPath) || state.deactivatedChatPaths.has(curPath)) return false;
@@ -3221,9 +3306,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
     const targetName = effectiveConnectorName();
     if (!targetName) return false;
-    const pillEl = cachedFound?.pill || findComposerPill(document)?.pill || null;
+    const cachedPill = cachedFound?.pill && cachedFound.pill.isConnected !== false ? cachedFound.pill : null;
+    const pillEl = cachedPill || findComposerPill(document)?.pill || null;
     const editor = findComposerEditor(document, pillEl);
-    if (!editor) return false;
+    if (!editor || editor.isConnected === false) return false;
     if (hasConnectorMentionInEditor(editor, targetName)) return false;
     const draft = getEditorPlainText(editor).replace(/[\u200b-\u200d\ufeff]/g, "").trim();
     if (draft.length > 0) return false;
@@ -6894,15 +6980,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function isGeminiGenerating(doc) {
-    for (const sel of [
-      'button[aria-label*="Stop" i]',
-      'button[aria-label*="停止"]',
-      'model-response[aria-busy="true"]',
-    ]) {
-      const node = doc.querySelector(sel);
-      if (node && isVisibleRect(node.getBoundingClientRect(), 8, 8)) return true;
-    }
-    return false;
+    return isGeminiGeneratingInDoc(doc);
   }
 
   function scanDomMcpActivity() {
@@ -8359,6 +8437,33 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   };
   document.addEventListener("keydown", onKeyDown);
 
+  const onCaptureEnterKeyDown = (event) => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+    const target = event.target;
+    if (
+      !target ||
+      target === topHost ||
+      target === bottomHost ||
+      topHost.contains(target) ||
+      bottomHost.contains(target)
+    ) {
+      return;
+    }
+    const cachedPill = cachedFound?.pill && cachedFound.pill.isConnected !== false ? cachedFound.pill : null;
+    const pillEl = cachedPill || findComposerPill(document)?.pill || null;
+    const editor = findComposerEditor(document, pillEl);
+    if (!editor || editor.isConnected === false) return;
+    const activeEl = document.activeElement;
+    const inEditor =
+      target === editor ||
+      editor.contains?.(target) ||
+      (activeEl && (activeEl === editor || editor.contains?.(activeEl)));
+    if (inEditor) {
+      commitPendingDraftActivation();
+    }
+  };
+  document.addEventListener("keydown", onCaptureEnterKeyDown, true);
+
   const onResize = () => scheduleTrack(200, true);
   const onPopState = () => scheduleTrack(640, true);
   const onPageShow = () => scheduleTrack(640, true);
@@ -8399,9 +8504,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
     // 已激活会话进入下一轮后，真人点击空输入框时自动续挂一次 @<连接器名>
     if (transport.mode !== "extension" || event?.isTrusted === true) {
-      const pillEl = cachedFound?.pill || findComposerPill(document)?.pill || null;
+      const cachedPill = cachedFound?.pill && cachedFound.pill.isConnected !== false ? cachedFound.pill : null;
+      const pillEl = cachedPill || findComposerPill(document)?.pill || null;
       const editor = findComposerEditor(document, pillEl);
-      if (editor && (target === editor || editor.contains?.(target))) {
+      if (editor && editor.isConnected !== false && (target === editor || editor.contains?.(target))) {
         maybeAutoRementionInActivatedChat();
       }
     }
@@ -8419,9 +8525,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       return;
     }
     if (transport.mode !== "extension" || event?.isTrusted === true) {
-      const pillEl = cachedFound?.pill || findComposerPill(document)?.pill || null;
+      const cachedPill = cachedFound?.pill && cachedFound.pill.isConnected !== false ? cachedFound.pill : null;
+      const pillEl = cachedPill || findComposerPill(document)?.pill || null;
       const editor = findComposerEditor(document, pillEl);
-      if (editor && (target === editor || editor.contains?.(target))) {
+      if (editor && editor.isConnected !== false && (target === editor || editor.contains?.(target))) {
         maybeAutoRementionInActivatedChat();
       }
     }
@@ -8640,6 +8747,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     bottomRoot.removeEventListener("mouseenter", onIslandMouseEnter);
     bottomRoot.removeEventListener("mouseleave", onIslandMouseLeave);
     document.removeEventListener("keydown", onKeyDown);
+    document.removeEventListener("keydown", onCaptureEnterKeyDown, true);
     window.removeEventListener("resize", onResize);
     window.removeEventListener("popstate", onPopState);
     window.removeEventListener("pageshow", onPageShow);

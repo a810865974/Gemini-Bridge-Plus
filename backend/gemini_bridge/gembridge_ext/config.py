@@ -73,21 +73,47 @@ def is_flash_feature_enabled(feature: str, directory: Path | None = None) -> boo
         return policy.get(feature, True)
     return policy["enabled"] and policy.get(feature, True)
 
+_SECRET_ANCHORS = (
+    "bearer",
+    "/mcp/",
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "aiza",
+    "akia",
+    "xox",
+    "gsk_",
+    "eyj",
+    "private key",
+    "password",
+    "passwd",
+    "api_key",
+    "api-key",
+    "apikey",
+    "secret",
+    "token",
+)
+
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)\b(?P<prefix>Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(r"(?i)(?<![A-Za-z0-9_])(?P<prefix>Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
     re.compile(r"(?P<prefix>/mcp/)[A-Za-z0-9._~-]{8,}"),
-    re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-    re.compile(r"\bgsk_[A-Za-z0-9_-]{20,}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"(?<![a-z0-9-])sk-(?:ant-|proj-)[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9-])sk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![a-z0-9])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![a-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![a-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"),
+    re.compile(r"(?<![a-z0-9])gsk_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?"),
     re.compile(
-        r"(?i)\b(?P<prefix>(?:password|passwd|api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|token)"
-        r"\s*[:=]\s*['\"]?)[A-Za-z0-9._~+/=-]{12,}"
+        r"(?i)(?<![A-Za-z0-9])(?P<prefix>(?:password|passwd|api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|token)"
+        r"(?:\\?[\"'])?\s*[:=]\s*(?:\\?['\"])?)[A-Za-z0-9._~+/=-]{12,}"
     ),
 )
 
@@ -187,6 +213,9 @@ def _replace_secret(match: re.Match[str]) -> str:
 def redact_secrets(text: str) -> str:
     """Mask common bearer tokens, API keys, credentials, JWTs, Secret URLs, and PEM blocks."""
     if not text:
+        return text
+    low = text.lower()
+    if not any(anchor in low for anchor in _SECRET_ANCHORS):
         return text
     out = text
     for pat in _SECRET_PATTERNS:
