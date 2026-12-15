@@ -7255,7 +7255,7 @@ class TestGemBridgeExt(unittest.TestCase):
             anchors=[{"path": "a.py", "start_line": 10, "end_line": 25, "note": "core"}],
             project_name="DemoProj",
         )
-        self.assertTrue(prefix.startswith("@Gemini Bridge\n"))
+        self.assertTrue(prefix.startswith("@Gemini Bridge "))
         self.assertIn("项目：DemoProj", prefix)
         self.assertIn("a.py#L10-25: core", prefix)
         self.assertNotIn("PowerShell", prefix)
@@ -7291,7 +7291,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 )
             await mgr.close()
             self.assertEqual(len(seen_prompts), 2)
-            self.assertTrue(seen_prompts[0].startswith("@Gemini Bridge\n"))
+            self.assertTrue(seen_prompts[0].startswith("@Gemini Bridge "))
             self.assertIn("demo.py#L1-5", seen_prompts[0])
             self.assertNotIn("SECRET_INLINE_MARKER", seen_prompts[0])
             self.assertEqual(seen_prompts[1].lower().count("@gemini bridge"), 1)

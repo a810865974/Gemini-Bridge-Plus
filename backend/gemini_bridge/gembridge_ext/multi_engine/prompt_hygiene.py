@@ -837,12 +837,13 @@ def build_hygiene_prefix(
         if not scoped and not anchor_lines:
             return ""
         proj_label = str(project_name or (project_root.name if project_root is not None else "")).strip()
-        gw_lines = ["@Gemini Bridge"]
         if not is_followup:
-            gw_lines.append(
-                "请使用 Gemini Bridge 本地只读工具按以下项目、文件路径与行号自行查阅源码"
+            gw_lines = [
+                "@Gemini Bridge 请使用 Gemini Bridge 本地只读工具按以下项目、文件路径与行号自行查阅源码"
                 "（若当前会话无法连接 Gemini Bridge 本地工具，请直接告知无法读盘，严禁臆造代码）："
-            )
+            ]
+        else:
+            gw_lines = ["@Gemini Bridge 请继续按以下文件与行号查阅最新源码："]
         if proj_label:
             gw_lines.append(f"- 项目：{proj_label}")
         if scoped:
