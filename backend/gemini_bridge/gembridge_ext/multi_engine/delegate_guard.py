@@ -277,9 +277,14 @@ def collect_session_facts(
         return None
 
     turn = tokens("turnConsumedInputTokens")
+    ctx_src = session.get("contextSource")
+    if ctx_src is not None:
+        live_ctx = tokens("lastCallInputTokens") if ctx_src == "observed" else None
+    else:
+        live_ctx = None if (engine or "").strip().lower() == "agy" else tokens("lastCallInputTokens")
     return {
         "conversationId": effective_conv_id,
-        "lastCallInputTokens": None if (engine or "").strip().lower() == "agy" else tokens("lastCallInputTokens"),
+        "lastCallInputTokens": live_ctx,
         "turnConsumedInputTokens": turn if turn is not None else tokens("lastTurnInputTokens"),
         "knownFiles": list(session.get("readFiles") or []),
     }

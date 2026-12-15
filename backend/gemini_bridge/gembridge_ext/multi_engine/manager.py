@@ -22,6 +22,7 @@ from .gemini_web_runner import (
     run_gemini_web_consult,
 )
 from .runtime import _terminate_subprocess_tree
+from .session_router import SessionRouteDecision, decide_session_route
 from .usage import TurnUsage, _compute_codex_usage_delta
 
 VALID_SESSION_POLICIES = {"auto", "resume", "fresh_with_handoff", "fresh_clean"}
@@ -1062,6 +1063,29 @@ class MultiEngineManager:
                 elif eng != "gemini_web" and mdl and prev_sess.get("model") and prev_sess["model"] != mdl:
                     effective_conv_id = ""
                     prompt_notes.append(f"模型已从 {prev_sess['model']} 切换为 {mdl}，已自动新开会话。")
+        # Phase 3: telemetry-driven session routing & handoff rotation
+        route_tracked = (
+            resolve_effective_files(
+                prompt=str(prompt or ""),
+                project_root=project_root,
+                target_files=target_files,
+                anchors=anchors,
+            )
+            if (effective_conv_id and norm_session_policy == "auto" and eng != "gemini_web")
+            else []
+        )
+        session_route: SessionRouteDecision = decide_session_route(
+            policy=norm_session_policy,
+            engine=eng,
+            prev_sess=prev_sess if effective_conv_id else None,
+            conv_id=effective_conv_id,
+            project_root=project_root,
+            tracked_files=route_tracked,
+        )
+        handoff_source_sess = prev_sess if (session_route.action == "fresh_with_handoff" and isinstance(prev_sess, dict)) else None
+        effective_conv_id = session_route.effective_conv_id
+        if session_route.note:
+            prompt_notes.append(session_route.note)
         usage = TurnUsage(eng, prev_sess if effective_conv_id else None)
 
         quotas_5h = self._get_latest_5h_quotas()
@@ -1266,9 +1290,38 @@ class MultiEngineManager:
         retry_limit_raw = str(cfg.get("maxAutoRetryRounds") or DEFAULT_CONFIG["maxAutoRetryRounds"]).strip().lower()
         prev_turns = int((prev_sess or {}).get("turnCount") or 0) if effective_conv_id else 0
         current_turn = prev_turns + 1
-        retry_round = prev_turns if (effective_conv_id and not readonly) else 0
+        pre_lineage_src = (
+            prev_sess
+            if (effective_conv_id and isinstance(prev_sess, dict))
+            else handoff_source_sess
+        )
+        if isinstance(pre_lineage_src, dict):
+            if "lineageRetryRound" in pre_lineage_src:
+                prev_retry_base = int(pre_lineage_src.get("lineageRetryRound") or 0)
+            elif not pre_lineage_src.get("readonly"):
+                prev_retry_base = max(0, int(pre_lineage_src.get("turnCount") or 0) - 1)
+            else:
+                prev_retry_base = 0
+            if "lineageDiscussRound" in pre_lineage_src:
+                prev_discuss_base = int(pre_lineage_src.get("lineageDiscussRound") or 0)
+            elif pre_lineage_src.get("readonly"):
+                prev_discuss_base = int(pre_lineage_src.get("turnCount") or 0)
+            else:
+                prev_discuss_base = 0
+        else:
+            prev_retry_base = 0
+            prev_discuss_base = 0
         relay_clean = str(relay_context or "").strip()
         take_clean = str(moderator_take or "").strip()
+        if not readonly:
+            retry_round = (prev_retry_base + 1) if isinstance(pre_lineage_src, dict) else 0
+            discuss_round = prev_discuss_base
+        else:
+            retry_round = prev_retry_base
+            if isinstance(pre_lineage_src, dict):
+                discuss_round = prev_discuss_base + 1
+            else:
+                discuss_round = 2 if relay_clean else 1
         if not readonly and retry_round > 0:
             if retry_limit_raw == "unlimited":
                 prompt_notes.append(f"自动回传修复进度：第 {retry_round} 轮（上限：无限）")
@@ -1283,8 +1336,7 @@ class MultiEngineManager:
                     )
                 else:
                     prompt_notes.append(f"自动回传修复进度：{retry_round}/{limit_n}")
-        elif readonly and (effective_conv_id or relay_clean):
-            discuss_round = max(current_turn, 2 if relay_clean else current_turn)
+        elif readonly and (effective_conv_id or handoff_source_sess is not None or relay_clean):
             if retry_limit_raw == "unlimited":
                 prompt_notes.append(f"多模型讨论进度：第 {discuss_round} 轮（上限：无限）")
             else:
@@ -1303,13 +1355,6 @@ class MultiEngineManager:
         visible_prompt = str(prompt or "").strip()
 
         def _build_prompt() -> str:
-            body = visible_prompt
-            if readonly and relay_clean:
-                body = (
-                    f"{visible_prompt}\n\n"
-                    "[三方讨论互评上下文（仅供你参考并回应分歧点，回复时无需复述原文）]\n"
-                    f"{relay_clean}"
-                )
             prefix = build_hygiene_prefix(
                 readonly=readonly,
                 has_verify_cmd=bool(norm_verify_cmds and not readonly),
@@ -1323,6 +1368,7 @@ class MultiEngineManager:
                 inject_repo_map=inject_repo_map,
                 project_name=project_id,
             )
+            body = visible_prompt
             if eng == "gemini_web" and re.match(r"^@gemini[ \t]+bridge(?=$|\s|[:：,-])", prefix, re.IGNORECASE):
                 body = re.sub(
                     r"^\s*@gemini[ \t]+bridge(?=$|\s|[:：,-])(?:[ \t]*[:：,-])?[ \t]*(?:\r?\n)*",
@@ -1330,6 +1376,14 @@ class MultiEngineManager:
                     body,
                     count=1,
                     flags=re.IGNORECASE,
+                )
+            if session_route.handoff_block:
+                body = f"{session_route.handoff_block}\n\n{body}"
+            if readonly and relay_clean:
+                body = (
+                    f"{body}\n\n"
+                    "[三方讨论互评上下文（仅供你参考并回应分歧点，回复时无需复述原文）]\n"
+                    f"{relay_clean}"
                 )
             if auto_outline_block and eng != "gemini_web":
                 prefix = prefix.rstrip() + "\n" + auto_outline_block + "\n\n"
@@ -1381,6 +1435,12 @@ class MultiEngineManager:
             "stderrTail": [],
             "idleRetried": False,
             "sessionPolicy": norm_session_policy,
+            "sessionRoute": {
+                "action": session_route.action,
+                "rotatedFrom": session_route.rotated_from,
+                "reasons": list(session_route.reasons),
+                "staleFiles": list(session_route.stale_files),
+            },
         }
         self._jobs[job_id] = job
         self._cancel_events[job_id] = cancel_ev
@@ -1531,6 +1591,8 @@ class MultiEngineManager:
                 return
             usage_fields = usage.session_fields()
             is_resumed = bool(effective_conv_id and tid == effective_conv_id and isinstance(prev_sess, dict))
+            is_handoff = bool(handoff_source_sess is not None and not is_resumed)
+            lineage_src = prev_sess if is_resumed else (handoff_source_sess if is_handoff else None)
             after_key = "codex5h" if eng == "codex" else "agy5h"
             after_5h = (quota_after or {}).get(after_key) if isinstance(quota_after, dict) else None
             if isinstance(quota_before_5h, (int, float)) and isinstance(after_5h, (int, float)):
@@ -1554,23 +1616,18 @@ class MultiEngineManager:
                     merged_files.append(np)
             merged_files = merged_files[-SESSION_READ_FILES_CAP:]
 
+            in_lineage = isinstance(lineage_src, dict)
             lineage_id = (
-                str(prev_sess.get("lineageId") or effective_conv_id)
-                if is_resumed
+                str(lineage_src.get("lineageId") or (effective_conv_id if is_resumed else session_route.rotated_from))
+                if in_lineage
                 else tid
             )
-            prev_retry_round = int(prev_sess.get("lineageRetryRound") or 0) if is_resumed else 0
-            prev_discuss_round = int(prev_sess.get("lineageDiscussRound") or 0) if is_resumed else 0
-            lineage_retry_round = (
-                prev_retry_round + 1
-                if (is_resumed and not readonly)
-                else prev_retry_round
-            )
-            lineage_discuss_round = (
-                (prev_discuss_round + 1 if is_resumed else 1)
-                if (readonly and (is_resumed or bool(relay_clean)))
-                else prev_discuss_round
-            )
+            if in_lineage:
+                lineage_retry_round = retry_round
+                lineage_discuss_round = discuss_round
+            else:
+                lineage_retry_round = 0
+                lineage_discuss_round = (2 if relay_clean else 1) if readonly else 0
             resume_idle_seconds: float | None = None
             if is_resumed:
                 raw_prev_ts = prev_sess.get("updatedTs")
@@ -1588,6 +1645,29 @@ class MultiEngineManager:
                 if nk and isinstance(v, dict):
                     merged_observed.pop(nk, None)
                     merged_observed[nk] = dict(v)
+            # Refresh mtimeNs/size for files modified/deleted by THIS turn so self-edits don't look externally stale next turn
+            root_p_refresh = Path(project_root_key)
+            for cf in (changed_files or []):
+                ncf = str(cf or "").replace("\\", "/").strip()
+                if not ncf:
+                    continue
+                ncf_low = ncf.lower()
+                for existing_k in [k for k in merged_observed if k.lower() == ncf_low]:
+                    merged_observed.pop(existing_k, None)
+                try:
+                    fp_cf = (root_p_refresh / ncf).resolve()
+                    if CheckpointStore._path_within_root(str(fp_cf), root_p_refresh):
+                        st_cf = os.stat(fp_cf)
+                        if stat.S_ISREG(st_cf.st_mode):
+                            canon_cf = fp_cf.relative_to(root_p_refresh).as_posix()
+                            for existing_k in [k for k in merged_observed if k.lower() == canon_cf.lower()]:
+                                merged_observed.pop(existing_k, None)
+                            merged_observed[canon_cf] = {
+                                "mtimeNs": str(st_cf.st_mtime_ns),
+                                "size": int(st_cf.st_size),
+                            }
+                except OSError:
+                    pass
             if len(merged_observed) > SESSION_READ_FILES_CAP:
                 keep_keys = list(merged_observed.keys())[-SESSION_READ_FILES_CAP:]
                 merged_observed = {k: merged_observed[k] for k in keep_keys}
@@ -1605,7 +1685,7 @@ class MultiEngineManager:
                 "lineageId": lineage_id,
                 "lineageRetryRound": lineage_retry_round,
                 "lineageDiscussRound": lineage_discuss_round,
-                "rotatedFrom": "",
+                "rotatedFrom": session_route.rotated_from if not is_resumed else "",
                 "resumeIdleSeconds": resume_idle_seconds,
                 "lastTurnSteps": active_watchdog.steps if active_watchdog is not None else None,
                 "lastStatus": last_status,
@@ -1630,6 +1710,7 @@ class MultiEngineManager:
             verify_summary = ""
             res = {}
             turn_id = ""
+            engine_invoked = False
             try:
                 turn_id = await asyncio.to_thread(self._hud_title_turn_id)
                 if write_lock is not None:
@@ -1667,6 +1748,7 @@ class MultiEngineManager:
                         declared_targets=tracked_files,
                         error_loop_limit=2 if not readonly else 3,
                     )
+                engine_invoked = True
                 res = await _run(session_id, full_prompt)
                 if res.get("idleTimedOut") and not cancel_ev.is_set():
                     if not readonly:
@@ -1888,7 +1970,7 @@ class MultiEngineManager:
                                     finishedAt=_now_iso(), finishedTs=time.time())
                     if final_status != "failed":
                         terminal["progress"] = f"[{badge}] {final_status}"
-                    if terminal.get("threadId"):
+                    if terminal.get("threadId") and engine_invoked:
                         _persist_session_state(
                             str(terminal["threadId"]),
                             digest_text=final_digest or assistant_text,
