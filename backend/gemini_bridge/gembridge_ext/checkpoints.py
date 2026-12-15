@@ -16,6 +16,7 @@ from typing import Any, Iterable
 import uuid
 
 from ..settings import state_dir
+from . import config
 
 MAX_CHECKPOINTS = 80
 MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB per file snapshot

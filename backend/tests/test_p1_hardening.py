@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from gemini_bridge.gembridge_ext import compact, config
+from gemini_bridge.gembridge_ext import checkpoints, compact, config
 from gemini_bridge.gembridge_ext.gemini_web import driver as gw_driver
 from gemini_bridge.gembridge_ext.gemini_web.cdp_client import CdpError
 from gemini_bridge.gembridge_ext.gemini_web.chrome_pool import RateLimitedError
@@ -51,6 +51,12 @@ class TestReparseNameSurrogate(unittest.TestCase):
                 self.assertTrue(config.is_link_or_junction(p))
             with patch("os.lstat", side_effect=FileNotFoundError("missing")):
                 self.assertFalse(config.is_link_or_junction(p))
+
+    def test_checkpoint_path_within_root_real_file_without_mock(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        real_file = Path(__file__).resolve()
+        self.assertFalse(checkpoints.CheckpointStore._is_reparse_or_symlink(real_file))
+        self.assertTrue(checkpoints.CheckpointStore._path_within_root(str(real_file), repo_root))
 
 
 class TestGeminiWebStrictModelAndRetryAfter(unittest.IsolatedAsyncioTestCase):
