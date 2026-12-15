@@ -551,7 +551,7 @@ def register_extensions(ctx, state: Path) -> None:
         return Scope(project_id, ("command",), [], f"中止协同任务 {jid}".strip()[:240])
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    def mcp_hub_search(query: str = "", server: str = "", include_schema: bool = False) -> dict[str, Any]:
+    def mcp_hub_search(query: str = "", server: str = "", include_schema: bool | None = None) -> dict[str, Any]:
         """Search tools exposed by enabled local stdio MCP servers aggregated in the MCP Hub."""
         hub._load_config()
         return hub.search_tools(query=query, server=server or None, include_schema=include_schema)

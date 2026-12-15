@@ -39,6 +39,7 @@ import time
 from typing import Any, Callable, Iterable, Sequence
 
 from . import config as cfg
+from .win_job import WinJobObject, create_server_job_object
 from .mcp_discovery import (  # noqa: F401
     CHROME_CDP_HOST,
     CHROME_CDP_PORT,
@@ -109,6 +110,8 @@ SUBPROCESS_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB asyncio StreamReader line l
 STDERR_RING_MAX_BYTES = 32 * 1024  # 32 KiB redacted stderr ring buffer
 MAX_TOOLS_LIST_PAGES = 10
 MIN_SECRET_REDACT_LEN = 8
+AUTO_INLINE_SCHEMA_MAX_TOOLS = 3
+AUTO_INLINE_SCHEMA_MAX_CHARS = 4000
 
 DEFAULT_CALL_TIMEOUT_SEC = 300.0
 DEFAULT_SYNC_GRACE_SEC = 40.0
@@ -240,6 +243,7 @@ class _ServerRuntime:
     loop: asyncio.AbstractEventLoop | None = None
     process: asyncio.subprocess.Process | None = None
     pid: int | None = None
+    job_object: WinJobObject | None = None
     pending: dict[int, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     next_id: int = 1
     stdout_task: asyncio.Task[None] | None = None
@@ -1705,8 +1709,8 @@ class McpHub:
                     "name": "mcp_hub_search",
                     "description": (
                         "Search bridged local MCP tools by keyword or server name. "
-                        "Returns compact tool metadata (including required_args) by default; "
-                        "pass include_schema=true to inspect full JSON inputSchema before calling mcp_hub_call."
+                        "Automatically inlines inputSchema when 1-3 tools are returned and their combined compact JSON schema size is <= 4000 chars; "
+                        "pass include_schema=true to force full JSON inputSchema or false to omit schemas."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -1729,8 +1733,11 @@ class McpHub:
                             },
                             "include_schema": {
                                 "type": "boolean",
-                                "description": "When true, include full inputSchema for each matched tool (default false omits verbose schemas).",
-                                "default": False,
+                                "description": (
+                                    "Optional. When omitted, auto-inlines inputSchema for small result sets "
+                                    "(<= 3 tools and <= 4000 chars). Pass true to always include full schemas, "
+                                    "or false to always omit schemas."
+                                ),
                             },
                         },
                         "additionalProperties": False,
@@ -1809,14 +1816,16 @@ class McpHub:
         limit: int = 25,
         *,
         read_only: bool = False,
-        include_schema: bool = False,
+        include_schema: bool | None = None,
     ) -> dict[str, Any]:
         """
         Search enabled bridged tools across catalog and direct servers.
 
-        When `include_schema=False` (default), omits verbose `inputSchema` and returns compact
-        entries `{name, tool, server, mode, description, read_only, required_args}` (plus
-        `exposed_name` for direct tools). When `include_schema=True`, includes full `inputSchema`.
+        `include_schema` controls `inputSchema` inclusion:
+        - `True`: always include full `inputSchema`.
+        - `False`: always omit `inputSchema` and cap descriptions to 200 chars.
+        - `None` (default): auto-inline `inputSchema` when `1 <= returned <= AUTO_INLINE_SCHEMA_MAX_TOOLS`
+          and total compact JSON schema size `<= AUTO_INLINE_SCHEMA_MAX_CHARS`.
         """
         q_norm = str(query or "").strip().lower()
         terms = [t for t in q_norm.split() if t]
@@ -1825,7 +1834,7 @@ class McpHub:
             lim = max(1, min(100, int(limit)))
         except (TypeError, ValueError):
             lim = 25
-        inc_schema = bool(include_schema)
+        explicit_schema: bool | None = None if include_schema is None else bool(include_schema)
 
         with self._config_lock:
             # Order catalog servers first, then direct servers
@@ -1836,7 +1845,7 @@ class McpHub:
             snapshot = [(n, dict(c)) for n, c in ordered]
             rev_index = dict(self._reverse_exposed_index)
 
-        all_matches: list[dict[str, Any]] = []
+        all_matches: list[tuple[dict[str, Any], dict[str, Any], str]] = []
         for srv_name, cfg in snapshot:
             if not cfg.get("enabled", False):
                 continue
@@ -1862,34 +1871,63 @@ class McpHub:
                     if isinstance(raw_req, list)
                     else []
                 )
-                disp_desc = desc
-                if not inc_schema and len(disp_desc) > 200:
-                    disp_desc = disp_desc[:197] + "..."
                 entry: dict[str, Any] = {
                     "name": raw_tname,
                     "tool": raw_tname,
                     "server": srv_name,
                     "mode": cfg.get("mode", "direct"),
                     "read_only": is_ro,
-                    "description": disp_desc,
+                    "description": desc,
                     "required_args": required_args,
                 }
                 if cfg.get("mode") == "direct":
                     entry["exposed_name"] = rev_index.get((srv_name, raw_tname)) or make_exposed_tool_name(
                         srv_name, raw_tname
                     )
-                if inc_schema:
-                    entry["inputSchema"] = schema
-                all_matches.append(entry)
+                all_matches.append((entry, schema, desc))
 
-        returned = all_matches[:lim]
-        return {
+        selected = all_matches[:lim]
+        auto_inlined = False
+        if explicit_schema is True:
+            inc_schema = True
+        elif explicit_schema is False:
+            inc_schema = False
+        elif 1 <= len(selected) <= AUTO_INLINE_SCHEMA_MAX_TOOLS:
+            total_schema_chars = 0
+            fits = True
+            for _, schema, _ in selected:
+                try:
+                    encoded_len = len(json.dumps(schema, separators=(",", ":"), ensure_ascii=False))
+                except (TypeError, ValueError, RecursionError):
+                    fits = False
+                    break
+                total_schema_chars += encoded_len
+                if total_schema_chars > AUTO_INLINE_SCHEMA_MAX_CHARS:
+                    fits = False
+                    break
+            inc_schema = fits
+            auto_inlined = fits
+        else:
+            inc_schema = False
+
+        returned: list[dict[str, Any]] = []
+        for entry, schema, desc in selected:
+            if not inc_schema and len(desc) > 200:
+                entry["description"] = desc[:197] + "..."
+            if inc_schema:
+                entry["inputSchema"] = schema
+            returned.append(entry)
+
+        result: dict[str, Any] = {
             "ok": True,
             "total_matches": len(all_matches),
             "returned": len(returned),
             "include_schema": inc_schema,
             "tools": returned,
         }
+        if auto_inlined:
+            result["schema_auto_inlined"] = True
+        return result
 
     def _search_catalog_tools(
         self,
@@ -1903,7 +1941,8 @@ class McpHub:
             limit = max(1, min(100, int(arguments.get("limit", 25))))
         except (TypeError, ValueError):
             limit = 25
-        include_schema = bool(arguments.get("include_schema", False))
+        raw_inc = arguments.get("include_schema")
+        include_schema = None if raw_inc is None else bool(raw_inc)
         data = self.search_tools(
             query,
             server=server_filter,
@@ -2100,17 +2139,31 @@ class McpHub:
         # Last-resort fallback when NO owning event loop is running (e.g., loop already closed):
         # NEVER touch asyncio StreamWriter (`proc.stdin.close()`) from a worker thread and
         # NEVER leave `rt.stopping = True` stuck. Only kill the OS process tree if a PID exists.
+        job = rt.job_object
         pid = rt.pid
-        if pid:
+        rt.job_object = None
+        rt.pid = None
+        job_terminated = False
+        if job is not None:
+            try:
+                job_terminated = bool(job.terminate())
+            except Exception:
+                pass
+            try:
+                job.close()
+            except Exception:
+                pass
+        if not job_terminated and pid:
             try:
                 self._kill_tree_fn(pid)
             except Exception:
                 pass
 
     async def _terminate_process(self, rt: _ServerRuntime) -> None:
-        """Close stdin (1.5s grace), then kill_tree_fn(pid) and reap tasks cleanly."""
+        """Close stdin (1.5s grace), then terminate Job Object / kill_tree_fn(pid) and reap tasks cleanly."""
         proc = rt.process
         pid = rt.pid
+        job = rt.job_object
         stdout_task = rt.stdout_task
         stderr_task = rt.stderr_task
         refresh_task = rt.tools_refresh_task
@@ -2120,6 +2173,7 @@ class McpHub:
         rt.tools_refresh_pending = False
         rt.process = None
         rt.pid = None
+        rt.job_object = None
         rt.loop = None
         rt.stdout_task = None
         rt.stderr_task = None
@@ -2147,7 +2201,13 @@ class McpHub:
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=self.grace_shutdown_sec)
                     except asyncio.TimeoutError:
-                        if pid:
+                        job_terminated = False
+                        if job is not None:
+                            try:
+                                job_terminated = bool(await asyncio.to_thread(job.terminate))
+                            except Exception:
+                                pass
+                        if not job_terminated and pid and proc.returncode is None:
                             try:
                                 await asyncio.to_thread(self._kill_tree_fn, pid)
                             except Exception:
@@ -2173,9 +2233,19 @@ class McpHub:
             if tasks_to_await:
                 await asyncio.gather(*tasks_to_await, return_exceptions=True)
         except asyncio.CancelledError:
-            # Never leave a child process orphaned if shutdown itself is cancelled
+            # Never leave a child process or background task orphaned if shutdown itself is cancelled
+            cur_task = asyncio.current_task()
+            for task in (stdout_task, stderr_task, refresh_task):
+                if task is not None and task is not cur_task and not task.done():
+                    task.cancel()
+            job_terminated = False
+            if job is not None:
+                try:
+                    job_terminated = bool(job.terminate())
+                except Exception:
+                    pass
             if proc is not None and proc.returncode is None:
-                if pid:
+                if not job_terminated and pid:
                     try:
                         self._kill_tree_fn(pid)
                     except Exception:
@@ -2187,6 +2257,11 @@ class McpHub:
                         pass
             raise
         finally:
+            if job is not None:
+                try:
+                    job.close()
+                except Exception:
+                    pass
             rt.stopping = False
 
     async def stop_server(
@@ -2513,42 +2588,76 @@ class McpHub:
         finally:
             if rt.generation == gen and not rt.stopping:
                 rc: int | None = proc.returncode
-                if rc is None:
-                    try:
-                        rc = await asyncio.wait_for(proc.wait(), timeout=1.0)
-                    except Exception:
-                        rc = proc.returncode
-                if not rt.stopping and proc.returncode is None:
-                    # Child closed stdout without exiting: kill process tree before clearing handle
-                    if proc.pid:
+                try:
+                    if rc is None:
                         try:
-                            await asyncio.to_thread(self._kill_tree_fn, proc.pid)
+                            rc = await asyncio.wait_for(proc.wait(), timeout=1.0)
                         except Exception:
-                            pass
-                    if proc.returncode is None:
+                            rc = proc.returncode
+                    if not rt.stopping and proc.returncode is None:
+                        # Child closed stdout without exiting: kill process tree before clearing handle
+                        job_terminated = False
+                        if rt.process is proc and rt.job_object is not None:
+                            try:
+                                job_terminated = bool(await asyncio.to_thread(rt.job_object.terminate))
+                            except Exception:
+                                pass
+                        if not job_terminated and proc.pid and proc.returncode is None:
+                            try:
+                                await asyncio.to_thread(self._kill_tree_fn, proc.pid)
+                            except Exception:
+                                pass
+                        if proc.returncode is None:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
                         try:
-                            proc.kill()
+                            rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
                         except Exception:
-                            pass
-                    try:
-                        rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except Exception:
-                        rc = proc.returncode
-                if rt.generation == gen and not rt.stopping:
-                    stderr_hint = rt.get_stderr_tail().strip()[-300:]
-                    err_msg = f"MCP server '{rt.name}' exited unexpectedly (rc={rc})"
-                    if stderr_hint:
-                        err_msg += f": {stderr_hint}"
-                    self._record_crash(rt, gen, err_msg)
-                    rt.initialized = False
-                    if rt.process is proc:
-                        rt.process = None
-                        rt.pid = None
-                        rt.loop = None
-                    for req_id, fut in list(rt.pending.items()):
-                        if not fut.done():
-                            fut.set_exception(RuntimeError(rt.last_error or err_msg))
-                        rt.pending.pop(req_id, None)
+                            rc = proc.returncode
+                except asyncio.CancelledError:
+                    if (
+                        rt.generation == gen
+                        and not rt.stopping
+                        and rt.process is proc
+                        and proc.returncode is None
+                        and rt.job_object is None
+                    ):
+                        if proc.pid:
+                            try:
+                                self._kill_tree_fn(proc.pid)
+                            except Exception:
+                                pass
+                        if proc.returncode is None:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                    raise
+                finally:
+                    if rt.generation == gen and not rt.stopping:
+                        stderr_hint = rt.get_stderr_tail().strip()[-300:]
+                        err_msg = f"MCP server '{rt.name}' exited unexpectedly (rc={rc})"
+                        if stderr_hint:
+                            err_msg += f": {stderr_hint}"
+                        self._record_crash(rt, gen, err_msg)
+                        rt.initialized = False
+                        if rt.process is proc:
+                            job = rt.job_object
+                            rt.job_object = None
+                            if job is not None:
+                                try:
+                                    job.close()
+                                except Exception:
+                                    pass
+                            rt.process = None
+                            rt.pid = None
+                            rt.loop = None
+                        for req_id, fut in list(rt.pending.items()):
+                            if not fut.done():
+                                fut.set_exception(RuntimeError(rt.last_error or err_msg))
+                            rt.pending.pop(req_id, None)
 
     async def _stderr_reader(self, rt: _ServerRuntime, proc: asyncio.subprocess.Process) -> None:
         assert proc.stderr is not None
@@ -2807,14 +2916,27 @@ class McpHub:
             rt.config_fp = fp
             rt.last_error = ""
 
+            job = create_server_job_object()
             try:
                 proc = await asyncio.create_subprocess_exec(*argv, **spawn_kwargs)
+            except asyncio.CancelledError:
+                if job is not None:
+                    job.close()
+                raise
             except Exception as exc:
+                if job is not None:
+                    job.close()
                 self._record_crash(rt, gen, f"Failed to spawn '{name}': {exc}")
                 raise
 
             rt.process = proc
             rt.pid = proc.pid
+            if job is not None:
+                if proc.pid and job.assign_pid(proc.pid):
+                    rt.job_object = job
+                else:
+                    log.debug("Job Object assign_pid failed for '%s' (pid=%s); falling back to kill_tree_fn", name, proc.pid)
+                    job.close()
             rt.loop = loop
             rt.started_at = time.time()
             rt.last_used = time.monotonic()
