@@ -109,11 +109,15 @@ _STATE = _js(r"""
 const alert = first('[role=alert], .error-message, .response-error')?.innerText || '';
 const signIn = !box && (first('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"], button[aria-label="Sign in"], button[aria-label="登录"]')
     || [...document.querySelectorAll('button,a')].some(e => visible(e) && /^(sign in|登录)$/i.test(e.innerText.trim())));
+const modeReady = !!first('button[data-test-id="bard-mode-menu-button"], button.input-area-switch');
+const sidebarReady = !!first('bard-sidenav, side-navigation-content, [data-test-id="new-chat-button"], [data-test-id="conversation"], nav, [role="navigation"]');
+const loadingUi = !!first('mat-spinner, mat-progress-bar, [role="progressbar"]');
 return {
     url: location.href,
     ready: document.readyState === 'complete' && !!box && location.hostname === 'gemini.google.com',
     stale_page: !!window.__gbPreReload,
-    mode_ready: !!first('button[data-test-id="bard-mode-menu-button"], button.input-area-switch'),
+    mode_ready: modeReady,
+    ui_settled: modeReady && sidebarReady && !loadingUi,
     login: location.hostname === 'accounts.google.com',
     sign_in_prompt: !!signIn,
     rate_limited: /rate_limited|too many requests|rate limit|HTTP\s*(403|429)|请求过于频繁|达到.*上限/i.test(alert),
@@ -194,10 +198,10 @@ _PASTE_THRESHOLD_NEWLINES = 10
 _CHUNK_MAX_CHARS = 4000
 _CHUNK_MAX_LINES = 120
 _READY_TIMEOUT_S = 10.0
-_RELOAD_READY_TIMEOUT_S = 20.0
-_HYDRATION_GRACE_S = 6.0
+_RELOAD_READY_TIMEOUT_S = 30.0
+_HYDRATION_GRACE_S = 15.0
 _STALE_NAV_GRACE_S = 3.0
-_POST_LOAD_SETTLE_S = 0.35
+_POST_LOAD_SETTLE_S = 0.8
 _MARKDOWN_LIST_PREFIX_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+(.*)$")
 
 
@@ -329,8 +333,8 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
                     and (not new_chat or _is_new_chat_url(result.url))
                 )
                 if base_ready:
-                    mode_ready = state.get("mode_ready")
-                    if mode_ready is not False:
+                    ui_ready = state.get("mode_ready") is not False and state.get("ui_settled") is not False
+                    if ui_ready:
                         if did_load:
                             await asyncio.sleep(_POST_LOAD_SETTLE_S)
                         installed = await install_net_tap(cdp)

@@ -55,7 +55,7 @@ class ChromePoolHardeningTests(unittest.TestCase):
         self.assertFalse(pool.is_dirty("t1"))
         self.assertFalse(pool.consume_dirty("t1"))
 
-    def test_ensure_chrome_running_passes_automation_controlled_flag(self) -> None:
+    def test_ensure_chrome_running_omits_unsupported_automation_flag(self) -> None:
         captured: list[list[str]] = []
         cfg = ChromePoolConfig(port=9229, chrome_path="C:/Chrome/chrome.exe")
 
@@ -76,7 +76,8 @@ class ChromePoolHardeningTests(unittest.TestCase):
 
         asyncio.run(run())
         self.assertEqual(len(captured), 1)
-        self.assertIn("--disable-blink-features=AutomationControlled", captured[0])
+        self.assertNotIn("--enable-automation", captured[0])
+        self.assertNotIn("--disable-blink-features=AutomationControlled", captured[0])
 
 
 class InputAndRefusalHelperTests(unittest.TestCase):
@@ -430,13 +431,15 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
         async def run() -> None:
             states = iter([
                 # Initial pre-navigate state
-                {"url": "https://gemini.google.com/app/old", "ready": True, "stale_page": False, "mode_ready": True},
+                {"url": "https://gemini.google.com/app/old", "ready": True, "stale_page": False, "mode_ready": True, "ui_settled": True},
                 # Right after Page.navigate: stale_page is still True (old doc not unloaded yet)
-                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": True, "mode_ready": True},
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": True, "mode_ready": True, "ui_settled": True},
                 # New doc loaded, box exists, but Angular mode selector not hydrated yet
-                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "mode_ready": False},
-                # Fully hydrated
-                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "mode_ready": True},
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "mode_ready": False, "ui_settled": False},
+                # Mode selector ready, but left sidebar / spinner still loading
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "mode_ready": True, "ui_settled": False},
+                # Fully hydrated & settled
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "mode_ready": True, "ui_settled": True},
             ])
             eval_count = {"state": 0, "marked": 0}
 
@@ -459,7 +462,7 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
                  patch.object(driver.asyncio, "sleep", new=AsyncMock()):
                 await driver._ready(lease, cfg, res, new_chat=True)
             self.assertEqual(eval_count["marked"], 1)
-            self.assertEqual(eval_count["state"], 4)
+            self.assertEqual(eval_count["state"], 5)
             self.assertTrue(any(m == "Page.navigate" for m, _ in cdp.calls))
 
         asyncio.run(run())

@@ -79,7 +79,7 @@ async def ensure_chrome_running(cfg: ChromePoolConfig) -> None:
     args = [
         exe, f"--remote-debugging-port={cfg.port}", "--remote-debugging-address=127.0.0.1",
         f"--user-data-dir={Path(cfg.profile_dir).expanduser().absolute()}", "--window-size=1280,900",
-        "--no-first-run", "--no-default-browser-check", "--disable-blink-features=AutomationControlled",
+        "--no-first-run", "--no-default-browser-check",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
     ]
