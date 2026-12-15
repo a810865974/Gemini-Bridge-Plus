@@ -503,6 +503,53 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res["status"], "completed")
                 self.assertEqual(res["effort"], "medium")
 
+    async def test_should_fresh_session_is_advisory_and_does_not_pause(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mgr = manager.MultiEngineManager(root)
+            mgr._save_session_entry("thr_old", {
+                "engine": "codex",
+                "projectRoot": str(root.resolve()),
+                "connectionId": "",
+                "turnCount": 2,
+            })
+            guard = SimpleNamespace(
+                fast_path=False, effort="medium", notes=[], auto_outline_block="",
+                effective_files=["main.py"], file_facts={}, session_facts={"reusing": True},
+            )
+            fake_run = AsyncMock(return_value={
+                "status": "completed", "threadId": "thr_old",
+                "assistantText": "ok", "tokenUsage": {}, "cumulativeTokenUsage": {},
+            })
+            fake_quota = AsyncMock(return_value={"codex5h": 90, "codex7d": 90})
+            with (
+                patch.object(manager, "evaluate_delegate_guard", return_value=guard),
+                patch.object(mgr.codex, "run_turn", fake_run),
+                patch.object(mgr, "_capture_post_run_quota", fake_quota),
+                patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
+                patch.object(
+                    ai_reviewer,
+                    "_call_llm",
+                    return_value=json.dumps({
+                        **REPLY,
+                        "decision": "warn",
+                        "effort_suggestion": None,
+                        "should_fresh_session": True,
+                        "confidence": "high",
+                        "reason": "old session bloated",
+                    }),
+                ),
+            ):
+                res = await mgr.start_job(
+                    project_id="test", project_root=root, prompt="edit main.py", readonly=False,
+                    conversation_id="thr_old",
+                    _resolved_params=("codex", "", "medium", {"syncGraceSec": 5}),
+                )
+                self.assertEqual(res["status"], "completed")
+                self.assertEqual(res["threadId"], "thr_old")
+                self.assertIn("old session bloated", res["digest"])
+                self.assertIn("建议后续新开会话", res["digest"])
+
 
 class SourceOverwriteGuardTests(unittest.TestCase):
     def test_blocks_python_and_powershell_source_overwrites(self):

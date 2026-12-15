@@ -1198,9 +1198,9 @@ class MultiEngineManager:
                 # Condition-based advisory pause (max 1 pause before launching Codex/AGY):
                 # 1) Concrete high-confidence cost-saving opportunity or overwrite mismatch
                 # 2) Narrow rework warning on readonly=False & effort=="low"
+                # Note: should_fresh is non-blocking advisory (handled as note, not hard pause).
                 should_pause = (
-                    (should_fresh and reusing_session and confidence in ("high", "medium"))
-                    or (rec_eng in ("agy", "codex") and rec_eng != eng and low_quota)
+                    (rec_eng in ("agy", "codex") and rec_eng != eng and low_quota)
                     or (confidence == "high" and rec_eng in ("gemini_web", "gemini_direct"))
                     or (confidence == "high" and is_downgrade)
                     or (not readonly and eff_norm == "low" and rework_warn)
@@ -1227,8 +1227,10 @@ class MultiEngineManager:
 
                 if decision == "warn" and reason:
                     prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] {reason}")
-                else:
+                elif not (should_fresh and reusing_session):
                     prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] 审计通过")
+                if should_fresh and reusing_session:
+                    prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] 建议后续新开会话以节省额度（本次继续放行）")
                 # Iron Law: strictly downward-only clamping (high confidence pauses above; medium clamps silently; low never clamps).
                 if effort_policy == "auto" and not explicit_override and is_downgrade and confidence == "medium":
                     eff = (

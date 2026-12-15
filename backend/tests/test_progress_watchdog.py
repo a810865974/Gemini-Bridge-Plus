@@ -196,49 +196,21 @@ class TestProgressWatchdog(unittest.TestCase):
         self.assertEqual(warn3, "")
         self.assertEqual(wd.last_input_tokens, 150_000)
 
-    def test_token_stall_trips_at_200k_with_5_steps_and_zero_edits(self) -> None:
+    def test_high_token_usage_never_trips_watchdog_mid_task(self) -> None:
         wd = ProgressLeaseWatchdog(["a.py"])
-        for i in range(4):
-            self.assertFalse(wd.record_operation(f"read_file mod_{i}.py", kind="tool").tripped)
-        # 4 steps is below stall_steps_limit (5) -> should not trip yet
-        dec_pre, warn_pre = wd.record_token_usage(205_000, now=100.0)
-        self.assertFalse(dec_pre.tripped)
-        self.assertIn("[Token 预警]", warn_pre)
-
-        # 5th step with 0 file edits -> trips token_stall
-        self.assertFalse(wd.record_operation("read_file mod_4.py", kind="tool").tripped)
-        self.assertEqual(wd.steps_since_change, 5)
-        dec_trip, warn_trip = wd.record_token_usage(210_000, now=105.0)
-        self.assertTrue(dec_trip.tripped)
-        self.assertEqual(dec_trip.reason, "token_stall")
-        self.assertEqual(warn_trip, "")
-
-    def test_token_stall_edit_grace_period_then_trips_after_30s(self) -> None:
-        wd = ProgressLeaseWatchdog(["a.py"])
-        self.assertFalse(wd.record_file_change("a.py", content_hash="h1", now=100.0).tripped)
-        self.assertEqual(wd.steps_since_change, 0)
         for i in range(5):
-            self.assertFalse(wd.record_operation(f"search_step_{i}", kind="tool").tripped)
+            self.assertFalse(wd.record_operation(f"read_file mod_{i}.py", kind="tool").tripped)
         self.assertEqual(wd.steps_since_change, 5)
 
-        # Within 30s grace window after recent file edit -> does not trip
-        dec_grace, _ = wd.record_token_usage(220_000, now=129.5)
-        self.assertFalse(dec_grace.tripped)
+        dec_200k, warn_200k = wd.record_token_usage(210_000, now=105.0)
+        self.assertFalse(dec_200k.tripped)
+        self.assertIn("[Token 预警]", warn_200k)
 
-        # Once 30s grace period has elapsed -> trips token_stall
-        dec_after, _ = wd.record_token_usage(225_000, now=130.1)
-        self.assertTrue(dec_after.tripped)
-        self.assertEqual(dec_after.reason, "token_stall")
-
-    def test_token_hard_cap_trips_at_300k_even_with_recent_edit(self) -> None:
-        wd = ProgressLeaseWatchdog(["a.py"])
-        self.assertFalse(wd.record_file_change("a.py", content_hash="h1", now=200.0).tripped)
-        self.assertEqual(wd.steps_since_change, 0)
-
-        dec, warn = wd.record_token_usage(300_000, now=201.0)
-        self.assertTrue(dec.tripped)
-        self.assertEqual(dec.reason, "token_hard_cap")
-        self.assertIn("[Token 预警]", warn)
+        dec_300k, warn_300k = wd.record_token_usage(350_000, now=200.0)
+        self.assertFalse(dec_300k.tripped)
+        self.assertEqual(warn_300k, "")
+        self.assertEqual(wd.last_input_tokens, 350_000)
+        self.assertFalse(wd.tripped)
 
     def test_format_efficiency_summary_with_and_without_duplicate_reads(self) -> None:
         wd = ProgressLeaseWatchdog(["a.py"])

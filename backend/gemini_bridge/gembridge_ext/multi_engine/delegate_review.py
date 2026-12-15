@@ -242,7 +242,6 @@ def review_delegate_request(
             and (
                 rec_eng in ("gemini_web", "gemini_direct")
                 or is_downgrade
-                or (should_fresh and reusing_session)
                 or low_quota_switch
             )
         )

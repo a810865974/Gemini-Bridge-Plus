@@ -132,7 +132,7 @@ class TestDelegateGuard(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
             check_hard_limits(at_limit, 120_001, {})
 
-    def test_only_real_call_sample_limits_live_input(self) -> None:
+    def test_live_input_tokens_above_160k_warns_without_hard_blocking(self) -> None:
         files = {"all_files": []}
         session = {"lastTurnInputTokens": 300_000, "lastUsage": {"inputTokens": 400_000}}
         legacy = collect_session_facts(session, "id", "codex")
@@ -142,8 +142,14 @@ class TestDelegateGuard(unittest.TestCase):
         session.update(lastCallInputTokens=160_001, turnConsumedInputTokens=250_000)
         codex = collect_session_facts(session, "id", "codex")
         self.assertEqual(codex["turnConsumedInputTokens"], 250_000)
-        with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
-            check_hard_limits(files, 0, codex)
+        # Phase 1: >160k no longer raises ValueError in check_hard_limits
+        check_hard_limits(files, 0, codex)
+        decision = evaluate_delegate_guard(
+            engine="codex", prompt="edit backend/app/mod_1.py", project_root=self.repo,
+            target_files=["backend/app/mod_1.py"], anchors=None, effort="medium", effort_policy="auto",
+            prev_sess=session, effective_conv_id="id",
+        )
+        self.assertTrue(any("160,001" in n for n in decision.notes))
         agy = collect_session_facts(session, "id", "agy")
         self.assertIsNone(agy["lastCallInputTokens"])
         check_hard_limits(files, 0, agy)
@@ -362,7 +368,7 @@ class TestDelegateGuard(unittest.TestCase):
             self.assertIn("累计输入 80,000", res["digest"])
             self.assertIn("5h额度参考 -2%", res["digest"])
 
-    def test_write_job_token_hard_cap_trips_watchdog(self) -> None:
+    def test_write_job_high_tokens_warns_without_tripping_watchdog(self) -> None:
         mgr = MultiEngineManager(self.state)
 
         async def fake_run_turn(**kwargs):
@@ -374,11 +380,11 @@ class TestDelegateGuard(unittest.TestCase):
                 on_cum(big_u)
             if on_token_usage:
                 on_token_usage(big_u)
-            self.assertTrue(cancel_ev.is_set())
+            self.assertFalse(cancel_ev.is_set())
             return {
-                "status": "interrupted",
+                "status": "completed",
                 "threadId": "thr_cap_1",
-                "assistantText": "",
+                "assistantText": "done",
                 "tokenUsage": big_u,
                 "cumulativeTokenUsage": big_u,
             }
@@ -399,9 +405,8 @@ class TestDelegateGuard(unittest.TestCase):
                     wait_sec=10,
                 )
             )
-            self.assertEqual(res["status"], "interrupted")
-            self.assertEqual(res["errorKind"], "watchdog_tripped")
-            self.assertIn("token_hard_cap", res["error"])
+            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["errorKind"], "")
             self.assertIn("[Token 预警]", res["digest"])
             self.assertIn("[效率体检]", res["digest"])
 

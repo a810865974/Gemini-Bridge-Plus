@@ -320,8 +320,8 @@ class ProgressLeaseWatchdog:
         readonly: bool = False,
         now: float | None = None,
     ) -> tuple[TripDecision, str]:
-        """Graded execution-time token budget watchdog (warn -> soft stall w/ grace -> hard cap)."""
-        del cached_input_tokens
+        """Telemetry-only token usage tracker (never trips mid-task; emits one-time warning)."""
+        del cached_input_tokens, readonly, now
         inp = int(input_tokens or 0)
         if inp <= 0:
             return (self.tripped_decision or TripDecision(False), "")
@@ -336,30 +336,6 @@ class ProgressLeaseWatchdog:
                 f"[Token 预警] 本次任务累计输入已达 {inp:,} tokens"
                 f"（阈值 {self.warn_input_tokens:,}）"
             )
-
-        if inp >= self.hard_trip_input_tokens:
-            dec = self._trip(
-                "token_hard_cap",
-                f"本次任务累计输入达到硬上限（{inp:,}/{self.hard_trip_input_tokens:,} tokens），"
-                "已强制熔断并保留当前改动与 Checkpoint。",
-            )
-            return (dec, warning_note)
-
-        if (
-            not readonly
-            and inp >= self.soft_trip_input_tokens
-            and self.steps_since_change >= self.stall_steps_limit
-        ):
-            cur = time.monotonic() if now is None else float(now)
-            if self.last_change_mono > 0.0 and (cur - self.last_change_mono) < self.edit_grace_sec:
-                return (TripDecision(False), warning_note)
-            dec = self._trip(
-                "token_stall",
-                f"本次任务累计输入已达 {inp:,} tokens（阈值 {self.soft_trip_input_tokens:,}）"
-                f"且连续 {self.steps_since_change} 个工具步数无文件改动（阈值 {self.stall_steps_limit}），"
-                "已触发软熔断并保留当前改动与 Checkpoint。",
-            )
-            return (dec, warning_note)
 
         return (TripDecision(False), warning_note)
 

@@ -289,6 +289,7 @@ def check_hard_limits(
     file_facts: dict[str, Any], prompt_chars: int, session_facts: dict[str, Any],
     max_files: int = 20, max_prompt_chars: int = 120_000, max_live_input_tokens: int = 160_000,
 ) -> None:
+    del session_facts, max_live_input_tokens
     outside = file_facts.get("out_of_root")
     if outside:
         raise ValueError(f"[Delegate Guard] 路径越界: {', '.join(outside)}")
@@ -297,9 +298,6 @@ def check_hard_limits(
         raise ValueError(f"[Delegate Guard] 文件数 {count} 超过上限 {max_files}")
     if prompt_chars > max_prompt_chars:
         raise ValueError(f"[Delegate Guard] prompt 字符数 {prompt_chars} 超过上限 {max_prompt_chars}")
-    live = session_facts.get("lastCallInputTokens")
-    if live is not None and live > max_live_input_tokens:
-        raise ValueError(f"[Delegate Guard] lastCallInputTokens {live} 超过上限 {max_live_input_tokens}")
 
 
 def is_fast_path(file_facts: dict[str, Any], effort: str, session_facts: dict[str, Any]) -> bool:
@@ -341,10 +339,18 @@ def evaluate_delegate_guard(
     block, outlined = build_auto_outline_for_large_files(
         effective_files=facts["all_files"], anchors=anchors, project_root=project_root,
     )
+    notes: list[str] = []
+    if outlined:
+        notes.append(f"已自动为 {len(outlined)} 个未锚定大文件注入符号大纲。")
+    live = session.get("lastCallInputTokens")
+    if live is not None and live > 160_000:
+        notes.append(
+            f"[Delegate Guard 提示] 复用会话上次上下文已达 {live:,} tokens，建议后续任务考虑新开会话以节省额度。"
+        )
     return DelegateGuardDecision(
         effort=eff,
         effective_files=facts["all_files"],
-        notes=[f"已自动为 {len(outlined)} 个未锚定大文件注入符号大纲。"] if outlined else [],
+        notes=notes,
         auto_outline_block=block,
         file_facts=facts,
         session_facts=session,
