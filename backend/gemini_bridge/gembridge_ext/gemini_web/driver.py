@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import random
 import re
@@ -334,18 +335,12 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
                 )
                 if base_ready:
                     ui_ready = state.get("mode_ready") is not False and state.get("ui_settled") is not False
+                    if not ui_ready:
+                        now_t = monotonic()
+                        if first_ready_at is None:
+                            first_ready_at = now_t
+                        ui_ready = now_t - first_ready_at >= _HYDRATION_GRACE_S
                     if ui_ready:
-                        if did_load:
-                            await asyncio.sleep(_POST_LOAD_SETTLE_S)
-                        installed = await install_net_tap(cdp)
-                        _check(installed)
-                        if not installed.get("installed"):
-                            raise CdpError(installed.get("error") or "Network tap unavailable")
-                        return
-                    now_t = monotonic()
-                    if first_ready_at is None:
-                        first_ready_at = now_t
-                    elif now_t - first_ready_at >= _HYDRATION_GRACE_S:
                         if did_load:
                             await asyncio.sleep(_POST_LOAD_SETTLE_S)
                         installed = await install_net_tap(cdp)
@@ -409,10 +404,7 @@ class _ModeMenu:
     async def close(self):
         try:
             for _ in range(self.depth):
-                for kind in ("keyDown", "keyUp"):
-                    await self.cdp.send("Input.dispatchKeyEvent", {
-                        "type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27,
-                    }, timeout=1.0)
+                await _press_key(self.cdp, "Escape", 27, timeout=1.0)
         except Exception:
             pass
 
@@ -486,7 +478,13 @@ async def _select_mode_and_level(cdp, *, target_model: str, target_effort: str,
             result.model_applied = _model_label(selected)
         expected_id = model.get("testId") or ""
         if strict_model:
-            confirmed = bool(expected_id and selected and selected.get("testId") == expected_id)
+            confirmed = bool(
+                selected and (
+                    selected.get("testId") == expected_id
+                    if expected_id
+                    else _model_label(selected) == _model_label(model)
+                )
+            )
         else:
             confirmed = bool(selected and _model_label(selected) == _model_label(model))
         if not confirmed:
@@ -520,6 +518,14 @@ async def _select_mode_and_level(cdp, *, target_model: str, target_effort: str,
         result.thinking_level_warning = f"无法确认思考等级 {target_effort}（{exc}）"
     finally:
         await menu.close()
+
+
+async def _press_key(cdp, key: str, vk: int, *, timeout: float | None = None) -> None:
+    kwargs = {"timeout": timeout} if timeout is not None else {}
+    for kind in ("keyDown", "keyUp"):
+        await cdp.send("Input.dispatchKeyEvent", {
+            "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": vk,
+        }, **kwargs)
 
 
 async def _click(cdp, point):
@@ -661,54 +667,56 @@ async def _activate_connector(cdp, connector_name: str, result: GeminiWebResult)
     # Dismiss any open menu and clear editor so '@' is typed at offset 0 (also clears stale draft body).
     has_menu = await cdp.eval(_js("return !!first('[role=\"menu\"]');"))
     if has_menu:
-        for kind in ("keyDown", "keyUp"):
-            await cdp.send("Input.dispatchKeyEvent", {
-                "type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27,
-            }, timeout=1.5)
+        await _press_key(cdp, "Escape", 27, timeout=1.5)
         await asyncio.sleep(0.08)
-    pre_keys = await cdp.eval(_js("""
-        const norm = s => (s || '').replace(/^@+/, '').replace(/\\s+/g, ' ').trim().toLowerCase();
-        return [...document.querySelectorAll('[role="menuitem"], [role="option"]')]
-            .filter(visible)
-            .map(e => norm((e.innerText || e.getAttribute('aria-label') || '').split(/\\n+/)[0]))
-            .filter(Boolean);
-    """)) or []
-    if not await _clear_editor(cdp):
-        raise CdpError("Cannot focus Gemini editor for connector activation")
-    await cdp.send("Input.insertText", {"text": "@"})
-    deadline = monotonic() + 1.8
-    poked = False
-    matched_pt = None
-    start_t = monotonic()
-    while monotonic() < deadline:
-        matched_pt = await cdp.eval(_find_connector_option_js(connector_name, pre_keys))
+    for attempt in range(2):
+        pre_keys = await cdp.eval(_js("""
+            const norm = s => (s || '').replace(/^@+/, '').replace(/\\s+/g, ' ').trim().toLowerCase();
+            return [...document.querySelectorAll('[role="menuitem"], [role="option"]')]
+                .filter(e => visible(e) && !e.closest('footer, nav, [role="navigation"]'))
+                .map(e => norm((e.innerText || e.getAttribute('aria-label') || '').split(/\\n+/)[0]))
+                .filter(Boolean);
+        """)) or []
+        if not await _clear_editor(cdp):
+            raise CdpError("Cannot focus Gemini editor for connector activation")
+        await cdp.send("Input.insertText", {"text": "@"})
+        deadline = monotonic() + (1.8 if attempt == 0 else 2.2)
+        poked = False
+        matched_pt = None
+        start_t = monotonic()
+        while monotonic() < deadline:
+            matched_pt = await cdp.eval(_find_connector_option_js(connector_name, pre_keys))
+            if matched_pt:
+                break
+            if not poked and monotonic() - start_t >= 0.25:
+                poked = True
+                await cdp.eval(_js("""
+                    if (!box) return;
+                    box.focus();
+                    try { box.dispatchEvent(new InputEvent('input', {inputType: 'insertText', data: '@', bubbles: true})); } catch {}
+                    try { document.dispatchEvent(new Event('selectionchange')); } catch {}
+                    try { box.dispatchEvent(new KeyboardEvent('keyup', {key: '@', bubbles: true})); } catch {}
+                """))
+            await asyncio.sleep(0.12)
         if matched_pt:
-            break
-        if not poked and monotonic() - start_t >= 0.25:
-            poked = True
-            await cdp.eval(_js("""
-                if (!box) return;
-                box.focus();
-                try { box.dispatchEvent(new InputEvent('input', {inputType: 'insertText', data: '@', bubbles: true})); } catch {}
-                try { document.dispatchEvent(new Event('selectionchange')); } catch {}
-                try { box.dispatchEvent(new KeyboardEvent('keyup', {key: '@', bubbles: true})); } catch {}
-            """))
-        await asyncio.sleep(0.12)
-    if matched_pt:
-        await _click(cdp, matched_pt)
-        mount_deadline = monotonic() + 0.45
-        while monotonic() < mount_deadline:
-            mounted, _ = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
-            if mounted:
-                result.connector_activated = True
-                return
-            await asyncio.sleep(0.08)
+            await _click(cdp, matched_pt)
+            mount_deadline = monotonic() + 0.45
+            while monotonic() < mount_deadline:
+                mounted, _ = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
+                if mounted:
+                    result.connector_activated = True
+                    return
+                await asyncio.sleep(0.08)
+        if attempt == 0:
+            try:
+                await _press_key(cdp, "Escape", 27, timeout=1.0)
+                await _clear_editor(cdp)
+            except Exception:
+                pass
+            await asyncio.sleep(1.2)
     # Fail-fast: clean up stray '@' and dismiss menu so we don't send plain text.
     try:
-        for kind in ("keyDown", "keyUp"):
-            await cdp.send("Input.dispatchKeyEvent", {
-                "type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27,
-            }, timeout=1.0)
+        await _press_key(cdp, "Escape", 27, timeout=1.0)
         await _clear_editor(cdp)
     except Exception:
         pass
@@ -809,7 +817,7 @@ async def _insert_prompt_text(
     raise CdpError("Chunked prompt insertion verification failed (incomplete editor text or missing connector pill)")
 
 
-async def _submit(cdp, task_id, prompt, pool, result):
+async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str, bool] | None = None):
     turn = await begin_net_tap_turn(cdp, task_id)
     _check(turn)
     if not turn.get("ok"):
@@ -817,6 +825,8 @@ async def _submit(cdp, task_id, prompt, pool, result):
     connector_name, body = _split_connector_prefix(prompt)
     if connector_name:
         await _activate_connector(cdp, connector_name, result)
+        if submit_state is not None:
+            submit_state["in_progress"] = True
         # Collapse caret to the end after the mention pill; NEVER selectAll over the pill.
         if not await _focus_after_pill(cdp):
             raise CdpError("Cannot focus Gemini editor after connector activation")
@@ -828,6 +838,8 @@ async def _submit(cdp, task_id, prompt, pool, result):
             text_to_write = (" " + body) if body and not body[0].isspace() else body
         await _insert_prompt_text(cdp, text_to_write, result, connector_name=connector_name)
     else:
+        if submit_state is not None:
+            submit_state["in_progress"] = True
         focused = await cdp.eval(_js("""
             if (!box || location.hostname !== 'gemini.google.com') return false;
             box.focus();
@@ -865,10 +877,26 @@ async def _submit(cdp, task_id, prompt, pool, result):
 
 async def _enter(cdp):
     if await cdp.eval(_js("if (!box) return false; box.focus(); return document.activeElement === box;")):
-        for kind in ("keyDown", "keyUp"):
-            await cdp.send("Input.dispatchKeyEvent", {
-                "type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13,
-            })
+        await _press_key(cdp, "Enter", 13)
+
+
+def _supports_summary_only(fn: Any) -> bool:
+    target = getattr(fn, "side_effect", None)
+    if callable(target):
+        fn = target
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return "summary_only" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+async def _read_turn(cdp: CdpSession, task_id: str, *, summary_only: bool) -> dict[str, Any]:
+    if _supports_summary_only(read_net_tap_turn):
+        return await read_net_tap_turn(cdp, task_id, summary_only=summary_only)
+    return await read_net_tap_turn(cdp, task_id)
 
 
 async def _download(cdp, result, count):
@@ -923,13 +951,16 @@ class GeminiWebDriver:
             async with self.pool.lease_tab(tab_id, new_chat) as lease:
                 cdp = lease.cdp
                 result.tab_id = lease.tab_id
-                submit_in_progress = False
+                submit_state = {"in_progress": False}
                 try:
                     was_dirty = self.pool.is_dirty(lease.tab_id)
                     reset = new_chat
                     if was_dirty:
                         reset = True
                         result.tab_reset_reason = "dirty_tab"
+                    elif tab_id and lease.tab_id != tab_id:
+                        reset = True
+                        result.tab_reset_reason = "tab_changed"
                     elif reuse_chat_limit is not None and not tab_id:
                         reset = self.pool.decide_new_chat(lease.tab_id, reuse_chat_limit, False)
                         if reset:
@@ -961,6 +992,7 @@ class GeminiWebDriver:
                             complexity, result.model_applied, result.thinking_level_applied,
                         )
                     if files:
+                        submit_state["in_progress"] = True
                         upload = await cdp.set_file_input_files(
                             'input[type="file"]', [str(Path(f).resolve()) for f in files]
                         )
@@ -970,9 +1002,8 @@ class GeminiWebDriver:
                     async with self.pool.send_lock:
                         await self.pool.wait_pacing()
                         baseline = (await _state(cdp, result)).get("count", 0)
-                        submit_in_progress = True
-                        await _submit(cdp, cur_task_id, prompt, self.pool, result)
-                        submit_in_progress = False
+                        await _submit(cdp, cur_task_id, prompt, self.pool, result, submit_state=submit_state)
+                        submit_state["in_progress"] = False
                         self.pool.mark_sent()
                     connector_name, _ = _split_connector_prefix(prompt)
 
@@ -991,7 +1022,7 @@ class GeminiWebDriver:
                                 self.pool.mark_dirty(lease.tab_id)
                             else:
                                 try:
-                                    st = await cdp.eval(_STATE)
+                                    st = await asyncio.wait_for(cdp.eval(_STATE), timeout=2.0)
                                     if (
                                         not isinstance(st, dict)
                                         or st.get("ready") is not True
@@ -1032,18 +1063,25 @@ class GeminiWebDriver:
                                     return point(btn);
                                 """))
                                 if retry_pt:
-                                    submit_in_progress = True
+                                    prev_rid = result.rid or None
+                                    prev_rcid = result.rcid or None
+                                    submit_state["in_progress"] = True
                                     await clear_net_tap_turn(cdp, cur_task_id)
                                     cur_task_id = uuid.uuid4().hex
-                                    retry_turn = await begin_net_tap_turn(cdp, cur_task_id)
+                                    retry_turn = await begin_net_tap_turn(
+                                        cdp, cur_task_id, allow_rid=prev_rid, ignore_rcid=prev_rcid,
+                                    )
                                     _check(retry_turn)
                                     if not retry_turn.get("ok"):
                                         raise CdpError("Cannot start network tap turn for refusal retry")
                                     result.text = ""
                                     result.thoughts = ""
+                                    result.rid = ""
+                                    result.rcid = ""
+                                    result.protocol = ""
                                     self.pool.check_cooldown()
                                     await _click(cdp, retry_pt)
-                                    submit_in_progress = False
+                                    submit_state["in_progress"] = False
                                     result.refusal_retried = True
                                     self.pool.mark_sent()
                                     did_retry = True
@@ -1063,21 +1101,8 @@ class GeminiWebDriver:
                 except asyncio.CancelledError:
                     self.pool.mark_dirty(lease.tab_id)
                     raise
-                except Exception as exc:
-                    if isinstance(exc, RateLimitedError) or _LIMIT.search(str(exc)):
-                        if not isinstance(exc, RateLimitedError) or exc.remaining_s == 0:
-                            self.pool.trigger_cooldown(str(exc))
-                        rem = (
-                            exc.remaining_s
-                            if (isinstance(exc, RateLimitedError) and exc.remaining_s > 0)
-                            else self.pool.cooldown_remaining_s()
-                        )
-                        result.retry_after_sec = round(float(rem), 1) if rem and rem > 0 else None
-                        result.status, result.error = "rate_limited", str(exc)
-                    else:
-                        raise
                 finally:
-                    if submit_in_progress:
+                    if submit_state["in_progress"]:
                         self.pool.mark_dirty(lease.tab_id)
                     await clear_net_tap_turn(cdp, cur_task_id)
 
@@ -1102,6 +1127,8 @@ class GeminiWebDriver:
                         stop.cancel()
                         await asyncio.gather(worker, stop, return_exceptions=True)
         except RateLimitedError as exc:
+            if exc.remaining_s == 0:
+                self.pool.trigger_cooldown(str(exc))
             rem = exc.remaining_s if exc.remaining_s > 0 else self.pool.cooldown_remaining_s()
             result.retry_after_sec = round(float(rem), 1) if rem and rem > 0 else None
             result.status, result.error = "rate_limited", str(exc)
@@ -1126,15 +1153,46 @@ class GeminiWebDriver:
         self, cdp: CdpSession, task_id, result, baseline, download_media, cancel_event,
         *, connector_name: str | None = None,
     ):
+        def _apply_turn_fields(payload: dict[str, Any]) -> None:
+            for key in ("text", "thoughts", "protocol", "cid", "rid", "rcid"):
+                val = payload.get(key)
+                if val:
+                    setattr(result, key, val)
+
+        async def _hydrate_full_if_needed(turn_snap: dict[str, Any], text_len: int, thoughts_len: int) -> None:
+            needs_full = bool(
+                turn_snap.get("summaryOnly")
+                or (text_len > 0 and not result.text)
+                or (thoughts_len > 0 and not result.thoughts)
+            )
+            if not needs_full:
+                return
+            last_err = ""
+            for attempt in range(2):
+                full = await _read_turn(cdp, task_id, summary_only=False)
+                _check(full)
+                if full.get("found") is False or full.get("incomplete"):
+                    last_err = str(full.get("error") or "Full network tap read failed")
+                elif full.get("error"):
+                    last_err = str(full["error"])
+                else:
+                    _apply_turn_fields(full)
+                    if (text_len <= 0 or result.text) and (thoughts_len <= 0 or result.thoughts):
+                        return
+                    last_err = "Full network tap read returned empty payload"
+                if attempt == 0:
+                    await asyncio.sleep(0.15)
+            raise CdpError(last_err or "Full network tap read failed")
+
         prev = (0, 0, 0)
         changed = monotonic()
-        fallback_at = changed + 0.95
+        fallback_at = changed + 1.5
         pending = True
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 result.status = "cancelled"
                 return
-            turn = await read_net_tap_turn(cdp, task_id)
+            turn = await _read_turn(cdp, task_id, summary_only=True)
             _check(turn)
             if turn.get("incomplete") or turn.get("found") is False:
                 raise CdpError(turn.get("error") or "Network tap lost or incomplete")
@@ -1144,29 +1202,43 @@ class GeminiWebDriver:
                 if not isinstance(err_age, (int, float)) or err_age == 0 or err_age >= 3000:
                     raise CdpError(turn["error"])
             state = await _state(cdp, result)
-            for key in ("text", "thoughts", "protocol", "cid", "rid", "rcid"):
-                val = turn.get(key)
-                if val:
-                    setattr(result, key, val)
+            _apply_turn_fields(turn)
             result.source = "net_tap"
+            text_len = (
+                int(turn["textLength"])
+                if isinstance(turn.get("textLength"), int)
+                else len(result.text)
+            )
+            thoughts_len = (
+                int(turn["thoughtsLength"])
+                if isinstance(turn.get("thoughtsLength"), int)
+                else len(result.thoughts)
+            )
             fresh = state.get("count", 0) > baseline
             media = state.get("media", 0) if fresh else 0
-            cur = (len(result.text), len(result.thoughts), media)
+            cur = (text_len, thoughts_len, media)
             now = monotonic()
             if cur != prev:
                 prev, changed = cur, now
-            text_done = bool(turn.get("done") and (result.text or media))
-            media_only_done = bool(fresh and media > 0 and not result.text and (turn.get("end") or turn.get("done")))
+            has_text = bool(result.text) or text_len > 0
+            text_done = bool(turn.get("done") and (has_text or media))
+            media_only_done = bool(fresh and media > 0 and not has_text and (turn.get("end") or turn.get("done")))
             if (text_done or media_only_done) and not state.get("generating"):
+                await _hydrate_full_if_needed(turn, text_len, thoughts_len)
                 if download_media and fresh and state.get("downloads"):
                     # The download policy applies to the entire browser context.
                     async with self.pool.download_lock:
                         await _download(cdp, result, state["downloads"])
                 return
             stall_s = self.config.stall_timeout_s
-            if not (result.text or media):
+            if not (has_text or media):
                 stall_s = max(self.config.no_output_stall_s, stall_s + 60.0)
             if now - changed >= stall_s:
+                if text_len > 0 or thoughts_len > 0:
+                    try:
+                        await _hydrate_full_if_needed(turn, text_len, thoughts_len)
+                    except Exception:
+                        pass
                 result.status, result.error = "stalled", "Gemini response stopped progressing"
                 return
             bg_handshake = turn.get("protocol") == "process_session" and not turn.get("chunkCount")
@@ -1178,13 +1250,50 @@ class GeminiWebDriver:
                 if state.get("nonempty") and not fresh and not state.get("generating") and (
                     turn.get("sawRequest") is False or bg_handshake
                 ):
-                    if connector_name:
-                        has_pill, _ = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
-                        if not has_pill:
-                            result.connector_activated = False
-                            result.connector_warning = f"兜底回车发送前检测到 {connector_name} 扩展胶囊丢失，已中止发送"
-                            raise CdpError(result.connector_warning)
-                    self.pool.check_cooldown()
-                    await _enter(cdp)
-                    self.pool.mark_sent()
+                    async with self.pool.send_lock:
+                        await self.pool.wait_pacing()
+                        recheck = await _state(cdp, result)
+                        recheck_fresh = recheck.get("count", 0) > baseline
+                        recheck_turn = await _read_turn(cdp, task_id, summary_only=True)
+                        _check(recheck_turn)
+                        recheck_unknown = (
+                            recheck_turn.get("found") is False
+                            or bool(recheck_turn.get("incomplete"))
+                            or bool(recheck_turn.get("error"))
+                        )
+                        if recheck_unknown:
+                            recheck_turn = await _read_turn(cdp, task_id, summary_only=True)
+                            _check(recheck_turn)
+                            recheck_unknown = (
+                                recheck_turn.get("found") is False
+                                or bool(recheck_turn.get("incomplete"))
+                                or bool(recheck_turn.get("error"))
+                            )
+                        recheck_bg = (
+                            recheck_turn.get("protocol") == "process_session"
+                            and not recheck_turn.get("chunkCount")
+                        )
+                        recheck_submitted = bool(
+                            recheck_unknown
+                            or ((recheck_turn.get("sawRequest") or recheck_turn.get("sawActivity")) and not recheck_bg)
+                            or recheck_turn.get("chunkCount")
+                            or recheck_turn.get("done")
+                            or (isinstance(recheck_turn.get("textLength"), int) and recheck_turn["textLength"] > 0)
+                            or bool(recheck_turn.get("text"))
+                        )
+                        if (
+                            not recheck_submitted
+                            and recheck.get("nonempty")
+                            and not recheck_fresh
+                            and not recheck.get("generating")
+                        ):
+                            if connector_name:
+                                has_pill, _ = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
+                                if not has_pill:
+                                    result.connector_activated = False
+                                    result.connector_warning = f"兜底回车发送前检测到 {connector_name} 扩展胶囊丢失，已中止发送"
+                                    raise CdpError(result.connector_warning)
+                            self.pool.check_cooldown()
+                            await _enter(cdp)
+                            self.pool.mark_sent()
             await asyncio.sleep(min(0.25, fallback_at - now) if pending else 0.25)

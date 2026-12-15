@@ -2,7 +2,7 @@
 // Adapted from gemini-web-bot (MIT License, Copyright (c) 2026 M0tasy).
 // v4: Symbol-hidden host/API (zero window.__gwb* globals), WeakMap XHR metadata,
 // stale-GET error timestamp guard, strict cross-turn rid isolation, and resilient Base64/Protobuf/CJK framing.
-function createNetTapRuntime(version = 4) {
+function createNetTapRuntime(version = 5) {
   const MAX_TURNS = 16
   const MAX_COMPLETED_RIDS = 16
   const MAX_PARSER_BUF_CHARS = 8 * 1024 * 1024
@@ -11,6 +11,8 @@ function createNetTapRuntime(version = 4) {
 
   function cleanGeminiText(text) {
     if (typeof text !== 'string' || !text) return ''
+    const sanitized = text.replace(/\u0000/g, '')
+    if (!sanitized) return ''
     const codeArtifactRe = /```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\r?\n[\s\S]*?```\r?\n?/g
     const codeMarkerRe = /```(python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+/g
     const citeRe = /\[cite(?:_start|_end|:[^\]\n]*)\]/g
@@ -31,9 +33,9 @@ function createNetTapRuntime(version = 4) {
       return lines.join('\n')
     }
 
-    let cleaned = stripCites(text.replace(codeArtifactRe, '')).trim()
-    if (!cleaned && text.trim()) {
-      cleaned = stripCites(text.replace(codeMarkerRe, '```$1')).trim()
+    let cleaned = stripCites(sanitized.replace(codeArtifactRe, '')).trim()
+    if (!cleaned && sanitized.trim()) {
+      cleaned = stripCites(sanitized.replace(codeMarkerRe, '```$1')).trim()
     }
     return cleaned
   }
@@ -248,23 +250,28 @@ function createNetTapRuntime(version = 4) {
     }
   }
 
+  function hasBinaryControlChars(str) {
+    return /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(str)
+  }
+
   function pbExtractTextField(bytes, tf) {
     const nested = pbParseFields(bytes, tf.s, tf.e)
     if (nested && nested.length >= 1 && nested.length <= 4) {
       const f1 = nested.find((x) => x.f === 1 && x.t === 2)
       if (f1 && f1.e > f1.s) {
         const innerStr = pbUtf8Strict(bytes, f1.s, f1.e)
-        if (innerStr !== null) {
+        if (innerStr !== null && !hasBinaryControlChars(innerStr)) {
           const rawStr = pbUtf8Strict(bytes, tf.s, tf.e)
           const onlySingleF1 = nested.length === 1 && f1.e === tf.e
-          if (onlySingleF1 || rawStr === null) {
+          if (onlySingleF1 || rawStr === null || hasBinaryControlChars(rawStr)) {
             return innerStr
           }
         }
       }
     }
     const direct = pbUtf8Strict(bytes, tf.s, tf.e)
-    return direct !== null ? direct : ''
+    if (direct === null || hasBinaryControlChars(direct)) return ''
+    return direct
   }
 
   function decodeProcessSessionProto(b64) {
@@ -451,17 +458,17 @@ function createNetTapRuntime(version = 4) {
             handleFrame(raw)
             continue
           }
-          return
+          break
         }
 
-        if (buf.length <= headerLen) return
+        if (buf.length <= headerLen) break
 
         const nextNl = buf.indexOf('\n', headerLen)
         if (nextNl !== -1) {
           buf = buf.slice(nextNl + 1)
           continue
         }
-        return
+        break
       }
       if (buf.length > MAX_PARSER_BUF_CHARS) {
         overflowed = true
@@ -529,6 +536,7 @@ function createNetTapRuntime(version = 4) {
       cid: null,
       rid: null,
       rcid: null,
+      ignoreRcid: null,
       done: false,
       end: false,
       incomplete: false,
@@ -568,11 +576,12 @@ function createNetTapRuntime(version = 4) {
 
   function applyPayloadToTurn(turn, payload, isDoneFrame = false) {
     if (!turn || !payload || turn.done || turn.incomplete) return
-    // Enforce RID consistency before mutating any turn field (prevents cross-stream mixing).
+    // Enforce RID/RCID consistency before mutating any turn field (prevents cross-stream mixing).
     if (payload.rid) {
-      if (completedRids.includes(payload.rid)) return
+      if (completedRids.includes(payload.rid) && payload.rid !== turn.allowRid) return
       if (turn.rid && payload.rid !== turn.rid) return
     }
+    if (turn.ignoreRcid && payload.rcid && payload.rcid === turn.ignoreRcid) return
     const now = Date.now()
     turn.sawActivity = true
     turn.lastChunkAt = now
@@ -596,7 +605,9 @@ function createNetTapRuntime(version = 4) {
     }
   }
 
-  function beginTurn(taskId) {
+  function beginTurn(taskId, opts = null) {
+    const allowRid = opts && typeof opts.allowRid === 'string' && opts.allowRid ? opts.allowRid : null
+    const ignoreRcid = opts && typeof opts.ignoreRcid === 'string' && opts.ignoreRcid ? opts.ignoreRcid : null
     if (activeTurn) {
       cancelTurnReader(activeTurn)
       if (activeTurn.rid) {
@@ -607,6 +618,8 @@ function createNetTapRuntime(version = 4) {
     const prevSame = turns.get(id)
     if (prevSame) cancelTurnReader(prevSame)
     const turn = createTurn(id)
+    turn.allowRid = allowRid
+    turn.ignoreRcid = ignoreRcid
     turns.delete(id)
     turns.set(id, turn)
     while (turns.size > MAX_TURNS) {
@@ -629,12 +642,14 @@ function createNetTapRuntime(version = 4) {
       installed: true,
       version,
       found: true,
+      summaryOnly,
       taskId: turn.taskId,
       protocol: turn.protocol,
       sawRequest: turn.sawRequest,
       sawActivity: turn.sawActivity,
       chunkCount: turn.chunkCount,
       textLength: turn.text.length,
+      thoughtsLength: turn.thoughts.length,
       text: summaryOnly ? '' : turn.text,
       thoughts: summaryOnly ? '' : turn.thoughts,
       cid: turn.cid,
@@ -670,15 +685,45 @@ function createNetTapRuntime(version = 4) {
     return { ok: true }
   }
 
-  function isFreshForTurn(reqGen, turn) {
+  function isFreshForTurn(reqGen, turn, boundGen = 0) {
     return Boolean(
       turn &&
       turn.sawRequest &&
       !turn.done &&
       turn.protocol === 'process_session' &&
-      reqGen > 0 &&
-      reqGen === turn.gen
+      ((reqGen > 0 && reqGen === turn.gen) || (boundGen > 0 && boundGen === turn.gen))
     )
+  }
+
+  function initStreamGenerateTurn(boundTurn, reqStartedAt) {
+    cancelTurnReader(boundTurn)
+    boundTurn.streamReqSeq += 1
+    boundTurn.protocol = 'stream_generate'
+    boundTurn.sawRequest = true
+    boundTurn.error = null
+    boundTurn.errorAt = 0
+    boundTurn.lastChunkAt = reqStartedAt
+    return boundTurn.streamReqSeq
+  }
+
+  function finalizeStreamGenerateTurn(boundTurn, parser) {
+    if (!boundTurn.error && !boundTurn.incomplete && !parser.isOverflowed()) {
+      if (boundTurn.text.length > 0) {
+        boundTurn.done = true
+        boundTurn.end = true
+        if (!boundTurn.doneAt) boundTurn.doneAt = Date.now()
+      } else if (boundTurn.sawActivity) {
+        boundTurn.end = true
+      }
+    }
+  }
+
+  function initProcessSessionPostTurn(turn, reqStartedAt) {
+    turn.protocol = turn.protocol || 'process_session'
+    turn.sawRequest = true
+    turn.error = null
+    turn.errorAt = 0
+    turn.lastChunkAt = reqStartedAt
   }
 
   function handleProcessSessionEvent(ev, ctx = null) {
@@ -688,7 +733,8 @@ function createNetTapRuntime(version = 4) {
     if (turn.protocol && turn.protocol !== 'process_session') return
 
     const reqGen = (ctx && typeof ctx.reqGen === 'number') ? ctx.reqGen : 0
-    const isSameGen = reqGen > 0 && reqGen === turn.gen
+    const boundGen = (ctx && typeof ctx.boundGen === 'number') ? ctx.boundGen : 0
+    let isSameGen = (reqGen > 0 && reqGen === turn.gen) || (boundGen > 0 && boundGen === turn.gen)
     const now = Date.now()
     if (ev.noop || ev.close) {
       if (turn.sawRequest) turn.lastChunkAt = now
@@ -713,17 +759,22 @@ function createNetTapRuntime(version = 4) {
 
     const frameRid = ev.parsed?.rid || null
     if (frameRid) {
-      if (completedRids.includes(frameRid)) return
+      if (completedRids.includes(frameRid) && frameRid !== turn.allowRid) return
       if (turn.rid && frameRid !== turn.rid) return
     }
+    if (turn.ignoreRcid && ev.parsed?.rcid && ev.parsed.rcid === turn.ignoreRcid) return
 
     if (ev.parsed) {
+      const hasIdentity = Boolean(frameRid || (isSameGen && (ev.parsed.text || ev.parsed.thoughts)))
+      if (!isSameGen && !frameRid) return
       turn.protocol = 'process_session'
       applyPayloadToTurn(turn, ev.parsed, Boolean(ev.done))
+      if (ctx && hasIdentity) ctx.boundGen = turn.gen
+      if (hasIdentity) isSameGen = true
     }
 
     if (ev.done && (turn.text.length > 0 || ev.parsed?.text)) {
-      if (!frameRid && !isSameGen && !turn.sawActivity) return
+      if (!frameRid && !isSameGen) return
       turn.protocol = 'process_session'
       turn.sawActivity = true
       turn.done = true
@@ -769,20 +820,9 @@ function createNetTapRuntime(version = 4) {
     let streamSeq = 0
 
     if (kind === 'stream_generate' && boundTurn) {
-      cancelTurnReader(boundTurn)
-      boundTurn.streamReqSeq += 1
-      streamSeq = boundTurn.streamReqSeq
-      boundTurn.protocol = 'stream_generate'
-      boundTurn.sawRequest = true
-      boundTurn.error = null
-      boundTurn.errorAt = 0
-      boundTurn.lastChunkAt = reqStartedAt
+      streamSeq = initStreamGenerateTurn(boundTurn, reqStartedAt)
     } else if (kind === 'process_session' && method === 'POST' && activeTurn && !activeTurn.done) {
-      activeTurn.protocol = activeTurn.protocol || 'process_session'
-      activeTurn.sawRequest = true
-      activeTurn.error = null
-      activeTurn.errorAt = 0
-      activeTurn.lastChunkAt = reqStartedAt
+      initProcessSessionPostTurn(activeTurn, reqStartedAt)
     }
 
     const promise = origFetch.apply(ctx, args)
@@ -857,15 +897,7 @@ function createNetTapRuntime(version = 4) {
                   if (!cancelled && boundTurn.streamReqSeq === streamSeq) {
                     parser.push(decoder.decode())
                     parser.flush()
-                    if (!boundTurn.error && !boundTurn.incomplete && !parser.isOverflowed()) {
-                      if (boundTurn.text.length > 0) {
-                        boundTurn.done = true
-                        boundTurn.end = true
-                        if (!boundTurn.doneAt) boundTurn.doneAt = Date.now()
-                      } else if (boundTurn.sawActivity) {
-                        boundTurn.end = true
-                      }
-                    }
+                    finalizeStreamGenerateTurn(boundTurn, parser)
                   }
                 } catch (err) {
                   if (!cancelled && boundTurn.streamReqSeq === streamSeq && !boundTurn.done) {
@@ -880,11 +912,11 @@ function createNetTapRuntime(version = 4) {
                 }
               })()
             } else if (shouldTapWebChannelGet) {
-              const evCtx = { reqGen }
+              const evCtx = { reqGen, boundGen: 0 }
               const parser = createProcessSessionParser(
                 (ev) => handleProcessSessionEvent(ev, evCtx),
                 () => {
-                  if (isFreshForTurn(reqGen, activeTurn)) markTurnOverflow(activeTurn)
+                  if (isFreshForTurn(reqGen, activeTurn, evCtx.boundGen)) markTurnOverflow(activeTurn)
                 }
               )
               ;(async () => {
@@ -910,6 +942,9 @@ function createNetTapRuntime(version = 4) {
             if (shouldTapStreamGen && boundTurn && boundTurn.streamReqSeq === streamSeq && !boundTurn.done) {
               boundTurn.error = `StreamGenerate network error: ${err?.message || String(err)}`
               boundTurn.errorAt = Date.now()
+            } else if (shouldCheckWebChannelPost && postTurn && !postTurn.done) {
+              postTurn.error = `processSession POST network error: ${err?.message || String(err)}`
+              postTurn.errorAt = Date.now()
             }
           } catch {}
         }
@@ -942,14 +977,7 @@ function createNetTapRuntime(version = 4) {
 
       if (kind === 'stream_generate' && activeTurn && !activeTurn.done) {
         const boundTurn = activeTurn
-        cancelTurnReader(boundTurn)
-        boundTurn.streamReqSeq += 1
-        const streamSeq = boundTurn.streamReqSeq
-        boundTurn.protocol = 'stream_generate'
-        boundTurn.sawRequest = true
-        boundTurn.error = null
-        boundTurn.errorAt = 0
-        boundTurn.lastChunkAt = reqStartedAt
+        const streamSeq = initStreamGenerateTurn(boundTurn, reqStartedAt)
         const parser = createStreamGenerateParser(
           (payload) => {
             if (boundTurn.streamReqSeq === streamSeq) applyPayloadToTurn(boundTurn, payload)
@@ -982,15 +1010,7 @@ function createNetTapRuntime(version = 4) {
           }
           consume()
           parser.flush()
-          if (!boundTurn.error && !boundTurn.incomplete && !parser.isOverflowed()) {
-            if (boundTurn.text.length > 0) {
-              boundTurn.done = true
-              boundTurn.end = true
-              if (!boundTurn.doneAt) boundTurn.doneAt = Date.now()
-            } else if (boundTurn.sawActivity) {
-              boundTurn.end = true
-            }
-          }
+          finalizeStreamGenerateTurn(boundTurn, parser)
         }
         const onErr = () => {
           if (boundTurn.streamReqSeq === streamSeq && !boundTurn.done) {
@@ -1017,11 +1037,7 @@ function createNetTapRuntime(version = 4) {
       } else if (kind === 'process_session') {
         if (method === 'POST' && activeTurn && !activeTurn.done) {
           const postTurn = activeTurn
-          postTurn.protocol = postTurn.protocol || 'process_session'
-          postTurn.sawRequest = true
-          postTurn.error = null
-          postTurn.errorAt = 0
-          postTurn.lastChunkAt = reqStartedAt
+          initProcessSessionPostTurn(postTurn, reqStartedAt)
           const onPostLoad = () => {
             const st = Number(xhr.status) || 0
             if (st >= 400 && !postTurn.done) {
@@ -1030,24 +1046,32 @@ function createNetTapRuntime(version = 4) {
               postTurn.errorAt = Date.now()
             }
           }
+          const onPostErr = () => {
+            if (!postTurn.done) {
+              postTurn.error = 'processSession POST XHR error'
+              postTurn.errorAt = Date.now()
+            }
+          }
           const teardownPost = () => {
             xhrCleanups.delete(xhr)
             xhr.removeEventListener('load', onPostLoad)
             xhr.removeEventListener('abort', teardownPost)
-            xhr.removeEventListener('error', teardownPost)
+            xhr.removeEventListener('error', onPostErr)
+            xhr.removeEventListener('timeout', onPostErr)
             xhr.removeEventListener('loadend', teardownPost)
           }
           xhr.addEventListener('load', onPostLoad)
           xhr.addEventListener('abort', teardownPost)
-          xhr.addEventListener('error', teardownPost)
+          xhr.addEventListener('error', onPostErr)
+          xhr.addEventListener('timeout', onPostErr)
           xhr.addEventListener('loadend', teardownPost)
           xhrCleanups.set(xhr, teardownPost)
         } else if (method === 'GET') {
-          const evCtx = { reqGen }
+          const evCtx = { reqGen, boundGen: 0 }
           const parser = createProcessSessionParser(
             (ev) => handleProcessSessionEvent(ev, evCtx),
             () => {
-              if (isFreshForTurn(reqGen, activeTurn)) markTurnOverflow(activeTurn)
+              if (isFreshForTurn(reqGen, activeTurn, evCtx.boundGen)) markTurnOverflow(activeTurn)
             }
           )
           let offset = 0
@@ -1065,7 +1089,7 @@ function createNetTapRuntime(version = 4) {
           const onLoad = () => {
             const st = Number(xhr.status) || 0
             if (st >= 400) {
-              if (isFreshForTurn(reqGen, activeTurn)) {
+              if (isFreshForTurn(reqGen, activeTurn, evCtx.boundGen)) {
                 activeTurn.httpStatus = st
                 activeTurn.error = `processSession HTTP ${st}`
                 activeTurn.errorAt = Date.now()

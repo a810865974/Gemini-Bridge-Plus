@@ -308,6 +308,8 @@ class CdpSession:
             return await asyncio.wait_for(fut, timeout=rem)
         except asyncio.TimeoutError as exc:
             raise CdpError(f"CDP {method} timed out after {timeout:.1f}s") from exc
+        except (ConnectionClosed, OSError) as exc:
+            raise CdpError(f"CDP {method} send error: {exc}") from exc
         finally:
             self._pending.pop(msg_id, None)
 

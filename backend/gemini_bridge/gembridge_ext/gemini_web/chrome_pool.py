@@ -250,6 +250,9 @@ class ChromeTabPool:
         self.cooldown_until = 0.0
         self._reason = ""
         self.download_lock = asyncio.Lock()
+        self._draining = False
+        self._closed = False
+        self._drain_waiters = 0
 
     def record_turn(self, tab_id: str, new_chat: bool) -> None:
         if new_chat:
@@ -316,12 +319,21 @@ class ChromeTabPool:
         while True:
             self.check_cooldown()
             async with self._lock:
+                if self._draining or self._closed:
+                    raise RuntimeError("ChromeTabPool is draining or closed")
                 self.check_cooldown()
                 if len(self._busy) < cfg.max_tabs:
                     just_launched = (await ensure_chrome_running(cfg)) is True
                     tabs = await list_gemini_tabs(cfg.port)
+                    if just_launched and not tabs:
+                        cold_deadline = monotonic() + 2.0
+                        while monotonic() < cold_deadline:
+                            await asyncio.sleep(0.2)
+                            tabs = await list_gemini_tabs(cfg.port)
+                            if tabs:
+                                break
                     live_ids = {t["id"] for t in tabs}
-                    for stale in (self._tab_turns.keys() | self._dirty_tabs) - self._busy.keys() - live_ids:
+                    for stale in (self._tab_turns.keys() | self._dirty_tabs | self._released.keys()) - self._busy.keys() - live_ids:
                         self._tab_turns.pop(stale, None)
                         self._released.pop(stale, None)
                         self._dirty_tabs.discard(stale)
@@ -363,15 +375,80 @@ class ChromeTabPool:
                 self._changed.clear()
             await self._changed.wait()
 
-    async def release_tab(self, lease: TabLease) -> None:
-        if self._busy.get(lease.tab_id) is lease:
-            del self._busy[lease.tab_id]
-            if lease.cdp.is_connected:
-                self._released[lease.tab_id] = monotonic()
+    async def release_tab(
+        self,
+        lease: TabLease,
+        *,
+        preserve_released: float | None = None,
+        restore_released: bool = False,
+    ) -> None:
+        if not self._lock.locked() and lease.cdp.is_connected:
+            if self._busy.get(lease.tab_id) is not lease:
+                return
+            if restore_released:
+                if preserve_released is not None:
+                    self._released[lease.tab_id] = preserve_released
+                else:
+                    self._released.pop(lease.tab_id, None)
             else:
-                self._released.pop(lease.tab_id, None)
-                await self._sessions.close_tab(lease.tab_id)
+                self._released[lease.tab_id] = monotonic()
+            del self._busy[lease.tab_id]
             self._changed.set()
+            return
+
+        async def _do_release() -> None:
+            async with self._lock:
+                if self._busy.get(lease.tab_id) is not lease:
+                    return
+                try:
+                    if restore_released:
+                        if preserve_released is not None:
+                            self._released[lease.tab_id] = preserve_released
+                        else:
+                            self._released.pop(lease.tab_id, None)
+                    elif lease.cdp.is_connected:
+                        self._released[lease.tab_id] = monotonic()
+                    else:
+                        self._released.pop(lease.tab_id, None)
+                    if not lease.cdp.is_connected:
+                        await self._sessions.close_tab(lease.tab_id)
+                finally:
+                    if self._busy.get(lease.tab_id) is lease:
+                        del self._busy[lease.tab_id]
+                    self._changed.set()
+
+        await asyncio.shield(asyncio.create_task(_do_release()))
+
+    @asynccontextmanager
+    async def try_lease_existing_tab(self, tabs: list[dict]):
+        """Non-blocking exclusive lease of an idle existing tab for UI probing."""
+        lease: TabLease | None = None
+        prev_released: float | None = None
+        async with self._lock:
+            if not (self._draining or self._closed):
+                for tab in tabs:
+                    key = str(tab.get("id") or "")
+                    ws = str(tab.get("wsUrl") or tab.get("webSocketDebuggerUrl") or "")
+                    if not key or not ws or key in self._busy:
+                        continue
+                    try:
+                        cdp = await self._sessions.acquire(key, ws)
+                    except Exception:
+                        await self._sessions.close_tab(key)
+                        continue
+                    now = monotonic()
+                    prev_released = self._released.get(key)
+                    idle = now - prev_released if prev_released is not None else 0.0
+                    lease = TabLease(key, ws, cdp, True, idle, now)
+                    self._busy[key] = lease
+                    break
+        if lease is None:
+            yield None
+            return
+        try:
+            yield lease
+        finally:
+            await self.release_tab(lease, preserve_released=prev_released, restore_released=True)
 
     @asynccontextmanager
     async def lease_tab(self, preferred_tab_id=None, new_chat=False):
@@ -384,6 +461,36 @@ class ChromeTabPool:
     def get_status(self) -> dict:
         return {"max_tabs": self.config.max_tabs, "busy": len(self._busy),
                 "tab_ids": list(self._busy), "cooldown_remaining_s": self.cooldown_remaining_s()}
+
+    async def drain_and_close(self) -> None:
+        async with self._lock:
+            if self._closed:
+                return
+            self._drain_waiters += 1
+            self._draining = True
+            self._changed.set()
+        try:
+            while True:
+                async with self._lock:
+                    if self._closed:
+                        return
+                    if not self._busy:
+                        self._closed = True
+                        break
+                    self._changed.clear()
+                await self._changed.wait()
+        except BaseException:
+            async with self._lock:
+                self._drain_waiters = max(0, self._drain_waiters - 1)
+                if self._drain_waiters == 0 and not self._closed:
+                    self._draining = False
+                    self._changed.set()
+            raise
+        try:
+            await self.close_all()
+        finally:
+            async with self._lock:
+                self._drain_waiters = max(0, self._drain_waiters - 1)
 
     async def close_all(self) -> None:
         # Disconnect CDP without closing the user's browser tabs.

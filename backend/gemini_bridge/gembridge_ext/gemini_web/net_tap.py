@@ -18,7 +18,7 @@ from typing import Any
 
 from .cdp_client import CdpSession
 
-NET_TAP_VERSION = 4
+NET_TAP_VERSION = 5
 _API_SYM_EXPR = "globalThis[Symbol.for('__lp_nt_api__')]"
 _RUNTIME_JS_PATH = Path(__file__).with_name("net_tap_runtime.js")
 
@@ -74,7 +74,13 @@ async def install_net_tap(cdp: CdpSession) -> dict[str, Any]:
     return out
 
 
-async def begin_net_tap_turn(cdp: CdpSession, task_id: str) -> dict[str, Any]:
+async def begin_net_tap_turn(
+    cdp: CdpSession,
+    task_id: str,
+    *,
+    allow_rid: str | None = None,
+    ignore_rcid: str | None = None,
+) -> dict[str, Any]:
     if not is_net_tap_enabled():
         return {"ok": False, "disabled": True}
     try:
@@ -83,14 +89,20 @@ async def begin_net_tap_turn(cdp: CdpSession, task_id: str) -> dict[str, Any]:
         ver = 0
     if ver != NET_TAP_VERSION:
         await install_net_tap(cdp)
+    opts: dict[str, str] = {}
+    if allow_rid:
+        opts["allowRid"] = str(allow_rid)
+    if ignore_rcid:
+        opts["ignoreRcid"] = str(ignore_rcid)
+    opts_arg = f", {json.dumps(opts)}" if opts else ""
     try:
         res = await cdp.eval(
-            f"({_API_SYM_EXPR} ? {_API_SYM_EXPR}.beginTurn({json.dumps(str(task_id))}) : {{ ok: false }})",
+            f"({_API_SYM_EXPR} ? {_API_SYM_EXPR}.beginTurn({json.dumps(str(task_id))}{opts_arg}) : {{ ok: false }})",
             timeout=5.0,
         )
         return res if isinstance(res, dict) else {"ok": False}
-    except Exception:
-        return {"ok": False}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 async def read_net_tap_turn(
@@ -108,8 +120,8 @@ async def read_net_tap_turn(
             timeout=5.0,
         )
         return res if isinstance(res, dict) else {"installed": False, "found": False}
-    except Exception:
-        return {"installed": False, "found": False}
+    except Exception as exc:
+        return {"installed": False, "found": False, "error": str(exc)}
 
 
 async def clear_net_tap_turn(cdp: CdpSession, task_id: str) -> None:

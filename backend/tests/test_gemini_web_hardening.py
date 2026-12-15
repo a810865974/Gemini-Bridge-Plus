@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import shutil
+import subprocess
 import unittest
 from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from gemini_bridge.gembridge_ext.gemini_web import chrome_pool, driver
-from gemini_bridge.gembridge_ext.gemini_web.cdp_client import CdpError
+from gemini_bridge.gembridge_ext.gemini_web import chrome_pool, driver, net_tap
+from gemini_bridge.gembridge_ext.gemini_web.cdp_client import CdpError, CdpSession
 from gemini_bridge.gembridge_ext.gemini_web.chrome_pool import ChromePoolConfig, ChromeTabPool, TabLease
 
 
@@ -506,6 +511,600 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
             self.assertEqual(eval_count["marked"], 1)
             self.assertEqual(eval_count["state"], 5)
             self.assertTrue(any(m == "Page.navigate" for m, _ in cdp.calls))
+
+        asyncio.run(run())
+
+    def test_tab_id_fallback_forces_reset_and_strict_model_label_fallback(self) -> None:
+        async def run() -> None:
+            # 1) P0 #3: Requesting tab_missing while pool leases tab_other MUST force reset=True (tab_changed)
+            def eval_handler(expr: str):
+                if "ready:" in expr:
+                    return {"url": "https://gemini.google.com/app", "ready": True, "count": 1, "generating": False, "nonempty": False}
+                if "send-button" in expr:
+                    return {"x": 500, "y": 500}
+                if "document.activeElement === box" in expr:
+                    return True
+                return None
+
+            cdp = _FakeCdp(eval_handler=eval_handler)
+            pool = _FakePool(cdp, tab_id="tab_other")
+            drv = driver.GeminiWebDriver(pool=pool)
+            with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "read_net_tap_turn", new=AsyncMock(return_value={"done": True, "text": "ok", "protocol": "process_session"})), \
+                 patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                res = await drv.ask("follow up", tab_id="tab_missing", new_chat=False)
+            self.assertTrue(res.ok, res.error)
+            self.assertEqual(res.tab_id, "tab_other")
+            self.assertEqual(res.tab_reset_reason, "tab_changed")
+            self.assertTrue(any(m == "Page.navigate" for m, _ in cdp.calls))
+
+            # 2) P1 #7: strict_model=True succeeds when matched model has empty testId (label fallback)
+            models = [
+                {"testId": "", "title": "更深入的分析", "subtitle": "4 Neon", "label": "更深入的分析 4 Neon",
+                 "selected": True, "locked": False, "isWebAuto": False},
+            ]
+
+            def eval_menu(expr: str):
+                if expr == driver._OPEN_MENU:
+                    return {"text": "4 Neon", "aria": ""}
+                if expr == driver._READ_MODELS:
+                    return {"models": models, "hasThinkingSubmenu": False}
+                return None
+
+            cdp_menu = _FakeCdp(eval_handler=eval_menu)
+            res_menu = driver.GeminiWebResult(False, "")
+            with patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                await driver._select_mode_and_level(
+                    cdp_menu, target_model="4 Neon", target_effort="medium",
+                    result=res_menu, strict_model=True,
+                )
+            self.assertEqual(res_menu.model_applied, "4 Neon")
+            self.assertEqual(res_menu.model_warning, "")
+
+        asyncio.run(run())
+
+    def test_refusal_retry_passes_allow_rid_ignore_rcid_and_preserves_baseline(self) -> None:
+        async def run() -> None:
+            begin_calls: list[dict] = []
+            turn_idx = {"i": 0}
+            turns = [
+                {"done": True, "text": "请恕我爱莫能助，我只是一个语言模型。", "rid": "r_same", "rcid": "rc_old", "protocol": "process_session"},
+                {"done": True, "text": "正常回复内容", "rid": "r_same", "rcid": "rc_new", "protocol": "process_session"},
+            ]
+
+            async def fake_begin(_cdp, tid, *, allow_rid=None, ignore_rcid=None):
+                begin_calls.append({"tid": tid, "allow_rid": allow_rid, "ignore_rcid": ignore_rcid})
+                return {"ok": True}
+
+            async def fake_read(_cdp, _tid, *, summary_only=False):
+                snap = dict(turns[min(turn_idx["i"], len(turns) - 1)])
+                if summary_only:
+                    return {
+                        **snap,
+                        "summaryOnly": True,
+                        "textLength": len(snap["text"]),
+                        "thoughtsLength": 0,
+                        "text": "",
+                        "thoughts": "",
+                    }
+                return snap
+
+            def eval_handler(expr: str):
+                if "ready:" in expr:
+                    # count stays 1 on in-place Redo (baseline was 0 -> fresh remains True)
+                    return {"url": "https://gemini.google.com/app", "ready": True, "count": 1, "generating": False, "nonempty": False}
+                if "Regenerate" in expr:
+                    return {"x": 310, "y": 410}
+                if "send-button" in expr:
+                    return {"x": 500, "y": 500}
+                if "document.activeElement === box" in expr:
+                    return True
+                return None
+
+            cdp = _FakeCdp(eval_handler=eval_handler)
+            orig_send = cdp.send
+
+            async def send_wrap(method, params=None, **kw):
+                if method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mouseReleased" and (params or {}).get("x") == 310:
+                    turn_idx["i"] = 1
+                return await orig_send(method, params, **kw)
+
+            cdp.send = send_wrap
+            pool = _FakePool(cdp)
+            drv = driver.GeminiWebDriver(pool=pool)
+            with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver, "begin_net_tap_turn", side_effect=fake_begin), \
+                 patch.object(driver, "read_net_tap_turn", side_effect=fake_read), \
+                 patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                res = await drv.ask("review code", tab_id="tab_1", new_chat=False)
+
+            self.assertTrue(res.ok, res.error)
+            self.assertTrue(res.refusal_retried)
+            self.assertEqual(res.text, "正常回复内容")
+            self.assertEqual(res.rid, "r_same")
+            self.assertEqual(res.rcid, "rc_new")
+            self.assertEqual(len(begin_calls), 2)
+            self.assertEqual(begin_calls[1]["allow_rid"], "r_same")
+            self.assertEqual(begin_calls[1]["ignore_rcid"], "rc_old")
+
+        asyncio.run(run())
+
+    def test_release_tab_lock_safety_and_cdp_send_wraps_oserror(self) -> None:
+        async def run() -> None:
+            # 1) release_tab must hold _lock and close dead session before removing from _busy
+            pool = ChromeTabPool(ChromePoolConfig(max_tabs=1))
+            dead_cdp = _FakeCdp()
+            dead_cdp.is_connected = False
+            lease = TabLease("tab_race", "ws://127.0.0.1:9222/tab_race", dead_cdp, True, 0.0, 0.0)
+            pool._busy["tab_race"] = lease
+            busy_during_close: list[bool] = []
+
+            async def fake_close_tab(tid: str) -> None:
+                busy_during_close.append(tid in pool._busy)
+
+            with patch.object(pool._sessions, "close_tab", side_effect=fake_close_tab):
+                await pool.release_tab(lease)
+            self.assertEqual(busy_during_close, [True])
+            self.assertNotIn("tab_race", pool._busy)
+
+            # 2) CdpSession.send wraps OSError from ws.send into CdpError
+            sess = CdpSession("ws://127.0.0.1:9222/devtools/page/1")
+
+            class _BrokenWs:
+                async def send(self, _payload: str) -> None:
+                    raise OSError("socket broken")
+
+            sess._ws = _BrokenWs()
+            sess._closed = False
+            with self.assertRaises(CdpError) as ctx:
+                await sess.send("Runtime.evaluate", {"expression": "1"})
+            self.assertIn("socket broken", str(ctx.exception))
+
+        asyncio.run(run())
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for net_tap_runtime.js tests")
+    def test_net_tap_runtime_overflow_nul_filter_and_redo_rid(self) -> None:
+        runtime_path = Path(net_tap.__file__).with_name("net_tap_runtime.js")
+        js = f"""
+const fs = require('fs');
+const src = fs.readFileSync({json.dumps(str(runtime_path))}, 'utf8');
+const factory = eval('(' + src + ')');
+const rt = factory(4);
+
+// 1) P0 #1: createProcessSessionParser.drain() must trigger onOverflow on >8MB incomplete length-prefixed frame
+let overflowed = false;
+const p1 = rt.createProcessSessionParser(() => {{}}, () => {{ overflowed = true; }});
+p1.push('100\\n[' + 'a'.repeat(8 * 1024 * 1024 + 16));
+if (!overflowed) throw new Error('expected overflow on incomplete length-prefixed frame');
+
+// 2) P0 #2: pbExtractTextField filters NUL / C0 control chars in nested protobuf and cleanGeminiText strips NUL
+function encodeVarint(n) {{
+  const out = [];
+  do {{
+    let b = n & 0x7f;
+    n >>>= 7;
+    if (n) b |= 0x80;
+    out.push(b);
+  }} while (n);
+  return out;
+}}
+function fieldLD(f, bytes) {{
+  return [...encodeVarint((f << 3) | 2), ...encodeVarint(bytes.length), ...bytes];
+}}
+function fieldVarint(f, v) {{
+  return [...encodeVarint((f << 3) | 0), ...encodeVarint(v)];
+}}
+const utf8 = s => [...Buffer.from(s, 'utf8')];
+// Nested f=2 with f=1 text + f=2 varint 0 (contains 0x00 NUL byte) + pure binary NUL blob
+const textNestedWithNul = [...fieldLD(1, utf8('hello clean')), ...fieldVarint(2, 0)];
+const pureBinaryWithNul = [0x00, 0x01, 0x02, 0x00];
+const idSub = [...fieldLD(1, utf8('cid_1')), ...fieldLD(2, utf8('rid_1'))];
+const cand5 = [
+  ...fieldLD(1, utf8('rcid_1')),
+  ...fieldLD(2, textNestedWithNul),
+  ...fieldLD(2, pureBinaryWithNul),
+];
+const inner = [...fieldLD(2, idSub), ...fieldLD(5, cand5)];
+const wrap4 = fieldLD(4, inner);
+const candWrap = [...fieldVarint(1, 1), ...fieldLD(4, wrap4)];
+const f7 = fieldLD(1, candWrap);
+const f2 = fieldLD(7, f7);
+const b64 = Buffer.from(fieldLD(2, f2)).toString('base64');
+
+const events = [];
+const p2 = rt.createProcessSessionParser(ev => events.push(ev));
+const frame = JSON.stringify([[1, [b64]]]);
+p2.push(frame.length + '\\n' + frame);
+p2.flush();
+if (!events.length || !events[0].parsed) throw new Error('expected parsed proto event');
+if (events[0].parsed.text !== 'hello clean') throw new Error('unexpected proto text: ' + JSON.stringify(events[0].parsed.text));
+if (events[0].parsed.text.includes('\\u0000')) throw new Error('NUL leaked into proto text');
+if (rt.cleanGeminiText('a\\u0000b') !== 'ab') throw new Error('cleanGeminiText did not strip NUL');
+
+// 3) P1 #6 & P2 #1: allowRid / ignoreRcid real frame injection + cross-turn late-frame isolation
+const enc = new TextEncoder();
+function makeStreamResp(rid, rcid, text) {{
+  const inner = JSON.stringify([null, ['cid_1', rid], null, null, [[rcid, [text]]]]);
+  const outer = JSON.stringify([['wrb.fr', null, inner]]);
+  const wire = ")]}}'\\n\\n" + outer.length + '\\n' + outer + '\\n';
+  let sent = false;
+  return Promise.resolve({{
+    ok: true,
+    status: 200,
+    clone() {{
+      return {{
+        body: {{
+          getReader() {{
+            return {{
+              read() {{
+                if (sent) return Promise.resolve({{ done: true, value: undefined }});
+                sent = true;
+                return Promise.resolve({{ done: false, value: enc.encode(wire) }});
+              }},
+              cancel() {{ return Promise.resolve(); }},
+            }};
+          }},
+        }},
+      }};
+    }},
+  }});
+}}
+(async () => {{
+  let nextResp = null;
+  const g = {{
+    fetch: () => nextResp,
+    XMLHttpRequest: null,
+  }};
+  rt.attachToGlobals(g);
+  // Turn 1: produces rid_old / rcid_old (simulate clearTurn NOT called before Redo)
+  rt.beginTurn('t1');
+  nextResp = makeStreamResp('rid_old', 'rcid_old', 'old refusal');
+  await g.fetch('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate');
+  await new Promise(r => setTimeout(r, 20));
+  if (rt.getTurn('t1').rid !== 'rid_old') throw new Error('expected t1 rid_old');
+  // Turn 2 (Redo): allowRid=rid_old, ignoreRcid=rcid_old, server returns rid_new
+  rt.beginTurn('t2', {{ allowRid: 'rid_old', ignoreRcid: 'rcid_old' }});
+  const snap = rt.getTurn('t2', {{ summaryOnly: true }});
+  if (!snap.summaryOnly || snap.thoughtsLength !== 0 || snap.textLength !== 0) {{
+    throw new Error('unexpected summaryOnly snapshot: ' + JSON.stringify(snap));
+  }}
+  nextResp = makeStreamResp('rid_new', 'rcid_new', 'redo answer');
+  await g.fetch('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate');
+  await new Promise(r => setTimeout(r, 20));
+  if (rt.getTurn('t2').text !== 'redo answer') throw new Error('expected redo answer');
+  // Turn 3 (normal): late frame carrying rid_old MUST be rejected
+  rt.beginTurn('t3');
+  nextResp = makeStreamResp('rid_old', 'rcid_late', 'stale ghost');
+  await g.fetch('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate');
+  await new Promise(r => setTimeout(r, 20));
+  if (rt.getTurn('t3').text !== '') throw new Error('stale rid_old leaked into t3: ' + rt.getTurn('t3').text);
+  console.log('OK');
+}})().catch(e => {{ console.error(e); process.exit(1); }});
+"""
+        proc = subprocess.run(["node", "-"], input=js, encoding="utf-8", capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+    def test_release_tab_shielded_on_cancel_and_probe_preserves_idle(self) -> None:
+        async def run() -> None:
+            pool = chrome_pool.ChromeTabPool()
+            fake_cdp = SimpleNamespace(is_connected=True)
+            lease = chrome_pool.TabLease("t_cancel", "ws://x", fake_cdp, True, 0.0, 0.0)
+            pool._busy["t_cancel"] = lease
+            # Hold _lock while starting release_tab, then cancel release_tab caller.
+            await pool._lock.acquire()
+            rel_task = asyncio.create_task(pool.release_tab(lease))
+            await asyncio.sleep(0.02)
+            rel_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await rel_task
+            pool._lock.release()
+            await asyncio.sleep(0.05)
+            self.assertNotIn("t_cancel", pool._busy)
+            self.assertTrue(pool._changed.is_set())
+
+            # Probe lease must preserve prior _released timestamp even on disconnect.
+            pool._released["t_probe"] = 123.0
+            probe_cdp = SimpleNamespace(is_connected=True)
+            with patch.object(pool._sessions, "acquire", new=AsyncMock(return_value=probe_cdp)), \
+                 patch.object(pool._sessions, "close_tab", new=AsyncMock()) as close_tab:
+                async with pool.try_lease_existing_tab([{"id": "t_probe", "wsUrl": "ws://p"}]) as probe_lease:
+                    self.assertIsNotNone(probe_lease)
+                    self.assertIn("t_probe", pool._busy)
+                    probe_cdp.is_connected = False
+            self.assertNotIn("t_probe", pool._busy)
+            self.assertEqual(pool._released.get("t_probe"), 123.0)
+            close_tab.assert_awaited_once_with("t_probe")
+
+        asyncio.run(run())
+
+    def test_summary_only_hydration_failure_never_returns_ok_empty(self) -> None:
+        async def run() -> None:
+            async def fake_read(_cdp, _tid, *, summary_only=False):
+                if summary_only:
+                    return {
+                        "found": True,
+                        "summaryOnly": True,
+                        "done": True,
+                        "textLength": 42,
+                        "thoughtsLength": 0,
+                        "text": "",
+                        "thoughts": "",
+                    }
+                return {"found": False, "error": "CDP read timeout"}
+
+            def eval_handler(expr: str):
+                if "ready:" in expr:
+                    return {"url": "https://gemini.google.com/app", "ready": True, "count": 1, "generating": False, "nonempty": False}
+                if "send-button" in expr:
+                    return {"x": 500, "y": 500}
+                if "document.activeElement === box" in expr:
+                    return True
+                return None
+
+            cdp = _FakeCdp(eval_handler=eval_handler)
+            pool = _FakePool(cdp)
+            drv = driver.GeminiWebDriver(pool=pool)
+            with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "read_net_tap_turn", side_effect=fake_read), \
+                 patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                res = await drv.ask("hello", tab_id="tab_1", new_chat=False)
+            self.assertFalse(res.ok)
+            self.assertEqual(res.status, "error")
+            self.assertIn("CDP read timeout", res.error)
+
+        asyncio.run(run())
+
+    def test_fallback_enter_skips_when_recheck_unknown(self) -> None:
+        async def run() -> None:
+            reads = [
+                {"found": True, "summaryOnly": True, "sawRequest": False, "done": False},
+                {"found": False, "summaryOnly": True},
+                {"found": True, "summaryOnly": True, "incomplete": True},
+                {"found": True, "summaryOnly": True, "done": True, "textLength": 2, "thoughtsLength": 0},
+                {"found": True, "done": True, "text": "ok", "thoughts": ""},
+            ]
+            idx = 0
+
+            async def fake_read(_cdp, _tid, *, summary_only=False):
+                nonlocal idx
+                if not summary_only:
+                    return {"found": True, "done": True, "text": "ok", "thoughts": ""}
+                val = reads[min(idx, len(reads) - 1)]
+                idx += 1
+                return val
+
+            def eval_handler(expr: str):
+                if "ready:" in expr:
+                    return {"url": "https://gemini.google.com/app", "ready": True, "count": 1, "generating": False, "nonempty": True}
+                if "send-button" in expr:
+                    return {"x": 500, "y": 500}
+                if "document.activeElement === box" in expr:
+                    return True
+                return None
+
+            cdp = _FakeCdp(eval_handler=eval_handler)
+            pool = _FakePool(cdp)
+            drv = driver.GeminiWebDriver(pool=pool)
+            t = 100.0
+
+            def fake_mono():
+                nonlocal t
+                t += 2.0
+                return t
+
+            with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "read_net_tap_turn", side_effect=fake_read), \
+                 patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
+                 patch.object(driver, "_enter", new=AsyncMock()) as enter_mock, \
+                 patch.object(driver, "monotonic", side_effect=fake_mono), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                res = await drv.ask("hello", tab_id="tab_1", new_chat=False)
+            self.assertTrue(res.ok, res.error)
+            enter_mock.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_cross_loop_driver_waits_for_active_lease_and_probe_uses_shared_pool(self) -> None:
+        import threading
+        from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner as runner
+
+        loop_a = asyncio.new_event_loop()
+        ready_a = threading.Event()
+        release_a = threading.Event()
+        closed_a = threading.Event()
+        order: list[str] = []
+
+        async def hold_on_a():
+            drv_a = await runner.get_gemini_web_driver(ChromePoolConfig(port=9555))
+            fake_cdp = SimpleNamespace(is_connected=True)
+            lease = TabLease("tab_a", "ws://a", fake_cdp, True, 0.0, 0.0)
+            drv_a.pool._busy["tab_a"] = lease
+            orig_close = drv_a.pool.close_all
+
+            async def wrapped_close():
+                await orig_close()
+                order.append("closed_a")
+                closed_a.set()
+
+            drv_a.pool.close_all = wrapped_close
+            ready_a.set()
+            await asyncio.to_thread(release_a.wait, 5.0)
+            order.append("releasing_a")
+            await drv_a.pool.release_tab(lease)
+
+        def run_a():
+            asyncio.set_event_loop(loop_a)
+            loop_a.create_task(hold_on_a())
+            loop_a.run_forever()
+
+        t_a = threading.Thread(target=run_a, daemon=True)
+        t_a.start()
+        self.assertTrue(ready_a.wait(5.0))
+
+        async def run_b():
+            async def release_soon():
+                await asyncio.sleep(0.05)
+                release_a.set()
+
+            rel = asyncio.create_task(release_soon())
+            drv_b = await runner.get_gemini_web_driver(ChromePoolConfig(port=9555))
+            order.append("acquired_b")
+            await rel
+            self.assertTrue(closed_a.is_set())
+            self.assertEqual(order, ["releasing_a", "closed_a", "acquired_b"])
+            await runner.close_gemini_web_driver()
+
+            # When _DRIVER is None, _probe_existing_tab must lease via shared pool (marking _busy).
+            seen_busy: list[bool] = []
+            fake_cdp = SimpleNamespace(is_connected=True)
+
+            async def fake_probe_menu(_cdp):
+                seen_busy.append("tab_p" in runner._DRIVER.pool._busy)
+                return {"ok": True}
+
+            with patch.object(chrome_pool.CdpSessionPool, "acquire", new=AsyncMock(return_value=fake_cdp)), \
+                 patch.object(runner, "probe_mode_menu", side_effect=fake_probe_menu):
+                info = await runner._probe_existing_tab(9555, [{"id": "tab_p", "wsUrl": "ws://p"}])
+            self.assertTrue(info["ok"])
+            self.assertEqual(seen_busy, [True])
+            await runner.close_gemini_web_driver()
+
+        try:
+            asyncio.run(run_b())
+        finally:
+            loop_a.call_soon_threadsafe(loop_a.stop)
+            t_a.join(timeout=3.0)
+            loop_a.close()
+
+    def test_pool_draining_blocks_new_leases_and_recovers_on_cancel(self) -> None:
+        async def run() -> None:
+            pool = chrome_pool.ChromeTabPool()
+            fake_cdp = SimpleNamespace(is_connected=True)
+            lease = chrome_pool.TabLease("t_busy", "ws://b", fake_cdp, True, 0.0, 0.0)
+            pool._busy["t_busy"] = lease
+
+            drain_task = asyncio.create_task(pool.drain_and_close())
+            await asyncio.sleep(0.02)
+            self.assertTrue(pool._draining)
+            self.assertFalse(pool._closed)
+
+            with self.assertRaisesRegex(RuntimeError, "draining or closed"):
+                await pool.acquire_tab()
+            async with pool.try_lease_existing_tab([{"id": "t_other", "wsUrl": "ws://o"}]) as probe_lease:
+                self.assertIsNone(probe_lease)
+
+            # Cancelling drain_and_close before close must restore pool usability.
+            drain_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await drain_task
+            self.assertFalse(pool._draining)
+            self.assertFalse(pool._closed)
+            with patch.object(pool._sessions, "acquire", new=AsyncMock(return_value=fake_cdp)):
+                async with pool.try_lease_existing_tab([{"id": "t_other", "wsUrl": "ws://o"}]) as probe_lease:
+                    self.assertIsNotNone(probe_lease)
+
+            # Cancelling one of two concurrent drain_and_close tasks must keep _draining=True.
+            drain_1 = asyncio.create_task(pool.drain_and_close())
+            drain_2 = asyncio.create_task(pool.drain_and_close())
+            await asyncio.sleep(0.02)
+            drain_1.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await drain_1
+            self.assertTrue(pool._draining)
+            self.assertFalse(pool._closed)
+            with self.assertRaisesRegex(RuntimeError, "draining or closed"):
+                await pool.acquire_tab()
+
+            # Release busy lease and let drain_2 finish -> permanently closed.
+            await pool.release_tab(lease)
+            await drain_2
+            self.assertTrue(pool._closed)
+            with self.assertRaisesRegex(RuntimeError, "draining or closed"):
+                await pool.acquire_tab()
+
+        asyncio.run(run())
+
+    def test_same_loop_get_driver_waits_while_old_pool_draining(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner as runner
+
+        async def run() -> None:
+            await runner.close_gemini_web_driver()
+            drv1 = await runner.get_gemini_web_driver(ChromePoolConfig(port=9557))
+            fake_cdp = SimpleNamespace(is_connected=True)
+            lease = TabLease("t_same", "ws://s", fake_cdp, True, 0.0, 0.0)
+            drv1.pool._busy["t_same"] = lease
+
+            close_task = asyncio.create_task(runner.close_gemini_web_driver())
+            await asyncio.sleep(0.02)
+            self.assertTrue(drv1.pool._draining)
+
+            get_task = asyncio.create_task(runner.get_gemini_web_driver(ChromePoolConfig(port=9557)))
+            await asyncio.sleep(0.03)
+            # Must NOT create a replacement driver while drv1 is still draining with an active lease.
+            self.assertFalse(get_task.done())
+
+            await drv1.pool.release_tab(lease)
+            await close_task
+            drv2 = await get_task
+            self.assertTrue(drv1.pool._closed)
+            self.assertIsNot(drv2, drv1)
+            await runner.close_gemini_web_driver()
+
+        asyncio.run(run())
+
+    def test_concurrent_first_get_driver_and_fallback_probe_timeout(self) -> None:
+        import threading
+        from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner as runner
+
+        async def run() -> None:
+            await runner.close_gemini_web_driver()
+            # 1) Fallback probe timeout must reject get_gemini_web_driver (never bypass mutex).
+            with runner._FALLBACK_PROBE_COND:
+                runner._FALLBACK_PROBES[9556] = 1
+            try:
+                with patch.object(runner, "_wait_fallback_probes_sync", return_value=False):
+                    with self.assertRaises(TimeoutError):
+                        await runner.get_gemini_web_driver(ChromePoolConfig(port=9556))
+            finally:
+                with runner._FALLBACK_PROBE_COND:
+                    runner._FALLBACK_PROBES.pop(9556, None)
+                    runner._FALLBACK_PROBE_COND.notify_all()
+
+            # 2) Two threads racing on first get_gemini_web_driver must end with a single owner.
+            barrier = threading.Barrier(2)
+            results: list[object] = []
+
+            def worker():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    barrier.wait(timeout=3.0)
+                    drv = loop.run_until_complete(runner.get_gemini_web_driver(ChromePoolConfig(port=9556)))
+                    results.append(drv)
+                finally:
+                    loop.close()
+
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+            self.assertEqual(len(results), 2)
+            # The surviving global driver must be one of the two, and the displaced one (if any) closed or not active.
+            self.assertIn(runner._DRIVER, results)
+            await runner.close_gemini_web_driver()
 
         asyncio.run(run())
 
