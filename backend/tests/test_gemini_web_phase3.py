@@ -132,7 +132,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
                 "geminiWebTimeoutSec": 0, "geminiWebReuseChatLimit": "invalid",
             })
             self.assertEqual(cfg["geminiWebWindowMode"], "minimized")
-            self.assertEqual(cfg["geminiWebReuseChatLimit"], "auto")
+            self.assertEqual(cfg["geminiWebReuseChatLimit"], "1")
             self.assertEqual(cfg["geminiWebTimeoutSec"], 0)
             self.assertEqual(runner.build_chrome_pool_config(cfg).idle_reload_s, 0)
 

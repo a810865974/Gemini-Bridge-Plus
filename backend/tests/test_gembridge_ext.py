@@ -7240,11 +7240,20 @@ class TestGemBridgeExt(unittest.TestCase):
         from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import build_hygiene_prefix
         from gemini_bridge.gembridge_ext.multi_engine import manager
 
-        # 1. No anchors/target_files -> empty prefix (plain Q&A untouched)
+        # 1. No anchors/target_files/project -> empty prefix (plain Q&A untouched)
         self.assertEqual(
             build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="gemini_web"),
             "",
         )
+
+        # 1b. Project without anchors/target_files -> still injects @Gemini Bridge + project
+        proj_only = build_hygiene_prefix(
+            readonly=True,
+            has_verify_cmd=False,
+            engine="gemini_web",
+            project_name="DemoProj",
+        )
+        self.assertEqual(proj_only, "@Gemini Bridge\n项目：DemoProj\n\n")
 
         # 2. Anchors with start_line/end_line -> @Gemini Bridge + project + file#Lstart-end
         prefix = build_hygiene_prefix(

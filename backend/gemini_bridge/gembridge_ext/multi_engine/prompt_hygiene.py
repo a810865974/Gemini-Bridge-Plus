@@ -834,9 +834,9 @@ def build_hygiene_prefix(
     if eng_norm == "gemini_web":
         scoped = ", ".join(str(f or "").strip() for f in (target_files or [])[:12] if str(f or "").strip())
         anchor_lines = _format_anchor_lines(anchors)
-        if not scoped and not anchor_lines:
-            return ""
         proj_label = str(project_name or (project_root.name if project_root is not None else "")).strip()
+        if not scoped and not anchor_lines and not proj_label:
+            return ""
         gw_lines = ["@Gemini Bridge"]
         if proj_label:
             gw_lines.append(f"项目：{proj_label}")

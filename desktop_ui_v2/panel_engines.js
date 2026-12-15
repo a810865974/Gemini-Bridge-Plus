@@ -321,7 +321,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (gwEn) gwEn.checked = cfg.geminiWebEnabled !== false;
     setControlVal("me-gw-window-mode", cfg.geminiWebWindowMode, "minimized");
     setControlVal("me-gw-idle-reload", cfg.geminiWebIdleReloadMin, 60);
-    setControlVal("me-gw-reuse-limit", cfg.geminiWebReuseChatLimit, "auto");
+    setControlVal("me-gw-reuse-limit", cfg.geminiWebReuseChatLimit, "1");
     const gwProbe = getInitialGeminiWebProbe();
     if (gwProbe && !state.meGwProbe) state.meGwProbe = gwProbe;
     renderGeminiWebModelOptions(gwProbe?.models, cfg.geminiWebModelPolicy || "auto");
@@ -436,7 +436,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       })(),
       geminiWebWindowMode: document.getElementById("me-gw-window-mode")?.value || prev.geminiWebWindowMode || "minimized",
       geminiWebIdleReloadMin: parseIntSafe("me-gw-idle-reload", prev.geminiWebIdleReloadMin ?? 60, { min: 0, max: 10080 }),
-      geminiWebReuseChatLimit: document.getElementById("me-gw-reuse-limit")?.value || prev.geminiWebReuseChatLimit || "auto",
+      geminiWebReuseChatLimit: document.getElementById("me-gw-reuse-limit")?.value || prev.geminiWebReuseChatLimit || "1",
       geminiWebMaxTabs: parseIntSafe("me-gw-max-tabs", prev.geminiWebMaxTabs ?? 2, { min: 1, max: 4 }),
       geminiWebClosedLoopReview: document.getElementById("me-gw-closed-loop") ? document.getElementById("me-gw-closed-loop").value !== "off" : (prev.geminiWebClosedLoopReview !== false),
       geminiWebMinSendIntervalSec: parseIntSafe("me-gw-min-interval", prev.geminiWebMinSendIntervalSec ?? 4, { min: 3, max: 60 }),
@@ -660,10 +660,10 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.reuseLimitTip"))}">
                     <span>${esc(t("eng.gw.reuseLimit"))}</span>
                     <select class="input input-sm" id="me-gw-reuse-limit">
-                      <option value="1">${esc(t("eng.gw.reuse1"))}</option>
+                      <option value="1" selected>${esc(t("eng.gw.reuse1"))}</option>
                       <option value="5">${esc(t("eng.gw.reuse5"))}</option>
                       <option value="20">${esc(t("eng.gw.reuse20"))}</option>
-                      <option value="auto" selected>${esc(t("eng.gw.reuseAuto"))}</option>
+                      <option value="auto">${esc(t("eng.gw.reuseAuto"))}</option>
                     </select>
                   </label>
                   <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.modelTip"))}">
