@@ -794,6 +794,28 @@ def _build_repo_symbol_map(
     return "\n".join(out_lines)
 
 
+def _format_anchor_lines(anchors: list[dict[str, Any]] | None) -> list[str]:
+    if not anchors:
+        return []
+    out: list[str] = []
+    for a in anchors[:16]:
+        if not isinstance(a, dict):
+            continue
+        ap = str(a.get("path") or "").strip()
+        if not ap:
+            continue
+        al = re.sub(r"^#?L", "", str(a.get("lines") or "").strip(), flags=re.IGNORECASE)
+        if not al:
+            sl = a.get("start_line")
+            el = a.get("end_line")
+            if isinstance(sl, int) and not isinstance(sl, bool) and sl > 0:
+                valid_el = isinstance(el, int) and not isinstance(el, bool) and el >= sl
+                al = f"{sl}-{el}" if valid_el else str(sl)
+        an = str(a.get("note") or "").strip()
+        out.append(f"  - {ap}{('#L' + al) if al else ''}{(': ' + an) if an else ''}")
+    return out
+
+
 def build_hygiene_prefix(
     *,
     readonly: bool,
@@ -806,7 +828,30 @@ def build_hygiene_prefix(
     project_root: Path | None = None,
     compact_prompt: bool = True,
     inject_repo_map: bool = False,
+    project_name: str = "",
 ) -> str:
+    eng_norm = str(engine or "").strip().lower()
+    if eng_norm == "gemini_web":
+        scoped = ", ".join(str(f or "").strip() for f in (target_files or [])[:12] if str(f or "").strip())
+        anchor_lines = _format_anchor_lines(anchors)
+        if not scoped and not anchor_lines:
+            return ""
+        proj_label = str(project_name or (project_root.name if project_root is not None else "")).strip()
+        gw_lines = ["@Gemini Bridge"]
+        if not is_followup:
+            gw_lines.append(
+                "请使用 Gemini Bridge 本地只读工具按以下项目、文件路径与行号自行查阅源码"
+                "（若当前会话无法连接 Gemini Bridge 本地工具，请直接告知无法读盘，严禁臆造代码）："
+            )
+        if proj_label:
+            gw_lines.append(f"- 项目：{proj_label}")
+        if scoped:
+            gw_lines.append(f"- 关注文件：{scoped}")
+        if anchor_lines:
+            gw_lines.append("- 目标文件与行号：")
+            gw_lines.extend(anchor_lines)
+        return "\n".join(gw_lines) + "\n\n"
+
     if is_followup:
         lines: list[str] = []
         if not readonly:
@@ -822,20 +867,10 @@ def build_hygiene_prefix(
             scoped = ", ".join(str(f).strip() for f in target_files[:12] if str(f).strip())
             if scoped:
                 lines.append(f"- Focus files: {scoped}")
-        if anchors:
-            anchor_lines: list[str] = []
-            for a in anchors[:16]:
-                if not isinstance(a, dict):
-                    continue
-                ap = str(a.get("path") or "").strip()
-                if not ap:
-                    continue
-                al = str(a.get("lines") or "").strip()
-                an = str(a.get("note") or "").strip()
-                anchor_lines.append(f"  - {ap}{('#L' + al) if al else ''}{(': ' + an) if an else ''}")
-            if anchor_lines:
-                lines.append("- Target anchors (read these directly instead of rescanning):")
-                lines.extend(anchor_lines)
+        anchor_lines = _format_anchor_lines(anchors)
+        if anchor_lines:
+            lines.append("- Target anchors (read these directly instead of rescanning):")
+            lines.extend(anchor_lines)
         if not lines:
             return ""
         return "[Bridge Follow-Up Scope]\n" + "\n".join(lines) + "\n\n"
@@ -934,20 +969,10 @@ def build_hygiene_prefix(
         scoped = ", ".join(str(f).strip() for f in target_files[:12] if str(f).strip())
         if scoped:
             lines.append(f"- Focus files: {scoped}")
-    if anchors:
-        anchor_lines = []
-        for a in anchors[:16]:
-            if not isinstance(a, dict):
-                continue
-            ap = str(a.get("path") or "").strip()
-            if not ap:
-                continue
-            al = str(a.get("lines") or "").strip()
-            an = str(a.get("note") or "").strip()
-            anchor_lines.append(f"  - {ap}{('#L' + al) if al else ''}{(': ' + an) if an else ''}")
-        if anchor_lines:
-            lines.append("- Target anchors (read these directly instead of rescanning):")
-            lines.extend(anchor_lines)
+    anchor_lines = _format_anchor_lines(anchors)
+    if anchor_lines:
+        lines.append("- Target anchors (read these directly instead of rescanning):")
+        lines.extend(anchor_lines)
     return "\n".join(lines) + "\n\n"
 
 

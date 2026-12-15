@@ -7234,6 +7234,71 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertEqual(target["takeUiSummaryModel"], "small")
                 self.assertEqual(target["takeUiSummaryStatus"], "ready")
 
+    def test_gemini_web_prefix_uses_bridge_mention_and_skips_code_inline(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import build_hygiene_prefix
+        from gemini_bridge.gembridge_ext.multi_engine import manager
+
+        # 1. No anchors/target_files -> empty prefix (plain Q&A untouched)
+        self.assertEqual(
+            build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="gemini_web"),
+            "",
+        )
+
+        # 2. Anchors with start_line/end_line -> @Gemini Bridge + project + file#Lstart-end
+        prefix = build_hygiene_prefix(
+            readonly=True,
+            has_verify_cmd=False,
+            engine="gemini_web",
+            target_files=["a.py"],
+            anchors=[{"path": "a.py", "start_line": 10, "end_line": 25, "note": "core"}],
+            project_name="DemoProj",
+        )
+        self.assertTrue(prefix.startswith("@Gemini Bridge\n"))
+        self.assertIn("项目：DemoProj", prefix)
+        self.assertIn("a.py#L10-25: core", prefix)
+        self.assertNotIn("PowerShell", prefix)
+
+        # 3. MultiEngineManager skips _inline_anchor_slices for gemini_web and avoids duplicate @Gemini Bridge
+        async def run(state: Path) -> None:
+            proj = state / "repo"
+            proj.mkdir()
+            (proj / "demo.py").write_text("SECRET_INLINE_MARKER = 12345\n" * 5, encoding="utf-8")
+            seen_prompts: list[str] = []
+
+            async def fake_gw(**kwargs):
+                seen_prompts.append(kwargs.get("prompt", ""))
+                return {"status": "completed", "assistantText": "复审通过（无 P0/P1/P2）"}
+
+            mgr = manager.MultiEngineManager(state)
+            with patch.object(manager, "run_gemini_web_consult", side_effect=fake_gw):
+                await mgr.start_job(
+                    project_id="DemoProj",
+                    project_root=proj,
+                    engine="gemini_web",
+                    readonly=True,
+                    prompt="请审查 demo.py",
+                    anchors=[{"path": "demo.py", "start_line": 1, "end_line": 5}],
+                )
+                await mgr.start_job(
+                    project_id="DemoProj",
+                    project_root=proj,
+                    engine="gemini_web",
+                    readonly=True,
+                    prompt="@Gemini Bridge 请审查 demo.py",
+                    anchors=[{"path": "demo.py", "start_line": 1, "end_line": 5}],
+                )
+            await mgr.close()
+            self.assertEqual(len(seen_prompts), 2)
+            self.assertTrue(seen_prompts[0].startswith("@Gemini Bridge\n"))
+            self.assertIn("demo.py#L1-5", seen_prompts[0])
+            self.assertNotIn("SECRET_INLINE_MARKER", seen_prompts[0])
+            self.assertEqual(seen_prompts[1].lower().count("@gemini bridge"), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(run(Path(tmp)))
+
 
 if __name__ == "__main__":
     unittest.main()

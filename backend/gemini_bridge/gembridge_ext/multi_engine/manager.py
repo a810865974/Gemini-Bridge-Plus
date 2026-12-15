@@ -1312,13 +1312,16 @@ class MultiEngineManager:
                 project_root=project_root,
                 compact_prompt=compact_prompt,
                 inject_repo_map=inject_repo_map,
+                project_name=project_id,
             )
-            if auto_outline_block:
+            if eng == "gemini_web" and prefix.startswith("@Gemini Bridge\n"):
+                body = re.sub(r"^\s*@gemini\s+bridge(?:\s*[:：,-])?\s*", "", body, count=1, flags=re.IGNORECASE)
+            if auto_outline_block and eng != "gemini_web":
                 prefix = prefix.rstrip() + "\n" + auto_outline_block + "\n\n"
-            if guard_enabled:
+            if guard_enabled and eng != "gemini_web":
                 prefix = prefix.rstrip() + "\n" + format_budget_hint(tracked_files) + "\n\n"
             full_prompt = prefix + body
-            if readonly and anchors and len(full_prompt) < prompt_max_chars:
+            if eng != "gemini_web" and readonly and anchors and len(full_prompt) < prompt_max_chars:
                 full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root, max_chars=prompt_max_chars)
             return full_prompt
 
