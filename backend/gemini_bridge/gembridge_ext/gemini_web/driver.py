@@ -188,9 +188,10 @@ _CONNECTOR_PREFIX_RE = re.compile(
 )
 _CANNED_REFUSAL_RE = re.compile(
     r"^(?:(?:抱歉|对不起|很抱歉)[，,：:\s]*)?(?:"
-    r"请恕我爱莫能助|我只是一个语言模型|由于程序代码的局限[，,]?我没法办到|作为一个语言模型[，,]?我无法"
+    r"请恕我爱莫能助|我只?是一个(?:语言模型|文本\s*AI)|这超出了我的能力范围|"
+    r"由于程序代码的局限[，,]?我没法办到|作为一个语言模型[，,]?我无法"
     r")|^(?:(?:sorry|apologies)[,:\s]+)?(?:"
-    r"i'?m\s+just\s+a\s+language\s+model|i\s+am\s+just\s+a\s+language\s+model|"
+    r"i(?:'m|\s+am)\s+(?:just\s+)?a\s+(?:language\s+model|text-based\s+ai)|"
     r"as\s+a\s+language\s+model,\s*i\s+can'?t|i\s+can'?t\s+help\s+with\s+that"
     r")",
     re.I,
@@ -1190,6 +1191,28 @@ class GeminiWebDriver:
                                     result.protocol = ""
                                     self.pool.check_cooldown()
                                     await _click(cdp, retry_pt, profile="button")
+                                    # Gemini Web's Redo icon opens a popup menu (详尽一点/简短一点/个性化/重试);
+                                    # click the secondary "重试" / "Try again" item when that menu appears.
+                                    await _human_sleep(0.25, 0.45)
+                                    confirm_pt = None
+                                    for _ in range(4):
+                                        confirm_pt = await cdp.eval(_js("""
+                                            const items = [...document.querySelectorAll(
+                                                'gem-menu-item[role="menuitem"][data-test-id="regenerate-option"], '
+                                                + '[role="menuitem"], .mat-mdc-menu-content button'
+                                            )].filter(visible);
+                                            const match = items.find(e => {
+                                                const txt = (e.innerText || e.getAttribute('aria-label') || '').trim();
+                                                const hasRefresh = !!e.querySelector('mat-icon[fonticon="refresh"]');
+                                                return hasRefresh || /^(?:重试|重試|try again|retry|regenerate|redo)$/i.test(txt);
+                                            });
+                                            return point(match);
+                                        """))
+                                        if confirm_pt:
+                                            break
+                                        await asyncio.sleep(0.12)
+                                    if confirm_pt:
+                                        await _click(cdp, confirm_pt, profile="menu")
                                     submit_state["in_progress"] = False
                                     result.refusal_retried = True
                                     self.pool.mark_sent()

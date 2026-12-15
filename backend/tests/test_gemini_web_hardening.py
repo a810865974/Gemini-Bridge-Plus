@@ -1216,6 +1216,9 @@ function makeStreamResp(rid, rcid, text) {{
         self.assertIn('button[aria-label*="重試"]', src)
         self.assertIn('if (!btn && last)', src)
         self.assertIn('last.querySelectorAll(\'button:has(mat-icon[fonticon="refresh"])\')', src)
+        self.assertIn('gem-menu-item[role="menuitem"][data-test-id="regenerate-option"]', src)
+        self.assertTrue(driver._is_canned_refusal("我是一个文本 AI，这超出了我的能力范围。"))
+        self.assertTrue(driver._is_canned_refusal("I'm a text-based AI, and that is outside of my capabilities."))
 
 
 if __name__ == "__main__":
