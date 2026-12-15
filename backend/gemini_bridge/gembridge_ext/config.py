@@ -98,23 +98,100 @@ _SECRET_ANCHORS = (
     "token",
 )
 
+_QUOTED_KV_PREFIX_RE = re.compile(
+    r'(?ai)(?<![A-Za-z0-9])'
+    r'(?P<key>password|passwd|api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|token)'
+    r'(?:\\*["\'])?\s*[:=]\s*(?P<slashes>\\*)(?P<quote>["\'])'
+)
+
+
+def _redact_quoted_kv_secrets(text: str) -> str:
+    """Deterministically redact quoted credential values across normal, escaped JSON, and truncated inputs."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _QUOTED_KV_PREFIX_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        key_low = m.group("key").lower()
+        k = len(m.group("slashes"))
+        quote = m.group("quote")
+        val_start = m.end()
+        i = val_start
+        val_end = n
+        while i < n:
+            ch = text[i]
+            if ch in ("\r", "\n"):
+                val_end = i
+                break
+            if ch == quote:
+                bs = 0
+                j = i - 1
+                while j >= val_start and text[j] == "\\":
+                    bs += 1
+                    j -= 1
+                if k == 0:
+                    if bs % 2 == 0:
+                        val_end = i
+                        break
+                elif k == 1:
+                    if bs % 4 == 1:
+                        # Escaped-JSON closing \" preceded by 4m literal backslashes
+                        val_end = i - 1
+                        break
+                    if bs % 2 == 0:
+                        # Unescaped outer quote terminates enclosing string
+                        val_end = i
+                        break
+                else:
+                    if bs == k:
+                        val_end = i - k
+                        break
+                    if bs < k:
+                        val_end = i - bs
+                        break
+            i += 1
+        val = text[val_start:val_end]
+        min_len = 1 if key_low in ("password", "passwd") else 8
+        if len(val) >= min_len and val != "[REDACTED]":
+            out.append(text[pos:val_start])
+            out.append("[REDACTED]")
+            pos = val_end
+        else:
+            out.append(text[pos:val_start])
+            pos = val_start
+    return "".join(out)
+
+
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)(?<![A-Za-z0-9_])(?P<prefix>Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
+    # PEM private keys: redact through END when present, or conservatively to end-of-text when truncated.
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\s\S]*)"),
+    # Unquoted structured/key-value credentials first so values containing inner token prefixes or special chars are redacted whole.
+    # 1) Explicit password/passwd with unquoted values (any non-empty non-delimiter value, allows special chars like !@#$%).
+    re.compile(
+        r"(?ai)(?<![A-Za-z0-9])(?P<prefix>(?:password|passwd)\s*[:=]\s*)"
+        r"(?!\[REDACTED\])[^\s&;,'\"<>`)\]}]+"
+    ),
+    # 2) Other credential keys with unquoted values (>= 12 non-delimiter chars, allows special chars like !@#$%).
+    re.compile(
+        r"(?ai)(?<![A-Za-z0-9])(?P<prefix>(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|token)\s*[:=]\s*)"
+        r"(?!\[REDACTED\])[^\s&;,'\"<>`)\]}]{12,}"
+    ),
+    # Bearer & URL /mcp/ tokens.
+    re.compile(r"(?ai)(?<![A-Za-z0-9])(?P<prefix>Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"),
     re.compile(r"(?P<prefix>/mcp/)[A-Za-z0-9._~-]{8,}"),
-    re.compile(r"(?<![a-z0-9-])sk-(?:ant-|proj-)[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
-    re.compile(r"(?<![A-Za-z0-9-])sk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
+    # Standalone high-confidence token prefixes (allow '-' and '_' separators while blocking mid-word false positives).
+    re.compile(r"(?<![a-z0-9])sk-(?:ant-|proj-)[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
+    re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"),
     re.compile(r"(?<![a-z0-9])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"),
     re.compile(r"(?<![a-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"),
     re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{20,}(?![A-Za-z0-9_-])"),
     re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"),
-    re.compile(r"(?<![a-z0-9-])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"),
+    re.compile(r"(?<![a-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"),
     re.compile(r"(?<![a-z0-9])gsk_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
-    re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?"),
-    re.compile(
-        r"(?i)(?<![A-Za-z0-9])(?P<prefix>(?:password|passwd|api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|token)"
-        r"(?:\\?[\"'])?\s*[:=]\s*(?:\\?['\"])?)[A-Za-z0-9._~+/=-]{12,}"
-    ),
+    re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"),
 )
 
 
@@ -237,7 +314,7 @@ def redact_secrets(text: str) -> str:
     low = text.lower()
     if not any(anchor in low for anchor in _SECRET_ANCHORS):
         return text
-    out = text
+    out = _redact_quoted_kv_secrets(text)
     for pat in _SECRET_PATTERNS:
         out = pat.sub(_replace_secret, out)
     return out

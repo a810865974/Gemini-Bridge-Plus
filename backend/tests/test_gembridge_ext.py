@@ -7355,11 +7355,246 @@ class TestGemBridgeExt(unittest.TestCase):
             )
             self.assertFalse(res["ok"])
             self.assertTrue(res.get("rolled_back"))
+            self.assertEqual(res.get("rollback_method"), "checkpoint")
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], "cp_test_1")
-            self.assertTrue(calls[0][1].get("force"))
+            self.assertFalse(calls[0][1].get("force"))
             self.assertEqual(calls[0][1].get("allowed_root"), root.resolve())
             self.assertEqual(target.read_text(encoding="utf-8"), "before\n")
+
+    def test_p0_audit_secret_redaction_and_pipeline_hardening(self) -> None:
+        from unittest import mock
+        from gemini_bridge.gembridge_ext import config, power_pack
+
+        # P1-01: Hyphen / underscore glued tokens must still be redacted
+        for sample, leaked in (
+            ("-sk-proj-AAAAAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAA"),
+            ("credential-sk-proj-BBBBBBBBBBBBBBBBBBBBBBBBB", "BBBBBBBBBBBBBBBBBBBBBBBBB"),
+            ("backup-sk-ant-CCCCCCCCCCCCCCCCCCCCCCCCC", "CCCCCCCCCCCCCCCCCCCCCCCCC"),
+            ("_Bearer bbbbbbbbbbbbbbbbbbbb", "bbbbbbbbbbbbbbbbbbbb"),
+            ("prefix_Bearer cccccccccccccccccccc", "cccccccccccccccccccc"),
+            ("slack-xoxb-1234567890-abcdef", "1234567890-abcdef"),
+            ("_eyJ0123456789a.eyJ0123456789b.sig0123456789c", "sig0123456789c"),
+        ):
+            out = config.redact_secrets(sample)
+            self.assertNotIn(leaked, out, f"Failed to redact {sample!r} -> {out!r}")
+
+        # P1-02: Special-char & quoted passwords / credentials must be redacted whole
+        out_json_pw = config.redact_secrets('{"password":"abc!123456789012"}')
+        self.assertEqual(out_json_pw, '{"password":"[REDACTED]"}')
+        out_unquoted_pw = config.redact_secrets("password=abc123456789!SecretSuffix")
+        self.assertEqual(out_unquoted_pw, "password=[REDACTED]")
+        out_tok_special = config.redact_secrets("token=sk-proj-aaaaaaaaaaaaaaaaaaaa!rest")
+        self.assertEqual(out_tok_special, "token=[REDACTED]")
+        out_short_pw = config.redact_secrets('{"password":"a!23"}')
+        self.assertEqual(out_short_pw, '{"password":"[REDACTED]"}')
+        # Round 2 R01-R04: Truncated quoted credentials, leading-space password, short unquoted password, escaped JSON trailing fields
+        self.assertEqual(config.redact_secrets('password="abc123456789012'), 'password="[REDACTED]')
+        self.assertEqual(config.redact_secrets('token="abcdefghijkl'), 'token="[REDACTED]')
+        self.assertEqual(config.redact_secrets('{"token":"abcdefghijkl'), '{"token":"[REDACTED]')
+        self.assertEqual(config.redact_secrets('{"password":" abc12345678"}'), '{"password":"[REDACTED]"}')
+        self.assertEqual(config.redact_secrets("password=abc"), "password=[REDACTED]")
+        self.assertEqual(
+            config.redact_secrets('{\\"password\\":\\"abc\\",\\"name\\":\\"joe\\"}'),
+            '{\\"password\\":\\"[REDACTED]\\",\\"name\\":\\"joe\\"}',
+        )
+        # Round 3: Double-encoded JSON with backslashes/quotes + trailing-backslash truncation
+        for pw_val in ("abc\\defghijklmnop", "abc\\", 'abc"defghijklmnop', "abc\\\\defghijklmnop"):
+            double_json = json.dumps(json.dumps({"password": pw_val, "name": "joe"}))
+            red = config.redact_secrets(double_json)
+            self.assertNotIn("defghijklmnop", red, f"Leaked for {pw_val!r}: {red}")
+            self.assertNotIn("abc", red, f"Leaked for {pw_val!r}: {red}")
+            self.assertIn('\\"name\\": \\"joe\\"', red, f"Corrupted sibling field for {pw_val!r}: {red}")
+        self.assertEqual(config.redact_secrets('password="abc123456789012\\'), 'password="[REDACTED]')
+        self.assertEqual(config.redact_secrets('{"token":"abcdefghijkl\\'), '{"token":"[REDACTED]')
+
+        # P1-03: Truncated PEM private key redacts body to end; complete PEM preserves trailing text
+        trunc_pem = "-----BEGIN PRIVATE KEY-----\nSECRET_PEM_BODY_LINE"
+        out_trunc = config.redact_secrets(trunc_pem)
+        self.assertNotIn("SECRET_PEM_BODY_LINE", out_trunc)
+        self.assertEqual(out_trunc, "[REDACTED]")
+        full_pem = "-----BEGIN PRIVATE KEY-----\nSECRET_BODY\n-----END PRIVATE KEY-----\nTRAILING_OK"
+        out_full = config.redact_secrets(full_pem)
+        self.assertNotIn("SECRET_BODY", out_full)
+        self.assertIn("TRAILING_OK", out_full)
+
+        # P2-01: Pre-filter and regex (?ai) semantics are consistent on Unicode lookalikes
+        for uni_sample in ("pa\u017f\u017fword=abcdefghijkl", "AP\u0130_KEY=abcdefghijkl"):
+            direct = uni_sample
+            for pat in config._SECRET_PATTERNS:
+                direct = pat.sub(config._replace_secret, direct)
+            self.assertEqual(config.redact_secrets(uni_sample), direct)
+
+        # P1-04: Verification process launch exception still triggers rollback & sets verification_error
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app.py"
+            target.write_text("v = 1\n", encoding="utf-8")
+            with mock.patch("subprocess.Popen", side_effect=OSError("spawn failed")):
+                res = power_pack.project_pipeline_impl(
+                    root,
+                    edits=[{"path": "app.py", "old_text": "v = 1", "new_text": "v = 2"}],
+                    commands=[{"command": "python -V"}],
+                    rollback_on_verify_fail=True,
+                )
+            self.assertFalse(res["ok"])
+            self.assertIn("spawn failed", res.get("verification_error", ""))
+            self.assertTrue(res.get("rolled_back"))
+            self.assertEqual(res.get("rollback_method"), "originals")
+            self.assertEqual(target.read_text(encoding="utf-8"), "v = 1\n")
+
+        # P1-05: PermissionError from checkpoint restore fails closed (no unsafe originals fallback)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app.py"
+            target.write_text("v = 1\n", encoding="utf-8")
+
+            class _SecFailCp:
+                def capture(self, *_a, **_kw):
+                    return "cp_sec_1"
+                def record_after_edit(self, *_a, **_kw):
+                    return None
+                def restore_checkpoint(self, *_a, **_kw):
+                    raise PermissionError("reparse point escape")
+
+            res = power_pack.project_pipeline_impl(
+                root,
+                edits=[{"path": "app.py", "old_text": "v = 1", "new_text": "v = 2"}],
+                commands=[{"command": "python -m unittest nonexistent_mod_sec"}],
+                rollback_on_verify_fail=True,
+                cp_store=_SecFailCp(),
+            )
+            self.assertFalse(res["ok"])
+            self.assertFalse(res.get("rolled_back"))
+            self.assertIn("reparse point escape", res.get("checkpoint_restore_error", ""))
+            self.assertEqual(target.read_text(encoding="utf-8"), "v = 2\n")
+
+        # P1-06: Concurrent modification during verification preserves user edit & reports rollback_conflicts
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app.py"
+            target.write_text("v = 1\n", encoding="utf-8")
+
+            def _edit_during_verify(*_a, **_kw):
+                target.write_text("v = 999 # user IDE edit\n", encoding="utf-8")
+                raise OSError("verify boom")
+
+            with mock.patch("subprocess.Popen", side_effect=_edit_during_verify):
+                res = power_pack.project_pipeline_impl(
+                    root,
+                    edits=[{"path": "app.py", "old_text": "v = 1", "new_text": "v = 2"}],
+                    commands=[{"command": "python -V"}],
+                    rollback_on_verify_fail=True,
+                )
+            self.assertFalse(res["ok"])
+            self.assertFalse(res.get("rolled_back"))
+            self.assertTrue(res.get("rollback_conflicts"))
+            self.assertEqual(target.read_text(encoding="utf-8"), "v = 999 # user IDE edit\n")
+
+        # P2-02: Checkpoint non-security failure + originals fallback preserves checkpoint_restore_error & rollback_method
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app.py"
+            target.write_text("v = 1\n", encoding="utf-8")
+
+            class _PartialFailCp:
+                def capture(self, *_a, **_kw):
+                    return "cp_part_1"
+                def record_after_edit(self, *_a, **_kw):
+                    return None
+                def restore_checkpoint(self, *_a, **_kw):
+                    return {"ok": False, "error": "partial restore"}
+
+            res = power_pack.project_pipeline_impl(
+                root,
+                edits=[{"path": "app.py", "old_text": "v = 1", "new_text": "v = 2"}],
+                commands=[{"command": "python -m unittest nonexistent_mod_diag"}],
+                rollback_on_verify_fail=True,
+                cp_store=_PartialFailCp(),
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(res.get("rolled_back"))
+            self.assertEqual(res.get("rollback_method"), "originals")
+            self.assertEqual(res.get("checkpoint_restore_error"), "partial restore")
+            self.assertNotIn("rollback_error", res)
+            self.assertEqual(target.read_text(encoding="utf-8"), "v = 1\n")
+
+        # Round 2 R05: Windows CRLF file edited with LF multi-line old_text matches and preserves CRLF
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "win.txt"
+            target.write_bytes(b"first\r\nsecond\r\nthird\r\n")
+            res = power_pack.project_pipeline_impl(
+                root,
+                edits=[{"path": "win.txt", "old_text": "first\nsecond", "new_text": "FIRST\nSECOND"}],
+                commands=[],
+                rollback_on_verify_fail=True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(target.read_bytes(), b"FIRST\r\nSECOND\r\nthird\r\n")
+
+        # Round 2 R07: Phase 2 partial failure (A written, user edits A, B write fails) preserves user edit on A
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fa = root / "a.txt"
+            fb = root / "b.txt"
+            fa.write_text("A1\n", encoding="utf-8")
+            fb.write_text("B1\n", encoding="utf-8")
+            real_replace = os.replace
+            replace_count = 0
+
+            def _flaky_replace(src, dst):
+                nonlocal replace_count
+                replace_count += 1
+                if replace_count == 1:
+                    real_replace(src, dst)
+                    # Simulate concurrent user edit on A right after A is committed
+                    fa.write_text("A_USER_EDIT\n", encoding="utf-8")
+                    return
+                raise OSError("B locked")
+
+            with mock.patch("os.replace", side_effect=_flaky_replace):
+                with self.assertRaises(RuntimeError) as ctx:
+                    power_pack.project_pipeline_impl(
+                        root,
+                        edits=[
+                            {"path": "a.txt", "old_text": "A1", "new_text": "A2"},
+                            {"path": "b.txt", "old_text": "B1", "new_text": "B2"},
+                        ],
+                        commands=[],
+                        rollback_on_verify_fail=True,
+                    )
+            self.assertIn("concurrent modification conflicts preserved", str(ctx.exception))
+            self.assertEqual(fa.read_text(encoding="utf-8"), "A_USER_EDIT\n")
+
+        # Round 3: Concurrent edit during restore fsync() window is detected right before os.replace()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app.py"
+            target.write_text("v = 1\n", encoding="utf-8")
+            real_fsync = os.fsync
+            fsync_calls = 0
+
+            def _edit_during_restore_fsync(fd):
+                nonlocal fsync_calls
+                fsync_calls += 1
+                real_fsync(fd)
+                # fsync #1 is Phase 2 write; fsync #2 is Phase 3 restore temp file
+                if fsync_calls == 2:
+                    target.write_text("v = 777 # edited during restore fsync\n", encoding="utf-8")
+
+            with mock.patch("os.fsync", side_effect=_edit_during_restore_fsync):
+                with mock.patch("subprocess.Popen", side_effect=OSError("verify fail")):
+                    res = power_pack.project_pipeline_impl(
+                        root,
+                        edits=[{"path": "app.py", "old_text": "v = 1", "new_text": "v = 2"}],
+                        commands=[{"command": "python -V"}],
+                        rollback_on_verify_fail=True,
+                    )
+            self.assertFalse(res["ok"])
+            self.assertFalse(res.get("rolled_back"))
+            self.assertTrue(res.get("rollback_conflicts"))
+            self.assertEqual(target.read_text(encoding="utf-8"), "v = 777 # edited during restore fsync\n")
 
 
 if __name__ == "__main__":

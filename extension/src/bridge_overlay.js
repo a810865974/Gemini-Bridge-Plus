@@ -1356,14 +1356,21 @@ function dispatchSafeClick(elNode) {
 }
 
 export function isGeminiGeneratingInDoc(doc) {
-  if (!doc?.querySelector) return false;
+  if (!doc || (typeof doc.querySelectorAll !== "function" && typeof doc.querySelector !== "function")) return false;
   for (const sel of [
     'button[aria-label*="Stop" i]',
     'button[aria-label*="停止"]',
     'model-response[aria-busy="true"]',
   ]) {
-    const node = doc.querySelector(sel);
-    if (node && isVisibleRect(node.getBoundingClientRect?.(), 8, 8)) return true;
+    const nodes =
+      typeof doc.querySelectorAll === "function"
+        ? doc.querySelectorAll(sel)
+        : doc.querySelector(sel)
+          ? [doc.querySelector(sel)]
+          : [];
+    for (const node of nodes || []) {
+      if (node && isVisibleRect(node.getBoundingClientRect?.(), 8, 8)) return true;
+    }
   }
   return false;
 }
@@ -1632,6 +1639,8 @@ export async function activateGeminiConnector({
   timeoutMs = 1500,
   pollMs = 16,
   beforeRestore = null,
+  silent = false,
+  shouldAbort = null,
 } = {}) {
   const editor = findComposerEditor(doc, pillEl);
   if (!editor) {
@@ -1653,8 +1662,41 @@ export async function activateGeminiConnector({
   let stashedDraft = "";
   const rootEl = doc.documentElement;
   let suppressedOverlay = false;
+  let userTypedDuringOp = false;
+  let internalEditDepth = 0;
+  const onSilentUserInput = (ev) => {
+    if (internalEditDepth > 0) return;
+    if (ev?.isTrusted !== false) {
+      userTypedDuringOp = true;
+    }
+  };
+  if (silent && typeof editor.addEventListener === "function") {
+    editor.addEventListener("beforeinput", onSilentUserInput);
+    editor.addEventListener("input", onSilentUserInput);
+  }
+  const isOpAborted = () => {
+    if (userTypedDuringOp) return true;
+    if (!editor || editor.isConnected === false) return true;
+    if (typeof shouldAbort === "function" && shouldAbort()) return true;
+    return false;
+  };
 
   const rollbackStashedOrAt = () => {
+    if (silent) {
+      // 静默自动续挂绝不无条件清空编辑器；仅在内容仍完全等于本次自动插入的 '@' 且无用户输入时才撤销
+      if (inserted.insertedText && !userTypedDuringOp) {
+        const curPlain = getEditorPlainText(editor).replace(/[\u200b-\u200d\ufeff]/g, "");
+        if (curPlain === inserted.insertedText) {
+          internalEditDepth += 1;
+          try {
+            revertAtTrigger(editor, doc, inserted.insertedText);
+          } finally {
+            internalEditDepth -= 1;
+          }
+        }
+      }
+      return;
+    }
     if (stashedDraft) {
       clearEditorContent(editor, doc);
       restoreEditorDraftText(editor, doc, stashedDraft, { afterChip: false });
@@ -1665,12 +1707,18 @@ export async function activateGeminiConnector({
   };
 
   try {
+    if (isOpAborted()) {
+      return { status: "aborted" };
+    }
     if (menu.all.length === 0) {
       // 若页面上有残留的无关菜单（如「上传和工具」子菜单），先发 Escape 关闭避免遮挡 @ 列表
       const openMenus = [...doc.querySelectorAll('[role="menu"]')].filter(isElementVisibleForMention);
       if (openMenus.length > 0) {
         dismissFloatingMenus(doc);
         await new Promise((r) => setTimeout(r, 36));
+        if (isOpAborted()) {
+          return { status: "aborted" };
+        }
       }
 
       // 记录插入 '@' 前页面上已存在的常驻 menuitem/option（如上传文件/云端硬盘项），轮询时严格排除
@@ -1688,12 +1736,20 @@ export async function activateGeminiConnector({
       editor.click?.();
       editor.focus?.();
       await new Promise((r) => setTimeout(r, 50));
+      if (isOpAborted()) {
+        return { status: "aborted" };
+      }
 
       // Gemini 网页端在已有正文的首部原地插 '@' 易受 Quill 选区异步影响而无法唤起菜单；
       // 若输入框已有正文，先暂存多段正文并清空，在空框里稳定挂载头部工具芯片后再回填正文。
       const rawDraft = extractEditorDraftText(editor);
       const trimmedDraft = rawDraft.trim();
-      if (trimmedDraft.length > 0 && !/^@+$/.test(trimmedDraft)) {
+      if (silent) {
+        // 静默模式下发现用户已输入任何正文，立即中止，绝不暂存或清空编辑器
+        if (trimmedDraft.length > 0) {
+          return { status: "aborted" };
+        }
+      } else if (trimmedDraft.length > 0 && !/^@+$/.test(trimmedDraft)) {
         stashedDraft = rawDraft;
         clearEditorContent(editor, doc);
         await new Promise((r) => setTimeout(r, 25));
@@ -1702,12 +1758,33 @@ export async function activateGeminiConnector({
         await new Promise((r) => setTimeout(r, 25));
       }
 
-      inserted = insertAtTrigger(editor, doc);
+      if (isOpAborted()) {
+        return { status: "aborted" };
+      }
+      internalEditDepth += 1;
+      try {
+        inserted = insertAtTrigger(editor, doc);
+      } finally {
+        internalEditDepth -= 1;
+      }
 
       const startedAt = Date.now();
       const deadline = startedAt + timeoutMs;
       let poked = false;
       while (Date.now() <= deadline) {
+        if (isOpAborted()) {
+          rollbackStashedOrAt();
+          dismissFloatingMenus(doc);
+          return { status: "aborted" };
+        }
+        if (silent && inserted.insertedText) {
+          const curPlain = getEditorPlainText(editor).replace(/[\u200b-\u200d\ufeff]/g, "");
+          if (curPlain !== inserted.insertedText) {
+            userTypedDuringOp = true;
+            dismissFloatingMenus(doc);
+            return { status: "aborted" };
+          }
+        }
         menu = extractConnectorMenuCandidates(doc, { excludeNodes: preExistingNodes });
         if (menu.all.length > 0) break;
         if (!poked && Date.now() - startedAt >= 240) {
@@ -1719,6 +1796,12 @@ export async function activateGeminiConnector({
         }
         await new Promise((r) => setTimeout(r, pollMs));
       }
+    }
+
+    if (isOpAborted()) {
+      rollbackStashedOrAt();
+      dismissFloatingMenus(doc);
+      return { status: "aborted" };
     }
 
     if (menu.all.length === 0) {
@@ -1759,6 +1842,12 @@ export async function activateGeminiConnector({
           availableApps: menu.apps.map((it) => it.name),
         };
       }
+    }
+
+    if (isOpAborted()) {
+      rollbackStashedOrAt();
+      dismissFloatingMenus(doc);
+      return { status: "aborted" };
     }
 
     dispatchSafeClick(matched.el);
@@ -1804,6 +1893,10 @@ export async function activateGeminiConnector({
       autoDetected,
     };
   } finally {
+    if (silent && typeof editor.removeEventListener === "function") {
+      editor.removeEventListener("beforeinput", onSilentUserInput);
+      editor.removeEventListener("input", onSilentUserInput);
+    }
     if (suppressedOverlay && rootEl?.removeAttribute) {
       rootEl.removeAttribute("data-gb-activating-mention");
     }
@@ -2359,21 +2452,25 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   topShadow.append(topStyle, topRoot);
   bottomShadow.append(bottomStyle, bottomRoot);
 
-  // 阻止浮窗内输入框按键及指针/点击事件继续向宿主页冒泡（防止触发宿主页快捷键抢焦点或误触页面点击处理）
+  // 阻止浮窗内按键及指针/点击事件继续向宿主页冒泡（防止触发宿主页快捷键抢焦点或误触页面点击处理，同时保留按钮自身 Enter/Space 及浮窗自身 Escape 关闭逻辑）
+  let overlayEscapeHandler = null;
   const isolateOverlayEvents = (rootNode) => {
     if (!rootNode?.addEventListener) return;
-    const stopIfEditable = (ev) => {
-      const path = typeof ev.composedPath === "function" ? ev.composedPath() : [ev.target];
-      if (path.some(isEditableElement)) {
-        ev.stopPropagation?.();
-      }
-    };
     const stopBubble = (ev) => {
       ev.stopPropagation?.();
     };
-    rootNode.addEventListener("keydown", stopIfEditable);
-    rootNode.addEventListener("keypress", stopIfEditable);
-    rootNode.addEventListener("keyup", stopIfEditable);
+    const onOverlayKeyDown = (ev) => {
+      if (ev.key === "Escape" && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.defaultPrevented) {
+        const path = ev.composedPath?.() ?? [ev.target];
+        if (!path.some(isEditableElement)) {
+          overlayEscapeHandler?.(ev);
+        }
+      }
+      ev.stopPropagation?.();
+    };
+    rootNode.addEventListener("keydown", onOverlayKeyDown);
+    rootNode.addEventListener("keypress", stopBubble);
+    rootNode.addEventListener("keyup", stopBubble);
     rootNode.addEventListener("click", stopBubble);
     rootNode.addEventListener("pointerdown", stopBubble);
     rootNode.addEventListener("pointerup", stopBubble);
@@ -2851,9 +2948,21 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     showToast(tr("overlay.toastTokenFilled"), "ok");
     refreshAll(false, true);
   }
+  function getSafeLocalStorage() {
+    try {
+      const storage = globalThis.localStorage;
+      if (storage && typeof storage.getItem === "function" && typeof storage.setItem === "function") {
+        return storage;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
   function loadPathSet(key, targetSet, fallbackStorage = null) {
     try {
-      const raw = globalThis.localStorage?.getItem(key) ?? fallbackStorage?.getItem?.(key);
+      const storage = getSafeLocalStorage();
+      const raw = storage?.getItem(key) ?? fallbackStorage?.getItem?.(key);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
@@ -2864,7 +2973,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       }
     } catch {}
   }
-  loadPathSet(ACTIVATED_PATHS_KEY, state.activatedChatPaths, globalThis.sessionStorage);
+  let fallbackSessionStorage = null;
+  try {
+    fallbackSessionStorage = globalThis.sessionStorage;
+  } catch {}
+  loadPathSet(ACTIVATED_PATHS_KEY, state.activatedChatPaths, fallbackSessionStorage);
   loadPathSet(DEACTIVATED_PATHS_KEY, state.deactivatedChatPaths);
   for (const p of state.deactivatedChatPaths) {
     state.activatedChatPaths.delete(p);
@@ -2872,8 +2985,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   function readStoredPathList(key, fallback = null) {
     const res = [];
+    const storage = getSafeLocalStorage();
+    if (!storage) {
+      return fallback ? [...fallback] : res;
+    }
     try {
-      const raw = globalThis.localStorage?.getItem(key);
+      const raw = storage.getItem(key);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
@@ -2890,18 +3007,52 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
+  const pendingLocalPathOps = new Map();
+
   function writeStoredPathList(key, list, maxItems = 100) {
+    const storage = getSafeLocalStorage();
+    if (!storage) return false;
     try {
-      globalThis.localStorage?.setItem(key, JSON.stringify(list.slice(-maxItems)));
-    } catch {}
+      storage.setItem(key, JSON.stringify(list.slice(-maxItems)));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function applyPendingLocalPathOps() {
+    for (const [p, op] of pendingLocalPathOps.entries()) {
+      if (op === "activate") {
+        state.deactivatedChatPaths.delete(p);
+        state.activatedChatPaths.add(p);
+      } else if (op === "deactivate") {
+        state.activatedChatPaths.delete(p);
+        if (!isHomeUrlPath(p)) state.deactivatedChatPaths.add(p);
+      }
+    }
+  }
+
+  function syncStoredChatPathsFromStorage() {
+    const storage = getSafeLocalStorage();
+    if (!storage) return;
+    const activatedList = readStoredPathList(ACTIVATED_PATHS_KEY, state.activatedChatPaths);
+    const deactivatedList = readStoredPathList(DEACTIVATED_PATHS_KEY, state.deactivatedChatPaths);
+    const deactivatedSet = new Set(deactivatedList);
+    state.deactivatedChatPaths.clear();
+    for (const p of deactivatedList) state.deactivatedChatPaths.add(p);
+    state.activatedChatPaths.clear();
+    for (const p of activatedList) {
+      if (!deactivatedSet.has(p)) state.activatedChatPaths.add(p);
+    }
+    // 保留本标签因 storage 写失败而尚未持久化的内存态变更，避免被同步覆写丢失
+    applyPendingLocalPathOps();
   }
 
   function updateStoredChatPaths(pathname, action, maxItems = 100) {
-    const hasStorage =
-      typeof globalThis.localStorage?.getItem === "function" &&
-      typeof globalThis.localStorage?.setItem === "function";
+    const hasStorage = Boolean(getSafeLocalStorage());
     let activatedList = hasStorage ? readStoredPathList(ACTIVATED_PATHS_KEY, state.activatedChatPaths) : [...state.activatedChatPaths];
     let deactivatedList = hasStorage ? readStoredPathList(DEACTIVATED_PATHS_KEY, state.deactivatedChatPaths) : [...state.deactivatedChatPaths];
+    let writeOk = true;
 
     if (action === "activate") {
       const nextDeactivated = deactivatedList.filter((p) => p !== pathname);
@@ -2912,8 +3063,10 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         activatedList = [...activatedList, pathname].slice(-maxItems);
       }
       if (hasStorage) {
-        if (deactivatedChanged) writeStoredPathList(DEACTIVATED_PATHS_KEY, deactivatedList, maxItems);
-        if (activatedChanged) writeStoredPathList(ACTIVATED_PATHS_KEY, activatedList, maxItems);
+        if (deactivatedChanged) writeOk = writeStoredPathList(DEACTIVATED_PATHS_KEY, deactivatedList, maxItems) && writeOk;
+        if (activatedChanged) writeOk = writeStoredPathList(ACTIVATED_PATHS_KEY, activatedList, maxItems) && writeOk;
+      } else {
+        writeOk = false;
       }
     } else if (action === "deactivate") {
       const isHome = isHomeUrlPath(pathname);
@@ -2925,9 +3078,17 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       const activatedChanged = nextActivated.length !== activatedList.length;
       activatedList = nextActivated;
       if (hasStorage) {
-        if (deactivatedChanged) writeStoredPathList(DEACTIVATED_PATHS_KEY, deactivatedList, maxItems);
-        if (activatedChanged) writeStoredPathList(ACTIVATED_PATHS_KEY, activatedList, maxItems);
+        if (deactivatedChanged) writeOk = writeStoredPathList(DEACTIVATED_PATHS_KEY, deactivatedList, maxItems) && writeOk;
+        if (activatedChanged) writeOk = writeStoredPathList(ACTIVATED_PATHS_KEY, activatedList, maxItems) && writeOk;
+      } else {
+        writeOk = false;
       }
+    }
+
+    if (writeOk) {
+      pendingLocalPathOps.delete(pathname);
+    } else {
+      pendingLocalPathOps.set(pathname, action);
     }
 
     const deactivatedSet = new Set(deactivatedList);
@@ -2937,6 +3098,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     for (const p of activatedList) {
       if (!deactivatedSet.has(p)) state.activatedChatPaths.add(p);
     }
+    applyPendingLocalPathOps();
   }
 
   function markChatPathActivated(pathname) {
@@ -3181,6 +3343,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   function triggerDeactivateConnector() {
+    activationOpSeq += 1;
+    autoRementionPendingTurnKey = "";
+    autoRementionRetries.clear();
     const targetName = effectiveConnectorName();
     const curPath = location.pathname || "/";
     const res = deactivateGeminiConnector({
@@ -3204,14 +3369,21 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   let autoRementionPending = false;
+  let autoRementionPendingTurnKey = "";
+  let activationOpSeq = 0;
+  const autoRementionRetries = new Map();
+  const MAX_AUTO_REMENTION_RETRIES = 3;
 
   async function triggerActivateConnector(overrideName = "", options = {}) {
     if (state.activatingConnector) return { status: "busy" };
     const quietAuto = Boolean(options?.quietAuto);
     const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
+    const opId = ++activationOpSeq;
     state.activatingConnector = true;
     const activationPath = location.pathname;
     const activationCid = state.selectedConnectionId;
+    const livePill = getLiveComposerPill();
+    const opEditor = findComposerEditor(document, livePill);
     if (!quietAuto) {
       state.connectorPicker = null;
       renderBottom();
@@ -3222,8 +3394,25 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       let ticketFilledInHook = false;
       const res = await activateGeminiConnector({
         doc: document,
-        pillEl: getLiveComposerPill(),
+        pillEl: livePill,
         targetName,
+        silent: quietAuto,
+        shouldAbort: quietAuto
+          ? () =>
+              destroyed ||
+              opId !== activationOpSeq ||
+              document.hidden ||
+              location.pathname !== activationPath ||
+              state.selectedConnectionId !== activationCid ||
+              !isConnectorActiveNow() ||
+              state.deactivatedChatPaths.has(location.pathname || "/") ||
+              isGeminiGenerating(document) ||
+              state.domMcpCalling ||
+              activeApprovals().length > 0 ||
+              state.detectedConsentCards.length > 0 ||
+              Boolean(state.dashboard?.activeCalls?.some((call) => call && isCurrentSessionItem(call))) ||
+              Boolean(opEditor && opEditor.isConnected === false)
+          : null,
         beforeRestore: shouldFillTicket
           ? async ({ stashedDraft }) => {
               if (destroyed || location.pathname !== activationPath || state.selectedConnectionId !== activationCid) return;
@@ -3318,14 +3507,28 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (userTurns < 1) return false;
 
     const turnKey = `${curPath}#${userTurns}`;
-    if (state.autoRementionTurnKey === turnKey) return false;
-    state.autoRementionTurnKey = turnKey;
+    if (state.autoRementionTurnKey === turnKey || autoRementionPendingTurnKey === turnKey) return false;
+    const prevAttempts = autoRementionRetries.get(turnKey) || 0;
+    if (prevAttempts >= MAX_AUTO_REMENTION_RETRIES) return false;
+
+    autoRementionPendingTurnKey = turnKey;
     autoRementionPending = true;
+    autoRementionRetries.set(turnKey, prevAttempts + 1);
     Promise.resolve()
       .then(() => triggerActivateConnector("", { quietAuto: true, reason: "per_turn" }))
+      .then((res) => {
+        if (destroyed) return;
+        if (res && (res.status === "activated" || res.status === "already_active")) {
+          state.autoRementionTurnKey = turnKey;
+          autoRementionRetries.delete(turnKey);
+        }
+      })
       .catch(() => {})
       .finally(() => {
         autoRementionPending = false;
+        if (autoRementionPendingTurnKey === turnKey) {
+          autoRementionPendingTurnKey = "";
+        }
       });
     return true;
   }
@@ -8397,57 +8600,87 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   }
 
   const onKeyDown = (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.isComposing &&
+      !event.repeat &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
       const path = event.composedPath?.() ?? [event.target];
       const inOverlay = path.some((n) => n === topHost || n === bottomHost);
       if (!inOverlay) {
-        commitPendingDraftActivation();
+        // 发送首条消息启动会话时，跟随输入框下滑动画贴身过渡
+        scheduleTrack(620, true);
       }
-      // 发送首条消息启动会话时，跟随输入框下滑动画贴身过渡
-      scheduleTrack(620, true);
     }
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     const path = event.composedPath?.() ?? [event.target];
     if (path.some(isEditableElement)) return;
     if (event.key === "Escape") {
-      if (state.allowMenuItemId) {
-        state.allowMenuItemId = null;
-        renderTop();
-      } else if (state.projectMenuOpen) {
-        state.projectMenuOpen = false;
-        renderTop();
-      } else if (state.workspaceAddForm) {
-        if (!state.workspaceAddForm.submitting) {
-          state.workspaceAddForm = null;
-          renderAll();
-        }
-      } else if (state.riskConfirm) {
-        state.riskConfirm = null;
-        renderTop();
-      } else if (state.connectorPicker) {
-        state.connectorPicker = null;
-        renderAll();
-      } else if (state.drawerTab) {
-        closeDrawerWithSmoothIsland();
-      } else if (state.islandExpanded) {
-        clearTimeout(islandHoverTimer);
-        setIslandExpanded(false);
-      }
+      handleOverlayEscape();
     }
   };
+  const handleOverlayEscape = () => {
+    if (state.allowMenuItemId) {
+      state.allowMenuItemId = null;
+      renderTop();
+    } else if (state.projectMenuOpen) {
+      state.projectMenuOpen = false;
+      renderTop();
+    } else if (state.workspaceAddForm) {
+      if (!state.workspaceAddForm.submitting) {
+        state.workspaceAddForm = null;
+        renderAll();
+      }
+    } else if (state.riskConfirm) {
+      state.riskConfirm = null;
+      renderTop();
+    } else if (state.connectorPicker) {
+      state.connectorPicker = null;
+      renderAll();
+    } else if (state.drawerTab) {
+      closeDrawerWithSmoothIsland();
+    } else if (state.islandExpanded) {
+      clearTimeout(islandHoverTimer);
+      setIslandExpanded(false);
+    }
+  };
+  overlayEscapeHandler = handleOverlayEscape;
   document.addEventListener("keydown", onKeyDown);
 
   const onCaptureEnterKeyDown = (event) => {
-    if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+    if (
+      event.key !== "Enter" ||
+      event.shiftKey ||
+      event.isComposing ||
+      event.repeat ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    if (transport.mode === "extension" && event.isTrusted !== true) return;
     const target = event.target;
     if (
       !target ||
       target === topHost ||
       target === bottomHost ||
       topHost.contains(target) ||
-      bottomHost.contains(target)
+      bottomHost.contains(target) ||
+      target.closest?.('[role="menu"], [role="menuitem"], [role="listbox"], [role="option"]')
     ) {
       return;
+    }
+    if (typeof document.querySelectorAll === "function") {
+      const candidateNodes = document.querySelectorAll('[role="listbox"], [role="option"]');
+      for (const node of candidateNodes || []) {
+        if (!node || topHost.contains(node) || bottomHost.contains(node)) continue;
+        if (isVisibleRect(node.getBoundingClientRect?.(), 8, 8)) return;
+      }
     }
     const cachedPill = cachedFound?.pill && cachedFound.pill.isConnected !== false ? cachedFound.pill : null;
     const pillEl = cachedPill || findComposerPill(document)?.pill || null;
@@ -8456,8 +8689,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const activeEl = document.activeElement;
     const inEditor =
       target === editor ||
-      editor.contains?.(target) ||
-      (activeEl && (activeEl === editor || editor.contains?.(activeEl)));
+      Boolean(editor.contains?.(target)) ||
+      Boolean(activeEl && (activeEl === editor || editor.contains?.(activeEl)));
     if (inEditor) {
       commitPendingDraftActivation();
     }
@@ -8486,8 +8719,14 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
     const clickedBtn = target?.closest?.("button");
     if (clickedBtn && state.connectorDraftActive) {
+      const cachedPill = cachedFound?.pill && cachedFound.pill.isConnected !== false ? cachedFound.pill : null;
+      const pillEl = cachedPill || findComposerPill(document)?.pill || null;
+      const inComposer = Boolean(pillEl && (clickedBtn === pillEl || pillEl.contains?.(clickedBtn)));
       const btnHint = `${clickedBtn.getAttribute?.("aria-label") || ""} ${clickedBtn.textContent || ""}`.toLowerCase();
-      if (btnHint.includes("send") || btnHint.includes("发送") || clickedBtn.className?.includes?.("send")) {
+      const isExcludedHint = btnHint.includes("feedback") || btnHint.includes("反馈") || btnHint.includes("report");
+      const isSendHint =
+        btnHint.includes("send") || btnHint.includes("发送") || clickedBtn.className?.includes?.("send");
+      if (inComposer && isSendHint && !isExcludedHint) {
         commitPendingDraftActivation();
       }
     }
@@ -8533,11 +8772,24 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       }
     }
   };
+  const onStorage = (ev) => {
+    if (destroyed || !ev) return;
+    if (ev.key !== null && ev.key !== ACTIVATED_PATHS_KEY && ev.key !== DEACTIVATED_PATHS_KEY) {
+      return;
+    }
+    const prevActive = isConnectorActiveNow();
+    syncStoredChatPathsFromStorage();
+    const nextActive = syncConnectorActiveState(false);
+    if (nextActive !== prevActive) {
+      renderBottom();
+    }
+  };
   window.addEventListener("resize", onResize, { passive: true });
   window.addEventListener("popstate", onPopState);
   window.addEventListener("pageshow", onPageShow);
   window.addEventListener("pagehide", onPageHide);
   window.addEventListener("beforeunload", onPageHide);
+  window.addEventListener("storage", onStorage);
   document.addEventListener("transitionend", onTransitionEnd, true);
   document.addEventListener("click", onPageClick, true);
   document.addEventListener("focusin", onFocusIn, true);
@@ -8753,6 +9005,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     window.removeEventListener("pageshow", onPageShow);
     window.removeEventListener("pagehide", onPageHide);
     window.removeEventListener("beforeunload", onPageHide);
+    window.removeEventListener("storage", onStorage);
     document.removeEventListener("transitionend", onTransitionEnd, true);
     document.removeEventListener("click", onPageClick, true);
     document.removeEventListener("focusin", onFocusIn, true);

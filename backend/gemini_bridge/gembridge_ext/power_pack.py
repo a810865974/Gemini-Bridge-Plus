@@ -795,7 +795,11 @@ def project_pipeline_impl(
 
     # Phase 1: Atomic in-memory preflight for all edits
     staged: dict[Path, str] = {}
+    staged_rel: dict[Path, str] = {}
+    staged_crlf: dict[Path, bool] = {}
+    preflight_hashes: dict[Path, str] = {}
     edit_summary: list[dict[str, Any]] = []
+    import hashlib
     for idx, ed in enumerate(edit_list):
         rel = str(ed.get("path") or "").strip()
         old_text = str(ed.get("old_text") or "")
@@ -808,14 +812,21 @@ def project_pipeline_impl(
             return {"ok": False, "stage": "preflight", "error": f"File not found: {rel}"}
         current = staged.get(target)
         if current is None:
-            current = target.read_text(encoding="utf-8")
-        count = current.count(old_text)
+            raw_bytes = target.read_bytes()
+            preflight_hashes[target] = hashlib.sha256(raw_bytes).hexdigest()
+            staged_rel[target] = rel
+            raw_text = raw_bytes.decode("utf-8")
+            staged_crlf[target] = ("\r\n" in raw_text) and ("\n" not in raw_text.replace("\r\n", ""))
+            current = raw_text.replace("\r\n", "\n")
+        norm_old = old_text.replace("\r\n", "\n")
+        norm_new = new_text.replace("\r\n", "\n")
+        count = current.count(norm_old)
         if count == 0:
             return {
                 "ok": False,
                 "stage": "preflight",
                 "error": f"old_text not found in {rel} (zero files written).",
-                "closest_context": _closest_snippet(current, old_text),
+                "closest_context": _closest_snippet(current, norm_old),
             }
         if count > 1 and not replace_all:
             return {
@@ -823,7 +834,7 @@ def project_pipeline_impl(
                 "stage": "preflight",
                 "error": f"old_text matched {count} times in {rel}; set replace_all=true or provide more context (zero files written).",
             }
-        staged[target] = current.replace(old_text, new_text) if replace_all else current.replace(old_text, new_text, 1)
+        staged[target] = current.replace(norm_old, norm_new) if replace_all else current.replace(norm_old, norm_new, 1)
         edit_summary.append({
             "path": str(target.relative_to(base)).replace("\\", "/"),
             "replacements": count if replace_all else 1,
@@ -855,8 +866,93 @@ def project_pipeline_impl(
     # Phase 2: Capture pre-mutation Checkpoint + in-memory backup, then commit atomically
     cp_id: str | None = None
     originals: dict[Path, bytes] = {}
+    post_write_hashes: dict[Path, str] = {}
+
+    class _RollbackConflictError(RuntimeError):
+        pass
+
+    def _safe_atomic_restore_file(
+        rb_path: Path,
+        orig_bytes: bytes,
+        prefix_tag: str,
+        *,
+        expected_hash: str | None = None,
+    ) -> Path:
+        live_rb = _safe_resolve_in_root(
+            base,
+            staged_rel[rb_path],
+            path_guard=path_guard,
+            blocked_roots=blocked_roots,
+        )
+        if os.path.normcase(str(live_rb)) != os.path.normcase(str(rb_path)):
+            raise PermissionError(
+                f"Target path identity changed before restore: {staged_rel[rb_path]} ({live_rb} != {rb_path})"
+            )
+        if expected_hash is not None:
+            cur_hash = hashlib.sha256(live_rb.read_bytes()).hexdigest() if live_rb.is_file() else None
+            if cur_hash != expected_hash:
+                raise _RollbackConflictError(str(live_rb))
+        import tempfile
+        rb_tmp: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=str(live_rb.parent),
+                prefix=f".{live_rb.name}.{prefix_tag}_",
+                suffix=".tmp",
+                delete=False,
+            ) as rtf:
+                rb_tmp = rtf.name
+                rtf.write(orig_bytes)
+                rtf.flush()
+                os.fsync(rtf.fileno())
+            # Re-check canonical target & hash immediately prior to atomic replace
+            live_rb_2 = _safe_resolve_in_root(
+                base,
+                staged_rel[rb_path],
+                path_guard=path_guard,
+                blocked_roots=blocked_roots,
+            )
+            if os.path.normcase(str(live_rb_2)) != os.path.normcase(str(rb_path)):
+                raise PermissionError(
+                    f"Target path identity changed during restore: {staged_rel[rb_path]} ({live_rb_2} != {rb_path})"
+                )
+            if expected_hash is not None:
+                cur_hash_2 = hashlib.sha256(live_rb_2.read_bytes()).hexdigest() if live_rb_2.is_file() else None
+                if cur_hash_2 != expected_hash:
+                    raise _RollbackConflictError(str(live_rb_2))
+            os.replace(rb_tmp, live_rb_2)
+            rb_tmp = None
+        finally:
+            if rb_tmp:
+                try:
+                    os.unlink(rb_tmp)
+                except OSError:
+                    pass
+        return live_rb
+
     if staged:
-        originals = {p: p.read_bytes() for p in staged}
+        for p in staged:
+            live_p = _safe_resolve_in_root(
+                base,
+                staged_rel[p],
+                path_guard=path_guard,
+                blocked_roots=blocked_roots,
+            )
+            if os.path.normcase(str(live_p)) != os.path.normcase(str(p)):
+                return {
+                    "ok": False,
+                    "stage": "preflight",
+                    "error": f"Target path identity changed before commit: {staged_rel[p]} (zero files written).",
+                }
+            raw_now = live_p.read_bytes()
+            if hashlib.sha256(raw_now).hexdigest() != preflight_hashes[p]:
+                return {
+                    "ok": False,
+                    "stage": "preflight",
+                    "error": f"Concurrent modification detected before commit: {staged_rel[p]} (zero files written).",
+                }
+            originals[p] = raw_now
         if cp_store is not None:
             try:
                 cp_id = cp_store.capture(
@@ -870,23 +966,54 @@ def project_pipeline_impl(
         written_paths: list[Path] = []
         try:
             for path_obj, content in staged.items():
+                live_target = _safe_resolve_in_root(
+                    base,
+                    staged_rel[path_obj],
+                    path_guard=path_guard,
+                    blocked_roots=blocked_roots,
+                )
+                if os.path.normcase(str(live_target)) != os.path.normcase(str(path_obj)):
+                    raise PermissionError(
+                        f"Target path identity changed before write: {staged_rel[path_obj]}"
+                    )
+                cur_pre_hash = hashlib.sha256(live_target.read_bytes()).hexdigest()
+                if cur_pre_hash != preflight_hashes[path_obj]:
+                    raise RuntimeError(
+                        f"Concurrent modification detected before write: {staged_rel[path_obj]}"
+                    )
+                disk_text = content.replace("\n", "\r\n") if staged_crlf.get(path_obj) else content
+                disk_bytes = disk_text.encode("utf-8")
                 tmp_path: str | None = None
                 try:
                     with tempfile.NamedTemporaryFile(
-                        mode="w",
-                        encoding="utf-8",
-                        newline="",
-                        dir=str(path_obj.parent),
-                        prefix=f".{path_obj.name}.",
+                        mode="wb",
+                        dir=str(live_target.parent),
+                        prefix=f".{live_target.name}.",
                         suffix=".tmp",
                         delete=False,
                     ) as tf:
                         tmp_path = tf.name
-                        tf.write(content)
+                        tf.write(disk_bytes)
                         tf.flush()
                         os.fsync(tf.fileno())
-                    os.replace(tmp_path, path_obj)
+                    # Re-check canonical target & hash immediately prior to atomic replace
+                    live_target_2 = _safe_resolve_in_root(
+                        base,
+                        staged_rel[path_obj],
+                        path_guard=path_guard,
+                        blocked_roots=blocked_roots,
+                    )
+                    if os.path.normcase(str(live_target_2)) != os.path.normcase(str(path_obj)):
+                        raise PermissionError(
+                            f"Target path identity changed before replace: {staged_rel[path_obj]}"
+                        )
+                    if hashlib.sha256(live_target_2.read_bytes()).hexdigest() != preflight_hashes[path_obj]:
+                        raise RuntimeError(
+                            f"Concurrent modification detected before replace: {staged_rel[path_obj]}"
+                        )
+                    os.replace(tmp_path, live_target_2)
                     written_paths.append(path_obj)
+                    post_write_hashes[path_obj] = hashlib.sha256(disk_bytes).hexdigest()
                     tmp_path = None
                 finally:
                     if tmp_path:
@@ -896,34 +1023,27 @@ def project_pipeline_impl(
                             pass
         except Exception as exc:
             residual: list[str] = []
+            phase2_conflicts: list[str] = []
             for rb_path in reversed(written_paths):
                 try:
-                    rb_tmp: str | None = None
-                    try:
-                        with tempfile.NamedTemporaryFile(
-                            mode="wb",
-                            dir=str(rb_path.parent),
-                            prefix=f".{rb_path.name}.rb_",
-                            suffix=".tmp",
-                            delete=False,
-                        ) as rtf:
-                            rb_tmp = rtf.name
-                            rtf.write(originals[rb_path])
-                            rtf.flush()
-                            os.fsync(rtf.fileno())
-                        os.replace(rb_tmp, rb_path)
-                        rb_tmp = None
-                    finally:
-                        if rb_tmp:
-                            try:
-                                os.unlink(rb_tmp)
-                            except OSError:
-                                pass
-                except OSError as rb_exc:
+                    _safe_atomic_restore_file(
+                        rb_path,
+                        originals[rb_path],
+                        "rb",
+                        expected_hash=post_write_hashes.get(rb_path),
+                    )
+                except _RollbackConflictError as conf_exc:
+                    phase2_conflicts.append(str(conf_exc))
+                except Exception as rb_exc:
                     residual.append(f"{rb_path}: {rb_exc}")
-            if residual:
+            if residual or phase2_conflicts:
+                detail_parts: list[str] = []
+                if phase2_conflicts:
+                    detail_parts.append(f"concurrent modification conflicts preserved: {phase2_conflicts}")
+                if residual:
+                    detail_parts.append(f"residual files: {residual}")
                 raise RuntimeError(
-                    f"Atomic write failed ({exc}); rollback incomplete, residual files: {residual}"
+                    f"Atomic write failed ({exc}); rollback incomplete ({'; '.join(detail_parts)})"
                 ) from exc
             raise RuntimeError(f"Atomic write failed and verified rolled back: {exc}") from exc
         if cp_store is not None and cp_id:
@@ -935,28 +1055,82 @@ def project_pipeline_impl(
     # Phase 3: Run bounded verification/build commands (capped at 25s each)
     cmd_results: list[dict[str, Any]] = []
     all_cmd_ok = True
-    for cmd_str, sub_cwd, timeout_s, name in validated_cmds:
-        t0 = time.monotonic()
-        if sys.platform == "win32":
-            from .. import windows_jobs
+    verification_error: str | None = None
+    try:
+        for cmd_str, sub_cwd, timeout_s, name in validated_cmds:
+            t0 = time.monotonic()
+            if sys.platform == "win32":
+                from .. import windows_jobs
 
-            win_job, argv = windows_jobs.powershell_job(cmd_str)
-            proc = None
-            try:
+                win_job, argv = windows_jobs.powershell_job(cmd_str)
+                proc = None
+                try:
+                    proc = subprocess.Popen(
+                        argv,
+                        cwd=str(sub_cwd),
+                        env=windows_jobs.environment(),
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=(
+                            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        ),
+                    )
+                    try:
+                        out_raw, err_raw = proc.communicate(timeout=timeout_s)
+                        rc = int(proc.returncode if proc.returncode is not None else 0)
+                        out_tail = (out_raw or "")[-4000:]
+                        err_tail = (err_raw or "")[-4000:]
+                        timed_out = False
+                    except subprocess.TimeoutExpired as exc:
+                        timed_out = True
+                        rc = -1
+                        try:
+                            win_job.terminate()
+                        except Exception:
+                            pass
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            out_rest, _ = proc.communicate(timeout=2.0)
+                        except Exception:
+                            out_rest = ""
+                        part_out = (
+                            exc.stdout.decode("utf-8", errors="replace")
+                            if isinstance(exc.stdout, bytes)
+                            else (exc.stdout or "")
+                        )
+                        out_tail = f"{part_out}{out_rest or ''}"[-4000:]
+                        err_tail = f"Timed out after {timeout_s:.1f}s"
+                finally:
+                    try:
+                        win_job.terminate()
+                    except Exception:
+                        pass
+                    try:
+                        win_job.close()
+                    except Exception:
+                        pass
+            else:
+                import signal
+
                 proc = subprocess.Popen(
-                    argv,
+                    cmd_str,
+                    shell=True,
                     cwd=str(sub_cwd),
-                    env=windows_jobs.environment(),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    creationflags=(
-                        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                    ),
+                    start_new_session=True,
                 )
                 try:
                     out_raw, err_raw = proc.communicate(timeout=timeout_s)
@@ -968,13 +1142,12 @@ def project_pipeline_impl(
                     timed_out = True
                     rc = -1
                     try:
-                        win_job.terminate()
+                        os.killpg(proc.pid, signal.SIGKILL)
                     except Exception:
-                        pass
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
                     try:
                         out_rest, _ = proc.communicate(timeout=2.0)
                     except Exception:
@@ -986,117 +1159,92 @@ def project_pipeline_impl(
                     )
                     out_tail = f"{part_out}{out_rest or ''}"[-4000:]
                     err_tail = f"Timed out after {timeout_s:.1f}s"
-            finally:
-                try:
-                    win_job.terminate()
-                except Exception:
-                    pass
-                try:
-                    win_job.close()
-                except Exception:
-                    pass
-        else:
-            import signal
-
-            proc = subprocess.Popen(
-                cmd_str,
-                shell=True,
-                cwd=str(sub_cwd),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                start_new_session=True,
-            )
-            try:
-                out_raw, err_raw = proc.communicate(timeout=timeout_s)
-                rc = int(proc.returncode if proc.returncode is not None else 0)
-                out_tail = (out_raw or "")[-4000:]
-                err_tail = (err_raw or "")[-4000:]
-                timed_out = False
-            except subprocess.TimeoutExpired as exc:
-                timed_out = True
-                rc = -1
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                try:
-                    out_rest, _ = proc.communicate(timeout=2.0)
-                except Exception:
-                    out_rest = ""
-                part_out = (
-                    exc.stdout.decode("utf-8", errors="replace")
-                    if isinstance(exc.stdout, bytes)
-                    else (exc.stdout or "")
-                )
-                out_tail = f"{part_out}{out_rest or ''}"[-4000:]
-                err_tail = f"Timed out after {timeout_s:.1f}s"
-        elapsed = round(time.monotonic() - t0, 2)
+            elapsed = round(time.monotonic() - t0, 2)
+            cmd_results.append({
+                "name": name,
+                "exit_code": rc,
+                "timed_out": timed_out,
+                "elapsed_seconds": elapsed,
+                "stdout_tail": out_tail,
+                "stderr_tail": err_tail,
+            })
+            if rc != 0:
+                all_cmd_ok = False
+                if stop_on_error:
+                    break
+    except Exception as exc:
+        all_cmd_ok = False
+        verification_error = str(exc)
         cmd_results.append({
-            "name": name,
-            "exit_code": rc,
-            "timed_out": timed_out,
-            "elapsed_seconds": elapsed,
-            "stdout_tail": out_tail,
-            "stderr_tail": err_tail,
+            "name": name if "name" in locals() else "verification",
+            "exit_code": -1,
+            "timed_out": False,
+            "elapsed_seconds": round(time.monotonic() - t0, 2) if "t0" in locals() else 0.0,
+            "stdout_tail": "",
+            "stderr_tail": f"Verification error: {exc}",
         })
-        if rc != 0:
-            all_cmd_ok = False
-            if stop_on_error:
-                break
 
     rolled_back = False
+    rollback_method: str | None = None
+    checkpoint_restore_error: str | None = None
     rollback_error: str | None = None
+    rollback_conflicts: list[str] = []
+    rollback_residuals: list[str] = []
     if rollback_on_verify_fail and not all_cmd_ok and staged:
         restored_via_cp = False
+        allow_originals_fallback = True
         if cp_store is not None and cp_id:
             try:
-                res = cp_store.restore_checkpoint(cp_id, force=True, allowed_root=base)
+                res = cp_store.restore_checkpoint(cp_id, force=False, allowed_root=base)
                 if isinstance(res, dict) and bool(res.get("ok")):
                     restored_via_cp = True
                     rolled_back = True
-                elif isinstance(res, dict) and res.get("error"):
-                    rollback_error = str(res.get("error"))
-            except Exception as exc:
+                    rollback_method = "checkpoint"
+                elif isinstance(res, dict) and res.get("conflict"):
+                    rollback_conflicts = [str(p) for p in (res.get("conflicted_files") or [])]
+                    checkpoint_restore_error = str(
+                        res.get("message") or res.get("error") or "Concurrent modification conflict during rollback"
+                    )
+                    rollback_error = checkpoint_restore_error
+                    allow_originals_fallback = False
+                else:
+                    checkpoint_restore_error = (
+                        str(res.get("error") or res.get("message") or "Checkpoint restore returned ok=False")
+                        if isinstance(res, dict)
+                        else "Checkpoint restore returned invalid response"
+                    )
+                    rollback_error = checkpoint_restore_error
+            except PermissionError as exc:
+                checkpoint_restore_error = str(exc)
                 rollback_error = str(exc)
-        if not restored_via_cp and originals:
-            import tempfile
-            residual_rb: list[str] = []
+                allow_originals_fallback = False
+            except Exception as exc:
+                checkpoint_restore_error = str(exc)
+                rollback_error = str(exc)
+        if not restored_via_cp and allow_originals_fallback and originals:
             for rb_path, orig_bytes in originals.items():
-                rb_tmp: str | None = None
                 try:
-                    with tempfile.NamedTemporaryFile(
-                        mode="wb",
-                        dir=str(rb_path.parent),
-                        prefix=f".{rb_path.name}.vrb_",
-                        suffix=".tmp",
-                        delete=False,
-                    ) as rtf:
-                        rb_tmp = rtf.name
-                        rtf.write(orig_bytes)
-                        rtf.flush()
-                        os.fsync(rtf.fileno())
-                    os.replace(rb_tmp, rb_path)
-                    rb_tmp = None
-                except OSError as rb_exc:
-                    residual_rb.append(f"{rb_path}: {rb_exc}")
-                finally:
-                    if rb_tmp:
-                        try:
-                            os.unlink(rb_tmp)
-                        except OSError:
-                            pass
-            if not residual_rb:
+                    _safe_atomic_restore_file(
+                        rb_path,
+                        orig_bytes,
+                        "vrb",
+                        expected_hash=post_write_hashes.get(rb_path),
+                    )
+                except _RollbackConflictError as conf_exc:
+                    rollback_conflicts.append(str(conf_exc))
+                except Exception as rb_exc:
+                    rollback_residuals.append(f"{rb_path}: {rb_exc}")
+            if not rollback_residuals and not rollback_conflicts:
                 rolled_back = True
+                rollback_method = "originals"
                 rollback_error = None
             else:
-                rollback_error = f"Fallback rollback residual: {residual_rb}"
+                parts: list[str] = []
+                if rollback_conflicts:
+                    parts.append(f"concurrent modification conflicts: {rollback_conflicts}")
+                if rollback_residuals:
+                    parts.append(f"fallback rollback residual: {rollback_residuals}")
+                rollback_error = "; ".join(parts)
 
     if task_store is not None:
         try:
@@ -1112,8 +1260,18 @@ def project_pipeline_impl(
         "edited_files": edit_summary,
         "commands": cmd_results,
     }
+    if verification_error:
+        result_payload["verification_error"] = verification_error
     if rollback_on_verify_fail:
         result_payload["rolled_back"] = rolled_back
+        if rollback_method:
+            result_payload["rollback_method"] = rollback_method
+        if checkpoint_restore_error:
+            result_payload["checkpoint_restore_error"] = checkpoint_restore_error
+        if rollback_conflicts:
+            result_payload["rollback_conflicts"] = rollback_conflicts
+        if rollback_residuals:
+            result_payload["rollback_residuals"] = rollback_residuals
         if rollback_error:
             result_payload["rollback_error"] = rollback_error
     return result_payload
