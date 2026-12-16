@@ -1285,7 +1285,8 @@ async def _download(cdp, result, count):
             pass
 
 
-_MCP_APPROVAL_DELAY_S = 1.5
+_MCP_APPROVAL_DELAY_MIN_S = 1.0
+_MCP_APPROVAL_DELAY_MAX_S = 2.0
 _MCP_APPROVAL_COOLDOWN_S = 2.0
 _MCP_APPROVAL_MAX_ATTEMPTS = 3
 
@@ -1884,6 +1885,7 @@ class GeminiWebDriver:
         last_event_at = 0.0
         last_emitted_text_len = 0
         mcp_card_first_seen: dict[str, float] = {}
+        mcp_card_delay: dict[str, float] = {}
         mcp_card_last_click: dict[str, float] = {}
         mcp_card_clicks: dict[str, int] = {}
         while True:
@@ -1975,6 +1977,7 @@ class GeminiWebDriver:
                 auto_approve = bool(getattr(self.config, "auto_approve_mcp", True))
                 if fp not in mcp_card_first_seen:
                     mcp_card_first_seen[fp] = now
+                    mcp_card_delay[fp] = random.uniform(_MCP_APPROVAL_DELAY_MIN_S, _MCP_APPROVAL_DELAY_MAX_S)
                     changed = now
                     last_event_at = now
                     _emit(on_event, now)
@@ -1998,6 +2001,7 @@ class GeminiWebDriver:
                 else:
                     attempts = mcp_card_clicks.get(fp, 0)
                     first_seen = mcp_card_first_seen[fp]
+                    required_delay = mcp_card_delay.get(fp, _MCP_APPROVAL_DELAY_MAX_S)
                     last_click = mcp_card_last_click.get(fp, 0.0)
                     if attempts >= _MCP_APPROVAL_MAX_ATTEMPTS:
                         cap_phase = f"mcp_cap:{fp}"
@@ -2007,7 +2011,7 @@ class GeminiWebDriver:
                             last_progress_msg = cap_msg
                             last_progress_at = now
                             _emit(on_progress, cap_msg)
-                    elif now - first_seen >= _MCP_APPROVAL_DELAY_S and (
+                    elif now - first_seen >= required_delay and (
                         attempts == 0 or now - last_click >= _MCP_APPROVAL_COOLDOWN_S
                     ):
                         next_attempt = attempts + 1

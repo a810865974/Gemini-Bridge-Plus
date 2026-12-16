@@ -120,7 +120,9 @@ class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(res2["cdpClicked"])
             self.assertIn('const action = "dom_click";', cdp.eval.await_args_list[1].args[0])
 
-    async def test_stream_1_5s_delay_cooldown_dom_fallback_and_3_attempt_cap(self) -> None:
+    async def test_stream_random_delay_cooldown_dom_fallback_and_3_attempt_cap(self) -> None:
+        self.assertEqual(gw_driver._MCP_APPROVAL_DELAY_MIN_S, 1.0)
+        self.assertEqual(gw_driver._MCP_APPROVAL_DELAY_MAX_S, 2.0)
         drv = GeminiWebDriver(config=ChromePoolConfig(auto_approve_mcp=True, stall_timeout_s=90.0))
         result = GeminiWebResult(False, "")
         card = {
@@ -130,15 +132,15 @@ class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
             "buttonText": "始终允许",
         }
         # Clock calls: initial changed (0.0), then one `now = monotonic()` per iteration:
-        # iter1: 0.0 (first seen -> wait, no click)
-        # iter2: 1.0 (<1.5s -> no click)
-        # iter3: 1.5 (>=1.5s -> click #1, use_dom_click=False)
-        # iter4: 2.5 (<2.0s cooldown -> no click)
-        # iter5: 3.5 (>=2.0s -> click #2, use_dom_click=True)
-        # iter6: 5.5 (>=2.0s -> click #3, use_dom_click=True)
+        # iter1: 0.0 (first seen -> sample 1.7s random delay, wait, no click)
+        # iter2: 1.5 (<1.7s sampled delay -> no click)
+        # iter3: 1.7 (>=1.7s -> click #1, use_dom_click=False)
+        # iter4: 2.7 (<2.0s cooldown -> no click)
+        # iter5: 3.7 (>=2.0s -> click #2, use_dom_click=True)
+        # iter6: 5.7 (>=2.0s -> click #3, use_dom_click=True)
         # iter7: 8.0 (attempts==3 -> cap reached, no click)
         # iter8: 8.5 (done with text)
-        clock = _FakeClock([0.0, 0.0, 1.0, 1.5, 2.5, 3.5, 5.5, 8.0, 8.5])
+        clock = _FakeClock([0.0, 0.0, 1.5, 1.7, 2.7, 3.7, 5.7, 8.0, 8.5])
         turns = [
             {"chunkCount": 0, "done": False, "sawRequest": True},
             {"chunkCount": 0, "done": False, "sawRequest": True},
@@ -162,6 +164,7 @@ class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(gw_driver, "monotonic", side_effect=clock),
+            patch.object(gw_driver.random, "uniform", return_value=1.7) as mock_uniform,
             patch.object(gw_driver, "_read_turn", new=AsyncMock(side_effect=turns)),
             patch.object(gw_driver, "_state", new=AsyncMock(side_effect=states)),
             patch.object(gw_driver, "_detect_mcp_approval_card", new=AsyncMock(side_effect=detect_seq)),
@@ -179,6 +182,7 @@ class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
                 on_event=events.append,
             )
 
+        mock_uniform.assert_called_once_with(1.0, 2.0)
         self.assertEqual(result.text, "Tool completed")
         self.assertEqual(len(click_calls), 3)
         self.assertFalse(click_calls[0]["use_dom_click"])
