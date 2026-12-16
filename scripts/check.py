@@ -98,6 +98,24 @@ def check_plugin_version_pins(root: Path = ROOT) -> None:
             raise ValueError(f"{rel} is missing a gemini-bridge dependency pin")
 
 
+def _check_js_syntax(js_file: Path, env: dict[str, str], root: Path = ROOT) -> None:
+    rel = str(js_file.relative_to(root))
+    cmd = ["node", "--check", rel]
+    proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode == 0:
+        return
+    err = proc.stderr or ""
+    if "Cannot use import statement outside a module" in err or "Unexpected token 'export'" in err:
+        fallback = ["node", "--experimental-detect-module", "--check", rel]
+        subprocess.run(fallback, cwd=root, env=env, check=True)
+        return
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if err:
+        sys.stderr.write(err)
+    raise subprocess.CalledProcessError(proc.returncode, cmd, output=proc.stdout, stderr=err)
+
+
 def main():
     check_plugin_version_pins(ROOT)
     env = os.environ.copy()
@@ -112,10 +130,17 @@ def main():
             filter(None, (str(ROOT / "plugins" / "web"), web_env.get("PYTHONPATH")))
         )
         commands.append(([sys.executable, "-m", "unittest", "discover", "-s", "plugins/web/tests", "-v"], web_env))
+    desktop_ui_dir = ROOT / "desktop_ui_v2"
+    desktop_js_files = sorted(desktop_ui_dir.glob("*.js")) if desktop_ui_dir.is_dir() else []
+    ops_chat_test = ROOT / "scripts" / "test_ops_chat.mjs"
+    if ops_chat_test.is_file():
+        commands.append((["node", "--test", str(ops_chat_test.relative_to(ROOT))], env))
     commands.extend([
         (["node", "extension/test_frontend.mjs"], env),
         (["node", "extension/build.mjs"], env),
     ])
+    for js_file in desktop_js_files:
+        _check_js_syntax(js_file, env, ROOT)
     for cmd, cmd_env in commands:
         subprocess.run(cmd, cwd=ROOT, env=cmd_env, check=True)
     for target in ("firefox", "chromium"):
@@ -123,7 +148,7 @@ def main():
         with ZipFile(ROOT / "dist" / f"gemini-bridge-{target}.zip") as package:
             if package.testzip() or package.read("manifest.json") != manifest.read_bytes():
                 raise ValueError(f"Invalid {target} extension package")
-    print("[check] Backend, plugin pins, frontend and both extension ZIPs passed.")
+    print("[check] Backend, plugin pins, desktop UI, extension frontend and both extension ZIPs passed.")
 
 
 if __name__ == "__main__":
