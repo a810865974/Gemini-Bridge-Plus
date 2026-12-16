@@ -1334,6 +1334,157 @@ function makeStreamResp(rid, rcid, text) {{
 
         asyncio.run(run())
 
+    def test_ready_spa_new_chat_avoids_reload_and_falls_back_when_dirty_or_idle(self) -> None:
+        async def run() -> None:
+            # 1) Normal new_chat on reused /app/old_cid -> clicks SPA new-chat button, 0 Page.navigate / Page.reload
+            clicked = {"n": 0}
+            spa_states = iter([
+                {"url": "https://gemini.google.com/app/old_cid", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 2, "mode_ready": True, "ui_settled": True},
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 0, "mode_ready": True, "ui_settled": True},
+            ])
+
+            def eval_spa(expr: str):
+                if "new-chat-button" in expr and "point(btn)" in expr:
+                    return {"x": 40, "y": 120, "width": 80, "height": 32}
+                if "stale_page" in expr:
+                    return next(spa_states)
+                return None
+
+            async def fake_click(_cdp, _pt, profile="menu"):
+                clicked["n"] += 1
+
+            cdp1 = _FakeCdp(eval_handler=eval_spa)
+            lease1 = TabLease("tab_1", "ws://127.0.0.1/1", cdp1, reused=True, idle_seconds=30.0, created_at=0.0)
+            res1 = driver.GeminiWebResult(False, "")
+            with patch.object(driver, "_click", side_effect=fake_click), \
+                 patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                await driver._ready(lease1, ChromePoolConfig(idle_reload_s=3600.0), res1, new_chat=True)
+            self.assertEqual(clicked["n"], 1)
+            self.assertEqual(res1.url, "https://gemini.google.com/app")
+            self.assertFalse(any(m in ("Page.navigate", "Page.reload") for m, _ in cdp1.calls))
+
+            # 2) Already clean empty /app page -> 0 clicks, 0 Page.navigate, 0 Page.reload
+            clicked_clean = {"n": 0}
+            cdp2 = _FakeCdp(eval_handler=lambda expr: (
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 0, "mode_ready": True, "ui_settled": True}
+                if "stale_page" in expr else None
+            ))
+            lease2 = TabLease("tab_1", "ws://127.0.0.1/1", cdp2, reused=True, idle_seconds=10.0, created_at=0.0)
+            res2 = driver.GeminiWebResult(False, "")
+            with patch.object(driver, "_click", new=AsyncMock(side_effect=lambda *_a, **_k: clicked_clean.__setitem__("n", clicked_clean["n"] + 1))), \
+                 patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                await driver._ready(lease2, ChromePoolConfig(idle_reload_s=3600.0), res2, new_chat=True)
+            self.assertEqual(clicked_clean["n"], 0)
+            self.assertFalse(any(m in ("Page.navigate", "Page.reload") for m, _ in cdp2.calls))
+
+            # 3) Dirty tab (force_reload=True) -> skips SPA (_click not called) and forces Page.navigate
+            dirty_click = AsyncMock()
+            dirty_states = iter([
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 0, "mode_ready": True, "ui_settled": True},
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 0, "mode_ready": True, "ui_settled": True},
+            ])
+            cdp3 = _FakeCdp(eval_handler=lambda expr: next(dirty_states) if "stale_page" in expr else None)
+            lease3 = TabLease("tab_1", "ws://127.0.0.1/1", cdp3, reused=True, idle_seconds=5.0, created_at=0.0)
+            res3 = driver.GeminiWebResult(False, "")
+            with patch.object(driver, "_click", new=dirty_click), \
+                 patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                await driver._ready(lease3, ChromePoolConfig(idle_reload_s=3600.0), res3, new_chat=True, force_reload=True)
+            dirty_click.assert_not_awaited()
+            self.assertTrue(any(m == "Page.navigate" for m, _ in cdp3.calls))
+
+            # 4) Idle expired (idle_seconds > idle_reload_s) -> skips SPA (_click not called) and forces Page.navigate
+            idle_click = AsyncMock()
+            idle_states = iter([
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 0, "mode_ready": True, "ui_settled": True},
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 0, "mode_ready": True, "ui_settled": True},
+            ])
+            cdp4 = _FakeCdp(eval_handler=lambda expr: next(idle_states) if "stale_page" in expr else None)
+            lease4 = TabLease("tab_1", "ws://127.0.0.1/1", cdp4, reused=True, idle_seconds=3700.0, created_at=0.0)
+            res4 = driver.GeminiWebResult(False, "")
+            with patch.object(driver, "_click", new=idle_click), \
+                 patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                await driver._ready(lease4, ChromePoolConfig(idle_reload_s=3600.0), res4, new_chat=True)
+            idle_click.assert_not_awaited()
+            self.assertTrue(any(m == "Page.navigate" for m, _ in cdp4.calls))
+
+            # 5) SPA click fails (button missing) -> falls back to Page.navigate
+            fb_states = iter([
+                {"url": "https://gemini.google.com/app/old_cid", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 2, "mode_ready": True, "ui_settled": True},
+                {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 0, "mode_ready": True, "ui_settled": True},
+            ])
+            cdp5 = _FakeCdp(eval_handler=lambda expr: next(fb_states) if "stale_page" in expr else None)
+            lease5 = TabLease("tab_1", "ws://127.0.0.1/1", cdp5, reused=True, idle_seconds=10.0, created_at=0.0)
+            res5 = driver.GeminiWebResult(False, "")
+            with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                await driver._ready(lease5, ChromePoolConfig(idle_reload_s=3600.0), res5, new_chat=True)
+            self.assertTrue(any(m == "Page.navigate" for m, _ in cdp5.calls))
+
+            # 6) /app with residual draft (nonempty=True) where SPA click doesn't clear draft -> falls back to Page.navigate
+            draft_ticks = {"n": 0}
+            draft_now = {"t": 0.0}
+
+            def eval_draft(expr: str):
+                if "new-chat-button" in expr and "point(btn)" in expr:
+                    return {"x": 40, "y": 120, "width": 80, "height": 32}
+                if "stale_page" in expr:
+                    draft_ticks["n"] += 1
+                    if draft_ticks["n"] <= 3:
+                        return {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "generating": False, "nonempty": True, "count": 0, "mode_ready": True, "ui_settled": True}
+                    return {"url": "https://gemini.google.com/app", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 0, "mode_ready": True, "ui_settled": True}
+                return None
+
+            async def fake_draft_sleep(_s):
+                draft_now["t"] += 1.5
+
+            cdp6 = _FakeCdp(eval_handler=eval_draft)
+            lease6 = TabLease("tab_1", "ws://127.0.0.1/1", cdp6, reused=True, idle_seconds=10.0, created_at=0.0)
+            res6 = driver.GeminiWebResult(False, "")
+            with patch.object(driver, "_click", new=AsyncMock()), \
+                 patch.object(driver, "monotonic", side_effect=lambda: draft_now["t"]), \
+                 patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                 patch.object(driver.asyncio, "sleep", side_effect=fake_draft_sleep):
+                await driver._ready(lease6, ChromePoolConfig(idle_reload_s=3600.0), res6, new_chat=True)
+            self.assertTrue(any(m == "Page.navigate" for m, _ in cdp6.calls))
+
+            # 7) Fatal errors during SPA poll (_LoginRequired, RateLimitedError, fatal CdpError) propagate without Page.navigate
+            for err_kind in ("login", "rate_limited", "fatal_cdp"):
+                calls_n = {"n": 0}
+
+                def eval_err(expr: str, _kind=err_kind, _cnt=calls_n):
+                    if "new-chat-button" in expr and "point(btn)" in expr:
+                        return {"x": 40, "y": 120, "width": 80, "height": 32}
+                    if "stale_page" in expr:
+                        _cnt["n"] += 1
+                        if _cnt["n"] == 1:
+                            return {"url": "https://gemini.google.com/app/old_cid", "ready": True, "stale_page": False, "generating": False, "nonempty": False, "count": 1, "mode_ready": True, "ui_settled": True}
+                        if _kind == "login":
+                            return {"url": "https://accounts.google.com/signin", "ready": False, "login": True}
+                        if _kind == "rate_limited":
+                            return {"url": "https://gemini.google.com/app", "ready": False, "rate_limited": True}
+                        raise CdpError("WebSocket closed")
+                    return None
+
+                cdp_err = _FakeCdp(eval_handler=eval_err)
+                lease_err = TabLease("tab_1", "ws://127.0.0.1/1", cdp_err, reused=True, idle_seconds=10.0, created_at=0.0)
+                res_err = driver.GeminiWebResult(False, "")
+                expected_exc = (
+                    driver._LoginRequired if err_kind == "login"
+                    else (driver.RateLimitedError if err_kind == "rate_limited" else CdpError)
+                )
+                with patch.object(driver, "_click", new=AsyncMock()), \
+                     patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
+                     patch.object(driver.asyncio, "sleep", new=AsyncMock()):
+                    with self.assertRaises(expected_exc):
+                        await driver._ready(lease_err, ChromePoolConfig(idle_reload_s=3600.0), res_err, new_chat=True)
+                self.assertFalse(any(m == "Page.navigate" for m, _ in cdp_err.calls))
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

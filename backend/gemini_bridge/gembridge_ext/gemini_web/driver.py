@@ -339,7 +339,66 @@ async def _try_stop_generation(cdp: CdpSession, *, check_state: bool = False) ->
     return False
 
 
-async def _ready(lease: TabLease, cfg, result, new_chat):
+async def _try_spa_new_chat(cdp: CdpSession, result: GeminiWebResult) -> tuple[bool, dict]:
+    """Click Gemini Web's in-page SPA 'New chat' button to start a fresh chat without full page reload."""
+    try:
+        pt = await asyncio.wait_for(
+            cdp.eval(_js(r"""
+                const btn = first(
+                    '[data-test-id="new-chat-button"] button, [data-test-id="new-chat-button"] a, '
+                    + '[data-test-id="new-chat-button"]'
+                ) || [...document.querySelectorAll('button, a')].find(
+                    e => visible(e) && /^(?:发起新对话|新对话|新建对话|新增對話|新對話|new chat)$/i.test(
+                        (e.getAttribute('aria-label') || e.innerText || '').trim()
+                    )
+                ) || first(
+                    'bard-sidenav a[href="/app"], bard-sidenav a[href="/app/"], '
+                    + 'side-navigation-content a[href="/app"], side-navigation-content a[href="/app/"], '
+                    + 'nav a[href="/app"], nav a[href="/app/"]'
+                );
+                return point(btn);
+            """)),
+            timeout=2.0,
+        )
+        if not pt:
+            return False, {}
+        await asyncio.wait_for(_click(cdp, pt, profile="menu"), timeout=4.0)
+        confirm_deadline = monotonic() + 2.5
+        last_state: dict = {}
+        while monotonic() < confirm_deadline:
+            await asyncio.sleep(0.15)
+            try:
+                st = await asyncio.wait_for(_state(cdp, result), timeout=1.5)
+            except (_LoginRequired, RateLimitedError):
+                raise
+            except CdpError as exc:
+                if not _is_transient_ready_error(exc):
+                    raise
+                continue
+            except TimeoutError:
+                continue
+            last_state = st
+            if (
+                bool(st.get("ready"))
+                and not st.get("stale_page")
+                and not st.get("generating")
+                and not st.get("nonempty")
+                and int(st.get("count") or 0) == 0
+                and _is_new_chat_url(result.url)
+            ):
+                return True, st
+        return False, last_state
+    except (_LoginRequired, RateLimitedError):
+        raise
+    except CdpError as exc:
+        if not _is_transient_ready_error(exc):
+            raise
+        return False, {}
+    except Exception:
+        return False, {}
+
+
+async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool = False):
     cdp = lease.cdp
     try:
         state = await _state(cdp, result)
@@ -349,18 +408,43 @@ async def _ready(lease: TabLease, cfg, result, new_chat):
         state = {}
     navigated = False
     did_load = not lease.reused
+    idle_expired = cfg.idle_reload_s > 0 and lease.idle_seconds > cfg.idle_reload_s
     if new_chat and lease.reused:
         if state.get("generating"):
             await _try_stop_generation(cdp)
-        await _mark_pre_reload(cdp)
-        nav = await cdp.send("Page.navigate", {"url": APP_URL})
-        _check(nav)
-        if nav.get("errorText"):
-            raise CdpError(nav["errorText"])
-        _clear_mouse_pos(cdp)
-        navigated = True
-        did_load = True
-        state = {}
+            if not force_reload and not idle_expired:
+                try:
+                    state = await _state(cdp, result)
+                except CdpError as exc:
+                    if not _is_transient_ready_error(exc):
+                        raise
+                    state = {}
+        need_navigate = force_reload or idle_expired
+        if not need_navigate:
+            already_clean = (
+                bool(state.get("ready"))
+                and not state.get("stale_page")
+                and not state.get("generating")
+                and not state.get("nonempty")
+                and int(state.get("count") or 0) == 0
+                and _is_new_chat_url(result.url)
+            )
+            if not already_clean:
+                spa_ok, spa_state = await _try_spa_new_chat(cdp, result)
+                if spa_ok:
+                    state = spa_state
+                else:
+                    need_navigate = True
+        if need_navigate:
+            await _mark_pre_reload(cdp)
+            nav = await cdp.send("Page.navigate", {"url": APP_URL})
+            _check(nav)
+            if nav.get("errorText"):
+                raise CdpError(nav["errorText"])
+            _clear_mouse_pos(cdp)
+            navigated = True
+            did_load = True
+            state = {}
     elif not new_chat and state.get("generating"):
         await _try_stop_generation(cdp)
         try:
@@ -1170,7 +1254,7 @@ class GeminiWebDriver:
                             result.tab_reset_reason = f"reuse_limit:{reuse_chat_limit}"
                     elif new_chat:
                         result.tab_reset_reason = "new_chat"
-                    await _ready(lease, self.config, result, reset)
+                    await _ready(lease, self.config, result, reset, force_reload=was_dirty)
                     if was_dirty:
                         self.pool.consume_dirty(lease.tab_id)
                     previous = self._tab_modes.get(lease.tab_id)
