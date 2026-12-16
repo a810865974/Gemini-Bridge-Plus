@@ -14,12 +14,12 @@
   const mergeActions = new Set([
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
     "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
-    "write_file", "write_project_files", "run_command", "run_task", "project_pipeline", "web_audit",
+    "write_file", "write_project_files", "run_command", "run_task",
     "file_access_scope", "delete_file", "move_file", "create_directory", "parse_doc",
     "window_screenshot", "read_image", "checkpoints_list", "checkpoints_restore",
   ]);
   const verifyActions = new Set([
-    "run_command", "web_audit", "window_screenshot", "git_read", "run_task", "command_status", "task_status",
+    "run_command", "window_screenshot", "git_read", "run_task", "command_status", "task_status",
   ]);
   const readOnlyProbeActions = new Set([
     "read_file", "read_lines", "read_project_files", "search_files",

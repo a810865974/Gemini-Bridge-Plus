@@ -51,7 +51,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     return true;
   }
 
-  function renderTokenPolicyDrawerHtml(policy, pipelinePlugin, isPipelineOn) {
+  function renderTokenPolicyDrawerHtml(policy) {
     const masterOn = Boolean(policy.enabled);
     const aiReady = isAiModelReady();
     const items = [
@@ -128,31 +128,13 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       </div>`;
       })
       .join("");
-    const pipelineTip = t("plugins.pipelineTip");
-    const pipelineRowHtml = pipelinePlugin
-      ? `
-      <div class="tp-sub-row">
-        <div class="tp-sub-main" data-gb-tip="${esc(pipelineTip)}">
-          <div class="tp-sub-title">
-            <span>${esc(pipelinePlugin.name || t("plugins.pipelineName"))}</span>
-            <span class="pill pill-muted">${esc(t("plugins.saveGeminiRounds"))}</span>
-            ${renderPermCapsule(pipelinePlugin)}
-          </div>
-        </div>
-        <label class="toggle-switch toggle-switch-sm" title="${esc(isPipelineOn ? t("plugins.pipelineOff") : t("plugins.pipelineOn"))}">
-          <input type="checkbox" data-builtin-toggle="builtin_project_pipeline" ${isPipelineOn ? "checked" : ""} />
-          <span class="toggle-slider"></span>
-        </label>
-      </div>`
-      : "";
     return `<div class="me-drawer tp-drawer-list">
                 <div class="muted small">${esc(t("plugins.tokenHint"))}</div>
                 ${subRowsHtml}
-                ${pipelineRowHtml}
               </div>`;
   }
 
-  function renderTokenPolicyCard(policy, pipelinePlugin, isPipelineOn) {
+  function renderTokenPolicyCard(policy) {
     const exp = Boolean(state.tokenPolicyExpanded);
     const masterOn = Boolean(policy.enabled);
     const tpCardTip = t("plugins.tokenTip");
@@ -173,7 +155,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
           </label>
         </div>
       </div>
-      <div class="collapse-slot" data-collapse-body>${exp ? renderTokenPolicyDrawerHtml(policy, pipelinePlugin, isPipelineOn) : ""}</div>
+      <div class="collapse-slot" data-collapse-body>${exp ? renderTokenPolicyDrawerHtml(policy) : ""}</div>
     </div>`;
   }
 
@@ -196,11 +178,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     nextSlot.className = "collapse-slot";
     nextSlot.setAttribute("data-collapse-body", "");
     if (exp) {
-      const allPlugins = getBuiltinPlugins();
-      const disabledSet = getDisabledBuiltinSet();
-      const pipelinePlugin = allPlugins.find((pl) => pl.id === "builtin_project_pipeline") || null;
-      const isPipelineOn = pipelinePlugin ? !disabledSet.has("builtin_project_pipeline") : false;
-      nextSlot.innerHTML = renderTokenPolicyDrawerHtml(getTokenPolicy(), pipelinePlugin, isPipelineOn);
+      nextSlot.innerHTML = renderTokenPolicyDrawerHtml(getTokenPolicy());
     }
     oldSlot.replaceWith(nextSlot);
     syncBuiltinSig();
@@ -398,9 +376,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
   function computeBuiltinSig() {
     const allPlugins = getBuiltinPlugins();
     const disabledSet = getDisabledBuiltinSet();
-    const pipelinePlugin = allPlugins.find((pl) => pl.id === "builtin_project_pipeline") || null;
-    const isPipelineOn = pipelinePlugin ? !disabledSet.has("builtin_project_pipeline") : false;
-    const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub" && pl.id !== "builtin_project_pipeline");
+    const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub");
     if (!corePlugins.length) return "";
     const policy = getTokenPolicy();
     return JSON.stringify({
@@ -409,7 +385,6 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       policy,
       aiModelReady: isAiModelReady(),
       aiModelDirty: Boolean(state.aiConfigDirty),
-      isPipelineOn,
       items: corePlugins.map((pl) => [pl.id, !disabledSet.has(pl.id)]),
     });
   }
@@ -423,10 +398,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     if (!_builtin.plugins && !allPlugins.length) return;
     const disabledSet = getDisabledBuiltinSet();
 
-    // Block 1 lists all built-in plugins EXCEPT mcp_hub (Block 2) and builtin_project_pipeline (inside Token Policy drawer)
-    const pipelinePlugin = allPlugins.find((pl) => pl.id === "builtin_project_pipeline") || null;
-    const isPipelineOn = pipelinePlugin ? !disabledSet.has("builtin_project_pipeline") : false;
-    const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub" && pl.id !== "builtin_project_pipeline");
+    const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub");
     const policy = getTokenPolicy();
     const enabledCount = corePlugins.filter((pl) => !disabledSet.has(pl.id)).length + (policy.enabled ? 1 : 0);
     document.getElementById("builtin-plugin-count").textContent = t("plugins.loadedCount", {
@@ -451,7 +423,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     if (multiEnginePlugin) {
       rowsHtml.push(renderMultiEngineCard(multiEnginePlugin, !disabledSet.has(multiEnginePlugin.id), renderPermCapsule));
     }
-    rowsHtml.push(renderTokenPolicyCard(policy, pipelinePlugin, isPipelineOn));
+    rowsHtml.push(renderTokenPolicyCard(policy));
     for (const pl of otherPlugins) {
       const isOn = !disabledSet.has(pl.id);
       const descTip = pl.description || pl.permissionKey || "";
@@ -776,12 +748,6 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
           return toast(res.error?.message || t("plugins.tokenSaveFailed"), true);
         }
         _builtin = { ..._builtin, token_policy: res.data };
-        if (!enabled && !getDisabledBuiltinSet().has("builtin_project_pipeline")) {
-          const pRes = await dispatch("plugins.toggle", { pluginId: "builtin_project_pipeline", enabled: false });
-          if (pRes.ok) {
-            _builtin = { ..._builtin, disabled_builtin_plugins: pRes.data.disabled_builtin_plugins || [] };
-          }
-        }
         renderBuiltinPlugins();
         if (!notifyBlockedByModelGate(res.data)) {
           toast(enabled ? t("plugins.tokenEnabled") : t("plugins.tokenDisabled"));

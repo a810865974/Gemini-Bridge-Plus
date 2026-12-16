@@ -168,55 +168,6 @@ def batch_edit_diff(action, args, paths, signature, *, lang=None, allow_hints=Fa
     return diff if len(diff) <= 4800 else diff[:4800 - len(marker)] + marker
 
 
-def pipeline_edit_diff(args, paths, *, lang=None):
-    raw_edits = (args.get("edits") if isinstance(args, dict) else None) or []
-    valid_edits = [
-        item for item in raw_edits[:16]
-        if isinstance(item, dict) and str(item.get("path") or "").strip()
-    ]
-    if not valid_edits or not paths:
-        return None
-    names = []
-    seen_names = set()
-    for item in valid_edits:
-        name = str(item.get("path") or "").strip()
-        if name and name not in seen_names:
-            seen_names.add(name)
-            names.append(name)
-    parts = [t("approval.diff.file_list", lang=lang, names=", ".join(names)) + "\n"]
-    originals = {}
-    staged = {}
-    labels = {}
-    order = []
-    fallback_parts = []
-    for item, path in zip(valid_edits, paths):
-        label = str(item.get("path") or path.name).strip()
-        old_text = str(item.get("old_text") or "")
-        new_text = str(item.get("new_text") or "")
-        replace_all = bool(item.get("replace_all", False))
-        labels.setdefault(path, label)
-        try:
-            current = staged.get(path)
-            if current is None:
-                current = read_text(path)[1]
-                originals[path] = current
-                order.append(path)
-            count = current.count(old_text) if old_text else 0
-            if not old_text or count == 0 or (count > 1 and not replace_all):
-                fallback_parts.append(unified(old_text, new_text, label))
-                continue
-            staged[path] = current.replace(old_text, new_text) if replace_all else current.replace(old_text, new_text, 1)
-        except (OSError, UnicodeError, ValueError):
-            fallback_parts.append(unified(old_text, new_text, label))
-    for path in order:
-        if path in staged:
-            parts.append(unified(originals[path], staged[path], labels[path]))
-    parts.extend(fallback_parts)
-    diff = "".join(parts)
-    marker = "\n" + t("approval.diff.truncated", lang=lang)
-    return diff if len(diff) <= 4800 else diff[:4800 - len(marker)] + marker
-
-
 def preview(action, args, scope, *, lang=None, allow_hints=False):
     if scope.window_identity is not None:
         return list(scope.window_identity), None
@@ -225,8 +176,6 @@ def preview(action, args, scope, *, lang=None, allow_hints=False):
     if action in BATCH_EDIT_TOOLS:
         diff = batch_edit_diff(action, args, paths, signature, lang=lang, allow_hints=allow_hints)
         return signature, diff
-    if action == "project_pipeline":
-        return signature, pipeline_edit_diff(args, paths, lang=lang)
     for p, entry in zip(paths, signature):
         if p.is_dir() and action not in POWER and action != "run_command":
             entry.append(tree_stamp(p))

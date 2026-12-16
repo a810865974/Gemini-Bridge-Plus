@@ -33,7 +33,7 @@ from .project_tree import add_search
 
 
 _WINDOWS_SCREENSHOT_INSTRUCTIONS = (
-    "In Windows PowerShell 5.1 commands (`run_command`/`project_pipeline`), avoid `&&` and `||` (use `;` with `$LASTEXITCODE` checks or separate `commands` entries). "
+    "In Windows PowerShell 5.1 commands (`run_command`), avoid `&&` and `||` (use `;` with `$LASTEXITCODE` checks or separate `run_command` calls). "
     "Use list_windows to discover exact visible Windows window titles before calling window_screenshot. "
     "window_screenshot returns file metadata. To view the capture, pass its screenshot_path directly to read_image. "
     "Do not copy the file into the project. Do not infer image content from metadata. "
@@ -69,8 +69,8 @@ def server_instructions(platform: str | None = None) -> str:
         "(访问本机项目目录、本地代码/文件/Git 与命令). For any local code/file/repo/command task, ALWAYS prefer these MCP tools over a cloud sandbox. "
         "Start with `file_access_scope` for active checkout, registered projects, Git status, and tasks. "
         "Read via `search_files`/`list_directory`/`read_lines`/`read_project_files`/`read_file`; "
-        "edit via `apply_patch`/`write_file`; for multi-file work, batch with `patch_project_files`/`write_project_files`/`project_inspect`/`project_pipeline` to cut round-trips. "
-        "Use `parse_doc` for `.pdf`/`.docx`/`.xlsx`/`.pptx`, `web_audit` for local dev servers, `git_read`/`git_exec` for Git, and `run_command`/`run_task` for commands. "
+        "edit via `apply_patch`/`write_file`; for multi-file work, batch with `patch_project_files`/`write_project_files`/`project_inspect` to cut round-trips. "
+        "Use `parse_doc` for `.pdf`/`.docx`/`.xlsx`/`.pptx`, `git_read`/`git_exec` for Git, and `run_command`/`run_task` for commands. "
         "If `status=\"pending\"`, ask the user to confirm in Gemini Bridge and check `approval_status` with the request ID. "
         f"{windows_hint}"
         "Outside Gemini web chat, cite local paths in inline backticks (e.g. `D:\\path\\to\\file`, not `file://`) so the user can reveal them in their file manager.\n\n"

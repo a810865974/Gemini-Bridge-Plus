@@ -36,7 +36,7 @@ from .multi_engine import (
 )
 from .multi_engine.manager import _clean_hud_text
 from .ops_groups import _extract_step_job_id, build_ops_groups
-from .power_pack import parse_doc_impl, project_inspect_impl, project_pipeline_impl, web_audit_impl
+from .power_pack import parse_doc_impl, project_inspect_impl
 from .task_progress import TaskProgressStore, build_unified_timeline
 from .workspace_memory import WorkspaceMemoryStore
 
@@ -77,7 +77,7 @@ def _project_inspect_summary(arguments: dict[str, Any]) -> str:
 CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
 MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
-POWER_PACK_ACTIONS = {"project_inspect", "project_pipeline", "parse_doc", "web_audit"}
+POWER_PACK_ACTIONS = {"project_inspect", "parse_doc"}
 
 def get_disabled_tool_map(directory: Path | None = None) -> dict[str, str]:
     """Return {tool_name: plugin_display_name} for all currently disabled built-in plugins."""
@@ -506,21 +506,6 @@ def register_extensions(ctx, state: Path) -> None:
             raw_p = str(arguments.get("path") or "").strip()
             targets = [str(_resolve_project_target(resolver.projects, root, raw_p))] if raw_p else []
             return Scope(project_id, ("read",), targets, f"parse_doc · {raw_p}"[:240])
-        if action == "web_audit":
-            url = str(arguments.get("url") or "").strip()
-            return Scope(project_id, ("read",), [url] if url else [], f"web_audit · {url}"[:240])
-        # project_pipeline
-        edits = arguments.get("edits") or []
-        cmds = arguments.get("commands") or []
-        rights = tuple(r for r, flag in (("write", bool(edits)), ("command", bool(cmds))) if flag) or ("write",)
-        targets = []
-        for e in edits[:16]:
-            if isinstance(e, dict) and e.get("path"):
-                raw_ep = str(e.get("path") or "").strip()
-                if raw_ep:
-                    targets.append(str(_resolve_project_target(resolver.projects, root, raw_ep)))
-        summary = f"project_pipeline · edit×{len(edits)} + cmd×{len(cmds)}"
-        return Scope(project_id, rights, targets, summary[:240])
 
     def resolve_multi_engine(resolver, cid, action, arguments):
         project_id, _, root = resolver.projects.select(arguments.get("project"), None)
@@ -687,29 +672,6 @@ def register_extensions(ctx, state: Path) -> None:
             blocked_roots=(state.resolve(),),
         )
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
-    def project_pipeline(
-        edits: list[dict[str, Any]] | None = None,
-        commands: list[dict[str, Any]] | None = None,
-        stop_on_error: bool = True,
-        rollback_on_verify_fail: bool = False,
-        project: str | None = None,
-    ) -> dict[str, Any]:
-        """1-step atomic multi-file edit (preflights in memory, captures a pre-mutation Checkpoint snapshot, and writes atomically) followed by bounded verification/build commands (capped at 25s each; optionally rolls back to Checkpoint on command failure)."""
-        project_id, _, root = ctx.projects.select(project, None)
-        return project_pipeline_impl(
-            root,
-            edits=edits,
-            commands=commands,
-            stop_on_error=stop_on_error,
-            rollback_on_verify_fail=rollback_on_verify_fail,
-            cp_store=cp_store,
-            task_store=task_store,
-            project_id=project_id,
-            path_guard=getattr(ctx.projects, "path", None),
-            blocked_roots=(state.resolve(),),
-        )
-
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def parse_doc(
         path: str,
@@ -728,25 +690,6 @@ def register_extensions(ctx, state: Path) -> None:
             start_char=start_char,
             max_chars=max_chars,
             max_pages=max_pages,
-        )
-
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    def web_audit(
-        url: str,
-        width: int = 1280,
-        height: int = 800,
-        wait_ms: int = 900,
-        capture_screenshot: bool = False,
-        project: str | None = None,
-    ) -> dict[str, Any]:
-        """Audit a local loopback frontend URL (http://localhost or 127.0.0.1) via local headless Chrome/Edge CDP: checks blank screen, console/page errors, failed network requests, broken images, horizontal overflow, and interactive controls."""
-        return web_audit_impl(
-            url,
-            width=width,
-            height=height,
-            wait_ms=wait_ms,
-            capture_screenshot=capture_screenshot,
-            screenshot_dir=state / ".runs" / "web_audit",
         )
 
     async def _start_agent_job(*, timeout_sec, **params):

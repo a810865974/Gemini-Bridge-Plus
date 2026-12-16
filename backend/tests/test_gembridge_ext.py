@@ -1193,14 +1193,11 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(saved["todos"], [])
             self.assertIsNone(saved["latestReport"])
 
-    def test_power_pack_inspect_pipeline_doc_and_web_audit(self) -> None:
+    def test_power_pack_inspect_and_doc(self) -> None:
         import zipfile
-        from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
         from gemini_bridge.gembridge_ext.power_pack import (
             parse_doc_impl,
             project_inspect_impl,
-            project_pipeline_impl,
-            web_audit_impl,
         )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1225,42 +1222,7 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(insp["grep"]["greet"])
             self.assertIn("1: def greet():", insp["reads"][0]["content"])
 
-            # 2. project_pipeline atomic preflight failure writes ZERO files
-            cp_store = CheckpointStore(Path(tmp) / "cps")
-            bad = project_pipeline_impl(
-                root,
-                edits=[
-                    {"path": "src/app.py", "old_text": "hello", "new_text": "world"},
-                    {"path": "src/util.py", "old_text": "NONEXISTENT", "new_text": "99"},
-                ],
-                cp_store=cp_store,
-                project_id="proj",
-            )
-            self.assertFalse(bad["ok"])
-            self.assertEqual(bad["stage"], "preflight")
-            self.assertIn("'hello'", f1.read_text(encoding="utf-8"))
-
-            # 3. project_pipeline atomic success + checkpoint capture + command
-            good = project_pipeline_impl(
-                root,
-                edits=[
-                    {"path": "src/app.py", "old_text": "hello", "new_text": "world"},
-                    {"path": "src/util.py", "old_text": "42", "new_text": "100"},
-                ],
-                commands=[{"name": "echo", "command": "Write-Output 'ok'" if os.name == "nt" else "echo ok"}],
-                cp_store=cp_store,
-                project_id="proj",
-            )
-            self.assertTrue(good["ok"], good)
-            self.assertIsNotNone(good["checkpoint_id"])
-            self.assertIn("'world'", f1.read_text(encoding="utf-8"))
-            self.assertEqual(good["commands"][0]["exit_code"], 0)
-            # Restoring the captured checkpoint rolls both files back
-            cp_store.restore_checkpoint(good["checkpoint_id"])
-            self.assertIn("'hello'", f1.read_text(encoding="utf-8"))
-            self.assertIn("42", f2.read_text(encoding="utf-8"))
-
-            # 4. parse_doc on synthetic .docx & .pptx (pure stdlib)
+            # 2. parse_doc on synthetic .docx & .pptx (pure stdlib)
             docx_path = root / "sample.docx"
             with zipfile.ZipFile(docx_path, "w") as zf:
                 zf.writestr(
@@ -1285,10 +1247,6 @@ class TestGemBridgeExt(unittest.TestCase):
             ppt_res = parse_doc_impl(str(pptx_path), project_root=root)
             self.assertTrue(ppt_res["ok"])
             self.assertIn("Slide Title", ppt_res["content"])
-
-            # 5. web_audit rejects non-loopback URLs
-            with self.assertRaises(PermissionError):
-                web_audit_impl("https://example.com/")
 
     def test_builtin_plugin_toggles_persistence(self) -> None:
         from gemini_bridge.gembridge_ext.hub_bridge import (
@@ -2063,8 +2021,6 @@ class TestGemBridgeExt(unittest.TestCase):
             ("run_command", "ok"), ("run_command", "succeeded"),
             ("run_command", "timed_out"), ("run_command", "ok"),
             ("run_task", "ok"), ("run_task", "ok"),
-            ("project_pipeline", "ok"), ("project_pipeline", "ok"),
-            ("web_audit", "ok"), ("web_audit", "ok"),
             ("git_exec", "ok"), ("git_exec", "ok"), ("git_exec", "ok"),
         ]
         activities = [
@@ -2079,19 +2035,7 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(result["count"], 1)
         group = result["items"][0]
         self.assertEqual(group["stepCount"], len(actions))
-        self.assertEqual(group["displayStepCount"], 7)
-
-    def test_project_pipeline_rejects_high_risk_command(self) -> None:
-        from gemini_bridge.gembridge_ext.power_pack import project_pipeline_impl
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with self.assertRaises(PermissionError):
-                project_pipeline_impl(
-                    root,
-                    edits=[],
-                    commands=[{"command": "powershell -Command Get-Process"}],
-                )
+        self.assertEqual(group["displayStepCount"], 5)
 
     def test_non_git_root_checkouts_returns_empty(self) -> None:
         from gemini_bridge.project_registry import Projects
@@ -2160,13 +2104,6 @@ class TestGemBridgeExt(unittest.TestCase):
 
             res_inspect = registered["project_inspect"](list_dirs=["."])
             self.assertTrue(res_inspect.get("ok"), res_inspect)
-
-            res_pipe = registered["project_pipeline"](
-                edits=[{"path": "hello.txt", "old_text": "world", "new_text": "bridge"}],
-                commands=[],
-            )
-            self.assertTrue(res_pipe.get("ok"), res_pipe)
-            self.assertEqual((proj_dir / "hello.txt").read_text(encoding="utf-8"), "hello bridge\n")
 
             try:
                 res_doc = registered["parse_doc"](path="hello.txt")
@@ -2674,20 +2611,11 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertFalse(res_missing["ok"])
             self.assertIn("cp_nonexistent", res_missing.get("missing", []))
 
-            # 2. ai_reviewer never marks agent_delegate, command-bearing project_pipeline, or pytest/scripts as low
+            # 2. ai_reviewer never marks agent_delegate or pytest/scripts as low
             st = base / "rev_state"
             st.mkdir()
             r_del = review_action(st, action="agent_delegate", project="demo", targets=["src/a.py"], impact="delegate")
             self.assertEqual(r_del["risk"], "high")
-            r_pipe = review_action(
-                st,
-                action="project_pipeline",
-                project="demo",
-                targets=["src/a.py"],
-                impact="pipeline",
-                args={"edits": [{"path": "src/a.py"}], "commands": ["pytest"]},
-            )
-            self.assertIn(r_pipe["risk"], ("medium", "high"))
             r_pytest = review_action(
                 st,
                 action="run_command",
@@ -2708,7 +2636,6 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(r_script["risk"], "high")
 
     def test_batch4_agy_review_fixes_and_usage_normalization(self):
-        from gemini_bridge.gembridge_ext.ai_reviewer import review_action
         from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
         from gemini_bridge.gembridge_ext.multi_engine import (
             _normalize_token_usage,
@@ -2731,25 +2658,9 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertIn("grep", prefix)
         self.assertIn("MCP", prefix)
 
-        # 3. ai_reviewer extracts dict command in project_pipeline
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
-            st = base / "rev_state"
-            st.mkdir()
-            r_dict_cmd = review_action(
-                st,
-                action="project_pipeline",
-                project="demo",
-                targets=["src/a.py"],
-                impact="pipeline",
-                args={
-                    "edits": [{"path": "src/a.py"}],
-                    "commands": [{"command": "rm -rf /tmp/x"}],
-                },
-            )
-            self.assertEqual(r_dict_cmd["risk"], "critical")
-
-            # 4. CheckpointStore.record_after_edit writes after_sha256
+            # 3. CheckpointStore.record_after_edit writes after_sha256
             store = CheckpointStore(base / "cp_state")
             f1 = base / "a.txt"
             f1.write_text("v1", encoding="utf-8")
@@ -2807,26 +2718,16 @@ class TestGemBridgeExt(unittest.TestCase):
         st3, _ = Permissions.describe(r_run)
         self.assertEqual(st3, "running")
 
-    def test_batch6_pipeline_prevalidate_checkpoint_tx_and_hub_lock_timeout(self):
+    def test_batch6_checkpoint_tx_and_hub_lock_timeout(self):
         import asyncio
         from unittest.mock import AsyncMock, patch
         from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
         from gemini_bridge.gembridge_ext.mcp_hub import McpHub, _ServerRuntime
-        from gemini_bridge.gembridge_ext.power_pack import project_pipeline_impl
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             f1 = base / "demo.txt"
             f1.write_text("original\n", encoding="utf-8")
-
-            # 1. project_pipeline validates commands & cwd BEFORE writing any file
-            with self.assertRaises(ValueError):
-                project_pipeline_impl(
-                    base,
-                    edits=[{"path": "demo.txt", "old_text": "original", "new_text": "mutated"}],
-                    commands=[{"command": "echo hi", "cwd": "does_not_exist_dir"}],
-                )
-            self.assertEqual(f1.read_text(encoding="utf-8"), "original\n")
 
             # 2. restore_checkpoint aborts without touching disk if undo capture fails
             store = CheckpointStore(base / "cp_state")
@@ -5578,7 +5479,7 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(fb["flash_status"], "verification_failed")
             self.assertIn("RuntimeError: widget_cache exploded", fb["summary"])
 
-    def test_audit_batch1_redaction_hub_compact_projection_and_pipeline(self):
+    def test_audit_batch1_redaction_hub_compact_projection(self):
         import asyncio
         import io
         from types import SimpleNamespace
@@ -5590,7 +5491,6 @@ class TestGemBridgeExt(unittest.TestCase):
         from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager, expand_digest
         from gemini_bridge.gembridge_ext.raw_log import RawLog
         from gemini_bridge.permission_engine import Permissions
-        from gemini_bridge.permission_scope import Scope, preview
 
         # 1. Expanded redact_secrets patterns + unified _call_llm outbound redaction
         raw_secrets = (
@@ -5890,51 +5790,10 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(compacted_with_notes.structuredContent["_owner_messages"], notes)
             self.assertIn("rows", compacted_with_notes.structuredContent["matches"])
 
-            # 5. project_pipeline preview diff & rule_review_action real edit line sizing
-            target_a = proj / "mod.py"
-            target_a.write_text("alpha = 1\nbeta = 2\n", encoding="utf-8")
-            pipe_args = {
-                "edits": [{"path": "mod.py", "old_text": "alpha = 1", "new_text": "alpha = 99"}],
-                "commands": [],
-            }
-            pipe_scope = Scope("demo", ("write",), [str(target_a)], "project_pipeline")
-            _sig, pipe_diff = preview("project_pipeline", pipe_args, pipe_scope, lang="zh-CN")
-            self.assertIsNotNone(pipe_diff)
-            self.assertIn("-alpha = 1", pipe_diff)
-            self.assertIn("+alpha = 99", pipe_diff)
-
-            small_rev = ai_reviewer.rule_review_action(
-                action="project_pipeline", project="demo", targets=[str(target_a)], diff="", args=pipe_args,
-            )
-            self.assertEqual(small_rev["risk"], "low")
-            self.assertNotIn("0 行", small_rev["reason"])
-
-            med_edits = {"edits": [{"path": "mod.py", "old_text": "a\n" * 90, "new_text": "b\n" * 90}], "commands": []}
-            med_rev = ai_reviewer.rule_review_action(
-                action="project_pipeline", project="demo", targets=[str(target_a)], diff="", args=med_edits,
-            )
-            self.assertEqual(med_rev["risk"], "medium")
-
-            high_edits = {"edits": [{"path": "mod.py", "old_text": "a\n" * 220, "new_text": "b\n" * 220}], "commands": []}
-            high_rev = ai_reviewer.rule_review_action(
-                action="project_pipeline", project="demo", targets=[str(target_a)], diff="", args=high_edits,
-            )
-            self.assertEqual(high_rev["risk"], "high")
-
-            high_with_cmd = ai_reviewer.rule_review_action(
-                action="project_pipeline",
-                project="demo",
-                targets=[str(target_a)],
-                diff="",
-                args={**high_edits, "commands": ["pytest"]},
-            )
-            self.assertEqual(high_with_cmd["risk"], "high")
-
-    def test_audit_batch2_and_batch3_sqlite_watcher_hud_retry_and_process_cleanup(self):
+    def test_audit_batch2_and_batch3_sqlite_watcher_hud_retry(self):
         import asyncio
         from contextlib import closing
         import sqlite3
-        import sys
         import time
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -5942,7 +5801,6 @@ class TestGemBridgeExt(unittest.TestCase):
         from gemini_bridge.desktop_ui import ApprovalWatcher, StateBroadcastCoalescer
         from gemini_bridge.gembridge_ext import hub_bridge
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
-        from gemini_bridge.gembridge_ext.power_pack import project_pipeline_impl
         from gemini_bridge.owner_auth import OwnerAuth
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -6172,47 +6030,6 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(ai_cards[0]["status"], "failed")
             evidence_blocks, _ = hub_bridge._hud_ai_turns(ai_cards, by_job, links, scope="card")
             self.assertIn("landed_before_fail.py", "\n".join(evidence_blocks))
-
-            # 5. project_pipeline_impl timeout terminates child process tree cleanly via powershell_job
-            pid_marker = proj / "orphan_pid.txt"
-            spawner = proj / "spawn_child.py"
-            spawner.write_text(
-                "import pathlib, subprocess, sys, time\n"
-                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(45)'])\n"
-                "pathlib.Path('orphan_pid.txt').write_text(str(p.pid), encoding='utf-8')\n"
-                "time.sleep(30)\n",
-                encoding="utf-8",
-            )
-            t_pipe = time.monotonic()
-            pipe_res = project_pipeline_impl(
-                root=proj,
-                project_id="demo",
-                cp_store=cp_store,
-                task_store=None,
-                edits=[],
-                commands=[{"command": "python spawn_child.py", "timeout_seconds": 3}],
-            )
-            pipe_elapsed = time.monotonic() - t_pipe
-            self.assertLess(pipe_elapsed, 12.0)
-            self.assertFalse(pipe_res["ok"])
-            self.assertTrue(pipe_res["commands"][0]["timed_out"])
-            self.assertTrue(pid_marker.is_file(), "spawn_child.py did not start grandchild process")
-            child_pid = int(pid_marker.read_text(encoding="utf-8").strip())
-            time.sleep(0.25)
-            if sys.platform == "win32":
-                import ctypes
-                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-                STILL_ACTIVE = 259
-                h_proc = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, child_pid)
-                alive = False
-                if h_proc:
-                    try:
-                        code = ctypes.c_ulong(0)
-                        if ctypes.windll.kernel32.GetExitCodeProcess(h_proc, ctypes.byref(code)):
-                            alive = int(code.value) == STILL_ACTIVE
-                    finally:
-                        ctypes.windll.kernel32.CloseHandle(h_proc)
-                self.assertFalse(alive, f"Grandchild process {child_pid} leaked after pipeline timeout")
 
     def test_gemini_web_ops_binding_changed_files_and_async_hud_summary(self):
         import asyncio
@@ -6663,7 +6480,7 @@ class TestGemBridgeExt(unittest.TestCase):
             # 1. Composite ("write", "command") with both in "ask"
             base_policy = {**dict.fromkeys(KEYS, "deny"), "write": "ask", "command": "ask",
                            "connectionId": cid, "tasks": {}, "plugins": {}, "commandAllowPrefixes": []}
-            aid = _seed_and_enqueue(base_policy, "project_pipeline", ("write", "command"))
+            aid = _seed_and_enqueue(base_policy, "agent_delegate", ("write", "command"))
             res = store.decide(aid, "allow_all", instance=instance)
             self.assertEqual(res["status"], "running")
             with store.read_snapshot() as db:
@@ -6693,7 +6510,7 @@ class TestGemBridgeExt(unittest.TestCase):
 
             # 4. Partial already allowed: write="allow", command="ask"
             partial_policy = {**base_policy, "write": "allow", "command": "ask"}
-            aid4 = _seed_and_enqueue(partial_policy, "project_pipeline", ("write", "command"))
+            aid4 = _seed_and_enqueue(partial_policy, "agent_delegate", ("write", "command"))
             store.decide(aid4, "allow_all", instance=instance)
             with store.read_snapshot() as db:
                 _, saved4 = store.policy(db, cid, project)
@@ -6701,13 +6518,13 @@ class TestGemBridgeExt(unittest.TestCase):
 
             # 5. Deny protection: command="deny" must raise revision_conflict
             deny_policy = {**base_policy, "write": "allow", "command": "deny"}
-            aid5 = _seed_and_enqueue(deny_policy, "project_pipeline", ("write", "command"))
+            aid5 = _seed_and_enqueue(deny_policy, "agent_delegate", ("write", "command"))
             with self.assertRaises(Problem) as ctx_deny:
                 store.decide(aid5, "allow_all", instance=instance)
             self.assertEqual(ctx_deny.exception.code, "revision_conflict")
 
             # 6. allow_similar on non-run_command still rejected
-            aid6 = _seed_and_enqueue(base_policy, "project_pipeline", ("write", "command"))
+            aid6 = _seed_and_enqueue(base_policy, "agent_delegate", ("write", "command"))
             with self.assertRaises(Problem) as ctx_sim:
                 store.decide(aid6, "allow_similar", instance=instance)
             self.assertEqual(ctx_sim.exception.code, "invalid_decision")
@@ -7309,9 +7126,8 @@ class TestGemBridgeExt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(run(Path(tmp)))
 
-    def test_p0_redact_secrets_glued_and_pipeline_restore_checkpoint(self) -> None:
-        import sys
-        from gemini_bridge.gembridge_ext import config, power_pack
+    def test_p0_redact_secrets_glued(self) -> None:
+        from gemini_bridge.gembridge_ext import config
 
         # 1. Chinese-glued, URL-encoded, JSON-escaped secret redaction + clean text fast-path
         glued = (
@@ -7336,45 +7152,8 @@ class TestGemBridgeExt(unittest.TestCase):
         clean = "task-1234567890abcdefghij normal_text_without_secrets"
         self.assertEqual(config.redact_secrets(clean), clean)
 
-        # 2. project_pipeline_impl calls restore_checkpoint(cp_id, force=True, allowed_root=base)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "sample.txt"
-            target.write_text("before\n", encoding="utf-8")
-
-            calls: list[tuple[str, dict[str, object]]] = []
-
-            class _FakeCpStore:
-                def capture(self, *_args, **_kwargs):
-                    return "cp_test_1"
-
-                def record_after_edit(self, *_args, **_kwargs):
-                    return None
-
-                def restore_checkpoint(self, cp_id, **kwargs):
-                    calls.append((cp_id, kwargs))
-                    target.write_text("before\n", encoding="utf-8")
-                    return {"ok": True}
-
-            res = power_pack.project_pipeline_impl(
-                root,
-                edits=[{"path": "sample.txt", "old_text": "before", "new_text": "after"}],
-                commands=[{"command": "python -m unittest nonexistent_module_for_rollback_test"}],
-                rollback_on_verify_fail=True,
-                cp_store=_FakeCpStore(),
-            )
-            self.assertFalse(res["ok"])
-            self.assertTrue(res.get("rolled_back"))
-            self.assertEqual(res.get("rollback_method"), "checkpoint")
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0][0], "cp_test_1")
-            self.assertFalse(calls[0][1].get("force"))
-            self.assertEqual(calls[0][1].get("allowed_root"), root.resolve())
-            self.assertEqual(target.read_text(encoding="utf-8"), "before\n")
-
-    def test_p0_audit_secret_redaction_and_pipeline_hardening(self) -> None:
-        from unittest import mock
-        from gemini_bridge.gembridge_ext import config, power_pack
+    def test_p0_audit_secret_redaction(self) -> None:
+        from gemini_bridge.gembridge_ext import config
 
         # P1-01: Hyphen / underscore glued tokens must still be redacted
         for sample, leaked in (
@@ -7434,177 +7213,6 @@ class TestGemBridgeExt(unittest.TestCase):
             for pat in config._SECRET_PATTERNS:
                 direct = pat.sub(config._replace_secret, direct)
             self.assertEqual(config.redact_secrets(uni_sample), direct)
-
-        # P1-04: Verification process launch exception still triggers rollback & sets verification_error
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "app.py"
-            target.write_text("v = 1\n", encoding="utf-8")
-            with mock.patch("subprocess.Popen", side_effect=OSError("spawn failed")):
-                res = power_pack.project_pipeline_impl(
-                    root,
-                    edits=[{"path": "app.py", "old_text": "v = 1", "new_text": "v = 2"}],
-                    commands=[{"command": "python -V"}],
-                    rollback_on_verify_fail=True,
-                )
-            self.assertFalse(res["ok"])
-            self.assertIn("spawn failed", res.get("verification_error", ""))
-            self.assertTrue(res.get("rolled_back"))
-            self.assertEqual(res.get("rollback_method"), "originals")
-            self.assertEqual(target.read_text(encoding="utf-8"), "v = 1\n")
-
-        # P1-05: PermissionError from checkpoint restore fails closed (no unsafe originals fallback)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "app.py"
-            target.write_text("v = 1\n", encoding="utf-8")
-
-            class _SecFailCp:
-                def capture(self, *_a, **_kw):
-                    return "cp_sec_1"
-                def record_after_edit(self, *_a, **_kw):
-                    return None
-                def restore_checkpoint(self, *_a, **_kw):
-                    raise PermissionError("reparse point escape")
-
-            res = power_pack.project_pipeline_impl(
-                root,
-                edits=[{"path": "app.py", "old_text": "v = 1", "new_text": "v = 2"}],
-                commands=[{"command": "python -m unittest nonexistent_mod_sec"}],
-                rollback_on_verify_fail=True,
-                cp_store=_SecFailCp(),
-            )
-            self.assertFalse(res["ok"])
-            self.assertFalse(res.get("rolled_back"))
-            self.assertIn("reparse point escape", res.get("checkpoint_restore_error", ""))
-            self.assertEqual(target.read_text(encoding="utf-8"), "v = 2\n")
-
-        # P1-06: Concurrent modification during verification preserves user edit & reports rollback_conflicts
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "app.py"
-            target.write_text("v = 1\n", encoding="utf-8")
-
-            def _edit_during_verify(*_a, **_kw):
-                target.write_text("v = 999 # user IDE edit\n", encoding="utf-8")
-                raise OSError("verify boom")
-
-            with mock.patch("subprocess.Popen", side_effect=_edit_during_verify):
-                res = power_pack.project_pipeline_impl(
-                    root,
-                    edits=[{"path": "app.py", "old_text": "v = 1", "new_text": "v = 2"}],
-                    commands=[{"command": "python -V"}],
-                    rollback_on_verify_fail=True,
-                )
-            self.assertFalse(res["ok"])
-            self.assertFalse(res.get("rolled_back"))
-            self.assertTrue(res.get("rollback_conflicts"))
-            self.assertEqual(target.read_text(encoding="utf-8"), "v = 999 # user IDE edit\n")
-
-        # P2-02: Checkpoint non-security failure + originals fallback preserves checkpoint_restore_error & rollback_method
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "app.py"
-            target.write_text("v = 1\n", encoding="utf-8")
-
-            class _PartialFailCp:
-                def capture(self, *_a, **_kw):
-                    return "cp_part_1"
-                def record_after_edit(self, *_a, **_kw):
-                    return None
-                def restore_checkpoint(self, *_a, **_kw):
-                    return {"ok": False, "error": "partial restore"}
-
-            res = power_pack.project_pipeline_impl(
-                root,
-                edits=[{"path": "app.py", "old_text": "v = 1", "new_text": "v = 2"}],
-                commands=[{"command": "python -m unittest nonexistent_mod_diag"}],
-                rollback_on_verify_fail=True,
-                cp_store=_PartialFailCp(),
-            )
-            self.assertFalse(res["ok"])
-            self.assertTrue(res.get("rolled_back"))
-            self.assertEqual(res.get("rollback_method"), "originals")
-            self.assertEqual(res.get("checkpoint_restore_error"), "partial restore")
-            self.assertNotIn("rollback_error", res)
-            self.assertEqual(target.read_text(encoding="utf-8"), "v = 1\n")
-
-        # Round 2 R05: Windows CRLF file edited with LF multi-line old_text matches and preserves CRLF
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "win.txt"
-            target.write_bytes(b"first\r\nsecond\r\nthird\r\n")
-            res = power_pack.project_pipeline_impl(
-                root,
-                edits=[{"path": "win.txt", "old_text": "first\nsecond", "new_text": "FIRST\nSECOND"}],
-                commands=[],
-                rollback_on_verify_fail=True,
-            )
-            self.assertTrue(res["ok"])
-            self.assertEqual(target.read_bytes(), b"FIRST\r\nSECOND\r\nthird\r\n")
-
-        # Round 2 R07: Phase 2 partial failure (A written, user edits A, B write fails) preserves user edit on A
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            fa = root / "a.txt"
-            fb = root / "b.txt"
-            fa.write_text("A1\n", encoding="utf-8")
-            fb.write_text("B1\n", encoding="utf-8")
-            real_replace = os.replace
-            replace_count = 0
-
-            def _flaky_replace(src, dst):
-                nonlocal replace_count
-                replace_count += 1
-                if replace_count == 1:
-                    real_replace(src, dst)
-                    # Simulate concurrent user edit on A right after A is committed
-                    fa.write_text("A_USER_EDIT\n", encoding="utf-8")
-                    return
-                raise OSError("B locked")
-
-            with mock.patch("os.replace", side_effect=_flaky_replace):
-                with self.assertRaises(RuntimeError) as ctx:
-                    power_pack.project_pipeline_impl(
-                        root,
-                        edits=[
-                            {"path": "a.txt", "old_text": "A1", "new_text": "A2"},
-                            {"path": "b.txt", "old_text": "B1", "new_text": "B2"},
-                        ],
-                        commands=[],
-                        rollback_on_verify_fail=True,
-                    )
-            self.assertIn("concurrent modification conflicts preserved", str(ctx.exception))
-            self.assertEqual(fa.read_text(encoding="utf-8"), "A_USER_EDIT\n")
-
-        # Round 3: Concurrent edit during restore fsync() window is detected right before os.replace()
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            target = root / "app.py"
-            target.write_text("v = 1\n", encoding="utf-8")
-            real_fsync = os.fsync
-            fsync_calls = 0
-
-            def _edit_during_restore_fsync(fd):
-                nonlocal fsync_calls
-                fsync_calls += 1
-                real_fsync(fd)
-                # fsync #1 is Phase 2 write; fsync #2 is Phase 3 restore temp file
-                if fsync_calls == 2:
-                    target.write_text("v = 777 # edited during restore fsync\n", encoding="utf-8")
-
-            with mock.patch("os.fsync", side_effect=_edit_during_restore_fsync):
-                with mock.patch("subprocess.Popen", side_effect=OSError("verify fail")):
-                    res = power_pack.project_pipeline_impl(
-                        root,
-                        edits=[{"path": "app.py", "old_text": "v = 1", "new_text": "v = 2"}],
-                        commands=[{"command": "python -V"}],
-                        rollback_on_verify_fail=True,
-                    )
-            self.assertFalse(res["ok"])
-            self.assertFalse(res.get("rolled_back"))
-            self.assertTrue(res.get("rollback_conflicts"))
-            self.assertEqual(target.read_text(encoding="utf-8"), "v = 777 # edited during restore fsync\n")
 
 
 if __name__ == "__main__":

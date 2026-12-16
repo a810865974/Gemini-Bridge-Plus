@@ -54,7 +54,6 @@ MUTATING_OR_EXEC_ACTIONS = {
     "git_exec",
     "run_command",
     "run_task",
-    "project_pipeline",
     "agent_delegate",
 }
 _ERR_RE = re.compile(r"err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout", re.IGNORECASE)
@@ -109,9 +108,7 @@ ACTION_ZH: dict[str, str] = {
     "run_task": "运行项目任务",
     "project_inspect": "复合项目探针",
     "permission_confirm": "权限确认",
-    "project_pipeline": "原子编辑流水线",
     "parse_doc": "解析本地文档",
-    "web_audit": "本地前端自检",
     "mcp_hub_search": "检索本地 MCP",
     "mcp_hub_call": "调用本地 MCP",
     "workspace_memory_read": "读取工作区记忆",
@@ -340,7 +337,7 @@ def _match_engine_usage(
 
 _FILE_EDIT_ACTIONS = frozenset({
     "apply_patch", "patch_project_files", "write_file",
-    "write_project_files", "project_pipeline", "agent_delegate",
+    "write_project_files", "agent_delegate",
 })
 _GEMINI_WEB_FILE_MUTATING_ACTIONS = frozenset({
     "apply_patch",
@@ -420,7 +417,7 @@ def _step_recovers_failure(failed_step: dict[str, Any], later_step: dict[str, An
             _extract_step_job_id(failed_step) == _extract_step_job_id(later_step)
         )
     if f_act in _FILE_EDIT_ACTIONS and l_act in _FILE_EDIT_ACTIONS:
-        if l_act in ("project_pipeline", "agent_delegate") or f_act in ("project_pipeline", "agent_delegate"):
+        if "agent_delegate" in (l_act, f_act):
             return True
         f_targets = _step_file_targets(failed_step)
         l_targets = _step_file_targets(later_step)
@@ -752,7 +749,7 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
 _MERGE_DISPLAY_ACTIONS = {
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
     "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
-    "write_file", "write_project_files", "run_command", "run_task", "project_pipeline", "web_audit",
+    "write_file", "write_project_files", "run_command", "run_task",
 }
 
 
@@ -1057,7 +1054,7 @@ def build_ops_groups(
             if cp_proj and g["projectId"] and cp_proj != g["projectId"]:
                 continue
             has_long_write = any(
-                str(s.get("action") or "") in ("agent_delegate", "project_pipeline")
+                s.get("action") == "agent_delegate"
                 for s in g["steps"]
             )
             start_bound = g["_oldestTs"] - (60.0 if has_long_write else 5.0)

@@ -54,4 +54,4 @@ $env:GEMINI_BRIDGE_UI_LEGACY = "1"; gemini-bridge app
 1. **自动 `@LocalPilot`**（参考 `SDAS123F` `fde217a`）：已激活会话每轮自动续挂连接器提及（`bridge_overlay.js`），不重复插入、不影响未激活会话。
 2. **后台标签页授权卡秒扫**（参考 `SDAS123F` `680eadd`）：切到后台标签页时绕开定时器节流与隐藏 `rect` 拦截，及时扫出网页确认卡（`consent_detector.js` / `bridge_overlay.js`）。
 3. **`connectNative` 持久管道 + 合并轮询**（参考 `SDAS123F` `88f9aba`）：复用持久长连接（60s 空闲断开、断连自动重连并保留 `sendNativeMessage` 降级回退）+ 按 `chatPath` 合并并发 `dashboard.get` 轮询（`api.js` / `background.js` / `bridge_overlay.js`）。
-4. **写后校验失败自动回滚 Checkpoint**（借鉴 `pip-hud` 思路自写，不抄 Apache-2.0 代码）：`project_pipeline` 新增可选 `rollback_on_verify_fail: bool = False` 开关，校验命令失败时通过 `checkpoints.py`（及内存原件兜底）原子回滚（`power_pack.py` / `hub_bridge.py`）。
+4. **写后校验失败自动回滚 Checkpoint**（已下线）：`project_pipeline` 及其 `rollback_on_verify_fail` 选项已移除。

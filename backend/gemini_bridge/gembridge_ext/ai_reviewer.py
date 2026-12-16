@@ -285,25 +285,6 @@ def get_public_review_config(cfg: dict[str, Any] | Path) -> dict[str, Any]:
     }
 
 
-def _estimate_pipeline_edit_lines(args: dict[str, Any] | None) -> int:
-    if not isinstance(args, dict):
-        return 0
-    edits = args.get("edits")
-    if not isinstance(edits, list):
-        return 0
-    total = 0
-    has_edit = False
-    for item in edits:
-        if not isinstance(item, dict):
-            continue
-        old_s = str(item.get("old_text") or "")
-        new_s = str(item.get("new_text") or "")
-        if old_s or new_s:
-            has_edit = True
-        total += (len(old_s.splitlines()) if old_s else 0) + (len(new_s.splitlines()) if new_s else 0)
-    return max(1, total) if has_edit else 0
-
-
 def rule_review_action(
     *,
     action: str,
@@ -317,15 +298,7 @@ def rule_review_action(
     """Deterministic zero-key local safety rules. Always returns ok=True."""
     is_zh = str(lang or "zh-CN").lower().startswith("zh")
     target_list = [str(x) for x in (targets or []) if x]
-    if action == "project_pipeline" and not target_list and isinstance(args, dict):
-        target_list = [
-            str(item.get("path")).strip()
-            for item in (args.get("edits") or [])
-            if isinstance(item, dict) and str(item.get("path") or "").strip()
-        ]
     diff_lines = len((diff or "").splitlines())
-    if action == "project_pipeline":
-        diff_lines = max(diff_lines, _estimate_pipeline_edit_lines(args))
     cmd = str((args or {}).get("command") or "").strip()
 
     def _pack(risk: str, zh_sum: str, en_sum: str, zh_reason: str, en_reason: str) -> dict[str, Any]:
@@ -405,7 +378,7 @@ def rule_review_action(
             f"Will run: {cmd[:140]}",
         )
 
-    # 4. Explicit high-risk actions (including agent delegation and command-bearing pipelines)
+    # 4. Explicit high-risk actions (including agent delegation)
     if action == "agent_delegate":
         return _pack(
             "high",
@@ -413,46 +386,6 @@ def rule_review_action(
             "External agent code delegation requires manual review",
             impact[:180] or "agent_delegate 将调用外部代理修改工作区并可能运行验证命令。",
             impact[:180] or "agent_delegate invokes an external coding agent to modify workspace files.",
-        )
-    if action == "project_pipeline" and isinstance(args, dict) and (args.get("commands") or []):
-        pipe_cmds: list[str] = []
-        for c in (args.get("commands") or []):
-            raw_c = c.get("command") if isinstance(c, dict) else c
-            sc = str(raw_c or "").strip()
-            if sc:
-                pipe_cmds.append(sc)
-        if not pipe_cmds:
-            pipe_cmds = [""]
-        if any(_CRITICAL_CMD_RE.search(c) for c in pipe_cmds):
-            return _pack(
-                "critical",
-                "流水线包含高破坏性验证命令",
-                "Pipeline includes destructive verification command",
-                f"命中高危命令规则：{pipe_cmds[0][:140]}",
-                f"Critical command detected in pipeline: {pipe_cmds[0][:140]}",
-            )
-        if any(_SHELL_CHAIN_RE.search(c) or _DYNAMIC_OR_SCRIPT_CMD_RE.search(c) for c in pipe_cmds):
-            return _pack(
-                "high",
-                "流水线包含复合命令或脚本执行",
-                "Pipeline includes chained command or script execution",
-                f"包含 {len(pipe_cmds)} 条验证命令，建议人工确认。",
-                f"Includes {len(pipe_cmds)} verification command(s); manual review recommended.",
-            )
-        if len(target_list) > 6 or diff_lines > 400:
-            return _pack(
-                "high",
-                f"流水线包含大范围改动（{len(target_list)} 个文件 / {diff_lines} 行）及验证命令",
-                f"Pipeline combines large edit ({len(target_list)} files / {diff_lines} lines) with commands",
-                f"涉及 {len(target_list)} 个文件且将执行 {len(pipe_cmds)} 条验证命令，建议人工确认。",
-                f"Touches {len(target_list)} files and runs {len(pipe_cmds)} command(s); manual review recommended.",
-            )
-        return _pack(
-            "medium",
-            f"流水线将执行 {len(pipe_cmds)} 条本机验证命令",
-            f"Pipeline executes {len(pipe_cmds)} local verification command(s)",
-            f"首条命令：{pipe_cmds[0][:120]}",
-            f"First command: {pipe_cmds[0][:120]}",
         )
     if action in _HIGH_RISK_ACTIONS or (action == "git_exec" and "push" in str(args or "").lower()):
         return _pack(
