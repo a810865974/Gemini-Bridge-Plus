@@ -46,6 +46,7 @@ class ChromePoolConfig:
     foreground: bool = False
     stall_timeout_s: float = 90.0
     no_output_stall_s: float = 150.0
+    auto_approve_mcp: bool = True
 
 
 def find_chrome_executable() -> str | None:

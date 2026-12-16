@@ -126,6 +126,10 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
             _pick("geminiWebClosedLoopReview", DEFAULT_CONFIG["geminiWebClosedLoopReview"]),
             bool(DEFAULT_CONFIG["geminiWebClosedLoopReview"]),
         ),
+        "geminiWebAutoApproveMcp": _parse_bool(
+            _pick("geminiWebAutoApproveMcp", DEFAULT_CONFIG["geminiWebAutoApproveMcp"]),
+            bool(DEFAULT_CONFIG["geminiWebAutoApproveMcp"]),
+        ),
         "geminiWebMinSendIntervalSec": _web_int("geminiWebMinSendIntervalSec", 3, 60),
         "geminiWebCooldownSec": _web_int("geminiWebCooldownSec", 30, 600),
         "geminiWebStallTimeoutSec": _web_int("geminiWebStallTimeoutSec", 30, 600),

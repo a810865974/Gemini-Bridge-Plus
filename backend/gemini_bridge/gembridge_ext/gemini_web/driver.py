@@ -1285,6 +1285,246 @@ async def _download(cdp, result, count):
             pass
 
 
+_MCP_APPROVAL_DELAY_S = 1.5
+_MCP_APPROVAL_COOLDOWN_S = 2.0
+_MCP_APPROVAL_MAX_ATTEMPTS = 3
+
+
+def _mcp_approval_card_js(
+    *,
+    include_last: bool,
+    action: Literal["detect", "prepare", "dom_click"] = "detect",
+    expected_fingerprint: str = "",
+) -> str:
+    return _js(
+        f"""
+const includeLast = {json.dumps(bool(include_last))};
+const action = {json.dumps(action)};
+const expectedFp = {json.dumps(str(expected_fingerprint or ""))};
+const PROVIDER_RE = /\\b(Gemini\\s*Bridge|ArcPilot)\\b/i;
+const DENY_RE = /^(?:拒绝|不允许|deny|decline|reject)$/i;
+const ALWAYS_ALLOW_RE = /^(?:(?:在此对话中)?始终允许|总是允许|一律允许|always\\s*allow(?:\\s*(?:in|for)\\s+this\\s+chat)?)$/i;
+const ALLOW_ONCE_RE = /^(?:允许|仅允许一次|允许一次|allow(?:\\s*once)?)$/i;
+
+const isBtnUsable = b => {{
+    if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+    const cs = getComputedStyle(b);
+    if (cs.visibility === 'hidden' || cs.display === 'none' || cs.pointerEvents === 'none') return false;
+    const r = b.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+}};
+const btnText = b => {{
+    if (!b) return '';
+    const parts = [];
+    const walk = node => {{
+        if (!node) return;
+        if (node.nodeType === 3) {{
+            const t = (node.nodeValue || '').trim();
+            if (t) parts.push(t);
+            return;
+        }}
+        if (node.nodeType !== 1 && node.nodeType !== 11) return;
+        if (node.nodeType === 1) {{
+            if (node.matches && node.matches('mat-icon, svg, [aria-hidden="true"]')) return;
+            const cs = getComputedStyle(node);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return;
+            if (node.shadowRoot) walk(node.shadowRoot);
+        }}
+        const kids = node.childNodes || [];
+        for (let i = 0; i < kids.length; i++) walk(kids[i]);
+    }};
+    walk(b);
+    const cleaned = parts.join(' ').replace(/\\s+/g, ' ').trim();
+    return cleaned || String(b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+}};
+const isMarkdown = el => !!(el && el.nodeType === 1 && el.matches && el.matches('.markdown, message-content'));
+
+const collectButtons = (root, skipMd) => {{
+    const out = [];
+    const seen = new Set();
+    const walk = node => {{
+        if (!node || seen.has(node)) return;
+        seen.add(node);
+        if (node.nodeType === 1) {{
+            if (skipMd && isMarkdown(node)) return;
+            if (node.matches && node.matches('button, [role="button"]') && isBtnUsable(node)) {{
+                out.push(node);
+            }}
+            if (node.shadowRoot) walk(node.shadowRoot);
+        }}
+        const kids = node.children || [];
+        for (let i = 0; i < kids.length; i++) walk(kids[i]);
+    }};
+    walk(root);
+    return out;
+}};
+
+const deepText = (root, skipMd) => {{
+    const parts = [];
+    const walk = node => {{
+        if (!node) return;
+        if (node.nodeType === 3) {{
+            const t = (node.nodeValue || '').trim();
+            if (t) parts.push(t);
+            return;
+        }}
+        if (node.nodeType !== 1 && node.nodeType !== 11) return;
+        if (node.nodeType === 1) {{
+            if (skipMd && isMarkdown(node)) return;
+            const tag = node.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
+            const cs = getComputedStyle(node);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return;
+            if (node.shadowRoot) walk(node.shadowRoot);
+        }}
+        const kids = node.childNodes || [];
+        for (let i = 0; i < kids.length; i++) walk(kids[i]);
+    }};
+    walk(root);
+    return parts.join(' ').replace(/\\s+/g, ' ').trim();
+}};
+
+const parentAcrossShadow = node => {{
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const rn = node.getRootNode && node.getRootNode();
+    return rn && rn.host ? rn.host : null;
+}};
+
+const deepElementFromPoint = (x, y) => {{
+    let el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {{
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+        el = inner;
+    }}
+    return el;
+}};
+
+const roots = [];
+if (includeLast && last) roots.push({{el: last, skipMd: true}});
+for (const ov of document.querySelectorAll('[role="dialog"], [role="alertdialog"], .cdk-overlay-container')) {{
+    if (visible(ov)) roots.push({{el: ov, skipMd: false}});
+}}
+
+let matched = null;
+for (const {{el: root, skipMd}} of roots) {{
+    const btns = collectButtons(root, skipMd);
+    const denyBtns = btns.filter(b => DENY_RE.test(btnText(b)));
+    for (const denyBtn of denyBtns) {{
+        let cur = parentAcrossShadow(denyBtn);
+        while (cur) {{
+            if (skipMd && isMarkdown(cur)) break;
+            const cBtns = collectButtons(cur, skipMd);
+            const hasDeny = cBtns.some(b => DENY_RE.test(btnText(b)));
+            const alwaysBtn = cBtns.find(b => ALWAYS_ALLOW_RE.test(btnText(b)));
+            const onceBtn = cBtns.find(b => ALLOW_ONCE_RE.test(btnText(b)));
+            const targetBtn = alwaysBtn || onceBtn;
+            if (hasDeny && targetBtn) {{
+                const text = deepText(cur, skipMd);
+                if (PROVIDER_RE.test(text)) {{
+                    const fp = text.slice(0, 80);
+                    const cand = {{
+                        fingerprint: fp,
+                        choice: alwaysBtn ? 'always_allow' : 'allow_once',
+                        buttonText: btnText(targetBtn),
+                        cardText: text.slice(0, 160),
+                        btn: targetBtn,
+                    }};
+                    if (!expectedFp || fp === expectedFp) {{
+                        matched = cand;
+                        break;
+                    }}
+                    if (!matched) matched = cand;
+                    break;
+                }}
+                const btnWords = cBtns.map(btnText).filter(Boolean).join(' ');
+                if (text.length > btnWords.length + 12) break;
+            }}
+            if (cur === root) break;
+            cur = parentAcrossShadow(cur);
+        }}
+        if (matched && (!expectedFp || matched.fingerprint === expectedFp)) break;
+    }}
+    if (matched && (!expectedFp || matched.fingerprint === expectedFp)) break;
+}}
+
+if (!matched) return null;
+if (action === 'detect') {{
+    return {{
+        found: true,
+        fingerprint: matched.fingerprint,
+        choice: matched.choice,
+        buttonText: matched.buttonText,
+        cardText: matched.cardText,
+    }};
+}}
+const btn = matched.btn;
+try {{ btn.scrollIntoView({{block: 'center', behavior: 'instant'}}); }} catch (_) {{}}
+const r = btn.getBoundingClientRect();
+let pt = null;
+if (r.width > 0 && r.height > 0) {{
+    const x = r.x + r.width / 2, y = r.y + r.height / 2;
+    const hit = deepElementFromPoint(x, y);
+    if (!hit || btn.contains(hit)) {{
+        pt = {{x, y, width: r.width, height: r.height}};
+    }}
+}}
+let domClicked = false;
+if (action === 'dom_click') {{
+    try {{ btn.click(); domClicked = true; }} catch (_) {{}}
+}}
+return {{
+    found: true,
+    fingerprint: matched.fingerprint,
+    choice: matched.choice,
+    buttonText: matched.buttonText,
+    point: pt,
+    domClicked,
+}};
+"""
+    )
+
+
+async def _detect_mcp_approval_card(
+    cdp: CdpSession,
+    *,
+    include_last: bool = True,
+) -> dict[str, Any] | None:
+    info = await cdp.eval(_mcp_approval_card_js(include_last=include_last, action="detect"))
+    if isinstance(info, dict) and info.get("found"):
+        return info
+    return None
+
+
+async def _click_mcp_approval_card(
+    cdp: CdpSession,
+    *,
+    include_last: bool = True,
+    expected_fingerprint: str = "",
+    use_dom_click: bool = False,
+) -> dict[str, Any] | None:
+    action: Literal["prepare", "dom_click"] = "dom_click" if use_dom_click else "prepare"
+    info = await cdp.eval(
+        _mcp_approval_card_js(
+            include_last=include_last,
+            action=action,
+            expected_fingerprint=expected_fingerprint,
+        )
+    )
+    if not isinstance(info, dict) or not info.get("found"):
+        return None
+    pt = info.get("point")
+    cdp_clicked = False
+    if isinstance(pt, dict):
+        try:
+            await _click(cdp, pt, profile="menu")
+            cdp_clicked = True
+        except Exception:
+            pass
+    return {**info, "cdpClicked": cdp_clicked}
+
+
 class GeminiWebDriver:
     def __init__(self, pool: ChromeTabPool | None = None, config: ChromePoolConfig | None = None):
         self.pool = pool or ChromeTabPool(config)
@@ -1643,6 +1883,9 @@ class GeminiWebDriver:
         last_progress_at = 0.0
         last_event_at = 0.0
         last_emitted_text_len = 0
+        mcp_card_first_seen: dict[str, float] = {}
+        mcp_card_last_click: dict[str, float] = {}
+        mcp_card_clicks: dict[str, int] = {}
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 result.status = "cancelled"
@@ -1721,6 +1964,73 @@ class GeminiWebDriver:
                     async with self.pool.download_lock:
                         await _download(cdp, result, state["downloads"])
                 return
+            mcp_card: dict[str, Any] | None = None
+            try:
+                mcp_card = await _detect_mcp_approval_card(cdp, include_last=fresh)
+            except Exception:
+                mcp_card = None
+            if mcp_card:
+                empty_dead_since = None
+                fp = str(mcp_card.get("fingerprint") or "").strip() or "mcp-card"
+                auto_approve = bool(getattr(self.config, "auto_approve_mcp", True))
+                if fp not in mcp_card_first_seen:
+                    mcp_card_first_seen[fp] = now
+                    changed = now
+                    last_event_at = now
+                    _emit(on_event, now)
+                    wait_msg = (
+                        "Gemini Web 检测到工具授权卡片，等待确认..."
+                        if auto_approve
+                        else "Gemini Web 检测到工具授权卡片，请在浏览器中手动确认..."
+                    )
+                    last_progress_phase = f"mcp_wait:{fp}"
+                    last_progress_msg = wait_msg
+                    last_progress_at = now
+                    _emit(on_progress, wait_msg)
+                elif not auto_approve:
+                    manual_phase = f"mcp_manual:{fp}"
+                    if last_progress_phase != manual_phase:
+                        manual_msg = "Gemini Web 检测到工具授权卡片，请在浏览器中手动确认..."
+                        last_progress_phase = manual_phase
+                        last_progress_msg = manual_msg
+                        last_progress_at = now
+                        _emit(on_progress, manual_msg)
+                else:
+                    attempts = mcp_card_clicks.get(fp, 0)
+                    first_seen = mcp_card_first_seen[fp]
+                    last_click = mcp_card_last_click.get(fp, 0.0)
+                    if attempts >= _MCP_APPROVAL_MAX_ATTEMPTS:
+                        cap_phase = f"mcp_cap:{fp}"
+                        if last_progress_phase != cap_phase:
+                            cap_msg = "Gemini Web 工具授权卡片自动点击已达上限，请在浏览器中手动确认..."
+                            last_progress_phase = cap_phase
+                            last_progress_msg = cap_msg
+                            last_progress_at = now
+                            _emit(on_progress, cap_msg)
+                    elif now - first_seen >= _MCP_APPROVAL_DELAY_S and (
+                        attempts == 0 or now - last_click >= _MCP_APPROVAL_COOLDOWN_S
+                    ):
+                        next_attempt = attempts + 1
+                        try:
+                            await _click_mcp_approval_card(
+                                cdp,
+                                include_last=fresh,
+                                expected_fingerprint=fp,
+                                use_dom_click=next_attempt >= 2,
+                            )
+                        except Exception:
+                            pass
+                        mcp_card_clicks[fp] = next_attempt
+                        mcp_card_last_click[fp] = now
+                        changed = now
+                        empty_dead_since = None
+                        last_event_at = now
+                        _emit(on_event, now)
+                        approved_msg = "Gemini Web 已自动允许 MCP 工具调用..."
+                        last_progress_phase = f"mcp_approved:{fp}:{next_attempt}"
+                        last_progress_msg = approved_msg
+                        last_progress_at = now
+                        _emit(on_progress, approved_msg)
             last_dom_text_len = int(state.get("last_text_len") or 0)
             retry_visible = bool(state.get("retry_visible"))
             empty_dead = bool(
@@ -1733,7 +2043,7 @@ class GeminiWebDriver:
                 and media == 0
                 and (retry_visible or turn.get("done") or turn.get("end"))
             )
-            if empty_dead:
+            if empty_dead and not mcp_card:
                 if empty_dead_since is None:
                     empty_dead_since = now
                 elif now - empty_dead_since >= _EMPTY_RESPONSE_GRACE_S:

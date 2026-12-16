@@ -80,6 +80,7 @@ def _pool_config_from_settings(settings: dict[str, Any]) -> ChromePoolConfig:
         stall_timeout_s=settings["geminiWebStallTimeoutSec"],
         port=settings["geminiWebPort"],
         chrome_path=settings["geminiWebChromePath"] or None,
+        auto_approve_mcp=settings["geminiWebAutoApproveMcp"],
     )
     if settings["geminiWebProfileDir"]:
         config.profile_dir = Path(settings["geminiWebProfileDir"])
