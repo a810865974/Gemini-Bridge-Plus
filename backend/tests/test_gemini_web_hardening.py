@@ -1781,6 +1781,76 @@ function makeStreamResp(rid, rcid, text) {{
             esc_keys = [p.get("key") for m, p in cdp3.calls if m == "Input.dispatchKeyEvent"]
             self.assertEqual(esc_keys, ["Escape", "Escape"])
 
+            # 4) Adaptive mouse throttling short-circuits 20+ step animation on minimized 1Hz compositor
+            clock = {"t": 500.0}
+            step_cost = {"dt": 0.9}
+            mouse_moves: list[dict] = []
+
+            class _SlowMouseCdp:
+                async def send(self, method: str, params=None, **_kw):
+                    if method == "Input.dispatchMouseEvent":
+                        mouse_moves.append(dict(params or {}))
+                        clock["t"] += step_cost["dt"]
+                    return {}
+
+            slow_cdp = _SlowMouseCdp()
+            with patch.object(driver, "monotonic", side_effect=lambda: clock["t"]), \
+                 patch.object(driver, "_human_sleep", new=AsyncMock()):
+                pos = await driver._move_mouse_smooth(
+                    slow_cdp, 10.0, 10.0, 200.126, 200.454, steps=30, step_delay=(0.01, 0.015),
+                )
+                self.assertEqual(pos, (200.13, 200.45))
+                self.assertEqual(driver._LAST_MOUSE_POS.get(slow_cdp), (200.13, 200.45))
+                self.assertEqual(len(mouse_moves), 2)
+                self.assertEqual((mouse_moves[-1]["x"], mouse_moves[-1]["y"]), (200.13, 200.45))
+                # Subsequent move while still in TTL uses 1 direct step
+                mouse_moves.clear()
+                await driver._move_mouse_smooth(
+                    slow_cdp, 200.0, 200.0, 300.0, 300.0, steps=30, step_delay=(0.01, 0.015),
+                )
+                self.assertEqual(len(mouse_moves), 1)
+                self.assertEqual((mouse_moves[-1]["x"], mouse_moves[-1]["y"]), (300.0, 300.0))
+                # _clear_mouse_pos clears both position and throttle state
+                driver._clear_mouse_pos(slow_cdp)
+                self.assertNotIn(slow_cdp, driver._LAST_MOUSE_POS)
+                self.assertNotIn(slow_cdp, driver._MOUSE_THROTTLED_UNTIL)
+                # Cumulative CDP time branch: 0.08s/step (< 0.12s) hits 0.6s at step 8 -> jumps directly (9 moves)
+                step_cost["dt"] = 0.08
+                mouse_moves.clear()
+                await driver._move_mouse_smooth(
+                    slow_cdp, 10.0, 10.0, 250.0, 250.0, steps=30, step_delay=(0.01, 0.015),
+                )
+                self.assertEqual(len(mouse_moves), 9)
+                self.assertEqual((mouse_moves[-1]["x"], mouse_moves[-1]["y"]), (250.0, 250.0))
+                # Once compositor speeds up (< 50ms), throttle flag clears and smooth steps resume
+                step_cost["dt"] = 0.01
+                mouse_moves.clear()
+                await driver._move_mouse_smooth(
+                    slow_cdp, 300.0, 300.0, 350.0, 350.0, steps=5, step_delay=(0.01, 0.015),
+                )
+                self.assertEqual(len(mouse_moves), 1)
+                mouse_moves.clear()
+                await driver._move_mouse_smooth(
+                    slow_cdp, 350.0, 350.0, 400.0, 400.0, steps=5, step_delay=(0.01, 0.015),
+                )
+                self.assertEqual(len(mouse_moves), 5)
+
+                # Non-weakrefable cdp object degrades cleanly without TypeError
+                class _NoWeakRefCdp:
+                    __slots__ = ()
+
+                    async def send(self, method: str, params=None, **_kw):
+                        if method == "Input.dispatchMouseEvent":
+                            clock["t"] += 0.2
+                        return {}
+
+                no_weak = _NoWeakRefCdp()
+                pos2 = await driver._move_mouse_smooth(
+                    no_weak, 0.0, 0.0, 123.456, 78.901, steps=10, step_delay=(0.01, 0.015),
+                )
+                self.assertEqual(pos2, (123.46, 78.9))
+                driver._clear_mouse_pos(no_weak)
+
         asyncio.run(run())
 
 

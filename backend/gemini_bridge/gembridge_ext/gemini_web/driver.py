@@ -704,11 +704,15 @@ async def _press_key(cdp, key: str, vk: int, *, timeout: float | None = None) ->
 
 
 _LAST_MOUSE_POS: weakref.WeakKeyDictionary[Any, tuple[float, float]] = weakref.WeakKeyDictionary()
+_MOUSE_THROTTLED_UNTIL: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
+_MOUSE_STEP_SLOW_S = 0.12
+_MOUSE_THROTTLE_TTL_S = 15.0
 
 
 def _clear_mouse_pos(cdp: Any) -> None:
     try:
         _LAST_MOUSE_POS.pop(cdp, None)
+        _MOUSE_THROTTLED_UNTIL.pop(cdp, None)
     except TypeError:
         pass
 
@@ -727,9 +731,18 @@ async def _move_mouse_smooth(
     steps: int,
     step_delay: tuple[float, float],
 ) -> tuple[float, float]:
+    throttled = False
+    try:
+        throttled = _MOUSE_THROTTLED_UNTIL.get(cdp, 0.0) > monotonic()
+    except TypeError:
+        pass
+    if throttled:
+        steps = 1
     arc = random.uniform(-0.18, 0.18)
     cx = (sx + tx) / 2.0 - (ty - sy) * arc
     cy = (sy + ty) / 2.0 + (tx - sx) * arc
+    cdp_elapsed = 0.0
+    step_dt = 0.0
     for i in range(1, steps + 1):
         if i == steps:
             px, py = tx, ty
@@ -739,11 +752,31 @@ async def _move_mouse_smooth(
             omt = 1.0 - t
             px = max(0.0, omt * omt * sx + 2.0 * omt * t * cx + t * t * tx + random.uniform(-0.8, 0.8))
             py = max(0.0, omt * omt * sy + 2.0 * omt * t * cy + t * t * ty + random.uniform(-0.8, 0.8))
+        step_t0 = monotonic()
         await cdp.send("Input.dispatchMouseEvent", {
             "type": "mouseMoved", "x": round(px, 2), "y": round(py, 2), "pointerType": "mouse",
         })
+        step_dt = monotonic() - step_t0
+        cdp_elapsed += step_dt
+        if step_dt >= _MOUSE_STEP_SLOW_S or (i < steps and cdp_elapsed >= 0.6):
+            try:
+                _MOUSE_THROTTLED_UNTIL[cdp] = monotonic() + _MOUSE_THROTTLE_TTL_S
+            except TypeError:
+                pass
+            if i < steps:
+                # Compositor is throttled (e.g. minimized Windows Chrome at 1Hz); jump directly to target.
+                await cdp.send("Input.dispatchMouseEvent", {
+                    "type": "mouseMoved", "x": round(tx, 2), "y": round(ty, 2), "pointerType": "mouse",
+                })
+            break
         if i < steps:
             await _human_sleep(*step_delay)
+    else:
+        if throttled and step_dt < 0.05:
+            try:
+                _MOUSE_THROTTLED_UNTIL.pop(cdp, None)
+            except TypeError:
+                pass
     final_x, final_y = round(tx, 2), round(ty, 2)
     try:
         _LAST_MOUSE_POS[cdp] = (final_x, final_y)
