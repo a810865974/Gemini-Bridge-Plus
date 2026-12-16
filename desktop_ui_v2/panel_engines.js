@@ -76,7 +76,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     const aEl = document.getElementById("me-agy-enabled");
     const gwEl = document.getElementById("me-gw-enabled");
     const cOn = cEl ? Boolean(cEl.checked) : cfg.codexEnabled !== false;
-    const aOn = aEl ? Boolean(aEl.checked) : (cfg.agyEnabled !== undefined ? cfg.agyEnabled : cfg.allowAgyInAuto) !== false;
+    const aOn = aEl ? Boolean(aEl.checked) : cfg.agyEnabled !== false;
     const gwOn = gwEl ? Boolean(gwEl.checked) : cfg.geminiWebEnabled !== false;
     document.getElementById("me-row-codex")?.classList.toggle("me-row-disabled", !cOn);
     document.getElementById("me-row-agy")?.classList.toggle("me-row-disabled", !aOn);
@@ -251,7 +251,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     const cEn = document.getElementById("me-codex-enabled");
     if (cEn) cEn.checked = cfg.codexEnabled !== false;
     const aEn = document.getElementById("me-agy-enabled");
-    if (aEn) aEn.checked = (cfg.agyEnabled !== undefined ? cfg.agyEnabled : cfg.allowAgyInAuto) !== false;
+    if (aEn) aEn.checked = cfg.agyEnabled !== false;
     const pHyg = document.getElementById("me-prompt-hygiene");
     if (pHyg) pHyg.checked = Boolean(cfg.promptHygiene);
     const repoMap = document.getElementById("me-inject-repo-map");

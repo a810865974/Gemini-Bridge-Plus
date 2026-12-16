@@ -77,7 +77,7 @@ class TestDelegateGuard(unittest.TestCase):
                     target_files=files, anchors=None, effort="high", effort_policy="auto",
                     prev_sess={"cumDelta5h": 90, "lastDelta5h": 30, "readFiles": ["other.js"]},
                     effective_conv_id="session", quotas_5h={"codex": 5, "agy": 5},
-                    enabled_engines={"codex": False}, execution_plan=[{"files": ["ignored.py"]}],
+                    enabled_engines={"codex": False},
                 )
                 self.assertEqual(decision.effort, "high")
                 self.assertEqual(decision.effective_files, files + ["backend/app/mod_14.py"])

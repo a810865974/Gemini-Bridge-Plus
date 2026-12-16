@@ -10,7 +10,6 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
   let _presets;
   const _toolPages = new Map();
   let _hubLoadMessage = "plugins.hubLoading";
-  let _openingGeminiWeb = false;
 
   const DEFAULT_TOKEN_POLICY = {
     enabled: false,
@@ -517,7 +516,6 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     const serversSig = JSON.stringify({
       lang: state.lang,
       armed: state.armedHubRemove || "",
-      openingGeminiWeb: _openingGeminiWeb,
       expanded: Array.from(state.expandedHubServers).sort(),
       details: Array.from(state.expandedToolDetails).sort(),
       servers: servers.map((s) => {
@@ -594,7 +592,6 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
             <div class="row-title">
               <span>${esc(title)}</span>
               <span class="pill ${s.enabled ? "ok" : ""}">${esc(s.enabled ? t("plugins.enabled") : t("plugins.disabled"))}</span>
-              ${s.name === "gemini_web" ? `<button type="button" class="tool-open-btn" data-hub-open-gemini-web="1" ${_openingGeminiWeb ? "disabled" : ""} title="${esc(s.enabled ? t("plugins.openGeminiWebTip") : t("plugins.openGeminiWebNeedEnable"))}">${esc(t("plugins.openGeminiWeb"))}</button>` : ""}
               <button type="button" class="tool-count-btn${isExpanded ? " is-expanded" : ""}" data-hub-tools-toggle="${esc(s.name)}" title="${esc(t("plugins.toolsToggleTip"))}">${chevronSvg}<span>${esc(t("plugins.toolsCount", { n: toolCount }))}</span></button>
               <button type="button" class="tool-probe-btn" data-hub-probe="${esc(s.name)}" title="${esc(t("plugins.probeTip"))}">${esc(t("plugins.probeBtn"))}</button>
               <button type="button" class="tool-remove-btn${isArmed ? " is-armed" : ""}" data-hub-remove="${esc(s.name)}" title="${esc(isArmed ? t("plugins.confirmRemoveTip") : t("plugins.removeTip"))}">${esc(removeLabel)}</button>
@@ -888,34 +885,6 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     const nextTools = e.target.closest("[data-hub-tools-more]");
     if (nextTools) {
       loadServerTools(nextTools.dataset.hubToolsMore);
-      return;
-    }
-
-    const openGeminiWebBtn = e.target.closest("[data-hub-open-gemini-web]");
-    if (openGeminiWebBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      const srv = ((state.hub && state.hub.servers) || []).find((item) => item.name === "gemini_web");
-      if (!srv || !srv.enabled) {
-        return toast(t("plugins.openGeminiWebNeedEnable"), true);
-      }
-      if (_openingGeminiWeb) return;
-      _openingGeminiWeb = true;
-      renderHub();
-      toast(t("plugins.openingGeminiWeb"));
-      try {
-        const res = await dispatch("hub.gemini_web.open");
-        if (!res.ok || res.data?.ok === false) {
-          const msg = res.data?.error === "not_enabled"
-            ? t("plugins.openGeminiWebNeedEnable")
-            : (res.data?.message || res.error?.message || t("plugins.openGeminiWebFailed"));
-          return toast(msg, true);
-        }
-        toast(res.data?.message || t("plugins.openGeminiWebOk"));
-      } finally {
-        _openingGeminiWeb = false;
-        renderHub();
-      }
       return;
     }
 

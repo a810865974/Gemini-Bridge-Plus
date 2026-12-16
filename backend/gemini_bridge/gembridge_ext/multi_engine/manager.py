@@ -571,7 +571,7 @@ class MultiEngineManager:
             codex_5h=quotas.get("codex"),
             agy_5h=quotas.get("agy"),
             codex_enabled=bool(active_cfg.get("codexEnabled", True)),
-            agy_enabled=bool(active_cfg.get("agyEnabled", active_cfg.get("allowAgyInAuto", True))),
+            agy_enabled=bool(active_cfg.get("agyEnabled", True)),
         )
 
     def _merge_quota_snapshot(
@@ -600,7 +600,7 @@ class MultiEngineManager:
         now_ts = time.time()
         snap["fetchedAt"] = _now_iso()
         snap["mode"] = cfg.get("mode", "auto")
-        snap["allowAgyInAuto"] = bool(cfg.get("allowAgyInAuto", True))
+        snap["agyEnabled"] = bool(cfg.get("agyEnabled", True))
         if codex_res is not None:
             snap["gpt7d"] = codex_res.get("gpt7d")
             snap["gpt5h"] = codex_res.get("gpt5h")
@@ -948,7 +948,7 @@ class MultiEngineManager:
             raise RuntimeError("多模型协作当前处于「关闭」档位。如需本次强制调用，请在调用时标明用户显式要求（explicit_override=True）或在控制台切换为「自动」。")
 
         codex_on = bool(cfg.get("codexEnabled", True))
-        agy_on = bool(cfg.get("agyEnabled", cfg.get("allowAgyInAuto", True)))
+        agy_on = bool(cfg.get("agyEnabled", True))
         if eng not in VALID_ENGINES:
             eng = "codex"
         if eng == "gemini_web" and not readonly:
@@ -1011,7 +1011,6 @@ class MultiEngineManager:
         moderator_take: str = "",
         verify_cmd: str = "",
         verify_cmds: list[str] | None = None,
-        execution_plan: list[dict[str, Any]] | None = None,
         timeout_sec: int | None = None,
         wait_sec: int | None = None,
         explicit_override: bool = False,

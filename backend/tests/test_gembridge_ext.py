@@ -1364,7 +1364,7 @@ class TestGemBridgeExt(unittest.TestCase):
                         reply + '\n```json\n{"schema": "ok"}\n```\n```diff\nRAW-FENCED-DIFF\n```'
                         if job_id == "first" else ""
                     ),
-                    "summaryPreview": reply + "\n\nDiff:\nRAW-DIFF\n\nVerify (exit=0):\nRAW-VERIFY",
+                    "summaryPreview": reply + "\ndiff --git a/file b/file\nRAW-DIFF",
                 })
             markdown = "## 当前阶段与最终状态\n已完成\n## 已落地能力与关键契约\n已核对\n## 已定决策与已否决方案\n无\n## 当前真实遗留与下一步\n无"
             with patch.object(ai_reviewer, "_call_llm", return_value=json.dumps({"markdown": markdown})) as llm:
@@ -2128,18 +2128,29 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.assertIsInstance(call.kwargs["project_root"], Path)
                 for tool in ("agent_consult", "agent_delegate"):
                     for args in ({}, {"engine": " CODEX "}, {"engine": "unknown"}, {"engine": "agy"}):
-                        asyncio.run(registered[tool](prompt="ping", timeout_sec=12, wait_sec=7, **args))
+                        asyncio.run(registered[tool](prompt="ping", wait_sec=7, **args))
                         params = mock_start.call_args.kwargs
-                        self.assertIsNone(params["timeout_sec"])
+                        self.assertNotIn("timeout_sec", params)
                         self.assertEqual(params["wait_sec"], 7)
-                    from gemini_bridge.gembridge_ext.multi_engine import manager
-                    cfg = manager.get_multi_engine_config(state_dir)
-                    for requested, enabled in (("agy", "codex"), ("codex", "agy")):
-                        with patch.object(manager, "get_multi_engine_config", return_value={
-                            **cfg, "codexEnabled": enabled == "codex", "agyEnabled": enabled == "agy",
-                        }):
-                            asyncio.run(registered[tool](prompt="ping", engine=requested, timeout_sec=12))
-                            self.assertIsNone(mock_start.call_args.kwargs["timeout_sec"])
+
+    def test_agy_config_migration_on_read_and_partial_save(self):
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext.multi_engine import config
+
+        legacy = {"allowAgyInAuto": False, "agyDailyModel": "daily",
+                  "agyOrchestratorModel": "orchestrator", "agyHeavyModel": "heavy"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(config, "probe_local_env", return_value={}):
+            state = Path(tmp)
+            path = state / config.CONFIG_FILENAME
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            loaded = config.get_multi_engine_config(state, include_env=False)
+            saved = config.save_multi_engine_config(state, {"allowAgyInAuto": True})
+            for cfg in (loaded, saved, json.loads(path.read_text(encoding="utf-8"))):
+                self.assertIs(cfg["agyEnabled"], False)
+                self.assertEqual(cfg["agyModel"], "")
+                self.assertTrue(legacy.keys().isdisjoint(cfg))
+            path.write_text(json.dumps({**legacy, "agyEnabled": True}), encoding="utf-8")
+            self.assertIs(config.get_multi_engine_config(state, include_env=False)["agyEnabled"], True)
 
     def test_codex_rpc_crash_wakes_listener_and_replies_server_request(self) -> None:
         import asyncio
@@ -6031,16 +6042,11 @@ class TestGemBridgeExt(unittest.TestCase):
             evidence_blocks, _ = hub_bridge._hud_ai_turns(ai_cards, by_job, links, scope="card")
             self.assertIn("landed_before_fail.py", "\n".join(evidence_blocks))
 
-    def test_gemini_web_ops_binding_changed_files_and_async_hud_summary(self):
-        import asyncio
+    def test_gemini_web_ops_binding_changed_files(self):
         from datetime import datetime, timezone
-        from unittest.mock import patch
-        from gemini_bridge.control_store import Store
-        from gemini_bridge.gembridge_ext import ai_reviewer, config, hub_bridge
-        from gemini_bridge.gembridge_ext.multi_engine import manager
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 
-        # 1. ops_groups binds gemini_web root + poll to gwb_* usage record, folds subSteps,
+        # ops_groups binds gemini_web root + poll to gwb_* usage record, folds subSteps,
         #    and extracts changedFiles from all 6 file-mutating tool actions.
         t0 = 1765632000.0
         iso = lambda dt: datetime.fromtimestamp(t0 + dt, timezone.utc).isoformat()
@@ -6240,217 +6246,6 @@ class TestGemBridgeExt(unittest.TestCase):
         # Caller's engine_usage input dict must not be mutated
         self.assertNotIn("changedFiles", usage[0])
 
-        # 2. _record_gemini_web_usage_entry schedules async small-model summarization for prompt & terminal reply
-        async def run_summary_flow(state: Path) -> None:
-            mgr = manager.MultiEngineManager(state)
-            store = Store(state / "control.sqlite3")
-            config.save_token_policy(state, {"hudChatSummary": True, "hudCardTitle": False})
-            with patch.object(ai_reviewer, "_call_llm", return_value="pong"):
-                self.assertTrue(ai_reviewer.test_review_connection(
-                    state, {"baseUrl": "http://localhost:11434/v1", "model": "small-flash"},
-                )["verified"])
-
-            long_prompt = "请仔细检查整个项目中的 gemini_web 气泡绑定、摘要与改动文件展示。" * 30
-            long_reply = "已完成全部三项修复，并通过了前端与后端回归测试验证。" * 30
-            calls = []
-
-            def fake_llm(_cfg, system, text, *, max_tokens):
-                calls.append((system, text))
-                if "提问正文" in system:
-                    return json.dumps({"summary": "提问摘要：修复 gemini_web 气泡三项能力。"}, ensure_ascii=False)
-                return json.dumps({"summary": "回复摘要：三项修复均已落地并通过测试。"}, ensure_ascii=False)
-
-            with patch.object(ai_reviewer, "_call_llm", side_effect=fake_llm):
-                hub_bridge._record_gemini_web_usage_entry(
-                    state=state,
-                    project_id="demo",
-                    me_mgr=mgr,
-                    tool="submit_gemini_web_task",
-                    raw_args={"prompt": long_prompt, "model": "4 Neon 高"},
-                    res={"content": [{"type": "text", "text": json.dumps({
-                        "taskId": "gwb_async_42",
-                        "status": "running",
-                        "url": "https://gemini.google.com/app/thread_xyz",
-                    })}]},
-                    started_ts=1765633000.0,
-                )
-                if mgr._hud_summary_workers:
-                    await asyncio.gather(*list(mgr._hud_summary_workers))
-                row_running, = store.list_engine_usage(job_ids={"gwb_async_42"})
-                self.assertEqual(row_running["status"], "running")
-                self.assertEqual(row_running["model"], "4 Neon")
-                self.assertEqual(row_running["effort"], "high")
-                self.assertEqual(row_running["threadId"], "thread_xyz")
-                self.assertEqual(row_running["promptUiSummaryStatus"], "ready")
-                self.assertEqual(row_running["promptUiSummary"], "提问摘要：修复 gemini_web 气泡三项能力。")
-                self.assertEqual(row_running["uiSummaryStatus"], "")
-
-                hub_bridge._record_gemini_web_usage_entry(
-                    state=state,
-                    project_id="demo",
-                    me_mgr=mgr,
-                    tool="poll_gemini_web_task",
-                    raw_args={"task_id": "gwb_async_42"},
-                    res={"content": [{"type": "text", "text": (
-                        "[Gemini Web | taskId=gwb_async_42 | status=done | model=4 Neon 高 | "
-                        f"url=https://gemini.google.com/app/thread_xyz]\n{long_reply}"
-                    )}]},
-                    started_ts=1765633040.0,
-                )
-                if mgr._hud_summary_workers:
-                    await asyncio.gather(*list(mgr._hud_summary_workers))
-                row_done, = store.list_engine_usage(job_ids={"gwb_async_42"})
-                self.assertEqual(row_done["status"], "completed")
-                self.assertEqual(row_done["promptUiSummaryStatus"], "ready")
-                self.assertEqual(row_done["uiSummaryStatus"], "ready")
-                self.assertEqual(row_done["uiSummary"], "回复摘要：三项修复均已落地并通过测试。")
-                self.assertEqual(row_done["uiSummaryModel"], "small-flash")
-                self.assertEqual(len(calls), 2)
-
-                # Subsequent file download must not downgrade status or re-trigger summarization
-                hub_bridge._record_gemini_web_usage_entry(
-                    state=state,
-                    project_id="demo",
-                    me_mgr=mgr,
-                    tool="download_gemini_web_files",
-                    raw_args={"task_id": "gwb_async_42"},
-                    res={"content": [{"type": "text", "text": json.dumps({"ok": True, "files": []})}]},
-                    started_ts=1765633050.0,
-                )
-                if mgr._hud_summary_workers:
-                    await asyncio.gather(*list(mgr._hud_summary_workers))
-                row_after, = store.list_engine_usage(job_ids={"gwb_async_42"})
-                self.assertEqual(row_after["status"], "completed")
-                self.assertEqual(len(calls), 2)
-            await mgr.close()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            asyncio.run(run_summary_flow(Path(tmp)))
-
-    def test_gemini_web_usage_timeout_needs_human_and_nul_preview_cleanup(self) -> None:
-        from gemini_bridge.control_store import Store
-        from gemini_bridge.gembridge_ext import hub_bridge
-
-        self.assertEqual(hub_bridge._clean_gemini_web_preview("\x000"), "")
-        self.assertEqual(hub_bridge._clean_gemini_web_preview("正文内容\x002"), "正文内容")
-        self.assertEqual(hub_bridge._clean_gemini_web_preview("a\x00b\x001 "), "ab")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
-            store = Store(state / "control.sqlite3")
-
-            # 1. ok=False + status=timeout + "\x000" partialPreview -> interrupted & falls back to message
-            hub_bridge._record_gemini_web_usage_entry(
-                state=state,
-                project_id="demo",
-                me_mgr=None,
-                tool="poll_gemini_web_task",
-                raw_args={"task_id": "gwb_timeout_1"},
-                res={"content": [{"type": "text", "text": json.dumps({
-                    "ok": False,
-                    "taskId": "gwb_timeout_1",
-                    "status": "timeout",
-                    "partialPreview": "\x000",
-                    "message": "Timed out after 180s",
-                })}]},
-                started_ts=1765634000.0,
-            )
-            row_to, = store.list_engine_usage(job_ids={"gwb_timeout_1"})
-            self.assertEqual(row_to["status"], "interrupted")
-            self.assertEqual(row_to["summaryPreview"], "Timed out after 180s")
-
-            # 2. partialPreview with trailing "\x002" keeps clean text only
-            hub_bridge._record_gemini_web_usage_entry(
-                state=state,
-                project_id="demo",
-                me_mgr=None,
-                tool="poll_gemini_web_task",
-                raw_args={"task_id": "gwb_timeout_2"},
-                res={"content": [{"type": "text", "text": json.dumps({
-                    "ok": False,
-                    "taskId": "gwb_timeout_2",
-                    "status": "timeout",
-                    "partialPreview": "已完成前两步分析\x002",
-                    "message": "Timed out",
-                })}]},
-                started_ts=1765634010.0,
-            )
-            row_to2, = store.list_engine_usage(job_ids={"gwb_timeout_2"})
-            self.assertEqual(row_to2["status"], "interrupted")
-            self.assertEqual(row_to2["summaryPreview"], "已完成前两步分析")
-
-            # 3. needs_human & needs_login map to interrupted
-            for jid, raw_st, msg in (
-                ("gwb_human_1", "needs_human", "等待网页端确认弹窗"),
-                ("gwb_login_1", "needs_login", "请先登录 Gemini"),
-            ):
-                hub_bridge._record_gemini_web_usage_entry(
-                    state=state,
-                    project_id="demo",
-                    me_mgr=None,
-                    tool="poll_gemini_web_task",
-                    raw_args={"task_id": jid},
-                    res={"isError": True, "content": [{"type": "text", "text": json.dumps({
-                        "ok": False,
-                        "taskId": jid,
-                        "status": raw_st,
-                        "message": msg,
-                    })}]},
-                    started_ts=1765634020.0,
-                )
-                row_h, = store.list_engine_usage(job_ids={jid})
-                self.assertEqual(row_h["status"], "interrupted")
-                self.assertEqual(row_h["summaryPreview"], msg)
-
-            # 4. Polluted historical summaryPreview ("\x000") is cleaned on subsequent poll
-            store.record_engine_usage({
-                "jobId": "gwb_legacy_nul",
-                "startedTs": 1765634030.0,
-                "finishedTs": 1765634035.0,
-                "projectId": "demo",
-                "engine": "gemini_web",
-                "model": "4 Neon",
-                "status": "running",
-                "summaryPreview": "\x000",
-            })
-            hub_bridge._record_gemini_web_usage_entry(
-                state=state,
-                project_id="demo",
-                me_mgr=None,
-                tool="poll_gemini_web_task",
-                raw_args={"task_id": "gwb_legacy_nul"},
-                res={"content": [{"type": "text", "text": json.dumps({
-                    "ok": False,
-                    "taskId": "gwb_legacy_nul",
-                    "status": "timeout",
-                    "partialPreview": "\x000",
-                    "message": "超时已中止",
-                })}]},
-                started_ts=1765634040.0,
-            )
-            row_leg, = store.list_engine_usage(job_ids={"gwb_legacy_nul"})
-            self.assertEqual(row_leg["status"], "interrupted")
-            self.assertEqual(row_leg["summaryPreview"], "超时已中止")
-
-            # 5. Genuine error still maps to failed
-            hub_bridge._record_gemini_web_usage_entry(
-                state=state,
-                project_id="demo",
-                me_mgr=None,
-                tool="poll_gemini_web_task",
-                raw_args={"task_id": "gwb_fail_1"},
-                res={"isError": True, "content": [{"type": "text", "text": json.dumps({
-                    "ok": False,
-                    "taskId": "gwb_fail_1",
-                    "status": "failed",
-                    "error": "browser crashed",
-                })}]},
-                started_ts=1765634050.0,
-            )
-            row_fail, = store.list_engine_usage(job_ids={"gwb_fail_1"})
-            self.assertEqual(row_fail["status"], "failed")
-            self.assertEqual(row_fail["summaryPreview"], "browser crashed")
-
     def test_allow_all_composite_command_permissions(self) -> None:
         from gemini_bridge.control_store import KEYS, Problem, Store
 
@@ -6566,63 +6361,6 @@ class TestGemBridgeExt(unittest.TestCase):
 
             # Already configured -> no duplicate
             self.assertEqual(_make_projects(["GEMINI.md"]).describe()["instructions"], [str(gemini_md.resolve())])
-
-    def test_hub_gemini_web_open_not_enabled_and_loop_dispatch(self) -> None:
-        import asyncio
-        import threading
-        from unittest.mock import AsyncMock, patch
-        from gemini_bridge.gembridge_ext import hub_bridge
-
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp) / "state"
-            state.mkdir()
-            hub_bridge._HUB_CACHE.pop(str(state.resolve()), None)
-            try:
-                # 1. Missing / disabled gemini_web returns structured not_enabled
-                res_missing = hub_bridge.handle_native_op("hub.gemini_web.open", {}, state)
-                self.assertFalse(res_missing["ok"])
-                self.assertEqual(res_missing["error"], "not_enabled")
-
-                hub = hub_bridge.get_hub(state)
-                hub.upsert_server("gemini_web", command="python", args=["-V"], enabled=False, mode="catalog")
-                res_disabled = hub_bridge.handle_native_op("hub.gemini_web.open", {}, state)
-                self.assertFalse(res_disabled["ok"])
-                self.assertEqual(res_disabled["error"], "not_enabled")
-
-                # 2. Enabled gemini_web with running hub._loop dispatches onto hub._loop
-                hub.toggle_server("gemini_web", enabled=True)
-                loop = asyncio.new_event_loop()
-                ready_ev = threading.Event()
-
-                def _run_loop() -> None:
-                    asyncio.set_event_loop(loop)
-                    ready_ev.set()
-                    loop.run_forever()
-
-                t = threading.Thread(target=_run_loop, daemon=True)
-                t.start()
-                ready_ev.wait(timeout=2.0)
-                hub.bind_loop(loop)
-                observed_loops: list[asyncio.AbstractEventLoop] = []
-
-                async def _fake_call_tool(tool_name, arguments=None, **kwargs):
-                    observed_loops.append(asyncio.get_running_loop())
-                    self.assertEqual(tool_name, "start_gemini_web_chrome")
-                    self.assertEqual(kwargs.get("server_name"), "gemini_web")
-                    return {"content": [{"type": "text", "text": "Chrome ready"}], "isError": False}
-
-                try:
-                    with patch.object(hub, "call_tool", new=AsyncMock(side_effect=_fake_call_tool)):
-                        res_ok = hub_bridge.handle_native_op("hub.gemini_web.open", {}, state)
-                    self.assertTrue(res_ok["ok"], res_ok)
-                    self.assertEqual(res_ok["message"], "Chrome ready")
-                    self.assertEqual(observed_loops, [loop])
-                finally:
-                    loop.call_soon_threadsafe(loop.stop)
-                    t.join(timeout=2.0)
-                    loop.close()
-            finally:
-                hub_bridge._HUB_CACHE.pop(str(state.resolve()), None)
 
     def test_presets_skip_cdp_probe_and_mcp_hub_config_fingerprint_cache(self) -> None:
         from unittest.mock import patch
@@ -6839,7 +6577,7 @@ class TestGemBridgeExt(unittest.TestCase):
         import asyncio
         from unittest.mock import AsyncMock, patch
         from gemini_bridge.control_store import Store
-        from gemini_bridge.gembridge_ext import ai_reviewer, config, hub_bridge
+        from gemini_bridge.gembridge_ext import ai_reviewer, config
         from gemini_bridge.gembridge_ext.multi_engine import manager
 
         async def run(state: Path) -> None:
@@ -6910,28 +6648,6 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertEqual(mgr.get_job(job_short["jobId"])["uiSummaryStatus"], "skipped_short")
                 self.assertEqual(mgr.get_job(job_short["jobId"])["promptUiSummaryStatus"], "skipped_short")
                 self.assertEqual(len(seen_calls), calls_before_short)
-
-                # gemini_web bridge path extracts [[GEMINI_TAKE]] and triggers is_take=True worker
-                gw_take = "网页端 Gemini 的独立审阅观点：需要同时验证旧库迁移、并发合并与实时投影透传，确保整个链路在多轮协同中零回归。"
-                gw_prompt = f"[[GEMINI_TAKE]]\n{gw_take}\n[[/GEMINI_TAKE]]\n请审查改动。"
-                hub_bridge._record_gemini_web_usage_entry(
-                    state=state,
-                    project_id="demo",
-                    me_mgr=mgr,
-                    tool="submit_gemini_web_task",
-                    raw_args={"prompt": gw_prompt, "model": "4 Neon"},
-                    res={"content": [{"type": "text", "text": json.dumps({
-                        "taskId": "gwb_take_test_1",
-                        "status": "completed",
-                        "response": "收到。",
-                    })}]},
-                    started_ts=1765633000.0,
-                )
-                await asyncio.gather(*mgr._hud_summary_workers)
-                gw_records = {row["jobId"]: row for row in store.list_engine_usage()}
-                self.assertEqual(gw_records["gwb_take_test_1"]["takeUiSummaryStatus"], "ready")
-                self.assertEqual(gw_records["gwb_take_test_1"]["takeUiSummary"], "独立观点：事务内合并避免并发覆盖。")
-                self.assertEqual(gw_records["gwb_take_test_1"]["promptUiSummaryStatus"], "skipped_short")
 
             await mgr.close()
 

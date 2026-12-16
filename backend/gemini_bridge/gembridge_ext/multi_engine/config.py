@@ -28,14 +28,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
 
     codex_enabled = bool(_pick("codexEnabled", DEFAULT_CONFIG["codexEnabled"]))
 
-    if "agyEnabled" in src:
-        agy_enabled = bool(src["agyEnabled"])
-    elif "allowAgyInAuto" in src:
-        agy_enabled = bool(src["allowAgyInAuto"])
-    elif "agyEnabled" in prev:
-        agy_enabled = bool(prev["agyEnabled"])
-    else:
-        agy_enabled = bool(_pick("allowAgyInAuto", DEFAULT_CONFIG["agyEnabled"]))
+    agy_enabled = bool(_pick("agyEnabled", DEFAULT_CONFIG["agyEnabled"]))
 
     effort_policy = str(_pick("codexEffortPolicy", DEFAULT_CONFIG["codexEffortPolicy"]) or "auto").strip().lower()
     if effort_policy not in VALID_EFFORT_POLICIES:
@@ -139,10 +132,6 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "geminiWebPort": _web_int("geminiWebPort", 1024, 65535),
         "geminiWebProfileDir": _web_path("geminiWebProfileDir"),
         "geminiWebChromePath": _web_path("geminiWebChromePath"),
-        "allowAgyInAuto": agy_enabled,
-        "agyDailyModel": _clean_model(_pick("agyDailyModel", DEFAULT_CONFIG["agyDailyModel"]), DEFAULT_CONFIG["agyDailyModel"]),
-        "agyOrchestratorModel": _clean_model(_pick("agyOrchestratorModel", DEFAULT_CONFIG["agyOrchestratorModel"]), DEFAULT_CONFIG["agyOrchestratorModel"]),
-        "agyHeavyModel": _clean_model(_pick("agyHeavyModel", DEFAULT_CONFIG["agyHeavyModel"]), DEFAULT_CONFIG["agyHeavyModel"]),
         "promptHygiene": bool(_pick("promptHygiene", DEFAULT_CONFIG["promptHygiene"])),
         "injectRepoMap": bool(_pick("injectRepoMap", DEFAULT_CONFIG["injectRepoMap"])),
         "delegateGuardrails": bool(_pick("delegateGuardrails", DEFAULT_CONFIG["delegateGuardrails"])),
@@ -153,13 +142,22 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     }
 
 
+def _read_config(path: Path) -> dict[str, Any]:
+    raw = read_json(path, {})
+    if not isinstance(raw, dict):
+        return {}
+    if "allowAgyInAuto" in raw and "agyEnabled" not in raw:
+        raw["agyEnabled"] = bool(raw["allowAgyInAuto"])
+    return raw
+
+
 def get_multi_engine_config(
     directory: Path | None = None,
     *,
     include_env: bool = True,
 ) -> dict[str, Any]:
     with _CFG_LOCK:
-        raw = read_json(_config_path(directory), {})
+        raw = _read_config(_config_path(directory))
         cfg = _sanitize_config(raw)
     if include_env:
         cfg["env"] = probe_local_env()
@@ -169,8 +167,8 @@ def get_multi_engine_config(
 def save_multi_engine_config(directory: Path | None, patch: dict[str, Any]) -> dict[str, Any]:
     with _CFG_LOCK:
         p = _config_path(directory)
-        existing = read_json(p, {})
-        merged = _sanitize_config(patch, existing=existing if isinstance(existing, dict) else {})
+        existing = _read_config(p)
+        merged = _sanitize_config(patch, existing=existing)
         p.parent.mkdir(parents=True, exist_ok=True)
         write_json(p, merged)
         out = dict(merged)

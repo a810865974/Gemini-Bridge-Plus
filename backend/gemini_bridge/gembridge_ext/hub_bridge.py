@@ -3,12 +3,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
-import json
 import os
 from pathlib import Path
 import re
 import sys
-import time
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -180,177 +178,6 @@ def _project_agent_job_list_item_for_model(item: dict[str, Any]) -> dict[str, An
     return {k: item[k] for k in _MODEL_JOB_LIST_KEYS if k in item}
 
 
-def _clean_gemini_web_preview(value: Any) -> str:
-    text = str(value or "")
-    text = re.sub(r"\x00\d+\s*$", "", text)
-    return text.replace("\x00", "").strip()
-
-
-def _record_gemini_web_usage_entry(
-    *,
-    state: Path,
-    project_id: str,
-    me_mgr: Any,
-    tool: str,
-    raw_args: dict[str, Any],
-    res: Any,
-    started_ts: float,
-) -> None:
-    if tool not in (
-        "submit_gemini_web_task",
-        "ask_gemini_web",
-        "poll_gemini_web_task",
-        "download_gemini_web_files",
-        "save_gemini_web_images",
-    ):
-        return
-    try:
-        from ..control_store import Store
-
-        ctrl_path = state / "control.sqlite3"
-        if not ctrl_path.parent.is_dir():
-            return
-        text = ""
-        if isinstance(res, dict):
-            content = res.get("content")
-            if isinstance(content, list) and content and isinstance(content[0], dict):
-                text = str(content[0].get("text") or "")
-        parsed: dict[str, Any] = {}
-        reply_text = ""
-        hdr_match = re.match(r"^\[Gemini Web\s*\|([^\]]+)\]\s*(.*)$", text, re.DOTALL)
-        if hdr_match:
-            for part in hdr_match.group(1).split("|"):
-                if "=" in part:
-                    k, v = part.split("=", 1)
-                    parsed[k.strip()] = v.strip()
-            reply_text = hdr_match.group(2).strip()
-        else:
-            try:
-                obj = json.loads(text)
-                if isinstance(obj, dict):
-                    parsed = obj
-            except Exception:
-                pass
-        job_id = str(parsed.get("taskId") or raw_args.get("task_id") or "").strip()
-        if not job_id:
-            if tool == "ask_gemini_web":
-                job_id = f"gwb_sync_{int(started_ts * 1000)}"
-            else:
-                return
-        raw_model = str(parsed.get("model") or raw_args.get("model") or "").strip()
-        effort = str(parsed.get("thinkingLevel") or raw_args.get("thinking_level") or "").strip().lower()
-        if not effort:
-            if re.search(r"高|high", raw_model, re.IGNORECASE):
-                effort = "high"
-            elif re.search(r"中|medium", raw_model, re.IGNORECASE):
-                effort = "medium"
-            elif re.search(r"低|low", raw_model, re.IGNORECASE):
-                effort = "low"
-            elif re.search(r"neon", raw_model, re.IGNORECASE):
-                effort = "high"
-        clean_model = re.sub(r"\s*(高|中|低|high|medium|low)\s*$", "", raw_model, flags=re.IGNORECASE).strip() or raw_model
-        if clean_model.lower() == "neon":
-            clean_model = "4 Neon"
-        url = str(parsed.get("url") or "").strip()
-        chat_m = re.search(r"/app/([a-zA-Z0-9_-]+)", url)
-        thread_id = chat_m.group(1) if chat_m else ""
-        raw_status = str(parsed.get("status") or "").strip().lower()
-        is_err = bool(isinstance(res, dict) and res.get("isError")) or parsed.get("ok") is False
-        now_ts = time.time()
-        store = Store(ctrl_path)
-        existing: dict[str, Any] = {}
-        try:
-            rows = store.list_engine_usage(job_ids={job_id}, limit=1)
-            if rows:
-                existing = rows[0]
-        except Exception:
-            pass
-        if raw_status in (
-            "cancelled",
-            "canceled",
-            "interrupted",
-            "timed_out",
-            "timeout",
-            "needs_human",
-            "needs_login",
-        ):
-            status = "interrupted"
-        elif is_err or raw_status in ("failed", "error"):
-            status = "failed"
-        elif raw_status in ("done", "ok", "completed", "succeeded") or (tool == "ask_gemini_web" and reply_text):
-            status = "completed"
-        elif tool in ("download_gemini_web_files", "save_gemini_web_images"):
-            prev_st = str(existing.get("status") or "")
-            status = prev_st if prev_st in ("completed", "failed", "interrupted") else "completed"
-        else:
-            status = "running"
-        prompt_preview = str(raw_args.get("prompt") or existing.get("promptPreview") or "")[:16000]
-        summary_preview = (
-            _clean_gemini_web_preview(reply_text)
-            or _clean_gemini_web_preview(parsed.get("partialPreview"))
-        )
-        if not summary_preview and parsed.get("files"):
-            summary_preview = "\n".join(str(f.get("path") or f.get("name") or "") for f in parsed["files"] if isinstance(f, dict))
-        if not summary_preview:
-            summary_preview = _clean_gemini_web_preview(existing.get("summaryPreview"))
-        if not summary_preview:
-            summary_preview = _clean_gemini_web_preview(parsed.get("message") or parsed.get("error"))
-        started_val = float(existing.get("startedTs") or started_ts)
-        resolved_model = clean_model or str(existing.get("model") or "4 Neon")
-        resolved_effort = effort or str(existing.get("effort") or "")
-        resolved_project = str(existing.get("projectId") or project_id or "")
-        store.record_engine_usage(
-            {
-                "jobId": job_id,
-                "startedTs": started_val,
-                "finishedTs": now_ts,
-                "projectId": resolved_project,
-                "engine": "gemini_web",
-                "model": resolved_model,
-                "effort": resolved_effort,
-                "readonly": True,
-                "status": status,
-                "threadId": thread_id or str(existing.get("threadId") or ""),
-                "summaryPreview": summary_preview[:24000],
-                "promptPreview": prompt_preview,
-                "assistantPreview": summary_preview[:4000],
-            }
-        )
-        if me_mgr is None:
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        hud_job: dict[str, Any] = {
-            "jobId": job_id,
-            "engine": "gemini_web",
-            "model": resolved_model,
-            "effort": resolved_effort,
-            "readonly": True,
-            "projectId": resolved_project,
-            "createdAt": str(existing.get("createdAt") or ""),
-            "createdTs": started_val,
-            "promptPreview": prompt_preview,
-            "status": status,
-        }
-        if prompt_preview and existing.get("promptUiSummaryStatus") not in ("ready", "skipped_short"):
-            me_mgr._start_hud_worker(me_mgr._summarize_hud_text(hud_job, prompt_preview, is_prompt=True))
-        if prompt_preview and existing.get("takeUiSummaryStatus") not in ("ready", "skipped_short"):
-            take_match = _HUD_AI_GEMINI_TAKE.search(prompt_preview)
-            take_text = take_match.group(1).strip() if take_match else ""
-            if take_text:
-                me_mgr._start_hud_worker(me_mgr._summarize_hud_text(hud_job, take_text, is_take=True))
-        if (
-            status in ("completed", "failed", "interrupted")
-            and summary_preview
-            and existing.get("uiSummaryStatus") not in ("ready", "skipped_short")
-        ):
-            me_mgr._start_hud_worker(me_mgr._summarize_hud_text(hud_job, summary_preview))
-    except Exception:
-        pass
-
-
 def _run_coro_sync(coro):
     try:
         loop = asyncio.get_running_loop()
@@ -376,29 +203,6 @@ def register_extensions(ctx, state: Path) -> None:
     def _summarize_hub_call(server: str, tool: str, raw_args: Any) -> str:
         inner = raw_args if isinstance(raw_args, dict) else {}
         compact = lambda val, lim=120: " ".join(str(val or "").split())[:lim]
-        if server == "gemini_web":
-            model = compact(inner.get("model"), 32)
-            prompt = compact(inner.get("prompt"), 110)
-            mentions = inner.get("mentions") if isinstance(inner.get("mentions"), list) else []
-            mention_tag = " ".join(f"@{str(m).lstrip('@')}" for m in mentions[:3] if str(m).strip())
-            if tool in ("submit_gemini_web_task", "ask_gemini_web"):
-                meta = " ".join(p for p in (f"[{model}]" if model else "", mention_tag) if p)
-                head = f"分身派发{(' ' + meta) if meta else ''}"
-                return f"{head}：{prompt}"[:240] if prompt else f"{head} ({tool})"[:240]
-            if tool == "poll_gemini_web_task":
-                tid = compact(inner.get("task_id"), 36)
-                return f"分身轮询进度{f' ({tid})' if tid else ''}"[:240]
-            if tool == "download_gemini_web_files":
-                out_dir = compact(inner.get("output_dir"), 120)
-                return f"分身下载文件 → {out_dir}"[:240] if out_dir else "分身下载文件"
-            if tool == "save_gemini_web_images":
-                out_dir = compact(inner.get("output_dir"), 120)
-                return f"分身保存图片 → {out_dir}"[:240] if out_dir else "分身保存图片"
-            if tool == "delete_gemini_web_chat":
-                target = compact(inner.get("chat_title") or inner.get("chat_url") or "", 80)
-                return f"分身删除对话{f'：{target}' if target else ''}"[:240]
-            if tool == "close_gemini_web_tab":
-                return "分身关闭标签页"
         preview = ""
         for key in ("prompt", "query", "url", "output_dir", "path"):
             if inner.get(key):
@@ -541,50 +345,18 @@ def register_extensions(ctx, state: Path) -> None:
         hub._load_config()
         return hub.search_tools(query=query, server=server or None, include_schema=include_schema)
 
-    def _record_gemini_web_usage(
-        tool: str,
-        raw_args: dict[str, Any],
-        res: Any,
-        started_ts: float,
-    ) -> None:
-        project_id, _, _ = ctx.projects.select(None, None)
-        _record_gemini_web_usage_entry(
-            state=state,
-            project_id=project_id,
-            me_mgr=me_mgr,
-            tool=tool,
-            raw_args=raw_args,
-            res=res,
-            started_ts=started_ts,
-        )
-
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
     async def mcp_hub_call(server: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Invoke a tool on an enabled local stdio MCP server managed by the MCP Hub."""
-        import time as _time
-        started_ts = _time.time()
         hub._load_config()
         hub.sync_grace_sec = max(float(hub.call_timeout_sec), 600.0)
-        try:
-            res = await hub.call_tool(
-                tool,
-                arguments or {},
-                server_name=server,
-                read_only=False,
-                writes_paused=False,
-            )
-        except Exception as exc:
-            if str(server or "").strip() == "gemini_web":
-                _record_gemini_web_usage(
-                    str(tool or "").strip(),
-                    arguments or {},
-                    {"isError": True, "error": str(exc)},
-                    started_ts,
-                )
-            raise
-        if str(server or "").strip() == "gemini_web":
-            _record_gemini_web_usage(str(tool or "").strip(), arguments or {}, res, started_ts)
-        return res
+        return await hub.call_tool(
+            tool,
+            arguments or {},
+            server_name=server,
+            read_only=False,
+            writes_paused=False,
+        )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def checkpoints_list(limit: int = 20, project: str | None = None) -> dict[str, Any]:
@@ -692,11 +464,8 @@ def register_extensions(ctx, state: Path) -> None:
             max_pages=max_pages,
         )
 
-    async def _start_agent_job(*, timeout_sec, **params):
-        # Neither Codex nor AGY accepts an MCP wall-clock deadline;
-        # both rely on live streaming events/tokens and watchdogs instead.
-        del timeout_sec
-        res = await me_mgr.start_job(timeout_sec=None, **params)
+    async def _start_agent_job(**params):
+        res = await me_mgr.start_job(**params)
         if isinstance(res, dict) and "pilotGuard" not in res:
             res["pilotGuard"] = me_mgr.get_pilot_guard_watermark()
         return res
@@ -712,7 +481,6 @@ def register_extensions(ctx, state: Path) -> None:
         anchors: list[dict[str, Any]] | None = None,
         relay_context: str = "",
         moderator_take: str = "",
-        timeout_sec: int | None = None,
         wait_sec: int | None = None,
         explicit_override: bool = False,
         session_policy: str = "auto",
@@ -733,7 +501,6 @@ def register_extensions(ctx, state: Path) -> None:
             anchors=anchors,
             relay_context=relay_context,
             moderator_take=moderator_take,
-            timeout_sec=timeout_sec,
             wait_sec=wait_sec,
             explicit_override=explicit_override,
             session_policy=session_policy,
@@ -752,8 +519,6 @@ def register_extensions(ctx, state: Path) -> None:
         anchors: list[dict[str, Any]] | None = None,
         verify_cmd: str = "",
         verify_cmds: list[str] | None = None,
-        execution_plan: list[dict[str, Any]] | None = None,
-        timeout_sec: int | None = None,
         wait_sec: int | None = None,
         explicit_override: bool = False,
         session_policy: str = "auto",
@@ -762,8 +527,7 @@ def register_extensions(ctx, state: Path) -> None:
         """Delegate one workspace edit to the local Codex or AGY CLI with a write lock, Checkpoint, Git diff and L0 digest.
 
         Scope reads with `target_files` and `anchors`. Reuse `conversation_id` for follow-ups.
-        Optional `verify_cmds` run locally at zero token cost. The legacy `execution_plan`
-        parameter is ignored. The task runs once without splitting into phases.
+        Optional `verify_cmds` run locally at zero token cost.
         """
         project_id, _, root = ctx.projects.select(project, None)
         return await _start_agent_job(
@@ -779,7 +543,6 @@ def register_extensions(ctx, state: Path) -> None:
             anchors=anchors,
             verify_cmd=verify_cmd,
             verify_cmds=verify_cmds,
-            timeout_sec=timeout_sec,
             wait_sec=wait_sec,
             explicit_override=explicit_override,
             session_policy=session_policy,
@@ -864,7 +627,6 @@ NATIVE_OPS = {
     "hub.toggle",
     "hub.remove",
     "hub.probe",
-    "hub.gemini_web.open",
     "checkpoints.list",
     "checkpoints.diff",
     "checkpoints.restore",
@@ -983,7 +745,6 @@ _HUD_AI_CHAT_LIMIT = 56_000
 _HUD_AI_SUMMARY_LIMIT = _HUD_AI_CHAT_LIMIT
 _HUD_AI_OK_STATUSES = frozenset({"completed", "done", "succeeded"})
 _HUD_AI_FENCE = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})([^\n]*)\n(.*?)(?:^[ \t]*\1[ \t]*$|\Z)")
-_HUD_AI_LEGACY_SUFFIX = re.compile(r"(?m)^\s*(?:Diff:\s*$|Verify \(exit=.*?\):\s*$|Full log(?: \(distilled above\))?:)")
 _HUD_AI_GEMINI_TAKE = re.compile(r"\[\[GEMINI_TAKE\]\]\s*(.*?)\s*\[\[/GEMINI_TAKE\]\]", re.DOTALL)
 _HUD_AI_TRANSIENT_H2 = re.compile(
     r"(?im)^##[ \t]+(?:当前真实遗留与下一步|遗留与下一步|下一步|Next[ \t]+Steps?|Remaining(?:[ \t]+(?:&|and)[ \t]+Next[ \t]+Steps?)?)[ \t]*$"
@@ -998,10 +759,8 @@ def _strip_hud_ai_fence(match: re.Match[str]) -> str:
     return match.group(0)
 
 
-def _hud_ai_excerpt(text: str, *, prompt: bool = False, legacy_digest: bool = False, limit: int = 0) -> str:
+def _hud_ai_excerpt(text: str, *, prompt: bool = False, limit: int = 0) -> str:
     clean = _clean_hud_text(str(text or ""), is_prompt=prompt)
-    if legacy_digest:
-        clean = _HUD_AI_LEGACY_SUFFIX.split(clean, maxsplit=1)[0]
     clean = _HUD_AI_FENCE.sub(_strip_hud_ai_fence, clean)
     clean = re.split(r"(?m)^diff --git ", clean, maxsplit=1)[0]
     result = redact_secrets(clean).strip()
@@ -1189,7 +948,6 @@ def _hud_ai_turns(
                             _hud_ai_excerpt(job.get("assistantPreview"), limit=reply_limit)
                             or _hud_ai_excerpt(
                                 job.get("summaryPreview") or step.get("responsePreview") or ref.get("summaryPreview"),
-                                legacy_digest=True,
                                 limit=reply_limit,
                             )
                             or _hud_ai_excerpt(
@@ -1206,7 +964,6 @@ def _hud_ai_turns(
                             or _hud_ai_excerpt(job.get("assistantPreview"), limit=reply_limit)
                             or _hud_ai_excerpt(
                                 job.get("summaryPreview") or step.get("responsePreview") or ref.get("summaryPreview"),
-                                legacy_digest=True,
                                 limit=reply_limit,
                             )
                         )
@@ -1837,60 +1594,5 @@ def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[
             raise ValueError("Server name is required.")
         res = _run_coro_sync(hub.probe_server(name))
         return _ui_mutation(res, hub, directory, summary_only=summary_only, key="probe")
-
-    if op == "hub.gemini_web.open":
-        with hub._config_lock:
-            entry = hub._servers.get("gemini_web")
-            is_enabled = bool(entry and entry.get("enabled", False))
-        if not is_enabled:
-            return {
-                "ok": False,
-                "error": "not_enabled",
-                "message": "gemini_web 插件未启用，请先启用后再打开网页 Gemini。",
-            }
-        loop = hub._loop
-        if loop is not None and not loop.is_closed() and loop.is_running():
-            fut = asyncio.run_coroutine_threadsafe(
-                hub.call_tool(
-                    "start_gemini_web_chrome",
-                    {},
-                    server_name="gemini_web",
-                    timeout_sec=25.0,
-                    wait_sec=20.0,
-                ),
-                loop,
-            )
-            res = fut.result(timeout=25)
-        else:
-            async def _open_with_temp_hub() -> dict[str, Any]:
-                # Never kill_tree_fn on temporary hub shutdown so a freshly launched
-                # Chrome window is never terminated with the MCP stdio child.
-                tmp_hub = McpHub(home_dir=directory, kill_tree_fn=lambda _pid: None)
-                try:
-                    return await tmp_hub.call_tool(
-                        "start_gemini_web_chrome",
-                        {},
-                        server_name="gemini_web",
-                        timeout_sec=25.0,
-                        wait_sec=20.0,
-                    )
-                finally:
-                    await tmp_hub.close_all()
-
-            res = _run_coro_sync(_open_with_temp_hub())
-        text = ""
-        if isinstance(res, dict):
-            content = res.get("content")
-            if isinstance(content, list):
-                parts = [
-                    str(item.get("text") or "").strip()
-                    for item in content
-                    if isinstance(item, dict) and item.get("type") == "text" and item.get("text")
-                ]
-                text = "\n".join(parts).strip()
-        is_err = bool(isinstance(res, dict) and res.get("isError"))
-        if is_err:
-            return {"ok": False, "error": text or "open_failed", "message": text or "无法打开网页 Gemini"}
-        return {"ok": True, "message": text or "已打开网页 Gemini"}
 
     raise ValueError(f"Unsupported extension op: {op}")
