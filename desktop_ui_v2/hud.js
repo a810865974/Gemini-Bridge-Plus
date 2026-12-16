@@ -26,11 +26,12 @@
       "hud.followMinTitle": "开启磁吸后，主窗口最小化时自动最小化侧窗，恢复时自动跟随恢复",
       "hud.followMinOn": "已开启随主窗最小化",
       "hud.followMinOff": "已关闭随主窗最小化",
-      "hud.refreshAllTitle": "刷新执行动态、文件改动与文件树",
-      "hud.tabOps": "执行动态",
-      "hud.tabTimeline": "文件改动",
-      "hud.tabTree": "文件树",
+      "hud.refreshAllTitle": "刷新执行动态与额度状态",
+      "hud.filterAll": "全部",
+      "hud.filterChanges": "只看改动",
       "hud.noOps": "暂无本地操作记录。Gemini 调用本地工具后会自动按任务归组显示。",
+      "hud.noOpsChanges": "暂无包含文件改动的记录。",
+      "hud.opsRefreshed": "执行动态已刷新（共 {count} 条）",
       "hud.openFolder": "打开目录",
       "hud.openFolderTitle": "在资源管理器中打开当前项目文件夹",
       "hud.openFolderFail": "无法打开项目文件夹",
@@ -71,53 +72,13 @@
       "hud.opsFailed": "含异常",
       "hud.turnsBadge": "{count} 轮",
       "hud.otherChatGroup": "历史 / 未归属对话",
-      "hud.tlSubtitle": "按任务聚合进度与改动，支持一键回滚",
-      "hud.noTimeline": "暂无任务或改动记录。执行任务或修改文件后会自动生成聚合卡片。",
-      "hud.tlRefreshed": "任务与时光机已刷新（共 {count} 条）",
       "hud.statusRunning": "运行",
       "hud.statusDone": "已完成",
-      "hud.undoBadge": "撤销快照",
       "hud.filesBadge": "{count} 个文件",
-      "hud.stepsBadge": "{done}/{total} 步",
-      "hud.moreFiles": " 等 {count} 个文件",
-      "hud.taskDetail": "任务详情",
       "hud.detailShort": "详情",
-      "hud.restore": "回滚",
-      "hud.widenDiff": "宽屏对比",
-      "hud.detailSteps": "任务执行步骤",
-      "hud.detailReports": "进度上报记录",
-      "hud.detailFiles": "涉及文件与改动 Diff",
-      "hud.detailNoFiles": "该任务暂无文件改动记录。",
-      "hud.diffEmpty": "当前磁盘文件与该任务开始前完全一致，无差异。",
-      "hud.diffOld": "旧",
-      "hud.diffBefore": "任务前",
-      "hud.diffNew": "新",
-      "hud.diffCurrent": "当前磁盘",
-      "hud.diffNoText": "无文本差异",
-      "hud.diffFail": "读取改动详情失败",
-      "hud.confirmTitle": "确认回滚任务",
-      "hud.confirmRestore": "确认将「{title}」涉及的 {count} 个文件回滚到任务开始前的状态？\n\n回滚前会自动生成一份防悔撤销快照。",
-      "hud.conflictTitle": "检测到外部修改冲突",
-      "hud.confirmConflict": "以下文件在该任务完成后被外部修改：\n{names}\n\n是否强制覆盖回滚？（仍会自动生成防悔快照）",
       "hud.cancel": "取消",
-      "hud.confirm": "确认回滚",
-      "hud.confirmForce": "强制覆盖",
-      "hud.restoreOk": "已回滚 {count} 个文件{undo}",
-      "hud.restoreUndo": "（已生成防悔快照）",
-      "hud.restoreFail": "回滚失败",
-      "hud.filterPlaceholder": "筛选文件名或路径...",
-      "hud.clear": "清空",
+      "hud.confirm": "确认",
       "hud.refresh": "刷新",
-      "hud.scanningTree": "正在扫描项目文件树...",
-      "hud.treeLoadFail": "加载文件树失败",
-      "hud.treeNoMatch": "没有匹配的文件",
-      "hud.treeEmpty": "目录为空或无文本文件",
-      "hud.treeRefreshed": "文件树已刷新（共 {count} 个文件）",
-      "hud.selStats": "已选 {count} 个文件 · 约 {tokens} tokens",
-      "hud.lineNums": "行号",
-      "hud.copyCtx": "一键复制上下文",
-      "hud.assembleFail": "组装上下文失败",
-      "hud.copiedCtx": "已复制 {count} 个文件（约 {tokens} tokens）到剪贴板",
       "hud.copyFail": "写入剪贴板失败",
       "hud.pendingApproval": "待审批操作",
       "hud.allowOnce": "允许一次",
@@ -157,11 +118,12 @@
       "hud.followMinTitle": "Minimize HUD automatically when Gemini minimizes, and restore together",
       "hud.followMinOn": "Minimize sync enabled",
       "hud.followMinOff": "Minimize sync disabled",
-      "hud.refreshAllTitle": "Refresh operations, file changes, and tree",
-      "hud.tabOps": "Activity",
-      "hud.tabTimeline": "Changes",
-      "hud.tabTree": "Files",
+      "hud.refreshAllTitle": "Refresh activity and quota",
+      "hud.filterAll": "All",
+      "hud.filterChanges": "Changes",
       "hud.noOps": "No local tool operations yet. Calls are grouped by task automatically.",
+      "hud.noOpsChanges": "No operations with file changes yet.",
+      "hud.opsRefreshed": "Activity refreshed ({count} items)",
       "hud.openFolder": "Folder",
       "hud.openFolderTitle": "Open current project folder in file explorer",
       "hud.openFolderFail": "Failed to open project folder",
@@ -202,53 +164,13 @@
       "hud.opsFailed": "Has errors",
       "hud.turnsBadge": "{count} turns",
       "hud.otherChatGroup": "Other Activity",
-      "hud.tlSubtitle": "Task-grouped progress & atomic rollback",
-      "hud.noTimeline": "No tasks or edits yet. Tasks and grouped file edits appear here automatically.",
-      "hud.tlRefreshed": "Timeline refreshed ({count} items)",
       "hud.statusRunning": "Running",
       "hud.statusDone": "Done",
-      "hud.undoBadge": "Undo",
       "hud.filesBadge": "{count} files",
-      "hud.stepsBadge": "{done}/{total} steps",
-      "hud.moreFiles": " +{count} more",
-      "hud.taskDetail": "Task Details",
       "hud.detailShort": "Details",
-      "hud.restore": "Rollback",
-      "hud.widenDiff": "Wide Diff",
-      "hud.detailSteps": "Execution Steps",
-      "hud.detailReports": "Progress Reports",
-      "hud.detailFiles": "Touched Files & Diff",
-      "hud.detailNoFiles": "No file edits recorded for this task.",
-      "hud.diffEmpty": "Current files on disk match the pre-task state with no differences.",
-      "hud.diffOld": "Old",
-      "hud.diffBefore": "Before",
-      "hud.diffNew": "New",
-      "hud.diffCurrent": "Current",
-      "hud.diffNoText": "No text diff",
-      "hud.diffFail": "Failed to load task diff",
-      "hud.confirmTitle": "Confirm Task Rollback",
-      "hud.confirmRestore": "Roll back {count} file(s) from \"{title}\" to their pre-task state?\n\nAn undo snapshot will be saved automatically.",
-      "hud.conflictTitle": "External Modification Detected",
-      "hud.confirmConflict": "These files were modified after this task:\n{names}\n\nForce overwrite? (An undo snapshot will still be saved.)",
       "hud.cancel": "Cancel",
-      "hud.confirm": "Rollback",
-      "hud.confirmForce": "Force Overwrite",
-      "hud.restoreOk": "Rolled back {count} file(s){undo}",
-      "hud.restoreUndo": " (undo snapshot saved)",
-      "hud.restoreFail": "Rollback failed",
-      "hud.filterPlaceholder": "Filter file name or path...",
-      "hud.clear": "Clear",
+      "hud.confirm": "Confirm",
       "hud.refresh": "Refresh",
-      "hud.scanningTree": "Scanning project file tree...",
-      "hud.treeLoadFail": "Failed to load file tree",
-      "hud.treeNoMatch": "No matching files",
-      "hud.treeEmpty": "Folder is empty or has no text files",
-      "hud.treeRefreshed": "File tree refreshed ({count} files)",
-      "hud.selStats": "{count} selected · ~{tokens} tokens",
-      "hud.lineNums": "Lines",
-      "hud.copyCtx": "Copy Context",
-      "hud.assembleFail": "Failed to assemble context",
-      "hud.copiedCtx": "Copied {count} files (~{tokens} tokens) to clipboard",
       "hud.copyFail": "Failed to copy to clipboard",
       "hud.pendingApproval": "Pending approval",
       "hud.allowOnce": "Allow once",
@@ -270,38 +192,23 @@
     lang: localStorage.getItem("gb_plus_lang") === "en" ? "en" : "zh-CN",
     projects: [],
     selectedProjectId: "",
-    tree: [],
-    fileIndex: new Map(),
-    selectedPaths: new Set(),
-    expandedDirs: new Set(),
-    filter: "",
-    timeline: [],
-    timelineCardExpansion: new Map(),
     dockEnabled: true,
     followMinimize: true,
-    wideMode: false,
     lastApprovals: [],
     activeCalls: [],
     recentActivity: [],
     opsGroups: [],
     opsArchivedCount: 0,
-    tlArchivedCount: 0,
+    opsFilter: "all",
     opsCardExpansion: new Map(),
     opsChatExpansion: new Map(),
-    timelineChatExpansion: new Map(),
     lastLatestActivityKey: "",
-    activeTab: "ops",
-    treeDirty: true,
   };
 
-  const { createQuota, createTree, createCards } = window.GeminiBridgeHud;
+  const { createQuota, createCards } = window.GeminiBridgeHud;
   const { bindQuotaEvents, loadDualQuota } = createQuota({ dispatch });
   const {
-    renderTree, loadTree, updateSelectionStats, setTreeFilter, clearTreeSelection,
-    handleSelectionChange, handleTreeClick,
-  } = createTree({ state, t, esc, dispatch, fmtTok });
-  const {
-    renderOpsGroups, renderTimeline, loadTimeline, openOpsDetail, openTaskDetail, showOpsStep, shortFileName,
+    renderOpsGroups, openOpsDetail, showOpsStep,
   } = createCards({ state, t, esc, dispatch, api, toast });
 
   function t(key, vars = {}) {
@@ -328,20 +235,9 @@
       const k = el.getAttribute("data-i18n-title");
       if (k) el.setAttribute("title", t(k));
     });
-    renderWidthToggle();
-    updateSelectionStats();
     renderApprovals(state.lastApprovals);
     renderOpsGroups();
-    renderTimeline();
-    renderTree();
     syncDockStatus();
-  }
-
-  function renderWidthToggle() {
-    document.querySelectorAll("[data-width-mode]").forEach((chip) => {
-      const isWideChip = chip.dataset.widthMode === "wide";
-      chip.classList.toggle("active", isWideChip === state.wideMode);
-    });
   }
 
   function api() {
@@ -522,8 +418,6 @@
       if (_lastProjectsSig !== emptySig) {
         _lastProjectsSig = emptySig;
         if (sel) sel.innerHTML = `<option value="">${esc(t("hud.noProjOpt"))}</option>`;
-        const treeEl = document.getElementById("hud-tree");
-        if (treeEl) treeEl.innerHTML = `<div class="empty-state">${esc(t("hud.noProjBody"))}</div>`;
       }
       return prevSelected !== "";
     }
@@ -543,19 +437,6 @@
       sel.value = state.selectedProjectId;
     }
     return prevSelected !== state.selectedProjectId;
-  }
-
-  async function refreshTreeNow() {
-    state.treeDirty = false;
-    await loadTree();
-  }
-
-  function invalidateTree({ reloadIfActive = true } = {}) {
-    state.treeDirty = true;
-    if (reloadIfActive && state.activeTab === "tree") {
-      return refreshTreeNow();
-    }
-    return Promise.resolve();
   }
 
   async function loadProjects() {
@@ -622,72 +503,31 @@
   }
 
   function bindEvents() {
-    document.querySelectorAll(".hud-tab").forEach((btn) => {
+    document.querySelectorAll("[data-ops-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const tab = btn.dataset.hudTab || "ops";
-        state.activeTab = tab;
-        document.querySelectorAll(".hud-tab").forEach((b) => b.classList.toggle("active", b === btn));
-        document.querySelectorAll(".hud-pane").forEach((p) => p.classList.toggle("active", p.id === `hud-pane-${tab}`));
-        if (tab === "timeline") loadTimeline();
-        else if (tab === "tree" && state.treeDirty) refreshTreeNow();
+        const next = btn.dataset.opsFilter === "changes" ? "changes" : "all";
+        if (state.opsFilter === next) return;
+        state.opsFilter = next;
+        renderOpsGroups();
       });
     });
 
     document.getElementById("hud-proj").addEventListener("change", (e) => {
       state.selectedProjectId = e.target.value;
-      state.selectedPaths.clear();
-      state.expandedDirs.clear();
       renderOpsGroups();
-      renderTimeline();
-      invalidateTree();
     });
-
-    document.getElementById("hud-filter").addEventListener("input", (e) => setTreeFilter(e.target.value));
-
-    document.getElementById("btn-tree-clear").addEventListener("click", clearTreeSelection);
-
-    document.getElementById("btn-tree-refresh").addEventListener("click", async () => {
-      await loadProjects();
-      await refreshTreeNow();
-      toast(t("hud.treeRefreshed", { count: state.fileIndex.size }));
-    });
-
-    const opsDetailClose = document.getElementById("btn-ops-detail-close");
-    if (opsDetailClose) {
-      opsDetailClose.addEventListener("click", () => {
-        document.getElementById("hud-ops-detail-panel")?.classList.add("hidden");
-      });
-    }
 
     const refreshAllBtn = document.getElementById("btn-hud-refresh");
     if (refreshAllBtn) {
       refreshAllBtn.addEventListener("click", async () => {
         await Promise.all([
-          state.activeTab === "tree" ? refreshTreeNow() : invalidateTree({ reloadIfActive: false }),
           pollLoop(),
           loadDualQuota(true),
         ]);
-        toast(t("hud.tlRefreshed", { count: state.timeline.length }));
+        const visibleCount = (state.opsGroups || []).filter((g) => (g.steps || []).some(showOpsStep)).length;
+        toast(t("hud.opsRefreshed", { count: visibleCount }));
       });
     }
-
-    document.getElementById("btn-copy-ctx").addEventListener("click", async () => {
-      const paths = Array.from(state.selectedPaths);
-      if (!paths.length) return;
-      const includeLineNumbers = document.getElementById("chk-line-nums").checked;
-      const res = await dispatch("hud.assemble", {
-        projectId: state.selectedProjectId,
-        paths,
-        includeLineNumbers,
-      });
-      if (!res.ok) return toast(res.error?.message || t("hud.assembleFail"), true);
-      const copyRes = await api().copy_text(res.data.markdown || "");
-      if (copyRes && copyRes.ok) {
-        toast(t("hud.copiedCtx", { count: res.data.fileCount, tokens: fmtTok(res.data.approxTokens) }));
-      } else {
-        toast(t("hud.copyFail"), true);
-      }
-    });
 
     document.getElementById("btn-hud-dock").addEventListener("click", async () => {
       const bridge = api();
@@ -737,21 +577,6 @@
           const res = await dispatch("hud.open_project_folder", { projectId: state.selectedProjectId || "" });
           if (!res || !res.ok) toast(res?.error?.message || t("hud.openFolderFail"), true);
         }
-      });
-    }
-    const setWideMode = async (wide) => {
-      const bridge = api();
-      if (!bridge || !bridge.hud_resize) return;
-      state.wideMode = Boolean(wide);
-      await bridge.hud_resize(state.wideMode ? 760 : 340);
-      renderWidthToggle();
-    };
-    const widenBtn = document.getElementById("btn-detail-widen");
-    if (widenBtn) widenBtn.addEventListener("click", () => setWideMode(!state.wideMode));
-    const closeDetBtn = document.getElementById("btn-detail-close");
-    if (closeDetBtn) {
-      closeDetBtn.addEventListener("click", () => {
-        document.getElementById("hud-detail-panel").classList.add("hidden");
       });
     }
 
@@ -901,7 +726,7 @@
     document.addEventListener("contextmenu", (e) => {
       const cardEl = e.target.closest("[data-ctx-card-key]");
       const chatEl = !cardEl ? e.target.closest("[data-ctx-chat-key]") : null;
-      const listEl = !cardEl && !chatEl ? e.target.closest("#hud-ops-list, #hud-tl-list") : null;
+      const listEl = !cardEl && !chatEl ? e.target.closest("#hud-ops-list") : null;
       if (!cardEl && !chatEl && !listEl) {
         hideCtxMenu();
         return;
@@ -1069,8 +894,6 @@
       });
     }
 
-    document.body.addEventListener("change", handleSelectionChange);
-
     const redrawDisclosure = (attribute, key, ownerSelector, render, expanded) => {
       const findOwner = () => document.querySelector(`[${attribute}="${CSS.escape(key)}"]`)?.closest(ownerSelector);
       window.collapseAnim.redraw(findOwner, render, expanded);
@@ -1081,15 +904,6 @@
       const openArchBtn = e.target.closest("[data-open-archive]");
       if (openArchBtn) {
         await openArchiveViewer();
-        return;
-      }
-      if (handleTreeClick(e, redrawDisclosure)) return;
-
-      const tlChatToggle = e.target.closest("[data-tl-chat-toggle]");
-      if (tlChatToggle) {
-        const key = tlChatToggle.dataset.tlChatToggle;
-        state.timelineChatExpansion.set(key, !tlChatToggle.parentElement.classList.contains("is-expanded"));
-        redrawDisclosure("data-tl-chat-toggle", key, ".ops-chat-group", renderTimeline, state.timelineChatExpansion.get(key));
         return;
       }
 
@@ -1126,53 +940,6 @@
         await pollLoop();
         return;
       }
-
-      const detailBtn = e.target.closest("[data-tl-detail]");
-      if (detailBtn) {
-        e.stopPropagation();
-        await openTaskDetail(detailBtn.dataset.tlDetail);
-        return;
-      }
-
-      const resBtn = e.target.closest("[data-tl-restore]");
-      if (resBtn) {
-        e.stopPropagation();
-        const card = state.timeline.find((c) => c.id === resBtn.dataset.tlRestore);
-        if (!card || !card.checkpointIds || !card.checkpointIds.length) return;
-        const ok1 = await showConfirmModal({
-          title: t("hud.confirmTitle"),
-          body: t("hud.confirmRestore", { title: card.title || card.id, count: card.fileCount || card.checkpointIds.length }),
-          okLabel: t("hud.confirm"),
-        });
-        if (!ok1) return;
-
-        let res = await dispatch("timeline.restore", { checkpointIds: card.checkpointIds, force: false });
-        if (res.ok && res.data && res.data.conflict) {
-          const names = (res.data.conflicts || []).map((c) => shortFileName(c.path)).join(", ");
-          const okForce = await showConfirmModal({
-            title: t("hud.conflictTitle"),
-            body: t("hud.confirmConflict", { names }),
-            okLabel: t("hud.confirmForce"),
-          });
-          if (!okForce) return;
-          res = await dispatch("timeline.restore", { checkpointIds: card.checkpointIds, force: true });
-        }
-        if (res.ok && res.data && res.data.ok) {
-          const undo = res.data.undo_checkpoint_id ? t("hud.restoreUndo") : "";
-          toast(t("hud.restoreOk", { count: res.data.restored_count || 0, undo }));
-          await loadTimeline();
-        } else {
-          toast((res.data && res.data.error) || res.error?.message || t("hud.restoreFail"), true);
-        }
-        return;
-      }
-
-      const cardEl = e.target.closest("[data-tl-toggle]");
-      if (cardEl && !e.target.closest("button")) {
-        const cid = cardEl.dataset.tlToggle;
-        state.timelineCardExpansion.set(cid, !cardEl.classList.contains("is-expanded"));
-        redrawDisclosure("data-tl-toggle", cid, ".tl-card", renderTimeline, state.timelineCardExpansion.get(cid));
-      }
     });
   }
 
@@ -1197,9 +964,6 @@
     state.selectedProjectId = targetProj;
     const sel = document.getElementById("hud-proj");
     if (sel) sel.value = targetProj;
-    state.selectedPaths.clear();
-    state.expandedDirs.clear();
-    invalidateTree();
     return true;
   }
 
@@ -1238,35 +1002,24 @@
           dispatch("dashboard.get"),
           dispatch("approvals.list"),
           dispatch("ops.groups", options),
-          dispatch("timeline.get", {}),
         ]);
-        const [dashboard, approvals, ops, timeline] = replies.map((res) => res?.ok ? res.data : null);
-        sections = { dashboard, approvals, ops, timeline };
+        const [dashboard, approvals, ops] = replies.map((res) => res?.ok ? res.data : null);
+        sections = { dashboard, approvals, ops };
       }
-      const { dashboard, approvals, ops, timeline } = sections;
+      const { dashboard, approvals, ops } = sections;
       if (dashboard) {
         state.activeCalls = dashboard.activeCalls || [];
         if (Array.isArray(dashboard.projects)) {
-          const projectChanged = syncProjects(dashboard.projects);
-          if (projectChanged) {
-            state.selectedPaths.clear();
-            state.expandedDirs.clear();
-            if (state.selectedProjectId) invalidateTree();
-          }
+          syncProjects(dashboard.projects);
         }
       }
       if (ops) {
         state.opsGroups = ops.items || [];
         state.opsArchivedCount = Number(ops.archivedCount || 0);
       }
-      if (timeline) {
-        state.timeline = timeline.items || [];
-        state.tlArchivedCount = Number(timeline.archivedCount || 0);
-      }
 
       maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
       renderOpsGroups();
-      renderTimeline();
       if (approvals) renderApprovals(approvals.items || []);
     syncDockStatus().catch(() => {});
   }

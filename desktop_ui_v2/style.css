@@ -356,21 +356,6 @@ html, body {
 .ai-review-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: 600; }
 .ai-review-reason { color: var(--text-2); line-height: 1.45; }
 
-.ov-progress-box {
-  margin-top: 10px; padding: 10px 12px; border-radius: var(--radius-md);
-  border: 1px solid var(--card-border, var(--border)); background: var(--subtle-bg);
-  display: flex; flex-direction: column; gap: 6px;
-}
-.ov-progress-head, .ov-progress-actions { display: flex; align-items: center; gap: 8px; }
-.ov-progress-head { justify-content: space-between; }
-.ov-progress-actions { flex-shrink: 0; }
-.ov-progress-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 600;
-}
 .progress-track {
   width: 100%; height: 6px; border-radius: 999px;
   background: var(--border); overflow: hidden;

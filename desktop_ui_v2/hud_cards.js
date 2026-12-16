@@ -36,27 +36,66 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     ? isOpsError(step.status)
     : (!step.hiddenInSteps && !isHiddenControl(step));
 
+  const CHANGE_ACTIONS = new Set([
+    "apply_patch",
+    "patch_project_files",
+    "write_file",
+    "write_project_files",
+    "delete_file",
+    "move_file",
+    "agent_delegate",
+  ]);
+
+  function hasGroupChanges(group) {
+    if (!group || typeof group !== "object") return false;
+    if (Number(group.fileCount || 0) > 0) return true;
+    if (Array.isArray(group.files) && group.files.length > 0) return true;
+    if (Array.isArray(group.checkpointIds) && group.checkpointIds.length > 0) return true;
+    if (group.checkpointId) return true;
+    if (group.hasDiff || group.hasChanges) return true;
+    return (group.steps || []).some((st) => st && (
+      CHANGE_ACTIONS.has(st.action)
+      || Boolean(st.checkpointId)
+      || (Array.isArray(st.checkpointIds) && st.checkpointIds.length > 0)
+    ));
+  }
+
   function renderOpsGroups() {
-    const groups = (state.opsGroups || []).filter((g) => (g.steps || []).some(showOpsStep));
+    const filterMode = state.opsFilter === "changes" ? "changes" : "all";
+    const allGroups = (state.opsGroups || []).filter((g) => (g.steps || []).some(showOpsStep));
+    const changedGroups = allGroups.filter(hasGroupChanges);
+    const groups = filterMode === "changes" ? changedGroups : allGroups;
 
     const list = document.getElementById("hud-ops-list");
     if (!list) return;
     const signature = JSON.stringify([
-      state.lang, state.opsArchivedCount, groups, [...state.opsChatExpansion], [...state.opsCardExpansion],
+      state.lang, filterMode, state.opsArchivedCount, allGroups.length, changedGroups.length,
+      groups, [...state.opsChatExpansion], [...state.opsCardExpansion],
     ]);
     if (hudListSignatures.get(list) === signature) return;
 
     const badge = document.getElementById("hud-ops-count");
     if (badge) {
-      badge.textContent = String(groups.length);
-      badge.classList.toggle("hidden", groups.length === 0);
+      badge.textContent = String(allGroups.length);
+      badge.classList.toggle("hidden", allGroups.length === 0);
     }
+    const changesBadge = document.getElementById("hud-ops-changes-count");
+    if (changesBadge) {
+      changesBadge.textContent = String(changedGroups.length);
+      changesBadge.classList.toggle("hidden", changedGroups.length === 0);
+    }
+    document.querySelectorAll("[data-ops-filter]").forEach((btn) => {
+      const isActive = (btn.dataset?.opsFilter || btn.getAttribute?.("data-ops-filter")) === filterMode;
+      btn.classList?.toggle("active", isActive);
+      btn.setAttribute?.("aria-pressed", isActive ? "true" : "false");
+    });
 
     if (!groups.length) {
       const archBtn = state.opsArchivedCount > 0
         ? `<div style="margin-top:8px;"><button type="button" class="btn btn-secondary btn-xs" data-open-archive="1">${esc(t("hud.viewArchivedBtn", { count: state.opsArchivedCount }))}</button></div>`
         : "";
-      replaceHudList(list, `<div class="empty-state">${esc(t("hud.noOps"))}${archBtn}</div>`, signature);
+      const emptyKey = filterMode === "changes" ? "hud.noOpsChanges" : "hud.noOps";
+      replaceHudList(list, `<div class="empty-state">${esc(t(emptyKey))}${archBtn}</div>`, signature);
       return;
     }
 
@@ -370,332 +409,5 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  function shortFileName(pathStr) {
-    const parts = String(pathStr || "").split(/[\\/]/);
-    return parts[parts.length - 1] || pathStr;
-  }
-
-  function summarizeFiles(files) {
-    if (!files || !files.length) return "";
-    const names = files.map(shortFileName);
-    if (names.length <= 2) return names.join(", ");
-    return `${names.slice(0, 2).join(", ")}${t("hud.moreFiles", { count: names.length })}`;
-  }
-
-  function renderTimeline() {
-    const items = state.timeline || [];
-    const list = document.getElementById("hud-tl-list");
-    if (!list) return;
-    const signature = JSON.stringify([
-      state.lang, state.tlArchivedCount, items, [...state.timelineChatExpansion], [...state.timelineCardExpansion],
-    ]);
-    if (hudListSignatures.get(list) === signature) return;
-
-    const badge = document.getElementById("hud-tl-count");
-    if (badge) {
-      badge.textContent = String(items.length);
-      badge.classList.toggle("hidden", items.length === 0);
-    }
-
-    if (!items.length) {
-      const archBtn = state.tlArchivedCount > 0
-        ? `<div style="margin-top:8px;"><button type="button" class="btn btn-secondary btn-xs" data-open-archive="1">${esc(t("hud.viewArchivedBtn", { count: state.tlArchivedCount }))}</button></div>`
-        : "";
-      replaceHudList(list, `<div class="empty-state">${esc(t("hud.noTimeline"))}${archBtn}</div>`, signature);
-      return;
-    }
-
-    const buckets = [];
-    const bucketMap = new Map();
-    for (const card of items) {
-      const key = card.chatKey || card.chatId || (card.chatTitle ? `title:${card.chatTitle}` : "legacy");
-      let b = bucketMap.get(key);
-      if (!b) {
-        b = {
-          key,
-          chatId: card.chatId || "",
-          chatTitle: card.chatTitle || "",
-          chatTitleFull: card.chatTitleFull || card.chatTitle || "",
-          updatedAt: card.updatedAt || card.createdAt || "",
-          hasActive: Boolean(card.isActive),
-          turns: [],
-          fileSet: new Set(),
-        };
-        bucketMap.set(key, b);
-        buckets.push(b);
-      }
-      if (card.isActive) b.hasActive = true;
-      if (!b.chatTitle && card.chatTitle) b.chatTitle = card.chatTitle;
-      if (!b.chatTitleFull && (card.chatTitleFull || card.chatTitle)) {
-        b.chatTitleFull = card.chatTitleFull || card.chatTitle;
-      }
-      for (const f of card.files || []) b.fileSet.add(f);
-      b.turns.push(card);
-    }
-
-    const iconMap = { completed: "✅", in_progress: "🔄", pending: "⬜" };
-    const renderTlCard = (card, isLatestCard = false) => {
-      const active = Boolean(card.isActive);
-      const isUndo = card.status === "undo";
-      const stats = card.stats || { total: 0, completed: 0, percent: 0 };
-      const todos = card.todos || [];
-      const reports = card.reports || [];
-      const files = card.files || [];
-      const fileSummary = summarizeFiles(files);
-
-      const statusPill = active
-        ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
-        : isUndo
-          ? `<span class="pill ok">${esc(t("hud.undoBadge"))}</span>`
-          : `<span class="pill ok">${esc(t("hud.statusDone"))}</span>`;
-
-      const stepsPill = stats.total
-        ? `<span class="pill">${esc(t("hud.stepsBadge", { done: stats.completed, total: stats.total }))}</span>`
-        : "";
-      const filesPill = files.length
-        ? `<span class="pill">${esc(t("hud.filesBadge", { count: files.length }))}</span>`
-        : "";
-
-      const defaultOpen = active || Boolean(isLatestCard);
-      const expanded = state.timelineCardExpansion.get(card.id) ?? defaultOpen;
-
-      let expandedBody = "";
-      if (expanded) {
-        const progHtml = stats.total
-          ? `<div class="progress-track"><div class="progress-fill" style="width:${stats.percent}%"></div></div>`
-          : "";
-        const stepsHtml = todos.length
-          ? `<div class="tl-active-steps">${todos
-              .map(
-                (item) => `
-                <div class="hud-todo-item status-${esc(item.status || "pending")}">
-                  <span class="hud-todo-icon">${iconMap[item.status] || "⬜"}</span>
-                  <span class="hud-todo-text">${esc(item.content || "")}</span>
-                </div>`
-              )
-              .join("")}</div>`
-          : "";
-        const repHtml = reports.length
-          ? `<div class="tl-latest-report">${reports[0].phase ? `<strong>[${esc(reports[0].phase)}]</strong> ` : ""}${esc(reports[0].message || "")}</div>`
-          : "";
-        const filesDetailHtml = files.length
-          ? `<div class="tl-expanded-files">${files
-              .map((fp) => `<div class="tl-expanded-file-row" title="${esc(fp)}">${esc(shortFileName(fp))}</div>`)
-              .join("")}</div>`
-          : "";
-        expandedBody = `${progHtml}${stepsHtml}${repHtml}${filesDetailHtml}`;
-      }
-
-      const orgKey = card.orgKey || card.turnId || card.id;
-      const cpIds = (card.checkpointIds || []).join(",");
-      const titleTooltip = card.turnPrompt || card.title || "";
-
-      return `
-      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-tl-toggle="${esc(card.id)}" data-tl-default-open="${defaultOpen ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(card.id)}" data-ctx-card-title="${esc(card.title || "")}" data-ctx-turn-id="${esc(card.turnId || "")}" data-ctx-chat-id="${esc(card.chatId || "")}" data-ctx-cp-ids="${esc(cpIds)}">
-        <div class="tl-card-head">
-          <span class="tl-card-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
-          <div class="tl-card-title" title="${esc(titleTooltip)}">${esc(card.title || "")}</div>
-          <span class="tl-card-time">${esc(formatLocalTime(card.updatedAt || card.createdAt || ""))}</span>
-        </div>
-        <div class="tl-card-badges">
-          ${statusPill}
-          ${stepsPill}
-          ${filesPill}
-          <span class="tl-card-inline-actions">
-            ${card.canRollback ? `<button type="button" class="btn btn-danger-soft btn-xs" data-tl-restore="${esc(card.id)}">${esc(t("hud.restore"))}</button>` : ""}
-            <button type="button" class="btn btn-secondary btn-xs" data-tl-detail="${esc(card.id)}">${esc(t("hud.detailShort"))}</button>
-          </span>
-        </div>
-        <div class="collapse-slot" data-collapse-body>${expandedBody}</div>
-        ${!expanded && fileSummary ? `<div class="tl-card-files" title="${esc(files.join("\n"))}">${esc(fileSummary)}</div>` : ""}
-      </div>`;
-    };
-
-    const html = buckets
-      .map((b, idx) => {
-        const defaultOpen = idx === 0 || b.hasActive;
-        const chatExpanded = state.timelineChatExpansion.get(b.key) ?? defaultOpen;
-        const displayTitle = b.chatTitle || t("hud.otherChatGroup");
-        const fullTitle = b.chatTitleFull || displayTitle;
-        const filesCount = b.fileSet.size;
-        const metaParts = [t("hud.turnsBadge", { count: b.turns.length })];
-        if (filesCount > 0) metaParts.push(t("hud.filesBadge", { count: filesCount }));
-        metaParts.push(formatLocalTime(b.updatedAt));
-        const allCpIds = b.turns.flatMap((x) => x.checkpointIds || []).join(",");
-        return `
-      <div class="ops-chat-group${chatExpanded ? " is-expanded" : ""}${b.hasActive ? " is-active" : ""}">
-        <div class="ops-chat-head" data-tl-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}" data-ctx-chat-key="${esc(b.key)}" data-ctx-chat-id="${esc(b.chatId)}" data-ctx-chat-title="${esc(fullTitle)}" data-ctx-cp-ids="${esc(allCpIds)}">
-          <span class="ops-chat-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
-          <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>
-          <span class="ops-chat-meta">${esc(metaParts.join(" · "))}</span>
-        </div>
-        <div class="collapse-slot" data-collapse-body>${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((card, cIdx) => renderTlCard(card, idx === 0 && cIdx === 0)).join("")}</div>` : ""}</div>
-      </div>`;
-      })
-      .join("");
-    replaceHudList(list, html, signature);
-  }
-
-  async function loadTimeline() {
-    const res = await dispatch("timeline.get", { limit: 40 });
-    if (res.ok && res.data) {
-      state.timeline = res.data.items || [];
-      state.tlArchivedCount = Number(res.data.archivedCount || 0);
-      renderTimeline();
-    }
-  }
-
-  function renderSideBySideDiff(diffItems) {
-    if (!diffItems || !diffItems.length) {
-      return `<div class="empty-state">${esc(t("hud.diffEmpty"))}</div>`;
-    }
-    return diffItems
-      .map((entry) => {
-        const raw = entry.diff || "";
-        const lines = raw.split(/\r?\n/);
-        let leftNo = 0;
-        let rightNo = 0;
-        const rows = [];
-        let delBuf = [];
-        let addBuf = [];
-
-        const flushBuf = () => {
-          const maxLen = Math.max(delBuf.length, addBuf.length);
-          for (let i = 0; i < maxLen; i++) {
-            const l = delBuf[i];
-            const r = addBuf[i];
-            rows.push(
-              `<tr>` +
-                `<td class="sbs-ln">${l ? l.ln : ""}</td>` +
-                `<td class="${l ? "sbs-del" : ""}">${l ? esc(l.text) : ""}</td>` +
-                `<td class="sbs-ln">${r ? r.ln : ""}</td>` +
-                `<td class="${r ? "sbs-add" : ""}">${r ? esc(r.text) : ""}</td>` +
-              `</tr>`,
-            );
-          }
-          delBuf = [];
-          addBuf = [];
-        };
-
-        for (const line of lines) {
-          if (line.startsWith("---") || line.startsWith("+++")) continue;
-          const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-          if (hunk) {
-            flushBuf();
-            leftNo = parseInt(hunk[1], 10);
-            rightNo = parseInt(hunk[2], 10);
-            rows.push(`<tr><td colspan="4" class="sbs-hunk">${esc(line)}</td></tr>`);
-            continue;
-          }
-          if (line.startsWith("-")) {
-            delBuf.push({ ln: leftNo++, text: line.slice(1) });
-          } else if (line.startsWith("+")) {
-            addBuf.push({ ln: rightNo++, text: line.slice(1) });
-          } else if (line.startsWith(" ")) {
-            flushBuf();
-            rows.push(
-              `<tr>` +
-                `<td class="sbs-ln">${leftNo++}</td><td>${esc(line.slice(1))}</td>` +
-                `<td class="sbs-ln">${rightNo++}</td><td>${esc(line.slice(1))}</td>` +
-              `</tr>`,
-            );
-          }
-        }
-        flushBuf();
-
-        return `
-      <div class="sbs-file-title">${esc(entry.name || entry.path || "")} <span class="muted">(${esc(entry.status || "modified")})</span></div>
-      <table class="sbs-table">
-        <thead><tr><th class="sbs-ln">${esc(t("hud.diffOld"))}</th><th>${esc(t("hud.diffBefore"))}</th><th class="sbs-ln">${esc(t("hud.diffNew"))}</th><th>${esc(t("hud.diffCurrent"))}</th></tr></thead>
-        <tbody>${rows.join("") || `<tr><td colspan="4" class="muted">${esc(t("hud.diffNoText"))}</td></tr>`}</tbody>
-      </table>`;
-      })
-      .join("");
-  }
-
-  async function openTaskDetail(cardId) {
-    const bridge = api();
-    if (bridge && bridge.open_task_detail) {
-      try {
-        const res = await bridge.open_task_detail(cardId);
-        if (res && res.ok) return;
-      } catch (_err) {
-        // Fallback to in-HUD drawer below
-      }
-    }
-    const card = state.timeline.find((c) => c.id === cardId);
-    if (!card) return;
-    const panel = document.getElementById("hud-detail-panel");
-    const titleEl = document.getElementById("hud-detail-title");
-    const bodyEl = document.getElementById("hud-detail-body");
-    titleEl.textContent = card.title || t("hud.taskDetail");
-    titleEl.title = card.title || "";
-
-    const iconMap = { completed: "✅", in_progress: "🔄", pending: "⬜" };
-    const sections = [];
-
-    if (card.todos && card.todos.length) {
-      sections.push(`
-        <div class="detail-section">
-          <div class="detail-section-title">${esc(t("hud.detailSteps"))} (${card.stats?.completed || 0}/${card.stats?.total || card.todos.length})</div>
-          <div class="hud-todo-list">
-            ${card.todos
-              .map(
-                (item) => `
-              <div class="hud-todo-item status-${esc(item.status || "pending")}">
-                <span class="hud-todo-icon">${iconMap[item.status] || "⬜"}</span>
-                <span class="hud-todo-text">${esc(item.content || "")}</span>
-              </div>`
-              )
-              .join("")}
-          </div>
-        </div>
-      `);
-    }
-
-    if (card.reports && card.reports.length) {
-      sections.push(`
-        <div class="detail-section">
-          <div class="detail-section-title">${esc(t("hud.detailReports"))}</div>
-          <div class="hud-todo-list">
-            ${card.reports
-              .slice(0, 8)
-              .map(
-                (r) => `
-              <div class="hud-report-item">
-                <div style="display:flex;justify-content:space-between;gap:6px;">
-                  <strong>${esc(r.phase || "Update")}</strong>
-                  <span class="muted" style="font-size:10px;">${esc(formatLocalTime(r.createdAt || ""))}</span>
-                </div>
-                <div>${esc(r.message || "")}</div>
-              </div>`
-              )
-              .join("")}
-          </div>
-        </div>
-      `);
-    }
-
-    let diffHtml = `<div class="empty-state">${esc(t("hud.detailNoFiles"))}</div>`;
-    if (card.checkpointIds && card.checkpointIds.length) {
-      const res = await dispatch("timeline.diff", { checkpointIds: card.checkpointIds });
-      if (!res.ok) {
-        diffHtml = `<div class="empty-state">${esc(res.error?.message || t("hud.diffFail"))}</div>`;
-      } else {
-        diffHtml = renderSideBySideDiff((res.data && res.data.diffs) || []);
-      }
-    }
-
-    sections.push(`
-      <div class="detail-section">
-        <div class="detail-section-title">${esc(t("hud.detailFiles"))} (${card.fileCount || 0})</div>
-        ${diffHtml}
-      </div>
-    `);
-
-    bodyEl.innerHTML = sections.join("");
-    panel.classList.remove("hidden");
-  }
-
-  return { renderOpsGroups, renderTimeline, loadTimeline, openOpsDetail, openTaskDetail, showOpsStep, shortFileName };
+  return { renderOpsGroups, openOpsDetail, showOpsStep, hasGroupChanges };
 };

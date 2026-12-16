@@ -407,10 +407,6 @@ const I18N = {
     "ai.risk.high": "AI 高危",
     "ai.risk.critical": "AI 极高危",
     "ai.doubleConfirmTag": "需二次确认",
-    "overview.taskProgress": "当前任务进度",
-    "overview.taskClear": "清除",
-    "overview.taskCleared": "已清除任务进度",
-    "overview.taskClearFailed": "清除任务进度失败",
     "projects.title": "项目与权限",
     "projects.sub": "登记允许 Gemini 访问的本机目录，并按项目配置五态权限",
     "projects.add": "+ 添加工作区目录",
@@ -913,10 +909,6 @@ const I18N = {
     "ai.risk.high": "AI High Risk",
     "ai.risk.critical": "AI Critical Risk",
     "ai.doubleConfirmTag": "Double Confirm",
-    "overview.taskProgress": "Current Task Progress",
-    "overview.taskClear": "Clear",
-    "overview.taskCleared": "Task progress cleared",
-    "overview.taskClearFailed": "Could not clear task progress",
     "projects.title": "Projects & Permissions",
     "projects.sub": "Register local folders and configure 5-state per-project permissions",
     "projects.add": "+ Add Workspace",
@@ -1081,7 +1073,6 @@ const state = {
   hub: null,
   discovered: [],
   checkpoints: [],
-  tasks: null,
   cliCheck: null,
   cliChecking: false,
   cliExpanded: false,
@@ -1500,20 +1491,16 @@ window.__geminiBridgeDesktopSyncPin = (pinned) => {
 };
 
 let _refreshInFlight = false;
-let _taskRevision = 0;
-let _clearingTasks = false;
 
 async function refreshAll() {
   const bridge = api();
   if (!bridge || _refreshInFlight) return;
   _refreshInFlight = true;
-  const taskRevision = _taskRevision;
   try {
-    const [desk, dashRes, appRes, taskRes, hudSt] = await Promise.all([
+    const [desk, dashRes, appRes, hudSt] = await Promise.all([
       bridge.get_desktop_info(),
       dispatch("dashboard.get"),
       dispatch("approvals.list"),
-      _clearingTasks ? Promise.resolve(null) : dispatch("tasks.get", { summaryOnly: true }),
       bridge.hud_state ? bridge.hud_state() : Promise.resolve(null),
     ]);
     state.desktop = desk;
@@ -1523,7 +1510,6 @@ async function refreshAll() {
     }
     if (dashRes.ok) state.dashboard = dashRes.data;
     if (appRes.ok) state.approvals = appRes.data.items || [];
-    if (taskRes?.ok && taskRevision === _taskRevision) state.tasks = taskRes.data;
     renderRail();
     renderHudButton();
     renderNotifyButton();
@@ -1536,26 +1522,6 @@ async function refreshAll() {
     console.error("refreshAll failed", err);
   } finally {
     _refreshInFlight = false;
-  }
-}
-
-async function clearTaskProgress() {
-  if (_clearingTasks) return;
-  _clearingTasks = true;
-  _taskRevision++;
-  const previous = state.tasks;
-  state.tasks = null;
-  renderTaskProgress();
-  try {
-    const res = await dispatch("tasks.clear", { completedOnly: false });
-    if (!res.ok) throw new Error(res.error?.message);
-    toast(t("overview.taskCleared"));
-  } catch (error) {
-    state.tasks = previous;
-    if (state.view === "overview") renderTaskProgress();
-    toast(error?.message || t("overview.taskClearFailed"), true);
-  } finally {
-    _clearingTasks = false;
   }
 }
 
@@ -1766,8 +1732,6 @@ function renderOverview() {
       .join("");
   }
 
-  renderTaskProgress();
-
   const projects = (dash.projects || []).length;
   const conns = (dash.connections || []).length;
   const plugins = (dash.plugins || []).length;
@@ -1776,36 +1740,6 @@ function renderOverview() {
     <div class="stat-box"><div class="stat-val">${conns}</div><div class="stat-lbl">${esc(t("overview.statConns"))}</div></div>
     <div class="stat-box"><div class="stat-val">${plugins}</div><div class="stat-lbl">${esc(t("overview.statPlugins"))}</div></div>
   `;
-}
-
-function renderTaskProgress() {
-  const progBox = document.getElementById("ov-task-progress");
-  const tk = state.tasks;
-  if (progBox) {
-    const total = (tk && tk.stats && tk.stats.total) || 0;
-    const completed = (tk && tk.stats && tk.stats.completed) || 0;
-    const pct = (tk && tk.stats && tk.stats.percent) || 0;
-    const title = (tk && tk.title) || t("overview.taskProgress");
-    const latest = tk && tk.latestReport;
-    if (!total && !latest) {
-      progBox.classList.add("hidden");
-      progBox.innerHTML = "";
-    } else {
-      progBox.classList.remove("hidden");
-      progBox.innerHTML = `
-        <div class="ov-progress-head">
-          <span class="small ov-progress-title" title="${esc(title)}">${esc(title)}</span>
-          <div class="ov-progress-actions">
-            ${total ? `<span class="pill ok">${completed}/${total} · ${pct}%</span>` : ""}
-            <button type="button" class="btn btn-secondary btn-xs" data-task-progress-clear>${esc(t("overview.taskClear"))}</button>
-          </div>
-        </div>
-        ${total ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : ""}
-        ${latest ? `<div class="small muted">${latest.phase ? `<strong>[${esc(latest.phase)}]</strong> ` : ""}${esc(latest.message || "")}</div>` : ""}
-      `;
-    }
-  }
-
 }
 
 function renderApprovals() {
@@ -1917,9 +1851,6 @@ function readServiceForm() {
 }
 
 function bindEvents() {
-  document.getElementById("ov-task-progress").addEventListener("click", (event) => {
-    if (event.target.closest("[data-task-progress-clear]")) clearTaskProgress();
-  });
   document.getElementById("main-nav").addEventListener("click", (e) => {
     const btn = e.target.closest(".nav-item");
     if (btn && btn.dataset.view) switchView(btn.dataset.view);

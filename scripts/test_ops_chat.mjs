@@ -67,39 +67,6 @@ test("desktop polling times out even if a bridge call never settles", async () =
   assert.equal(result.timedOut, true);
 });
 
-test("clear task progress hides it immediately and prevents applying an older read", async () => {
-  const start = panelSource.indexOf("let _refreshInFlight");
-  const end = panelSource.indexOf("function renderHudButton()", start);
-  const state = { view: "overview", tasks: { title: "Old task" } };
-  const renders = [];
-  const toasts = [];
-  let reply;
-  let oldRead;
-  const { clearTaskProgress, refreshAll } = runInNewContext(panelSource.slice(start, end)
-    + "\n({ clearTaskProgress, refreshAll })", {
-    state, renderTaskProgress: () => renders.push(state.tasks), t: (key) => key,
-    api: () => ({ get_desktop_info: () => ({}) }),
-    renderRail() {}, renderHudButton() {}, renderNotifyButton() {}, renderOverview() {},
-    toast: (message) => toasts.push(message),
-    dispatch(op, extra) {
-      if (op === "tasks.get") return new Promise((resolve) => { oldRead = resolve; });
-      if (op !== "tasks.clear") return { ok: false };
-      assert.equal(op, "tasks.clear");
-      assert.equal(extra.completedOnly, false);
-      return new Promise((resolve) => { reply = resolve; });
-    },
-  });
-  const refresh = refreshAll();
-  const pending = clearTaskProgress();
-  assert.deepEqual(renders, [null]);
-  reply({ ok: true });
-  await pending;
-  oldRead({ ok: true, data: { title: "Old task" } });
-  await refresh;
-  assert.equal(state.tasks, null);
-  assert.deepEqual(toasts, ["overview.taskCleared"]);
-});
-
 test("missing explicit timeline ID cannot select another checkpoint", async () => {
   const detail = readFileSync(new URL("../desktop_ui_v2/task_detail.js", import.meta.url), "utf8");
   const body = detail.slice(detail.indexOf("  async function loadFull("), detail.indexOf("  const { loadTask,"));
@@ -1208,4 +1175,81 @@ test("verify fold persists open state across replaceCard and data-live-reply cov
   window.opsChat.replaceCard(main, "ops_v1", html);
   assert.equal(newFold.open, true);
   assert.match(store.get("gb_plus_verify_fold_expansion") || "", /ver_1/);
+});
+
+test("HUD operations filter separates all groups from file-change groups", () => {
+  const hudSource = readFileSync(new URL("../desktop_ui_v2/hud_cards.js", import.meta.url), "utf8");
+  const window = { GeminiBridgeHud: {} };
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      toggle: (cls, force) => (force ? set.add(cls) : set.delete(cls)),
+      has: (cls) => set.has(cls),
+    };
+  };
+  const list = { innerHTML: "" };
+  const allBadge = { textContent: "", classList: makeClassList() };
+  const changesBadge = { textContent: "", classList: makeClassList() };
+  const filterBtns = [
+    { dataset: { opsFilter: "all" }, classList: makeClassList(), attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } },
+    { dataset: { opsFilter: "changes" }, classList: makeClassList(), attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } },
+  ];
+  const document = {
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === "[data-ops-filter]" ? filterBtns : []),
+    getElementById: (id) => ({
+      "hud-ops-list": list,
+      "hud-ops-count": allBadge,
+      "hud-ops-changes-count": changesBadge,
+    })[id] || null,
+  };
+  runInNewContext([labelsSource, modelSource, source, hudSource].join("\n"), { window, document });
+
+  const readOnlyGroup = {
+    id: "g_read", title: "Inspect Only",
+    steps: [{ id: "s1", action: "read_file", status: "ok", summary: "Read a.js" }],
+  };
+  const patchGroup = {
+    id: "g_patch", title: "Patch Code",
+    steps: [{ id: "s2", action: "apply_patch", status: "ok", summary: "Edit a.js" }],
+  };
+  const checkpointGroup = {
+    id: "g_cp", title: "Checkpoint Task", fileCount: 2, checkpointIds: ["cp_1"],
+    steps: [{ id: "s3", action: "run_command", status: "ok", summary: "format" }],
+  };
+
+  const state = {
+    lang: "zh-CN", opsFilter: "all", opsArchivedCount: 0,
+    opsChatExpansion: new Map(), opsCardExpansion: new Map(),
+    opsGroups: [readOnlyGroup, patchGroup, checkpointGroup],
+  };
+  const cards = window.GeminiBridgeHud.createCards({
+    state, esc: escapeHtml, t: (key) => key,
+  });
+
+  assert.equal(cards.hasGroupChanges(readOnlyGroup), false);
+  assert.equal(cards.hasGroupChanges(patchGroup), true);
+  assert.equal(cards.hasGroupChanges(checkpointGroup), true);
+
+  cards.renderOpsGroups();
+  assert.equal(allBadge.textContent, "3");
+  assert.equal(changesBadge.textContent, "2");
+  assert.match(list.innerHTML, /Inspect Only/);
+  assert.match(list.innerHTML, /Patch Code/);
+  assert.match(list.innerHTML, /Checkpoint Task/);
+  assert.equal(filterBtns[0].attrs["aria-pressed"], "true");
+
+  state.opsFilter = "changes";
+  cards.renderOpsGroups();
+  assert.doesNotMatch(list.innerHTML, /Inspect Only/);
+  assert.match(list.innerHTML, /Patch Code/);
+  assert.match(list.innerHTML, /Checkpoint Task/);
+  assert.equal(filterBtns[1].attrs["aria-pressed"], "true");
+
+  state.opsGroups = [readOnlyGroup];
+  cards.renderOpsGroups();
+  assert.equal(allBadge.textContent, "1");
+  assert.equal(changesBadge.textContent, "0");
+  assert.equal(changesBadge.classList.has("hidden"), true);
+  assert.match(list.innerHTML, /hud\.noOpsChanges/);
 });
