@@ -407,7 +407,7 @@ class TestDelegateGuard(unittest.TestCase):
             )
             self.assertEqual(res["status"], "completed")
             self.assertEqual(res["errorKind"], "")
-            self.assertIn("[Token 预警]", res["digest"])
+            self.assertIn("[Token 观察]", res["digest"])
             self.assertIn("[效率体检]", res["digest"])
 
 

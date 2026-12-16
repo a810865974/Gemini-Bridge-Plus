@@ -332,10 +332,7 @@ class ProgressLeaseWatchdog:
         warning_note = ""
         if inp >= self.warn_input_tokens and not self.token_warned:
             self.token_warned = True
-            warning_note = (
-                f"[Token 预警] 本次任务累计输入已达 {inp:,} tokens"
-                f"（阈值 {self.warn_input_tokens:,}）"
-            )
+            warning_note = f"[Token 观察] 本次任务累计输入已达 {inp:,} tokens"
 
         return (TripDecision(False), warning_note)
 

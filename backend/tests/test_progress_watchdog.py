@@ -186,8 +186,10 @@ class TestProgressWatchdog(unittest.TestCase):
 
         dec2, warn2 = wd.record_token_usage(120_000)
         self.assertFalse(dec2.tripped)
-        self.assertIn("[Token 预警]", warn2)
+        self.assertIn("[Token 观察]", warn2)
         self.assertIn("120,000", warn2)
+        self.assertNotIn("预警", warn2)
+        self.assertNotIn("阈值", warn2)
         self.assertTrue(wd.token_warned)
 
         # Second call above 120K must NOT emit duplicate warning
@@ -204,7 +206,7 @@ class TestProgressWatchdog(unittest.TestCase):
 
         dec_200k, warn_200k = wd.record_token_usage(210_000, now=105.0)
         self.assertFalse(dec_200k.tripped)
-        self.assertIn("[Token 预警]", warn_200k)
+        self.assertIn("[Token 观察]", warn_200k)
 
         dec_300k, warn_300k = wd.record_token_usage(350_000, now=200.0)
         self.assertFalse(dec_300k.tripped)
