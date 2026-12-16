@@ -79,19 +79,22 @@ def _truncate_display_width(text: str, max_width: int) -> str:
         used += w
     return "".join(out).rstrip("，。、 ·-:") + "…"
 
-_EMPTY_CHAT: dict[str, str] = {
+_STOP_GENERATING_LABELS = frozenset({"停止回答", "停止生成", "stop response", "stop generating"})
+
+_EMPTY_CHAT: dict[str, Any] = {
     "chatId": "",
     "chatTitle": "",
     "turnId": "",
     "turnPrompt": "",
     "turnTitle": "",
     "url": "",
+    "isGenerating": False,
 }
 _CACHE_LOCK = threading.Lock()
 _PROBE_LOCK = threading.Lock()
 _CACHE_VERSION = 0
 _CACHE_TS: float = 0.0
-_CACHE_VALUE: dict[str, str] = dict(_EMPTY_CHAT)
+_CACHE_VALUE: dict[str, Any] = dict(_EMPTY_CHAT)
 
 
 def parse_gemini_chat_url(url_or_path: str | None) -> str:
@@ -306,8 +309,8 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
             count = ctypes.c_int(0)
             _vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(count))
 
-            def _extract_latest_turn_prompt(doc_el: ctypes.c_void_p) -> str:
-                """Fast reverse tail walk from the end of Document to read ONLY the latest user prompt."""
+            def _extract_latest_turn_info(doc_el: ctypes.c_void_p) -> tuple[str, bool]:
+                """Fast reverse tail walk from the end of Document to read latest user prompt & generating state."""
                 walker = ctypes.c_void_p()
                 try:
                     # IUIAutomation::get_RawViewWalker (vtable 14)
@@ -315,7 +318,7 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
                         uia, ctypes.byref(walker)
                     )
                     if hr_w != 0 or not walker.value:
-                        return ""
+                        return "", False
                     get_last = _vt(walker, 5, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
                     get_prev = _vt(walker, 7, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
 
@@ -323,11 +326,14 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
                     stack: list[ctypes.c_void_p] = [doc_el]
                     visited = 0
                     found_raw = ""
+                    is_generating = False
                     try:
                         while stack and visited < 400 and not found_raw:
                             cur = stack.pop()
                             visited += 1
                             nm = _bstr_prop(cur, 30005).strip()
+                            if not is_generating and visited <= 40 and nm.lower() in _STOP_GENERATING_LABELS:
+                                is_generating = True
                             if nm.startswith("你说 ") or nm.startswith("You said ") or nm.startswith("你说:") or nm.startswith("你说："):
                                 if not permission_choice(nm):
                                     found_raw = nm
@@ -346,9 +352,9 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
                     finally:
                         for p in owned:
                             _release(p)
-                    return clean_turn_prompt(found_raw)
+                    return clean_turn_prompt(found_raw), is_generating
                 except Exception:
-                    return ""
+                    return "", False
                 finally:
                     _release(walker)
 
@@ -366,7 +372,7 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
                     if "gemini.google.com" in url.lower():
                         cid = parse_gemini_chat_url(url)
                         title = clean_gemini_chat_title(name, max_len=80)
-                        turn_prompt = _extract_latest_turn_prompt(el)
+                        turn_prompt, is_generating = _extract_latest_turn_info(el)
                         turn_id = compute_turn_id(cid, turn_prompt)
                         turn_title = summarize_turn_prompt(turn_prompt)
                         res = {
@@ -376,6 +382,7 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, str]:
                             "turnPrompt": turn_prompt,
                             "turnTitle": turn_title,
                             "url": url,
+                            "isGenerating": bool(is_generating),
                         }
                         if cid:
                             return res
@@ -402,6 +409,7 @@ def set_cached_gemini_chat(
     *,
     turn_id: str = "",
     turn_prompt: str = "",
+    is_generating: bool = False,
 ) -> None:
     global _CACHE_TS, _CACHE_VALUE, _CACHE_VERSION
     cid = str(chat_id or "").strip()
@@ -417,6 +425,7 @@ def set_cached_gemini_chat(
             "turnPrompt": tp,
             "turnTitle": summarize_turn_prompt(tp),
             "url": str(url or "").strip(),
+            "isGenerating": bool(is_generating),
         }
 
 
@@ -428,7 +437,16 @@ def clear_cached_gemini_chat() -> None:
         _CACHE_VALUE = dict(_EMPTY_CHAT)
 
 
-def get_active_gemini_chat(*, max_age: float = 2.0, force: bool = False) -> dict[str, str]:
+def peek_cached_gemini_chat(*, max_age: float = 5.0) -> dict[str, Any] | None:
+    """Return cached active Gemini chat without triggering a UIA probe."""
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        if _CACHE_TS > 0 and (now - _CACHE_TS) <= max_age:
+            return dict(_CACHE_VALUE)
+    return None
+
+
+def get_active_gemini_chat(*, max_age: float = 2.0, force: bool = False) -> dict[str, Any]:
     """Return cached active Gemini chat context, probing via UIA at most once per ``max_age``."""
     global _CACHE_TS, _CACHE_VALUE, _CACHE_VERSION
     if not force and _is_test_or_disabled():

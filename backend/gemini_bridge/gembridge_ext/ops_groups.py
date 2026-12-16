@@ -786,6 +786,7 @@ def build_ops_groups(
     limit: int = 40,
     lang: str = "zh-CN",
     include_heavy_previews: bool = True,
+    active_chat: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Group active calls & completed activity into task cards (Scheme A)."""
     steps: list[dict[str, Any]] = []
@@ -1039,6 +1040,26 @@ def build_ops_groups(
         g["title"] = turn_title or derive_ops_title(visible_steps, lang=lang)
         g["softSealed"] = bool(g["_softSealed"])
         g["stoppableCall"] = next((s for s in visible_steps if s["running"] and s["stoppable"]), None)
+
+    # Keep the current conversation turn marked active while Gemini is still generating
+    # between individual tool calls (prevents flickering to "completed" mid-turn).
+    if isinstance(active_chat, dict) and active_chat.get("isGenerating") and groups:
+        live_tid = str(active_chat.get("turnId") or "").strip()
+        live_cid = str(active_chat.get("chatId") or "").strip()
+        matched_live: dict[str, Any] | None = None
+        if live_tid:
+            for g in reversed(groups):
+                if g.get("turnId") == live_tid and (not live_cid or not g.get("chatId") or g.get("chatId") == live_cid):
+                    matched_live = g
+                    break
+        elif live_cid:
+            now_ts = time.time()
+            for g in reversed(groups):
+                if g.get("chatId") == live_cid and not g.get("turnId") and (now_ts - float(g.get("_newestTs") or 0.0)) <= 180.0:
+                    matched_live = g
+                    break
+        if matched_live is not None:
+            matched_live["isActive"] = True
 
     _attach_engine_usage(groups, engine_matches, include_heavy_previews=include_heavy_previews)
     for g in groups:

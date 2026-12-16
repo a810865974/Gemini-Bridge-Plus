@@ -23,6 +23,14 @@ def _hud_read(read, *args, **kwargs):
         return None
 
 
+def _active_chat_for_hud(*, probe: bool = True) -> dict[str, Any] | None:
+    try:
+        from .gemini_chat_probe import get_active_gemini_chat, peek_cached_gemini_chat
+        return get_active_gemini_chat(max_age=1.5) if probe else peek_cached_gemini_chat(max_age=5.0)
+    except Exception:
+        return None
+
+
 def _load_hud_max_items(directory: Path) -> int:
     """Return configured max activity rows for Sidecar HUD (0 = unlimited, default 300)."""
     raw = read_json(directory / "desktop_prefs.json", {})
@@ -118,7 +126,7 @@ def hud_batch(
             grouped = build_ops_groups(
                 (status or {}).get("activeCalls") or [], activity, checkpoints=checkpoints,
                 engine_usage=usage, limit=fetch_limit, lang=str(request.get("lang") or "zh-CN"),
-                include_heavy_previews=False,
+                include_heavy_previews=False, active_chat=_active_chat_for_hud(),
             )
             return _hud_cards(grouped, org, limit)
 
@@ -269,6 +277,7 @@ def read_ops(
         grouped = build_ops_groups(
             active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage,
             limit=fetch_limit, lang=lang, include_heavy_previews=False,
+            active_chat=_active_chat_for_hud(),
         )
         return _hud_cards(grouped, org, limit)
     if op == "hud.archive.list":
@@ -283,7 +292,10 @@ def read_ops(
             "archivedCards": org.get("archivedCards") or [],
         }
     group_id = str(request.get("groupId") or "").strip()
-    grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=0, lang=lang)
+    grouped = build_ops_groups(
+        active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage,
+        limit=0, lang=lang, active_chat=_active_chat_for_hud(probe=False),
+    )
     # Allow viewing details for both active and archived items
     active_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=False)
     arch_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)
