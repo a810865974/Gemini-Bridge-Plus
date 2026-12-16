@@ -250,10 +250,25 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
 
     def resolve_multi_engine(resolver, cid, action, arguments):
         project_id, _, root = resolver.projects.select(arguments.get("project"), None)
-        eng = str(arguments.get("engine") or "codex").strip().lower()
+        eng = str(arguments.get("engine") or "auto").strip().lower()
         eff = str(arguments.get("effort") or "").strip().lower()
         mdl = str(arguments.get("model") or "").strip()
-        tag_eng = "Codex" if eng == "codex" else "AGY"
+        labels = {"codex": "Codex", "agy": "AGY", "gemini_web": "Gemini Web"}
+        if eng in labels:
+            tag_eng = labels[eng]
+        else:
+            tag_eng = "Auto"
+            if action in ("agent_consult", "agent_delegate"):
+                try:
+                    resolved, _, _ = me_mgr.resolve_engine_route(
+                        engine=eng,
+                        readonly=(action == "agent_consult"),
+                        explicit_override=bool(arguments.get("explicit_override", False)),
+                        conversation_id=str(arguments.get("conversation_id") or ""),
+                    )
+                    tag_eng = f"Auto→{labels.get(resolved, resolved)}"
+                except Exception:
+                    tag_eng = "Auto"
         tag_detail = mdl or eff or "auto"
         badge = f"[{tag_eng} · {tag_detail}]"
         if action == "agent_consult":
@@ -425,7 +440,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def agent_consult(
         prompt: str,
-        engine: str = "codex",
+        engine: str = "auto",
         effort: str = "",
         model: str = "",
         conversation_id: str = "",
@@ -438,7 +453,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         session_policy: str = "auto",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via official local Codex or AGY CLI (no workspace edits). Prefer passing `anchors` for known locations (auto-inlined locally) and reusing `conversation_id` on follow-ups to preserve prompt cache. For 3-model roundtable discussions: pass `moderator_take` on Round 1 (recorded for group chat UI only, NOT leaked to Codex/AGY so Round 1 stays blind) and pass packed peer replies via `relay_context` on Round 2+ (sent to Codex/AGY, hidden from chat bubbles)."""
+        """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via enabled local engines (Codex / AGY / Gemini Web, no workspace edits). Use engine="auto" (default) for single-call dynamic routing among enabled engines; for parallel multi-model roundtables or cross-reviews, ALWAYS specify explicit engine names ("codex", "agy", "gemini_web") and never pass "auto" twice in parallel. Prefer passing `anchors` for known locations (auto-inlined locally) and reusing `conversation_id` on follow-ups to preserve prompt cache. For 3-model roundtable discussions: pass `moderator_take` on Round 1 (recorded for group chat UI only, NOT leaked to peers so Round 1 stays blind) and pass packed peer replies via `relay_context` on Round 2+ (sent to peers, hidden from chat bubbles)."""
         project_id, _, root = ctx.projects.select(project, None)
         return await _start_agent_job(
             project_id=project_id,
@@ -463,7 +478,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def agent_delegate(
         prompt: str,
-        engine: str = "codex",
+        engine: str = "auto",
         effort: str = "",
         model: str = "",
         conversation_id: str = "",
@@ -476,7 +491,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         session_policy: str = "auto",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Delegate one workspace edit to the local Codex or AGY CLI with a write lock, Checkpoint, Git diff and L0 digest.
+        """Delegate one workspace edit to an enabled local CLI engine (Codex or AGY) with a write lock, Checkpoint, Git diff and L0 digest. Use engine="auto" (default) to pick dynamically among enabled write engines, or pass "codex"/"agy" explicitly.
 
         Scope reads with `target_files` and `anchors`. Reuse `conversation_id` for follow-ups.
         Optional `verify_cmds` run locally at zero token cost.

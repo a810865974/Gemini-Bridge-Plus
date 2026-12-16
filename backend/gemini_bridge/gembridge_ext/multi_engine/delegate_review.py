@@ -38,6 +38,7 @@ Check for:
    - Routine readonly review/recon/Q&A -> offload to 0-quota web: recommended_engine="gemini_web".
    - Clear spec, mechanical edit, or utility script -> Host edits directly: recommended_engine="gemini_direct" (put write+review split in split_advice if helpful).
    - All quota_facts values (codex5h, codex7d, agy5h, agy7d) are REMAINING % (100 = full headroom, 0 = exhausted; NEVER interpret high % as high usage). Severe low quota (codex5h < 15% remaining and agy5h >= 30% remaining -> "agy"; or reverse -> "codex").
+   - Respect enabled_engines in <LOCAL_FACTS>: NEVER recommend an engine whose enabled_engines value is false.
    - Effort downgrade ONLY: suggest "medium" (from "high") or "low" (from "medium"/"high"). NEVER suggest "high" (medium->high and low->high are strictly FORBIDDEN).
    - Session reuse: if reusing a bloated/off-topic session -> should_fresh_session=true; RESPECT hot sessions with high file_overlap_ratio or high session_cache_hit_pct (do not force fresh unnecessarily).
 3. Narrow rework-warning exception:
@@ -133,6 +134,7 @@ def review_delegate_request(
     fast_path: bool, readonly: bool, guard_enabled: bool,
     quota_facts: dict[str, Any] | None = None,
     project_root: Path | None = None,
+    enabled_engines: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     skipped = {
         "used": False, "decision": "pass", "effortSuggestion": None,
@@ -176,6 +178,10 @@ def review_delegate_request(
             "file_facts": file_facts, "session_facts": session_facts,
             "prompt_chars": len(prompt), "prompt_truncated": truncated,
         }
+        if isinstance(enabled_engines, dict):
+            facts["enabled_engines"] = {
+                k: bool(enabled_engines.get(k, True)) for k in ("codex", "agy", "gemini_web")
+            }
         overlap = _compute_file_overlap_ratio(file_facts, session_facts)
         if overlap is not None:
             facts["file_overlap_ratio"] = overlap
@@ -222,6 +228,9 @@ def review_delegate_request(
         rec_eng = result.get("recommended_engine")
         if rec_eng not in ("gemini_web", "gemini_direct", "agy", "codex"):
             rec_eng = None
+        if isinstance(enabled_engines, dict) and rec_eng in ("codex", "agy", "gemini_web"):
+            if not bool(enabled_engines.get(rec_eng, True)):
+                rec_eng = None
         should_fresh = bool(result.get("should_fresh_session"))
         split_advice = str(result.get("split_advice") or "").strip()
         confidence = str(result.get("confidence") or "").strip().lower()

@@ -342,6 +342,90 @@ class MultiEngineManager:
     async def test_engine(self, engine: str) -> dict[str, Any]:
         return await self._quota_models.test_engine(engine)
 
+    def _format_available_engines(self, cfg: dict[str, Any], *, readonly: bool) -> str:
+        quotas = self._get_latest_5h_quotas()
+        parts: list[str] = []
+        for eng_k in ("codex", "agy"):
+            if cfg.get(f"{eng_k}Enabled", True):
+                rem = quotas.get(eng_k)
+                q_str = f"5h={int(rem)}%" if isinstance(rem, (int, float)) else "5h=?"
+                parts.append(f"{eng_k}({q_str})")
+        if readonly and cfg.get("geminiWebEnabled", True):
+            parts.append("gemini_web(只读)")
+        return ", ".join(parts) if parts else "无"
+
+    def resolve_engine_route(
+        self,
+        *,
+        engine: str,
+        readonly: bool,
+        cfg: dict[str, Any] | None = None,
+        explicit_override: bool = False,
+        conversation_id: str = "",
+    ) -> tuple[str, bool, str]:
+        active_cfg = cfg if isinstance(cfg, dict) else get_multi_engine_config(self.state)
+        raw_eng = str(engine or "").strip().lower()
+        enabled = {
+            "codex": bool(active_cfg.get("codexEnabled", True)),
+            "agy": bool(active_cfg.get("agyEnabled", True)),
+            "gemini_web": bool(active_cfg.get("geminiWebEnabled", True)),
+        }
+        labels = {"codex": "Codex", "agy": "AGY", "gemini_web": "Gemini Web"}
+
+        if raw_eng in VALID_ENGINES:
+            if raw_eng == "gemini_web" and not readonly:
+                raise ValueError("gemini_web 引擎仅支持只读咨询/审查（agent_consult），不支持直接写盘（agent_delegate）。")
+            if not enabled[raw_eng]:
+                avail = self._format_available_engines(active_cfg, readonly=readonly)
+                raise ValueError(
+                    f"{labels[raw_eng]} 引擎已在设置中关闭（未执行，避免静默替换造成重复派发）。"
+                    f"当前可用：{avail}。如需按可用引擎自动路由请传 engine=\"auto\"。"
+                )
+            return raw_eng, False, ""
+
+        # Auto route (engine is "", "auto", or unrecognized fallback).
+        # If continuing an existing session and its engine is still enabled & valid, preserve it.
+        conv_key = str(conversation_id or "").strip()
+        if conv_key:
+            prev_sess = self._get_session_entry(conv_key)
+            prev_eng = str((prev_sess or {}).get("engine") or "").strip().lower()
+            if prev_eng in VALID_ENGINES and enabled.get(prev_eng, False):
+                if readonly or prev_eng != "gemini_web":
+                    return prev_eng, True, f"沿用原会话引擎 {prev_eng}"
+
+        cli_candidates = [e for e in ("codex", "agy") if enabled[e]]
+        if not cli_candidates:
+            if readonly and enabled["gemini_web"]:
+                return "gemini_web", True, "CLI 引擎均已关闭，自动降级至 gemini_web"
+            if not readonly and enabled["gemini_web"]:
+                raise RuntimeError(
+                    "Codex 与 AGY 写引擎开关均已关闭，请在控制台启用至少一个写引擎，"
+                    "或由主控直接使用本地文件工具修改（只读审阅仍可用 gemini_web）。"
+                )
+            raise RuntimeError(
+                "所有协同引擎开关均已关闭，请在控制台启用至少一个引擎，或由主控直接处理。"
+            )
+
+        if len(cli_candidates) == 1:
+            chosen = cli_candidates[0]
+            return chosen, True, f"仅 {chosen} 已启用"
+
+        # Both CLI engines are enabled: prefer non-cooldown > healthy 5h quota > default codex.
+        if not explicit_override:
+            non_cd = [e for e in cli_candidates if not self._check_cooldown(e)]
+            if len(non_cd) == 1:
+                chosen = non_cd[0]
+                other = "agy" if chosen == "codex" else "codex"
+                return chosen, True, f"{other} 处于冷却中，自动切换"
+
+        quotas = self._get_latest_5h_quotas()
+        c5, a5 = quotas.get("codex"), quotas.get("agy")
+        if isinstance(c5, (int, float)) and c5 < 15 and (not isinstance(a5, (int, float)) or a5 >= 30):
+            return "agy", True, f"Codex 5h 额度偏低({int(c5)}%)，自动切至 AGY"
+        if isinstance(a5, (int, float)) and a5 < 15 and (not isinstance(c5, (int, float)) or c5 >= 30):
+            return "codex", True, f"AGY 5h 额度偏低({int(a5)}%)，自动切至 Codex"
+        return "codex", True, ""
+
     def _resolve_params(
         self,
         *,
@@ -350,27 +434,32 @@ class MultiEngineManager:
         effort: str,
         model: str,
         explicit_override: bool,
+        conversation_id: str = "",
     ) -> tuple[str, str, str, dict[str, Any]]:
         cfg = get_multi_engine_config(self.state)
-        eng = str(engine or "codex").strip().lower()
-        if eng == "gemini_web" and not cfg.get("geminiWebEnabled", True):
-            raise ValueError("Gemini Web 引擎已在设置中关闭")
-        if cfg["mode"] == "off" and not explicit_override:
-            raise RuntimeError("多模型协作当前处于「关闭」档位。如需本次强制调用，请在调用时标明用户显式要求（explicit_override=True）或在控制台切换为「自动」。")
-
-        codex_on = bool(cfg.get("codexEnabled", True))
-        agy_on = bool(cfg.get("agyEnabled", True))
-        if eng not in VALID_ENGINES:
-            eng = "codex"
-        if eng == "gemini_web" and not readonly:
-            raise ValueError("gemini_web 引擎仅支持只读咨询/审查（agent_consult），不支持直接写盘（agent_delegate）。")
-        if not explicit_override and eng != "gemini_web":
-            if not codex_on and not agy_on:
-                raise RuntimeError("Codex 与 AGY 开关均已关闭，请在控制台启用至少一个引擎，或在对话中显式点名调用。")
-            if eng == "agy" and not agy_on:
-                eng = "codex"
-            elif eng == "codex" and not codex_on:
-                eng = "agy"
+        raw_eng = str(engine or "").strip().lower()
+        if raw_eng in VALID_ENGINES:
+            if raw_eng == "gemini_web" and not readonly:
+                raise ValueError("gemini_web 引擎仅支持只读咨询/审查（agent_consult），不支持直接写盘（agent_delegate）。")
+            eng, _, _ = self.resolve_engine_route(
+                engine=raw_eng,
+                readonly=readonly,
+                cfg=cfg,
+                explicit_override=explicit_override,
+                conversation_id=conversation_id,
+            )
+            if cfg["mode"] == "off" and not explicit_override:
+                raise RuntimeError("多模型协作当前处于「关闭」档位。如需本次强制调用，请在调用时标明用户显式要求（explicit_override=True）或在控制台切换为「自动」。")
+        else:
+            if cfg["mode"] == "off" and not explicit_override:
+                raise RuntimeError("多模型协作当前处于「关闭」档位。如需本次强制调用，请在调用时标明用户显式要求（explicit_override=True）或在控制台切换为「自动」。")
+            eng, _, _ = self.resolve_engine_route(
+                engine=raw_eng,
+                readonly=readonly,
+                cfg=cfg,
+                explicit_override=explicit_override,
+                conversation_id=conversation_id,
+            )
 
         eff = str(effort or "").strip().lower()
         if eng == "gemini_web":
@@ -411,7 +500,7 @@ class MultiEngineManager:
         project_id: str,
         project_root: Path,
         prompt: str,
-        engine: str = "codex",
+        engine: str = "auto",
         readonly: bool = True,
         effort: str = "",
         model: str = "",

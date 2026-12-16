@@ -99,6 +99,7 @@ class QuotaModelsManager:
             agy_5h=quotas.get("agy"),
             codex_enabled=bool(active_cfg.get("codexEnabled", True)),
             agy_enabled=bool(active_cfg.get("agyEnabled", True)),
+            gemini_web_enabled=bool(active_cfg.get("geminiWebEnabled", True)),
         )
 
     def merge_quota_snapshot(

@@ -368,7 +368,10 @@ def format_pilot_guard_watermark(
     agy_5h: int | float | None = None,
     codex_enabled: bool = True,
     agy_enabled: bool = True,
+    gemini_web_enabled: bool = True,
 ) -> str:
+    if not codex_enabled and not agy_enabled and not gemini_web_enabled:
+        return "[PILOT_GUARD | engines=off]"
     segments = []
     for name, enabled, value in (("codex", codex_enabled, codex_5h), ("agy", agy_enabled, agy_5h)):
         if enabled:
@@ -376,4 +379,7 @@ def format_pilot_guard_watermark(
             if type(value) in (int, float) and math.isfinite(value):
                 percent = f"{max(0, min(100, round(value)))}%"
             segments.append(f"{name}5h={percent}")
-    return "[PILOT_GUARD | " + " | ".join(segments or ["engines=off"]) + "]"
+        else:
+            segments.append(f"{name}=off")
+    segments.append(f"web={'on' if gemini_web_enabled else 'off'}")
+    return "[PILOT_GUARD | " + " | ".join(segments) + "]"

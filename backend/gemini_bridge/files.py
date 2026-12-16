@@ -252,8 +252,17 @@ def add_file_tools(
         )
         try:
             from .gembridge_ext.multi_engine.config import get_multi_engine_config
+            from .gembridge_ext.multi_engine.delegate_guard import format_pilot_guard_watermark
             me_cfg = get_multi_engine_config(bridge_dir, include_env=False)
-            if me_cfg.get("geminiWebEnabled", True) and me_cfg.get("geminiWebClosedLoopReview", True):
+            codex_on = bool(me_cfg.get("codexEnabled", True))
+            agy_on = bool(me_cfg.get("agyEnabled", True))
+            web_on = bool(me_cfg.get("geminiWebEnabled", True))
+            result["pilotGuard"] = format_pilot_guard_watermark(
+                codex_enabled=codex_on,
+                agy_enabled=agy_on,
+                gemini_web_enabled=web_on,
+            )
+            if web_on and me_cfg.get("geminiWebClosedLoopReview", True):
                 skill_guard += (
                     "改后闭环审查已开启：改完代码默认走 gemini_web 0额度盲审（附 anchors），"
                     "有 P0/P1/P2 修复后同会话传 git diff 复审至通过。"

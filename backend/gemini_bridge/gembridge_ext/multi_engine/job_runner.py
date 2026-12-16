@@ -296,6 +296,7 @@ async def _run_preflight_review(
     quota_facts: dict[str, int | None],
     cached_codex_models: list[dict[str, Any]],
     prompt_notes: list[str],
+    enabled_engines: dict[str, bool] | None = None,
 ) -> tuple[str, str]:
     low_quota = isinstance(quota_before_5h, (int, float)) and quota_before_5h < 15
     reusing_session = bool(effective_conv_id)
@@ -377,6 +378,7 @@ async def _run_preflight_review(
                 readonly=readonly, guard_enabled=guard_enabled,
                 quota_facts=quota_facts,
                 project_root=root_path,
+                enabled_engines=enabled_engines,
             ),
             timeout=shared_timeout + 1.0,
         )
@@ -391,6 +393,9 @@ async def _run_preflight_review(
     decision = review["decision"]
     reason = review["reason"]
     rec_eng = review.get("recommendedEngine")
+    if isinstance(enabled_engines, dict) and rec_eng in ("codex", "agy", "gemini_web"):
+        if not bool(enabled_engines.get(rec_eng, True)):
+            rec_eng = None
     should_fresh = bool(review.get("shouldFreshSession"))
     split_advice = str(review.get("splitAdvice") or "").strip()
     suggestion = review["effortSuggestion"]
@@ -739,7 +744,7 @@ async def run_start_job(
     project_id: str,
     project_root: Path,
     prompt: str,
-    engine: str = "codex",
+    engine: str = "auto",
     readonly: bool = True,
     effort: str = "",
     model: str = "",
@@ -767,6 +772,7 @@ async def run_start_job(
         effort=effort,
         model=model,
         explicit_override=explicit_override,
+        conversation_id=conversation_id,
     )
     if not explicit_override:
         cd_msg = mgr._check_cooldown(eng)
@@ -837,6 +843,11 @@ async def run_start_job(
             anchors=anchors,
         )
 
+    enabled_engines = {
+        "codex": bool(cfg.get("codexEnabled", True)),
+        "agy": bool(cfg.get("agyEnabled", True)),
+        "gemini_web": bool(cfg.get("geminiWebEnabled", True)),
+    }
     eff, mdl = await _run_preflight_review(
         mgr,
         eng=eng,
@@ -858,6 +869,7 @@ async def run_start_job(
         quota_facts=quota_facts,
         cached_codex_models=cached_codex_models,
         prompt_notes=prompt_notes,
+        enabled_engines=enabled_engines,
     )
 
     norm_verify_cmds: list[str] = []

@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from gemini_bridge.gembridge_ext import ai_reviewer  # noqa: E402
+from gemini_bridge.gembridge_ext.multi_engine.config import save_multi_engine_config  # noqa: E402
+from gemini_bridge.gembridge_ext.multi_engine.delegate_review import review_delegate_request  # noqa: E402
+from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager  # noqa: E402
+
+
+class TestEngineRoutingAndSwitches(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self._tmp.name)
+        self.mgr = MultiEngineManager(self.state)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_explicit_disabled_engine_fails_fast_even_with_override(self) -> None:
+        save_multi_engine_config(self.state, {"codexEnabled": False, "agyEnabled": True, "geminiWebEnabled": True})
+        for override in (False, True):
+            with self.assertRaisesRegex(ValueError, r"Codex 引擎已在设置中关闭.*agy\(.*gemini_web\(只读\)"):
+                self.mgr._resolve_params(
+                    engine="codex", readonly=True, effort="", model="", explicit_override=override,
+                )
+
+        save_multi_engine_config(self.state, {"codexEnabled": True, "agyEnabled": False, "geminiWebEnabled": True})
+        for override in (False, True):
+            with self.assertRaisesRegex(ValueError, r"AGY 引擎已在设置中关闭.*codex\("):
+                self.mgr._resolve_params(
+                    engine="agy", readonly=False, effort="", model="", explicit_override=override,
+                )
+
+    def test_auto_routes_to_remaining_enabled_engine(self) -> None:
+        # Only AGY + Web enabled -> auto routes both read and write to agy
+        save_multi_engine_config(self.state, {"codexEnabled": False, "agyEnabled": True, "geminiWebEnabled": True})
+        eng_r, _, _, _ = self.mgr._resolve_params(
+            engine="auto", readonly=True, effort="", model="", explicit_override=False,
+        )
+        eng_w, _, _, _ = self.mgr._resolve_params(
+            engine="", readonly=False, effort="", model="", explicit_override=False,
+        )
+        self.assertEqual(eng_r, "agy")
+        self.assertEqual(eng_w, "agy")
+
+        # Only Codex + Web enabled -> auto routes to codex
+        save_multi_engine_config(self.state, {"codexEnabled": True, "agyEnabled": False, "geminiWebEnabled": True})
+        eng_c, _, _, _ = self.mgr._resolve_params(
+            engine="auto", readonly=False, effort="", model="", explicit_override=False,
+        )
+        self.assertEqual(eng_c, "codex")
+
+    def test_auto_falls_back_to_gemini_web_only_for_readonly_when_cli_all_off(self) -> None:
+        save_multi_engine_config(self.state, {"codexEnabled": False, "agyEnabled": False, "geminiWebEnabled": True})
+        eng_r, _, _, _ = self.mgr._resolve_params(
+            engine="auto", readonly=True, effort="", model="", explicit_override=False,
+        )
+        self.assertEqual(eng_r, "gemini_web")
+
+        with self.assertRaisesRegex(RuntimeError, r"Codex 与 AGY 写引擎开关均已关闭.*本地文件工具"):
+            self.mgr._resolve_params(
+                engine="auto", readonly=False, effort="", model="", explicit_override=False,
+            )
+
+        save_multi_engine_config(self.state, {"codexEnabled": False, "agyEnabled": False, "geminiWebEnabled": False})
+        with self.assertRaisesRegex(RuntimeError, r"所有协同引擎开关均已关闭"):
+            self.mgr._resolve_params(
+                engine="auto", readonly=True, effort="", model="", explicit_override=False,
+            )
+
+    def test_auto_prefers_non_cooldown_and_healthy_quota_when_both_cli_enabled(self) -> None:
+        save_multi_engine_config(self.state, {"codexEnabled": True, "agyEnabled": True, "geminiWebEnabled": True})
+
+        with patch.object(self.mgr, "_check_cooldown", side_effect=lambda e: "cooling" if e == "codex" else None):
+            eng, routed, reason = self.mgr.resolve_engine_route(engine="auto", readonly=False)
+            self.assertEqual(eng, "agy")
+            self.assertTrue(routed)
+            self.assertIn("冷却", reason)
+
+        with (
+            patch.object(self.mgr, "_check_cooldown", return_value=None),
+            patch.object(self.mgr, "_get_latest_5h_quotas", return_value={"codex": 10, "agy": 60}),
+        ):
+            eng, routed, reason = self.mgr.resolve_engine_route(engine="auto", readonly=False)
+            self.assertEqual(eng, "agy")
+            self.assertTrue(routed)
+            self.assertIn("额度偏低", reason)
+
+        with (
+            patch.object(self.mgr, "_check_cooldown", return_value=None),
+            patch.object(self.mgr, "_get_latest_5h_quotas", return_value={"codex": 70, "agy": 8}),
+        ):
+            eng, routed, _ = self.mgr.resolve_engine_route(engine="auto", readonly=False)
+            self.assertEqual(eng, "codex")
+            self.assertTrue(routed)
+
+    def test_auto_preserves_enabled_session_engine_and_switches_if_disabled(self) -> None:
+        save_multi_engine_config(self.state, {"codexEnabled": True, "agyEnabled": True, "geminiWebEnabled": True})
+        with patch.object(self.mgr, "_get_session_entry", return_value={"engine": "agy"}):
+            eng, routed, reason = self.mgr.resolve_engine_route(
+                engine="auto", readonly=False, conversation_id="conv_1",
+            )
+            self.assertEqual(eng, "agy")
+            self.assertTrue(routed)
+            self.assertIn("沿用原会话引擎", reason)
+
+        save_multi_engine_config(self.state, {"codexEnabled": True, "agyEnabled": False, "geminiWebEnabled": True})
+        with patch.object(self.mgr, "_get_session_entry", return_value={"engine": "agy"}):
+            eng, routed, _ = self.mgr.resolve_engine_route(
+                engine="auto", readonly=False, conversation_id="conv_1",
+            )
+            self.assertEqual(eng, "codex")
+            self.assertTrue(routed)
+
+    def test_pilot_guard_watermark_reflects_all_three_engines(self) -> None:
+        save_multi_engine_config(self.state, {"codexEnabled": False, "agyEnabled": True, "geminiWebEnabled": True})
+        self.mgr._latest_5h_quota["agy"] = 66
+        self.assertEqual(
+            self.mgr.get_pilot_guard_watermark(),
+            "[PILOT_GUARD | codex=off | agy5h=66% | web=on]",
+        )
+
+        save_multi_engine_config(self.state, {"codexEnabled": True, "agyEnabled": True, "geminiWebEnabled": False})
+        self.mgr._latest_5h_quota["codex"] = 90
+        self.assertEqual(
+            self.mgr.get_pilot_guard_watermark(),
+            "[PILOT_GUARD | codex5h=90% | agy5h=66% | web=off]",
+        )
+
+    def test_delegate_review_filters_disabled_recommended_engine(self) -> None:
+        base_reply = {
+            "checklist": {
+                "missing_target_or_anchor": False,
+                "new_vs_existing_mismatch": False,
+                "over_broad_scope": False,
+                "session_reuse_risk": False,
+            },
+            "decision": "warn",
+            "effort_suggestion": None,
+            "should_fresh_session": False,
+            "rework_upgrade_warn": False,
+            "confidence": "high",
+            "risk_note": "",
+            "split_advice": "",
+            "reason": "可切换引擎省额度",
+            "missing_paths": [],
+        }
+        common_args = dict(
+            state_dir=self.state,
+            engine="agy",
+            prompt="review auth flow",
+            effort="high",
+            effort_policy="auto",
+            explicit_override=False,
+            file_facts={"effective_files": ["auth.py"], "anchor_count": 1},
+            session_facts={},
+            fast_path=False,
+            readonly=True,
+            guard_enabled=True,
+            quota_facts={"codex5h": 95, "agy5h": 10},
+        )
+        with (
+            patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
+            patch.object(
+                ai_reviewer,
+                "_call_llm",
+                return_value=json.dumps({**base_reply, "recommended_engine": "gemini_web"}),
+            ) as call_llm,
+        ):
+            res = review_delegate_request(
+                **common_args,
+                enabled_engines={"codex": False, "agy": True, "gemini_web": False},
+            )
+            self.assertTrue(res["used"])
+            self.assertIsNone(res["recommendedEngine"])
+            self.assertFalse(res["savingsOpportunity"])
+            self.assertIn('"enabled_engines": {"codex": false, "agy": true, "gemini_web": false}', call_llm.call_args.args[2])
+
+        with (
+            patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
+            patch.object(
+                ai_reviewer,
+                "_call_llm",
+                return_value=json.dumps({**base_reply, "recommended_engine": "codex"}),
+            ),
+        ):
+            res2 = review_delegate_request(
+                **common_args,
+                enabled_engines={"codex": False, "agy": True, "gemini_web": True},
+            )
+            self.assertIsNone(res2["recommendedEngine"])
+            self.assertFalse(res2["savingsOpportunity"])
+
+
+if __name__ == "__main__":
+    unittest.main()

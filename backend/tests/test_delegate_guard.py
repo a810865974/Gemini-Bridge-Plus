@@ -207,11 +207,24 @@ class TestDelegateGuard(unittest.TestCase):
     def test_watermark_format(self) -> None:
         self.assertEqual(
             format_pilot_guard_watermark(codex_5h=45, agy_5h=70),
-            "[PILOT_GUARD | codex5h=45% | agy5h=70%]",
+            "[PILOT_GUARD | codex5h=45% | agy5h=70% | web=on]",
         )
-        self.assertEqual(format_pilot_guard_watermark(codex_5h=5, agy_enabled=False),
-                         "[PILOT_GUARD | codex5h=5%]")
-        self.assertEqual(format_pilot_guard_watermark(codex_enabled=False), "[PILOT_GUARD | agy5h=?]")
+        self.assertEqual(
+            format_pilot_guard_watermark(codex_5h=5, agy_enabled=False),
+            "[PILOT_GUARD | codex5h=5% | agy=off | web=on]",
+        )
+        self.assertEqual(
+            format_pilot_guard_watermark(codex_enabled=False),
+            "[PILOT_GUARD | codex=off | agy5h=? | web=on]",
+        )
+        self.assertEqual(
+            format_pilot_guard_watermark(codex_enabled=False, agy_enabled=False, gemini_web_enabled=True),
+            "[PILOT_GUARD | codex=off | agy=off | web=on]",
+        )
+        self.assertEqual(
+            format_pilot_guard_watermark(codex_enabled=False, agy_enabled=False, gemini_web_enabled=False),
+            "[PILOT_GUARD | engines=off]",
+        )
 
     def test_config_switch_and_manager_end_to_end_delta_persistence(self) -> None:
         cfg_default = get_multi_engine_config(self.state)
