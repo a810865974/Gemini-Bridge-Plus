@@ -27,7 +27,9 @@ class GeminiWebResult:
     ok: bool
     text: str
     thoughts: str = ""
-    status: Literal["ok", "rate_limited", "login_required", "stalled", "timeout", "cancelled", "refused", "error"] = "ok"
+    status: Literal[
+        "ok", "rate_limited", "login_required", "stalled", "timeout", "cancelled", "refused", "empty_response", "error"
+    ] = "ok"
     error: str = ""
     source: str = ""
     protocol: str = ""
@@ -48,6 +50,7 @@ class GeminiWebResult:
     input_method: str = ""
     tab_reset_reason: str = ""
     refusal_retried: bool = False
+    empty_retried: bool = False
     net_tap_diag: list[str] = field(default_factory=list)
 
 
@@ -116,12 +119,29 @@ const signIn = !box && (first('a[href*="accounts.google.com/ServiceLogin"], a[hr
 const modeReady = !!first('button[data-test-id="bard-mode-menu-button"], button.input-area-switch');
 const sidebarReady = !!first('bard-sidenav, side-navigation-content, [data-test-id="new-chat-button"], [data-test-id="conversation"], nav, [role="navigation"]');
 const loadingUi = !!first('mat-spinner, mat-progress-bar, [role="progressbar"]');
+const retryVisible = !!(last && (
+    [...last.querySelectorAll(
+        'button[aria-label*="Redo" i], button[aria-label*="Regenerate" i], '
+        + 'button[aria-label*="重做"], button[aria-label*="重試"], '
+        + 'button[aria-label*="重试"], button[aria-label*="重新生成"], '
+        + 'button[data-test-id*="regenerate"], button[data-test-id*="redo"]'
+    )].some(visible)
+    || [...last.querySelectorAll('button:has(mat-icon[fonticon="refresh"])')].some(visible)
+));
+const lastBody = last?.querySelector('message-content, .model-response-text, .markdown');
+const lastTextLen = (lastBody?.innerText || '').trim().length;
+const statusEl = last && [...last.querySelectorAll(
+    'tool-use-chip, extension-chip, model-thoughts button, .thinking-header, '
+    + '[data-test-id*="thinking"], [data-test-id*="extension"], [aria-live="polite"], [role="status"]'
+)].find(e => visible(e) && (e.innerText || '').trim());
+const statusHint = (statusEl?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 80);
 return {
     url: location.href,
     ready: document.readyState === 'complete' && !!box && location.hostname === 'gemini.google.com',
     stale_page: !!window.__gbPreReload,
     mode_ready: modeReady,
     ui_settled: modeReady && sidebarReady && !loadingUi,
+    loading_ui: loadingUi,
     login: location.hostname === 'accounts.google.com',
     sign_in_prompt: !!signIn,
     rate_limited: /rate_limited|too many requests|rate limit|HTTP\s*(403|429)|请求过于频繁|达到.*上限/i.test(alert),
@@ -129,7 +149,10 @@ return {
     count: responses.length,
     media: last?.querySelectorAll('generated-image, generated-video, .markdown img[src], video, audio').length || 0,
     downloads: downloads().length,
-    generating: !!first('button.stop-button, button[aria-label*="Stop response" i], button[aria-label*="停止回答"]')
+    generating: !!first('button.stop-button, button[aria-label*="Stop response" i], button[aria-label*="停止回答"]'),
+    retry_visible: retryVisible,
+    last_text_len: lastTextLen,
+    status_hint: statusHint
 };
 """)
 _MENU = r"""
@@ -168,6 +191,7 @@ return radios.filter(r => r.level).map(({level, data}) => ({
     level, label:data.title, subtitle:data.subtitle, selected:data.selected, locked:data.locked
 }));
 """)
+_HAS_OPEN_MODELS = _js(_MENU + "return radios.some(r => !r.level);")
 
 
 def _pick_script(item):
@@ -208,6 +232,8 @@ _RELOAD_READY_TIMEOUT_S = 30.0
 _HYDRATION_GRACE_S = 15.0
 _STALE_NAV_GRACE_S = 3.0
 _POST_LOAD_SETTLE_S = 0.8
+_EMPTY_RESPONSE_GRACE_S = 4.0
+_PROGRESS_HEARTBEAT_S = 4.0
 _MARKDOWN_LIST_PREFIX_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+(.*)$")
 
 
@@ -400,6 +426,10 @@ async def _try_spa_new_chat(cdp: CdpSession, result: GeminiWebResult) -> tuple[b
 
 async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool = False):
     cdp = lease.cdp
+    try:
+        await cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=2.0)
+    except Exception:
+        pass
     try:
         state = await _state(cdp, result)
     except CdpError as exc:
@@ -607,6 +637,8 @@ async def _select_mode_and_level(cdp, *, target_model: str, target_effort: str,
             return
         if not model["selected"]:
             await menu.pick(model)
+            # Picking a model closes the dropdown in Gemini Web.
+            menu.depth = 0
             info = await menu.models()
         selected = next((m for m in info["models"] if m["selected"]), None)
         if selected:
@@ -634,17 +666,25 @@ async def _select_mode_and_level(cdp, *, target_model: str, target_effort: str,
             return
         levels = await menu.levels()
         choice = next((x for x in levels if x["level"] == target_effort and not x["locked"]), None)
-        if choice and not choice["selected"]:
-            await menu.pick(choice)
-            # A selection can close either just the submenu or both menus.
-            levels = await cdp.eval(_READ_LEVELS)
-            if not levels:
-                await menu.models()
-                levels = await menu.levels()
-        if choice and any(x["selected"] and x["level"] == target_effort for x in levels):
-            result.thinking_level_applied = target_effort
-        else:
+        if not choice:
             result.thinking_level_warning = f"无法确认思考等级 {target_effort}"
+            return
+        if choice["selected"]:
+            result.thinking_level_applied = target_effort
+            return
+        await menu.pick(choice)
+        # Picking a thinking level normally closes the menus; only verify in-place if still open,
+        # without reopening the mode menu and thinking submenu a second time.
+        remaining = await cdp.eval(_READ_LEVELS)
+        if remaining:
+            if any(x["selected"] and x["level"] == target_effort for x in remaining):
+                result.thinking_level_applied = target_effort
+            else:
+                result.thinking_level_warning = f"无法确认思考等级 {target_effort}"
+        else:
+            models_still_open = bool(await cdp.eval(_HAS_OPEN_MODELS))
+            menu.depth = 1 if models_still_open else 0
+            result.thinking_level_applied = target_effort
     except CdpError as exc:
         if _LIMIT.search(str(exc)) or (strict_model and not model_confirmed):
             raise
@@ -1221,7 +1261,15 @@ class GeminiWebDriver:
     async def ask(self, prompt, *, thinking_level="auto", model="auto", new_chat=False, tab_id=None,
                   complexity=None, skip_if_followup=None, strict_model: bool = False,
                   files=None, download_media=False, timeout_s=0.0, reuse_chat_limit: str | None = None,
-                  cancel_event: asyncio.Event | None = None) -> GeminiWebResult:
+                  cancel_event: asyncio.Event | None = None,
+                  on_progress: Any = None, on_event: Any = None, on_text: Any = None) -> GeminiWebResult:
+        def _emit(cb: Any, *args: Any) -> None:
+            if callable(cb):
+                try:
+                    cb(*args)
+                except Exception:
+                    pass
+
         start = monotonic()
         result = GeminiWebResult(False, "")
         task_id = uuid.uuid4().hex
@@ -1278,6 +1326,10 @@ class GeminiWebDriver:
                         self._tab_modes[lease.tab_id] = (
                             complexity, result.model_applied, result.thinking_level_applied,
                         )
+                    _emit(
+                        on_progress,
+                        f"Gemini Web 已就绪（{result.model_applied or model} / {result.thinking_level_applied or thinking_level}），正在发送...",
+                    )
                     if files:
                         submit_state["in_progress"] = True
                         upload = await cdp.set_file_input_files(
@@ -1293,6 +1345,8 @@ class GeminiWebDriver:
                         await _submit(cdp, cur_task_id, prompt, self.pool, result, submit_state=submit_state)
                         submit_state["in_progress"] = False
                         self.pool.mark_sent()
+                    _emit(on_progress, "已发送至 Gemini Web，等待响应...")
+                    _emit(on_event, monotonic())
                     connector_name, _ = _split_connector_prefix(prompt)
 
                     async def _stream_guarded(tid: str, *, active_connector: str | None = None) -> None:
@@ -1300,6 +1354,7 @@ class GeminiWebDriver:
                             await self._stream(
                                 cdp, tid, result, baseline, download_media, cancel_event,
                                 connector_name=active_connector,
+                                on_progress=on_progress, on_event=on_event, on_text=on_text,
                             )
                         except asyncio.CancelledError:
                             self.pool.mark_dirty(lease.tab_id)
@@ -1322,13 +1377,27 @@ class GeminiWebDriver:
                             raise
 
                     await _stream_guarded(cur_task_id, active_connector=connector_name)
+                    retry_reason = ""
                     if (
                         result.status == "ok"
                         and _is_canned_refusal(result.text)
                         and not result.refusal_retried
                         and result.connector_activated is not False
                     ):
-                        delay = random.uniform(2.0, 3.0)
+                        retry_reason = "refusal"
+                    elif (
+                        result.status == "empty_response"
+                        and not result.empty_retried
+                        and result.connector_activated is not False
+                    ):
+                        retry_reason = "empty_response"
+                    if retry_reason:
+                        if retry_reason == "empty_response":
+                            _emit(on_progress, "检测到 Gemini Web 空响应（仅刷新图标），自动点击刷新重试 1 次...")
+                            delay = random.uniform(1.0, 1.8)
+                        else:
+                            _emit(on_progress, "检测到 Gemini Web 套话拒答，安全重试 1 次...")
+                            delay = random.uniform(2.0, 3.0)
                         if cancel_event is None:
                             await asyncio.sleep(delay)
                         else:
@@ -1337,7 +1406,7 @@ class GeminiWebDriver:
                                 result.status = "cancelled"
                             except TimeoutError:
                                 pass
-                        if result.status == "ok":
+                        if result.status != "cancelled":
                             did_retry = False
                             async with self.pool.send_lock:
                                 await self.pool.wait_pacing()
@@ -1365,7 +1434,9 @@ class GeminiWebDriver:
                                     )
                                     _check(retry_turn)
                                     if not retry_turn.get("ok"):
-                                        raise CdpError("Cannot start network tap turn for refusal retry")
+                                        raise CdpError(f"Cannot start network tap turn for {retry_reason} retry")
+                                    result.status = "ok"
+                                    result.error = ""
                                     result.text = ""
                                     result.thoughts = ""
                                     result.rid = ""
@@ -1402,7 +1473,10 @@ class GeminiWebDriver:
                                     if confirm_pt:
                                         await _click(cdp, confirm_pt, profile="menu")
                                     submit_state["in_progress"] = False
-                                    result.refusal_retried = True
+                                    if retry_reason == "empty_response":
+                                        result.empty_retried = True
+                                    else:
+                                        result.refusal_retried = True
                                     self.pool.mark_sent()
                                     did_retry = True
                             if did_retry:
@@ -1414,7 +1488,9 @@ class GeminiWebDriver:
                             if result.refusal_retried
                             else "Gemini Web 返回模型套话拒答"
                         )
-                    if result.status in ("cancelled", "stalled", "refused"):
+                    elif result.status == "empty_response" and result.empty_retried:
+                        result.error = "Gemini Web 返回空响应（已自动点击刷新重试 1 次仍无内容）"
+                    if result.status in ("cancelled", "stalled", "refused", "empty_response"):
                         self.pool.mark_dirty(lease.tab_id)
                     if result.status == "ok":
                         self.pool.record_turn(lease.tab_id, reset)
@@ -1482,7 +1558,14 @@ class GeminiWebDriver:
     async def _stream(
         self, cdp: CdpSession, task_id, result, baseline, download_media, cancel_event,
         *, connector_name: str | None = None,
+        on_progress: Any = None, on_event: Any = None, on_text: Any = None,
     ):
+        def _emit(cb: Any, *args: Any) -> None:
+            if callable(cb):
+                try:
+                    cb(*args)
+                except Exception:
+                    pass
         def _apply_turn_fields(payload: dict[str, Any]) -> None:
             for key in ("text", "thoughts", "protocol", "cid", "rid", "rcid"):
                 val = payload.get(key)
@@ -1521,6 +1604,12 @@ class GeminiWebDriver:
         changed = monotonic()
         fallback_at = changed + 1.5
         pending = True
+        empty_dead_since: float | None = None
+        last_progress_phase = ""
+        last_progress_msg = ""
+        last_progress_at = 0.0
+        last_event_at = 0.0
+        last_emitted_text_len = 0
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 result.status = "cancelled"
@@ -1552,18 +1641,74 @@ class GeminiWebDriver:
             media = state.get("media", 0) if fresh else 0
             cur = (text_len, thoughts_len, media, chunk_count)
             now = monotonic()
-            if cur != prev:
+            progressed = cur != prev
+            if progressed:
                 prev, changed = cur, now
+            if result.text and len(result.text) > last_emitted_text_len:
+                last_emitted_text_len = len(result.text)
+                _emit(on_text, result.text)
+            status_hint = str(state.get("status_hint") or "").strip()
+            generating = bool(state.get("generating"))
+            loading_ui = bool(state.get("loading_ui"))
+            if (progressed or generating or loading_ui or status_hint) and now - last_event_at >= 2.0:
+                last_event_at = now
+                _emit(on_event, now)
+            progress_phase = ""
+            progress_msg = ""
+            if text_len > 0:
+                progress_phase = "text"
+                progress_msg = f"Gemini Web 正在生成回复（已输出 {text_len} 字）..."
+            elif status_hint:
+                progress_phase = f"hint:{status_hint}"
+                progress_msg = f"Gemini Web：{status_hint}"
+            elif thoughts_len > 0:
+                progress_phase = "thoughts"
+                progress_msg = f"Gemini Web 正在深度思考（思考内容 {thoughts_len} 字）..."
+            elif generating or loading_ui:
+                progress_phase = "loading"
+                progress_msg = "Gemini Web 正在推理/连接插件..."
+            if progress_msg and (
+                progress_phase != last_progress_phase
+                or (
+                    progress_msg != last_progress_msg
+                    and now - last_progress_at >= _PROGRESS_HEARTBEAT_S
+                )
+            ):
+                last_progress_phase = progress_phase
+                last_progress_msg = progress_msg
+                last_progress_at = now
+                _emit(on_progress, progress_msg)
             has_text = bool(result.text) or text_len > 0
             text_done = bool(turn.get("done") and (has_text or media))
             media_only_done = bool(fresh and media > 0 and not has_text and (turn.get("end") or turn.get("done")))
-            if (text_done or media_only_done) and not state.get("generating"):
+            if (text_done or media_only_done) and not generating:
                 await _hydrate_full_if_needed(turn, text_len, thoughts_len)
                 if download_media and fresh and state.get("downloads"):
                     # The download policy applies to the entire browser context.
                     async with self.pool.download_lock:
                         await _download(cdp, result, state["downloads"])
                 return
+            last_dom_text_len = int(state.get("last_text_len") or 0)
+            retry_visible = bool(state.get("retry_visible"))
+            empty_dead = bool(
+                fresh
+                and not progressed
+                and not generating
+                and not loading_ui
+                and not has_text
+                and last_dom_text_len == 0
+                and media == 0
+                and (retry_visible or turn.get("done") or turn.get("end"))
+            )
+            if empty_dead:
+                if empty_dead_since is None:
+                    empty_dead_since = now
+                elif now - empty_dead_since >= _EMPTY_RESPONSE_GRACE_S:
+                    result.status = "empty_response"
+                    result.error = "Gemini Web 返回空响应（生成已停止且无正文输出）"
+                    return
+            else:
+                empty_dead_since = None
             stall_s = self.config.stall_timeout_s
             if not (has_text or media):
                 stall_s = max(self.config.no_output_stall_s, stall_s + 60.0)

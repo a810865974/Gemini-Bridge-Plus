@@ -440,10 +440,15 @@ async def run_gemini_web_consult(
         timeout_sec = settings["defaultTimeoutSec"]
     drv = driver or await get_gemini_web_driver(_pool_config_from_settings(settings))
 
-    if callable(on_progress):
-        on_progress(f"连接 Gemini Web（{level}）...")
-    if callable(on_event):
-        on_event(time.monotonic())
+    def _emit(cb: Any, *args: Any) -> None:
+        if callable(cb):
+            try:
+                cb(*args)
+            except Exception:
+                pass
+
+    _emit(on_progress, f"连接 Gemini Web（{level}）...")
+    _emit(on_event, time.monotonic())
 
     tab_id = str(conversation_id or "").strip() or None
     reuse = {}
@@ -463,13 +468,15 @@ async def run_gemini_web_consult(
         tab_id=tab_id,
         timeout_s=float(timeout_sec),
         cancel_event=cancel_event,
+        on_progress=on_progress,
+        on_event=on_event,
+        on_text=on_text,
         **reuse,
     )
 
-    if callable(on_event):
-        on_event(time.monotonic())
-    if res.text and callable(on_text):
-        on_text(res.text)
+    _emit(on_event, time.monotonic())
+    if res.text:
+        _emit(on_text, res.text)
 
     if res.ok:
         status = "completed"
@@ -487,7 +494,8 @@ async def run_gemini_web_consult(
         f"complexity={route['complexity']} modelApplied={res.model_applied or '-'} "
         f"protocol={res.protocol or '-'} elapsed={res.elapsed_s:.1f}s tab={res.tab_id or '-'} "
         f"connector={res.connector_activated} input={res.input_method or '-'} "
-        f"reset={res.tab_reset_reason or '-'} refusalRetried={res.refusal_retried} promptChars={len(prompt)}",
+        f"reset={res.tab_reset_reason or '-'} refusalRetried={res.refusal_retried} "
+        f"emptyRetried={res.empty_retried} promptChars={len(prompt)}",
     ]
     if res.model_warning:
         raw_parts.append(f"[warning] modelWarning={res.model_warning}")
@@ -528,6 +536,7 @@ async def run_gemini_web_consult(
             "inputMethod": res.input_method,
             "tabResetReason": res.tab_reset_reason,
             "refusalRetried": res.refusal_retried,
+            "emptyRetried": res.empty_retried,
             "promptChars": len(prompt),
             "elapsedS": round(res.elapsed_s, 2),
             "retryAfterSec": res.retry_after_sec,

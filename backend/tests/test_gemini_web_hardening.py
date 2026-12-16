@@ -1485,6 +1485,304 @@ function makeStreamResp(rid, rcid, text) {{
 
         asyncio.run(run())
 
+    def test_empty_response_dead_state_auto_retries_once_and_emits_progress(self) -> None:
+        async def run() -> None:
+            now = {"t": 100.0}
+            attempt = {"n": 0}
+            progress_msgs: list[str] = []
+            event_ts: list[float] = []
+
+            async def fake_sleep(_s):
+                now["t"] += 2.5
+
+            async def fake_read(_cdp, _tid, *, summary_only=False):
+                if attempt["n"] == 0:
+                    return {
+                        "found": True,
+                        "summaryOnly": summary_only,
+                        "sawRequest": True,
+                        "done": False,
+                        "end": False,
+                        "textLength": 0,
+                        "thoughtsLength": 0,
+                        "chunkCount": 0,
+                    }
+                if summary_only:
+                    return {
+                        "found": True,
+                        "summaryOnly": True,
+                        "sawRequest": True,
+                        "done": True,
+                        "textLength": 8,
+                        "thoughtsLength": 0,
+                        "chunkCount": 2,
+                    }
+                return {
+                    "found": True,
+                    "done": True,
+                    "text": "恢复后的正常回复",
+                    "protocol": "process_session",
+                }
+
+            submitted = {"v": False}
+
+            async def fake_submit(*_args, **_kwargs):
+                submitted["v"] = True
+
+            def eval_handler(expr: str):
+                if "ready:" in expr:
+                    if not submitted["v"]:
+                        return {
+                            "url": "https://gemini.google.com/app/c1",
+                            "ready": True,
+                            "nonempty": False,
+                            "count": 0,
+                            "media": 0,
+                            "downloads": 0,
+                            "generating": False,
+                            "loading_ui": False,
+                            "retry_visible": False,
+                            "last_text_len": 0,
+                            "status_hint": "",
+                        }
+                    if attempt["n"] == 0:
+                        return {
+                            "url": "https://gemini.google.com/app/c1",
+                            "ready": True,
+                            "nonempty": False,
+                            "count": 1,
+                            "media": 0,
+                            "downloads": 0,
+                            "generating": False,
+                            "loading_ui": False,
+                            "retry_visible": True,
+                            "last_text_len": 0,
+                            "status_hint": "",
+                        }
+                    return {
+                        "url": "https://gemini.google.com/app/c1",
+                        "ready": True,
+                        "nonempty": False,
+                        "count": 1,
+                        "media": 0,
+                        "downloads": 0,
+                        "generating": False,
+                        "loading_ui": False,
+                        "retry_visible": False,
+                        "last_text_len": 8,
+                        "status_hint": "",
+                    }
+                if 'fonticon="refresh"' in expr and "point(btn)" in expr:
+                    return {"x": 50, "y": 50, "width": 24, "height": 24}
+                if "regenerate-option" in expr:
+                    return None
+                return None
+
+            async def fake_click(_cdp, _pt, *, profile="button"):
+                attempt["n"] += 1
+
+            cdp = _FakeCdp(eval_handler=eval_handler)
+            pool = _FakePool(cdp)
+            drv = driver.GeminiWebDriver(pool=pool)
+
+            with patch.object(driver, "_ready", new=AsyncMock()), \
+                 patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
+                 patch.object(driver, "_submit", side_effect=fake_submit), \
+                 patch.object(driver, "_click", side_effect=fake_click), \
+                 patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "_read_turn", side_effect=fake_read), \
+                 patch.object(driver, "monotonic", side_effect=lambda: now["t"]), \
+                 patch.object(driver.asyncio, "sleep", side_effect=fake_sleep), \
+                 patch.object(driver, "_human_sleep", new=AsyncMock()):
+                res = await drv.ask(
+                    "check empty dead state",
+                    on_progress=progress_msgs.append,
+                    on_event=event_ts.append,
+                )
+
+            self.assertTrue(res.ok, res.error)
+            self.assertEqual(res.text, "恢复后的正常回复")
+            self.assertTrue(res.empty_retried)
+            self.assertFalse(res.refusal_retried)
+            self.assertEqual(attempt["n"], 1)
+            self.assertTrue(any("空响应" in m for m in progress_msgs), progress_msgs)
+            self.assertTrue(event_ts)
+
+        asyncio.run(run())
+
+    def test_empty_response_does_not_false_trigger_when_connecting_and_fails_cleanly_after_retry(self) -> None:
+        async def run() -> None:
+            # 1) Active connector/loading status must NOT be treated as empty_response
+            now = {"t": 200.0}
+            ticks = {"n": 0}
+            progress_msgs: list[str] = []
+
+            async def fake_sleep(_s):
+                now["t"] += 2.5
+
+            async def fake_read(_cdp, _tid, *, summary_only=False):
+                ticks["n"] += 1
+                if ticks["n"] < 4:
+                    return {
+                        "found": True,
+                        "summaryOnly": summary_only,
+                        "sawRequest": True,
+                        "done": False,
+                        "textLength": 0,
+                        "thoughtsLength": 0,
+                        "chunkCount": 0,
+                    }
+                if summary_only:
+                    return {
+                        "found": True,
+                        "summaryOnly": True,
+                        "sawRequest": True,
+                        "done": True,
+                        "textLength": 6,
+                        "thoughtsLength": 0,
+                        "chunkCount": 1,
+                    }
+                return {"found": True, "done": True, "text": "连接完成后回复", "protocol": "process_session"}
+
+            def eval_connecting(expr: str):
+                if "ready:" in expr:
+                    still_connecting = ticks["n"] < 4
+                    return {
+                        "url": "https://gemini.google.com/app/c2",
+                        "ready": True,
+                        "nonempty": False,
+                        "count": 1,
+                        "media": 0,
+                        "downloads": 0,
+                        "generating": still_connecting,
+                        "loading_ui": still_connecting,
+                        "retry_visible": False,
+                        "last_text_len": 0 if still_connecting else 6,
+                        "status_hint": "正在连接 Gemini Bridge" if still_connecting else "",
+                    }
+                return None
+
+            cdp = _FakeCdp(eval_handler=eval_connecting)
+            pool = _FakePool(cdp)
+            drv = driver.GeminiWebDriver(pool=pool)
+            with patch.object(driver, "_ready", new=AsyncMock()), \
+                 patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
+                 patch.object(driver, "_submit", new=AsyncMock()), \
+                 patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "_read_turn", side_effect=fake_read), \
+                 patch.object(driver, "monotonic", side_effect=lambda: now["t"]), \
+                 patch.object(driver.asyncio, "sleep", side_effect=fake_sleep):
+                res = await drv.ask("slow connector", on_progress=progress_msgs.append)
+            self.assertTrue(res.ok, res.error)
+            self.assertFalse(res.empty_retried)
+            self.assertTrue(any("正在连接 Gemini Bridge" in m for m in progress_msgs), progress_msgs)
+
+            # 2) Repeated empty dead state after 1x retry fails with status=empty_response and marks tab dirty
+            now2 = {"t": 300.0}
+            retries = {"n": 0}
+
+            async def fake_sleep2(_s):
+                now2["t"] += 2.5
+
+            async def fake_read_always_empty(_cdp, _tid, *, summary_only=False):
+                return {
+                    "found": True,
+                    "summaryOnly": summary_only,
+                    "sawRequest": True,
+                    "done": True,
+                    "textLength": 0,
+                    "thoughtsLength": 0,
+                    "chunkCount": 0,
+                }
+
+            submitted2 = {"v": False}
+
+            async def fake_submit2(*_args, **_kwargs):
+                submitted2["v"] = True
+
+            def eval_always_dead(expr: str):
+                if "ready:" in expr:
+                    return {
+                        "url": "https://gemini.google.com/app/c3",
+                        "ready": True,
+                        "nonempty": False,
+                        "count": 1 if submitted2["v"] else 0,
+                        "media": 0,
+                        "downloads": 0,
+                        "generating": False,
+                        "loading_ui": False,
+                        "retry_visible": submitted2["v"],
+                        "last_text_len": 0,
+                        "status_hint": "",
+                    }
+                if 'fonticon="refresh"' in expr and "point(btn)" in expr:
+                    return {"x": 50, "y": 50, "width": 24, "height": 24}
+                return None
+
+            async def count_click(_cdp, _pt, *, profile="button"):
+                retries["n"] += 1
+
+            cdp2 = _FakeCdp(eval_handler=eval_always_dead)
+            pool2 = _FakePool(cdp2)
+            drv2 = driver.GeminiWebDriver(pool=pool2)
+            with patch.object(driver, "_ready", new=AsyncMock()), \
+                 patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
+                 patch.object(driver, "_submit", side_effect=fake_submit2), \
+                 patch.object(driver, "_click", side_effect=count_click), \
+                 patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "_read_turn", side_effect=fake_read_always_empty), \
+                 patch.object(driver, "monotonic", side_effect=lambda: now2["t"]), \
+                 patch.object(driver.asyncio, "sleep", side_effect=fake_sleep2), \
+                 patch.object(driver, "_human_sleep", new=AsyncMock()):
+                res2 = await drv2.ask("always dead")
+            self.assertFalse(res2.ok)
+            self.assertEqual(res2.status, "empty_response")
+            self.assertTrue(res2.empty_retried)
+            self.assertEqual(retries["n"], 1)
+            self.assertIn("重试 1 次", res2.error)
+            self.assertTrue(pool2.is_dirty("tab_1"))
+
+            # 3) P1: _select_mode_and_level closes remaining main menu when picking level closes only submenu
+            models = [
+                {"testId": "id-2", "title": "更深入的分析", "subtitle": "4 Neon", "label": "更深入的分析 4 Neon",
+                 "selected": True, "locked": False, "isWebAuto": False},
+            ]
+            levels = [
+                {"level": "medium", "label": "中", "subtitle": "", "selected": True, "locked": False},
+                {"level": "high", "label": "高", "subtitle": "", "selected": False, "locked": False},
+            ]
+            picked = {"v": False}
+
+            def eval_partial_close(expr: str):
+                if expr == driver._OPEN_MENU:
+                    return {"text": "4 Neon", "aria": ""}
+                if expr == driver._READ_MODELS:
+                    return {"models": models, "hasThinkingSubmenu": True}
+                if expr == driver._OPEN_THINKING:
+                    return True
+                if expr == driver._READ_LEVELS:
+                    return [] if picked["v"] else levels
+                if expr == driver._HAS_OPEN_MODELS:
+                    return True
+                if "const target = " in expr:
+                    picked["v"] = True
+                    return True
+                return None
+
+            cdp3 = _FakeCdp(eval_handler=eval_partial_close)
+            res3 = driver.GeminiWebResult(False, "")
+            with patch.object(driver, "_human_sleep", new=AsyncMock()):
+                await driver._select_mode_and_level(
+                    cdp3, target_model="neon", target_effort="high", result=res3,
+                )
+            self.assertEqual(res3.thinking_level_applied, "high")
+            esc_keys = [p.get("key") for m, p in cdp3.calls if m == "Input.dispatchKeyEvent"]
+            self.assertEqual(esc_keys, ["Escape", "Escape"])
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -203,6 +203,8 @@ class ModeMenuTests(BrowserMock):
             return True
         if script == driver._READ_LEVELS:
             return self.levels if self.depth == 2 else []
+        if script == driver._HAS_OPEN_MODELS:
+            return self.depth >= 1
         if "const target = " in script:
             rows = self.models if self.depth == 1 else self.levels
             choice = next(row for row in rows if script == driver._pick_script(row))
@@ -240,10 +242,15 @@ class ModeMenuTests(BrowserMock):
         self.assertEqual(self.picks, ["更深入的分析 4 Neon", "高"])
         self.assertIn("4 Carbon 已上锁", result.model_warning)
         self.assertIn("4 Neon", result.model_warning)
-        self.assertEqual(self.opens, 3)
-        result = await self.driver.ask("hi", model="retired", thinking_level="high")
-        self.assertEqual(result.model_applied, "4 Neon")
+        # Switch model (1st open) + open once to verify switch & pick thinking level (2nd open);
+        # never reopen a 3rd time after picking the thinking level.
+        self.assertEqual(self.opens, 2)
+        self.opens = 0
+        # When model is already selected (4 Neon) and only thinking level changes, open menu only once.
+        result = await self.driver.ask("hi", model="retired", thinking_level="low")
+        self.assertEqual((result.model_applied, result.thinking_level_applied), ("4 Neon", "low"))
         self.assertIn("retired", result.model_warning)
+        self.assertEqual(self.opens, 1)
 
     async def test_web_auto_without_thinking(self):
         result = await self.driver.ask("hi", model="web_auto")
