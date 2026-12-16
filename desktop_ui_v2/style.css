@@ -977,7 +977,11 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   display: none;
 }
 .me-gw-advanced > summary .gb-chevron-svg {
+  transform: rotate(0deg);
   transition: transform var(--anim-fast) var(--anim-ease);
+}
+.me-gw-advanced[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
+  transform: rotate(90deg);
 }
 .me-gw-advanced-grid {
   margin-top: 8px;
