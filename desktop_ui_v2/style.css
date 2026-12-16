@@ -976,14 +976,8 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 .me-gw-advanced > summary::-webkit-details-marker {
   display: none;
 }
-.me-gw-advanced > summary::before {
-  content: "▸";
-  font-size: 11px;
-  color: var(--muted);
+.me-gw-advanced > summary .gb-chevron-svg {
   transition: transform var(--anim-fast) var(--anim-ease);
-}
-.me-gw-advanced[open] > summary::before {
-  transform: rotate(90deg);
 }
 .me-gw-advanced-grid {
   margin-top: 8px;

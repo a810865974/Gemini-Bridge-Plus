@@ -37,10 +37,9 @@
 
   function stripEngineBadgePrefix(text) {
     return String(text || "").replace(/\r\n/g, "\n").trim()
-      .replace(/^\[Gemini Web\s*\|[^\]\n]*\][ \t]*(?:\n|$)/i, "").trim()
-      .replace(/^\[(?:Codex|AGY)\b[^\]\n]*\][ \t]+status=[^\n]*(?:\n|$)/i, "").trim()
-      .replace(/^\[(?:Codex|AGY)\b[^\]\n]*\][ \t]*/i, "").trim()
-      .replace(/^(?:Codex|AGY)\s*[:：]\s*/i, "").trim();
+      .replace(/^\[(?:Codex|AGY|Gemini Web)\b[^\]\n]*\][ \t]+status=[^\n]*(?:\n|$)/i, "").trim()
+      .replace(/^\[(?:Codex|AGY|Gemini Web)\b[^\]\n]*\][ \t]*/i, "").trim()
+      .replace(/^(?:Codex|AGY|Gemini Web)\s*[:：]\s*/i, "").trim();
   }
 
   function cleanReply(text) {

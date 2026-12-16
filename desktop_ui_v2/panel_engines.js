@@ -698,7 +698,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   </label>
                 </div>
                 <details class="me-gw-advanced">
-                  <summary>${esc(t("eng.gw.advanced"))}</summary>
+                  <summary><span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span><span>${esc(t("eng.gw.advanced"))}</span></summary>
                   <div class="me-gw-grid me-gw-advanced-grid">
                     <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.minIntervalTip"))}">
                       <span>${esc(t("eng.gw.minInterval"))}</span>

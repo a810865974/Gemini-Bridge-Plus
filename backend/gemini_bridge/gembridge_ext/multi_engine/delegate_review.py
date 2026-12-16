@@ -37,7 +37,7 @@ Check for:
 2. One-way cost-saving audit:
    - Routine readonly review/recon/Q&A -> offload to 0-quota web: recommended_engine="gemini_web".
    - Clear spec, mechanical edit, or utility script -> Host edits directly: recommended_engine="gemini_direct" (put write+review split in split_advice if helpful).
-   - Severe low quota (codex5h < 15% and agy5h >= 30% -> "agy"; or reverse -> "codex").
+   - All quota_facts values (codex5h, codex7d, agy5h, agy7d) are REMAINING % (100 = full headroom, 0 = exhausted; NEVER interpret high % as high usage). Severe low quota (codex5h < 15% remaining and agy5h >= 30% remaining -> "agy"; or reverse -> "codex").
    - Effort downgrade ONLY: suggest "medium" (from "high") or "low" (from "medium"/"high"). NEVER suggest "high" (medium->high and low->high are strictly FORBIDDEN).
    - Session reuse: if reusing a bloated/off-topic session -> should_fresh_session=true; RESPECT hot sessions with high file_overlap_ratio or high session_cache_hit_pct (do not force fresh unnecessarily).
 3. Narrow rework-warning exception:
@@ -172,6 +172,7 @@ def review_delegate_request(
             "engine": engine, "effort": effort, "effort_policy": effort_policy,
             "readonly": bool(readonly), "high_risk_hint": high_risk,
             "quota_facts": quota_facts or {},
+            "quota_unit": "remaining_percent (100=full, 0=exhausted)",
             "file_facts": file_facts, "session_facts": session_facts,
             "prompt_chars": len(prompt), "prompt_truncated": truncated,
         }
