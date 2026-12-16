@@ -1,0 +1,536 @@
+"""Quota probe caching, model discovery caching, and engine connectivity checks."""
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import Future
+from pathlib import Path
+import sys
+import threading
+import time
+from typing import Any
+
+from ...settings import read_json, write_json
+from .agy_runner import _fetch_agy_models_official
+from .codex_rpc import CodexRpcClient
+from .common import (
+    MODELS_CACHE_FILENAME,
+    MODELS_CACHE_TTL_SEC,
+    NEW_MODELS_SEEN_TTL_SEC,
+    QUOTA_CACHE_FILENAME,
+    VALID_ENGINES,
+    _now_iso,
+)
+from .config import get_multi_engine_config
+from .delegate_guard import format_pilot_guard_watermark
+from .gemini_web_runner import get_gemini_web_status
+from .prompt_hygiene import _resolve_cli_binary
+from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
+
+_MODEL_PROBE_TIMEOUT = 25.0
+
+
+def _mgr_attr(name: str, default: Any) -> Any:
+    """Resolve symbol through manager module so monkeypatches on manager.* remain effective."""
+    mod = sys.modules.get("gemini_bridge.gembridge_ext.multi_engine.manager")
+    return getattr(mod, name, default) if mod is not None else default
+
+
+class QuotaModelsManager:
+    """Handles dual-engine quota caching, model discovery refresh, and engine diagnostics."""
+
+    def __init__(self, mgr: Any) -> None:
+        self._mgr = mgr
+
+    async def run_codex_probe(self, fn: Any) -> Any:
+        """Run a short Codex RPC probe without touching/closing a live client owned by another event loop."""
+        if self._mgr.codex._is_alive():
+            return await fn(self._mgr.codex)
+        probe = CodexRpcClient()
+        try:
+            return await fn(probe)
+        finally:
+            await probe.close()
+
+    def quota_cache_path(self) -> Path:
+        return self._mgr.state / QUOTA_CACHE_FILENAME
+
+    def load_quota_disk_cache(self) -> dict[str, Any] | None:
+        raw = read_json(self._mgr._quota_cache_path(), None)
+        return dict(raw) if isinstance(raw, dict) else None
+
+    def save_quota_cache(self, snap: dict[str, Any]) -> None:
+        with self._mgr._quota_file_lock:
+            self._mgr._quota_cache = (time.monotonic(), dict(snap))
+            for eng_k, slot_k in (("codex", "gpt5h"), ("agy", "agy5h")):
+                rem = (snap.get(slot_k) or {}).get("remaining") if isinstance(snap.get(slot_k), dict) else None
+                if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+                    self._mgr._latest_5h_quota[eng_k] = int(rem)
+            try:
+                self._mgr._quota_cache_path().parent.mkdir(parents=True, exist_ok=True)
+                write_json(self._mgr._quota_cache_path(), snap)
+            except Exception:
+                pass
+
+    def get_latest_5h_quotas(self) -> dict[str, int | None]:
+        out: dict[str, int | None] = {
+            "codex": self._mgr._latest_5h_quota.get("codex"),
+            "agy": self._mgr._latest_5h_quota.get("agy"),
+        }
+        if out["codex"] is None or out["agy"] is None:
+            snap = (
+                dict(self._mgr._quota_cache[1])
+                if self._mgr._quota_cache is not None
+                else self._mgr._load_quota_disk_cache()
+            )
+            if isinstance(snap, dict):
+                for eng_k, slot_k in (("codex", "gpt5h"), ("agy", "agy5h")):
+                    if out[eng_k] is None:
+                        info = snap.get(slot_k)
+                        rem = info.get("remaining") if isinstance(info, dict) else None
+                        if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+                            out[eng_k] = int(rem)
+        return out
+
+    def get_pilot_guard_watermark(self, cfg: dict[str, Any] | None = None) -> str:
+        active_cfg = cfg if isinstance(cfg, dict) else get_multi_engine_config(self._mgr.state)
+        quotas = self._mgr._get_latest_5h_quotas()
+        return format_pilot_guard_watermark(
+            codex_5h=quotas.get("codex"),
+            agy_5h=quotas.get("agy"),
+            codex_enabled=bool(active_cfg.get("codexEnabled", True)),
+            agy_enabled=bool(active_cfg.get("agyEnabled", True)),
+        )
+
+    def merge_quota_snapshot(
+        self,
+        base: dict[str, Any] | None,
+        *,
+        cfg: dict[str, Any],
+        codex_res: dict[str, Any] | None = None,
+        agy_res: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        snap: dict[str, Any] = {
+            "fetchedAt": _now_iso(),
+            "agy5h": None,
+            "agy7d": None,
+            "gpt7d": None,
+            "gpt5h": None,
+            "codexOk": False,
+            "codexError": "",
+            "agyOk": False,
+            "agyError": "",
+            "codexFetchedTs": 0.0,
+            "agyFetchedTs": 0.0,
+        }
+        if isinstance(base, dict):
+            snap.update(base)
+        now_ts = time.time()
+        snap["fetchedAt"] = _now_iso()
+        snap["mode"] = cfg.get("mode", "auto")
+        snap["agyEnabled"] = bool(cfg.get("agyEnabled", True))
+        if codex_res is not None:
+            snap["gpt7d"] = codex_res.get("gpt7d")
+            snap["gpt5h"] = codex_res.get("gpt5h")
+            snap["codexOk"] = bool(codex_res.get("ok"))
+            snap["codexError"] = str(codex_res.get("error") or "")
+            snap["codexFetchedTs"] = now_ts
+        if agy_res is not None:
+            snap["agy5h"] = agy_res.get("agy5h")
+            snap["agy7d"] = agy_res.get("agy7d")
+            snap["agyOk"] = bool(agy_res.get("ok"))
+            snap["agyError"] = str(agy_res.get("error") or "")
+            snap["agyFetchedTs"] = now_ts
+        return snap
+
+    async def get_dual_quota(self, *, force: bool = False, engine: str | None = None) -> dict[str, Any]:
+        cfg = get_multi_engine_config(self._mgr.state)
+        target_eng = str(engine or "").strip().lower()
+        if target_eng == "gemini_web":
+            disk = self._mgr._load_quota_disk_cache()
+            mem = dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
+            snap = self._mgr._merge_quota_snapshot(disk or mem, cfg=cfg)
+            return dict(snap)
+        if target_eng not in ("codex", "agy"):
+            target_eng = ""
+
+        disk = self._mgr._load_quota_disk_cache()
+        mem = dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
+        base = disk or mem
+        if disk is not None and mem is not None:
+            disk_ts = max(float(disk.get("codexFetchedTs") or 0), float(disk.get("agyFetchedTs") or 0))
+            mem_ts = max(float(mem.get("codexFetchedTs") or 0), float(mem.get("agyFetchedTs") or 0))
+            base = disk if disk_ts >= mem_ts else mem
+
+        if not force and base is not None:
+            if not target_eng:
+                snap = self._mgr._merge_quota_snapshot(base, cfg=cfg)
+                self._mgr._quota_cache = (time.monotonic(), dict(snap))
+                return snap
+            ts_key = "codexFetchedTs" if target_eng == "codex" else "agyFetchedTs"
+            if (time.time() - float(base.get(ts_key) or 0.0)) < 15.0:
+                snap = self._mgr._merge_quota_snapshot(base, cfg=cfg)
+                self._mgr._quota_cache = (time.monotonic(), dict(snap))
+                return snap
+
+        parse_codex = _mgr_attr("_parse_codex_quota_payload", _parse_codex_quota_payload)
+        fetch_agy = _mgr_attr("_fetch_agy_quota_official", _fetch_agy_quota_official)
+
+        async def _read_codex() -> dict[str, Any]:
+            try:
+                payload = await self._mgr._run_codex_probe(lambda c: c.read_rate_limits())
+                return parse_codex(payload)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        codex_res: dict[str, Any] | None = None
+        agy_res: dict[str, Any] | None = None
+        if target_eng == "codex":
+            codex_res = await _read_codex()
+        elif target_eng == "agy":
+            agy_res = await fetch_agy()
+        else:
+            codex_res, agy_res = await asyncio.gather(_read_codex(), fetch_agy())
+
+        latest_disk = self._mgr._load_quota_disk_cache()
+        snap = self._mgr._merge_quota_snapshot(
+            latest_disk or base, cfg=cfg, codex_res=codex_res, agy_res=agy_res,
+        )
+        self._mgr._save_quota_cache(snap)
+        return dict(snap)
+
+    async def capture_post_run_quota(self, engine: str) -> dict[str, Any] | None:
+        """Best-effort post-run remaining quota snapshot for the active engine only (never blocks or fails a job)."""
+        out: dict[str, Any] = {}
+        cfg = get_multi_engine_config(self._mgr.state)
+        parsed: dict[str, Any] | None = None
+        parse_codex = _mgr_attr("_parse_codex_quota_payload", _parse_codex_quota_payload)
+        fetch_agy = _mgr_attr("_fetch_agy_quota_official", _fetch_agy_quota_official)
+        try:
+            if engine == "codex":
+                payload = await asyncio.wait_for(
+                    self._mgr._run_codex_probe(lambda c: c.read_rate_limits()),
+                    timeout=10.0,
+                )
+                parsed = parse_codex(payload)
+                if parsed.get("ok"):
+                    for slot_key, out_key in (("gpt5h", "codex5h"), ("gpt7d", "codex7d")):
+                        info = parsed.get(slot_key) or {}
+                        rem = info.get("remaining")
+                        if isinstance(rem, int):
+                            out[out_key] = int(rem)
+                            if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
+                                self._mgr._record_cooldown("codex", float(info["resetsAt"]), f"{slot_key}_exhausted")
+            elif engine == "agy":
+                parsed = await asyncio.wait_for(fetch_agy(), timeout=22.0)
+                if parsed.get("ok"):
+                    for slot_key, out_key in (("agy5h", "agy5h"), ("agy7d", "agy7d")):
+                        info = parsed.get(slot_key) or {}
+                        rem = info.get("remaining")
+                        if isinstance(rem, int):
+                            out[out_key] = int(rem)
+                            if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
+                                self._mgr._record_cooldown("agy", float(info["resetsAt"]), f"{slot_key}_exhausted")
+        except Exception as exc:
+            parsed = {"ok": False, "error": str(exc)}
+
+        if parsed is not None and engine in VALID_ENGINES:
+            base = self._mgr._load_quota_disk_cache() or (
+                dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
+            )
+            snap = self._mgr._merge_quota_snapshot(
+                base,
+                cfg=cfg,
+                codex_res=parsed if engine == "codex" else None,
+                agy_res=parsed if engine == "agy" else None,
+            )
+            self._mgr._save_quota_cache(snap)
+        return out or None
+
+    def models_cache_path(self) -> Path:
+        return self._mgr.state / MODELS_CACHE_FILENAME
+
+    def load_models_disk_cache(self) -> dict[str, Any] | None:
+        raw = read_json(self._mgr._models_cache_path(), None)
+        if not isinstance(raw, dict):
+            return None
+        # Auto-expire seen newModels 24h after first viewed
+        seen_at = raw.get("newModelsSeenAt")
+        if isinstance(seen_at, (int, float)) and seen_at > 0:
+            if (time.time() - float(seen_at)) >= NEW_MODELS_SEEN_TTL_SEC:
+                if raw.get("newModels"):
+                    raw["newModels"] = []
+                    raw["newModelsSeenAt"] = None
+                    try:
+                        write_json(self._mgr._models_cache_path(), raw)
+                    except Exception:
+                        pass
+        return raw
+
+    def get_new_models_status(self) -> dict[str, Any]:
+        with self._mgr._models_guard:
+            cached = self._mgr._load_models_disk_cache() or {}
+        new_models = cached.get("newModels") if isinstance(cached.get("newModels"), list) else []
+        seen_at = cached.get("newModelsSeenAt")
+        fetched_ts = cached.get("fetchedTs")
+        stale = not isinstance(fetched_ts, (int, float)) or (time.time() - float(fetched_ts)) >= MODELS_CACHE_TTL_SEC
+        return {
+            "newModels": new_models,
+            "newModelsSeenAt": seen_at,
+            "stale": stale,
+        }
+
+    def mark_new_models_seen(self) -> dict[str, Any]:
+        with self._mgr._models_guard:
+            cached = self._mgr._load_models_disk_cache() or {}
+            new_models = cached.get("newModels") if isinstance(cached.get("newModels"), list) else []
+            if new_models and not cached.get("newModelsSeenAt"):
+                cached["newModelsSeenAt"] = time.time()
+                try:
+                    write_json(self._mgr._models_cache_path(), cached)
+                except Exception:
+                    pass
+                if self._mgr._models_cache is not None:
+                    self._mgr._models_cache = (self._mgr._models_cache[0], dict(cached))
+        return {
+            "ok": True,
+            "newModels": new_models,
+            "newModelsSeenAt": cached.get("newModelsSeenAt"),
+        }
+
+    @staticmethod
+    def model_fallback(error: str, cached: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **cached,
+            "codexModels": cached.get("codexModels") or [],
+            "agyModels": cached.get("agyModels") or [],
+            "codexOk": False,
+            "agyOk": False,
+            "codexError": error,
+            "agyError": error,
+            "stale": True,
+        }
+
+    def start_models_refresh(self, *, force: bool = False) -> Future:
+        with self._mgr._models_guard:
+            if self._mgr._models_inflight is not None and not self._mgr._models_inflight.done():
+                return self._mgr._models_inflight
+            cached = self._mgr._load_models_disk_cache() or {}
+            fetched = cached.get("fetchedTs")
+            result: Future = Future()
+            if cached:
+                self._mgr._models_cache = (time.monotonic(), dict(cached))
+            if not force and isinstance(fetched, (int, float)) and time.time() - fetched < MODELS_CACHE_TTL_SEC:
+                result.set_result(cached)
+                return result
+            worker = threading.Thread(
+                target=self._mgr._run_models_refresh, args=(result, cached),
+                name="gb-models-refresh", daemon=True,
+            )
+            self._mgr._models_inflight = result
+            try:
+                worker.start()
+            except RuntimeError:
+                self._mgr._models_inflight = None
+                raise
+            return result
+
+    def run_models_refresh(self, result: Future, cached: dict[str, Any]) -> None:
+        probe_timeout = float(_mgr_attr("_MODEL_PROBE_TIMEOUT", _MODEL_PROBE_TIMEOUT))
+
+        async def run():
+            return await asyncio.wait_for(self._mgr._fetch_models(cached), timeout=probe_timeout)
+
+        try:
+            snapshot = asyncio.run(run())
+        except TimeoutError:
+            snapshot = self._mgr._model_fallback("Model discovery timed out", cached)
+        except Exception as exc:
+            snapshot = self._mgr._model_fallback(str(exc), cached)
+        result.set_result(snapshot)
+
+    async def list_available_models(self, *, force: bool = False) -> dict[str, Any]:
+        future = self._mgr.start_models_refresh(force=force)
+        probe_timeout = float(_mgr_attr("_MODEL_PROBE_TIMEOUT", _MODEL_PROBE_TIMEOUT))
+        try:
+            snapshot = await asyncio.wait_for(
+                asyncio.shield(asyncio.wrap_future(future)), timeout=probe_timeout + 1.0,
+            )
+        except TimeoutError:
+            # A deadline must not wait on the worker's cache write or retry disk I/O.
+            cached = self._mgr._models_cache[1] if self._mgr._models_cache is not None else {}
+            return self._mgr._model_fallback("Model discovery timed out", cached)
+        return dict(snapshot)
+
+    async def fetch_models(self, prev_disk: dict[str, Any]) -> dict[str, Any]:
+        fetch_agy_models = _mgr_attr("_fetch_agy_models_official", _fetch_agy_models_official)
+
+        async def _read_codex_models() -> dict[str, Any]:
+            try:
+                items = await self._mgr._run_codex_probe(lambda c: c.list_models())
+                return {"ok": True, "models": items, "error": ""}
+            except Exception as exc:
+                return {"ok": False, "models": [], "error": str(exc)}
+
+        codex_res, agy_res = await asyncio.gather(_read_codex_models(), fetch_agy_models())
+        if not (codex_res.get("ok") or agy_res.get("ok")):
+            return {
+                **self._mgr._model_fallback("Model discovery failed", prev_disk),
+                "codexError": str(codex_res.get("error") or ""),
+                "agyError": str(agy_res.get("error") or ""),
+            }
+        codex_models = (codex_res.get("models") if codex_res.get("ok") else prev_disk.get("codexModels")) or []
+        agy_models = (agy_res.get("models") if agy_res.get("ok") else prev_disk.get("agyModels")) or []
+
+        # Diff against previous baseline to detect genuinely new models (skip on very first fetch)
+        new_models: list[dict[str, str]] = []
+        added_any = False
+        if isinstance(prev_disk, dict):
+            prev_new = prev_disk.get("newModels") if isinstance(prev_disk.get("newModels"), list) else []
+            new_models = [x for x in prev_new if isinstance(x, dict)]
+            prev_c_ids = {
+                str(m.get("id")) for m in (prev_disk.get("codexModels") or [])
+                if isinstance(m, dict) and m.get("id")
+            }
+            prev_a_ids = {
+                str(m.get("id")) for m in (prev_disk.get("agyModels") or [])
+                if isinstance(m, dict) and m.get("id")
+            }
+            existing_new_keys = {(str(x.get("engine")), str(x.get("id"))) for x in new_models}
+            if prev_c_ids and codex_res.get("ok"):
+                for m in codex_models:
+                    mid = str(m.get("id") or "")
+                    if mid and mid not in prev_c_ids and ("codex", mid) not in existing_new_keys:
+                        new_models.append({
+                            "engine": "Codex",
+                            "id": mid,
+                            "displayName": str(m.get("displayName") or mid),
+                        })
+                        existing_new_keys.add(("codex", mid))
+                        added_any = True
+            if prev_a_ids and agy_res.get("ok"):
+                for m in agy_models:
+                    mid = str(m.get("id") or "")
+                    if mid and mid not in prev_a_ids and ("agy", mid) not in existing_new_keys:
+                        new_models.append({
+                            "engine": "AGY",
+                            "id": mid,
+                            "displayName": str(m.get("displayName") or mid),
+                        })
+                        existing_new_keys.add(("agy", mid))
+                        added_any = True
+
+        snap = {
+            "fetchedAt": _now_iso(),
+            "fetchedTs": time.time(),
+            "codexOk": bool(codex_res.get("ok")),
+            "codexError": str(codex_res.get("error") or ""),
+            "codexModels": codex_models,
+            "agyOk": bool(agy_res.get("ok")),
+            "agyError": str(agy_res.get("error") or ""),
+            "agyModels": agy_models,
+            "newModels": new_models,
+            "newModelsSeenAt": None,
+        }
+        with self._mgr._models_guard:
+            try:
+                if not added_any:
+                    latest = self._mgr._load_models_disk_cache() or prev_disk
+                    snap["newModels"] = latest.get("newModels") or []
+                    snap["newModelsSeenAt"] = latest.get("newModelsSeenAt")
+                self._mgr._models_cache_path().parent.mkdir(parents=True, exist_ok=True)
+                write_json(self._mgr._models_cache_path(), snap)
+            except Exception:
+                pass
+            self._mgr._models_cache = (time.monotonic(), dict(snap))
+        return dict(snap)
+
+    async def test_engine(self, engine: str) -> dict[str, Any]:
+        """Diagnostic connectivity test for Codex or AGY (works even when plugin is disabled)."""
+        eng = str(engine or "").strip().lower()
+        t0 = time.monotonic()
+        resolve_cli = _mgr_attr("_resolve_cli_binary", _resolve_cli_binary)
+        parse_codex = _mgr_attr("_parse_codex_quota_payload", _parse_codex_quota_payload)
+        fetch_agy = _mgr_attr("_fetch_agy_quota_official", _fetch_agy_quota_official)
+        web_status = _mgr_attr("get_gemini_web_status", get_gemini_web_status)
+
+        if eng == "codex":
+            bin_path = resolve_cli("codex")
+            if not bin_path:
+                return {
+                    "ok": False,
+                    "engine": "codex",
+                    "binary": "",
+                    "message": "未找到本机 codex CLI（请安装 Codex Desktop 或 npm i -g @openai/codex 并登录）",
+                }
+            try:
+                payload = await self._mgr._run_codex_probe(lambda c: c.read_rate_limits())
+                parsed = parse_codex(payload)
+                ms = int((time.monotonic() - t0) * 1000)
+                if parsed.get("ok"):
+                    rem = (parsed.get("gpt7d") or {}).get("remaining")
+                    rem_str = f"，周额度剩余 {rem}%" if isinstance(rem, int) else ""
+                    return {
+                        "ok": True,
+                        "engine": "codex",
+                        "binary": bin_path,
+                        "latencyMs": ms,
+                        "message": f"Codex 连接正常（{ms}ms{rem_str}）",
+                    }
+                return {
+                    "ok": False,
+                    "engine": "codex",
+                    "binary": bin_path,
+                    "latencyMs": ms,
+                    "message": f"Codex 已安装但读取额度失败：{parsed.get('error') or '请确认已登录 Codex 账号'}",
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "engine": "codex",
+                    "binary": bin_path,
+                    "message": f"Codex 连接失败：{exc}",
+                }
+
+        if eng == "agy":
+            bin_path = resolve_cli("agy")
+            if not bin_path:
+                return {
+                    "ok": False,
+                    "engine": "agy",
+                    "binary": "",
+                    "message": "未找到本机 agy CLI（请安装官方 Antigravity CLI 并在终端执行 agy 完成登录）",
+                }
+            res = await fetch_agy()
+            ms = int((time.monotonic() - t0) * 1000)
+            if res.get("ok"):
+                r5 = (res.get("agy5h") or {}).get("remaining")
+                r7 = (res.get("agy7d") or {}).get("remaining")
+                parts = []
+                if isinstance(r5, int):
+                    parts.append(f"Gemini 5h 剩余 {r5}%")
+                if isinstance(r7, int):
+                    parts.append(f"7d 剩余 {r7}%")
+                extra = f"，{' · '.join(parts)}" if parts else ""
+                return {
+                    "ok": True,
+                    "engine": "agy",
+                    "binary": bin_path,
+                    "latencyMs": ms,
+                    "message": f"AGY 连接正常（{ms}ms{extra}）",
+                }
+            return {
+                "ok": False,
+                "engine": "agy",
+                "binary": bin_path,
+                "latencyMs": ms,
+                "message": f"AGY 已安装但连通测试失败：{res.get('error') or '请确认已在终端登录 agy 账号'}",
+            }
+
+        if eng == "gemini_web":
+            cfg = get_multi_engine_config(self._mgr.state)
+            return await web_status(
+                port=cfg["geminiWebPort"],
+                chrome_path=cfg.get("geminiWebChromePath") or "",
+            )
+
+        return {"ok": False, "engine": eng, "binary": "", "message": f"未知引擎：{eng}"}

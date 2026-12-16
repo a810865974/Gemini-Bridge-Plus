@@ -1,0 +1,279 @@
+"""HUD summary and card title generation with async deduplication and LRU cache."""
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+from .. import ai_reviewer
+from .. import config as token_config
+from .common import _ANSI_RE
+
+_HUD_TEXT_CACHE_SIZE = 32
+_GEMINI_TAKE_BLOCK = re.compile(r"\[\[GEMINI_TAKE\]\].*?\[\[/GEMINI_TAKE\]\]", re.DOTALL)
+_HUD_TITLE_QUOTES = str.maketrans("", "", "\"'‘’“”「」『』《》〈〉\x60")
+
+
+def _clean_hud_text(text: str, *, is_prompt: bool = False) -> str:
+    clean = _ANSI_RE.sub("", text).replace("\x00", "")
+    if is_prompt:
+        clean = _GEMINI_TAKE_BLOCK.sub("", clean)
+    return clean.strip()
+
+
+class HudSummarizer:
+    """Async HUD prompt/reply/take summarizer and card title generator."""
+
+    def __init__(self, state: Path, mgr: Any = None) -> None:
+        self.state = state
+        self._mgr = mgr
+        self.workers: set[asyncio.Task] = set()
+        self.summary_keys: dict[str, set[tuple[Any, str]]] = {}
+        self.prompt_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self.prompt_inflight: dict[tuple[str, str], asyncio.Future[str | None]] = {}
+        self.title_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self.title_inflight: dict[tuple[str, str], asyncio.Future[str | None]] = {}
+
+    def start_worker(self, work: Any) -> None:
+        task = asyncio.create_task(work)
+        self.workers.add(task)
+        task.add_done_callback(self.workers.discard)
+
+    def clear_job(self, job_id: str) -> None:
+        self.summary_keys.pop(job_id, None)
+
+    async def cancel_workers(self) -> None:
+        summaries = [
+            task for task in self.workers
+            if task.get_loop() is asyncio.get_running_loop()
+        ]
+        for task in summaries:
+            task.cancel()
+        if summaries:
+            await asyncio.gather(*summaries, return_exceptions=True)
+
+    async def summarize_text(
+        self,
+        job: dict[str, Any],
+        text: str,
+        *,
+        is_prompt: bool = False,
+        is_take: bool = False,
+    ) -> None:
+        from ...control_store import Store
+
+        try:
+            if not token_config.is_flash_feature_enabled("hudChatSummary", self.state):
+                return
+            clean_text = _clean_hud_text(text, is_prompt=(is_prompt and not is_take))
+            digest = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
+            job_id = job["jobId"]
+            seen = self.summary_keys.setdefault(job_id, set())
+            mode = "take" if is_take else ("prompt" if is_prompt else "reply")
+            job_key = (mode, digest)
+            if job_key in seen:
+                return
+            seen.add(job_key)
+            store = await asyncio.to_thread(Store, self.state / "control.sqlite3")
+            is_live = is_prompt or is_take
+            if is_live:
+                from ...permission_engine import executing_job
+
+                call = executing_job.get()
+                call_id = call[0] if call else ""
+                runtime_key = store.engine_live_runtime_key()
+                fields = (
+                    ("takeUiSummary", "takeUiSummaryModel", "takeUiSummaryStatus")
+                    if is_take
+                    else ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus")
+                )
+            else:
+                fields = ("uiSummary", "uiSummaryModel", "uiSummaryStatus")
+
+            async def set_summary(status: str, summary: str = "", model: str = "") -> bool:
+                values = dict(zip(fields, (summary, model, status)))
+                if is_live:
+                    job.update(values)
+                    projection = {key: job.get(key) for key in (
+                        "jobId", "engine", "model", "effort", "readonly", "projectId", "createdAt", "promptPreview",
+                    )}
+                    projection.update(status="running", startedTs=job.get("createdTs") or 0.0, **values)
+                    await asyncio.to_thread(store.publish_engine_prompt_summary, projection, runtime_key, call_id)
+                    return True
+                written = await asyncio.to_thread(store.update_engine_usage_summary, job_id, summary, model, status)
+                if written:
+                    job.update(values)
+                return written
+
+            if len(clean_text) < 50:
+                await set_summary("skipped_short")
+                return
+            if not await set_summary("pending"):
+                return
+
+            try:
+                get_cached = self._mgr._get_cached_hud_text if self._mgr is not None else self.get_cached_text
+                get_prompt = self._mgr._get_hud_prompt_summary if self._mgr is not None else self.get_prompt_summary
+                gen_text = self._mgr._generate_hud_text if self._mgr is not None else self.generate_text
+                if is_take:
+                    summary, model = await get_cached(
+                        clean_text,
+                        f"take:{digest}",
+                        "精简提炼 Gemini 的独立观点与核心判断，保留关键结论和分歧点，仅使用原文内容。",
+                        feature="hudChatSummary",
+                    )
+                elif is_prompt:
+                    summary, model = await get_prompt(clean_text, digest)
+                else:
+                    summary, model = await gen_text(
+                        clean_text, "概括助手回复，保留关键结论，仅使用回复中的内容。",
+                        feature="hudChatSummary",
+                    )
+                await set_summary("ready", summary, model)
+            except (Exception, asyncio.CancelledError):
+                await set_summary("failed")
+        except Exception:
+            pass
+
+    async def get_prompt_summary(self, text: str, digest: str) -> tuple[str, str]:
+        get_cached = self._mgr._get_cached_hud_text if self._mgr is not None else self.get_cached_text
+        return await get_cached(
+            text, digest, "概括 Gemini 派发或讨论的任务及关键要求，省略客套，仅使用提问正文中的内容。",
+            feature="hudChatSummary",
+        )
+
+    def title_turn_id(self) -> str:
+        """Capture the bridge call's turn before the call is closed."""
+        try:
+            from ...permission_engine import executing_job
+            call = executing_job.get()
+            if not call or not token_config.is_flash_feature_enabled("hudCardTitle", self.state):
+                return ""
+            from ...control_store import Store
+            with Store(self.state / "control.sqlite3").read_snapshot() as db:
+                row = db.execute(
+                    "SELECT turn_id FROM active_tool_calls WHERE id=? AND connection_id=?",
+                    (call[0], call[2]),
+                ).fetchone()
+                return str(row["turn_id"] or "") if row else ""
+        except Exception:
+            return ""
+
+    async def generate_title(
+        self,
+        job: dict[str, Any],
+        prompt: str,
+        assistant_text: str,
+        turn_id: str,
+        *,
+        scope: tuple[str, str],
+    ) -> None:
+        from ...control_store import Store
+
+        try:
+            if not token_config.is_flash_feature_enabled("hudCardTitle", self.state):
+                return
+            prompt = _clean_hud_text(prompt, is_prompt=True)
+            reply = _clean_hud_text(job.get("uiSummary") or assistant_text)
+            changed = job.get("changedFiles") or []
+            evidence = {
+                "提问": prompt[:2000], "助手回复": reply[:2000],
+                "变更文件": "\n".join(changed)[:1800], "任务状态": job["status"],
+            }
+            # Engine-specific replies and files are evidence. They can differ within one turn.
+            identity = ("turn", turn_id) if turn_id else ("prompt", prompt) if prompt else ("result", evidence)
+            fingerprint = hashlib.sha256(json.dumps([scope, identity], ensure_ascii=False).encode("utf-8")).hexdigest()
+            store = await asyncio.to_thread(Store, self.state / "control.sqlite3")
+            job_id = job["jobId"]
+
+            async def set_title(status: str, title: str = "", model: str = "") -> bool:
+                written = await asyncio.to_thread(store.update_engine_usage_title, job_id, title, model, status)
+                if written:
+                    job.update(uiTitle=title, uiTitleModel=model, uiTitleStatus=status)
+                return written
+
+            if not await set_title("pending"):
+                return
+            try:
+                get_cached = self._mgr._get_cached_hud_text if self._mgr is not None else self.get_cached_text
+                title, model = await get_cached(
+                    json.dumps(evidence, ensure_ascii=False), fingerprint,
+                    "根据提问、助手回复和变更文件，为本轮任务拟一个语义标题。"
+                    "优先概括已完成的工作，证据不足时只写任务主题。",
+                    feature="hudCardTitle",
+                )
+                await set_title("ready", title, model)
+            except (Exception, asyncio.CancelledError):
+                await set_title("failed")
+        except Exception:
+            pass
+
+    async def get_cached_text(
+        self, text: str, digest: str, instruction: str, *, feature: str,
+    ) -> tuple[str, str]:
+        ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
+        if not ready or cfg is None or not token_config.get_token_policy(self.state)[feature]:
+            raise ValueError("HUD model feature is no longer enabled")
+        if feature == "hudCardTitle":
+            cache, inflight = self.title_cache, self.title_inflight
+        else:
+            cache, inflight = self.prompt_cache, self.prompt_inflight
+        model = cfg["model"]
+        key = (digest, model)
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key], model
+        if pending := inflight.get(key):
+            result = await asyncio.shield(pending)
+            if result is None:
+                raise ValueError("Shared HUD model request failed")
+            return result, model
+
+        pending = asyncio.get_running_loop().create_future()
+        inflight[key] = pending
+        result = None
+        try:
+            gen_text = self._mgr._generate_hud_text if self._mgr is not None else self.generate_text
+            result, model = await gen_text(text, instruction, feature=feature, expected_model=model)
+            cache[key] = result
+            if len(cache) > _HUD_TEXT_CACHE_SIZE:
+                cache.popitem(last=False)
+            return result, model
+        finally:
+            inflight.pop(key)
+            pending.set_result(result)
+
+    async def generate_text(
+        self, text: str, instruction: str, *, feature: str, expected_model: str | None = None,
+    ) -> tuple[str, str]:
+        ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
+        if not ready or cfg is None or not token_config.get_token_policy(self.state)[feature]:
+            raise ValueError("HUD model feature is no longer enabled")
+        if expected_model is not None and cfg["model"] != expected_model:
+            raise ValueError("HUD model changed")
+        call_cfg = {**cfg, "timeoutSeconds": max(float(cfg.get("timeoutSeconds") or 0.0), 30.0)}
+        is_title = feature == "hudCardTitle"
+        output_instruction = (
+            '使用简洁中文，目标 10 至 18 字，最多 24 字，不加引号、书名号或句号。输出 JSON 对象 {"title":"…"}。'
+            if is_title else '使用 1 至 2 句简体中文，目标 50 至 100 字。输出 JSON 对象 {"summary":"…"}。'
+        )
+        raw = await asyncio.to_thread(
+            ai_reviewer._call_llm,
+            call_cfg,
+            instruction + output_instruction,
+            text,
+            max_tokens=None,
+        )
+        parsed = ai_reviewer._extract_json_object(raw)
+        result = parsed.get("title" if is_title else "summary") if parsed else None
+        if isinstance(result, str):
+            result = result.strip()
+            if is_title:
+                result = " ".join(result.translate(_HUD_TITLE_QUOTES).split())[:24].rstrip("。. ")
+            if result:
+                return result, cfg["model"]
+        raise ValueError("Missing HUD model response")
