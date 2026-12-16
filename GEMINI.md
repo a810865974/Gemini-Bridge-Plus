@@ -6,3 +6,8 @@
   - 定向用例：`python -m unittest backend.tests.test_gembridge_ext.TestGemBridgeExt.<test_name>`（设置 `PYTHONPATH=backend`）
 - **PowerShell 5.1 语法**：Windows 下执行命令不要使用 `&&` 或 `||`，改用 `;` 配合 `$LASTEXITCODE` 检查或拆分为独立命令。
 - **网页端 0 额度闭环代码审核**：代码修改完成后，默认通过 `agent_consult(engine="gemini_web", effort="medium", anchors=[...])`（复杂/多文件改动可用 `effort="high"`）进行 0 CLI 额度第一轮源码盲审。系统会自动在前缀加 `@Gemini Bridge` 并仅传项目名、文件路径与行号范围，**不要在 prompt 里手写 `@Gemini Bridge`、也不要粘贴大段源码或 diff**，并在 prompt 中明确要求分身调用本地只读工具查阅代码后**以纯文本输出 P0/P1/P2 结论**（避免仅返回卡片链接）。凡报出 P0/P1/P2 问题，修复后**禁止自证通过**，必须复用同一 `conversation_id` 传回修改后的文件行号范围让 `gemini_web` 复审，直至其明确回复「无 P0/P1/P2，通过」且本地定向单测全绿后直接提交并推送至 `origin/main`。
+- **架构与文件归属硬规则（防巨石文件）**：
+  1. **体积红线**：除 `UPSTREAM_SYNC.md` 约束的上游同步文件（`mcp_hub.py`、`mcp_discovery.py`）外，**单源码文件上限 800 行**（测试文件上限 1000 行），**单函数上限 120–150 行**。超线禁止继续往里追加新功能，必须先按子域拆分再加。
+  2. **放老文件条件**：仅限同一职责的 bugfix、小字段扩展，或与现有模块共用同一状态机且**净增量 ≤ 80 行**。
+  3. **建新文件条件**：凡是独立新功能/新工具族、新 UI 子面板（统一命名 `panel_<domain>.js`）、独立存储或底层适配，或**净增量 > 80–150 行 / 会把老文件顶破 800 行**，一律新建独立文件（复杂功能按子包归类，如 `multi_engine/`、`gemini_web/`），老入口只加 1–5 行薄注册/挂载胶水，并保持公开符号重导出与 `UPSTREAM_SYNC.md` 上游挂载点零破坏。
+  4. **测试隔离红线**：严禁继续向 `backend/tests/test_gembridge_ext.py` 追加新用例，新功能一律建独立 `backend/tests/test_<功能名>.py`。
