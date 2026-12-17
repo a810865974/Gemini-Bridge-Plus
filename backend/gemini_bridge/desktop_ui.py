@@ -1601,27 +1601,115 @@ class ApprovalWatcher:
         self._last_state_sig: tuple | None = None
         self._last_usage_id: int | None = None
         self._last_quota_mtime: int | None = None
+        self._last_proj_mtime: int | None = None
+        self._last_data_version: int | None = None
+        self._last_active_calls: int = 0
+        self._idle_rounds: int = 0
+        self._current_interval: float = interval
+        self._ro_conn: sqlite3.Connection | None = None
+        self._ro_conn_key: tuple[int, int] | None = None
+        self._conn_lock = threading.Lock()
         self._last_tick_ts: float = 0.0
-        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread: threading.Thread | None = None
 
     def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._close_ro_conn()
+        self._thread = None
+
+    def __del__(self) -> None:
+        try:
+            self._close_ro_conn()
+        except Exception:
+            pass
+
+    def _close_ro_conn(self) -> None:
+        with self._conn_lock:
+            self._close_ro_conn_locked()
+
+    def _close_ro_conn_locked(self) -> None:
+        conn = self._ro_conn
+        if conn is None:
+            self._ro_conn_key = None
+            self._last_data_version = None
+            return
+        try:
+            conn.close()
+        except Exception:
+            return
+        self._ro_conn = None
+        self._ro_conn_key = None
+        self._last_data_version = None
+
+    def _get_ro_conn_locked(self, db_path: Path) -> sqlite3.Connection:
+        st = db_path.stat()
+        file_key = (int(st.st_dev), int(st.st_ino))
+        if self._ro_conn is not None and self._ro_conn_key == file_key:
+            return self._ro_conn
+        self._close_ro_conn_locked()
+        conn = sqlite3.connect(
+            f"file:{db_path}?mode=ro",
+            uri=True,
+            timeout=1.0,
+            check_same_thread=False,
+        )
+        conn.execute("PRAGMA busy_timeout=1000")
+        self._ro_conn = conn
+        self._ro_conn_key = file_key
+        return conn
+
+    def _update_backoff(self, *, changed: bool, active: bool) -> None:
+        if changed or active:
+            self._idle_rounds = 0
+            self._current_interval = self.interval
+        else:
+            self._idle_rounds += 1
+            if self._idle_rounds >= 10:
+                self._current_interval = min(1.5, max(self.interval, 1.5))
 
     def poll_once(self) -> set[str]:
         db_path = self.directory / "control.sqlite3"
         state_sig: tuple | None = None
         usage_id: int = 0
+        usage_engine: str = ""
+        changed = False
+        proj_path = self.directory / "projects.json"
+        try:
+            proj_mtime = proj_path.stat().st_mtime_ns if proj_path.is_file() else 0
+        except OSError:
+            proj_mtime = 0
+        quota_path = self.directory / "multi_engine_quota_cache.json"
+        try:
+            quota_mtime = quota_path.stat().st_mtime_ns if quota_path.is_file() else 0
+        except OSError:
+            quota_mtime = 0
         if not db_path.is_file():
+            self._close_ro_conn()
             current: set[str] = set()
         else:
             try:
                 now_ts = time.time()
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
-                try:
-                    conn.execute("PRAGMA busy_timeout=1000")
+                with self._conn_lock:
+                    conn = self._get_ro_conn_locked(db_path)
+                    dv_row = conn.execute("PRAGMA data_version").fetchone()
+                    data_version = int(dv_row[0] or 0) if dv_row else 0
+                    if (
+                        self._last_data_version is not None
+                        and data_version == self._last_data_version
+                        and proj_mtime == self._last_proj_mtime
+                        and quota_mtime == self._last_quota_mtime
+                        and not self._seen_pending
+                    ):
+                        self._update_backoff(changed=False, active=bool(self._last_active_calls))
+                        return set()
                     rows = conn.execute(
                         "SELECT id FROM approvals WHERE status='pending' AND expires>?",
                         (now_ts,),
@@ -1630,6 +1718,7 @@ class ApprovalWatcher:
                         try:
                             max_act = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM activity").fetchone()[0]
                             act_cnt = conn.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0]
+                            self._last_active_calls = int(act_cnt or 0)
                             max_last = conn.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0]
                             usage_engine = ""
                             try:
@@ -1671,26 +1760,20 @@ class ApprovalWatcher:
                                 live_sig = (int(lp_row[0] or 0), int(lp_row[1] or 0)) if lp_row else (0, 0)
                             except sqlite3.Error:
                                 live_sig = (0, 0)
-                            proj_path = self.directory / "projects.json"
-                            try:
-                                proj_mtime = proj_path.stat().st_mtime_ns if proj_path.is_file() else 0
-                            except OSError:
-                                proj_mtime = 0
-                            quota_path = self.directory / "multi_engine_quota_cache.json"
-                            try:
-                                quota_mtime = quota_path.stat().st_mtime_ns if quota_path.is_file() else 0
-                            except OSError:
-                                quota_mtime = 0
                             state_sig = (
                                 int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3),
                                 len(rows), usage_id, proj_mtime, ui_meta_ver, live_sig, quota_mtime,
                             )
                         except sqlite3.Error:
                             state_sig = None
-                finally:
-                    conn.close()
-                current = {row[0] for row in rows if row and row[0]}
+                    if self.on_state_change is None or state_sig is not None:
+                        self._last_data_version = data_version
+                        self._last_proj_mtime = proj_mtime
+                    if self.on_state_change is None:
+                        self._last_quota_mtime = quota_mtime
+                    current = {row[0] for row in rows if row and row[0]}
             except (OSError, sqlite3.Error, KeyError, TypeError):
+                self._close_ro_conn()
                 return set(self._seen_pending)
         if state_sig is not None and self.on_state_change is not None:
             if self._last_state_sig is None:
@@ -1698,6 +1781,7 @@ class ApprovalWatcher:
                 self._last_usage_id = usage_id
                 self._last_quota_mtime = quota_mtime
             elif state_sig != self._last_state_sig:
+                changed = True
                 usage_changed = self._last_usage_id is not None and usage_id != self._last_usage_id
                 quota_changed = self._last_quota_mtime is not None and quota_mtime != self._last_quota_mtime
                 self._last_state_sig = state_sig
@@ -1712,15 +1796,18 @@ class ApprovalWatcher:
                     pass
         new_ids = current - self._seen_pending
         if new_ids:
+            changed = True
             self._seen_pending |= new_ids
             self._had_pending = True
             self.on_new_pending(sorted(new_ids))
         elif self._had_pending and not current:
+            changed = True
             self._had_pending = False
             self._seen_pending.clear()
             self.on_all_cleared()
         else:
             self._seen_pending &= current
+        self._update_backoff(changed=changed, active=bool(self._last_active_calls or current))
         return current
 
     def _check_wakeup(self) -> None:
@@ -1732,20 +1819,25 @@ class ApprovalWatcher:
                 wake.unlink(missing_ok=True)
             except OSError:
                 pass
+            self._idle_rounds = 0
+            self._current_interval = self.interval
             self.on_wakeup()
 
     def _loop(self) -> None:
-        while not self._stop.wait(self.interval):
-            try:
-                self._check_wakeup()
-                self.poll_once()
-                if self.on_tick is not None:
-                    now = time.monotonic()
-                    if now - self._last_tick_ts >= 1.0:
-                        self._last_tick_ts = now
-                        self.on_tick()
-            except Exception:
-                continue
+        try:
+            while not self._stop.wait(self._current_interval):
+                try:
+                    self._check_wakeup()
+                    self.poll_once()
+                    if self.on_tick is not None:
+                        now = time.monotonic()
+                        if now - self._last_tick_ts >= 1.0:
+                            self._last_tick_ts = now
+                            self.on_tick()
+                except Exception:
+                    continue
+        finally:
+            self._close_ro_conn()
 
 
 def set_window_on_top(window, enabled: bool) -> bool:

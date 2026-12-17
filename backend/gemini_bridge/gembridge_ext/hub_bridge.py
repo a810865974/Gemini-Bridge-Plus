@@ -154,8 +154,20 @@ def _hud_cards(page: dict[str, Any], org: dict[str, Any], limit: int) -> dict[st
     return hub_hud_ops._hud_cards(page, org, limit, apply_hud_org=apply_hud_org)
 
 
-def _ops_activity(directory: Path, store) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    activity, usage = hub_hud_ops._ops_activity(directory, store, get_multi_engine_manager=get_multi_engine_manager)
+def _ops_activity(
+    directory: Path,
+    store,
+    *,
+    include_heavy: bool = True,
+    max_items: int | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    activity, usage = hub_hud_ops._ops_activity(
+        directory,
+        store,
+        get_multi_engine_manager=get_multi_engine_manager,
+        include_heavy=include_heavy,
+        max_items=max_items,
+    )
     if store is not None:
         usage.extend(_hud_read(lambda: store.list_live_engine_prompts()) or [])
     return activity, usage
@@ -170,4 +182,5 @@ def _hud_batch(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
         load_hud_org=load_hud_org,
         build_ops_groups=build_ops_groups,
         build_unified_timeline=build_unified_timeline,
+        get_multi_engine_manager=get_multi_engine_manager,
     )

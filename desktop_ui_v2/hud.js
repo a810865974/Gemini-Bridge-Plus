@@ -203,6 +203,7 @@
     opsCardExpansion: new Map(),
     opsChatExpansion: new Map(),
     lastLatestActivityKey: "",
+    lastHudBatchVersion: "",
   };
 
   const { createQuota, createCards } = window.GeminiBridgeHud;
@@ -222,6 +223,7 @@
 
   function applyHudLanguage(lang) {
     state.lang = lang === "en" ? "en" : "zh-CN";
+    state.lastHudBatchVersion = "";
     document.documentElement.lang = state.lang;
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       const k = el.getAttribute("data-i18n");
@@ -520,6 +522,7 @@
     const refreshAllBtn = document.getElementById("btn-hud-refresh");
     if (refreshAllBtn) {
       refreshAllBtn.addEventListener("click", async () => {
+        state.lastHudBatchVersion = "";
         await Promise.all([
           pollLoop(),
           loadDualQuota(true),
@@ -995,16 +998,30 @@
 
   async function refreshSections() {
       const options = { lang: state.lang };
+      if (state.lastHudBatchVersion) {
+        options.ifNoneMatch = state.lastHudBatchVersion;
+      }
       const batch = await dispatch("hud.batch", options);
       let sections = batch?.ok ? batch.data : null;
+      if (sections && sections.unchanged === true) {
+        if (typeof sections.stateVersion === "string" && sections.stateVersion) {
+          state.lastHudBatchVersion = sections.stateVersion;
+        }
+        syncDockStatus().catch(() => {});
+        return;
+      }
       if (!sections) {
+        state.lastHudBatchVersion = "";
+        const fallbackOptions = { lang: state.lang };
         const replies = await Promise.all([
           dispatch("dashboard.get"),
           dispatch("approvals.list"),
-          dispatch("ops.groups", options),
+          dispatch("ops.groups", fallbackOptions),
         ]);
         const [dashboard, approvals, ops] = replies.map((res) => res?.ok ? res.data : null);
         sections = { dashboard, approvals, ops };
+      } else if (typeof sections.stateVersion === "string") {
+        state.lastHudBatchVersion = sections.stateVersion;
       }
       const { dashboard, approvals, ops } = sections;
       if (dashboard) {

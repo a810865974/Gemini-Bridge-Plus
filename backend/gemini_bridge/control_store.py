@@ -238,6 +238,22 @@ class Store(NoteRouting):
                     ):
                         if column not in eu_cols:
                             db.execute(f"ALTER TABLE engine_usage_records ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+                    db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_approvals_status_expires "
+                        "ON approvals(status, expires)"
+                    )
+                    db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_activity_chat_id "
+                        "ON activity(chat_id)"
+                    )
+                    db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_activity_turn_id "
+                        "ON activity(turn_id)"
+                    )
+                    db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_engine_usage_project_ts "
+                        "ON engine_usage_records(project_id, finished_ts DESC)"
+                    )
                 schema_ver = int(db.execute("PRAGMA schema_version").fetchone()[0] or 0)
             new_key = _sqlite_file_key(self.path)
             if new_key is not None and schema_ver > 0:
@@ -1301,17 +1317,28 @@ class Store(NoteRouting):
                 except sqlite3.Error:
                     pass
 
-    def activity(self, cursor, limit=30, *, snapshot=None):
+    def activity(self, cursor, limit=30, *, snapshot=None, include_log: bool = True):
         if snapshot is None:
             with self.read_snapshot() as db:
-                return self.activity(cursor, limit, snapshot=db)
+                return self.activity(cursor, limit, snapshot=db, include_log=include_log)
         bound = self.cursor_bound(cursor, directory=self.directory)
         page_size = max(1, min(200, int(limit or 30)))
-        rows = snapshot.execute(
-            """SELECT a.*,c.label FROM activity a JOIN connections c ON c.id=a.cid
-            WHERE seq<? ORDER BY seq DESC LIMIT ?""",
-            (bound, page_size + 1),
-        ).fetchall()
+        if include_log:
+            sql = (
+                "SELECT a.*,c.label FROM activity a JOIN connections c ON c.id=a.cid "
+                "WHERE seq<? ORDER BY seq DESC LIMIT ?"
+            )
+        else:
+            sql = (
+                "SELECT a.seq,a.aid,a.cid,a.project,a.action,a.status,a.created,a.summary,"
+                "CASE WHEN a.action IN "
+                "('git_exec','ctl_report','agent_consult','agent_delegate','agent_job_status','agent_job_cancel') "
+                "THEN substr(coalesce(a.log,''), 1, 256) ELSE '' END AS log,"
+                "a.job_id,a.chat_id,a.chat_title,a.turn_id,a.turn_prompt,a.call_id,a.started,c.label "
+                "FROM activity a JOIN connections c ON c.id=a.cid "
+                "WHERE seq<? ORDER BY seq DESC LIMIT ?"
+            )
+        rows = snapshot.execute(sql, (bound, page_size + 1)).fetchall()
         return {
             "items": [
                 {
@@ -1325,7 +1352,7 @@ class Store(NoteRouting):
                     "status": r["status"],
                     "createdAt": stamp(r["created"]),
                     "summary": r["summary"],
-                    "log": r["log"],
+                    "log": r["log"] or "",
                     **({"callId": r["call_id"]} if r["call_id"] else {}),
                     **({"startedAt": stamp(r["started"])} if r["started"] is not None else {}),
                     **({"chatId": r["chat_id"]} if "chat_id" in r.keys() and r["chat_id"] else {}),
@@ -1604,11 +1631,25 @@ class Store(NoteRouting):
 
     def list_engine_usage(
         self, *, limit: int = 200, project_id: str | None = None, job_ids: set[str] | None = None,
-        include_handoff_content: bool = False,
+        include_handoff_content: bool = False, include_previews: bool = True,
     ) -> list[dict]:
         """List persisted multi-engine token usage & post-run remaining quota records (newest first)."""
         cap = max(1, min(1000, int(limit or 200)))
         now_ts = time.time()
+        select_cols = (
+            "*"
+            if include_previews
+            else (
+                "job_id, started_ts, finished_ts, project_id, engine, model, effort, readonly, "
+                "status, duration_ms, input_tokens, cached_input_tokens, output_tokens, "
+                "reasoning_tokens, total_tokens, cache_hit_pct, quota_after_json, thread_id, "
+                "full_log_path, ui_summary, ui_summary_model, ui_summary_status, "
+                "prompt_ui_summary, prompt_ui_summary_model, prompt_ui_summary_status, "
+                "take_ui_summary, take_ui_summary_model, take_ui_summary_status, "
+                "ui_title, ui_title_model, ui_title_status, changed_files_json, "
+                "CASE WHEN trim(coalesce(summary_preview, '')) != '' THEN 1 ELSE 0 END AS _has_summary"
+            )
+        )
         with self.read_snapshot() as db:
             if job_ids is not None:
                 rows = []
@@ -1617,19 +1658,19 @@ class Store(NoteRouting):
                     chunk = ids[start:start + 500]
                     marks = ",".join("?" for _ in chunk)
                     rows.extend(db.execute(
-                        f"SELECT * FROM engine_usage_records WHERE job_id IN ({marks})", chunk,
+                        f"SELECT {select_cols} FROM engine_usage_records WHERE job_id IN ({marks})", chunk,
                     ).fetchall())
                 rows.sort(key=lambda row: row["finished_ts"], reverse=True)
                 if project_id:
                     rows = [row for row in rows if row["project_id"] == str(project_id)]
             elif project_id:
                 rows = db.execute(
-                    "SELECT * FROM engine_usage_records WHERE project_id=? ORDER BY finished_ts DESC LIMIT ?",
+                    f"SELECT {select_cols} FROM engine_usage_records WHERE project_id=? ORDER BY finished_ts DESC LIMIT ?",
                     (str(project_id), cap),
                 ).fetchall()
             else:
                 rows = db.execute(
-                    "SELECT * FROM engine_usage_records ORDER BY finished_ts DESC LIMIT ?",
+                    f"SELECT {select_cols} FROM engine_usage_records ORDER BY finished_ts DESC LIMIT ?",
                     (cap,),
                 ).fetchall()
         has_stale_gw = any(
@@ -1654,7 +1695,12 @@ class Store(NoteRouting):
                 and float(r["finished_ts"] or 0.0) > 0.0
                 and (now_ts - float(r["finished_ts"] or 0.0)) > 1800.0
             ):
-                row_status = "completed" if str(r["summary_preview"] or "").strip() else "interrupted"
+                has_summary = (
+                    bool(str(r["summary_preview"] or "").strip())
+                    if include_previews
+                    else bool(r["_has_summary"])
+                )
+                row_status = "completed" if has_summary else "interrupted"
             quota_after = None
             if r["quota_after_json"]:
                 try:
@@ -1694,12 +1740,12 @@ class Store(NoteRouting):
                     "tokenUsage": token_usage,
                     "quotaAfter": quota_after,
                     "threadId": r["thread_id"] or "",
-                    "summaryPreview": r["summary_preview"] or "",
+                    "summaryPreview": (r["summary_preview"] or "") if include_previews else "",
                     "changedFiles": json.loads(r["changed_files_json"] or "[]"),
                     **({
-                        "assistantPreview": r["assistant_preview"] or "",
+                        "assistantPreview": (r["assistant_preview"] or "") if include_previews else "",
                     } if include_handoff_content else {}),
-                    "promptPreview": r["prompt_preview"] or "",
+                    "promptPreview": (r["prompt_preview"] or "") if include_previews else "",
                     "fullLogPath": r["full_log_path"] or "",
                     "uiSummary": r["ui_summary"] or "",
                     "uiSummaryModel": r["ui_summary_model"] or "",

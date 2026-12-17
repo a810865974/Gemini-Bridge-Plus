@@ -310,6 +310,7 @@ class DesktopUiTests(unittest.TestCase):
             store.decide(aid, "deny", instance="https://demo.example.com")
             self.assertEqual(watcher.poll_once(), set())
             self.assertEqual(cleared, [True])
+            watcher.stop()
 
     def test_named_tunnel_requires_https_origin(self):
         with self.assertRaises(ValueError):

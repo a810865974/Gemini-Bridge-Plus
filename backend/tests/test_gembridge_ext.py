@@ -370,8 +370,10 @@ class TestGemBridgeExt(unittest.TestCase):
                     patch.object(CheckpointStore, "list_checkpoints", autospec=True,
                                  side_effect=CheckpointStore.list_checkpoints) as list_checkpoints,
                 ):
-                    batch = handle_native_op("hud.batch", options, state)
-                    self.assertEqual(batch, expected)
+                    batch = handle_native_op("hud.batch", {**options, "includeTimeline": True}, state)
+                    self.assertIsInstance(batch.get("stateVersion"), str)
+                    self.assertTrue(batch["stateVersion"].startswith("v1:"))
+                    self.assertEqual({k: v for k, v in batch.items() if k != "stateVersion"}, expected)
                     health.assert_called_once_with(state)
                     create_store.assert_called_once()
                     dashboard.assert_called_once()
@@ -381,10 +383,20 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertEqual(batch["ops"]["activeCount"], 1)
                 self.assertEqual(batch["timeline"]["items"][0]["checkpointIds"], [cp_id])
 
+                default_batch = handle_native_op("hud.batch", options, state)
+                self.assertIsNone(default_batch["timeline"])
+                self.assertEqual(default_batch["ops"], expected["ops"])
+
                 with patch.object(hub_bridge, "build_unified_timeline", side_effect=OSError("timeline unavailable")):
-                    reply = native_host.dispatch({"v": 1, "op": "hud.batch", **options}, directory=state)
+                    reply = native_host.dispatch(
+                        {"v": 1, "op": "hud.batch", **options, "includeTimeline": True},
+                        directory=state,
+                    )
                     self.assertTrue(reply["ok"], reply)
-                    self.assertEqual(reply["data"], {**expected, "timeline": None})
+                    self.assertEqual(
+                        {k: v for k, v in reply["data"].items() if k != "stateVersion"},
+                        {**expected, "timeline": None},
+                    )
 
     def test_native_host_hub_and_checkpoints_ops(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4948,6 +4960,7 @@ class TestGemBridgeExt(unittest.TestCase):
                              ("独立观点提炼。", "small", "ready"))
             self.assertEqual((saved["uiTitle"], saved["uiTitleModel"], saved["uiTitleStatus"]),
                              ("更新卡片标题", "small", "ready"))
+            watcher.stop()
 
     def test_terminal_jobs_persist_hud_summary_and_project_it_to_ops(self):
         import asyncio
@@ -5135,6 +5148,7 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.assertEqual(sum(row["promptUiSummaryStatus"] == "pending" for row in records.values()), 2)
                     self.assertEqual(store.list_live_engine_prompts(), [])
                 finally:
+                    watcher.stop()
                     release_jobs.set()
                     for event in release_models:
                         event.set()
@@ -5932,6 +5946,7 @@ class TestGemBridgeExt(unittest.TestCase):
             )
             watcher.poll_once()
             self.assertEqual(len(events), 4)
+            watcher.stop()
 
             eval_calls: list[tuple[str, str]] = []
             done_push = threading.Event()

@@ -1253,3 +1253,168 @@ test("HUD operations filter separates all groups from file-change groups", () =>
   assert.equal(changesBadge.classList.has("hidden"), true);
   assert.match(list.innerHTML, /hud\.noOpsChanges/);
 });
+
+test("HUD keyed bucket reconciliation reuses untouched chat group nodes and preserves scroll", () => {
+  const hudSource = readFileSync(new URL("../desktop_ui_v2/hud_cards.js", import.meta.url), "utf8");
+  const window = { GeminiBridgeHud: {} };
+
+  function makeNode(html) {
+    return { html, dataset: {}, parentNode: null, contains: () => false };
+  }
+  const list = {
+    children: [],
+    scrollTop: 120,
+    scrollLeft: 0,
+    contains: () => false,
+    insertBefore(node, ref) {
+      const prevIdx = this.children.indexOf(node);
+      if (prevIdx >= 0) this.children.splice(prevIdx, 1);
+      node.parentNode = this;
+      if (!ref) {
+        this.children.push(node);
+      } else {
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+      }
+      return node;
+    },
+    replaceChild(next, prev) {
+      const idx = this.children.indexOf(prev);
+      if (idx >= 0) {
+        prev.parentNode = null;
+        next.parentNode = this;
+        this.children[idx] = next;
+      }
+      return prev;
+    },
+    removeChild(node) {
+      const idx = this.children.indexOf(node);
+      if (idx >= 0) this.children.splice(idx, 1);
+      node.parentNode = null;
+      return node;
+    },
+  };
+  const document = {
+    activeElement: null,
+    createElement() {
+      let child = null;
+      return {
+        set innerHTML(html) { child = makeNode(html); },
+        get firstElementChild() { return child; },
+      };
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: (id) => id === "hud-ops-list" ? list : null,
+  };
+  runInNewContext([labelsSource, modelSource, source, hudSource].join("\n"), { window, document });
+
+  const chatB = {
+    id: "turn_b1", chatId: "chat_b", chatTitle: "Stable Chat", title: "Turn B1",
+    updatedAt: "2026-12-16T10:00:00Z",
+    steps: [{ id: "sb1", action: "read_lines", status: "ok", summary: "read b" }],
+  };
+  const state = {
+    lang: "zh-CN", opsFilter: "all", opsArchivedCount: 0,
+    opsChatExpansion: new Map(), opsCardExpansion: new Map(),
+    opsGroups: [
+      {
+        id: "turn_a1", chatId: "chat_a", chatTitle: "Active Chat", title: "Turn A1",
+        updatedAt: "2026-12-16T11:00:00Z",
+        steps: [{ id: "sa1", action: "read_lines", status: "ok", summary: "step 1" }],
+      },
+      chatB,
+    ],
+  };
+  const cards = window.GeminiBridgeHud.createCards({ state, esc: escapeHtml, t: (k) => k });
+  cards.renderOpsGroups();
+  assert.equal(list.children.length, 2);
+  const firstNodeA = list.children[0];
+  const firstNodeB = list.children[1];
+  assert.equal(firstNodeB.dataset.opsBucketKey, "chat_b");
+
+  // Mutate only chat_a; chat_b must keep the exact same DOM node instance
+  state.opsGroups = [
+    {
+      id: "turn_a1", chatId: "chat_a", chatTitle: "Active Chat", title: "Turn A1 Updated",
+      updatedAt: "2026-12-16T11:01:00Z",
+      steps: [{ id: "sa1", action: "read_lines", status: "ok", summary: "step 2" }],
+    },
+    chatB,
+  ];
+  list.scrollTop = 180;
+  cards.renderOpsGroups();
+  assert.equal(list.children.length, 2);
+  assert.notEqual(list.children[0], firstNodeA);
+  assert.equal(list.children[1], firstNodeB);
+  assert.equal(list.scrollTop, 180);
+
+  // Removing a focused bucket must restore focus cleanly via restoreFocusAction
+  let listFocused = false;
+  const focusedEl = {
+    attributes: [{ name: "data-chat-toggle", value: "chat_b" }],
+    getAttribute: (n) => (n === "data-chat-toggle" ? "chat_b" : null),
+  };
+  document.activeElement = focusedEl;
+  list.contains = (el) => el === focusedEl && list.children.includes(firstNodeB);
+  list.querySelectorAll = () => [];
+  list.focus = () => { listFocused = true; };
+  state.opsGroups = [state.opsGroups[0]];
+  cards.renderOpsGroups();
+  assert.equal(list.children.length, 1);
+  assert.equal(listFocused, true);
+});
+
+test("HUD refreshSections sends ifNoneMatch and short-circuits unchanged 304 batches", async () => {
+  const hud = readFileSync(new URL("../desktop_ui_v2/hud.js", import.meta.url), "utf8");
+  const start = hud.indexOf("  async function refreshSections()");
+  const end = hud.indexOf("  let _pushTimer = null;");
+  const body = hud.slice(start, end);
+  const state = {
+    lang: "zh-CN",
+    lastHudBatchVersion: "",
+    activeCalls: [],
+    opsGroups: [],
+    opsArchivedCount: 0,
+  };
+  const calls = [];
+  let renderCount = 0;
+  let approvalCount = 0;
+  const refresh = runInNewContext(body + "\nrefreshSections", {
+    state,
+    async dispatch(op, opts) {
+      calls.push([op, { ...opts }]);
+      if (calls.length === 1) {
+        return {
+          ok: true,
+          data: {
+            stateVersion: "v1:abc123",
+            dashboard: { activeCalls: [], projects: [] },
+            approvals: { items: [] },
+            ops: { items: [{ id: "g1" }], archivedCount: 0 },
+          },
+        };
+      }
+      return { ok: true, data: { unchanged: true, stateVersion: "v1:abc123" } };
+    },
+    syncProjects() {},
+    maybeAutoSwitchProject() {},
+    renderOpsGroups() { renderCount++; },
+    renderApprovals() { approvalCount++; },
+    async syncDockStatus() {},
+  });
+
+  await refresh();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].ifNoneMatch, undefined);
+  assert.equal(state.lastHudBatchVersion, "v1:abc123");
+  assert.equal(renderCount, 1);
+  assert.equal(approvalCount, 1);
+
+  await refresh();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][1].ifNoneMatch, "v1:abc123");
+  assert.equal(renderCount, 1);
+  assert.equal(approvalCount, 1);
+});

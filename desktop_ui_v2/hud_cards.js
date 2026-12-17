@@ -5,26 +5,111 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
 
   const hudListSignatures = new WeakMap();
   const lastMarkup = new WeakMap();
+  const bucketNodeMaps = new WeakMap();
+
+  function captureFocusAction(list) {
+    const focused = document.activeElement;
+    return focused && typeof list.contains === "function" && list.contains(focused) && focused !== list
+      ? Array.from(focused.attributes || []).find((attr) => attr.name.startsWith("data-"))
+      : null;
+  }
+
+  function restoreFocusAction(list, action) {
+    if (!action || typeof list.querySelectorAll !== "function") return;
+    const replacement = Array.from(list.querySelectorAll(`[${action.name}]`))
+      .find((el) => el.getAttribute(action.name) === action.value);
+    if (!replacement) list.tabIndex = -1;
+    (replacement || list).focus?.({ preventScroll: true });
+  }
 
   function replaceHudList(list, html, signature) {
+    bucketNodeMaps.delete(list);
     if (lastMarkup.get(list) === html) {
       hudListSignatures.set(list, signature);
       return;
     }
-    const focused = document.activeElement;
-    const action = focused && list.contains(focused) && focused !== list
-      ? Array.from(focused.attributes).find((attr) => attr.name.startsWith("data-"))
-      : null;
+    const action = captureFocusAction(list);
     const scrollTop = list.scrollTop;
     const scrollLeft = list.scrollLeft;
     list.innerHTML = html;
     lastMarkup.set(list, html);
     hudListSignatures.set(list, signature);
-    if (action) {
-      const replacement = Array.from(list.querySelectorAll(`[${action.name}]`))
-        .find((el) => el.getAttribute(action.name) === action.value);
-      if (!replacement) list.tabIndex = -1;
-      (replacement || list).focus({ preventScroll: true });
+    restoreFocusAction(list, action);
+    list.scrollTop = scrollTop;
+    list.scrollLeft = scrollLeft;
+  }
+
+  function canReconcileDom(list) {
+    return (
+      typeof document.createElement === "function"
+      && typeof list.insertBefore === "function"
+      && typeof list.removeChild === "function"
+      && Boolean(list.children)
+    );
+  }
+
+  function reconcileHudBuckets(list, items, listSignature) {
+    const action = captureFocusAction(list);
+    const scrollTop = list.scrollTop;
+    const scrollLeft = list.scrollLeft;
+    let nodeMap = bucketNodeMaps.get(list);
+    if (!nodeMap) {
+      nodeMap = new Map();
+      bucketNodeMaps.set(list, nodeMap);
+    }
+    const nextKeys = new Set(items.map((item) => item.key));
+    for (const [key, entry] of nodeMap.entries()) {
+      if (!nextKeys.has(key)) {
+        if (entry.node && entry.node.parentNode === list) {
+          list.removeChild(entry.node);
+        }
+        nodeMap.delete(key);
+      }
+    }
+    const validNodes = new Set(Array.from(nodeMap.values(), (entry) => entry.node));
+    for (const child of Array.from(list.children)) {
+      if (!validNodes.has(child)) {
+        list.removeChild(child);
+      }
+    }
+
+    let replacedFocused = false;
+    const activeEl = document.activeElement;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const existing = nodeMap.get(item.key);
+      let node;
+      if (existing && existing.sig === item.sig && existing.node && existing.node.parentNode === list) {
+        node = existing.node;
+      } else {
+        const holder = document.createElement("div");
+        holder.innerHTML = item.renderHtml().trim();
+        node = holder.firstElementChild;
+        if (!node) continue;
+        if (node.dataset) node.dataset.opsBucketKey = item.key;
+        if (existing && existing.node && existing.node.parentNode === list) {
+          if (activeEl && typeof existing.node.contains === "function" && existing.node.contains(activeEl)) {
+            replacedFocused = true;
+          }
+          if (typeof list.replaceChild === "function") {
+            list.replaceChild(node, existing.node);
+          } else {
+            list.insertBefore(node, existing.node);
+            list.removeChild(existing.node);
+          }
+        }
+        nodeMap.set(item.key, { node, sig: item.sig });
+      }
+      const refNode = list.children[i] || null;
+      if (refNode !== node) {
+        list.insertBefore(node, refNode);
+      }
+    }
+
+    lastMarkup.delete(list);
+    hudListSignatures.set(list, listSignature);
+    if (action && (replacedFocused || !document.activeElement || (typeof list.contains === "function" && !list.contains(document.activeElement)))) {
+      restoreFocusAction(list, action);
     }
     list.scrollTop = scrollTop;
     list.scrollLeft = scrollLeft;
@@ -68,11 +153,6 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
 
     const list = document.getElementById("hud-ops-list");
     if (!list) return;
-    const signature = JSON.stringify([
-      state.lang, filterMode, state.opsArchivedCount, allGroups.length, changedGroups.length,
-      groups, [...state.opsChatExpansion], [...state.opsCardExpansion],
-    ]);
-    if (hudListSignatures.get(list) === signature) return;
 
     const badge = document.getElementById("hud-ops-count");
     if (badge) {
@@ -91,11 +171,13 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     });
 
     if (!groups.length) {
+      const emptySig = `empty|${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}`;
+      if (hudListSignatures.get(list) === emptySig) return;
       const archBtn = state.opsArchivedCount > 0
         ? `<div style="margin-top:8px;"><button type="button" class="btn btn-secondary btn-xs" data-open-archive="1">${esc(t("hud.viewArchivedBtn", { count: state.opsArchivedCount }))}</button></div>`
         : "";
       const emptyKey = filterMode === "changes" ? "hud.noOpsChanges" : "hud.noOps";
-      replaceHudList(list, `<div class="empty-state">${esc(t(emptyKey))}${archBtn}</div>`, signature);
+      replaceHudList(list, `<div class="empty-state">${esc(t(emptyKey))}${archBtn}</div>`, emptySig);
       return;
     }
 
@@ -365,27 +447,52 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       </div>`;
     };
 
-    const html = buckets
-      .map((b, idx) => {
-        const defaultOpen = idx === 0 || b.hasActive;
-        const chatExpanded = state.opsChatExpansion.get(b.key) ?? defaultOpen;
-        const displayTitle = b.chatTitle || t("hud.otherChatGroup");
-        const fullTitle = b.chatTitleFull || displayTitle;
-        const metaText = `${t("hud.turnsBadge", { count: b.turns.length })} · ${formatLocalTime(b.updatedAt)}`;
-        const allActIds = b.turns.flatMap((x) => (x.steps || []).map((s) => s.id).filter(Boolean)).join(",");
-        const allCpIds = b.turns.flatMap((x) => x.checkpointIds || []).join(",");
-        return `
-      <div class="ops-chat-group${chatExpanded ? " is-expanded" : ""}${b.hasActive ? " is-active" : ""}">
-        <div class="ops-chat-head" data-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}" data-ctx-chat-key="${esc(b.key)}" data-ctx-chat-id="${esc(b.chatId)}" data-ctx-chat-title="${esc(fullTitle)}" data-ctx-act-ids="${esc(allActIds)}" data-ctx-cp-ids="${esc(allCpIds)}">
-          <span class="ops-chat-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
-          <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>
-          <span class="ops-chat-meta">${esc(metaText)}</span>
-        </div>
-        <div class="collapse-slot" data-collapse-body>${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((turn, tIdx) => renderTurnCard(turn, idx === 0 && tIdx === 0)).join("")}</div>` : ""}</div>
-      </div>`;
-      })
-      .join("");
-    replaceHudList(list, html, signature);
+    const bucketItems = buckets.map((b, idx) => {
+      const defaultOpen = idx === 0 || b.hasActive;
+      const chatExpanded = state.opsChatExpansion.get(b.key) ?? defaultOpen;
+      const displayTitle = b.chatTitle || t("hud.otherChatGroup");
+      const fullTitle = b.chatTitleFull || displayTitle;
+      const metaText = `${t("hud.turnsBadge", { count: b.turns.length })} · ${formatLocalTime(b.updatedAt)}`;
+      const allActIds = b.turns.flatMap((x) => (x.steps || []).map((s) => s.id).filter(Boolean)).join(",");
+      const allCpIds = b.turns.flatMap((x) => x.checkpointIds || []).join(",");
+      const expandedTurnStates = chatExpanded
+        ? b.turns.map((turn, tIdx) => {
+            const turnDefaultOpen = idx === 0 && tIdx === 0;
+            const turnActive = Boolean(turn.active || turn.isActive || turn.status === "running");
+            const turnExpanded = state.opsCardExpansion.get(turn.id) ?? (turnDefaultOpen || turnActive);
+            return [turn.id, turnDefaultOpen ? 1 : 0, turnExpanded ? 1 : 0];
+          })
+        : null;
+      const sig = JSON.stringify([
+        state.lang,
+        b.key,
+        b.chatId,
+        displayTitle,
+        fullTitle,
+        metaText,
+        b.hasActive ? 1 : 0,
+        defaultOpen ? 1 : 0,
+        chatExpanded ? 1 : 0,
+        allActIds,
+        allCpIds,
+        chatExpanded ? expandedTurnStates : b.turns.length,
+        chatExpanded ? b.turns : null,
+      ]);
+      return {
+        key: b.key,
+        sig,
+        renderHtml: () => `\n      <div class="ops-chat-group${chatExpanded ? " is-expanded" : ""}${b.hasActive ? " is-active" : ""}">\n        <div class="ops-chat-head" data-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}" data-ctx-chat-key="${esc(b.key)}" data-ctx-chat-id="${esc(b.chatId)}" data-ctx-chat-title="${esc(fullTitle)}" data-ctx-act-ids="${esc(allActIds)}" data-ctx-cp-ids="${esc(allCpIds)}">\n          <span class="ops-chat-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>\n          <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>\n          <span class="ops-chat-meta">${esc(metaText)}</span>\n        </div>\n        <div class="collapse-slot" data-collapse-body>${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((turn, tIdx) => renderTurnCard(turn, idx === 0 && tIdx === 0)).join("")}</div>` : ""}</div>\n      </div>`,
+      };
+    });
+
+    const listSignature = `${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}\n${bucketItems.map((item) => item.sig).join("\n")}`;
+    if (hudListSignatures.get(list) === listSignature) return;
+
+    if (canReconcileDom(list)) {
+      reconcileHudBuckets(list, bucketItems, listSignature);
+    } else {
+      replaceHudList(list, bucketItems.map((item) => item.renderHtml()).join(""), listSignature);
+    }
   }
 
   async function openOpsDetail(groupId) {
