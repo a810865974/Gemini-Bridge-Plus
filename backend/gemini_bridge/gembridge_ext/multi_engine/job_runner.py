@@ -1207,7 +1207,7 @@ async def run_start_job(
 
             _on_progress("执行中...")
             session_id = effective_conv_id
-            if guard_enabled:
+            if guard_enabled and not is_gemini_web_engine(eng):
                 watchdog_cls = _mgr_attr("ProgressLeaseWatchdog", ProgressLeaseWatchdog)
                 active_watchdog = watchdog_cls(
                     declared_targets=tracked_files,
