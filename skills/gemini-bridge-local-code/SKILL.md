@@ -21,10 +21,10 @@ description: >-
 ## 推荐调用顺序
 
 1. **先确认范围**：每次新对话首次访问或切换项目时，先调用 `file_access_scope` 获取默认本机项目目录、Git 分支、未提交改动、项目说明文件和可用预设任务。
-2. **只读探查优先**：优先使用 `project_inspect`、`search_files`、`list_directory`、`read_lines`、`read_project_files`、`read_file` 或 `git_read` 读取真实内容并定位行号锚点，不要用 `run_command` 跑 `python -` 去读源码。
-3. **精准修改代码（严禁终端绕过）**：修改已有文本/代码文件必须使用 `apply_patch` / `patch_project_files`（传入读取得到的 `expected_sha256`），新建或整文件写入使用 `write_file` / `write_project_files`。**禁止用 `run_command`（如 `python -` 调 `Path.write_text` 或 PowerShell `Set-Content`）直接改写项目源码**——即使经历上下文压缩后工具被收回，也要先重新加载专用文件工具，避免绕过 Sidecar 的变更文件统计、Diff 预览与时光机 Checkpoint。
-4. **可控命令执行**：`run_command` / `run_task` 仅用于运行测试、构建、开发服务以及非源码类数据/二进制处理（如查 SQLite、解析 PDF/日志）；超时或后台任务使用 `command_status` 查看输出，必要时调用 `stop_command` 停止。
-5. **清晰配合本机审批**：若写文件、删除、Git 变更或运行命令返回 `status="pending"`，先简明说明将修改哪个本机项目路径或执行哪条命令，请用户在本机 Gemini Bridge 审批卡片中确认，再凭返回的请求 ID 调用 `approval_status` 获取结果。
+2. **只读探查优先（善用符号直读与批量读）**：优先使用 `project_inspect`（已知函数/类名直接传 `read_symbols=[{path, symbol}]` 一次拿到精准源码与整文件 `sha256`；稀疏 `grep` 会自动展开上下文）、`read_project_files`、`search_files`、`list_directory`、`read_lines`、`read_file` 或 `git_read` 读取真实内容并定位行号锚点，不要用 `run_command` 跑 `python -` 去读源码。
+3. **精准修改代码（严禁终端绕过，善用内置语法预检）**：修改已有文本/代码文件必须使用 `apply_patch` / `patch_project_files`（传入读取得到的 `expected_sha256`，改 Python/JSON 善用内置零子进程 `syntax_check="strict"` 或默认 `"warn"`，省去额外 `py_compile`；锚点失配时直接利用返回的上下文片段修正），新建或整文件写入使用 `write_file` / `write_project_files`。**禁止用 `run_command`（如 `python -` 调 `Path.write_text` 或 PowerShell `Set-Content`）直接改写项目源码**——即使经历上下文压缩后工具被收回，也要先重新加载专用文件工具，避免绕过 Sidecar 的变更文件统计、Diff 预览与时光机 Checkpoint。
+4. **可控命令执行与并发等待**：`run_command` / `run_task` 仅用于运行测试、构建、开发服务以及非源码类数据/二进制处理（如查 SQLite、解析 PDF/日志）；超时或后台任务使用 `command_status` 查看输出，必要时调用 `stop_command` 停止。同时有 2 个及以上同项目协同任务在跑时，优先用 `agent_job_status(job_ids=[...], wait_sec=40)` 一次并发等待，不要逐个串行轮询。
+5. **一键受控发布与本机审批**：需要暂存显式路径、提交并可选推送时，**优先使用单次 `git_ship(repo_path=".", paths=[...], message=..., push=True, branch=...)`** 替代 3 步串行 `git_exec`（`add` → `commit` → `push`）；若返回 `status="partial"`（`resumeFrom="push"`），仅修正远端问题后补推即可。若写文件、删除、Git 变更或运行命令返回 `status="pending"`，先简明说明将修改哪个本机项目路径或执行哪条命令，请用户在本机 Gemini Bridge 审批卡片中确认，再凭返回的请求 ID 调用 `approval_status` 获取结果。
 
 ## 多模型自动分流与省 Token 规则
 

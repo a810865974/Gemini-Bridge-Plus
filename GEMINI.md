@@ -1,5 +1,9 @@
 # Gemini-Bridge-Plus 协作约定
 
+- **提速工具二选一优先规则（零上下文压缩）**：
+  - **Git 提交推送**：显式路径暂存/提交/推送一律优先单次 `git_ship(repo_path=".", paths=[...], message=..., push=True, branch="main")`，替代 3 步串行 `git_exec`（`add` → `commit` → `push`）；若返回 `status="partial"`（`resumeFrom="push"`）则仅补推。
+  - **多任务等待**：2 个及以上同项目协同任务在跑时，用 `agent_job_status(job_ids=[...], wait_sec=40)` 一次并发等待，不逐个串行轮询。
+  - **精准读改**：已知函数/类名优先 `project_inspect(read_symbols=[{path, symbol}])` 直取源码与整文件 `sha256`；改 Python/JSON 善用 `apply_patch` / `patch_project_files` 内置内存 `syntax_check`（省去 `py_compile`）及锚点失配返回的有界上下文。
 - **分批修改**：Chat 模式下使用 `patch_project_files` 时，单次建议修改 1–3 个关联文件，跨模块改动分批提交，避免单步耗时过长或单处校验失败导致整批重来。
 - **定向测试**：运行后端单测时优先直接调用虚拟环境 Python（`%LOCALAPPDATA%\GeminiBridge\install\venv\Scripts\python.exe` 或仓库内 `.venv\Scripts\python.exe`），不要反复试探 Python 路径触发多次命令确认；示例：
   - `python -m unittest discover -s backend/tests -p "test_*.py"`

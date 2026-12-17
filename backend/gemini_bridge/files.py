@@ -245,7 +245,10 @@ def add_file_tools(
                 " These tools access local loopback addresses."
             )
         skill_guard = (
-            "改源码必用 apply_patch/patch_project_files（禁 python - 覆写）；"
+            "改源码必用 apply_patch/patch_project_files（禁 python - 覆写，Python/JSON 善用内置 syntax_check）；"
+            "已知函数/类优先 project_inspect(read_symbols=...) 直取源码与 sha256；"
+            "多任务并发等待优先 agent_job_status(job_ids=[...])；"
+            "显式路径提交推送优先单次 git_ship（替代 3 步 git_exec）；"
             "路由不唯文件数，按风险×特长×写审分离×额度：常规/脚本/机械批改直做，"
             "核心/并发/安全优先自写+异构盲审（架构/看图 AGY，终端/安全 Codex）；"
             "派活给 anchors、不传 timeout_sec。"
