@@ -1372,105 +1372,138 @@ async def run_start_job(
             finally:
                 if acquired and write_lock is not None:
                     write_lock.release()
+                terminal: dict[str, Any] | None = None
+                assistant_text = ""
                 try:
-                    job["quotaAfter"] = await mgr._capture_post_run_quota(eng)
-                except (Exception, asyncio.CancelledError):
-                    job["quotaAfter"] = None
-                if eng in ("codex", "agy") and (job.get("tokenUsage") or active_watchdog is not None):
-                    duration_s = max(0.0, time.time() - float(job.get("createdTs") or time.time()))
-                    after_key = "codex5h" if eng == "codex" else "agy5h"
-                    after_5h = (
-                        (job.get("quotaAfter") or {}).get(after_key)
-                        if isinstance(job.get("quotaAfter"), dict)
-                        else None
-                    )
-                    quota_delta_5h = (
-                        round(max(0.0, float(quota_before_5h) - float(after_5h)), 2)
-                        if isinstance(quota_before_5h, (int, float)) and isinstance(after_5h, (int, float))
-                        else None
-                    )
-                    if active_watchdog is not None:
-                        eff_note = active_watchdog.format_efficiency_summary(
-                            duration_s=duration_s,
-                            token_usage=job.get("tokenUsage"),
-                            quota_delta_5h=quota_delta_5h,
-                        )
-                    else:
-                        eff_line_fn = _mgr_attr("format_efficiency_summary_line", format_efficiency_summary_line)
-                        eff_note = eff_line_fn(
-                            duration_s=duration_s,
-                            token_usage=job.get("tokenUsage"),
-                            quota_delta_5h=quota_delta_5h,
-                        )
-                    if eff_note:
-                        job["notes"].append(eff_note)
-                if (
-                    not readonly
-                    and final_status == "completed"
-                    and job.get("verifyExitCode") in (None, 0)
-                    and job["changedFiles"]
-                ):
-                    get_cfg_fn = _mgr_attr("get_multi_engine_config", get_multi_engine_config)
-                    latest_cfg = get_cfg_fn(mgr.state, include_env=False)
-                    from .delegate_guard import classify_closed_loop_review
-                    diff_text = str(diff_info.get("diffSummary") or "")
-                    diff_lines = sum(
-                        1 for ln in diff_text.splitlines()
-                        if (ln.startswith("+") and not ln.startswith("+++"))
-                        or (ln.startswith("-") and not ln.startswith("---"))
-                    )
-                    rev_tag, rev_decision = classify_closed_loop_review(
-                        latest_cfg.get("geminiWebClosedLoopReview", "smart"),
-                        gemini_web_enabled=bool(latest_cfg.get("geminiWebEnabled", True)),
-                        changed_files=job["changedFiles"],
-                        diff_lines=diff_lines,
-                    )
-                    if rev_decision == "needed":
-                        job["notes"].append(
-                            f"[闭环审查 | {rev_tag}] 请用 gemini_web 盲审本次改动并在修复后同会话复审至无 P0/P1/P2（除非用户本轮显式要求跳过）。"
-                        )
-                    elif rev_decision == "skip":
-                        job["notes"].append(
-                            f"[闭环审查 | {rev_tag}] 本次改动命中免审边界，默认跳过自动盲审（除非用户本轮显式要求审查）。"
-                        )
-                    else:
-                        job["notes"].append(
-                            "[闭环审查 | off] 控制台已关闭自动闭环审查，请直接验收交付，勿自动调用 gemini_web 审查（除非用户本轮显式要求）。"
-                        )
-                assistant_text = str(res.get("assistantText") or "")
-                if not final_digest or job["changedFiles"]:
-                    try:
-                        changed = job["changedFiles"]
-                        if not readonly and (len(changed) >= 3 or len(diff_info.get("diffSummary") or "") > 2500):
-                            distill_diff_fn = _mgr_attr("_distill_diff_with_flash", _distill_diff_with_flash)
-                            diff_info["diffSemanticDigest"] = await asyncio.to_thread(
-                                distill_diff_fn, changed, diff_info, mgr.state,
+                    assistant_text = str(res.get("assistantText") or "") if isinstance(res, dict) else ""
+                    if eng in ("codex", "agy") and (job.get("tokenUsage") or active_watchdog is not None):
+                        duration_s = max(0.0, time.time() - float(job.get("createdTs") or time.time()))
+                        if active_watchdog is not None:
+                            eff_note = active_watchdog.format_efficiency_summary(
+                                duration_s=duration_s,
+                                token_usage=job.get("tokenUsage"),
+                                quota_delta_5h=None,
                             )
-                        final_digest = mgr._build_l0_digest(
-                            job={**job, "status": final_status},
-                            assistant_text=assistant_text,
-                            diff_info=diff_info, verify_summary=verify_summary,
+                        else:
+                            eff_line_fn = _mgr_attr("format_efficiency_summary_line", format_efficiency_summary_line)
+                            eff_note = eff_line_fn(
+                                duration_s=duration_s,
+                                token_usage=job.get("tokenUsage"),
+                                quota_delta_5h=None,
+                            )
+                        if eff_note:
+                            job["notes"].append(eff_note)
+                    if (
+                        not readonly
+                        and final_status == "completed"
+                        and job.get("verifyExitCode") in (None, 0)
+                        and job["changedFiles"]
+                    ):
+                        get_cfg_fn = _mgr_attr("get_multi_engine_config", get_multi_engine_config)
+                        latest_cfg = get_cfg_fn(mgr.state, include_env=False)
+                        from .delegate_guard import classify_closed_loop_review
+                        diff_text = str(diff_info.get("diffSummary") or "")
+                        diff_lines = sum(
+                            1 for ln in diff_text.splitlines()
+                            if (ln.startswith("+") and not ln.startswith("+++"))
+                            or (ln.startswith("-") and not ln.startswith("---"))
                         )
+                        rev_tag, rev_decision = classify_closed_loop_review(
+                            latest_cfg.get("geminiWebClosedLoopReview", "smart"),
+                            gemini_web_enabled=bool(latest_cfg.get("geminiWebEnabled", True)),
+                            changed_files=job["changedFiles"],
+                            diff_lines=diff_lines,
+                        )
+                        if rev_decision == "needed":
+                            job["notes"].append(
+                                f"[闭环审查 | {rev_tag}] 请用 gemini_web 盲审本次改动并在修复后同会话复审至无 P0/P1/P2（除非用户本轮显式要求跳过）。"
+                            )
+                        elif rev_decision == "skip":
+                            job["notes"].append(
+                                f"[闭环审查 | {rev_tag}] 本次改动命中免审边界，默认跳过自动盲审（除非用户本轮显式要求审查）。"
+                            )
+                        else:
+                            job["notes"].append(
+                                "[闭环审查 | off] 控制台已关闭自动闭环审查，请直接验收交付，勿自动调用 gemini_web 审查（除非用户本轮显式要求）。"
+                            )
+                    if not final_digest or job["changedFiles"]:
+                        try:
+                            final_digest = mgr._build_l0_digest(
+                                job={**job, "status": final_status},
+                                assistant_text=assistant_text,
+                                diff_info=diff_info, verify_summary=verify_summary,
+                            )
+                        except Exception as exc:
+                            job["notes"].append(f"构建摘要失败: {exc}")
+                            final_digest = final_digest or job["error"] or str(exc)
+                    terminal = dict(job, status=final_status, digest=final_digest,
+                                    finishedAt=now_iso_fn(), finishedTs=time.time())
+                    if final_status != "failed":
+                        terminal["progress"] = f"[{badge}] {final_status}"
+                    if terminal.get("threadId") and engine_invoked:
+                        try:
+                            _save_session(
+                                str(terminal["threadId"]),
+                                digest_text=final_digest or assistant_text,
+                                quota_after=terminal.get("quotaAfter"),
+                                changed_files=terminal.get("changedFiles") or [],
+                                last_status=final_status,
+                            )
+                        except Exception as exc:
+                            notes_copy = list(terminal.get("notes") or [])
+                            notes_copy.append(f"保存会话状态失败: {exc}")
+                            terminal["notes"] = notes_copy
+                            job["notes"] = notes_copy
+                    try:
+                        mgr._persist_usage_record(terminal, assistant_text=assistant_text)
                     except Exception as exc:
-                        job["notes"].append(f"构建摘要失败: {exc}")
-                        final_digest = final_digest or job["error"] or str(exc)
-                terminal = dict(job, status=final_status, digest=final_digest,
-                                finishedAt=now_iso_fn(), finishedTs=time.time())
-                if final_status != "failed":
-                    terminal["progress"] = f"[{badge}] {final_status}"
-                if terminal.get("threadId") and engine_invoked:
-                    _save_session(
-                        str(terminal["threadId"]),
-                        digest_text=final_digest or assistant_text,
-                        quota_after=terminal.get("quotaAfter"),
-                        changed_files=terminal.get("changedFiles") or [],
-                        last_status=final_status,
+                        notes_copy = list(terminal.get("notes") or [])
+                        notes_copy.append(f"持久化用量记录失败: {exc}")
+                        terminal["notes"] = notes_copy
+                        job["notes"] = notes_copy
+                except Exception as exc:
+                    fallback_status = final_status if final_status != "running" else "failed"
+                    job.setdefault("notes", []).append(f"终态整理异常: {exc}")
+                    terminal = dict(
+                        job,
+                        status=fallback_status,
+                        error=job.get("error") or str(exc),
+                        errorKind=job.get("errorKind") or "finalization",
+                        digest=final_digest or job.get("digest") or f"[{badge}] 终态整理异常: {exc}",
+                        finishedAt=now_iso_fn(),
+                        finishedTs=time.time(),
                     )
-                try:
-                    mgr._persist_usage_record(terminal, assistant_text=assistant_text)
+                    if fallback_status != "failed":
+                        terminal["progress"] = f"[{badge}] {fallback_status}"
+                    else:
+                        terminal["progress"] = f"[{badge}] 失败: {str(exc)[:100]}"
                 finally:
+                    if terminal is None:
+                        fallback_status = final_status if final_status != "running" else "interrupted"
+                        terminal = dict(
+                            job,
+                            status=fallback_status,
+                            digest=final_digest or job.get("digest") or "",
+                            finishedAt=now_iso_fn(),
+                            finishedTs=time.time(),
+                        )
+                        if fallback_status != "failed":
+                            terminal["progress"] = f"[{badge}] {fallback_status}"
                     job.update(terminal)
                     done_ev.set()
+
+                async def _backfill_post_run_quota() -> None:
+                    try:
+                        quota_after = await mgr._capture_post_run_quota(eng)
+                    except (Exception, asyncio.CancelledError):
+                        return
+                    if not isinstance(quota_after, dict):
+                        return
+                    job["quotaAfter"] = quota_after
+                    await asyncio.to_thread(mgr._update_usage_quota_after, job_id, quota_after)
+
+                if engine_invoked:
+                    mgr._start_hud_worker(_backfill_post_run_quota())
                 if final_status in ("completed", "failed", "interrupted"):
                     mgr._start_hud_worker(mgr._summarize_hud_text(job, assistant_text))
                     mgr._start_hud_worker(mgr._generate_hud_title(

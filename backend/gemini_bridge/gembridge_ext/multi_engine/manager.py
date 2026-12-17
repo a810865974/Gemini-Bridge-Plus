@@ -234,6 +234,91 @@ class MultiEngineManager:
             project_id=project_id,
         )
 
+    async def wait_for_jobs(
+        self,
+        job_ids: list[str],
+        *,
+        wait_sec: int = 0,
+        wait_mode: str = "all",
+        include_log_tail: bool = False,
+        tail_chars: int = 4000,
+        project_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        unique_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in (job_ids or []):
+            jid = str(raw_id or "").strip()
+            if not jid or jid in seen:
+                continue
+            seen.add(jid)
+            unique_ids.append(jid)
+            if len(unique_ids) >= 8:
+                break
+        if not unique_ids:
+            return []
+
+        mode = str(wait_mode or "all").strip().lower()
+        if mode not in ("all", "any"):
+            mode = "all"
+
+        authorized_ids: list[str] = []
+        for jid in unique_ids:
+            j = self._jobs.get(jid)
+            if j is None:
+                continue
+            if project_id and str(j.get("projectId") or "") != project_id:
+                continue
+            authorized_ids.append(jid)
+
+        w = max(0, min(40, int(wait_sec or 0)))
+        already_done = any(
+            (ev := self._done_events.get(jid)) is None or ev.is_set()
+            for jid in authorized_ids
+        )
+        pending_evs = [
+            ev
+            for jid in authorized_ids
+            if (ev := self._done_events.get(jid)) is not None and not ev.is_set()
+        ]
+        if w > 0 and pending_evs and not (mode == "any" and already_done):
+            deadline = time.monotonic() + float(w)
+            wait_tasks = [asyncio.create_task(ev.wait()) for ev in pending_evs]
+            try:
+                remaining = max(0.0, deadline - time.monotonic())
+                return_when = asyncio.FIRST_COMPLETED if mode == "any" else asyncio.ALL_COMPLETED
+                _done, still_pending = await asyncio.wait(
+                    wait_tasks,
+                    timeout=remaining,
+                    return_when=return_when,
+                )
+                for task in still_pending:
+                    task.cancel()
+                if still_pending:
+                    await asyncio.gather(*still_pending, return_exceptions=True)
+            finally:
+                for task in wait_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*wait_tasks, return_exceptions=True)
+
+        results: list[dict[str, Any]] = []
+        for jid in unique_ids:
+            item = self.get_job(
+                jid,
+                include_log_tail=include_log_tail,
+                tail_chars=tail_chars,
+                project_id=project_id,
+            )
+            if item is None:
+                results.append({
+                    "jobId": jid,
+                    "ok": False,
+                    "error": f"未找到任务或无权访问: {jid}",
+                })
+            else:
+                results.append(item)
+        return results
+
     def get_job(
         self,
         job_id: str,
@@ -587,6 +672,30 @@ class MultiEngineManager:
             )
         except Exception:
             pass
+
+    def _update_usage_quota_after(self, job_id: str, quota_after: dict[str, Any] | None) -> bool:
+        """Best-effort update of only `quota_after_json` for an existing engine_usage_records row."""
+        jid = str(job_id or "").strip()
+        if not jid or not isinstance(quota_after, dict):
+            return False
+        try:
+            ctrl_path = self.state / "control.sqlite3"
+            if not ctrl_path.is_file():
+                return False
+            from ...control_store import Store
+
+            quota_json = json.dumps(quota_after, ensure_ascii=False)
+            store = Store(ctrl_path)
+            with store.tx() as db:
+                updated = db.execute(
+                    "UPDATE engine_usage_records SET quota_after_json=? WHERE job_id=?",
+                    (quota_json, jid),
+                ).rowcount > 0
+                if updated:
+                    store._bump_state_meta(db)
+                return updated
+        except Exception:
+            return False
 
     def _start_hud_worker(self, work) -> None:
         self._hud.start_worker(work)

@@ -539,6 +539,136 @@ def _numbered_slice(lines, start, count, max_chars):
     return "".join(chunks), end, end is not None and end < len(lines)
 
 
+def _locate_python_symbol(text: str, symbol: str) -> tuple[list[tuple[int, int, str]], str | None]:
+    """Locate exact Python symbol line spans (supporting decorators, classes, functions, Class.method)."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return [], "syntax_error"
+    target = str(symbol or "").strip()
+    if not target:
+        return [], "empty_symbol"
+
+    def _node_span(node: ast.AST) -> tuple[int, int]:
+        decs = getattr(node, "decorator_list", None) or []
+        start = min([getattr(node, "lineno", 1) or 1, *(getattr(d, "lineno", 1) or 1 for d in decs)])
+        end = getattr(node, "end_lineno", None) or start
+        return int(start), max(int(start), int(end))
+
+    exact_top: list[tuple[int, int, str]] = []
+    exact_method: list[tuple[int, int, str]] = []
+    suffix_method: list[tuple[int, int, str]] = []
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            if node.name == target:
+                s, e = _node_span(node)
+                exact_top.append((s, e, node.name))
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qname = f"{node.name}.{child.name}"
+                    if qname == target:
+                        s, e = _node_span(child)
+                        exact_method.append((s, e, qname))
+                    elif "." not in target and child.name == target:
+                        s, e = _node_span(child)
+                        suffix_method.append((s, e, qname))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name == target:
+                s, e = _node_span(node)
+                exact_top.append((s, e, node.name))
+
+    if "." in target:
+        return exact_method, None
+    if exact_top:
+        return exact_top, None
+    return suffix_method, None
+
+
+def _locate_approx_symbol(text: str, symbol: str) -> list[tuple[int, int, str]]:
+    """Approximate regex declaration fallback for non-Python files (JS/TS/Go/Rust/etc.)."""
+    target = str(symbol or "").strip()
+    if not target:
+        return []
+    leaf = target.split(".")[-1]
+    escaped = re.escape(leaf)
+    pattern = re.compile(
+        rf"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?"
+        rf"(?:function\*?|class|def|fn|func|const|let|var)\s+{escaped}\b"
+        rf"|^\s*(?:async\s+)?{escaped}\s*\([^)]*\)\s*\{{",
+    )
+    lines = text.splitlines()
+    hits: list[tuple[int, int, str]] = []
+    for idx, line in enumerate(lines, 1):
+        if pattern.search(line):
+            end = min(len(lines), idx + 60)
+            hits.append((idx, end, leaf))
+            if len(hits) >= 8:
+                break
+    return hits
+
+
+def _expand_adaptive_grep_context(
+    base: Path,
+    matches: list[dict[str, Any]],
+    *,
+    line_len: int,
+    resolve_candidate,
+    char_budget: int = 12_000,
+) -> list[dict[str, Any]]:
+    """Expand sparse grep matches with ±5 (1-3 hits) or ±2 (4-10 hits) merged context lines."""
+    hit_count = sum(1 for row in matches if isinstance(row, dict) and not row.get("context"))
+    if hit_count <= 0 or hit_count > 10:
+        return matches
+    radius = 5 if hit_count <= 3 else 2
+
+    hits_by_file: dict[str, dict[int, dict[str, Any]]] = {}
+    file_order: list[str] = []
+    for row in matches:
+        if not isinstance(row, dict) or row.get("context"):
+            continue
+        rel = str(row.get("path") or "")
+        ln = int(row.get("line") or 0)
+        if not rel or ln <= 0:
+            continue
+        if rel not in hits_by_file:
+            hits_by_file[rel] = {}
+            file_order.append(rel)
+        hits_by_file[rel][ln] = row
+
+    expanded: list[dict[str, Any]] = []
+    used_chars = 0
+    for rel in file_order:
+        hit_map = hits_by_file[rel]
+        target = resolve_candidate(rel)
+        if target is None:
+            expanded.extend(hit_map.values())
+            continue
+        try:
+            text, _ = _read_inspect_text(target, 2 * 1024 * 1024, hash_content=False)
+        except (OSError, ValueError):
+            expanded.extend(hit_map.values())
+            continue
+        lines = text.splitlines()
+        last_emitted = 0
+        for ln in sorted(hit_map):
+            lo = max(1, ln - radius, last_emitted + 1)
+            hi = min(len(lines), ln + radius)
+            for number in range(lo, hi + 1):
+                if number in hit_map:
+                    row = hit_map[number]
+                    used_chars += len(str(row.get("text") or "")) + 24
+                    expanded.append(row)
+                else:
+                    if used_chars >= char_budget:
+                        continue
+                    snippet = lines[number - 1][:line_len]
+                    used_chars += len(snippet) + 24
+                    expanded.append({"path": rel, "line": number, "text": snippet, "context": True})
+            last_emitted = max(last_emitted, hi)
+    return expanded
+
+
 def project_inspect_impl(
     root: Path,
     *,
@@ -547,10 +677,11 @@ def project_inspect_impl(
     grep_queries: list[str] | None = None,
     grep_regex: bool = False,
     grep_glob: str | None = None,
-    grep_context: int = 0,
+    grep_context: int | None = None,
     grep_files_only: bool = False,
     outline_files: list[str] | None = None,
     read_items: list[Any] | None = None,
+    read_symbols: list[Any] | None = None,
     path_guard: Any = None,
     blocked_roots: tuple[Path, ...] = (),
     compact_limits: bool | None = None,
@@ -645,7 +776,8 @@ def project_inspect_impl(
 
     if grep_queries:
         clean_queries = list(dict.fromkeys(q for raw in grep_queries[:6] if (q := str(raw or "").strip())))
-        ctx_lines = max(0, min(5, int(grep_context or 0)))
+        auto_context = grep_context is None and not grep_files_only
+        ctx_lines = 0 if auto_context else max(0, min(5, int(grep_context or 0)))
         glob_error = None
         try:
             globs = _parse_grep_globs(grep_glob)
@@ -662,11 +794,17 @@ def project_inspect_impl(
             try:
                 fast = _grep_with_rg(base, query, **options, rg_bin=rg_bin, prefixes=prefixes, allowed=allowed)
                 if fast is not None:
-                    return fast
-                return _grep_python(
-                    base, query, **options, max_files=max_files,
-                    blocked_roots=blocked_roots, resolve_candidate=resolve_candidate,
-                )
+                    matches, reason, err = fast
+                else:
+                    matches, reason, err = _grep_python(
+                        base, query, **options, max_files=max_files,
+                        blocked_roots=blocked_roots, resolve_candidate=resolve_candidate,
+                    )
+                if auto_context and not err and matches:
+                    matches = _expand_adaptive_grep_context(
+                        base, matches, line_len=line_len, resolve_candidate=resolve_candidate,
+                    )
+                return matches, reason, err
             except (re.error, OSError, ValueError, RecursionError) as exc:
                 return [], None, str(exc)
 
@@ -737,6 +875,73 @@ def project_inspect_impl(
             except Exception as exc:
                 reads.append({"path": rel, "error": str(exc)})
         result["reads"] = reads
+
+    if read_symbols:
+        sym_reads = []
+        for item in read_symbols[:8]:
+            rel = ""
+            sym = ""
+            try:
+                if not isinstance(item, dict):
+                    raise ValueError("read_symbols item must be an object with path and symbol")
+                rel = str(item.get("path") or "").strip()
+                sym = str(item.get("symbol") or "").strip()
+                if not rel or not sym:
+                    raise ValueError("read_symbols item requires non-empty path and symbol")
+                req_max = item.get("max_lines")
+                cap_lines = max(1, min(max_lines_cap, int(req_max))) if req_max not in (None, "") else max_lines_cap
+                path = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
+                if not path.is_file():
+                    raise ValueError("not_found")
+                content, digest = _read_inspect_text(path, 4 * 1024 * 1024)
+                lines = content.splitlines()
+                rel_posix = path.relative_to(base).as_posix()
+                approximate = False
+                if path.suffix.casefold() in (".py", ".pyi"):
+                    matches, status = _locate_python_symbol(content, sym)
+                    if status == "syntax_error":
+                        matches = _locate_approx_symbol(content, sym)
+                        approximate = True
+                else:
+                    matches = _locate_approx_symbol(content, sym)
+                    approximate = True
+                if not matches:
+                    sym_reads.append({"path": rel_posix, "symbol": sym, "sha256": digest, "error": "symbol_not_found"})
+                    continue
+                if len(matches) > 1:
+                    sym_reads.append({
+                        "path": rel_posix,
+                        "symbol": sym,
+                        "sha256": digest,
+                        "error": "ambiguous_symbol",
+                        "candidates": [{"symbol": name, "start_line": s, "end_line": e} for s, e, name in matches[:8]],
+                    })
+                    continue
+                start, end_target, matched_name = matches[0]
+                span_lines = min(cap_lines, max(1, end_target - start + 1))
+                numbered, actual_end, truncated = _numbered_slice(
+                    lines[:end_target], start, span_lines, max_read_chars,
+                )
+                if actual_end is not None and actual_end < end_target:
+                    truncated = True
+                entry: dict[str, Any] = {
+                    "path": rel_posix,
+                    "symbol": sym,
+                    "matched_symbol": matched_name,
+                    "sha256": digest,
+                    "total_lines": len(lines),
+                    "start_line": start,
+                    "end_line": actual_end,
+                    "content": numbered,
+                }
+                if truncated:
+                    entry["truncated"] = True
+                if approximate:
+                    entry["approximate"] = True
+                sym_reads.append(entry)
+            except Exception as exc:
+                sym_reads.append({"path": rel, "symbol": sym, "error": str(exc)})
+        result["symbols"] = sym_reads
 
     return result
 

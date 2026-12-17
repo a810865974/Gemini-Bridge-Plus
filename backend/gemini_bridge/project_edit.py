@@ -1,16 +1,19 @@
+import ast
 import asyncio
 import bisect
 import difflib
 import hashlib
+import json
 import os
 import re
 import stat
 import tempfile
 import threading
+import warnings
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp.types import ToolAnnotations
 from pydantic import AfterValidator, BaseModel, Field
@@ -521,8 +524,107 @@ def unified(before, after, name):
     return "".join(pieces)
 
 
-def patch_at(path, name, expected, edits, dry_run, *, project: str = "", directory: Path | None = None):
+def _format_candidate_context(
+    text: str,
+    line_no: int,
+    radius: int = 5,
+    *,
+    col_no: int = 0,
+    max_line_chars: int = 240,
+    max_total_chars: int = 2400,
+) -> str:
+    lines = text.splitlines()
+    if not lines:
+        return ""
+    center = max(1, min(len(lines), int(line_no or 1)))
+    lo = max(1, center - radius)
+    hi = min(len(lines), center + radius)
+    out: list[str] = []
+    used = 0
+    for idx in range(lo, hi + 1):
+        raw = lines[idx - 1]
+        if len(raw) > max_line_chars:
+            if idx == center and col_no > 0:
+                start = max(0, min(col_no - max_line_chars // 2, len(raw) - max_line_chars))
+                prefix = "..." if start > 0 else ""
+                suffix = "..." if start + max_line_chars < len(raw) else ""
+                raw = prefix + raw[start:start + max_line_chars] + suffix
+            else:
+                raw = raw[:max_line_chars] + "..."
+        row = f"{idx}: {raw}"
+        if used + len(row) + (1 if out else 0) > max_total_chars:
+            rem = max_total_chars - used - (1 if out else 0)
+            if rem > 3:
+                out.append(row[:rem - 3] + "...")
+            break
+        out.append(row)
+        used += len(row) + (1 if len(out) > 1 else 0)
+    return "\n".join(out)
+
+
+def check_syntax_in_memory(path: Path, text: str) -> dict[str, Any]:
+    """Zero-subprocess, zero-disk-I/O in-memory syntax pre-check for Python and JSON."""
+    ext = path.suffix.casefold()
+    if ext in (".py", ".pyi"):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                ast.parse(text, filename=str(path))
+            return {"status": "ok", "language": "python"}
+        except SyntaxError as exc:
+            line = int(exc.lineno or 1)
+            col = int(exc.offset or 0)
+            msg = str(exc.msg or exc)
+            return {
+                "status": "failed",
+                "language": "python",
+                "path": str(path),
+                "line": line,
+                "column": col,
+                "message": msg,
+                "candidate_context": _format_candidate_context(text, line, radius=5, col_no=col),
+            }
+    if ext == ".json":
+        try:
+            json.loads(text)
+            return {"status": "ok", "language": "json"}
+        except json.JSONDecodeError as exc:
+            line = int(exc.lineno or 1)
+            col = int(exc.colno or 0)
+            msg = str(exc.msg or exc)
+            return {
+                "status": "failed",
+                "language": "json",
+                "path": str(path),
+                "line": line,
+                "column": col,
+                "message": msg,
+                "candidate_context": _format_candidate_context(text, line, radius=5, col_no=col),
+            }
+    return {"status": "skipped", "language": ext or "unknown"}
+
+
+def _normalize_syntax_mode(mode: str | None) -> str:
+    m = str(mode or "warn").strip().lower()
+    if m not in ("off", "warn", "strict"):
+        raise ValueError("syntax_check must be one of: off, warn, strict.")
+    return m
+
+
+def patch_at(
+    path,
+    name,
+    expected,
+    edits,
+    dry_run,
+    *,
+    project: str = "",
+    directory: Path | None = None,
+    syntax_check: str = "warn",
+):
+    mode_check = _normalize_syntax_mode(syntax_check)
     notes: list[str] = []
+    syntax_diag: dict[str, Any] | None = None
     with _writers, pin_parents(path):
         sha, before = read_text(path)
         if not matches_expected_sha256(sha, expected):
@@ -535,6 +637,15 @@ def patch_at(path, name, expected, edits, dry_run, *, project: str = "", directo
             raise ValueError("A text patch cannot contain NUL bytes.")
         diff = unified(before, after, name)
         changed = before != after
+        if changed and mode_check != "off":
+            diag = check_syntax_in_memory(path, after)
+            if diag.get("status") == "failed":
+                syntax_diag = diag
+                if mode_check == "strict":
+                    raise ValueError(
+                        f"Syntax check failed (nothing written): {name}:{diag['line']}:{diag['column']}: "
+                        f"{diag['message']}\nCandidate context:\n{diag['candidate_context']}"
+                    )
         if changed and not dry_run:
             from .gembridge_ext.checkpoints import record_before_edit
 
@@ -555,6 +666,8 @@ def patch_at(path, name, expected, edits, dry_run, *, project: str = "", directo
               "diff": diff[:RESPONSE_LIMIT], "diff_truncated": len(diff) > RESPONSE_LIMIT}
     if notes:
         result["notes"] = notes
+    if syntax_diag is not None:
+        result["syntax"] = syntax_diag
     return result
 
 
@@ -567,9 +680,11 @@ class PlannedPatch:
     after_sha256: str
     mode: int | None
     notes: list[str] = field(default_factory=list)
+    syntax: dict[str, Any] | None = None
 
 
-def plan_patches(paths, files, dry_run, *, include_hints=True):
+def plan_patches(paths, files, dry_run, *, include_hints=True, syntax_check: str = "warn"):
+    mode_check = _normalize_syntax_mode(syntax_check)
     plans, errors = [], []
     for path, item in zip(paths, files):
         try:
@@ -585,10 +700,22 @@ def plan_patches(paths, files, dry_run, *, include_hints=True):
                 raise ValueError("Result would exceed the 8 MiB project text limit.")
             if b"\x00" in data:
                 raise ValueError("A text patch cannot contain NUL bytes.")
+            syntax_diag: dict[str, Any] | None = None
+            if after != before and mode_check != "off":
+                diag = check_syntax_in_memory(path, after)
+                if diag.get("status") == "failed":
+                    syntax_diag = diag
+                    if mode_check == "strict":
+                        raise ValueError(
+                            f"Syntax check failed at L{diag['line']}:{diag['column']}: {diag['message']}\n"
+                            f"Candidate context:\n{diag['candidate_context']}"
+                        )
             mode = None
             if after != before and not dry_run:
                 _, mode = prepare_write_target(path, overwrite=True)
-            plans.append(PlannedPatch(path, before, after, sha, hashlib.sha256(data).hexdigest(), mode, notes))
+            plans.append(PlannedPatch(
+                path, before, after, sha, hashlib.sha256(data).hexdigest(), mode, notes, syntax_diag,
+            ))
         except (OSError, ValueError) as exc:
             errors.append(f"{item.path}: {exc}")
     if errors:
@@ -644,11 +771,11 @@ def _publish_patches(plans):
     return bool(staged)
 
 
-def _patch_batch(projects, files, dry_run, project, worktree):
+def _patch_batch(projects, files, dry_run, project, worktree, *, syntax_check: str = "warn"):
     project_id, _, checkout = projects.select(project, worktree)
     with _writers:
         paths = batch_paths(projects, checkout, (item.path for item in files))
-        plans = plan_patches(paths, files, dry_run)
+        plans = plan_patches(paths, files, dry_run, syntax_check=syntax_check)
         diff = "".join(unified(plan.before, plan.after, plan.path.relative_to(checkout)) for plan in plans)
         if not dry_run and any(plan.mode is not None for plan in plans):
             from .gembridge_ext.checkpoints import record_before_edit
@@ -659,7 +786,8 @@ def _patch_batch(projects, files, dry_run, project, worktree):
     return {"checkout": str(checkout), "written": written,
             "files": [{"path": str(plan.path), "before_sha256": plan.before_sha256,
                        "after_sha256": plan.after_sha256, "changed": plan.before != plan.after,
-                       **({"notes": plan.notes} if plan.notes else {})} for plan in plans],
+                       **({"notes": plan.notes} if plan.notes else {}),
+                       **({"syntax": plan.syntax} if plan.syntax else {})} for plan in plans],
             "diff": diff[:RESPONSE_LIMIT], "diff_truncated": len(diff) > RESPONSE_LIMIT}
 
 
@@ -730,25 +858,31 @@ def add_edit_tools(mcp, projects):
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     def apply_patch(path: str, edits: Annotated[list[Edit], Field(min_length=1, max_length=24)],
                     expected_sha256: Annotated[str | None, AfterValidator(normalize_expected_sha256)] = None,
-                    dry_run: bool = False, project: str | None = None, worktree: str | None = None) -> dict:
-        """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Both expected_sha256 (optional; accepts 12–64 hex prefix when provided) and start_line (optional soft anchor for disambiguation) may be omitted when old_text is unambiguous. Rejects stale hashes, ambiguous or overlapping matches; dry_run previews the unified diff."""
+                    dry_run: bool = False, syntax_check: Literal["off", "warn", "strict"] = "warn",
+                    project: str | None = None, worktree: str | None = None) -> dict:
+        """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Both expected_sha256 (optional; accepts 12–64 hex prefix when provided) and start_line (optional soft anchor for disambiguation) may be omitted when old_text is unambiguous. Rejects stale hashes, ambiguous or overlapping matches; runs zero-subprocess in-memory syntax pre-check for Python/JSON (syntax_check=off|warn|strict, default warn); dry_run previews the unified diff."""
         project_id, _, checkout = projects.select(project, worktree)
         dest = projects.path(checkout, path)
         return patch_at(dest, str(dest.relative_to(checkout)), expected_sha256, edits, dry_run,
-                        project=project_id, directory=getattr(projects, "state_dir", None))
+                        project=project_id, directory=getattr(projects, "state_dir", None),
+                        syntax_check=syntax_check)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def patch_project_files(
         files: Annotated[list[PatchFile], Field(min_length=1, max_length=8), AfterValidator(_limit_batch_edits)],
-        dry_run: bool = False, project: str | None = None, worktree: str | None = None,
+        dry_run: bool = False, syntax_check: Literal["off", "warn", "strict"] = "warn",
+        project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
         """Patch 1–8 local UTF-8 files (8 MiB/file, 1–12 edits/file, 36 edits total).
         Prefer 1–3 related files per call; split cross-module edits into smaller batches to avoid long generation and full-batch retries.
         Use exact old_text; expected_sha256 (optional, 12–64 hex prefix when provided) and start_line may be omitted when unambiguous. dry_run previews only.
+        Runs zero-subprocess in-memory syntax pre-check for Python/JSON (syntax_check=off|warn|strict, default warn).
         Report all invalid files without writing; attempt rollback on publish failure.
         批量补丁：支持 1–8 个本机 UTF-8 文件（建议单次 1–3 个关联文件，跨模块分批提交，避免单步耗时过长或单处校验失败整批重来）；每个最多 8 MiB、1–12 处修改，合计最多 36 处。无歧义时可省略 start_line 与 expected_sha256（传入时支持 12–64 位十六进制前缀）。
         校验失败汇总报错、不写盘；替换中途失败尽力回滚。"""
-        return await asyncio.to_thread(_patch_batch, projects, files, dry_run, project, worktree)
+        return await asyncio.to_thread(
+            _patch_batch, projects, files, dry_run, project, worktree, syntax_check=syntax_check,
+        )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def write_project_files(

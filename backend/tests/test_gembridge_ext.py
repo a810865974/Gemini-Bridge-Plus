@@ -4469,7 +4469,10 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["search_hits"], ["src/worker.py"])
             self.assertEqual(list(res["grep"].keys()), ["TARGET_TOKEN", "OTHER_TOKEN"])
-            self.assertEqual([m["path"] for m in res["grep"]["TARGET_TOKEN"]], ["src/worker.py"])
+            self.assertEqual(
+                [m["path"] for m in res["grep"]["TARGET_TOKEN"] if not m.get("context")],
+                ["src/worker.py"],
+            )
             self.assertEqual(res["reads"][0]["sha256"], hashlib.sha256(py_file.read_bytes()).hexdigest())
 
             # 2. grep_files_only returns deduplicated file paths

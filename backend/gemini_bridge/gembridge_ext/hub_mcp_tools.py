@@ -100,6 +100,11 @@ def _project_inspect_summary(arguments: dict[str, Any]) -> str:
 
     parts = [
         preview("读", [clean(item.get("path")) for item in values("read_items")[:8] if isinstance(item, dict)], paths=True),
+        preview("符", [
+            f"{clean(item.get('path'))}:{clean(item.get('symbol'))}"
+            for item in values("read_symbols")[:8]
+            if isinstance(item, dict) and clean(item.get("path")) and clean(item.get("symbol"))
+        ]),
         preview("纲", [clean(item) for item in values("outline_files")[:8]], paths=True),
         preview("列", [clean(item) for item in values("list_dirs")[:8]], paths=True),
         preview("搜", [clean(arguments.get("search_query")), *[clean(item) for item in values("grep_queries")[:6]]], quoted=True),
@@ -282,10 +287,44 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
                 cand = _resolve_project_target(resolver.projects, root, sx)
                 tfiles.append(str(cand))
             return Scope(project_id, ("write", "command"), tfiles[:16], f"{badge} 代码执行与验证"[:240])
+        known_projects = resolver.projects.config.get("projects") or {}
+        if action == "agent_job_status" and arguments.get("job_ids") is not None:
+            raw_ids = arguments.get("job_ids")
+            clean_ids: list[str] = []
+            seen_ids: set[str] = set()
+            if isinstance(raw_ids, (list, tuple)):
+                for raw_id in raw_ids:
+                    s = str(raw_id or "").strip()
+                    if s and s not in seen_ids:
+                        seen_ids.add(s)
+                        clean_ids.append(s)
+            explicit_proj = arguments.get("project") is not None and str(arguments.get("project") or "").strip() != ""
+            owner_pids: set[str] = set()
+            for item_id in clean_ids:
+                owner_pid = me_mgr.get_job_project_id(item_id)
+                if owner_pid:
+                    if owner_pid not in known_projects:
+                        raise PermissionError(f"任务 {item_id} 属于未登记项目或无权访问，拒绝批量查询。")
+                    owner_pids.add(owner_pid)
+            if len(owner_pids) > 1:
+                raise PermissionError(
+                    f"job_ids 跨越多个项目（{', '.join(sorted(owner_pids))}），拒绝批量查询。"
+                )
+            if len(owner_pids) == 1:
+                real_pid = next(iter(owner_pids))
+                if explicit_proj and real_pid != project_id:
+                    raise PermissionError(
+                        f"job_ids 属于项目 {real_pid}，与请求项目 {project_id} 不一致，拒绝批量查询。"
+                    )
+                project_id = real_pid
+            shown = ", ".join(clean_ids[:3])
+            extra = f" +{len(clean_ids) - 3}" if len(clean_ids) > 3 else ""
+            summary = f"批量查询协同任务 ({len(clean_ids)}) {shown}{extra}".strip() if clean_ids else "批量查询协同任务 (0)"
+            return Scope(project_id, ("read",), [], summary[:240])
         jid = str(arguments.get("job_id") or "").strip()
         if jid:
             owner_pid = me_mgr.get_job_project_id(jid)
-            if owner_pid and owner_pid in (resolver.projects.config.get("projects") or {}):
+            if owner_pid and owner_pid in known_projects:
                 project_id = owner_pid
         if action == "agent_job_status":
             return Scope(project_id, ("read",), [], f"查询协同任务 {jid}".strip()[:240])
@@ -384,13 +423,14 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         grep_queries: list[str] | None = None,
         grep_regex: bool = False,
         grep_glob: str | None = None,
-        grep_context: int = 0,
+        grep_context: int | None = None,
         grep_files_only: bool = False,
         outline_files: list[str] | None = None,
         read_items: list[Any] | None = None,
+        read_symbols: list[Any] | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """1-step compound read-only project probe: list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries, with optional glob/context/files_only), extract file symbol outlines with line ranges (outline_files), and read numbered file slices with sha256 in a single call. Each read_items entry accepts path, start_line, and max_lines."""
+        """1-step compound read-only project probe: list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries; when grep_context is omitted and grep_files_only is false, sparse 1-3 hits auto-expand ±5 lines and 4-10 hits ±2 lines; pass 0 to disable), extract file symbol outlines with line ranges (outline_files), read exact symbol bodies with whole-file sha256 (read_symbols: [{path, symbol}]), and read numbered file slices with sha256 in a single call."""
         _, _, root = ctx.projects.select(project, None)
         return project_inspect_impl(
             root,
@@ -403,6 +443,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             grep_files_only=grep_files_only,
             outline_files=outline_files,
             read_items=read_items,
+            read_symbols=read_symbols,
             path_guard=getattr(ctx.projects, "path", None),
             blocked_roots=(state.resolve(),),
         )
@@ -520,18 +561,72 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def agent_job_status(
         job_id: str = "",
+        job_ids: list[str] | None = None,
         limit: int = 10,
         wait_sec: int = 0,
+        wait_mode: str = "all",
         include_log_tail: bool = False,
         tail_chars: int = 4000,
         project: str | None = None,
         preview_version: str | None = None,
+        preview_versions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Check status and retrieve L0 digest of a Codex/AGY collaboration job (pass wait_sec up to 40s to wait server-side instead of polling; set include_log_tail=true to read full log tail), or list recent jobs if job_id is omitted."""
+        """Check status and retrieve L0 digest of one or more Codex/AGY collaboration jobs (pass job_ids to wait concurrently on up to 8 same-project jobs with a shared wait_sec deadline and wait_mode="all"|"any"; pass wait_sec up to 40s to wait server-side instead of polling; set include_log_tail=true to read full log tail), or list recent jobs if both job_id and job_ids are omitted."""
+        if job_ids is not None:
+            clean_ids: list[str] = []
+            seen_ids: set[str] = set()
+            for raw_id in job_ids:
+                s = str(raw_id or "").strip()
+                if s and s not in seen_ids:
+                    seen_ids.add(s)
+                    clean_ids.append(s)
+                    if len(clean_ids) >= 8:
+                        break
+            known_projects = ctx.projects.config.get("projects") or {}
+            if project is not None and str(project).strip():
+                scoped_pid, _, _ = ctx.projects.select(project, None)
+            else:
+                owner_pids = {
+                    pid for item_id in clean_ids
+                    if (pid := me_mgr.get_job_project_id(item_id))
+                }
+                if len(owner_pids) == 1:
+                    only_pid = next(iter(owner_pids))
+                    scoped_pid = only_pid if only_pid in known_projects else ctx.projects.select(None, None)[0]
+                else:
+                    scoped_pid, _, _ = ctx.projects.select(None, None)
+            raw_items = await me_mgr.wait_for_jobs(
+                clean_ids,
+                wait_sec=wait_sec,
+                wait_mode=wait_mode,
+                include_log_tail=include_log_tail,
+                tail_chars=tail_chars,
+                project_id=scoped_pid,
+            )
+            from .multi_engine.manager import preview_delta
+            pv_map = preview_versions if isinstance(preview_versions, dict) else {}
+            projected_jobs: list[dict[str, Any]] = []
+            for item in raw_items:
+                if item.get("ok") is False and "status" not in item:
+                    projected_jobs.append(item)
+                    continue
+                item_pv = pv_map.get(str(item.get("jobId") or ""))
+                delta_item = item if (include_log_tail or item.get("status") != "running") else preview_delta(item, item_pv)
+                projected_jobs.append(_project_agent_job_for_model(delta_item))
+            all_done = all(
+                (j.get("ok") is False and "status" not in j) or j.get("status") != "running"
+                for j in projected_jobs
+            )
+            return {
+                "ok": True,
+                "allDone": all_done,
+                "jobs": projected_jobs,
+                "pilotGuard": me_mgr.get_pilot_guard_watermark(),
+            }
         if job_id.strip():
             owner_pid = me_mgr.get_job_project_id(job_id)
             scoped_pid = None
-            if project is not None:
+            if project is not None and str(project).strip():
                 scoped_pid, _, _ = ctx.projects.select(project, None)
             elif owner_pid and owner_pid in (ctx.projects.config.get("projects") or {}):
                 scoped_pid = owner_pid
