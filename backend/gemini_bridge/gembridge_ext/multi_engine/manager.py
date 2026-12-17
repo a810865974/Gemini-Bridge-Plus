@@ -305,8 +305,11 @@ class MultiEngineManager:
         cfg: dict[str, Any],
         codex_res: dict[str, Any] | None = None,
         agy_res: dict[str, Any] | None = None,
+        web_res: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return self._quota_models.merge_quota_snapshot(base, cfg=cfg, codex_res=codex_res, agy_res=agy_res)
+        return self._quota_models.merge_quota_snapshot(
+            base, cfg=cfg, codex_res=codex_res, agy_res=agy_res, web_res=web_res,
+        )
 
     async def get_dual_quota(self, *, force: bool = False, engine: str | None = None) -> dict[str, Any]:
         return await self._quota_models.get_dual_quota(force=force, engine=engine)

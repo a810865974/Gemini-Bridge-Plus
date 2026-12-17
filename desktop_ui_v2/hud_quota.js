@@ -86,24 +86,50 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
 
     const agyEnabled = safeData.agyEnabled !== false;
     const codexEnabled = safeData.codexEnabled !== false;
-    const enabledCount = (agyEnabled ? 1 : 0) + (codexEnabled ? 1 : 0);
-    if (enabledCount === 0) {
+    const webEnabled = safeData.geminiWebEnabled !== false;
+    const groups = [
+      { key: "agy", enabled: agyEnabled },
+      { key: "codex", enabled: codexEnabled },
+      { key: "gemini_web", enabled: webEnabled },
+    ];
+    const visibleGroups = groups.filter((g) => g.enabled);
+    if (visibleGroups.length === 0) {
       strip.classList.add("hidden");
       return;
     }
     strip.classList.remove("hidden");
-    strip.dataset.engines = String(enabledCount);
+    strip.dataset.engines = String(visibleGroups.length);
 
-    const agyGroup = strip.querySelector('[data-q-engine="agy"]');
-    const codexGroup = strip.querySelector('[data-q-engine="codex"]');
-    if (agyGroup) agyGroup.classList.toggle("hidden", !agyEnabled);
-    if (codexGroup) codexGroup.classList.toggle("hidden", !codexEnabled);
+    let visibleIdx = 0;
+    for (const g of groups) {
+      const el = strip.querySelector(`[data-q-engine="${g.key}"]`);
+      if (!el) continue;
+      el.classList.toggle("hidden", !g.enabled);
+      if (g.enabled) {
+        if (visibleGroups.length > 1 && visibleIdx % 2 === 1) {
+          el.dataset.col = "right";
+        } else {
+          delete el.dataset.col;
+        }
+        if (visibleIdx >= 2) {
+          el.dataset.row = "2";
+        } else {
+          delete el.dataset.row;
+        }
+        visibleIdx += 1;
+      } else {
+        delete el.dataset.col;
+        delete el.dataset.row;
+      }
+    }
 
     const slots = [
       { key: "agy5h", info: safeData.agy5h, err: safeData.agyError || fetchErr, name: "AGY (Gemini) 5小时额度" },
       { key: "agy7d", info: safeData.agy7d, err: safeData.agyError || fetchErr, name: "AGY (Gemini) 周额度" },
       { key: "gpt5h", info: safeData.gpt5h, err: safeData.codexError || fetchErr, name: "GPT (Codex) 5小时额度" },
       { key: "gpt7d", info: safeData.gpt7d, err: safeData.codexError || fetchErr, name: "GPT (Codex) 周额度" },
+      { key: "web5h", info: safeData.web5h, err: safeData.webError || fetchErr, name: "Gemini Web 当前用量（短周期）" },
+      { key: "web7d", info: safeData.web7d, err: safeData.webError || fetchErr, name: "Gemini Web 每周限额" },
     ];
     for (const s of slots) {
       const item = strip.querySelector(`[data-q-slot="${s.key}"]`);

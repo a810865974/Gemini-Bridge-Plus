@@ -47,12 +47,52 @@ def _validate_loopback_ws_url(ws_url: str) -> str:
     return ws_url
 
 
+_NON_CHAT_PATH_PREFIXES = (
+    "/usage",
+    "/settings",
+    "/extensions",
+    "/updates",
+    "/faq",
+    "/subscriptions",
+    "/saved-info",
+    "/scheduled",
+    "/library",
+)
+
+
 def is_gemini_page_url(url: str) -> bool:
     """Strictly verify HTTPS scheme and exact allowed Gemini hostname."""
     if not url or not isinstance(url, str):
         return False
     parsed = urlparse(url)
     return parsed.scheme == "https" and (parsed.hostname or "").lower() in _ALLOWED_GEMINI_HOSTS
+
+
+def _normalized_gemini_path(url: str) -> str:
+    path = (urlparse(url).path or "/").rstrip("/").lower()
+    parts = [p for p in path.split("/") if p]
+    if len(parts) >= 2 and parts[0] == "u" and parts[1].isdigit():
+        return "/" + "/".join(parts[2:])
+    return path or "/"
+
+
+def is_gemini_chat_url(url: str) -> bool:
+    """Verify URL is an interactive Gemini chat page (excluding /usage, /settings, etc.)."""
+    if not is_gemini_page_url(url):
+        return False
+    path = _normalized_gemini_path(url)
+    for prefix in _NON_CHAT_PATH_PREFIXES:
+        if path == prefix or path.startswith(prefix + "/"):
+            return False
+    return True
+
+
+def is_gemini_usage_url(url: str) -> bool:
+    """Verify URL is a Gemini Web /usage page (including /u/<n>/usage)."""
+    if not is_gemini_page_url(url):
+        return False
+    path = _normalized_gemini_path(url)
+    return path == "/usage" or path.startswith("/usage/")
 
 
 async def get_cdp_version(port: int = DEFAULT_CDP_PORT, *, timeout: float = 3.0) -> dict[str, Any]:
@@ -83,7 +123,7 @@ async def list_gemini_tabs(port: int = DEFAULT_CDP_PORT, *, timeout: float = 3.0
             continue
         t_url = str(t.get("url") or "")
         ws_url = str(t.get("webSocketDebuggerUrl") or "")
-        if is_gemini_page_url(t_url) and ws_url:
+        if is_gemini_chat_url(t_url) and ws_url:
             out.append({
                 "id": str(t.get("id") or ""),
                 "title": str(t.get("title") or ""),
