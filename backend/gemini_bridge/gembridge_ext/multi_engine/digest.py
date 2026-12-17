@@ -45,7 +45,7 @@ def _distill_diff_with_flash(changed: list[str], diff_info: dict[str, Any], stat
         if remaining < 0:
             return None
 
-        call_cfg = {**cfg, "timeoutSeconds": max(float(cfg.get("timeoutSeconds") or 0.0), 30.0)}
+        call_cfg = ai_reviewer.with_min_timeout(cfg, 30.0)
         patch = str(diff_info.get("diffForFlash") or "")[:MAX_FLASH_DIFF_CHARS]
         raw = ai_reviewer._call_llm(
             call_cfg,

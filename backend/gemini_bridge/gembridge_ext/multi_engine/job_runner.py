@@ -366,21 +366,24 @@ async def _run_preflight_review(
     review_fn = _mgr_attr("review_delegate_request", review_delegate_request)
     try:
         review_cfg = reviewer_mod.load_review_config(mgr.state)
-        shared_timeout = float(review_cfg.get("timeoutSeconds") or 12.0)
-        review = await asyncio.wait_for(
-            asyncio.to_thread(
-                review_fn,
-                state_dir=mgr.state, engine=eng, prompt=str(prompt or ""),
-                effort=eff, effort_policy=effort_policy, explicit_override=explicit_override,
-                file_facts=file_facts_for_check,
-                session_facts=session_facts_for_check,
-                fast_path=bool(guard_decision.fast_path) if guard_decision is not None else False,
-                readonly=readonly, guard_enabled=guard_enabled,
-                quota_facts=quota_facts,
-                project_root=root_path,
-                enabled_engines=enabled_engines,
-            ),
-            timeout=shared_timeout + 1.0,
+        resolve_fn = getattr(reviewer_mod, "resolve_llm_timeout", ai_reviewer.resolve_llm_timeout)
+        shared_timeout = resolve_fn(review_cfg)
+        review_coro = asyncio.to_thread(
+            review_fn,
+            state_dir=mgr.state, engine=eng, prompt=str(prompt or ""),
+            effort=eff, effort_policy=effort_policy, explicit_override=explicit_override,
+            file_facts=file_facts_for_check,
+            session_facts=session_facts_for_check,
+            fast_path=bool(guard_decision.fast_path) if guard_decision is not None else False,
+            readonly=readonly, guard_enabled=guard_enabled,
+            quota_facts=quota_facts,
+            project_root=root_path,
+            enabled_engines=enabled_engines,
+        )
+        review = (
+            await review_coro
+            if shared_timeout is None
+            else await asyncio.wait_for(review_coro, timeout=shared_timeout + 1.0)
         )
     except asyncio.CancelledError:
         raise

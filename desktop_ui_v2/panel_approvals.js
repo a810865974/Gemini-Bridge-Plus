@@ -13,12 +13,16 @@ export function createApprovalsPanel({
   renderBuiltinPlugins,
 }) {
   function openAiConfigCard() {
-    switchView("approvals");
+    switchView("plugins");
     const aiCard = document.getElementById("ai-review-card");
+    loadAiConfig();
     if (aiCard) {
       aiCard.classList.remove("hidden");
-      loadAiConfig();
-      aiCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          aiCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+      });
     }
   }
 
@@ -30,8 +34,12 @@ export function createApprovalsPanel({
     if (state.view === "plugins") renderBuiltinPlugins();
   }
 
-  function normalizeDelegatePrecheckTimeout(seconds) {
-    return [5, 10, 30].includes(seconds) ? seconds : 10;
+  function normalizeAiTimeoutSeconds(seconds) {
+    const n = Number(seconds);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    if (n <= 10) return 10;
+    if (n <= 20) return 20;
+    return 30;
   }
 
   async function loadAiConfig() {
@@ -45,9 +53,9 @@ export function createApprovalsPanel({
     const model = document.getElementById("ai-model");
     const key = document.getElementById("ai-api-key");
     const precheck = document.getElementById("ai-delegate-precheck");
-    const timeout = document.getElementById("ai-delegate-precheck-timeout");
+    const timeout = document.getElementById("ai-timeout-seconds");
     if (precheck) precheck.checked = cfg.delegatePrecheck !== false;
-    if (timeout) timeout.value = String(normalizeDelegatePrecheckTimeout(cfg.delegatePrecheckTimeoutSec));
+    if (timeout) timeout.value = String(normalizeAiTimeoutSeconds(cfg.timeoutSeconds));
     if (prov) prov.value = cfg.provider || "openai";
     if (url) url.value = cfg.baseUrl || "";
     if (model) model.value = cfg.model || "";
@@ -195,15 +203,17 @@ export function createApprovalsPanel({
   }
 
   function readAiForm() {
+    const timeoutSec = normalizeAiTimeoutSeconds(
+      document.getElementById("ai-timeout-seconds")?.value
+    );
     return {
       provider: document.getElementById("ai-provider")?.value || "openai",
       baseUrl: document.getElementById("ai-base-url")?.value.trim() || "",
       model: document.getElementById("ai-model")?.value.trim() || "",
       apiKey: document.getElementById("ai-api-key")?.value.trim() || "",
       delegatePrecheck: document.getElementById("ai-delegate-precheck")?.checked ?? true,
-      delegatePrecheckTimeoutSec: normalizeDelegatePrecheckTimeout(
-        Number(document.getElementById("ai-delegate-precheck-timeout")?.value)
-      ),
+      timeoutSeconds: timeoutSec,
+      delegatePrecheckTimeoutSec: timeoutSec,
     };
   }
 
@@ -244,14 +254,7 @@ export function createApprovalsPanel({
       });
     }
 
-    const aiCard = document.getElementById("ai-review-card");
-    const toggleAiCard = () => {
-      if (!aiCard) return;
-      aiCard.classList.toggle("hidden");
-      if (!aiCard.classList.contains("hidden")) loadAiConfig();
-    };
-    document.getElementById("btn-ai-cfg-toggle")?.addEventListener("click", toggleAiCard);
-    document.getElementById("btn-ai-cfg-close")?.addEventListener("click", () => aiCard?.classList.add("hidden"));
+    document.getElementById("btn-ai-cfg-toggle")?.addEventListener("click", openAiConfigCard);
 
     document.getElementById("ai-provider")?.addEventListener("change", (e) => {
       const v = e.target.value;

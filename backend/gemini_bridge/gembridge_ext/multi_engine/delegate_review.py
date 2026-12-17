@@ -166,9 +166,9 @@ def review_delegate_request(
         ready, cfg, _ = ai_reviewer.is_flash_model_ready(state_dir)
         if not ready or not cfg or not cfg.get("delegatePrecheck", True):
             return skipped
-        # Share the exact same timeoutSeconds setting as the approval-queue AI reviewer.
-        shared_timeout = float(cfg.get("timeoutSeconds") or 12.0)
-        call_cfg = {**cfg, "timeoutSeconds": shared_timeout}
+        # Share the exact same timeoutSeconds setting as the lightweight assistant model (0 = unlimited).
+        shared_timeout = ai_reviewer.resolve_llm_timeout(cfg)
+        call_cfg = {**cfg, "timeoutSeconds": 0.0 if shared_timeout is None else shared_timeout}
         sampled_prompt, truncated = _sample_prompt_for_review(prompt)
         facts: dict[str, Any] = {
             "engine": engine, "effort": effort, "effort_policy": effort_policy,

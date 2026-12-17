@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -32,7 +33,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "baseUrl": "https://api.openai.com/v1",
     "apiKey": "",
     "model": "gpt-4o-mini",
-    "timeoutSeconds": 12.0,
+    "timeoutSeconds": 0.0,
     "delegatePrecheck": True,
     "delegatePrecheckTimeoutSec": 10,
     "configVersion": 1,
@@ -40,6 +41,31 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "verifiedAt": "",
     "verifiedLatencyMs": 0,
 }
+
+
+def resolve_llm_timeout(cfg: dict[str, Any] | None, *, min_seconds: float | None = None) -> float | None:
+    """Resolve effective HTTP timeout in seconds; 0/None means unlimited (no timeout)."""
+    if not isinstance(cfg, dict) or "timeoutSeconds" not in cfg:
+        raw = DEFAULT_CONFIG["timeoutSeconds"]
+    else:
+        raw = cfg.get("timeoutSeconds")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    if min_seconds is not None:
+        return max(val, float(min_seconds))
+    return val
+
+
+def with_min_timeout(cfg: dict[str, Any], min_seconds: float) -> dict[str, Any]:
+    """Preserve unlimited (0.0) timeout while enforcing a floor for positive finite timeouts."""
+    resolved = resolve_llm_timeout(cfg, min_seconds=min_seconds)
+    return {**cfg, "timeoutSeconds": 0.0 if resolved is None else resolved}
 
 _CRITICAL_CMD_RE = re.compile(
     r"(?i)(?:"
@@ -138,16 +164,29 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     else:
         api_key = str(prev.get("apiKey") or "").strip()
 
-    timeout_raw = src.get("timeoutSeconds") if "timeoutSeconds" in src else prev.get("timeoutSeconds", 12.0)
-    try:
-        timeout_sec = float(timeout_raw)
-    except (TypeError, ValueError):
-        timeout_sec = 12.0
-    timeout_sec = max(3.0, min(30.0, timeout_sec))
+    timeout_raw = src.get("timeoutSeconds") if "timeoutSeconds" in src else prev.get("timeoutSeconds", 0.0)
+    if timeout_raw is None or isinstance(timeout_raw, bool):
+        timeout_sec = 0.0
+    else:
+        try:
+            timeout_sec = float(timeout_raw)
+        except (TypeError, ValueError):
+            timeout_sec = 0.0
+    timeout_sec = 0.0 if (not math.isfinite(timeout_sec) or timeout_sec <= 0) else max(3.0, min(300.0, timeout_sec))
     precheck = src.get("delegatePrecheck", prev.get("delegatePrecheck", True))
     precheck_timeout = src.get("delegatePrecheckTimeoutSec", prev.get("delegatePrecheckTimeoutSec", 10))
     if type(precheck_timeout) is not int:
         precheck_timeout = 10
+    if precheck_timeout <= 0:
+        norm_precheck_timeout = 0
+    elif precheck_timeout <= 5:
+        norm_precheck_timeout = 5
+    elif precheck_timeout <= 10:
+        norm_precheck_timeout = 10
+    elif precheck_timeout <= 20:
+        norm_precheck_timeout = 20
+    else:
+        norm_precheck_timeout = 30
 
     return {
         "provider": provider,
@@ -156,7 +195,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "model": model,
         "timeoutSeconds": timeout_sec,
         "delegatePrecheck": precheck if isinstance(precheck, bool) else True,
-        "delegatePrecheckTimeoutSec": 5 if precheck_timeout <= 5 else 30 if precheck_timeout >= 30 else 10,
+        "delegatePrecheckTimeoutSec": norm_precheck_timeout,
     }
 
 
@@ -473,7 +512,7 @@ def _call_llm(
     base_url = cfg["baseUrl"].rstrip("/")
     model = cfg["model"]
     api_key = cfg["apiKey"]
-    timeout = float(cfg.get("timeoutSeconds") or 12.0)
+    timeout = resolve_llm_timeout(cfg)
 
     if provider == "gemini":
         url = f"{base_url}/models/{urllib.parse.quote(model, safe='')}:generateContent"
@@ -517,7 +556,8 @@ def _call_llm(
         method="POST",
         headers=headers,
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    urlopen_kwargs: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
+    with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
         payload = json.loads(resp.read(128 * 1024).decode("utf-8", errors="replace"))
 
     if provider == "gemini":

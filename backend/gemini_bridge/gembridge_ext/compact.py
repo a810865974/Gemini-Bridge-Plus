@@ -584,8 +584,7 @@ def _distill_failure_with_flash(
     if not ready or cfg is None:
         return None, f"unverified:{reason}"
 
-    call_cfg = dict(cfg)
-    call_cfg["timeoutSeconds"] = max(float(cfg.get("timeoutSeconds") or 0.0), _FLASH_DISTILL_MIN_TIMEOUT_SEC)
+    call_cfg = ai_reviewer.with_min_timeout(cfg, _FLASH_DISTILL_MIN_TIMEOUT_SEC)
     window = _build_flash_log_window(lines)
     system_prompt = (
         "You distill failed CLI/test logs into strict extractive JSON. "

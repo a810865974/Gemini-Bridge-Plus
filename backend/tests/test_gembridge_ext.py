@@ -4799,7 +4799,7 @@ class TestGemBridgeExt(unittest.TestCase):
             with patch.object(ai_reviewer, "_call_llm", return_value=response) as llm:
                 semantic = manager._distill_diff_with_flash(changed, diff, state)
                 self.assertIsNotNone(semantic)
-                self.assertGreaterEqual(llm.call_args.args[0]["timeoutSeconds"], 30.0)
+                self.assertEqual(llm.call_args.args[0]["timeoutSeconds"], 0.0)
                 self.assertIsNone(llm.call_args.kwargs["max_tokens"])
                 self.assertEqual(llm.call_args.args[2].split("\nGit 补丁：\n", 1)[1], diff["diffForFlash"][:40_000])
             header, first, second, last = semantic.splitlines()
@@ -5029,7 +5029,7 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.assertEqual(len(pending["summaryPreview"]), 24000)
                     await mgr._summarize_hud_text(job, long_reply)
                     self.assertEqual(sum(call.args[2] == long_reply for call in llm.call_args_list), 1)
-                    self.assertGreaterEqual(llm.call_args.args[0]["timeoutSeconds"], 30.0)
+                    self.assertEqual(llm.call_args.args[0]["timeoutSeconds"], 0.0)
                     self.assertIsNone(llm.call_args.kwargs["max_tokens"])
                 finally:
                     release.set()

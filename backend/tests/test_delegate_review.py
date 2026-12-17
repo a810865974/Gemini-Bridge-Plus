@@ -65,7 +65,7 @@ class DelegateReviewTests(unittest.TestCase):
         self.assertIs(initial["delegatePrecheck"], True)
         self.assertEqual(initial["delegatePrecheckTimeoutSec"], 10)
         ai_reviewer.save_review_config(self.state, {"delegatePrecheck": False})
-        for value, expected in ((1, 5), (5, 5), (10, 10), (18, 10), (30, 30), (40, 30), (None, 10)):
+        for value, expected in ((0, 0), (1, 5), (5, 5), (10, 10), (18, 20), (30, 30), (40, 30), (None, 10)):
             with self.subTest(value=value):
                 public = ai_reviewer.save_review_config(self.state, {"delegatePrecheckTimeoutSec": value})
                 saved = ai_reviewer.load_review_config(self.state)
@@ -74,6 +74,40 @@ class DelegateReviewTests(unittest.TestCase):
                     self.assertEqual(cfg["delegatePrecheckTimeoutSec"], expected)
                 self.assertTrue(public["verified"])
                 self.assertEqual(saved["verifiedFingerprint"], initial["verifiedFingerprint"])
+
+    def test_unlimited_timeout_helpers_and_call_llm(self):
+        # Default timeoutSeconds is 0.0 (unlimited)
+        self.assertEqual(ai_reviewer.DEFAULT_CONFIG["timeoutSeconds"], 0.0)
+        self.assertIsNone(ai_reviewer.resolve_llm_timeout({}))
+        self.assertIsNone(ai_reviewer.resolve_llm_timeout({"timeoutSeconds": 0}))
+        self.assertIsNone(ai_reviewer.resolve_llm_timeout({"timeoutSeconds": None}))
+        self.assertIsNone(ai_reviewer.resolve_llm_timeout({"timeoutSeconds": True}))
+        self.assertIsNone(ai_reviewer.resolve_llm_timeout({"timeoutSeconds": float("nan")}))
+        self.assertIsNone(ai_reviewer.resolve_llm_timeout({"timeoutSeconds": float("inf")}))
+        self.assertEqual(ai_reviewer.resolve_llm_timeout({"timeoutSeconds": 12}, min_seconds=30.0), 30.0)
+        self.assertEqual(ai_reviewer.with_min_timeout({"timeoutSeconds": 0.0}, 30.0)["timeoutSeconds"], 0.0)
+        self.assertEqual(ai_reviewer.with_min_timeout({"timeoutSeconds": 12.0}, 30.0)["timeoutSeconds"], 30.0)
+
+        # Sanitization rejects bool / NaN / Inf and preserves 0.0 unlimited
+        for bad_val in (True, False, float("nan"), float("inf"), -5, 0):
+            saved = ai_reviewer.save_review_config(self.state, {"timeoutSeconds": bad_val})
+            self.assertEqual(saved["timeoutSeconds"], 0.0)
+
+        # _call_llm omits timeout kwarg when timeoutSeconds=0.0 and passes it when positive
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self, n=-1):
+                return b'{"choices":[{"message":{"content":"pong"}}]}'
+
+        base_cfg = {"provider": "openai", "baseUrl": "https://example.invalid/v1", "model": "qwen", "apiKey": "k"}
+        with patch("urllib.request.urlopen", return_value=_FakeResp()) as m_open:
+            self.assertEqual(ai_reviewer._call_llm({**base_cfg, "timeoutSeconds": 0.0}, "sys", "usr"), "pong")
+            self.assertNotIn("timeout", m_open.call_args.kwargs)
+            self.assertEqual(ai_reviewer._call_llm({**base_cfg, "timeoutSeconds": 15.0}, "sys", "usr"), "pong")
+            self.assertEqual(m_open.call_args.kwargs.get("timeout"), 15.0)
 
     def test_skip_without_llm(self):
         with patch.object(ai_reviewer, "_call_llm") as call:

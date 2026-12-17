@@ -255,7 +255,7 @@ class HudSummarizer:
             raise ValueError("HUD model feature is no longer enabled")
         if expected_model is not None and cfg["model"] != expected_model:
             raise ValueError("HUD model changed")
-        call_cfg = {**cfg, "timeoutSeconds": max(float(cfg.get("timeoutSeconds") or 0.0), 30.0)}
+        call_cfg = ai_reviewer.with_min_timeout(cfg, 30.0)
         is_title = feature == "hudCardTitle"
         output_instruction = (
             '使用简洁中文，目标 10 至 18 字，最多 24 字，不加引号、书名号或句号。输出 JSON 对象 {"title":"…"}。'
