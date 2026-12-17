@@ -172,14 +172,48 @@ html, body.td-body {
 .td-unified-stream {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   max-width: 980px;
   margin: 0 auto;
 }
 
+.td-unified-stream .td-chat-turn {
+  padding: 2px 0;
+  gap: 10px;
+}
+
+.td-unified-stream .td-chat-turn + .td-chat-turn,
+.td-unified-stream .td-chat-log,
+.td-unified-stream .td-chat-changed-files,
+.td-unified-stream .td-chat-review-status,
+.td-unified-stream .td-verify-fold,
+.td-unified-stream .td-chat-raw-fold {
+  border-top: none !important;
+}
+
+.td-unified-stream .td-chat-bubble {
+  min-width: min(76%, 640px);
+  max-width: min(86%, 760px);
+}
+
+.td-chat-avatar-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.td-avatar-time {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
 .td-chat-host-ops-bubble {
   border-style: dashed;
-  max-width: min(86%, 760px);
 }
 
 .td-host-ops-tags {
@@ -187,26 +221,17 @@ html, body.td-body {
   color: var(--muted);
 }
 
+.td-host-ops-digest {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+  margin: 4px 0 2px;
+  word-break: break-word;
+}
+
 .td-bubble-step-list {
   margin-top: 8px;
   gap: 8px;
-}
-
-.td-chat-time {
-  font-size: 11px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  margin-top: 2px;
-  line-height: 1.2;
-}
-
-.td-chat-time-left {
-  padding-left: 42px;
-}
-
-.td-chat-time-right {
-  text-align: right;
-  padding-right: 42px;
 }
 
 .td-file-pill-row {

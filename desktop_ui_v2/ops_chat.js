@@ -446,6 +446,13 @@
     const en = lang === "en";
     const labelLang = en ? "en" : "zh";
     const avatar = (kind, label) => `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><img class="td-chat-avatar-img" src="${avatarSrc[kind] || avatarSrc.codex}" alt="${esc(label)}" /></span>`;
+    const avatarWithTime = (kind, label, timeIso) => {
+      const av = avatar(kind, label);
+      if (!options.unifiedStream) return av;
+      const shortT = formatShortTime(timeIso);
+      if (!shortT) return av;
+      return `<div class="td-chat-avatar-col">${av}<span class="td-avatar-time" title="${esc(formatTime(timeIso))}">${esc(shortT)}</span></div>`;
+    };
     const turnTitle = (step) => [formatAction(step.action), formatTime(step.createdAt || "")]
       .filter(Boolean).join(" · ");
     const groupExpansion = readExpansion();
@@ -579,12 +586,14 @@
       ].filter(Boolean).map((label) => `<span class="pill">${esc(label)}</span>`).join("");
       const notes = entries.filter((st) => isCancel(st) || isError(st.status))
         .map((st) => [formatAction(st.action), formatStatus(st.status), st.log].filter(Boolean).join(" · "));
+      const reqTimeIso = first.createdAt || first.startedAt || "";
+      const replyTimeIso = ref.finishedAt || first.finishedAt || (lastPoll ? new Date(lastPoll * 1000).toISOString() : reqTimeIso);
       const reqHtml = suppressRequest ? "" : `<div class="td-chat-message td-chat-request">
           <div class="td-chat-bubble">
             ${renderStep ? "" : `<div class="td-chat-meta">${esc(turnTitle(first))}</div>`}
             ${reqBodyHtml}
           </div>
-          ${avatar("gemini", "Gemini")}
+          ${avatarWithTime("gemini", "Gemini", reqTimeIso)}
         </div>`;
       const takeBodyHtml = !take
         ? ""
@@ -599,7 +608,7 @@
             </div>
             ${takeBodyHtml}
           </div>
-          ${avatar("gemini", "Gemini")}
+          ${avatarWithTime("gemini", "Gemini", reqTimeIso)}
         </div>` : "";
       const subStepsOpen = Boolean(rawExpansion && rawExpansion.get(subStepsRawKey) === true);
       const subStepsHtml = subSteps.length
@@ -690,18 +699,11 @@
       const reviewStatusHtml = reviewStatus
         ? `<div class="td-chat-review-status td-chat-review-${esc(reviewStatus.kind)}"><span class="td-chat-review-icon" aria-hidden="true">${reviewStatus.icon}</span><span>${esc(reviewStatus.label)}</span></div>`
         : "";
-      const reqTimeIso = first.createdAt || first.startedAt || "";
-      const replyTimeIso = ref.finishedAt || first.finishedAt || (lastPoll ? new Date(lastPoll * 1000).toISOString() : reqTimeIso);
-      const reqTimeShort = formatShortTime(reqTimeIso);
-      const replyTimeShort = formatShortTime(replyTimeIso);
-      const reqWithTime = reqHtml
-        ? `${reqHtml}${options.unifiedStream && reqTimeShort ? `<div class="td-chat-time td-chat-time-right" title="${esc(formatTime(reqTimeIso))}">${esc(reqTimeShort)}</div>` : ""}`
-        : "";
       return `<div class="td-chat-turn">
-        ${reqWithTime}
+        ${reqHtml}
         ${takeHtml}
         <div class="td-chat-message">
-          ${avatar(engineKey, engineName)}
+          ${avatarWithTime(engineKey, engineName, replyTimeIso)}
           <div class="td-chat-bubble td-chat-reply-${engineKey}">
             <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
             ${replyBodyHtml}
@@ -714,7 +716,6 @@
             ${reviewStatusHtml}
           </div>
         </div>
-        ${options.unifiedStream && replyTimeShort ? `<div class="td-chat-time td-chat-time-left" title="${esc(formatTime(replyTimeIso))}">${esc(replyTimeShort)}</div>` : ""}
       </div>`;
     };
     const engines = Object.entries(usage?.byEngine || {}).filter(([, entry]) => entry);
@@ -948,10 +949,50 @@
         const countText = en ? `${stepList.length} ${stepList.length === 1 ? "step" : "steps"}` : `${stepList.length} 步`;
         const firstSt = stepList[0];
         const lastSt = stepList[stepList.length - 1];
+        const buildHostOpsDigest = (list) => {
+          const items = [];
+          const seen = new Set();
+          const addItem = (text) => {
+            const s = String(text || "").trim();
+            if (!s || seen.has(s)) return;
+            seen.add(s);
+            items.push(s);
+          };
+          for (const st of list) {
+            const act = String(st.action || "");
+            const rawSum = String(st.summary || "").trim();
+            const struct = structuredSummary(st, en);
+            if (struct?.rows?.length && struct.rows[0]?.name) {
+              const names = struct.rows.map((r) => r.name).filter(Boolean);
+              const shortNames = names.slice(0, 2).join(en ? ", " : "、") + (names.length > 2 ? (en ? ` +${names.length - 2}` : ` 等${names.length}个`) : "");
+              const verb = pathActions.get(act);
+              const verbLabel = en
+                ? ({ 读取: "Read", 修改: "Edit", 写入: "Write" }[verb] || formatAction(act))
+                : (verb || formatAction(act));
+              addItem(`${verbLabel} ${shortNames}`);
+            } else if (act === "run_command" && struct?.command) {
+              const cmd = struct.command.replace(/\s+/g, " ").trim();
+              const shortCmd = cmd.length > 36 ? `${cmd.slice(0, 36)}…` : cmd;
+              addItem(`${en ? "Run" : "运行"} ${shortCmd}`);
+            } else if (act === "git_ship" || act === "git_exec") {
+              const shortG = rawSum.length > 40 ? `${rawSum.slice(0, 40)}…` : rawSum;
+              addItem(shortG || formatAction(act));
+            } else if (act === "project_inspect" && rawSum) {
+              const shortP = rawSum.length > 36 ? `${rawSum.slice(0, 36)}…` : rawSum;
+              addItem(`${en ? "Inspect" : "探针"} ${shortP}`);
+            } else {
+              addItem(formatAction(act));
+            }
+          }
+          if (!items.length) return "";
+          const shown = items.slice(0, 4);
+          const extra = items.length - shown.length;
+          return shown.join(" · ") + (extra > 0 ? (en ? ` (+${extra} more)` : ` 等 ${items.length} 项`) : "");
+        };
+        const digestText = buildHostOpsDigest(stepList);
         const foldKey = `host-ops:${firstSt.callId || firstSt.id || firstSt.createdAt || batchIdx}`;
         const foldOpen = verifyExpansion.get(foldKey) === true;
         const timeIso = lastSt.createdAt || firstSt.createdAt || "";
-        const timeShort = formatShortTime(timeIso);
         return `<div class="td-chat-turn td-chat-host-ops-turn">
           <div class="td-chat-message td-chat-request">
             <div class="td-chat-bubble td-chat-host-ops-bubble">
@@ -961,14 +1002,14 @@
                 <span class="pill">${esc(countText)}</span>
                 ${summaryTags.length ? `<span class="td-host-ops-tags">${esc(summaryTags.join(" · "))}</span>` : ""}
               </div>
+              ${digestText ? `<div class="td-host-ops-digest">${esc(digestText)}</div>` : ""}
               <details class="td-verify-fold" data-verify-key="${esc(foldKey)}"${foldOpen ? " open" : ""}>
                 <summary>${en ? "View operation steps" : "展开操作步骤详情"}</summary>
                 ${renderStepCardsBlock(stepList, "host")}
               </details>
             </div>
-            ${avatar("gemini", "Gemini")}
+            ${avatarWithTime("gemini", "Gemini", timeIso)}
           </div>
-          ${timeShort ? `<div class="td-chat-time td-chat-time-right" title="${esc(formatTime(timeIso))}">${esc(timeShort)}</div>` : ""}
         </div>`;
       };
       const recentPrompts = [];
