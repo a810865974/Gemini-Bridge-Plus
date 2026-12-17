@@ -56,35 +56,12 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
     badge.classList.remove("hidden");
   }
 
-  function renderQuotaRingSvg(pct) {
-    const r = 8.5;
-    const cx = 12;
-    const cy = 12;
-    const circ = 2 * Math.PI * r;
-    const valid = typeof pct === "number" && Number.isFinite(pct);
-    const clamped = valid ? Math.max(0, Math.min(100, Math.round(pct))) : 0;
-    const color = !valid
-      ? "#c4c9d1"
-      : clamped >= 50
-        ? "#10b981"
-        : clamped >= 20
-          ? "#e67e22"
-          : "#e5484d";
-    const dash = valid ? (clamped / 100) * circ : 0;
-    const angleRad = ((clamped / 100) * 360 - 90) * (Math.PI / 180);
-    const dotX = cx + r * Math.cos(angleRad);
-    const dotY = cy + r * Math.sin(angleRad);
-    const dotSvg = valid
-      ? `<circle cx="${dotX.toFixed(2)}" cy="${dotY.toFixed(2)}" r="1.9" fill="#182230" stroke="#ffffff" stroke-width="0.6" />`
-      : "";
-    return `
-      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="rgba(148,163,184,0.32)" stroke-width="3" />
-      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${color}" stroke-width="3"
-        stroke-linecap="round"
-        stroke-dasharray="${dash.toFixed(2)} ${circ.toFixed(2)}"
-        transform="rotate(-90 ${cx} ${cy})" />
-      ${dotSvg}
-    `;
+  function quotaLevel(pct) {
+    if (typeof pct !== "number" || !Number.isFinite(pct)) return "err";
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    if (clamped >= 50) return "ok";
+    if (clamped >= 20) return "warn";
+    return "danger";
   }
 
   function renderDualQuota(data, fetchErr = "") {
@@ -104,22 +81,42 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
       renderHudNewModelBadge([], null);
       return;
     }
-    strip.classList.remove("hidden");
     const safeData = data || {};
     renderHudNewModelBadge(safeData.newModels || [], safeData.newModelsSeenAt);
+
+    const agyEnabled = safeData.agyEnabled !== false;
+    const codexEnabled = safeData.codexEnabled !== false;
+    const enabledCount = (agyEnabled ? 1 : 0) + (codexEnabled ? 1 : 0);
+    if (enabledCount === 0) {
+      strip.classList.add("hidden");
+      return;
+    }
+    strip.classList.remove("hidden");
+    strip.dataset.engines = String(enabledCount);
+
+    const agyGroup = strip.querySelector('[data-q-engine="agy"]');
+    const codexGroup = strip.querySelector('[data-q-engine="codex"]');
+    if (agyGroup) agyGroup.classList.toggle("hidden", !agyEnabled);
+    if (codexGroup) codexGroup.classList.toggle("hidden", !codexEnabled);
+
     const slots = [
       { key: "agy5h", info: safeData.agy5h, err: safeData.agyError || fetchErr, name: "AGY (Gemini) 5小时额度" },
       { key: "agy7d", info: safeData.agy7d, err: safeData.agyError || fetchErr, name: "AGY (Gemini) 周额度" },
+      { key: "gpt5h", info: safeData.gpt5h, err: safeData.codexError || fetchErr, name: "GPT (Codex) 5小时额度" },
       { key: "gpt7d", info: safeData.gpt7d, err: safeData.codexError || fetchErr, name: "GPT (Codex) 周额度" },
     ];
     for (const s of slots) {
       const item = strip.querySelector(`[data-q-slot="${s.key}"]`);
       if (!item) continue;
-      const svg = item.querySelector(".hud-q-ring");
+      const fillEl = item.querySelector(".hud-q-fill");
       const pctEl = item.querySelector(".hud-q-pct");
-      const rem = s.info && typeof s.info.remaining === "number" ? s.info.remaining : null;
-      if (svg) svg.innerHTML = renderQuotaRingSvg(rem);
-      if (pctEl) pctEl.textContent = rem !== null ? `${rem}%` : "-";
+      const rem = s.info && typeof s.info.remaining === "number" && Number.isFinite(s.info.remaining)
+        ? Math.max(0, Math.min(100, Math.round(s.info.remaining)))
+        : null;
+      const level = quotaLevel(rem);
+      item.dataset.level = level;
+      if (fillEl) fillEl.style.width = rem !== null ? `${rem}%` : "0%";
+      if (pctEl) pctEl.textContent = rem !== null ? `${rem}%` : "—";
       const resetStr = s.info ? formatResetUtc8(s.info.resetsAt) : "";
       const resetNote = resetStr ? ` · 重置: ${resetStr}` : "";
       const tip = rem !== null

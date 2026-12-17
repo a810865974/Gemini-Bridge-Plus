@@ -128,6 +128,7 @@ class QuotaModelsManager:
         now_ts = time.time()
         snap["fetchedAt"] = _now_iso()
         snap["mode"] = cfg.get("mode", "auto")
+        snap["codexEnabled"] = bool(cfg.get("codexEnabled", True))
         snap["agyEnabled"] = bool(cfg.get("agyEnabled", True))
         if codex_res is not None:
             snap["gpt7d"] = codex_res.get("gpt7d")

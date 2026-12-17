@@ -27,21 +27,36 @@
         <button type="button" class="btn btn-secondary btn-xs hud-pill-btn" id="btn-hud-refresh" data-i18n-title="hud.refreshAllTitle" title="刷新执行动态与额度状态" data-i18n="hud.refresh">刷新</button>
         <span class="hud-new-badge hidden" id="hud-new-model-badge">新</span>
       </div>
-      <div class="hud-row hud-quota-strip hidden" id="hud-quota-strip">
-        <div class="hud-q-item" data-q-slot="agy5h">
-          <svg class="hud-q-ring" viewBox="0 0 24 24" aria-hidden="true"></svg>
-          <span class="hud-q-pct">-</span>
-          <span class="hud-q-tags"><span class="hud-q-sup">5h</span><span class="hud-q-sub">AGY</span></span>
+      <div class="hud-quota-strip hidden" id="hud-quota-strip" data-engines="2">
+        <div class="hud-q-group" data-q-engine="agy">
+          <span class="hud-q-eng">AGY</span>
+          <div class="hud-q-rows">
+            <div class="hud-q-item" data-q-slot="agy5h" data-level="err">
+              <span class="hud-q-period">5h</span>
+              <span class="hud-q-track"><span class="hud-q-fill"></span></span>
+              <span class="hud-q-pct">—</span>
+            </div>
+            <div class="hud-q-item" data-q-slot="agy7d" data-level="err">
+              <span class="hud-q-period">7d</span>
+              <span class="hud-q-track"><span class="hud-q-fill"></span></span>
+              <span class="hud-q-pct">—</span>
+            </div>
+          </div>
         </div>
-        <div class="hud-q-item" data-q-slot="agy7d">
-          <svg class="hud-q-ring" viewBox="0 0 24 24" aria-hidden="true"></svg>
-          <span class="hud-q-pct">-</span>
-          <span class="hud-q-tags"><span class="hud-q-sup">7d</span><span class="hud-q-sub">AGY</span></span>
-        </div>
-        <div class="hud-q-item" data-q-slot="gpt7d">
-          <svg class="hud-q-ring" viewBox="0 0 24 24" aria-hidden="true"></svg>
-          <span class="hud-q-pct">-</span>
-          <span class="hud-q-tags"><span class="hud-q-sup">7d</span><span class="hud-q-sub">GPT</span></span>
+        <div class="hud-q-group" data-q-engine="codex">
+          <span class="hud-q-eng">GPT</span>
+          <div class="hud-q-rows">
+            <div class="hud-q-item" data-q-slot="gpt5h" data-level="err">
+              <span class="hud-q-period">5h</span>
+              <span class="hud-q-track"><span class="hud-q-fill"></span></span>
+              <span class="hud-q-pct">—</span>
+            </div>
+            <div class="hud-q-item" data-q-slot="gpt7d" data-level="err">
+              <span class="hud-q-period">7d</span>
+              <span class="hud-q-track"><span class="hud-q-fill"></span></span>
+              <span class="hud-q-pct">—</span>
+            </div>
+          </div>
         </div>
       </div>
     </header>
