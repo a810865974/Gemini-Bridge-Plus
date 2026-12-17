@@ -63,6 +63,53 @@ class FileCards:
                 return
             checkout = Path(result["checkout"])
             paths = [str(checkout / item["path"]) for item in result.get("matches", [])]
+        elif name == "project_inspect":
+            root_str = result.get("root")
+            if not isinstance(root_str, str) or not root_str:
+                return
+            try:
+                base_resolved = Path(root_str).resolve()
+            except (OSError, RuntimeError, ValueError):
+                return
+            if not base_resolved.is_absolute():
+                return
+
+            def _safe_inspect_path(rel: object) -> str | None:
+                if not isinstance(rel, str):
+                    return None
+                clean = rel.strip()
+                if not clean:
+                    return None
+                rel_p = Path(clean)
+                if rel_p.is_absolute() or any(part in ("..", ".git") for part in rel_p.parts):
+                    return None
+                try:
+                    cand = (base_resolved / rel_p).resolve()
+                except (OSError, RuntimeError, ValueError):
+                    return None
+                if not cand.is_relative_to(base_resolved) or any(part.casefold() == ".git" for part in cand.parts):
+                    return None
+                return str(cand)
+
+            paths = []
+            for key in ("reads", "symbols", "outlines"):
+                for item in result.get(key) or []:
+                    if isinstance(item, dict) and not item.get("error"):
+                        resolved = _safe_inspect_path(item.get("path"))
+                        if resolved:
+                            paths.append(resolved)
+            for rel in result.get("search_hits") or []:
+                resolved = _safe_inspect_path(rel)
+                if resolved:
+                    paths.append(resolved)
+            grep_map = result.get("grep")
+            if isinstance(grep_map, dict):
+                for matches in grep_map.values():
+                    for item in matches or []:
+                        rel = item.get("path") if isinstance(item, dict) else item
+                        resolved = _safe_inspect_path(rel)
+                        if resolved:
+                            paths.append(resolved)
         else:
             return
 

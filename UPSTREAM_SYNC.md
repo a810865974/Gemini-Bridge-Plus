@@ -27,7 +27,8 @@
 4. `backend/gemini_bridge/project_edit.py`：在 `patch_at`、`_patch_batch`、`_write_batch` 实际写盘前调用 `gembridge_ext.checkpoints.record_before_edit(...)`。
 5. `backend/gemini_bridge/desktop_ui.py`：`resolve_ui_dir()` 优先加载 `desktop_ui_v2`（设 `GEMINI_BRIDGE_UI_LEGACY=1` 可秒切回原版），宽屏默认窗口尺寸 `1080x740`。
 6. `scripts/install.ps1`：`-Desktop` 安装时同步复制 `desktop_ui_v2` 到包目录。
-7. `backend/gemini_bridge/permission_engine.py` 中的 `_strip_schema_titles` 保留 `properties` 下的参数名，包括 `ctl_todo` 和 `ctl_report` 的 `title`，同时移除各参数 schema 中用于展示的 `title` 元数据。
+7. `backend/gemini_bridge/permission_engine.py` 中的 `_strip_schema_titles` 保留 `properties` 下的参数名，包括 `ctl_todo` 和 `ctl_report` 的 `title`，同时移除各参数 schema 中用于展示的 `title` 元数据；`ProtectedMCP.list_tools()` 动态调用 `gembridge_ext.hub_bridge.get_hidden_legacy_tools()` 在 `builtin_project_inspect` 开启时隐藏冗余旧读工具（`read_lines` / `read_project_files` / `search_files`），同时保留 `call_tool` 全量向后兼容。
+8. `backend/gemini_bridge/file_cards.py`：`FileCards.publish()` 扩展 `project_inspect` 分支，将 `reads`/`symbols`/`outlines`/`search_hits`/`grep` 中的相对路径拼接 `root` 为绝对路径以生成网页端文件卡片。
 
 ## 3. 切换与启动方式
 

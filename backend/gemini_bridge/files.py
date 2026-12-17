@@ -298,7 +298,7 @@ def add_file_tools(
         offset: Annotated[int, Field(ge=0)] = 0,
         limit: Annotated[int, Field(ge=1, le=200)] = 100,
     ) -> dict:
-        """List files and folders in a local directory on the user's machine (列出本机目录与本地项目文件，含隐藏文件；优先于云端工作区). Use next_offset to page."""
+        """List files and folders in a local directory on the user's machine with exact byte sizes, symlinks, ignored dirs, and pagination (列出本机目录与本地项目文件，含字节大小、隐藏与忽略目录；常规项目浏览优先用 project_inspect(list_dirs=...)). Use next_offset to page."""
         folder = get_path(path)
         with pin_parents(folder, include_leaf=True), os.scandir(folder) as entries:
             page = sorted(entries, key=lambda entry: entry.name)[offset:offset + limit + 1]
@@ -319,7 +319,7 @@ def add_file_tools(
         max_bytes: Annotated[int, Field(ge=1, le=MAX_READ_BYTES)] = READ_SIZE,
         encoding: Literal["utf8", "base64"] = "utf8",
     ) -> dict:
-        """Read a local file on the user's machine by byte range (读取本机文件/本地代码，默认 64 KiB，最高 1 MiB；优先于云端沙箱). Continue at next_offset. For whole files in a sandbox, use create_download_url or create_download_urls."""
+        """Read a local file on the user's machine by byte range (读取本机文件/非UTF-8/二进制/大文件分片，默认 64 KiB，最高 1 MiB；常规源码按行或按符号读取优先用 project_inspect). Continue at next_offset. For whole files in a sandbox, use create_download_url or create_download_urls."""
         p = get_path(path)
         if not stat.S_ISREG(p.stat().st_mode):
             raise ValueError("Only regular files may be read.")

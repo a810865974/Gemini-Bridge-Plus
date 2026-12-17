@@ -258,9 +258,34 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
         return Scope(project_id, (), [], action)
 
     def resolve_power_pack(resolver, cid, action, arguments):
-        project_id, _, root = resolver.projects.select(arguments.get("project"), None)
+        project_id, _, root = resolver.projects.select(
+            arguments.get("project"), arguments.get("worktree") if action == "project_inspect" else None
+        )
         if action == "project_inspect":
-            return Scope(project_id, ("read",), [], _project_inspect_summary(arguments))
+            raw_targets: list[str] = []
+            for key in ("read_items", "read_symbols"):
+                for item in (arguments.get(key) or [])[:8]:
+                    if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+                        raw_targets.append(item["path"].strip())
+            for raw_p in (arguments.get("outline_files") or [])[:8]:
+                if isinstance(raw_p, str) and raw_p.strip():
+                    raw_targets.append(raw_p.strip())
+            resolved_targets: list[str] = []
+            seen_targets: set[str] = set()
+            for raw_p in raw_targets:
+                try:
+                    cand = _resolve_project_target(resolver.projects, root, raw_p)
+                    if cand.is_dir():
+                        continue
+                    cand_str = str(cand)
+                except Exception:
+                    continue
+                if cand_str not in seen_targets:
+                    seen_targets.add(cand_str)
+                    resolved_targets.append(cand_str)
+                if len(resolved_targets) >= 16:
+                    break
+            return Scope(project_id, ("read",), resolved_targets, _project_inspect_summary(arguments))
         if action == "parse_doc":
             raw_p = str(arguments.get("path") or "").strip()
             targets = [str(_resolve_project_target(resolver.projects, root, raw_p))] if raw_p else []
@@ -528,6 +553,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         search_query: str | None = None,
         grep_queries: list[str] | None = None,
         grep_regex: bool = False,
+        grep_case_sensitive: bool = False,
         grep_glob: str | None = None,
         grep_context: int | None = None,
         grep_files_only: bool = False,
@@ -535,15 +561,17 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         read_items: list[Any] | None = None,
         read_symbols: list[Any] | None = None,
         project: str | None = None,
+        worktree: str | None = None,
     ) -> dict[str, Any]:
-        """1-step compound read-only project probe: list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries; when grep_context is omitted and grep_files_only is false, sparse 1-3 hits auto-expand ±5 lines and 4-10 hits ±2 lines; pass 0 to disable), extract file symbol outlines with line ranges (outline_files), read exact symbol bodies with whole-file sha256 (read_symbols: [{path, symbol}]), and read numbered file slices with sha256 in a single call."""
-        _, _, root = ctx.projects.select(project, None)
+        """Primary 1-step compound read-only project probe (本机项目代码探查首选入口): list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries; supports grep_case_sensitive; when grep_context is omitted and grep_files_only is false, sparse 1-3 hits auto-expand ±5 lines and 4-10 hits ±2 lines; pass 0 to disable), extract file symbol outlines with line ranges (outline_files), read exact symbol bodies with whole-file sha256 (read_symbols: [{path, symbol}]), and batch-read numbered file slices with sha256 (read_items: [{path, start_line, max_lines}]) in a single call."""
+        _, _, root = ctx.projects.select(project, worktree)
         return project_inspect_impl(
             root,
             list_dirs=list_dirs,
             search_query=search_query,
             grep_queries=grep_queries,
             grep_regex=grep_regex,
+            grep_case_sensitive=grep_case_sensitive,
             grep_glob=grep_glob,
             grep_context=grep_context,
             grep_files_only=grep_files_only,

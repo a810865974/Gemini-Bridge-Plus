@@ -227,13 +227,13 @@ async def smoke(folder, mode, record):
 
                 alice, bob = await client(tokens[0]), await client(tokens[1])
                 catalog = {item.name: item for item in (await alice.list_tools()).tools}
-                for name in ("read_file", "list_directory", "search_files", "file_access_scope", "git_read"):
+                for name in ("read_file", "list_directory", "project_inspect", "file_access_scope", "git_read"):
                     hints = catalog[name].annotations
                     assert hints.readOnlyHint is True and hints.destructiveHint is False, name
                 assert catalog["write_file"].annotations.destructiveHint is True
                 tools = set(catalog)
                 assert ("run_godot" in tools) == (mode == "godot")
-                assert {"read_file", "apply_patch", "search_files", "delete_file", "git_exec", "run_task"} <= tools
+                assert {"read_file", "apply_patch", "project_inspect", "delete_file", "git_exec", "git_ship", "run_task"} <= tools
                 assert "shutdown_pc" not in tools
 
                 async def call(name, deny=False, via=alice, **fields):

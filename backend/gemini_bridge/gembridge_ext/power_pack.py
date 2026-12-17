@@ -274,6 +274,7 @@ def _search_files_fast(base, query, *, search_limit, rg_bin, fd_bin, prefixes, a
 def _grep_with_rg(
     base, query, *, regex, max_matches, file_hit_limit, line_len,
     globs, context_lines, files_only, rg_bin, prefixes, allowed,
+    case_sensitive: bool = False,
 ):
     if not rg_bin:
         return None
@@ -287,7 +288,9 @@ def _grep_with_rg(
         cmd.append("-F")
     for glob in sorted(globs, key=lambda pattern: pattern.startswith("!")):
         cmd.extend(["-g", glob])
-    cmd.extend(["-g", "!**/.git/**", "-g", "!**/.git", *_rg_exclusions(prefixes), "-i", "--", query, "."])
+    cmd.extend(["-g", "!**/.git/**", "-g", "!**/.git", *_rg_exclusions(prefixes)])
+    cmd.append("-s" if case_sensitive else "-i")
+    cmd.extend(["--", query, "."])
 
     def collect(stream):
         if files_only:
@@ -373,9 +376,10 @@ def _rg_matches(stream, max_matches, line_len, context_lines, allowed):
 def _grep_python(
     base, query, *, regex, max_matches, max_files, file_hit_limit, line_len,
     globs, context_lines, files_only, blocked_roots, resolve_candidate,
+    case_sensitive: bool = False,
 ):
-    pattern = re.compile(query, re.IGNORECASE) if regex else None
-    q_low = query.casefold()
+    pattern = re.compile(query, 0 if case_sensitive else re.IGNORECASE) if regex else None
+    q_low = query if case_sensitive else query.casefold()
     matches = []
     match_count = 0
     reason = None
@@ -399,6 +403,8 @@ def _grep_python(
             if pattern:
                 match = pattern.search(line)
                 offset = match.start() if match else -1
+            elif case_sensitive:
+                offset = line.find(q_low)
             else:
                 folded = line.casefold()
                 offset = folded.find(q_low)
@@ -676,6 +682,7 @@ def project_inspect_impl(
     search_query: str | None = None,
     grep_queries: list[str] | None = None,
     grep_regex: bool = False,
+    grep_case_sensitive: bool = False,
     grep_glob: str | None = None,
     grep_context: int | None = None,
     grep_files_only: bool = False,
@@ -790,6 +797,7 @@ def project_inspect_impl(
             options = dict(
                 regex=grep_regex, max_matches=grep_limit, file_hit_limit=file_hit_limit,
                 line_len=line_len, globs=globs, context_lines=ctx_lines, files_only=bool(grep_files_only),
+                case_sensitive=bool(grep_case_sensitive),
             )
             try:
                 fast = _grep_with_rg(base, query, **options, rg_bin=rg_bin, prefixes=prefixes, allowed=allowed)

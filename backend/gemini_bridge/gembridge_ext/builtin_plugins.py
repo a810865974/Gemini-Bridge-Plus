@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import threading
 from typing import Any
 
@@ -12,6 +13,11 @@ HUB_PLUGIN_ID = "mcp_hub"
 HUB_PLUGIN_KEY = "mcp_hub"
 HUB_ACTIONS = {"mcp_hub_search", "mcp_hub_call"}
 MULTI_ENGINE_ACTIONS = {"agent_consult", "agent_delegate", "agent_job_status", "agent_job_cancel"}
+LEGACY_READ_TOOLS_SUPERSEDED_BY_INSPECT: frozenset[str] = frozenset({
+    "read_lines",
+    "read_project_files",
+    "search_files",
+})
 _TOGGLES_LOCK = threading.Lock()
 
 BUILTIN_PLUGIN_META: dict[str, dict[str, Any]] = {
@@ -92,6 +98,27 @@ def set_builtin_plugin_enabled(directory: Path | None, plugin_id: str, enabled: 
         path.parent.mkdir(parents=True, exist_ok=True)
         write_json(path, {"disabled": ordered})
         return ordered
+
+
+def get_hidden_legacy_tools(
+    directory: Path | None = None,
+    *,
+    available_tool_names: set[str] | None = None,
+) -> set[str]:
+    """Return legacy read tools to hide from MCP tools/list when project_inspect is active.
+
+    Keeps call_tool backward-compatible and automatically restores legacy tools if
+    builtin_project_inspect is disabled or unavailable.
+    """
+    if os.environ.get("GEMINI_BRIDGE_EXPOSE_LEGACY_READ_TOOLS", "").strip().lower() in ("1", "true", "yes"):
+        return set()
+    if available_tool_names is not None:
+        if "project_inspect" not in available_tool_names:
+            return set()
+        return set(LEGACY_READ_TOOLS_SUPERSEDED_BY_INSPECT)
+    if "builtin_project_inspect" in get_disabled_builtin_plugins(directory):
+        return set()
+    return set(LEGACY_READ_TOOLS_SUPERSEDED_BY_INSPECT)
 
 
 def get_builtin_plugin_settings(directory: Path, *, include_catalog: bool = False) -> dict[str, Any]:

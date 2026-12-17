@@ -17,6 +17,7 @@ from .builtin_plugins import (
     MULTI_ENGINE_ACTIONS,
     get_builtin_plugin_settings,
     get_disabled_builtin_plugins,
+    get_hidden_legacy_tools,
     list_builtin_plugins,
     set_builtin_plugin_enabled,
 )

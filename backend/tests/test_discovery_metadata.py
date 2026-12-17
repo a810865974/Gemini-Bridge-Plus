@@ -68,16 +68,15 @@ class DiscoveryMetadataTests(unittest.TestCase):
             self.assertEqual("list_windows" in tools, sys.platform == "win32")
             expected_keywords = {
                 "file_access_scope": ("本地代码", "本机项目目录", "云端工作区"),
+                "project_inspect": ("本机项目代码探查首选入口", "read_symbols"),
                 "list_directory": ("列出本机目录", "local directory"),
                 "read_file": ("读取本机文件", "local file"),
                 "read_image": ("图片", "local project"),
                 "write_file": ("本机", "local file"),
-                "read_lines": ("按行号读取本机项目代码", "local UTF-8"),
-                "read_project_files": ("批量读取本机项目", "local project"),
                 "apply_patch": ("精准修改本机代码", "local project file"),
-                "search_files": ("在本机项目/本地代码里", "local project"),
                 "git_read": ("查看本机 Git 仓库", "local repository"),
                 "git_exec": ("对本机 Git 仓库执行", "local repository"),
+                "git_ship": ("受控 Git 发布", "Controlled Git release"),
                 "run_command": ("在本机项目目录运行终端命令", "local project directory"),
                 "run_task": ("运行本机项目预设任务", "local project task"),
             }
@@ -86,6 +85,100 @@ class DiscoveryMetadataTests(unittest.TestCase):
                 desc = tools[name].description or ""
                 for phrase in phrases:
                     self.assertIn(phrase, desc, f"Tool {name} missing phrase {phrase!r}")
+            # Legacy read tools superseded by project_inspect are hidden from tools/list by default
+            for hidden_name in ("read_lines", "read_project_files", "search_files"):
+                self.assertNotIn(hidden_name, tools, f"Legacy tool {hidden_name} should be hidden by default")
+
+    def test_legacy_read_tools_restore_when_inspect_disabled_and_remain_callable(self):
+        import os
+        from unittest.mock import patch
+        from gemini_bridge.gembridge_ext.builtin_plugins import set_builtin_plugin_enabled
+        from gemini_bridge.gembridge_ext.power_pack import project_inspect_impl
+        from gemini_bridge.file_cards import FileCards
+        from gemini_bridge.control_store import Store
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as tmp:
+            root = Path(tmp).resolve()
+            project = root / "project"
+            project.mkdir()
+            (project / "demo.py").write_text("Alpha = 1\nalpha = 2\n", encoding="utf-8")
+            state = root / "state"
+            state.mkdir()
+            (state / "projects.json").write_text(
+                json.dumps({"default": "demo", "projects": {"demo": {"root": str(project), "instructions": [], "tasks": {}}}}),
+                encoding="utf-8",
+            )
+
+            created = []
+            original_init = ProtectedMCP.__init__
+
+            def spy_init(self, *args, **kwargs):
+                created.append(self)
+                return original_init(self, *args, **kwargs)
+
+            ProtectedMCP.__init__ = spy_init
+            try:
+                build_app(state, 48766, "https://example.invalid", nonce="test-nonce")
+            finally:
+                ProtectedMCP.__init__ = original_init
+
+            mcp = created[0]
+            cid = "test-client-compat"
+            mcp.permissions.auth.connections = lambda: {cid: "TestClient"}
+            mcp.permissions.sync_links()
+            with mcp.permissions.store.tx() as db:
+                db.execute(
+                    "INSERT OR REPLACE INTO policies(cid, project, revision, data) VALUES (?, ?, ?, ?)",
+                    (cid, "demo", 1, json.dumps({"read": "allow"})),
+                )
+
+            async def check_hidden_and_compat():
+                async with create_connected_server_and_client_session(mcp._mcp_server) as session:
+                    await session.initialize()
+                    default_tools = {t.name for t in (await session.list_tools()).tools}
+                    # 1. Hidden in tools/list, yet still callable via permissions.call for backward compat
+                    self.assertIn("project_inspect", default_tools)
+                    self.assertNotIn("read_lines", default_tools)
+                    self.assertNotIn("read_project_files", default_tools)
+                    self.assertNotIn("search_files", default_tools)
+                    legacy_res = await mcp.permissions.call(cid, "read_lines", {"path": "demo.py", "start_line": 1, "max_lines": 2})
+                    legacy_text = legacy_res["content"] if isinstance(legacy_res, dict) else legacy_res.content[0].text
+                    self.assertIn("Alpha = 1", legacy_text)
+
+                    # 2. Env override exposes legacy read tools
+                    with patch.dict(os.environ, {"GEMINI_BRIDGE_EXPOSE_LEGACY_READ_TOOLS": "1"}):
+                        env_tools = {t.name for t in (await session.list_tools()).tools}
+                        for legacy_name in ("read_lines", "read_project_files", "search_files"):
+                            self.assertIn(legacy_name, env_tools)
+
+                    # 3. Disabling builtin_project_inspect automatically restores legacy tools in list_tools
+                    set_builtin_plugin_enabled(state, "builtin_project_inspect", False)
+                    fallback_tools = {t.name for t in (await session.list_tools()).tools}
+                    self.assertNotIn("project_inspect", fallback_tools)
+                    for legacy_name in ("read_lines", "read_project_files", "search_files"):
+                        self.assertIn(legacy_name, fallback_tools)
+
+            asyncio.run(check_hidden_and_compat())
+
+            # 4. project_inspect grep_case_sensitive=True + FileCards.publish("project_inspect", ...) containment
+            insp = project_inspect_impl(
+                project,
+                grep_queries=["Alpha"],
+                grep_case_sensitive=True,
+                read_items=[{"path": "demo.py", "start_line": 1, "max_lines": 5}],
+            )
+            hits = [m for m in insp["grep"]["Alpha"] if not m.get("context")]
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["line"], 1)
+
+            # Inject traversal, .git, and absolute paths into search_hits to verify FileCards rejects them safely
+            insp["search_hits"] = ["../outside.txt", ".git/config", str(root / "outside.txt"), "demo.py"]
+            store = Store(state / "control.sqlite3")
+            fc = FileCards(store, "https://example.invalid")
+            fc.publish("project_inspect", insp, {"path": "/app/1234567890abcdef"})
+            self.assertIn("file_cards", insp)
+            card_paths = [Path(c["path"]).resolve() for c in insp["file_cards"]]
+            self.assertEqual(card_paths, [(project / "demo.py").resolve()])
 
     def test_windows_screenshot_instructions_are_win32_only(self):
         win_text = server_instructions("win32")

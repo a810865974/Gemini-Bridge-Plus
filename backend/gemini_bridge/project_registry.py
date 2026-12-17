@@ -154,5 +154,5 @@ class Projects:
                 "worktree_count": len(trees),
                 "instructions": instructions,
                 "tasks": {k: {"timeout_seconds": v["timeout"]} for k, v in spec["tasks"].items()},
-                "path_rule": "read_lines/apply_patch use this checkout for relative paths. "
+                "path_rule": "project_inspect/apply_patch use this checkout for relative paths. "
                              "Pass the same explicit worktree to each project tool; selection is not shared."}

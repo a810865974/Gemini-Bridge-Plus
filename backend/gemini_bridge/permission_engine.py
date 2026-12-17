@@ -63,11 +63,23 @@ class ProtectedMCP(FastMCP):
         except Exception:
             return {}
 
+    def _hidden_legacy_tools(self, available_tool_names: set[str]) -> set[str]:
+        permissions = getattr(self, "permissions", None)
+        directory = permissions.store.directory if permissions is not None else None
+        try:
+            from .gembridge_ext.hub_bridge import get_hidden_legacy_tools
+            return get_hidden_legacy_tools(directory, available_tool_names=available_tool_names)
+        except Exception:
+            return set()
+
     async def list_tools(self):
         tools = await super().list_tools()
         disabled_map = self._disabled_tools()
         if disabled_map:
             tools = [tool for tool in tools if tool.name not in disabled_map]
+        hidden_legacy = self._hidden_legacy_tools({tool.name for tool in tools})
+        if hidden_legacy:
+            tools = [tool for tool in tools if tool.name not in hidden_legacy]
         receipt = {
             "type": "object",
             "required": ["id", "status", "next"],
