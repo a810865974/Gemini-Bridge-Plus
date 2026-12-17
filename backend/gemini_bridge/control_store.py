@@ -1317,53 +1317,244 @@ class Store(NoteRouting):
                 except sqlite3.Error:
                     pass
 
+    @staticmethod
+    def _activity_row_to_dict(r) -> dict:
+        keys = r.keys()
+        return {
+            "id": str(r["seq"]),
+            **({"jobId": r["job_id"]} if r["job_id"] else {}),
+            "approvalId": r["aid"],
+            "connectionId": r["cid"],
+            "source": r["label"],
+            "projectId": r["project"],
+            "action": r["action"],
+            "status": r["status"],
+            "createdAt": stamp(r["created"]),
+            "summary": r["summary"],
+            "log": r["log"] or "",
+            **({"callId": r["call_id"]} if r["call_id"] else {}),
+            **({"startedAt": stamp(r["started"])} if r["started"] is not None else {}),
+            **({"chatId": r["chat_id"]} if "chat_id" in keys and r["chat_id"] else {}),
+            **({"chatTitle": r["chat_title"]} if "chat_title" in keys and r["chat_title"] else {}),
+            **({"turnId": r["turn_id"]} if "turn_id" in keys and r["turn_id"] else {}),
+            **({"turnPrompt": r["turn_prompt"]} if "turn_prompt" in keys and r["turn_prompt"] else {}),
+        }
+
+    @staticmethod
+    def _activity_select_cols(include_log: bool) -> str:
+        if include_log:
+            return "a.*,c.label"
+        return (
+            "a.seq,a.aid,a.cid,a.project,a.action,a.status,a.created,a.summary,"
+            "CASE WHEN a.action IN "
+            "('git_exec','git_ship','ctl_report','agent_consult','agent_delegate','agent_job_status','agent_job_cancel') "
+            "THEN substr(coalesce(a.log,''), 1, 256) ELSE '' END AS log,"
+            "a.job_id,a.chat_id,a.chat_title,a.turn_id,a.turn_prompt,a.call_id,a.started,c.label"
+        )
+
     def activity(self, cursor, limit=30, *, snapshot=None, include_log: bool = True):
         if snapshot is None:
             with self.read_snapshot() as db:
                 return self.activity(cursor, limit, snapshot=db, include_log=include_log)
         bound = self.cursor_bound(cursor, directory=self.directory)
         page_size = max(1, min(200, int(limit or 30)))
-        if include_log:
-            sql = (
-                "SELECT a.*,c.label FROM activity a JOIN connections c ON c.id=a.cid "
-                "WHERE seq<? ORDER BY seq DESC LIMIT ?"
-            )
-        else:
-            sql = (
-                "SELECT a.seq,a.aid,a.cid,a.project,a.action,a.status,a.created,a.summary,"
-                "CASE WHEN a.action IN "
-                "('git_exec','git_ship','ctl_report','agent_consult','agent_delegate','agent_job_status','agent_job_cancel') "
-                "THEN substr(coalesce(a.log,''), 1, 256) ELSE '' END AS log,"
-                "a.job_id,a.chat_id,a.chat_title,a.turn_id,a.turn_prompt,a.call_id,a.started,c.label "
-                "FROM activity a JOIN connections c ON c.id=a.cid "
-                "WHERE seq<? ORDER BY seq DESC LIMIT ?"
-            )
+        cols = self._activity_select_cols(include_log)
+        sql = f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid WHERE seq<? ORDER BY seq DESC LIMIT ?"
         rows = snapshot.execute(sql, (bound, page_size + 1)).fetchall()
         return {
-            "items": [
-                {
-                    "id": str(r["seq"]),
-                    **({"jobId": r["job_id"]} if r["job_id"] else {}),
-                    "approvalId": r["aid"],
-                    "connectionId": r["cid"],
-                    "source": r["label"],
-                    "projectId": r["project"],
-                    "action": r["action"],
-                    "status": r["status"],
-                    "createdAt": stamp(r["created"]),
-                    "summary": r["summary"],
-                    "log": r["log"] or "",
-                    **({"callId": r["call_id"]} if r["call_id"] else {}),
-                    **({"startedAt": stamp(r["started"])} if r["started"] is not None else {}),
-                    **({"chatId": r["chat_id"]} if "chat_id" in r.keys() and r["chat_id"] else {}),
-                    **({"chatTitle": r["chat_title"]} if "chat_title" in r.keys() and r["chat_title"] else {}),
-                    **({"turnId": r["turn_id"]} if "turn_id" in r.keys() and r["turn_id"] else {}),
-                    **({"turnPrompt": r["turn_prompt"]} if "turn_prompt" in r.keys() and r["turn_prompt"] else {}),
-                }
-                for r in rows[:page_size]
-            ],
+            "items": [self._activity_row_to_dict(r) for r in rows[:page_size]],
             "nextCursor": str(rows[page_size - 1]["seq"]) if len(rows) > page_size else None,
         }
+
+    def activity_for_detail(
+        self,
+        *,
+        seq: int | None = None,
+        turn_id: str | None = None,
+        chat_id: str | None = None,
+        snapshot=None,
+        include_log: bool = True,
+    ) -> tuple[list[dict], tuple[float, float] | None]:
+        """Targeted indexed activity fetch for a single ops.detail card (~3ms vs full-table scan)."""
+        if snapshot is None:
+            with self.read_snapshot() as db:
+                return self.activity_for_detail(
+                    seq=seq, turn_id=turn_id, chat_id=chat_id, snapshot=db, include_log=include_log,
+                )
+        cols = self._activity_select_cols(include_log)
+        resolved_turn = str(turn_id or "").strip()
+        if seq is not None and not resolved_turn:
+            anchor = snapshot.execute(
+                "SELECT seq, turn_id, chat_id, created, started FROM activity WHERE seq=?",
+                (int(seq),),
+            ).fetchone()
+            if anchor is not None and anchor["turn_id"]:
+                resolved_turn = str(anchor["turn_id"]).strip()
+
+        by_seq: dict[int, Any] = {}
+        if resolved_turn:
+            t_rows = snapshot.execute(
+                f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                "WHERE a.turn_id=? ORDER BY a.seq DESC",
+                (resolved_turn,),
+            ).fetchall()
+            for r in t_rows:
+                by_seq[int(r["seq"])] = r
+            if by_seq:
+                min_seq = min(by_seq)
+                max_seq = max(by_seq)
+                # Include nearby seq window so concurrent gemini_web clone sub-steps & follow-ups fold in.
+                near_rows = snapshot.execute(
+                    f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                    "WHERE a.seq BETWEEN ? AND ? ORDER BY a.seq DESC",
+                    (max(0, min_seq - 30), max_seq + 60),
+                ).fetchall()
+                for r in near_rows:
+                    by_seq[int(r["seq"])] = r
+        elif seq is not None:
+            near_rows = snapshot.execute(
+                f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                "WHERE a.seq BETWEEN ? AND ? ORDER BY a.seq DESC",
+                (max(0, int(seq) - 80), int(seq) + 80),
+            ).fetchall()
+            for r in near_rows:
+                by_seq[int(r["seq"])] = r
+        else:
+            return [], None
+
+        if not by_seq:
+            return [], None
+        ordered_rows = [by_seq[k] for k in sorted(by_seq, reverse=True)]
+        ts_vals: list[float] = []
+        for r in ordered_rows:
+            if r["started"] is not None:
+                ts_vals.append(float(r["started"]))
+            if r["created"] is not None:
+                ts_vals.append(float(r["created"]))
+        window = (min(ts_vals), max(ts_vals)) if ts_vals else None
+        return [self._activity_row_to_dict(r) for r in ordered_rows], window
+
+    def activity_per_chat(
+        self,
+        *,
+        default_turns_per_chat: int,
+        chat_turn_limits: dict[str, int] | None = None,
+        max_chats: int = 30,
+        archived_chats: set[str] | None = None,
+        archived_cards: set[str] | None = None,
+        hidden_actions: set[str] | None = None,
+        include_log: bool = False,
+        snapshot=None,
+    ) -> tuple[list[dict], dict[str, bool], bool]:
+        """Fetch top N turns independently for each non-archived chat conversation."""
+        if snapshot is None:
+            with self.read_snapshot() as db:
+                return self.activity_per_chat(
+                    default_turns_per_chat=default_turns_per_chat,
+                    chat_turn_limits=chat_turn_limits,
+                    max_chats=max_chats,
+                    archived_chats=archived_chats,
+                    archived_cards=archived_cards,
+                    hidden_actions=hidden_actions,
+                    include_log=include_log,
+                    snapshot=db,
+                )
+        cols = self._activity_select_cols(include_log)
+        arch_chats = archived_chats or set()
+        arch_cards = archived_cards or set()
+        hidden = hidden_actions or set()
+        limits_map = chat_turn_limits or {}
+        base_turns = max(1, int(default_turns_per_chat or 20))
+        chat_rows = snapshot.execute(
+            "SELECT coalesce(chat_id, '') AS cid_key, MAX(seq) AS max_seq "
+            "FROM activity GROUP BY coalesce(chat_id, '') ORDER BY max_seq DESC"
+        ).fetchall()
+
+        active_cids: list[str] = []
+        has_more_chats = False
+        for cr in chat_rows:
+            cid_key = str(cr["cid_key"] or "")
+            if cid_key and cid_key in arch_chats:
+                continue
+            if len(active_cids) >= max_chats:
+                has_more_chats = True
+                break
+            active_cids.append(cid_key)
+
+        combined_by_seq: dict[int, dict] = {}
+        chat_has_more: dict[str, bool] = {}
+        for cid_key in active_cids:
+            req_lim = limits_map.get(cid_key)
+            if req_lim is None and not cid_key:
+                legacy_candidates = [
+                    v for k, v in limits_map.items()
+                    if k in ("", "legacy") or k.startswith("title:")
+                ]
+                req_lim = max(legacy_candidates) if legacy_candidates else None
+            target_turns = max(1, int(req_lim or base_turns))
+            turn_stop = target_turns + 4
+            row_cap = min(15000, max(300, target_turns * 35))
+            seen_turns: set[str] = set()
+            fetched = 0
+            cursor_seq: int | None = None
+            more_in_chat = False
+            while fetched < row_cap:
+                page_sz = min(200, row_cap - fetched)
+                if cid_key:
+                    if cursor_seq is None:
+                        rows = snapshot.execute(
+                            f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                            "WHERE a.chat_id=? ORDER BY a.seq DESC LIMIT ?",
+                            (cid_key, page_sz + 1),
+                        ).fetchall()
+                    else:
+                        rows = snapshot.execute(
+                            f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                            "WHERE a.chat_id=? AND a.seq<? ORDER BY a.seq DESC LIMIT ?",
+                            (cid_key, cursor_seq, page_sz + 1),
+                        ).fetchall()
+                else:
+                    if cursor_seq is None:
+                        rows = snapshot.execute(
+                            f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                            "WHERE (a.chat_id IS NULL OR a.chat_id='') ORDER BY a.seq DESC LIMIT ?",
+                            (page_sz + 1,),
+                        ).fetchall()
+                    else:
+                        rows = snapshot.execute(
+                            f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                            "WHERE (a.chat_id IS NULL OR a.chat_id='') AND a.seq<? ORDER BY a.seq DESC LIMIT ?",
+                            (cursor_seq, page_sz + 1),
+                        ).fetchall()
+                has_next_page = len(rows) > page_sz
+                batch = rows[:page_sz]
+                if not batch:
+                    break
+                for r in batch:
+                    item = self._activity_row_to_dict(r)
+                    combined_by_seq[int(r["seq"])] = item
+                    fetched += 1
+                    if str(item.get("action") or "") in hidden:
+                        continue
+                    tid = str(item.get("turnId") or "")
+                    if tid and tid in arch_cards:
+                        continue
+                    if tid:
+                        seen_turns.add(tid)
+                    else:
+                        seen_turns.add(f"legacy:{str(item.get('createdAt') or '')[:15]}")
+                cursor_seq = int(batch[-1]["seq"])
+                if len(seen_turns) >= turn_stop:
+                    more_in_chat = has_next_page or len(seen_turns) > target_turns
+                    break
+                if not has_next_page:
+                    more_in_chat = False
+                    break
+                more_in_chat = True
+            chat_has_more[cid_key] = more_in_chat
+
+        items = [combined_by_seq[k] for k in sorted(combined_by_seq, reverse=True)]
+        return items, chat_has_more, has_more_chats
 
     def delete_activity(
         self,
@@ -1632,6 +1823,7 @@ class Store(NoteRouting):
     def list_engine_usage(
         self, *, limit: int = 200, project_id: str | None = None, job_ids: set[str] | None = None,
         include_handoff_content: bool = False, include_previews: bool = True,
+        time_window: tuple[float, float] | None = None,
     ) -> list[dict]:
         """List persisted multi-engine token usage & post-run remaining quota records (newest first)."""
         cap = max(1, min(1000, int(limit or 200)))
@@ -1651,7 +1843,30 @@ class Store(NoteRouting):
             )
         )
         with self.read_snapshot() as db:
-            if job_ids is not None:
+            if time_window is not None:
+                by_jid: dict[str, Any] = {}
+                t_start, t_end = float(time_window[0]), float(time_window[1])
+                win_rows = db.execute(
+                    f"SELECT {select_cols} FROM engine_usage_records "
+                    "WHERE (finished_ts BETWEEN ? AND ?) OR (started_ts BETWEEN ? AND ?) "
+                    "ORDER BY finished_ts DESC LIMIT ?",
+                    (t_start, t_end, t_start, t_end, cap),
+                ).fetchall()
+                for row in win_rows:
+                    by_jid[str(row["job_id"])] = row
+                if job_ids:
+                    ids = sorted(job_ids)
+                    for start in range(0, len(ids), 500):
+                        chunk = ids[start:start + 500]
+                        marks = ",".join("?" for _ in chunk)
+                        for row in db.execute(
+                            f"SELECT {select_cols} FROM engine_usage_records WHERE job_id IN ({marks})", chunk,
+                        ).fetchall():
+                            by_jid[str(row["job_id"])] = row
+                rows = sorted(by_jid.values(), key=lambda row: row["finished_ts"], reverse=True)
+                if project_id:
+                    rows = [row for row in rows if row["project_id"] == str(project_id)]
+            elif job_ids is not None:
                 rows = []
                 ids = sorted(job_ids)
                 for start in range(0, len(ids), 500):

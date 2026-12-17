@@ -81,6 +81,11 @@
       "hud.loadMoreCards": "下滑或点击加载下 {count} 张卡片",
       "hud.loadingMoreCards": "正在加载下 {count} 张卡片...",
       "hud.waterfallAllLoaded": "已显示全部 · 回到顶部自动折叠",
+      "hud.loadMoreChatCards": "加载此对话下 {count} 轮",
+      "hud.loadingMoreChatCards": "正在加载此对话下 {count} 轮...",
+      "hud.collapseChatCards": "已显示此对话全部 · 收起回前 {count} 轮",
+      "hud.loadMoreChats": "加载更多历史对话",
+      "hud.loadingMoreChats": "正在加载更多历史对话...",
       "hud.refresh": "刷新",
       "hud.copyFail": "写入剪贴板失败",
       "hud.pendingApproval": "待审批操作",
@@ -176,6 +181,11 @@
       "hud.loadMoreCards": "Scroll or click to load next {count} cards",
       "hud.loadingMoreCards": "Loading next {count} cards...",
       "hud.waterfallAllLoaded": "All cards shown · scroll to top to collapse",
+      "hud.loadMoreChatCards": "Load next {count} turns in this chat",
+      "hud.loadingMoreChatCards": "Loading next {count} turns...",
+      "hud.collapseChatCards": "All turns shown · collapse to {count}",
+      "hud.loadMoreChats": "Load more conversations",
+      "hud.loadingMoreChats": "Loading more conversations...",
       "hud.refresh": "Refresh",
       "hud.copyFail": "Failed to copy to clipboard",
       "hud.pendingApproval": "Pending approval",
@@ -209,6 +219,12 @@
     opsVisibleLimit: 20,
     opsHasMore: false,
     opsLoadingMore: false,
+    opsMaxChats: 30,
+    opsHasMoreChats: false,
+    opsLoadingMoreChats: false,
+    opsChatLimits: new Map(),
+    opsChatHasMore: {},
+    opsChatLoadingMore: new Set(),
     opsFilter: "all",
     opsCardExpansion: new Map(),
     opsChatExpansion: new Map(),
@@ -931,6 +947,26 @@
         return;
       }
 
+      const loadMoreChatsBtn = e.target.closest("[data-ops-load-more-chats]");
+      if (loadMoreChatsBtn) {
+        loadMoreChats();
+        return;
+      }
+
+      const chatLoadBtn = e.target.closest("[data-chat-load-more]");
+      if (chatLoadBtn) {
+        e.stopPropagation();
+        loadMoreChatCards(chatLoadBtn.dataset.chatLoadMore);
+        return;
+      }
+
+      const chatCollapseBtn = e.target.closest("[data-chat-collapse-more]");
+      if (chatCollapseBtn) {
+        e.stopPropagation();
+        collapseChatCards(chatCollapseBtn.dataset.chatCollapseMore);
+        return;
+      }
+
       const chatToggle = e.target.closest("[data-chat-toggle]");
       if (chatToggle) {
         const key = chatToggle.dataset.chatToggle;
@@ -1040,6 +1076,51 @@
     }
   }
 
+  function loadMoreChatCards(chatKey) {
+    const key = String(chatKey || "").trim();
+    if (!key) return;
+    if (!state.opsChatLimits) state.opsChatLimits = new Map();
+    if (!state.opsChatLoadingMore) state.opsChatLoadingMore = new Set();
+    if (state.opsChatLoadingMore.has(key)) return;
+    const step = Math.max(20, Number(state.hudPageSize) || 20);
+    const current = Math.max(step, Number(state.opsChatLimits.get(key)) || step);
+    state.opsChatLimits.set(key, current + step);
+    state.opsChatLoadingMore.add(key);
+    state.lastHudBatchVersion = "";
+    _hudStateEpoch += 1;
+    renderOpsGroups();
+    pollLoop().catch(() => {
+      state.opsChatLoadingMore.delete(key);
+      renderOpsGroups();
+    });
+  }
+
+  function collapseChatCards(chatKey) {
+    const key = String(chatKey || "").trim();
+    if (!key || !state.opsChatLimits || !state.opsChatLimits.has(key)) return;
+    state.opsChatLimits.delete(key);
+    if (state.opsChatLoadingMore) state.opsChatLoadingMore.delete(key);
+    state.lastHudBatchVersion = "";
+    _hudStateEpoch += 1;
+    renderOpsGroups();
+    pollLoop().catch(() => {
+      renderOpsGroups();
+    });
+  }
+
+  function loadMoreChats() {
+    if (!state.opsHasMoreChats || state.opsLoadingMoreChats) return;
+    state.opsLoadingMoreChats = true;
+    state.opsMaxChats = Math.min(200, (Number(state.opsMaxChats) || 30) + 30);
+    state.lastHudBatchVersion = "";
+    _hudStateEpoch += 1;
+    renderOpsGroups();
+    pollLoop().catch(() => {
+      state.opsLoadingMoreChats = false;
+      renderOpsGroups();
+    });
+  }
+
   function maybeAutoSwitchProject(activeCalls, opsGroups) {
     let targetProj = "";
     let key = "";
@@ -1093,10 +1174,18 @@
 
   async function refreshSections() {
       const reqEpoch = _hudStateEpoch;
-      const options = { lang: state.lang };
+      const options = { lang: state.lang, perChat: true };
       const isExpandedPage = state.opsVisibleLimit > state.hudPageSize;
       if (isExpandedPage) {
         options.limit = state.opsVisibleLimit;
+      }
+      const hasChatLimits = Boolean(state.opsChatLimits && state.opsChatLimits.size > 0);
+      if (hasChatLimits) {
+        options.chatLimits = Object.fromEntries(state.opsChatLimits);
+      }
+      const hasCustomMaxChats = (Number(state.opsMaxChats) || 30) > 30;
+      if (hasCustomMaxChats) {
+        options.maxChats = Number(state.opsMaxChats);
       }
       if (state.lastHudBatchVersion) {
         options.ifNoneMatch = state.lastHudBatchVersion;
@@ -1108,17 +1197,23 @@
         if (typeof sections.stateVersion === "string" && sections.stateVersion) {
           state.lastHudBatchVersion = sections.stateVersion;
         }
-        const wasLoadingMore = state.opsLoadingMore;
+        const wasLoadingMore = state.opsLoadingMore || state.opsLoadingMoreChats || Boolean(state.opsChatLoadingMore?.size);
         state.opsLoadingMore = false;
+        state.opsLoadingMoreChats = false;
+        state.opsChatLoadingMore?.clear();
         if (wasLoadingMore) renderOpsGroups();
         syncDockStatus().catch(() => {});
         return;
       }
       if (!sections) {
         state.lastHudBatchVersion = "";
-        const fallbackOptions = isExpandedPage
-          ? { lang: state.lang, limit: state.opsVisibleLimit }
-          : { lang: state.lang };
+        const fallbackOptions = {
+          lang: state.lang,
+          perChat: true,
+          ...(isExpandedPage ? { limit: state.opsVisibleLimit } : {}),
+          ...(hasChatLimits ? { chatLimits: Object.fromEntries(state.opsChatLimits) } : {}),
+          ...(hasCustomMaxChats ? { maxChats: Number(state.opsMaxChats) } : {}),
+        };
         const replies = await Promise.all([
           dispatch("dashboard.get"),
           dispatch("approvals.list"),
@@ -1141,6 +1236,7 @@
         const nextPageSize = Number(ops.pageSize || 0);
         if (nextPageSize > 0 && nextPageSize !== state.hudPageSize) {
           state.hudPageSize = nextPageSize;
+          state.opsChatLimits?.clear();
           if (!isExpandedPage || state.opsVisibleLimit < nextPageSize) {
             state.opsVisibleLimit = nextPageSize;
           }
@@ -1148,8 +1244,24 @@
         state.opsGroups = ops.items || [];
         state.opsArchivedCount = Number(ops.archivedCount || 0);
         state.opsHasMore = Boolean(ops.hasMore);
+        state.opsHasMoreChats = Boolean(ops.hasMoreChats);
+        state.opsChatHasMore = (ops.chatHasMore && typeof ops.chatHasMore === "object") ? ops.chatHasMore : {};
+        if (state.opsChatLimits && state.opsChatLimits.size > 0) {
+          const activeKeys = new Set();
+          for (const g of state.opsGroups) {
+            const k = g.chatKey || g.chatId || (g.chatTitle ? `title:${g.chatTitle}` : "legacy");
+            activeKeys.add(k);
+          }
+          for (const key of Array.from(state.opsChatLimits.keys())) {
+            if (!activeKeys.has(key) && !state.opsChatLoadingMore?.has(key)) {
+              state.opsChatLimits.delete(key);
+            }
+          }
+        }
       }
       state.opsLoadingMore = false;
+      state.opsLoadingMoreChats = false;
+      state.opsChatLoadingMore?.clear();
 
       maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
       renderOpsGroups();
@@ -1174,6 +1286,8 @@
   function applyHudDelta(delta) {
     if (!delta || delta.mode !== "delta") return false;
     if (state.opsVisibleLimit > state.hudPageSize) return false;
+    if (state.opsChatLimits && state.opsChatLimits.size > 0) return false;
+    if ((Number(state.opsMaxChats) || 30) > 30) return false;
     const nextVer = typeof delta.stateVersion === "string" ? delta.stateVersion : "";
     const prevVer = typeof delta.prevStateVersion === "string" ? delta.prevStateVersion : "";
     if (!nextVer || !prevVer || prevVer !== state.lastHudBatchVersion) return false;
@@ -1206,6 +1320,12 @@
     }
     if (typeof delta.hasMore === "boolean") {
       state.opsHasMore = delta.hasMore;
+    }
+    if (typeof delta.hasMoreChats === "boolean") {
+      state.opsHasMoreChats = delta.hasMoreChats;
+    }
+    if (delta.chatHasMore && typeof delta.chatHasMore === "object") {
+      state.opsChatHasMore = delta.chatHasMore;
     }
     const deltaPageSize = Number(delta.pageSize || 0);
     if (deltaPageSize > 0 && deltaPageSize !== state.hudPageSize) {

@@ -157,6 +157,9 @@ def _hud_cards(
     *,
     page_size: int | None = None,
     db_has_more: bool = False,
+    per_chat: bool = False,
+    chat_limits: dict[str, int] | None = None,
+    chat_db_has_more: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     return hub_hud_ops._hud_cards(
         page,
@@ -165,6 +168,9 @@ def _hud_cards(
         apply_hud_org=apply_hud_org,
         page_size=page_size,
         db_has_more=db_has_more,
+        per_chat=per_chat,
+        chat_limits=chat_limits,
+        chat_db_has_more=chat_db_has_more,
     )
 
 
@@ -177,6 +183,10 @@ def _ops_activity(
     card_limit: int | None = None,
     meta: dict[str, Any] | None = None,
     org: dict[str, Any] | None = None,
+    detail_query: dict[str, Any] | None = None,
+    per_chat: bool = False,
+    chat_limits: dict[str, int] | None = None,
+    max_chats: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     activity, usage = hub_hud_ops._ops_activity(
         directory,
@@ -187,6 +197,10 @@ def _ops_activity(
         card_limit=card_limit,
         meta=meta,
         org=org,
+        detail_query=detail_query,
+        per_chat=per_chat,
+        chat_limits=chat_limits,
+        max_chats=max_chats,
     )
     if store is not None:
         usage.extend(_hud_read(lambda: store.list_live_engine_prompts()) or [])

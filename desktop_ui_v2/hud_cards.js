@@ -52,6 +52,12 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
   }
 
   function buildWaterfallFooterHtml() {
+    if (state.opsLoadingMoreChats) {
+      return `<div class="ops-waterfall-footer is-loading" data-ops-waterfall-footer="1">${esc(t("hud.loadingMoreChats"))}</div>`;
+    }
+    if (state.opsHasMoreChats) {
+      return `<div class="ops-waterfall-footer" data-ops-waterfall-footer="1"><button type="button" class="ops-waterfall-btn" data-ops-load-more-chats="1">${esc(t("hud.loadMoreChats"))}</button></div>`;
+    }
     const pageSize = Math.max(20, Number(state.hudPageSize) || 20);
     if (state.opsLoadingMore) {
       return `<div class="ops-waterfall-footer is-loading" data-ops-waterfall-footer="1">${esc(t("hud.loadingMoreCards", { count: pageSize }))}</div>`;
@@ -61,6 +67,21 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     }
     if ((Number(state.opsVisibleLimit) || pageSize) > pageSize) {
       return `<div class="ops-waterfall-footer is-end" data-ops-waterfall-footer="1">${esc(t("hud.waterfallAllLoaded"))}</div>`;
+    }
+    return "";
+  }
+
+  function buildChatFooterHtml(chatKey) {
+    const pageSize = Math.max(20, Number(state.hudPageSize) || 20);
+    if (state.opsChatLoadingMore && state.opsChatLoadingMore.has(chatKey)) {
+      return `<div class="ops-chat-footer is-loading">${esc(t("hud.loadingMoreChatCards", { count: pageSize }))}</div>`;
+    }
+    if (state.opsChatHasMore && state.opsChatHasMore[chatKey]) {
+      return `<div class="ops-chat-footer"><button type="button" class="ops-waterfall-btn ops-chat-load-btn" data-chat-load-more="${esc(chatKey)}">${esc(t("hud.loadMoreChatCards", { count: pageSize }))}</button></div>`;
+    }
+    const chatLimit = Number(state.opsChatLimits?.get?.(chatKey) || pageSize);
+    if (chatLimit > pageSize) {
+      return `<div class="ops-chat-footer is-end"><button type="button" class="ops-waterfall-btn ops-chat-load-btn" data-chat-collapse-more="${esc(chatKey)}">${esc(t("hud.collapseChatCards", { count: pageSize }))}</button></div>`;
     }
     return "";
   }
@@ -215,7 +236,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
 
     if (!groups.length) {
       const footerHtml = buildWaterfallFooterHtml();
-      const emptySig = `empty|${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}|${state.opsHasMore ? 1 : 0}|${state.opsLoadingMore ? 1 : 0}|${state.hudPageSize || 20}|${state.opsVisibleLimit || 20}`;
+      const emptySig = `empty|${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}|${state.opsHasMore ? 1 : 0}|${state.opsLoadingMore ? 1 : 0}|${state.opsHasMoreChats ? 1 : 0}|${state.opsLoadingMoreChats ? 1 : 0}|${state.hudPageSize || 20}|${state.opsVisibleLimit || 20}`;
       if (hudListSignatures.get(list) === emptySig) return;
       const archBtn = state.opsArchivedCount > 0
         ? `<div style="margin-top:8px;"><button type="button" class="btn btn-secondary btn-xs" data-open-archive="1">${esc(t("hud.viewArchivedBtn", { count: state.opsArchivedCount }))}</button></div>`
@@ -513,7 +534,11 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const chatExpanded = state.opsChatExpansion.get(b.key) ?? defaultOpen;
       const displayTitle = b.chatTitle || t("hud.otherChatGroup");
       const fullTitle = b.chatTitleFull || displayTitle;
-      const metaText = `${t("hud.turnsBadge", { count: b.turns.length })} · ${formatLocalTime(b.updatedAt)}`;
+      const chatHasMore = Boolean(state.opsChatHasMore && state.opsChatHasMore[b.key]);
+      const chatLoadingMore = Boolean(state.opsChatLoadingMore && state.opsChatLoadingMore.has(b.key));
+      const chatLimit = Number(state.opsChatLimits?.get?.(b.key) || state.hudPageSize || 20);
+      const turnCountLabel = chatHasMore ? `${b.turns.length}+` : String(b.turns.length);
+      const metaText = `${t("hud.turnsBadge", { count: turnCountLabel })} · ${formatLocalTime(b.updatedAt)}`;
       const allActIds = b.turns.flatMap((x) => (x.steps || []).map((s) => s.id).filter(Boolean)).join(",");
       const allCpIds = b.turns.flatMap((x) => x.checkpointIds || []).join(",");
       const expandedTurnStates = chatExpanded
@@ -534,6 +559,9 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         b.hasActive ? 1 : 0,
         defaultOpen ? 1 : 0,
         chatExpanded ? 1 : 0,
+        chatHasMore ? 1 : 0,
+        chatLoadingMore ? 1 : 0,
+        chatLimit,
         allActIds,
         allCpIds,
         chatExpanded ? expandedTurnStates : b.turns.length,
@@ -542,12 +570,15 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       return {
         key: b.key,
         sig,
-        renderHtml: () => `\n      <div class="ops-chat-group${chatExpanded ? " is-expanded" : ""}${b.hasActive ? " is-active" : ""}">\n        <div class="ops-chat-head" data-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}" data-ctx-chat-key="${esc(b.key)}" data-ctx-chat-id="${esc(b.chatId)}" data-ctx-chat-title="${esc(fullTitle)}" data-ctx-act-ids="${esc(allActIds)}" data-ctx-cp-ids="${esc(allCpIds)}">\n          <span class="ops-chat-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>\n          <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>\n          <span class="ops-chat-meta">${esc(metaText)}</span>\n        </div>\n        <div class="collapse-slot" data-collapse-body>${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((turn, tIdx) => renderTurnCard(turn, idx === 0 && tIdx === 0)).join("")}</div>` : ""}</div>\n      </div>`,
+        renderHtml: () => {
+          const chatFooterHtml = chatExpanded ? buildChatFooterHtml(b.key) : "";
+          return `\n      <div class="ops-chat-group${chatExpanded ? " is-expanded" : ""}${b.hasActive ? " is-active" : ""}">\n        <div class="ops-chat-head" data-chat-toggle="${esc(b.key)}" data-chat-default-open="${defaultOpen ? "1" : "0"}" data-ctx-chat-key="${esc(b.key)}" data-ctx-chat-id="${esc(b.chatId)}" data-ctx-chat-title="${esc(fullTitle)}" data-ctx-act-ids="${esc(allActIds)}" data-ctx-cp-ids="${esc(allCpIds)}">\n          <span class="ops-chat-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>\n          <div class="ops-chat-title" title="${esc(fullTitle)}">${esc(displayTitle)}</div>\n          <span class="ops-chat-meta">${esc(metaText)}</span>\n        </div>\n        <div class="collapse-slot" data-collapse-body>${chatExpanded ? `<div class="ops-chat-body">${b.turns.map((turn, tIdx) => renderTurnCard(turn, idx === 0 && tIdx === 0)).join("")}${chatFooterHtml}</div>` : ""}</div>\n      </div>`;
+        },
       };
     });
 
     const footerHtml = buildWaterfallFooterHtml();
-    const listSignature = `${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}|${state.opsHasMore ? 1 : 0}|${state.opsLoadingMore ? 1 : 0}|${state.hudPageSize || 20}|${state.opsVisibleLimit || 20}\n${bucketItems.map((item) => item.sig).join("\n")}`;
+    const listSignature = `${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}|${state.opsHasMore ? 1 : 0}|${state.opsLoadingMore ? 1 : 0}|${state.opsHasMoreChats ? 1 : 0}|${state.opsLoadingMoreChats ? 1 : 0}|${state.hudPageSize || 20}|${state.opsVisibleLimit || 20}\n${bucketItems.map((item) => item.sig).join("\n")}`;
     if (hudListSignatures.get(list) === listSignature) return;
 
     if (canReconcileDom(list)) {

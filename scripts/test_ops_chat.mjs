@@ -1579,3 +1579,51 @@ test("HUD bidirectional waterfall loads next page at bottom and collapses back t
   assert.equal(state.opsGroups.length, 40);
   assert.ok(renderCalls >= 3);
 });
+
+test("HUD per-chat pagination loads more and collapses one chat independently", async () => {
+  const hud = readFileSync(new URL("../desktop_ui_v2/hud.js", import.meta.url), "utf8");
+  const start = hud.indexOf("  let _lastOpsScrollTop = 0;");
+  const end = hud.indexOf("  function maybeAutoSwitchProject(");
+  const body = hud.slice(start, end);
+
+  const state = {
+    hudPageSize: 50,
+    opsVisibleLimit: 50,
+    opsHasMore: false,
+    opsLoadingMore: false,
+    opsChatLimits: new Map(),
+    opsChatHasMore: { "chat-big": true },
+    opsChatLoadingMore: new Set(),
+    lastHudBatchVersion: "v1:p1",
+    opsGroups: [],
+  };
+  let pollCalls = 0;
+  let renderCalls = 0;
+  const ctx = {
+    state,
+    _hudStateEpoch: 0,
+    renderOpsGroups() { renderCalls++; },
+    pollLoop: async () => {
+      pollCalls++;
+      state.opsChatLoadingMore.clear();
+    },
+  };
+  runInNewContext(
+    body + "\nthis.__loadChat = loadMoreChatCards;\nthis.__collapseChat = collapseChatCards;",
+    ctx,
+  );
+
+  ctx.__loadChat("chat-big");
+  assert.equal(state.opsChatLimits.get("chat-big"), 100);
+  assert.equal(state.opsChatLimits.has("chat-small"), false);
+  assert.equal(pollCalls, 1);
+
+  ctx.__loadChat("chat-big");
+  assert.equal(state.opsChatLimits.get("chat-big"), 150);
+  assert.equal(pollCalls, 2);
+
+  ctx.__collapseChat("chat-big");
+  assert.equal(state.opsChatLimits.has("chat-big"), false);
+  assert.equal(pollCalls, 3);
+  assert.ok(renderCalls >= 3);
+});

@@ -1096,6 +1096,18 @@
   background: var(--subtle-bg);
 }
 
+.ops-chat-footer {
+  text-align: center;
+  padding: 4px 2px 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ops-chat-load-btn {
+  width: 100%;
+  padding: 4px 10px;
+}
+
 .ops-step-name.has-engine {
   display: flex;
   align-items: center;

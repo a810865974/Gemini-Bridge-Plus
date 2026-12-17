@@ -389,6 +389,96 @@ class TestHudPerfPhase2(unittest.TestCase):
         finally:
             coalescer.stop()
 
+    def test_ops_detail_fast_path_and_per_chat_pagination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            instance = "inst-fast-perchat"
+            store = Store(state / "control.sqlite3")
+            store.sync_links(instance, {"cid-1": "Gemini · demo"})
+            (state / "desktop_prefs.json").write_text(json.dumps({"hudMaxItems": 20}), encoding="utf-8")
+
+            # Seed 25 turns in chat-big (newer) and 5 turns in chat-small (older)
+            base_ts = 1700010000.0
+            with store.tx() as db:
+                db.execute("INSERT INTO catalogs VALUES (?, ?)", (instance, '{"projects": {}}'))
+                for i in range(5):
+                    ts = base_ts + i * 10
+                    db.execute(
+                        """INSERT INTO activity
+                           (aid, cid, project, action, status, created, summary, log, job_id, chat_id, chat_title, turn_id, turn_prompt, call_id, started)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            f"aid-s-{i}", "cid-1", "demo", "read_lines", "ok", ts,
+                            f"small step {i}", "full log small", "", "chat-small", "Small Chat",
+                            f"turn-s-{i}", f"small prompt {i}", f"call-s-{i}", ts - 1.0,
+                        ),
+                    )
+                for i in range(25):
+                    ts = base_ts + 1000.0 + i * 10
+                    jid = f"job-b-{i}" if i == 24 else ""
+                    db.execute(
+                        """INSERT INTO activity
+                           (aid, cid, project, action, status, created, summary, log, job_id, chat_id, chat_title, turn_id, turn_prompt, call_id, started)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            f"aid-b-{i}", "cid-1", "demo", "agent_consult" if jid else "read_lines", "ok", ts,
+                            f"big step {i}", f"full log big {i}", jid, "chat-big", "Big Chat",
+                            f"turn-b-{i}", f"big prompt {i}", f"call-b-{i}", ts - 1.0,
+                        ),
+                    )
+            store.record_engine_usage({
+                "jobId": "job-b-24",
+                "projectId": "demo",
+                "engine": "gemini_web_2",
+                "model": "auto",
+                "effort": "low",
+                "status": "completed",
+                "startedTs": base_ts + 1238.0,
+                "finishedTs": base_ts + 1241.0,
+                "promptPreview": "P" * 500,
+                "summaryPreview": "R" * 500,
+            })
+
+            with (
+                patch.object(native_host, "health", return_value=(instance, {"origin": instance})),
+                patch.object(hub_bridge, "get_multi_engine_manager") as manager,
+                patch.object(hub_hud_ops, "_active_chat_for_hud", return_value=None),
+            ):
+                manager.return_value.list_jobs.return_value = []
+
+                # 1. Per-chat pagination isolates chat-big (20) from chat-small (all 5 shown!)
+                res = hub_bridge.handle_native_op("ops.groups", {"lang": "zh-CN", "perChat": True}, state)
+                self.assertTrue(res.get("perChat"))
+                self.assertEqual(res.get("pageSize"), 20)
+                by_chat: dict[str, list[dict]] = {}
+                for it in res["items"]:
+                    by_chat.setdefault(it["chatId"], []).append(it)
+                self.assertEqual(len(by_chat.get("chat-big", [])), 20)
+                self.assertEqual(len(by_chat.get("chat-small", [])), 5)
+                self.assertEqual(res.get("chatHasMore"), {"chat-big": True})
+                self.assertFalse(res.get("hasMore"))
+
+                # 2. Expanding only chat-big via chatLimits loads all 25 turns of chat-big
+                res2 = hub_bridge.handle_native_op(
+                    "ops.groups",
+                    {"lang": "zh-CN", "perChat": True, "chatLimits": {"chat-big": 40}},
+                    state,
+                )
+                by_chat2: dict[str, list[dict]] = {}
+                for it in res2["items"]:
+                    by_chat2.setdefault(it["chatId"], []).append(it)
+                self.assertEqual(len(by_chat2.get("chat-big", [])), 25)
+                self.assertEqual(len(by_chat2.get("chat-small", [])), 5)
+                self.assertEqual(res2.get("chatHasMore"), {})
+
+                # 3. ops.detail uses targeted fast path without calling full-scan Store.activity
+                target_card = by_chat["chat-big"][0]
+                with patch.object(Store, "activity", side_effect=AssertionError("must use activity_for_detail fast path")):
+                    det = hub_bridge.handle_native_op("ops.detail", {"groupId": target_card["id"], "lang": "zh-CN"}, state)
+                self.assertIsNotNone(det.get("card"))
+                self.assertEqual(det["card"]["id"], target_card["id"])
+                self.assertEqual(det["card"]["steps"][0]["promptPreview"], "P" * 500)
+
 
 if __name__ == "__main__":
     unittest.main()
