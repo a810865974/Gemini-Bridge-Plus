@@ -271,7 +271,7 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
         eng = str(arguments.get("engine") or "auto").strip().lower()
         eff = str(arguments.get("effort") or "").strip().lower()
         mdl = str(arguments.get("model") or "").strip()
-        labels = {"codex": "Codex", "agy": "AGY", "gemini_web": "Gemini Web"}
+        labels = {"codex": "Codex", "agy": "AGY", "gemini_web": "Gemini Web", "gemini_web_2": "Gemini Web 2"}
         if eng in labels:
             tag_eng = labels[eng]
         else:

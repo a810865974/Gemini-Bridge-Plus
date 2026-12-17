@@ -1617,7 +1617,7 @@ class Store(NoteRouting):
                                     WHEN trim(coalesce(summary_preview, '')) != '' THEN 'completed'
                                     ELSE 'interrupted'
                                 END
-                 WHERE engine = 'gemini_web'
+                 WHERE engine IN ('gemini_web', 'gemini_web_2')
                    AND status = 'running'
                    AND finished_ts > 0
                    AND finished_ts < ?
@@ -1674,7 +1674,7 @@ class Store(NoteRouting):
                     (cap,),
                 ).fetchall()
         has_stale_gw = any(
-            (r["engine"] or "") == "gemini_web"
+            (r["engine"] or "") in ("gemini_web", "gemini_web_2")
             and (r["status"] or "") == "running"
             and float(r["finished_ts"] or 0.0) > 0.0
             and (now_ts - float(r["finished_ts"] or 0.0)) > 1800.0
@@ -1690,7 +1690,7 @@ class Store(NoteRouting):
             row_status = r["status"] or ""
             if (
                 has_stale_gw
-                and (r["engine"] or "") == "gemini_web"
+                and (r["engine"] or "") in ("gemini_web", "gemini_web_2")
                 and row_status == "running"
                 and float(r["finished_ts"] or 0.0) > 0.0
                 and (now_ts - float(r["finished_ts"] or 0.0)) > 1800.0

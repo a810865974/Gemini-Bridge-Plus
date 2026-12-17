@@ -31,6 +31,7 @@ from .common import (
     _now_iso,
     _utf8_env,
     compact_command_output,
+    is_gemini_web_engine,
     spill_long_output,
 )
 from .config import get_multi_engine_config
@@ -239,7 +240,7 @@ def _resolve_session_and_route(
             if prev_eng != eng or not prev_root or prev_root != project_root_key or cid_mismatch:
                 effective_conv_id = ""
                 prompt_notes.append("传入的会话 ID 与当前连接/项目/引擎归属不匹配，已自动新开会话。")
-            elif eng != "gemini_web" and mdl and prev_sess.get("model") and prev_sess["model"] != mdl:
+            elif not is_gemini_web_engine(eng) and mdl and prev_sess.get("model") and prev_sess["model"] != mdl:
                 effective_conv_id = ""
                 prompt_notes.append(f"模型已从 {prev_sess['model']} 切换为 {mdl}，已自动新开会话。")
 
@@ -251,7 +252,7 @@ def _resolve_session_and_route(
             target_files=target_files,
             anchors=anchors,
         )
-        if (effective_conv_id and norm_session_policy == "auto" and eng != "gemini_web")
+        if (effective_conv_id and norm_session_policy == "auto" and not is_gemini_web_engine(eng))
         else []
     )
     decide_route_fn = _mgr_attr("decide_session_route", decide_session_route)
@@ -308,7 +309,7 @@ async def _run_preflight_review(
     eff_rank_pre = _EFFORT_RANK.get(str(eff or "medium").strip().lower(), 2)
     consult_needs_precheck = bool(
         readonly
-        and eng != "gemini_web"
+        and not is_gemini_web_engine(eng)
         and guard_enabled
         and not explicit_override
         and (eff_rank_pre >= 3 or low_quota or reusing_session or (eff == "medium" and high_risk))
@@ -575,7 +576,7 @@ def _build_job_prompt(
         project_name=project_id,
     )
     body = visible_prompt
-    if eng == "gemini_web" and re.match(r"^@gemini[ \t]+bridge(?=$|\s|[:：,-])", prefix, re.IGNORECASE):
+    if is_gemini_web_engine(eng) and re.match(r"^@gemini[ \t]+bridge(?=$|\s|[:：,-])", prefix, re.IGNORECASE):
         body = re.sub(
             r"^\s*@gemini[ \t]+bridge(?=$|\s|[:：,-])(?:[ \t]*[:：,-])?[ \t]*(?:\r?\n)*",
             "",
@@ -591,13 +592,13 @@ def _build_job_prompt(
             "[三方讨论互评上下文（仅供你参考并回应分歧点，回复时无需复述原文）]\n"
             f"{relay_clean}"
         )
-    if auto_outline_block and eng != "gemini_web":
+    if auto_outline_block and not is_gemini_web_engine(eng):
         prefix = prefix.rstrip() + "\n" + auto_outline_block + "\n\n"
-    if guard_enabled and eng != "gemini_web":
+    if guard_enabled and not is_gemini_web_engine(eng):
         budget_fn = _mgr_attr("format_budget_hint", format_budget_hint)
         prefix = prefix.rstrip() + "\n" + budget_fn(tracked_files) + "\n\n"
     full_prompt = prefix + body
-    if eng != "gemini_web" and readonly and anchors and len(full_prompt) < prompt_max_chars:
+    if not is_gemini_web_engine(eng) and readonly and anchors and len(full_prompt) < prompt_max_chars:
         inline_fn = _mgr_attr("_inline_anchor_slices", _inline_anchor_slices)
         full_prompt = inline_fn(full_prompt, anchors, project_root, max_chars=prompt_max_chars)
     return full_prompt
@@ -817,7 +818,7 @@ async def run_start_job(
     tracked_files: list[str] = []
     guard_enabled = bool(cfg.get("delegateGuardrails", True))
     effort_policy = str(
-        cfg.get("geminiWebEffortPolicy" if eng == "gemini_web" else f"{eng}EffortPolicy") or "auto"
+        cfg.get("geminiWebEffortPolicy" if is_gemini_web_engine(eng) else f"{eng}EffortPolicy") or "auto"
     ).strip().lower()
     guard_decision = None
     if not readonly and guard_enabled:
@@ -849,7 +850,7 @@ async def run_start_job(
     enabled_engines = {
         "codex": bool(cfg.get("codexEnabled", True)),
         "agy": bool(cfg.get("agyEnabled", True)),
-        "gemini_web": bool(cfg.get("geminiWebEnabled", True)),
+        "gemini_web": bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled", False)),
     }
     eff, mdl = await _run_preflight_review(
         mgr,
@@ -1097,10 +1098,11 @@ async def run_start_job(
         )
         if eng == "codex":
             return await mgr.codex.run_turn(thread_id=session_id, **options)
-        if eng == "gemini_web":
+        if is_gemini_web_engine(eng):
             gw_fn = _mgr_attr("run_gemini_web_consult", run_gemini_web_consult)
             return await gw_fn(
                 prompt=request_prompt,
+                engine=eng,
                 routing_prompt=visible_prompt,
                 explicit_model=model,
                 explicit_effort=effort,
@@ -1289,6 +1291,12 @@ async def run_start_job(
                 job["geminiWebMeta"] = res["geminiWebMeta"]
             if res.get("retryAfterSec") is not None:
                 job["retryAfterSec"] = res["retryAfterSec"]
+            if is_gemini_web_engine(eng) and (
+                job["errorKind"] == "rate_limited"
+                or (isinstance(res.get("retryAfterSec"), (int, float)) and float(res["retryAfterSec"]) > 0)
+            ):
+                cd_sec = float(res.get("retryAfterSec") or cfg.get("geminiWebCooldownSec") or 120)
+                mgr._record_cooldown(eng, time.time() + max(30.0, cd_sec), "gemini_web_rate_limited")
             if trip_decision is not None:
                 final_status = "interrupted"
                 job["errorKind"] = "watchdog_tripped"
@@ -1413,7 +1421,10 @@ async def run_start_job(
                         )
                         rev_tag, rev_decision = classify_closed_loop_review(
                             latest_cfg.get("geminiWebClosedLoopReview", "smart"),
-                            gemini_web_enabled=bool(latest_cfg.get("geminiWebEnabled", True)),
+                            gemini_web_enabled=bool(
+                                latest_cfg.get("geminiWebEnabled", True)
+                                or latest_cfg.get("geminiWeb2Enabled", False)
+                            ),
                             changed_files=job["changedFiles"],
                             diff_lines=diff_lines,
                         )

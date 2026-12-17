@@ -263,9 +263,18 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
                 readonly=False,
                 effort="low",
                 model="",
-                explicit_override=True,
+                explicit_override=False,
             )
         self.assertIn("只读", str(ctx.exception))
+        # Explicit user override allows write delegation on gemini_web
+        eng, _, _, _ = self.mgr._resolve_params(
+            engine="gemini_web",
+            readonly=False,
+            effort="low",
+            model="",
+            explicit_override=True,
+        )
+        self.assertEqual(eng, "gemini_web")
 
     async def test_runner_maps_effort_and_session_reuse(self) -> None:
         fake = _FakeDriver()
@@ -359,7 +368,9 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r["status"], "failed")
             self.assertEqual(r["errorKind"], "rate_limited")
+            self.assertIsNotNone(self.mgr._check_cooldown("gemini_web"))
 
+        self.mgr._cooldowns.clear()
         slow_driver = _FakeDriver(delay=5.0)
         with patch(
             "gemini_bridge.gembridge_ext.multi_engine.gemini_web_runner.get_gemini_web_driver",

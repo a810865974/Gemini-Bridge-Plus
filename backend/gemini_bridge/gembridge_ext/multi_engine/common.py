@@ -54,7 +54,12 @@ INLINE_ANCHOR_MAX_LINES = 100
 MODELS_CACHE_TTL_SEC = 86400.0
 NEW_MODELS_SEEN_TTL_SEC = 86400.0
 VALID_MODES = {"auto", "off"}
-VALID_ENGINES = {"codex", "agy", "gemini_web"}
+GEMINI_WEB_ENGINES = ("gemini_web", "gemini_web_2")
+VALID_ENGINES = {"codex", "agy", "gemini_web", "gemini_web_2"}
+
+
+def is_gemini_web_engine(engine: str | None) -> bool:
+    return str(engine or "").strip().lower() in GEMINI_WEB_ENGINES
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra"}
 VALID_EFFORT_POLICIES = {"auto", "low", "medium", "high", "xhigh", "max", "ultra"}
 VALID_AUTO_RETRY_ROUNDS = {"1", "2", "5", "unlimited"}
@@ -97,6 +102,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "geminiWebStallTimeoutSec": 90,
     "geminiWebPort": 9222,
     "geminiWebProfileDir": "",
+    "geminiWeb2Enabled": False,
+    "geminiWeb2Port": 9223,
+    "geminiWeb2ProfileDir": "",
+    "geminiWebSwitchThresholdPct": 15,
     "geminiWebChromePath": "",
     "promptHygiene": False,
     "injectRepoMap": True,

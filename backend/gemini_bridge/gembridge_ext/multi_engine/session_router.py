@@ -207,7 +207,7 @@ def decide_session_route(
         )
 
     if norm_policy == "fresh_with_handoff":
-        stale = detect_stale_observed_files(prev_sess, project_root) if eng != "gemini_web" else []
+        stale = detect_stale_observed_files(prev_sess, project_root) if eng not in ("gemini_web", "gemini_web_2") else []
         reasons = ["policy_fresh_with_handoff"]
         return SessionRouteDecision(
             action="fresh_with_handoff",
@@ -225,7 +225,7 @@ def decide_session_route(
         )
 
     # policy == "auto"
-    if eng == "gemini_web":
+    if eng in ("gemini_web", "gemini_web_2"):
         return SessionRouteDecision(action="resume", effective_conv_id=cid)
 
     reasons: list[str] = []

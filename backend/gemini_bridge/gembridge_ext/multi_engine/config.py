@@ -107,6 +107,25 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     else:
         max_auto_retry = default_retry
 
+    raw_sw = _pick("geminiWebSwitchThresholdPct", DEFAULT_CONFIG["geminiWebSwitchThresholdPct"])
+    if isinstance(raw_sw, bool):
+        switch_threshold_pct = int(DEFAULT_CONFIG["geminiWebSwitchThresholdPct"])
+    else:
+        try:
+            sw_num = int(raw_sw)
+        except (TypeError, ValueError, OverflowError):
+            sw_num = int(DEFAULT_CONFIG["geminiWebSwitchThresholdPct"])
+        switch_threshold_pct = sw_num if sw_num in (10, 15, 20) else int(DEFAULT_CONFIG["geminiWebSwitchThresholdPct"])
+
+    web_port = _web_int("geminiWebPort", 1024, 65535)
+    web2_port = _web_int("geminiWeb2Port", 1024, 65535)
+    if web2_port == web_port:
+        web2_port = web_port + 1 if web_port < 65535 else web_port - 1
+    web_profile_dir = _web_path("geminiWebProfileDir")
+    web2_profile_dir = _web_path("geminiWeb2ProfileDir")
+    if web_profile_dir and web2_profile_dir and web_profile_dir.lower() == web2_profile_dir.lower():
+        web2_profile_dir = ""
+
     return {
         "mode": mode,
         "codexEnabled": codex_enabled,
@@ -116,6 +135,10 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "agyModel": _clean_model(_pick("agyModel", ""), ""),
         "agyEffortPolicy": agy_effort_policy,
         "geminiWebEnabled": gemini_web_enabled,
+        "geminiWeb2Enabled": _parse_bool(
+            _pick("geminiWeb2Enabled", DEFAULT_CONFIG["geminiWeb2Enabled"]),
+            bool(DEFAULT_CONFIG["geminiWeb2Enabled"]),
+        ),
         "geminiWebModelPolicy": web_model or "auto",
         "geminiWebEffortPolicy": _web_choice("geminiWebEffortPolicy", {"auto", "low", "medium", "high"}),
         "geminiWebWindowMode": _web_choice("geminiWebWindowMode", {"minimized", "foreground"}),
@@ -133,8 +156,11 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "geminiWebMinSendIntervalSec": _web_int("geminiWebMinSendIntervalSec", 3, 60),
         "geminiWebCooldownSec": _web_int("geminiWebCooldownSec", 30, 600),
         "geminiWebStallTimeoutSec": _web_int("geminiWebStallTimeoutSec", 30, 600),
-        "geminiWebPort": _web_int("geminiWebPort", 1024, 65535),
-        "geminiWebProfileDir": _web_path("geminiWebProfileDir"),
+        "geminiWebPort": web_port,
+        "geminiWebProfileDir": web_profile_dir,
+        "geminiWeb2Port": web2_port,
+        "geminiWeb2ProfileDir": web2_profile_dir,
+        "geminiWebSwitchThresholdPct": switch_threshold_pct,
         "geminiWebChromePath": _web_path("geminiWebChromePath"),
         "promptHygiene": bool(_pick("promptHygiene", DEFAULT_CONFIG["promptHygiene"])),
         "injectRepoMap": bool(_pick("injectRepoMap", DEFAULT_CONFIG["injectRepoMap"])),

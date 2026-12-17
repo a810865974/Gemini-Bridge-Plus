@@ -190,6 +190,32 @@
   border-top: 1px dashed var(--border);
 }
 
+.hud-q-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.hud-q-icon-badge {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  min-width: 11px;
+  height: 11px;
+  padding: 0 2px;
+  border-radius: 999px;
+  background: var(--accent, #7c3aed);
+  color: #fff;
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 11px;
+  text-align: center;
+  box-shadow: 0 0 0 1.5px var(--surface, #fff);
+  pointer-events: none;
+}
+
 .hud-q-eng-icon {
   flex-shrink: 0;
   width: 18px;
@@ -203,6 +229,13 @@
 .hud-quota-strip[data-engines="1"] .hud-q-eng-icon {
   width: 15px;
   height: 15px;
+}
+
+.hud-quota-strip[data-engines="1"] .hud-q-icon-badge {
+  min-width: 9px;
+  height: 9px;
+  font-size: 7px;
+  line-height: 9px;
 }
 
 .hud-q-rows {

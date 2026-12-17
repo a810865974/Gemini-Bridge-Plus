@@ -21,13 +21,50 @@ from ..gemini_web import (
     resolve_gemini_web_route,
     restart_chrome,
 )
+from .common import GEMINI_WEB_ENGINES, is_gemini_web_engine
 from .config import _sanitize_config
 
 _DRIVER_LOOP: asyncio.AbstractEventLoop | None = None
 _DRIVER: GeminiWebDriver | None = None
+_DRIVER_LOOPS: dict[str, asyncio.AbstractEventLoop | None] = {k: None for k in GEMINI_WEB_ENGINES}
+_DRIVERS: dict[str, GeminiWebDriver | None] = {k: None for k in GEMINI_WEB_ENGINES}
 _STATE_LOCK = threading.Lock()
 _FALLBACK_PROBES: dict[int, int] = {}
 _FALLBACK_PROBE_COND = threading.Condition(_STATE_LOCK)
+
+
+def _norm_web_engine(engine: str | None) -> str:
+    norm = str(engine or "").strip().lower()
+    if not norm:
+        return "gemini_web"
+    if norm in GEMINI_WEB_ENGINES:
+        return norm
+    raise ValueError(f"不支持的 Gemini Web 引擎: {engine}")
+
+
+def _web_label(engine: str | None) -> str:
+    return "Gemini Web 2" if _norm_web_engine(engine) == "gemini_web_2" else "Gemini Web"
+
+
+def _get_slot_unlocked(engine: str) -> tuple[GeminiWebDriver | None, asyncio.AbstractEventLoop | None]:
+    eng = _norm_web_engine(engine)
+    if eng == "gemini_web":
+        return _DRIVER, _DRIVER_LOOP
+    return _DRIVERS.get(eng), _DRIVER_LOOPS.get(eng)
+
+
+def _set_slot_unlocked(
+    engine: str,
+    drv: GeminiWebDriver | None,
+    loop: asyncio.AbstractEventLoop | None,
+) -> None:
+    global _DRIVER, _DRIVER_LOOP
+    eng = _norm_web_engine(engine)
+    _DRIVERS[eng] = drv
+    _DRIVER_LOOPS[eng] = loop
+    if eng == "gemini_web":
+        _DRIVER = drv
+        _DRIVER_LOOP = loop
 
 
 async def _wait_for_owner_drain(
@@ -66,11 +103,17 @@ def _wait_fallback_probes_sync(port: int, timeout: float = 5.0) -> bool:
         return True
 
 
-def build_chrome_pool_config(cfg: dict[str, Any] | None) -> ChromePoolConfig:
-    return _pool_config_from_settings(_sanitize_config(cfg))
+def build_chrome_pool_config(
+    cfg: dict[str, Any] | None, *, engine: str = "gemini_web",
+) -> ChromePoolConfig:
+    return _pool_config_from_settings(_sanitize_config(cfg), engine=engine)
 
 
-def _pool_config_from_settings(settings: dict[str, Any]) -> ChromePoolConfig:
+def _pool_config_from_settings(
+    settings: dict[str, Any], *, engine: str = "gemini_web",
+) -> ChromePoolConfig:
+    eng = _norm_web_engine(engine)
+    port = settings["geminiWeb2Port"] if eng == "gemini_web_2" else settings["geminiWebPort"]
     config = ChromePoolConfig(
         foreground=settings["geminiWebWindowMode"] == "foreground",
         idle_reload_s=settings["geminiWebIdleReloadMin"] * 60,
@@ -78,11 +121,14 @@ def _pool_config_from_settings(settings: dict[str, Any]) -> ChromePoolConfig:
         min_send_interval_s=settings["geminiWebMinSendIntervalSec"],
         cooldown_s=settings["geminiWebCooldownSec"],
         stall_timeout_s=settings["geminiWebStallTimeoutSec"],
-        port=settings["geminiWebPort"],
+        port=port,
         chrome_path=settings["geminiWebChromePath"] or None,
         auto_approve_mcp=settings["geminiWebAutoApproveMcp"],
     )
-    if settings["geminiWebProfileDir"]:
+    if eng == "gemini_web_2":
+        custom_dir = str(settings.get("geminiWeb2ProfileDir") or "").strip()
+        config.profile_dir = Path(custom_dir) if custom_dir else (Path.home() / ".gemini-web-profile-2")
+    elif settings["geminiWebProfileDir"]:
         config.profile_dir = Path(settings["geminiWebProfileDir"])
     return config
 
@@ -99,39 +145,39 @@ def _schedule_pool_close(drv: GeminiWebDriver | None, loop: asyncio.AbstractEven
 
 
 def sync_gemini_web_config(cfg: dict[str, Any]) -> None:
-    global _DRIVER
-    new = build_chrome_pool_config(cfg)
-    with _STATE_LOCK:
-        drv = _DRIVER
-        old_loop = _DRIVER_LOOP
-        if drv is None:
-            return
-        old = drv.config
-        if (old.port, old.profile_dir, old.chrome_path) != (new.port, new.profile_dir, new.chrome_path):
-            if _DRIVER is drv:
-                _DRIVER = None
-            need_close = True
-        else:
-            vars(old).update(vars(new))
-            drv.pool.config = old
-            need_close = False
-    if need_close:
+    to_close: list[tuple[GeminiWebDriver, asyncio.AbstractEventLoop | None]] = []
+    for eng in GEMINI_WEB_ENGINES:
+        new = build_chrome_pool_config(cfg, engine=eng)
+        with _STATE_LOCK:
+            drv, old_loop = _get_slot_unlocked(eng)
+            if drv is None:
+                continue
+            old = drv.config
+            if (old.port, old.profile_dir, old.chrome_path) != (new.port, new.profile_dir, new.chrome_path):
+                _set_slot_unlocked(eng, None, None)
+                to_close.append((drv, old_loop))
+            else:
+                vars(old).update(vars(new))
+                drv.pool.config = old
+    for drv, old_loop in to_close:
         _schedule_pool_close(drv, old_loop)
 
 
-async def show_gemini_web_window(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    return await bring_chrome_to_front(build_chrome_pool_config(cfg))
+async def show_gemini_web_window(
+    cfg: dict[str, Any] | None = None, *, engine: str = "gemini_web",
+) -> dict[str, Any]:
+    return await bring_chrome_to_front(build_chrome_pool_config(cfg, engine=engine))
 
 
-async def restart_gemini_web_chrome(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    global _DRIVER, _DRIVER_LOOP
-    new_cfg = build_chrome_pool_config(cfg)
+async def restart_gemini_web_chrome(
+    cfg: dict[str, Any] | None = None, *, engine: str = "gemini_web",
+) -> dict[str, Any]:
+    eng = _norm_web_engine(engine)
+    new_cfg = build_chrome_pool_config(cfg, engine=eng)
     cur_loop = asyncio.get_running_loop()
     with _STATE_LOCK:
-        drv = _DRIVER
-        old_loop = _DRIVER_LOOP
-        _DRIVER = None
-        _DRIVER_LOOP = None
+        drv, old_loop = _get_slot_unlocked(eng)
+        _set_slot_unlocked(eng, None, None)
     if drv is not None:
         if old_loop is cur_loop:
             return await restart_chrome(drv.pool, new_cfg)
@@ -139,9 +185,15 @@ async def restart_gemini_web_chrome(cfg: dict[str, Any] | None = None) -> dict[s
     return await restart_chrome(ChromeTabPool(new_cfg), new_cfg)
 
 
-async def get_gemini_web_driver(config: ChromePoolConfig | None = None) -> GeminiWebDriver:
-    global _DRIVER_LOOP, _DRIVER
-    target_port = config.port if config is not None else DEFAULT_CDP_PORT
+async def get_gemini_web_driver(
+    config: ChromePoolConfig | None = None, *, engine: str = "gemini_web",
+) -> GeminiWebDriver:
+    eng = _norm_web_engine(engine)
+    default_cfg = ChromePoolConfig(
+        port=9223 if eng == "gemini_web_2" else DEFAULT_CDP_PORT,
+        profile_dir=(Path.home() / ".gemini-web-profile-2") if eng == "gemini_web_2" else ChromePoolConfig().profile_dir,
+    )
+    target_port = config.port if config is not None else default_cfg.port
     cur_loop = asyncio.get_running_loop()
     while True:
         need_wait_probe = False
@@ -150,20 +202,21 @@ async def get_gemini_web_driver(config: ChromePoolConfig | None = None) -> Gemin
         old_drv: GeminiWebDriver | None = None
         old_loop: asyncio.AbstractEventLoop | None = None
         with _STATE_LOCK:
+            cur_drv, cur_drv_loop = _get_slot_unlocked(eng)
             if _FALLBACK_PROBES.get(target_port, 0) > 0:
                 need_wait_probe = True
-            elif _DRIVER_LOOP is cur_loop and _DRIVER is not None:
-                if not (_DRIVER.pool._draining or _DRIVER.pool._closed):
-                    return _DRIVER
-                if _DRIVER.pool._draining and not _DRIVER.pool._closed:
+            elif cur_drv_loop is cur_loop and cur_drv is not None:
+                if not (cur_drv.pool._draining or cur_drv.pool._closed):
+                    return cur_drv
+                if cur_drv.pool._draining and not cur_drv.pool._closed:
                     need_same_loop_drain = True
-                    old_drv = _DRIVER
+                    old_drv = cur_drv
                 else:
-                    _DRIVER_LOOP = cur_loop
-                    _DRIVER = GeminiWebDriver(pool=ChromeTabPool(config or ChromePoolConfig()))
-                    return _DRIVER
+                    new_drv = GeminiWebDriver(pool=ChromeTabPool(config or default_cfg))
+                    _set_slot_unlocked(eng, new_drv, cur_loop)
+                    return new_drv
             else:
-                old_drv, old_loop = _DRIVER, _DRIVER_LOOP
+                old_drv, old_loop = cur_drv, cur_drv_loop
                 if (
                     old_drv is not None
                     and old_loop is not None
@@ -173,9 +226,9 @@ async def get_gemini_web_driver(config: ChromePoolConfig | None = None) -> Gemin
                 ):
                     need_drain = True
                 else:
-                    _DRIVER_LOOP = cur_loop
-                    _DRIVER = GeminiWebDriver(pool=ChromeTabPool(config or ChromePoolConfig()))
-                    return _DRIVER
+                    new_drv = GeminiWebDriver(pool=ChromeTabPool(config or default_cfg))
+                    _set_slot_unlocked(eng, new_drv, cur_loop)
+                    return new_drv
         if need_wait_probe:
             drained = await asyncio.to_thread(_wait_fallback_probes_sync, target_port)
             if not drained:
@@ -184,55 +237,57 @@ async def get_gemini_web_driver(config: ChromePoolConfig | None = None) -> Gemin
         if need_same_loop_drain and old_drv is not None:
             await old_drv.pool.drain_and_close()
             with _STATE_LOCK:
-                if _DRIVER is old_drv:
-                    _DRIVER = None
-                    _DRIVER_LOOP = None
+                cur_drv, _ = _get_slot_unlocked(eng)
+                if cur_drv is old_drv:
+                    _set_slot_unlocked(eng, None, None)
             continue
         if need_drain and old_drv is not None and old_loop is not None:
             await _wait_for_owner_drain(old_drv, old_loop)
             with _STATE_LOCK:
-                if _DRIVER is old_drv:
-                    _DRIVER = None
-                    _DRIVER_LOOP = None
+                cur_drv, _ = _get_slot_unlocked(eng)
+                if cur_drv is old_drv:
+                    _set_slot_unlocked(eng, None, None)
             continue
 
 
-async def close_gemini_web_driver() -> None:
-    global _DRIVER, _DRIVER_LOOP
+async def close_gemini_web_driver(engine: str | None = None) -> None:
+    targets = (_norm_web_engine(engine),) if engine else GEMINI_WEB_ENGINES
     loop = asyncio.get_running_loop()
-    with _STATE_LOCK:
-        if _DRIVER_LOOP is not loop:
-            old_drv, old_loop = _DRIVER, _DRIVER_LOOP
-            same_loop = False
-            if not (
-                old_drv is not None
-                and old_loop is not None
-                and not old_loop.is_closed()
-                and old_loop.is_running()
-            ):
-                _DRIVER = None
-                _DRIVER_LOOP = None
-                return
-        else:
-            same_loop = True
-            old_drv = None
-            old_loop = None
-    if not same_loop:
-        if old_drv is not None and old_loop is not None:
-            await _wait_for_owner_drain(old_drv, old_loop)
-            with _STATE_LOCK:
-                if _DRIVER is old_drv:
-                    _DRIVER = None
-                    _DRIVER_LOOP = None
-        return
-    with _STATE_LOCK:
-        drv = _DRIVER if _DRIVER_LOOP is loop else None
-    if drv is not None:
-        await drv.pool.drain_and_close()
+    for eng in targets:
         with _STATE_LOCK:
-            if _DRIVER is drv:
-                _DRIVER = None
-                _DRIVER_LOOP = None
+            cur_drv, cur_loop = _get_slot_unlocked(eng)
+            if cur_loop is not loop:
+                old_drv, old_loop = cur_drv, cur_loop
+                same_loop = False
+                if not (
+                    old_drv is not None
+                    and old_loop is not None
+                    and not old_loop.is_closed()
+                    and old_loop.is_running()
+                ):
+                    _set_slot_unlocked(eng, None, None)
+                    continue
+            else:
+                same_loop = True
+                old_drv = None
+                old_loop = None
+        if not same_loop:
+            if old_drv is not None and old_loop is not None:
+                await _wait_for_owner_drain(old_drv, old_loop)
+                with _STATE_LOCK:
+                    cur_drv, _ = _get_slot_unlocked(eng)
+                    if cur_drv is old_drv:
+                        _set_slot_unlocked(eng, None, None)
+            continue
+        with _STATE_LOCK:
+            cur_drv, cur_loop = _get_slot_unlocked(eng)
+            drv = cur_drv if cur_loop is loop else None
+        if drv is not None:
+            await drv.pool.drain_and_close()
+            with _STATE_LOCK:
+                cur_drv, _ = _get_slot_unlocked(eng)
+                if cur_drv is drv:
+                    _set_slot_unlocked(eng, None, None)
 
 
 async def _probe_via_pool(pool: ChromeTabPool, tabs: list[dict]) -> dict[str, Any]:
@@ -242,13 +297,19 @@ async def _probe_via_pool(pool: ChromeTabPool, tabs: list[dict]) -> dict[str, An
         return await probe_mode_menu(lease.cdp)
 
 
-async def _probe_existing_tab(port, tabs):
+async def _probe_existing_tab(port, tabs, *, engine: str = "gemini_web"):
+    eng = _norm_web_engine(engine)
     cur_loop = asyncio.get_running_loop()
     while True:
         need_wait_probe = False
         with _STATE_LOCK:
-            drv = _DRIVER
-            owner_loop = _DRIVER_LOOP
+            drv, owner_loop = _get_slot_unlocked(eng)
+            if drv is None or drv.config.port != port:
+                for slot_eng in GEMINI_WEB_ENGINES:
+                    cand_drv, cand_loop = _get_slot_unlocked(slot_eng)
+                    if cand_drv is not None and cand_drv.config.port == port:
+                        drv, owner_loop = cand_drv, cand_loop
+                        break
             use_fallback = False
             if drv is None or not (
                 drv.config.port == port
@@ -305,9 +366,11 @@ async def _probe_existing_tab(port, tabs):
 
 
 async def probe_gemini_web_modes(
-    cfg: dict[str, Any] | None = None, *, launch_if_needed: bool = False,
+    cfg: dict[str, Any] | None = None, *, launch_if_needed: bool = False, engine: str = "gemini_web",
 ) -> dict[str, Any]:
-    config = build_chrome_pool_config(cfg)
+    eng = _norm_web_engine(engine)
+    label = _web_label(eng)
+    config = build_chrome_pool_config(cfg, engine=eng)
     running = False
     try:
         try:
@@ -316,11 +379,11 @@ async def probe_gemini_web_modes(
         except Exception:
             if not launch_if_needed:
                 return {"ok": False, "cdpRunning": False, "models": [], "thinkingLevels": [],
-                        "message": f"Gemini Web CDP 未启动（端口 {config.port}）"}
+                        "message": f"{label} CDP 未启动（端口 {config.port}）"}
         tabs = await list_gemini_tabs(config.port, timeout=1.5) if running else []
         if tabs or not launch_if_needed:
             async with asyncio.timeout(4):
-                info = await _probe_existing_tab(config.port, tabs)
+                info = await _probe_existing_tab(config.port, tabs, engine=eng)
         else:
             # Native operations may run on a temporary loop. Leave the consult pool intact.
             pool = ChromeTabPool(config)
@@ -339,18 +402,24 @@ async def probe_gemini_web_modes(
         return {**info, "cdpRunning": True}
     except Exception as exc:
         return {"ok": False, "cdpRunning": running, "models": [], "thinkingLevels": [],
-                "message": str(exc) or "Gemini Web 模式探测超时"}
+                "message": str(exc) or f"{label} 模式探测超时"}
 
 
 async def get_gemini_web_status(
-    port: int = DEFAULT_CDP_PORT,
+    port: int | None = None,
     chrome_path: str = "",
+    *,
+    engine: str = "gemini_web",
 ) -> dict[str, Any]:
+    eng = _norm_web_engine(engine)
+    if port is None:
+        port = 9223 if eng == "gemini_web_2" else DEFAULT_CDP_PORT
+    label = _web_label(eng)
     t0 = time.monotonic()
     custom_exe = str(chrome_path or "").strip()
     exe = custom_exe if (custom_exe and Path(custom_exe).is_file()) else (find_chrome_executable() or "")
     with _STATE_LOCK:
-        drv = _DRIVER
+        drv, _ = _get_slot_unlocked(eng)
     pool_status = drv.pool.get_status() if drv is not None else {
         "max_tabs": ChromePoolConfig.max_tabs,
         "busy": 0,
@@ -364,7 +433,7 @@ async def get_gemini_web_status(
         if tabs:
             try:
                 async with asyncio.timeout(2.5):
-                    info = await _probe_existing_tab(port, tabs)
+                    info = await _probe_existing_tab(port, tabs, engine=eng)
                     modes = {key: info[key] for key in (
                         "currentMode", "currentThinkingLevel", "models", "thinkingLevels", "hasThinkingSubmenu"
                     ) if key in info}
@@ -375,7 +444,7 @@ async def get_gemini_web_status(
         cd_note = f"，冷却剩余 {cd:.0f}s" if cd > 0 else ""
         return {
             "ok": True,
-            "engine": "gemini_web",
+            "engine": eng,
             "binary": exe,
             "port": port,
             "browser": str(version.get("Browser") or ""),
@@ -383,14 +452,14 @@ async def get_gemini_web_status(
             **modes,
             "pool": pool_status,
             "latencyMs": ms,
-            "message": f"Gemini Web CDP 已就绪（{ms}ms，{len(tabs)} 个 Gemini 标签页{cd_note}）",
+            "message": f"{label} CDP 已就绪（{ms}ms，{len(tabs)} 个 Gemini 标签页{cd_note}）",
         }
     except Exception:
         ms = int((time.monotonic() - t0) * 1000)
         if exe:
             return {
                 "ok": True,
-                "engine": "gemini_web",
+                "engine": eng,
                 "binary": exe,
                 "port": port,
                 "geminiTabs": 0,
@@ -400,7 +469,7 @@ async def get_gemini_web_status(
             }
         return {
             "ok": False,
-            "engine": "gemini_web",
+            "engine": eng,
             "binary": "",
             "port": port,
             "geminiTabs": 0,
@@ -413,6 +482,7 @@ async def get_gemini_web_status(
 async def run_gemini_web_consult(
     *,
     prompt: str,
+    engine: str = "gemini_web",
     effort: str = "auto",
     explicit_model: str = "",
     explicit_effort: str = "",
@@ -427,7 +497,9 @@ async def run_gemini_web_consult(
     config: dict[str, Any] | None = None,
     **_unused: Any,
 ) -> dict[str, Any]:
-    """Execute a read-only Gemini Web turn and return a MultiEngineManager-compatible dict."""
+    """Execute a Gemini Web turn and return a MultiEngineManager-compatible dict."""
+    eng = _norm_web_engine(engine)
+    label = _web_label(eng)
     settings = _sanitize_config(config)
     explicit_effort = str(explicit_effort or effort or "").strip().lower()
     explicit_model = str(explicit_model or "").strip()
@@ -439,7 +511,7 @@ async def run_gemini_web_consult(
     level = route["effort"]
     if timeout_sec is None:
         timeout_sec = settings["defaultTimeoutSec"]
-    drv = driver or await get_gemini_web_driver(_pool_config_from_settings(settings))
+    drv = driver or await get_gemini_web_driver(_pool_config_from_settings(settings, engine=eng), engine=eng)
 
     def _emit(cb: Any, *args: Any) -> None:
         if callable(cb):
@@ -448,7 +520,7 @@ async def run_gemini_web_consult(
             except Exception:
                 pass
 
-    _emit(on_progress, f"连接 Gemini Web（{level}）...")
+    _emit(on_progress, f"连接 {label}（{level}）...")
     _emit(on_event, time.monotonic())
 
     tab_id = str(conversation_id or "").strip() or None
@@ -490,7 +562,7 @@ async def run_gemini_web_consult(
         error_kind = res.status or "execution"
 
     raw_parts = [
-        f"[gemini_web] status={res.status} level={res.thinking_level_applied or '-'} "
+        f"[{eng}] status={res.status} level={res.thinking_level_applied or '-'} "
         f"targetModel={route['model']} targetLevel={level} "
         f"complexity={route['complexity']} modelApplied={res.model_applied or '-'} "
         f"protocol={res.protocol or '-'} elapsed={res.elapsed_s:.1f}s tab={res.tab_id or '-'} "
@@ -517,7 +589,7 @@ async def run_gemini_web_consult(
         "status": status,
         "threadId": res.tab_id or "",
         "assistantText": res.text or "",
-        "error": res.error or ("" if res.ok else f"Gemini Web {res.status}"),
+        "error": res.error or ("" if res.ok else f"{label} {res.status}"),
         "errorKind": error_kind,
         "rawLog": "\n".join(raw_parts) + "\n",
         "geminiWebMeta": {

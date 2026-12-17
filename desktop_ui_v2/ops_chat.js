@@ -71,9 +71,10 @@
       <button type="button" class="btn btn-secondary td-chat-log-button" data-reveal-path="${esc(path)}" title="${reveal}" aria-label="${reveal}" aria-live="polite">${logIcon("reveal")}</button>
     </div>`;
   }
+  const isGeminiWebEngine = (eng) => eng === "gemini_web" || eng === "gemini_web_2";
   const isGeminiWebPoll = (st) => st.action === "mcp_hub_call" && /分身轮询进度|poll_gemini_web_task/i.test(st.summary || "");
   const isGeminiWebRoot = (st) => st.action === "mcp_hub_call" && !isGeminiWebPoll(st)
-    && (st.engine === "gemini_web" || st.jobRef?.engine === "gemini_web" || /分身派发|gemini_web:(submit_gemini_web_task|ask_gemini_web)/i.test(st.summary || ""));
+    && (isGeminiWebEngine(st.engine) || isGeminiWebEngine(st.jobRef?.engine) || /分身派发|gemini_web:(submit_gemini_web_task|ask_gemini_web)/i.test(st.summary || ""));
   const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate" || isGeminiWebRoot(st);
   const isPoll = (st) => st.action === "agent_job_status" || isGeminiWebPoll(st);
   const isCancel = (st) => st.action === "agent_job_cancel";
@@ -355,7 +356,7 @@
     const first = turn?.first || turn || {};
     const ref = turn?.jobRef || first.jobRef || {};
     const engine = first.engine || ref.engine || (isGeminiWebRoot(first) ? "gemini_web" : "");
-    if (engine !== "gemini_web") return null;
+    if (!isGeminiWebEngine(engine)) return null;
     const status = turnStatus(first, ref);
     if (first.running || isRunning(status)) {
       return { kind: "running", icon: "🔄", label: en ? "Reviewing…" : "审核中…" };
@@ -436,7 +437,7 @@
       .filter(Boolean).join(" · ");
     const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }, { suppressRequest = false, suppressTake = false } = {}) => {
       const engine = first.engine || ref.engine || (isGeminiWebRoot(first) ? "gemini_web" : "");
-      const engineKey = engine === "agy" ? "agy" : engine === "gemini_web" ? "gemini" : "codex";
+      const engineKey = engine === "agy" ? "agy" : isGeminiWebEngine(engine) ? "gemini" : "codex";
       const engineName = engineLabel(engine) || (en ? "Engine" : "引擎");
       const status = turnStatus(first, ref);
       const running = isRunning(status);

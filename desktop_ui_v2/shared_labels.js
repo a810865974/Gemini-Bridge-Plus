@@ -103,6 +103,10 @@
       name: "Gemini Web", shortName: "Gemini Web", readonly: true, avatar: "icons/avatar-gemini.png",
       color: "#7c3aed", background: "rgba(124, 58, 237, 0.14)",
     }),
+    gemini_web_2: Object.freeze({
+      name: "Gemini Web 2", shortName: "Gemini Web 2", readonly: true, avatar: "icons/avatar-gemini.png",
+      color: "#7c3aed", background: "rgba(124, 58, 237, 0.14)",
+    }),
   });
 
   const DEFAULT_COLLAB_ROUNDS = "2";
@@ -113,7 +117,7 @@
     Object.freeze({ value: "unlimited", zh: "无限（直至收敛/通过）", en: "Unlimited (until agreement or verification passes)", promptZh: "无限（直至收敛或验证通过）", promptEn: "Unlimited (until agreement or verification passes)" }),
   ]);
 
-  const engineNames = Object.values(ENGINE_META).map(({ shortName }) => shortName).join(" / ");
+  const engineNames = [ENGINE_META.codex.shortName, ENGINE_META.agy.shortName, ENGINE_META.gemini_web.shortName].join(" / ");
   const collabChatZh = "多模型协作对话";
   const PLUGIN_LABELS = Object.freeze({
     multiEngineName: Object.freeze({ zh: `多模型协作 (${engineNames})`, en: `Multi-model collaboration (${engineNames})` }),

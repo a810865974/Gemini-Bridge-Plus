@@ -391,9 +391,10 @@ class MultiEngineManager:
         codex_res: dict[str, Any] | None = None,
         agy_res: dict[str, Any] | None = None,
         web_res: dict[str, Any] | None = None,
+        web2_res: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return self._quota_models.merge_quota_snapshot(
-            base, cfg=cfg, codex_res=codex_res, agy_res=agy_res, web_res=web_res,
+            base, cfg=cfg, codex_res=codex_res, agy_res=agy_res, web_res=web_res, web2_res=web2_res,
         )
 
     async def get_dual_quota(self, *, force: bool = False, engine: str | None = None) -> dict[str, Any]:
@@ -440,7 +441,85 @@ class MultiEngineManager:
                 parts.append(f"{eng_k}({q_str})")
         if readonly and cfg.get("geminiWebEnabled", True):
             parts.append("gemini_web(只读)")
+        if readonly and cfg.get("geminiWeb2Enabled", False):
+            parts.append("gemini_web_2(只读)")
         return ", ".join(parts) if parts else "无"
+
+    def _pick_gemini_web_slot(
+        self,
+        active_cfg: dict[str, Any],
+        *,
+        requested: str,
+        readonly: bool,
+        explicit_override: bool,
+        conversation_id: str,
+        enabled: dict[str, bool],
+    ) -> tuple[str, bool, str]:
+        """Select between gemini_web (Clone 1) and gemini_web_2 (Clone 2) with stickiness & failover."""
+        quotas = self._get_latest_5h_quotas()
+        threshold = int(active_cfg.get("geminiWebSwitchThresholdPct") or DEFAULT_CONFIG["geminiWebSwitchThresholdPct"])
+
+        # 1. Explicit Clone 2 request always pins to Clone 2.
+        if requested == "gemini_web_2":
+            if not enabled["gemini_web_2"]:
+                avail = self._format_available_engines(active_cfg, readonly=readonly)
+                raise ValueError(
+                    f"Gemini Web 2 引擎已在设置中关闭（未执行，避免静默替换造成重复派发）。"
+                    f"当前可用：{avail}。如需按可用引擎自动路由请传 engine=\"auto\"。"
+                )
+            return "gemini_web_2", False, ""
+
+        # 2. Explicit override on Clone 1 stays pinned to Clone 1.
+        if explicit_override:
+            if not enabled["gemini_web"]:
+                avail = self._format_available_engines(active_cfg, readonly=readonly)
+                raise ValueError(
+                    f"Gemini Web 引擎已在设置中关闭（未执行，避免静默替换造成重复派发）。"
+                    f"当前可用：{avail}。如需按可用引擎自动路由请传 engine=\"auto\"。"
+                )
+            return "gemini_web", False, ""
+
+        # 3. Preserve existing session owner slot if enabled, not in cooldown, and 5h > 0.
+        conv_key = str(conversation_id or "").strip()
+        if conv_key:
+            prev_sess = self._get_session_entry(conv_key)
+            prev_eng = str((prev_sess or {}).get("engine") or "").strip().lower()
+            if prev_eng in GEMINI_WEB_ENGINES and enabled.get(prev_eng, False):
+                prev_q = quotas.get(prev_eng)
+                if not self._check_cooldown(prev_eng) and (not isinstance(prev_q, (int, float)) or prev_q > 0):
+                    return prev_eng, prev_eng != requested, (f"沿用原会话引擎 {prev_eng}" if prev_eng != requested else "")
+
+        # 4. Smart failover / load-balancing between Clone 1 and Clone 2.
+        w1_on, w2_on = enabled["gemini_web"], enabled["gemini_web_2"]
+        if not w1_on and not w2_on:
+            avail = self._format_available_engines(active_cfg, readonly=readonly)
+            raise ValueError(
+                f"Gemini Web 引擎已在设置中关闭（未执行，避免静默替换造成重复派发）。"
+                f"当前可用：{avail}。如需按可用引擎自动路由请传 engine=\"auto\"。"
+            )
+        if not w1_on and w2_on:
+            return "gemini_web_2", True, "Gemini Web 1 已关闭，自动切至分身 2"
+        if w1_on and not w2_on:
+            return "gemini_web", False, ""
+
+        # Both clones enabled: check cooldown -> 5h threshold -> busy slot.
+        cd1 = bool(self._check_cooldown("gemini_web"))
+        cd2 = bool(self._check_cooldown("gemini_web_2"))
+        if cd1 and not cd2:
+            return "gemini_web_2", True, "Gemini Web 1 冷却中，自动切至分身 2"
+
+        q1 = quotas.get("gemini_web")
+        q2 = quotas.get("gemini_web_2")
+        if isinstance(q1, (int, float)) and q1 < threshold:
+            if not cd2 and (not isinstance(q2, (int, float)) or q2 > q1):
+                return "gemini_web_2", True, f"Gemini Web 1 5h 额度偏低({int(q1)}% < {threshold}%)，自动切至分身 2"
+
+        busy1 = any(j.get("status") == "running" and j.get("engine") == "gemini_web" for j in self._jobs.values())
+        busy2 = any(j.get("status") == "running" and j.get("engine") == "gemini_web_2" for j in self._jobs.values())
+        if busy1 and not busy2 and not cd2 and (not isinstance(q2, (int, float)) or q2 >= threshold):
+            return "gemini_web_2", True, "Gemini Web 1 执行中，自动分流至空闲分身 2"
+
+        return "gemini_web", False, ""
 
     def resolve_engine_route(
         self,
@@ -457,12 +536,25 @@ class MultiEngineManager:
             "codex": bool(active_cfg.get("codexEnabled", True)),
             "agy": bool(active_cfg.get("agyEnabled", True)),
             "gemini_web": bool(active_cfg.get("geminiWebEnabled", True)),
+            "gemini_web_2": bool(active_cfg.get("geminiWeb2Enabled", False)),
         }
-        labels = {"codex": "Codex", "agy": "AGY", "gemini_web": "Gemini Web"}
+        labels = {"codex": "Codex", "agy": "AGY", "gemini_web": "Gemini Web", "gemini_web_2": "Gemini Web 2"}
 
         if raw_eng in VALID_ENGINES:
-            if raw_eng == "gemini_web" and not readonly:
-                raise ValueError("gemini_web 引擎仅支持只读咨询/审查（agent_consult），不支持直接写盘（agent_delegate）。")
+            if is_gemini_web_engine(raw_eng):
+                if not readonly and not explicit_override:
+                    raise ValueError(
+                        "gemini_web 引擎默认仅用于只读咨询/审查（agent_consult）；"
+                        "如用户明确要求由网页分身写代码，请传 explicit_override=True。"
+                    )
+                return self._pick_gemini_web_slot(
+                    active_cfg,
+                    requested=raw_eng,
+                    readonly=readonly,
+                    explicit_override=explicit_override,
+                    conversation_id=conversation_id,
+                    enabled=enabled,
+                )
             if not enabled[raw_eng]:
                 avail = self._format_available_engines(active_cfg, readonly=readonly)
                 raise ValueError(
@@ -478,14 +570,27 @@ class MultiEngineManager:
             prev_sess = self._get_session_entry(conv_key)
             prev_eng = str((prev_sess or {}).get("engine") or "").strip().lower()
             if prev_eng in VALID_ENGINES and enabled.get(prev_eng, False):
-                if readonly or prev_eng != "gemini_web":
+                if is_gemini_web_engine(prev_eng):
+                    prev_q = self._get_latest_5h_quotas().get(prev_eng)
+                    if readonly and not self._check_cooldown(prev_eng) and (not isinstance(prev_q, (int, float)) or prev_q > 0):
+                        return prev_eng, True, f"沿用原会话引擎 {prev_eng}"
+                else:
                     return prev_eng, True, f"沿用原会话引擎 {prev_eng}"
 
         cli_candidates = [e for e in ("codex", "agy") if enabled[e]]
+        web_any_on = enabled["gemini_web"] or enabled["gemini_web_2"]
         if not cli_candidates:
-            if readonly and enabled["gemini_web"]:
-                return "gemini_web", True, "CLI 引擎均已关闭，自动降级至 gemini_web"
-            if not readonly and enabled["gemini_web"]:
+            if readonly and web_any_on:
+                picked, _, note = self._pick_gemini_web_slot(
+                    active_cfg,
+                    requested="gemini_web",
+                    readonly=readonly,
+                    explicit_override=False,
+                    conversation_id=conversation_id,
+                    enabled=enabled,
+                )
+                return picked, True, note or f"CLI 引擎均已关闭，自动降级至 {picked}"
+            if not readonly and web_any_on:
                 raise RuntimeError(
                     "Codex 与 AGY 写引擎开关均已关闭，请在控制台启用至少一个写引擎，"
                     "或由主控直接使用本地文件工具修改（只读审阅仍可用 gemini_web）。"
@@ -527,8 +632,11 @@ class MultiEngineManager:
         cfg = get_multi_engine_config(self.state)
         raw_eng = str(engine or "").strip().lower()
         if raw_eng in VALID_ENGINES:
-            if raw_eng == "gemini_web" and not readonly:
-                raise ValueError("gemini_web 引擎仅支持只读咨询/审查（agent_consult），不支持直接写盘（agent_delegate）。")
+            if is_gemini_web_engine(raw_eng) and not readonly and not explicit_override:
+                raise ValueError(
+                    "gemini_web 引擎默认仅用于只读咨询/审查（agent_consult）；"
+                    "如用户明确要求由网页分身写代码，请传 explicit_override=True。"
+                )
             eng, _, _ = self.resolve_engine_route(
                 engine=raw_eng,
                 readonly=readonly,
@@ -550,7 +658,7 @@ class MultiEngineManager:
             )
 
         eff = str(effort or "").strip().lower()
-        if eng == "gemini_web":
+        if is_gemini_web_engine(eng):
             mdl = str(model or "").strip()
             if not mdl or mdl.lower() == "auto":
                 mdl = cfg["geminiWebModelPolicy"]
@@ -573,6 +681,8 @@ class MultiEngineManager:
             return f"Codex · {effort}"
         if engine == "gemini_web":
             return f"Gemini Web · {effort}"
+        if engine == "gemini_web_2":
+            return f"Gemini Web 2 · {effort}"
         short_model = model or "AGY"
         for prefix in ("gemini-4-", "gemini-3.8-", "gemini-3."):
             if short_model.lower().startswith(prefix):

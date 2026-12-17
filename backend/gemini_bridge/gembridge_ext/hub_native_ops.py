@@ -384,21 +384,24 @@ def _op_multi_engine_config_save(request: dict[str, Any], directory: Path) -> di
 def _op_gemini_web_probe_modes(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     from .multi_engine.gemini_web_runner import probe_gemini_web_modes
 
+    eng = str(request.get("engine") or "gemini_web").strip().lower() or "gemini_web"
     return _bridge()._run_coro_sync(probe_gemini_web_modes(
-        get_multi_engine_config(directory), launch_if_needed=request.get("launch") is True,
+        get_multi_engine_config(directory), launch_if_needed=request.get("launch") is True, engine=eng,
     ))
 
 
 def _op_gemini_web_show_window(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     from .multi_engine.gemini_web_runner import show_gemini_web_window
 
-    return _bridge()._run_coro_sync(show_gemini_web_window(get_multi_engine_config(directory)))
+    eng = str(request.get("engine") or "gemini_web").strip().lower() or "gemini_web"
+    return _bridge()._run_coro_sync(show_gemini_web_window(get_multi_engine_config(directory), engine=eng))
 
 
 def _op_gemini_web_restart_chrome(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     from .multi_engine.gemini_web_runner import restart_gemini_web_chrome
 
-    return _bridge()._run_coro_sync(restart_gemini_web_chrome(get_multi_engine_config(directory)))
+    eng = str(request.get("engine") or "gemini_web").strip().lower() or "gemini_web"
+    return _bridge()._run_coro_sync(restart_gemini_web_chrome(get_multi_engine_config(directory), engine=eng))
 
 
 def _op_multi_engine_quota_get(request: dict[str, Any], directory: Path) -> dict[str, Any]:

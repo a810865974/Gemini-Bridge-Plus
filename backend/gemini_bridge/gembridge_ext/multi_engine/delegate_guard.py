@@ -456,7 +456,7 @@ def build_write_tool_pilot_guard(
     from .config import get_multi_engine_config
 
     cfg = get_multi_engine_config(state_dir, include_env=False)
-    web_on = bool(cfg.get("geminiWebEnabled", True))
+    web_on = bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled", False))
     review_tag, _ = classify_closed_loop_review(
         cfg.get("geminiWebClosedLoopReview", "smart"),
         gemini_web_enabled=web_on,

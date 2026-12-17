@@ -87,10 +87,12 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
     const agyEnabled = safeData.agyEnabled !== false;
     const codexEnabled = safeData.codexEnabled !== false;
     const webEnabled = safeData.geminiWebEnabled !== false;
+    const web2Enabled = safeData.geminiWeb2Enabled === true;
     const groups = [
       { key: "agy", enabled: agyEnabled },
       { key: "codex", enabled: codexEnabled },
       { key: "gemini_web", enabled: webEnabled },
+      { key: "gemini_web_2", enabled: web2Enabled },
     ];
     const visibleGroups = groups.filter((g) => g.enabled);
     if (visibleGroups.length === 0) {
@@ -128,8 +130,10 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
       { key: "agy7d", info: safeData.agy7d, err: safeData.agyError || fetchErr, name: "AGY (Gemini) 周额度" },
       { key: "gpt5h", info: safeData.gpt5h, err: safeData.codexError || fetchErr, name: "GPT (Codex) 5小时额度" },
       { key: "gpt7d", info: safeData.gpt7d, err: safeData.codexError || fetchErr, name: "GPT (Codex) 周额度" },
-      { key: "web5h", info: safeData.web5h, err: safeData.webError || fetchErr, name: "Gemini Web 当前用量（短周期）" },
-      { key: "web7d", info: safeData.web7d, err: safeData.webError || fetchErr, name: "Gemini Web 每周限额" },
+      { key: "web5h", info: safeData.web5h, err: safeData.webError || fetchErr, name: "Gemini Web 1 当前用量（短周期）" },
+      { key: "web7d", info: safeData.web7d, err: safeData.webError || fetchErr, name: "Gemini Web 1 每周限额" },
+      { key: "web2_5h", info: safeData.web2_5h, err: safeData.web2Error || fetchErr, name: "Gemini Web 2 当前用量（短周期）" },
+      { key: "web2_7d", info: safeData.web2_7d, err: safeData.web2Error || fetchErr, name: "Gemini Web 2 每周限额" },
     ];
     for (const s of slots) {
       const item = strip.querySelector(`[data-q-slot="${s.key}"]`);

@@ -66,7 +66,7 @@ _HIDDEN_STEP_ACTIONS = {"agent_job_status", "ctl_report", "ctl_todo"}
 def _is_gemini_web_root(step: dict[str, Any]) -> bool:
     if str(step.get("action") or "") != "mcp_hub_call" or _is_gemini_web_poll(step):
         return False
-    if str(step.get("engine") or "").lower() == "gemini_web":
+    if str(step.get("engine") or "").lower() in ("gemini_web", "gemini_web_2"):
         return True
     s = str(step.get("summary") or "")
     return (
@@ -302,7 +302,12 @@ def _match_engine_usage(
         proj = str(step.get("projectId") or "")
         ts = float(step.get("ts") or 0.0)
         summary_low = str(step.get("summary") or "").lower()
-        want_eng = "gemini_web" if is_gwb else ("codex" if "codex" in summary_low else ("agy" if "agy" in summary_low else ""))
+        step_eng = str(step.get("engine") or "").strip().lower()
+        want_eng = (
+            (step_eng if step_eng in ("gemini_web", "gemini_web_2") else "gemini_web")
+            if is_gwb
+            else ("codex" if "codex" in summary_low else ("agy" if "agy" in summary_low else ""))
+        )
 
         best: tuple[float, dict[str, Any]] | None = None
         pool = candidates.get((want_ro, proj or None, want_eng or None), ())
@@ -835,7 +840,7 @@ def build_ops_groups(
     alt_chat_recs: dict[str, list[dict[str, Any]]] = {}
     seen_alt_jobs: set[tuple[str, str]] = set()
     for rec in engine_matches.values():
-        if rec.get("engine") == "gemini_web" and rec.get("threadId"):
+        if rec.get("engine") in ("gemini_web", "gemini_web_2") and rec.get("threadId"):
             tid = str(rec["threadId"])
             jid = str(rec.get("jobId") or "")
             if (tid, jid) not in seen_alt_jobs:

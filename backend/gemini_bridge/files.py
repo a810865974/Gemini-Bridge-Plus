@@ -259,7 +259,7 @@ def add_file_tools(
             me_cfg = get_multi_engine_config(bridge_dir, include_env=False)
             codex_on = bool(me_cfg.get("codexEnabled", True))
             agy_on = bool(me_cfg.get("agyEnabled", True))
-            web_on = bool(me_cfg.get("geminiWebEnabled", True))
+            web_on = bool(me_cfg.get("geminiWebEnabled", True) or me_cfg.get("geminiWeb2Enabled", False))
             rev_mode = normalize_closed_loop_review_mode(me_cfg.get("geminiWebClosedLoopReview", "smart"))
             effective_rev = rev_mode if web_on else "off"
             result["pilotGuard"] = format_pilot_guard_watermark(

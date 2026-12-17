@@ -1,12 +1,14 @@
 const { APP_NAME, APP_SHORT_NAME, ENGINE_META, COLLAB_ROUND_OPTIONS, DEFAULT_COLLAB_ROUNDS, PLUGIN_LABELS } = window.gbLabels;
-const { codex, agy, gemini_web: geminiWeb } = ENGINE_META;
+const { codex, agy, gemini_web: geminiWeb, gemini_web_2: geminiWeb2 } = ENGINE_META;
 const engineNames = [codex.shortName, agy.shortName].join(" / ");
 const AUTO_SAVE_IDS = new Set([
   "me-mode", "me-max-retry-rounds", "me-codex-enabled", "me-codex-effort",
   "me-agy-enabled", "me-agy-effort", "me-prompt-hygiene", "me-inject-repo-map",
-  "me-gw-enabled", "me-gw-window-mode", "me-gw-idle-reload", "me-gw-reuse-limit",
+  "me-gw-enabled", "me-gw2-enabled", "me-gw-switch-threshold",
+  "me-gw-window-mode", "me-gw-idle-reload", "me-gw-reuse-limit",
   "me-gw-model", "me-gw-effort", "me-gw-max-tabs", "me-gw-closed-loop", "me-gw-auto-approve-mcp", "me-gw-min-interval", "me-gw-cooldown",
   "me-gw-stall-timeout", "me-gw-port", "me-gw-profile-dir",
+  "me-gw2-port", "me-gw2-profile-dir",
   "me-gw-chrome-path",
 ]);
 
@@ -75,12 +77,14 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     const cEl = document.getElementById("me-codex-enabled");
     const aEl = document.getElementById("me-agy-enabled");
     const gwEl = document.getElementById("me-gw-enabled");
+    const gw2El = document.getElementById("me-gw2-enabled");
     const cOn = cEl ? Boolean(cEl.checked) : cfg.codexEnabled !== false;
     const aOn = aEl ? Boolean(aEl.checked) : cfg.agyEnabled !== false;
     const gwOn = gwEl ? Boolean(gwEl.checked) : cfg.geminiWebEnabled !== false;
+    const gw2On = gw2El ? Boolean(gw2El.checked) : cfg.geminiWeb2Enabled === true;
     document.getElementById("me-row-codex")?.classList.toggle("me-row-disabled", !cOn);
     document.getElementById("me-row-agy")?.classList.toggle("me-row-disabled", !aOn);
-    document.getElementById("me-row-gemini-web")?.classList.toggle("me-row-disabled", !gwOn);
+    document.getElementById("me-row-gemini-web")?.classList.toggle("me-row-disabled", !gwOn && !gw2On);
     if (!pill) return;
     if (mode === "off") {
       pill.textContent = t("eng.summaryOff");
@@ -91,6 +95,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (cOn) active.push(codex.shortName);
     if (aOn) active.push(agy.shortName);
     if (gwOn) active.push(geminiWeb.shortName);
+    if (gw2On) active.push(geminiWeb2.shortName);
     pill.textContent = active.length ? t("eng.summaryAuto", { engines: active.join(" + ") }) : t("eng.summaryIdle");
     pill.className = active.length ? "pill ok" : "pill";
   }
@@ -319,6 +324,9 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     };
     const gwEn = document.getElementById("me-gw-enabled");
     if (gwEn) gwEn.checked = cfg.geminiWebEnabled !== false;
+    const gw2En = document.getElementById("me-gw2-enabled");
+    if (gw2En) gw2En.checked = cfg.geminiWeb2Enabled === true;
+    setControlVal("me-gw-switch-threshold", cfg.geminiWebSwitchThresholdPct, 15);
     setControlVal("me-gw-window-mode", cfg.geminiWebWindowMode, "minimized");
     setControlVal("me-gw-idle-reload", cfg.geminiWebIdleReloadMin, 60);
     setControlVal("me-gw-reuse-limit", cfg.geminiWebReuseChatLimit, "1");
@@ -343,6 +351,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     setControlVal("me-gw-stall-timeout", cfg.geminiWebStallTimeoutSec, 90);
     setControlVal("me-gw-port", cfg.geminiWebPort, 9222);
     setControlVal("me-gw-profile-dir", cfg.geminiWebProfileDir, "");
+    setControlVal("me-gw2-port", cfg.geminiWeb2Port, 9223);
+    setControlVal("me-gw2-profile-dir", cfg.geminiWeb2ProfileDir, "");
     setControlVal("me-gw-chrome-path", cfg.geminiWebChromePath, "");
 
     updateMultiEngineSummaryPill();
@@ -423,6 +433,12 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (gwPortEl && String(gwPortEl.value).trim() !== String(gwPort)) {
       gwPortEl.value = String(gwPort);
     }
+    const gw2Port = parseIntSafe("me-gw2-port", prev.geminiWeb2Port ?? 9223, { min: 1024, max: 65535 });
+    const gw2PortEl = document.getElementById("me-gw2-port");
+    if (gw2PortEl && String(gw2PortEl.value).trim() !== String(gw2Port)) {
+      gw2PortEl.value = String(gw2Port);
+    }
+    const gwSwitchThreshold = parseIntSafe("me-gw-switch-threshold", prev.geminiWebSwitchThresholdPct ?? 15, { min: 10, max: 20 });
     const payload = {
       mode: document.getElementById("me-mode")?.value || "auto",
       codexEnabled: Boolean(document.getElementById("me-codex-enabled")?.checked),
@@ -435,6 +451,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       injectRepoMap: document.getElementById("me-inject-repo-map") ? Boolean(document.getElementById("me-inject-repo-map").checked) : (prev.injectRepoMap !== false),
       maxAutoRetryRounds: document.getElementById("me-max-retry-rounds")?.value || prev.maxAutoRetryRounds || DEFAULT_COLLAB_ROUNDS,
       geminiWebEnabled: document.getElementById("me-gw-enabled") ? Boolean(document.getElementById("me-gw-enabled").checked) : (prev.geminiWebEnabled !== false),
+      geminiWeb2Enabled: document.getElementById("me-gw2-enabled") ? Boolean(document.getElementById("me-gw2-enabled").checked) : (prev.geminiWeb2Enabled === true),
+      geminiWebSwitchThresholdPct: gwSwitchThreshold,
       geminiWebModelPolicy: document.getElementById("me-gw-model")?.value || prev.geminiWebModelPolicy || "auto",
       geminiWebEffortPolicy: (() => {
         const val = document.getElementById("me-gw-effort")?.value || prev.geminiWebEffortPolicy || "auto";
@@ -453,6 +471,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       geminiWebStallTimeoutSec: parseIntSafe("me-gw-stall-timeout", prev.geminiWebStallTimeoutSec ?? 90, { min: 30, max: 600 }),
       geminiWebPort: gwPort,
       geminiWebProfileDir: document.getElementById("me-gw-profile-dir") ? document.getElementById("me-gw-profile-dir").value.trim() : (prev.geminiWebProfileDir ?? ""),
+      geminiWeb2Port: gw2Port,
+      geminiWeb2ProfileDir: document.getElementById("me-gw2-profile-dir") ? document.getElementById("me-gw2-profile-dir").value.trim() : (prev.geminiWeb2ProfileDir ?? ""),
       geminiWebChromePath: document.getElementById("me-gw-chrome-path") ? document.getElementById("me-gw-chrome-path").value.trim() : (prev.geminiWebChromePath ?? ""),
     };
     state.meConfig = { ...prev, ...payload };
@@ -466,13 +486,13 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     _meFlashStatus(t("eng.saved"));
   }
 
-  async function runGeminiWebAction(op, btnEl, { busyKey, okKey, failKey, labelKey }) {
+  async function runGeminiWebAction(op, btnEl, { busyKey, okKey, failKey, labelKey }, params = {}) {
     if (btnEl) {
       btnEl.disabled = true;
       btnEl.textContent = t(busyKey);
     }
     try {
-      const res = await dispatch(op);
+      const res = await dispatch(op, params);
       const data = (res.ok && res.data) ? res.data : { ok: false, message: res.error?.message || t(failKey) };
       toast(data.message || (data.ok ? t(okKey) : t(failKey)), !data.ok);
     } finally {
@@ -489,7 +509,10 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       btnEl.textContent = t("eng.gw.refreshingModes");
     }
     try {
-      const res = await dispatch("multi_engine.gemini_web.probe_modes", {});
+      const gw1On = document.getElementById("me-gw-enabled")?.checked !== false;
+      const gw2On = document.getElementById("me-gw2-enabled")?.checked === true;
+      const probeParams = (!gw1On && gw2On) ? { engine: "gemini_web_2" } : {};
+      const res = await dispatch("multi_engine.gemini_web.probe_modes", probeParams);
       const data = (res.ok && res.data) ? res.data : { ok: false, message: res.error?.message || t("eng.gw.refreshModesFailed") };
       if (data.ok !== false) {
         applyGeminiWebProbe(data);
@@ -518,7 +541,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     try {
       const res = await dispatch("multi_engine.engine.test", { engine });
       const data = (res.ok && res.data) ? res.data : { ok: false, message: res.error?.message || t("eng.testFailed") };
-      if (engine === "gemini_web") applyGeminiWebProbe(data);
+      if (engine === "gemini_web" || engine === "gemini_web_2") applyGeminiWebProbe(data);
       if (box) {
         box.className = `me-test-result ${data.ok ? "ok" : "err"}`;
         const pathHint = data.binary ? ` · ${data.binary}` : "";
@@ -647,6 +670,23 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-restart" title="${esc(t("eng.gw.restartChromeTip"))}">${esc(t("eng.gw.restartChrome"))}</button>
                   </div>
                 </div>
+                <div class="me-gw-head" style="margin-top:6px;padding-top:6px;border-top:1px dashed var(--border);">
+                  <div class="me-gw-title-group">
+                    <label class="me-engine-toggle" title="${esc(t("eng.toggleEngine", { engine: geminiWeb2.shortName }))}">
+                      <span class="toggle-switch toggle-switch-sm">
+                        <input type="checkbox" id="me-gw2-enabled" />
+                        <span class="toggle-slider"></span>
+                      </span>
+                      <span class="me-engine-name">${esc(geminiWeb2.shortName)}</span>
+                    </label>
+                    <span class="pill pill-muted" data-gb-tip="${esc(t("eng.gw.clone2Tip"))}">${esc(t("eng.gw.clone2Badge"))}</span>
+                  </div>
+                  <div class="me-gw-actions">
+                    <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="gemini_web_2" title="${esc(t("eng.gw.test2Tip"))}">${esc(t("common.test"))}</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw2-show" title="${esc(t("eng.gw.showWindow2Tip"))}">${esc(t("eng.gw.showWindow"))}</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw2-restart" title="${esc(t("eng.gw.restartChrome2Tip"))}">${esc(t("eng.gw.restartChrome"))}</button>
+                  </div>
+                </div>
                 <div class="me-gw-live-hint hidden" id="me-gw-live-hint"></div>
                 <div class="me-gw-grid">
                   <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.windowModeTip"))}">
@@ -714,6 +754,14 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       <option value="off">${esc(t("eng.gw.autoApproveOff"))}</option>
                     </select>
                   </label>
+                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.switchThresholdTip"))}">
+                    <span>${esc(t("eng.gw.switchThreshold"))}</span>
+                    <select class="input input-sm" id="me-gw-switch-threshold">
+                      <option value="10">10%</option>
+                      <option value="15" selected>${esc(t("eng.gw.switchThreshold15"))}</option>
+                      <option value="20">20%</option>
+                    </select>
+                  </label>
                 </div>
                 <details class="me-gw-advanced">
                   <summary><span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span><span>${esc(t("eng.gw.advanced"))}</span></summary>
@@ -748,9 +796,17 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       <span>${esc(t("eng.gw.port"))}</span>
                       <input type="number" class="input input-sm" id="me-gw-port" min="1024" max="65535" value="9222" />
                     </label>
+                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.port2Tip"))}">
+                      <span>${esc(t("eng.gw.port2"))}</span>
+                      <input type="number" class="input input-sm" id="me-gw2-port" min="1024" max="65535" value="9223" />
+                    </label>
                     <label class="me-gw-field me-gw-field-wide" data-gb-tip="${esc(t("eng.gw.profileDirTip"))}">
                       <span>${esc(t("eng.gw.profileDir"))}</span>
                       <input type="text" class="input input-sm" id="me-gw-profile-dir" placeholder="${esc(t("eng.gw.profileDirPlaceholder"))}" />
+                    </label>
+                    <label class="me-gw-field me-gw-field-wide" data-gb-tip="${esc(t("eng.gw.profileDir2Tip"))}">
+                      <span>${esc(t("eng.gw.profileDir2"))}</span>
+                      <input type="text" class="input input-sm" id="me-gw2-profile-dir" placeholder="${esc(t("eng.gw.profileDir2Placeholder"))}" />
                     </label>
                     <label class="me-gw-field me-gw-field-wide" data-gb-tip="${esc(t("eng.gw.chromePathTip"))}">
                       <span>${esc(t("eng.gw.chromePath"))}</span>
@@ -906,6 +962,32 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
         failKey: "eng.gw.restartChromeFailed",
         labelKey: "eng.gw.restartChrome",
       });
+      return;
+    }
+
+    const meGw2ShowBtn = e.target.closest("#btn-me-gw2-show");
+    if (meGw2ShowBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      runGeminiWebAction("multi_engine.gemini_web.show_window", meGw2ShowBtn, {
+        busyKey: "eng.gw.showingWindow",
+        okKey: "eng.gw.showWindowOk",
+        failKey: "eng.gw.showWindowFailed",
+        labelKey: "eng.gw.showWindow",
+      }, { engine: "gemini_web_2" });
+      return;
+    }
+
+    const meGw2RestartBtn = e.target.closest("#btn-me-gw2-restart");
+    if (meGw2RestartBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      runGeminiWebAction("multi_engine.gemini_web.restart_chrome", meGw2RestartBtn, {
+        busyKey: "eng.gw.restartingChrome",
+        okKey: "eng.gw.restartChromeOk",
+        failKey: "eng.gw.restartChromeFailed",
+        labelKey: "eng.gw.restartChrome",
+      }, { engine: "gemini_web_2" });
       return;
     }
 

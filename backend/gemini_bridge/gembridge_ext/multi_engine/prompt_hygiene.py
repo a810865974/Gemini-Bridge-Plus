@@ -831,7 +831,7 @@ def build_hygiene_prefix(
     project_name: str = "",
 ) -> str:
     eng_norm = str(engine or "").strip().lower()
-    if eng_norm == "gemini_web":
+    if eng_norm in ("gemini_web", "gemini_web_2"):
         scoped = ", ".join(str(f or "").strip() for f in (target_files or [])[:12] if str(f or "").strip())
         anchor_lines = _format_anchor_lines(anchors)
         proj_label = str(project_name or (project_root.name if project_root is not None else "")).strip()
