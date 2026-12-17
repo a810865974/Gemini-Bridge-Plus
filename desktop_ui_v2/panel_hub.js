@@ -52,7 +52,6 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
 
   function renderTokenPolicyDrawerHtml(policy) {
     const masterOn = Boolean(policy.enabled);
-    const aiReady = isAiModelReady();
     const items = [
       {
         key: "engineL0Distill",
@@ -72,40 +71,111 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
         tag: t("plugins.saveGemini"),
         desc: t("plugins.inspectCompactTip"),
       },
+    ];
+    const subRowsHtml = items
+      .map((it) => {
+        const checked = Boolean(policy[it.key]);
+        const paused = !masterOn;
+        return `
+      <div class="tp-sub-row${paused ? " is-paused" : ""}">
+        <div class="tp-sub-main" data-gb-tip="${esc(it.desc)}">
+          <div class="tp-sub-title">
+            <span>${esc(it.title)}</span>
+            <span class="pill pill-muted">${esc(it.tag)}</span>
+          </div>
+        </div>
+        <div class="tp-sub-actions">
+          <label class="toggle-switch toggle-switch-sm" title="${esc(checked ? t("plugins.tokenItemOff") : t("plugins.tokenItemOn"))}">
+            <input type="checkbox" data-token-policy-key="${esc(it.key)}" ${checked ? "checked" : ""} />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>`;
+      })
+      .join("");
+    return `<div class="me-drawer tp-drawer-list">
+                <div class="muted small">${esc(t("plugins.tokenHint"))}</div>
+                ${subRowsHtml}
+              </div>`;
+  }
+
+  function _formatAiModelLabel(modelName) {
+    const raw = String(modelName || "").trim();
+    if (!raw) return "";
+    if (typeof window !== "undefined" && typeof window.formatModelLabel === "function") {
+      return window.formatModelLabel({ model: raw });
+    }
+    return raw;
+  }
+
+  function _normalizeAiTimeout(seconds) {
+    const n = Number(seconds);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    if (n <= 10) return 10;
+    if (n <= 20) return 20;
+    return 30;
+  }
+
+  function renderAiModelDrawerHtml(policy) {
+    const masterOn = Boolean(policy.enabled);
+    const aiReady = isAiModelReady();
+    const cfg = state.aiConfig || {};
+    const provider = cfg.provider || "openai";
+    const modelName = cfg.model || "";
+    const baseUrl = cfg.baseUrl || "";
+    const hasKey = Boolean(cfg.hasApiKey);
+    const keyPlaceholder = hasKey ? (cfg.apiKeyMasked || "••••") : "sk-...";
+    const precheckOn = cfg.delegatePrecheck !== false;
+    const timeoutVal = _normalizeAiTimeout(cfg.timeoutSeconds);
+    const connExp = Boolean(state.aiConnExpanded);
+    const modelLabel = _formatAiModelLabel(modelName);
+    const statusText = state.aiConfigDirty
+      ? t("ai.dirtyHint")
+      : (cfg.verified
+        ? t("ai.verifiedStatus", { model: modelLabel })
+        : (cfg.configured
+          ? t("ai.unverifiedStatus", { model: modelLabel })
+          : t("ai.notConfigured")));
+    const statusColor = state.aiConfigDirty
+      ? "var(--warn-text, #b45309)"
+      : (cfg.verified
+        ? "var(--ok-text, #1b7f4b)"
+        : (cfg.configured ? "var(--warn-text, #b45309)" : "var(--muted)"));
+
+    const aiFeatureItems = [
       {
-        key: "flashLogDistill",
-        title: t("plugins.flashLogDistill"),
-        tag: t("plugins.saveGemini"),
-        desc: t("plugins.flashLogDistillTip"),
-        requiresAiModel: true,
-      },
-      {
-        key: "diffSemanticDigest",
-        title: t("plugins.diffSemanticDigest"),
-        tag: t("plugins.saveGemini"),
-        desc: t("plugins.diffSemanticDigestTip"),
-        requiresAiModel: true,
+        key: "hudCardTitle",
+        title: t("plugins.hudCardTitle"),
+        tag: t("plugins.independentTag"),
+        desc: t("plugins.hudCardTitleTip"),
+        independent: true,
       },
       {
         key: "hudChatSummary",
         title: t("plugins.hudChatSummary"),
         tag: t("plugins.independentTag"),
         desc: t("plugins.hudChatSummaryTip"),
-        requiresAiModel: true,
         independent: true,
       },
       {
-        key: "hudCardTitle",
-        title: t("plugins.hudCardTitle"),
-        tag: t("plugins.independentTag"),
-        desc: t("plugins.hudCardTitleTip"),
-        requiresAiModel: true,
-        independent: true,
+        key: "diffSemanticDigest",
+        title: t("plugins.diffSemanticDigest"),
+        tag: t("plugins.saveGemini"),
+        desc: t("plugins.diffSemanticDigestTip"),
+        independent: false,
+      },
+      {
+        key: "flashLogDistill",
+        title: t("plugins.flashLogDistill"),
+        tag: t("plugins.saveGemini"),
+        desc: t("plugins.flashLogDistillTip"),
+        independent: false,
       },
     ];
-    const subRowsHtml = items
+
+    const featureRowsHtml = aiFeatureItems
       .map((it) => {
-        const gated = Boolean(it.requiresAiModel && !aiReady);
+        const gated = !aiReady;
         const checked = gated ? false : Boolean(policy[it.key]);
         const paused = !it.independent && !masterOn;
         return `
@@ -118,7 +188,6 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
           </div>
         </div>
         <div class="tp-sub-actions">
-          ${gated ? `<button type="button" class="btn btn-secondary btn-xs tp-go-cfg-btn" data-go-ai-config="1">${esc(t("plugins.goConfigureAi"))}</button>` : ""}
           <label class="toggle-switch toggle-switch-sm" title="${esc(gated ? t("plugins.needAiModelBadge") : (checked ? t("plugins.tokenItemOff") : t("plugins.tokenItemOn")))}">
             <input type="checkbox" data-token-policy-key="${esc(it.key)}" ${checked ? "checked" : ""} ${gated ? "disabled" : ""} />
             <span class="toggle-slider"></span>
@@ -127,10 +196,126 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       </div>`;
       })
       .join("");
+
     return `<div class="me-drawer tp-drawer-list">
-                <div class="muted small">${esc(t("plugins.tokenHint"))}</div>
-                ${subRowsHtml}
-              </div>`;
+      <div class="muted small">${esc(t("ai.sub"))}</div>
+      <div class="tp-sub-row">
+        <div class="tp-sub-main" data-gb-tip="${esc(t("ai.delegatePrecheckHint"))}">
+          <div class="tp-sub-title">
+            <span>${esc(t("ai.delegatePrecheck"))}</span>
+            <span class="pill pill-muted">${esc(t("ai.precheckTag"))}</span>
+          </div>
+        </div>
+        <div class="tp-sub-actions">
+          <label class="toggle-switch toggle-switch-sm" title="${esc(t("ai.delegatePrecheckHint"))}">
+            <input type="checkbox" id="ai-delegate-precheck" ${precheckOn ? "checked" : ""} />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+      ${featureRowsHtml}
+      <div class="tp-sub-row">
+        <div class="tp-sub-main" data-gb-tip="${esc(t("ai.timeoutTip"))}">
+          <div class="tp-sub-title">
+            <span>${esc(t("ai.timeout"))}</span>
+          </div>
+        </div>
+        <div class="tp-sub-actions">
+          <select class="input input-sm" id="ai-timeout-seconds" data-gb-tip="${esc(t("ai.timeoutTip"))}" style="width:auto;min-width:96px;">
+            <option value="10" ${timeoutVal === 10 ? "selected" : ""}>10s</option>
+            <option value="20" ${timeoutVal === 20 ? "selected" : ""}>20s</option>
+            <option value="30" ${timeoutVal === 30 ? "selected" : ""}>30s</option>
+            <option value="0" ${timeoutVal === 0 ? "selected" : ""}>${esc(t("settings.unlimited"))}</option>
+          </select>
+        </div>
+      </div>
+      <details class="manual-add ai-conn-details" style="margin-top:6px;" ${connExp ? "open" : ""}>
+        <summary class="manual-add-summary" data-ai-conn-summary="1" data-gb-tip="${esc(t("ai.connTip"))}">
+          <span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span>
+          <span>${esc(t("ai.connTitle"))}${modelLabel ? ` · ${esc(modelLabel)}` : ""}</span>
+        </summary>
+        <div class="ai-cfg-grid" style="margin-top:10px;">
+          <label class="field">
+            <span data-gb-tip="${esc(t("ai.providerTip"))}">${esc(t("ai.provider"))}</span>
+            <select class="input" id="ai-provider" data-gb-tip="${esc(t("ai.providerTip"))}">
+              <option value="openai" ${provider === "openai" ? "selected" : ""}>${esc(t("ai.providerOpenai"))}</option>
+              <option value="gemini" ${provider === "gemini" ? "selected" : ""}>${esc(t("ai.providerGemini"))}</option>
+              <option value="ollama" ${provider === "ollama" ? "selected" : ""}>${esc(t("ai.providerOllama"))}</option>
+            </select>
+          </label>
+          <label class="field">
+            <span data-gb-tip="${esc(t("ai.modelTip"))}">${esc(t("ai.model"))}</span>
+            <input type="text" class="input" id="ai-model" value="${esc(modelName)}" data-gb-tip="${esc(t("ai.modelTip"))}" placeholder="Qwen3.8-Flash / gpt-4o-mini / gemini-2.5-flash" />
+          </label>
+          <label class="field">
+            <span data-gb-tip="${esc(t("ai.baseUrlTip"))}">${esc(t("ai.baseUrl"))}</span>
+            <input type="text" class="input" id="ai-base-url" value="${esc(baseUrl)}" data-gb-tip="${esc(t("ai.baseUrlTip"))}" placeholder="https://api.openai.com/v1" />
+          </label>
+          <label class="field">
+            <span data-gb-tip="${esc(t("ai.apiKeyTip"))}">${esc(t("ai.apiKey"))}</span>
+            <input type="password" class="input" id="ai-api-key" value="" data-gb-tip="${esc(t("ai.apiKeyTip"))}" placeholder="${esc(keyPlaceholder)}" />
+          </label>
+        </div>
+        <div class="card-foot" style="margin-top:10px;">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-ai-save">${esc(t("ai.save"))}</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-ai-test">${esc(t("ai.test"))}</button>
+          <button type="button" class="btn btn-danger-soft btn-sm${hasKey ? "" : " hidden"}" id="btn-ai-clear-key">${esc(t("ai.clearKey"))}</button>
+          <span class="small muted" id="ai-cfg-status" style="color:${statusColor};">${esc(statusText)}</span>
+        </div>
+      </details>
+    </div>`;
+  }
+
+  function renderAiModelCard(policy) {
+    const exp = Boolean(state.aiModelExpanded);
+    const cfg = state.aiConfig || {};
+    const aiReady = isAiModelReady();
+    const modelLabel = _formatAiModelLabel(cfg.model);
+    const pillClass = aiReady ? "ok" : (cfg.configured ? "warn" : "");
+    const pillText = aiReady
+      ? t("ai.verifiedPill", { model: modelLabel || "LLM" })
+      : (cfg.configured ? t("ai.unverifiedPill", { model: modelLabel || "LLM" }) : t("ai.localOnlyPill"));
+    return `
+    <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="ai-review-card">
+      <div class="row-item plugin-row" data-ai-toggle-expand="1" data-gb-tip="${esc(t("ai.titleTip"))}" style="cursor:pointer;">
+        <div class="row-main">
+          <div class="row-title">
+            <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" title="${esc(exp ? t("ai.collapse") : t("ai.expand"))}">${chevronSvg}</button>
+            <span>${esc(t("ai.title"))}</span>
+            <span class="pill ${pillClass}">${esc(pillText)}</span>
+          </div>
+        </div>
+      </div>
+      <div class="collapse-slot" data-collapse-body>${exp ? renderAiModelDrawerHtml(policy) : ""}</div>
+    </div>`;
+  }
+
+  function updateAiModelCardInPlace() {
+    const card = document.getElementById("ai-review-card");
+    const oldSlot = card?.querySelector(":scope > [data-collapse-body]");
+    if (!card || !oldSlot) {
+      renderBuiltinPlugins();
+      return;
+    }
+    const exp = Boolean(state.aiModelExpanded);
+    if (!exp && state.aiConfigDirty) {
+      state.aiConfigDirty = false;
+    }
+    card.classList.toggle("is-expanded", exp);
+    const btn = card.querySelector(".me-expand-btn");
+    if (btn) {
+      btn.classList.toggle("is-expanded", exp);
+      btn.setAttribute("data-gb-tip", exp ? t("ai.collapse") : t("ai.expand"));
+      btn.removeAttribute("title");
+    }
+    const nextSlot = document.createElement("div");
+    nextSlot.className = "collapse-slot";
+    nextSlot.setAttribute("data-collapse-body", "");
+    if (exp) {
+      nextSlot.innerHTML = renderAiModelDrawerHtml(getTokenPolicy());
+    }
+    oldSlot.replaceWith(nextSlot);
+    syncBuiltinSig();
   }
 
   function renderTokenPolicyCard(policy) {
@@ -378,12 +563,26 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub");
     if (!corePlugins.length) return "";
     const policy = getTokenPolicy();
+    const cfg = state.aiConfig || {};
     return JSON.stringify({
       lang: state.lang,
       tpExpanded: Boolean(state.tokenPolicyExpanded),
+      aiExpanded: Boolean(state.aiModelExpanded),
+      aiConnExpanded: Boolean(state.aiConnExpanded),
       policy,
       aiModelReady: isAiModelReady(),
       aiModelDirty: Boolean(state.aiConfigDirty),
+      aiSummary: [
+        cfg.provider || "",
+        cfg.model || "",
+        cfg.baseUrl || "",
+        Boolean(cfg.hasApiKey),
+        cfg.apiKeyMasked || "",
+        cfg.delegatePrecheck !== false,
+        _normalizeAiTimeout(cfg.timeoutSeconds),
+        Boolean(cfg.configured),
+        Boolean(cfg.verified),
+      ],
       items: corePlugins.map((pl) => [pl.id, !disabledSet.has(pl.id)]),
     });
   }
@@ -416,6 +615,26 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       return;
     }
     _lastBuiltinSig = sig;
+    let aiDraft = null;
+    if (state.aiConfigDirty && typeof document !== "undefined") {
+      const provEl = document.getElementById("ai-provider");
+      const modelEl = document.getElementById("ai-model");
+      const urlEl = document.getElementById("ai-base-url");
+      const keyEl = document.getElementById("ai-api-key");
+      if (provEl || modelEl || urlEl || keyEl) {
+        const active = document.activeElement;
+        const activeId = active && typeof active.id === "string" ? active.id : "";
+        aiDraft = {
+          provider: provEl ? provEl.value : undefined,
+          model: modelEl ? modelEl.value : undefined,
+          baseUrl: urlEl ? urlEl.value : undefined,
+          apiKey: keyEl ? keyEl.value : undefined,
+          activeId: ["ai-provider", "ai-model", "ai-base-url", "ai-api-key"].includes(activeId) ? activeId : "",
+          selStart: typeof active?.selectionStart === "number" ? active.selectionStart : null,
+          selEnd: typeof active?.selectionEnd === "number" ? active.selectionEnd : null,
+        };
+      }
+    }
     const multiEnginePlugin = corePlugins.find((pl) => pl.id === "builtin_multi_engine");
     const otherPlugins = corePlugins.filter((pl) => pl.id !== "builtin_multi_engine");
     const rowsHtml = [];
@@ -423,6 +642,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       rowsHtml.push(renderMultiEngineCard(multiEnginePlugin, !disabledSet.has(multiEnginePlugin.id), renderPermCapsule));
     }
     rowsHtml.push(renderTokenPolicyCard(policy));
+    rowsHtml.push(renderAiModelCard(policy));
     for (const pl of otherPlugins) {
       const isOn = !disabledSet.has(pl.id);
       const descTip = pl.description || pl.permissionKey || "";
@@ -444,6 +664,27 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     </div>`);
     }
     el.innerHTML = rowsHtml.join("");
+    if (aiDraft && typeof document !== "undefined") {
+      const provEl = document.getElementById("ai-provider");
+      const modelEl = document.getElementById("ai-model");
+      const urlEl = document.getElementById("ai-base-url");
+      const keyEl = document.getElementById("ai-api-key");
+      if (provEl && aiDraft.provider !== undefined) provEl.value = aiDraft.provider;
+      if (modelEl && aiDraft.model !== undefined) modelEl.value = aiDraft.model;
+      if (urlEl && aiDraft.baseUrl !== undefined) urlEl.value = aiDraft.baseUrl;
+      if (keyEl && aiDraft.apiKey !== undefined) keyEl.value = aiDraft.apiKey;
+      if (aiDraft.activeId) {
+        const focusEl = document.getElementById(aiDraft.activeId);
+        if (focusEl && typeof focusEl.focus === "function") {
+          focusEl.focus();
+          if (aiDraft.selStart !== null && typeof focusEl.setSelectionRange === "function") {
+            try {
+              focusEl.setSelectionRange(aiDraft.selStart, aiDraft.selEnd ?? aiDraft.selStart);
+            } catch (_) {}
+          }
+        }
+      }
+    }
     populateMultiEngineModelSelects();
   }
 
@@ -927,6 +1168,26 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       e.preventDefault();
       state.tokenPolicyExpanded = !state.tokenPolicyExpanded;
       window.collapseAnim.redraw(() => document.getElementById("token-policy-card"), updateTokenPolicyCardInPlace, state.tokenPolicyExpanded);
+      return;
+    }
+
+    const aiExpand = e.target.closest("[data-ai-toggle-expand]");
+    if (aiExpand) {
+      if (e.target.closest(".row-actions, .toggle-switch, input, label")) return;
+      e.preventDefault();
+      state.aiModelExpanded = !state.aiModelExpanded;
+      window.collapseAnim.redraw(() => document.getElementById("ai-review-card"), updateAiModelCardInPlace, state.aiModelExpanded);
+      return;
+    }
+
+    const aiConnSummary = e.target.closest("[data-ai-conn-summary]");
+    if (aiConnSummary) {
+      const details = aiConnSummary.closest("details");
+      if (details) {
+        const wasOpen = window.collapseAnim?.isOpen ? window.collapseAnim.isOpen(details) : details.open;
+        state.aiConnExpanded = !wasOpen;
+        syncBuiltinSig();
+      }
       return;
     }
 

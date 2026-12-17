@@ -238,61 +238,6 @@
           <div id="builtin-plugins-list" class="stack"></div>
         </div>
 
-        <div class="card" id="ai-review-card">
-          <div class="card-head">
-            <div>
-              <h2 data-i18n="ai.title" data-i18n-title="ai.titleTip">轻量辅助模型</h2>
-              <div class="small muted" data-i18n="ai.sub">驱动安全审核、委派预检、侧边栏标题与摘要等轻量任务</div>
-            </div>
-          </div>
-          <div class="ai-cfg-grid">
-            <label class="field">
-              <span data-i18n="ai.provider" data-i18n-title="ai.providerTip">接口类型</span>
-              <select class="input" id="ai-provider" data-i18n-title="ai.providerTip">
-                <option value="openai" data-i18n="ai.providerOpenai">OpenAI 兼容接口</option>
-                <option value="gemini" data-i18n="ai.providerGemini">Google Gemini API</option>
-                <option value="ollama" data-i18n="ai.providerOllama">本地 Ollama</option>
-              </select>
-            </label>
-            <label class="field">
-              <span data-i18n="ai.model" data-i18n-title="ai.modelTip">模型名称</span>
-              <input type="text" class="input" id="ai-model" data-i18n-title="ai.modelTip" placeholder="Qwen3.8-Flash / gpt-4o-mini / gemini-2.5-flash" />
-            </label>
-            <label class="field">
-              <span data-i18n="ai.baseUrl" data-i18n-title="ai.baseUrlTip">API Base URL</span>
-              <input type="text" class="input" id="ai-base-url" data-i18n-title="ai.baseUrlTip" placeholder="https://api.openai.com/v1" />
-            </label>
-            <label class="field">
-              <span data-i18n="ai.apiKey" data-i18n-title="ai.apiKeyTip">API Key</span>
-              <input type="password" class="input" id="ai-api-key" data-i18n-title="ai.apiKeyTip" placeholder="sk-..." />
-            </label>
-          </div>
-          <div class="ai-cfg-grid">
-            <div>
-              <label class="field-check">
-                <input type="checkbox" id="ai-delegate-precheck" aria-describedby="ai-delegate-precheck-hint" checked />
-                <span data-i18n="ai.delegatePrecheck">启用委派任务预检</span>
-              </label>
-              <div class="small muted" id="ai-delegate-precheck-hint" data-i18n="ai.delegatePrecheckHint">在委派任务前检查任务内容是否存在安全风险。</div>
-            </div>
-            <label class="field">
-              <span data-i18n="ai.timeout" data-i18n-title="ai.timeoutTip">请求超时时间</span>
-              <select class="input" id="ai-timeout-seconds" data-i18n-title="ai.timeoutTip">
-                <option value="10">10s</option>
-                <option value="20">20s</option>
-                <option value="30">30s</option>
-                <option value="0" data-i18n="settings.unlimited" selected>无限</option>
-              </select>
-            </label>
-          </div>
-          <div class="card-foot">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-ai-save" data-i18n="ai.save">保存配置</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-ai-test" data-i18n="ai.test">测试连接</button>
-            <button type="button" class="btn btn-danger-soft btn-sm hidden" id="btn-ai-clear-key" data-i18n="ai.clearKey">清除已存 Key</button>
-            <span class="small muted" id="ai-cfg-status"></span>
-          </div>
-        </div>
-
         <div class="card">
           <div class="card-head">
             <div>

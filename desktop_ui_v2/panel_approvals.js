@@ -11,25 +11,38 @@ export function createApprovalsPanel({
   refreshAll,
   switchView,
   renderBuiltinPlugins,
+  loadBuiltinPlugins,
 }) {
-  function openAiConfigCard() {
+  async function openAiConfigCard() {
+    state.aiModelExpanded = true;
+    state.aiConnExpanded = true;
     switchView("plugins");
-    const aiCard = document.getElementById("ai-review-card");
-    loadAiConfig();
-    if (aiCard) {
-      aiCard.classList.remove("hidden");
+    await Promise.all([
+      loadAiConfig(),
+      typeof loadBuiltinPlugins === "function" ? loadBuiltinPlugins() : Promise.resolve(),
+    ]);
+    renderBuiltinPlugins();
+    requestAnimationFrame(() => {
       requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
+        const aiCard = document.getElementById("ai-review-card");
+        if (aiCard) {
           aiCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        });
+        }
       });
-    }
+    });
   }
 
   function syncAiModelToHub(cfg) {
     if (!cfg || typeof cfg !== "object") return;
     state.aiConfig = cfg;
     document.getElementById("btn-ai-clear-key")?.classList.toggle("hidden", !cfg.hasApiKey);
+    if (!state.aiConfigDirty) {
+      const keyEl = document.getElementById("ai-api-key");
+      if (keyEl) {
+        keyEl.value = "";
+        keyEl.placeholder = cfg.hasApiKey ? (cfg.apiKeyMasked || "••••") : "sk-...";
+      }
+    }
     renderAiConfigStatus();
     if (state.view === "plugins") renderBuiltinPlugins();
   }
@@ -203,15 +216,18 @@ export function createApprovalsPanel({
   }
 
   function readAiForm() {
+    const saved = state.aiConfig || {};
+    const timeoutEl = document.getElementById("ai-timeout-seconds");
     const timeoutSec = normalizeAiTimeoutSeconds(
-      document.getElementById("ai-timeout-seconds")?.value
+      timeoutEl ? timeoutEl.value : saved.timeoutSeconds
     );
+    const precheckEl = document.getElementById("ai-delegate-precheck");
     return {
-      provider: document.getElementById("ai-provider")?.value || "openai",
-      baseUrl: document.getElementById("ai-base-url")?.value.trim() || "",
-      model: document.getElementById("ai-model")?.value.trim() || "",
+      provider: document.getElementById("ai-provider")?.value || saved.provider || "openai",
+      baseUrl: document.getElementById("ai-base-url")?.value.trim() ?? (saved.baseUrl || ""),
+      model: document.getElementById("ai-model")?.value.trim() ?? (saved.model || ""),
       apiKey: document.getElementById("ai-api-key")?.value.trim() || "",
-      delegatePrecheck: document.getElementById("ai-delegate-precheck")?.checked ?? true,
+      delegatePrecheck: precheckEl ? precheckEl.checked : (saved.delegatePrecheck !== false),
       timeoutSeconds: timeoutSec,
       delegatePrecheckTimeoutSec: timeoutSec,
     };
@@ -229,7 +245,6 @@ export function createApprovalsPanel({
     if (state.aiConfigDirty !== dirty) {
       state.aiConfigDirty = dirty;
       renderAiConfigStatus();
-      renderBuiltinPlugins();
     }
   }
 
@@ -256,102 +271,143 @@ export function createApprovalsPanel({
 
     document.getElementById("btn-ai-cfg-toggle")?.addEventListener("click", openAiConfigCard);
 
-    document.getElementById("ai-provider")?.addEventListener("change", (e) => {
-      const v = e.target.value;
-      const urlEl = document.getElementById("ai-base-url");
-      const modelEl = document.getElementById("ai-model");
-      if (v === "ollama") {
-        if (urlEl) urlEl.value = "http://127.0.0.1:11434/v1";
-        if (modelEl && !modelEl.value.trim()) modelEl.value = "qwen2.5:7b";
-      } else if (v === "gemini") {
-        if (urlEl) urlEl.value = "https://generativelanguage.googleapis.com/v1beta";
-        if (modelEl && (!modelEl.value.trim() || modelEl.value.startsWith("gpt-"))) modelEl.value = "gemini-2.5-flash";
-      } else {
-        if (urlEl && (urlEl.value.includes("11434") || urlEl.value.includes("generativelanguage"))) {
-          urlEl.value = "https://api.openai.com/v1";
-        }
-        if (modelEl && !modelEl.value.trim()) modelEl.value = "gpt-4o-mini";
+    document.addEventListener("input", (e) => {
+      const id = e.target?.id;
+      if (id === "ai-base-url" || id === "ai-model" || id === "ai-api-key") {
+        checkAiFormDirty();
       }
     });
 
-    for (const fieldId of ["ai-provider", "ai-base-url", "ai-model", "ai-api-key"]) {
-      const fieldEl = document.getElementById(fieldId);
-      fieldEl?.addEventListener("input", checkAiFormDirty);
-      fieldEl?.addEventListener("change", checkAiFormDirty);
-    }
-
-    document.getElementById("btn-ai-save")?.addEventListener("click", async () => {
-      const res = await dispatch("review.config.save", { config: readAiForm() });
-      if (!res.ok) return toast(res.error?.message || t("ai.saveFailed"), true);
-      const cfg = res.data?.config || res.data;
-      state.aiConfigDirty = false;
-      const keyEl = document.getElementById("ai-api-key");
-      if (keyEl) {
-        keyEl.value = "";
-        keyEl.placeholder = cfg.hasApiKey ? cfg.apiKeyMasked : "sk-...";
-      }
-      syncAiModelToHub(cfg);
-      toast(t("ai.saved"));
-    });
-
-    document.getElementById("btn-ai-clear-key")?.addEventListener("click", async () => {
-      const res = await dispatch("review.config.save", {
-        config: { ...readAiForm(), apiKey: "", clearApiKey: true },
-      });
-      if (!res.ok) return toast(res.error?.message || t("ai.saveFailed"), true);
-      const cfg = res.data?.config || res.data;
-      state.aiConfigDirty = false;
-      const keyEl = document.getElementById("ai-api-key");
-      if (keyEl) {
-        keyEl.value = "";
-        keyEl.placeholder = cfg.hasApiKey ? cfg.apiKeyMasked : "sk-...";
-      }
-      syncAiModelToHub(cfg);
-      toast(t("ai.keyCleared"));
-    });
-
-    document.getElementById("btn-ai-test")?.addEventListener("click", async () => {
-      const btn = document.getElementById("btn-ai-test");
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = t("ai.testing");
-      }
-      try {
-        const res = await dispatch("review.config.test", { config: readAiForm() });
-        const data = res.ok ? res.data : null;
-        if (data?.config) {
-          const cfg = {
-            ...data.config,
-            verified: typeof data.config.verified === "boolean" ? data.config.verified : Boolean(data.verified ?? data.ok),
-            verifiedAt: data.config.verifiedAt || data.verifiedAt || "",
-          };
-          if (data.ok || cfg.verified) {
-            state.aiConfigDirty = false;
-            const keyEl = document.getElementById("ai-api-key");
-            if (keyEl) {
-              keyEl.value = "";
-              keyEl.placeholder = cfg.hasApiKey ? cfg.apiKeyMasked : "sk-...";
-            }
-          }
-          syncAiModelToHub(cfg);
-        } else if (data && data.ok) {
-          state.aiConfigDirty = false;
-          syncAiModelToHub({
-            ...(state.aiConfig || {}),
-            ...readAiForm(),
-            verified: Boolean(data.verified ?? true),
-            verifiedAt: data.verifiedAt || "",
-          });
-        }
-        if (data && data.ok) {
-          toast(data.message || t("ai.connected"));
+    document.addEventListener("change", async (e) => {
+      const target = e.target;
+      if (!target) return;
+      if (target.id === "ai-provider") {
+        const v = target.value;
+        const urlEl = document.getElementById("ai-base-url");
+        const modelEl = document.getElementById("ai-model");
+        if (v === "ollama") {
+          if (urlEl) urlEl.value = "http://127.0.0.1:11434/v1";
+          if (modelEl && !modelEl.value.trim()) modelEl.value = "qwen2.5:7b";
+        } else if (v === "gemini") {
+          if (urlEl) urlEl.value = "https://generativelanguage.googleapis.com/v1beta";
+          if (modelEl && (!modelEl.value.trim() || modelEl.value.startsWith("gpt-"))) modelEl.value = "gemini-2.5-flash";
         } else {
-          toast((data && data.message) || res.error?.message || t("common.connectionFailed"), true);
+          if (urlEl && (urlEl.value.includes("11434") || urlEl.value.includes("generativelanguage"))) {
+            urlEl.value = "https://api.openai.com/v1";
+          }
+          if (modelEl && !modelEl.value.trim()) modelEl.value = "gpt-4o-mini";
         }
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = t("ai.test");
+        checkAiFormDirty();
+        return;
+      }
+      if (target.id === "ai-delegate-precheck") {
+        const checked = Boolean(target.checked);
+        target.disabled = true;
+        try {
+          const res = await dispatch("review.config.save", { config: { delegatePrecheck: checked } });
+          if (!res.ok) {
+            target.checked = !checked;
+            return toast(res.error?.message || t("ai.saveFailed"), true);
+          }
+          syncAiModelToHub(res.data?.config || res.data);
+          toast(t("ai.precheckSaved"));
+        } finally {
+          target.disabled = false;
+        }
+        return;
+      }
+      if (target.id === "ai-timeout-seconds") {
+        const timeoutSec = normalizeAiTimeoutSeconds(target.value);
+        target.disabled = true;
+        try {
+          const res = await dispatch("review.config.save", {
+            config: { timeoutSeconds: timeoutSec, delegatePrecheckTimeoutSec: timeoutSec },
+          });
+          if (!res.ok) {
+            target.value = String(normalizeAiTimeoutSeconds(state.aiConfig?.timeoutSeconds));
+            return toast(res.error?.message || t("ai.saveFailed"), true);
+          }
+          syncAiModelToHub(res.data?.config || res.data);
+          toast(t("ai.timeoutSaved"));
+        } finally {
+          const liveSelect = document.getElementById("ai-timeout-seconds");
+          if (liveSelect) liveSelect.disabled = false;
+        }
+      }
+    });
+
+    document.addEventListener("click", async (e) => {
+      const saveBtn = e.target?.closest?.("#btn-ai-save");
+      if (saveBtn) {
+        if (saveBtn.disabled) return;
+        saveBtn.disabled = true;
+        try {
+          const res = await dispatch("review.config.save", { config: readAiForm() });
+          if (!res.ok) return toast(res.error?.message || t("ai.saveFailed"), true);
+          const cfg = res.data?.config || res.data;
+          state.aiConfigDirty = false;
+          syncAiModelToHub(cfg);
+          toast(t("ai.saved"));
+        } finally {
+          const liveBtn = document.getElementById("btn-ai-save");
+          if (liveBtn) liveBtn.disabled = false;
+        }
+        return;
+      }
+      const clearBtn = e.target?.closest?.("#btn-ai-clear-key");
+      if (clearBtn) {
+        if (clearBtn.disabled) return;
+        clearBtn.disabled = true;
+        try {
+          const res = await dispatch("review.config.save", {
+            config: { ...readAiForm(), apiKey: "", clearApiKey: true },
+          });
+          if (!res.ok) return toast(res.error?.message || t("ai.saveFailed"), true);
+          const cfg = res.data?.config || res.data;
+          state.aiConfigDirty = false;
+          syncAiModelToHub(cfg);
+          toast(t("ai.keyCleared"));
+        } finally {
+          const liveBtn = document.getElementById("btn-ai-clear-key");
+          if (liveBtn) liveBtn.disabled = false;
+        }
+        return;
+      }
+      const testBtn = e.target?.closest?.("#btn-ai-test");
+      if (testBtn) {
+        testBtn.disabled = true;
+        testBtn.textContent = t("ai.testing");
+        try {
+          const res = await dispatch("review.config.test", { config: readAiForm() });
+          const data = res.ok ? res.data : null;
+          if (data?.config) {
+            const cfg = {
+              ...data.config,
+              verified: typeof data.config.verified === "boolean" ? data.config.verified : Boolean(data.verified ?? data.ok),
+              verifiedAt: data.config.verifiedAt || data.verifiedAt || "",
+            };
+            if (data.ok) state.aiConfigDirty = false;
+            syncAiModelToHub(cfg);
+          } else if (data && data.ok) {
+            state.aiConfigDirty = false;
+            syncAiModelToHub({
+              ...(state.aiConfig || {}),
+              ...readAiForm(),
+              verified: Boolean(data.verified ?? true),
+              verifiedAt: data.verifiedAt || "",
+            });
+          }
+          if (data && data.ok) {
+            toast(data.message || t("ai.connected"));
+          } else {
+            toast((data && data.message) || res.error?.message || t("common.connectionFailed"), true);
+          }
+        } finally {
+          const liveBtn = document.getElementById("btn-ai-test");
+          if (liveBtn) {
+            liveBtn.disabled = false;
+            liveBtn.textContent = t("ai.test");
+          }
         }
       }
     });

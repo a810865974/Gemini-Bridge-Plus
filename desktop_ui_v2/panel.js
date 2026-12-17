@@ -28,6 +28,8 @@ const state = {
   armedApprovalIds: new Set(),
   armedHubRemove: null,
   tokenPolicyExpanded: false,
+  aiModelExpanded: false,
+  aiConnExpanded: false,
   expandedHubServers: new Set(),
   expandedToolDetails: new Set(),
   selectedProjectId: null,
@@ -58,6 +60,7 @@ const engines = createEnginesPanel({
 const approvals = createApprovalsPanel({
   state, api, dispatch, t, toast, esc, formatLocalTime, refreshAll, switchView,
   renderBuiltinPlugins: () => hub.renderBuiltinPlugins(),
+  loadBuiltinPlugins: () => hub.loadBuiltinPlugins(),
 });
 const {
   openAiConfigCard,
