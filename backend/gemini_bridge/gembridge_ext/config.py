@@ -44,7 +44,7 @@ def save_token_policy(directory: Path | None, patch: dict[str, object]) -> dict[
     blocked = []
     if isinstance(patch, dict):
         requested = [k for k in DEFAULT_TOKEN_POLICY if k in FLASH_DEPENDENT_FEATURES and patch.get(k)]
-        if requested and not ai_reviewer.is_flash_model_ready(base)[0]:
+        if requested and not ai_reviewer.is_config_verified(ai_reviewer.load_review_config(base))[0]:
             blocked = requested
         for k in DEFAULT_TOKEN_POLICY:
             if k in patch and k not in blocked:

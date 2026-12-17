@@ -300,6 +300,23 @@ export function createApprovalsPanel({
         checkAiFormDirty();
         return;
       }
+      if (target.dataset?.aiModelMaster === "1") {
+        const enabled = Boolean(target.checked);
+        target.disabled = true;
+        try {
+          const res = await dispatch("review.config.save", { config: { enabled } });
+          if (!res.ok) {
+            target.checked = !enabled;
+            return toast(res.error?.message || t("ai.saveFailed"), true);
+          }
+          syncAiModelToHub(res.data?.config || res.data);
+          toast(enabled ? t("ai.enabledToast") : t("ai.disabledToast"));
+        } finally {
+          const liveMaster = document.querySelector("[data-ai-model-master='1']");
+          if (liveMaster) liveMaster.disabled = false;
+        }
+        return;
+      }
       if (target.id === "ai-delegate-precheck") {
         const checked = Boolean(target.checked);
         target.disabled = true;

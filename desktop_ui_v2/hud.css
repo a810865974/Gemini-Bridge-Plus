@@ -368,6 +368,16 @@
 }
 
 /* Grouped Operations Tab (mirrors .tl-card visual system) */
+@keyframes opsStepEnter {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
 .ops-step-row {
   display: flex;
   align-items: center;
@@ -376,6 +386,14 @@
   line-height: 1.4;
   padding: 2px 0;
   min-width: 0;
+}
+.ops-step-row.is-entering {
+  animation: opsStepEnter 220ms ease-out both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ops-step-row.is-entering {
+    animation: none;
+  }
 }
 .ops-step-idx {
   font-size: 10.5px;

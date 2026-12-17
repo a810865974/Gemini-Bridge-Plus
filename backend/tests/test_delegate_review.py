@@ -109,6 +109,28 @@ class DelegateReviewTests(unittest.TestCase):
             self.assertEqual(ai_reviewer._call_llm({**base_cfg, "timeoutSeconds": 15.0}, "sys", "usr"), "pong")
             self.assertEqual(m_open.call_args.kwargs.get("timeout"), 15.0)
 
+        # Master enabled switch disables flash model & LLM review without clearing verification
+        self.verify_model()
+        self.assertTrue(ai_reviewer.is_flash_model_ready(self.state)[0])
+        disabled = ai_reviewer.save_review_config(self.state, {"enabled": False})
+        self.assertFalse(disabled["enabled"])
+        self.assertTrue(disabled["verified"])
+        self.assertEqual(disabled["engineMode"], "local-rules")
+        self.assertEqual(ai_reviewer.is_flash_model_ready(self.state), (False, None, "disabled"))
+        with patch.object(ai_reviewer, "_call_llm") as m_llm:
+            ai_reviewer.review_action(self.state, action="apply_patch", project="p", targets=["a.py"])
+            m_llm.assert_not_called()
+        # Sub-feature preferences can still be saved while master switch is off, yet runtime stays disabled
+        from gemini_bridge.gembridge_ext import config as ext_config
+        saved_pol = ext_config.save_token_policy(self.state, {"hudCardTitle": True})
+        self.assertNotIn("blockedByModelGate", saved_pol)
+        self.assertTrue(saved_pol["hudCardTitle"])
+        self.assertFalse(ext_config.is_flash_feature_enabled("hudCardTitle", self.state))
+        reenabled = ai_reviewer.save_review_config(self.state, {"enabled": True})
+        self.assertTrue(reenabled["enabled"])
+        self.assertTrue(ai_reviewer.is_flash_model_ready(self.state)[0])
+        self.assertTrue(ext_config.is_flash_feature_enabled("hudCardTitle", self.state))
+
     def test_skip_without_llm(self):
         with patch.object(ai_reviewer, "_call_llm") as call:
             self.assertEqual(review_delegate_request(**self.args), SKIPPED)

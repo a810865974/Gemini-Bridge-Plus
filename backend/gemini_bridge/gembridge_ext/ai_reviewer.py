@@ -29,6 +29,7 @@ VALID_RISKS = {"low", "medium", "high", "critical"}
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "enabled": True,
     "provider": "openai",
     "baseUrl": "https://api.openai.com/v1",
     "apiKey": "",
@@ -188,7 +189,9 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     else:
         norm_precheck_timeout = 30
 
+    enabled = src.get("enabled", prev.get("enabled", True))
     return {
+        "enabled": enabled if isinstance(enabled, bool) else True,
         "provider": provider,
         "baseUrl": base_url,
         "apiKey": api_key,
@@ -295,6 +298,8 @@ def is_config_verified(cfg: dict[str, Any]) -> tuple[bool, str]:
 
 def is_flash_model_ready(directory: Path | None = None) -> tuple[bool, dict[str, Any] | None, str]:
     cfg = load_review_config(directory if directory is not None else state_dir())
+    if not cfg.get("enabled", True):
+        return False, None, "disabled"
     verified, reason = is_config_verified(cfg)
     return verified, cfg if verified else None, reason
 
@@ -302,9 +307,11 @@ def is_flash_model_ready(directory: Path | None = None) -> tuple[bool, dict[str,
 def get_public_review_config(cfg: dict[str, Any] | Path) -> dict[str, Any]:
     if isinstance(cfg, Path):
         cfg = load_review_config(cfg)
+    enabled = bool(cfg.get("enabled", True))
     ready, reason = is_config_ready(cfg)
     verified, verified_reason = is_config_verified(cfg)
     return {
+        "enabled": enabled,
         "provider": cfg["provider"],
         "baseUrl": cfg["baseUrl"],
         "model": cfg["model"],
@@ -314,7 +321,7 @@ def get_public_review_config(cfg: dict[str, Any] | Path) -> dict[str, Any]:
         "hasApiKey": bool(cfg["apiKey"]),
         "apiKeyMasked": _mask_secret(cfg["apiKey"]),
         "configured": ready,
-        "engineMode": "llm+rules" if verified else "local-rules",
+        "engineMode": "llm+rules" if (enabled and verified) else "local-rules",
         "configHint": reason,
         "verified": verified,
         "verifiedAt": cfg.get("verifiedAt", ""),
@@ -693,6 +700,8 @@ def review_action(
         return rule_res
 
     cfg = load_review_config(directory)
+    if not cfg.get("enabled", True):
+        return rule_res
     is_zh = str(lang or "zh-CN").lower().startswith("zh")
     verified, _reason = is_config_verified(cfg)
     if not verified:

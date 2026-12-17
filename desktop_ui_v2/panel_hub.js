@@ -120,6 +120,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     const masterOn = Boolean(policy.enabled);
     const aiReady = isAiModelReady();
     const cfg = state.aiConfig || {};
+    const aiMasterOn = cfg.enabled !== false;
     const provider = cfg.provider || "openai";
     const modelName = cfg.model || "";
     const baseUrl = cfg.baseUrl || "";
@@ -177,7 +178,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       .map((it) => {
         const gated = !aiReady;
         const checked = gated ? false : Boolean(policy[it.key]);
-        const paused = !it.independent && !masterOn;
+        const paused = !aiMasterOn || (!it.independent && !masterOn);
         return `
       <div class="tp-sub-row${paused ? " is-paused" : ""}${gated ? " is-gated" : ""}">
         <div class="tp-sub-main" data-gb-tip="${esc(it.desc)}">
@@ -199,7 +200,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
 
     return `<div class="me-drawer tp-drawer-list">
       <div class="muted small">${esc(t("ai.sub"))}</div>
-      <div class="tp-sub-row">
+      <div class="tp-sub-row${aiMasterOn ? "" : " is-paused"}">
         <div class="tp-sub-main" data-gb-tip="${esc(t("ai.delegatePrecheckHint"))}">
           <div class="tp-sub-title">
             <span>${esc(t("ai.delegatePrecheck"))}</span>
@@ -269,21 +270,30 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
   function renderAiModelCard(policy) {
     const exp = Boolean(state.aiModelExpanded);
     const cfg = state.aiConfig || {};
+    const aiMasterOn = cfg.enabled !== false;
     const aiReady = isAiModelReady();
     const modelLabel = _formatAiModelLabel(cfg.model);
-    const pillClass = aiReady ? "ok" : (cfg.configured ? "warn" : "");
-    const pillText = aiReady
-      ? t("ai.verifiedPill", { model: modelLabel || "LLM" })
-      : (cfg.configured ? t("ai.unverifiedPill", { model: modelLabel || "LLM" }) : t("ai.localOnlyPill"));
+    const pillClass = !aiMasterOn ? "" : (aiReady ? "ok" : (cfg.configured ? "warn" : ""));
+    const pillText = !aiMasterOn
+      ? t("ai.disabledPill")
+      : (aiReady
+        ? t("ai.verifiedPill", { model: modelLabel || "LLM" })
+        : (cfg.configured ? t("ai.unverifiedPill", { model: modelLabel || "LLM" }) : t("ai.localOnlyPill")));
     return `
     <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="ai-review-card">
-      <div class="row-item plugin-row" data-ai-toggle-expand="1" data-gb-tip="${esc(t("ai.titleTip"))}" style="cursor:pointer;">
+      <div class="row-item plugin-row${aiMasterOn ? "" : " is-disabled"}" data-ai-toggle-expand="1" data-gb-tip="${esc(t("ai.titleTip"))}" style="cursor:pointer;">
         <div class="row-main">
           <div class="row-title">
             <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" title="${esc(exp ? t("ai.collapse") : t("ai.expand"))}">${chevronSvg}</button>
             <span>${esc(t("ai.title"))}</span>
             <span class="pill ${pillClass}">${esc(pillText)}</span>
           </div>
+        </div>
+        <div class="row-actions">
+          <label class="toggle-switch" title="${esc(aiMasterOn ? t("ai.disableTip") : t("ai.enableTip"))}">
+            <input type="checkbox" data-ai-model-master="1" ${aiMasterOn ? "checked" : ""} />
+            <span class="toggle-slider"></span>
+          </label>
         </div>
       </div>
       <div class="collapse-slot" data-collapse-body>${exp ? renderAiModelDrawerHtml(policy) : ""}</div>
@@ -573,6 +583,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
       aiModelReady: isAiModelReady(),
       aiModelDirty: Boolean(state.aiConfigDirty),
       aiSummary: [
+        cfg.enabled !== false,
         cfg.provider || "",
         cfg.model || "",
         cfg.baseUrl || "",
@@ -598,10 +609,11 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
 
     const corePlugins = allPlugins.filter((pl) => pl.id !== "mcp_hub");
     const policy = getTokenPolicy();
-    const enabledCount = corePlugins.filter((pl) => !disabledSet.has(pl.id)).length + (policy.enabled ? 1 : 0);
+    const aiMasterOn = (state.aiConfig || {}).enabled !== false;
+    const enabledCount = corePlugins.filter((pl) => !disabledSet.has(pl.id)).length + (policy.enabled ? 1 : 0) + (aiMasterOn ? 1 : 0);
     document.getElementById("builtin-plugin-count").textContent = t("plugins.loadedCount", {
       on: enabledCount,
-      total: corePlugins.length + 1,
+      total: corePlugins.length + 2,
     });
 
     const el = document.getElementById("builtin-plugins-list");

@@ -7,6 +7,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
   const lastMarkup = new WeakMap();
   const bucketNodeMaps = new WeakMap();
   const footerNodeCache = new WeakMap();
+  const seenOpsStepsByCard = new Map();
 
   function captureFocusAction(list) {
     const focused = document.activeElement;
@@ -368,11 +369,28 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         const id = ref?.jobId || step.jobId;
         if (id && ref) refsByJob.set(id, { ...refsByJob.get(id), ...ref });
       }
+      const cardStepKey = g.id || g.turnId || g.orgKey || "";
+      const hadSeenCard = Boolean(expanded && cardStepKey && seenOpsStepsByCard.has(cardStepKey));
+      let seenStepSet = (expanded && cardStepKey) ? seenOpsStepsByCard.get(cardStepKey) : null;
+      if (expanded && cardStepKey && !seenStepSet) {
+        if (seenOpsStepsByCard.size >= 200) {
+          const firstKey = seenOpsStepsByCard.keys().next().value;
+          if (firstKey !== undefined) seenOpsStepsByCard.delete(firstKey);
+        }
+        seenStepSet = new Set();
+        seenOpsStepsByCard.set(cardStepKey, seenStepSet);
+      }
       const reversedEntries = [...entries].reverse();
       const expandedBody = expanded
         ? `<div class="tl-active-steps">${reversedEntries
             .map(({ st: step, items }, idx) => {
               const st = step || items[items.length - 1].st;
+              const firstItemSt = items?.[0]?.st;
+              const entryKey = items
+                ? String(firstItemSt?.callId || firstItemSt?.jobId || firstItemSt?.id || `${st.action}|${firstItemSt?.createdAt || ""}`)
+                : String(st.callId || st.jobId || st.id || `${st.action}|${st.createdAt || ""}|${reversedEntries.length - idx}`);
+              const isNewStep = Boolean(hadSeenCard && seenStepSet && !seenStepSet.has(entryKey));
+              if (seenStepSet) seenStepSet.add(entryKey);
               const groupCount = items?.length || 1;
               const classify = window.opsChat?.classifyStepOutcome;
               const groupHasRunning = groupCount > 1
@@ -427,7 +445,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
                 ? items.map(({ st }) => buildStepTooltip(st)).filter(Boolean).join("\n")
                 : [modelTip, buildStepTooltip(st)].filter(Boolean).join("\n");
               return `
-              <div class="ops-step-row" title="${esc(stepTip)}">
+              <div class="ops-step-row${isNewStep ? " is-entering" : ""}" title="${esc(stepTip)}">
                 <span class="ops-step-idx">${reversedEntries.length - idx}.</span>
                 <span>${icon}</span>
                 <span class="ops-step-name${hasBadge ? " has-engine" : ""}">${labelHtml}</span>
