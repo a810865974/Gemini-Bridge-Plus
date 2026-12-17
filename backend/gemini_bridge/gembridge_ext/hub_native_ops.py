@@ -378,6 +378,10 @@ def _op_multi_engine_config_save(request: dict[str, Any], directory: Path) -> di
         sync_gemini_web_config(saved)
     except Exception:
         pass  # The settings were persisted even if live refresh failed.
+    try:
+        _bridge().get_multi_engine_manager(directory).sync_quota_cache_config(saved)
+    except Exception:
+        pass  # Best-effort: bump existing quota cache so HUD immediately reflects engine toggle changes.
     return saved
 
 

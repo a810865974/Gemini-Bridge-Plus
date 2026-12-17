@@ -149,6 +149,28 @@ class QuotaModelsManager:
                 pass
             return dict(snap)
 
+    def sync_quota_cache_config(self, cfg: dict[str, Any]) -> bool:
+        """Refresh enabled flags in existing quota cache without creating a blank cache on cold start."""
+        with self._mgr._quota_file_lock:
+            p = self._mgr._quota_cache_path()
+            disk = read_json(p, None) if p.is_file() else None
+            base = (
+                disk
+                if isinstance(disk, dict)
+                else (dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None)
+            )
+            if not isinstance(base, dict):
+                return False
+            snap = self._mgr._merge_quota_snapshot(base, cfg=cfg)
+            self._mgr._quota_cache = (time.monotonic(), dict(snap))
+            self._disk_quota_loaded = True
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                write_json(p, snap)
+                return True
+            except Exception:
+                return False
+
     def get_pilot_guard_watermark(self, cfg: dict[str, Any] | None = None) -> str:
         active_cfg = cfg if isinstance(cfg, dict) else get_multi_engine_config(self._mgr.state)
         quotas = self._mgr._get_latest_5h_quotas()

@@ -400,6 +400,9 @@ class MultiEngineManager:
     async def get_dual_quota(self, *, force: bool = False, engine: str | None = None) -> dict[str, Any]:
         return await self._quota_models.get_dual_quota(force=force, engine=engine)
 
+    def sync_quota_cache_config(self, cfg: dict[str, Any]) -> bool:
+        return self._quota_models.sync_quota_cache_config(cfg)
+
     def _models_cache_path(self) -> Path:
         return self._quota_models.models_cache_path()
 
