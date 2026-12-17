@@ -1516,9 +1516,18 @@ class SingleInstanceGuard:
 class StateBroadcastCoalescer:
     """Non-blocking coalescing JS dispatcher so slow WebView2 evaluate_js calls never stall 0.35s polling."""
 
-    def __init__(self, collect_targets, *, exiting: threading.Event | None = None):
+    def __init__(
+        self,
+        collect_targets,
+        *,
+        exiting: threading.Event | None = None,
+        payload_enricher=None,
+        delta_target_predicate=None,
+    ):
         self._collect_targets = collect_targets
         self._exiting = exiting or threading.Event()
+        self._payload_enricher = payload_enricher
+        self._delta_target_predicate = delta_target_predicate
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.Lock()
@@ -1530,6 +1539,7 @@ class StateBroadcastCoalescer:
         if prev is None:
             return dict(incoming)
         merged = dict(incoming)
+        merged.pop("delta", None)
         if prev.get("reason") == "quota" or incoming.get("reason") == "quota":
             merged["reason"] = "quota"
             p_eng = str(prev.get("engine") or "").strip().lower() if prev.get("reason") == "quota" else ""
@@ -1565,11 +1575,30 @@ class StateBroadcastCoalescer:
                 self._wake.clear()
             if payload is None or self._stop.is_set() or self._exiting.is_set():
                 continue
-            payload_json = json.dumps(payload, ensure_ascii=False)
-            js = (
-                f"(window.__gbOnStateChanged ? window.__gbOnStateChanged({payload_json})"
+            if self._payload_enricher is not None:
+                try:
+                    enriched = self._payload_enricher(dict(payload))
+                    if isinstance(enriched, dict):
+                        payload = enriched
+                except Exception:
+                    pass
+            if self._stop.is_set() or self._exiting.is_set():
+                continue
+            has_delta = isinstance(payload, dict) and "delta" in payload
+            full_json = json.dumps(payload, ensure_ascii=False)
+            full_js = (
+                f"(window.__gbOnStateChanged ? window.__gbOnStateChanged({full_json})"
                 " : (window.__gbRefreshArchive && window.__gbRefreshArchive()))"
             )
+            if has_delta and self._delta_target_predicate is not None:
+                base_payload = {k: v for k, v in payload.items() if k != "delta"}
+                base_json = json.dumps(base_payload, ensure_ascii=False)
+                base_js = (
+                    f"(window.__gbOnStateChanged ? window.__gbOnStateChanged({base_json})"
+                    " : (window.__gbRefreshArchive && window.__gbRefreshArchive()))"
+                )
+            else:
+                base_js = full_js
             try:
                 targets = list(self._collect_targets() or ())
             except Exception:
@@ -1577,8 +1606,14 @@ class StateBroadcastCoalescer:
             for win in targets:
                 if self._stop.is_set() or self._exiting.is_set():
                     break
+                win_js = full_js
+                if has_delta and self._delta_target_predicate is not None:
+                    try:
+                        win_js = full_js if self._delta_target_predicate(win) else base_js
+                    except Exception:
+                        win_js = base_js
                 try:
-                    win.evaluate_js(js)
+                    win.evaluate_js(win_js)
                 except Exception:
                     pass
 
@@ -2408,7 +2443,28 @@ def run_desktop_companion(
                 targets.append(aw)
         return targets
 
-    state_broadcaster = StateBroadcastCoalescer(_collect_broadcast_targets, exiting=exiting)
+    def _enrich_broadcast_payload(payload: dict) -> dict:
+        with hud_lock:
+            hud_ready = hud_holder.get("window") is not None and bool(hud_holder.get("visible"))
+        if not hud_ready:
+            return payload
+        from .gembridge_ext import hub_bridge
+
+        delta = hub_bridge._hud_delta(directory, lang=lang)
+        if delta:
+            payload["delta"] = delta
+        return payload
+
+    def _is_hud_broadcast_target(win) -> bool:
+        with hud_lock:
+            return win is hud_holder.get("window")
+
+    state_broadcaster = StateBroadcastCoalescer(
+        _collect_broadcast_targets,
+        exiting=exiting,
+        payload_enricher=_enrich_broadcast_payload,
+        delta_target_predicate=_is_hud_broadcast_target,
+    )
 
     def broadcast_state_change(payload: dict) -> None:
         state_broadcaster.submit(payload)

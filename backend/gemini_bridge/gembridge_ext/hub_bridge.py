@@ -184,3 +184,11 @@ def _hud_batch(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
         build_unified_timeline=build_unified_timeline,
         get_multi_engine_manager=get_multi_engine_manager,
     )
+
+
+def _hud_delta(directory: Path, lang: str = "zh-CN") -> dict[str, Any] | None:
+    return hub_hud_ops.build_hud_delta(
+        directory,
+        lang=lang,
+        _hud_batch_fn=_hud_batch,
+    )

@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -273,6 +274,7 @@ def hud_batch(
     from ..control_store import Store
     from ..native_host import dashboard, health
 
+    captured_ns = time.monotonic_ns()
     instance, service = _hud_read(health, directory) or (None, {})
     ctrl_path = directory / "control.sqlite3"
     store = _hud_read(Store, ctrl_path, note_instance=instance or "") if _hud_read(ctrl_path.is_file) else None
@@ -325,13 +327,26 @@ def hud_batch(
         ops = _hud_read(read_ops)
         if include_timeline:
             timeline = _hud_read(read_timeline)
-    return {
+    result = {
         "dashboard": status,
         "approvals": approvals,
         "ops": ops,
         "timeline": timeline,
         "stateVersion": current_ver,
     }
+    if (
+        not request.get("_skipDeltaTracker")
+        and isinstance(ops, dict)
+        and request.get("limit") in (None, "")
+        and not request.get("includeTimeline")
+    ):
+        _HUD_DELTA_TRACKER.update(
+            directory,
+            str(request.get("lang") or "zh-CN"),
+            result,
+            captured_ns=captured_ns,
+        )
+    return result
 
 
 def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_manager) -> dict[str, Any]:
@@ -534,3 +549,199 @@ def read_ops(
         diff_res = cp_store.diff_checkpoints_batch(card["checkpointIds"])
         diffs = (diff_res.get("diffs") or []) if isinstance(diff_res, dict) else []
     return {"card": card, "diffs": diffs}
+
+
+_HUD_DELTA_MAX_UPSERTS = 12
+_HUD_DELTA_MAX_BYTES = 65536
+_HUD_DELTA_MAX_ENTRIES = 16
+
+
+def _stable_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+class HudDeltaTracker:
+    """Thread-safe per-(directory, lang) baseline snapshot store for HUD delta pushes."""
+
+    def __init__(self, *, max_entries: int = _HUD_DELTA_MAX_ENTRIES) -> None:
+        self._lock = threading.Lock()
+        self._max_entries = max(1, int(max_entries))
+        self._snapshots: dict[tuple[str, str], dict[str, Any]] = {}
+
+    @staticmethod
+    def _key(directory: Path, lang: str) -> tuple[str, str]:
+        return (str(Path(directory).resolve()), str(lang or "zh-CN"))
+
+    @staticmethod
+    def build_snapshot(
+        batch: dict[str, Any],
+        *,
+        captured_ns: int | None = None,
+        prev_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if not isinstance(batch, dict):
+            return None
+        ops = batch.get("ops")
+        if not isinstance(ops, dict):
+            return None
+        items = ops.get("items") or []
+        cards_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+        order_ids: list[str] = []
+        for card in items:
+            if not isinstance(card, dict):
+                continue
+            cid = str(card.get("id") or "").strip()
+            if not cid:
+                continue
+            order_ids.append(cid)
+            cards_by_id[cid] = (_stable_json(card), card)
+        dashboard = batch.get("dashboard")
+        if isinstance(dashboard, dict):
+            projects_json = _stable_json(dashboard.get("projects"))
+        elif prev_snapshot is not None:
+            projects_json = str(prev_snapshot.get("projectsJson") or "null")
+        else:
+            projects_json = "null"
+        approvals = batch.get("approvals")
+        if approvals is not None:
+            approvals_json = _stable_json(approvals)
+        elif prev_snapshot is not None:
+            approvals_json = str(prev_snapshot.get("approvalsJson") or "null")
+        else:
+            approvals_json = "null"
+        return {
+            "stateVersion": str(batch.get("stateVersion") or ""),
+            "capturedNs": int(captured_ns) if captured_ns is not None else time.monotonic_ns(),
+            "cardsById": cards_by_id,
+            "orderIds": order_ids,
+            "archivedCount": int(ops.get("archivedCount") or 0),
+            "projectsJson": projects_json,
+            "approvalsJson": approvals_json,
+        }
+
+    def get(self, directory: Path, lang: str = "zh-CN") -> dict[str, Any] | None:
+        key = self._key(directory, lang)
+        with self._lock:
+            snap = self._snapshots.get(key)
+            return dict(snap) if snap is not None else None
+
+    def set_snapshot(self, directory: Path, lang: str, snapshot: dict[str, Any]) -> bool:
+        key = self._key(directory, lang)
+        incoming_ns = int(snapshot.get("capturedNs") or 0)
+        with self._lock:
+            existing = self._snapshots.get(key)
+            if existing is not None:
+                existing_ns = int(existing.get("capturedNs") or 0)
+                if incoming_ns and existing_ns and incoming_ns < existing_ns:
+                    return False
+            elif len(self._snapshots) >= self._max_entries:
+                oldest = next(iter(self._snapshots))
+                self._snapshots.pop(oldest, None)
+            self._snapshots[key] = snapshot
+            return True
+
+    def update(
+        self,
+        directory: Path,
+        lang: str,
+        batch: dict[str, Any],
+        *,
+        captured_ns: int | None = None,
+    ) -> dict[str, Any] | None:
+        snap = self.build_snapshot(batch, captured_ns=captured_ns)
+        if snap is None:
+            return None
+        if not self.set_snapshot(directory, lang, snap):
+            return None
+        return snap
+
+    def clear(self, directory: Path | None = None, lang: str | None = None) -> None:
+        with self._lock:
+            if directory is None:
+                self._snapshots.clear()
+                return
+            resolved = str(Path(directory).resolve())
+            if lang is not None:
+                self._snapshots.pop((resolved, str(lang or "zh-CN")), None)
+                return
+            for key in [k for k in self._snapshots if k[0] == resolved]:
+                self._snapshots.pop(key, None)
+
+
+_HUD_DELTA_TRACKER = HudDeltaTracker()
+
+
+def build_hud_delta(
+    directory: Path,
+    *,
+    lang: str = "zh-CN",
+    _hud_batch_fn=None,
+    tracker: HudDeltaTracker | None = None,
+) -> dict[str, Any] | None:
+    """Compute a compact dirty-card delta against the last full hud_batch baseline."""
+    norm_lang = str(lang or "zh-CN")
+    active_tracker = tracker if tracker is not None else _HUD_DELTA_TRACKER
+    prev = active_tracker.get(directory, norm_lang)
+    if prev is None:
+        return None
+
+    batch_fn = _hud_batch_fn
+    if batch_fn is None:
+        from . import hub_bridge
+        batch_fn = hub_bridge._hud_batch
+
+    prev_ver = str(prev.get("stateVersion") or "")
+    captured_ns = time.monotonic_ns()
+    try:
+        batch = batch_fn(
+            directory,
+            {"lang": norm_lang, "ifNoneMatch": prev_ver, "_skipDeltaTracker": True},
+        )
+    except Exception:
+        return None
+    if not isinstance(batch, dict) or batch.get("unchanged"):
+        return None
+
+    new_snap = active_tracker.build_snapshot(batch, captured_ns=captured_ns, prev_snapshot=prev)
+    if new_snap is None:
+        return None
+    if not active_tracker.set_snapshot(directory, norm_lang, new_snap):
+        return None
+
+    prev_cards = prev["cardsById"]
+    new_cards = new_snap["cardsById"]
+    upserts: list[dict[str, Any]] = []
+    for cid in new_snap["orderIds"]:
+        new_json, new_card = new_cards[cid]
+        prev_entry = prev_cards.get(cid)
+        if prev_entry is None or prev_entry[0] != new_json:
+            upserts.append(new_card)
+
+    if len(upserts) > _HUD_DELTA_MAX_UPSERTS:
+        return None
+
+    removed_ids = [cid for cid in prev["orderIds"] if cid not in new_cards]
+    dashboard = batch.get("dashboard")
+    approvals = batch.get("approvals")
+
+    delta: dict[str, Any] = {
+        "mode": "delta",
+        "lang": norm_lang,
+        "prevStateVersion": prev_ver,
+        "stateVersion": new_snap["stateVersion"],
+        "upserts": upserts,
+        "removedIds": removed_ids,
+        "orderIds": list(new_snap["orderIds"]),
+        "archivedCount": new_snap["archivedCount"],
+    }
+    if isinstance(dashboard, dict):
+        delta["activeCalls"] = list(dashboard.get("activeCalls") or [])
+        if new_snap["projectsJson"] != prev["projectsJson"]:
+            projects = dashboard.get("projects")
+            delta["projects"] = projects if projects is not None else []
+    if approvals is not None and new_snap["approvalsJson"] != prev["approvalsJson"]:
+        delta["approvals"] = approvals
+
+    if len(json.dumps(delta, ensure_ascii=False).encode("utf-8")) > _HUD_DELTA_MAX_BYTES:
+        return None
+    return delta

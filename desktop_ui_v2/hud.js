@@ -224,6 +224,7 @@
   function applyHudLanguage(lang) {
     state.lang = lang === "en" ? "en" : "zh-CN";
     state.lastHudBatchVersion = "";
+    _hudStateEpoch += 1;
     document.documentElement.lang = state.lang;
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       const k = el.getAttribute("data-i18n");
@@ -523,6 +524,7 @@
     if (refreshAllBtn) {
       refreshAllBtn.addEventListener("click", async () => {
         state.lastHudBatchVersion = "";
+        _hudStateEpoch += 1;
         await Promise.all([
           pollLoop(),
           loadDualQuota(true),
@@ -972,6 +974,7 @@
 
   let _pollInFlight = null;
   let _pollPending = false;
+  let _hudStateEpoch = 0;
 
   function pollLoop() {
     _pollPending = true;
@@ -997,11 +1000,13 @@
   }
 
   async function refreshSections() {
+      const reqEpoch = _hudStateEpoch;
       const options = { lang: state.lang };
       if (state.lastHudBatchVersion) {
         options.ifNoneMatch = state.lastHudBatchVersion;
       }
       const batch = await dispatch("hud.batch", options);
+      if (reqEpoch !== _hudStateEpoch) return;
       let sections = batch?.ok ? batch.data : null;
       if (sections && sections.unchanged === true) {
         if (typeof sections.stateVersion === "string" && sections.stateVersion) {
@@ -1018,6 +1023,7 @@
           dispatch("approvals.list"),
           dispatch("ops.groups", fallbackOptions),
         ]);
+        if (reqEpoch !== _hudStateEpoch) return;
         const [dashboard, approvals, ops] = replies.map((res) => res?.ok ? res.data : null);
         sections = { dashboard, approvals, ops };
       } else if (typeof sections.stateVersion === "string") {
@@ -1055,11 +1061,72 @@
       loadDualQuota({ force: false }).catch(() => {});
     }
   }
+  function applyHudDelta(delta) {
+    if (!delta || delta.mode !== "delta") return false;
+    const nextVer = typeof delta.stateVersion === "string" ? delta.stateVersion : "";
+    const prevVer = typeof delta.prevStateVersion === "string" ? delta.prevStateVersion : "";
+    if (!nextVer || !prevVer || prevVer !== state.lastHudBatchVersion) return false;
+    if (delta.lang && delta.lang !== state.lang) return false;
+
+    const byId = new Map();
+    for (const card of (state.opsGroups || [])) {
+      if (card && card.id) byId.set(card.id, card);
+    }
+    for (const removedId of (delta.removedIds || [])) {
+      byId.delete(removedId);
+    }
+    for (const card of (delta.upserts || [])) {
+      if (card && card.id) byId.set(card.id, card);
+    }
+    const ordered = [];
+    if (Array.isArray(delta.orderIds)) {
+      for (const cid of delta.orderIds) {
+        const card = byId.get(cid);
+        if (!card) return false;
+        ordered.push(card);
+      }
+    } else {
+      for (const card of byId.values()) ordered.push(card);
+    }
+
+    state.opsGroups = ordered;
+    if (delta.archivedCount !== undefined) {
+      state.opsArchivedCount = Number(delta.archivedCount || 0);
+    }
+    if (Array.isArray(delta.activeCalls)) {
+      state.activeCalls = delta.activeCalls;
+    }
+    if (Array.isArray(delta.projects)) {
+      syncProjects(delta.projects);
+    }
+    state.lastHudBatchVersion = nextVer;
+    _hudStateEpoch += 1;
+
+    maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
+    renderOpsGroups();
+    if (delta.approvals !== undefined) {
+      const items = Array.isArray(delta.approvals)
+        ? delta.approvals
+        : (Array.isArray(delta.approvals?.items) ? delta.approvals.items : []);
+      renderApprovals(items);
+    }
+    syncDockStatus().catch(() => {});
+    return true;
+  }
+
   window.__gbOnStateChanged = (payload) => {
     if (payload && payload.reason === "quota") {
       _pushNeedQuota = true;
       const eng = String(payload.engine || "").trim().toLowerCase();
       if (eng === "codex" || eng === "agy") _pushQuotaEngines.add(eng);
+    }
+    if (!document.hidden && payload && payload.delta && applyHudDelta(payload.delta)) {
+      if (_pushTimer) {
+        clearTimeout(_pushTimer);
+        _pushTimer = null;
+      }
+      if (_pushNeedQuota) flushPendingQuotaRefresh();
+      return;
     }
     if (_pushTimer) return;
     _pushTimer = setTimeout(() => {
@@ -1100,7 +1167,7 @@
     });
     setInterval(() => {
       refreshVisible();
-    }, 10000);
+    }, 60000);
   }
 
   if (api()) {
