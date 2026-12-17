@@ -201,6 +201,50 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
             self.assertIsNone(res2["recommendedEngine"])
             self.assertFalse(res2["savingsOpportunity"])
 
+    def test_test_engine_persists_quota_cache_for_realtime_hud_sync(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from gemini_bridge.gembridge_ext.multi_engine import manager as me_manager
+
+        codex_parsed = {
+            "ok": True,
+            "gpt5h": {"remaining": 88, "resetsAt": 1797500000},
+            "gpt7d": {"remaining": 72, "resetsAt": 1798000000},
+        }
+        agy_parsed = {
+            "ok": True,
+            "agy5h": {"remaining": 95, "resetsAt": 1797500000},
+            "agy7d": {"remaining": 40, "resetsAt": 1798000000},
+        }
+
+        with (
+            patch.object(me_manager, "_resolve_cli_binary", return_value="codex.exe"),
+            patch.object(self.mgr, "_run_codex_probe", new=AsyncMock(return_value={"raw": True})),
+            patch.object(me_manager, "_parse_codex_quota_payload", return_value=codex_parsed),
+        ):
+            res_c = asyncio.run(self.mgr.test_engine("codex"))
+        self.assertTrue(res_c["ok"])
+        self.assertIn("5h 剩余 88%", res_c["message"])
+        self.assertIn("周额度剩余 72%", res_c["message"])
+        cached = self.mgr._load_quota_disk_cache()
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached["gpt5h"]["remaining"], 88)
+        self.assertEqual(cached["gpt7d"]["remaining"], 72)
+
+        with (
+            patch.object(me_manager, "_resolve_cli_binary", return_value="agy.exe"),
+            patch.object(me_manager, "_fetch_agy_quota_official", new=AsyncMock(return_value=agy_parsed)),
+        ):
+            res_a = asyncio.run(self.mgr.test_engine("agy"))
+        self.assertTrue(res_a["ok"])
+        cached2 = self.mgr._load_quota_disk_cache()
+        self.assertEqual(cached2["agy5h"]["remaining"], 95)
+        self.assertEqual(cached2["agy7d"]["remaining"], 40)
+        self.assertEqual(cached2["gpt5h"]["remaining"], 88)
+        self.assertEqual(self.mgr._latest_5h_quota["codex"], 88)
+        self.assertEqual(self.mgr._latest_5h_quota["agy"], 95)
+
 
 if __name__ == "__main__":
     unittest.main()

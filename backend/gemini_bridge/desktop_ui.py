@@ -1600,6 +1600,7 @@ class ApprovalWatcher:
         self._had_pending = False
         self._last_state_sig: tuple | None = None
         self._last_usage_id: int | None = None
+        self._last_quota_mtime: int | None = None
         self._last_tick_ts: float = 0.0
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
@@ -1675,9 +1676,14 @@ class ApprovalWatcher:
                                 proj_mtime = proj_path.stat().st_mtime_ns if proj_path.is_file() else 0
                             except OSError:
                                 proj_mtime = 0
+                            quota_path = self.directory / "multi_engine_quota_cache.json"
+                            try:
+                                quota_mtime = quota_path.stat().st_mtime_ns if quota_path.is_file() else 0
+                            except OSError:
+                                quota_mtime = 0
                             state_sig = (
                                 int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3),
-                                len(rows), usage_id, proj_mtime, ui_meta_ver, live_sig,
+                                len(rows), usage_id, proj_mtime, ui_meta_ver, live_sig, quota_mtime,
                             )
                         except sqlite3.Error:
                             state_sig = None
@@ -1690,13 +1696,16 @@ class ApprovalWatcher:
             if self._last_state_sig is None:
                 self._last_state_sig = state_sig
                 self._last_usage_id = usage_id
+                self._last_quota_mtime = quota_mtime
             elif state_sig != self._last_state_sig:
                 usage_changed = self._last_usage_id is not None and usage_id != self._last_usage_id
+                quota_changed = self._last_quota_mtime is not None and quota_mtime != self._last_quota_mtime
                 self._last_state_sig = state_sig
                 self._last_usage_id = usage_id
+                self._last_quota_mtime = quota_mtime
                 try:
-                    payload = {"reason": "quota"} if usage_changed else {"reason": "state"}
-                    if usage_changed and usage_engine in ("codex", "agy"):
+                    payload = {"reason": "quota"} if (usage_changed or quota_changed) else {"reason": "state"}
+                    if usage_changed and not quota_changed and usage_engine in ("codex", "agy"):
                         payload["engine"] = usage_engine
                     self.on_state_change(payload)
                 except Exception:

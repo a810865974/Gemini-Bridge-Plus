@@ -445,6 +445,21 @@ class QuotaModelsManager:
             self._mgr._models_cache = (time.monotonic(), dict(snap))
         return dict(snap)
 
+    def _persist_test_quota(self, engine: str, res: dict[str, Any]) -> None:
+        if engine not in ("codex", "agy") or not isinstance(res, dict) or not res.get("ok"):
+            return
+        cfg = get_multi_engine_config(self._mgr.state)
+        base = self._mgr._load_quota_disk_cache() or (
+            dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
+        )
+        snap = self._mgr._merge_quota_snapshot(
+            base,
+            cfg=cfg,
+            codex_res=res if engine == "codex" else None,
+            agy_res=res if engine == "agy" else None,
+        )
+        self._mgr._save_quota_cache(snap)
+
     async def test_engine(self, engine: str) -> dict[str, Any]:
         """Diagnostic connectivity test for Codex or AGY (works even when plugin is disabled)."""
         eng = str(engine or "").strip().lower()
@@ -468,8 +483,15 @@ class QuotaModelsManager:
                 parsed = parse_codex(payload)
                 ms = int((time.monotonic() - t0) * 1000)
                 if parsed.get("ok"):
-                    rem = (parsed.get("gpt7d") or {}).get("remaining")
-                    rem_str = f"，周额度剩余 {rem}%" if isinstance(rem, int) else ""
+                    self._persist_test_quota("codex", parsed)
+                    r5 = (parsed.get("gpt5h") or {}).get("remaining")
+                    r7 = (parsed.get("gpt7d") or {}).get("remaining")
+                    parts = []
+                    if isinstance(r5, int):
+                        parts.append(f"5h 剩余 {r5}%")
+                    if isinstance(r7, int):
+                        parts.append(f"周额度剩余 {r7}%")
+                    rem_str = f"，{' · '.join(parts)}" if parts else ""
                     return {
                         "ok": True,
                         "engine": "codex",
@@ -504,6 +526,7 @@ class QuotaModelsManager:
             res = await fetch_agy()
             ms = int((time.monotonic() - t0) * 1000)
             if res.get("ok"):
+                self._persist_test_quota("agy", res)
                 r5 = (res.get("agy5h") or {}).get("remaining")
                 r7 = (res.get("agy7d") or {}).get("remaining")
                 parts = []
