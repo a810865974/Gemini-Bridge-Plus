@@ -5,7 +5,9 @@
   - `python -m unittest discover -s backend/tests -p "test_*.py"`
   - 定向用例：`python -m unittest backend.tests.test_gembridge_ext.TestGemBridgeExt.<test_name>`（设置 `PYTHONPATH=backend`）
 - **PowerShell 5.1 语法**：Windows 下执行命令不要使用 `&&` 或 `||`，改用 `;` 配合 `$LASTEXITCODE` 检查或拆分为独立命令。
-- **网页端 0 额度闭环代码审核**：代码修改完成后，默认通过 `agent_consult(engine="gemini_web", effort="medium", anchors=[...])`（复杂/多文件改动可用 `effort="high"`）进行 0 CLI 额度第一轮源码盲审。系统会自动在前缀加 `@Gemini Bridge` 并仅传项目名、文件路径与行号范围，**不要在 prompt 里手写 `@Gemini Bridge`、也不要粘贴大段源码或 diff**，并在 prompt 中明确要求分身调用本地只读工具查阅代码后**以纯文本输出 P0/P1/P2 结论**（避免仅返回卡片链接）。凡报出 P0/P1/P2 问题，修复后**禁止自证通过**，必须复用同一 `conversation_id` 传回修改后的文件行号范围让 `gemini_web` 复审，直至其明确回复「无 P0/P1/P2，通过」且本地定向单测全绿后直接提交并推送至 `origin/main`。
+- **网页端 0 额度闭环代码审核（优先级与操作手册）**：
+  - **优先级契约**：**用户本轮显式指令（最高） > 控制台实时开关（写盘回执或 `PILOT_GUARD` 中的 `review=...`） > 本操作手册**。若本轮用户明确说不审、或最新 `PILOT_GUARD` 显示 `review=off` / `review=smart:skip(...)`，直接跳过审查验收交付；若用户本轮点名要审或指定审查引擎，按用户指令执行。
+  - **触发后执行规范**：当需要走 `gemini_web` 闭环审查时，通过 `agent_consult(engine="gemini_web", effort="medium", anchors=[...])`（复杂/多文件改动可用 `effort="high"`）进行 0 CLI 额度第一轮源码盲审。系统会自动在前缀加 `@Gemini Bridge` 并仅传项目名、文件路径与行号范围，**不要在 prompt 里手写 `@Gemini Bridge`、也不要粘贴大段源码或 diff**，并在 prompt 中明确要求分身调用本地只读工具查阅代码后**以纯文本输出 P0/P1/P2 结论**（避免仅返回卡片链接）。凡报出 P0/P1/P2 问题，修复后**禁止自证通过**，必须复用同一 `conversation_id` 传回修改后的文件行号范围让 `gemini_web` 复审，直至其明确回复「无 P0/P1/P2，通过」且本地定向单测全绿后直接提交并推送至 `origin/main`。
 - **架构与文件归属硬规则（防巨石文件）**：
   1. **体积红线**：除 `UPSTREAM_SYNC.md` 约束的上游同步文件（`mcp_hub.py`、`mcp_discovery.py`）外，**单源码文件上限 800 行**（测试文件上限 1000 行），**单函数上限 120–150 行**。超线禁止继续往里追加新功能，必须先按子域拆分再加。
   2. **放老文件条件**：仅限同一职责的 bugfix、小字段扩展，或与现有模块共用同一状态机且**净增量 ≤ 80 行**。

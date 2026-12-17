@@ -745,6 +745,32 @@ class Permissions:
                 plugin_tool.on_result(self, cid, name, scope, raw)
             finally:
                 current_session.reset(sess_ctx2)
+        if name in {"apply_patch", "write_file", "patch_project_files", "write_project_files"} and isinstance(raw, dict):
+            try:
+                from .gembridge_ext.multi_engine.delegate_guard import build_write_tool_pilot_guard
+                changed_paths: list[str] = []
+                diff_lines = 0
+                if isinstance(raw.get("path"), str) and raw["path"]:
+                    changed_paths.append(raw["path"])
+                elif isinstance(raw.get("files"), list):
+                    for item in raw["files"]:
+                        if isinstance(item, dict) and item.get("path"):
+                            changed_paths.append(str(item["path"]))
+                diff_txt = str(raw.get("diff") or "")
+                if diff_txt:
+                    diff_lines = sum(
+                        1 for ln in diff_txt.splitlines()
+                        if (ln.startswith("+") and not ln.startswith("+++"))
+                        or (ln.startswith("-") and not ln.startswith("---"))
+                    )
+                if changed_paths:
+                    raw["pilotGuard"] = build_write_tool_pilot_guard(
+                        self.store.directory,
+                        changed_files=changed_paths,
+                        diff_lines=diff_lines,
+                    )
+            except Exception:
+                pass
         if file_cards := getattr(self, "file_cards", None):
             file_cards.publish(name, raw, session)
         converted = tool.fn_metadata.convert_result(raw)

@@ -251,21 +251,31 @@ def add_file_tools(
             "派活给 anchors、不传 timeout_sec。"
         )
         try:
-            from .gembridge_ext.multi_engine.config import get_multi_engine_config
+            from .gembridge_ext.multi_engine.config import get_multi_engine_config, normalize_closed_loop_review_mode
             from .gembridge_ext.multi_engine.delegate_guard import format_pilot_guard_watermark
             me_cfg = get_multi_engine_config(bridge_dir, include_env=False)
             codex_on = bool(me_cfg.get("codexEnabled", True))
             agy_on = bool(me_cfg.get("agyEnabled", True))
             web_on = bool(me_cfg.get("geminiWebEnabled", True))
+            rev_mode = normalize_closed_loop_review_mode(me_cfg.get("geminiWebClosedLoopReview", "smart"))
+            effective_rev = rev_mode if web_on else "off"
             result["pilotGuard"] = format_pilot_guard_watermark(
                 codex_enabled=codex_on,
                 agy_enabled=agy_on,
                 gemini_web_enabled=web_on,
+                closed_loop_review=effective_rev,
             )
-            if web_on and me_cfg.get("geminiWebClosedLoopReview", True):
+            if effective_rev == "off":
                 skill_guard += (
-                    "改后闭环审查已开启：改完代码默认走 gemini_web 0额度盲审（附 anchors），"
-                    "有 P0/P1/P2 修复后同会话传 git diff 复审至通过。"
+                    "闭环审查已关闭(review=off)：除非用户本轮显式要求，改完代码后直接验收交付，勿自动调用 gemini_web 审查。"
+                )
+            elif effective_rev == "all":
+                skill_guard += (
+                    "改后闭环审查为全审模式(review=all)：除纯文档外改动默认走 gemini_web 0额度盲审（以用户本轮显式指令和最新写盘回执 pilotGuard 为准）。"
+                )
+            else:
+                skill_guard += (
+                    "改后闭环审查为智能模式(review=smart)：纯样式/图标/文案/文档自动免审，逻辑与高危改动走 gemini_web 0额度盲审（以用户本轮显式指令和最新写盘回执 pilotGuard 为准）。"
                 )
         except Exception:
             pass

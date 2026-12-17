@@ -362,6 +362,101 @@ def evaluate_delegate_guard(
     )
 
 
+_DOC_EXTS = {".md", ".txt", ".rst"}
+_STYLE_EXTS = {".css", ".scss", ".less", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".ico", ".gif"}
+_HIGH_RISK_BASENAMES = {
+    "manager.py", "job_runner.py", "codex_rpc.py", "driver.py", "win32_dock.py",
+    "desktop_ui.py", "control_store.py", "checkpoints.py", "mcp_hub.py",
+    "hub_mcp_tools.py", "server.py", "delegate_guard.py", "delegate_review.py",
+    "ai_reviewer.py", "command_policy.py", "permission_engine.py",
+}
+
+
+def classify_closed_loop_review(
+    mode: Any,
+    *,
+    gemini_web_enabled: bool = True,
+    changed_files: list[str] | tuple[str, ...] = (),
+    diff_lines: int = 0,
+) -> tuple[str, str]:
+    """Deterministic closed-loop review classification for post-edit routing.
+
+    Returns (watermark_tag, decision) where decision is one of: 'off', 'skip', 'needed'.
+    """
+    from .config import normalize_closed_loop_review_mode
+
+    norm_mode = normalize_closed_loop_review_mode(mode, "smart")
+    if not gemini_web_enabled or norm_mode == "off":
+        return "off", "off"
+
+    norm_paths = [str(p or "").strip().replace("\\", "/") for p in (changed_files or ()) if str(p or "").strip()]
+    if not norm_paths:
+        return norm_mode, "needed" if norm_mode == "all" else "skip"
+
+    def _is_doc(p: str) -> bool:
+        low = p.lower()
+        name = low.rsplit("/", 1)[-1]
+        return name == ".gitignore" or Path(low).suffix in _DOC_EXTS
+
+    def _is_style_or_copy(p: str) -> bool:
+        low = p.lower()
+        name = low.rsplit("/", 1)[-1]
+        if name == "panel_i18n.js" or "/locales/" in f"/{low}":
+            return True
+        return Path(low).suffix in _STYLE_EXTS
+
+    def _is_high_risk(p: str) -> bool:
+        low = p.lower()
+        name = low.rsplit("/", 1)[-1]
+        if name in _HIGH_RISK_BASENAMES:
+            return True
+        return any(tok in name for tok in ("permission", "security", "auth", "policy"))
+
+    if all(_is_doc(p) for p in norm_paths):
+        return f"{norm_mode}:skip(doc)", "skip"
+
+    if norm_mode == "all":
+        return "all:needed", "needed"
+
+    # smart mode
+    if any(_is_high_risk(p) for p in norm_paths):
+        return "smart:needed(high)", "needed"
+
+    non_doc = [p for p in norm_paths if not _is_doc(p)]
+    if all(_is_style_or_copy(p) for p in non_doc):
+        return "smart:skip(style)", "skip"
+    if all(_is_style_or_copy(p) or Path(p.lower()).suffix == ".html" for p in non_doc) and diff_lines <= 20:
+        return "smart:skip(style)", "skip"
+    if len(non_doc) >= 3:
+        return "smart:needed(high)", "needed"
+    return "smart:needed(logic)", "needed"
+
+
+def build_write_tool_pilot_guard(
+    state_dir: Path,
+    *,
+    changed_files: list[str] | tuple[str, ...] = (),
+    diff_lines: int = 0,
+) -> str:
+    """Lightweight real-time PILOT_GUARD watermark for direct file-edit tools."""
+    from .config import get_multi_engine_config
+
+    cfg = get_multi_engine_config(state_dir, include_env=False)
+    web_on = bool(cfg.get("geminiWebEnabled", True))
+    review_tag, _ = classify_closed_loop_review(
+        cfg.get("geminiWebClosedLoopReview", "smart"),
+        gemini_web_enabled=web_on,
+        changed_files=changed_files,
+        diff_lines=diff_lines,
+    )
+    return format_pilot_guard_watermark(
+        codex_enabled=bool(cfg.get("codexEnabled", True)),
+        agy_enabled=bool(cfg.get("agyEnabled", True)),
+        gemini_web_enabled=web_on,
+        closed_loop_review=review_tag,
+    )
+
+
 def format_pilot_guard_watermark(
     *,
     codex_5h: int | float | None = None,
@@ -369,6 +464,7 @@ def format_pilot_guard_watermark(
     codex_enabled: bool = True,
     agy_enabled: bool = True,
     gemini_web_enabled: bool = True,
+    closed_loop_review: str | bool | None = None,
 ) -> str:
     if not codex_enabled and not agy_enabled and not gemini_web_enabled:
         return "[PILOT_GUARD | engines=off]"
@@ -382,4 +478,12 @@ def format_pilot_guard_watermark(
         else:
             segments.append(f"{name}=off")
     segments.append(f"web={'on' if gemini_web_enabled else 'off'}")
+    if closed_loop_review is not None:
+        if not gemini_web_enabled:
+            rev_tag = "off"
+        elif isinstance(closed_loop_review, bool):
+            rev_tag = "smart" if closed_loop_review else "off"
+        else:
+            rev_tag = str(closed_loop_review).strip() or "off"
+        segments.append(f"review={rev_tag}")
     return "[PILOT_GUARD | " + " | ".join(segments) + "]"

@@ -122,9 +122,9 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "geminiWebIdleReloadMin": _web_int("geminiWebIdleReloadMin", 1, 10080, allow_zero=True),
         "geminiWebReuseChatLimit": _web_choice("geminiWebReuseChatLimit", {"1", "5", "20", "auto"}),
         "geminiWebMaxTabs": _web_int("geminiWebMaxTabs", 1, 4),
-        "geminiWebClosedLoopReview": _parse_bool(
+        "geminiWebClosedLoopReview": normalize_closed_loop_review_mode(
             _pick("geminiWebClosedLoopReview", DEFAULT_CONFIG["geminiWebClosedLoopReview"]),
-            bool(DEFAULT_CONFIG["geminiWebClosedLoopReview"]),
+            str(DEFAULT_CONFIG["geminiWebClosedLoopReview"]),
         ),
         "geminiWebAutoApproveMcp": _parse_bool(
             _pick("geminiWebAutoApproveMcp", DEFAULT_CONFIG["geminiWebAutoApproveMcp"]),
@@ -144,6 +144,19 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "syncGraceSec": grace_sec,
         "quotaCacheTtlSec": quota_ttl,
     }
+
+
+def normalize_closed_loop_review_mode(value: Any, default: str = "smart") -> str:
+    if isinstance(value, bool):
+        return "smart" if value else "off"
+    raw = str(value if value is not None else "").strip().lower()
+    if raw in ("off", "false", "0", "no", "disabled"):
+        return "off"
+    if raw in ("all", "strict"):
+        return "all"
+    if raw in ("smart", "on", "true", "1", "yes", "enabled", "auto"):
+        return "smart"
+    return default if default in ("off", "smart", "all") else "smart"
 
 
 def _read_config(path: Path) -> dict[str, Any]:

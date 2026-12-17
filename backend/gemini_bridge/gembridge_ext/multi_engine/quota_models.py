@@ -100,6 +100,7 @@ class QuotaModelsManager:
             codex_enabled=bool(active_cfg.get("codexEnabled", True)),
             agy_enabled=bool(active_cfg.get("agyEnabled", True)),
             gemini_web_enabled=bool(active_cfg.get("geminiWebEnabled", True)),
+            closed_loop_review=active_cfg.get("geminiWebClosedLoopReview", "smart"),
         )
 
     def merge_quota_snapshot(

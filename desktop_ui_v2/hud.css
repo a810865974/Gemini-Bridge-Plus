@@ -186,16 +186,17 @@
 
 .hud-q-eng-icon {
   flex-shrink: 0;
-  width: 22px;
-  height: 22px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   object-fit: cover;
+  opacity: 0.92;
   display: block;
 }
 
 .hud-quota-strip[data-engines="1"] .hud-q-eng-icon {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
 }
 
 .hud-q-rows {

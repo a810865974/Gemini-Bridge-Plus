@@ -1412,9 +1412,30 @@ async def run_start_job(
                 ):
                     get_cfg_fn = _mgr_attr("get_multi_engine_config", get_multi_engine_config)
                     latest_cfg = get_cfg_fn(mgr.state, include_env=False)
-                    if latest_cfg.get("geminiWebEnabled", True) and latest_cfg.get("geminiWebClosedLoopReview", True):
+                    from .delegate_guard import classify_closed_loop_review
+                    diff_text = str(diff_info.get("diffSummary") or "")
+                    diff_lines = sum(
+                        1 for ln in diff_text.splitlines()
+                        if (ln.startswith("+") and not ln.startswith("+++"))
+                        or (ln.startswith("-") and not ln.startswith("---"))
+                    )
+                    rev_tag, rev_decision = classify_closed_loop_review(
+                        latest_cfg.get("geminiWebClosedLoopReview", "smart"),
+                        gemini_web_enabled=bool(latest_cfg.get("geminiWebEnabled", True)),
+                        changed_files=job["changedFiles"],
+                        diff_lines=diff_lines,
+                    )
+                    if rev_decision == "needed":
                         job["notes"].append(
-                            "[闭环审查] 已开启网页端 0 额度闭环审查：请用 gemini_web 盲审本次改动并在修复后同会话复审至无 P0/P1/P2。"
+                            f"[闭环审查 | {rev_tag}] 请用 gemini_web 盲审本次改动并在修复后同会话复审至无 P0/P1/P2（除非用户本轮显式要求跳过）。"
+                        )
+                    elif rev_decision == "skip":
+                        job["notes"].append(
+                            f"[闭环审查 | {rev_tag}] 本次改动命中免审边界，默认跳过自动盲审（除非用户本轮显式要求审查）。"
+                        )
+                    else:
+                        job["notes"].append(
+                            "[闭环审查 | off] 控制台已关闭自动闭环审查，请直接验收交付，勿自动调用 gemini_web 审查（除非用户本轮显式要求）。"
                         )
                 assistant_text = str(res.get("assistantText") or "")
                 if not final_digest or job["changedFiles"]:

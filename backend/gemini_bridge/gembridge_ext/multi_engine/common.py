@@ -90,7 +90,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "geminiWebIdleReloadMin": 60,
     "geminiWebReuseChatLimit": "1",
     "geminiWebMaxTabs": 2,
-    "geminiWebClosedLoopReview": True,
+    "geminiWebClosedLoopReview": "smart",
     "geminiWebAutoApproveMcp": True,
     "geminiWebMinSendIntervalSec": 4,
     "geminiWebCooldownSec": 120,

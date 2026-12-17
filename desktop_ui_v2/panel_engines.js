@@ -330,7 +330,13 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     const normalizedGwEffort = rawGwEffort === "follow_web" ? "auto" : rawGwEffort;
     setControlVal("me-gw-effort", normalizedGwEffort, "auto");
     setControlVal("me-gw-max-tabs", cfg.geminiWebMaxTabs, 2);
-    setControlVal("me-gw-closed-loop", cfg.geminiWebClosedLoopReview !== false ? "on" : "off", "on");
+    const rawClosedLoop = cfg.geminiWebClosedLoopReview;
+    const normalizedClosedLoop = rawClosedLoop === false || rawClosedLoop === "off"
+      ? "off"
+      : rawClosedLoop === "all"
+        ? "all"
+        : "smart";
+    setControlVal("me-gw-closed-loop", normalizedClosedLoop, "smart");
     setControlVal("me-gw-auto-approve-mcp", cfg.geminiWebAutoApproveMcp !== false ? "on" : "off", "on");
     setControlVal("me-gw-min-interval", cfg.geminiWebMinSendIntervalSec, 4);
     setControlVal("me-gw-cooldown", cfg.geminiWebCooldownSec, 120);
@@ -438,7 +444,9 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       geminiWebIdleReloadMin: parseIntSafe("me-gw-idle-reload", prev.geminiWebIdleReloadMin ?? 60, { min: 0, max: 10080 }),
       geminiWebReuseChatLimit: document.getElementById("me-gw-reuse-limit")?.value || prev.geminiWebReuseChatLimit || "1",
       geminiWebMaxTabs: parseIntSafe("me-gw-max-tabs", prev.geminiWebMaxTabs ?? 2, { min: 1, max: 4 }),
-      geminiWebClosedLoopReview: document.getElementById("me-gw-closed-loop") ? document.getElementById("me-gw-closed-loop").value !== "off" : (prev.geminiWebClosedLoopReview !== false),
+      geminiWebClosedLoopReview: document.getElementById("me-gw-closed-loop")
+        ? document.getElementById("me-gw-closed-loop").value
+        : (prev.geminiWebClosedLoopReview ?? "smart"),
       geminiWebAutoApproveMcp: document.getElementById("me-gw-auto-approve-mcp") ? document.getElementById("me-gw-auto-approve-mcp").value !== "off" : (prev.geminiWebAutoApproveMcp !== false),
       geminiWebMinSendIntervalSec: parseIntSafe("me-gw-min-interval", prev.geminiWebMinSendIntervalSec ?? 4, { min: 3, max: 60 }),
       geminiWebCooldownSec: parseIntSafe("me-gw-cooldown", prev.geminiWebCooldownSec ?? 120, { min: 30, max: 600 }),
@@ -694,7 +702,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.closedLoopReviewTip"))}">
                     <span>${esc(t("eng.gw.closedLoopReview"))}</span>
                     <select class="input input-sm" id="me-gw-closed-loop">
-                      <option value="on" selected>${esc(t("eng.gw.closedLoopOn"))}</option>
+                      <option value="smart" selected>${esc(t("eng.gw.closedLoopSmart"))}</option>
+                      <option value="all">${esc(t("eng.gw.closedLoopAll"))}</option>
                       <option value="off">${esc(t("eng.gw.closedLoopOff"))}</option>
                     </select>
                   </label>

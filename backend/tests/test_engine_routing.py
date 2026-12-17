@@ -127,14 +127,14 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
         self.mgr._latest_5h_quota["agy"] = 66
         self.assertEqual(
             self.mgr.get_pilot_guard_watermark(),
-            "[PILOT_GUARD | codex=off | agy5h=66% | web=on]",
+            "[PILOT_GUARD | codex=off | agy5h=66% | web=on | review=smart]",
         )
 
         save_multi_engine_config(self.state, {"codexEnabled": True, "agyEnabled": True, "geminiWebEnabled": False})
         self.mgr._latest_5h_quota["codex"] = 90
         self.assertEqual(
             self.mgr.get_pilot_guard_watermark(),
-            "[PILOT_GUARD | codex5h=90% | agy5h=66% | web=off]",
+            "[PILOT_GUARD | codex5h=90% | agy5h=66% | web=off | review=off]",
         )
 
     def test_delegate_review_filters_disabled_recommended_engine(self) -> None:
@@ -244,6 +244,68 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
         self.assertEqual(cached2["gpt5h"]["remaining"], 88)
         self.assertEqual(self.mgr._latest_5h_quota["codex"], 88)
         self.assertEqual(self.mgr._latest_5h_quota["agy"], 95)
+
+    def test_closed_loop_review_modes_classification_and_watermark(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.config import (
+            get_multi_engine_config,
+            normalize_closed_loop_review_mode,
+        )
+        from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import (
+            build_write_tool_pilot_guard,
+            classify_closed_loop_review,
+        )
+
+        # Backward compatibility for legacy bool config values
+        self.assertEqual(normalize_closed_loop_review_mode(False), "off")
+        self.assertEqual(normalize_closed_loop_review_mode(True), "smart")
+        self.assertEqual(normalize_closed_loop_review_mode("all"), "all")
+        self.assertEqual(normalize_closed_loop_review_mode("off"), "off")
+
+        # Smart tiering
+        self.assertEqual(
+            classify_closed_loop_review("smart", changed_files=["desktop_ui_v2/hud.css"]),
+            ("smart:skip(style)", "skip"),
+        )
+        self.assertEqual(
+            classify_closed_loop_review("smart", changed_files=["desktop_ui_v2/hud.html", "desktop_ui_v2/hud.css"], diff_lines=12),
+            ("smart:skip(style)", "skip"),
+        )
+        self.assertEqual(
+            classify_closed_loop_review("smart", changed_files=["README.md"]),
+            ("smart:skip(doc)", "skip"),
+        )
+        self.assertEqual(
+            classify_closed_loop_review("smart", changed_files=["desktop_ui_v2/hud_quota.js"]),
+            ("smart:needed(logic)", "needed"),
+        )
+        self.assertEqual(
+            classify_closed_loop_review("smart", changed_files=["backend/gemini_bridge/permission_engine.py"]),
+            ("smart:needed(high)", "needed"),
+        )
+        self.assertEqual(
+            classify_closed_loop_review("all", changed_files=["desktop_ui_v2/hud.css"]),
+            ("all:needed", "needed"),
+        )
+        self.assertEqual(
+            classify_closed_loop_review("off", changed_files=["backend/gemini_bridge/permission_engine.py"]),
+            ("off", "off"),
+        )
+        self.assertEqual(
+            classify_closed_loop_review("all", gemini_web_enabled=False, changed_files=["app.py"]),
+            ("off", "off"),
+        )
+
+        # Live config persistence + write-tool piggyback watermark
+        save_multi_engine_config(self.state, {"geminiWebClosedLoopReview": "off"})
+        self.assertEqual(get_multi_engine_config(self.state, include_env=False)["geminiWebClosedLoopReview"], "off")
+        wm_off = build_write_tool_pilot_guard(self.state, changed_files=["backend/app.py"])
+        self.assertIn("review=off", wm_off)
+
+        save_multi_engine_config(self.state, {"geminiWebClosedLoopReview": "smart"})
+        wm_css = build_write_tool_pilot_guard(self.state, changed_files=["desktop_ui_v2/hud.css"])
+        self.assertIn("review=smart:skip(style)", wm_css)
+        wm_py = build_write_tool_pilot_guard(self.state, changed_files=["backend/gemini_bridge/permission_engine.py"])
+        self.assertIn("review=smart:needed(high)", wm_py)
 
 
 if __name__ == "__main__":
