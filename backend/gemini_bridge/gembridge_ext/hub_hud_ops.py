@@ -35,17 +35,32 @@ def _active_chat_for_hud(*, probe: bool = True) -> dict[str, Any] | None:
         return None
 
 
+_HUD_PAGE_SIZES = (20, 50, 100)
+_DEFAULT_HUD_PAGE_SIZE = 20
+
+
+def _normalize_hud_page_size(value: Any, *, default: int = _DEFAULT_HUD_PAGE_SIZE) -> int:
+    try:
+        val = int(value)
+    except (TypeError, ValueError):
+        return default
+    if val <= 0:
+        return default
+    if val in _HUD_PAGE_SIZES:
+        return val
+    if val <= 35:
+        return 20
+    if val <= 75:
+        return 50
+    return 100
+
+
 def _load_hud_max_items(directory: Path) -> int:
-    """Return configured max activity rows for Sidecar HUD (0 = unlimited, default 300)."""
+    """Return configured card page size for Sidecar HUD (20 / 50 / 100, default 20)."""
     raw = read_json(directory / "desktop_prefs.json", {})
     if isinstance(raw, dict) and "hudMaxItems" in raw and raw.get("hudMaxItems") not in (None, ""):
-        try:
-            val = int(raw.get("hudMaxItems"))
-            if val >= 0:
-                return min(val, 100000)
-        except (TypeError, ValueError):
-            pass
-    return 300
+        return _normalize_hud_page_size(raw.get("hudMaxItems"), default=_DEFAULT_HUD_PAGE_SIZE)
+    return _DEFAULT_HUD_PAGE_SIZE
 
 
 def _supports_kwarg(fn, name: str) -> bool:
@@ -58,12 +73,28 @@ def _supports_kwarg(fn, name: str) -> bool:
     )
 
 
-def _call_ops_activity(ops_activity_fn, directory: Path, store, *, include_heavy: bool, max_items: int | None = None):
+def _call_ops_activity(
+    ops_activity_fn,
+    directory: Path,
+    store,
+    *,
+    include_heavy: bool,
+    max_items: int | None = None,
+    card_limit: int | None = None,
+    meta: dict[str, Any] | None = None,
+    org: dict[str, Any] | None = None,
+):
     kwargs: dict[str, Any] = {}
     if _supports_kwarg(ops_activity_fn, "include_heavy"):
         kwargs["include_heavy"] = include_heavy
     if max_items is not None and _supports_kwarg(ops_activity_fn, "max_items"):
         kwargs["max_items"] = max_items
+    if card_limit is not None and _supports_kwarg(ops_activity_fn, "card_limit"):
+        kwargs["card_limit"] = card_limit
+    if meta is not None and _supports_kwarg(ops_activity_fn, "meta"):
+        kwargs["meta"] = meta
+    if org is not None and _supports_kwarg(ops_activity_fn, "org"):
+        kwargs["org"] = org
     return ops_activity_fn(directory, store, **kwargs)
 
 
@@ -201,24 +232,38 @@ def _resolve_hud_limit(
         req_lim = int(req_raw)
         if req_lim <= 0:
             return 0, 0
-        return req_lim, max(req_lim, 80)
-    resolved_max = _load_hud_max_items(directory) if max_items is None else max_items
-    if resolved_max == 0:
+        return req_lim, req_lim + 16
+    page_size = _load_hud_max_items(directory) if max_items is None else max_items
+    if page_size <= 0:
         return 0, 0
-    card_lim = max(40, resolved_max)
-    return card_lim, max(card_lim, 80)
+    return page_size, page_size + 16
 
 
-def _hud_cards(page: dict[str, Any], org: dict[str, Any], limit: int, *, apply_hud_org) -> dict[str, Any]:
+def _hud_cards(
+    page: dict[str, Any],
+    org: dict[str, Any],
+    limit: int,
+    *,
+    apply_hud_org,
+    page_size: int | None = None,
+    db_has_more: bool = False,
+) -> dict[str, Any]:
     filtered, archived_count = apply_hud_org(page.get("items") or [], org, archived_only=False)
     items = filtered if limit <= 0 else filtered[:limit]
-    return {
+    has_more = bool(limit > 0 and (len(filtered) > limit or db_has_more))
+    out: dict[str, Any] = {
         **page,
         "items": items,
         "count": len(items),
         "activeCount": sum(1 for item in items if item.get("isActive")),
         "archivedCount": archived_count,
+        "hasMore": has_more,
     }
+    if page_size is not None:
+        out["pageSize"] = int(page_size)
+    if limit > 0:
+        out["cardLimit"] = int(limit)
+    return out
 
 
 def _ops_activity(
@@ -228,27 +273,72 @@ def _ops_activity(
     get_multi_engine_manager,
     include_heavy: bool = True,
     max_items: int | None = None,
+    card_limit: int | None = None,
+    meta: dict[str, Any] | None = None,
+    org: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    resolved_max = _load_hud_max_items(directory) if max_items is None else max_items
+    resolved_cards = (
+        card_limit
+        if card_limit is not None
+        else (_load_hud_max_items(directory) if max_items is None else max_items)
+    )
     activity: list[dict[str, Any]] = []
+    db_has_more = False
     if store is not None:
-        target = 100000 if resolved_max == 0 else resolved_max
+        from .ops_groups import HIDDEN_OPS_ACTIONS
+        unlimited = resolved_cards <= 0
+        hard_cap = 100000
+        row_cap = hard_cap if unlimited else min(hard_cap, max(600, resolved_cards * 35))
+        turn_target = 0 if unlimited else (resolved_cards + 12)
+        archived_chats: set[str] = set()
+        archived_cards: set[str] = set()
+        if isinstance(org, dict):
+            archived_chats = {str(k) for k in (org.get("archivedChats") or [])} | {
+                str(k) for k in (org.get("deletedChats") or [])
+            }
+            archived_cards = {str(k) for k in (org.get("archivedCards") or [])} | {
+                str(k) for k in (org.get("deletedCards") or [])
+            }
+        seen_turns: set[tuple[str, str]] = set()
         cursor = None
         from contextlib import nullcontext
         with (store.read_snapshot() if hasattr(store, "read_snapshot") else nullcontext()) as snapshot:
             options: dict[str, Any] = {"snapshot": snapshot} if snapshot is not None else {}
             if not include_heavy and _supports_kwarg(store.activity, "include_log"):
                 options["include_log"] = False
-            while len(activity) < target:
-                page_sz = min(200, target - len(activity))
+            while len(activity) < row_cap:
+                page_sz = min(200, row_cap - len(activity))
                 page = _hud_read(lambda: store.activity(cursor, limit=page_sz, **options))
                 if not isinstance(page, dict) or not page.get("items"):
+                    cursor = None
                     break
-                activity.extend(page["items"])
+                items = page["items"]
+                activity.extend(items)
                 cursor = page.get("nextCursor")
                 if not cursor:
                     break
-    usage_limit = 5000 if resolved_max == 0 else max(240, resolved_max)
+                if turn_target > 0:
+                    for it in items:
+                        if str(it.get("action") or "") in HIDDEN_OPS_ACTIONS:
+                            continue
+                        chat_id = str(it.get("chatId") or "")
+                        turn_id = str(it.get("turnId") or "")
+                        if chat_id and chat_id in archived_chats:
+                            continue
+                        if turn_id and turn_id in archived_cards:
+                            continue
+                        if turn_id:
+                            seen_turns.add((chat_id, turn_id))
+                        else:
+                            # Legacy rows without turnId: group by coarse 5-min time bucket
+                            ts_bucket = str(it.get("createdAt") or "")[:15]
+                            seen_turns.add((chat_id, f"legacy:{ts_bucket}"))
+                    if len(seen_turns) >= turn_target:
+                        break
+        db_has_more = bool(cursor) and len(activity) < hard_cap
+    if meta is not None:
+        meta["hasMoreActivity"] = db_has_more
+    usage_limit = 5000 if resolved_cards <= 0 else min(5000, max(240, resolved_cards * 6))
     if store is not None:
         if not include_heavy and _supports_kwarg(store.list_engine_usage, "include_previews"):
             usage = _hud_read(store.list_engine_usage, limit=usage_limit, include_previews=False) or []
@@ -305,18 +395,30 @@ def hud_batch(
         limit, fetch_limit = limits
 
         def read_ops() -> dict[str, Any]:
+            meta: dict[str, Any] = {}
             activity, usage = _call_ops_activity(
                 _ops_activity,
                 directory,
                 store,
                 include_heavy=False,
                 max_items=max_items,
+                card_limit=limit,
+                meta=meta,
+                org=org,
             )
             grouped = build_ops_groups(
                 (status or {}).get("activeCalls") or [], activity, checkpoints=checkpoints,
-                engine_usage=usage, limit=fetch_limit, lang=str(request.get("lang") or "zh-CN"),
+                engine_usage=usage, limit=0, lang=str(request.get("lang") or "zh-CN"),
                 include_heavy_previews=False, active_chat=active_chat,
             )
+            if _supports_kwarg(_hud_cards, "page_size"):
+                return _hud_cards(
+                    grouped,
+                    org,
+                    limit,
+                    page_size=max_items,
+                    db_has_more=bool(meta.get("hasMoreActivity")),
+                )
             return _hud_cards(grouped, org, limit)
 
         def read_timeline() -> dict[str, Any]:
@@ -477,24 +579,36 @@ def read_ops(
             except Exception:
                 active_calls = []
     max_items = _load_hud_max_items(directory)
+    limit, fetch_limit = _resolve_hud_limit(directory, request, max_items=max_items)
+    org = load_hud_org(directory)
+    meta: dict[str, Any] = {}
     recent_activity, engine_usage = _call_ops_activity(
         _ops_activity,
         directory,
         store,
         include_heavy=(op != "ops.groups"),
         max_items=max_items,
+        card_limit=(limit if op == "ops.groups" else 0),
+        meta=meta,
+        org=(org if op == "ops.groups" else None),
     )
     cp_store = _hud_checkpoint_store((directory / "checkpoints").resolve())
     cps = cp_store.list_checkpoints(limit=100)
     lang = str(request.get("lang") or "zh-CN")
-    org = load_hud_org(directory)
     if op == "ops.groups":
-        limit, fetch_limit = _resolve_hud_limit(directory, request, max_items=max_items)
         grouped = build_ops_groups(
             active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage,
-            limit=fetch_limit, lang=lang, include_heavy_previews=False,
+            limit=0, lang=lang, include_heavy_previews=False,
             active_chat=_active_chat_for_hud(),
         )
+        if _supports_kwarg(_hud_cards, "page_size"):
+            return _hud_cards(
+                grouped,
+                org,
+                limit,
+                page_size=max_items,
+                db_has_more=bool(meta.get("hasMoreActivity")),
+            )
         return _hud_cards(grouped, org, limit)
     if op == "hud.archive.list":
         grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)
@@ -615,6 +729,8 @@ class HudDeltaTracker:
             "cardsById": cards_by_id,
             "orderIds": order_ids,
             "archivedCount": int(ops.get("archivedCount") or 0),
+            "hasMore": bool(ops.get("hasMore")),
+            "pageSize": int(ops.get("pageSize") or 0),
             "projectsJson": projects_json,
             "approvalsJson": approvals_json,
         }
@@ -720,6 +836,9 @@ def build_hud_delta(
     if len(upserts) > _HUD_DELTA_MAX_UPSERTS:
         return None
 
+    if new_snap.get("pageSize") != prev.get("pageSize"):
+        return None
+
     removed_ids = [cid for cid in prev["orderIds"] if cid not in new_cards]
     dashboard = batch.get("dashboard")
     approvals = batch.get("approvals")
@@ -733,7 +852,10 @@ def build_hud_delta(
         "removedIds": removed_ids,
         "orderIds": list(new_snap["orderIds"]),
         "archivedCount": new_snap["archivedCount"],
+        "hasMore": bool(new_snap.get("hasMore")),
     }
+    if new_snap.get("pageSize"):
+        delta["pageSize"] = int(new_snap["pageSize"])
     if isinstance(dashboard, dict):
         delta["activeCalls"] = list(dashboard.get("activeCalls") or [])
         if new_snap["projectsJson"] != prev["projectsJson"]:

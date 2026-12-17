@@ -4157,15 +4157,19 @@ class TestGemBridgeExt(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
-            # Default = 300 (requires 2 cursor pages: 200 + 100)
+            # Default page size = 20 cards; fetches activity in 200-row chunks until turn target (20 + 12) is satisfied
             act_default, _ = hub_bridge._ops_activity(state, _FakeStore())
-            self.assertEqual(len(act_default), 300)
+            self.assertGreaterEqual(len(act_default), 200)
+            self.assertEqual(hub_bridge._resolve_hud_limit(state, {}), (20, 36))
 
-            # 0 = unlimited (fetches all 350 rows)
-            (state / "desktop_prefs.json").write_text(json.dumps({"hudMaxItems": 0}), encoding="utf-8")
-            act_unlim, _ = hub_bridge._ops_activity(state, _FakeStore())
+            # Explicit limit=0 (unlimited) fetches all 350 rows
+            act_unlim, _ = hub_bridge._ops_activity(state, _FakeStore(), card_limit=0)
             self.assertEqual(len(act_unlim), 350)
-            self.assertEqual(hub_bridge._resolve_hud_limit(state, {}), (0, 0))
+            self.assertEqual(hub_bridge._resolve_hud_limit(state, {"limit": 0}), (0, 0))
+
+            # Legacy hudMaxItems=0 normalizes to default 20-card waterfall page size
+            (state / "desktop_prefs.json").write_text(json.dumps({"hudMaxItems": 0}), encoding="utf-8")
+            self.assertEqual(hub_bridge._resolve_hud_limit(state, {}), (20, 36))
 
             # build_ops_groups with limit=0 does not truncate
             many = [{"id": str(i), "action": "read_file", "status": "ok", "createdAt": f"2026-12-11T00:{i:02d}:00Z", "turnId": f"t{i}"} for i in range(50)]

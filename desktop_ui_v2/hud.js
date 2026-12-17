@@ -78,6 +78,9 @@
       "hud.detailShort": "详情",
       "hud.cancel": "取消",
       "hud.confirm": "确认",
+      "hud.loadMoreCards": "下滑或点击加载下 {count} 张卡片",
+      "hud.loadingMoreCards": "正在加载下 {count} 张卡片...",
+      "hud.waterfallAllLoaded": "已显示全部 · 回到顶部自动折叠",
       "hud.refresh": "刷新",
       "hud.copyFail": "写入剪贴板失败",
       "hud.pendingApproval": "待审批操作",
@@ -170,6 +173,9 @@
       "hud.detailShort": "Details",
       "hud.cancel": "Cancel",
       "hud.confirm": "Confirm",
+      "hud.loadMoreCards": "Scroll or click to load next {count} cards",
+      "hud.loadingMoreCards": "Loading next {count} cards...",
+      "hud.waterfallAllLoaded": "All cards shown · scroll to top to collapse",
       "hud.refresh": "Refresh",
       "hud.copyFail": "Failed to copy to clipboard",
       "hud.pendingApproval": "Pending approval",
@@ -199,6 +205,10 @@
     recentActivity: [],
     opsGroups: [],
     opsArchivedCount: 0,
+    hudPageSize: 20,
+    opsVisibleLimit: 20,
+    opsHasMore: false,
+    opsLoadingMore: false,
     opsFilter: "all",
     opsCardExpansion: new Map(),
     opsChatExpansion: new Map(),
@@ -224,12 +234,15 @@
   function applyHudLanguage(lang) {
     state.lang = lang === "en" ? "en" : "zh-CN";
     state.lastHudBatchVersion = "";
+    const wasLoadingMore = state.opsLoadingMore;
+    state.opsLoadingMore = false;
     _hudStateEpoch += 1;
     document.documentElement.lang = state.lang;
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       const k = el.getAttribute("data-i18n");
       if (k) el.textContent = t(k);
     });
+    if (wasLoadingMore) pollLoop().catch(() => {});
     document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
       const k = el.getAttribute("data-i18n-placeholder");
       if (k) el.setAttribute("placeholder", t(k));
@@ -912,6 +925,12 @@
         return;
       }
 
+      const loadMoreBtn = e.target.closest("[data-ops-load-more]");
+      if (loadMoreBtn) {
+        loadMoreOpsCards();
+        return;
+      }
+
       const chatToggle = e.target.closest("[data-chat-toggle]");
       if (chatToggle) {
         const key = chatToggle.dataset.chatToggle;
@@ -946,6 +965,79 @@
         return;
       }
     });
+
+    const opsListEl = document.getElementById("hud-ops-list");
+    if (opsListEl) {
+      let scrollRaf = 0;
+      opsListEl.addEventListener("scroll", () => {
+        if (scrollRaf) return;
+        scrollRaf = requestAnimationFrame(() => {
+          scrollRaf = 0;
+          handleOpsWaterfallScroll(opsListEl);
+        });
+      }, { passive: true });
+    }
+  }
+
+  let _lastOpsScrollTop = 0;
+  let _collapseArmed = false;
+
+  function loadMoreOpsCards() {
+    if (!state.opsHasMore || state.opsLoadingMore) return;
+    const step = Math.max(20, Number(state.hudPageSize) || 20);
+    state.opsLoadingMore = true;
+    state.opsVisibleLimit = Math.max(step, Number(state.opsVisibleLimit) || step) + step;
+    state.lastHudBatchVersion = "";
+    _hudStateEpoch += 1;
+    renderOpsGroups();
+    pollLoop().catch(() => {
+      state.opsLoadingMore = false;
+      renderOpsGroups();
+    });
+  }
+
+  function collapseExtraOpsCards() {
+    const pageSize = Math.max(20, Number(state.hudPageSize) || 20);
+    if (state.opsLoadingMore || state.opsVisibleLimit <= pageSize) return;
+    _collapseArmed = false;
+    state.opsVisibleLimit = pageSize;
+    if (Array.isArray(state.opsGroups) && state.opsGroups.length > pageSize) {
+      state.opsGroups = state.opsGroups.slice(0, pageSize);
+      state.opsHasMore = true;
+    }
+    state.lastHudBatchVersion = "";
+    _hudStateEpoch += 1;
+    renderOpsGroups();
+  }
+
+  function handleOpsWaterfallScroll(listEl) {
+    if (!listEl) return;
+    const scrollTop = Number(listEl.scrollTop || 0);
+    const clientHeight = Number(listEl.clientHeight || 0);
+    const scrollHeight = Number(listEl.scrollHeight || 0);
+    const scrollingUp = scrollTop < _lastOpsScrollTop;
+    _lastOpsScrollTop = scrollTop;
+    if (scrollTop > 120) {
+      _collapseArmed = true;
+    }
+    if (
+      _collapseArmed
+      && scrollingUp
+      && scrollTop <= 24
+      && state.opsVisibleLimit > state.hudPageSize
+      && !state.opsLoadingMore
+    ) {
+      collapseExtraOpsCards();
+      return;
+    }
+    if (
+      scrollHeight > clientHeight + 8
+      && scrollHeight - scrollTop - clientHeight <= 48
+      && state.opsHasMore
+      && !state.opsLoadingMore
+    ) {
+      loadMoreOpsCards();
+    }
   }
 
   function maybeAutoSwitchProject(activeCalls, opsGroups) {
@@ -1002,6 +1094,10 @@
   async function refreshSections() {
       const reqEpoch = _hudStateEpoch;
       const options = { lang: state.lang };
+      const isExpandedPage = state.opsVisibleLimit > state.hudPageSize;
+      if (isExpandedPage) {
+        options.limit = state.opsVisibleLimit;
+      }
       if (state.lastHudBatchVersion) {
         options.ifNoneMatch = state.lastHudBatchVersion;
       }
@@ -1012,12 +1108,17 @@
         if (typeof sections.stateVersion === "string" && sections.stateVersion) {
           state.lastHudBatchVersion = sections.stateVersion;
         }
+        const wasLoadingMore = state.opsLoadingMore;
+        state.opsLoadingMore = false;
+        if (wasLoadingMore) renderOpsGroups();
         syncDockStatus().catch(() => {});
         return;
       }
       if (!sections) {
         state.lastHudBatchVersion = "";
-        const fallbackOptions = { lang: state.lang };
+        const fallbackOptions = isExpandedPage
+          ? { lang: state.lang, limit: state.opsVisibleLimit }
+          : { lang: state.lang };
         const replies = await Promise.all([
           dispatch("dashboard.get"),
           dispatch("approvals.list"),
@@ -1037,9 +1138,18 @@
         }
       }
       if (ops) {
+        const nextPageSize = Number(ops.pageSize || 0);
+        if (nextPageSize > 0 && nextPageSize !== state.hudPageSize) {
+          state.hudPageSize = nextPageSize;
+          if (!isExpandedPage || state.opsVisibleLimit < nextPageSize) {
+            state.opsVisibleLimit = nextPageSize;
+          }
+        }
         state.opsGroups = ops.items || [];
         state.opsArchivedCount = Number(ops.archivedCount || 0);
+        state.opsHasMore = Boolean(ops.hasMore);
       }
+      state.opsLoadingMore = false;
 
       maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
       renderOpsGroups();
@@ -1063,6 +1173,7 @@
   }
   function applyHudDelta(delta) {
     if (!delta || delta.mode !== "delta") return false;
+    if (state.opsVisibleLimit > state.hudPageSize) return false;
     const nextVer = typeof delta.stateVersion === "string" ? delta.stateVersion : "";
     const prevVer = typeof delta.prevStateVersion === "string" ? delta.prevStateVersion : "";
     if (!nextVer || !prevVer || prevVer !== state.lastHudBatchVersion) return false;
@@ -1092,6 +1203,14 @@
     state.opsGroups = ordered;
     if (delta.archivedCount !== undefined) {
       state.opsArchivedCount = Number(delta.archivedCount || 0);
+    }
+    if (typeof delta.hasMore === "boolean") {
+      state.opsHasMore = delta.hasMore;
+    }
+    const deltaPageSize = Number(delta.pageSize || 0);
+    if (deltaPageSize > 0 && deltaPageSize !== state.hudPageSize) {
+      state.hudPageSize = deltaPageSize;
+      state.opsVisibleLimit = deltaPageSize;
     }
     if (Array.isArray(delta.activeCalls)) {
       state.activeCalls = delta.activeCalls;

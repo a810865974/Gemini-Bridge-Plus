@@ -1432,6 +1432,10 @@ test("HUD Phase 2 applies dirty-card delta directly without pollLoop and uses 60
   const state = {
     lang: "zh-CN",
     lastHudBatchVersion: "v1:base",
+    hudPageSize: 20,
+    opsVisibleLimit: 20,
+    opsHasMore: false,
+    opsLoadingMore: false,
     activeCalls: [],
     opsGroups: [{ id: "c1", title: "Old", steps: [] }, unchangedCard],
     opsArchivedCount: 0,
@@ -1520,4 +1524,58 @@ test("HUD Phase 2 applies dirty-card delta directly without pollLoop and uses 60
   });
   await new Promise((r) => setTimeout(r, 230));
   assert.equal(dispatchCalls, 2);
+});
+
+test("HUD bidirectional waterfall loads next page at bottom and collapses back to pageSize at top", async () => {
+  const hud = readFileSync(new URL("../desktop_ui_v2/hud.js", import.meta.url), "utf8");
+  const start = hud.indexOf("  let _lastOpsScrollTop = 0;");
+  const end = hud.indexOf("  function maybeAutoSwitchProject(");
+  const body = hud.slice(start, end);
+
+  const cards = Array.from({ length: 40 }, (_, i) => ({ id: `c_${i}` }));
+  const state = {
+    hudPageSize: 20,
+    opsVisibleLimit: 20,
+    opsHasMore: true,
+    opsLoadingMore: false,
+    lastHudBatchVersion: "v1:p1",
+    opsGroups: cards.slice(0, 20),
+  };
+  let pollCalls = 0;
+  let renderCalls = 0;
+  const ctx = {
+    state,
+    _hudStateEpoch: 0,
+    renderOpsGroups() { renderCalls++; },
+    pollLoop: async () => {
+      pollCalls++;
+      state.opsGroups = cards.slice(0, state.opsVisibleLimit);
+      state.opsLoadingMore = false;
+      state.opsHasMore = state.opsVisibleLimit < cards.length;
+    },
+  };
+  runInNewContext(body + "\nthis.__scroll = handleOpsWaterfallScroll;\nthis.__loadMore = loadMoreOpsCards;", ctx);
+
+  // Clicking load-more at scrollTop=0 then scrolling DOWN slightly must NOT falsely collapse
+  ctx.__loadMore();
+  assert.equal(state.opsVisibleLimit, 40);
+  assert.equal(pollCalls, 1);
+  ctx.__scroll({ scrollTop: 15, clientHeight: 200, scrollHeight: 2000 });
+  assert.equal(state.opsVisibleLimit, 40);
+
+  // Scroll down past 120px (arms collapse), then scroll UP to <= 24px -> collapses back to 20
+  ctx.__scroll({ scrollTop: 400, clientHeight: 200, scrollHeight: 2000 });
+  assert.equal(state.opsVisibleLimit, 40);
+  ctx.__scroll({ scrollTop: 16, clientHeight: 200, scrollHeight: 2000 });
+  assert.equal(state.opsVisibleLimit, 20);
+  assert.equal(state.opsGroups.length, 20);
+  assert.equal(state.opsHasMore, true);
+  assert.equal(pollCalls, 1);
+
+  // Scroll to bottom -> loads next 20 cards (20 -> 40)
+  ctx.__scroll({ scrollTop: 770, clientHeight: 200, scrollHeight: 1000 });
+  assert.equal(state.opsVisibleLimit, 40);
+  assert.equal(pollCalls, 2);
+  assert.equal(state.opsGroups.length, 40);
+  assert.ok(renderCalls >= 3);
 });

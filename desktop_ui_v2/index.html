@@ -398,14 +398,13 @@
           <div class="settings-list">
             <div class="setting-row">
               <div class="setting-info">
-                <label class="setting-label" for="set-hud-max-items" data-i18n="settings.hudMaxItems">侧窗最大显示条数</label>
-                <div class="setting-desc" id="set-hud-max-items-desc" data-i18n="settings.hudMaxItemsDesc">默认显示 300 条活动记录，选择「无限」可查看全部历史</div>
+                <label class="setting-label" for="set-hud-max-items" data-i18n="settings.hudMaxItems">侧窗每页显示卡片数</label>
+                <div class="setting-desc" id="set-hud-max-items-desc" data-i18n="settings.hudMaxItemsDesc">每页默认展示 20 张卡片，滚到底部自动加载下一批，回到顶部自动折叠</div>
               </div>
               <select class="input setting-control setting-select" id="set-hud-max-items" aria-describedby="set-hud-max-items-desc">
-                <option value="60">60</option>
-                <option value="300">300</option>
-                <option value="1000">1000</option>
-                <option value="0" data-i18n="settings.unlimited">无限</option>
+                <option value="20">20</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
               </select>
             </div>
 

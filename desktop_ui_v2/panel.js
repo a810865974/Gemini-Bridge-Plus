@@ -319,14 +319,10 @@ function switchView(view) {
 }
 
 function selectMaxItems(select, value) {
-  const selected = String(value ?? 300);
+  const num = Number(value);
+  const normalized = num === 50 ? "50" : (num === 100 ? "100" : (num > 75 ? "100" : (num > 35 ? "50" : "20")));
   select.querySelector("[data-legacy-limit]")?.remove();
-  if (!Array.from(select.options).some((option) => option.value === selected)) {
-    const legacy = new Option(selected, selected);
-    legacy.dataset.legacyLimit = "";
-    select.add(legacy);
-  }
-  select.value = selected;
+  select.value = normalized;
 }
 
 let consoleSettingsWrite = Promise.resolve();

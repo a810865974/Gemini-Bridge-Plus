@@ -239,8 +239,25 @@ class LocalStaticAssetServer:
 
 
 HUD_SPLIT_RATIOS = ("3:1", "3.5:1", "4:1")
-DEFAULT_HUD_MAX_ITEMS = 300
+HUD_PAGE_SIZES = (20, 50, 100)
+DEFAULT_HUD_MAX_ITEMS = 20
 DEFAULT_HUD_SPLIT_RATIO = "3:1"
+
+
+def normalize_hud_page_size(value, *, default: int = DEFAULT_HUD_MAX_ITEMS) -> int:
+    try:
+        val = int(value)
+    except (TypeError, ValueError):
+        return default
+    if val <= 0:
+        return default
+    if val in HUD_PAGE_SIZES:
+        return val
+    if val <= 35:
+        return 20
+    if val <= 75:
+        return 50
+    return 100
 
 _console_settings_lock = threading.Lock()
 _CONSOLE_SETTING_KEYS = ("theme", "hudMaxItems", "hudMaxSplitRatio", "skipSessionTicket")
@@ -351,12 +368,7 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
             port = None
     hud_max_items = DEFAULT_HUD_MAX_ITEMS
     if "hudMaxItems" in src and src.get("hudMaxItems") not in (None, ""):
-        try:
-            val = int(src.get("hudMaxItems"))
-            if val >= 0:
-                hud_max_items = min(val, 100000)
-        except (TypeError, ValueError):
-            hud_max_items = DEFAULT_HUD_MAX_ITEMS
+        hud_max_items = normalize_hud_page_size(src.get("hudMaxItems"), default=DEFAULT_HUD_MAX_ITEMS)
     ratio_raw = str(src.get("hudMaxSplitRatio") or "").strip()
     hud_max_split_ratio = ratio_raw if ratio_raw in HUD_SPLIT_RATIOS else DEFAULT_HUD_SPLIT_RATIO
     theme = src.get("theme")

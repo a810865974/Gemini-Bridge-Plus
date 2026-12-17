@@ -6,6 +6,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
   const hudListSignatures = new WeakMap();
   const lastMarkup = new WeakMap();
   const bucketNodeMaps = new WeakMap();
+  const footerNodeCache = new WeakMap();
 
   function captureFocusAction(list) {
     const focused = document.activeElement;
@@ -24,6 +25,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
 
   function replaceHudList(list, html, signature) {
     bucketNodeMaps.delete(list);
+    footerNodeCache.delete(list);
     if (lastMarkup.get(list) === html) {
       hudListSignatures.set(list, signature);
       return;
@@ -48,7 +50,21 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     );
   }
 
-  function reconcileHudBuckets(list, items, listSignature) {
+  function buildWaterfallFooterHtml() {
+    const pageSize = Math.max(20, Number(state.hudPageSize) || 20);
+    if (state.opsLoadingMore) {
+      return `<div class="ops-waterfall-footer is-loading" data-ops-waterfall-footer="1">${esc(t("hud.loadingMoreCards", { count: pageSize }))}</div>`;
+    }
+    if (state.opsHasMore) {
+      return `<div class="ops-waterfall-footer" data-ops-waterfall-footer="1"><button type="button" class="ops-waterfall-btn" data-ops-load-more="1">${esc(t("hud.loadMoreCards", { count: pageSize }))}</button></div>`;
+    }
+    if ((Number(state.opsVisibleLimit) || pageSize) > pageSize) {
+      return `<div class="ops-waterfall-footer is-end" data-ops-waterfall-footer="1">${esc(t("hud.waterfallAllLoaded"))}</div>`;
+    }
+    return "";
+  }
+
+  function reconcileHudBuckets(list, items, listSignature, footerHtml = "") {
     const action = captureFocusAction(list);
     const scrollTop = list.scrollTop;
     const scrollLeft = list.scrollLeft;
@@ -66,7 +82,11 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         nodeMap.delete(key);
       }
     }
+    const cachedFooter = footerNodeCache.get(list);
     const validNodes = new Set(Array.from(nodeMap.values(), (entry) => entry.node));
+    if (cachedFooter?.node && footerHtml && cachedFooter.html === footerHtml) {
+      validNodes.add(cachedFooter.node);
+    }
     for (const child of Array.from(list.children)) {
       if (!validNodes.has(child)) {
         list.removeChild(child);
@@ -104,6 +124,28 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       if (refNode !== node) {
         list.insertBefore(node, refNode);
       }
+    }
+
+    if (footerHtml) {
+      let footerNode = null;
+      if (cachedFooter && cachedFooter.html === footerHtml && cachedFooter.node && cachedFooter.node.parentNode === list) {
+        footerNode = cachedFooter.node;
+      } else {
+        const holder = document.createElement("div");
+        holder.innerHTML = footerHtml.trim();
+        footerNode = holder.firstElementChild;
+        if (footerNode) {
+          footerNodeCache.set(list, { node: footerNode, html: footerHtml });
+        }
+      }
+      if (footerNode) {
+        const lastChild = list.children[list.children.length - 1] || null;
+        if (lastChild !== footerNode || footerNode.parentNode !== list) {
+          list.insertBefore(footerNode, null);
+        }
+      }
+    } else {
+      footerNodeCache.delete(list);
     }
 
     lastMarkup.delete(list);
@@ -171,13 +213,14 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     });
 
     if (!groups.length) {
-      const emptySig = `empty|${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}`;
+      const footerHtml = buildWaterfallFooterHtml();
+      const emptySig = `empty|${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}|${state.opsHasMore ? 1 : 0}|${state.opsLoadingMore ? 1 : 0}|${state.hudPageSize || 20}|${state.opsVisibleLimit || 20}`;
       if (hudListSignatures.get(list) === emptySig) return;
       const archBtn = state.opsArchivedCount > 0
         ? `<div style="margin-top:8px;"><button type="button" class="btn btn-secondary btn-xs" data-open-archive="1">${esc(t("hud.viewArchivedBtn", { count: state.opsArchivedCount }))}</button></div>`
         : "";
       const emptyKey = filterMode === "changes" ? "hud.noOpsChanges" : "hud.noOps";
-      replaceHudList(list, `<div class="empty-state">${esc(t(emptyKey))}${archBtn}</div>`, emptySig);
+      replaceHudList(list, `<div class="empty-state">${esc(t(emptyKey))}${archBtn}</div>${footerHtml}`, emptySig);
       return;
     }
 
@@ -485,13 +528,14 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       };
     });
 
-    const listSignature = `${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}\n${bucketItems.map((item) => item.sig).join("\n")}`;
+    const footerHtml = buildWaterfallFooterHtml();
+    const listSignature = `${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}|${state.opsHasMore ? 1 : 0}|${state.opsLoadingMore ? 1 : 0}|${state.hudPageSize || 20}|${state.opsVisibleLimit || 20}\n${bucketItems.map((item) => item.sig).join("\n")}`;
     if (hudListSignatures.get(list) === listSignature) return;
 
     if (canReconcileDom(list)) {
-      reconcileHudBuckets(list, bucketItems, listSignature);
+      reconcileHudBuckets(list, bucketItems, listSignature, footerHtml);
     } else {
-      replaceHudList(list, bucketItems.map((item) => item.renderHtml()).join(""), listSignature);
+      replaceHudList(list, bucketItems.map((item) => item.renderHtml()).join("") + footerHtml, listSignature);
     }
   }
 

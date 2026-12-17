@@ -150,8 +150,22 @@ def _ui_mutation(result: dict, hub: McpHub, directory: Path, *, summary_only: bo
 
 
 # Resolve HUD dependencies here so callers/tests can patch attributes on hub_bridge.
-def _hud_cards(page: dict[str, Any], org: dict[str, Any], limit: int) -> dict[str, Any]:
-    return hub_hud_ops._hud_cards(page, org, limit, apply_hud_org=apply_hud_org)
+def _hud_cards(
+    page: dict[str, Any],
+    org: dict[str, Any],
+    limit: int,
+    *,
+    page_size: int | None = None,
+    db_has_more: bool = False,
+) -> dict[str, Any]:
+    return hub_hud_ops._hud_cards(
+        page,
+        org,
+        limit,
+        apply_hud_org=apply_hud_org,
+        page_size=page_size,
+        db_has_more=db_has_more,
+    )
 
 
 def _ops_activity(
@@ -160,6 +174,9 @@ def _ops_activity(
     *,
     include_heavy: bool = True,
     max_items: int | None = None,
+    card_limit: int | None = None,
+    meta: dict[str, Any] | None = None,
+    org: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     activity, usage = hub_hud_ops._ops_activity(
         directory,
@@ -167,6 +184,9 @@ def _ops_activity(
         get_multi_engine_manager=get_multi_engine_manager,
         include_heavy=include_heavy,
         max_items=max_items,
+        card_limit=card_limit,
+        meta=meta,
+        org=org,
     )
     if store is not None:
         usage.extend(_hud_read(lambda: store.list_live_engine_prompts()) or [])
