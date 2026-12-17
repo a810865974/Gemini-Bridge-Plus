@@ -1332,7 +1332,7 @@ class Store(NoteRouting):
             sql = (
                 "SELECT a.seq,a.aid,a.cid,a.project,a.action,a.status,a.created,a.summary,"
                 "CASE WHEN a.action IN "
-                "('git_exec','ctl_report','agent_consult','agent_delegate','agent_job_status','agent_job_cancel') "
+                "('git_exec','git_ship','ctl_report','agent_consult','agent_delegate','agent_job_status','agent_job_cancel') "
                 "THEN substr(coalesce(a.log,''), 1, 256) ELSE '' END AS log,"
                 "a.job_id,a.chat_id,a.chat_title,a.turn_id,a.turn_prompt,a.call_id,a.started,c.label "
                 "FROM activity a JOIN connections c ON c.id=a.cid "

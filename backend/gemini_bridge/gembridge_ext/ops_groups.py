@@ -52,6 +52,7 @@ MUTATING_OR_EXEC_ACTIONS = {
     "delete_file",
     "move_file",
     "git_exec",
+    "git_ship",
     "run_command",
     "run_task",
     "agent_delegate",
@@ -104,6 +105,7 @@ ACTION_ZH: dict[str, str] = {
     "move_file": "移动/重命名文件",
     "git_read": "查看 Git 状态",
     "git_exec": "执行 Git 操作",
+    "git_ship": "发布 Git 提交",
     "run_command": "运行本地命令",
     "run_task": "运行项目任务",
     "project_inspect": "复合项目探针",
@@ -179,7 +181,9 @@ def _is_soft_seal_step(step: dict[str, Any]) -> bool:
         return False
     if action == "workspace_memory_update":
         return True
-    if action == "git_exec":
+    if action in ("git_exec", "git_ship"):
+        if action == "git_ship":
+            return True
         blob = f"{step.get('summary') or ''} {step.get('log') or ''}".lower()
         return any(kw in blob for kw in CLOSURE_KEYWORDS)
     if action == "ctl_report":

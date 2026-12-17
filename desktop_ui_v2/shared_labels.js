@@ -19,6 +19,7 @@
     move_file: "移动/重命名文件",
     git_read: "查看 Git 状态",
     git_exec: "执行 Git 操作",
+    git_ship: "发布 Git 提交",
     run_command: "运行本地命令",
     run_task: "运行项目任务",
     project_inspect: "复合项目探针",

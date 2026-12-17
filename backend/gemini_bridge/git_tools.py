@@ -1,6 +1,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Annotated, Literal
@@ -281,3 +282,291 @@ def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:
         return await asyncio.to_thread(
             _run_git_sync, git_bin, repo_dir, [subcommand, *args], timeout_seconds, max_output_chars
         )
+
+
+_GIT_REMOTE_RE = re.compile(r"^[A-Za-z0-9_][\w.-]*$")
+_GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")
+_EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def _is_valid_branch_name(name: str) -> bool:
+    if not name or not _GIT_BRANCH_RE.fullmatch(name):
+        return False
+    if ".." in name or "//" in name or name.endswith("/") or name.endswith(".lock") or name.endswith("."):
+        return False
+    return True
+
+
+def _normalize_ship_paths(paths: list[str], repo_dir: Path, blocked: tuple[Path, ...]) -> list[str]:
+    if not isinstance(paths, (list, tuple)) or not paths:
+        raise ValueError("paths must be a non-empty list of explicit file paths.")
+    clean: list[str] = []
+    seen: set[str] = set()
+    repo_resolved = repo_dir.resolve()
+    blocked_resolved = [Path(b).resolve() for b in blocked]
+    for raw in paths:
+        s = str(raw or "").strip()
+        if not s:
+            raise ValueError("paths cannot contain empty entries.")
+        if s.startswith("-") or s.startswith(":") or any(c in s for c in "*?["):
+            raise ValueError(f"Explicit file path required (no flags/globs/pathspec): {s!r}")
+        p = Path(s)
+        if ".." in p.parts or any(part.casefold() == ".git" for part in p.parts):
+            raise ValueError(f"Path must stay inside repository and outside .git: {s!r}")
+        resolved = (p if p.is_absolute() else (repo_resolved / p)).resolve()
+        try:
+            rel = resolved.relative_to(repo_resolved)
+        except ValueError as exc:
+            raise ValueError(f"Path escapes repository root: {s!r}") from exc
+        if any(part.casefold() == ".git" for part in rel.parts):
+            raise ValueError(f"Path cannot target .git metadata: {s!r}")
+        for b_res in blocked_resolved:
+            if resolved.is_relative_to(b_res) or b_res.is_relative_to(resolved):
+                raise ValueError(f"Path overlaps a protected directory: {s!r}")
+        rel_posix = rel.as_posix()
+        if rel_posix in ("", "."):
+            raise ValueError(f"Explicit file path required (repository root '.' is not allowed): {s!r}")
+        if rel_posix not in seen:
+            seen.add(rel_posix)
+            clean.append(rel_posix)
+    if not clean:
+        raise ValueError("paths must contain at least one valid file path.")
+    return clean
+
+
+def git_ship_sync(
+    git_bin: str,
+    repo_dir: Path,
+    paths: list[str],
+    message: str,
+    *,
+    blocked: tuple[Path, ...] = (),
+    remote: str = "origin",
+    branch: str | None = None,
+    expected_head: str | None = None,
+    push: bool = False,
+    allow_existing_staged: bool = False,
+    timeout_seconds: float = 60.0,
+    max_output_chars: int = 16000,
+) -> dict:
+    """Controlled staged add -> commit -> optional push with explicit partial-success reporting."""
+    clean_paths = _normalize_ship_paths(paths, repo_dir, blocked)
+    clean_msg = str(message or "").strip()
+    if not clean_msg:
+        raise ValueError("Commit message cannot be empty.")
+    if "\x00" in clean_msg:
+        raise ValueError("Commit message cannot contain NUL bytes.")
+    clean_remote = str(remote or "origin").strip()
+    clean_branch = str(branch or "").strip() or None
+    if clean_branch is not None and not _is_valid_branch_name(clean_branch):
+        raise ValueError(f"Invalid branch name: {clean_branch!r}")
+    if push and clean_branch == "HEAD":
+        raise ValueError("Cannot push to literal branch name 'HEAD'.")
+    if push and not _GIT_REMOTE_RE.fullmatch(clean_remote):
+        raise ValueError(f"Invalid remote name: {clean_remote!r}")
+
+    # 1. Pre-flight: verify HEAD, branch, remote, and index cleanliness before staging
+    head_res = _run_git_sync(git_bin, repo_dir, ["rev-parse", "HEAD"], min(15.0, timeout_seconds), 1024)
+    current_head = head_res["stdout"].strip() if head_res["exit_code"] == 0 else ""
+    if expected_head and str(expected_head).strip():
+        exp = str(expected_head).strip().lower()
+        if not current_head or not current_head.lower().startswith(exp):
+            return {
+                "ok": False,
+                "status": "failed",
+                "step": "preflight",
+                "error": f"HEAD mismatch: expected prefix {exp!r}, current HEAD is {current_head or '(none)'}.",
+                "repo_path": str(repo_dir),
+            }
+
+    br_res = _run_git_sync(
+        git_bin, repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], min(15.0, timeout_seconds), 1024
+    )
+    current_branch = br_res["stdout"].strip() if br_res["exit_code"] == 0 else ""
+    if not current_branch:
+        sym_res = _run_git_sync(
+            git_bin, repo_dir, ["symbolic-ref", "--short", "HEAD"], min(15.0, timeout_seconds), 1024
+        )
+        if sym_res["exit_code"] == 0:
+            current_branch = sym_res["stdout"].strip()
+    if clean_branch is not None and (not current_branch or current_branch != clean_branch):
+        return {
+            "ok": False,
+            "status": "failed",
+            "step": "preflight",
+            "error": f"Branch mismatch: expected {clean_branch!r}, current branch is {current_branch or '(unknown)'!r}.",
+            "repo_path": str(repo_dir),
+        }
+    target_branch = clean_branch or current_branch
+    if push and (not target_branch or target_branch == "HEAD"):
+        return {
+            "ok": False,
+            "status": "failed",
+            "step": "preflight",
+            "error": "Cannot push from detached HEAD without an explicit matching branch.",
+            "repo_path": str(repo_dir),
+        }
+
+    if push:
+        rem_res = _run_git_sync(git_bin, repo_dir, ["remote"], min(15.0, timeout_seconds), 4096)
+        remotes = [ln.strip() for ln in (rem_res.get("stdout") or "").splitlines() if ln.strip()]
+        if clean_remote not in remotes:
+            return {
+                "ok": False,
+                "status": "failed",
+                "step": "preflight",
+                "error": f"Remote {clean_remote!r} is not configured in this repository.",
+                "repo_path": str(repo_dir),
+            }
+
+    if not allow_existing_staged:
+        top_res = _run_git_sync(
+            git_bin, repo_dir, ["rev-parse", "--show-toplevel"], min(15.0, timeout_seconds), 2048
+        )
+        if top_res["timed_out"] or top_res["exit_code"] != 0 or not top_res["stdout"].strip():
+            return {
+                "ok": False,
+                "status": "failed",
+                "step": "preflight",
+                "error": "Unable to resolve repository toplevel for staged-index check.",
+                "stderr": top_res.get("stderr") or "",
+                "repo_path": str(repo_dir),
+            }
+        toplevel = Path(top_res["stdout"].strip()).resolve()
+        repo_resolved = repo_dir.resolve()
+        diff_args = (
+            ["-c", "core.quotepath=false", "diff", "--cached", "--name-only"]
+            if current_head
+            else ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", _EMPTY_TREE_OID]
+        )
+        staged_res = _run_git_sync(git_bin, repo_dir, diff_args, min(15.0, timeout_seconds), 16384)
+        if staged_res["timed_out"] or staged_res["exit_code"] != 0:
+            return {
+                "ok": False,
+                "status": "failed",
+                "step": "preflight",
+                "error": "Failed to inspect existing staged index before staging.",
+                "stderr": staged_res.get("stderr") or "",
+                "repo_path": str(repo_dir),
+            }
+        wanted_from_top: set[str] = set()
+        for rel in clean_paths:
+            try:
+                rel_top = (repo_resolved / rel).resolve().relative_to(toplevel).as_posix()
+            except ValueError:
+                rel_top = rel
+            wanted_from_top.add(rel_top.casefold() if os.name == "nt" else rel_top)
+        existing_staged = [
+            ln.strip().replace("\\", "/")
+            for ln in (staged_res.get("stdout") or "").splitlines()
+            if ln.strip()
+        ]
+        unrelated = [
+            p for p in existing_staged
+            if (p.casefold() if os.name == "nt" else p) not in wanted_from_top
+        ]
+        if unrelated:
+            return {
+                "ok": False,
+                "status": "failed",
+                "step": "preflight",
+                "error": "Unrelated files are already staged in index; pass allow_existing_staged=True or unstage them first.",
+                "existing_staged_files": unrelated[:20],
+                "repo_path": str(repo_dir),
+            }
+
+    # 2. git add -- <paths>
+    add_res = _run_git_sync(git_bin, repo_dir, ["add", "--", *clean_paths], timeout_seconds, max_output_chars)
+    if add_res["timed_out"] or add_res["exit_code"] != 0:
+        add_state = "timed_out" if add_res["timed_out"] else "failed"
+        return {
+            "ok": False,
+            "status": "failed",
+            "step": "add",
+            "error": f"git add {add_state}: {(add_res.get('stderr') or add_res.get('stdout') or '').strip()[:300]}".rstrip(": "),
+            "stderr": add_res.get("stderr") or "",
+            "repo_path": str(repo_dir),
+            "paths": clean_paths,
+            "add": add_state,
+            "addResult": add_res,
+        }
+
+    # 3. git commit -m <message>
+    commit_res = _run_git_sync(git_bin, repo_dir, ["commit", "-m", clean_msg], timeout_seconds, max_output_chars)
+    if commit_res["timed_out"] or commit_res["exit_code"] != 0:
+        commit_state = "timed_out" if commit_res["timed_out"] else "failed"
+        return {
+            "ok": False,
+            "status": "failed",
+            "step": "commit",
+            "error": f"git commit {commit_state}: {(commit_res.get('stderr') or commit_res.get('stdout') or '').strip()[:300]}".rstrip(": "),
+            "stderr": commit_res.get("stderr") or "",
+            "repo_path": str(repo_dir),
+            "paths": clean_paths,
+            "add": "completed",
+            "commit": commit_state,
+            "commitResult": commit_res,
+        }
+
+    short_res = _run_git_sync(git_bin, repo_dir, ["rev-parse", "--short", "HEAD"], min(15.0, timeout_seconds), 256)
+    commit_id = short_res["stdout"].strip() if short_res["exit_code"] == 0 else ""
+
+    if not push:
+        return {
+            "ok": True,
+            "status": "completed",
+            "repo_path": str(repo_dir),
+            "branch": target_branch,
+            "paths": clean_paths,
+            "commitId": commit_id,
+            "add": "completed",
+            "commit": "completed",
+            "push": "skipped",
+            "stdout": commit_res.get("stdout") or "",
+            "stderr": commit_res.get("stderr") or "",
+        }
+
+    # 4. git push <remote> <branch> (non-atomic: commit already exists locally if push fails/times out)
+    push_res = _run_git_sync(
+        git_bin, repo_dir, ["push", clean_remote, target_branch], timeout_seconds, max_output_chars
+    )
+    if push_res["timed_out"] or push_res["exit_code"] != 0:
+        push_state = "timed_out" if push_res["timed_out"] else "failed"
+        note = (
+            "Local commit succeeded; push timed out — verify remote state before retrying push."
+            if push_res["timed_out"]
+            else "Local commit succeeded; push failed — fix remote rejection and retry push only."
+        )
+        return {
+            "ok": False,
+            "status": "partial",
+            "step": "push",
+            "resumeFrom": "push",
+            "error": f"{note} {(push_res.get('stderr') or '').strip()[:240]}".strip(),
+            "stderr": push_res.get("stderr") or "",
+            "repo_path": str(repo_dir),
+            "branch": target_branch,
+            "remote": clean_remote,
+            "paths": clean_paths,
+            "commitId": commit_id,
+            "add": "completed",
+            "commit": "completed",
+            "push": push_state,
+            "note": note,
+            "pushResult": push_res,
+        }
+
+    return {
+        "ok": True,
+        "status": "completed",
+        "repo_path": str(repo_dir),
+        "branch": target_branch,
+        "remote": clean_remote,
+        "paths": clean_paths,
+        "commitId": commit_id,
+        "add": "completed",
+        "commit": "completed",
+        "push": "completed",
+        "stdout": commit_res.get("stdout") or "",
+        "stderr": push_res.get("stderr") or "",
+    }

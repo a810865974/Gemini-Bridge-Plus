@@ -2,11 +2,23 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+import asyncio
+import os
 
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
+from ..git_tools import (
+    MAX_GIT_OUTPUT_CHARS,
+    _GIT_REMOTE_RE,
+    _is_valid_branch_name,
+    _normalize_ship_paths,
+    git_ship_sync,
+    require_git,
+)
 from ..permission_scope import Scope
+from ..project_registry import git as _registry_git
 from .builtin_plugins import HUB_ACTIONS, HUB_PLUGIN_KEY, MULTI_ENGINE_ACTIONS, list_builtin_plugins
 from .checkpoints import CheckpointStore
 from .power_pack import parse_doc_impl, project_inspect_impl
@@ -17,6 +29,7 @@ CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
 MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
 POWER_PACK_ACTIONS = {"project_inspect", "parse_doc"}
+GIT_SHIP_ACTIONS = {"git_ship"}
 
 _MODEL_JOB_CORE_KEYS = (
     "jobId",
@@ -330,16 +343,109 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
             return Scope(project_id, ("read",), [], f"查询协同任务 {jid}".strip()[:240])
         return Scope(project_id, ("command",), [], f"中止协同任务 {jid}".strip()[:240])
 
+    def resolve_git_ship(resolver, cid, action, arguments):
+        raw_repo = str(arguments.get("repo_path") or "").strip()
+        if not raw_repo:
+            raise ValueError("repo_path is required.")
+        checkout = resolver.projects.file_path(raw_repo)
+        checkouts = resolver.projects.checkouts
+        project_roots = resolver.project_roots(checkouts)
+        project_id = resolver.owner(checkout, project_roots)
+        _, _, main_root = resolver.projects.select(project_id, None, checkouts=checkouts)
+        if not (checkout.is_relative_to(main_root) and checkout.is_dir()):
+            resolver.projects.select(project_id, str(checkout), checkouts=checkouts)
+
+        raw_paths = arguments.get("paths")
+        protected = tuple(getattr(resolver.projects, "protected", ()) or ())
+        clean_paths = _normalize_ship_paths(raw_paths, checkout, protected)
+        resolved_targets = [str(checkout)]
+        for rel in clean_paths:
+            target_path = resolver.projects.path(checkout, rel)
+            owner_pid = resolver.owner(target_path, project_roots)
+            if owner_pid != project_id:
+                raise PermissionError(
+                    f"Path {rel!r} belongs to project {owner_pid!r}, not {project_id!r}."
+                )
+            resolved_targets.append(str(target_path))
+
+        clean_msg = str(arguments.get("message") or "").strip()
+        if not clean_msg:
+            raise ValueError("Commit message cannot be empty.")
+        if "\x00" in clean_msg:
+            raise ValueError("Commit message cannot contain NUL bytes.")
+
+        do_push = bool(arguments.get("push", False))
+        clean_remote = str(arguments.get("remote") or "origin").strip()
+        clean_branch = str(arguments.get("branch") or "").strip() or None
+        if clean_branch is not None and not _is_valid_branch_name(clean_branch):
+            raise PermissionError(f"Invalid git branch name: {clean_branch!r}")
+        if do_push:
+            if clean_branch == "HEAD":
+                raise PermissionError("Cannot push to literal branch name 'HEAD'.")
+            if not _GIT_REMOTE_RE.fullmatch(clean_remote):
+                raise PermissionError(f"Invalid git remote name: {clean_remote!r}")
+            remotes = os.fsdecode(_registry_git(checkout, "remote")).splitlines()
+            if clean_remote not in remotes:
+                raise PermissionError(f"Remote {clean_remote!r} is not configured in this repository.")
+
+        rights = ("write", "push") if do_push else ("write",)
+        mode = "commit+push" if do_push else "commit"
+        dest = ""
+        if do_push:
+            dest = f" → {clean_remote}/{clean_branch}" if clean_branch else f" → {clean_remote}"
+        msg_preview = " ".join(clean_msg.splitlines()[0].split())[:80]
+        summary = f"git_ship ({mode}) · {len(clean_paths)} 文件{dest} · {msg_preview}"
+        return Scope(project_id, rights, resolved_targets, summary[:240])
+
     ctx.register_tools(HUB_ACTIONS, resolve_hub)
     ctx.register_tools(CHECKPOINT_ACTIONS, resolve_checkpoints)
     ctx.register_tools(MEMORY_ACTIONS, resolve_memory)
     ctx.register_tools(TASK_ACTIONS, resolve_tasks)
     ctx.register_tools(POWER_PACK_ACTIONS, resolve_power_pack)
     ctx.register_tools(MULTI_ENGINE_ACTIONS, resolve_multi_engine)
+    ctx.register_tools(GIT_SHIP_ACTIONS, resolve_git_ship)
 
 
 def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_store: WorkspaceMemoryStore, task_store: TaskProgressStore) -> None:
     mcp = ctx.mcp
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
+    async def git_ship(
+        repo_path: str,
+        paths: list[str],
+        message: str,
+        remote: str = "origin",
+        branch: str | None = None,
+        expected_head: str | None = None,
+        push: bool = False,
+        allow_existing_staged: bool = False,
+        timeout_seconds: Annotated[float, Field(ge=1.0, le=180.0)] = 60.0,
+        max_output_chars: Annotated[int, Field(ge=500, le=MAX_GIT_OUTPUT_CHARS)] = 16000,
+    ) -> dict[str, Any]:
+        """Controlled Git release pipeline: stage explicit file paths, commit, and optionally push in one call (受控 Git 发布：单次调用完成显式路径暂存、提交与可选推送). Non-atomic across remote push: if local commit succeeds and push fails/times out, returns status='partial' with commitId and resumeFrom='push'."""
+        repo_dir = ctx.projects.file_path(repo_path)
+        if not repo_dir.is_dir():
+            raise FileNotFoundError(f"Repository directory does not exist: {repo_dir}")
+        protected = tuple(dict.fromkeys([*(getattr(ctx.projects, "protected", ()) or ()), state]))
+        clean_paths = _normalize_ship_paths(paths, repo_dir, protected)
+        for rel in clean_paths:
+            ctx.projects.path(repo_dir, rel)
+        git_bin = require_git()
+        return await asyncio.to_thread(
+            git_ship_sync,
+            git_bin,
+            repo_dir,
+            clean_paths,
+            message,
+            blocked=protected,
+            remote=remote,
+            branch=branch,
+            expected_head=expected_head,
+            push=push,
+            allow_existing_staged=allow_existing_staged,
+            timeout_seconds=timeout_seconds,
+            max_output_chars=max_output_chars,
+        )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def mcp_hub_search(query: str = "", server: str = "", include_schema: bool | None = None) -> dict[str, Any]:

@@ -387,7 +387,7 @@ def rule_review_action(
             impact[:180] or "agent_delegate 将调用外部代理修改工作区并可能运行验证命令。",
             impact[:180] or "agent_delegate invokes an external coding agent to modify workspace files.",
         )
-    if action in _HIGH_RISK_ACTIONS or (action == "git_exec" and "push" in str(args or "").lower()):
+    if action in _HIGH_RISK_ACTIONS or (action == "git_exec" and "push" in str(args or "").lower()) or (action == "git_ship" and bool((args or {}).get("push"))):
         return _pack(
             "high",
             f"高危操作（{action}），建议二次确认",
