@@ -161,10 +161,23 @@
     return entries;
   }
 
-  function formatStepMeta(step, { esc, formatTime }, extra = []) {
-    const [time, ...rest] = [formatTime(step.createdAt || ""), step.projectId, step.source, ...extra];
+  function formatStepMeta(step, { esc, formatTime, omitProject = false }, extra = []) {
+    const [time, ...rest] = [
+      formatTime(step.createdAt || ""),
+      omitProject ? "" : step.projectId,
+      step.source,
+      ...extra,
+    ];
     return [time && `<span>${esc(time)}</span>`, ...rest.filter(Boolean).map((text) => `<span>· ${esc(text)}</span>`)]
       .filter(Boolean).join("");
+  }
+
+  function formatShortTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   const pathActions = new Map([
@@ -435,6 +448,56 @@
     const avatar = (kind, label) => `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><img class="td-chat-avatar-img" src="${avatarSrc[kind] || avatarSrc.codex}" alt="${esc(label)}" /></span>`;
     const turnTitle = (step) => [formatAction(step.action), formatTime(step.createdAt || "")]
       .filter(Boolean).join(" · ");
+    const groupExpansion = readExpansion();
+    const renderStepCardsBlock = (stepList, keyPrefix) => {
+      if (!renderStep || !options.unifiedStream) {
+        return `<div class="td-chat-text td-chat-raw-body">${stepList.map((s) => `<div>• ${esc([formatAction(s.action), s.summary].filter(Boolean).join(" · "))}</div>`).join("")}</div>`;
+      }
+      const entriesForSub = displayEntries(stepList);
+      return `<div class="td-ops-list td-bubble-step-list">${entriesForSub.map(({ st, items }, idx) => {
+        if (!items || items.length === 1) return renderStep(st || items[0].st, idx);
+        const firstSt = items[0].st;
+        const title = formatAction(firstSt.action);
+        const count = en ? `${items.length} times` : `${items.length} 次`;
+        const gKey = firstSt.callId || firstSt.id || `${keyPrefix}:${firstSt.createdAt}:${idx}`;
+        const turnKey = `group:${gKey}`;
+        const isGroupOpen = groupExpansion.get(turnKey) === true;
+        const hasRun = items.some(({ st: x }) => classifyStepOutcome(x) === "running");
+        const realErrs = items.filter(({ st: x }) => classifyStepOutcome(x) === "real_error").length;
+        const gIcon = hasRun ? "🔄" : realErrs > 0 ? "⚠️" : "✅";
+        const gPill = hasRun
+          ? `<span class="pill info">${esc(formatStatus("running"))}</span>`
+          : realErrs > 0
+            ? `<span class="pill warn">${esc(formatStatus("error"))}</span>`
+            : `<span class="pill ok">${esc(formatStatus("ok"))}</span>`;
+        const eBadge = realErrs > 0
+          ? `<span class="td-group-err-badge">${en ? `${realErrs} ${realErrs === 1 ? "error" : "errors"}` : `含 ${realErrs} 项异常`}</span>`
+          : "";
+        return `<details class="td-section-card td-step-group" data-turn-key="${esc(turnKey)}"${isGroupOpen ? " open" : ""}>
+          <summary class="td-fold-summary">
+            <span class="td-ops-head">
+              <span class="td-ops-head-left">${caret}<span class="td-ops-idx">#${idx + 1}</span><span>${gIcon}</span><strong>${esc(title)}</strong>${eBadge}</span>
+              ${gPill}
+            </span>
+            <span class="td-ops-meta">${formatStepMeta(items[items.length - 1].st, options)}</span>
+            <span class="td-ops-summary td-fold-description">${esc(`${title} ${count}`)}</span>
+          </summary>
+          <div class="td-ops-list">${items.map(({ st: x }) => {
+            const oc = classifyStepOutcome(x);
+            const ci = oc === "running" ? "🔄" : isError(x.status) ? "⚠️" : "✅";
+            const cp = oc === "running" ? "info" : isError(x.status) ? "warn" : "ok";
+            const cs = x.status || (x.running ? "running" : "ok");
+            return `<div class="td-ops-step td-merged-step">
+              <div class="td-ops-head">
+                <div class="td-ops-meta"><span>${ci}</span>${formatStepMeta(x, options, [x.callId])}</div>
+                <span class="pill ${cp}">${esc(formatStatus(cs))}</span>
+              </div>
+              <div>${stepContent(x, esc, lang)}</div>
+            </div>`;
+          }).join("")}</div>
+        </details>`;
+      }).join("")}</div>`;
+    };
     const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }, { suppressRequest = false, suppressTake = false } = {}) => {
       const engine = first.engine || ref.engine || (isGeminiWebRoot(first) ? "gemini_web" : "");
       const engineKey = engine === "agy" ? "agy" : isGeminiWebEngine(engine) ? "gemini" : "codex";
@@ -546,9 +609,25 @@
               <span class="td-chat-raw-label-closed">${en ? `Investigation steps (${subSteps.length})` : `调查过程（${subSteps.length} 步）`}</span>
               <span class="td-chat-raw-label-open">${en ? `Collapse steps (${subSteps.length})` : `收起调查过程（${subSteps.length} 步）`}</span>
             </summary>
-            <div class="td-chat-text td-chat-raw-body">${subSteps.map((s) => `<div>• ${esc([formatAction(s.action), s.summary].filter(Boolean).join(" · "))}</div>`).join("")}</div>
+            ${renderStepCardsBlock(subSteps, "sub")}
           </details>`
         : "";
+      const diffStatusMap = (() => {
+        const map = new Map();
+        for (const d of (options.diffs || [])) {
+          const p = normalizedPath(d.path || d.name || "");
+          if (p) map.set(p, String(d.status || "").toLowerCase());
+        }
+        return map;
+      })();
+      const lookupFileStatus = (full) => {
+        const norm = normalizedPath(full);
+        if (diffStatusMap.has(norm)) return diffStatusMap.get(norm);
+        for (const [k, v] of diffStatusMap.entries()) {
+          if (k.endsWith("/" + norm) || norm.endsWith("/" + k)) return v;
+        }
+        return "";
+      };
       const changedFiles = (() => {
         const raw = [
           ...(Array.isArray(first.changedFiles) ? first.changedFiles : []),
@@ -576,6 +655,27 @@
               return { full, directory: norm.slice(0, lastSlash + 1), name: norm.slice(lastSlash + 1) };
             });
           const title = en ? `Changed files (${rows.length})` : `改动文件（${rows.length}）`;
+          if (options.compactFilePills) {
+            const nameCounts = new Map();
+            for (const r of rows) nameCounts.set(r.name, (nameCounts.get(r.name) || 0) + 1);
+            const pills = rows.map((row) => {
+              const st = lookupFileStatus(row.full);
+              const isAdd = st === "created" || st === "new" || st === "added";
+              const isDel = st === "deleted" || st === "removed";
+              const cls = isAdd ? " td-file-pill-added" : isDel ? " td-file-pill-deleted" : "";
+              const prefix = isAdd ? "+ " : isDel ? "- " : "";
+              let label = row.name;
+              if ((nameCounts.get(row.name) || 0) > 1 && row.directory) {
+                const parent = row.directory.replace(/\/$/, "").split("/").pop();
+                if (parent) label = `${parent}/${row.name}`;
+              }
+              return `<button type="button" class="td-file-pill${cls}" data-jump-file="${esc(row.full)}" title="${esc(row.full)}">${esc(prefix + label)}</button>`;
+            }).join("");
+            return `<div class="td-chat-changed-files">
+              <div class="td-chat-changed-files-head td-chat-meta">${esc(title)}</div>
+              <div class="td-file-pill-row">${pills}</div>
+            </div>`;
+          }
           return `<div class="td-chat-changed-files">
             <div class="td-chat-changed-files-head td-chat-meta">${esc(title)}</div>
             <ul class="td-summary-rows td-chat-changed-files-list">${rows.map((row) =>
@@ -590,15 +690,22 @@
       const reviewStatusHtml = reviewStatus
         ? `<div class="td-chat-review-status td-chat-review-${esc(reviewStatus.kind)}"><span class="td-chat-review-icon" aria-hidden="true">${reviewStatus.icon}</span><span>${esc(reviewStatus.label)}</span></div>`
         : "";
+      const reqTimeIso = first.createdAt || first.startedAt || "";
+      const replyTimeIso = ref.finishedAt || first.finishedAt || (lastPoll ? new Date(lastPoll * 1000).toISOString() : reqTimeIso);
+      const reqTimeShort = formatShortTime(reqTimeIso);
+      const replyTimeShort = formatShortTime(replyTimeIso);
+      const reqWithTime = reqHtml
+        ? `${reqHtml}${options.unifiedStream && reqTimeShort ? `<div class="td-chat-time td-chat-time-right" title="${esc(formatTime(reqTimeIso))}">${esc(reqTimeShort)}</div>` : ""}`
+        : "";
       return `<div class="td-chat-turn">
-        ${reqHtml}
+        ${reqWithTime}
         ${takeHtml}
         <div class="td-chat-message">
           ${avatar(engineKey, engineName)}
           <div class="td-chat-bubble td-chat-reply-${engineKey}">
             <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
-            ${subStepsHtml}
             ${replyBodyHtml}
+            ${subStepsHtml}
             ${changedFilesHtml}
             ${running && progressText && progressText !== reply
               ? `<div class="td-chat-text td-chat-progress">${esc(progressText)}</div>` : ""}
@@ -607,6 +714,7 @@
             ${reviewStatusHtml}
           </div>
         </div>
+        ${options.unifiedStream && replyTimeShort ? `<div class="td-chat-time td-chat-time-left" title="${esc(formatTime(replyTimeIso))}">${esc(replyTimeShort)}</div>` : ""}
       </div>`;
     };
     const engines = Object.entries(usage?.byEngine || {}).filter(([, entry]) => entry);
@@ -803,6 +911,109 @@
         <div class="td-chat-scroll" tabindex="0">${renderChatTimelineHtml()}</div>
       </details>`;
     };
+    if (options.unifiedStream && turns.length && renderStep) {
+      const rawNodes = [
+        ...turns.map((turn, idx) => ({ kind: "turn", ts: timestamp(turn.first), order: idx, turn })),
+        ...ordinarySteps.map((item, idx) => ({ kind: "host_ops", ts: timestamp(item.st), order: turns.length + idx, item })),
+      ].sort((a, b) => a.ts - b.ts || a.order - b.order);
+      const streamNodes = [];
+      for (const node of rawNodes) {
+        const prev = streamNodes[streamNodes.length - 1];
+        if (node.kind === "host_ops" && prev?.kind === "host_ops") {
+          prev.items.push(node.item);
+        } else if (node.kind === "host_ops") {
+          streamNodes.push({ kind: "host_ops", ts: node.ts, items: [node.item] });
+        } else {
+          streamNodes.push(node);
+        }
+      }
+      const renderHostOpsBubble = (group, batchIdx) => {
+        const stepList = (group.items || []).map(({ st }) => st);
+        if (!stepList.length) return "";
+        const hasRunning = stepList.some((s) => s.running || isRunning(s.status));
+        const hasFail = stepList.some((s) => classifyStepOutcome(s) === "real_error");
+        const pillClass = hasRunning ? "info" : hasFail ? "warn" : "ok";
+        const statusText = hasRunning
+          ? (en ? "Running" : "执行中")
+          : hasFail
+            ? (en ? "Has errors" : "含异常")
+            : (en ? "Done" : "完成");
+        const readCnt = stepList.filter((s) => /^(read_|list_|search_|project_inspect|git_read|file_access_scope|parse_doc)/.test(s.action || "")).length;
+        const editCnt = stepList.filter((s) => /^(apply_patch|patch_project_files|write_file|write_project_files|delete_file|move_file)/.test(s.action || "")).length;
+        const cmdCnt = stepList.filter((s) => /^(run_command|run_task|git_exec|git_ship)/.test(s.action || "")).length;
+        const summaryTags = [];
+        if (readCnt) summaryTags.push(en ? `Read ${readCnt}` : `读 ${readCnt}`);
+        if (editCnt) summaryTags.push(en ? `Edit ${editCnt}` : `改 ${editCnt}`);
+        if (cmdCnt) summaryTags.push(en ? `Cmd ${cmdCnt}` : `命令 ${cmdCnt}`);
+        const countText = en ? `${stepList.length} ${stepList.length === 1 ? "step" : "steps"}` : `${stepList.length} 步`;
+        const firstSt = stepList[0];
+        const lastSt = stepList[stepList.length - 1];
+        const foldKey = `host-ops:${firstSt.callId || firstSt.id || firstSt.createdAt || batchIdx}`;
+        const foldOpen = verifyExpansion.get(foldKey) === true;
+        const timeIso = lastSt.createdAt || firstSt.createdAt || "";
+        const timeShort = formatShortTime(timeIso);
+        return `<div class="td-chat-turn td-chat-host-ops-turn">
+          <div class="td-chat-message td-chat-request">
+            <div class="td-chat-bubble td-chat-host-ops-bubble">
+              <div class="td-chat-head td-chat-meta">
+                <strong>${en ? "Gemini · Local Operations" : "Gemini · 主控操作"}</strong>
+                <span class="pill ${pillClass}">${esc(statusText)}</span>
+                <span class="pill">${esc(countText)}</span>
+                ${summaryTags.length ? `<span class="td-host-ops-tags">${esc(summaryTags.join(" · "))}</span>` : ""}
+              </div>
+              <details class="td-verify-fold" data-verify-key="${esc(foldKey)}"${foldOpen ? " open" : ""}>
+                <summary>${en ? "View operation steps" : "展开操作步骤详情"}</summary>
+                ${renderStepCardsBlock(stepList, "host")}
+              </details>
+            </div>
+            ${avatar("gemini", "Gemini")}
+          </div>
+          ${timeShort ? `<div class="td-chat-time td-chat-time-right" title="${esc(formatTime(timeIso))}">${esc(timeShort)}</div>` : ""}
+        </div>`;
+      };
+      const recentPrompts = [];
+      let lastTake = "";
+      let lastTakeTs = -Infinity;
+      let hostIdx = 0;
+      const normalizeText = (text) => String(text || "").replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim();
+      const isDuplicatePrompt = (curPrompt, curSummary, curTs, curEngine, prev) => {
+        const hasTs = curTs > 0 && prev.ts > 0;
+        if (hasTs && Math.abs(curTs - prev.ts) > 180) return false;
+        if (curPrompt && prev.normPrompt && curPrompt === prev.normPrompt) return true;
+        if (!hasTs) return false;
+        const diffEngine = Boolean(curEngine && prev.engine && curEngine !== prev.engine);
+        if (diffEngine && curSummary && prev.normSummary && curSummary === prev.normSummary) return true;
+        if (!curPrompt || !prev.normPrompt) return false;
+        const minLen = Math.min(curPrompt.length, prev.normPrompt.length);
+        if (minLen >= 40 && (curPrompt.includes(prev.normPrompt) || prev.normPrompt.includes(curPrompt))) return true;
+        return false;
+      };
+      const streamHtml = streamNodes.map((node) => {
+        if (node.kind === "host_ops") return renderHostOpsBubble(node, hostIdx++);
+        const rawPrompt = node.turn.first.promptPreview || node.turn.jobRef?.promptPreview || node.turn.first.summary;
+        const { take, prompt } = splitModeratorTake(rawPrompt);
+        const normPrompt = normalizeText(prompt);
+        const normSummary = normalizeText(node.turn.first.promptUiSummary || node.turn.jobRef?.promptUiSummary || "");
+        const normTake = normalizeText(take);
+        const curEngine = String(node.turn.first.engine || node.turn.jobRef?.engine || "").toLowerCase();
+        const matched = recentPrompts.find((prev) => isDuplicatePrompt(normPrompt, normSummary, node.ts, curEngine, prev));
+        const suppressRequest = Boolean(matched);
+        const suppressTake = Boolean(normTake && normTake === lastTake && Math.abs(node.ts - lastTakeTs) <= 180);
+        if (matched) {
+          if (normPrompt.length > matched.normPrompt.length) matched.normPrompt = normPrompt;
+          if (!matched.normSummary && normSummary) matched.normSummary = normSummary;
+        } else if (normPrompt || normSummary) {
+          recentPrompts.push({ normPrompt, normSummary, ts: node.ts, engine: curEngine });
+          if (recentPrompts.length > 6) recentPrompts.shift();
+        }
+        if (normTake) {
+          lastTake = normTake;
+          lastTakeTs = node.ts;
+        }
+        return renderTurn(node.turn, { suppressRequest, suppressTake });
+      }).join("");
+      return { summaryHtml: "", entriesHtml: streamHtml, isUnifiedStream: true };
+    }
     const groupedForList = turns.length
       ? { ordinarySteps: remainingOrdinarySteps, turns: [turns[0]] }
       : { ordinarySteps: remainingOrdinarySteps, turns: [] };

@@ -2202,13 +2202,13 @@ def run_desktop_companion(
             dw = detail_holder["window"]
             if dw is not None:
                 try:
-                    dw.show()
-                    dw.restore()
-                    detail_holder["visible"] = True
                     if tid:
                         dw.evaluate_js(
                             f"window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)})"
                         )
+                    dw.show()
+                    dw.restore()
+                    detail_holder["visible"] = True
                     return {"ok": True, "created": False}
                 except Exception:
                     detail_holder["window"] = None

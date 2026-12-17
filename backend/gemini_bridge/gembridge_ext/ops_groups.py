@@ -838,16 +838,32 @@ def build_ops_groups(
         step.pop("_ambiguousJob", None)
     attached_ids = {id(step) for entries in followups_by_root.values() for step in entries}
     alt_chat_recs: dict[str, list[dict[str, Any]]] = {}
+    gw_recs: list[dict[str, Any]] = []
     seen_alt_jobs: set[tuple[str, str]] = set()
     for rec in engine_matches.values():
-        if rec.get("engine") in ("gemini_web", "gemini_web_2") and rec.get("threadId"):
-            tid = str(rec["threadId"])
+        if rec.get("engine") in ("gemini_web", "gemini_web_2"):
+            tid = str(rec.get("threadId") or "")
             jid = str(rec.get("jobId") or "")
             if (tid, jid) not in seen_alt_jobs:
                 seen_alt_jobs.add((tid, jid))
-                alt_chat_recs.setdefault(tid, []).append(rec)
+                gw_recs.append(rec)
+                if tid:
+                    alt_chat_recs.setdefault(tid, []).append(rec)
     for recs in alt_chat_recs.values():
         recs.sort(key=lambda r: float(r.get("startedTs") or r.get("createdTs") or 0.0))
+    gw_recs.sort(key=lambda r: float(r.get("startedTs") or r.get("createdTs") or 0.0))
+
+    _CLONE_SUBSTEP_ACTIONS = frozenset({
+        "read_lines",
+        "read_file",
+        "read_project_files",
+        "project_inspect",
+        "search_files",
+        "list_directory",
+        "git_read",
+        "parse_doc",
+        "file_access_scope",
+    })
 
     def _pick_alt_rec(recs: list[dict[str, Any]], step_ts: float) -> dict[str, Any]:
         if len(recs) == 1:
@@ -866,20 +882,57 @@ def build_ops_groups(
         prior = [r for r in recs if float(r.get("startedTs") or r.get("createdTs") or 0.0) <= step_ts]
         return prior[-1] if prior else recs[0]
 
-    if alt_chat_recs:
+    def _pick_active_gw_rec(step_ts: float, step_proj: str) -> dict[str, Any] | None:
+        if step_ts <= 0.0 or not gw_recs:
+            return None
+        best: tuple[float, dict[str, Any]] | None = None
+        for r in gw_recs:
+            r_proj = str(r.get("projectId") or "").strip()
+            if step_proj and r_proj and step_proj != r_proj:
+                continue
+            s_ts = float(r.get("startedTs") or r.get("createdTs") or 0.0)
+            if s_ts <= 0.0 or step_ts < s_ts + 1.2:
+                continue
+            f_ts = float(r.get("finishedTs") or 0.0)
+            is_running_rec = str(r.get("status") or "").lower() in ("running", "queued", "pending")
+            in_window = (
+                (is_running_rec and step_ts <= s_ts + 900.0)
+                or (f_ts > 0.0 and step_ts <= f_ts + 1.0)
+            )
+            if in_window:
+                dist = step_ts - s_ts
+                if best is None or dist < best[0]:
+                    best = (dist, r)
+        return best[1] if best is not None else None
+
+    if alt_chat_recs or gw_recs:
         for step in steps:
-            if id(step) in attached_ids or step.get("action") == "mcp_hub_call":
+            if id(step) in attached_ids or step.get("action") in ("mcp_hub_call", "agent_consult", "agent_delegate", "agent_job_status", "agent_job_cancel"):
                 continue
             cid = str(step.get("chatId") or "").strip()
+            step_ts = float(step.get("ts") or 0.0)
+            step_proj = str(step.get("projectId") or "").strip()
+            rec = None
             if cid and cid in alt_chat_recs:
-                rec = _pick_alt_rec(alt_chat_recs[cid], float(step.get("ts") or 0.0))
+                rec = _pick_alt_rec(alt_chat_recs[cid], step_ts)
+            elif step.get("action") in _CLONE_SUBSTEP_ACTIONS:
+                rec = _pick_active_gw_rec(step_ts, step_proj)
+            if rec is not None:
                 if not step.get("hiddenInSteps"):
                     rec.setdefault("subSteps", []).append(
                         {
+                            "id": step.get("id") or "",
+                            "callId": step.get("callId") or "",
                             "action": step.get("action") or "",
                             "summary": step.get("summary") or "",
+                            "log": step.get("log") or "",
                             "status": step.get("status") or "ok",
+                            "running": bool(step.get("running")),
                             "createdAt": step.get("createdAt") or "",
+                            "projectId": step.get("projectId") or "",
+                            "source": step.get("source") or "",
+                            "clientName": step.get("clientName") or "",
+                            "connectionId": step.get("connectionId") or "",
                         }
                     )
                 for fp in _extract_step_changed_files(step):

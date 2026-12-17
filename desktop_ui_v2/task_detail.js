@@ -11,7 +11,7 @@
       "td.reportUpdate": "进度更新",
       "td.notFound": "未找到该任务记录，可能已被清理。",
       "td.refresh": "刷新",
-      "td.rollbackTask": "回滚整次任务",
+      "td.rollbackTask": "回滚",
       "td.navOverview": "任务概览",
       "td.stepsAndReports": "步骤与进度播报",
       "td.changedFiles": "变更文件",
@@ -61,7 +61,7 @@
       "td.reportUpdate": "Update",
       "td.notFound": "Task record not found or already cleared.",
       "td.refresh": "Refresh",
-      "td.rollbackTask": "Rollback Task",
+      "td.rollbackTask": "Rollback",
       "td.navOverview": "Task Overview",
       "td.stepsAndReports": "Steps & Reports",
       "td.changedFiles": "Changed Files",
@@ -267,17 +267,95 @@
           : t("td.statusDone");
 
     const metaParts = [];
-    if (c.project || c.projectId) metaParts.push(`<span>${esc(c.project || c.projectId)}</span>`);
     if (c.chatTitle) metaParts.push(`<span title="${esc(c.chatId ? `Chat ${c.chatId}` : c.chatTitle)}">💬 ${esc(c.chatTitle)}</span>`);
-    const ts = formatLocalTime(c.updatedAt || c.createdAt || "");
-    if (ts) metaParts.push(`<span>${esc(ts)}</span>`);
-    if (c.kind === "ops") {
-      metaParts.push(`<span>${esc(t("td.opsStepCount", { count: window.opsChat.displayStepCount(c.steps || []) }))}</span>`);
-    } else if (c.stats && c.stats.total) {
-      metaParts.push(`<span>${c.stats.completed}/${c.stats.total}</span>`);
-    }
+    const totalDurationText = (() => {
+      const steps = Array.isArray(c.steps) ? c.steps : [];
+      let minMs = Infinity;
+      let maxMs = -Infinity;
+      let count = 0;
+      const track = (raw) => {
+        const ms = Date.parse(raw || "");
+        if (!Number.isFinite(ms)) return;
+        if (ms < minMs) minMs = ms;
+        if (ms > maxMs) maxMs = ms;
+        count += 1;
+      };
+      for (const s of steps) {
+        track(s.createdAt || s.startedAt);
+        track(s.finishedAt);
+      }
+      if (count < 2) {
+        track(c.createdAt);
+        track(c.updatedAt);
+      }
+      if (count < 2 || maxMs <= minMs) return "";
+      const sec = Math.max(0, Math.round((maxMs - minMs) / 1000));
+      if (sec <= 0) return "";
+      const en = state.lang === "en";
+      if (sec < 60) return en ? `Total ${sec}s` : `总耗时 ${sec}秒`;
+      const m = Math.floor(sec / 60);
+      const r = sec % 60;
+      if (m < 60) return en ? `Total ${m}m${r ? ` ${r}s` : ""}` : `总耗时 ${m}分${r ? `${r}秒` : ""}`;
+      const h = Math.floor(m / 60);
+      const rm = m % 60;
+      return en ? `Total ${h}h${rm ? ` ${rm}m` : ""}` : `总耗时 ${h}小时${rm ? `${rm}分` : ""}`;
+    })();
+    if (totalDurationText) metaParts.push(`<span>⏱ ${esc(totalDurationText)}</span>`);
     const meta = metaParts.join("<span>·</span>");
     if (metaEl.innerHTML !== meta) metaEl.innerHTML = meta;
+
+    const usageEl = document.getElementById("td-header-usage");
+    if (usageEl) {
+      const byEngine = c.usageSummary?.byEngine || {};
+      const entries = Object.entries(byEngine).filter(([, entry]) => entry);
+      if (!entries.length) {
+        usageEl.innerHTML = "";
+        usageEl.classList.add("hidden");
+      } else {
+        usageEl.classList.remove("hidden");
+        const en = state.lang === "en";
+        const { fmtTokDetail, fmtQuota } = window.opsChat;
+        const iconFor = (key) => {
+          if (key === "agy") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-agy.png" alt="AGY" /></span>`;
+          if (key === "codex") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gpt.png" alt="Codex" /></span>`;
+          if (key === "gemini_web") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gemini.png" alt="Gemini Web 1" /><span class="td-hu-badge">1</span></span>`;
+          if (key === "gemini_web_2") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gemini.png" alt="Gemini Web 2" /><span class="td-hu-badge">2</span></span>`;
+          return `<span class="td-hu-val">${esc(key.toUpperCase())}</span>`;
+        };
+        const fmtTokShort = (n) => {
+          const num = Number(n || 0);
+          if (!num) return "";
+          if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
+          if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+          return String(num);
+        };
+        const rowsHtml = entries.map(([key, entry]) => {
+          const isWeb = key === "gemini_web" || key === "gemini_web_2";
+          const engTitle = window.gbLabels?.ENGINE_META?.[key]?.shortName || key.toUpperCase();
+          const models = (entry.models || []).map((m) => window.formatModelLabel({ model: m, lang: state.lang })).filter(Boolean).join("/");
+          const tokDetail = fmtTokDetail(entry);
+          const quotaStr = fmtQuota(entry.quotaAfter);
+          const tip = [models ? `${engTitle} (${models})` : engTitle, tokDetail, quotaStr].filter(Boolean).join(" · ");
+          const parts = [];
+          if (isWeb) {
+            const runs = Number(entry.runs || 0);
+            if (runs > 0) parts.push(`<span class="td-hu-val">${esc(en ? `${runs} ${runs === 1 ? "run" : "runs"}` : `${runs} 轮`)}</span>`);
+          } else {
+            if (entry.totalTokens) parts.push(`<span class="td-hu-val">${esc(fmtTokShort(entry.totalTokens))} tok</span>`);
+            if (typeof entry.cacheHitPct === "number") parts.push(`<span class="td-hu-muted">${esc(en ? `Hit ${entry.cacheHitPct}%` : `命中 ${entry.cacheHitPct}%`)}</span>`);
+          }
+          if (quotaStr) parts.push(`<span class="td-hu-quota">${esc(quotaStr)}</span>`);
+          if (!parts.length) return "";
+          return `<div class="td-hu-row" title="${esc(tip)}">${iconFor(key)}${parts.join(`<span class="td-hu-sep">·</span>`)}</div>`;
+        }).filter(Boolean).join("");
+        if (!rowsHtml) {
+          usageEl.innerHTML = "";
+          usageEl.classList.add("hidden");
+        } else if (usageEl.innerHTML !== rowsHtml) {
+          usageEl.innerHTML = rowsHtml;
+        }
+      }
+    }
 
     if (c.canRollback && c.checkpointIds && c.checkpointIds.length) {
       restoreBtn.classList.remove("hidden");
@@ -289,6 +367,7 @@
   function renderSidebar() {
     const ovBtn = document.getElementById("nav-overview");
     const ovSub = document.getElementById("nav-overview-sub");
+    const ovTime = document.getElementById("nav-overview-time");
     const countEl = document.getElementById("td-files-count");
     const listEl = document.getElementById("td-file-list");
 
@@ -296,7 +375,7 @@
     const ovName = ovBtn.querySelector(".td-nav-name");
     if (state.card && state.card.kind === "ops") {
       if (ovName) ovName.textContent = t("td.opsStepsNav");
-      ovSub.textContent = t("td.opsStepCount", { count: (state.card.steps || []).length });
+      ovSub.textContent = t("td.opsStepCount", { count: window.opsChat.displayStepCount(state.card.steps || []) });
     } else if (state.card) {
       if (ovName) ovName.textContent = t("td.stepsAndReports");
       const st = state.card.stats || { completed: 0, total: 0 };
@@ -304,6 +383,11 @@
       ovSub.textContent = `${st.completed}/${st.total} · ${rCount}`;
     } else {
       ovSub.textContent = "";
+    }
+    if (ovTime) {
+      const ts = state.card ? formatLocalTime(state.card.updatedAt || state.card.createdAt || "") : "";
+      ovTime.textContent = ts;
+      ovTime.classList.toggle("hidden", !ts);
     }
 
     countEl.textContent = String(state.diffs.length);
@@ -319,10 +403,15 @@
         const { added, removed } = countDiffLines(entry.diff);
         const name = entry.name || shortFileName(entry.path);
         const dir = parentDir(entry.path);
+        const stNorm = String(entry.status || "").toLowerCase();
+        const isAdded = stNorm === "created" || stNorm === "new" || stNorm === "added";
+        const isDeleted = stNorm === "deleted" || stNorm === "removed";
+        const statusCls = isAdded ? " td-file-added" : isDeleted ? " td-file-deleted" : "";
+        const prefix = isAdded ? "+ " : isDeleted ? "- " : "";
         return `
-          <button type="button" class="td-nav-item${active ? " active" : ""}" data-view="${key}" title="${esc(entry.path || name)}">
+          <button type="button" class="td-nav-item${active ? " active" : ""}${statusCls}" data-view="${key}" title="${esc(entry.path || name)}">
             <div class="td-nav-main">
-              <span class="td-nav-name">${esc(name)}</span>
+              <span class="td-nav-name">${esc(prefix + name)}</span>
               ${dir ? `<span class="td-nav-sub">${esc(dir)}</span>` : ""}
             </div>
             <span class="td-diff-stats">
@@ -386,8 +475,12 @@
     if (c.kind === "ops") {
       const { fmtTokDetail, fmtQuota, formatStepMeta, stepContent, render, replaceCard } = window.opsChat;
       const steps = c.steps || [];
-      const { summaryHtml, entriesHtml } = render(steps, {
+      const { entriesHtml, isUnifiedStream } = render(steps, {
         usage: c.usageSummary,
+        diffs: state.diffs,
+        unifiedStream: true,
+        compactFilePills: true,
+        omitProject: true,
         lang: state.lang, esc, formatTime: formatLocalTime,
         formatAction: (action) => window.gbLabels.formatActionLabel(action, state.lang),
         formatStatus: (status) => window.gbLabels.formatStepStatus(status, state.lang),
@@ -408,20 +501,24 @@
                 <span class="pill ${pillCls}">${esc(window.gbLabels.formatStepStatus(st.status, state.lang))}</span>
               </div>
               <div class="td-ops-meta">
-                ${formatStepMeta(st, { esc, formatTime: formatLocalTime }, [tokStr, qStr])}
+                ${formatStepMeta(st, { esc, formatTime: formatLocalTime, omitProject: true }, [tokStr, qStr])}
               </div>
               ${stepContent(st, esc, state.lang)}
             </div>
           `;
         },
       });
-      const stepsHtml = entriesHtml
-        ? `<div class="td-ops-list">${entriesHtml}</div>`
+      mainEl.classList.toggle("td-main-stream", Boolean(isUnifiedStream));
+      const bodyHtml = entriesHtml
+        ? (isUnifiedStream
+          ? `<div class="td-unified-stream">${entriesHtml}</div>`
+          : `<div class="td-ops-list">${entriesHtml}</div>`)
         : `<div class="muted" style="font-size:12.5px;">${esc(t("td.opsNoSteps"))}</div>`;
 
-      replaceCard(mainEl, state.taskId, `${summaryHtml}${stepsHtml}`, { skipUnchanged: true });
+      replaceCard(mainEl, state.taskId, bodyHtml, { skipUnchanged: true });
       return;
     }
+    mainEl.classList.remove("td-main-stream");
 
     const todos = c.todos || [];
     const reports = c.reports || [];
@@ -547,12 +644,41 @@
     if (state.selectedView === "overview") renderMain();
   }
 
+  function renderLoadingSkeleton() {
+    const titleEl = document.getElementById("td-title");
+    const statusEl = document.getElementById("td-status-pill");
+    const metaEl = document.getElementById("td-meta");
+    const usageEl = document.getElementById("td-header-usage");
+    const restoreBtn = document.getElementById("btn-td-restore");
+    const ovSub = document.getElementById("nav-overview-sub");
+    const ovTime = document.getElementById("nav-overview-time");
+    const countEl = document.getElementById("td-files-count");
+    const listEl = document.getElementById("td-file-list");
+    const mainEl = document.getElementById("td-main");
+    if (titleEl) titleEl.textContent = t("td.loading");
+    if (statusEl) statusEl.style.display = "none";
+    if (metaEl) metaEl.innerHTML = "";
+    if (usageEl) { usageEl.innerHTML = ""; usageEl.classList.add("hidden"); }
+    if (restoreBtn) restoreBtn.classList.add("hidden");
+    if (ovSub) ovSub.textContent = "";
+    if (ovTime) { ovTime.textContent = ""; ovTime.classList.add("hidden"); }
+    if (countEl) countEl.textContent = "0";
+    if (listEl) listEl.innerHTML = "";
+    if (mainEl) {
+      mainEl.classList.remove("td-main-stream");
+      delete mainEl.dataset.opsChatId;
+      mainEl.innerHTML = `<div class="td-empty">${esc(t("td.loading"))}</div>`;
+      mainEl.scrollTop = 0;
+    }
+  }
+
   async function loadFull(taskId, { keepSelection, isCurrent }) {
     if (!isCurrent()) return;
     if (taskId && taskId !== state.taskId) {
       state.card = null;
       state.diffs = [];
-      document.getElementById("btn-td-restore").classList.add("hidden");
+      state.selectedView = "overview";
+      renderLoadingSkeleton();
     }
     const mainEl = document.getElementById("td-main");
     if (String(taskId || "").startsWith("ops_")) {
@@ -676,6 +802,26 @@
           Promise.resolve(bridge.copy_text(text)).then(() => toast(t("td.pathCopied"))).catch(() => {});
         } else if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(text).then(() => toast(t("td.pathCopied"))).catch(() => {});
+        }
+        return;
+      }
+      const jumpFile = e.target.closest("[data-jump-file]");
+      if (jumpFile) {
+        const normP = (p) => String(p || "").replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+        const target = normP(jumpFile.dataset.jumpFile);
+        if (target && state.diffs.length) {
+          let idx = state.diffs.findIndex((entry) => normP(entry.path || entry.name) === target);
+          if (idx < 0) {
+            idx = state.diffs.findIndex((entry) => {
+              const ep = normP(entry.path || entry.name);
+              return ep.endsWith("/" + target) || target.endsWith("/" + ep);
+            });
+          }
+          if (idx >= 0) {
+            state.selectedView = `file:${idx}`;
+            renderSidebar();
+            renderMain();
+          }
         }
         return;
       }
