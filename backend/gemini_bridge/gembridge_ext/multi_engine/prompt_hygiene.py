@@ -845,6 +845,12 @@ def build_hygiene_prefix(
         if anchor_lines:
             gw_lines.append("目标文件与行号：")
             gw_lines.extend(anchor_lines)
+        if not is_followup and (scoped or anchor_lines):
+            repo_hint = str(project_root) if project_root is not None else "."
+            gw_lines.append(
+                f'工具快路径：看改动优先 1 次 git_read(action="diff", repo_path="{repo_hint}")；'
+                "批量读用 read_project_files；已知符号用 project_inspect(read_symbols=...)。"
+            )
         return "\n".join(gw_lines) + "\n\n"
 
     if is_followup:
