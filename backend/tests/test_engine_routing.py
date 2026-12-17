@@ -307,6 +307,63 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
         wm_py = build_write_tool_pilot_guard(self.state, changed_files=["backend/gemini_bridge/permission_engine.py"])
         self.assertIn("review=smart:needed(high)", wm_py)
 
+        # attach_write_tool_pilot_guard across all 4 direct write tools + dry_run + large HTML
+        from types import SimpleNamespace
+        from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import attach_write_tool_pilot_guard
+
+        # 1) apply_patch dry_run / written=False -> skipped
+        dry = attach_write_tool_pilot_guard(
+            self.state, tool_name="apply_patch", args={}, scope=None,
+            raw={"path": "backend/app.py", "written": False, "changed": True, "diff": "+x\n"},
+        )
+        self.assertNotIn("pilotGuard", dry)
+
+        # 2) apply_patch written=True -> attached
+        real_patch = attach_write_tool_pilot_guard(
+            self.state, tool_name="apply_patch", args={}, scope=None,
+            raw={"path": "desktop_ui_v2/hud.css", "written": True, "changed": True, "diff": "+a:1;\n"},
+        )
+        self.assertIn("review=smart:skip(style)", real_patch["pilotGuard"])
+
+        # 3) patch_project_files -> ignores unchanged files & reads top-level diff for small HTML+CSS
+        batch_patch = attach_write_tool_pilot_guard(
+            self.state, tool_name="patch_project_files", args={}, scope=None,
+            raw={
+                "written": True,
+                "diff": "--- a/hud.html\n+++ b/hud.html\n-<span>A</span>\n+<span>B</span>\n",
+                "diff_truncated": False,
+                "files": [
+                    {"path": "backend/gemini_bridge/permission_engine.py", "changed": False},
+                    {"path": "desktop_ui_v2/hud.html", "changed": True},
+                    {"path": "desktop_ui_v2/hud.css", "changed": True},
+                ],
+            },
+        )
+        self.assertIn("review=smart:skip(style)", batch_patch["pilotGuard"])
+
+        # 4) write_project_files -> reads results[] where ok=True & counts content lines
+        big_html = "\n".join(f"<div>{i}</div>" for i in range(40))
+        wpf = attach_write_tool_pilot_guard(
+            self.state,
+            tool_name="write_project_files",
+            args={"files": [{"path": "desktop_ui_v2/page.html", "content": big_html}]},
+            scope=None,
+            raw={"results": [{"path": "E:\\repo\\desktop_ui_v2\\page.html", "ok": True}]},
+        )
+        self.assertIn("review=smart:needed(logic)", wpf["pilotGuard"])
+
+        # 5) write_file (returns str) -> appends watermark & counts lines
+        wf = attach_write_tool_pilot_guard(
+            self.state,
+            tool_name="write_file",
+            args={"path": "desktop_ui_v2/page.html", "content": big_html},
+            scope=SimpleNamespace(targets=["E:\\repo\\desktop_ui_v2\\page.html"]),
+            raw="Wrote 500 bytes to E:\\repo\\desktop_ui_v2\\page.html",
+        )
+        self.assertIsInstance(wf, str)
+        self.assertIn("[PILOT_GUARD |", wf)
+        self.assertIn("review=smart:needed(logic)", wf)
+
 
 if __name__ == "__main__":
     unittest.main()

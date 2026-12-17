@@ -377,7 +377,7 @@ def classify_closed_loop_review(
     *,
     gemini_web_enabled: bool = True,
     changed_files: list[str] | tuple[str, ...] = (),
-    diff_lines: int = 0,
+    diff_lines: int | None = None,
 ) -> tuple[str, str]:
     """Deterministic closed-loop review classification for post-edit routing.
 
@@ -425,18 +425,32 @@ def classify_closed_loop_review(
     non_doc = [p for p in norm_paths if not _is_doc(p)]
     if all(_is_style_or_copy(p) for p in non_doc):
         return "smart:skip(style)", "skip"
-    if all(_is_style_or_copy(p) or Path(p.lower()).suffix == ".html" for p in non_doc) and diff_lines <= 20:
+    if (
+        all(_is_style_or_copy(p) or Path(p.lower()).suffix == ".html" for p in non_doc)
+        and diff_lines is not None
+        and 0 < diff_lines <= 20
+    ):
         return "smart:skip(style)", "skip"
     if len(non_doc) >= 3:
         return "smart:needed(high)", "needed"
     return "smart:needed(logic)", "needed"
 
 
+def _count_unified_diff_lines(diff_text: str) -> int:
+    if not diff_text:
+        return 0
+    return sum(
+        1 for ln in diff_text.splitlines()
+        if (ln.startswith("+") and not ln.startswith("+++"))
+        or (ln.startswith("-") and not ln.startswith("---"))
+    )
+
+
 def build_write_tool_pilot_guard(
     state_dir: Path,
     *,
     changed_files: list[str] | tuple[str, ...] = (),
-    diff_lines: int = 0,
+    diff_lines: int | None = None,
 ) -> str:
     """Lightweight real-time PILOT_GUARD watermark for direct file-edit tools."""
     from .config import get_multi_engine_config
@@ -455,6 +469,89 @@ def build_write_tool_pilot_guard(
         gemini_web_enabled=web_on,
         closed_loop_review=review_tag,
     )
+
+
+def attach_write_tool_pilot_guard(
+    state_dir: Path,
+    *,
+    tool_name: str,
+    args: dict[str, Any] | None,
+    scope: Any,
+    raw: Any,
+) -> Any:
+    """Attach live PILOT_GUARD watermark to direct file-write tool outputs."""
+    if tool_name not in {"apply_patch", "write_file", "patch_project_files", "write_project_files"}:
+        return raw
+    req_args = args if isinstance(args, dict) else {}
+
+    if tool_name == "write_file":
+        if not isinstance(raw, str):
+            return raw
+        targets = getattr(scope, "targets", None) or ()
+        path_str = str(req_args.get("path") or (targets[0] if targets else "")).strip()
+        if not path_str:
+            return raw
+        content = str(req_args.get("content") or "")
+        line_count = len(content.splitlines()) if content else 0
+        wm = build_write_tool_pilot_guard(state_dir, changed_files=[path_str], diff_lines=line_count)
+        return f"{raw}\n{wm}"
+
+    if not isinstance(raw, dict):
+        return raw
+
+    changed_paths: list[str] = []
+    diff_lines: int | None = None
+
+    if tool_name == "apply_patch":
+        if raw.get("written") is False or raw.get("changed") is False:
+            return raw
+        if isinstance(raw.get("path"), str) and raw["path"]:
+            changed_paths.append(raw["path"])
+        diff_lines = None if raw.get("diff_truncated") else _count_unified_diff_lines(str(raw.get("diff") or ""))
+    elif tool_name == "patch_project_files":
+        if raw.get("written") is False:
+            return raw
+        item_diff = 0
+        for item in (raw.get("files") or []):
+            if not isinstance(item, dict) or item.get("changed") is False:
+                continue
+            p = str(item.get("path") or "").strip()
+            if p:
+                changed_paths.append(p)
+                item_diff += _count_unified_diff_lines(str(item.get("diff") or ""))
+        if raw.get("diff_truncated"):
+            diff_lines = None
+        else:
+            top_diff = _count_unified_diff_lines(str(raw.get("diff") or ""))
+            diff_lines = top_diff if top_diff > 0 else item_diff
+    elif tool_name == "write_project_files":
+        ok_paths: list[str] = []
+        for item in (raw.get("results") or []):
+            if isinstance(item, dict) and item.get("ok") is True:
+                p = str(item.get("path") or "").strip()
+                if p:
+                    ok_paths.append(p)
+        if not ok_paths:
+            return raw
+        changed_paths = ok_paths
+        norm_ok = {p.replace("\\", "/").lower() for p in ok_paths}
+        total_lines = 0
+        for f_arg in (req_args.get("files") or []):
+            if not isinstance(f_arg, dict):
+                continue
+            fp = str(f_arg.get("path") or "").strip().replace("\\", "/").lower()
+            if fp and (fp in norm_ok or any(ok.endswith(f"/{fp}") or ok == fp for ok in norm_ok)):
+                txt = str(f_arg.get("content") or "")
+                total_lines += len(txt.splitlines()) if txt else 0
+        diff_lines = total_lines if total_lines > 0 else None
+
+    if changed_paths:
+        raw["pilotGuard"] = build_write_tool_pilot_guard(
+            state_dir,
+            changed_files=changed_paths,
+            diff_lines=diff_lines,
+        )
+    return raw
 
 
 def format_pilot_guard_watermark(
