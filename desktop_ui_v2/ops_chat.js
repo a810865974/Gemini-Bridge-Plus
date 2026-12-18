@@ -324,8 +324,10 @@
   }
 
   function turnModel(first, ref, lang) {
+    const nonAuto = (v) => (v && String(v).trim().toLowerCase() !== "auto" ? v : "");
     return window.formatModelLabel({
-      model: first.model || ref.model, effort: first.effort || ref.effort,
+      model: nonAuto(first.model) || nonAuto(ref.model) || first.model || ref.model,
+      effort: nonAuto(first.effort) || nonAuto(ref.effort) || first.effort || ref.effort,
       engine: first.engine || ref.engine, lang: lang === "zh" ? "zh-CN" : lang,
     });
   }
@@ -739,8 +741,8 @@
     const engines = Object.entries(usage?.byEngine || {}).filter(([, entry]) => entry);
     const rows = engines.map(([key, entry]) => {
       const engine = engineLabel(key, key.toUpperCase());
-      const models = entry.models?.map((model) => window.formatModelLabel({ model, lang }));
-      const efforts = entry.efforts?.map((effort) => window.formatModelLabel({ effort, lang }));
+      const models = entry.models?.map((model) => window.formatModelLabel({ model, lang })).filter(Boolean);
+      const efforts = entry.efforts?.map((effort) => window.formatModelLabel({ effort, lang })).filter(Boolean);
       const config = [models?.join("/"), efforts?.join("/")].filter(Boolean).join(" ");
       const tokens = fmtTokDetail(entry);
       const quota = fmtQuota(entry.quotaAfter);

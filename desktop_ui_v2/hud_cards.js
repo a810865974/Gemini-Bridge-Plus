@@ -315,8 +315,8 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         const eb = byEng[ek];
         if (!eb) continue;
         const engine = ENGINE_META[ek]?.shortName || (ek === "gemini_web" ? "Gemini" : ek.toUpperCase());
-        const models = eb.models?.map((model) => window.formatModelLabel({ model, lang: state.lang }));
-        const efforts = eb.efforts?.map((effort) => window.formatModelLabel({ effort, lang: state.lang }));
+        const models = eb.models?.map((model) => window.formatModelLabel({ model, lang: state.lang })).filter(Boolean);
+        const efforts = eb.efforts?.map((effort) => window.formatModelLabel({ effort, lang: state.lang })).filter(Boolean);
         const config = [models?.join("/"), efforts?.join("/")].filter(Boolean).join(" ");
         const label = config ? `${engine} (${config})` : engine;
         const tLine = formatTokenLine(eb);
@@ -443,9 +443,10 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
                 labelHtml = `${esc(`${actionLabel} · ${count}`)}${errBadge}`;
               } else if (hasBadge) {
                 const badgeEngine = isGeminiWebStep ? "gemini_web" : engine;
+                const nonAuto = (v) => (v && String(v).trim().toLowerCase() !== "auto" ? v : "");
                 modelTip = window.formatModelLabel({
-                  model: st.model || ref.model || (!legacyEffort && legacy) || (isGeminiWebStep ? "4 Neon" : ""),
-                  effort: st.effort || ref.effort || legacyEffort,
+                  model: nonAuto(st.model) || nonAuto(ref.model) || (!legacyEffort && legacy) || st.model || ref.model || (isGeminiWebStep ? "4 Neon" : ""),
+                  effort: nonAuto(st.effort) || nonAuto(ref.effort) || legacyEffort || st.effort || ref.effort,
                   engine: isGeminiWebStep ? "Gemini" : badgeEngine, lang: state.lang,
                 });
                 const meta = isGeminiWebStep

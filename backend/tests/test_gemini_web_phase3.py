@@ -350,6 +350,38 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(fake.calls[1]["skip_if_followup"])
             self.assertEqual(fake.calls[1]["tab_id"], "tab-abc")
 
+    async def test_manager_writes_back_applied_model_and_clears_auto_effort(self) -> None:
+        fake = _FakeDriver(
+            GeminiWebResult(
+                ok=True,
+                text="Applied Neon reply",
+                status="completed",
+                tab_id="tab-neon",
+                model_applied="Neon",
+                thinking_level_applied="",
+            )
+        )
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.gemini_web_runner.get_gemini_web_driver",
+            new=AsyncMock(return_value=fake),
+        ):
+            r = await self.mgr.start_job(
+                project_id="proj",
+                project_root=self.project_dir,
+                prompt="Review this patch",
+                engine="gemini_web",
+                readonly=True,
+                wait_sec=5,
+                connection_id="conn-1",
+            )
+            self.assertEqual(r["status"], "completed")
+            self.assertEqual(r["model"], "Neon")
+            self.assertEqual(r["effort"], "")
+            self.assertEqual(r["badge"], "Gemini Web · Neon")
+        self.assertEqual(self.mgr._format_badge("gemini_web", "auto", "low"), "Gemini Web · low")
+        self.assertEqual(self.mgr._format_badge("gemini_web", "", ""), "Gemini Web")
+        self.assertEqual(self.mgr._format_badge("gemini_web_2", "Neon", "medium"), "Gemini Web 2 · Neon · medium")
+
     async def test_manager_propagates_rate_limited_and_cancel(self) -> None:
         rl_driver = _FakeDriver(
             GeminiWebResult(ok=False, text="", status="rate_limited", error="HTTP 429", tab_id="tab-1")

@@ -682,10 +682,16 @@ class MultiEngineManager:
     def _format_badge(self, engine: str, model: str, effort: str) -> str:
         if engine == "codex":
             return f"Codex · {effort}"
-        if engine == "gemini_web":
-            return f"Gemini Web · {effort}"
-        if engine == "gemini_web_2":
-            return f"Gemini Web 2 · {effort}"
+        if engine in ("gemini_web", "gemini_web_2"):
+            prefix = "Gemini Web 2" if engine == "gemini_web_2" else "Gemini Web"
+            parts: list[str] = []
+            m_clean = str(model or "").strip()
+            e_clean = str(effort or "").strip()
+            if m_clean and m_clean.lower() != "auto":
+                parts.append(m_clean)
+            if e_clean and (e_clean.lower() != "auto" or not parts):
+                parts.append(e_clean)
+            return f"{prefix} · {' · '.join(parts)}" if parts else prefix
         short_model = model or "AGY"
         for prefix in ("gemini-4-", "gemini-3.8-", "gemini-3."):
             if short_model.lower().startswith(prefix):

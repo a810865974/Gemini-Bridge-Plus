@@ -1303,6 +1303,16 @@ async def run_start_job(
                         ("zeroSignalRetried", gw_meta.get("zeroSignalRetried") or None),
                     ) if v not in (None, "")
                 }
+                applied_model = str(gw_meta.get("modelApplied") or "").strip()
+                applied_effort = str(gw_meta.get("thinkingLevelApplied") or "").strip()
+                if applied_model:
+                    job["model"] = applied_model
+                if applied_effort:
+                    job["effort"] = applied_effort
+                elif applied_model and str(job.get("effort") or "").strip().lower() == "auto":
+                    job["effort"] = ""
+                if applied_model or applied_effort:
+                    job["badge"] = mgr._format_badge(eng, job["model"], job["effort"])
             if res.get("retryAfterSec") is not None:
                 job["retryAfterSec"] = res["retryAfterSec"]
             if is_gemini_web_engine(eng) and (
@@ -1561,10 +1571,10 @@ async def run_start_job(
     resp: dict[str, Any] = {
         "jobId": job_id,
         "status": job["status"],
-        "badge": badge,
+        "badge": job["badge"],
         "engine": eng,
-        "model": mdl,
-        "effort": eff,
+        "model": job["model"],
+        "effort": job["effort"],
         "threadId": job["threadId"],
         "changedFiles": job["changedFiles"],
         "checkpointId": job["checkpointId"],
