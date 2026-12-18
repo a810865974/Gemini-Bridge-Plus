@@ -6,6 +6,8 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
   let _hudNewModelsCache = [];
   let _hudNewModelsSeenSent = false;
   let _lastQuotaData = null;
+  let _globalLoading = false;
+  const _lastEngineRefreshAt = new Map();
   const _engineLoadingCounts = new Map();
 
   function mergeQuotaSnapshot(prev, incoming) {
@@ -202,13 +204,26 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
     const runOne = async (targetEngine) => {
       if (force) {
         if (targetEngine) setEngineLoading(strip, targetEngine, 1);
-        else strip.classList.add("is-loading");
+        else {
+          _globalLoading = true;
+          strip.classList.add("is-loading");
+        }
       }
       try {
         const params = targetEngine ? { force, engine: targetEngine } : { force };
         const res = await dispatch("multi_engine.quota.get", params);
         if (res.ok && res.data) {
           renderDualQuota(res.data);
+          if (force) {
+            const tsNow = Date.now();
+            if (targetEngine) {
+              _lastEngineRefreshAt.set(targetEngine, tsNow);
+            } else {
+              for (const k of ["codex", "agy", "gemini_web", "gemini_web_2"]) {
+                _lastEngineRefreshAt.set(k, tsNow);
+              }
+            }
+          }
         } else if (!targetEngine || !_lastQuotaData) {
           renderDualQuota(null, res?.error?.message || "查询失败");
         }
@@ -219,7 +234,10 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
       } finally {
         if (force) {
           if (targetEngine) setEngineLoading(strip, targetEngine, -1);
-          else strip.classList.remove("is-loading");
+          else {
+            _globalLoading = false;
+            strip.classList.remove("is-loading");
+          }
         }
       }
     };
@@ -240,6 +258,30 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
     await runOne(engine);
   }
 
+  async function refreshQuotaIfStale(maxAgeMs = 3600000) {
+    if (!_pluginEnabled || !_lastQuotaData || _globalLoading) return false;
+    const candidates = [
+      { key: "codex", enabled: _lastQuotaData.codexEnabled !== false, tsKey: "codexFetchedTs" },
+      { key: "agy", enabled: _lastQuotaData.agyEnabled !== false, tsKey: "agyFetchedTs" },
+      { key: "gemini_web", enabled: _lastQuotaData.geminiWebEnabled !== false, tsKey: "webFetchedTs" },
+      { key: "gemini_web_2", enabled: _lastQuotaData.geminiWeb2Enabled === true, tsKey: "web2FetchedTs" },
+    ];
+    const now = Date.now();
+    const staleEngines = [];
+    for (const c of candidates) {
+      if (!c.enabled || (_engineLoadingCounts.get(c.key) || 0) > 0) continue;
+      const fetchedMs = Number(_lastQuotaData[c.tsKey] || 0) * 1000;
+      const lastRef = Math.max(_lastEngineRefreshAt.get(c.key) || 0, fetchedMs);
+      if (lastRef <= 0 || now - lastRef >= maxAgeMs) {
+        _lastEngineRefreshAt.set(c.key, now);
+        staleEngines.push(c.key);
+      }
+    }
+    if (!staleEngines.length) return false;
+    await Promise.allSettled(staleEngines.map((eng) => loadDualQuota({ force: true, engine: eng })));
+    return true;
+  }
+
   function bindQuotaEvents() {
     const quotaStrip = document.getElementById("hud-quota-strip");
     if (quotaStrip) {
@@ -258,5 +300,5 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
     }
   }
 
-  return { bindQuotaEvents, loadDualQuota };
+  return { bindQuotaEvents, loadDualQuota, refreshQuotaIfStale };
 };

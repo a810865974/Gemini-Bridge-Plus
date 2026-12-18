@@ -233,7 +233,7 @@
   };
 
   const { createQuota, createCards } = window.GeminiBridgeHud;
-  const { bindQuotaEvents, loadDualQuota } = createQuota({ dispatch });
+  const { bindQuotaEvents, loadDualQuota, refreshQuotaIfStale } = createQuota({ dispatch });
   const {
     renderOpsGroups, openOpsDetail, showOpsStep,
   } = createCards({ state, t, esc, dispatch, api, toast });
@@ -1387,14 +1387,17 @@
       if (e.key === "gb_plus_lang") applyHudLanguage(e.newValue || "zh-CN");
       if (e.key === "gb_plus_theme") applyThemeFromStorage();
     });
+    const QUOTA_AUTO_REFRESH_MS = 60 * 60 * 1000;
     let initialQuota = true;
     const refreshVisible = () => {
       if (document.hidden) return;
       pollLoop().then(() => {
-        if (initialQuota && !document.hidden) {
+        if (document.hidden) return;
+        if (initialQuota) {
           initialQuota = false;
-          return loadDualQuota({ force: false });
+          return loadDualQuota({ force: false }).then(() => refreshQuotaIfStale(QUOTA_AUTO_REFRESH_MS));
         }
+        return refreshQuotaIfStale(QUOTA_AUTO_REFRESH_MS);
       }).catch(() => {});
     };
     requestAnimationFrame(() => setTimeout(refreshVisible, 750));
