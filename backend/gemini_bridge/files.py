@@ -365,6 +365,32 @@ def add_file_tools(
         """Create or replace a local file in the user's project directory (在用户本机创建或覆写本地文件，需本机审批；设 overwrite=true 才覆盖). Parents must exist."""
         p = get_path(path)
         data = content.encode("utf-8") if encoding == "utf8" else base64.b64decode(content, validate=True)
+        prepare_write_target(p, overwrite)
+        if projects is not None and (state_dir := getattr(projects, "state_dir", None)) is not None:
+            from .gembridge_ext.checkpoints import record_before_edit
+
+            proj_id = ""
+            try:
+                p_resolved = p.resolve()
+                best_len = -1
+                for pid, spec in (projects.config.get("projects") or {}).items():
+                    root_str = spec.get("root") if isinstance(spec, dict) else ""
+                    if not root_str:
+                        continue
+                    root_p = Path(root_str).resolve()
+                    if p_resolved.is_relative_to(root_p) and len(root_p.parts) > best_len:
+                        proj_id = pid
+                        best_len = len(root_p.parts)
+                if not proj_id and not Path(path).expanduser().is_absolute():
+                    proj_id = projects.select()[0]
+            except Exception:
+                proj_id = ""
+            record_before_edit(
+                [p],
+                action="write_file",
+                project=proj_id,
+                directory=state_dir,
+            )
         written = write_bytes_atomic(p, data, overwrite=overwrite)
         return f"Wrote {written} bytes to {p}"
 

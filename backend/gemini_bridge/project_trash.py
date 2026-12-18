@@ -62,7 +62,7 @@ class ProjectTrash:
         self.lock = threading.Lock()
 
     def run(self, value, mode, token, project, worktree):
-        _, _, checkout = self.projects.select(project, worktree)
+        project_id, _, checkout = self.projects.select(project, worktree)
         path = checked_path(self.projects, checkout, value)
         if not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError("Only one regular file can be trashed, not a directory or symlink.")
@@ -92,6 +92,15 @@ class ProjectTrash:
                         "instruction":"Show the exact path; only trash after the user confirms this file."}
             if record[4] != digest:
                 raise ValueError("File content no longer matches the preview.")
+            if (state_dir := getattr(self.projects, "state_dir", None)) is not None:
+                from .gembridge_ext.checkpoints import record_before_edit
+
+                record_before_edit(
+                    [path],
+                    action="delete_file",
+                    project=project_id,
+                    directory=state_dir,
+                )
             self.trash(path,parent)
             return {**info, "state":"trashed","recovery":"Restore from the owner's desktop Trash."}
 
