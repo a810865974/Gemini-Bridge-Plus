@@ -285,7 +285,7 @@ def register_window_screenshot(ctx):
         limit: Annotated[int, Field(ge=1, le=100)] = 40,
         project: str | None = None,
     ) -> CallToolResult:
-        """列出当前可见且未最小化的 Windows 顶层窗口标题与进程名，便于传入 window_screenshot。List visible, non-minimized Windows top-level windows (title, process_name, dimensions, unique_title) before calling window_screenshot. Optional case-insensitive query filters by title or process name."""
+        """List visible, non-minimized Windows top-level windows (列出可见 Windows 窗口: title, process_name, dimensions, unique_title) before calling window_screenshot. Optional case-insensitive query filters by title or process name."""
         summary = await asyncio.to_thread(enumerate_windows, query=query, limit=limit)
         return CallToolResult(
             structuredContent=summary,
@@ -297,7 +297,7 @@ def register_window_screenshot(ctx):
         window_title: Annotated[str, Field(min_length=1, max_length=512, pattern=r"^[^\x00-\x1f\x7f]+$")],
         project: str | None = None,
     ) -> CallToolResult:
-        """截取指定 Windows 窗口并返回文件信息（可先调用 list_windows 获取准确标题）。Capture a unique visible Windows window by exact title. Call list_windows first if unsure of the exact title. Pass screenshot_path directly to read_image. If pending, get the path from approval_status after approval."""
+        """Capture a unique visible Windows window by exact title (截取指定 Windows 窗口; call list_windows first if unsure). Pass screenshot_path directly to read_image; if pending, get the path from approval_status after approval."""
         cid, scope, _ = ctx.current_call()
         await asyncio.to_thread(cleanup)
         lang = resolve_lang(load_ui_lang_pref(ctx.state))

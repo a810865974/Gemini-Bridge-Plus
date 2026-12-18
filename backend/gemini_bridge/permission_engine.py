@@ -102,7 +102,7 @@ class ProtectedMCP(FastMCP):
                 slim_input.setdefault("properties", {})["compact_result"] = {"type": "boolean"}
             tool.inputSchema = {**slim_input, "properties": {
                 **slim_input.get("properties", {}),
-                "session_id": {"type": "string", "description": "本聊天的会话编号（当用户消息中包含「会话编号：...」时原样填入）。"},
+                "session_id": {"type": "string", "description": "有会话编号时原样传入。"},
             }}
             if tool.outputSchema:
                 original = _strip_schema_titles(dict(tool.outputSchema))

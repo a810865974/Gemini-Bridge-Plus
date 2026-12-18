@@ -189,6 +189,24 @@ class TestGemBridgeExt(unittest.TestCase):
         for row in decoded:
             row["path"] = table["pathByIndex"][row["path"]]
         self.assertEqual(rows, decoded)
+        # Strict reversibility guards: non-bool context values & mixed non-dict lists must not be coerced/dropped
+        non_bool_grep = [
+            {"path": "a.py", "line": 1, "context": None},
+            {"path": "a.py", "line": 2, "context": "extra"},
+        ]
+        projected_non_bool = project_result("project_inspect", {"grep": {"q": non_bool_grep}})["grep"]["q"]
+        if isinstance(projected_non_bool, dict) and "columns" in projected_non_bool:
+            restored = [dict(zip(projected_non_bool["columns"], r)) for r in projected_non_bool["rows"]]
+            if "pathByIndex" in projected_non_bool:
+                for r in restored:
+                    r["path"] = projected_non_bool["pathByIndex"][r["path"]]
+            self.assertEqual(restored, non_bool_grep)
+        else:
+            self.assertEqual(projected_non_bool, non_bool_grep)
+        mixed_grep = [{"path": "a.py", "line": 1, "context": True}, "raw-marker"]
+        self.assertEqual(project_result("project_inspect", {"grep": {"q": mixed_grep}})["grep"]["q"], mixed_grep)
+        mixed_jobs = [{"jobId": "j1", "status": "completed"}, "non-dict-sentinel"]
+        self.assertEqual(project_result("agent_job_status", {"jobs": mixed_jobs})["jobs"], mixed_jobs)
         self.assertFalse(same_json('{"v":true}', {"v": 1}))
         self.assertTrue(same_json('{"v": 1}', {"v": 1}))
 

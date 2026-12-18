@@ -56,8 +56,17 @@ def project_result(name, raw):
         out["matches"] = _table(out["matches"])
     elif name == "project_inspect" and out.get("grep"):
         def _align_grep(rows):
-            if isinstance(rows, list) and any(isinstance(r, dict) and r.get("context") for r in rows):
-                rows = [({**r, "context": bool(r.get("context"))} if isinstance(r, dict) else r) for r in rows]
+            if (
+                isinstance(rows, list)
+                and all(isinstance(r, dict) for r in rows)
+                and any(r.get("context") is True for r in rows)
+                and all(("context" not in r or r["context"] is True) for r in rows)
+            ):
+                aligned = [{**r, "context": r.get("context", False)} for r in rows]
+                tabulated = _table(aligned)
+                if isinstance(tabulated, dict) and len(_encode(tabulated)) < len(_encode(rows)):
+                    return tabulated
+                return rows
             return _table(rows)
         out["grep"] = {k: _align_grep(v) for k, v in out["grep"].items()}
     elif name == "mcp_hub_search" and out.get("tools"):
@@ -79,8 +88,12 @@ def project_result(name, raw):
         if isinstance(job, dict) and job.get("digest"):
             from .multi_engine.manager import compact_digest
             out["job"] = compact_digest(job)
-        elif isinstance(out.get("jobs"), list) and out["jobs"]:
-            out["jobs"] = _table([dict(row) for row in out["jobs"] if isinstance(row, dict)])
+        elif (
+            isinstance(out.get("jobs"), list)
+            and out["jobs"]
+            and all(isinstance(row, dict) for row in out["jobs"])
+        ):
+            out["jobs"] = _table([dict(row) for row in out["jobs"]])
     return out
 
 

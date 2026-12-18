@@ -21,7 +21,7 @@
 
 同步 `Gemini-Bridge` 新版时需保留以下改动。
 
-1. `backend/gemini_bridge/service.py`：在 `register_commands(extensions)` 后调用 `gembridge_ext.hub_bridge.register_extensions(extensions, state)`。
+1. `backend/gemini_bridge/service.py`：在 `build_app` 中调用 `gembridge_ext.builtin_plugins.get_disabled_builtin_plugins(state)` 决定是否注入多模型协作约定，并在 `register_commands(extensions)` 后调用 `gembridge_ext.hub_bridge.register_extensions(extensions, state)`。
 2. `backend/gemini_bridge/native_host.py`：在 `dispatch()` 分发前拦截 `gembridge_ext.hub_bridge.NATIVE_OPS`（`hub.*`、`checkpoints.*`）交由 `handle_native_op` 处理。
 3. `backend/gemini_bridge/command_runtime.py`：`CommandResult` 增加可选字段 `compacted`，`run_command` 与 `command_status` 增加可选参数 `compact: bool = False`，调用 `gembridge_ext.compact.compact_command_output`。
 4. `backend/gemini_bridge/project_edit.py`：在 `patch_at`、`_patch_batch`、`_write_batch` 实际写盘前调用 `gembridge_ext.checkpoints.record_before_edit(...)`。

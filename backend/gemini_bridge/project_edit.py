@@ -445,7 +445,7 @@ def make_edit(original, edits, *, include_hints=True, notes: list[str] | None = 
                             lines = _match_line_numbers(active_pattern, original, offsets)
                             locs = ", ".join(map(str, lines))
                             hint = f" Found match at line(s) {locs} instead of start_line {edit.start_line}."
-                        raise ValueError(f"Edit {i}: old_text does not match; read_lines again.{hint}")
+                        raise ValueError(f"Edit {i}: old_text does not match; re-read via project_inspect(read_items=...).{hint}")
                     reason = "unique match within ±3 lines"
         if match:
             second = None if unique_in_file else active_pattern.search(original, match.start() + 1)
@@ -498,7 +498,7 @@ def make_edit(original, edits, *, include_hints=True, notes: list[str] | None = 
                     _closest_lines_hint(original, offsets, needle, pattern, fallback, edit.start_line)
                     if include_hints else ""
                 )
-            raise ValueError(f"Edit {i}: old_text does not match; read_lines again.{hint}")
+            raise ValueError(f"Edit {i}: old_text does not match; re-read via project_inspect(read_items=...).{hint}")
         # Preserve the local newline convention even when the client supplied LF.
         line_idx = bisect.bisect_right(offsets, span_start) - 1
         nearby = original[offsets[line_idx]:offsets[line_idx+1]] if line_idx+1 < len(offsets) else original
@@ -873,13 +873,10 @@ def add_edit_tools(mcp, projects):
         dry_run: bool = False, syntax_check: Literal["off", "warn", "strict"] = "warn",
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Patch 1–8 local UTF-8 files (8 MiB/file, 1–12 edits/file, 36 edits total).
-        Prefer 1–3 related files per call; split cross-module edits into smaller batches to avoid long generation and full-batch retries.
-        Use exact old_text; expected_sha256 (optional, 12–64 hex prefix when provided) and start_line may be omitted when unambiguous. dry_run previews only.
-        Runs zero-subprocess in-memory syntax pre-check for Python/JSON (syntax_check=off|warn|strict, default warn).
-        Report all invalid files without writing; attempt rollback on publish failure.
-        批量补丁：支持 1–8 个本机 UTF-8 文件（建议单次 1–3 个关联文件，跨模块分批提交，避免单步耗时过长或单处校验失败整批重来）；每个最多 8 MiB、1–12 处修改，合计最多 36 处。无歧义时可省略 start_line 与 expected_sha256（传入时支持 12–64 位十六进制前缀）。
-        校验失败汇总报错、不写盘；替换中途失败尽力回滚。"""
+        """Patch 1–8 local UTF-8 files (批量精准修改本机多文件; 8 MiB/file, 1–12 edits/file, 36 total; prefer 1–3 related files per call).
+        Match exact old_text; optional start_line and 12–64 hex expected_sha256 disambiguate. dry_run previews only.
+        Runs zero-subprocess in-memory Python/JSON syntax pre-check (syntax_check=off|warn|strict, default warn).
+        Validation failure writes nothing; publish failure attempts rollback."""
         return await asyncio.to_thread(
             _patch_batch, projects, files, dry_run, project, worktree, syntax_check=syntax_check,
         )
@@ -889,9 +886,7 @@ def add_edit_tools(mcp, projects):
         files: Annotated[list[WriteFile], Field(min_length=1, max_length=6), AfterValidator(_limit_batch_bytes)],
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Write 1–6 local UTF-8 files (96 KiB/file, 256 KiB total).
-        Batch validation failure writes nothing. Existing files require overwrite=true.
-        Returns per-file results; a file failure does not roll back successful writes.
-        批量写入 1–6 个本机 UTF-8 文件，单个最多 96 KiB，合计最多 256 KiB。
-        整批校验失败不写盘；单项失败不影响其余文件，不回滚成功项。"""
+        """Write 1–6 local UTF-8 files (批量写入本机多文件; 96 KiB/file, 256 KiB total).
+        Batch validation failure writes nothing; existing files require overwrite=true.
+        Per-file failure does not roll back other successful writes."""
         return await asyncio.to_thread(_write_batch, projects, files, project, worktree)

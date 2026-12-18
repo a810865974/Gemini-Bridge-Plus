@@ -215,6 +215,25 @@ class DiscoveryMetadataTests(unittest.TestCase):
         self.assertNotIn("控制我电脑", text)
         self.assertNotIn("控制电脑", text)
 
+    def test_collab_instructions_toggle_and_compact_session_id_desc(self):
+        with_collab = server_instructions("win32", include_collab=True)
+        without_collab = server_instructions("win32", include_collab=False)
+        self.assertIn("LocalPilot 协作约定", with_collab)
+        self.assertNotIn("LocalPilot 协作约定", without_collab)
+        self.assertGreater(len(with_collab), len(without_collab))
+
+        mcp = ProtectedMCP("demo")
+
+        @mcp.tool()
+        def ping() -> dict:
+            """Ping tool."""
+            return {"ok": True}
+
+        tools = asyncio.run(mcp.list_tools())
+        self.assertEqual(len(tools), 1)
+        sid_desc = tools[0].inputSchema["properties"]["session_id"]["description"]
+        self.assertEqual(sid_desc, "有会话编号时原样传入。")
+
 
 if __name__ == "__main__":
     unittest.main()
