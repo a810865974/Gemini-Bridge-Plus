@@ -2201,11 +2201,11 @@ class TestGemBridgeExt(unittest.TestCase):
 
             hub_bridge.register_extensions(_FakeCtx(), state_dir)
 
-            res_inspect = registered["project_inspect"](list_dirs=["."])
+            res_inspect = asyncio.run(registered["project_inspect"](list_dirs=["."]))
             self.assertTrue(res_inspect.get("ok"), res_inspect)
 
             try:
-                res_doc = registered["parse_doc"](path="hello.txt")
+                res_doc = asyncio.run(registered["parse_doc"](path="hello.txt"))
                 self.assertIsInstance(res_doc, dict)
             except ValueError as exc:
                 self.assertNotIn("dict", str(exc).lower())

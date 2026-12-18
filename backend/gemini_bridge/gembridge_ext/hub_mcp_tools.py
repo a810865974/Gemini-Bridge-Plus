@@ -548,7 +548,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         return task_store.report_progress(message, phase=phase, progress=progress, title=title, project=project or "")
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    def project_inspect(
+    async def project_inspect(
         list_dirs: list[str] | None = None,
         search_query: str | None = None,
         grep_queries: list[str] | None = None,
@@ -565,7 +565,8 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
     ) -> dict[str, Any]:
         """Primary 1-step compound read-only project probe (本机项目代码探查首选入口): list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries; supports grep_case_sensitive; when grep_context is omitted and grep_files_only is false, sparse 1-3 hits auto-expand ±5 lines and 4-10 hits ±2 lines; pass 0 to disable), extract file symbol outlines with line ranges (outline_files), read exact symbol bodies with whole-file sha256 (read_symbols: [{path, symbol}]), and batch-read numbered file slices with sha256 (read_items: [{path, start_line, max_lines}]) in a single call. Example: read_symbols=[{"path":"a.py","symbol":"Foo.bar"}], read_items=[{"path":"a.py","start_line":1,"max_lines":60}]."""
         _, _, root = ctx.projects.select(project, worktree)
-        return project_inspect_impl(
+        return await asyncio.to_thread(
+            project_inspect_impl,
             root,
             list_dirs=list_dirs,
             search_query=search_query,
@@ -583,7 +584,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    def parse_doc(
+    async def parse_doc(
         path: str,
         start_char: int = 0,
         max_chars: int = 24_000,
@@ -592,7 +593,8 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
     ) -> dict[str, Any]:
         """Extract structured text and Markdown tables from local Office/PDF documents (.pdf, .docx, .xlsx, .pptx) without manual upload."""
         _, _, root = ctx.projects.select(project, None)
-        return parse_doc_impl(
+        return await asyncio.to_thread(
+            parse_doc_impl,
             path,
             project_root=root,
             blocked_roots=(state.resolve(),),
