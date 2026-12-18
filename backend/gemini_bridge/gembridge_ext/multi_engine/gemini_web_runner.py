@@ -488,6 +488,7 @@ async def run_gemini_web_consult(
     explicit_effort: str = "",
     routing_prompt: str | None = None,
     conversation_id: str = "",
+    force_new_chat: bool = False,
     timeout_sec: int | None = None,
     cancel_event: asyncio.Event | None = None,
     on_progress: Any = None,
@@ -523,9 +524,9 @@ async def run_gemini_web_consult(
     _emit(on_progress, f"连接 {label}（{level}）...")
     _emit(on_event, time.monotonic())
 
-    tab_id = str(conversation_id or "").strip() or None
+    tab_id = None if force_new_chat else (str(conversation_id or "").strip() or None)
     reuse = {}
-    if tab_id is None and driver is None:
+    if tab_id is None and driver is None and not force_new_chat:
         # Only the driver knows which free tab was actually leased.
         reuse["reuse_chat_limit"] = settings["geminiWebReuseChatLimit"]
     strict_model = explicit_model.lower() not in ("", "auto", "web_auto")

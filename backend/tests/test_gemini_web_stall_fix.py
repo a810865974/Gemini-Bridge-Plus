@@ -159,6 +159,121 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
             f"Must not report approved when click failed: {progress_msgs}",
         )
 
+    async def test_force_new_chat_bypasses_reuse_chat_limit(self):
+        from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner as gwr
+
+        calls: list[dict] = []
+
+        class _FakeDriver:
+            async def ask(self, prompt, **kwargs):
+                calls.append(dict(kwargs))
+                return drv.GeminiWebResult(ok=True, text="ok", tab_id="tab-1")
+
+        with patch.object(gwr, "get_gemini_web_driver", new=AsyncMock(return_value=_FakeDriver())):
+            res_force = await gwr.run_gemini_web_consult(
+                prompt="fresh review",
+                conversation_id="tab-old",
+                config={"geminiWebReuseChatLimit": "auto"},
+                force_new_chat=True,
+            )
+            res_default = await gwr.run_gemini_web_consult(
+                prompt="normal review",
+                config={"geminiWebReuseChatLimit": "auto"},
+                force_new_chat=False,
+            )
+
+        self.assertEqual(res_force["status"], "completed")
+        self.assertTrue(calls[0].get("new_chat"))
+        self.assertIsNone(calls[0].get("tab_id"))
+        self.assertNotIn("reuse_chat_limit", calls[0])
+
+        self.assertEqual(res_default["status"], "completed")
+        self.assertTrue(calls[1].get("new_chat"))
+        self.assertEqual(calls[1].get("reuse_chat_limit"), "auto")
+
+    async def test_job_runner_propagates_force_new_chat_for_policies_and_rejected_conv(self):
+        import tempfile
+        from pathlib import Path
+        from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+        from gemini_bridge.gembridge_ext.multi_engine import config as me_cfg
+
+        seen: list[tuple[str, bool]] = []
+
+        async def fake_gw(**kwargs):
+            seen.append((str(kwargs.get("conversation_id") or ""), bool(kwargs.get("force_new_chat"))))
+            return {
+                "status": "completed",
+                "output": "ok",
+                "threadId": "tab-web-1",
+                "error": "",
+                "errorKind": "",
+                "quotaAfter": None,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            root.mkdir()
+            state = Path(tmp) / "state"
+            state.mkdir()
+            me_cfg.save_multi_engine_config(state, {"geminiWebEnabled": True})
+            mgr = MultiEngineManager(state)
+            with patch.object(mgr, "run_gemini_web_consult", side_effect=fake_gw, create=True):
+                from gemini_bridge.gembridge_ext.multi_engine import manager as mgr_mod
+                with patch.object(mgr_mod, "run_gemini_web_consult", side_effect=fake_gw):
+                    # 1) Normal auto without conversation_id -> force_new_chat=False
+                    await mgr.start_job(
+                        engine="gemini_web",
+                        prompt="p1",
+                        project_root=root,
+                        project_id="proj",
+                        readonly=True,
+                        session_policy="auto",
+                        wait_sec=5,
+                    )
+                    # 2) Explicit fresh_clean -> force_new_chat=True
+                    await mgr.start_job(
+                        engine="gemini_web",
+                        prompt="p2",
+                        project_root=root,
+                        project_id="proj",
+                        readonly=True,
+                        conversation_id="tab-web-1",
+                        session_policy="fresh_clean",
+                        wait_sec=5,
+                    )
+                    # 3) Explicit fresh_with_handoff -> force_new_chat=True
+                    await mgr.start_job(
+                        engine="gemini_web",
+                        prompt="p3",
+                        project_root=root,
+                        project_id="proj",
+                        readonly=True,
+                        conversation_id="tab-web-1",
+                        session_policy="fresh_with_handoff",
+                        wait_sec=5,
+                    )
+                    # 4) Unknown/rejected conversation_id under auto -> cleared + force_new_chat=True
+                    await mgr.start_job(
+                        engine="gemini_web",
+                        prompt="p4",
+                        project_root=root,
+                        project_id="proj",
+                        readonly=True,
+                        conversation_id="unknown-foreign-conv",
+                        session_policy="auto",
+                        wait_sec=5,
+                    )
+
+        self.assertEqual(
+            seen,
+            [
+                ("", False),
+                ("", True),
+                ("", True),
+                ("", True),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

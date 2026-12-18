@@ -1107,6 +1107,10 @@ async def run_start_job(
                 explicit_model=model,
                 explicit_effort=effort,
                 conversation_id=session_id,
+                force_new_chat=(
+                    norm_session_policy in ("fresh_clean", "fresh_with_handoff")
+                    or (bool(str(conversation_id or "").strip()) and not session_id)
+                ),
                 timeout_sec=t_sec,
                 config=cfg,
                 cancel_event=cancel_ev,
