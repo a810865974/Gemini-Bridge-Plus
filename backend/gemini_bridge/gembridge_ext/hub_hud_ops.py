@@ -779,14 +779,14 @@ def read_ops(
         store = Store(ctrl_path, note_instance=instance or "")
         if instance:
             try:
-                active_calls = store.dashboard(instance).get("activeCalls") or []
+                active_calls = store.active_calls(instance)
             except Exception:
                 active_calls = []
     max_items = _load_hud_max_items(directory)
     limit, fetch_limit = _resolve_hud_limit(directory, request, max_items=max_items)
     org = load_hud_org(directory)
     cp_store = _hud_checkpoint_store((directory / "checkpoints").resolve())
-    cps = cp_store.list_checkpoints(limit=100)
+    cps = cp_store.list_checkpoints(limit=100, copy=False)
     lang = str(request.get("lang") or "zh-CN")
     if op == "ops.groups":
         per_chat = bool(request.get("perChat"))
@@ -943,7 +943,8 @@ def read_ops(
         items = [*active_items, *arch_items]
         card = _find_detail_card(items)
     diffs: list[dict[str, Any]] = []
-    if card and card.get("checkpointIds"):
+    include_diffs = request.get("includeDiffs") is not False
+    if include_diffs and card and card.get("checkpointIds"):
         diff_res = cp_store.diff_checkpoints_batch(card["checkpointIds"])
         diffs = (diff_res.get("diffs") or []) if isinstance(diff_res, dict) else []
     return {"card": card, "diffs": diffs}

@@ -141,14 +141,14 @@
     } catch (_) {}
   }
 
-  function applyLanguage(lang) {
+  function applyLanguage(lang, { render = true } = {}) {
     state.lang = lang === "en" ? "en" : "zh-CN";
     document.documentElement.lang = state.lang;
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       const k = el.getAttribute("data-i18n");
       if (k) el.textContent = t(k);
     });
-    renderAll();
+    if (render) renderAll();
   }
 
   function esc(str) {
@@ -404,13 +404,13 @@
       ovTime.classList.toggle("hidden", !ts);
     }
 
-    countEl.textContent = String(state.diffs.length);
+    countEl.textContent = String(state.diffs.length || (state.diffsLoading ? (state.card?.fileCount || 0) : 0));
     if (!state.diffs.length) {
       if (totalDiffEl) {
         totalDiffEl.innerHTML = "";
         totalDiffEl.classList.add("hidden");
       }
-      listEl.innerHTML = `<div class="td-side-empty">${esc(t("td.noFiles"))}</div>`;
+      listEl.innerHTML = `<div class="td-side-empty">${esc(state.diffsLoading ? t("td.loading") : t("td.noFiles"))}</div>`;
       return;
     }
 
@@ -710,21 +710,33 @@
     }
   }
 
+  let diffReqSeq = 0;
+  let windowActionSeq = 0;
+
+  function prepareTaskSwitch(taskId) {
+    diffReqSeq++;
+    state.taskId = taskId || "";
+    state.card = null;
+    state.diffs = [];
+    state.diffsLoading = false;
+    state.selectedView = "overview";
+    renderLoadingSkeleton();
+  }
+
   async function loadFull(taskId, { keepSelection, isCurrent }) {
     if (!isCurrent()) return;
     if (taskId && taskId !== state.taskId) {
-      state.card = null;
-      state.diffs = [];
-      state.selectedView = "overview";
-      renderLoadingSkeleton();
+      prepareTaskSwitch(taskId);
     }
     const mainEl = document.getElementById("td-main");
     if (String(taskId || "").startsWith("ops_")) {
       const previous = keepSelection ? state.card : null;
       const jobIds = [...new Set((previous?.steps || [])
         .map((step) => step.jobId || step.jobRef?.jobId).filter(Boolean))];
+      const deferDiffs = !keepSelection;
       const opsRes = await dispatch("ops.detail", {
         groupId: taskId, lang: state.lang, chatId: previous?.chatId, turnId: previous?.turnId, jobIds,
+        includeDiffs: !deferDiffs,
       });
       if (!isCurrent()) return;
 
@@ -732,7 +744,12 @@
         ? state.diffs[parseInt(state.selectedView.slice(5), 10)]
         : null;
       state.card = (opsRes.ok && opsRes.data && opsRes.data.card) || null;
-      state.diffs = (opsRes.ok && opsRes.data && opsRes.data.diffs) || [];
+      const cpIds = state.card?.checkpointIds || [];
+      const needAsyncDiffs = deferDiffs && cpIds.length > 0;
+      diffReqSeq++;
+      const myDiffSeq = diffReqSeq;
+      state.diffs = needAsyncDiffs ? [] : ((opsRes.ok && opsRes.data && opsRes.data.diffs) || []);
+      state.diffsLoading = needAsyncDiffs;
       state.taskId = state.card?.id || taskId;
       if (state.taskId !== taskId && mainEl.dataset.opsChatId === taskId) {
         mainEl.dataset.opsChatId = state.taskId;
@@ -747,6 +764,20 @@
       const fileScroll = keepSelection && state.selectedView.startsWith("file:") ? mainEl.scrollTop : undefined;
       renderAll();
       if (fileScroll !== undefined) mainEl.scrollTop = fileScroll;
+      if (needAsyncDiffs) {
+        const targetCardId = state.taskId;
+        dispatch("timeline.diff", { checkpointIds: cpIds }).then((diffRes) => {
+          if (myDiffSeq !== diffReqSeq || !isCurrent() || state.taskId !== targetCardId) return;
+          state.diffsLoading = false;
+          state.diffs = (diffRes.ok && diffRes.data && diffRes.data.diffs) || [];
+          renderSidebar();
+          if (state.selectedView.startsWith("file:")) renderMain();
+        }).catch(() => {
+          if (myDiffSeq !== diffReqSeq || !isCurrent() || state.taskId !== targetCardId) return;
+          state.diffsLoading = false;
+          renderSidebar();
+        });
+      }
       return;
     }
 
@@ -774,7 +805,7 @@
     if (prevScroll !== undefined) mainEl.scrollTop = prevScroll;
   }
 
-  const { loadTask, onStateChanged, start } = window.taskDetailLive.create({
+  const { loadTask, onStateChanged, start, reset: resetLive } = window.taskDetailLive.create({
     getTaskId: () => state.taskId,
     getRunningJobIds: () => runningJobIds(state.card),
     loadFull,
@@ -883,15 +914,32 @@
 
   window.__gbOnStateChanged = onStateChanged;
 
-  window.__gbLoadTaskDetail = (taskId) => {
+  window.__gbClearTaskDetail = (seq) => {
+    if (typeof seq === "number") {
+      if (seq < windowActionSeq) return false;
+      windowActionSeq = seq;
+    }
+    resetLive();
+    prepareTaskSwitch("");
+    return true;
+  };
+
+  window.__gbLoadTaskDetail = (taskId, seq) => {
+    if (typeof seq === "number") {
+      if (seq < windowActionSeq) return false;
+      windowActionSeq = seq;
+    }
+    prepareTaskSwitch(taskId);
     loadTask(taskId, { keepSelection: false });
+    return true;
   };
 
   async function boot() {
     applyTheme();
     syncSavedTheme();
     bindEvents();
-    applyLanguage(state.lang);
+    applyLanguage(state.lang, { render: false });
+    renderLoadingSkeleton();
     await loadTask(state.taskId, { keepSelection: false });
     start();
   }

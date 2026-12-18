@@ -32,7 +32,9 @@
     function run(refresh) {
       clearPush();
       lastRefreshAt = performance.now();
-      inFlight = Promise.resolve().then(refresh).finally(() => {
+      let current;
+      current = Promise.resolve().then(refresh).finally(() => {
+        if (inFlight !== current) return;
         inFlight = null;
         if (queuedFull) {
           const next = queuedFull;
@@ -40,12 +42,30 @@
           run(next.refresh).then(next.resolve, next.reject);
         }
       });
-      return inFlight;
+      inFlight = current;
+      return current;
+    }
+
+    function clearQueued() {
+      if (!queuedFull) return;
+      const stale = queuedFull;
+      queuedFull = null;
+      stale.resolve();
+    }
+
+    function reset() {
+      clearPush();
+      generation++;
+      clearQueued();
+      finalizing.clear();
+      settled.clear();
+      lastGwDetailAt = 0;
     }
 
     function loadTask(taskId, { keepSelection = false } = {}) {
       if (!keepSelection) {
         generation++;
+        clearQueued();
         finalizing.clear();
         settled.clear();
         lastGwDetailAt = 0;
@@ -53,9 +73,8 @@
       const version = generation;
       const isCurrent = () => version === generation;
       const refresh = () => loadFull(keepSelection ? getTaskId() : taskId || getTaskId(), { keepSelection, isCurrent });
-      if (!inFlight) return run(refresh);
+      if (!keepSelection || !inFlight) return run(refresh);
       if (queuedFull) {
-        if (!keepSelection) queuedFull.refresh = refresh;
         return queuedFull.promise;
       }
       const next = { refresh };
@@ -125,7 +144,7 @@
       setInterval(() => refreshVisible(true), 1000);
     }
 
-    return { loadTask, onStateChanged, start };
+    return { loadTask, onStateChanged, start, reset };
   }
 
   window.taskDetailLive = { create, runningJobIds };

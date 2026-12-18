@@ -2111,45 +2111,86 @@ def run_desktop_companion(
             return {"ok": False, "error": "仅宽屏 Plus 控制台支持独立任务详情窗口"}
         tid = str(task_id or "")
         with hud_lock:
+            open_seq = int(detail_holder.get("hide_seq") or 0) + 1
+            detail_holder["hide_seq"] = open_seq
             dw = detail_holder["window"]
             if dw is not None:
-                try:
-                    if tid:
-                        dw.evaluate_js(
-                            f"window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)})"
-                        )
-                    dw.show()
-                    dw.restore()
-                    detail_holder["visible"] = True
-                    return {"ok": True, "created": False}
-                except Exception:
-                    detail_holder["window"] = None
-                    detail_holder["visible"] = False
-            detail_title = _plus_window_title("Task Details" if lang == "en" else "任务详情")
-            dw = webview.create_window(
-                title=detail_title,
-                url=assets.task_detail_url(tid),
-                js_api=api,
-                width=1040,
-                height=700,
-                min_size=(760, 480),
-                resizable=True,
-            )
+                detail_holder["visible"] = True
+        if dw is not None:
+            try:
+                if tid:
+                    dw.evaluate_js(
+                        f"window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)}, {open_seq})"
+                    )
+                dw.show()
+                dw.restore()
+                return {"ok": True, "created": False}
+            except Exception:
+                with hud_lock:
+                    if detail_holder.get("window") is dw:
+                        detail_holder["window"] = None
+                        detail_holder["visible"] = False
+        with hud_lock:
+            if detail_holder.get("window") is not None:
+                dw = detail_holder["window"]
+                detail_holder["visible"] = True
+                existing = True
+            else:
+                detail_title = _plus_window_title("Task Details" if lang == "en" else "任务详情")
+                dw = webview.create_window(
+                    title=detail_title,
+                    url=assets.task_detail_url(tid),
+                    js_api=api,
+                    width=1040,
+                    height=700,
+                    min_size=(760, 480),
+                    resizable=True,
+                )
 
-            def _on_detail_closing():
-                detail_holder["visible"] = False
-                if not exiting.is_set():
-                    try:
-                        dw.hide()
-                    except Exception:
-                        pass
-                    return False
-                return True
+                def _on_detail_closing():
+                    with hud_lock:
+                        detail_holder["visible"] = False
+                        hide_seq = int(detail_holder.get("hide_seq") or 0) + 1
+                        detail_holder["hide_seq"] = hide_seq
+                    if not exiting.is_set():
+                        def _clear_and_hide() -> None:
+                            try:
+                                dw.evaluate_js(
+                                    f"window.__gbClearTaskDetail && window.__gbClearTaskDetail({hide_seq})"
+                                )
+                            except Exception:
+                                pass
+                            time.sleep(0.04)
+                            with hud_lock:
+                                should_hide = (
+                                    detail_holder.get("hide_seq") == hide_seq
+                                    and not detail_holder.get("visible")
+                                )
+                            if should_hide:
+                                try:
+                                    dw.hide()
+                                except Exception:
+                                    pass
+                        threading.Thread(target=_clear_and_hide, daemon=True, name="gb-detail-hide").start()
+                        return False
+                    return True
 
-            dw.events.closing += _on_detail_closing
-            detail_holder["window"] = dw
-            detail_holder["visible"] = True
-            return {"ok": True, "created": True}
+                dw.events.closing += _on_detail_closing
+                detail_holder["window"] = dw
+                detail_holder["visible"] = True
+                existing = False
+        if existing:
+            try:
+                if tid:
+                    dw.evaluate_js(
+                        f"window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)}, {open_seq})"
+                    )
+                dw.show()
+                dw.restore()
+                return {"ok": True, "created": False}
+            except Exception:
+                return {"ok": False, "error": "任务详情窗口打开失败"}
+        return {"ok": True, "created": True}
 
     def open_archive_viewer_window() -> dict:
         if not is_v2_ui:

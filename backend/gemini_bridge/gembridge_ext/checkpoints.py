@@ -306,7 +306,9 @@ class CheckpointStore:
         limit: int = 30,
         project: str | None = None,
         allowed_root: Path | None = None,
+        copy: bool = True,
     ) -> list[dict[str, Any]]:
+        """List checkpoint summaries; pass copy=False only for read-only callers that do not mutate entries."""
         with self._summary_lock:
             if not self.root.is_dir():
                 self._summary_cache.clear()
@@ -330,7 +332,7 @@ class CheckpointStore:
                         continue
                 elif project and str(summary["project"] or "").strip() != project:
                     continue
-                out.append(deepcopy(summary))
+                out.append(deepcopy(summary) if copy else summary)
             except Exception:
                 continue
         return out

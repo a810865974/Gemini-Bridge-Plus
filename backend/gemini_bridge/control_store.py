@@ -1371,6 +1371,28 @@ class Store(NoteRouting):
             ).fetchone()[0],
         }
 
+    def active_calls(self, instance) -> list[dict]:
+        """Lightweight read-only fetch of active_tool_calls without dashboard's 5-table scan or expiry tx."""
+        with self.read_snapshot() as db:
+            return [
+                {
+                    "id": row["id"], "action": row["action"], "projectId": row["project"],
+                    "startedAt": stamp(row["started"]),
+                    **({"connectionId": row["connection_id"]} if row["connection_id"] else {}),
+                    **({"jobId": row["job_id"]} if row["job_id"] else {}),
+                    **({"summary": row["summary"]} if row["summary"] else {}),
+                    **({"sessionPath": row["chat_path"]} if row["chat_path"] else {}),
+                    **self._active_context(row),
+                    **({"stoppable": True} if row["stoppable"] else {}),
+                    **({"approvalId": row["approval_id"]} if row["approval_id"] else {}),
+                }
+                for row in db.execute(
+                    "SELECT a.*, j.id IS NOT NULL AS stoppable, j.approval_id FROM active_tool_calls a "
+                    "LEFT JOIN local_job_controls j USING(instance,id) WHERE a.instance=? ORDER BY a.started DESC,a.id",
+                    (instance,),
+                )
+            ]
+
     def dashboard(self, instance):
         now = time.time()
         with self.read_snapshot() as db:
@@ -1517,7 +1539,7 @@ class Store(NoteRouting):
         if resolved_turn:
             t_rows = snapshot.execute(
                 f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
-                "WHERE a.turn_id=? ORDER BY a.seq DESC",
+                "WHERE a.turn_id=? ORDER BY a.seq DESC LIMIT 250",
                 (resolved_turn,),
             ).fetchall()
             for r in t_rows:
@@ -1525,11 +1547,18 @@ class Store(NoteRouting):
             if by_seq:
                 min_seq = min(by_seq)
                 max_seq = max(by_seq)
-                # Include nearby seq window so concurrent gemini_web clone sub-steps & follow-ups fold in.
+                # Include nearby seq window so concurrent gemini_web clone sub-steps & follow-ups fold in,
+                # but bound the window when a turn_id spans thousands of rows across a long session.
+                if max_seq - min_seq <= 160 and (seq is None or min_seq <= int(seq) <= max_seq):
+                    lo, hi = max(0, min_seq - 30), max_seq + 60
+                elif seq is not None:
+                    lo, hi = max(0, int(seq) - 60), int(seq) + 90
+                else:
+                    lo, hi = max(0, max_seq - 120), max_seq + 60
                 near_rows = snapshot.execute(
                     f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
                     "WHERE a.seq BETWEEN ? AND ? ORDER BY a.seq DESC",
-                    (max(0, min_seq - 30), max_seq + 60),
+                    (lo, hi),
                 ).fetchall()
                 for r in near_rows:
                     by_seq[int(r["seq"])] = r
