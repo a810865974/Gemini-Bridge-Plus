@@ -327,17 +327,60 @@ class TestP1PromptHygieneFollowupHint(unittest.TestCase):
         self.assertIn("勿凭记忆拒答", prefix)
 
         # Turn-1 with anchors still emits the turn-1 fast-path instead of followup line
+        # Turn-1 with mixed anchors + extra target_files emits project + combined read_items
         t1 = build_hygiene_prefix(
             readonly=True,
             has_verify_cmd=False,
             engine="gemini_web",
             is_followup=False,
-            target_files=["a.py"],
+            target_files=["a.py", "c.py", "c.py"],
+            anchors=[
+                {"path": "a.py", "lines": "#L10-L45"},
+                {"path": "b.py", "start_line": 20, "end_line": 39},
+                {"path": "d.py", "lines": "15"},
+                {"path": "e.py", "lines": "1-500"},
+            ],
             project_root=Path("E:/job/demo"),
             project_name="demo",
         )
         self.assertIn("工具快路径", t1)
+        self.assertIn("禁止先调 file_access_scope", t1)
+        self.assertIn("同一轮并行调用", t1)
+        self.assertIn(
+            'project_inspect(project="demo", read_items=['
+            '{"path":"a.py","start_line":10,"max_lines":36},'
+            '{"path":"b.py","start_line":20,"max_lines":20},'
+            '{"path":"d.py","start_line":15,"max_lines":40},'
+            '{"path":"e.py","start_line":1,"max_lines":200},'
+            '{"path":"c.py","start_line":1,"max_lines":120}])',
+            t1,
+        )
         self.assertNotIn("续聊复核", t1)
+
+        # Follow-up with anchors includes project + read_items
+        fu = build_hygiene_prefix(
+            readonly=True,
+            has_verify_cmd=False,
+            engine="gemini_web",
+            is_followup=True,
+            anchors=[{"path": "a.py", "lines": "10-20"}],
+            project_root=Path("E:/job/demo"),
+            project_name="demo",
+        )
+        self.assertIn("续聊复核", fu)
+        self.assertIn('project_inspect(project="demo", read_items=[{"path":"a.py","start_line":10,"max_lines":11}])', fu)
+
+        # target_files-only without anchors falls back to (1, 120) with dedup
+        tf_only = build_hygiene_prefix(
+            readonly=True,
+            has_verify_cmd=False,
+            engine="gemini_web",
+            is_followup=False,
+            target_files=["x.py", "x.py"],
+            project_root=Path("E:/job/demo"),
+            project_name="demo",
+        )
+        self.assertIn('read_items=[{"path":"x.py","start_line":1,"max_lines":120}]', tf_only)
 
     def test_inline_anchor_slices_supports_both_lines_and_start_end_line(self):
         from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import _inline_anchor_slices

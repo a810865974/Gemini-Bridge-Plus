@@ -821,6 +821,56 @@ def _format_anchor_lines(anchors: list[dict[str, Any]] | None) -> list[str]:
     return out
 
 
+def _build_gw_read_items(
+    anchors: list[dict[str, Any]] | None,
+    target_files: list[str] | None,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int]] = set()
+    anchor_paths: set[str] = set()
+    for a in (anchors or [])[:12]:
+        if not isinstance(a, dict):
+            continue
+        ap = str(a.get("path") or "").strip()
+        if not ap:
+            continue
+        anchor_paths.add(ap.lower())
+        start_line, max_lines = 1, 120
+        al = re.sub(r"^#?L", "", str(a.get("lines") or "").strip(), flags=re.IGNORECASE)
+        if al:
+            m = re.fullmatch(r"(\d+)(?:\s*[-–:]\s*#?L?(\d+))?", al)
+            if m:
+                s = int(m.group(1))
+                if s > 0:
+                    e = int(m.group(2)) if m.group(2) else (s + 39)
+                    start_line = s
+                    max_lines = max(1, min(200, (e - s + 1) if e >= s else 40))
+        else:
+            sl = a.get("start_line")
+            el = a.get("end_line")
+            if isinstance(sl, int) and not isinstance(sl, bool) and sl > 0:
+                start_line = sl
+                if isinstance(el, int) and not isinstance(el, bool) and el >= sl:
+                    max_lines = max(1, min(200, el - sl + 1))
+                else:
+                    max_lines = 40
+        key = (ap, start_line, max_lines)
+        if key not in seen:
+            seen.add(key)
+            items.append({"path": ap, "start_line": start_line, "max_lines": max_lines})
+    for raw in (target_files or [])[:8]:
+        if len(items) >= 12:
+            break
+        ap = str(raw or "").strip()
+        if not ap or ap.lower() in anchor_paths:
+            continue
+        key = (ap, 1, 120)
+        if key not in seen:
+            seen.add(key)
+            items.append({"path": ap, "start_line": 1, "max_lines": 120})
+    return items
+
+
 def build_hygiene_prefix(
     *,
     readonly: bool,
@@ -850,16 +900,31 @@ def build_hygiene_prefix(
         if anchor_lines:
             gw_lines.append("目标文件与行号：")
             gw_lines.extend(anchor_lines)
+        read_items = _build_gw_read_items(anchors, target_files)
+        read_items_json = json.dumps(read_items, ensure_ascii=False, separators=(",", ":")) if read_items else ""
+        proj_arg = f"project={json.dumps(proj_label, ensure_ascii=False)}, " if proj_label else ""
         if not is_followup and (scoped or anchor_lines):
             repo_hint = str(project_root) if project_root is not None else "."
+            inspect_call = (
+                f"project_inspect({proj_arg}read_items={read_items_json})"
+                if read_items_json
+                else f"project_inspect({proj_arg}read_items=... / read_symbols=...)"
+            )
             gw_lines.append(
-                f'工具快路径：看改动优先 1 次 git_read(action="diff", repo_path="{repo_hint}")；'
-                "批量读/查符号用 project_inspect(read_items=... / read_symbols=...)，禁用时用 read_project_files。"
+                f'工具快路径（一次探完，禁止先调 file_access_scope）：首轮同一轮并行调用 '
+                f'git_read(action="diff", repo_path="{repo_hint}") 与 {inspect_call} '
+                "一次性拿齐改动与全部锚点代码，禁止按文件拆分多次零散读取；仅当发现锚点外缺少关键调用方时再补 1 次 project_inspect。"
             )
         elif is_followup:
             repo_hint = str(project_root) if project_root is not None else "."
+            inspect_call = (
+                f"project_inspect({proj_arg}read_items={read_items_json})"
+                if read_items_json
+                else (f"project_inspect({proj_arg.rstrip(', ')})" if proj_arg else "project_inspect")
+            )
             gw_lines.append(
-                f'续聊复核请先调用本机只读工具查看最新代码（git_read(action="diff", repo_path="{repo_hint}") 或 project_inspect），勿凭记忆拒答。'
+                f'续聊复核（禁止调 file_access_scope）：请同一轮并行调用 '
+                f'git_read(action="diff", repo_path="{repo_hint}") 与 {inspect_call} 查看最新代码，勿凭记忆拒答。'
             )
         return "\n".join(gw_lines) + "\n\n"
 
