@@ -1,0 +1,7 @@
+# Keep lint focused on real defects (syntax, undefined names, bugbear)
+# without tripping on legacy style debt or FastMCP Field() parameter defaults.
+target-version = "py312"
+
+[lint]
+select = ["E9", "F821", "B"]
+ignore = ["B008", "B010", "B023", "B904", "B905"]
