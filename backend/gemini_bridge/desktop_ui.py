@@ -651,15 +651,33 @@ class ServiceController:
                                 created_tunnel_proc = None
                                 raise InterruptedError(t("desktop.tunnel_cancelled", directory=self.directory))
                     if external_tunnel is not None:
-                        run_fn(
-                            self.directory,
-                            args,
-                            mode=prefs["mode"],
-                            on_ready=on_ready,
-                            stop_event=stop_event,
-                            external_tunnel=external_tunnel,
-                        )
-                        tunnel_proc = external_tunnel[1]
+                        current_tunnel_proc = [external_tunnel[1]]
+
+                        def on_tunnel_recovered(new_proc):
+                            adopted = False
+                            with self._lock:
+                                if not stop_event.is_set():
+                                    self._tunnel_proc = new_proc
+                                    adopted = True
+                            if adopted:
+                                current_tunnel_proc[0] = new_proc
+                            else:
+                                stop_tunnel_process(new_proc)
+
+                        run_kwargs = {
+                            "mode": prefs["mode"],
+                            "on_ready": on_ready,
+                            "stop_event": stop_event,
+                            "external_tunnel": external_tunnel,
+                        }
+                        try:
+                            import inspect as _inspect
+                            if "on_tunnel_recovered" in _inspect.signature(run_fn).parameters:
+                                run_kwargs["on_tunnel_recovered"] = on_tunnel_recovered
+                        except (TypeError, ValueError):
+                            pass
+                        run_fn(self.directory, args, **run_kwargs)
+                        tunnel_proc = current_tunnel_proc[0]
                         if tunnel_proc is not None and not stop_event.is_set():
                             rc = tunnel_proc.poll()
                             if rc is not None:

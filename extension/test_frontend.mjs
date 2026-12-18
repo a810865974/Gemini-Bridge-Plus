@@ -3819,6 +3819,47 @@ function makeDoc(...cards) {
     );
   }
 
+  // 22C-2. P0-3 新版 Gemini @ 菜单适配：View all connectors / 查看所有连接器 + Styles 任意顺序隔离 + 不误滤合法 Style 连接器
+  {
+    // 顺序 A: Skills -> Styles -> Connectors (英文)
+    const menuA = new MockElement("div", { role: "menu" });
+    menuA.append(
+      new MockElement("button", { role: "menuitem" }, "code-review"),
+      new MockElement("button", { role: "menuitem" }, "View all skills"),
+      new MockElement("button", { role: "menuitem" }, "Cyberpunk Neon"),
+      new MockElement("button", { role: "menuitem" }, "Styles\nApply visual styles"),
+      new MockElement("button", { role: "menuitem" }, "Style Guide\nCustom MCP"),
+      new MockElement("button", { role: "menuitem" }, "ArcPilot"),
+      new MockElement("button", { role: "menuitem" }, "View all connectors")
+    );
+    const resA = extractConnectorMenuCandidates(makeDoc(menuA));
+    assert.deepEqual(
+      resA.skills.map((x) => x.name),
+      ["code-review"],
+      "顺序 A: Skills 分区应准确识别"
+    );
+    assert.deepEqual(
+      resA.customApps.map((x) => x.name),
+      ["Style Guide", "ArcPilot"],
+      "顺序 A: Styles 项不得混入 customApps，且合法 Style Guide 连接器不得被误过滤"
+    );
+
+    // 顺序 B: Connectors -> Styles (中文：查看所有连接器 + 查看所有风格)
+    const menuB = new MockElement("div", { role: "menu" });
+    menuB.append(
+      new MockElement("button", { role: "menuitem" }, "风格 助手"),
+      new MockElement("button", { role: "menuitem" }, "查看所有连接器"),
+      new MockElement("button", { role: "menuitem" }, "水墨风"),
+      new MockElement("button", { role: "menuitem" }, "查看所有风格")
+    );
+    const resB = extractConnectorMenuCandidates(makeDoc(menuB));
+    assert.deepEqual(
+      resB.customApps.map((x) => x.name),
+      ["风格 助手"],
+      "顺序 B: 查看所有连接器 之前为 customApps，之后 Styles 项应被隔离，且 风格 助手 不得被误过滤"
+    );
+  }
+
   // 22D. renderTop()：聚焦插话输入框时出现网页确认卡不得被静默吞掉（死锁回归）
   {
     const composer = new MockElement("div", { "data-gemini-bridge-composer": "1" });

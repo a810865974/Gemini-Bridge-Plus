@@ -254,6 +254,7 @@ class ChromeTabPool:
         self._draining = False
         self._closed = False
         self._drain_waiters = 0
+        self._strict_waiters: dict[str, int] = {}
 
     def record_turn(self, tab_id: str, new_chat: bool) -> None:
         if new_chat:
@@ -314,67 +315,85 @@ class ChromeTabPool:
     def mark_sent(self) -> None:
         self._next_send = monotonic() + self.config.min_send_interval_s
 
-    async def acquire_tab(self, preferred_tab_id=None, new_chat=False) -> TabLease:
+    async def acquire_tab(self, preferred_tab_id=None, new_chat=False, *, strict_affinity: bool = False) -> TabLease:
         # The driver resets a reused conversation after checking for sign-in.
         cfg = self.config
-        while True:
-            self.check_cooldown()
-            async with self._lock:
-                if self._draining or self._closed:
-                    raise RuntimeError("ChromeTabPool is draining or closed")
+        track_strict = bool(strict_affinity and preferred_tab_id)
+        if track_strict:
+            self._strict_waiters[preferred_tab_id] = self._strict_waiters.get(preferred_tab_id, 0) + 1
+        try:
+            while True:
                 self.check_cooldown()
-                if len(self._busy) < cfg.max_tabs:
-                    just_launched = (await ensure_chrome_running(cfg)) is True
-                    tabs = await list_gemini_tabs(cfg.port)
-                    if just_launched and not tabs:
-                        cold_deadline = monotonic() + 2.0
-                        while monotonic() < cold_deadline:
-                            await asyncio.sleep(0.2)
-                            tabs = await list_gemini_tabs(cfg.port)
-                            if tabs:
-                                break
-                    live_ids = {t["id"] for t in tabs}
-                    for stale in (self._tab_turns.keys() | self._dirty_tabs | self._released.keys()) - self._busy.keys() - live_ids:
-                        self._tab_turns.pop(stale, None)
-                        self._released.pop(stale, None)
-                        self._dirty_tabs.discard(stale)
-                    free = [t for t in tabs if t["id"] not in self._busy]
-                    ordered = (
-                        [t for t in free if t["id"] == preferred_tab_id]
-                        + [t for t in free if t["id"] != preferred_tab_id]
-                    )
-                    reused = False
-                    key, ws, cdp = "", "", None
-                    for cand in ordered:
-                        cand_key = str(cand.get("id") or "")
-                        cand_ws = str(cand.get("wsUrl") or cand.get("webSocketDebuggerUrl") or "")
-                        if not cand_key or not cand_ws:
-                            continue
-                        try:
-                            cdp = await self._sessions.acquire(cand_key, cand_ws)
-                            cand_url = str(cand.get("url") or "")
-                            fresh_cold_tab = just_launched and (
-                                not cand_url
-                                or cand_url.rstrip("/") == APP_URL.rstrip("/")
-                                or "/app/" not in cand_url
-                            )
-                            key, ws, reused = cand_key, cand_ws, not fresh_cold_tab
-                            break
-                        except Exception:
-                            await self._sessions.close_tab(cand_key)
-                            self._released.pop(cand_key, None)
-                    if cdp is None:
-                        tab = await create_tab(APP_URL, cfg.port, background=not cfg.foreground)
-                        key = str(tab.get("id") or "")
-                        ws = str(tab.get("wsUrl") or tab.get("webSocketDebuggerUrl") or "")
-                        cdp = await self._sessions.acquire(key, ws)
+                async with self._lock:
+                    if self._draining or self._closed:
+                        raise RuntimeError("ChromeTabPool is draining or closed")
                     self.check_cooldown()
-                    now = monotonic()
-                    lease = TabLease(key, ws, cdp, reused, now - self._released.pop(key, now), now)
-                    self._busy[key] = lease
-                    return lease
-                self._changed.clear()
-            await self._changed.wait()
+                    if track_strict and preferred_tab_id in self._busy:
+                        self._changed.clear()
+                    elif len(self._busy) < cfg.max_tabs:
+                        just_launched = (await ensure_chrome_running(cfg)) is True
+                        tabs = await list_gemini_tabs(cfg.port)
+                        if just_launched and not tabs:
+                            cold_deadline = monotonic() + 2.0
+                            while monotonic() < cold_deadline:
+                                await asyncio.sleep(0.2)
+                                tabs = await list_gemini_tabs(cfg.port)
+                                if tabs:
+                                    break
+                        live_ids = {t["id"] for t in tabs}
+                        for stale in (self._tab_turns.keys() | self._dirty_tabs | self._released.keys()) - self._busy.keys() - live_ids:
+                            self._tab_turns.pop(stale, None)
+                            self._released.pop(stale, None)
+                            self._dirty_tabs.discard(stale)
+                        reserved = {
+                            tid for tid, cnt in self._strict_waiters.items()
+                            if cnt > 0 and not (track_strict and tid == preferred_tab_id)
+                        }
+                        free = [t for t in tabs if t["id"] not in self._busy and t["id"] not in reserved]
+                        ordered = (
+                            [t for t in free if t["id"] == preferred_tab_id]
+                            + [t for t in free if t["id"] != preferred_tab_id]
+                        )
+                        reused = False
+                        key, ws, cdp = "", "", None
+                        for cand in ordered:
+                            cand_key = str(cand.get("id") or "")
+                            cand_ws = str(cand.get("wsUrl") or cand.get("webSocketDebuggerUrl") or "")
+                            if not cand_key or not cand_ws:
+                                continue
+                            try:
+                                cdp = await self._sessions.acquire(cand_key, cand_ws)
+                                cand_url = str(cand.get("url") or "")
+                                fresh_cold_tab = just_launched and (
+                                    not cand_url
+                                    or cand_url.rstrip("/") == APP_URL.rstrip("/")
+                                    or "/app/" not in cand_url
+                                )
+                                key, ws, reused = cand_key, cand_ws, not fresh_cold_tab
+                                break
+                            except Exception:
+                                await self._sessions.close_tab(cand_key)
+                                self._released.pop(cand_key, None)
+                        if cdp is None:
+                            tab = await create_tab(APP_URL, cfg.port, background=not cfg.foreground)
+                            key = str(tab.get("id") or "")
+                            ws = str(tab.get("wsUrl") or tab.get("webSocketDebuggerUrl") or "")
+                            cdp = await self._sessions.acquire(key, ws)
+                        self.check_cooldown()
+                        now = monotonic()
+                        lease = TabLease(key, ws, cdp, reused, now - self._released.pop(key, now), now)
+                        self._busy[key] = lease
+                        return lease
+                    else:
+                        self._changed.clear()
+                await self._changed.wait()
+        finally:
+            if track_strict:
+                rem = self._strict_waiters.get(preferred_tab_id, 0) - 1
+                if rem > 0:
+                    self._strict_waiters[preferred_tab_id] = rem
+                else:
+                    self._strict_waiters.pop(preferred_tab_id, None)
 
     async def release_tab(
         self,
@@ -452,8 +471,8 @@ class ChromeTabPool:
             await self.release_tab(lease, preserve_released=prev_released, restore_released=True)
 
     @asynccontextmanager
-    async def lease_tab(self, preferred_tab_id=None, new_chat=False):
-        lease = await self.acquire_tab(preferred_tab_id, new_chat)
+    async def lease_tab(self, preferred_tab_id=None, new_chat=False, *, strict_affinity: bool = False):
+        lease = await self.acquire_tab(preferred_tab_id, new_chat, strict_affinity=strict_affinity)
         try:
             yield lease
         finally:

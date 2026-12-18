@@ -647,10 +647,21 @@ function isSkillFooterText(text) {
 function isAppFooterText(text) {
   const s = String(text ?? "").trim().toLowerCase();
   return (
-    /^查看所有关联应用/.test(s) ||
-    /^查看所有应用/.test(s) ||
-    /^view all\s*(connected\s*)?(apps|extensions)/.test(s) ||
-    /^manage\s*(connected\s*)?(apps|extensions)/.test(s)
+    /^查看所有(?:关联应用|应用|连接器)/.test(s) ||
+    /^view all\s*(connected\s*)?(apps|extensions|connectors)/.test(s) ||
+    /^manage\s*(connected\s*)?(apps|extensions|connectors)/.test(s)
+  );
+}
+
+function isStyleFooterText(text) {
+  const s = String(text ?? "").trim().toLowerCase();
+  return (
+    /^查看所有风格/.test(s) ||
+    /^管理风格/.test(s) ||
+    /^view all\s*styles?/.test(s) ||
+    /^see all\s*styles?/.test(s) ||
+    /^manage\s*styles?/.test(s) ||
+    /^(?:styles?|风格|样式)$/.test(s)
   );
 }
 
@@ -691,6 +702,8 @@ export function parseMentionMenuItem(elNode) {
     isSkillFooterText(rawText) || isSkillFooterText(aria) || isSkillFooterText(titleText);
   const isAppFooter =
     isAppFooterText(rawText) || isAppFooterText(aria) || isAppFooterText(titleText);
+  const isStyleFooter =
+    isStyleFooterText(rawText) || isStyleFooterText(aria) || isStyleFooterText(titleText);
 
   return {
     el: elNode,
@@ -698,7 +711,8 @@ export function parseMentionMenuItem(elNode) {
     rawText,
     isSkillFooter,
     isAppFooter,
-    isFooterNav: isSkillFooter || isAppFooter,
+    isStyleFooter,
+    isFooterNav: isSkillFooter || isAppFooter || isStyleFooter,
   };
 }
 
@@ -749,20 +763,22 @@ export function extractConnectorMenuCandidates(doc, { excludeNodes = null } = {}
     return { all: [], apps: [], customApps: [], skills: [] };
   }
 
-  // 根据 Gemini 官方 @ 菜单锚点（查看所有 skill / 查看所有关联应用）切分区段
-  const skillFooterIdx = parsed.findIndex((p) => p.isSkillFooter);
-  const appFooterIdx = parsed.findIndex((p) => p.isAppFooter);
+  // 根据 Gemini 官方 @ 菜单锚点（查看所有 skill / 查看所有风格 / 查看所有关联应用或连接器）按实际出现顺序切分区段
+  const footers = [
+    { idx: parsed.findIndex((p) => p.isSkillFooter), section: "skill" },
+    { idx: parsed.findIndex((p) => p.isStyleFooter), section: "style" },
+    { idx: parsed.findIndex((p) => p.isAppFooter), section: "app" },
+  ]
+    .filter((f) => f.idx >= 0)
+    .sort((a, b) => a.idx - b.idx);
+  const hasAppFooter = footers.some((f) => f.section === "app");
 
   const items = [];
   for (let i = 0; i < parsed.length; i++) {
     const p = parsed[i];
     if (p.isFooterNav) continue;
-    let section = "app";
-    if (skillFooterIdx >= 0 && i < skillFooterIdx) {
-      section = "skill";
-    } else if (appFooterIdx >= 0 && i > appFooterIdx) {
-      section = "other";
-    }
+    const nextFooter = footers.find((f) => i < f.idx);
+    const section = nextFooter ? nextFooter.section : hasAppFooter ? "other" : "app";
     items.push({ ...p, section });
   }
 

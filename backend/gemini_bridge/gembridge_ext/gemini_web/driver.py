@@ -1556,7 +1556,9 @@ class GeminiWebDriver:
 
         async def run():
             cur_task_id = task_id
-            async with self.pool.lease_tab(tab_id, new_chat) as lease:
+            async with self.pool.lease_tab(
+                tab_id, new_chat, strict_affinity=bool(tab_id and not new_chat)
+            ) as lease:
                 cdp = lease.cdp
                 result.tab_id = lease.tab_id
                 submit_state = {"in_progress": False, "submitted": False}
