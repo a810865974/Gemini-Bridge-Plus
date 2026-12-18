@@ -548,6 +548,55 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(lock_states["prepare_locked"])
         self.assertTrue(lock_states["dispatch_locked"])
 
+    async def test_followup_stale_dom_text_does_not_block_zero_signal_early_stall(self) -> None:
+        clock = [100.0]
+
+        async def fake_sleep(dt: float) -> None:
+            clock[0] += max(float(dt), 1.0)
+
+        async def fake_read_turn(cdp, task_id, summary_only=True):
+            return {
+                "installed": True,
+                "found": True,
+                "done": False,
+                "text": "",
+                "textLength": 0,
+                "thoughtsLength": 0,
+                "chunkCount": 2,
+                "sawRequest": True,
+                "sawActivity": True,
+                "protocol": "process_session",
+            }
+
+        async def fake_state(cdp, result):
+            # Follow-up turn: count == baseline (fresh=False), last_text_len still reflects R1's 2892 chars!
+            result.page_visibility = "visible"
+            result.viewport = "1267x694"
+            return {
+                "count": 1,
+                "generating": True,
+                "loading_ui": False,
+                "status_hint": "",
+                "media": 0,
+                "last_text_len": 2892,
+                "retry_visible": False,
+                "visibility": "visible",
+                "viewport": "1267x694",
+            }
+
+        driver = drv.GeminiWebDriver()
+        res = drv.GeminiWebResult(ok=False, text="", model_applied="4 Hydrogen")
+        with (
+            patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_read_turn", side_effect=fake_read_turn),
+            patch.object(drv, "_state", side_effect=fake_state),
+            patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
+        ):
+            await driver._stream(object(), "task-r2-stale-dom", res, baseline=1, download_media=False, cancel_event=None)
+        self.assertEqual(res.status, "zero_signal_stall")
+        self.assertLess(clock[0] - 100.0, 30.0)
+
 
 if __name__ == "__main__":
     unittest.main()

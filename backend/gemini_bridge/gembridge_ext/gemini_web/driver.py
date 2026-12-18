@@ -2257,7 +2257,7 @@ class GeminiWebDriver:
                             last_progress_msg = approved_msg
                             last_progress_at = now
                             _emit(on_progress, approved_msg)
-            last_dom_text_len = int(state.get("last_text_len") or 0)
+            last_dom_text_len = int(state.get("last_text_len") or 0) if fresh else 0
             retry_visible = bool(state.get("retry_visible"))
             empty_dead = bool(
                 fresh
