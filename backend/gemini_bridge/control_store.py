@@ -275,6 +275,7 @@ class Store(NoteRouting):
                         ui_summary TEXT DEFAULT '',
                         ui_summary_model TEXT DEFAULT '',
                         ui_summary_status TEXT DEFAULT '',
+                        ui_review_json TEXT NOT NULL DEFAULT '',
                         prompt_ui_summary TEXT DEFAULT '',
                         prompt_ui_summary_model TEXT DEFAULT '',
                         prompt_ui_summary_status TEXT DEFAULT '',
@@ -347,7 +348,7 @@ class Store(NoteRouting):
                     if "full_log_path" not in eu_cols:
                         db.execute("ALTER TABLE engine_usage_records ADD COLUMN full_log_path TEXT")
                     for column in (
-                        "ui_summary", "ui_summary_model", "ui_summary_status",
+                        "ui_summary", "ui_summary_model", "ui_summary_status", "ui_review_json",
                         "prompt_ui_summary", "prompt_ui_summary_model", "prompt_ui_summary_status",
                         "take_ui_summary", "take_ui_summary_model", "take_ui_summary_status",
                         "ui_title", "ui_title_model", "ui_title_status",
@@ -1760,29 +1761,29 @@ class Store(NoteRouting):
         ))
         with self.tx() as db:
             summary = db.execute(
-                """SELECT ui_summary, ui_summary_model, ui_summary_status,
+                """SELECT ui_summary, ui_summary_model, ui_summary_status, ui_review_json,
                           prompt_ui_summary, prompt_ui_summary_model, prompt_ui_summary_status,
                           take_ui_summary, take_ui_summary_model, take_ui_summary_status,
                           ui_title, ui_title_model, ui_title_status
                    FROM engine_usage_records WHERE job_id=?""",
                 (job_id,),
             ).fetchone()
-            summary_fields = list(summary or ("",) * 12)
-            if prompt_summary[2] and summary_fields[5] in ("", None, "pending"):
-                summary_fields[3:6] = prompt_summary
-            if take_summary[2] and summary_fields[8] in ("", None, "pending"):
-                summary_fields[6:9] = take_summary
+            summary_fields = list(summary or ("",) * 13)
+            if prompt_summary[2] and summary_fields[6] in ("", None, "pending"):
+                summary_fields[4:7] = prompt_summary
+            if take_summary[2] and summary_fields[9] in ("", None, "pending"):
+                summary_fields[7:10] = take_summary
             db.execute(
                 """INSERT OR REPLACE INTO engine_usage_records(
                     job_id, started_ts, finished_ts, project_id, engine, model, effort,
                     readonly, status, duration_ms, input_tokens, cached_input_tokens,
                     output_tokens, reasoning_tokens, total_tokens, cache_hit_pct,
                     quota_after_json, thread_id, summary_preview, prompt_preview, full_log_path,
-                    ui_summary, ui_summary_model, ui_summary_status,
+                    ui_summary, ui_summary_model, ui_summary_status, ui_review_json,
                     prompt_ui_summary, prompt_ui_summary_model, prompt_ui_summary_status,
                     take_ui_summary, take_ui_summary_model, take_ui_summary_status,
                     ui_title, ui_title_model, ui_title_status, assistant_preview, changed_files_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     job_id,
                     started_ts,
@@ -1813,16 +1814,30 @@ class Store(NoteRouting):
             db.execute("DELETE FROM engine_live_prompts WHERE job_id=?", (job_id,))
             self._bump_state_meta(db)
 
-    def update_engine_usage_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
+    def update_engine_usage_summary(
+        self, job_id: str, summary: str, model: str, status: str, review: dict | None = None,
+    ) -> bool:
+        review_json = json.dumps(review, ensure_ascii=False) if isinstance(review, dict) and review else ""
         with self.tx() as db:
             updated = db.execute(
-                """UPDATE engine_usage_records SET ui_summary=?, ui_summary_model=?, ui_summary_status=?
+                """UPDATE engine_usage_records
+                   SET ui_summary=?, ui_summary_model=?, ui_summary_status=?, ui_review_json=?
                    WHERE job_id=?""",
-                (summary, model, status, job_id),
+                (summary, model, status, review_json, job_id),
             ).rowcount > 0
             if updated:
                 self._bump_state_meta(db)
             return updated
+
+    @staticmethod
+    def _parse_review_json(raw: Any) -> dict | None:
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
     def update_engine_usage_prompt_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
         with self.tx() as db:
@@ -1995,7 +2010,7 @@ class Store(NoteRouting):
                 "job_id, started_ts, finished_ts, project_id, engine, model, effort, readonly, "
                 "status, duration_ms, input_tokens, cached_input_tokens, output_tokens, "
                 "reasoning_tokens, total_tokens, cache_hit_pct, quota_after_json, thread_id, "
-                "full_log_path, ui_summary, ui_summary_model, ui_summary_status, "
+                "full_log_path, ui_summary, ui_summary_model, ui_summary_status, ui_review_json, "
                 "prompt_ui_summary, prompt_ui_summary_model, prompt_ui_summary_status, "
                 "take_ui_summary, take_ui_summary_model, take_ui_summary_status, "
                 "ui_title, ui_title_model, ui_title_status, changed_files_json, "
@@ -2125,6 +2140,7 @@ class Store(NoteRouting):
                     "uiSummary": r["ui_summary"] or "",
                     "uiSummaryModel": r["ui_summary_model"] or "",
                     "uiSummaryStatus": r["ui_summary_status"] or "",
+                    "uiReview": self._parse_review_json(r["ui_review_json"]),
                     "promptUiSummary": r["prompt_ui_summary"] or "",
                     "promptUiSummaryModel": r["prompt_ui_summary_model"] or "",
                     "promptUiSummaryStatus": r["prompt_ui_summary_status"] or "",

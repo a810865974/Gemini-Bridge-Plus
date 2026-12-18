@@ -271,8 +271,10 @@ def _match_engine_usage(
             status_key = fields[-1]
             if rec.get(status_key) and merged.get(status_key) in (None, "", "pending"):
                 merged.update({key: rec.get(key) or "" for key in fields})
+                if status_key == "uiSummaryStatus":
+                    merged["uiReview"] = rec.get("uiReview")
         for key, value in rec.items():
-            if key in ("status", "finishedTs") or key in _UI_SUMMARY_FIELDS:
+            if key in ("status", "finishedTs", "uiReview") or key in _UI_SUMMARY_FIELDS:
                 continue
             previous = merged.get(key)
             if key not in merged or (value and not previous and previous is not False):
@@ -492,6 +494,8 @@ def _attach_engine_usage(
                         if rec.get("summaryPreview"):
                             st["responsePreview"] = rec["summaryPreview"]
                     st.update({key: rec.get(key) or "" for key in _UI_SUMMARY_FIELDS})
+                    if rec.get("uiReview"):
+                        st["uiReview"] = rec["uiReview"]
                     if st["jobStatus"] == "running" and rec.get("progress"):
                         st["progress"] = rec["progress"]
                     if rec.get("fullLogPath"):
@@ -508,6 +512,8 @@ def _attach_engine_usage(
                 if rec is not None:
                     summary_fields = {key: rec.get(key) or "" for key in _UI_SUMMARY_FIELDS}
                     st.update(summary_fields)
+                    if rec.get("uiReview"):
+                        st["uiReview"] = rec["uiReview"]
                     job_ref = {
                         "jobId": rec["jobId"],
                         "engine": rec.get("engine") or "",
@@ -521,6 +527,8 @@ def _attach_engine_usage(
                         "durationMs": int(rec.get("durationMs") or 0),
                         **summary_fields,
                     }
+                    if rec.get("uiReview"):
+                        job_ref["uiReview"] = rec["uiReview"]
                     if rec.get("subSteps"):
                         job_ref["subSteps"] = rec["subSteps"]
                     if rec.get("changedFiles"):
@@ -748,7 +756,7 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
                         merged["pollSpanSec"] = int(round(last_ts - first_ts))
                     if prev_ref := prev.get("jobRef"):
                         job_ref = dict(merged.get("jobRef") or prev_ref)
-                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter", "subSteps", "changedFiles", *_UI_SUMMARY_FIELDS):
+                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter", "subSteps", "changedFiles", "uiReview", *_UI_SUMMARY_FIELDS):
                             if not job_ref.get(key) and prev_ref.get(key):
                                 job_ref[key] = prev_ref[key]
                         merged["jobRef"] = job_ref

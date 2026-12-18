@@ -5089,7 +5089,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 loop.call_soon_threadsafe(started.set)
                 if not release.wait(5):
                     raise TimeoutError("test did not release the model call")
-                return json.dumps({"summary": summary}, ensure_ascii=False)
+                return json.dumps({"summary": summary, "verdict": "issues", "p0": 0, "p1": 2, "p2": 1}, ensure_ascii=False)
 
             async def finish(status, text, **options):
                 reply.return_value = {"status": status, "assistantText": text}
@@ -5135,7 +5135,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 failed = await finish("failed", "\n".join(["一行详细回复"] * 10))
                 await asyncio.gather(*mgr._hud_summary_workers)
                 self.assertEqual(failed["status"], "failed")
-                self.assertEqual(llm.call_count, calls_after_completed + 1)
+                self.assertEqual(llm.call_count, calls_after_completed + 2)
                 records = {row["jobId"]: row for row in store.list_engine_usage()}
                 self.assertEqual(records[short["jobId"]]["uiSummaryStatus"], "skipped_short")
                 self.assertEqual(records[failed["jobId"]]["uiSummaryStatus"], "failed")
@@ -5156,6 +5156,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertEqual(target["uiSummary"], summary)
                 self.assertEqual(target["uiSummaryModel"], "small")
                 self.assertEqual(target["uiSummaryStatus"], "ready")
+                self.assertEqual(target["uiReview"], {"verdict": "issues", "p0": 0, "p1": 2, "p2": 1})
             await mgr.close()
 
         with tempfile.TemporaryDirectory() as tmp:

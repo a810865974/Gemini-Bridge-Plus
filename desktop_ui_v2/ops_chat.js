@@ -393,80 +393,42 @@
     return { take: m[1].trim(), prompt: m[2].trim() };
   }
 
-  function extractGeminiWebReviewStatus(turn, { en = false } = {}) {
+  function formatReviewBadge(turn, { en = false } = {}) {
     const first = turn?.first || turn || {};
     const ref = turn?.jobRef || first.jobRef || {};
-    const engine = first.engine || ref.engine || (isGeminiWebRoot(first) ? "gemini_web" : "");
-    if (!isGeminiWebEngine(engine)) return null;
-    const status = turnStatus(first, ref);
-    if (first.running || isRunning(status)) {
-      return { kind: "running", icon: "🔄", label: en ? "Reviewing…" : "审核中…" };
-    }
-    if (isError(status)) {
-      return { kind: "error", icon: "⚠️", label: en ? "Review interrupted" : "审核中断" };
-    }
-    const replyRaw = cleanReply(first.responsePreview || ref.summaryPreview || first.log || "");
-    const uiSummary = String(first.uiSummary || ref.uiSummary || "").trim();
-    const combined = [replyRaw, uiSummary].filter(Boolean).join("\n");
-    const scanText = replyRaw || uiSummary;
-    const counts = { P0: 0, P1: 0, P2: 0 };
-    const negatedRe = /(?:无|没有|未发现|零|(?<!\d)0\s*(?:个|项|处)?|cleared|resolved|fixed|已修复|已解决|已闭环|(?<!未|尚未|并未|没有|没)全部闭环)\s*(?:未解决的?\s*)?(?:P[012](?:\s*\/\s*P[012])*)/i;
-    const zeroValueRe = /P[012]\s*[:：]\s*(?:无|0|none|暂无|未发现)(?:$|[\s，。,.;；)）\]】])/i;
-    const findingLineRe = /(?:^|[\s*•\-–—\d.)(\[【])(P[012])(?!\s*\/)(?:\s*[\]】\)：:、\-–—]|\s+(?:问题|缺陷|风险|阻断|严重|高危|中危|建议|bug|issue))/i;
-    const headingRe = /^#{1,6}\s+/;
-    const resolvedFindingRe = /P[012](?:-\d+)?\s*(?:[\]】\)：:、\-–—]\s*)?(?:\*{0,2}\s*)?(?:已修复|已解决|已收口|已闭环|(?<!\bnot\s+)(?:resolved|fixed(?!-)|closed)\b(?=\s*(?:$|[()（）\[\]【】*，。,.;；])))/i;
-    const resolvedLineRe = /(?:已修复|已解决|已收口|已闭环|(?<!未|尚未|并未|没有|没)全部闭环|上一轮|\b(?:resolved|fixed|closed)\b)/i;
-    const passRe = /(?:复审通过|审核通过|结论\*{0,2}\s*[:：]\*{0,2}\s*\*{0,2}PASS\b|无\s*P0\s*\/\s*P1\s*\/\s*P2|(?<!\d)0\s*P0\s*\/\s*(?:0\s*)?P1\s*\/\s*(?:0\s*)?P2|零问题|(?<!未|尚未|并未|没有|没)全部闭环|(?:review|re-?review)\s+passed|no\s+P0\/P1\/P2)/i;
-    for (const rawLine of scanText.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || headingRe.test(line) || negatedRe.test(line) || zeroValueRe.test(line) || resolvedFindingRe.test(line)) continue;
-      const m = findingLineRe.exec(line);
-      if (m) {
-        const sev = m[1].toUpperCase();
-        if (sev in counts) counts[sev]++;
-      }
-    }
-    if (counts.P0 === 0 && counts.P1 === 0 && counts.P2 === 0) {
-      const explicitCountRe = /(\d+)\s*(?:个|项|处)?\s*(P[012])(?!\s*\/)\b/gi;
-      for (const rawLine of scanText.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        if (!line || resolvedLineRe.test(line)) continue;
-        for (const clause of line.split(/[，。,.;；]+/)) {
-          if (!clause || negatedRe.test(clause) || zeroValueRe.test(clause)) continue;
-          explicitCountRe.lastIndex = 0;
-          let match;
-          while ((match = explicitCountRe.exec(clause)) !== null) {
-            const num = Number(match[1]);
-            const sev = match[2].toUpperCase();
-            if (num > 0 && sev in counts) counts[sev] += num;
-          }
-        }
-      }
-    }
-    if (counts.P0 === 0 && counts.P1 === 0 && counts.P2 === 0 && passRe.test(combined)) {
-      return {
-        kind: "pass",
-        icon: "✅",
-        label: en ? "Review passed (no P0/P1/P2)" : "审核通过（无 P0/P1/P2）",
-      };
-    }
-    const totalIssues = counts.P0 + counts.P1 + counts.P2;
-    if (totalIssues > 0) {
+    const review = (first.uiReview && typeof first.uiReview === "object" && !Array.isArray(first.uiReview))
+      ? first.uiReview
+      : (ref.uiReview && typeof ref.uiReview === "object" && !Array.isArray(ref.uiReview) ? ref.uiReview : null);
+    if (!review) return null;
+    const verdict = String(review.verdict || "").trim().toLowerCase();
+    if (verdict !== "pass" && verdict !== "issues") return null;
+    const p0 = Math.max(0, Number.parseInt(review.p0, 10) || 0);
+    const p1 = Math.max(0, Number.parseInt(review.p1, 10) || 0);
+    const p2 = Math.max(0, Number.parseInt(review.p2, 10) || 0);
+    const totalIssues = p0 + p1 + p2;
+    if (verdict === "issues" || totalIssues > 0) {
+      const counts = { P0: p0, P1: p1, P2: p2 };
       const parts = ["P0", "P1", "P2"]
         .filter((k) => counts[k] > 0)
         .map((k) => (en ? `${counts[k]} ${k}` : `${counts[k]} 个 ${k}`));
       return {
         kind: "issues",
         icon: "⚠️",
-        label: en ? `Found ${parts.join(" · ")}` : `发现 ${parts.join(" · ")}`,
+        label: parts.length
+          ? (en ? `Found ${parts.join(" · ")}` : `发现 ${parts.join(" · ")}`)
+          : (en ? "Issues found" : "发现问题"),
         counts,
       };
     }
-    return {
-      kind: "done",
-      icon: "✨",
-      label: en ? "Gemini Web analysis done" : "分身分析完成",
-    };
+    if (verdict === "pass") {
+      return {
+        kind: "pass",
+        icon: "✅",
+        label: en ? "Review passed" : "审核通过",
+        counts: { P0: 0, P1: 0, P2: 0 },
+      };
+    }
+    return null;
   }
 
   function render(steps, options) {
@@ -583,11 +545,12 @@
       const formatSummaryModel = (modelName) => modelName
         ? (window.formatModelLabel ? window.formatModelLabel({ model: modelName, lang: lang === "zh" ? "zh-CN" : lang }) : modelName)
         : "";
-      const renderSummaryFold = (summaryText, modelName, rawText, foldKey, isOpen) => {
+      const renderSummaryFold = (summaryText, modelName, rawText, foldKey, isOpen, reviewBadgeHtml = "") => {
         const modelLabel = formatSummaryModel(modelName);
         return `<div class="td-chat-summary-block">
             <div class="td-chat-summary-head">
               <span class="td-chat-summary-badge">${en ? "AI Summary" : "AI 总结"}</span>
+              ${reviewBadgeHtml}
               ${modelLabel ? `<span class="td-chat-summary-model">${esc(modelLabel)}</span>` : ""}
             </div>
             <div class="td-chat-text td-chat-summary-text">${esc(summaryText)}</div>
@@ -606,8 +569,12 @@
         : hasPromptUiSummary
           ? renderSummaryFold(promptUiSummary, promptUiSummaryModel, prompt, promptRawKey, rawExpansion.get(promptRawKey) === true)
           : `<div class="td-chat-text">${esc(prompt)}</div>`;
+      const reviewBadge = formatReviewBadge({ first, steps: entries, jobRef: ref }, { en });
+      const reviewBadgeHtml = reviewBadge
+        ? `<span class="td-chat-review-status td-chat-review-${esc(reviewBadge.kind)}"><span class="td-chat-review-icon" aria-hidden="true">${reviewBadge.icon}</span><span>${esc(reviewBadge.label)}</span></span>`
+        : "";
       const replyBodyHtml = hasUiSummary
-        ? renderSummaryFold(uiSummary, uiSummaryModel, reply, rawKey, rawExpansion.get(rawKey) === true)
+        ? renderSummaryFold(uiSummary, uiSummaryModel, reply, rawKey, rawExpansion.get(rawKey) === true, reviewBadgeHtml)
         : `<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini") ? " data-live-reply" : ""}>${esc(reply)}</div>`;
       const progressText = cleanProgress(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
@@ -736,12 +703,6 @@
           </div>`;
         })()
         : "";
-      const reviewStatus = engineKey === "gemini"
-        ? extractGeminiWebReviewStatus({ first, steps: entries, jobRef: ref }, { en })
-        : null;
-      const reviewStatusHtml = reviewStatus
-        ? `<div class="td-chat-review-status td-chat-review-${esc(reviewStatus.kind)}"><span class="td-chat-review-icon" aria-hidden="true">${reviewStatus.icon}</span><span>${esc(reviewStatus.label)}</span></div>`
-        : "";
       return `<div class="td-chat-turn">
         ${reqHtml}
         ${takeHtml}
@@ -756,7 +717,6 @@
               ? `<div class="td-chat-text td-chat-progress">${esc(progressText)}</div>` : ""}
             ${notes.map((note) => `<div class="td-chat-text td-chat-meta">${esc(note)}</div>`).join("")}
             ${fullLogPath ? renderLog(fullLogPath, en, esc) : ""}
-            ${reviewStatusHtml}
           </div>
         </div>
       </div>`;
@@ -1512,5 +1472,5 @@
     return true;
   }
 
-  window.opsChat = { displayEntries, classifyStepOutcome, extractGeminiWebReviewStatus, formatStepMeta, stepContent, displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
+  window.opsChat = { displayEntries, classifyStepOutcome, formatReviewBadge, formatStepMeta, stepContent, displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
 })();

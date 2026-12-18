@@ -861,39 +861,41 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
     renderStep: () => "",
   });
   assert.match(runningHtml, /data-reply-raw-key="substeps:gwb_20261213_run" data-substeps-running="1" open>/);
-  const closedPass = window.opsChat.extractGeminiWebReviewStatus({
+  const closedPass = window.opsChat.formatReviewBadge({
     first: {
       engine: "gemini_web",
       status: "completed",
-      responsePreview: "**结论：PASS（0 P0 / 0 P1 / 0 P2，全部闭环）**\n1. **P1 已闭环（control_store.py）**\n2. **P2-1 已闭环（test.py）**\n3. **P2-2 已闭环（job_runner.py）**",
+      uiReview: { verdict: "pass", p0: 0, p1: 0, p2: 0 },
     },
   });
   assert.equal(closedPass?.kind, "pass");
-  const techWordsFinding = window.opsChat.extractGeminiWebReviewStatus({
+  assert.equal(closedPass?.label, "审核通过");
+  const issuesFromAgy = window.opsChat.formatReviewBadge({
     first: {
-      engine: "gemini_web",
+      engine: "agy",
       status: "completed",
-      responsePreview: "1. P1: fixed-size buffer overflow\n2. P2: write to closed socket\n3. P1: not resolved yet",
+      uiReview: { verdict: "issues", p0: 0, p1: 3, p2: 3 },
     },
   });
-  assert.equal(techWordsFinding?.kind, "issues");
-  assert.deepEqual({ ...techWordsFinding?.counts }, { P0: 0, P1: 2, P2: 1 });
-  const notClosedYet = window.opsChat.extractGeminiWebReviewStatus({
+  assert.equal(issuesFromAgy?.kind, "issues");
+  assert.equal(issuesFromAgy?.label, "发现 3 个 P1 · 3 个 P2");
+  assert.deepEqual({ ...issuesFromAgy?.counts }, { P0: 0, P1: 3, P2: 3 });
+  const issuesFromCodex = window.opsChat.formatReviewBadge({
     first: {
-      engine: "gemini_web",
+      engine: "codex",
       status: "completed",
-      responsePreview: "尚未全部闭环，仍有 1 个 P1 待修",
+      uiReview: { verdict: "issues", p0: 1, p1: 0, p2: 2 },
     },
-  });
-  assert.equal(notClosedYet?.kind, "issues");
-  assert.deepEqual({ ...notClosedYet?.counts }, { P0: 0, P1: 1, P2: 0 });
+  }, { en: true });
+  assert.equal(issuesFromCodex?.kind, "issues");
+  assert.equal(issuesFromCodex?.label, "Found 1 P0 · 2 P2");
   assert.equal(
-    window.opsChat.extractGeminiWebReviewStatus({ first: { engine: "gemini_web", status: "completed", responsePreview: "**结论：** PASS" } })?.kind,
-    "pass",
+    window.opsChat.formatReviewBadge({ first: { engine: "gemini_web", status: "completed", uiReview: { verdict: "none", p0: 0, p1: 0, p2: 0 } } }),
+    null,
   );
   assert.equal(
-    window.opsChat.extractGeminiWebReviewStatus({ first: { engine: "gemini_web", status: "completed", responsePreview: "**结论**：PASS" } })?.kind,
-    "pass",
+    window.opsChat.formatReviewBadge({ first: { engine: "gemini_web", status: "completed" } }),
+    null,
   );
   assert.match(entriesHtml, /按行读取代码 · E:\\proj\\ops_groups\.py/);
   assert.match(entriesHtml, /class="td-chat-changed-files"/);
@@ -1062,7 +1064,7 @@ test("applyLive merges promptUiSummary non-destructively during running jobs", (
   assert.equal(state.card.steps[0].takeUiSummaryStatus, "ready");
 });
 
-test("gemini_web reply bubble renders review status bar for running, interrupted, pass, issues, and analysis", () => {
+test("reply bubble renders AI review verdict badge inside summary head for all engines and omits on non-review", () => {
   const window = {};
   runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
   const renderOne = (step) => window.opsChat.render([
@@ -1083,23 +1085,47 @@ test("gemini_web reply bubble renders review status bar for running, interrupted
     renderStep: () => "",
   }).entriesHtml;
 
-  assert.match(renderOne({ jobStatus: "running", status: "running", responsePreview: "正在读取..." }),
-    /td-chat-review-status td-chat-review-running[\s\S]*审核中…/);
-  assert.match(renderOne({ jobStatus: "failed", status: "failed", responsePreview: "timeout" }),
-    /td-chat-review-status td-chat-review-error[\s\S]*审核中断/);
-  assert.match(renderOne({ jobStatus: "completed", status: "succeeded", responsePreview: "复审通过（无 P0/P1/P2），可直接提交。" }),
-    /td-chat-review-status td-chat-review-pass[\s\S]*审核通过（无 P0\/P1\/P2）/);
-  assert.match(renderOne({
+  const passHtml = renderOne({
     jobStatus: "completed",
     status: "succeeded",
-    responsePreview: "审核意见：\n- [P1] 缺少空值保护\n- [P1] 状态未持久化\n- [P2] 命名可优化\nP0: 无",
-  }), /td-chat-review-status td-chat-review-issues[\s\S]*发现 2 个 P1 · 1 个 P2/);
-  assert.match(renderOne({ jobStatus: "completed", status: "succeeded", responsePreview: "复审通过（无 P0/P1/P2）\n上一轮指出的 2 个 P1 和 3 个 P2 已全部修复。" }),
-    /td-chat-review-status td-chat-review-pass[\s\S]*审核通过（无 P0\/P1\/P2）/);
-  assert.match(renderOne({ jobStatus: "completed", status: "succeeded", responsePreview: "基于源码审阅，无 P0，确认存在 2 个 P1 和 3 个 P2 问题：\n### P1\n1. 问题A" }),
-    /td-chat-review-status td-chat-review-issues[\s\S]*发现 2 个 P1 · 3 个 P2/);
-  assert.match(renderOne({ jobStatus: "completed", status: "succeeded", responsePreview: "该文件负责前端任务详情渲染与状态同步。" }),
-    /td-chat-review-status td-chat-review-done[\s\S]*分身分析完成/);
+    uiSummary: "复审通过，未发现 P0/P1/P2 问题。",
+    uiSummaryModel: "Qwen3.8 Flash",
+    uiSummaryStatus: "ready",
+    uiReview: { verdict: "pass", p0: 0, p1: 0, p2: 0 },
+    responsePreview: "复审通过（无 P0/P1/P2），可直接提交。",
+  });
+  assert.match(
+    passHtml,
+    /td-chat-summary-head[\s\S]*td-chat-summary-badge">AI 总结<\/span>[\s\S]*td-chat-review-status td-chat-review-pass[\s\S]*审核通过[\s\S]*td-chat-summary-model">Qwen3\.8 Flash<\/span>/,
+  );
+  const issuesHtml = renderOne({
+    action: "agent_consult",
+    engine: "codex",
+    jobStatus: "completed",
+    status: "succeeded",
+    uiSummary: "发现 3 项 P1 与 3 项 P2 问题。",
+    uiSummaryModel: "Qwen3.8 Flash",
+    uiSummaryStatus: "ready",
+    uiReview: { verdict: "issues", p0: 0, p1: 3, p2: 3 },
+    responsePreview: "完整审核报告...",
+  });
+  assert.match(
+    issuesHtml,
+    /td-chat-summary-head[\s\S]*td-chat-summary-badge">AI 总结<\/span>[\s\S]*td-chat-review-status td-chat-review-issues[\s\S]*发现 3 个 P1 · 3 个 P2[\s\S]*td-chat-summary-model">Qwen3\.8 Flash<\/span>/,
+  );
+  const nonReviewHtml = renderOne({
+    action: "agent_consult",
+    engine: "agy",
+    jobStatus: "completed",
+    status: "succeeded",
+    uiSummary: "该文件负责前端任务详情渲染与状态同步。",
+    uiSummaryModel: "Qwen3.8 Flash",
+    uiSummaryStatus: "ready",
+    uiReview: { verdict: "none", p0: 0, p1: 0, p2: 0 },
+    responsePreview: "该文件负责前端任务详情渲染与状态同步。",
+  });
+  assert.doesNotMatch(nonReviewHtml, /td-chat-review-status/);
+  assert.match(nonReviewHtml, /td-chat-summary-badge">AI 总结<\/span>[\s\S]*td-chat-summary-model">Qwen3\.8 Flash<\/span>/);
 });
 
 test("GEMINI_TAKE bubble folds with takeUiSummary and respects persisted expansion", () => {

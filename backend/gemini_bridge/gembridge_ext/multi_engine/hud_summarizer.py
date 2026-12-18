@@ -94,7 +94,9 @@ class HudSummarizer:
             else:
                 fields = ("uiSummary", "uiSummaryModel", "uiSummaryStatus")
 
-            async def set_summary(status: str, summary: str = "", model: str = "") -> bool:
+            async def set_summary(
+                status: str, summary: str = "", model: str = "", review: dict[str, Any] | None = None,
+            ) -> bool:
                 values = dict(zip(fields, (summary, model, status)))
                 if is_live:
                     job.update(values)
@@ -104,9 +106,12 @@ class HudSummarizer:
                     projection.update(status="running", startedTs=job.get("createdTs") or 0.0, **values)
                     await asyncio.to_thread(store.publish_engine_prompt_summary, projection, runtime_key, call_id)
                     return True
-                written = await asyncio.to_thread(store.update_engine_usage_summary, job_id, summary, model, status)
+                written = await asyncio.to_thread(
+                    store.update_engine_usage_summary, job_id, summary, model, status, review,
+                )
                 if written:
                     job.update(values)
+                    job["uiReview"] = review
                 return written
 
             if len(clean_text) < 50:
@@ -119,6 +124,7 @@ class HudSummarizer:
                 get_cached = self._mgr._get_cached_hud_text if self._mgr is not None else self.get_cached_text
                 get_prompt = self._mgr._get_hud_prompt_summary if self._mgr is not None else self.get_prompt_summary
                 gen_text = self._mgr._generate_hud_text if self._mgr is not None else self.generate_text
+                review: dict[str, Any] | None = None
                 if is_take:
                     summary, model = await get_cached(
                         clean_text,
@@ -128,12 +134,21 @@ class HudSummarizer:
                     )
                 elif is_prompt:
                     summary, model = await get_prompt(clean_text, digest)
+                elif (
+                    (self._mgr is None or "_generate_hud_text" not in self._mgr.__dict__)
+                    and "generate_text" not in self.__dict__
+                ):
+                    summary, model, review = await self.generate_reply_summary(
+                        clean_text,
+                        "概括助手回复，保留关键结论，仅使用回复中的内容。",
+                        feature="hudChatSummary",
+                    )
                 else:
                     summary, model = await gen_text(
                         clean_text, "概括助手回复，保留关键结论，仅使用回复中的内容。",
                         feature="hudChatSummary",
                     )
-                await set_summary("ready", summary, model)
+                await set_summary("ready", summary, model, review)
             except (Exception, asyncio.CancelledError):
                 await set_summary("failed")
         except Exception:
@@ -247,9 +262,36 @@ class HudSummarizer:
             inflight.pop(key)
             pending.set_result(result)
 
-    async def generate_text(
-        self, text: str, instruction: str, *, feature: str, expected_model: str | None = None,
-    ) -> tuple[str, str]:
+    @staticmethod
+    def _normalize_review(parsed: dict[str, Any]) -> dict[str, Any] | None:
+        verdict = str(parsed.get("verdict") or "").strip().lower()
+        if verdict not in ("pass", "issues"):
+            return None
+
+        def _nonneg_int(key: str) -> int:
+            raw = parsed.get(key)
+            if isinstance(raw, bool):
+                return 0
+            try:
+                val = int(raw or 0)
+            except (TypeError, ValueError):
+                return 0
+            return val if val > 0 else 0
+
+        p0, p1, p2 = _nonneg_int("p0"), _nonneg_int("p1"), _nonneg_int("p2")
+        if p0 + p1 + p2 > 0:
+            verdict = "issues"
+        return {"verdict": verdict, "p0": p0, "p1": p1, "p2": p2}
+
+    async def _call_hud_json(
+        self,
+        text: str,
+        instruction: str,
+        *,
+        feature: str,
+        output_instruction: str,
+        expected_model: str | None = None,
+    ) -> tuple[dict[str, Any], str]:
         ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
         if not ready or cfg is None or not token_config.get_token_policy(self.state)[feature]:
             raise ValueError("HUD model feature is no longer enabled")
@@ -257,10 +299,7 @@ class HudSummarizer:
             raise ValueError("HUD model changed")
         call_cfg = ai_reviewer.with_min_timeout(cfg, 30.0)
         is_title = feature == "hudCardTitle"
-        output_instruction = (
-            '使用简洁中文，目标 10 至 18 字，最多 24 字，不加引号、书名号或句号。输出 JSON 对象 {"title":"…"}。'
-            if is_title else '使用 1 至 2 句简体中文，目标 50 至 100 字。输出 JSON 对象 {"summary":"…"}。'
-        )
+        target_key = "title" if is_title else "summary"
         last_exc: Exception | None = None
         for attempt in range(2):
             if attempt > 0:
@@ -280,14 +319,44 @@ class HudSummarizer:
                     max_tokens=None,
                 )
                 parsed = ai_reviewer._extract_json_object(raw)
-                result = parsed.get("title" if is_title else "summary") if parsed else None
-                if isinstance(result, str):
-                    result = result.strip()
-                    if is_title:
-                        result = " ".join(result.translate(_HUD_TITLE_QUOTES).split())[:24].rstrip("。. ")
-                    if result:
-                        return result, cfg["model"]
+                result = parsed.get(target_key) if isinstance(parsed, dict) else None
+                if isinstance(result, str) and result.strip():
+                    return parsed, cfg["model"]
                 last_exc = ValueError("Missing HUD model response")
             except Exception as exc:
                 last_exc = exc
-        raise last_exc or ValueError("Missing HUD model response")
+        raise last_exc if last_exc is not None else ValueError("Missing HUD model response")
+
+    async def generate_reply_summary(
+        self, text: str, instruction: str, *, feature: str = "hudChatSummary",
+    ) -> tuple[str, str, dict[str, Any] | None]:
+        output_instruction = (
+            '使用 1 至 2 句简体中文，目标 50 至 100 字。输出 JSON 对象 '
+            '{"summary":"…","verdict":"none","p0":0,"p1":0,"p2":0}；'
+            '仅当回复属于代码审查/盲审/复审结论时，将 verdict 设为 "pass"（通过且无未闭环问题）'
+            '或 "issues"（存在未闭环问题，准确填写未闭环的 p0/p1/p2 整数个数）；'
+            '非审查类普通对话/调查分析/实现汇报一律设 verdict 为 "none" 且数量为 0。'
+        )
+        parsed, model = await self._call_hud_json(
+            text, instruction, feature=feature, output_instruction=output_instruction,
+        )
+        summary = str(parsed.get("summary") or "").strip()
+        return summary, model, self._normalize_review(parsed)
+
+    async def generate_text(
+        self, text: str, instruction: str, *, feature: str, expected_model: str | None = None,
+    ) -> tuple[str, str]:
+        is_title = feature == "hudCardTitle"
+        output_instruction = (
+            '使用简洁中文，目标 10 至 18 字，最多 24 字，不加引号、书名号或句号。输出 JSON 对象 {"title":"…"}。'
+            if is_title else '使用 1 至 2 句简体中文，目标 50 至 100 字。输出 JSON 对象 {"summary":"…"}。'
+        )
+        parsed, model = await self._call_hud_json(
+            text, instruction, feature=feature, output_instruction=output_instruction, expected_model=expected_model,
+        )
+        result = str(parsed.get("title" if is_title else "summary") or "").strip()
+        if is_title:
+            result = " ".join(result.translate(_HUD_TITLE_QUOTES).split())[:24].rstrip("。. ")
+        if not result:
+            raise ValueError("Missing HUD model response")
+        return result, model
