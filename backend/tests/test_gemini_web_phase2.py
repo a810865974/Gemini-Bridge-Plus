@@ -25,8 +25,10 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(resolve_gemini_web_route("  " + "a" * size + "\n"), {
                 "complexity": complexity, "model": model, "effort": effort,
             })
-        for word in ("盲审", "对比权衡", "Code\nReview", "blindreview", "ROOT Cause", "Proof", "架构"):
+        for word in ("审计", "对比权衡", "ROOT Cause", "Proof", "架构"):
             self.assertEqual(classify_gemini_web_complexity(word), "heavy")
+        for word in ("盲审", "评审", "code review", "blind review"):
+            self.assertEqual(classify_gemini_web_complexity(word), "light")
 
     def test_independent_overrides(self):
         for alias in ("xhigh", "max", "ULTRA"):
@@ -236,7 +238,7 @@ class ModeMenuTests(BrowserMock):
         self.assertEqual([e["type"] for e in self.events("Input.dispatchKeyEvent")], ["keyDown", "keyUp"] * 2)
 
     async def test_locked_and_renamed_fallback_and_reopen(self):
-        result = await self.driver.ask("code review")
+        result = await self.driver.ask("architecture audit")
         self.assertTrue(result.ok, result.error)
         self.assertEqual((result.model_applied, result.thinking_level_applied), ("4 Neon", "high"))
         self.assertEqual(self.picks, ["更深入的分析 4 Neon", "高"])
