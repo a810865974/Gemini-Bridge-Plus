@@ -339,6 +339,21 @@ class TestP1PromptHygieneFollowupHint(unittest.TestCase):
         self.assertIn("工具快路径", t1)
         self.assertNotIn("续聊复核", t1)
 
+    def test_inline_anchor_slices_supports_both_lines_and_start_end_line(self):
+        from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import _inline_anchor_slices
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.py").write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
+
+            out1 = _inline_anchor_slices("check", [{"path": "a.py", "lines": "2-3"}], root)
+            self.assertIn("2: line2", out1)
+            self.assertIn("3: line3", out1)
+
+            out2 = _inline_anchor_slices("check", [{"path": "a.py", "start_line": 2, "end_line": 3}], root)
+            self.assertIn("2: line2", out2)
+            self.assertIn("3: line3", out2)
+
 
 if __name__ == "__main__":
     unittest.main()

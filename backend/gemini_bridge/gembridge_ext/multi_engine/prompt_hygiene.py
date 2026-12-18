@@ -313,7 +313,12 @@ def _inline_anchor_slices(
         if not isinstance(a, dict):
             continue
         ap = str(a.get("path") or "").strip()
-        rng = _parse_anchor_range(str(a.get("lines") or ""))
+        raw_lines = str(a.get("lines") or "").strip()
+        if not raw_lines and a.get("start_line") is not None:
+            sl = str(a.get("start_line") or "").strip()
+            el = str(a.get("end_line") or "").strip()
+            raw_lines = f"{sl}-{el}" if sl and el else sl
+        rng = _parse_anchor_range(raw_lines)
         if not ap or rng is None:
             continue
         start, end = rng
