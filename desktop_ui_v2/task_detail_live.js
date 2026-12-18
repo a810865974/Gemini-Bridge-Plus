@@ -12,7 +12,8 @@
     return [...ids];
   }
 
-  const hasGeminiWebJob = (ids) => ids.some((id) => /^gwb_/i.test(String(id || "")));
+  const hasGeminiWebJob = (jobs) =>
+    Array.isArray(jobs) && jobs.some((job) => job?.status === "running" && /^gemini_web(?:_\d+)?$/i.test(String(job.engine || "")));
 
   function create({ getTaskId, getRunningJobIds, loadFull, dispatch, applyLive }) {
     let generation = 0;
@@ -115,7 +116,7 @@
         }
         finalizing = pending;
         applyLive(jobs);
-        if (!needsDetail && !queuedFull && hasGeminiWebJob(jobIds)) {
+        if (!needsDetail && !queuedFull && hasGeminiWebJob(jobs)) {
           const elapsed = performance.now() - lastGwDetailAt;
           if ((!poll && elapsed >= 800) || (poll && elapsed >= 2500)) {
             needsDetail = true;

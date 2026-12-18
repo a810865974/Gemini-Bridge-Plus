@@ -1746,3 +1746,64 @@ test("HUD per-chat pagination loads more and collapses one chat independently", 
   assert.equal(pollCalls, 3);
   assert.ok(renderCalls >= 3);
 });
+
+test("taskDetailLive refreshes full detail for running me_* gemini_web jobs but not codex/agy", async () => {
+  const liveSource = readFileSync(new URL("../desktop_ui_v2/task_detail_live.js", import.meta.url), "utf8");
+  let now = 5000;
+  let scheduledPush = null;
+  const window = {};
+  const ctx = {
+    window,
+    document: { hidden: false, addEventListener() {} },
+    performance: { now: () => now },
+    setTimeout: (fn) => { scheduledPush = fn; return 1; },
+    clearTimeout: () => { scheduledPush = null; },
+    setInterval: () => 1,
+  };
+  runInNewContext(liveSource, ctx);
+
+  let loadFullCalls = 0;
+  let currentEngine = "gemini_web";
+  const live = window.taskDetailLive.create({
+    getTaskId: () => "ops_9001",
+    getRunningJobIds: () => ["me_1797637490979_59b141"],
+    loadFull: async () => { loadFullCalls++; },
+    dispatch: async () => ({
+      ok: true,
+      data: {
+        jobs: [{ jobId: "me_1797637490979_59b141", engine: currentEngine, status: "running", finishedTs: 0 }],
+        needsFullRefresh: false,
+      },
+    }),
+    applyLive: () => {},
+  });
+
+  const flush = async () => {
+    assert.ok(scheduledPush);
+    scheduledPush();
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  live.onStateChanged();
+  await flush();
+  assert.equal(loadFullCalls, 1);
+
+  // Within 800ms throttle window, no extra loadFull
+  now += 400;
+  live.onStateChanged();
+  await flush();
+  assert.equal(loadFullCalls, 1);
+
+  // After 800ms, next state push refreshes subSteps
+  now += 500;
+  live.onStateChanged();
+  await flush();
+  assert.equal(loadFullCalls, 2);
+
+  // Non-gemini_web engine (codex) does not trigger detail reload while running
+  currentEngine = "codex";
+  now += 3000;
+  live.onStateChanged();
+  await flush();
+  assert.equal(loadFullCalls, 2);
+});
