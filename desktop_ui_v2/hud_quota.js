@@ -5,6 +5,39 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
   let _pluginEnabled = true;
   let _hudNewModelsCache = [];
   let _hudNewModelsSeenSent = false;
+  let _lastQuotaData = null;
+  const _engineLoadingCounts = new Map();
+
+  function mergeQuotaSnapshot(prev, incoming) {
+    if (!incoming || typeof incoming !== "object") return prev;
+    if (!prev || typeof prev !== "object") return { ...incoming };
+    const merged = { ...prev, ...incoming };
+    const engineFields = [
+      { ts: "codexFetchedTs", keys: ["gpt5h", "gpt7d", "codexOk", "codexError", "codexFetchedTs"] },
+      { ts: "agyFetchedTs", keys: ["agy5h", "agy7d", "agyOk", "agyError", "agyFetchedTs"] },
+      { ts: "webFetchedTs", keys: ["web5h", "web7d", "webOk", "webError", "webFetchedTs"] },
+      { ts: "web2FetchedTs", keys: ["web2_5h", "web2_7d", "web2Ok", "web2Error", "web2FetchedTs"] },
+    ];
+    for (const grp of engineFields) {
+      const prevTs = Number(prev[grp.ts] || 0);
+      const nextTs = Number(incoming[grp.ts] || 0);
+      if (prevTs > nextTs) {
+        for (const k of grp.keys) {
+          if (k in prev) merged[k] = prev[k];
+        }
+      }
+    }
+    return merged;
+  }
+
+  function setEngineLoading(strip, engineKey, delta) {
+    if (!strip || !engineKey) return;
+    const next = Math.max(0, (_engineLoadingCounts.get(engineKey) || 0) + delta);
+    if (next > 0) _engineLoadingCounts.set(engineKey, next);
+    else _engineLoadingCounts.delete(engineKey);
+    const el = strip.querySelector(`[data-q-engine="${engineKey}"]`);
+    if (el) el.classList.toggle("is-loading", next > 0);
+  }
 
   function setRoundedTip(el, text) {
     if (!el) return;
@@ -81,7 +114,10 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
       renderHudNewModelBadge([], null);
       return;
     }
-    const safeData = data || {};
+    const safeData = data ? mergeQuotaSnapshot(_lastQuotaData, data) : (_lastQuotaData || {});
+    if (data && typeof data === "object") {
+      _lastQuotaData = safeData;
+    }
     renderHudNewModelBadge(safeData.newModels || [], safeData.newModelsSeenAt);
 
     const agyEnabled = safeData.agyEnabled !== false;
@@ -162,20 +198,46 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
     const isObj = opts && typeof opts === "object";
     const force = isObj ? Boolean(opts.force) : Boolean(opts);
     const engine = isObj ? String(opts.engine || "").trim().toLowerCase() : "";
-    if (force) strip.classList.add("is-loading");
-    try {
-      const params = engine ? { force, engine } : { force };
-      const res = await dispatch("multi_engine.quota.get", params);
-      if (res.ok && res.data) {
-        renderDualQuota(res.data);
-      } else {
-        renderDualQuota(null, res?.error?.message || "查询失败");
+
+    const runOne = async (targetEngine) => {
+      if (force) {
+        if (targetEngine) setEngineLoading(strip, targetEngine, 1);
+        else strip.classList.add("is-loading");
       }
-    } catch (err) {
-      renderDualQuota(null, String(err?.message || err || "查询失败"));
-    } finally {
-      strip.classList.remove("is-loading");
+      try {
+        const params = targetEngine ? { force, engine: targetEngine } : { force };
+        const res = await dispatch("multi_engine.quota.get", params);
+        if (res.ok && res.data) {
+          renderDualQuota(res.data);
+        } else if (!targetEngine || !_lastQuotaData) {
+          renderDualQuota(null, res?.error?.message || "查询失败");
+        }
+      } catch (err) {
+        if (!targetEngine || !_lastQuotaData) {
+          renderDualQuota(null, String(err?.message || err || "查询失败"));
+        }
+      } finally {
+        if (force) {
+          if (targetEngine) setEngineLoading(strip, targetEngine, -1);
+          else strip.classList.remove("is-loading");
+        }
+      }
+    };
+
+    // Progressive per-engine refresh: fast engines (Codex / Web) render immediately without waiting for AGY cold start.
+    if (force && !engine && _lastQuotaData && _lastQuotaData.pluginEnabled !== false) {
+      const enabledEngines = [];
+      if (_lastQuotaData.codexEnabled !== false) enabledEngines.push("codex");
+      if (_lastQuotaData.agyEnabled !== false) enabledEngines.push("agy");
+      if (_lastQuotaData.geminiWebEnabled !== false) enabledEngines.push("gemini_web");
+      if (_lastQuotaData.geminiWeb2Enabled === true) enabledEngines.push("gemini_web_2");
+      if (enabledEngines.length > 1) {
+        await Promise.allSettled(enabledEngines.map((eng) => runOne(eng)));
+        return;
+      }
     }
+
+    await runOne(engine);
   }
 
   function bindQuotaEvents() {

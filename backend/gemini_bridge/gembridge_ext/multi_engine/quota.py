@@ -176,7 +176,7 @@ async def _fetch_agy_quota_official() -> dict[str, Any]:
     agy_bin = _facade_attr("_resolve_cli_binary", _resolve_cli_binary)("agy")
     if not agy_bin:
         return {"ok": False, "error": "agy CLI 未安装"}
-    args = ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"]
+    args = ["usage", "--json"]
     proc: asyncio.subprocess.Process | None = None
     try:
         proc = await spawn_cli(agy_bin, args, env={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
