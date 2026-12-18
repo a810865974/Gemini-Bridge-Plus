@@ -849,7 +849,7 @@ def build_hygiene_prefix(
             repo_hint = str(project_root) if project_root is not None else "."
             gw_lines.append(
                 f'工具快路径：看改动优先 1 次 git_read(action="diff", repo_path="{repo_hint}")；'
-                "批量读/查符号用 project_inspect(read_items=... / read_symbols=...)。"
+                "批量读/查符号用 project_inspect(read_items=... / read_symbols=...)，禁用时用 read_project_files。"
             )
         return "\n".join(gw_lines) + "\n\n"
 

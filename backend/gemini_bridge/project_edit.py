@@ -445,7 +445,7 @@ def make_edit(original, edits, *, include_hints=True, notes: list[str] | None = 
                             lines = _match_line_numbers(active_pattern, original, offsets)
                             locs = ", ".join(map(str, lines))
                             hint = f" Found match at line(s) {locs} instead of start_line {edit.start_line}."
-                        raise ValueError(f"Edit {i}: old_text does not match; re-read via project_inspect(read_items=...).{hint}")
+                        raise ValueError(f"Edit {i}: old_text does not match; re-read via project_inspect(read_items=...) or read_lines.{hint}")
                     reason = "unique match within ±3 lines"
         if match:
             second = None if unique_in_file else active_pattern.search(original, match.start() + 1)
@@ -498,7 +498,7 @@ def make_edit(original, edits, *, include_hints=True, notes: list[str] | None = 
                     _closest_lines_hint(original, offsets, needle, pattern, fallback, edit.start_line)
                     if include_hints else ""
                 )
-            raise ValueError(f"Edit {i}: old_text does not match; re-read via project_inspect(read_items=...).{hint}")
+            raise ValueError(f"Edit {i}: old_text does not match; re-read via project_inspect(read_items=...) or read_lines.{hint}")
         # Preserve the local newline convention even when the client supplied LF.
         line_idx = bisect.bisect_right(offsets, span_start) - 1
         nearby = original[offsets[line_idx]:offsets[line_idx+1]] if line_idx+1 < len(offsets) else original
@@ -874,7 +874,7 @@ def add_edit_tools(mcp, projects):
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
         """Patch 1–8 local UTF-8 files (批量精准修改本机多文件; 8 MiB/file, 1–12 edits/file, 36 total; prefer 1–3 related files per call).
-        Match exact old_text; optional start_line and 12–64 hex expected_sha256 disambiguate. dry_run previews only.
+        Match exact old_text; optional start_line disambiguates matches and 12–64 hex expected_sha256 verifies file version. dry_run previews only.
         Runs zero-subprocess in-memory Python/JSON syntax pre-check (syntax_check=off|warn|strict, default warn).
         Validation failure writes nothing; publish failure attempts rollback."""
         return await asyncio.to_thread(

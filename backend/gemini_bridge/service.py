@@ -44,12 +44,13 @@ _COLLAB_BEST_PRACTICES = (
     "\n\n【LocalPilot 协作约定】"
     "1) 先摸清再派发：先用 `project_inspect` 定位文件与行号，派子模型必传 `target_files` 与 `anchors`；"
     "热缓存复用 `conversation_id` 控在 2～3 轮（>350–400K 或大改码后新开会话并带契约摘要与 `anchors`）；单点小改主模型直做，复杂重构/评审再派子模型。"
-    "2) 本地验证与交接：子模型不拉起 GUI 浏览器，改完由主模型本机验证；无法自动覆盖项明确交接用户手测步骤。"
+    "2) 本地验证与交接：子模型不拉起 GUI 浏览器，改完由主模型本机验证；无法自动覆盖项先尝试替代本地手段，仍无法覆盖时结束本轮并明确交接用户手测步骤与需反馈的实测结果。"
     "3) 轮次上限：自动修复与多模型讨论共用配置上限（见返回 `notes`），达上限或需拍板即收口。"
     "4) 多模型圆桌：默认仅用户要求时开启（高风险分歧可先提议），全程只读（`agent_consult`），定案后单模型改码；"
-    "第 1 轮传 `moderator_take` 并行盲审，第 2 轮起用 `relay_context` 打包互评（`prompt` 仅写本轮焦点），收敛或达上限即收口。"
+    "第 1 轮传 `moderator_take`（不剧透给子模型）并行盲审，第 2 轮起用 `relay_context` 打包互评（`prompt` 仅写本轮焦点），收敛或达上限时若剩主观权衡则收敛 2 个核心方案交用户拍板。"
     "5) 大任务拆分：单轮 ≤8 文件（建议 5–8）；10–25 文件按依赖拆 2 轮（>25 按每批 10–15 拆 2–3 批且每批可独立过测）；上游先产出契约摘要，紧耦合文件同轮改。"
     "6) 引擎分工：AGY 适全仓体检与跨前后端大改（改完本地跑单测，避肥会话塞 10+ 文件大单）；Codex 适风控/权限/并发排错、单测补齐与严格边界重构。"
+    "\nagent_job_status 首次传 preview_version=''，后续传上次返回值复用 unchanged 字段。"
 )
 
 
@@ -74,7 +75,7 @@ def server_instructions(platform: str | None = None, *, include_collab: bool = T
         "也不要周期性轮询工具。任务完成后停止调用；用户提出新需求时再继续工作。"
         "用户插话先保存在本机，等下一次正常调用工具时随结果返回。\n\n"
         "不要单独发一轮仅调用 `ctl_report`/`ctl_todo`（应与实质读写工具同回合并发）。"
-        "支持 compact_result 的工具优先传 true 获取无损精简结果。agent_job_status 首次传 preview_version=''，后续传上次返回值复用 unchanged 字段。"
+        "支持 compact_result 的工具优先传 true 获取无损精简结果。"
         "顶级 `_owner_messages` 按 `from` 区分：`owner` 为用户新指令（含 `interrupted_by_owner: true` 表示已叫停，请优先响应），其余为本机脚本回执。"
         "不得通过本机命令主动调用其他自主 AI Agent。"
         "聊天提供「会话编号」（如 GB-XXXX-XXXX-XXXX）后，每次调用均须原样传 `session_id`；若缺凭证，请用户点「填入凭证」后重试。"

@@ -179,9 +179,18 @@ def _op_hud_org_delete(request: dict[str, Any], directory: Path) -> dict[str, An
 
 
 def _op_hud_open_project_folder(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    _, proj_path = _resolve_hud_project(directory, request)
-    if not proj_path:
-        _, proj_path = _resolve_hud_project(directory, {})
+    cfg = read_json(directory / "projects.json", {})
+    raw_projs = cfg.get("projects") if isinstance(cfg, dict) else {}
+    proj_id = str(request.get("projectId") or "").strip()
+    proj_path = ""
+    if isinstance(raw_projs, dict):
+        if proj_id and proj_id in raw_projs and isinstance(raw_projs[proj_id], dict):
+            proj_path = str(raw_projs[proj_id].get("root") or raw_projs[proj_id].get("path") or "")
+        elif raw_projs:
+            default_id = str(cfg.get("default") or "")
+            picked = raw_projs.get(default_id) if default_id in raw_projs else next(iter(raw_projs.values()))
+            if isinstance(picked, dict):
+                proj_path = str(picked.get("root") or picked.get("path") or "")
     if not proj_path or not Path(proj_path).is_dir():
         raise ValueError("未找到对应的本地项目目录")
     target_dir = str(Path(proj_path).resolve())

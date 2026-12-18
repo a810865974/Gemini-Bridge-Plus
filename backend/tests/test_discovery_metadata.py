@@ -288,6 +288,11 @@ class DiscoveryMetadataTests(unittest.TestCase):
             with self.assertRaises(jsonschema.ValidationError):
                 jsonschema.validate(bad, wide_schema)
 
+        # Disabled builtin_multi_engine omits agent_job_status preview_version guidance too
+        no_collab = server_instructions("win32", include_collab=False)
+        self.assertNotIn("agent_job_status", no_collab)
+        self.assertNotIn("preview_version", no_collab)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -218,11 +218,11 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertIsInstance(dir_table, dict)
         self.assertEqual(expand_table(dir_table), dir_entries)
         # Explicit opt-in include_diff=False (omit_patch_diff): clean write folds diff, dry_run/notes/truncated keep diff
-        long_diff = "--- a/app.py\n+++ b/app.py\n@@ -10,4 +10,5 @@\n context\n-old_line\n+new_line_1\n+new_line_2\n" + ("+extra_line\n" * 10)
+        long_diff = "--- a/app.py\n+++ b/app.py\n@@ -10,2 +10,13 @@\n context\n-old_line\n+new_line_1\n+new_line_2\n" + ("+extra_line\n" * 10)
         clean_patch = {"path": "app.py", "written": True, "changed": True, "diff": long_diff, "diff_truncated": False}
         folded = omit_patch_diff("apply_patch", clean_patch)
         self.assertNotIn("diff", folded)
-        self.assertEqual(folded["diffSummary"], {"added": 12, "removed": 1, "hunks": ["@@ -10,4 +10,5 @@"], "diffOmitted": True})
+        self.assertEqual(folded["diffSummary"], {"added": 12, "removed": 1, "hunks": ["@@ -10,2 +10,13 @@"], "diffOmitted": True})
         # compact_result alone keeps diff intact (strictly reversible default)
         self.assertEqual(project_result("apply_patch", clean_patch)["diff"], long_diff)
         # Guard rails: dry_run, truncated, or notes/syntax diagnostics preserve full diff
@@ -233,6 +233,49 @@ class TestGemBridgeExt(unittest.TestCase):
             "written": True, "diff": long_diff, "diff_truncated": False,
             "files": [{"path": "a.py", "syntax": {"ok": False}}],
         }))
+        # Missing context vs explicit False round-trip MUST preserve key presence
+        tri_state_grep = [
+            {"path": "a.py", "line": i, **({} if i % 3 == 0 else {"context": i % 3 == 1})}
+            for i in range(12)
+        ]
+        tri_proj = project_result("project_inspect", {"grep": {"q": tri_state_grep}})["grep"]["q"]
+        self.assertIsInstance(tri_proj, dict)
+        self.assertEqual(expand_table(tri_proj), tri_state_grep)
+        # Non-string path values must not collide via Python True==1/False==0 dict keys
+        bool_int_rows = [{"path": True, "v": 1}, {"path": 1, "v": 2}, {"path": True, "v": 3}, {"path": 1, "v": 4}]
+        bi_proj = project_result("search_files", {"matches": bool_int_rows})["matches"]
+        if isinstance(bi_proj, dict):
+            self.assertNotIn("pathByIndex", bi_proj)
+            self.assertEqual(expand_table(bi_proj), bool_int_rows)
+        # Diff summary must count '--- ' and '+++ ' content lines inside a hunk
+        tricky_diff = (
+            "--- a/c.sql\n+++ b/c.sql\n@@ -1,2 +1,8 @@\n"
+            " context line\n"
+            "--- old comment\n"
+            "+++ new comment\n"
+            + ("+pad line to make diff longer than summary\n" * 6)
+        )
+        tricky_folded = omit_patch_diff(
+            "apply_patch",
+            {"path": "c.sql", "written": True, "changed": True, "diff": tricky_diff, "diff_truncated": False},
+        )
+        self.assertEqual(tricky_folded["diffSummary"]["removed"], 1)
+        self.assertEqual(tricky_folded["diffSummary"]["added"], 7)
+        # Async approval_payload with omit_diff=True folds diff while keeping original intact
+        raw_patch_result = {
+            "path": "app.py", "written": True, "changed": True, "diff": long_diff, "diff_truncated": False,
+        }
+        orig_res = types.CallToolResult(
+            structuredContent=raw_patch_result,
+            content=[types.TextContent(type="text", text=json.dumps(raw_patch_result, ensure_ascii=False))],
+        )
+        from gemini_bridge.gembridge_ext.model_result import approval_payload
+        kept_payload, _ = approval_payload("apply_patch", orig_res, compact=False, omit_diff=False)
+        self.assertIn("diff", kept_payload)
+        folded_payload, _ = approval_payload("apply_patch", orig_res, compact=False, omit_diff=True)
+        self.assertNotIn("diff", folded_payload)
+        self.assertIn("diffSummary", folded_payload)
+        self.assertIn("diff", orig_res.structuredContent)
         self.assertFalse(same_json('{"v":true}', {"v": 1}))
         self.assertTrue(same_json('{"v": 1}', {"v": 1}))
 

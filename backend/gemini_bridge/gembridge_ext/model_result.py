@@ -21,12 +21,13 @@ def _table(rows):
     table = {"columns": columns, "rows": values}
     if "path" in columns:
         index = columns.index("path")
-        paths = list(dict.fromkeys(row[index] for row in values))
-        if len(paths) < len(values):
-            ids = {path: i for i, path in enumerate(paths)}
-            for row in values:
-                row[index] = ids[row[index]]
-            table["pathByIndex"] = paths
+        if all(isinstance(row[index], str) for row in values):
+            paths = list(dict.fromkeys(row[index] for row in values))
+            if len(paths) < len(values):
+                ids = {path: i for i, path in enumerate(paths)}
+                for row in values:
+                    row[index] = ids[row[index]]
+                table["pathByIndex"] = paths
     return table if len(_encode(table)) < len(_encode(rows)) else rows
 
 
@@ -36,12 +37,15 @@ def expand_table(table):
         return table
     columns = table["columns"]
     paths = table.get("pathByIndex")
-    path_idx = columns.index("path") if paths is not None and "path" in columns else -1
+    path_idx = columns.index("path") if isinstance(paths, list) and "path" in columns else -1
+    missing_ctx = set(table.get("missingContextRows") or ())
     out = []
-    for row in table["rows"]:
+    for row_i, row in enumerate(table["rows"]):
         item = dict(zip(columns, row))
-        if path_idx >= 0 and isinstance(row[path_idx], int):
+        if path_idx >= 0 and type(row[path_idx]) is int and 0 <= row[path_idx] < len(paths):
             item["path"] = paths[row[path_idx]]
+        if row_i in missing_ctx:
+            item.pop("context", None)
         out.append(item)
     return out
 
@@ -50,14 +54,32 @@ def _summarize_unified_diff(diff: str) -> dict:
     added = 0
     removed = 0
     hunks: list[str] = []
+    old_left = 0
+    new_left = 0
     for line in diff.splitlines():
-        if line.startswith("@@ "):
-            end = line.find(" @@", 3)
-            hunks.append(line[: end + 3] if end != -1 else line)
-        elif line.startswith("+") and not line.startswith("+++ "):
+        if old_left == 0 and new_left == 0:
+            if line.startswith("@@ "):
+                end = line.find(" @@", 3)
+                header = line[: end + 3] if end != -1 else line
+                hunks.append(header)
+                parts = header.strip("@ ").split()
+                for part in parts:
+                    if part.startswith("-"):
+                        nums = part[1:].split(",")
+                        old_left = int(nums[1]) if len(nums) > 1 else 1
+                    elif part.startswith("+"):
+                        nums = part[1:].split(",")
+                        new_left = int(nums[1]) if len(nums) > 1 else 1
+            continue
+        if line.startswith("+"):
             added += 1
-        elif line.startswith("-") and not line.startswith("--- "):
+            new_left = max(0, new_left - 1)
+        elif line.startswith("-"):
             removed += 1
+            old_left = max(0, old_left - 1)
+        elif line.startswith(" "):
+            old_left = max(0, old_left - 1)
+            new_left = max(0, new_left - 1)
     return {"added": added, "removed": removed, "hunks": hunks, "diffOmitted": True}
 
 
@@ -118,13 +140,17 @@ def project_result(name, raw):
                 isinstance(rows, list)
                 and all(isinstance(r, dict) for r in rows)
                 and any(r.get("context") is True for r in rows)
-                and all(("context" not in r or r["context"] is True) for r in rows)
+                and all(("context" not in r or isinstance(r["context"], bool)) for r in rows)
             ):
-                aligned = [{**r, "context": r.get("context", False)} for r in rows]
-                tabulated = _table(aligned)
-                if isinstance(tabulated, dict) and len(_encode(tabulated)) < len(_encode(rows)):
-                    return tabulated
-                return rows
+                missing_ctx = [i for i, r in enumerate(rows) if "context" not in r]
+                if missing_ctx:
+                    aligned = [({**r, "context": False} if "context" not in r else r) for r in rows]
+                    tabulated = _table(aligned)
+                    if isinstance(tabulated, dict):
+                        tabulated["missingContextRows"] = missing_ctx
+                        if len(_encode(tabulated)) < len(_encode(rows)):
+                            return tabulated
+                    return rows
             return _table(rows)
         out["grep"] = {k: _align_grep(v) for k, v in out["grep"].items()}
     elif name == "mcp_hub_search" and out.get("tools"):
@@ -155,13 +181,15 @@ def project_result(name, raw):
     return out
 
 
-def approval_payload(name, original, compact):
+def approval_payload(name, original, compact, *, omit_diff: bool = False):
     """Project only the receipt. Preserve distinct text, annotations and media."""
     from mcp import types
     from .mcp_hub import same_json
 
     raw = original.structuredContent
-    if not compact or name not in COMPACT_TOOLS or original.isError:
+    use_compact = bool(compact) and name in COMPACT_TOOLS
+    use_omit = bool(omit_diff) and name in DIFF_OPT_OUT_TOOLS
+    if (not use_compact and not use_omit) or original.isError:
         return raw, original.content
     extra = []
     try:
@@ -179,7 +207,9 @@ def approval_payload(name, original, compact):
                 extra.append(block)
         if raw is None or raw.get("interrupted_by_owner"):
             return original.structuredContent, original.content
-        projected = project_result(name, raw)
+        projected = omit_patch_diff(name, raw) if use_omit else raw
+        if use_compact:
+            projected = project_result(name, projected)
         return (projected if len(_encode(projected)) < len(_encode(raw)) else raw), extra
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return original.structuredContent, original.content

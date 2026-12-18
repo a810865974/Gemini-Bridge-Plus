@@ -128,7 +128,11 @@ class ProtectedMCP(FastMCP):
                         "properties": {"_owner_messages": messages},
                     }
                     continue
-                if "additionalProperties" in original and original["additionalProperties"] is not True:
+                needs_branch_msgs = (
+                    ("additionalProperties" in original and original["additionalProperties"] is not True)
+                    or original.get("unevaluatedProperties") is False
+                )
+                if needs_branch_msgs:
                     original["properties"] = {**original.get("properties", {}), "_owner_messages": messages}
                 variants = [original, interrupted]
                 if tool.name not in ("approval_status", "cancel_approval"):
@@ -319,7 +323,9 @@ class Permissions:
         try:
             with self.projects.snapshot(default_project=self._bound_project(session)):
                 try:
-                    result = await self._snapshot_call(cid, name, arguments, session=session, compact_result=compact)
+                    result = await self._snapshot_call(
+                        cid, name, arguments, session=session, compact_result=compact, omit_diff=omit_diff,
+                    )
                     return (
                         compact_response(name, result, compact=compact, omit_diff=omit_diff)
                         if (compact or omit_diff)
@@ -378,7 +384,9 @@ class Permissions:
             types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
         ])
 
-    async def _snapshot_call(self, cid, name, arguments, *, session=None, compact_result=False):
+    async def _snapshot_call(
+        self, cid, name, arguments, *, session=None, compact_result=False, omit_diff=False,
+    ):
         lang = self.store.language()
         tool = self.mcp._tool_manager.get_tool(name)
         if not tool:
@@ -495,6 +503,8 @@ class Permissions:
                     snap_payload = {"signature": signature, "permissions": scope.permissions, "mode": mode}
                     if ai_review is not None:
                         snap_payload["aiReview"] = ai_review
+                    if omit_diff:
+                        snap_payload["omitDiff"] = True
                     if session:
                         snap_payload["session"] = {"token": session["token"], "revision": session["revision"]}
                         if name == "run_command":
@@ -853,7 +863,14 @@ class Permissions:
         # Render the authorized snapshot after closing the transaction. The
         # persisted result stays intact for audit and synchronous approvals.
         original = types.CallToolResult.model_validate_json(row["result"])
-        reply["result"], extra = approval_payload(row["action"], original, row["compact_result"])
+        try:
+            snap = json.loads(row["snapshot"]) if row["snapshot"] else None
+        except ValueError:
+            snap = None
+        omit_diff = isinstance(snap, dict) and snap.get("omitDiff") is True
+        reply["result"], extra = approval_payload(
+            row["action"], original, row["compact_result"], omit_diff=omit_diff,
+        )
         if original.structuredContent and original.structuredContent.get("interrupted_by_owner"):
             reply["interrupted_by_owner"] = True
         receipt = types.TextContent(type="text", text=json.dumps(reply, ensure_ascii=False, separators=(",", ":")))
