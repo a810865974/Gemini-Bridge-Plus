@@ -228,7 +228,7 @@ def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:
             "tags",
             "stash_list",
         ] = "status",
-        args: list[str] = [],
+        args: list[str] = Field(default_factory=list),
         timeout_seconds: Annotated[float, Field(ge=1.0, le=60.0)] = 15.0,
         max_output_chars: Annotated[int, Field(ge=500, le=MAX_GIT_OUTPUT_CHARS)] = 16000,
     ) -> dict:
@@ -267,7 +267,7 @@ def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:
             "switch",
             "tag",
         ],
-        args: list[str] = [],
+        args: list[str] = Field(default_factory=list),
         timeout_seconds: Annotated[float, Field(ge=1.0, le=180.0)] = 60.0,
         max_output_chars: Annotated[int, Field(ge=500, le=MAX_GIT_OUTPUT_CHARS)] = 16000,
     ) -> dict:

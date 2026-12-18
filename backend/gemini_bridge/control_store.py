@@ -13,6 +13,7 @@ import uuid
 import weakref
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Any
 
 from .command_policy import command_allow_options, command_prefix, valid_prefixes
 from .i18n import load_ui_lang_pref, resolve_lang, t
