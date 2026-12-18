@@ -749,6 +749,77 @@ def _expand_adaptive_grep_context(
     return expanded
 
 
+_DEFAULT_READ_INSPECT_TEXT = _read_inspect_text
+
+
+def _find_enclosing_symbol_span(symbols: list[str], line_num: int) -> tuple[str, int, int] | None:
+    """Find the tightest ``name:start-end`` symbol containing ``line_num`` (1-indexed)."""
+    best: tuple[int, str, int, int] | None = None
+    for entry in symbols:
+        if ":" not in entry:
+            continue
+        head, span = entry.rsplit(":", 1)
+        if "-" not in span:
+            continue
+        s_str, e_str = span.split("-", 1)
+        s_num, e_num = s_str.lstrip("L"), e_str.lstrip("L")
+        if not (s_num.isdigit() and e_num.isdigit()):
+            continue
+        start_ln, end_ln = int(s_num), int(e_num)
+        if start_ln <= line_num <= end_ln:
+            width = end_ln - start_ln
+            if best is None or width < best[0]:
+                best = (width, head.strip(), start_ln, end_ln)
+    if best is None:
+        return None
+    return best[1], best[2], best[3]
+
+
+def _attach_enclosing_symbols(
+    matches: list[dict[str, Any]],
+    *,
+    resolve_candidate: Any,
+    cached_read: Any,
+    cached_outline: Any,
+    max_symbol_lines: int = 120,
+) -> list[dict[str, Any]]:
+    """For sparse grep hits (1..3 non-context hits), attach enclosing symbol body + whole-file sha256."""
+    hit_rows = [m for m in matches if isinstance(m, dict) and not m.get("context")]
+    if not hit_rows or len(hit_rows) > 3:
+        return matches
+    for row in hit_rows:
+        rel = str(row.get("path") or "")
+        line_num = int(row.get("line") or 0)
+        if not rel or line_num <= 0:
+            continue
+        target = resolve_candidate(rel)
+        if target is None:
+            continue
+        try:
+            content, digest, lines = cached_read(target, 2 * 1024 * 1024)
+            symbols, _, status = cached_outline(target, content, target.suffix, 200)
+        except (OSError, ValueError):
+            continue
+        if status or not symbols:
+            continue
+        found = _find_enclosing_symbol_span(symbols, line_num)
+        if found is None:
+            continue
+        sym_name, start_ln, end_ln = found
+        if end_ln - start_ln + 1 > max_symbol_lines:
+            continue
+        slice_lines = lines[max(0, start_ln - 1):end_ln]
+        numbered = "\n".join(f"{start_ln + idx}: {ln}" for idx, ln in enumerate(slice_lines))
+        row["enclosing_symbol"] = {
+            "name": sym_name,
+            "start_line": start_ln,
+            "end_line": end_ln,
+            "sha256": digest,
+            "content": numbered,
+        }
+    return matches
+
+
 def project_inspect_impl(
     root: Path,
     *,
@@ -760,6 +831,7 @@ def project_inspect_impl(
     grep_glob: str | None = None,
     grep_context: int | None = None,
     grep_files_only: bool = False,
+    grep_expand: str | None = None,
     outline_files: list[str] | None = None,
     read_items: list[Any] | None = None,
     read_symbols: list[Any] | None = None,
@@ -855,6 +927,30 @@ def project_inspect_impl(
         if error:
             result["search_error"] = error
 
+    from .workspace_index import get_shared_workspace_index
+
+    shared_index = get_shared_workspace_index()
+    use_shared_index = _read_inspect_text is _DEFAULT_READ_INSPECT_TEXT
+    file_cache: dict[Path, tuple[str, str, list[str], int]] = {}
+
+    def _cached_read(p: Path, max_bytes: int) -> tuple[str, str, list[str]]:
+        if use_shared_index:
+            return shared_index.get_or_read(p, max_bytes, _read_inspect_text)
+        cached = file_cache.get(p)
+        if cached is not None and cached[3] <= max_bytes:
+            return cached[0], cached[1], cached[2]
+        content, digest = _read_inspect_text(p, max_bytes)
+        lines = content.splitlines()
+        file_cache[p] = (content, digest, lines, max_bytes)
+        return content, digest, lines
+
+    def _cached_outline(p: Path, text: str, ext: str, max_syms: int):
+        if use_shared_index:
+            return shared_index.get_or_outline(
+                p, text, ext, max_syms, lambda t, e, m: _outline_file_symbols(t, e, max_syms=m)
+            )
+        return _outline_file_symbols(text, ext, max_syms=max_syms)
+
     if grep_queries:
         clean_queries = list(dict.fromkeys(q for raw in grep_queries[:6] if (q := str(raw or "").strip())))
         auto_context = grep_context is None and not grep_files_only
@@ -927,6 +1023,20 @@ def project_inspect_impl(
                 rows = list(pool.map(run_grep, clean_queries))
         else:
             rows = [run_grep(query) for query in clean_queries]
+        if str(grep_expand or "").strip().lower() == "enclosing_symbol" and not grep_files_only:
+            rows = [
+                (
+                    _attach_enclosing_symbols(
+                        m,
+                        resolve_candidate=resolve_candidate,
+                        cached_read=_cached_read,
+                        cached_outline=_cached_outline,
+                    ) if (not err and m) else m,
+                    reason,
+                    err,
+                )
+                for m, reason, err in rows
+            ]
         grep = {query: matches for query, (matches, _, _) in zip(clean_queries, rows)}
         result["grep"] = grep
         reasons = {query: reason for query, (_, reason, _) in zip(clean_queries, rows) if reason}
@@ -935,17 +1045,6 @@ def project_inspect_impl(
             result.update(grep_truncated=list(reasons), grep_truncated_reasons=reasons)
         if errors:
             result["grep_errors"] = errors
-
-    file_cache: dict[Path, tuple[str, str, list[str], int]] = {}
-
-    def _cached_read(p: Path, max_bytes: int) -> tuple[str, str, list[str]]:
-        cached = file_cache.get(p)
-        if cached is not None and cached[3] <= max_bytes:
-            return cached[0], cached[1], cached[2]
-        content, digest = _read_inspect_text(p, max_bytes)
-        lines = content.splitlines()
-        file_cache[p] = (content, digest, lines, max_bytes)
-        return content, digest, lines
 
     if outline_files:
         outlines = []
@@ -958,7 +1057,7 @@ def project_inspect_impl(
                 if not path.is_file():
                     raise ValueError("not_found")
                 content, digest, lines = _cached_read(path, 2 * 1024 * 1024)
-                symbols, truncated, status = _outline_file_symbols(content, path.suffix, max_syms=outline_limit)
+                symbols, truncated, status = _cached_outline(path, content, path.suffix, outline_limit)
                 entry = {
                     "path": path.relative_to(base).as_posix(), "sha256": digest,
                     "total_lines": len(lines), "symbols": symbols,

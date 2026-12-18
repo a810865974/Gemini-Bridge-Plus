@@ -515,6 +515,8 @@ class ServiceController:
                 }
             prefs = dict(self._prefs)
             approval_wait = self._approval_wait
+            if approval_wait is None and not os.environ.get("GEMINI_BRIDGE_APPROVAL_WAIT_SECONDS"):
+                approval_wait = 25.0
             tunnel_provider = self._tunnel_provider
             self._run_seq += 1
             seq = self._run_seq

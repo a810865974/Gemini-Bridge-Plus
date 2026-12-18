@@ -995,6 +995,13 @@ class Store(NoteRouting):
             item.update(command=command, cwd=item["targets"][0], risk="normal" if command_prefix(command) else "high")
             if row["reply_notice"]:
                 item["impact"] += " · " + row["reply_notice"]
+        elif row["action"] == "run_checks" and row["args"]:
+            commands = json.loads(row["args"]).get("commands") or []
+            joined = "\n".join(str(c).strip() for c in commands if str(c).strip())
+            risk = "normal" if (commands and all(command_prefix(str(c)) for c in commands)) else "high"
+            item.update(command=joined, commands=commands, cwd=item["targets"][0], risk=risk)
+            if row["reply_notice"]:
+                item["impact"] += " · " + row["reply_notice"]
         if "ai_review" in row.keys() and row["ai_review"]:
             try:
                 parsed_review = json.loads(row["ai_review"])

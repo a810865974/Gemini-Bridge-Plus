@@ -23,7 +23,7 @@ from .command_cancellation import CommandCancellation
 from .command_policy import command_prefix
 from .permission_scope import Scope
 
-ACTIONS = {"run_command", "command_status", "stop_command"}
+ACTIONS = {"run_command", "run_checks", "command_status", "stop_command"}
 MAX_ACTIVE = 6
 MAX_HISTORY = 48
 LOG_LIMIT = 64_000
@@ -436,9 +436,26 @@ def register_commands(ctx):
     mcp.command_cancellation = CommandCancellation()
 
     def resolve(resolver, cid, action, arguments):
-        if action != "run_command":
+        if action not in ("run_command", "run_checks"):
             job = jobs.lookup(arguments["job_id"], cid)
             return Scope(job.project, (), [], f"{action} {job.id}")
+        if action == "run_checks":
+            commands = arguments.get("commands") or []
+            if not isinstance(commands, list) or not commands or len(commands) > 6:
+                raise ValueError("Provide 1 to 6 non-empty commands for run_checks.")
+            for cmd in commands:
+                if not str(cmd or "").strip() or "\0" in str(cmd):
+                    raise ValueError("Provide non-empty shell commands without NUL characters.")
+            project, _, checkout = resolver.projects.select(arguments["project"], arguments["worktree"])
+            cwd = resolver.projects.path(checkout, arguments["cwd"])
+            if not cwd.is_dir() or resolver.owner(cwd) != project:
+                raise PermissionError("Command working directory must belong to the registered project.")
+            cmd_preview = "; ".join(str(c).strip() for c in commands)
+            return Scope(
+                project, ("command",), [str(cwd)], f"run_checks ({len(commands)}): {cmd_preview} · {cwd}"[:1800],
+                impact_key="approval.impact.run_command",
+                impact_args={"cwd": str(cwd)},
+            )
         command = arguments["command"]
         if not command.strip() or "\0" in command:
             raise ValueError("Provide a non-empty shell command without NUL characters.")
@@ -498,6 +515,78 @@ def register_commands(ctx):
                               bind_job=getattr(ctx.mcp.permissions, "bind_job", None),
                               prepare_command=getattr(ctx.mcp.permissions, "prepare_command", None),
                               compact=compact, stdin=stdin, checkout=checkout)
+
+    @mcp.tool(
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True),
+    )
+    async def run_checks(
+        commands: Annotated[list[str], Field(min_length=1, max_length=6)],
+        cwd: str = ".",
+        timeout_seconds: Annotated[float, Field(gt=0, le=600)] = 120,
+        compact: bool = True,
+        project: str | None = None,
+        worktree: str | None = None,
+    ) -> dict:
+        """Run 1–6 verification/test commands concurrently in a local project directory and return a compact pass/fail summary (并发批检：同时运行多条单测/语法检查并压缩输出)."""
+        clean_cmds = [str(c or "").strip() for c in commands if str(c or "").strip()]
+        if not clean_cmds:
+            raise ValueError("Provide at least one non-empty command.")
+        for cmd in clean_cmds:
+            overwrite_target = _detect_source_overwrite_command(cmd, None)
+            if overwrite_target:
+                raise ValueError(
+                    f"检测到通过终端直接覆写项目源码（{overwrite_target}）。请改用专用文件工具。"
+                )
+        cid, scope, _ = ctx.current_call()
+        checkout = None
+        if getattr(ctx, "projects", None) is not None:
+            try:
+                _, _, checkout = ctx.projects.select(project, worktree)
+            except Exception:
+                checkout = None
+        cwd_path = Path(scope.targets[0])
+
+        async def _one(cmd: str) -> dict:
+            try:
+                res = await jobs.run(
+                    cmd, cwd_path, cid, scope.project, timeout_seconds, False,
+                    bind_job=None,
+                    prepare_command=getattr(ctx.mcp.permissions, "prepare_command", None),
+                    compact=compact, stdin=None, checkout=checkout,
+                )
+            except Exception as exc:
+                return {
+                    "command": cmd,
+                    "ok": False,
+                    "state": "failed",
+                    "exit_code": -1,
+                    "elapsed_seconds": 0.0,
+                    "stderr_tail": str(exc),
+                }
+            ok = res.state == "succeeded" and res.exit_code == 0
+            item = {
+                "command": cmd,
+                "ok": ok,
+                "state": res.state,
+                "exit_code": res.exit_code,
+                "elapsed_seconds": res.elapsed_seconds,
+            }
+            if not ok or not compact:
+                item["stdout_tail"] = res.stdout_tail
+                item["stderr_tail"] = res.stderr_tail
+                if res.full_log_path:
+                    item["full_log_path"] = res.full_log_path
+            return item
+
+        items = await asyncio.gather(*(_one(cmd) for cmd in clean_cmds))
+        failed = sum(1 for item in items if not item["ok"])
+        return {
+            "ok": failed == 0,
+            "all_passed": failed == 0,
+            "total": len(items),
+            "failed": failed,
+            "results": items,
+        }
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def command_status(job_id: str, tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000,

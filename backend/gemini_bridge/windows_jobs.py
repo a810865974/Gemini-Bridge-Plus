@@ -159,8 +159,9 @@ def direct_exec_job(command: str, *, cwd=None, env=None):
         return None
     name = "GeminiBridge-" + uuid.uuid4().hex
     stopping = win32event.CreateEvent(None, True, False, name + "-stopping")
-    job, wrapped = contained(argv, name)
-    return PowerShellJob(job, stopping), wrapped
+    job = create_kill_on_close_job(name)
+    shell_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "windows_shell.py")
+    return PowerShellJob(job, stopping), [sys.executable, "-I", shell_script, name, *argv]
 
 
 def powershell_job(command):

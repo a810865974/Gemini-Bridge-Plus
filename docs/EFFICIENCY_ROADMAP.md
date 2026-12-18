@@ -1,7 +1,7 @@
 # ArcPilot（Gemini-Bridge-Plus）下一阶段运行效率与分身协同优化规划
 
 > 规划基线：`ddf2597`（2026-12-19，三模型圆桌 Gemini + AGY `neon-high` + GPT `codex-high` 联合源码审查收敛）  
-> 状态：**Batch 1 & Batch 2 已完成收官，下一阶段待启动 Batch 3**
+> 状态：**Batch 1、Batch 2 & Batch 3 已完成收官，下一阶段待启动 Batch 4**
 
 ---
 
@@ -38,18 +38,16 @@
 
 ---
 
-## Batch 3：跨请求共享缓存 + 减少 LLM 工具往返轮次（综合提效天花板）
+## Batch 3：跨请求共享缓存 + 减少 LLM 工具往返轮次（已完成收官）
 
 **目标**：把典型开发任务的工具调用次数压降 **30%–60%**（每省 1 轮云端往返立省 3–8 秒）。
 
-1. **跨请求 `(path, mtime_ns, size)` 共享缓存**（新建独立模块 `workspace_index.py`）
-   - 统一缓存文件内容、`sha256`、行偏移与 AST/符号表，供 `power_pack`、`prompt_hygiene`、`delegate_guard` 共享，彻底消除同文件重复 `ast.parse` 与 400ms 冷扫 `repo_map`。
-2. **`project_inspect` 依赖查询计划**（`power_pack.py`、`hub_mcp_tools.py`）
-   - 新增 `grep_expand="enclosing_symbol"`（命中直接提取所属完整函数/类 + 整文件 `sha256`，1 轮即具备 `apply_patch` 条件）。
-   - 新增白名单声明式查询计划 `plan`（1 次完成 `grep → enclosing_symbols → read_symbols → references`），探索轮次降 35%–60%。
-3. **改码自带验证 + 并发批检 + 审批长轮询**（`project_edit.py`、`permission_engine.py`）
-   - `apply_patch` / `patch_project_files` 支持可选 `verify_cmds`；新增并发批检 `run_checks(commands=[...], compact=True)`（改码→跑测从 2–3 轮压到 1 轮）。
-   - 本机人工审批默认开启 25–35s 服务端等待，用户秒点后在同一次调用直接返回结果（省 1–2 轮往返）。
+1. ✅ **跨请求 `(path, mtime_ns, size)` 共享缓存**（新建 `workspace_index.py`，接入 `power_pack.py`）
+   - 线程安全有界 LRU（256 项 / 24 MiB）统一缓存文件内容、`sha256`、行切片与符号大纲，unchanged 文件跨请求免重读与免重算 `ast.parse`。
+2. ✅ **`project_inspect` 轻量 `grep_expand="enclosing_symbol"`**（`power_pack.py`、`hub_mcp_tools.py`；按评审意见跳过重型声明式 `plan`）
+   - 稀疏命中（1–3 处）且所属函数 `≤ 120` 行时自动附带完整函数体与整文件 `sha256`，1 轮即具备改码条件。
+3. ✅ **改码自带验证 + 并发批检 + 审批长轮询**（`project_edit.py`、`command_runtime.py`、`desktop_ui.py`）
+   - `patch_project_files` 支持可选 `verify_cmds`（仅白名单安全本地测试/语法检查，防权限绕过）；新增并发批检 `run_checks(commands=[...], compact=True)`；桌面端默认开启 25s 审批长轮询（不破坏显式 CLI/环境变量配置）。
 
 ---
 
