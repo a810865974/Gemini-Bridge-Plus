@@ -9,8 +9,8 @@
   - `python -m unittest discover -s backend/tests -p "test_*.py"`
   - 定向用例：`python -m unittest backend.tests.test_gembridge_ext.TestGemBridgeExt.<test_name>`（设置 `PYTHONPATH=backend`）
 - **PowerShell 5.1 语法**：Windows 下执行命令不要使用 `&&` 或 `||`，改用 `;` 配合 `$LASTEXITCODE` 检查或拆分为独立命令。
-- **闭环代码审核（优先级、同引擎收尾与操作手册）**：
-  - **谁提问题谁闭环（硬规则）**：同一轮审计中由哪个引擎（AGY / Codex / `gemini_web`）提出的 P0/P1/P2，修复后必须由**同一引擎**复核并明确回复「无 P0/P1/P2，通过」才能收尾，**严禁中途降级换更轻量引擎签字**（如禁止用 `gemini_web` 4 Hydrogen 替 AGY/Codex 闭环）。涉及权限边界、并发/锁/连接池、Windows COM/子进程或跨多文件的大批次收尾，直接由带全仓工具的 AGY / Codex 审计并同引擎闭环；`gemini_web` 主要用于常规小改/局部变更的 0 额度一审。
+- **网页端 0 额度闭环代码审核（优先级、同引擎收尾与操作手册）**：
+  - **谁提问题谁闭环（硬规则）**：同一轮审计中由哪个引擎（AGY / Codex / `gemini_web`）提出的 P0/P1/P2，修复后必须由**同一引擎**复核并明确回复「无 P0/P1/P2，通过」才能收尾，**严禁中途降级换更轻量引擎签字**（如禁止用 `gemini_web` 4 Hydrogen 替 AGY/Codex 闭环）。
   - **优先级契约**：**用户本轮显式指令（最高） > 当轮写盘回执或 `PILOT_GUARD` 中的实时 `review=...` > 本操作手册**。仅认本轮用户明确指令或当轮回执中实际返回的 `review=off` / `skip` 才跳过审查，**严禁凭前几轮对话猜测开关状态**；若回执缺失实时水印且涉及多文件/核心改动，默认保守走 0 额度盲审。若用户本轮点名要审或指定审查引擎，按用户指令执行。
   - **触发后执行规范**：**先本地验证全绿再送审，审查期间严禁改文件**——每次代码修改与修复都必须先完成写盘并跑通全部本地定向单测/前端校验，确认不再改动任何文件后再发起盲审，禁止边审边改或与未通过的单测并行送审。**异常分流（先查状态 → 审查即停、讨论跳过）**：调用 `agent_consult(gemini_web)` 遇 `502 / 520` 或 `CDP WebSocket closed` 等瞬时断连时，**禁止立刻用 `session_policy="new"` 重发**，必须先调用 `agent_job_status()` 核查原任务是否已在后台运行；一旦确认任务**真失败/停滞/异常**，若是**代码审查**则直接中断结束本轮（保持工作区冻结交由用户手动重试并贴回结果后继续），若是**多模型讨论**则跳过故障引擎、用其余正常引擎继续讨论直至出结论（汇报时注明，用户可随时补入重试意见）。当需要走 `gemini_web` 闭环审查时，通过 `agent_consult(engine="gemini_web", model=..., effort=..., anchors=[...])` 按风险显式分档（务必传完整模型名）进行 0 CLI 额度源码盲审：**常规小改/文案配置/单测及 Round 2+ 复核**传 `model="4 Hydrogen", effort="medium"`；**并发锁/状态机/安全权限边界或跨 3+ 文件首轮盲审**传 `model="4 Neon", effort="medium"`；**极复杂架构/疑难根因深挖**传 `model="4 Neon", effort="high"`（或留 `auto`）；送审时尽量把改动文件及关键关联调用方一次写全进 `anchors`，便于后端自动拼成单轮并行 `read_items` 一次探完。系统会自动在前缀加 `@Gemini Bridge` 并仅传项目名、文件路径与行号范围，**不要在 prompt 里手写 `@Gemini Bridge`、也不要粘贴大段源码或 diff**，并在 prompt 中明确要求分身调用本地只读工具查阅代码后**以纯文本输出 P0/P1/P2 结论**（避免仅返回卡片链接）。凡报出 P0/P1/P2 问题，修复后**禁止自证通过**，必须先在本地跑通全部单测，再复用同一 `conversation_id` 传回修改后的文件行号范围让 `gemini_web` 复审，直至其明确回复「无 P0/P1/P2，通过」后直接提交并推送至 `origin/main`。
 - **架构与文件归属硬规则（防巨石文件）**：
