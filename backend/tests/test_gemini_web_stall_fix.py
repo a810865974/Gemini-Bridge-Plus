@@ -432,6 +432,122 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tab-1", pool2.dirty)
         self.assertTrue(any(x.startswith("stall_snap:") for x in r2.net_tap_diag))
 
+    async def test_batched_stream_poll_uses_single_cdp_eval(self) -> None:
+        eval_calls: list[str] = []
+
+        class _BatchedCdp:
+            async def eval(self, expr: str, timeout: float = 5.0):
+                eval_calls.append(expr)
+                return {
+                    "turn": {
+                        "installed": True,
+                        "found": True,
+                        "done": True,
+                        "text": "ok",
+                        "textLength": 2,
+                        "thoughtsLength": 0,
+                        "chunkCount": 1,
+                        "sawRequest": True,
+                        "protocol": "process_session",
+                    },
+                    "state": {
+                        "count": 1,
+                        "generating": False,
+                        "loading_ui": False,
+                        "status_hint": "",
+                        "media": 0,
+                        "visibility": "visible",
+                        "viewport": "1267x694",
+                        "url": "https://gemini.google.com/app/test",
+                    },
+                    "mcpCard": None,
+                }
+
+        driver = drv.GeminiWebDriver()
+        res = drv.GeminiWebResult(ok=False, text="")
+        await driver._stream(_BatchedCdp(), "task-batch-1", res, baseline=0, download_media=False, cancel_event=None)
+        self.assertEqual(len(eval_calls), 1)
+        self.assertEqual(res.text, "ok")
+        self.assertEqual(res.page_visibility, "visible")
+        self.assertEqual(res.viewport, "1267x694")
+
+    async def test_narrowed_send_lock_prepares_outside_lock_and_dispatches_inside(self) -> None:
+        from contextlib import asynccontextmanager
+
+        class _FakeCdp:
+            async def eval(self, expr: str, timeout: float = 5.0):
+                return {"count": 0, "ready": True, "generating": False}
+
+            async def send(self, *a, **kw):
+                return {}
+
+        class _FakePool:
+            def __init__(self) -> None:
+                self.send_lock = asyncio.Lock()
+                self.config = drv.ChromePoolConfig()
+                self.dirty: list[str] = []
+
+            def check_cooldown(self) -> None:
+                pass
+
+            def is_dirty(self, tab_id: str) -> bool:
+                return False
+
+            def decide_new_chat(self, *a, **kw) -> bool:
+                return False
+
+            def consume_dirty(self, tab_id: str) -> bool:
+                return False
+
+            def mark_dirty(self, tab_id: str) -> None:
+                self.dirty.append(tab_id)
+
+            async def wait_pacing(self) -> None:
+                pass
+
+            def mark_sent(self) -> None:
+                pass
+
+            def record_turn(self, *a, **kw) -> None:
+                pass
+
+            @asynccontextmanager
+            async def lease_tab(self, *a, **kw):
+                yield drv.TabLease(
+                    tab_id="tab-1", ws_url="ws://x", cdp=_FakeCdp(),
+                    reused=True, idle_seconds=0.0, created_at=0.0,
+                )
+
+        pool = _FakePool()
+        driver = drv.GeminiWebDriver(pool=pool)
+        lock_states: dict[str, bool] = {}
+
+        async def fake_prepare(*a, **kw):
+            lock_states["prepare_locked"] = pool.send_lock.locked()
+            return None
+
+        async def fake_dispatch(*a, **kw):
+            lock_states["dispatch_locked"] = pool.send_lock.locked()
+
+        async def fake_stream(self_drv, cdp, tid, res, *a, **kw):
+            res.ok = True
+            res.status = "ok"
+            res.text = "done"
+
+        with (
+            patch.object(drv, "_ready", new=AsyncMock(return_value={"count": 0})),
+            patch.object(drv, "install_net_tap", new=AsyncMock(return_value={"ok": True})),
+            patch.object(drv, "_select_mode_and_level", new=AsyncMock()),
+            patch.object(drv, "_prepare_submission", side_effect=fake_prepare),
+            patch.object(drv, "_dispatch_submission", side_effect=fake_dispatch),
+            patch.object(drv, "clear_net_tap_turn", new=AsyncMock()),
+            patch.object(drv.GeminiWebDriver, "_stream", fake_stream),
+        ):
+            r = await driver.ask("hello")
+        self.assertTrue(r.ok, f"unexpected error: {r.status} / {r.error}")
+        self.assertFalse(lock_states["prepare_locked"])
+        self.assertTrue(lock_states["dispatch_locked"])
+
 
 if __name__ == "__main__":
     unittest.main()

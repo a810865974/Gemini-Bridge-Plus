@@ -1,32 +1,25 @@
 # ArcPilot（Gemini-Bridge-Plus）下一阶段运行效率与分身协同优化规划
 
 > 规划基线：`ddf2597`（2026-12-19，三模型圆桌 Gemini + AGY `neon-high` + GPT `codex-high` 联合源码审查收敛）  
-> 状态：**已规划待启动（按批次推进，每批独立验证与闭环审查）**
+> 状态：**Batch 1 已收官（`0ad5054` / `b52c965` / `90f637b` + 本批 1.4），下一阶段待启动 Batch 2**
 
 ---
 
-## Batch 1：分身极速、蓝点早停自愈与免最小化方案（体感最直接，优先落地）
+## Batch 1：分身极速、蓝点早停自愈与免最小化方案（已完成收官）
 
-**目标**：把分身单轮审查再提速 **35%–55%**，解决 Google 服务端偶发静默蓝点挂死，并消除最小化导致的 `document.visibilityState === "hidden"` 隐患。
+**目标**：把分身单轮审查提速并彻底稳定，解决 Google 服务端偶发静默蓝点挂死，并消除最小化导致的 `document.visibilityState === "hidden"` 隐患。
 
-1. **发送改用 Enter 优先 + 按键随机延迟抖动 + 点击兜底**（`driver.py`）
-   - 主路径改用 `Enter` 键发送，按键前与 `keyDown → keyUp` 之间加入拟人随机延迟抖动（省去 24–38 步鼠标贝塞尔轨迹，每次省 ~0.8–1.5s）。
-   - 保留 1.5s `sawRequest` 校验：若富文本/胶囊状态吞掉回车，自动兜底点击发送按钮。
-2. **蓝点零信号早停窗口压缩 + 自动重试 1 次 + 修复 `drop_rid` 丢包**（`driver.py`、`net_tap_runtime.js`）
-   - 基于实测日志（`req=1, chunks=2, text=0, thoughts=0, hint='', card=0`）：拿到 `rid` 后若连续 **`4 Hydrogen` 20–25 秒 / `4 Neon` 30–35 秒** 四项全空，自动点「停止（■）」→ 点「重试」（仅自动试 1 次；第 2 次仍挂则按新规中断交回用户）。
-   - **顺带修掉 `drop_rid` 坑**：自动重试或用户手动在网页点重试产生新 `rid` 时，放开 `net_tap` 对旧 `rid` 的死锁（避免网页已输出正文但后台抓包全被 `drop_rid` 丢弃）。
-3. **本地自动打包 Diff + 锚点源码直投分身**（`job_runner.py`、`prompt_hygiene.py`、`gemini_web_runner.py`）
-   - 本机 <50ms 自动拼装 `git diff` + `anchors` 带行号代码：
-     - **≤ 8000 字**：直接内联塞进正文直发，常规审查**免挂 `@Gemini Bridge` 胶囊**（0 次云端隧道往返、0 次网页授权卡等待，单轮省 10–25 秒）。
-     - **> 8000 字**：复用 P1 附件链路自动转 1 份临时 UTF-8 `.txt` 附件上传（失败自动降级）。
-     - 复杂跨模块审查保留 `@Gemini Bridge` 仅在缺少锚点外调用方时兜底补探。
-4. **CDP 减负、锁粒度缩窄与 Tab 后台预热**（`driver.py`、`chrome_pool.py`）
-   - 流式期 3 次独立 `Runtime.evaluate`（`_read_turn` + `_state` + `_detect_mcp_approval_card`）合并为 **1 次 eval**，授权卡检测改用 `MutationObserver` 脏标志驱动。
-   - `send_lock` 缩窄为仅锁“按回车/点击发送 + pacing”，输入准备在多 Tab 间并行。
-   - `release_tab` 归还脏/非续聊 Tab 时后台异步预热回空白 `/app` + 预装 `net_tap`。
-5. **肉眼不可见但非最小化的窗口模式（可选开关）**（`chrome_pool.py`）
-   - 虽然当前已传 `--disable-background-timer-throttling` / `--disable-backgrounding-occluded-windows` / `--disable-renderer-backgrounding`，但 `--start-minimized` 仍会让页面处于 `document.visibilityState === "hidden"` 且暂停 `requestAnimationFrame`。
-   - 提供可选的“非最小化隐藏模式”（如置底 `SW_SHOWNOACTIVATE` + `HWND_BOTTOM` 或移至屏幕外坐标，点击「显示窗口」时一键拉回主屏），与 Windows 虚拟桌面 / 虚拟副屏方案兼容。
+1. ✅ **发送机制与按键随机抖动**（`driver.py`，`0ad5054` → `b52c965`）
+   - 实测发现 Enter 主发送会触发网页“语言模型”统一拒答，已定案为 **鼠标点击主发送 + 1.5s 带随机抖动 Enter 兜底**。
+2. ✅ **蓝点零信号早停窗口压缩 + 自动重试 1 次 + 修复 `drop_rid` 丢包**（`driver.py`、`net_tap_runtime.js`，`0ad5054`）
+   - 拿到 `rid` 后连续 `4 Hydrogen` 22 秒 / `4 Neon` 32 秒四项全空，自动点「停止」→「重试」（仅自动试 1 次）；`net_tap_runtime.js` 新增 `adopt_rid` 解决重试丢包。
+3. ⏭️ **本地自动打包 Diff + 锚点源码直投分身（已评估跳过）**
+   - 当前「精准锚点 + 快路径 MCP 并行读」已稳在 17–32s 且支持自主追查调用方，无需维护双分支。
+4. ✅ **CDP 减负与锁粒度缩窄**（`driver.py`、`net_tap.py`；砍掉 Tab 后台预热以保护续聊上下文）
+   - 流式期 3 次独立 `Runtime.evaluate`（`_read_turn` + `_state` + `_detect_mcp_approval_card`）合并为 **1 次 eval**（`_poll_stream_snapshot`）。
+   - `send_lock` 缩窄为仅锁“等待 pacing + `begin_net_tap_turn` + 点击发送”，输入准备在多 Tab 间并行。
+5. ✅ **Windows 独立桌面模式与状态可视化**（`virtual_desktop.py`、`chrome_pool.py`、`panel_engines.js`，`90f637b`）
+   - 落地为 **独立桌面（桌面 2）自动启动/迁移 + 4 态徽章 + `browserState` 悬停 + 动态按钮**，保持 `document.visibilityState === "visible"` 且不遮挡当前工作区。
 
 ---
 

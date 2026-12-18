@@ -20,7 +20,14 @@ from urllib.parse import urlparse
 
 from .cdp_client import CdpError, CdpSession
 from .chrome_pool import APP_URL, ChromePoolConfig, ChromeTabPool, RateLimitedError, TabLease
-from .net_tap import begin_net_tap_turn, clear_net_tap_turn, install_net_tap, read_net_tap_turn
+from .net_tap import (
+    begin_net_tap_turn,
+    build_read_net_tap_turn_expr,
+    clear_net_tap_turn,
+    install_net_tap,
+    is_net_tap_enabled,
+    read_net_tap_turn,
+)
 
 
 OVERSIZED_PROMPT_ATTACH_CHARS = 18_000
@@ -371,8 +378,7 @@ def _check(data: dict) -> None:
         raise _LoginRequired("Gemini sign-in required")
 
 
-async def _state(cdp, result):
-    state = await cdp.eval(_STATE)
+def _apply_state_to_result(state: Any, result: GeminiWebResult) -> dict[str, Any]:
     if not isinstance(state, dict):
         raise CdpError("Execution context unavailable")
     result.url = state.get("url") or result.url
@@ -382,6 +388,11 @@ async def _state(cdp, result):
         result.viewport = str(state["viewport"])
     _check(state)
     return state
+
+
+async def _state(cdp, result):
+    state = await cdp.eval(_STATE)
+    return _apply_state_to_result(state, result)
 
 
 async def _mark_pre_reload(cdp) -> None:
@@ -1243,11 +1254,7 @@ async def _insert_prompt_text(
     raise CdpError("Chunked prompt insertion verification failed (incomplete editor text or missing connector pill)")
 
 
-async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str, bool] | None = None):
-    turn = await begin_net_tap_turn(cdp, task_id)
-    _check(turn)
-    if not turn.get("ok"):
-        raise CdpError("Cannot start network tap turn")
+async def _prepare_submission(cdp, prompt, result, *, submit_state: dict[str, bool] | None = None) -> str | None:
     await _warmup_mouse_if_fresh(cdp)
     connector_name, body = _split_connector_prefix(prompt)
     if connector_name:
@@ -1285,6 +1292,14 @@ async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str,
             raise CdpError("Cannot focus Gemini editor")
         await _insert_prompt_text(cdp, prompt, result)
     await _human_sleep(0.50, 1.00)
+    return connector_name
+
+
+async def _dispatch_submission(cdp, task_id, connector_name, pool, result) -> None:
+    turn = await begin_net_tap_turn(cdp, task_id)
+    _check(turn)
+    if not turn.get("ok"):
+        raise CdpError("Cannot start network tap turn")
     for _ in range(40):
         point = await cdp.eval(_js("""
             return point(first('button.send-button, button[data-test-id="send-button"], button[aria-label="Send message"], button[aria-label="Send"], button[aria-label="发送消息"], button[aria-label="发送"], button[aria-label="傳送"], button[aria-label="送信"]'));
@@ -1302,6 +1317,11 @@ async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str,
         await _state(cdp, result)
         await asyncio.sleep(0.25)
     raise CdpError("Send button unavailable")
+
+
+async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str, bool] | None = None):
+    connector_name = await _prepare_submission(cdp, prompt, result, submit_state=submit_state)
+    await _dispatch_submission(cdp, task_id, connector_name, pool, result)
 
 
 async def _enter(cdp, *, jitter: bool = False) -> bool:
@@ -1600,6 +1620,41 @@ async def _click_mcp_approval_card(
     return {**info, "cdpClicked": cdp_clicked}
 
 
+async def _poll_stream_snapshot(
+    cdp: CdpSession,
+    task_id: str,
+    baseline: int,
+) -> dict[str, Any] | None:
+    """Batch turn summary + page state + MCP approval card check into 1 CDP eval."""
+    if not is_net_tap_enabled():
+        return None
+    turn_expr = build_read_net_tap_turn_expr(task_id, summary_only=True)
+    detect_true = _mcp_approval_card_js(include_last=True, action="detect")
+    detect_false = _mcp_approval_card_js(include_last=False, action="detect")
+    expr = (
+        "(() => {\n"
+        f"  let turn; try {{ turn = ({turn_expr}); }} catch (e) {{ turn = {{ installed: false, found: false, error: String(e) }}; }}\n"
+        f"  let state = null; try {{ state = ({_STATE}); }} catch (_) {{ state = null; }}\n"
+        "  let mcpCard = null;\n"
+        "  try {\n"
+        f"    const fresh = !!(state && typeof state.count === 'number' && state.count > {int(baseline)});\n"
+        f"    const card = fresh ? ({detect_true}) : ({detect_false});\n"
+        "    if (card && card.found) mcpCard = card;\n"
+        "  } catch (_) { mcpCard = null; }\n"
+        "  return { turn, state, mcpCard };\n"
+        "})()"
+    )
+    res = await cdp.eval(expr, timeout=5.0)
+    return res if isinstance(res, dict) else None
+
+
+_DEFAULT_STATE = _state
+_DEFAULT_SUBMIT = _submit
+_DEFAULT_READ_TURN = _read_turn
+_DEFAULT_DETECT_MCP_CARD = _detect_mcp_approval_card
+_DEFAULT_READ_NET_TAP_TURN = read_net_tap_turn
+
+
 class GeminiWebDriver:
     def __init__(self, pool: ChromeTabPool | None = None, config: ChromePoolConfig | None = None):
         self.pool = pool or ChromeTabPool(config)
@@ -1704,13 +1759,27 @@ class GeminiWebDriver:
                                 submit_state["in_progress"] = False
                             else:
                                 raise
-                    async with self.pool.send_lock:
-                        await self.pool.wait_pacing()
-                        baseline = (await _state(cdp, result)).get("count", 0)
-                        submit_state["submitted"] = True
-                        await _submit(cdp, cur_task_id, send_prompt, self.pool, result, submit_state=submit_state)
-                        submit_state["in_progress"] = False
-                        self.pool.mark_sent()
+                    if _submit is _DEFAULT_SUBMIT:
+                        prepared_connector = await _prepare_submission(
+                            cdp, send_prompt, result, submit_state=submit_state,
+                        )
+                        async with self.pool.send_lock:
+                            await self.pool.wait_pacing()
+                            baseline = (await _state(cdp, result)).get("count", 0)
+                            submit_state["submitted"] = True
+                            await _dispatch_submission(
+                                cdp, cur_task_id, prepared_connector, self.pool, result,
+                            )
+                            submit_state["in_progress"] = False
+                            self.pool.mark_sent()
+                    else:
+                        async with self.pool.send_lock:
+                            await self.pool.wait_pacing()
+                            baseline = (await _state(cdp, result)).get("count", 0)
+                            submit_state["submitted"] = True
+                            await _submit(cdp, cur_task_id, send_prompt, self.pool, result, submit_state=submit_state)
+                            submit_state["in_progress"] = False
+                            self.pool.mark_sent()
                     _emit(on_progress, "已发送至 Gemini Web，等待响应...")
                     _emit(on_event, monotonic())
                     connector_name, _ = _split_connector_prefix(prompt)
@@ -2007,11 +2076,24 @@ class GeminiWebDriver:
         mcp_card_delay: dict[str, float] = {}
         mcp_card_last_click: dict[str, float] = {}
         mcp_card_clicks: dict[str, int] = {}
+        use_batched_poll = (
+            _read_turn is _DEFAULT_READ_TURN
+            and _state is _DEFAULT_STATE
+            and _detect_mcp_approval_card is _DEFAULT_DETECT_MCP_CARD
+            and read_net_tap_turn is _DEFAULT_READ_NET_TAP_TURN
+        )
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 result.status = "cancelled"
                 return
-            turn = await _read_turn(cdp, task_id, summary_only=True)
+            batched: dict[str, Any] | None = None
+            if use_batched_poll:
+                batched = await _poll_stream_snapshot(cdp, task_id, baseline)
+            if batched is not None:
+                raw_turn = batched.get("turn")
+                turn = raw_turn if isinstance(raw_turn, dict) else {"installed": False, "found": False}
+            else:
+                turn = await _read_turn(cdp, task_id, summary_only=True)
             _check(turn)
             if turn.get("incomplete") or turn.get("found") is False:
                 raise CdpError(turn.get("error") or "Network tap lost or incomplete")
@@ -2020,7 +2102,10 @@ class GeminiWebDriver:
                 err_age = turn.get("errorAgeMs")
                 if not isinstance(err_age, (int, float)) or err_age == 0 or err_age >= 3000:
                     raise CdpError(turn["error"])
-            state = await _state(cdp, result)
+            if batched is not None:
+                state = _apply_state_to_result(batched.get("state"), result)
+            else:
+                state = await _state(cdp, result)
             _apply_turn_fields(turn)
             result.source = "net_tap"
             text_len = (
@@ -2094,10 +2179,14 @@ class GeminiWebDriver:
                         await _download(cdp, result, state["downloads"])
                 return
             mcp_card: dict[str, Any] | None = None
-            try:
-                mcp_card = await _detect_mcp_approval_card(cdp, include_last=fresh)
-            except Exception:
-                mcp_card = None
+            if batched is not None:
+                raw_card = batched.get("mcpCard")
+                mcp_card = raw_card if isinstance(raw_card, dict) and raw_card.get("found") else None
+            else:
+                try:
+                    mcp_card = await _detect_mcp_approval_card(cdp, include_last=fresh)
+                except Exception:
+                    mcp_card = None
             if mcp_card:
                 empty_dead_since = None
                 fp = str(mcp_card.get("fingerprint") or "").strip() or "mcp-card"

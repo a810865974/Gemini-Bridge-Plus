@@ -37,6 +37,7 @@ from .net_tap import (
     NET_TAP_VERSION,
     begin_net_tap_turn,
     build_net_tap_install_script,
+    build_read_net_tap_turn_expr,
     clear_net_tap_turn,
     install_net_tap,
     is_net_tap_enabled,

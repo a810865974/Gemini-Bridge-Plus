@@ -106,6 +106,14 @@ async def begin_net_tap_turn(
         return {"ok": False, "error": str(exc)}
 
 
+def build_read_net_tap_turn_expr(task_id: str, *, summary_only: bool = False) -> str:
+    opts_expr = "{ summaryOnly: true }" if summary_only else "null"
+    return (
+        f"({_API_SYM_EXPR} ? {_API_SYM_EXPR}.getTurn({json.dumps(str(task_id))}, {opts_expr}) "
+        f": {{ installed: false, found: false }})"
+    )
+
+
 async def read_net_tap_turn(
     cdp: CdpSession,
     task_id: str,
@@ -114,10 +122,9 @@ async def read_net_tap_turn(
 ) -> dict[str, Any]:
     if not is_net_tap_enabled():
         return {"installed": False, "disabled": True, "found": False}
-    opts_expr = "{ summaryOnly: true }" if summary_only else "null"
     try:
         res = await cdp.eval(
-            f"({_API_SYM_EXPR} ? {_API_SYM_EXPR}.getTurn({json.dumps(str(task_id))}, {opts_expr}) : {{ installed: false, found: false }})",
+            build_read_net_tap_turn_expr(task_id, summary_only=summary_only),
             timeout=5.0,
         )
         return res if isinstance(res, dict) else {"installed": False, "found": False}
