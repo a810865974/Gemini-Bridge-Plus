@@ -1695,7 +1695,8 @@ class GeminiWebDriver:
                   complexity=None, skip_if_followup=None, strict_model: bool = False,
                   files=None, download_media=False, timeout_s=0.0, reuse_chat_limit: str | None = None,
                   cancel_event: asyncio.Event | None = None,
-                  on_progress: Any = None, on_event: Any = None, on_text: Any = None) -> GeminiWebResult:
+                  on_progress: Any = None, on_event: Any = None, on_text: Any = None,
+                  on_model_applied: Any = None) -> GeminiWebResult:
         def _emit(cb: Any, *args: Any) -> None:
             if callable(cb):
                 try:
@@ -1762,6 +1763,7 @@ class GeminiWebDriver:
                         self._tab_modes[lease.tab_id] = (
                             complexity, result.model_applied, result.thinking_level_applied,
                         )
+                    _emit(on_model_applied, result.model_applied, result.thinking_level_applied)
                     vis_tag = f" · {result.page_visibility}" if result.page_visibility else ""
                     _emit(
                         on_progress,

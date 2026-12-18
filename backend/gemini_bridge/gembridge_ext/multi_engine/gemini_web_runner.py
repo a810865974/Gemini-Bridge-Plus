@@ -536,6 +536,7 @@ async def run_gemini_web_consult(
     on_progress: Any = None,
     on_text: Any = None,
     on_event: Any = None,
+    on_model_applied: Any = None,
     driver: GeminiWebDriver | None = None,
     config: dict[str, Any] | None = None,
     **_unused: Any,
@@ -587,6 +588,7 @@ async def run_gemini_web_consult(
         on_progress=on_progress,
         on_event=on_event,
         on_text=on_text,
+        **({"on_model_applied": on_model_applied} if on_model_applied is not None else {}),
         **reuse,
     )
 

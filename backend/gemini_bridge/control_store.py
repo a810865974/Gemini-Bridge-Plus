@@ -1881,7 +1881,16 @@ class Store(NoteRouting):
             for k, v in projection.items():
                 if k in summary_keys:
                     continue
-                if k not in merged or v not in (None, ""):
+                if k in ("model", "effort") and k in merged:
+                    old_norm = str(merged.get(k) or "").strip().lower()
+                    new_norm = str(v or "").strip().lower()
+                    if new_norm == "auto" and old_norm != "auto":
+                        continue
+                if (
+                    k not in merged
+                    or v not in (None, "")
+                    or (k == "effort" and str(merged.get("effort") or "").strip().lower() == "auto" and v == "")
+                ):
                     merged[k] = v
             for fields in (
                 ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus"),

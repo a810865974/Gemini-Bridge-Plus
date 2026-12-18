@@ -382,6 +382,80 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mgr._format_badge("gemini_web", "", ""), "Gemini Web")
         self.assertEqual(self.mgr._format_badge("gemini_web_2", "Neon", "medium"), "Gemini Web 2 · Neon · medium")
 
+    async def test_manager_publishes_applied_model_while_running(self) -> None:
+        from gemini_bridge.control_store import Store
+
+        (self.state_dir / "runtime.json").write_text('{"nonce": "test-nonce-live"}', encoding="utf-8")
+        applied_ev = asyncio.Event()
+        release_ev = asyncio.Event()
+
+        class _StreamingFakeDriver:
+            async def ask(self, prompt: str, **kwargs) -> GeminiWebResult:
+                cb = kwargs.get("on_model_applied")
+                if callable(cb):
+                    cb("Neon", "medium")
+                applied_ev.set()
+                await release_ev.wait()
+                return GeminiWebResult(
+                    ok=True,
+                    text="Done",
+                    status="completed",
+                    tab_id="tab-live",
+                    model_applied="Neon",
+                    thinking_level_applied="medium",
+                )
+
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.gemini_web_runner.get_gemini_web_driver",
+            new=AsyncMock(return_value=_StreamingFakeDriver()),
+        ):
+            task = asyncio.create_task(
+                self.mgr.start_job(
+                    project_id="proj",
+                    project_root=self.project_dir,
+                    prompt="Check live model",
+                    engine="gemini_web",
+                    readonly=True,
+                    wait_sec=5,
+                    connection_id="conn-1",
+                )
+            )
+            try:
+                await asyncio.wait_for(applied_ev.wait(), timeout=2.0)
+                live_job = next(iter(self.mgr._jobs.values()))
+                self.assertEqual(live_job["status"], "running")
+                self.assertEqual(live_job["model"], "Neon")
+                self.assertEqual(live_job["effort"], "medium")
+                self.assertEqual(live_job["badge"], "Gemini Web · Neon · medium")
+                store = Store(self.state_dir / "control.sqlite3")
+                live_rows = []
+                for _ in range(30):
+                    live_rows = store.list_live_engine_prompts()
+                    if live_rows and live_rows[0].get("model") == "Neon":
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertTrue(live_rows and live_rows[0]["model"] == "Neon" and live_rows[0]["effort"] == "medium")
+                # Out-of-order stale "auto" snapshot must not overwrite resolved model/effort
+                store.publish_engine_prompt_summary(
+                    {
+                        "jobId": live_job["jobId"],
+                        "engine": "gemini_web",
+                        "model": "auto",
+                        "effort": "auto",
+                        "status": "running",
+                        "promptUiSummaryStatus": "skipped_short",
+                    },
+                    store.engine_live_runtime_key(),
+                )
+                after_stale = store.list_live_engine_prompts()
+                self.assertEqual((after_stale[0]["model"], after_stale[0]["effort"]), ("Neon", "medium"))
+            finally:
+                release_ev.set()
+                res_list = await asyncio.gather(task, return_exceptions=True)
+                await self.mgr.close()
+            self.assertIsInstance(res_list[0], dict)
+            self.assertEqual(res_list[0]["status"], "completed")
+
     async def test_manager_propagates_rate_limited_and_cancel(self) -> None:
         rl_driver = _FakeDriver(
             GeminiWebResult(ok=False, text="", status="rate_limited", error="HTTP 429", tab_id="tab-1")

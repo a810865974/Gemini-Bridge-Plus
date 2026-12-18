@@ -999,6 +999,54 @@ async def run_start_job(
             f"[Progress-Lease 熔断:{dec.reason}] {dec.detail}（已保留现场改动与 Checkpoint，未自动回滚）"
         )
 
+    def _apply_resolved_model(applied_model: Any, applied_effort: Any, *, publish_live: bool = False) -> None:
+        nonlocal badge
+        m_str = str(applied_model or "").strip()
+        e_str = str(applied_effort or "").strip()
+        if not m_str and not e_str:
+            return
+        changed = False
+        if m_str and job.get("model") != m_str:
+            job["model"] = m_str
+            changed = True
+        if e_str and job.get("effort") != e_str:
+            job["effort"] = e_str
+            changed = True
+        elif m_str and str(job.get("effort") or "").strip().lower() == "auto":
+            job["effort"] = ""
+            changed = True
+        new_badge = mgr._format_badge(eng, job["model"], job["effort"])
+        if new_badge != badge or job.get("badge") != new_badge:
+            badge = new_badge
+            job["badge"] = new_badge
+            changed = True
+        if publish_live and changed and job.get("status") == "running":
+            from ...permission_engine import executing_job
+
+            call = executing_job.get()
+            live_call_id = call[0] if call else ""
+
+            async def _publish() -> None:
+                try:
+                    from ...control_store import Store
+
+                    store = await asyncio.to_thread(Store, mgr.state / "control.sqlite3")
+                    if job.get("status") != "running":
+                        return
+                    runtime_key = store.engine_live_runtime_key()
+                    if not runtime_key:
+                        return
+                    projection = {
+                        key: job.get(key)
+                        for key in ("jobId", "engine", "model", "effort", "readonly", "projectId", "createdAt", "promptPreview")
+                    }
+                    projection.update(status="running", startedTs=job.get("createdTs") or 0.0)
+                    await asyncio.to_thread(store.publish_engine_prompt_summary, projection, runtime_key, live_call_id)
+                except Exception:
+                    pass
+
+            mgr._start_hud_worker(_publish())
+
     def _on_progress(msg: str) -> None:
         job["progress"] = f"[{badge}] {msg}"
         job["lastEventTs"] = time.time()
@@ -1117,6 +1165,7 @@ async def run_start_job(
                 on_progress=_on_progress,
                 on_text=_on_text,
                 on_event=_on_event,
+                on_model_applied=lambda m, e: _apply_resolved_model(m, e, publish_live=True),
             )
         agy_fn = _mgr_attr("run_agy_headless", run_agy_headless)
         return await agy_fn(conversation_id=session_id, on_file_read=_on_file_read, **options)
@@ -1303,16 +1352,7 @@ async def run_start_job(
                         ("zeroSignalRetried", gw_meta.get("zeroSignalRetried") or None),
                     ) if v not in (None, "")
                 }
-                applied_model = str(gw_meta.get("modelApplied") or "").strip()
-                applied_effort = str(gw_meta.get("thinkingLevelApplied") or "").strip()
-                if applied_model:
-                    job["model"] = applied_model
-                if applied_effort:
-                    job["effort"] = applied_effort
-                elif applied_model and str(job.get("effort") or "").strip().lower() == "auto":
-                    job["effort"] = ""
-                if applied_model or applied_effort:
-                    job["badge"] = mgr._format_badge(eng, job["model"], job["effort"])
+                _apply_resolved_model(gw_meta.get("modelApplied"), gw_meta.get("thinkingLevelApplied"))
             if res.get("retryAfterSec") is not None:
                 job["retryAfterSec"] = res["retryAfterSec"]
             if is_gemini_web_engine(eng) and (
@@ -1559,12 +1599,12 @@ async def run_start_job(
         return {
             "jobId": job_id,
             "status": "running",
-            "badge": badge,
+            "badge": job["badge"],
             "engine": eng,
-            "model": mdl,
-            "effort": eff,
+            "model": job["model"],
+            "effort": job["effort"],
             "progress": job["progress"],
-            "message": f"[{badge}] 任务仍在后台运行（已等待 {grace}s），请稍后调用 agent_job_status 查询结果或 agent_job_cancel 中止。",
+            "message": f"[{job['badge']}] 任务仍在后台运行（已等待 {grace}s），请稍后调用 agent_job_status 查询结果或 agent_job_cancel 中止。",
             "pilotGuard": watermark,
         }
 
