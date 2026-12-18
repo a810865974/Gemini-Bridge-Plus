@@ -60,6 +60,7 @@ _MODEL_JOB_OPTIONAL_KEYS = (
     "preview_version",
     "logTail",
     "logTruncated",
+    "browserState",
 )
 _MODEL_JOB_LIST_KEYS = (
     "jobId",

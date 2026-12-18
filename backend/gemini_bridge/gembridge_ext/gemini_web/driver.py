@@ -106,6 +106,9 @@ class GeminiWebResult:
     tab_reset_reason: str = ""
     refusal_retried: bool = False
     empty_retried: bool = False
+    zero_signal_retried: bool = False
+    page_visibility: str = ""
+    viewport: str = ""
     net_tap_diag: list[str] = field(default_factory=list)
 
 
@@ -207,7 +210,9 @@ return {
     generating: !!first('button.stop-button, button[aria-label*="Stop response" i], button[aria-label*="停止回答"]'),
     retry_visible: retryVisible,
     last_text_len: lastTextLen,
-    status_hint: statusHint
+    status_hint: statusHint,
+    visibility: document.visibilityState || '',
+    viewport: (window.innerWidth || 0) + 'x' + (window.innerHeight || 0)
 };
 """)
 _MENU = r"""
@@ -371,6 +376,10 @@ async def _state(cdp, result):
     if not isinstance(state, dict):
         raise CdpError("Execution context unavailable")
     result.url = state.get("url") or result.url
+    if state.get("visibility"):
+        result.page_visibility = str(state["visibility"])
+    if state.get("viewport"):
+        result.viewport = str(state["viewport"])
     _check(state)
     return state
 
@@ -750,12 +759,18 @@ async def _select_mode_and_level(cdp, *, target_model: str, target_effort: str,
         await menu.close()
 
 
-async def _press_key(cdp, key: str, vk: int, *, timeout: float | None = None) -> None:
+async def _press_key(
+    cdp, key: str, vk: int, *, timeout: float | None = None, jitter: bool = False,
+) -> None:
     kwargs = {"timeout": timeout} if timeout is not None else {}
-    for kind in ("keyDown", "keyUp"):
-        await cdp.send("Input.dispatchKeyEvent", {
-            "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": vk,
-        }, **kwargs)
+    await cdp.send("Input.dispatchKeyEvent", {
+        "type": "keyDown", "key": key, "code": key, "windowsVirtualKeyCode": vk,
+    }, **kwargs)
+    if jitter:
+        await _human_sleep(0.035, 0.115)
+    await cdp.send("Input.dispatchKeyEvent", {
+        "type": "keyUp", "key": key, "code": key, "windowsVirtualKeyCode": vk,
+    }, **kwargs)
 
 
 _LAST_MOUSE_POS: weakref.WeakKeyDictionary[Any, tuple[float, float]] = weakref.WeakKeyDictionary()
@@ -1282,16 +1297,21 @@ async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str,
                     result.connector_warning = f"提交前检测到 {connector_name} 扩展胶囊丢失，已中止发送"
                     raise CdpError(result.connector_warning)
             pool.check_cooldown()
-            await _click(cdp, point, profile="button")
+            if not await _enter(cdp, jitter=True):
+                await _click(cdp, point, profile="button")
             return
         await _state(cdp, result)
         await asyncio.sleep(0.25)
     raise CdpError("Send button unavailable")
 
 
-async def _enter(cdp):
+async def _enter(cdp, *, jitter: bool = False) -> bool:
     if await cdp.eval(_js("if (!box) return false; box.focus(); return document.activeElement === box;")):
-        await _press_key(cdp, "Enter", 13)
+        if jitter:
+            await _human_sleep(0.06, 0.16)
+        await _press_key(cdp, "Enter", 13, jitter=jitter)
+        return True
+    return False
 
 
 def _supports_summary_only(fn: Any) -> bool:
@@ -1658,9 +1678,10 @@ class GeminiWebDriver:
                         self._tab_modes[lease.tab_id] = (
                             complexity, result.model_applied, result.thinking_level_applied,
                         )
+                    vis_tag = f" · {result.page_visibility}" if result.page_visibility else ""
                     _emit(
                         on_progress,
-                        f"Gemini Web 已就绪（{result.model_applied or model} / {result.thinking_level_applied or thinking_level}），正在发送...",
+                        f"Gemini Web 已就绪（{result.model_applied or model} / {result.thinking_level_applied or thinking_level}{vis_tag}），正在发送...",
                     )
                     send_prompt, tmp_prompt_file = _prepare_oversized_prompt_attachment(prompt, cur_task_id)
                     effective_files = [str(Path(f).resolve()) for f in (files or [])]
@@ -1737,8 +1758,21 @@ class GeminiWebDriver:
                         and result.connector_activated is not False
                     ):
                         retry_reason = "empty_response"
+                    elif (
+                        result.status == "zero_signal_stall"
+                        and not result.zero_signal_retried
+                        and result.connector_activated is not False
+                    ):
+                        retry_reason = "zero_signal_stall"
                     if retry_reason:
-                        if retry_reason == "empty_response":
+                        if retry_reason == "zero_signal_stall":
+                            _emit(on_progress, "检测到 Gemini Web 蓝点零输出停滞，自动停止并重试 1 次...")
+                            try:
+                                await _try_stop_generation(cdp)
+                            except Exception:
+                                pass
+                            delay = random.uniform(0.8, 1.5)
+                        elif retry_reason == "empty_response":
                             _emit(on_progress, "检测到 Gemini Web 空响应（仅刷新图标），自动点击刷新重试 1 次...")
                             delay = random.uniform(1.0, 1.8)
                         else:
@@ -1821,12 +1855,20 @@ class GeminiWebDriver:
                                     submit_state["in_progress"] = False
                                     if retry_reason == "empty_response":
                                         result.empty_retried = True
+                                    elif retry_reason == "zero_signal_stall":
+                                        result.zero_signal_retried = True
                                     else:
                                         result.refusal_retried = True
                                     self.pool.mark_sent()
                                     did_retry = True
                             if did_retry:
-                                await _stream_guarded(cur_task_id)
+                                await _stream_guarded(cur_task_id, active_connector=connector_name)
+                            elif retry_reason == "zero_signal_stall":
+                                result.status = "stalled"
+                                result.error = "Gemini Web 零输出停滞且未找到重试按钮"
+                    if result.status == "zero_signal_stall":
+                        result.status = "stalled"
+                        result.error = result.error or "Gemini response stopped progressing"
                     if result.status == "ok" and _is_canned_refusal(result.text):
                         result.status = "refused"
                         result.error = (
@@ -1956,6 +1998,7 @@ class GeminiWebDriver:
         fallback_at = changed + 1.5
         pending = True
         empty_dead_since: float | None = None
+        zero_signal_since: float | None = None
         last_progress_phase = ""
         last_progress_msg = ""
         last_progress_at = 0.0
@@ -2150,6 +2193,36 @@ class GeminiWebDriver:
             stall_s = self.config.stall_timeout_s
             if not (has_text or media):
                 stall_s = max(self.config.no_output_stall_s, stall_s + 60.0)
+            zero_signal_s = 22.0 if "hydrogen" in (result.model_applied or "").lower() else 32.0
+            is_zero_signal = bool(
+                not result.zero_signal_retried
+                and result.connector_activated is not False
+                and turn.get("sawRequest")
+                and not has_real_output
+                and not status_hint
+                and not mcp_card
+                and last_dom_text_len == 0
+                and (generating or loading_ui or chunk_count > 0)
+            )
+            if is_zero_signal:
+                if zero_signal_since is None:
+                    zero_signal_since = now
+                elif zero_signal_s < stall_s and now - zero_signal_since >= zero_signal_s:
+                    stall_snap = (
+                        f"stall_snap:proto={turn.get('protocol') or 'none'}"
+                        f",req={int(bool(turn.get('sawRequest')))}"
+                        f",act={int(bool(turn.get('sawActivity')))}"
+                        f",chunks={chunk_count},text={text_len},thoughts={thoughts_len}"
+                        f",dom={last_dom_text_len},gen={int(generating)},load={int(loading_ui)}"
+                        f",card={int(bool(mcp_card))},vis={result.page_visibility or '-'}"
+                        f",hint={status_hint[:40]!r}"
+                    )
+                    result.net_tap_diag = (list(result.net_tap_diag or []) + [stall_snap])[-24:]
+                    result.status = "zero_signal_stall"
+                    result.error = f"Gemini Web 零输出停滞超过 {int(zero_signal_s)}s"
+                    return
+            else:
+                zero_signal_since = None
             if now - changed >= stall_s:
                 if text_len > 0 or thoughts_len > 0:
                     try:
@@ -2169,7 +2242,8 @@ class GeminiWebDriver:
                     f",act={int(bool(turn.get('sawActivity')))}"
                     f",chunks={chunk_count},text={text_len},thoughts={thoughts_len}"
                     f",dom={last_dom_text_len},gen={int(generating)},load={int(loading_ui)}"
-                    f",card={int(bool(mcp_card))},hint={status_hint[:40]!r}"
+                    f",card={int(bool(mcp_card))},vis={result.page_visibility or '-'}"
+                    f",hint={status_hint[:40]!r}"
                 )
                 result.net_tap_diag = (list(result.net_tap_diag or []) + [stall_snap])[-24:]
                 result.status, result.error = "stalled", "Gemini response stopped progressing"
@@ -2227,6 +2301,12 @@ class GeminiWebDriver:
                                     result.connector_warning = f"兜底回车发送前检测到 {connector_name} 扩展胶囊丢失，已中止发送"
                                     raise CdpError(result.connector_warning)
                             self.pool.check_cooldown()
-                            await _enter(cdp)
+                            send_pt = await cdp.eval(_js("""
+                                return point(first('button.send-button, button[data-test-id="send-button"], button[aria-label="Send message"], button[aria-label="Send"], button[aria-label="发送消息"], button[aria-label="发送"], button[aria-label="傳送"], button[aria-label="送信"]'));
+                            """))
+                            if send_pt:
+                                await _click(cdp, send_pt, profile="button")
+                            else:
+                                await _enter(cdp, jitter=True)
                             self.pool.mark_sent()
             await asyncio.sleep(min(0.25, fallback_at - now) if pending else 0.25)

@@ -569,7 +569,8 @@ async def run_gemini_web_consult(
         f"protocol={res.protocol or '-'} elapsed={res.elapsed_s:.1f}s tab={res.tab_id or '-'} "
         f"connector={res.connector_activated} input={res.input_method or '-'} "
         f"reset={res.tab_reset_reason or '-'} refusalRetried={res.refusal_retried} "
-        f"emptyRetried={res.empty_retried} promptChars={len(prompt)}",
+        f"emptyRetried={res.empty_retried} zeroSigRetried={res.zero_signal_retried} "
+        f"vis={res.page_visibility or '-'} vp={res.viewport or '-'} promptChars={len(prompt)}",
     ]
     if res.model_warning:
         raw_parts.append(f"[warning] modelWarning={res.model_warning}")
@@ -611,6 +612,9 @@ async def run_gemini_web_consult(
             "tabResetReason": res.tab_reset_reason,
             "refusalRetried": res.refusal_retried,
             "emptyRetried": res.empty_retried,
+            "zeroSignalRetried": res.zero_signal_retried,
+            "pageVisibility": res.page_visibility,
+            "viewport": res.viewport,
             "promptChars": len(prompt),
             "elapsedS": round(res.elapsed_s, 2),
             "retryAfterSec": res.retry_after_sec,

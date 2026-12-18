@@ -774,6 +774,10 @@ function createNetTapRuntime(version = 5) {
       return
     }
 
+    if (turn.ignoreRcid && ev.parsed?.rcid && ev.parsed.rcid === turn.ignoreRcid) {
+      pushDiag(turn, `drop_rcid:${ev.parsed.rcid.slice(-8)}`)
+      return
+    }
     const frameRid = ev.parsed?.rid || null
     if (frameRid) {
       if (completedRids.includes(frameRid) && frameRid !== turn.allowRid) {
@@ -781,13 +785,20 @@ function createNetTapRuntime(version = 5) {
         return
       }
       if (turn.rid && frameRid !== turn.rid) {
-        pushDiag(turn, `drop_rid:${frameRid.slice(-8)}!=${turn.rid.slice(-8)}`)
-        return
+        if (!turn.text && !turn.thoughts && turn.end) {
+          if (!completedRids.includes(turn.rid)) {
+            completedRids.push(turn.rid)
+            if (completedRids.length > 16) completedRids.shift()
+          }
+          pushDiag(turn, `adopt_rid:${frameRid.slice(-8)}`)
+          turn.rid = frameRid
+          turn.rcid = null
+          turn.end = false
+        } else {
+          pushDiag(turn, `drop_rid:${frameRid.slice(-8)}!=${turn.rid.slice(-8)}`)
+          return
+        }
       }
-    }
-    if (turn.ignoreRcid && ev.parsed?.rcid && ev.parsed.rcid === turn.ignoreRcid) {
-      pushDiag(turn, `drop_rcid:${ev.parsed.rcid.slice(-8)}`)
-      return
     }
 
     if (ev.parsed) {

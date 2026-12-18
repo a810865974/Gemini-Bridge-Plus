@@ -1292,7 +1292,17 @@ async def run_start_job(
             job["error"] = str(res.get("error") or "")
             job["errorKind"] = res.get("errorKind") or ""
             if isinstance(res.get("geminiWebMeta"), dict):
-                job["geminiWebMeta"] = res["geminiWebMeta"]
+                gw_meta = res["geminiWebMeta"]
+                job["geminiWebMeta"] = gw_meta
+                job["browserState"] = {
+                    k: v for k, v in (
+                        ("visibility", gw_meta.get("pageVisibility")),
+                        ("viewport", gw_meta.get("viewport")),
+                        ("modelApplied", gw_meta.get("modelApplied")),
+                        ("tabResetReason", gw_meta.get("tabResetReason")),
+                        ("zeroSignalRetried", gw_meta.get("zeroSignalRetried") or None),
+                    ) if v not in (None, "")
+                }
             if res.get("retryAfterSec") is not None:
                 job["retryAfterSec"] = res["retryAfterSec"]
             if is_gemini_web_engine(eng) and (

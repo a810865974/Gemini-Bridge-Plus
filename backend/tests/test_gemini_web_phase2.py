@@ -387,7 +387,8 @@ class DriverTests(BrowserMock):
         self.assertEqual(result.status, "stalled")
         self.assertTrue(240 <= result.elapsed_s < 270, result.elapsed_s)
         self.assertEqual(len(self.events("Input.insertText")), 1)
-        self.assertFalse(self.events("Input.dispatchKeyEvent"))
+        self.assertEqual([k["type"] for k in self.events("Input.dispatchKeyEvent")], ["keyDown", "keyUp"])
+        self.assertFalse(self.events("Input.dispatchMouseEvent"))
         self.begin.assert_awaited_once()
 
     async def test_no_output_stall_and_single_enter(self):
@@ -416,7 +417,8 @@ class DriverTests(BrowserMock):
         self.assertFalse(result.ok)
         self.begin.assert_awaited_once()
         self.clear.assert_awaited_once()
-        self.assertFalse(self.events("Input.dispatchKeyEvent"))
+        self.assertEqual([k["type"] for k in self.events("Input.dispatchKeyEvent")], ["keyDown", "keyUp"])
+        self.assertFalse(self.events("Input.dispatchMouseEvent"))
 
     def test_no_device_override_or_permission_actions(self):
         for module in (chrome_pool, driver):

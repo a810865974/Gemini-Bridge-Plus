@@ -57,6 +57,8 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
                 "nonempty": False,
             }
 
+        # Wait with zero_signal_retried=True so this test specifically exercises the full 150s stall path
+        result.zero_signal_retried = True
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
@@ -122,6 +124,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
                 "nonempty": False,
             }
 
+        result.zero_signal_retried = True
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
@@ -273,6 +276,161 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
                 ("", True),
             ],
         )
+
+    async def test_zero_signal_early_stall_triggers_at_22s_for_hydrogen_and_32s_for_neon(self):
+        for model_name, expected_s in (("4 Hydrogen", 22.0), ("4 Neon", 32.0)):
+            with self.subTest(model=model_name):
+                d = self._make_driver(stall_s=90.0, no_output_s=150.0)
+                result = drv.GeminiWebResult(ok=False, text="", model_applied=model_name)
+                clock = [5000.0]
+
+                async def fake_sleep(dt: float):
+                    clock[0] += 5.0
+
+                async def fake_read_turn(cdp, task_id, summary_only=True):
+                    return {
+                        "found": True,
+                        "summaryOnly": summary_only,
+                        "done": False,
+                        "protocol": "process_session",
+                        "sawRequest": True,
+                        "sawActivity": True,
+                        "chunkCount": 2,
+                        "textLength": 0,
+                        "thoughtsLength": 0,
+                    }
+
+                async def fake_state(cdp, res):
+                    res.page_visibility = "visible"
+                    return {
+                        "count": 1,
+                        "media": 0,
+                        "generating": True,
+                        "loading_ui": False,
+                        "status_hint": "",
+                        "last_text_len": 0,
+                        "retry_visible": False,
+                        "nonempty": False,
+                        "visibility": "visible",
+                    }
+
+                with (
+                    patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
+                    patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+                    patch.object(drv, "_read_turn", side_effect=fake_read_turn),
+                    patch.object(drv, "_state", side_effect=fake_state),
+                    patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
+                ):
+                    await asyncio.wait_for(
+                        d._stream(_FakeCDP(), "tid-zs", result, baseline=0, download_media=False, cancel_event=None),
+                        timeout=2.0,
+                    )
+                self.assertEqual(result.status, "zero_signal_stall")
+                self.assertEqual(result.page_visibility, "visible")
+                self.assertTrue(any(x.startswith("stall_snap:") and "vis=visible" in x for x in result.net_tap_diag))
+                self.assertGreaterEqual(clock[0] - 5000.0, expected_s)
+                self.assertLess(clock[0] - 5000.0, expected_s + 10.0)
+
+    async def test_ask_zero_signal_retry_and_missing_retry_button_fallback(self):
+        from contextlib import asynccontextmanager
+
+        class _MockCDP:
+            def __init__(self, retry_pt):
+                self._retry_pt = retry_pt
+
+            async def eval(self, expr):
+                if "return point(btn)" in expr:
+                    return self._retry_pt
+                if "gem-menu-item" in expr:
+                    return None
+                return {"ready": True, "generating": False, "count": 0}
+
+            async def send(self, *a, **kw):
+                return {}
+
+        class _MockPool:
+            def __init__(self, cdp):
+                self._cdp = cdp
+                self.send_lock = asyncio.Lock()
+                self.dirty: list[str] = []
+
+            def is_dirty(self, tid):
+                return False
+
+            def mark_dirty(self, tid):
+                self.dirty.append(tid)
+
+            def check_cooldown(self):
+                pass
+
+            async def wait_pacing(self):
+                pass
+
+            def mark_sent(self):
+                pass
+
+            def record_turn(self, tid, reset):
+                pass
+
+            @asynccontextmanager
+            async def lease_tab(self, *a, **kw):
+                yield drv.TabLease("tab-1", "ws://1", self._cdp, True, 0.0, 0.0)
+
+        # Case 1: retry button present -> stops generation, clicks retry, succeeds on 2nd stream
+        pool1 = _MockPool(_MockCDP(retry_pt={"x": 10, "y": 10}))
+        d1 = drv.GeminiWebDriver(pool1, ChromePoolConfig(min_send_interval_s=0.0))
+        stream_calls = [0]
+
+        async def fake_stream_ok(self_drv, cdp, tid, res, *a, **kw):
+            stream_calls[0] += 1
+            if stream_calls[0] == 1:
+                res.status = "zero_signal_stall"
+                res.net_tap_diag.append("stall_snap:proto=process_session,vis=visible")
+            else:
+                res.status = "ok"
+                res.text = "recovered"
+
+        with (
+            patch.object(drv, "_ready", new=AsyncMock(return_value={"count": 0})),
+            patch.object(drv, "_select_mode_and_level", new=AsyncMock()),
+            patch.object(drv, "_submit", new=AsyncMock()),
+            patch.object(drv, "_try_stop_generation", new=AsyncMock()) as mock_stop,
+            patch.object(drv, "clear_net_tap_turn", new=AsyncMock()),
+            patch.object(drv, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})),
+            patch.object(drv, "_click", new=AsyncMock()),
+            patch.object(drv, "_human_sleep", new=AsyncMock()),
+            patch.object(drv.asyncio, "sleep", new=AsyncMock()),
+            patch.object(drv.GeminiWebDriver, "_stream", fake_stream_ok),
+        ):
+            r1 = await d1.ask("hello")
+        self.assertTrue(r1.ok)
+        self.assertEqual(r1.text, "recovered")
+        self.assertTrue(r1.zero_signal_retried)
+        mock_stop.assert_awaited()
+
+        # Case 2: retry button missing -> converts cleanly to stalled without misreporting zero_signal_retried
+        pool2 = _MockPool(_MockCDP(retry_pt=None))
+        d2 = drv.GeminiWebDriver(pool2, ChromePoolConfig(min_send_interval_s=0.0))
+
+        async def fake_stream_stall(self_drv, cdp, tid, res, *a, **kw):
+            res.status = "zero_signal_stall"
+            res.net_tap_diag.append("stall_snap:proto=process_session,vis=visible")
+
+        with (
+            patch.object(drv, "_ready", new=AsyncMock(return_value={"count": 0})),
+            patch.object(drv, "_select_mode_and_level", new=AsyncMock()),
+            patch.object(drv, "_submit", new=AsyncMock()),
+            patch.object(drv, "_try_stop_generation", new=AsyncMock()),
+            patch.object(drv, "clear_net_tap_turn", new=AsyncMock()),
+            patch.object(drv.asyncio, "sleep", new=AsyncMock()),
+            patch.object(drv.GeminiWebDriver, "_stream", fake_stream_stall),
+        ):
+            r2 = await d2.ask("hello")
+        self.assertFalse(r2.ok)
+        self.assertEqual(r2.status, "stalled")
+        self.assertFalse(r2.zero_signal_retried)
+        self.assertIn("tab-1", pool2.dirty)
+        self.assertTrue(any(x.startswith("stall_snap:") for x in r2.net_tap_diag))
 
 
 if __name__ == "__main__":
