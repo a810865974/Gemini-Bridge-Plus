@@ -838,183 +838,6 @@ def _read_batch(projects, files, project, worktree):
     return {"checkout": str(checkout), "results": results}
 
 
-_VERIFY_META_CHARS = frozenset("|&;<>`$(){}[]*?~%!^@#\r\n")
-
-
-_DISALLOWED_PYTEST_FLAGS = frozenset({"-p", "-c", "--rootdir", "--confcutdir", "--override-ini", "-o"})
-_DISALLOWED_PYTEST_SHORT_PREFIXES = ("-p", "-c", "-o")
-
-
-def _path_stays_in_checkout(arg: str, checkout: Path) -> bool:
-    """Reject absolute, drive-relative, symlink-escaping, or parent-escaping path arguments outside ``checkout``."""
-    raw = str(arg or "").strip()
-    if not raw:
-        return True
-    # Windows drive-relative (e.g. C:../outside) or drive-qualified path
-    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
-        try:
-            return Path(raw).resolve().is_relative_to(checkout)
-        except OSError:
-            return False
-    if raw.startswith(("\\\\", "//")):
-        try:
-            return Path(raw).resolve().is_relative_to(checkout)
-        except OSError:
-            return False
-    path_part = raw.split("::", 1)[0]
-    if not path_part:
-        return True
-    try:
-        cand = Path(path_part)
-        resolved = cand.resolve() if cand.is_absolute() else (checkout / cand).resolve()
-        return resolved.is_relative_to(checkout)
-    except OSError:
-        return False
-
-
-def _has_disallowed_pytest_flag(args: list[str]) -> bool:
-    for a in args:
-        flag = a.split("=", 1)[0]
-        if flag in _DISALLOWED_PYTEST_FLAGS:
-            return True
-        if not a.startswith("--") and any(a.startswith(p) and len(a) > len(p) for p in _DISALLOWED_PYTEST_SHORT_PREFIXES):
-            return True
-    return False
-
-
-def _parse_safe_verify_cmd(command: str, checkout: Path) -> list[str] | None:
-    """Allow only safe local test/syntax verifiers inside patch_project_files(verify_cmds=...)."""
-    import shlex
-    import shutil
-    import sys
-
-    raw = str(command or "").strip()
-    if not raw or any(ch in _VERIFY_META_CHARS for ch in raw):
-        return None
-    try:
-        tokens = shlex.split(raw, posix=False)
-    except ValueError:
-        return None
-    if not tokens:
-        return None
-    cleaned = [
-        tok[1:-1] if (len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'")) else tok
-        for tok in tokens
-    ]
-    exe_tok, rest = cleaned[0], cleaned[1:]
-    checkout_resolved = checkout.resolve()
-    base_name = Path(exe_tok).name.casefold()
-    allowed = False
-    check_args: list[str] = []
-    if base_name in ("python", "python3", "python.exe", "python3.exe"):
-        if len(rest) >= 2 and rest[0] == "-m" and rest[1] in ("unittest", "pytest", "py_compile"):
-            sub_args = rest[2:]
-            if rest[1] == "pytest" and _has_disallowed_pytest_flag(sub_args):
-                return None
-            allowed = True
-            check_args = sub_args
-    elif base_name in ("pytest", "pytest.exe"):
-        if _has_disallowed_pytest_flag(rest):
-            return None
-        allowed = True
-        check_args = rest
-    elif base_name in ("node", "node.exe"):
-        # --check must be the sole flag; forbid -e/-p/-r/--eval/--require/etc.
-        if len(rest) >= 2 and rest[0] == "--check" and not any(a.startswith("-") for a in rest[1:]):
-            allowed = True
-            check_args = rest[1:]
-    if not allowed:
-        return None
-    for arg in check_args:
-        if arg.startswith("--"):
-            if "=" in arg:
-                _, val = arg.split("=", 1)
-                if val and not _path_stays_in_checkout(val, checkout_resolved):
-                    return None
-            continue
-        if arg.startswith("-"):
-            if len(arg) > 2:
-                tail = arg[2:]
-                if tail.startswith("="):
-                    tail = tail[1:]
-                if "/" in tail or "\\" in tail or ".." in tail or (len(tail) >= 2 and tail[1] == ":"):
-                    if not _path_stays_in_checkout(tail, checkout_resolved):
-                        return None
-            continue
-        if not _path_stays_in_checkout(arg, checkout_resolved):
-            return None
-    if os.path.sep in exe_tok or "/" in exe_tok or exe_tok.startswith("."):
-        cand = (checkout_resolved / exe_tok).resolve() if not os.path.isabs(exe_tok) else Path(exe_tok).resolve()
-        if not cand.is_file():
-            return None
-        cur_python = Path(sys.executable).resolve()
-        if not cand.is_relative_to(checkout_resolved) and cand != cur_python:
-            return None
-        resolved = str(cand)
-    else:
-        resolved = shutil.which(exe_tok)
-        if not resolved:
-            return None
-    return [resolved, *rest]
-
-
-def _run_safe_verify_cmds(checkout: Path, verify_cmds: list[str]) -> dict[str, Any]:
-    import subprocess
-    import time
-    from concurrent.futures import ThreadPoolExecutor
-
-    cmds = [str(c or "").strip() for c in verify_cmds[:3] if str(c or "").strip()]
-    if not cmds:
-        return {"all_passed": True, "results": []}
-
-    def _run_one(cmd_str: str) -> dict[str, Any]:
-        argv = _parse_safe_verify_cmd(cmd_str, checkout)
-        if argv is None:
-            return {
-                "command": cmd_str,
-                "ok": False,
-                "skipped": True,
-                "error": "Only safe local verifiers (python -m unittest/pytest/py_compile, pytest, node --check) are allowed in verify_cmds.",
-            }
-        t0 = time.monotonic()
-        kwargs: dict[str, Any] = {}
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            from . import windows_jobs
-            run_env = windows_jobs.environment()
-        except Exception:
-            run_env = None
-        try:
-            proc = subprocess.run(
-                argv, cwd=str(checkout), capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=60, env=run_env, **kwargs,
-            )
-            elapsed = round(time.monotonic() - t0, 3)
-            ok = proc.returncode == 0
-            out: dict[str, Any] = {
-                "command": cmd_str,
-                "ok": ok,
-                "exit_code": proc.returncode,
-                "elapsed_seconds": elapsed,
-            }
-            if not ok:
-                out["stdout_tail"] = (proc.stdout or "")[-2000:]
-                out["stderr_tail"] = (proc.stderr or "")[-2000:]
-            return out
-        except subprocess.TimeoutExpired:
-            return {"command": cmd_str, "ok": False, "exit_code": -1, "error": "timed_out (60s)"}
-        except OSError as exc:
-            return {"command": cmd_str, "ok": False, "exit_code": -1, "error": str(exc)}
-
-    if len(cmds) > 1:
-        with ThreadPoolExecutor(max_workers=min(3, len(cmds))) as pool:
-            items = list(pool.map(_run_one, cmds))
-    else:
-        items = [_run_one(cmds[0])]
-    return {"all_passed": all(item.get("ok") is True for item in items), "results": items}
-
-
 def add_edit_tools(mcp, projects):
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def read_lines(path: str, start_line: Annotated[int, Field(ge=1)] = 1,
@@ -1048,22 +871,16 @@ def add_edit_tools(mcp, projects):
     async def patch_project_files(
         files: Annotated[list[PatchFile], Field(min_length=1, max_length=8), AfterValidator(_limit_batch_edits)],
         dry_run: bool = False, syntax_check: Literal["off", "warn", "strict"] = "warn",
-        verify_cmds: Annotated[list[str] | None, Field(max_length=3)] = None,
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
         """Patch 1–8 local UTF-8 files (批量精准修改本机多文件; 8 MiB/file, 1–12 edits/file, 36 total; prefer 1–3 related files per call).
         Match exact old_text; optional start_line disambiguates matches and 12–64 hex expected_sha256 verifies file version. dry_run previews only.
         Runs zero-subprocess in-memory Python/JSON syntax pre-check (syntax_check=off|warn|strict, default warn).
-        Optional verify_cmds (up to 3 safe unittest/pytest/py_compile/node --check commands) run immediately after a successful write.
         Example files: [{"path":"a.py","expected_sha256":"<sha>","edits":[{"old_text":"x","new_text":"y","start_line":10}]}].
         Validation failure writes nothing; publish failure attempts rollback."""
-        res = await asyncio.to_thread(
+        return await asyncio.to_thread(
             _patch_batch, projects, files, dry_run, project, worktree, syntax_check=syntax_check,
         )
-        if verify_cmds and not dry_run and isinstance(res, dict) and res.get("written"):
-            _, _, checkout = projects.select(project, worktree)
-            res["verify"] = await asyncio.to_thread(_run_safe_verify_cmds, checkout, verify_cmds)
-        return res
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def write_project_files(

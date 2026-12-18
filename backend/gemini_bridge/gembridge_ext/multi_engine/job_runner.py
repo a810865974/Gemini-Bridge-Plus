@@ -564,7 +564,6 @@ def _build_job_prompt(
     hygiene_fn = _mgr_attr("build_hygiene_prefix", build_hygiene_prefix)
     prefix = hygiene_fn(
         readonly=readonly,
-        has_verify_cmd=bool(norm_verify_cmds and not readonly),
         target_files=target_files,
         anchors=anchors,
         verify_cmds=norm_verify_cmds if not readonly else None,

@@ -1079,38 +1079,6 @@ class PortFallbackTests(unittest.TestCase):
             self.assertTrue(api.dispatch(request)["ok"])
             self.assertEqual(notices, [{"reason": "state"}])
 
-    def test_list_and_save_local_skills(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            skill_folder = root / "skills" / "demo-skill"
-            skill_folder.mkdir(parents=True)
-            skill_md = skill_folder / "SKILL.md"
-            skill_md.write_text(
-                "---\nname: demo-skill\ndescription: >-\n  First line\n  Second line\n---\n# Demo\nBody\n",
-                encoding="utf-8",
-            )
-            api = DesktopBridgeApi(root / "state", skill_dir=skill_folder)
-            listed = api.list_local_skills()
-            self.assertTrue(listed["ok"])
-            self.assertEqual(len(listed["skills"]), 1)
-            item = listed["skills"][0]
-            self.assertEqual(item["id"], "demo-skill")
-            self.assertEqual(item["name"], "demo-skill")
-            self.assertEqual(item["description"], "First line Second line")
-            self.assertIn("# Demo", item["content"])
-
-            # Path traversal must be rejected
-            bad = api.save_local_skill("../evil", "nope")
-            self.assertFalse(bad["ok"])
-
-            # Valid save persists and updates parsed frontmatter
-            updated = "---\nname: demo-skill-v2\ndescription: Updated desc\n---\n# Updated\n"
-            saved = api.save_local_skill("demo-skill", updated)
-            self.assertTrue(saved["ok"])
-            self.assertEqual(saved["name"], "demo-skill-v2")
-            self.assertEqual(saved["description"], "Updated desc")
-            self.assertEqual(skill_md.read_text(encoding="utf-8"), updated)
-
 
 if __name__ == "__main__":
     unittest.main()

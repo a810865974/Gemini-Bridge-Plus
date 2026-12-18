@@ -406,9 +406,6 @@ class Resolver:
                 rights = ("read",) if a["dry_run"] else ("read", "write")
                 if action == "patch_project_files":
                     impact_args = {"count": len(paths)}
-                    verify_cmds = [str(c or "").strip() for c in (a.get("verify_cmds") or []) if str(c or "").strip()]
-                    if verify_cmds and not a["dry_run"]:
-                        rights = ("read", "write", "command")
             elif action == "write_project_files":
                 rights = ("write",)
                 impact_args = {"count": len(paths)}
@@ -452,15 +449,9 @@ class Resolver:
         if action in _LEGACY_IMPACT_DETAILS:
             detail = _LEGACY_IMPACT_DETAILS[action].format(**impact_args)
         display_action = f"delete_file.{detail}" if action == "delete_file" else action
-        impact_key = f"approval.impact.{display_action}"
-        if action == "patch_project_files" and not a.get("dry_run"):
-            verify_cmds = [str(c or "").strip() for c in (a.get("verify_cmds") or []) if str(c or "").strip()]
-            if verify_cmds:
-                detail = f"{detail} · verify: {' ; '.join(verify_cmds[:3])}".strip()
-                impact_key = None
         return self.target_scope(
             project, rights, paths, action, detail, project_roots=project_roots,
-            impact_key=impact_key, impact_args=impact_args,
+            impact_key=f"approval.impact.{display_action}", impact_args=impact_args,
         )
 
     def target_scope(self, project, rights, paths, action, detail="", *, project_roots=None,

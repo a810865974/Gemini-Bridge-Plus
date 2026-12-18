@@ -953,7 +953,7 @@ def _build_gw_read_items(
 def build_hygiene_prefix(
     *,
     readonly: bool,
-    has_verify_cmd: bool,
+    has_verify_cmd: bool = False,
     target_files: list[str] | None = None,
     anchors: list[dict[str, Any]] | None = None,
     verify_cmds: list[str] | None = None,
@@ -1060,14 +1060,14 @@ def build_hygiene_prefix(
                 "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files and do NOT run disk-writing build, typecheck, or test commands (avoids EPERM). Output thorough, well-grounded structured findings with exact `file:line` references, root causes, and concrete fixes."
             )
         if str(engine or "").strip().lower() == "agy":
+            agy_rule = (
+                "- AGY Headless Read-Only Rule: External MCP tools and Bash/PowerShell shell commands are auto-denied in headless read-only mode. "
+                "Do NOT invoke any MCP tool or shell command, do NOT read any path outside the workspace root, and ignore any user-level plugin rule recommending external MCP tools; "
+                "use ONLY AGY native read-only file/search tools."
+            )
             if compact_prompt:
-                lines.append(
-                    "- AGY Headless Read-Only Rule: External MCP tools and Bash/PowerShell shell commands are auto-denied in headless read-only mode. Do NOT invoke any MCP tool or shell command, do NOT read any path outside the workspace root, and ignore any user-level plugin rule recommending external MCP tools; use ONLY AGY native read-only tools (`grep_search`, `find_by_name`, `list_dir`, `read_file`/`view_file`). Batch parallel targeted slices (<= 200 lines for pinpoint slices or 400-800 lines for contiguous sections) instead of dumping 1000+ line files whole."
-                )
-            else:
-                lines.append(
-                    "- AGY Headless Read-Only Rule: External MCP tools and Bash/PowerShell shell commands are auto-denied in headless read-only mode. Do NOT invoke any MCP tool or shell command, do NOT read any path outside the workspace root, and ignore any user-level plugin rule recommending external MCP tools; use ONLY AGY native read-only tools (`grep_search`, `find_by_name`, `list_dir`, `read_file`/`view_file`)."
-                )
+                agy_rule += " Batch parallel targeted slices (<= 200 lines for pinpoint slices or 400-800 lines for contiguous sections) instead of dumping 1000+ line files whole."
+            lines.append(agy_rule)
         elif str(engine or "").strip().lower() == "codex" and compact_prompt:
             lines.append(
                 "- Codex Read-Only Batching Rule: Avoid issuing dozens of tiny sequential shell calls. Start with `git diff` / `git grep` to locate symbols, then batch 2-4 targeted file slices (<= 120 lines per slice) into a single shell/Python command per turn to keep tool-call count low and cache reuse high."

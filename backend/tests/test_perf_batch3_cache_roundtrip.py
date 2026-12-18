@@ -1,4 +1,4 @@
-"""Regression tests for Batch 3 shared cache, enclosing_symbol grep, verify_cmds, and run_checks."""
+"""Regression tests for Batch 3 shared cache, enclosing_symbol grep, RepoMap, and run_checks."""
 from __future__ import annotations
 
 import sys
@@ -13,7 +13,6 @@ if str(BACKEND_DIR) not in sys.path:
 
 from gemini_bridge.gembridge_ext.power_pack import project_inspect_impl
 from gemini_bridge.gembridge_ext.workspace_index import WorkspaceFileIndex
-from gemini_bridge.project_edit import _parse_safe_verify_cmd, _run_safe_verify_cmds
 
 
 class TestPerfBatch3CacheAndRoundtrip(unittest.TestCase):
@@ -72,44 +71,6 @@ class TestPerfBatch3CacheAndRoundtrip(unittest.TestCase):
             self.assertEqual(enc["end_line"], 7)
             self.assertEqual(len(enc["sha256"]), 64)
             self.assertIn("def target_fn(val):", enc["content"])
-
-    def test_safe_verify_cmds_whitelist_and_execution(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ok_py = root / "ok.py"
-            ok_py.write_text("x = 1 + 1\n", encoding="utf-8")
-
-            # Unsafe commands must be rejected by whitelist (including flag & path escapes).
-            for bad in (
-                "rm -rf /",
-                f'"{sys.executable}" -c "print(1)"',
-                f'"{sys.executable}" -m py_compile ok.py && echo hi',
-                "powershell -Command Get-Date",
-                "node --check -e \"console.log(1)\"",
-                "node --check -r ./evil.js ok.js",
-                "node --check ../outside.js",
-                "pytest -p evil_plugin",
-                "pytest -pevil_plugin",
-                "pytest -c../evil.ini",
-                "pytest -oaddopts=-x",
-                "pytest --basetemp=/outside/tmp",
-                r"pytest --junitxml=C:\outside\report.xml",
-                "python -m unittest discover -s/outside",
-                "python -m py_compile C:../outside.py",
-                f'"{sys.executable}" -m py_compile ../outside.py',
-                "C:/Windows/System32/python.exe -m pytest",
-            ):
-                self.assertIsNone(_parse_safe_verify_cmd(bad, root), bad)
-
-            # Safe py_compile verifier executes and reports all_passed=True.
-            res = _run_safe_verify_cmds(root, [f'"{sys.executable}" -m py_compile ok.py'])
-            self.assertTrue(res["all_passed"], res)
-            self.assertEqual(res["results"][0]["exit_code"], 0)
-
-            # Mixing a disallowed command marks skipped and all_passed=False.
-            res2 = _run_safe_verify_cmds(root, ["echo nope"])
-            self.assertFalse(res2["all_passed"])
-            self.assertTrue(res2["results"][0]["skipped"])
 
     def test_dynamic_repo_map_ranks_focus_and_query_relevant_files_first(self) -> None:
         from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import _build_repo_symbol_map
