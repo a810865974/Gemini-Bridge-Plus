@@ -56,3 +56,11 @@ $env:GEMINI_BRIDGE_UI_LEGACY = "1"; gemini-bridge app
 2. **后台标签页授权卡秒扫**（参考 `SDAS123F` `680eadd`）：切到后台标签页时绕开定时器节流与隐藏 `rect` 拦截，及时扫出网页确认卡（`consent_detector.js` / `bridge_overlay.js`）。
 3. **`connectNative` 持久管道 + 合并轮询**（参考 `SDAS123F` `88f9aba`）：复用持久长连接（60s 空闲断开、断连自动重连并保留 `sendNativeMessage` 降级回退）+ 按 `chatPath` 合并并发 `dashboard.get` 轮询（`api.js` / `background.js` / `bridge_overlay.js`）。
 4. **写后校验失败自动回滚 Checkpoint**（已下线）：`project_pipeline` 及其 `rollback_on_verify_fail` 选项已移除。
+
+### 4.3 2026-12-18 同步升级与暂缓 P2 备忘（后续更新顺带提醒）
+- **已合入（P0 / P1）**：
+  - `32243d1`（P0）：`chrome_pool.py` / `driver.py` 多轮严格会话亲和与防抢占；`cli.py` / `desktop_ui.py` Named Tunnel 断连指数退避重连保活；`extension/src/bridge_overlay.js` 新版 Gemini `@` 菜单（`View all connectors` / `查看所有连接器` 与 `Styles` / `风格` 分区隔离）。
+  - `3ece29a`（P1）：`power_pack.py` `project_inspect` 单请求读盘/SHA256 复用缓存；`project_tree.py` 单文件搜索范围与 `permission_scope.py` 安全 Git 参数白名单（同步上游 `7810b18`）；`driver.py` 超长提示词自动转临时 UTF-8 `.txt` 附件兜底。
+- **暂缓 P2 待选清单（先不改，后续更新时顺带提及评估）**：
+  1. **Codex 协议减噪与临时分支盲审（`codex_rpc.py`）**：`initialize` 传 `optOutNotificationMethods` 降 IPC 噪音、`thread/fork(ephemeral=True)` 复用热缓存开一次性审查分支。**前置条件**：先实测本机 Codex CLI 版本是否支持，并确保不破坏现有看门狗的活跃时间戳刷新逻辑（防安静干重活时误判超时）。
+  2. **后台增量 Tree-sitter + SQLite 符号索引（参考 `codeTree`）**：跨语言 `<20ms` 符号/调用链查询与 `git diff` 影响面分析。**前置条件**：仅当后续面对数千文件/多语言超大型仓库且现有 `project_inspect` 明显变慢时再引入，需权衡 Windows 原生依赖打包与分支切换/外部编辑的索引失效维护成本。
