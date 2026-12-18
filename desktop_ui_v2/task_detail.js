@@ -329,7 +329,9 @@
           if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
           return String(num);
         };
-        const rowsHtml = entries.map(([key, entry]) => {
+        const webPills = [];
+        const mainPills = [];
+        for (const [key, entry] of entries) {
           const isWeb = key === "gemini_web" || key === "gemini_web_2";
           const engTitle = window.gbLabels?.ENGINE_META?.[key]?.shortName || key.toUpperCase();
           const models = (entry.models || []).map((m) => window.formatModelLabel({ model: m, lang: state.lang })).filter(Boolean).join("/");
@@ -345,9 +347,20 @@
             if (typeof entry.cacheHitPct === "number") parts.push(`<span class="td-hu-muted">${esc(en ? `Hit ${entry.cacheHitPct}%` : `命中 ${entry.cacheHitPct}%`)}</span>`);
           }
           if (quotaStr) parts.push(`<span class="td-hu-quota">${esc(quotaStr)}</span>`);
-          if (!parts.length) return "";
-          return `<div class="td-hu-row" title="${esc(tip)}">${iconFor(key)}${parts.join(`<span class="td-hu-sep">·</span>`)}</div>`;
-        }).filter(Boolean).join("");
+          if (!parts.length) continue;
+          const pillHtml = `<div class="td-hu-row" title="${esc(tip)}">${iconFor(key)}${parts.join(`<span class="td-hu-sep">·</span>`)}</div>`;
+          if (isWeb) webPills.push(pillHtml);
+          else mainPills.push(pillHtml);
+        }
+        let rowsHtml = "";
+        if (mainPills.length && webPills.length) {
+          rowsHtml = mainPills.slice(0, -1).join("")
+            + `<div class="td-hu-line">${webPills.join("")}${mainPills[mainPills.length - 1]}</div>`;
+        } else if (webPills.length) {
+          rowsHtml = `<div class="td-hu-line">${webPills.join("")}</div>`;
+        } else {
+          rowsHtml = mainPills.join("");
+        }
         if (!rowsHtml) {
           usageEl.innerHTML = "";
           usageEl.classList.add("hidden");
@@ -369,6 +382,7 @@
     const ovSub = document.getElementById("nav-overview-sub");
     const ovTime = document.getElementById("nav-overview-time");
     const countEl = document.getElementById("td-files-count");
+    const totalDiffEl = document.getElementById("td-files-diff-total");
     const listEl = document.getElementById("td-file-list");
 
     ovBtn.classList.toggle("active", state.selectedView === "overview");
@@ -392,15 +406,37 @@
 
     countEl.textContent = String(state.diffs.length);
     if (!state.diffs.length) {
+      if (totalDiffEl) {
+        totalDiffEl.innerHTML = "";
+        totalDiffEl.classList.add("hidden");
+      }
       listEl.innerHTML = `<div class="td-side-empty">${esc(t("td.noFiles"))}</div>`;
       return;
+    }
+
+    let totalAdded = 0;
+    let totalRemoved = 0;
+    const diffCounts = state.diffs.map((entry) => {
+      const counts = countDiffLines(entry.diff);
+      totalAdded += counts.added;
+      totalRemoved += counts.removed;
+      return counts;
+    });
+    if (totalDiffEl) {
+      if (totalAdded || totalRemoved) {
+        totalDiffEl.innerHTML = `${totalAdded ? `<span class="td-stat-add">+${totalAdded}</span>` : ""}${totalRemoved ? `<span class="td-stat-del">-${totalRemoved}</span>` : ""}`;
+        totalDiffEl.classList.remove("hidden");
+      } else {
+        totalDiffEl.innerHTML = "";
+        totalDiffEl.classList.add("hidden");
+      }
     }
 
     listEl.innerHTML = state.diffs
       .map((entry, idx) => {
         const key = `file:${idx}`;
         const active = state.selectedView === key;
-        const { added, removed } = countDiffLines(entry.diff);
+        const { added, removed } = diffCounts[idx];
         const name = entry.name || shortFileName(entry.path);
         const dir = parentDir(entry.path);
         const stNorm = String(entry.status || "").toLowerCase();
@@ -653,6 +689,7 @@
     const ovSub = document.getElementById("nav-overview-sub");
     const ovTime = document.getElementById("nav-overview-time");
     const countEl = document.getElementById("td-files-count");
+    const totalDiffEl = document.getElementById("td-files-diff-total");
     const listEl = document.getElementById("td-file-list");
     const mainEl = document.getElementById("td-main");
     if (titleEl) titleEl.textContent = t("td.loading");
@@ -663,6 +700,7 @@
     if (ovSub) ovSub.textContent = "";
     if (ovTime) { ovTime.textContent = ""; ovTime.classList.add("hidden"); }
     if (countEl) countEl.textContent = "0";
+    if (totalDiffEl) { totalDiffEl.innerHTML = ""; totalDiffEl.classList.add("hidden"); }
     if (listEl) listEl.innerHTML = "";
     if (mainEl) {
       mainEl.classList.remove("td-main-stream");

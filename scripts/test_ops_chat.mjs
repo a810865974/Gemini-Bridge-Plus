@@ -594,6 +594,14 @@ test("file paths are deduplicated by full path and probe and command sections st
   assert.ok(probe.includes("搜：&quot;term&quot;"));
   assert.ok(probe.includes("列目录：src、tests"));
   assert.ok(!probe.includes("td-summary-items"));
+  const probeWithPaths = render(
+    "project_inspect",
+    '读 desktop_ui.py、project_edit.py +3；搜 "list_local_skills" +3 · E:\\repo\\a.py, E:\\repo\\b.py',
+  );
+  assert.ok(probeWithPaths.includes("读：desktop_ui.py、project_edit.py +3"));
+  assert.ok(probeWithPaths.includes("搜：&quot;list_local_skills&quot; +3</li>"));
+  assert.ok(!probeWithPaths.includes("E:\\repo\\a.py</li>"));
+  assert.ok(probeWithPaths.includes("data-copy-summary="));
   const command = 'echo "x · y"\r\n  echo "quoted"';
   const html = render("run_command", command + " · E:\\repo");
   assert.ok(html.includes(`<pre class="td-summary-command"><code>${escapeHtml(command)}</code></pre>`));
@@ -800,8 +808,38 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
   assert.match(entriesHtml, /回复 AI 摘要：已完成全部修改。/);
   assert.match(entriesHtml, /详细的分身回复正文 &lt;reply>/);
   assert.doesNotMatch(entriesHtml, /\[Gemini Web \|/);
-  assert.match(entriesHtml, /data-reply-raw-key="substeps:gwb_20261213_01"/);
+  assert.match(entriesHtml, /data-reply-raw-key="substeps:gwb_20261213_01">/);
+  assert.doesNotMatch(entriesHtml, /data-substeps-running="1"/);
   assert.match(entriesHtml, /调查过程（2 步）/);
+
+  const { entriesHtml: runningHtml } = window.opsChat.render([
+    {
+      id: "step_gw_run",
+      action: "mcp_hub_call",
+      engine: "gemini_web",
+      jobId: "gwb_20261213_run",
+      status: "running",
+      createdAt: "2026-12-13T10:00:00Z",
+      jobRef: {
+        jobId: "gwb_20261213_run",
+        engine: "gemini_web",
+        model: "4 Neon",
+        status: "running",
+        promptPreview: "Review",
+        subSteps: [
+          { action: "project_inspect", summary: "读 a.py", status: "ok", createdAt: "2026-12-13T10:00:05Z" },
+        ],
+      },
+    },
+  ], {
+    lang: "zh-CN",
+    esc: escapeHtml,
+    formatTime: (v) => v.slice(11, 19),
+    formatAction: (a) => window.gbLabels.formatActionLabel(a, "zh-CN"),
+    formatStatus: (s) => window.gbLabels.formatStepStatus(s, "zh-CN"),
+    renderStep: () => "",
+  });
+  assert.match(runningHtml, /data-reply-raw-key="substeps:gwb_20261213_run" data-substeps-running="1" open>/);
   assert.match(entriesHtml, /按行读取代码 · E:\\proj\\ops_groups\.py/);
   assert.match(entriesHtml, /class="td-chat-changed-files"/);
   assert.match(entriesHtml, /改动文件（2）/);

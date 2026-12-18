@@ -12,6 +12,8 @@
     return [...ids];
   }
 
+  const hasGeminiWebJob = (ids) => ids.some((id) => /^gwb_/i.test(String(id || "")));
+
   function create({ getTaskId, getRunningJobIds, loadFull, dispatch, applyLive }) {
     let generation = 0;
     let inFlight = null;
@@ -20,6 +22,7 @@
     const settled = new Set();
     let pushTimer = null;
     let lastRefreshAt = 0;
+    let lastGwDetailAt = 0;
 
     function clearPush() {
       clearTimeout(pushTimer);
@@ -45,6 +48,7 @@
         generation++;
         finalizing.clear();
         settled.clear();
+        lastGwDetailAt = 0;
       }
       const version = generation;
       const isCurrent = () => version === generation;
@@ -92,7 +96,14 @@
         }
         finalizing = pending;
         applyLive(jobs);
+        if (!needsDetail && !queuedFull && hasGeminiWebJob(jobIds)) {
+          const elapsed = performance.now() - lastGwDetailAt;
+          if ((!poll && elapsed >= 800) || (poll && elapsed >= 2500)) {
+            needsDetail = true;
+          }
+        }
         if (needsDetail && !queuedFull) {
+          lastGwDetailAt = performance.now();
           await loadFull(groupId, { keepSelection: true, isCurrent });
         }
       });

@@ -250,7 +250,11 @@
     if (typeof summary !== "string" || !summary.trim()) return null;
     if (step.action === "git_exec") return gitSummary(summary, en);
     if (step.action === "project_inspect") {
-      const groups = summary.split("；").map((section) => /^(读|搜|列|纲) (.+)$/.exec(section));
+      const split = summary.lastIndexOf(scopeSeparator);
+      const body = split > 0 && scopePaths(summary.slice(split + scopeSeparator.length))
+        ? summary.slice(0, split)
+        : summary;
+      const groups = body.split("；").map((section) => /^(读|搜|列|纲) (.+)$/.exec(section));
       if (!groups.every(Boolean)) return null;
       const labels = en ? { 读: "Read", 搜: "Search", 列: "Directories", 纲: "Outline" } : { 读: "读", 搜: "搜", 列: "列目录", 纲: "大纲" };
       return { rows: groups.map(([, kind, text]) => ({ label: labels[kind], items: text.split("、") })) };
@@ -623,9 +627,10 @@
           </div>
           ${avatarWithTime("gemini", "Gemini", reqTimeIso)}
         </div>` : "";
-      const subStepsOpen = Boolean(rawExpansion && rawExpansion.get(subStepsRawKey) === true);
+      const hasStoredSubSteps = Boolean(rawExpansion && rawExpansion.has(subStepsRawKey));
+      const subStepsOpen = hasStoredSubSteps ? rawExpansion.get(subStepsRawKey) === true : Boolean(running);
       const subStepsHtml = subSteps.length
-        ? `<details class="td-chat-raw-fold td-chat-substeps" data-reply-raw-key="${esc(subStepsRawKey)}"${subStepsOpen ? " open" : ""}>
+        ? `<details class="td-chat-raw-fold td-chat-substeps" data-reply-raw-key="${esc(subStepsRawKey)}"${running ? ' data-substeps-running="1"' : ""}${subStepsOpen ? " open" : ""}>
             <summary class="td-chat-raw-toggle">
               ${caret}
               <span class="td-chat-raw-label-closed">${en ? `Investigation steps (${subSteps.length})` : `调查过程（${subSteps.length} 步）`}</span>
@@ -1275,7 +1280,9 @@
         if (group.dataset?.turnKey) previousGroupOpen.set(group.dataset.turnKey, isDetailsOpen(group));
       }
       for (const fold of mainEl.querySelectorAll("details.td-chat-raw-fold[data-reply-raw-key]")) {
-        if (fold.dataset?.replyRawKey) previousRawOpen.set(fold.dataset.replyRawKey, isDetailsOpen(fold));
+        if (fold.dataset?.replyRawKey && !fold.dataset?.substepsRunning) {
+          previousRawOpen.set(fold.dataset.replyRawKey, isDetailsOpen(fold));
+        }
       }
       for (const fold of mainEl.querySelectorAll("details.td-verify-fold[data-verify-key]")) {
         if (fold.dataset?.verifyKey) previousVerifyOpen.set(fold.dataset.verifyKey, isDetailsOpen(fold));
