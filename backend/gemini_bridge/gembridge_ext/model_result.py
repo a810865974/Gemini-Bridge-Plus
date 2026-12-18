@@ -2,10 +2,11 @@
 import json
 
 COMPACT_TOOLS = {
-    "file_access_scope", "read_project_files", "write_project_files", "patch_project_files",
-    "search_files", "project_inspect", "workspace_memory_read", "mcp_hub_search",
-    "mcp_hub_call", "agent_consult", "agent_delegate", "agent_job_status",
+    "file_access_scope", "list_directory", "read_project_files", "write_project_files",
+    "patch_project_files", "search_files", "project_inspect", "workspace_memory_read",
+    "mcp_hub_search", "mcp_hub_call", "agent_consult", "agent_delegate", "agent_job_status",
 }
+DIFF_OPT_OUT_TOOLS = frozenset({"apply_patch", "patch_project_files"})
 
 
 def _encode(value):
@@ -29,12 +30,69 @@ def _table(rows):
     return table if len(_encode(table)) < len(_encode(rows)) else rows
 
 
+def expand_table(table):
+    """Exact inverse of _table for round-trip verification."""
+    if not isinstance(table, dict) or "columns" not in table or "rows" not in table:
+        return table
+    columns = table["columns"]
+    paths = table.get("pathByIndex")
+    path_idx = columns.index("path") if paths is not None and "path" in columns else -1
+    out = []
+    for row in table["rows"]:
+        item = dict(zip(columns, row))
+        if path_idx >= 0 and isinstance(row[path_idx], int):
+            item["path"] = paths[row[path_idx]]
+        out.append(item)
+    return out
+
+
+def _summarize_unified_diff(diff: str) -> dict:
+    added = 0
+    removed = 0
+    hunks: list[str] = []
+    for line in diff.splitlines():
+        if line.startswith("@@ "):
+            end = line.find(" @@", 3)
+            hunks.append(line[: end + 3] if end != -1 else line)
+        elif line.startswith("+") and not line.startswith("+++ "):
+            added += 1
+        elif line.startswith("-") and not line.startswith("--- "):
+            removed += 1
+    return {"added": added, "removed": removed, "hunks": hunks, "diffOmitted": True}
+
+
+def omit_patch_diff(name, raw):
+    """Explicit opt-in (include_diff=False) diff folding after delegate_guard/store/file_cards."""
+    if name not in DIFF_OPT_OUT_TOOLS or not isinstance(raw, dict):
+        return raw
+    if raw.get("written") is not True or raw.get("diff_truncated") is True:
+        return raw
+    diff = raw.get("diff")
+    if not isinstance(diff, str) or not diff:
+        return raw
+    if raw.get("notes") or raw.get("syntax"):
+        return raw
+    if name == "patch_project_files":
+        files = raw.get("files")
+        if isinstance(files, list) and any(
+            isinstance(item, dict) and (item.get("notes") or item.get("syntax"))
+            for item in files
+        ):
+            return raw
+    out = dict(raw)
+    out.pop("diff", None)
+    out["diffSummary"] = _summarize_unified_diff(diff)
+    return out if len(_encode(out)) < len(_encode(raw)) else raw
+
+
 def project_result(name, raw):
     out = dict(raw)
     if name == "workspace_memory_read":
         from .workspace_memory import compact_memory
         return compact_memory(out)
-    if name == "file_access_scope" and out.get("checkout"):
+    if name == "list_directory" and isinstance(out.get("entries"), list) and out["entries"]:
+        out["entries"] = _table(out["entries"])
+    elif name == "file_access_scope" and out.get("checkout"):
         aliases = [k for k in ("filesystem_root", "default_checkout", "file_tools_relative_to")
                    if out.get(k) == out["checkout"]]
         if aliases:
@@ -127,9 +185,9 @@ def approval_payload(name, original, compact):
         return original.structuredContent, original.content
 
 
-def compact_response(name, result):
+def compact_response(name, result, *, compact: bool = True, omit_diff: bool = False):
     from mcp import types
-    if not isinstance(result, types.CallToolResult) or result.isError or not result.content:
+    if (not compact and not omit_diff) or not isinstance(result, types.CallToolResult) or result.isError or not result.content:
         return result
     block = result.content[0]
     if not isinstance(block, types.TextContent):
@@ -161,7 +219,9 @@ def compact_response(name, result):
                 carry_owner_msgs = sc["_owner_messages"]
             else:
                 return result
-        projected = project_result(name, raw)
+        projected = omit_patch_diff(name, raw) if omit_diff else raw
+        if compact and name in COMPACT_TOOLS:
+            projected = project_result(name, projected)
         text = _encode(projected)
         if len(text) >= len(block.text):
             return result

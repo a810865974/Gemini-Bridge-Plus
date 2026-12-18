@@ -10,7 +10,12 @@ import time
 from pathlib import Path
 
 from mcp import types
-from .gembridge_ext.model_result import COMPACT_TOOLS, compact_response, approval_payload
+from .gembridge_ext.model_result import (
+    COMPACT_TOOLS,
+    DIFF_OPT_OUT_TOOLS,
+    compact_response,
+    approval_payload,
+)
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 
@@ -99,6 +104,8 @@ class ProtectedMCP(FastMCP):
             slim_input = _strip_schema_titles(tool.inputSchema)
             if tool.name in COMPACT_TOOLS:
                 slim_input.setdefault("properties", {})["compact_result"] = {"type": "boolean"}
+            if tool.name in DIFF_OPT_OUT_TOOLS:
+                slim_input.setdefault("properties", {})["include_diff"] = {"type": "boolean"}
             tool.inputSchema = {**slim_input, "properties": {
                 **slim_input.get("properties", {}),
                 "session_id": {"type": "string", "description": "有会话编号时原样传入。"},
@@ -304,6 +311,7 @@ class Permissions:
         self.identity(cid)
         arguments = dict(arguments or {})
         compact = name in COMPACT_TOOLS and arguments.pop("compact_result", False) is True
+        omit_diff = name in DIFF_OPT_OUT_TOOLS and arguments.pop("include_diff", True) is False
         session_id = arguments.pop("session_id", None)
         legacy_token = arguments.pop("session_token", None)
         session = self.store.check_chat_ticket(cid, session_id if session_id is not None else legacy_token)
@@ -312,7 +320,11 @@ class Permissions:
             with self.projects.snapshot(default_project=self._bound_project(session)):
                 try:
                     result = await self._snapshot_call(cid, name, arguments, session=session, compact_result=compact)
-                    return compact_response(name, result) if compact else result
+                    return (
+                        compact_response(name, result, compact=compact, omit_diff=omit_diff)
+                        if (compact or omit_diff)
+                        else result
+                    )
                 except Exception as exc:
                     notes = self.store.claim_pending_notes(
                         self._session_cid(cid, session), name, session["token"] if session else None

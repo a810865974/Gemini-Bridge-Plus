@@ -153,7 +153,12 @@ class TestGemBridgeExt(unittest.TestCase):
                         self.assertEqual(record.get(key), observed[key] if chat == "original" else None)
 
     def test_reversible_model_projections(self):
-        from gemini_bridge.gembridge_ext.model_result import project_result, compact_response
+        from gemini_bridge.gembridge_ext.model_result import (
+            expand_table,
+            omit_patch_diff,
+            project_result,
+            compact_response,
+        )
         from gemini_bridge.gembridge_ext.multi_engine.manager import (
             MultiEngineManager, preview_delta, compact_digest, expand_digest)
         from gemini_bridge.gembridge_ext.mcp_hub import same_json
@@ -207,6 +212,27 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(project_result("project_inspect", {"grep": {"q": mixed_grep}})["grep"]["q"], mixed_grep)
         mixed_jobs = [{"jobId": "j1", "status": "completed"}, "non-dict-sentinel"]
         self.assertEqual(project_result("agent_job_status", {"jobs": mixed_jobs})["jobs"], mixed_jobs)
+        # list_directory reversible tabulation
+        dir_entries = [{"name": f"file_{i}.py", "type": "file", "bytes": i * 10} for i in range(12)]
+        dir_table = project_result("list_directory", {"path": "/p", "entries": dir_entries, "next_offset": None})["entries"]
+        self.assertIsInstance(dir_table, dict)
+        self.assertEqual(expand_table(dir_table), dir_entries)
+        # Explicit opt-in include_diff=False (omit_patch_diff): clean write folds diff, dry_run/notes/truncated keep diff
+        long_diff = "--- a/app.py\n+++ b/app.py\n@@ -10,4 +10,5 @@\n context\n-old_line\n+new_line_1\n+new_line_2\n" + ("+extra_line\n" * 10)
+        clean_patch = {"path": "app.py", "written": True, "changed": True, "diff": long_diff, "diff_truncated": False}
+        folded = omit_patch_diff("apply_patch", clean_patch)
+        self.assertNotIn("diff", folded)
+        self.assertEqual(folded["diffSummary"], {"added": 12, "removed": 1, "hunks": ["@@ -10,4 +10,5 @@"], "diffOmitted": True})
+        # compact_result alone keeps diff intact (strictly reversible default)
+        self.assertEqual(project_result("apply_patch", clean_patch)["diff"], long_diff)
+        # Guard rails: dry_run, truncated, or notes/syntax diagnostics preserve full diff
+        self.assertIn("diff", omit_patch_diff("apply_patch", {**clean_patch, "written": False}))
+        self.assertIn("diff", omit_patch_diff("apply_patch", {**clean_patch, "diff_truncated": True}))
+        self.assertIn("diff", omit_patch_diff("apply_patch", {**clean_patch, "notes": ["auto-adjusted"]}))
+        self.assertIn("diff", omit_patch_diff("patch_project_files", {
+            "written": True, "diff": long_diff, "diff_truncated": False,
+            "files": [{"path": "a.py", "syntax": {"ok": False}}],
+        }))
         self.assertFalse(same_json('{"v":true}', {"v": 1}))
         self.assertTrue(same_json('{"v": 1}', {"v": 1}))
 
