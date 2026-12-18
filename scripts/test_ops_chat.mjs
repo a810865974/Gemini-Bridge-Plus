@@ -861,6 +861,40 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
     renderStep: () => "",
   });
   assert.match(runningHtml, /data-reply-raw-key="substeps:gwb_20261213_run" data-substeps-running="1" open>/);
+  const closedPass = window.opsChat.extractGeminiWebReviewStatus({
+    first: {
+      engine: "gemini_web",
+      status: "completed",
+      responsePreview: "**结论：PASS（0 P0 / 0 P1 / 0 P2，全部闭环）**\n1. **P1 已闭环（control_store.py）**\n2. **P2-1 已闭环（test.py）**\n3. **P2-2 已闭环（job_runner.py）**",
+    },
+  });
+  assert.equal(closedPass?.kind, "pass");
+  const techWordsFinding = window.opsChat.extractGeminiWebReviewStatus({
+    first: {
+      engine: "gemini_web",
+      status: "completed",
+      responsePreview: "1. P1: fixed-size buffer overflow\n2. P2: write to closed socket\n3. P1: not resolved yet",
+    },
+  });
+  assert.equal(techWordsFinding?.kind, "issues");
+  assert.deepEqual({ ...techWordsFinding?.counts }, { P0: 0, P1: 2, P2: 1 });
+  const notClosedYet = window.opsChat.extractGeminiWebReviewStatus({
+    first: {
+      engine: "gemini_web",
+      status: "completed",
+      responsePreview: "尚未全部闭环，仍有 1 个 P1 待修",
+    },
+  });
+  assert.equal(notClosedYet?.kind, "issues");
+  assert.deepEqual({ ...notClosedYet?.counts }, { P0: 0, P1: 1, P2: 0 });
+  assert.equal(
+    window.opsChat.extractGeminiWebReviewStatus({ first: { engine: "gemini_web", status: "completed", responsePreview: "**结论：** PASS" } })?.kind,
+    "pass",
+  );
+  assert.equal(
+    window.opsChat.extractGeminiWebReviewStatus({ first: { engine: "gemini_web", status: "completed", responsePreview: "**结论**：PASS" } })?.kind,
+    "pass",
+  );
   assert.match(entriesHtml, /按行读取代码 · E:\\proj\\ops_groups\.py/);
   assert.match(entriesHtml, /class="td-chat-changed-files"/);
   assert.match(entriesHtml, /改动文件（2）/);

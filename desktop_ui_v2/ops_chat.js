@@ -410,27 +410,21 @@
     const combined = [replyRaw, uiSummary].filter(Boolean).join("\n");
     const scanText = replyRaw || uiSummary;
     const counts = { P0: 0, P1: 0, P2: 0 };
-    const negatedRe = /(?:无|没有|未发现|零|0\s*(?:个|项|处)?|cleared|resolved|fixed|已修复|已解决)\s*(?:未解决的?\s*)?(?:P[012](?:\s*\/\s*P[012])*)/i;
+    const negatedRe = /(?:无|没有|未发现|零|(?<!\d)0\s*(?:个|项|处)?|cleared|resolved|fixed|已修复|已解决|已闭环|(?<!未|尚未|并未|没有|没)全部闭环)\s*(?:未解决的?\s*)?(?:P[012](?:\s*\/\s*P[012])*)/i;
     const zeroValueRe = /P[012]\s*[:：]\s*(?:无|0|none|暂无|未发现)(?:$|[\s，。,.;；)）\]】])/i;
     const findingLineRe = /(?:^|[\s*•\-–—\d.)(\[【])(P[012])(?!\s*\/)(?:\s*[\]】\)：:、\-–—]|\s+(?:问题|缺陷|风险|阻断|严重|高危|中危|建议|bug|issue))/i;
     const headingRe = /^#{1,6}\s+/;
-    const resolvedLineRe = /(?:已修复|已解决|已收口|上一轮|resolved|fixed)/i;
-    const passRe = /(?:复审通过|审核通过|无\s*P0\s*\/\s*P1\s*\/\s*P2|零问题|(?:review|re-?review)\s+passed|no\s+P0\/P1\/P2)/i;
+    const resolvedFindingRe = /P[012](?:-\d+)?\s*(?:[\]】\)：:、\-–—]\s*)?(?:\*{0,2}\s*)?(?:已修复|已解决|已收口|已闭环|(?<!\bnot\s+)(?:resolved|fixed(?!-)|closed)\b(?=\s*(?:$|[()（）\[\]【】*，。,.;；])))/i;
+    const resolvedLineRe = /(?:已修复|已解决|已收口|已闭环|(?<!未|尚未|并未|没有|没)全部闭环|上一轮|\b(?:resolved|fixed|closed)\b)/i;
+    const passRe = /(?:复审通过|审核通过|结论\*{0,2}\s*[:：]\*{0,2}\s*\*{0,2}PASS\b|无\s*P0\s*\/\s*P1\s*\/\s*P2|(?<!\d)0\s*P0\s*\/\s*(?:0\s*)?P1\s*\/\s*(?:0\s*)?P2|零问题|(?<!未|尚未|并未|没有|没)全部闭环|(?:review|re-?review)\s+passed|no\s+P0\/P1\/P2)/i;
     for (const rawLine of scanText.split(/\r?\n/)) {
       const line = rawLine.trim();
-      if (!line || headingRe.test(line) || negatedRe.test(line) || zeroValueRe.test(line)) continue;
+      if (!line || headingRe.test(line) || negatedRe.test(line) || zeroValueRe.test(line) || resolvedFindingRe.test(line)) continue;
       const m = findingLineRe.exec(line);
       if (m) {
         const sev = m[1].toUpperCase();
         if (sev in counts) counts[sev]++;
       }
-    }
-    if (counts.P0 === 0 && counts.P1 === 0 && counts.P2 === 0 && passRe.test(combined)) {
-      return {
-        kind: "pass",
-        icon: "✅",
-        label: en ? "Review passed (no P0/P1/P2)" : "审核通过（无 P0/P1/P2）",
-      };
     }
     if (counts.P0 === 0 && counts.P1 === 0 && counts.P2 === 0) {
       const explicitCountRe = /(\d+)\s*(?:个|项|处)?\s*(P[012])(?!\s*\/)\b/gi;
@@ -448,6 +442,13 @@
           }
         }
       }
+    }
+    if (counts.P0 === 0 && counts.P1 === 0 && counts.P2 === 0 && passRe.test(combined)) {
+      return {
+        kind: "pass",
+        icon: "✅",
+        label: en ? "Review passed (no P0/P1/P2)" : "审核通过（无 P0/P1/P2）",
+      };
     }
     const totalIssues = counts.P0 + counts.P1 + counts.P2;
     if (totalIssues > 0) {
