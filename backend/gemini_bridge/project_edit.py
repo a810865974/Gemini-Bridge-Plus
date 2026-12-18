@@ -876,6 +876,7 @@ def add_edit_tools(mcp, projects):
         """Patch 1–8 local UTF-8 files (批量精准修改本机多文件; 8 MiB/file, 1–12 edits/file, 36 total; prefer 1–3 related files per call).
         Match exact old_text; optional start_line disambiguates matches and 12–64 hex expected_sha256 verifies file version. dry_run previews only.
         Runs zero-subprocess in-memory Python/JSON syntax pre-check (syntax_check=off|warn|strict, default warn).
+        Example files: [{"path":"a.py","expected_sha256":"<sha>","edits":[{"old_text":"x","new_text":"y","start_line":10}]}].
         Validation failure writes nothing; publish failure attempts rollback."""
         return await asyncio.to_thread(
             _patch_batch, projects, files, dry_run, project, worktree, syntax_check=syntax_check,

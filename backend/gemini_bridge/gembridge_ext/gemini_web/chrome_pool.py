@@ -288,7 +288,7 @@ class ChromeTabPool:
         lease = self._busy.get(tab_id)
         now = monotonic()
         idle = lease.idle_seconds if lease else now - self._released.get(tab_id, now)
-        return turns >= 10 or idle >= 3600
+        return turns >= 6 or idle >= 3600
 
     def cooldown_remaining_s(self) -> float:
         return max(0.0, self.cooldown_until - monotonic())

@@ -851,6 +851,11 @@ def build_hygiene_prefix(
                 f'工具快路径：看改动优先 1 次 git_read(action="diff", repo_path="{repo_hint}")；'
                 "批量读/查符号用 project_inspect(read_items=... / read_symbols=...)，禁用时用 read_project_files。"
             )
+        elif is_followup:
+            repo_hint = str(project_root) if project_root is not None else "."
+            gw_lines.append(
+                f'续聊复核请先调用本机只读工具查看最新代码（git_read(action="diff", repo_path="{repo_hint}") 或 project_inspect），勿凭记忆拒答。'
+            )
         return "\n".join(gw_lines) + "\n\n"
 
     if is_followup:

@@ -138,7 +138,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(runner.build_chrome_pool_config(cfg).idle_reload_s, 0)
 
     def test_reuse_chat_limits(self) -> None:
-        for limit, count in (("1", 1), ("5", 5), ("20", 20), ("auto", 10)):
+        for limit, count in (("1", 1), ("5", 5), ("20", 20), ("auto", 6)):
             with self.subTest(limit=limit):
                 cfg = save_multi_engine_config(self.state_dir, {"geminiWebReuseChatLimit": limit})
                 self.assertEqual(cfg["geminiWebReuseChatLimit"], limit)

@@ -309,5 +309,36 @@ class TestP1OversizedUploadFallbackAndCleanup(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(Path(created_tmp[1]).exists())
 
 
+class TestP1PromptHygieneFollowupHint(unittest.TestCase):
+    def test_gemini_web_followup_preserves_readonly_tool_hint(self):
+        from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import build_hygiene_prefix
+
+        prefix = build_hygiene_prefix(
+            readonly=True,
+            has_verify_cmd=False,
+            engine="gemini_web",
+            is_followup=True,
+            project_root=Path("E:/job/demo"),
+            project_name="demo",
+        )
+        self.assertIn("@Gemini Bridge", prefix)
+        self.assertIn("git_read", prefix)
+        self.assertIn("project_inspect", prefix)
+        self.assertIn("勿凭记忆拒答", prefix)
+
+        # Turn-1 with anchors still emits the turn-1 fast-path instead of followup line
+        t1 = build_hygiene_prefix(
+            readonly=True,
+            has_verify_cmd=False,
+            engine="gemini_web",
+            is_followup=False,
+            target_files=["a.py"],
+            project_root=Path("E:/job/demo"),
+            project_name="demo",
+        )
+        self.assertIn("工具快路径", t1)
+        self.assertNotIn("续聊复核", t1)
+
+
 if __name__ == "__main__":
     unittest.main()
