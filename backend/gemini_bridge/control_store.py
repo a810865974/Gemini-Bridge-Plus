@@ -6,9 +6,11 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
+import weakref
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -45,12 +47,86 @@ def _is_sqlite_busy(exc: sqlite3.OperationalError) -> bool:
     return "locked" in msg or "busy" in msg
 
 
+def _is_temp_db_path(path) -> bool:
+    raw = str(path or "")
+    if not raw or raw == ":memory:" or raw.startswith("file:"):
+        return True
+    try:
+        resolved = Path(raw).resolve()
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        return resolved == tmp_root or tmp_root in resolved.parents
+    except OSError:
+        return True
+
+
+def _close_conn_set(conns: set[sqlite3.Connection]) -> None:
+    for conn in list(conns):
+        try:
+            conn.close()
+        except Exception:
+            pass
+    conns.clear()
+
+
 class Store(NoteRouting):
-    def __init__(self, path, *, note_instance=""):
+    def __init__(self, path, *, note_instance="", persistent_pool: bool | None = None):
         self.note_instance = note_instance
         self.path = path
         self.directory = Path(path).parent
+        self._persistent_pool = (not _is_temp_db_path(path)) if persistent_pool is None else bool(persistent_pool)
+        self._conn_local = threading.local()
+        self._conn_lock = threading.Lock()
+        self._pooled_conns: set[sqlite3.Connection] = set()
+        self._finalizer = weakref.finalize(self, _close_conn_set, self._pooled_conns)
         self._ensure_schema()
+
+    def close(self) -> None:
+        with self._conn_lock:
+            _close_conn_set(self._pooled_conns)
+        for attr in ("rw", "ro"):
+            if hasattr(self._conn_local, attr):
+                setattr(self._conn_local, attr, None)
+
+    @contextmanager
+    def _borrow_conn(self, *, readonly: bool = False):
+        if not self._persistent_pool:
+            with closing(self._connect(readonly=readonly)) as db:
+                yield db
+            return
+        attr = "ro" if readonly else "rw"
+        db = getattr(self._conn_local, attr, None)
+        if db is not None:
+            try:
+                if db.in_transaction:
+                    db.rollback()
+            except sqlite3.Error:
+                with self._conn_lock:
+                    self._pooled_conns.discard(db)
+                try:
+                    db.close()
+                except Exception:
+                    pass
+                db = None
+        if db is None:
+            db = self._connect(readonly=readonly)
+            setattr(self._conn_local, attr, db)
+            with self._conn_lock:
+                self._pooled_conns.add(db)
+        try:
+            yield db
+        except sqlite3.Error:
+            try:
+                if db.in_transaction:
+                    db.rollback()
+            except sqlite3.Error:
+                setattr(self._conn_local, attr, None)
+                with self._conn_lock:
+                    self._pooled_conns.discard(db)
+                try:
+                    db.close()
+                except Exception:
+                    pass
+            raise
 
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=5)
@@ -271,13 +347,10 @@ class Store(NoteRouting):
 
     @contextmanager
     def tx(self):
-        db = self._connect(readonly=False)
-        try:
+        with self._borrow_conn(readonly=False) as db:
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 yield db
-        finally:
-            db.close()
 
     def read_tx(self):
         return self.read_snapshot()
@@ -1311,7 +1384,7 @@ class Store(NoteRouting):
 
     @contextmanager
     def read_snapshot(self):
-        with closing(self._connect(readonly=True)) as db:
+        with self._borrow_conn(readonly=True) as db:
             db.execute("BEGIN")
             try:
                 yield db

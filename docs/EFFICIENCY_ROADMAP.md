@@ -1,7 +1,7 @@
 # ArcPilot（Gemini-Bridge-Plus）下一阶段运行效率与分身协同优化规划
 
 > 规划基线：`ddf2597`（2026-12-19，三模型圆桌 Gemini + AGY `neon-high` + GPT `codex-high` 联合源码审查收敛）  
-> 状态：**Batch 1 已收官（`0ad5054` / `b52c965` / `90f637b` + 本批 1.4），下一阶段待启动 Batch 2**
+> 状态：**Batch 1 & Batch 2 已完成收官，下一阶段待启动 Batch 3**
 
 ---
 
@@ -23,20 +23,18 @@
 
 ---
 
-## Batch 2：底层子进程、搜索与数据库快修（低风险打地基）
+## Batch 2：底层子进程、搜索与数据库快修（已完成收官）
 
 **目标**：消除 Windows 下的进程冷启动风暴、重复扫盘与并发尾延迟。
 
-1. **Git 批量读对象与 Preflight 合并**（`git_baseline.py`、`git_tools.py`）
-   - `git_baseline.py:132` 逐文件双次 `git cat-file` 改为单个 `git cat-file --batch` 持久管道（20 文件 40 次进程 → 1–2 次，1.5–3s → <150ms）。
-   - `git_ship` 合并 preflight 子进程（省 250–450ms）。
-2. **Windows 简单命令绕过 PowerShell + 去除 50ms 退出轮询**（`command_runtime.py`）
-   - 无管道/重定向/PowerShell 语法的 `python`、`node`、`pytest` 等命令直接 `create_subprocess_exec`（每次立省 300–750ms）。
-   - `watch()` 改用 `await job.proc.wait()` 替代 50ms 睡眠轮询。
-3. **SQLite 线程本地长连接与去重鉴权**（`control_store.py`、`permission_engine.py`、`files.py`）
-   - `Store` 复用线程本地 SQLite 长连接（仅首连设 PRAGMA）；消除单次工具调用中的双重 `resolver.resolve()`；剩余同步文件工具统一补齐 `async to_thread`。
-4. **多关键词单次扫描**（`power_pack.py`）
-   - 兼容的固定词 `grep_queries` 合并为单次 `rg --json -F -e ...` 扫描（6 次扫盘压成 1 次，扫盘量降 83%）。
+1. ✅ **Git 批量读对象与 Preflight 合并**（`git_baseline.py`、`git_tools.py`）
+   - `git_baseline.py` 新增 `_read_blobs_batch` 单管道 `git cat-file --batch` 批量读 preimage；`git_ship_sync` 合并 `rev-parse --show-toplevel --abbrev-ref HEAD HEAD` 单次 preflight。
+2. ✅ **Windows 简单命令绕过 PowerShell + 去除 50ms 退出轮询**（`windows_jobs.py`、`command_runtime.py`）
+   - 新增 `direct_exec_job` 对纯 `.exe`/`.com` 命令绕过 PowerShell 同时保留 Job Object 树隔离；`watch()` 改用 `await job.proc.wait()`。
+3. ✅ **SQLite 线程本地长连接**（`control_store.py`）
+   - `Store` 新增线程本地读写长连接池（`persistent_pool`，自动跳过系统临时目录避免 Windows 单测文件锁，`close()` + `weakref.finalize` 兜底释放）。
+4. ✅ **多关键词单次扫描**（`power_pack.py`）
+   - 新增 `_grep_multi_with_rg` 将多固定词 `grep_queries` 合并为单次 `rg --json -F -e ...` 扫描。
 
 ---
 

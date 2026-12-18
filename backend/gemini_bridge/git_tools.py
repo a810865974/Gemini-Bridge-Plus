@@ -365,9 +365,30 @@ def git_ship_sync(
     if push and not _GIT_REMOTE_RE.fullmatch(clean_remote):
         raise ValueError(f"Invalid remote name: {clean_remote!r}")
 
-    # 1. Pre-flight: verify HEAD, branch, remote, and index cleanliness before staging
-    head_res = _run_git_sync(git_bin, repo_dir, ["rev-parse", "HEAD"], min(15.0, timeout_seconds), 1024)
-    current_head = head_res["stdout"].strip() if head_res["exit_code"] == 0 else ""
+    # 1. Pre-flight: single batched rev-parse for toplevel, branch, and HEAD OID
+    current_head = ""
+    current_branch = ""
+    toplevel_str = ""
+    preflight_res = _run_git_sync(
+        git_bin, repo_dir, ["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD", "HEAD"],
+        min(15.0, timeout_seconds), 4096,
+    )
+    if preflight_res["exit_code"] == 0:
+        pf_lines = [ln.strip() for ln in (preflight_res.get("stdout") or "").splitlines() if ln.strip()]
+        if len(pf_lines) >= 3:
+            toplevel_str, current_branch, current_head = pf_lines[0], pf_lines[1], pf_lines[2]
+    if not current_head:
+        # Unborn HEAD fallback: resolve toplevel and symbolic branch cleanly.
+        top_res = _run_git_sync(
+            git_bin, repo_dir, ["rev-parse", "--show-toplevel"], min(15.0, timeout_seconds), 2048
+        )
+        if not top_res["timed_out"] and top_res["exit_code"] == 0:
+            toplevel_str = top_res["stdout"].strip()
+        sym_res = _run_git_sync(
+            git_bin, repo_dir, ["symbolic-ref", "--short", "HEAD"], min(15.0, timeout_seconds), 1024
+        )
+        if sym_res["exit_code"] == 0:
+            current_branch = sym_res["stdout"].strip()
     if expected_head and str(expected_head).strip():
         exp = str(expected_head).strip().lower()
         if not current_head or not current_head.lower().startswith(exp):
@@ -379,16 +400,6 @@ def git_ship_sync(
                 "repo_path": str(repo_dir),
             }
 
-    br_res = _run_git_sync(
-        git_bin, repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"], min(15.0, timeout_seconds), 1024
-    )
-    current_branch = br_res["stdout"].strip() if br_res["exit_code"] == 0 else ""
-    if not current_branch:
-        sym_res = _run_git_sync(
-            git_bin, repo_dir, ["symbolic-ref", "--short", "HEAD"], min(15.0, timeout_seconds), 1024
-        )
-        if sym_res["exit_code"] == 0:
-            current_branch = sym_res["stdout"].strip()
     if clean_branch is not None and (not current_branch or current_branch != clean_branch):
         return {
             "ok": False,
@@ -420,19 +431,16 @@ def git_ship_sync(
             }
 
     if not allow_existing_staged:
-        top_res = _run_git_sync(
-            git_bin, repo_dir, ["rev-parse", "--show-toplevel"], min(15.0, timeout_seconds), 2048
-        )
-        if top_res["timed_out"] or top_res["exit_code"] != 0 or not top_res["stdout"].strip():
+        if not toplevel_str:
             return {
                 "ok": False,
                 "status": "failed",
                 "step": "preflight",
                 "error": "Unable to resolve repository toplevel for staged-index check.",
-                "stderr": top_res.get("stderr") or "",
+                "stderr": preflight_res.get("stderr") or "",
                 "repo_path": str(repo_dir),
             }
-        toplevel = Path(top_res["stdout"].strip()).resolve()
+        toplevel = Path(toplevel_str).resolve()
         repo_resolved = repo_dir.resolve()
         diff_args = (
             ["-c", "core.quotepath=false", "diff", "--cached", "--name-only"]

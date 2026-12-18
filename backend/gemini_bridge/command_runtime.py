@@ -279,12 +279,16 @@ class CommandJobs:
                 handle = None
                 if os.name == "nt":
                     from . import windows_jobs
-                    handle, argv = windows_jobs.powershell_job(command)
+                    env = windows_jobs.environment(cwd=cwd, checkout=checkout)
+                    direct = windows_jobs.direct_exec_job(command, cwd=cwd, env=env)
+                    if direct is not None:
+                        handle, argv = direct
+                    else:
+                        handle, argv = windows_jobs.powershell_job(command)
                     options = {
                         "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP
                         | getattr(subprocess, "CREATE_NO_WINDOW", 0)
                     }
-                    env = windows_jobs.environment(cwd=cwd, checkout=checkout)
                 env.update(reply_env)
                 stdin_bytes = stdin.encode("utf-8") if stdin is not None else None
                 stdin_pipe = asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL
@@ -349,8 +353,8 @@ class CommandJobs:
             feed_stdin(),
         )
         try:
-            while job.proc.returncode is None:
-                await asyncio.sleep(.05)
+            if job.proc.returncode is None:
+                await job.proc.wait()
             if job.windows_job is not None:
                 job.windows_job.terminate()
                 deadline = time.monotonic() + WINDOWS_TERMINATE_TIMEOUT

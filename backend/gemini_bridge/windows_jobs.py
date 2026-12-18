@@ -104,6 +104,65 @@ def powershell_shell_flavor() -> str:
     return "powershell51"
 
 
+_DIRECT_EXEC_META_CHARS = frozenset("|&;<>`$(){}[]*?~%!^@#\r\n")
+
+
+def _try_parse_direct_exec_argv(command: str, *, cwd=None, env=None) -> list[str] | None:
+    """Return resolved [exe, *args] for simple standalone .exe/.com commands, else None."""
+    import shlex
+    import shutil
+
+    raw = str(command or "").strip()
+    if not raw or any(ch in _DIRECT_EXEC_META_CHARS for ch in raw):
+        return None
+    try:
+        tokens = shlex.split(raw, posix=False)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    cleaned: list[str] = []
+    for tok in tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            cleaned.append(tok[1:-1])
+        else:
+            cleaned.append(tok)
+    exe_token = cleaned[0]
+    if not exe_token:
+        return None
+    resolved: str | None = None
+    if os.path.sep in exe_token or "/" in exe_token or exe_token.startswith("."):
+        base = Path(cwd) if cwd else Path.cwd()
+        cand = (base / exe_token).resolve() if not os.path.isabs(exe_token) else Path(exe_token)
+        if cand.is_file():
+            resolved = str(cand)
+        elif not cand.suffix:
+            for ext in (".exe", ".com"):
+                c2 = cand.with_suffix(ext)
+                if c2.is_file():
+                    resolved = str(c2)
+                    break
+    else:
+        search_path = (env or {}).get("PATH") if isinstance(env, dict) else None
+        resolved = shutil.which(exe_token, path=search_path)
+    if not resolved:
+        return None
+    if Path(resolved).suffix.casefold() not in (".exe", ".com"):
+        return None
+    return [resolved, *cleaned[1:]]
+
+
+def direct_exec_job(command: str, *, cwd=None, env=None):
+    """Bypass PowerShell startup for simple standalone .exe commands while keeping Job containment."""
+    argv = _try_parse_direct_exec_argv(command, cwd=cwd, env=env)
+    if not argv:
+        return None
+    name = "GeminiBridge-" + uuid.uuid4().hex
+    stopping = win32event.CreateEvent(None, True, False, name + "-stopping")
+    job, wrapped = contained(argv, name)
+    return PowerShellJob(job, stopping), wrapped
+
+
 def powershell_job(command):
     binary = _resolve_powershell()
     if not binary:

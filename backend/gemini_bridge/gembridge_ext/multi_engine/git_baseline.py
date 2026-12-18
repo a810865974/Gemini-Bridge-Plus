@@ -139,6 +139,88 @@ def _read_blob(repo: Path, tree: str, rel: str) -> bytes | None:
     return data if not rc and len(data) == int(size) else None
 
 
+def _read_blobs_batch(repo: Path, tree: str, rels: list[str]) -> dict[str, bytes | None]:
+    """Read multiple git blobs from ``tree`` via a single ``git cat-file --batch`` process."""
+    if not rels:
+        return {}
+    if len(rels) == 1:
+        rel = rels[0]
+        return {rel: _read_blob(repo, tree, rel)}
+    results: dict[str, bytes | None] = {rel: None for rel in rels}
+    proc = None
+    try:
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            ["git", "cat-file", "--batch"],
+            cwd=str(repo),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            **kwargs,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        payload = "".join(f"{tree}:./{rel}\n" for rel in rels).encode("utf-8")
+
+        def _feed_stdin() -> None:
+            try:
+                assert proc is not None and proc.stdin is not None
+                proc.stdin.write(payload)
+            except OSError:
+                pass
+            finally:
+                if proc is not None and proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
+        import threading
+        feeder = threading.Thread(target=_feed_stdin, daemon=True)
+        feeder.start()
+        try:
+            for rel in rels:
+                header = proc.stdout.readline()
+                if not header:
+                    break
+                line = header.rstrip(b"\r\n")
+                parts = line.split(b" ")
+                if len(parts) < 3 or parts[1] != b"blob" or not parts[2].isdigit():
+                    continue
+                size = int(parts[2])
+                if size < 0:
+                    continue
+                if size > MAX_FILE_BYTES:
+                    rem = size + 1
+                    while rem > 0:
+                        chunk = proc.stdout.read(min(65536, rem))
+                        if not chunk:
+                            break
+                        rem -= len(chunk)
+                    continue
+                data = proc.stdout.read(size)
+                proc.stdout.read(1)  # trailing LF
+                if len(data) == size:
+                    results[rel] = data
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            feeder.join(timeout=5)
+        proc.wait(timeout=15)
+        return results
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        return {rel: _read_blob(repo, tree, rel) for rel in rels}
+
+
 def _collect_numstat(repo: Path, args: list[str], paths: dict[str, dict[str, Any]], *,
                      renames: bool = False) -> None:
     rc, raw, _ = _git_bytes(repo, args)
@@ -193,6 +275,7 @@ def collect_changes(root: Path, baselines: _Baselines, store: CheckpointStore | 
         parts = iter(raw.split(b"\0")[:-1])
         excluded = []
         repo_stats: dict[str, dict[str, Any]] = {}
+        pending_blobs: list[tuple[str, Path]] = []
         for meta in parts:
             name = next(parts)
             old, new, _, _, status = meta[1:].split()
@@ -215,7 +298,11 @@ def collect_changes(root: Path, baselines: _Baselines, store: CheckpointStore | 
                 if ignored is not None:
                     preimages.append((path, None))
             elif status in (b"M", b"D") and old.startswith(b"100"):
-                data = _read_blob(repo, tree, rel)
+                pending_blobs.append((rel, path))
+        if pending_blobs:
+            blob_map = _read_blobs_batch(repo, tree, [rel for rel, _ in pending_blobs])
+            for rel, path in pending_blobs:
+                data = blob_map.get(rel)
                 if data is not None:
                     preimages.append((path, data))
                 else:

@@ -300,6 +300,80 @@ def _grep_with_rg(
     return _run_inspect_process(cmd, base, collect, no_match_code=1)
 
 
+def _grep_multi_with_rg(
+    base, queries, *, max_matches, file_hit_limit, line_len,
+    globs, rg_bin, prefixes, allowed, case_sensitive: bool = False,
+):
+    """Scan multiple fixed-string queries in a single ripgrep pass when context_lines == 0."""
+    if not rg_bin or len(queries) < 2:
+        return None
+    cmd = [rg_bin, "--json", "--max-filesize", "2M", "-n", "-F"]
+    for glob in sorted(globs, key=lambda pattern: pattern.startswith("!")):
+        cmd.extend(["-g", glob])
+    cmd.extend(["-g", "!**/.git/**", "-g", "!**/.git", *_rg_exclusions(prefixes)])
+    cmd.append("-s" if case_sensitive else "-i")
+    for q in queries:
+        cmd.extend(["-e", q])
+    cmd.append(".")
+
+    needles = [(q, q if case_sensitive else q.casefold()) for q in queries]
+
+    def collect(stream):
+        buckets: dict[str, list[dict[str, Any]]] = {q: [] for q in queries}
+        reasons: dict[str, str] = {}
+        file_counts: dict[tuple[str, str], int] = {}
+        checked_path, accepted = None, False
+        for line in stream:
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("type") != "match":
+                continue
+            data = ev["data"]
+            rel = _normalize_rel_path((data.get("path") or {}).get("text") or "")
+            if rel != checked_path:
+                checked_path, accepted = rel, bool(rel and allowed(rel))
+            if not accepted:
+                continue
+            number = data["line_number"]
+            raw = data["lines"]
+            text = raw.get("text")
+            if text is None:
+                encoded = base64.b64decode(raw.get("bytes", ""))
+                text = encoded.decode("utf-8", errors="replace")
+            text = text.rstrip("\r\n")
+            hay = text if case_sensitive else text.casefold()
+            for q, needle in needles:
+                if q in reasons:
+                    continue
+                pos = hay.find(needle)
+                if pos < 0:
+                    continue
+                fk = (q, rel)
+                fc = file_counts.get(fk, 0)
+                if fc >= file_hit_limit:
+                    continue
+                if len(buckets[q]) >= max_matches:
+                    reasons[q] = "hit_limit"
+                    continue
+                file_counts[fk] = fc + 1
+                snippet = _hit_window(text, pos, line_len) if len(text) > line_len else text[:line_len]
+                buckets[q].append({"path": rel, "line": number, "text": snippet})
+            if len(reasons) == len(queries):
+                return (buckets, reasons), "hit_limit"
+        return (buckets, reasons), None
+
+    res, proc_reason, err = _run_inspect_process(cmd, base, collect, no_match_code=1)
+    if err:
+        return None
+    buckets, reasons = res
+    if proc_reason and proc_reason != "hit_limit":
+        for q in queries:
+            reasons.setdefault(q, proc_reason)
+    return [(buckets[q], reasons.get(q), None) for q in queries]
+
+
 def _collect_paths(stream, limit, accept):
     paths = []
     pending = ""
@@ -816,7 +890,37 @@ def project_inspect_impl(
             except (re.error, OSError, ValueError, RecursionError) as exc:
                 return [], None, str(exc)
 
-        if len(clean_queries) > 1:
+        batched_rows = None
+        if (
+            len(clean_queries) > 1
+            and not glob_error
+            and scan_allowed
+            and rg_bin
+            and not grep_regex
+            and not grep_files_only
+            and ctx_lines == 0
+        ):
+            batched_rows = _grep_multi_with_rg(
+                base, clean_queries,
+                max_matches=grep_limit, file_hit_limit=file_hit_limit,
+                line_len=line_len, globs=globs, rg_bin=rg_bin,
+                prefixes=prefixes, allowed=allowed, case_sensitive=bool(grep_case_sensitive),
+            )
+            if batched_rows is not None and auto_context:
+                batched_rows = [
+                    (
+                        _expand_adaptive_grep_context(
+                            base, m, line_len=line_len, resolve_candidate=resolve_candidate,
+                        ) if (not err and m) else m,
+                        reason,
+                        err,
+                    )
+                    for m, reason, err in batched_rows
+                ]
+
+        if batched_rows is not None:
+            rows = batched_rows
+        elif len(clean_queries) > 1:
             from concurrent.futures import ThreadPoolExecutor
 
             with ThreadPoolExecutor(max_workers=min(4, len(clean_queries))) as pool:
