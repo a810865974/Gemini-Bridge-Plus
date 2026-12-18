@@ -832,6 +832,17 @@ def project_inspect_impl(
         if errors:
             result["grep_errors"] = errors
 
+    file_cache: dict[Path, tuple[str, str, list[str], int]] = {}
+
+    def _cached_read(p: Path, max_bytes: int) -> tuple[str, str, list[str]]:
+        cached = file_cache.get(p)
+        if cached is not None and cached[3] <= max_bytes:
+            return cached[0], cached[1], cached[2]
+        content, digest = _read_inspect_text(p, max_bytes)
+        lines = content.splitlines()
+        file_cache[p] = (content, digest, lines, max_bytes)
+        return content, digest, lines
+
     if outline_files:
         outlines = []
         for raw in outline_files[:8]:
@@ -842,11 +853,11 @@ def project_inspect_impl(
                 path = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
                 if not path.is_file():
                     raise ValueError("not_found")
-                content, digest = _read_inspect_text(path, 2 * 1024 * 1024)
+                content, digest, lines = _cached_read(path, 2 * 1024 * 1024)
                 symbols, truncated, status = _outline_file_symbols(content, path.suffix, max_syms=outline_limit)
                 entry = {
                     "path": path.relative_to(base).as_posix(), "sha256": digest,
-                    "total_lines": len(content.splitlines()), "symbols": symbols,
+                    "total_lines": len(lines), "symbols": symbols,
                 }
                 if truncated:
                     entry["truncated"] = True
@@ -870,8 +881,7 @@ def project_inspect_impl(
                 path = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
                 if not path.is_file():
                     raise ValueError("not_found")
-                content, digest = _read_inspect_text(path, 4 * 1024 * 1024)
-                lines = content.splitlines()
+                _, digest, lines = _cached_read(path, 4 * 1024 * 1024)
                 numbered, end, truncated = _numbered_slice(lines, start, count, max_read_chars)
                 entry = {
                     "path": path.relative_to(base).as_posix(), "sha256": digest,
@@ -901,8 +911,7 @@ def project_inspect_impl(
                 path = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
                 if not path.is_file():
                     raise ValueError("not_found")
-                content, digest = _read_inspect_text(path, 4 * 1024 * 1024)
-                lines = content.splitlines()
+                content, digest, lines = _cached_read(path, 4 * 1024 * 1024)
                 rel_posix = path.relative_to(base).as_posix()
                 approximate = False
                 if path.suffix.casefold() in (".py", ".pyi"):

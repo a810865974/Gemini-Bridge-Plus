@@ -5,6 +5,7 @@ import asyncio
 import inspect
 import json
 import math
+import os
 import random
 import re
 import tempfile
@@ -20,6 +21,60 @@ from urllib.parse import urlparse
 from .cdp_client import CdpError, CdpSession
 from .chrome_pool import APP_URL, ChromePoolConfig, ChromeTabPool, RateLimitedError, TabLease
 from .net_tap import begin_net_tap_turn, clear_net_tap_turn, install_net_tap, read_net_tap_turn
+
+
+OVERSIZED_PROMPT_ATTACH_CHARS = 18_000
+
+
+def _oversized_prompt_threshold() -> int:
+    raw = os.environ.get("GEMINI_WEB_ATTACH_PROMPT_CHARS", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return OVERSIZED_PROMPT_ATTACH_CHARS
+
+
+def _prepare_oversized_prompt_attachment(prompt: str, task_id: str) -> tuple[str, Path | None]:
+    """When prompt exceeds threshold, spill body to a temp UTF-8 .txt attachment while preserving @Connector prefix."""
+    threshold = _oversized_prompt_threshold()
+    if threshold <= 0 or len(prompt) < threshold:
+        return prompt, None
+    connector_name, body = _split_connector_prefix(prompt)
+    payload_text = body if connector_name else prompt
+    if not payload_text.strip():
+        return prompt, None
+    tmp_path: Path | None = None
+    try:
+        tmp_dir = Path(tempfile.gettempdir()) / "arcpilot_web_prompts"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_dir, 0o700)
+            except OSError:
+                pass
+        fd, raw_path = tempfile.mkstemp(
+            prefix=f"prompt_{task_id[:12]}_",
+            suffix=".txt",
+            dir=str(tmp_dir),
+        )
+        tmp_path = Path(raw_path)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload_text)
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return prompt, None
+    prefix = f"@{connector_name} " if connector_name else ""
+    wrapper = (
+        f"{prefix}完整提示词内容较长（{len(payload_text)} 字符），已作为 UTF-8 文本附件 `{tmp_path.name}` 上传。"
+        "请先完整读取附件内容，再严格按其中的指令与格式要求执行并回复。"
+    )
+    return wrapper, tmp_path
 
 
 @dataclass
@@ -1563,6 +1618,7 @@ class GeminiWebDriver:
                 result.tab_id = lease.tab_id
                 submit_state = {"in_progress": False, "submitted": False}
                 aborted_err = False
+                tmp_prompt_file: Path | None = None
                 try:
                     was_dirty = self.pool.is_dirty(lease.tab_id)
                     reset = new_chat
@@ -1606,19 +1662,33 @@ class GeminiWebDriver:
                         on_progress,
                         f"Gemini Web 已就绪（{result.model_applied or model} / {result.thinking_level_applied or thinking_level}），正在发送...",
                     )
-                    if files:
-                        submit_state["in_progress"] = True
-                        upload = await cdp.set_file_input_files(
-                            'input[type="file"]', [str(Path(f).resolve()) for f in files]
+                    send_prompt, tmp_prompt_file = _prepare_oversized_prompt_attachment(prompt, cur_task_id)
+                    effective_files = [str(Path(f).resolve()) for f in (files or [])]
+                    if tmp_prompt_file is not None:
+                        effective_files.append(str(tmp_prompt_file.resolve()))
+                        _emit(
+                            on_progress,
+                            f"提示词较长（{len(prompt)} 字符），自动转为文本附件 {tmp_prompt_file.name} 上传...",
                         )
-                        _check(upload)
-                        if not upload.get("ok"):
-                            raise CdpError(upload.get("reason") or "Upload failed")
+                    if effective_files:
+                        submit_state["in_progress"] = True
+                        try:
+                            upload = await cdp.set_file_input_files('input[type="file"]', effective_files)
+                            _check(upload)
+                            if not upload.get("ok"):
+                                raise CdpError(upload.get("reason") or "Upload failed")
+                        except Exception:
+                            # 仅当无用户显式附件时，超长提示词上传失败可安全回退为直传正文
+                            if tmp_prompt_file is not None and not files:
+                                send_prompt = prompt
+                                submit_state["in_progress"] = False
+                            else:
+                                raise
                     async with self.pool.send_lock:
                         await self.pool.wait_pacing()
                         baseline = (await _state(cdp, result)).get("count", 0)
                         submit_state["submitted"] = True
-                        await _submit(cdp, cur_task_id, prompt, self.pool, result, submit_state=submit_state)
+                        await _submit(cdp, cur_task_id, send_prompt, self.pool, result, submit_state=submit_state)
                         submit_state["in_progress"] = False
                         self.pool.mark_sent()
                     _emit(on_progress, "已发送至 Gemini Web，等待响应...")
@@ -1787,6 +1857,11 @@ class GeminiWebDriver:
                             await _try_stop_generation(cdp, check_state=True)
                     finally:
                         await clear_net_tap_turn(cdp, cur_task_id)
+                        if tmp_prompt_file is not None:
+                            try:
+                                tmp_prompt_file.unlink(missing_ok=True)
+                            except OSError:
+                                pass
 
         try:
             deadline = asyncio.timeout(timeout_s) if timeout_s is not None and timeout_s > 0 else nullcontext()
