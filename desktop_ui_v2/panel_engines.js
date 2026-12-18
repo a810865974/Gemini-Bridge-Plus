@@ -357,6 +357,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
 
     updateMultiEngineSummaryPill();
     updateMeNewBadge();
+    refreshGeminiWebWindowStates();
     const envEl = document.getElementById("me-env-status");
     if (envEl && !envEl.classList.contains("me-saved-flash")) {
       envEl.textContent = environmentText();
@@ -486,8 +487,79 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     _meFlashStatus(t("eng.saved"));
   }
 
+  function renderGeminiWebWindowState(engine, info) {
+    const is2 = engine === "gemini_web_2";
+    const pill = document.getElementById(is2 ? "me-gw2-state-pill" : "me-gw-state-pill");
+    const showBtn = document.getElementById(is2 ? "btn-me-gw2-show" : "btn-me-gw-show");
+    const secBtn = document.getElementById(is2 ? "btn-me-gw2-secondary" : "btn-me-gw-secondary");
+    const rawState = String(info?.windowState || "closed");
+    const port = info?.port || (is2 ? (state.meConfig?.geminiWeb2Port || 9223) : (state.meConfig?.geminiWebPort || 9222));
+    const bs = (info && typeof info.browserState === "object" && info.browserState) ? info.browserState : {};
+    if (!state.meGwWindowStates) state.meGwWindowStates = {};
+    state.meGwWindowStates[engine] = { ...(state.meGwWindowStates[engine] || {}), ...(info || {}), windowState: rawState, port };
+
+    const metaMap = {
+      closed: { cls: "state-closed", labelKey: "eng.gw.stateClosed", tipKey: "eng.gw.stateClosedTip" },
+      minimized: { cls: "state-minimized", labelKey: "eng.gw.stateMinimized", tipKey: "eng.gw.stateMinimizedTip" },
+      current_desktop: { cls: "state-current", labelKey: "eng.gw.stateCurrent", tipKey: "eng.gw.stateCurrentTip" },
+      other_desktop: { cls: "state-secondary", labelKey: "eng.gw.stateSecondary", tipKey: "eng.gw.stateSecondaryTip" },
+    };
+    const meta = metaMap[rawState] || metaMap.closed;
+    const extraParts = [];
+    if (bs.visibility) extraParts.push(`visibility: ${bs.visibility}`);
+    if (bs.viewport) extraParts.push(bs.viewport);
+    if (bs.modelApplied) extraParts.push(bs.modelApplied);
+    if (bs.tabResetReason) extraParts.push(bs.tabResetReason);
+    const tipBase = t(meta.tipKey, { port });
+    const fullTip = extraParts.length ? `${tipBase}\n${extraParts.join(" · ")}` : tipBase;
+
+    if (pill) {
+      pill.className = `pill me-gw-state-pill ${meta.cls}`;
+      pill.setAttribute("data-gb-tip", fullTip);
+      const txt = pill.querySelector(".me-gw-state-text");
+      if (txt) txt.textContent = t(meta.labelKey);
+    }
+    if (showBtn && !showBtn.dataset.busy) {
+      const isClosed = rawState === "closed";
+      showBtn.textContent = t(isClosed ? "eng.gw.openWindow" : "eng.gw.showWindow");
+      showBtn.title = t(isClosed ? "eng.gw.openWindowTip" : (is2 ? "eng.gw.showWindow2Tip" : "eng.gw.showWindowTip"));
+      showBtn.setAttribute("data-gb-tip", showBtn.title);
+    }
+    if (secBtn && !secBtn.dataset.busy) {
+      if (rawState === "other_desktop") {
+        secBtn.textContent = t("eng.gw.secondaryDone");
+        secBtn.disabled = true;
+        secBtn.title = t("eng.gw.secondaryDoneTip");
+      } else if (rawState === "closed") {
+        secBtn.textContent = t("eng.gw.secondaryStart");
+        secBtn.disabled = false;
+        secBtn.title = t("eng.gw.secondaryStartTip");
+      } else {
+        secBtn.textContent = t("eng.gw.secondaryMove");
+        secBtn.disabled = false;
+        secBtn.title = t("eng.gw.secondaryMoveTip");
+      }
+      secBtn.setAttribute("data-gb-tip", secBtn.title);
+    }
+  }
+
+  async function refreshGeminiWebWindowStates() {
+    try {
+      const res = await dispatch("multi_engine.gemini_web.window_states");
+      const states = res?.ok && res?.data?.states ? res.data.states : null;
+      if (!states) return;
+      if (states.gemini_web) renderGeminiWebWindowState("gemini_web", states.gemini_web);
+      if (states.gemini_web_2) renderGeminiWebWindowState("gemini_web_2", states.gemini_web_2);
+    } catch {
+      // Ignore transient status probe errors.
+    }
+  }
+
   async function runGeminiWebAction(op, btnEl, { busyKey, okKey, failKey, labelKey }, params = {}) {
+    const targetEngine = params.engine || "gemini_web";
+    let nextWindowState = "";
     if (btnEl) {
+      btnEl.dataset.busy = "1";
       btnEl.disabled = true;
       btnEl.textContent = t(busyKey);
     }
@@ -495,11 +567,20 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       const res = await dispatch(op, params);
       const data = (res.ok && res.data) ? res.data : { ok: false, message: res.error?.message || t(failKey) };
       toast(data.message || (data.ok ? t(okKey) : t(failKey)), !data.ok);
+      if (data.windowState) nextWindowState = data.windowState;
     } finally {
       if (btnEl) {
+        delete btnEl.dataset.busy;
         btnEl.disabled = false;
-        btnEl.textContent = t(labelKey);
+        if (labelKey) btnEl.textContent = t(labelKey);
       }
+      if (nextWindowState) {
+        renderGeminiWebWindowState(targetEngine, {
+          ...(state.meGwWindowStates?.[targetEngine] || {}),
+          windowState: nextWindowState,
+        });
+      }
+      refreshGeminiWebWindowStates();
     }
   }
 
@@ -541,7 +622,10 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     try {
       const res = await dispatch("multi_engine.engine.test", { engine });
       const data = (res.ok && res.data) ? res.data : { ok: false, message: res.error?.message || t("eng.testFailed") };
-      if (engine === "gemini_web" || engine === "gemini_web_2") applyGeminiWebProbe(data);
+      if (engine === "gemini_web" || engine === "gemini_web_2") {
+        applyGeminiWebProbe(data);
+        if (data.windowState) renderGeminiWebWindowState(engine, data);
+      }
       if (box) {
         box.className = `me-test-result ${data.ok ? "ok" : "err"}`;
         const pathHint = data.binary ? ` · ${data.binary}` : "";
@@ -662,11 +746,13 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       <span class="me-engine-name">${esc(geminiWeb.shortName)}</span>
                     </label>
                     <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.gw.readonlyTip"))}" style="color:${geminiWeb.color};background:${geminiWeb.background}">${esc(t("eng.gw.readonly"))}</span>
+                    <span class="pill me-gw-state-pill state-closed" id="me-gw-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9222 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
                   </div>
                   <div class="me-gw-actions">
                     <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="gemini_web" title="${esc(t("eng.gw.testTip"))}">${esc(t("common.test"))}</button>
                     <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-probe" title="${esc(t("eng.gw.refreshModesTip"))}">${esc(t("eng.gw.refreshModes"))}</button>
-                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-show" title="${esc(t("eng.gw.showWindowTip"))}">${esc(t("eng.gw.showWindow"))}</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-show" data-gb-tip="${esc(t("eng.gw.openWindowTip"))}" title="${esc(t("eng.gw.openWindowTip"))}">${esc(t("eng.gw.openWindow"))}</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-secondary" data-gb-tip="${esc(t("eng.gw.secondaryStartTip"))}" title="${esc(t("eng.gw.secondaryStartTip"))}">${esc(t("eng.gw.secondaryStart"))}</button>
                     <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-restart" title="${esc(t("eng.gw.restartChromeTip"))}">${esc(t("eng.gw.restartChrome"))}</button>
                   </div>
                 </div>
@@ -680,10 +766,12 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       <span class="me-engine-name">${esc(geminiWeb2.shortName)}</span>
                     </label>
                     <span class="pill pill-muted" data-gb-tip="${esc(t("eng.gw.clone2Tip"))}">${esc(t("eng.gw.clone2Badge"))}</span>
+                    <span class="pill me-gw-state-pill state-closed" id="me-gw2-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9223 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
                   </div>
                   <div class="me-gw-actions">
                     <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="gemini_web_2" title="${esc(t("eng.gw.test2Tip"))}">${esc(t("common.test"))}</button>
-                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw2-show" title="${esc(t("eng.gw.showWindow2Tip"))}">${esc(t("eng.gw.showWindow"))}</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw2-show" data-gb-tip="${esc(t("eng.gw.openWindowTip"))}" title="${esc(t("eng.gw.openWindowTip"))}">${esc(t("eng.gw.openWindow"))}</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw2-secondary" data-gb-tip="${esc(t("eng.gw.secondaryStartTip"))}" title="${esc(t("eng.gw.secondaryStartTip"))}">${esc(t("eng.gw.secondaryStart"))}</button>
                     <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw2-restart" title="${esc(t("eng.gw.restartChrome2Tip"))}">${esc(t("eng.gw.restartChrome"))}</button>
                   </div>
                 </div>
@@ -694,6 +782,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     <select class="input input-sm" id="me-gw-window-mode">
                       <option value="minimized" selected>${esc(t("eng.gw.windowModeMinimized"))}</option>
                       <option value="foreground">${esc(t("eng.gw.windowModeForeground"))}</option>
+                      <option value="secondary_desktop">${esc(t("eng.gw.windowModeSecondary"))}</option>
                     </select>
                   </label>
                   <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.idleReloadTip"))}">
@@ -943,11 +1032,24 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (meGwShowBtn) {
       e.preventDefault();
       e.stopPropagation();
+      const closed = (state.meGwWindowStates?.gemini_web?.windowState || "closed") === "closed";
       runGeminiWebAction("multi_engine.gemini_web.show_window", meGwShowBtn, {
-        busyKey: "eng.gw.showingWindow",
+        busyKey: closed ? "eng.gw.openingWindow" : "eng.gw.showingWindow",
         okKey: "eng.gw.showWindowOk",
         failKey: "eng.gw.showWindowFailed",
-        labelKey: "eng.gw.showWindow",
+        labelKey: closed ? "eng.gw.openWindow" : "eng.gw.showWindow",
+      });
+      return;
+    }
+
+    const meGwSecBtn = e.target.closest("#btn-me-gw-secondary");
+    if (meGwSecBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      runGeminiWebAction("multi_engine.gemini_web.move_secondary_desktop", meGwSecBtn, {
+        busyKey: "eng.gw.secondaryBusy",
+        okKey: "eng.gw.secondaryOk",
+        failKey: "eng.gw.secondaryFailed",
       });
       return;
     }
@@ -969,11 +1071,24 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (meGw2ShowBtn) {
       e.preventDefault();
       e.stopPropagation();
+      const closed = (state.meGwWindowStates?.gemini_web_2?.windowState || "closed") === "closed";
       runGeminiWebAction("multi_engine.gemini_web.show_window", meGw2ShowBtn, {
-        busyKey: "eng.gw.showingWindow",
+        busyKey: closed ? "eng.gw.openingWindow" : "eng.gw.showingWindow",
         okKey: "eng.gw.showWindowOk",
         failKey: "eng.gw.showWindowFailed",
-        labelKey: "eng.gw.showWindow",
+        labelKey: closed ? "eng.gw.openWindow" : "eng.gw.showWindow",
+      }, { engine: "gemini_web_2" });
+      return;
+    }
+
+    const meGw2SecBtn = e.target.closest("#btn-me-gw2-secondary");
+    if (meGw2SecBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      runGeminiWebAction("multi_engine.gemini_web.move_secondary_desktop", meGw2SecBtn, {
+        busyKey: "eng.gw.secondaryBusy",
+        okKey: "eng.gw.secondaryOk",
+        failKey: "eng.gw.secondaryFailed",
       }, { engine: "gemini_web_2" });
       return;
     }
@@ -1018,6 +1133,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
         // Give the disclosure a frame before asking the desktop bridge for models.
         requestAnimationFrame(() => requestAnimationFrame(() => {
           if (state.view !== "plugins" || !state.meExpanded) return;
+          refreshGeminiWebWindowStates();
           if (state.meModels) markNewModelsSeen();
           else loadMultiEngineModels();
         }));

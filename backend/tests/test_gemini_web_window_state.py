@@ -1,0 +1,139 @@
+"""Tests for Gemini Web browser window state detection, secondary desktop mode, and hub ops."""
+from __future__ import annotations
+
+import asyncio
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from gemini_bridge.gembridge_ext.gemini_web import chrome_pool
+from gemini_bridge.gembridge_ext.multi_engine.config import (
+    get_multi_engine_config,
+    save_multi_engine_config,
+)
+from gemini_bridge.gembridge_ext.multi_engine.gemini_web_runner import (
+    build_chrome_pool_config,
+    get_gemini_web_window_states,
+)
+from gemini_bridge.gembridge_ext.hub_native_ops import (
+    _op_gemini_web_move_secondary_desktop,
+    _op_gemini_web_window_states,
+)
+
+
+class TestGeminiWebWindowState(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_secondary_desktop_config_round_trip(self) -> None:
+        saved = save_multi_engine_config(self.state_dir, {"geminiWebWindowMode": "secondary_desktop"})
+        self.assertEqual(saved["geminiWebWindowMode"], "secondary_desktop")
+        loaded = get_multi_engine_config(self.state_dir)
+        self.assertEqual(loaded["geminiWebWindowMode"], "secondary_desktop")
+        pool_cfg = build_chrome_pool_config(loaded, engine="gemini_web")
+        self.assertTrue(pool_cfg.foreground)
+        self.assertEqual(pool_cfg.window_mode, "secondary_desktop")
+        self.assertEqual(chrome_pool._effective_window_mode(pool_cfg), "secondary_desktop")
+
+    def test_inspect_chrome_window_state_all_four_states(self) -> None:
+        cfg = chrome_pool.ChromePoolConfig(port=9333)
+        with patch.object(chrome_pool, "_cdp_available", new=AsyncMock(return_value=False)):
+            st = asyncio.run(chrome_pool.inspect_chrome_window_state(cfg))
+            self.assertEqual(st["windowState"], "closed")
+            self.assertFalse(st["cdpRunning"])
+
+        with patch.object(chrome_pool, "_cdp_available", new=AsyncMock(return_value=True)), \
+             patch.object(chrome_pool.os, "name", "nt"):
+            with patch.object(chrome_pool, "_windows_find_chrome_windows", return_value=[
+                {"hwnd": 101, "minimized": True, "onCurrentDesktop": True},
+            ]):
+                st = asyncio.run(chrome_pool.inspect_chrome_window_state(cfg))
+                self.assertEqual(st["windowState"], "minimized")
+
+            with patch.object(chrome_pool, "_windows_find_chrome_windows", return_value=[
+                {"hwnd": 102, "minimized": False, "onCurrentDesktop": True},
+            ]):
+                st = asyncio.run(chrome_pool.inspect_chrome_window_state(cfg))
+                self.assertEqual(st["windowState"], "current_desktop")
+
+            with patch.object(chrome_pool, "_windows_find_chrome_windows", return_value=[
+                {"hwnd": 103, "minimized": False, "onCurrentDesktop": False},
+            ]):
+                st = asyncio.run(chrome_pool.inspect_chrome_window_state(cfg))
+                self.assertEqual(st["windowState"], "other_desktop")
+
+    def test_move_chrome_to_secondary_desktop_launch_and_fallback(self) -> None:
+        cfg = chrome_pool.ChromePoolConfig(port=9333, window_mode="minimized")
+        captured: dict[str, chrome_pool.ChromePoolConfig] = {}
+
+        async def fake_ensure(c: chrome_pool.ChromePoolConfig, *, skip_initial_probe: bool = False) -> bool:
+            captured["cfg"] = c
+            return True
+
+        with patch.object(chrome_pool, "_cdp_available", new=AsyncMock(return_value=False)), \
+             patch.object(chrome_pool, "ensure_chrome_running", side_effect=fake_ensure), \
+             patch.object(chrome_pool, "inspect_chrome_window_state", new=AsyncMock(return_value={
+                 "windowState": "other_desktop", "cdpRunning": True,
+             })):
+            res = asyncio.run(chrome_pool.move_chrome_to_secondary_desktop(cfg))
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["launched"])
+        self.assertTrue(res["moved"])
+        self.assertEqual(captured["cfg"].window_mode, "secondary_desktop")
+
+        with patch.object(chrome_pool, "_cdp_available", new=AsyncMock(return_value=True)), \
+             patch.object(chrome_pool.os, "name", "nt"), \
+             patch.object(chrome_pool, "_windows_move_to_secondary_desktop", return_value={
+                 "ok": False, "moved": False, "reason": "unsupported_windows_build",
+             }), \
+             patch.object(chrome_pool, "inspect_chrome_window_state", new=AsyncMock(return_value={
+                 "windowState": "current_desktop", "cdpRunning": True,
+             })):
+            res = asyncio.run(chrome_pool.move_chrome_to_secondary_desktop(cfg))
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["moved"])
+        self.assertIn("Win+Tab", res["message"])
+
+    def test_runner_and_hub_window_state_ops(self) -> None:
+        save_multi_engine_config(self.state_dir, {"geminiWebPort": 9333, "geminiWeb2Port": 9334})
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.gemini_web_runner.inspect_chrome_window_state",
+            new=AsyncMock(side_effect=[
+                {"windowState": "other_desktop", "cdpRunning": True, "hwndCount": 1},
+                {"windowState": "closed", "cdpRunning": False, "hwndCount": 0},
+            ]),
+        ):
+            res = asyncio.run(get_gemini_web_window_states(get_multi_engine_config(self.state_dir)))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["states"]["gemini_web"]["windowState"], "other_desktop")
+        self.assertEqual(res["states"]["gemini_web_2"]["windowState"], "closed")
+
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.gemini_web_runner.move_gemini_web_to_secondary_desktop",
+            new=AsyncMock(return_value={"ok": True, "moved": True, "windowState": "other_desktop"}),
+        ) as move_mock:
+            out = _op_gemini_web_move_secondary_desktop({"engine": "gemini_web_2"}, self.state_dir)
+        self.assertTrue(out["ok"])
+        self.assertEqual(move_mock.call_args.kwargs["engine"], "gemini_web_2")
+
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.gemini_web_runner.get_gemini_web_window_states",
+            new=AsyncMock(return_value={"ok": True, "states": {"gemini_web": {"windowState": "current_desktop"}}}),
+        ):
+            out2 = _op_gemini_web_window_states({}, self.state_dir)
+        self.assertTrue(out2["ok"])
+        self.assertEqual(out2["states"]["gemini_web"]["windowState"], "current_desktop")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -401,6 +401,19 @@ def _op_gemini_web_show_window(request: dict[str, Any], directory: Path) -> dict
     return _bridge()._run_coro_sync(show_gemini_web_window(get_multi_engine_config(directory), engine=eng))
 
 
+def _op_gemini_web_move_secondary_desktop(request: dict[str, Any], directory: Path) -> dict[str, Any]:
+    from .multi_engine.gemini_web_runner import move_gemini_web_to_secondary_desktop
+
+    eng = str(request.get("engine") or "gemini_web").strip().lower() or "gemini_web"
+    return _bridge()._run_coro_sync(move_gemini_web_to_secondary_desktop(get_multi_engine_config(directory), engine=eng))
+
+
+def _op_gemini_web_window_states(_request: dict[str, Any], directory: Path) -> dict[str, Any]:
+    from .multi_engine.gemini_web_runner import get_gemini_web_window_states
+
+    return _bridge()._run_coro_sync(get_gemini_web_window_states(get_multi_engine_config(directory)))
+
+
 def _op_gemini_web_restart_chrome(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     from .multi_engine.gemini_web_runner import restart_gemini_web_chrome
 
@@ -726,6 +739,8 @@ NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
     "multi_engine.config.get": _op_multi_engine_config_get,
     "multi_engine.config.save": _op_multi_engine_config_save,
     "multi_engine.gemini_web.show_window": _op_gemini_web_show_window,
+    "multi_engine.gemini_web.move_secondary_desktop": _op_gemini_web_move_secondary_desktop,
+    "multi_engine.gemini_web.window_states": _op_gemini_web_window_states,
     "multi_engine.gemini_web.probe_modes": _op_gemini_web_probe_modes,
     "multi_engine.gemini_web.restart_chrome": _op_gemini_web_restart_chrome,
     "multi_engine.quota.get": _op_multi_engine_quota_get,

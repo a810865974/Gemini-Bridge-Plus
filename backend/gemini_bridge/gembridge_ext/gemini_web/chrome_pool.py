@@ -16,6 +16,11 @@ from .cdp_client import (
     DEFAULT_CDP_PORT, CdpError, CdpSession, CdpSessionPool, create_tab, get_cdp_version,
     list_gemini_tabs,
 )
+from .virtual_desktop import (
+    is_window_on_current_desktop,
+    move_window_to_current_desktop,
+    move_window_to_secondary_desktop,
+)
 
 APP_URL = "https://gemini.google.com/app"
 
@@ -44,6 +49,7 @@ class ChromePoolConfig:
     cooldown_s: float = 120.0
     idle_reload_s: float = 60 * 60.0
     foreground: bool = False
+    window_mode: str = "minimized"
     stall_timeout_s: float = 90.0
     no_output_stall_s: float = 150.0
     auto_approve_mcp: bool = True
@@ -71,12 +77,22 @@ async def _cdp_available(port: int, *, timeout: float = 0.35) -> bool:
         return False
 
 
+def _effective_window_mode(cfg: ChromePoolConfig) -> str:
+    mode = str(getattr(cfg, "window_mode", "") or "").strip().lower()
+    if mode == "secondary_desktop":
+        return "secondary_desktop"
+    if mode == "foreground" or cfg.foreground:
+        return "foreground"
+    return "minimized"
+
+
 async def ensure_chrome_running(cfg: ChromePoolConfig, *, skip_initial_probe: bool = False) -> bool:
     if not skip_initial_probe and await _cdp_available(cfg.port):
         return False
     exe = cfg.chrome_path or find_chrome_executable()
     if not exe:
         raise FileNotFoundError("Set GEMINI_CHROME_PATH to a Chromium executable")
+    mode = _effective_window_mode(cfg)
     args = [
         exe, f"--remote-debugging-port={cfg.port}", "--remote-debugging-address=127.0.0.1",
         f"--user-data-dir={Path(cfg.profile_dir).expanduser().absolute()}", "--window-size=1280,900",
@@ -84,7 +100,7 @@ async def ensure_chrome_running(cfg: ChromePoolConfig, *, skip_initial_probe: bo
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
     ]
-    if not cfg.foreground:
+    if mode == "minimized":
         args.append("--start-minimized")
     args.append(APP_URL)
     streams = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -98,6 +114,12 @@ async def ensure_chrome_running(cfg: ChromePoolConfig, *, skip_initial_probe: bo
         subprocess.Popen(args, start_new_session=True, **streams)
     async with asyncio.timeout(15):
         while not await _cdp_available(cfg.port):
+            await asyncio.sleep(0.25)
+    if mode == "secondary_desktop" and os.name == "nt":
+        for _ in range(10):
+            res = await asyncio.to_thread(_windows_move_to_secondary_desktop, cfg)
+            if res.get("moved") or res.get("hwndCount"):
+                break
             await asyncio.sleep(0.25)
     return True
 
@@ -171,19 +193,17 @@ def _windows_browser_action(cfg: ChromePoolConfig, *, terminate: bool) -> int:
 
     affected = 0
     current_pid = wt.DWORD()
+    restore_hwnds: list[int] = []
 
     @ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def restore(hwnd, pid):
-        nonlocal affected
         window = wt.HWND(hwnd)
         user.GetWindowThreadProcessId(window, ct.byref(current_pid))
         if current_pid.value == pid and user.IsWindowVisible(window):
             name = ct.create_unicode_buffer(256)
             user.GetClassNameW(window, name, len(name))
             if name.value.startswith("Chrome_WidgetWin_"):
-                user.ShowWindow(window, 9)  # SW_RESTORE
-                user.SetForegroundWindow(window)
-                affected += 1
+                restore_hwnds.append(int(hwnd))
         return True
 
     # Keep the verified handle open through the action to prevent PID reuse.
@@ -210,17 +230,221 @@ def _windows_browser_action(cfg: ChromePoolConfig, *, terminate: bool) -> int:
                 raise ct.WinError(ct.get_last_error())
         finally:
             kernel.CloseHandle(handle)
+    for hwnd_int in restore_hwnds:
+        if is_window_on_current_desktop(hwnd_int) is False:
+            move_window_to_current_desktop(hwnd_int)
+        window = wt.HWND(hwnd_int)
+        user.ShowWindow(window, 9)  # SW_RESTORE
+        user.SetForegroundWindow(window)
+        affected += 1
     return affected
+
+
+def _windows_find_chrome_windows(cfg: ChromePoolConfig) -> list[dict[str, Any]]:
+    if os.name != "nt":
+        return []
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    user = ct.WinDLL("user32", use_last_error=True)
+    kernel.OpenProcess.restype = wt.HANDLE
+    split_args = ct.WinDLL("shell32").CommandLineToArgvW
+    split_args.argtypes = [wt.LPCWSTR, ct.POINTER(ct.c_int)]
+    split_args.restype = ct.POINTER(wt.LPWSTR)
+    query = ct.WinDLL("ntdll").NtQueryInformationProcess
+    names = {"chrome.exe", "msedge.exe", "brave.exe", "chromium.exe"}
+    pids = (wt.DWORD * 1024)()
+    size = wt.DWORD()
+    while True:
+        if not kernel.K32EnumProcesses(pids, ct.sizeof(pids), ct.byref(size)):
+            return []
+        if size.value < ct.sizeof(pids):
+            break
+        pids = (wt.DWORD * (2 * len(pids)))()
+
+    matched_pids: set[int] = set()
+    for pid in pids[:size.value // ct.sizeof(wt.DWORD)]:
+        handle = wt.HANDLE(kernel.OpenProcess(0x1000, False, pid))
+        if not handle:
+            continue
+        try:
+            image = ct.create_unicode_buffer(32768)
+            length = wt.DWORD(len(image))
+            if not kernel.QueryFullProcessImageNameW(handle, 0, image, ct.byref(length)):
+                continue
+            if Path(image.value).name.lower() not in names:
+                continue
+            buf = ct.create_string_buffer(65536 + 2 * ct.sizeof(ct.c_void_p))
+            if query(handle, 60, buf, ct.sizeof(buf), None) != 0:
+                continue
+            cmd = wt.LPWSTR.from_buffer(buf, ct.sizeof(ct.c_void_p)).value
+            if not cmd:
+                continue
+            count = ct.c_int()
+            argv = split_args(cmd, ct.byref(count))
+            if not argv:
+                continue
+            try:
+                if _matches_browser(argv[:count.value], cfg, require_profile=False):
+                    matched_pids.add(int(pid))
+            finally:
+                kernel.LocalFree(argv)
+        finally:
+            kernel.CloseHandle(handle)
+
+    if not matched_pids:
+        return []
+    raw_windows: list[tuple[int, bool]] = []
+    current_pid = wt.DWORD()
+
+    @ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def collect(hwnd, _lparam):
+        window = wt.HWND(hwnd)
+        user.GetWindowThreadProcessId(window, ct.byref(current_pid))
+        if int(current_pid.value) in matched_pids and user.IsWindowVisible(window):
+            name = ct.create_unicode_buffer(256)
+            user.GetClassNameW(window, name, len(name))
+            if name.value.startswith("Chrome_WidgetWin_") and user.GetWindowTextLengthW(window) > 0:
+                raw_windows.append((int(hwnd), bool(user.IsIconic(window))))
+        return True
+
+    user.EnumWindows(collect, 0)
+    return [
+        {
+            "hwnd": hwnd_int,
+            "minimized": minimized,
+            "onCurrentDesktop": is_window_on_current_desktop(hwnd_int),
+        }
+        for hwnd_int, minimized in raw_windows
+    ]
+
+
+def _windows_move_to_secondary_desktop(cfg: ChromePoolConfig) -> dict[str, Any]:
+    if os.name != "nt":
+        return {"ok": False, "moved": False, "hwndCount": 0, "reason": "unsupported_platform"}
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    user = ct.WinDLL("user32", use_last_error=True)
+    windows = _windows_find_chrome_windows(cfg)
+    if not windows:
+        return {"ok": False, "moved": False, "hwndCount": 0, "reason": "window_not_found"}
+    moved_any = False
+    last_res: dict[str, Any] = {"ok": False, "moved": False}
+    for win in windows:
+        hwnd = int(win["hwnd"])
+        if win.get("minimized"):
+            user.ShowWindow(wt.HWND(hwnd), 9)  # SW_RESTORE
+        if win.get("onCurrentDesktop") is False and not win.get("minimized"):
+            moved_any = True
+            last_res = {"ok": True, "moved": True, "alreadyOnSecondary": True}
+            continue
+        res = move_window_to_secondary_desktop(hwnd, create_if_missing=True)
+        last_res = res
+        if res.get("moved"):
+            moved_any = True
+    return {**last_res, "ok": moved_any, "moved": moved_any, "hwndCount": len(windows)}
+
+
+async def inspect_chrome_window_state(
+    cfg: ChromePoolConfig, *, cdp_running: bool | None = None,
+) -> dict[str, Any]:
+    running = (await _cdp_available(cfg.port)) if cdp_running is None else bool(cdp_running)
+    if not running:
+        return {
+            "windowState": "closed",
+            "cdpRunning": False,
+            "hwndCount": 0,
+            "minimized": False,
+            "onCurrentDesktop": None,
+        }
+    if os.name != "nt":
+        return {
+            "windowState": "current_desktop",
+            "cdpRunning": True,
+            "hwndCount": 0,
+            "minimized": False,
+            "onCurrentDesktop": True,
+        }
+    windows = await asyncio.to_thread(_windows_find_chrome_windows, cfg)
+    if not windows:
+        return {
+            "windowState": "minimized",
+            "cdpRunning": True,
+            "hwndCount": 0,
+            "minimized": True,
+            "onCurrentDesktop": None,
+        }
+    active = [w for w in windows if not w.get("minimized")]
+    if not active:
+        return {
+            "windowState": "minimized",
+            "cdpRunning": True,
+            "hwndCount": len(windows),
+            "minimized": True,
+            "onCurrentDesktop": windows[0].get("onCurrentDesktop"),
+        }
+    if any(w.get("onCurrentDesktop") is False for w in active):
+        return {
+            "windowState": "other_desktop",
+            "cdpRunning": True,
+            "hwndCount": len(windows),
+            "minimized": False,
+            "onCurrentDesktop": False,
+        }
+    return {
+        "windowState": "current_desktop",
+        "cdpRunning": True,
+        "hwndCount": len(windows),
+        "minimized": False,
+        "onCurrentDesktop": True,
+    }
 
 
 async def bring_chrome_to_front(cfg: ChromePoolConfig) -> dict[str, Any]:
     if not await _cdp_available(cfg.port):
-        await ensure_chrome_running(replace(cfg, foreground=True), skip_initial_probe=True)
-        return {"ok": True, "launched": True, "restored": 0}
+        await ensure_chrome_running(replace(cfg, foreground=True, window_mode="foreground"), skip_initial_probe=True)
+        return {"ok": True, "launched": True, "restored": 0, "windowState": "current_desktop"}
     restored = 0
     if os.name == "nt":
         restored = await asyncio.to_thread(_windows_browser_action, cfg, terminate=False)
-    return {"ok": bool(restored), "launched": False, "restored": restored}
+    state = await inspect_chrome_window_state(cfg, cdp_running=True)
+    return {"ok": bool(restored), "launched": False, "restored": restored, "windowState": state["windowState"]}
+
+
+async def move_chrome_to_secondary_desktop(cfg: ChromePoolConfig) -> dict[str, Any]:
+    if not await _cdp_available(cfg.port):
+        await ensure_chrome_running(
+            replace(cfg, foreground=True, window_mode="secondary_desktop"),
+            skip_initial_probe=True,
+        )
+        state = await inspect_chrome_window_state(cfg, cdp_running=True)
+        moved = state["windowState"] == "other_desktop"
+        msg = (
+            "已在独立桌面启动 Chrome"
+            if moved
+            else "已启动 Chrome，但自动移至独立桌面未生效，请按 Win+Tab 手动拖至第二桌面"
+        )
+        return {"ok": True, "launched": True, "moved": moved, "windowState": state["windowState"], "message": msg}
+    res = await asyncio.to_thread(_windows_move_to_secondary_desktop, cfg) if os.name == "nt" else {
+        "ok": False, "moved": False, "reason": "unsupported_platform",
+    }
+    state = await inspect_chrome_window_state(cfg, cdp_running=True)
+    moved = bool(res.get("moved")) or state["windowState"] == "other_desktop"
+    msg = (
+        "已移至独立桌面"
+        if moved
+        else "自动移至独立桌面失败（已还原窗口），请按 Win+Tab 手动拖至第二桌面"
+    )
+    return {
+        "ok": moved,
+        "launched": False,
+        "moved": moved,
+        "windowState": state["windowState"],
+        "reason": str(res.get("reason") or ""),
+        "message": msg,
+    }
 
 
 @dataclass

@@ -22,6 +22,8 @@ from .chrome_pool import (
     bring_chrome_to_front,
     ensure_chrome_running,
     find_chrome_executable,
+    inspect_chrome_window_state,
+    move_chrome_to_secondary_desktop,
     restart_chrome,
 )
 from .driver import (
@@ -59,6 +61,8 @@ __all__ = [
     "bring_chrome_to_front",
     "ensure_chrome_running",
     "find_chrome_executable",
+    "inspect_chrome_window_state",
+    "move_chrome_to_secondary_desktop",
     "restart_chrome",
     "NET_TAP_VERSION",
     "activate_tab",

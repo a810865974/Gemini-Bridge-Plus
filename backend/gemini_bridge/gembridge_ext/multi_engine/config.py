@@ -141,7 +141,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         ),
         "geminiWebModelPolicy": web_model or "auto",
         "geminiWebEffortPolicy": _web_choice("geminiWebEffortPolicy", {"auto", "low", "medium", "high"}),
-        "geminiWebWindowMode": _web_choice("geminiWebWindowMode", {"minimized", "foreground"}),
+        "geminiWebWindowMode": _web_choice("geminiWebWindowMode", {"minimized", "foreground", "secondary_desktop"}),
         "geminiWebIdleReloadMin": _web_int("geminiWebIdleReloadMin", 1, 10080, allow_zero=True),
         "geminiWebReuseChatLimit": _web_choice("geminiWebReuseChatLimit", {"1", "5", "20", "auto"}),
         "geminiWebMaxTabs": _web_int("geminiWebMaxTabs", 1, 4),

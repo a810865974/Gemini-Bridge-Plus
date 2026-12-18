@@ -930,6 +930,50 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   padding: 1px 7px;
   border-color: transparent;
 }
+.me-gw-state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card-bg, rgba(255, 255, 255, 0.55));
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.me-gw-state-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #9ca3af;
+  flex-shrink: 0;
+}
+.me-gw-state-pill.state-minimized {
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.35);
+  background: rgba(245, 158, 11, 0.1);
+}
+.me-gw-state-pill.state-minimized .me-gw-state-dot {
+  background: #f59e0b;
+}
+.me-gw-state-pill.state-current {
+  color: #1d4ed8;
+  border-color: rgba(37, 99, 235, 0.3);
+  background: rgba(59, 130, 246, 0.1);
+}
+.me-gw-state-pill.state-current .me-gw-state-dot {
+  background: #3b82f6;
+}
+.me-gw-state-pill.state-secondary {
+  color: #15803d;
+  border-color: rgba(22, 163, 74, 0.35);
+  background: rgba(34, 197, 94, 0.11);
+}
+.me-gw-state-pill.state-secondary .me-gw-state-dot {
+  background: #22c55e;
+}
 .me-gw-actions {
   display: inline-flex;
   align-items: center;

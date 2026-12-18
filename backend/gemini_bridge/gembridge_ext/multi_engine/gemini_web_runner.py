@@ -16,7 +16,9 @@ from ..gemini_web import (
     bring_chrome_to_front,
     find_chrome_executable,
     get_cdp_version,
+    inspect_chrome_window_state,
     list_gemini_tabs,
+    move_chrome_to_secondary_desktop,
     probe_mode_menu,
     resolve_gemini_web_route,
     restart_chrome,
@@ -28,6 +30,7 @@ _DRIVER_LOOP: asyncio.AbstractEventLoop | None = None
 _DRIVER: GeminiWebDriver | None = None
 _DRIVER_LOOPS: dict[str, asyncio.AbstractEventLoop | None] = {k: None for k in GEMINI_WEB_ENGINES}
 _DRIVERS: dict[str, GeminiWebDriver | None] = {k: None for k in GEMINI_WEB_ENGINES}
+_LAST_BROWSER_STATES: dict[str, dict[str, Any]] = {}
 _STATE_LOCK = threading.Lock()
 _FALLBACK_PROBES: dict[int, int] = {}
 _FALLBACK_PROBE_COND = threading.Condition(_STATE_LOCK)
@@ -114,8 +117,10 @@ def _pool_config_from_settings(
 ) -> ChromePoolConfig:
     eng = _norm_web_engine(engine)
     port = settings["geminiWeb2Port"] if eng == "gemini_web_2" else settings["geminiWebPort"]
+    win_mode = str(settings.get("geminiWebWindowMode") or "minimized")
     config = ChromePoolConfig(
-        foreground=settings["geminiWebWindowMode"] == "foreground",
+        foreground=win_mode in ("foreground", "secondary_desktop"),
+        window_mode=win_mode,
         idle_reload_s=settings["geminiWebIdleReloadMin"] * 60,
         max_tabs=settings["geminiWebMaxTabs"],
         min_send_interval_s=settings["geminiWebMinSendIntervalSec"],
@@ -167,6 +172,33 @@ async def show_gemini_web_window(
     cfg: dict[str, Any] | None = None, *, engine: str = "gemini_web",
 ) -> dict[str, Any]:
     return await bring_chrome_to_front(build_chrome_pool_config(cfg, engine=engine))
+
+
+async def move_gemini_web_to_secondary_desktop(
+    cfg: dict[str, Any] | None = None, *, engine: str = "gemini_web",
+) -> dict[str, Any]:
+    return await move_chrome_to_secondary_desktop(build_chrome_pool_config(cfg, engine=engine))
+
+
+async def get_gemini_web_window_states(
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    settings = _sanitize_config(cfg)
+
+    async def _one(eng: str) -> tuple[str, dict[str, Any]]:
+        pool_cfg = _pool_config_from_settings(settings, engine=eng)
+        win = await inspect_chrome_window_state(pool_cfg)
+        with _STATE_LOCK:
+            last_bs = dict(_LAST_BROWSER_STATES.get(eng) or {})
+        return eng, {
+            "engine": eng,
+            "port": pool_cfg.port,
+            **win,
+            "browserState": last_bs,
+        }
+
+    pairs = await asyncio.gather(*(_one(eng) for eng in GEMINI_WEB_ENGINES))
+    return {"ok": True, "states": dict(pairs)}
 
 
 async def restart_gemini_web_chrome(
@@ -442,6 +474,12 @@ async def get_gemini_web_status(
         ms = int((time.monotonic() - t0) * 1000)
         cd = float(pool_status.get("cooldown_remaining_s") or 0.0)
         cd_note = f"，冷却剩余 {cd:.0f}s" if cd > 0 else ""
+        try:
+            win_info = await inspect_chrome_window_state(ChromePoolConfig(port=port), cdp_running=True)
+        except Exception:
+            win_info = {"windowState": "current_desktop", "cdpRunning": True}
+        with _STATE_LOCK:
+            last_bs = dict(_LAST_BROWSER_STATES.get(eng) or {})
         return {
             "ok": True,
             "engine": eng,
@@ -449,6 +487,8 @@ async def get_gemini_web_status(
             "port": port,
             "browser": str(version.get("Browser") or ""),
             "geminiTabs": len(tabs),
+            "windowState": win_info.get("windowState", "current_desktop"),
+            "browserState": last_bs,
             **modes,
             "pool": pool_status,
             "latencyMs": ms,
@@ -463,6 +503,7 @@ async def get_gemini_web_status(
                 "binary": exe,
                 "port": port,
                 "geminiTabs": 0,
+                "windowState": "closed",
                 "pool": pool_status,
                 "latencyMs": ms,
                 "message": f"已检测到本机浏览器（端口 {port} 未启动，首次调用将自动冷启动）",
@@ -473,6 +514,7 @@ async def get_gemini_web_status(
             "binary": "",
             "port": port,
             "geminiTabs": 0,
+            "windowState": "closed",
             "pool": pool_status,
             "latencyMs": ms,
             "message": "未找到本机 Chrome/Edge/Brave，请设置 GEMINI_CHROME_PATH",
@@ -620,6 +662,16 @@ async def run_gemini_web_consult(
             "retryAfterSec": res.retry_after_sec,
         },
     }
+    with _STATE_LOCK:
+        _LAST_BROWSER_STATES[eng] = {
+            k: v for k, v in (
+                ("visibility", res.page_visibility),
+                ("viewport", res.viewport),
+                ("modelApplied", res.model_applied),
+                ("tabResetReason", res.tab_reset_reason),
+                ("zeroSignalRetried", res.zero_signal_retried),
+            ) if v is not None and v != ""
+        }
     if res.retry_after_sec is not None:
         out["retryAfterSec"] = res.retry_after_sec
     return out
