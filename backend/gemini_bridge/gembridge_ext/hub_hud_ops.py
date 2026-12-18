@@ -63,14 +63,18 @@ def _load_hud_max_items(directory: Path) -> int:
     return _DEFAULT_HUD_PAGE_SIZE
 
 
-def _supports_kwarg(fn, name: str) -> bool:
+def _supported_kwargs(fn) -> tuple[frozenset[str], bool]:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
-        return False
-    return name in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+        return frozenset(), False
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    return frozenset(sig.parameters), has_var_kw
+
+
+def _supports_kwarg(fn, name: str) -> bool:
+    params, has_var_kw = _supported_kwargs(fn)
+    return has_var_kw or name in params
 
 
 def _parse_chat_limits(raw: Any) -> dict[str, int]:
@@ -118,26 +122,58 @@ def _call_ops_activity(
     chat_limits: dict[str, int] | None = None,
     max_chats: int | None = None,
 ):
-    kwargs: dict[str, Any] = {}
-    if _supports_kwarg(ops_activity_fn, "include_heavy"):
-        kwargs["include_heavy"] = include_heavy
-    if max_items is not None and _supports_kwarg(ops_activity_fn, "max_items"):
-        kwargs["max_items"] = max_items
-    if card_limit is not None and _supports_kwarg(ops_activity_fn, "card_limit"):
-        kwargs["card_limit"] = card_limit
-    if meta is not None and _supports_kwarg(ops_activity_fn, "meta"):
-        kwargs["meta"] = meta
-    if org is not None and _supports_kwarg(ops_activity_fn, "org"):
-        kwargs["org"] = org
-    if detail_query is not None and _supports_kwarg(ops_activity_fn, "detail_query"):
-        kwargs["detail_query"] = detail_query
-    if per_chat and _supports_kwarg(ops_activity_fn, "per_chat"):
-        kwargs["per_chat"] = True
-    if chat_limits and _supports_kwarg(ops_activity_fn, "chat_limits"):
-        kwargs["chat_limits"] = chat_limits
-    if max_chats is not None and _supports_kwarg(ops_activity_fn, "max_chats"):
-        kwargs["max_chats"] = max_chats
+    params, has_var_kw = _supported_kwargs(ops_activity_fn)
+    candidates = (
+        ("include_heavy", include_heavy, True),
+        ("max_items", max_items, max_items is not None),
+        ("card_limit", card_limit, card_limit is not None),
+        ("meta", meta, meta is not None),
+        ("org", org, org is not None),
+        ("detail_query", detail_query, detail_query is not None),
+        ("per_chat", True, bool(per_chat)),
+        ("chat_limits", chat_limits, bool(chat_limits)),
+        ("max_chats", max_chats, max_chats is not None),
+    )
+    kwargs = {
+        key: val
+        for key, val, enabled in candidates
+        if enabled and (has_var_kw or key in params)
+    }
     return ops_activity_fn(directory, store, **kwargs)
+
+
+def _build_group_cards(
+    hud_cards_fn,
+    grouped: dict[str, Any],
+    org: dict[str, Any],
+    limit: int,
+    *,
+    max_items: int,
+    meta: dict[str, Any],
+    per_chat: bool,
+    chat_limits: dict[str, int],
+) -> dict[str, Any]:
+    params, has_var_kw = _supported_kwargs(hud_cards_fn)
+    if per_chat and (has_var_kw or "per_chat" in params):
+        return hud_cards_fn(
+            grouped,
+            org,
+            limit,
+            page_size=max_items,
+            db_has_more=bool(meta.get("hasMoreActivity")),
+            per_chat=True,
+            chat_limits=chat_limits or None,
+            chat_db_has_more=meta.get("chatHasMore") if isinstance(meta.get("chatHasMore"), dict) else None,
+        )
+    if has_var_kw or "page_size" in params:
+        return hud_cards_fn(
+            grouped,
+            org,
+            limit,
+            page_size=max_items,
+            db_has_more=bool(meta.get("hasMoreActivity")),
+        )
+    return hud_cards_fn(grouped, org, limit)
 
 
 def _stat_sig(path: Path) -> tuple[int, int]:
@@ -576,26 +612,16 @@ def hud_batch(
                 engine_usage=usage, limit=0, lang=str(request.get("lang") or "zh-CN"),
                 include_heavy_previews=False, active_chat=active_chat,
             )
-            if _supports_kwarg(_hud_cards, "per_chat") and per_chat:
-                return _hud_cards(
-                    grouped,
-                    org,
-                    limit,
-                    page_size=max_items,
-                    db_has_more=bool(meta.get("hasMoreActivity")),
-                    per_chat=True,
-                    chat_limits=chat_limits or None,
-                    chat_db_has_more=meta.get("chatHasMore") if isinstance(meta.get("chatHasMore"), dict) else None,
-                )
-            if _supports_kwarg(_hud_cards, "page_size"):
-                return _hud_cards(
-                    grouped,
-                    org,
-                    limit,
-                    page_size=max_items,
-                    db_has_more=bool(meta.get("hasMoreActivity")),
-                )
-            return _hud_cards(grouped, org, limit)
+            return _build_group_cards(
+                _hud_cards,
+                grouped,
+                org,
+                limit,
+                max_items=max_items,
+                meta=meta,
+                per_chat=per_chat,
+                chat_limits=chat_limits,
+            )
 
         def read_timeline() -> dict[str, Any]:
             tl_limit = 10000 if fetch_limit <= 0 else fetch_limit
@@ -786,26 +812,16 @@ def read_ops(
             limit=0, lang=lang, include_heavy_previews=False,
             active_chat=_active_chat_for_hud(),
         )
-        if _supports_kwarg(_hud_cards, "per_chat") and per_chat:
-            return _hud_cards(
-                grouped,
-                org,
-                limit,
-                page_size=max_items,
-                db_has_more=bool(meta.get("hasMoreActivity")),
-                per_chat=True,
-                chat_limits=chat_limits or None,
-                chat_db_has_more=meta.get("chatHasMore") if isinstance(meta.get("chatHasMore"), dict) else None,
-            )
-        if _supports_kwarg(_hud_cards, "page_size"):
-            return _hud_cards(
-                grouped,
-                org,
-                limit,
-                page_size=max_items,
-                db_has_more=bool(meta.get("hasMoreActivity")),
-            )
-        return _hud_cards(grouped, org, limit)
+        return _build_group_cards(
+            _hud_cards,
+            grouped,
+            org,
+            limit,
+            max_items=max_items,
+            meta=meta,
+            per_chat=per_chat,
+            chat_limits=chat_limits,
+        )
     if op == "hud.archive.list":
         recent_activity, engine_usage = _call_ops_activity(
             _ops_activity,

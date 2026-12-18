@@ -1174,23 +1174,21 @@
 
   async function refreshSections() {
       const reqEpoch = _hudStateEpoch;
-      const options = { lang: state.lang, perChat: true };
       const isExpandedPage = state.opsVisibleLimit > state.hudPageSize;
+      const baseOptions = { lang: state.lang, perChat: true };
       if (isExpandedPage) {
-        options.limit = state.opsVisibleLimit;
+        baseOptions.limit = state.opsVisibleLimit;
       }
-      const hasChatLimits = Boolean(state.opsChatLimits && state.opsChatLimits.size > 0);
-      if (hasChatLimits) {
-        options.chatLimits = Object.fromEntries(state.opsChatLimits);
+      if (state.opsChatLimits && state.opsChatLimits.size > 0) {
+        baseOptions.chatLimits = Object.fromEntries(state.opsChatLimits);
       }
-      const hasCustomMaxChats = (Number(state.opsMaxChats) || 30) > 30;
-      if (hasCustomMaxChats) {
-        options.maxChats = Number(state.opsMaxChats);
+      if ((Number(state.opsMaxChats) || 30) > 30) {
+        baseOptions.maxChats = Number(state.opsMaxChats);
       }
-      if (state.lastHudBatchVersion) {
-        options.ifNoneMatch = state.lastHudBatchVersion;
-      }
-      const batch = await dispatch("hud.batch", options);
+      const batchOptions = state.lastHudBatchVersion
+        ? { ...baseOptions, ifNoneMatch: state.lastHudBatchVersion }
+        : baseOptions;
+      const batch = await dispatch("hud.batch", batchOptions);
       if (reqEpoch !== _hudStateEpoch) return;
       let sections = batch?.ok ? batch.data : null;
       if (sections && sections.unchanged === true) {
@@ -1207,17 +1205,10 @@
       }
       if (!sections) {
         state.lastHudBatchVersion = "";
-        const fallbackOptions = {
-          lang: state.lang,
-          perChat: true,
-          ...(isExpandedPage ? { limit: state.opsVisibleLimit } : {}),
-          ...(hasChatLimits ? { chatLimits: Object.fromEntries(state.opsChatLimits) } : {}),
-          ...(hasCustomMaxChats ? { maxChats: Number(state.opsMaxChats) } : {}),
-        };
         const replies = await Promise.all([
           dispatch("dashboard.get"),
           dispatch("approvals.list"),
-          dispatch("ops.groups", fallbackOptions),
+          dispatch("ops.groups", baseOptions),
         ]);
         if (reqEpoch !== _hudStateEpoch) return;
         const [dashboard, approvals, ops] = replies.map((res) => res?.ok ? res.data : null);
