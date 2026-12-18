@@ -686,12 +686,68 @@ def _extract_regex_symbols(
     return types_out if preserve_order else (types_out + funcs_out)[:max_syms]
 
 
+_QUERY_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+_QUERY_STOP_WORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "only", "true", "false",
+    "none", "return", "def", "class", "import", "please", "check", "file", "files", "code",
+})
+
+
+def _extract_repo_map_query_tokens(query_text: str) -> list[str]:
+    if not query_text:
+        return []
+    seen: list[str] = []
+    for m in _QUERY_TOKEN_RE.finditer(query_text[:2000]):
+        tok = m.group(0).lower()
+        if tok in _QUERY_STOP_WORDS or tok in seen:
+            continue
+        seen.append(tok)
+        if len(seen) >= 12:
+            break
+    return seen
+
+
+def _git_dirty_rel_paths(root: Path) -> set[str]:
+    """Best-effort fast lookup of modified/untracked relative POSIX paths (<= 150ms)."""
+    try:
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "status", "--porcelain"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=0.15,
+            **kwargs,
+        )
+        if proc.returncode != 0:
+            return set()
+        dirty: set[str] = set()
+        for raw in (proc.stdout or "").splitlines():
+            if len(raw) < 4:
+                continue
+            path_part = raw[3:].strip()
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip()
+            path_part = path_part.strip('"').replace("\\", "/").lstrip("./")
+            if path_part:
+                dirty.add(path_part.lower())
+        return dirty
+    except Exception:
+        return set()
+
+
 def _build_repo_symbol_map(
     project_root: Path | None,
     *,
     max_chars: int = 3400,
     max_files: int = 80,
     budget_sec: float = 0.4,
+    focus_files: list[str] | None = None,
+    query_text: str = "",
 ) -> str:
     """Build a compact on-the-fly directory & top-level symbol outline (0 tokens, no disk writes).
 
@@ -710,6 +766,18 @@ def _build_repo_symbol_map(
     deadline = time.monotonic() + max(0.05, float(budget_sec))
     dir_counts: dict[str, int] = {}
     code_files: list[tuple[int, str, Path]] = []
+
+    focus_exact: set[str] = set()
+    focus_dirs: set[str] = set()
+    for raw_f in (focus_files or []):
+        norm = str(raw_f or "").strip().replace("\\", "/").lstrip("./").lower()
+        if not norm:
+            continue
+        focus_exact.add(norm)
+        if "/" in norm:
+            focus_dirs.add(norm.rsplit("/", 1)[0])
+    query_tokens = _extract_repo_map_query_tokens(query_text)
+    dirty_paths = _git_dirty_rel_paths(root) if (focus_exact or query_tokens) else set()
 
     try:
         for cur_dir, dirs, files in os.walk(root, topdown=True):
@@ -741,6 +809,7 @@ def _build_repo_symbol_map(
                 fp = cur_path / fn
                 rel_posix = (rel_dir / fn).as_posix() if rel_dir.parts else fn
                 low = rel_posix.lower()
+                stem = Path(fn).stem.lower()
                 is_test = (
                     "/tests/" in f"/{low}"
                     or "/test/" in f"/{low}"
@@ -748,10 +817,20 @@ def _build_repo_symbol_map(
                     or ".test." in fn.lower()
                     or ".spec." in fn.lower()
                 )
-                # Priority 0: schema/model/config files; 1: core source; 2: tests
                 is_schema = any(k in low for k in ("schema", "model", "types", "config", "common", "state", "db"))
-                prio = 2 if is_test else (0 if is_schema else 1)
-                code_files.append((prio, rel_posix, fp))
+                score = -50 if is_test else (20 if is_schema else 10)
+                if low in focus_exact or fn.lower() in focus_exact:
+                    score += 1000
+                elif "/" in low and low.rsplit("/", 1)[0] in focus_dirs:
+                    score += 250
+                if low in dirty_paths:
+                    score += 150
+                for tok in query_tokens:
+                    if tok in stem:
+                        score += 140
+                    elif tok in low:
+                        score += 80
+                code_files.append((-score, rel_posix, fp))
     except OSError:
         return ""
 
@@ -884,6 +963,7 @@ def build_hygiene_prefix(
     compact_prompt: bool = True,
     inject_repo_map: bool = False,
     project_name: str = "",
+    query_text: str = "",
 ) -> str:
     eng_norm = str(engine or "").strip().lower()
     if eng_norm in ("gemini_web", "gemini_web_2"):
@@ -1033,7 +1113,15 @@ def build_hygiene_prefix(
     if project_root is not None:
         injected_map = False
         if inject_repo_map:
-            repo_map = _build_repo_symbol_map(project_root)
+            focus_list = [str(f).strip() for f in (target_files or []) if str(f or "").strip()]
+            for a in (anchors or []):
+                if isinstance(a, dict) and str(a.get("path") or "").strip():
+                    focus_list.append(str(a["path"]).strip())
+            repo_map = _build_repo_symbol_map(
+                project_root,
+                focus_files=focus_list or None,
+                query_text=query_text,
+            )
             if repo_map:
                 lines.append(repo_map)
                 injected_map = True

@@ -1,7 +1,7 @@
 # ArcPilot（Gemini-Bridge-Plus）下一阶段运行效率与分身协同优化规划
 
 > 规划基线：`ddf2597`（2026-12-19，三模型圆桌 Gemini + AGY `neon-high` + GPT `codex-high` 联合源码审查收敛）  
-> 状态：**Batch 1、Batch 2 & Batch 3 已完成收官，下一阶段待启动 Batch 4**
+> 状态：**Batch 1、Batch 2、Batch 3 及轻量动态 RepoMap 已收官；Batch 4 其余项与 Batch 5 暂缓按需**
 
 ---
 
@@ -60,9 +60,8 @@
 2. **宿主机自动闭环与圆桌状态机**（`job_runner.py`、`hub_mcp_tools.py`）
    - `agent_delegate(..., auto_review="smart")`：改盘且本地 `verify_cmds` 全绿后，宿主机自动打包 diff 拉起 `gemini_web` 盲审，主控 1 次拿回改动 + 测试 + 审查结果。
    - 新增 `agent_workflow` 承接多模型盲评与互评（三模型两轮圆桌主控工具调用从 8 次压成 1–2 次）。
-3. **Codex App Server 进阶原语 + 动态 RepoMap**（`codex_rpc.py`、`prompt_hygiene.py`）
-   - 接入 `optOutNotificationMethods` 降 IPC 噪音与 `thread/fork(ephemeral=True)`（热缓存分叉一次性审查，复用 80%–95% Prompt Cache）。
-   - `prompt_hygiene` 升级为参考 Aider 的任务相关性动态 RepoMap（按目标文件、引用图与 Git 修改打分）。
+3. ✅ **轻量动态 RepoMap**（`prompt_hygiene.py`、`job_runner.py`；Codex `optOut`/`thread/fork` 及 4.1/4.2 暂缓跳过）
+   - `_build_repo_symbol_map` 升级为按 `focus_files`（目标文件+锚点）、同目录文件、任务提示词关键词与 Git 脏文件动态打分排序，优先呈现最相关符号。
 
 ---
 

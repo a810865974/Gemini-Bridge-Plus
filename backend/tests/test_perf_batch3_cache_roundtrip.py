@@ -104,6 +104,24 @@ class TestPerfBatch3CacheAndRoundtrip(unittest.TestCase):
             self.assertFalse(res2["all_passed"])
             self.assertTrue(res2["results"][0]["skipped"])
 
+    def test_dynamic_repo_map_ranks_focus_and_query_relevant_files_first(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import _build_repo_symbol_map
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "aaa_config.py").write_text("def load_cfg():\n    return 1\n", encoding="utf-8")
+            (root / "zzz_virtual_desktop.py").write_text("def move_desktop():\n    return 2\n", encoding="utf-8")
+            (root / "mmm_other.py").write_text("def other_fn():\n    return 3\n", encoding="utf-8")
+
+            rmap = _build_repo_symbol_map(
+                root,
+                focus_files=["zzz_virtual_desktop.py"],
+                query_text="fix virtual_desktop window movement",
+            )
+            lines = [ln for ln in rmap.splitlines() if ln.startswith("  - ") and ":" in ln and not ln.startswith("  - Layout:")]
+            self.assertTrue(lines, rmap)
+            self.assertIn("zzz_virtual_desktop.py", lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()

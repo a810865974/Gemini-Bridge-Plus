@@ -574,6 +574,7 @@ def _build_job_prompt(
         compact_prompt=compact_prompt,
         inject_repo_map=inject_repo_map,
         project_name=project_id,
+        query_text=visible_prompt,
     )
     body = visible_prompt
     if is_gemini_web_engine(eng) and re.match(r"^@gemini[ \t]+bridge(?=$|\s|[:：,-])", prefix, re.IGNORECASE):
