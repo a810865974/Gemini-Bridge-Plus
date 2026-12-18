@@ -261,19 +261,33 @@ class HudSummarizer:
             '使用简洁中文，目标 10 至 18 字，最多 24 字，不加引号、书名号或句号。输出 JSON 对象 {"title":"…"}。'
             if is_title else '使用 1 至 2 句简体中文，目标 50 至 100 字。输出 JSON 对象 {"summary":"…"}。'
         )
-        raw = await asyncio.to_thread(
-            ai_reviewer._call_llm,
-            call_cfg,
-            instruction + output_instruction,
-            text,
-            max_tokens=None,
-        )
-        parsed = ai_reviewer._extract_json_object(raw)
-        result = parsed.get("title" if is_title else "summary") if parsed else None
-        if isinstance(result, str):
-            result = result.strip()
-            if is_title:
-                result = " ".join(result.translate(_HUD_TITLE_QUOTES).split())[:24].rstrip("。. ")
-            if result:
-                return result, cfg["model"]
-        raise ValueError("Missing HUD model response")
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            if attempt > 0:
+                await asyncio.sleep(1.0)
+                ready, cfg, _reason = ai_reviewer.is_flash_model_ready(self.state)
+                if not ready or cfg is None or not token_config.get_token_policy(self.state)[feature]:
+                    raise ValueError("HUD model feature is no longer enabled")
+                if expected_model is not None and cfg["model"] != expected_model:
+                    raise ValueError("HUD model changed")
+                call_cfg = ai_reviewer.with_min_timeout(cfg, 30.0)
+            try:
+                raw = await asyncio.to_thread(
+                    ai_reviewer._call_llm,
+                    call_cfg,
+                    instruction + output_instruction,
+                    text,
+                    max_tokens=None,
+                )
+                parsed = ai_reviewer._extract_json_object(raw)
+                result = parsed.get("title" if is_title else "summary") if parsed else None
+                if isinstance(result, str):
+                    result = result.strip()
+                    if is_title:
+                        result = " ".join(result.translate(_HUD_TITLE_QUOTES).split())[:24].rstrip("。. ")
+                    if result:
+                        return result, cfg["model"]
+                last_exc = ValueError("Missing HUD model response")
+            except Exception as exc:
+                last_exc = exc
+        raise last_exc or ValueError("Missing HUD model response")
