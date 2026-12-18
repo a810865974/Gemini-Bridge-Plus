@@ -1297,8 +1297,7 @@ async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str,
                     result.connector_warning = f"提交前检测到 {connector_name} 扩展胶囊丢失，已中止发送"
                     raise CdpError(result.connector_warning)
             pool.check_cooldown()
-            if not await _enter(cdp, jitter=True):
-                await _click(cdp, point, profile="button")
+            await _click(cdp, point, profile="button")
             return
         await _state(cdp, result)
         await asyncio.sleep(0.25)
@@ -2301,12 +2300,6 @@ class GeminiWebDriver:
                                     result.connector_warning = f"兜底回车发送前检测到 {connector_name} 扩展胶囊丢失，已中止发送"
                                     raise CdpError(result.connector_warning)
                             self.pool.check_cooldown()
-                            send_pt = await cdp.eval(_js("""
-                                return point(first('button.send-button, button[data-test-id="send-button"], button[aria-label="Send message"], button[aria-label="Send"], button[aria-label="发送消息"], button[aria-label="发送"], button[aria-label="傳送"], button[aria-label="送信"]'));
-                            """))
-                            if send_pt:
-                                await _click(cdp, send_pt, profile="button")
-                            else:
-                                await _enter(cdp, jitter=True)
+                            await _enter(cdp, jitter=True)
                             self.pool.mark_sent()
             await asyncio.sleep(min(0.25, fallback_at - now) if pending else 0.25)
