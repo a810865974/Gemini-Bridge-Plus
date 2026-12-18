@@ -445,7 +445,13 @@
     const { lang, esc, formatTime, formatAction, formatStatus, usage, renderStep } = options;
     const en = lang === "en";
     const labelLang = en ? "en" : "zh";
-    const avatar = (kind, label) => `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><img class="td-chat-avatar-img" src="${avatarSrc[kind] || avatarSrc.codex}" alt="${esc(label)}" /></span>`;
+    const avatar = (kind, label) => {
+      const src = avatarSrc[kind];
+      if (!src) {
+        return `<span class="td-chat-avatar td-chat-avatar-neutral" title="${esc(label)}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l2.5 2.5"/></svg></span>`;
+      }
+      return `<span class="td-chat-avatar td-chat-avatar-${kind}" title="${esc(label)}"><img class="td-chat-avatar-img" src="${src}" alt="${esc(label)}" /></span>`;
+    };
     const avatarWithTime = (kind, label, timeIso) => {
       const av = avatar(kind, label);
       if (!options.unifiedStream) return av;
@@ -506,8 +512,15 @@
       }).join("")}</div>`;
     };
     const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }, { suppressRequest = false, suppressTake = false } = {}) => {
-      const engine = first.engine || ref.engine || (isGeminiWebRoot(first) ? "gemini_web" : "");
-      const engineKey = engine === "agy" ? "agy" : isGeminiWebEngine(engine) ? "gemini" : "codex";
+      const inferEngineFromSummary = (s) => {
+        const text = String(s || "").trim();
+        if (/^\[AGY\b/i.test(text)) return "agy";
+        if (/^\[Codex\b/i.test(text)) return "codex";
+        if (/^\[Gemini Web\b/i.test(text)) return "gemini_web";
+        return "";
+      };
+      const engine = first.engine || ref.engine || inferEngineFromSummary(first.summary) || (isGeminiWebRoot(first) ? "gemini_web" : "");
+      const engineKey = engine === "agy" ? "agy" : isGeminiWebEngine(engine) ? "gemini" : engine === "codex" ? "codex" : "neutral";
       const engineName = engineLabel(engine) || (en ? "Engine" : "引擎");
       const status = turnStatus(first, ref);
       const running = isRunning(status);
@@ -515,7 +528,7 @@
       const pillClass = running ? "info" : error ? "warn" : "ok";
       const statusText = formatStatus(status);
       const headerName = turnModel(first, ref, lang) || engineName;
-      const rawPrompt = first.promptPreview || ref.promptPreview || first.summary;
+      const rawPrompt = first.promptPreview || ref.promptPreview || stripEngineBadgePrefix(first.summary);
       const { take, prompt } = splitModeratorTake(rawPrompt);
       const reply = cleanReply(first.responsePreview || ref.summaryPreview || first.log) || statusText;
       const uiSummary = String(first.uiSummary || ref.uiSummary || "").trim();
@@ -588,7 +601,7 @@
         .map((st) => [formatAction(st.action), formatStatus(st.status), st.log].filter(Boolean).join(" · "));
       const reqTimeIso = first.createdAt || first.startedAt || "";
       const replyTimeIso = ref.finishedAt || first.finishedAt || (lastPoll ? new Date(lastPoll * 1000).toISOString() : reqTimeIso);
-      const reqHtml = suppressRequest ? "" : `<div class="td-chat-message td-chat-request">
+      const reqHtml = (suppressRequest || (!reqBodyHtml && renderStep)) ? "" : `<div class="td-chat-message td-chat-request">
           <div class="td-chat-bubble">
             ${renderStep ? "" : `<div class="td-chat-meta">${esc(turnTitle(first))}</div>`}
             ${reqBodyHtml}

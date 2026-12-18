@@ -629,6 +629,20 @@ class Permissions:
 
     @staticmethod
     def _call_summary(name, args, scope):
+        if name in ("agent_consult", "agent_delegate"):
+            eng = str((args or {}).get("engine") or "").strip().lower()
+            prompt_text = " ".join(str((args or {}).get("prompt") or "").split())
+            prefix = {
+                "agy": "[AGY]",
+                "codex": "[Codex]",
+                "gemini_web": "[Gemini Web]",
+                "gemini_web_2": "[Gemini Web]",
+            }.get(eng, "")
+            if prefix and prompt_text:
+                return f"{prefix} {prompt_text}"[:240]
+            if prompt_text:
+                return prompt_text[:240]
+            return prefix or None
         if name in ("agent_job_status", "agent_job_cancel"):
             return str((args or {}).get("job_id") or "").strip()[:96] or None
         if name == "run_command":

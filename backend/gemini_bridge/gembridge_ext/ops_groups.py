@@ -239,6 +239,14 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
         step["jobId"] = str(raw["jobId"])
     if isinstance(raw.get("jobRef"), dict):
         step["jobRef"] = raw["jobRef"]
+    if step["action"] in _ENGINE_ROOT_ACTIONS and not step.get("engine"):
+        s_low = step["summary"].lstrip().lower()
+        if s_low.startswith("[agy]"):
+            step["engine"] = "agy"
+        elif s_low.startswith("[codex]"):
+            step["engine"] = "codex"
+        elif s_low.startswith("[gemini web]"):
+            step["engine"] = "gemini_web"
     if (step["action"] in _HIDDEN_STEP_ACTIONS or _is_gemini_web_poll(step)) and not _ERR_RE.search(step["status"]):
         step["hiddenInSteps"] = True
     return step
@@ -1007,11 +1015,13 @@ def build_ops_groups(
             item_cid = item["chatId"]
             cur_tid = cur["turnId"]
             item_tid = item["turnId"]
+            gap = max(0.0, item["ts"] - cur["_newestTs"])
             same_turn = bool(
                 cur_tid
                 and item_tid
                 and cur_tid == item_tid
                 and (not cur_cid or not item_cid or cur_cid == item_cid)
+                and not (cur["_softSealed"] and gap > SEALED_IDLE_GAP_SECONDS)
             )
             if same_turn and same_conn:
                 # Same conversation reply always stays in one card even if a step had no project (e.g. scope-denied)
@@ -1108,16 +1118,26 @@ def build_ops_groups(
     if isinstance(active_chat, dict) and active_chat.get("isGenerating") and groups:
         live_tid = str(active_chat.get("turnId") or "").strip()
         live_cid = str(active_chat.get("chatId") or "").strip()
+        now_ts = time.time()
         matched_live: dict[str, Any] | None = None
         if live_tid:
             for g in reversed(groups):
-                if g.get("turnId") == live_tid and (not live_cid or not g.get("chatId") or g.get("chatId") == live_cid):
+                if (
+                    g.get("turnId") == live_tid
+                    and (not live_cid or not g.get("chatId") or g.get("chatId") == live_cid)
+                    and not g.get("_softSealed")
+                    and (now_ts - float(g.get("_newestTs") or 0.0)) <= 120.0
+                ):
                     matched_live = g
                     break
         elif live_cid:
-            now_ts = time.time()
             for g in reversed(groups):
-                if g.get("chatId") == live_cid and not g.get("turnId") and (now_ts - float(g.get("_newestTs") or 0.0)) <= 180.0:
+                if (
+                    g.get("chatId") == live_cid
+                    and not g.get("turnId")
+                    and not g.get("_softSealed")
+                    and (now_ts - float(g.get("_newestTs") or 0.0)) <= 180.0
+                ):
                     matched_live = g
                     break
         if matched_live is not None:

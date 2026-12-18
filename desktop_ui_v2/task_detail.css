@@ -1221,6 +1221,11 @@ mark.diff-hl-add {
   padding: 4px;
 }
 
+.td-chat-avatar-neutral {
+  background: var(--subtle-bg, var(--surface-2, #f1f5f9));
+  color: var(--muted, #64748b);
+}
+
 .td-chat-avatar-img {
   width: 100%;
   height: 100%;
