@@ -283,7 +283,7 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
                 if cand_str not in seen_targets:
                     seen_targets.add(cand_str)
                     resolved_targets.append(cand_str)
-                if len(resolved_targets) >= 16:
+                if len(resolved_targets) >= 24:
                     break
             return Scope(project_id, ("read",), resolved_targets, _project_inspect_summary(arguments))
         if action == "parse_doc":

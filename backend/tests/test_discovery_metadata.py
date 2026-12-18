@@ -180,6 +180,18 @@ class DiscoveryMetadataTests(unittest.TestCase):
             card_paths = [Path(c["path"]).resolve() for c in insp["file_cards"]]
             self.assertEqual(card_paths, [(project / "demo.py").resolve()])
 
+            # 5. resolve_power_pack collects all 24 unique file targets (8 read_items + 8 read_symbols + 8 outline_files)
+            for idx in range(24):
+                (project / f"f{idx}.py").write_text(f"x_{idx} = {idx}\n", encoding="utf-8")
+            scope = mcp.permissions.resolver.resolve(cid, "project_inspect", {
+                "read_items": [{"path": f"f{i}.py"} for i in range(8)],
+                "read_symbols": [{"path": f"f{i}.py", "symbol": f"x_{i}"} for i in range(8, 16)],
+                "outline_files": [f"f{i}.py" for i in range(16, 24)],
+                "list_dirs": ["."],
+            })
+            self.assertEqual(len(scope.targets), 24)
+            self.assertTrue(all(not Path(t).is_dir() for t in scope.targets))
+
     def test_windows_screenshot_instructions_are_win32_only(self):
         win_text = server_instructions("win32")
         self.assertIn("list_windows", win_text)
