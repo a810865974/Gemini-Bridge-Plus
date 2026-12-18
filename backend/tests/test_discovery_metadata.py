@@ -234,6 +234,39 @@ class DiscoveryMetadataTests(unittest.TestCase):
         sid_desc = tools[0].inputSchema["properties"]["session_id"]["description"]
         self.assertEqual(sid_desc, "有会话编号时原样传入。")
 
+    def test_hoisted_output_schema_preserves_positive_and_negative_contracts(self):
+        import jsonschema
+        from pydantic import BaseModel, ConfigDict
+
+        class StrictResult(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+            ok: bool
+
+        mcp = ProtectedMCP("demo")
+
+        @mcp.tool()
+        def strict_op() -> StrictResult:
+            """Strict tool."""
+            return StrictResult(ok=True)
+
+        tools = asyncio.run(mcp.list_tools())
+        schema = tools[0].outputSchema
+        self.assertIsNotNone(schema)
+        self.assertIn("_owner_messages", schema["properties"])
+        # Positive cases: normal + _owner_messages, interrupted, pending receipt
+        jsonschema.validate({"ok": True, "_owner_messages": [{"from": "owner", "text": "hi"}]}, schema)
+        jsonschema.validate({"interrupted_by_owner": True, "_owner_messages": [{"from": "owner"}]}, schema)
+        jsonschema.validate({"id": "req1", "status": "pending", "next": "check"}, schema)
+        # Negative cases: bad _owner_messages type, bad from type, missing _owner_messages on interrupted, unknown extra key
+        for bad in (
+            {"ok": True, "_owner_messages": "not-a-list"},
+            {"interrupted_by_owner": True, "_owner_messages": [{"from": 123}]},
+            {"interrupted_by_owner": True},
+            {"ok": True, "unexpected": 1},
+        ):
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(bad, schema)
+
 
 if __name__ == "__main__":
     unittest.main()

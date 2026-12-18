@@ -81,7 +81,6 @@ class ProtectedMCP(FastMCP):
         if hidden_legacy:
             tools = [tool for tool in tools if tool.name not in hidden_legacy]
         receipt = {
-            "type": "object",
             "required": ["id", "status", "next"],
             "properties": {
                 "id": {"type": "string"},
@@ -90,11 +89,11 @@ class ProtectedMCP(FastMCP):
             },
         }
         messages = {"type": "array", "items": {"type": "object", "properties": {
-            "from": {"type": "string", "description": "留言来源署名，如 owner 或本机脚本名称。"},
+            "from": {"type": "string"},
         }}}
         interrupted = {
-            "type": "object", "required": ["interrupted_by_owner", "_owner_messages"],
-            "properties": {"interrupted_by_owner": {"const": True}, "_owner_messages": messages},
+            "required": ["interrupted_by_owner", "_owner_messages"],
+            "properties": {"interrupted_by_owner": {"const": True}},
         }
         for tool in tools:
             slim_input = _strip_schema_titles(tool.inputSchema)
@@ -107,11 +106,18 @@ class ProtectedMCP(FastMCP):
             if tool.outputSchema:
                 original = _strip_schema_titles(dict(tool.outputSchema))
                 definitions = original.pop("$defs", None)
-                original["properties"] = {**original.get("properties", {}), "_owner_messages": messages}
+                if original.get("type") == "object":
+                    original.pop("type", None)
+                if "additionalProperties" in original and original["additionalProperties"] is not True:
+                    original["properties"] = {**original.get("properties", {}), "_owner_messages": messages}
                 variants = [original, interrupted]
                 if tool.name not in ("approval_status", "cancel_approval"):
                     variants.append(receipt)
-                tool.outputSchema = {"type": "object", "anyOf": variants}
+                tool.outputSchema = {
+                    "type": "object",
+                    "properties": {"_owner_messages": messages},
+                    "anyOf": variants,
+                }
                 if definitions is not None:
                     tool.outputSchema["$defs"] = definitions
         return tools
