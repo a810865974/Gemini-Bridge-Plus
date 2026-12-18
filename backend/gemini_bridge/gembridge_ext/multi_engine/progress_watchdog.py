@@ -30,6 +30,8 @@ _READ_OP_RE = re.compile(
     r"|读取|查看|检索|搜索",
     re.IGNORECASE,
 )
+# Parameterless webSearch progress pings carry no query/URL, so consecutive distinct searches look identical.
+_OPAQUE_REPEAT_SKIP_RE = re.compile(r"^(?:codex|agy):\s*(?:web_?search|google_?search):?$", re.IGNORECASE)
 
 
 def _extract_token_display_stats(token_usage: dict[str, Any] | None, *, fallback_input_tokens: int = 0) -> tuple[int, int, float | None]:
@@ -286,6 +288,10 @@ class ProgressLeaseWatchdog:
         self.steps_since_change += 1
         sig = " ".join(str(signature or "").split()).strip().lower()
         if sig:
+            if _OPAQUE_REPEAT_SKIP_RE.fullmatch(sig):
+                self._last_op_sig = ""
+                self.consecutive_same_op = 0
+                return self._check_hard_fuse()
             if _READ_OP_RE.search(sig):
                 self.read_ops_total += 1
                 self.read_ops_unique.add(sig)

@@ -251,5 +251,49 @@ class TestProgressWatchdog(unittest.TestCase):
         self.assertIn("累计输入 42,000（净增 12,000，缓存 71.4%）", summary_agy)
         self.assertNotIn("重复读取率", summary_agy)
 
+    def test_websearch_opaque_and_distinct_queries_do_not_trip_repeat_loop(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.codex_rpc import _codex_item
+
+        wd = ProgressLeaseWatchdog(declared_targets=[], repeat_loop_limit=6)
+        # 1) Parameterless opaque webSearch/google_search progress pings must never false-trip repeat_loop
+        #    or pollute read_ops_total.
+        for msg in ("Codex: webSearch", "AGY: web_search", "AGY: google_search", "Codex: webSearch:") * 3:
+            dec = wd.observe_progress_message(msg)
+            self.assertFalse(dec.tripped, dec.detail)
+        self.assertEqual(wd.read_ops_total, 0)
+
+        # 2) Distinct webSearch queries via _codex_item (including whitespace query fallback & action.queries)
+        recorded: list[str] = []
+
+        class _FakeTurn:
+            def progress(self, kind, *, command="", name="", params=None, started=False):
+                from gemini_bridge.gembridge_ext.multi_engine.runtime import tool_label
+                recorded.append(f"Codex: {tool_label(name or 'tool', params)}")
+
+        turn = _FakeTurn()
+        items = [
+            {"type": "webSearch", "query": "mcp code mode 2026"},
+            {"type": "webSearch", "query": "   ", "action": {"type": "search", "query": "tree-sitter sqlite mcp"}},
+            {"type": "webSearch", "query": ["ignored-list"], "action": {"type": "open_page", "url": "https://example.com/a"}},
+            {"type": "webSearch", "action": {"type": "find_in_page", "pattern": "thread/fork"}},
+            {"type": "webSearch", "action": {"type": "search", "queries": ["gembridge release", "codex app-server"]}},
+            {"type": "webSearch", "query": "watchfiles python"},
+        ]
+        for idx, it in enumerate(items):
+            _codex_item(turn, it, "item/started", f"ws_{idx}")
+            dec = wd.observe_progress_message(recorded[-1])
+            self.assertFalse(dec.tripped, f"Unexpected trip on distinct webSearch #{idx}: {recorded[-1]}")
+        self.assertIn("tree-sitter sqlite mcp", recorded[1])
+        self.assertIn("https://example.com/a", recorded[2])
+        self.assertIn("thread/fork", recorded[3])
+        self.assertIn("gembridge release", recorded[4])
+
+        # 3) Truly identical webSearch query (matching real tool_label output format) repeated 6x still trips
+        _codex_item(turn, {"type": "webSearch", "query": "same exact query"}, "item/started", "ws_same")
+        same_msg = recorded[-1]
+        for _ in range(5):
+            self.assertFalse(wd.observe_progress_message(same_msg).tripped)
+        self.assertEqual(wd.observe_progress_message(same_msg).reason, "repeat_loop")
+
 if __name__ == "__main__":
     unittest.main()

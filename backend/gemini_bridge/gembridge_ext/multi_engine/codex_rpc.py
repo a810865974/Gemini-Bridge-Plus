@@ -36,8 +36,23 @@ def _codex_item(turn, item, method, item_id):
     elif kind == "reasoning":
         turn.progress("reasoning")
     elif kind in ("mcpToolCall", "dynamicToolCall", "webSearch"):
-        turn.progress("tool", name=str(item.get("tool") or kind),
-                      params=item.get("arguments") or {"query": item.get("query")})
+        params = item.get("arguments")
+        if not isinstance(params, dict):
+            action = item.get("action") if isinstance(item.get("action"), dict) else {}
+            candidates: list[Any] = [
+                item.get("query"),
+                action.get("query"),
+                action.get("url"),
+                action.get("pattern"),
+            ]
+            raw_queries = action.get("queries")
+            if isinstance(raw_queries, list):
+                joined = ", ".join(q.strip() for q in raw_queries[:2] if isinstance(q, str) and q.strip())
+                if joined:
+                    candidates.append(joined)
+            ws_target = next((v.strip() for v in candidates if isinstance(v, str) and v.strip()), None)
+            params = {"query": ws_target} if ws_target else None
+        turn.progress("tool", name=str(item.get("tool") or kind), params=params)
 
 
 class CodexRpcClient:
