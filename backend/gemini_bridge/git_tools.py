@@ -370,13 +370,13 @@ def git_ship_sync(
     current_branch = ""
     toplevel_str = ""
     preflight_res = _run_git_sync(
-        git_bin, repo_dir, ["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD", "HEAD"],
+        git_bin, repo_dir, ["rev-parse", "--show-toplevel", "HEAD", "--abbrev-ref", "HEAD"],
         min(15.0, timeout_seconds), 4096,
     )
     if preflight_res["exit_code"] == 0:
         pf_lines = [ln.strip() for ln in (preflight_res.get("stdout") or "").splitlines() if ln.strip()]
         if len(pf_lines) >= 3:
-            toplevel_str, current_branch, current_head = pf_lines[0], pf_lines[1], pf_lines[2]
+            toplevel_str, current_head, current_branch = pf_lines[0], pf_lines[1], pf_lines[2]
     if not current_head:
         # Unborn HEAD fallback: resolve toplevel and symbolic branch cleanly.
         top_res = _run_git_sync(

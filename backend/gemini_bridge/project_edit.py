@@ -842,24 +842,44 @@ _VERIFY_META_CHARS = frozenset("|&;<>`$(){}[]*?~%!^@#\r\n")
 
 
 _DISALLOWED_PYTEST_FLAGS = frozenset({"-p", "-c", "--rootdir", "--confcutdir", "--override-ini", "-o"})
+_DISALLOWED_PYTEST_SHORT_PREFIXES = ("-p", "-c", "-o")
 
 
 def _path_stays_in_checkout(arg: str, checkout: Path) -> bool:
-    """Reject absolute or parent-escaping path arguments outside ``checkout``."""
+    """Reject absolute, drive-relative, symlink-escaping, or parent-escaping path arguments outside ``checkout``."""
     raw = str(arg or "").strip()
     if not raw:
         return True
-    if os.path.isabs(raw) or raw.startswith(("\\\\", "//")):
+    # Windows drive-relative (e.g. C:../outside) or drive-qualified path
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
         try:
             return Path(raw).resolve().is_relative_to(checkout)
         except OSError:
             return False
-    if ".." in Path(raw).parts:
+    if raw.startswith(("\\\\", "//")):
         try:
-            return (checkout / raw).resolve().is_relative_to(checkout)
+            return Path(raw).resolve().is_relative_to(checkout)
         except OSError:
             return False
-    return True
+    path_part = raw.split("::", 1)[0]
+    if not path_part:
+        return True
+    try:
+        cand = Path(path_part)
+        resolved = cand.resolve() if cand.is_absolute() else (checkout / cand).resolve()
+        return resolved.is_relative_to(checkout)
+    except OSError:
+        return False
+
+
+def _has_disallowed_pytest_flag(args: list[str]) -> bool:
+    for a in args:
+        flag = a.split("=", 1)[0]
+        if flag in _DISALLOWED_PYTEST_FLAGS:
+            return True
+        if not a.startswith("--") and any(a.startswith(p) and len(a) > len(p) for p in _DISALLOWED_PYTEST_SHORT_PREFIXES):
+            return True
+    return False
 
 
 def _parse_safe_verify_cmd(command: str, checkout: Path) -> list[str] | None:
@@ -889,13 +909,12 @@ def _parse_safe_verify_cmd(command: str, checkout: Path) -> list[str] | None:
     if base_name in ("python", "python3", "python.exe", "python3.exe"):
         if len(rest) >= 2 and rest[0] == "-m" and rest[1] in ("unittest", "pytest", "py_compile"):
             sub_args = rest[2:]
-            if rest[1] == "pytest":
-                if any(a.split("=", 1)[0] in _DISALLOWED_PYTEST_FLAGS for a in sub_args):
-                    return None
+            if rest[1] == "pytest" and _has_disallowed_pytest_flag(sub_args):
+                return None
             allowed = True
             check_args = sub_args
     elif base_name in ("pytest", "pytest.exe"):
-        if any(a.split("=", 1)[0] in _DISALLOWED_PYTEST_FLAGS for a in rest):
+        if _has_disallowed_pytest_flag(rest):
             return None
         allowed = True
         check_args = rest
@@ -907,7 +926,20 @@ def _parse_safe_verify_cmd(command: str, checkout: Path) -> list[str] | None:
     if not allowed:
         return None
     for arg in check_args:
+        if arg.startswith("--"):
+            if "=" in arg:
+                _, val = arg.split("=", 1)
+                if val and not _path_stays_in_checkout(val, checkout_resolved):
+                    return None
+            continue
         if arg.startswith("-"):
+            if len(arg) > 2:
+                tail = arg[2:]
+                if tail.startswith("="):
+                    tail = tail[1:]
+                if "/" in tail or "\\" in tail or ".." in tail or (len(tail) >= 2 and tail[1] == ":"):
+                    if not _path_stays_in_checkout(tail, checkout_resolved):
+                        return None
             continue
         if not _path_stays_in_checkout(arg, checkout_resolved):
             return None
@@ -949,9 +981,14 @@ def _run_safe_verify_cmds(checkout: Path, verify_cmds: list[str]) -> dict[str, A
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
+            from . import windows_jobs
+            run_env = windows_jobs.environment()
+        except Exception:
+            run_env = None
+        try:
             proc = subprocess.run(
                 argv, cwd=str(checkout), capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=60, **kwargs,
+                encoding="utf-8", errors="replace", timeout=60, env=run_env, **kwargs,
             )
             elapsed = round(time.monotonic() - t0, 3)
             ok = proc.returncode == 0

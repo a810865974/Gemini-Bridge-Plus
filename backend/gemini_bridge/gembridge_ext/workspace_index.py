@@ -83,6 +83,7 @@ class WorkspaceFileIndex:
                 and entry.mtime_ns == mtime_ns
                 and entry.size == size
                 and entry.max_bytes >= max_bytes
+                and entry.size <= max_bytes
             ):
                 self._entries.move_to_end(key)
                 self.hits += 1

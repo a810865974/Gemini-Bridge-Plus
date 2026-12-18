@@ -59,13 +59,36 @@ def _is_temp_db_path(path) -> bool:
         return True
 
 
-def _close_conn_set(conns: set[sqlite3.Connection]) -> None:
-    for conn in list(conns):
-        try:
-            conn.close()
-        except Exception:
-            pass
-    conns.clear()
+class _LocalConnHolder:
+    """Per-thread SQLite connection holder; closes its own connections when the thread exits."""
+
+    __slots__ = ("rw", "ro", "rw_in_use", "ro_in_use", "rw_epoch", "ro_epoch")
+
+    def __init__(self) -> None:
+        self.rw: sqlite3.Connection | None = None
+        self.ro: sqlite3.Connection | None = None
+        self.rw_in_use: bool = False
+        self.ro_in_use: bool = False
+        self.rw_epoch: int = -1
+        self.ro_epoch: int = -1
+
+    def close_slot(self, attr: str) -> None:
+        conn = getattr(self, attr, None)
+        setattr(self, attr, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close_all(self, *, skip_in_use: bool = False) -> None:
+        for attr in ("rw", "ro"):
+            if skip_in_use and getattr(self, f"{attr}_in_use", False):
+                continue
+            self.close_slot(attr)
+
+    def __del__(self) -> None:
+        self.close_all(skip_in_use=False)
 
 
 class Store(NoteRouting):
@@ -76,16 +99,26 @@ class Store(NoteRouting):
         self._persistent_pool = (not _is_temp_db_path(path)) if persistent_pool is None else bool(persistent_pool)
         self._conn_local = threading.local()
         self._conn_lock = threading.Lock()
-        self._pooled_conns: set[sqlite3.Connection] = set()
-        self._finalizer = weakref.finalize(self, _close_conn_set, self._pooled_conns)
+        self._pool_epoch = 0
         self._ensure_schema()
+
+    def _local_holder(self) -> _LocalConnHolder:
+        holder = getattr(self._conn_local, "holder", None)
+        if holder is None:
+            holder = _LocalConnHolder()
+            self._conn_local.holder = holder
+        return holder
 
     def close(self) -> None:
         with self._conn_lock:
-            _close_conn_set(self._pooled_conns)
-        for attr in ("rw", "ro"):
-            if hasattr(self._conn_local, attr):
-                setattr(self._conn_local, attr, None)
+            self._pool_epoch += 1
+            cur_epoch = self._pool_epoch
+        holder = getattr(self._conn_local, "holder", None)
+        if holder is not None:
+            for attr in ("rw", "ro"):
+                if not getattr(holder, f"{attr}_in_use", False):
+                    holder.close_slot(attr)
+                    setattr(holder, f"{attr}_epoch", cur_epoch)
 
     @contextmanager
     def _borrow_conn(self, *, readonly: bool = False):
@@ -93,25 +126,30 @@ class Store(NoteRouting):
             with closing(self._connect(readonly=readonly)) as db:
                 yield db
             return
+        holder = self._local_holder()
         attr = "ro" if readonly else "rw"
-        db = getattr(self._conn_local, attr, None)
+        in_use_attr = f"{attr}_in_use"
+        epoch_attr = f"{attr}_epoch"
+        if getattr(holder, in_use_attr, False):
+            with closing(self._connect(readonly=readonly)) as db:
+                yield db
+            return
+        cur_epoch = self._pool_epoch
+        if getattr(holder, epoch_attr) != cur_epoch:
+            holder.close_slot(attr)
+            setattr(holder, epoch_attr, cur_epoch)
+        db = getattr(holder, attr, None)
         if db is not None:
             try:
                 if db.in_transaction:
                     db.rollback()
             except sqlite3.Error:
-                with self._conn_lock:
-                    self._pooled_conns.discard(db)
-                try:
-                    db.close()
-                except Exception:
-                    pass
+                holder.close_slot(attr)
                 db = None
         if db is None:
             db = self._connect(readonly=readonly)
-            setattr(self._conn_local, attr, db)
-            with self._conn_lock:
-                self._pooled_conns.add(db)
+            setattr(holder, attr, db)
+        setattr(holder, in_use_attr, True)
         try:
             yield db
         except sqlite3.Error:
@@ -119,14 +157,13 @@ class Store(NoteRouting):
                 if db.in_transaction:
                     db.rollback()
             except sqlite3.Error:
-                setattr(self._conn_local, attr, None)
-                with self._conn_lock:
-                    self._pooled_conns.discard(db)
-                try:
-                    db.close()
-                except Exception:
-                    pass
+                holder.close_slot(attr)
             raise
+        finally:
+            setattr(holder, in_use_attr, False)
+            if getattr(holder, epoch_attr) != self._pool_epoch:
+                holder.close_slot(attr)
+                setattr(holder, epoch_attr, self._pool_epoch)
 
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=5)
@@ -1352,7 +1389,7 @@ class Store(NoteRouting):
                    json_extract(snapshot,'$.displayImpact') AS display_impact,
                    json_extract(snapshot,'$.allowOptions') AS allow_options,
                    json_extract(snapshot,'$.aiReview') AS ai_review,
-                   CASE WHEN action='run_command' THEN args END AS args FROM approvals
+                   CASE WHEN action IN ('run_command','run_checks') THEN args END AS args FROM approvals
             ORDER BY (status IN ('pending','approved','running')) DESC,created DESC LIMIT 80)
             SELECT r.*,c.label FROM recent r JOIN connections c ON c.id=r.cid
             WHERE r.seq<? ORDER BY r.seq DESC""",

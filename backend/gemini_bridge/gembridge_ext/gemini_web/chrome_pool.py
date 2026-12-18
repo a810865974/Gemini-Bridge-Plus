@@ -118,7 +118,7 @@ async def ensure_chrome_running(cfg: ChromePoolConfig, *, skip_initial_probe: bo
     if mode == "secondary_desktop" and os.name == "nt":
         for _ in range(10):
             res = await asyncio.to_thread(_windows_move_to_secondary_desktop, cfg)
-            if res.get("moved") or res.get("hwndCount"):
+            if res.get("moved") or res.get("reason") in ("unsupported_platform", "unsupported_windows_build"):
                 break
             await asyncio.sleep(0.25)
     return True

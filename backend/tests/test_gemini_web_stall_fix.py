@@ -595,6 +595,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         ):
             await driver._stream(object(), "task-r2-stale-dom", res, baseline=1, download_media=False, cancel_event=None)
         self.assertEqual(res.status, "zero_signal_stall")
+        self.assertFalse(res.zero_signal_fresh)
         self.assertLess(clock[0] - 100.0, 30.0)
 
 

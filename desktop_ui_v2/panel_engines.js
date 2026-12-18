@@ -574,12 +574,10 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
         btnEl.disabled = false;
         if (labelKey) btnEl.textContent = t(labelKey);
       }
-      if (nextWindowState) {
-        renderGeminiWebWindowState(targetEngine, {
-          ...(state.meGwWindowStates?.[targetEngine] || {}),
-          windowState: nextWindowState,
-        });
-      }
+      renderGeminiWebWindowState(targetEngine, {
+        ...(state.meGwWindowStates?.[targetEngine] || {}),
+        ...(nextWindowState ? { windowState: nextWindowState } : {}),
+      });
       refreshGeminiWebWindowStates();
     }
   }

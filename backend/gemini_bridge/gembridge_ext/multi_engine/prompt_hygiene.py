@@ -714,7 +714,7 @@ def _git_dirty_rel_paths(root: Path) -> set[str]:
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "status", "--porcelain"],
+            ["git", "--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain"],
             cwd=str(root),
             capture_output=True,
             text=True,

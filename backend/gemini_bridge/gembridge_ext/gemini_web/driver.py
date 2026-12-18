@@ -114,6 +114,7 @@ class GeminiWebResult:
     refusal_retried: bool = False
     empty_retried: bool = False
     zero_signal_retried: bool = False
+    zero_signal_fresh: bool = True
     page_visibility: str = ""
     viewport: str = ""
     net_tap_diag: list[str] = field(default_factory=list)
@@ -1829,6 +1830,7 @@ class GeminiWebDriver:
                     elif (
                         result.status == "zero_signal_stall"
                         and not result.zero_signal_retried
+                        and result.zero_signal_fresh
                         and result.connector_activated is not False
                     ):
                         retry_reason = "zero_signal_stall"
@@ -1858,7 +1860,8 @@ class GeminiWebDriver:
                             did_retry = False
                             async with self.pool.send_lock:
                                 await self.pool.wait_pacing()
-                                retry_pt = await cdp.eval(_js("""
+                                retry_pt = await cdp.eval(_js(f"""
+                                    if (responses.length <= {int(baseline)}) return null;
                                     const scope = last || document;
                                     let btn = [...scope.querySelectorAll(
                                         'button[aria-label*="Redo" i], button[aria-label*="Regenerate" i], '
@@ -1866,9 +1869,9 @@ class GeminiWebDriver:
                                         + 'button[aria-label*="重试"], button[aria-label*="重新生成"], '
                                         + 'button[data-test-id*="regenerate"], button[data-test-id*="redo"]'
                                     )].find(visible);
-                                    if (!btn && last) {
+                                    if (!btn && last) {{
                                         btn = [...last.querySelectorAll('button:has(mat-icon[fonticon="refresh"])')].find(visible);
-                                    }
+                                    }}
                                     return point(btn);
                                 """))
                                 if retry_pt:
@@ -2301,11 +2304,12 @@ class GeminiWebDriver:
                         f",req={int(bool(turn.get('sawRequest')))}"
                         f",act={int(bool(turn.get('sawActivity')))}"
                         f",chunks={chunk_count},text={text_len},thoughts={thoughts_len}"
-                        f",dom={last_dom_text_len},gen={int(generating)},load={int(loading_ui)}"
+                        f",dom={last_dom_text_len},fresh={int(fresh)},gen={int(generating)},load={int(loading_ui)}"
                         f",card={int(bool(mcp_card))},vis={result.page_visibility or '-'}"
                         f",hint={status_hint[:40]!r}"
                     )
                     result.net_tap_diag = (list(result.net_tap_diag or []) + [stall_snap])[-24:]
+                    result.zero_signal_fresh = bool(fresh)
                     result.status = "zero_signal_stall"
                     result.error = f"Gemini Web 零输出停滞超过 {int(zero_signal_s)}s"
                     return

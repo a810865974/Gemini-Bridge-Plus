@@ -134,6 +134,15 @@ class TestGeminiWebWindowState(unittest.TestCase):
         self.assertTrue(out2["ok"])
         self.assertEqual(out2["states"]["gemini_web"]["windowState"], "current_desktop")
 
+    def test_virtual_desktop_internal_manager_vtable_slots(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_web import virtual_desktop
+
+        by_label = {spec[1]: spec for spec in virtual_desktop._INTERNAL_MANAGER_SPECS}
+        # Win11 24H2: CreateDesktop is slot 11 (slot 10 is SwitchDesktopAndMoveForegroundView).
+        self.assertEqual(by_label["win11_24h2"][5:], (7, 11))
+        # Win11 22H2: GetDesktops is slot 8, CreateDesktop is slot 11.
+        self.assertEqual(by_label["win11_22h2"][5:], (8, 11))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,9 +124,12 @@ def _try_parse_direct_exec_argv(command: str, *, cwd=None, env=None) -> list[str
     cleaned: list[str] = []
     for tok in tokens:
         if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
-            cleaned.append(tok[1:-1])
+            inner = tok[1:-1]
         else:
-            cleaned.append(tok)
+            inner = tok
+        if '"' in inner or "'" in inner:
+            return None
+        cleaned.append(inner)
     exe_token = cleaned[0]
     if not exe_token:
         return None

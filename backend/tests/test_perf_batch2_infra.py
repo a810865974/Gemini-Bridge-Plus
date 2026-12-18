@@ -114,6 +114,80 @@ class TestPerfBatch2Infra(unittest.TestCase):
             self.assertEqual(len(res["grep"]["TOKEN_ONE"]), 2)
             self.assertEqual(len(res["grep"]["TOKEN_TWO"]), 2)
 
+    def test_git_ship_sync_expected_head_matches_commit_oid(self) -> None:
+        import shutil
+        from gemini_bridge.git_tools import git_ship_sync
+
+        git_bin = shutil.which("git")
+        self.assertTrue(git_bin)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for cmd in (
+                ["git", "init", "-b", "main"],
+                ["git", "config", "user.email", "test@example.com"],
+                ["git", "config", "user.name", "Test User"],
+            ):
+                subprocess.run(cmd, cwd=repo, check=True, capture_output=True)
+            (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+            ).stdout.strip()
+            (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+            res = git_ship_sync(git_bin, repo, ["a.txt"], "update a", push=False, expected_head=head_sha[:8])
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["branch"], "main")
+
+    def test_control_store_reentrant_tx_and_cross_thread_close(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "control.db"
+            store = Store(db_path, persistent_pool=True)
+            try:
+                # Re-entrant read_snapshot inside tx must not roll back the outer tx.
+                with store.tx() as outer_db:
+                    outer_db.execute("INSERT INTO state_meta(k, v) VALUES ('outer_k', 7)")
+                    with store.read_snapshot() as inner_db:
+                        self.assertIsNot(inner_db, outer_db)
+                with store.read_snapshot() as check_db:
+                    row = check_db.execute("SELECT v FROM state_meta WHERE k = 'outer_k'").fetchone()
+                    self.assertEqual(row[0], 7)
+
+                # Worker thread uses pool; main thread calls close(); worker reconnects cleanly via epoch.
+                worker_errs: list[Exception] = []
+                barrier_used = threading.Event()
+                barrier_closed = threading.Event()
+
+                def worker() -> None:
+                    try:
+                        with store.read_snapshot() as db:
+                            db.execute("SELECT 1").fetchone()
+                        barrier_used.set()
+                        barrier_closed.wait(timeout=5)
+                        with store.read_snapshot() as db:
+                            val = db.execute("SELECT v FROM state_meta WHERE k = 'outer_k'").fetchone()[0]
+                            self.assertEqual(val, 7)
+                    except Exception as exc:
+                        worker_errs.append(exc)
+
+                t = threading.Thread(target=worker)
+                t.start()
+                self.assertTrue(barrier_used.wait(timeout=5))
+                store.close()
+                barrier_closed.set()
+                t.join(timeout=5)
+                self.assertEqual(worker_errs, [])
+            finally:
+                store.close()
+
+    def test_direct_exec_rejects_escaped_inner_quotes(self) -> None:
+        from gemini_bridge.windows_jobs import _try_parse_direct_exec_argv
+
+        self.assertIsNone(_try_parse_direct_exec_argv('python -c "print(\\"hi\\")"'))
+        self.assertIsNone(_try_parse_direct_exec_argv("python -c 'it\\'s'"))
+
 
 if __name__ == "__main__":
     unittest.main()

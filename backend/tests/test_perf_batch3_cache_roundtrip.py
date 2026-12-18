@@ -89,6 +89,13 @@ class TestPerfBatch3CacheAndRoundtrip(unittest.TestCase):
                 "node --check -r ./evil.js ok.js",
                 "node --check ../outside.js",
                 "pytest -p evil_plugin",
+                "pytest -pevil_plugin",
+                "pytest -c../evil.ini",
+                "pytest -oaddopts=-x",
+                "pytest --basetemp=/outside/tmp",
+                r"pytest --junitxml=C:\outside\report.xml",
+                "python -m unittest discover -s/outside",
+                "python -m py_compile C:../outside.py",
                 f'"{sys.executable}" -m py_compile ../outside.py',
                 "C:/Windows/System32/python.exe -m pytest",
             ):
@@ -121,6 +128,58 @@ class TestPerfBatch3CacheAndRoundtrip(unittest.TestCase):
             lines = [ln for ln in rmap.splitlines() if ln.startswith("  - ") and ":" in ln and not ln.startswith("  - Layout:")]
             self.assertTrue(lines, rmap)
             self.assertIn("zzz_virtual_desktop.py", lines[0])
+
+    def test_workspace_index_cache_enforces_max_bytes_ceiling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "big.txt"
+            p.write_text("x" * 200, encoding="utf-8")
+            cache = WorkspaceFileIndex()
+            calls: list[int] = []
+
+            def reader(path: Path, limit: int) -> tuple[str, str]:
+                calls.append(limit)
+                data = path.read_text(encoding="utf-8")
+                if len(data) > limit:
+                    raise ValueError("too large")
+                return data, "sha"
+
+            cache.get_or_read(p, 500, reader)
+            self.assertEqual(calls, [500])
+            # Smaller max_bytes than file size must miss cache and let reader enforce size limit.
+            with self.assertRaises(ValueError):
+                cache.get_or_read(p, 100, reader)
+            self.assertEqual(calls, [500, 100])
+
+    def test_run_checks_approval_read_includes_commands_and_risk(self) -> None:
+        import json
+        import time
+        from gemini_bridge.control_store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "control.db", persistent_pool=False)
+            try:
+                now = time.time()
+                with store.tx() as db:
+                    db.execute("INSERT INTO connections(id, label) VALUES (?,?)", ("c1", "TestClient"))
+                    db.execute(
+                        """INSERT INTO approvals(id, cid, project, action, targets, args, diff, impact, snapshot, created, expires, status)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            "a1", "c1", "p1", "run_checks",
+                            json.dumps([tmp]),
+                            json.dumps({"commands": ["python -m unittest tests/test_a.py"]}),
+                            None, "run_checks ...", json.dumps({"allowOptions": []}),
+                            now, now + 60, "pending",
+                        ),
+                    )
+                res = store.approvals()
+                self.assertEqual(len(res["items"]), 1)
+                item = res["items"][0]
+                self.assertEqual(item["commands"], ["python -m unittest tests/test_a.py"])
+                self.assertIn("python -m unittest", item["command"])
+                self.assertIn(item["risk"], ("normal", "high"))
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

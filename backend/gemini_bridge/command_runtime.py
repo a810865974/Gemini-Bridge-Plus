@@ -572,6 +572,8 @@ def register_commands(ctx):
                 "elapsed_seconds": res.elapsed_seconds,
             }
             if not ok or not compact:
+                if res.compacted:
+                    item["compacted"] = res.compacted
                 item["stdout_tail"] = res.stdout_tail
                 item["stderr_tail"] = res.stderr_tail
                 if res.full_log_path:

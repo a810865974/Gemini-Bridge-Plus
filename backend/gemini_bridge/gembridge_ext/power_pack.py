@@ -364,7 +364,10 @@ def _grep_multi_with_rg(
                 return (buckets, reasons), "hit_limit"
         return (buckets, reasons), None
 
-    res, proc_reason, err = _run_inspect_process(cmd, base, collect, no_match_code=1)
+    proc_out = _run_inspect_process(cmd, base, collect, no_match_code=1)
+    if proc_out is None:
+        return None
+    res, proc_reason, err = proc_out
     if err:
         return None
     buckets, reasons = res

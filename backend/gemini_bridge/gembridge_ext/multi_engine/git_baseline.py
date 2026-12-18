@@ -147,20 +147,37 @@ def _read_blobs_batch(repo: Path, tree: str, rels: list[str]) -> dict[str, bytes
         rel = rels[0]
         return {rel: _read_blob(repo, tree, rel)}
     results: dict[str, bytes | None] = {rel: None for rel in rels}
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return results
     proc = None
+    watchdog = None
     try:
+        import threading
         kwargs: dict[str, Any] = {}
         if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            kwargs["creationflags"] = CREATE_NO_WINDOW
         proc = subprocess.Popen(
-            ["git", "cat-file", "--batch"],
+            [git_bin, "--no-optional-locks", "cat-file", "--batch"],
             cwd=str(repo),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=_utf8_env(),
             **kwargs,
         )
         assert proc.stdin is not None and proc.stdout is not None
+
+        def _kill_on_timeout() -> None:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+        watchdog = threading.Timer(20.0, _kill_on_timeout)
+        watchdog.daemon = True
+        watchdog.start()
         payload = "".join(f"{tree}:./{rel}\n" for rel in rels).encode("utf-8")
 
         def _feed_stdin() -> None:
@@ -176,7 +193,6 @@ def _read_blobs_batch(repo: Path, tree: str, rels: list[str]) -> dict[str, bytes
                     except OSError:
                         pass
 
-        import threading
         feeder = threading.Thread(target=_feed_stdin, daemon=True)
         feeder.start()
         try:
@@ -186,12 +202,13 @@ def _read_blobs_batch(repo: Path, tree: str, rels: list[str]) -> dict[str, bytes
                     break
                 line = header.rstrip(b"\r\n")
                 parts = line.split(b" ")
-                if len(parts) < 3 or parts[1] != b"blob" or not parts[2].isdigit():
+                if len(parts) < 3 or not parts[2].isdigit():
                     continue
+                obj_type = parts[1]
                 size = int(parts[2])
                 if size < 0:
                     continue
-                if size > MAX_FILE_BYTES:
+                if obj_type != b"blob" or size > MAX_FILE_BYTES:
                     rem = size + 1
                     while rem > 0:
                         chunk = proc.stdout.read(min(65536, rem))
@@ -204,6 +221,8 @@ def _read_blobs_batch(repo: Path, tree: str, rels: list[str]) -> dict[str, bytes
                 if len(data) == size:
                     results[rel] = data
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             try:
                 proc.stdout.close()
             except OSError:
@@ -212,6 +231,8 @@ def _read_blobs_batch(repo: Path, tree: str, rels: list[str]) -> dict[str, bytes
         proc.wait(timeout=15)
         return results
     except Exception:
+        if watchdog is not None:
+            watchdog.cancel()
         if proc is not None:
             try:
                 proc.kill()

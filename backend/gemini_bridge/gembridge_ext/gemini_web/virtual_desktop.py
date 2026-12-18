@@ -26,9 +26,9 @@ IID_IUNKNOWN = "{00000000-0000-0000-C000-000000000046}"
 # Ordered newest-first across Win11 24H2 -> Win11 23H2 -> Win11 22H2 -> Win10 2004-22H2.
 # Tuple: (iid_str, label, has_monitor_arg, move_slot, current_slot, desktops_slot, create_slot)
 _INTERNAL_MANAGER_SPECS: tuple[tuple[str, str, bool, int, int, int, int], ...] = (
-    ("{53F5CA0B-158F-4124-900C-057158060B27}", "win11_24h2", False, 4, 6, 7, 10),
+    ("{53F5CA0B-158F-4124-900C-057158060B27}", "win11_24h2", False, 4, 6, 7, 11),
     ("{A3175F2D-239C-4BD2-8AA0-EEBA8B0B138E}", "win11_23h2", False, 4, 6, 7, 10),
-    ("{B2F925B9-5A0F-4D2E-9F4D-2B1507593C10}", "win11_22h2", True, 4, 6, 7, 10),
+    ("{B2F925B9-5A0F-4D2E-9F4D-2B1507593C10}", "win11_22h2", True, 4, 6, 8, 11),
     ("{F31574D6-B682-4CDC-BD56-1827860ABEC6}", "win10_2004", False, 4, 6, 7, 10),
 )
 
@@ -217,28 +217,65 @@ def _get_desktop_at(mgr: ct.c_void_p, spec: tuple[str, str, bool, int, int, int,
         _com_release(arr)
 
 
+def _com_same_object(ptr_a: ct.c_void_p | None, ptr_b: ct.c_void_p | None) -> bool:
+    """Compare two COM interface pointers by canonical IUnknown identity (vtable slot 0)."""
+    if not ptr_a or not ptr_a.value or not ptr_b or not ptr_b.value:
+        return False
+    unk_a = ct.c_void_p()
+    unk_b = ct.c_void_p()
+    try:
+        iid_unk = _guid_from_str(IID_IUNKNOWN)
+        qi_a = _vtable_fn(ptr_a, 0, ct.c_long, ct.POINTER(_GUID), ct.POINTER(ct.c_void_p))
+        qi_b = _vtable_fn(ptr_b, 0, ct.c_long, ct.POINTER(_GUID), ct.POINTER(ct.c_void_p))
+        if qi_a(ptr_a, ct.byref(iid_unk), ct.byref(unk_a)) != 0 or not unk_a.value:
+            return False
+        if qi_b(ptr_b, ct.byref(iid_unk), ct.byref(unk_b)) != 0 or not unk_b.value:
+            return False
+        return bool(unk_a.value == unk_b.value)
+    except Exception:
+        return False
+    finally:
+        _com_release(unk_a)
+        _com_release(unk_b)
+
+
 def move_window_to_secondary_desktop(hwnd: int, *, create_if_missing: bool = True) -> dict[str, Any]:
-    """Move ``hwnd`` to Virtual Desktop #2 (index 1). Returns status dict; never raises."""
+    """Move ``hwnd`` to a non-active Virtual Desktop (index 1, or index 0 if user is currently on index 1). Never raises."""
     if os.name != "nt" or not hwnd:
         return {"ok": False, "moved": False, "reason": "unsupported_platform"}
     try:
         with _ComScope():
-            sp = mgr = view = target_desktop = None
+            sp = mgr = view = target_desktop = current_desktop = None
             try:
                 sp = _co_create_instance(CLSID_IMMERSIVE_SHELL, IID_SERVICE_PROVIDER)
                 acquired = _acquire_internal_manager(sp)
                 if acquired is None:
                     return {"ok": False, "moved": False, "reason": "unsupported_windows_build"}
                 mgr, spec = acquired
+                _, _, has_mon, move_slot, current_slot, _, _ = spec
                 view = _get_view_for_hwnd(sp, hwnd)
                 target_desktop, created = _get_desktop_at(mgr, spec, 1, create_if_missing=create_if_missing)
-                move_slot = spec[3]
+                if not created:
+                    cur = ct.c_void_p()
+                    if has_mon:
+                        get_cur = _vtable_fn(mgr, current_slot, ct.c_long, ct.c_void_p, ct.POINTER(ct.c_void_p))
+                        hr_cur = get_cur(mgr, None, ct.byref(cur))
+                    else:
+                        get_cur = _vtable_fn(mgr, current_slot, ct.c_long, ct.POINTER(ct.c_void_p))
+                        hr_cur = get_cur(mgr, ct.byref(cur))
+                    if hr_cur == 0 and cur.value:
+                        current_desktop = cur
+                        if _com_same_object(current_desktop, target_desktop):
+                            alt_desktop, _ = _get_desktop_at(mgr, spec, 0, create_if_missing=False)
+                            _com_release(target_desktop)
+                            target_desktop = alt_desktop
                 move_fn = _vtable_fn(mgr, move_slot, ct.c_long, ct.c_void_p, ct.c_void_p)
                 hr = move_fn(mgr, view, target_desktop)
                 if hr != 0:
                     return {"ok": False, "moved": False, "reason": f"move_hr_0x{hr & 0xFFFFFFFF:08X}", "build": spec[1]}
                 return {"ok": True, "moved": True, "createdDesktop": created, "build": spec[1]}
             finally:
+                _com_release(current_desktop)
                 _com_release(target_desktop)
                 _com_release(view)
                 _com_release(mgr)
