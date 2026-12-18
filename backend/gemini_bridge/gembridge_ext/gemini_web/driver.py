@@ -663,12 +663,29 @@ async def probe_mode_menu(cdp: CdpSession) -> dict[str, Any]:
         await menu.close()
 
 
+_TIER_FAST = frozenset({"fast", "light", "tier:fast", "tier:light"})
+_TIER_DEEP = frozenset({"deep", "heavy", "strong", "tier:deep", "tier:heavy", "tier:strong"})
+_VER_PREFIX_RE = re.compile(r"^(?:gemini\s+)?\d+(?:\.\d+)?\s+", re.I)
+
+
+def _norm_model_name(text: str) -> str:
+    return _VER_PREFIX_RE.sub("", str(text or "").strip().casefold())
+
+
 def _model_label(item):
     return item["title"] if item["isWebAuto"] else item["subtitle"] or item["label"]
 
 
 def _choose_model(models, target, result, *, strict: bool = False):
-    key = target.casefold()
+    key = target.casefold().strip()
+    if key in _TIER_FAST or key in _TIER_DEEP:
+        unlocked = [m for m in models if not m["locked"] and not m["isWebAuto"]]
+        if not unlocked:
+            unlocked = [m for m in models if not m["locked"]]
+        if unlocked:
+            return unlocked[0] if key in _TIER_FAST else unlocked[-1]
+        result.model_warning = f"未找到可用模型（目标档位 {target}）"
+        return None
     if key == "web_auto":
         match = next((m for m in models if m["isWebAuto"]), None)
     else:
@@ -679,7 +696,18 @@ def _choose_model(models, target, result, *, strict: bool = False):
                     m for m in models
                     if any(m[field].strip().casefold() == key for field in ("subtitle", "title", "label"))
                 ]
-                match = exact[0] if len(exact) == 1 else None
+                if len(exact) == 1:
+                    match = exact[0]
+                elif not exact:
+                    norm_key = _norm_model_name(key)
+                    norm_exact = [
+                        m for m in models
+                        if norm_key and any(
+                            _norm_model_name(m[field]) == norm_key
+                            for field in ("subtitle", "title", "label")
+                        )
+                    ]
+                    match = norm_exact[0] if len(norm_exact) == 1 else None
             else:
                 match = next((m for m in models if any(
                     key in m[field].casefold() for field in ("subtitle", "title", "label")
@@ -690,7 +718,8 @@ def _choose_model(models, target, result, *, strict: bool = False):
     if strict:
         result.model_warning = reason
         return None
-    available = [m for m in reversed(models) if not m["locked"]]
+    prefer_fast = _norm_model_name(key) in ("hydrogen", "flash")
+    available = [m for m in (models if prefer_fast else reversed(models)) if not m["locked"]]
     fallback = next((m for m in available if not m["isWebAuto"]), available[0] if available else None)
     result.model_warning = reason + (f"，已自动降级为 {_model_label(fallback)}" if fallback else "，无可用模型")
     return fallback

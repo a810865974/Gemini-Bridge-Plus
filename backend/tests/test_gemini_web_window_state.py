@@ -143,6 +143,23 @@ class TestGeminiWebWindowState(unittest.TestCase):
         # Win11 22H2: GetDesktops is slot 8, CreateDesktop is slot 11.
         self.assertEqual(by_label["win11_22h2"][5:], (8, 11))
 
+    def test_choose_model_dynamic_tiers_and_version_prefix_normalization(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_web import driver as gw_driver
+
+        models = [
+            {"testId": "auto", "title": "自动", "subtitle": "根据需求调整回答", "label": "自动", "locked": False, "isWebAuto": True},
+            {"testId": "m1", "title": "日常帮助", "subtitle": "4 Hydrogen", "label": "日常帮助 4 Hydrogen", "locked": False, "isWebAuto": False},
+            {"testId": "m2", "title": "更深入的分析", "subtitle": "Neon", "label": "更深入的分析 Neon", "locked": False, "isWebAuto": False},
+        ]
+        res = gw_driver.GeminiWebResult(False, "")
+        self.assertEqual(gw_driver._choose_model(models, "fast", res, strict=True)["testId"], "m1")
+        self.assertEqual(gw_driver._choose_model(models, "deep", res, strict=True)["testId"], "m2")
+        # Version-prefix normalized strict match ("4 Neon" -> "Neon")
+        self.assertEqual(gw_driver._choose_model(models, "4 Neon", res, strict=True)["testId"], "m2")
+        # Single unlocked model gracefully maps both fast and deep to the sole model
+        only_one = [models[0], models[1], {**models[2], "locked": True}]
+        self.assertEqual(gw_driver._choose_model(only_one, "deep", res, strict=True)["testId"], "m1")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -276,21 +276,6 @@
             </div>
           </details>
         </div>
-
-        <div class="card" id="skills-card">
-          <div class="card-head">
-            <div>
-              <h2 data-i18n="plugins.skillsTitle">协作技能（Skills）</h2>
-              <p class="muted small" style="margin:2px 0 0;" data-i18n="plugins.skillsSub">查看、复制或直接编辑本机协作技能与调度规则（SKILL.md）</p>
-            </div>
-            <div class="row-actions">
-              <span class="pill" id="skills-count">—</span>
-              <button type="button" class="btn btn-secondary btn-xs" id="btn-skills-open-dir" data-i18n="plugins.skillsOpenDir">打开目录</button>
-              <button type="button" class="btn btn-secondary btn-xs" id="btn-skills-refresh" data-i18n="plugins.refresh">刷新状态</button>
-            </div>
-          </div>
-          <div id="skills-list" class="stack"></div>
-        </div>
       </section>
 
       <!-- CHECKPOINTS & ACTIVITY -->
@@ -381,6 +366,21 @@
                 <input type="checkbox" id="set-skip-session-ticket" aria-describedby="set-skip-session-ticket-desc" />
                 <span class="toggle-slider"></span>
               </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="card settings-card" id="settings-guide-card">
+          <div class="card-head">
+            <h2 data-i18n="settings.guideTitle">Gemini 记忆与技能一键导入</h2>
+          </div>
+          <div class="settings-list">
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-label" data-i18n="settings.guideLabel">一键同步协作约定与本地代码技能</div>
+                <div class="setting-desc" data-i18n="settings.guideDesc">复制后直接发给 Gemini，让它自动写入长期记忆并创建/更新对应技能（单引擎本机协作与多引擎均适用，无需单独开启 Codex/AGY）。</div>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-settings-copy-guide" data-i18n="settings.copyGuide">复制导入提示词</button>
             </div>
           </div>
         </div>

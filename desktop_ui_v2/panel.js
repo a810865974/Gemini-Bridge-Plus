@@ -210,74 +210,9 @@ function applyTheme(theme) {
 function loadPluginView() {
   hub.loadBuiltinPlugins();
   refreshHub();
-  loadLocalSkills();
   if (!state.aiConfigLoaded) loadAiConfig();
   if (!state.meConfig) engines.loadMultiEngineConfig();
   if (state.meExpanded && !state.meModels) engines.loadMultiEngineModels();
-}
-
-async function loadLocalSkills() {
-  const bridge = api();
-  if (!bridge || !bridge.list_local_skills) return;
-  try {
-    const res = await bridge.list_local_skills();
-    if (res && res.ok) {
-      state.localSkills = Array.isArray(res.skills) ? res.skills : [];
-      renderLocalSkills();
-    }
-  } catch (err) {
-    console.warn("loadLocalSkills failed", err);
-  }
-}
-
-function renderLocalSkills() {
-  const listEl = document.getElementById("skills-list");
-  const countEl = document.getElementById("skills-count");
-  if (!listEl) return;
-  const skills = Array.isArray(state.localSkills) ? state.localSkills : [];
-  if (countEl) countEl.textContent = t("plugins.skillsCount", { n: skills.length });
-  if (!skills.length) {
-    listEl.innerHTML = `<div class="muted small" style="padding:8px 2px;">${esc(t("plugins.skillsEmpty"))}</div>`;
-    return;
-  }
-  const openIds = new Set(
-    Array.from(listEl.querySelectorAll("details.skill-item[open]")).map((el) => el.dataset.skillId)
-  );
-  listEl.innerHTML = skills
-    .map((sk) => {
-      const mtimeStr = sk.mtime ? new Date(sk.mtime * 1000).toLocaleString() : "";
-      const isOpen = openIds.has(sk.id) ? " open" : "";
-      return `
-        <details class="skill-item" data-skill-id="${esc(sk.id)}"${isOpen}>
-          <summary class="skill-item-summary">
-            <div class="skill-item-main">
-              <span class="gb-chevron-wrap" style="margin-top:3px;" aria-hidden="true">${GB_CHEVRON_SVG}</span>
-              <div class="skill-item-meta">
-                <div class="skill-item-title">
-                  <span>${esc(sk.name || sk.id)}</span>
-                  ${mtimeStr ? `<span class="muted small" style="font-weight:400;">${esc(mtimeStr)}</span>` : ""}
-                </div>
-                ${sk.description ? `<div class="skill-item-desc">${esc(sk.description)}</div>` : ""}
-                <div class="skill-item-path">${esc(sk.path || "")}</div>
-              </div>
-            </div>
-            <div class="row-actions" style="flex-shrink:0;">
-              <button type="button" class="btn btn-secondary btn-xs" data-skill-copy="${esc(sk.id)}">${esc(t("plugins.skillsCopy"))}</button>
-            </div>
-          </summary>
-          <div class="skill-item-body">
-            <textarea class="skill-editor" data-skill-editor="${esc(sk.id)}" spellcheck="false">${esc(sk.content || "")}</textarea>
-            <div class="skill-editor-foot">
-              <span class="muted small">${esc(t("plugins.skillsEditHint"))}</span>
-              <div class="row-actions">
-                <button type="button" class="btn btn-ghost btn-xs" data-skill-reset="${esc(sk.id)}">${esc(t("plugins.skillsReset"))}</button>
-                <button type="button" class="btn btn-primary btn-xs" data-skill-save="${esc(sk.id)}">${esc(t("plugins.skillsSave"))}</button>
-              </div>
-            </div>
-          </div>
-        </details>`;
-    })
-    .join("");
 }
 
 function renderActiveView(view) {
@@ -287,7 +222,6 @@ function renderActiveView(view) {
   else if (view === "plugins") {
     if (state.hub) renderHub();
     else renderBuiltinPlugins();
-    renderLocalSkills();
   }
 }
 
@@ -554,74 +488,10 @@ function bindEvents() {
 
   overview.bindEvents();
 
-  const btnSkillsOpenDir = document.getElementById("btn-skills-open-dir");
-  if (btnSkillsOpenDir) {
-    btnSkillsOpenDir.addEventListener("click", async () => {
-      const res = await api().open_skill_folder();
-      if (!res.ok) toast(res.error || t("common.openFailed"), true);
-    });
-  }
-  const btnSkillsRefresh = document.getElementById("btn-skills-refresh");
-  if (btnSkillsRefresh) {
-    btnSkillsRefresh.addEventListener("click", () => loadLocalSkills());
-  }
-  const skillsListEl = document.getElementById("skills-list");
-  if (skillsListEl) {
-    skillsListEl.addEventListener("click", async (e) => {
-      const copyBtn = e.target.closest("[data-skill-copy]");
-      if (copyBtn) {
-        e.preventDefault();
-        e.stopPropagation();
-        const sid = copyBtn.dataset.skillCopy;
-        const sk = (state.localSkills || []).find((x) => x.id === sid);
-        const editor = skillsListEl.querySelector(`[data-skill-editor="${CSS.escape(sid)}"]`);
-        const text = editor ? editor.value : (sk?.content || "");
-        if (!text) return;
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(text);
-          } else if (api()?.copy_text) {
-            await api().copy_text(text);
-          }
-          toast(t("plugins.skillsCopied", { name: sk?.name || sid }));
-        } catch {
-          toast(t("common.copyFailed"), true);
-        }
-        return;
-      }
-      const resetBtn = e.target.closest("[data-skill-reset]");
-      if (resetBtn) {
-        const sid = resetBtn.dataset.skillReset;
-        const sk = (state.localSkills || []).find((x) => x.id === sid);
-        const editor = skillsListEl.querySelector(`[data-skill-editor="${CSS.escape(sid)}"]`);
-        if (editor && sk) editor.value = sk.content || "";
-        return;
-      }
-      const saveBtn = e.target.closest("[data-skill-save]");
-      if (saveBtn) {
-        const sid = saveBtn.dataset.skillSave;
-        const editor = skillsListEl.querySelector(`[data-skill-editor="${CSS.escape(sid)}"]`);
-        if (!editor) return;
-        saveBtn.disabled = true;
-        try {
-          const res = await api().save_local_skill(sid, editor.value);
-          if (!res || !res.ok) {
-            toast(res?.error || t("plugins.skillsSaveFailed"), true);
-            return;
-          }
-          const sk = (state.localSkills || []).find((x) => x.id === sid);
-          if (sk) {
-            sk.content = editor.value;
-            sk.name = res.name || sk.name;
-            sk.description = res.description ?? sk.description;
-            sk.mtime = res.mtime || sk.mtime;
-          }
-          renderLocalSkills();
-          toast(t("plugins.skillsSaved", { name: res.name || sid }));
-        } finally {
-          saveBtn.disabled = false;
-        }
-      }
+  const btnSettingsCopyGuide = document.getElementById("btn-settings-copy-guide");
+  if (btnSettingsCopyGuide) {
+    btnSettingsCopyGuide.addEventListener("click", () => {
+      engines.copyGeminiCollabGuide(btnSettingsCopyGuide);
     });
   }
 

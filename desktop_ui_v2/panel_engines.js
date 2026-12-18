@@ -645,7 +645,9 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     const limitLabel = state.lang === "en" ? round.promptEn : round.promptZh;
     return [
       t("eng.guideIntro", { shortName: APP_SHORT_NAME, appName: APP_NAME }),
+      t("eng.guideCore"),
       t("eng.guideEfficiency", { engines: engineNames }),
+      t("eng.guideReview"),
       t("eng.guideVerification"),
       t("eng.guideRoundLimit", { limit: limitLabel }),
       t("eng.guideRoundtable", { codex: codex.shortName, agy: agy.shortName }),
@@ -655,6 +657,13 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   }
 
   async function copyGeminiCollabGuide(btnEl) {
+    if (!state.meConfig) {
+      try {
+        await loadMultiEngineConfig();
+      } catch {
+        // Fallback to default round limit if config probe fails.
+      }
+    }
     const text = buildGeminiCollabGuidePrompt();
     try {
       const api = window.pywebview?.api;
@@ -926,15 +935,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   <span class="toggle-slider"></span>
                 </label>
               </div>
-              <div class="tp-sub-row">
-                <div class="tp-sub-main" data-gb-tip="${esc(t("eng.guideTip"))}">
-                  <div class="tp-sub-title">
-                    <span>${esc(t("eng.guide"))}</span>
-                    <span class="pill pill-muted">${esc(t("eng.guideSync"))}</span>
-                  </div>
-                </div>
-                <button type="button" class="btn btn-secondary btn-xs" id="btn-me-copy-guide">${esc(t("eng.copyGuide"))}</button>
-              </div>
               <div class="me-cli-note">
                 <div class="me-cli-note-body">
                   <div class="me-cli-note-title">${esc(t("eng.cliNoteTitle"))}</div>
@@ -1002,14 +1002,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   }
 
   async function handleClick(e, next) {
-    const meCopyGuideBtn = e.target.closest("#btn-me-copy-guide");
-    if (meCopyGuideBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      copyGeminiCollabGuide(meCopyGuideBtn);
-      return;
-    }
-
     const meRefreshBtn = e.target.closest("#btn-me-refresh-models");
     if (meRefreshBtn) {
       e.preventDefault();
@@ -1142,5 +1134,5 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     return next(e);
   }
 
-  return { bindEvents, handleClick, loadMultiEngineConfig, loadMultiEngineModels, populateMultiEngineModelSelects, renderMultiEngineCard };
+  return { bindEvents, handleClick, copyGeminiCollabGuide, loadMultiEngineConfig, loadMultiEngineModels, populateMultiEngineModelSelects, renderMultiEngineCard };
 }
