@@ -600,12 +600,29 @@ test("file paths are deduplicated by full path and probe and command sections st
   assert.ok(!probe.includes("td-summary-items"));
   const probeWithPaths = render(
     "project_inspect",
-    '读 desktop_ui.py、project_edit.py +3；搜 "list_local_skills" +3 · E:\\repo\\a.py, E:\\repo\\b.py',
+    '读 desktop_ui.py、project_edit.py +1；搜 "list_local_skills" +3 · E:\\repo\\src\\a.py, E:\\repo\\tests\\b.py',
   );
-  assert.ok(probeWithPaths.includes("读：desktop_ui.py、project_edit.py +3"));
   assert.ok(probeWithPaths.includes("搜：&quot;list_local_skills&quot; +3</li>"));
-  assert.ok(!probeWithPaths.includes("E:\\repo\\a.py</li>"));
+  assert.ok(!probeWithPaths.includes("读：desktop_ui.py"));
+  assert.match(probeWithPaths, /src\/<\/span><strong>a\.py<\/strong>[\s\S]*tests\/<\/span><strong>b\.py<\/strong>/);
+  assert.ok(probeWithPaths.includes('title="E:\\repo\\src\\a.py"'));
   assert.ok(probeWithPaths.includes("data-copy-summary="));
+  const probeReadOnly = render(
+    "project_inspect",
+    "读 a.py、b.py · E:\\repo\\src\\a.py, E:\\repo\\src\\b.py",
+  );
+  assert.match(probeReadOnly, /<strong>读取 2 个文件<\/strong>/);
+  assert.match(probeReadOnly, /<strong>a\.py<\/strong>[\s\S]*<strong>b\.py<\/strong>/);
+  const probeSearchOnly = render("project_inspect", '搜 "needle" · E:\\repo');
+  assert.ok(probeSearchOnly.includes("搜：&quot;needle&quot;</li>"));
+  assert.ok(!probeSearchOnly.includes("<strong>repo</strong>"));
+  const probeSymbol = render("project_inspect", "符 a.py:Foo.bar · E:\\repo\\src\\a.py");
+  assert.ok(probeSymbol.includes("符号：a.py:Foo.bar</li>"));
+  assert.match(probeSymbol, /<strong>a\.py<\/strong>/);
+  const probeOutline = render("project_inspect", "纲 a.py · E:\\repo\\src\\a.py");
+  assert.match(probeOutline, /<strong>读取 1 个文件<\/strong>/);
+  assert.ok(!probeOutline.includes("大纲："));
+  assert.match(probeOutline, /<strong>a\.py<\/strong>/);
   const command = 'echo "x · y"\r\n  echo "quoted"';
   const html = render("run_command", command + " · E:\\repo");
   assert.ok(html.includes(`<pre class="td-summary-command"><code>${escapeHtml(command)}</code></pre>`));

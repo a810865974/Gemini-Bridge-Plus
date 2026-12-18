@@ -251,13 +251,25 @@
     if (step.action === "git_exec") return gitSummary(summary, en);
     if (step.action === "project_inspect") {
       const split = summary.lastIndexOf(scopeSeparator);
-      const body = split > 0 && scopePaths(summary.slice(split + scopeSeparator.length))
-        ? summary.slice(0, split)
-        : summary;
-      const groups = body.split("；").map((section) => /^(读|搜|列|纲) (.+)$/.exec(section));
+      const paths = split > 0 ? scopePaths(summary.slice(split + scopeSeparator.length)) : null;
+      const body = paths ? summary.slice(0, split) : summary;
+      const groups = body.split("；").map((section) => /^(读|符|搜|列|纲) (.+)$/.exec(section));
       if (!groups.every(Boolean)) return null;
-      const labels = en ? { 读: "Read", 搜: "Search", 列: "Directories", 纲: "Outline" } : { 读: "读", 搜: "搜", 列: "列目录", 纲: "大纲" };
-      return { rows: groups.map(([, kind, text]) => ({ label: labels[kind], items: text.split("、") })) };
+      const labels = en
+        ? { 读: "Read", 符: "Symbol", 搜: "Search", 列: "Directories", 纲: "Outline" }
+        : { 读: "读", 符: "符号", 搜: "搜", 列: "列目录", 纲: "大纲" };
+      const hasFileReads = groups.some(([, kind]) => kind === "读" || kind === "纲" || kind === "符");
+      const fileChipRows = hasFileReads && paths?.length ? fileRows(paths, step.projectRoot) : [];
+      const probeRows = groups
+        .filter(([, kind]) => !(fileChipRows.length && (kind === "读" || kind === "纲")))
+        .map(([, kind, text]) => ({ label: labels[kind], items: text.split("、") }));
+      if (fileChipRows.length) {
+        const title = en
+          ? `Read ${fileChipRows.length} ${fileChipRows.length === 1 ? "file" : "files"}`
+          : `读取 ${fileChipRows.length} 个文件`;
+        return { title: probeRows.length ? "" : title, probeRows, rows: fileChipRows };
+      }
+      return { rows: probeRows };
     }
     if (step.action === "run_command") {
       const split = summary.lastIndexOf(scopeSeparator);
@@ -288,13 +300,23 @@
     const renderRows = (entries) => entries.map((row) => row.full
       ? `<li title="${esc(row.full)}"><span class="td-summary-path-prefix">${esc(row.directory)}</span><strong>${esc(row.name)}</strong></li>`
       : `<li class="td-summary-probe-row">${esc(row.label + colon + row.items.join(sep))}</li>`).join("");
+    const probeRows = view.probeRows || [];
     const hasHeading = Boolean(view.title || view.command || view.cwd);
-    if (!hasHeading) {
+    if (!hasHeading && !probeRows.length) {
       return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}">
         <div class="td-summary-header">
           ${rows.length ? `<ul class="td-summary-rows td-summary-heading">${renderRows(rows)}</ul>` : `<div class="td-summary-heading"></div>`}
           ${copyButton}
         </div>
+      </div>`;
+    }
+    if (!hasHeading && probeRows.length) {
+      return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}">
+        <div class="td-summary-header">
+          <ul class="td-summary-rows td-summary-heading">${renderRows(probeRows)}</ul>
+          ${copyButton}
+        </div>
+        ${rows.length ? `<ul class="td-summary-rows">${renderRows(rows)}</ul>` : ""}
       </div>`;
     }
     const headingInner = view.command
@@ -982,7 +1004,14 @@
             const act = String(st.action || "");
             const rawSum = String(st.summary || "").trim();
             const struct = structuredSummary(st, en);
-            if (struct?.rows?.length && struct.rows[0]?.name) {
+            if (act === "project_inspect" && rawSum) {
+              const split = rawSum.lastIndexOf(scopeSeparator);
+              const body = split > 0 && scopePaths(rawSum.slice(split + scopeSeparator.length))
+                ? rawSum.slice(0, split)
+                : rawSum;
+              const shortP = body.length > 36 ? `${body.slice(0, 36)}…` : body;
+              addItem(`${en ? "Inspect" : "探针"} ${shortP}`);
+            } else if (struct?.rows?.length && struct.rows[0]?.name) {
               const names = struct.rows.map((r) => r.name).filter(Boolean);
               const shortNames = names.slice(0, 2).join(en ? ", " : "、") + (names.length > 2 ? (en ? ` +${names.length - 2}` : ` 等${names.length}个`) : "");
               const verb = pathActions.get(act);
@@ -997,9 +1026,6 @@
             } else if (act === "git_ship" || act === "git_exec") {
               const shortG = rawSum.length > 40 ? `${rawSum.slice(0, 40)}…` : rawSum;
               addItem(shortG || formatAction(act));
-            } else if (act === "project_inspect" && rawSum) {
-              const shortP = rawSum.length > 36 ? `${rawSum.slice(0, 36)}…` : rawSum;
-              addItem(`${en ? "Inspect" : "探针"} ${shortP}`);
             } else {
               addItem(formatAction(act));
             }
