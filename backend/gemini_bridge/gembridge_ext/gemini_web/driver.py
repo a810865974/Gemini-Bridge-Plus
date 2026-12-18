@@ -1951,7 +1951,7 @@ class GeminiWebDriver:
                     await asyncio.sleep(0.15)
             raise CdpError(last_err or "Full network tap read failed")
 
-        prev = (0, 0, 0, 0)
+        prev = (0, 0, 0, 0, "")
         changed = monotonic()
         fallback_at = changed + 1.5
         pending = True
@@ -1994,7 +1994,14 @@ class GeminiWebDriver:
             chunk_count = int(turn.get("chunkCount") or 0)
             fresh = state.get("count", 0) > baseline
             media = state.get("media", 0) if fresh else 0
-            cur = (text_len, thoughts_len, media, chunk_count)
+            status_hint = str(state.get("status_hint") or "").strip()
+            generating = bool(state.get("generating"))
+            loading_ui = bool(state.get("loading_ui"))
+            has_real_output = bool(text_len > 0 or thoughts_len > 0 or media > 0)
+            # Only treat chunk_count as progress once real text/thoughts/media exists;
+            # metadata-only frames (cid/rid/rcid with 0 text & 0 thoughts) must NOT reset the stall timer.
+            effective_chunks = chunk_count if has_real_output else 0
+            cur = (text_len, thoughts_len, media, effective_chunks, status_hint)
             now = monotonic()
             progressed = cur != prev
             if progressed:
@@ -2002,10 +2009,11 @@ class GeminiWebDriver:
             if result.text and len(result.text) > last_emitted_text_len:
                 last_emitted_text_len = len(result.text)
                 _emit(on_text, result.text)
-            status_hint = str(state.get("status_hint") or "").strip()
-            generating = bool(state.get("generating"))
-            loading_ui = bool(state.get("loading_ui"))
-            if (progressed or generating or loading_ui or status_hint) and now - last_event_at >= 2.0:
+            # Avoid infinitely renewing outer watchdog on a stuck ■/loading/hint state with zero real progress
+            keepalive_ui = (generating or loading_ui or bool(status_hint)) and (
+                has_real_output or now - changed < 30.0
+            )
+            if (progressed or keepalive_ui) and now - last_event_at >= 2.0:
                 last_event_at = now
                 _emit(on_event, now)
             progress_phase = ""
@@ -2092,26 +2100,32 @@ class GeminiWebDriver:
                         attempts == 0 or now - last_click >= _MCP_APPROVAL_COOLDOWN_S
                     ):
                         next_attempt = attempts + 1
+                        click_res: dict[str, Any] | None = None
                         try:
-                            await _click_mcp_approval_card(
+                            click_res = await _click_mcp_approval_card(
                                 cdp,
                                 include_last=fresh,
                                 expected_fingerprint=fp,
                                 use_dom_click=next_attempt >= 2,
                             )
                         except Exception:
-                            pass
+                            click_res = None
+                        clicked_ok = bool(
+                            isinstance(click_res, dict)
+                            and (click_res.get("cdpClicked") or click_res.get("domClicked"))
+                        )
                         mcp_card_clicks[fp] = next_attempt
                         mcp_card_last_click[fp] = now
-                        changed = now
-                        empty_dead_since = None
-                        last_event_at = now
-                        _emit(on_event, now)
-                        approved_msg = "Gemini Web 已自动允许 MCP 工具调用..."
-                        last_progress_phase = f"mcp_approved:{fp}:{next_attempt}"
-                        last_progress_msg = approved_msg
-                        last_progress_at = now
-                        _emit(on_progress, approved_msg)
+                        if clicked_ok:
+                            changed = now
+                            empty_dead_since = None
+                            last_event_at = now
+                            _emit(on_event, now)
+                            approved_msg = "Gemini Web 已自动允许 MCP 工具调用..."
+                            last_progress_phase = f"mcp_approved:{fp}:{next_attempt}"
+                            last_progress_msg = approved_msg
+                            last_progress_at = now
+                            _emit(on_progress, approved_msg)
             last_dom_text_len = int(state.get("last_text_len") or 0)
             retry_visible = bool(state.get("retry_visible"))
             empty_dead = bool(
@@ -2142,13 +2156,22 @@ class GeminiWebDriver:
                         await _hydrate_full_if_needed(turn, text_len, thoughts_len)
                     except Exception:
                         pass
-                elif turn.get("protocol") == "process_session":
+                elif turn.get("summaryOnly") or turn.get("sawRequest") or turn.get("sawActivity"):
                     try:
                         full = await _read_turn(cdp, task_id, summary_only=False)
                         if isinstance(full, dict):
                             _apply_turn_fields(full)
                     except Exception:
                         pass
+                stall_snap = (
+                    f"stall_snap:proto={turn.get('protocol') or 'none'}"
+                    f",req={int(bool(turn.get('sawRequest')))}"
+                    f",act={int(bool(turn.get('sawActivity')))}"
+                    f",chunks={chunk_count},text={text_len},thoughts={thoughts_len}"
+                    f",dom={last_dom_text_len},gen={int(generating)},load={int(loading_ui)}"
+                    f",card={int(bool(mcp_card))},hint={status_hint[:40]!r}"
+                )
+                result.net_tap_diag = (list(result.net_tap_diag or []) + [stall_snap])[-24:]
                 result.status, result.error = "stalled", "Gemini response stopped progressing"
                 return
             bg_handshake = turn.get("protocol") == "process_session" and not turn.get("chunkCount")

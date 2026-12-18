@@ -961,8 +961,11 @@ function createNetTapRuntime(version = 5) {
                   }
                   parser.push(decoder.decode())
                   parser.flush()
-                } catch {
-                  // Long-poll reconnects are normal for WebChannel
+                } catch (err) {
+                  // Long-poll reconnects are normal for WebChannel, but record for stall diagnostics
+                  if (isFreshForTurn(reqGen, activeTurn, evCtx.boundGen)) {
+                    pushDiag(activeTurn, `wc_get_err:${String(err?.name || err?.message || err || 'err').slice(0, 60)}`)
+                  }
                 } finally {
                   reader.cancel().catch(() => {})
                 }
