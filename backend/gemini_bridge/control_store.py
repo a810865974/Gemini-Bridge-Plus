@@ -207,8 +207,11 @@ class Store(NoteRouting):
                         db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_id TEXT")
                     if "turn_prompt" not in act_cols:
                         db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_prompt TEXT")
-                    if "compact_result" not in {row["name"] for row in db.execute("PRAGMA table_info(approvals)")}:
+                    app_cols = {row["name"] for row in db.execute("PRAGMA table_info(approvals)")}
+                    if "compact_result" not in app_cols:
                         db.execute("ALTER TABLE approvals ADD COLUMN compact_result INTEGER NOT NULL DEFAULT 0")
+                    if "omit_diff" not in app_cols:
+                        db.execute("ALTER TABLE approvals ADD COLUMN omit_diff INTEGER NOT NULL DEFAULT 0")
                     acols = {row["name"] for row in db.execute("PRAGMA table_info(activity)").fetchall()}
                     if "job_id" not in acols:
                         db.execute("ALTER TABLE activity ADD COLUMN job_id TEXT")
@@ -835,7 +838,7 @@ class Store(NoteRouting):
 
     def enqueue(
         self, db, instance, cid, project, action, targets, impact, diff, args, signature, revision,
-        *, project_asks=True, display_impact=None, lang=None, compact_result=False,
+        *, project_asks=True, display_impact=None, lang=None, compact_result=False, omit_diff=False,
     ):
         self.expire(db)
         if (
@@ -872,8 +875,8 @@ class Store(NoteRouting):
         )
         db.execute(
             """INSERT INTO approvals(id,instance,cid,project,action,targets,impact,diff,args,snapshot,
-               revision,created,expires,status,compact_result,session_token)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               revision,created,expires,status,compact_result,omit_diff,session_token)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 aid,
                 instance,
@@ -890,6 +893,7 @@ class Store(NoteRouting):
                 now + TTL,
                 "pending",
                 int(compact_result),
+                int(omit_diff),
                 sess_token,
             ),
         )

@@ -503,8 +503,6 @@ class Permissions:
                     snap_payload = {"signature": signature, "permissions": scope.permissions, "mode": mode}
                     if ai_review is not None:
                         snap_payload["aiReview"] = ai_review
-                    if omit_diff:
-                        snap_payload["omitDiff"] = True
                     if session:
                         snap_payload["session"] = {"token": session["token"], "revision": session["revision"]}
                         if name == "run_command":
@@ -523,6 +521,7 @@ class Permissions:
                         revision,
                         project_asks=project_mode in ("ask", "ai_assist", "ai_auto"),
                         compact_result=compact_result,
+                        omit_diff=omit_diff,
                         display_impact=scope.localized_impact(lang=lang),
                         lang=lang,
                     )
@@ -863,11 +862,7 @@ class Permissions:
         # Render the authorized snapshot after closing the transaction. The
         # persisted result stays intact for audit and synchronous approvals.
         original = types.CallToolResult.model_validate_json(row["result"])
-        try:
-            snap = json.loads(row["snapshot"]) if row["snapshot"] else None
-        except ValueError:
-            snap = None
-        omit_diff = isinstance(snap, dict) and snap.get("omitDiff") is True
+        omit_diff = bool(row["omit_diff"]) if "omit_diff" in row.keys() else False
         reply["result"], extra = approval_payload(
             row["action"], original, row["compact_result"], omit_diff=omit_diff,
         )

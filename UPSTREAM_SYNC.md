@@ -27,7 +27,7 @@
 4. `backend/gemini_bridge/project_edit.py`：在 `patch_at`、`_patch_batch`、`_write_batch` 实际写盘前调用 `gembridge_ext.checkpoints.record_before_edit(...)`。
 5. `backend/gemini_bridge/desktop_ui.py`：`resolve_ui_dir()` 优先加载 `desktop_ui_v2`（设 `GEMINI_BRIDGE_UI_LEGACY=1` 可秒切回原版），宽屏默认窗口尺寸 `1080x740`。
 6. `scripts/install.ps1`：`-Desktop` 安装时同步复制 `desktop_ui_v2` 到包目录。
-7. `backend/gemini_bridge/permission_engine.py` 中的 `_strip_schema_titles` 保留 `properties` 下的参数名，包括 `ctl_todo` 和 `ctl_report` 的 `title`，同时移除各参数 schema 中用于展示的 `title` 元数据；`outputSchema` 顶层提升 `_owner_messages`（对显式 `additionalProperties != True` 或 `unevaluatedProperties: false` 分支保留内嵌 `_owner_messages`，对无约束宽对象 `dict[str, Any]` 折叠冗余 `anyOf`；`pending` 回执顶层统一约束 `_owner_messages` 类型）；`model_result.py` 扩展 `list_directory` 纳入 `COMPACT_TOOLS`，并在 `apply_patch`/`patch_project_files` 动态注入 `include_diff` 显式 opt-out（执行前剥离，写入守卫/原始审批存储/文件卡片均先消费原始结果，异步审批 `omitDiff` 存入 `snapshot` 供 `approval_status` 回放）；`ProtectedMCP.list_tools()` 动态调用 `gembridge_ext.hub_bridge.get_hidden_legacy_tools()` 在 `builtin_project_inspect` 开启时隐藏冗余旧读工具（`read_lines` / `read_project_files` / `search_files`），同时保留 `call_tool` 全量向后兼容。
+7. `backend/gemini_bridge/permission_engine.py` 中的 `_strip_schema_titles` 保留 `properties` 下的参数名，包括 `ctl_todo` 和 `ctl_report` 的 `title`，同时移除各参数 schema 中用于展示的 `title` 元数据；`outputSchema` 顶层提升 `_owner_messages`（对显式 `additionalProperties != True` 或 `unevaluatedProperties: false` 分支保留内嵌 `_owner_messages`，对无约束宽对象 `dict[str, Any]` 折叠冗余 `anyOf`；`pending` 回执顶层统一约束 `_owner_messages` 类型）；`model_result.py` 扩展 `list_directory` 纳入 `COMPACT_TOOLS`，并在 `apply_patch`/`patch_project_files` 动态注入 `include_diff` 显式 opt-out（执行前剥离，写入守卫/原始审批存储/文件卡片均先消费原始结果，异步审批通过 `approvals.omit_diff` 独立列持久化供 `approval_status` 回放）；`ProtectedMCP.list_tools()` 动态调用 `gembridge_ext.hub_bridge.get_hidden_legacy_tools()` 在 `builtin_project_inspect` 开启时隐藏冗余旧读工具（`read_lines` / `read_project_files` / `search_files`），同时保留 `call_tool` 全量向后兼容。
 8. `backend/gemini_bridge/file_cards.py`：`FileCards.publish()` 扩展 `project_inspect` 分支，将 `reads`/`symbols`/`outlines`/`search_hits`/`grep` 中的相对路径拼接 `root` 为绝对路径以生成网页端文件卡片。
 
 ## 3. 切换与启动方式
@@ -48,7 +48,7 @@ $env:GEMINI_BRIDGE_UI_LEGACY = "1"; gemini-bridge app
 ### 4.1 两种“授权/审批”的边界与侧栏设计原则
 - **本机权限审批（LocalPilot 侧）**：仅在项目写入/命令权限设为「每次询问」时触发，进入本机审批队列。
 - **Gemini 网页端工具确认卡（浏览器侧）**：由 Gemini 网页自身弹出，不进入本机审批队列，需在浏览器内确认或由扩展 `consent_detector` 扫描处理。
-- **Sidecar HUD 侧栏原则**：`desktop_ui_v2/hud.html` 在 3 个 Tab 上方已预留顶置审批区 `<section class="hud-approvals hidden" id="hud-approvals">`（平时隐藏零占位，有本机审批时直接顶置显示，无需切换 Tab）。后续若需增强提醒，优先给 `#hud-approvals` 加呼吸高亮边框、轻提示音或任务栏闪烁，**不要**把第 3 个「文件树」Tab 改成审批 Tab，也无需引入独立重型置顶弹窗（如 `SDAS123F` 的 `desktop_alert.py`）与现有侧栏重叠。
+- **Sidecar HUD 侧栏原则**：`desktop_ui_v2/hud.html` 采用单视图 `#hud-pane-ops` 并在顶部预留顶置审批区 `<section class="hud-approvals hidden" id="hud-approvals">`（平时隐藏零占位，有本机审批时直接顶置显示）。后续若需增强提醒，优先给 `#hud-approvals` 加呼吸高亮边框、轻提示音或任务栏闪烁，无需引入独立重型置顶弹窗（如 `SDAS123F` 的 `desktop_alert.py`）与现有侧栏重叠。
 
 ### 4.2 第三批精简 4 项已合入清单（跳过独立置顶弹窗，不动侧栏 Tab）
 以下 4 项已完成合入与回归验证（保留 4.1 节侧栏 `#hud-approvals` 提醒备忘，待后续真遇到高频审批场景再增强提示效果）：

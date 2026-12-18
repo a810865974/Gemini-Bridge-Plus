@@ -86,6 +86,45 @@ class ApprovalWaitTests(unittest.IsolatedAsyncioTestCase):
                 db.execute("UPDATE approvals SET revision=revision+1 WHERE id=?", (aid,))
             self.assertNotIn("result", perms.status("link", aid))
 
+    def test_async_approval_status_persists_omit_diff_after_finish_clears_snapshot(self):
+        from mcp import types
+        with TemporaryDirectory() as tmp:
+            perms = Permissions.__new__(Permissions)
+            perms.store = Store(Path(tmp) / "control.sqlite3")
+            long_diff = (
+                "--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,12 @@\n"
+                " keep\n-old\n" + ("+added_line\n" * 11)
+            )
+            raw = {
+                "path": "app.py", "written": True, "changed": True,
+                "diff": long_diff, "diff_truncated": False,
+            }
+            original = types.CallToolResult(
+                structuredContent=raw,
+                content=[types.TextContent(type="text", text=json.dumps(raw, ensure_ascii=False))],
+            )
+            saved = original.model_dump_json(by_alias=True)
+            with perms.store.tx() as db:
+                revision, _ = perms.store.policy(db, "link", "demo")
+                aid = perms.store.enqueue(
+                    db, "instance", "link", "demo", "apply_patch", ["app.py"], "Write",
+                    long_diff, {}, {"signature": "sig"}, revision,
+                    compact_result=False, omit_diff=True,
+                )
+                row = db.execute("SELECT * FROM approvals WHERE id=?", (aid,)).fetchone()
+                perms.store.finish(db, row, "succeeded", "ok", result=saved)
+                after = db.execute("SELECT snapshot, omit_diff, result FROM approvals WHERE id=?", (aid,)).fetchone()
+                self.assertIsNone(after["snapshot"])
+                self.assertEqual(after["omit_diff"], 1)
+                self.assertEqual(after["result"], saved)
+            replayed = perms.status("link", aid)
+            receipt = json.loads(replayed.content[0].text)
+            self.assertNotIn("diff", receipt["result"])
+            self.assertEqual(
+                receipt["result"]["diffSummary"],
+                {"added": 11, "removed": 1, "hunks": ["@@ -1,2 +1,12 @@"], "diffOmitted": True},
+            )
+
     async def test_short_wait_returns_result_or_falls_back_to_pending(self):
         captured = []
         orig_init = Permissions.__init__
