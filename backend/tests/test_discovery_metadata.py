@@ -267,6 +267,27 @@ class DiscoveryMetadataTests(unittest.TestCase):
             with self.assertRaises(jsonschema.ValidationError):
                 jsonschema.validate(bad, schema)
 
+        @mcp.tool()
+        def wide_op() -> dict[str, object]:
+            """Wide dict tool."""
+            return {"any": 1}
+
+        wide_tool = next(t for t in asyncio.run(mcp.list_tools()) if t.name == "wide_op")
+        wide_schema = wide_tool.outputSchema
+        self.assertIsNotNone(wide_schema)
+        self.assertNotIn("anyOf", wide_schema)
+        self.assertIn("_owner_messages", wide_schema["properties"])
+        jsonschema.validate({"any": 1, "_owner_messages": [{"from": "owner"}]}, wide_schema)
+        jsonschema.validate({"interrupted_by_owner": True, "_owner_messages": [{"from": "owner"}]}, wide_schema)
+        jsonschema.validate({"id": "req1", "status": "pending", "next": "check"}, wide_schema)
+        for bad in (
+            "not-an-object",
+            {"any": 1, "_owner_messages": "not-a-list"},
+            {"any": 1, "_owner_messages": [{"from": 123}]},
+        ):
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(bad, wide_schema)
+
 
 if __name__ == "__main__":
     unittest.main()

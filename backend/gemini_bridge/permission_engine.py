@@ -106,8 +106,21 @@ class ProtectedMCP(FastMCP):
             if tool.outputSchema:
                 original = _strip_schema_titles(dict(tool.outputSchema))
                 definitions = original.pop("$defs", None)
-                if original.get("type") == "object":
+                orig_type = original.get("type")
+                if orig_type == "object":
                     original.pop("type", None)
+                is_wide_object = (
+                    definitions is None
+                    and (orig_type in (None, "object"))
+                    and set(original.keys()) <= {"additionalProperties"}
+                    and original.get("additionalProperties", True) is True
+                )
+                if is_wide_object:
+                    tool.outputSchema = {
+                        "type": "object",
+                        "properties": {"_owner_messages": messages},
+                    }
+                    continue
                 if "additionalProperties" in original and original["additionalProperties"] is not True:
                     original["properties"] = {**original.get("properties", {}), "_owner_messages": messages}
                 variants = [original, interrupted]
