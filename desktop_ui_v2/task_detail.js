@@ -378,6 +378,23 @@
     }
   }
 
+  let sidebarFilesSig = null;
+  let diffViewSig = null;
+
+  function resetRenderSignatures() {
+    sidebarFilesSig = null;
+    diffViewSig = null;
+  }
+
+  function fileSignature(entry) {
+    const diff = entry.diff || "";
+    let hash = 2166136261;
+    for (let i = 0; i < diff.length; i++) {
+      hash = Math.imul(hash ^ diff.charCodeAt(i), 16777619);
+    }
+    return [entry.path, entry.name, entry.status, diff.length, hash];
+  }
+
   function renderSidebar() {
     const ovBtn = document.getElementById("nav-overview");
     const ovSub = document.getElementById("nav-overview-sub");
@@ -405,6 +422,12 @@
       ovTime.classList.toggle("hidden", !ts);
     }
 
+    const sig = JSON.stringify([
+      state.lang, state.diffsLoading, state.selectedView, state.card?.fileCount,
+      state.diffs.map(fileSignature),
+    ]);
+    if (sidebarFilesSig === sig) return;
+    sidebarFilesSig = sig;
     countEl.textContent = String(state.diffs.length || (state.diffsLoading ? (state.card?.fileCount || 0) : 0));
     if (!state.diffs.length) {
       if (totalDiffEl) {
@@ -467,6 +490,7 @@
     const chatTaskId = state.card?.kind === "ops" && !state.diffs[fileIndex] ? state.taskId : null;
     if (window.opsChat.deferRefresh(mainEl, chatTaskId, renderMain)) return;
     if (!state.card) {
+      diffViewSig = null;
       mainEl.innerHTML = `<div class="td-empty">${esc(t("td.notFound"))}</div>`;
       return;
     }
@@ -477,6 +501,11 @@
       if (!entry) {
         state.selectedView = "overview";
       } else {
+        const sig = [
+          state.lang, state.diffMode, state.selectedView, entry.path, entry.name, entry.status, entry.diff,
+          Boolean(entry.truncated),
+        ];
+        if (diffViewSig && sig.every((value, i) => value === diffViewSig[i])) return;
         const { added, removed } = countDiffLines(entry.diff);
         const filePath = entry.path || entry.name || "";
         const isSplit = state.diffMode === "split";
@@ -503,11 +532,13 @@
             ${renderDiffTable(entry, { t, esc, mode: state.diffMode })}
           </div>
         `;
+        diffViewSig = sig;
         return;
       }
     }
 
     // Overview: ops execution steps OR timeline steps + reports
+    diffViewSig = null;
     const c = state.card;
     if (c.kind === "ops") {
       const { fmtTokDetail, fmtQuota, formatStepMeta, stepContent, render, replaceCard } = window.opsChat;
@@ -645,8 +676,23 @@
     }
   }
 
+  function mergeLiveFields(target, fields, job) {
+    const next = { ...target, ...fields };
+    mergeSummaryFields(next, job);
+    let changed = false;
+    for (const key of Object.keys(next)) {
+      const value = next[key];
+      if (target[key] === value) continue;
+      if (value && typeof value === "object" && JSON.stringify(target[key]) === JSON.stringify(value)) continue;
+      target[key] = value;
+      changed = true;
+    }
+    return changed;
+  }
+
   function applyLive(jobs) {
     if (!jobs.length) return;
+    let changed = false;
     const byId = new Map(jobs.map((job) => [job.jobId, job]));
     for (const step of state.card?.steps || []) {
       const job = byId.get(step.jobId || step.jobRef?.jobId);
@@ -666,22 +712,23 @@
         ...fields
       } = job;
       if (step.jobRef) {
-        Object.assign(step.jobRef, fields, { status, summaryPreview });
-        mergeSummaryFields(step.jobRef, job);
+        if (mergeLiveFields(step.jobRef, { ...fields, status, summaryPreview }, job)) changed = true;
       }
       if (step.jobId) {
-        Object.assign(step, fields, {
+        if (mergeLiveFields(step, {
+          ...fields,
           jobStatus: status,
           responsePreview: (status === "running" && job.liveText) || summaryPreview,
-        });
-        mergeSummaryFields(step, job);
+        }, job)) changed = true;
       }
     }
+    if (!changed) return;
     renderHeader();
     if (state.selectedView === "overview") renderMain();
   }
 
   function renderLoadingSkeleton() {
+    resetRenderSignatures();
     const titleEl = document.getElementById("td-title");
     const statusEl = document.getElementById("td-status-pill");
     const metaEl = document.getElementById("td-meta");
@@ -715,6 +762,7 @@
   let windowActionSeq = 0;
 
   function prepareTaskSwitch(taskId) {
+    resetRenderSignatures();
     diffReqSeq++;
     state.taskId = taskId || "";
     state.card = null;

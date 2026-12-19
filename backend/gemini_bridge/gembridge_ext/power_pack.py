@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import base64
 from collections import OrderedDict
+from dataclasses import dataclass
 import fnmatch
 import hashlib
 import io
@@ -1525,6 +1526,49 @@ def _collect_visual_pdf_pages(
     return attached, remaining, skipped
 
 
+@dataclass
+class OcrBudget:
+    max_units: int
+    time_budget_sec: float
+    units: int = 0
+    truncated: bool = False
+    started_at: float | None = None
+
+    def ok(self) -> bool:
+        if self.units >= self.max_units or (
+            self.started_at is not None and time.monotonic() - self.started_at >= self.time_budget_sec
+        ):
+            self.truncated = True
+        return not self.truncated
+
+    def run_with_cls_retry(
+        self, engine: Any, ocr_input: Any, *, run_fn=_run_rapidocr,
+        threshold: float = _PDF_OCR_CLS_RETRY_THRESHOLD,
+    ) -> tuple[str, float | None, bool]:
+        """Return text, confidence and whether the first pass completed."""
+        if not self.ok():
+            return "", None, False
+        if self.started_at is None:
+            self.started_at = time.monotonic()
+        try:
+            text, score = run_fn(engine, ocr_input, use_cls=False)
+        except Exception:
+            return "", None, False
+        finally:
+            self.units += 1
+
+        if score is not None and score < threshold and self.ok():
+            try:
+                retry_text, retry_score = run_fn(engine, ocr_input, use_cls=True)
+            except Exception:
+                return text, score, True
+            finally:
+                self.units += 1
+            if retry_text and retry_score is not None and retry_score > score:
+                return retry_text, retry_score, True
+        return text, score, True
+
+
 def _extract_pdf(
     path: Path,
     max_pages: int,
@@ -1570,21 +1614,9 @@ def _extract_pdf(
     visual_candidates: list[tuple[int, int, str]] = []  # (priority, page_num, reason)
     ocr_pages = 0
     ocr_images = 0
-    ocr_units = 0
-    ocr_truncated = False
+    budget = OcrBudget(_PDF_OCR_MAX_UNITS, _PDF_OCR_TIME_BUDGET_SEC)
     ocr_next_page: int | None = None
     seen_xrefs: set[int] = set()
-    ocr_start: float | None = None
-
-    def _ocr_budget_ok() -> bool:
-        nonlocal ocr_truncated
-        if ocr_units >= _PDF_OCR_MAX_UNITS:
-            ocr_truncated = True
-            return False
-        if ocr_start is not None and (time.monotonic() - ocr_start) >= _PDF_OCR_TIME_BUDGET_SEC:
-            ocr_truncated = True
-            return False
-        return True
 
     try:
         st = path.stat()
@@ -1633,7 +1665,7 @@ def _extract_pdf(
             page_ocr_scores: list[float] = []
             page_ocr_chars = 0
             if ocr:
-                if ocr_truncated:
+                if budget.truncated:
                     if (is_scan_page or page_imgs) and ocr_next_page is None:
                         ocr_next_page = page_num
                 elif is_scan_page:
@@ -1649,18 +1681,11 @@ def _extract_pdf(
                             _RAPIDOCR_PROVIDER or "cpu",
                         )
                         hit, cached_val = _ocr_cache_get(cache_key) if use_cache else (False, ("", None))
+                        completed = hit
                         if hit:
                             scan_txt, scan_score = cached_val
                             ocr_cache_hits += 1
-                            ocr_pages += 1
-                            if scan_score is not None:
-                                page_ocr_scores.append(scan_score)
-                            if scan_txt:
-                                page_ocr_chars += len(scan_txt)
-                                page_sections.append(f"[OCR · Page {i + 1}]\n{scan_txt}")
-                        elif _ocr_budget_ok():
-                            if ocr_start is None:
-                                ocr_start = time.monotonic()
+                        elif budget.ok():
                             pix = None
                             try:
                                 rect = page.rect
@@ -1672,32 +1697,23 @@ def _extract_pdf(
                                     alpha=False,
                                 )
                                 ocr_input = _pixmap_to_ocr_input(pix)
-                                scan_txt, scan_score = _run_rapidocr(engine, ocr_input, use_cls=False)
-                                ocr_units += 1
-                                if (
-                                    scan_score is not None
-                                    and scan_score < _PDF_OCR_CLS_RETRY_THRESHOLD
-                                    and _ocr_budget_ok()
-                                ):
-                                    retry_txt, retry_score = _run_rapidocr(engine, ocr_input, use_cls=True)
-                                    ocr_units += 1
-                                    if retry_txt and (
-                                        retry_score is not None and retry_score > scan_score
-                                    ):
-                                        scan_txt, scan_score = retry_txt, retry_score
-                                if use_cache:
+                                scan_txt, scan_score, completed = budget.run_with_cls_retry(
+                                    engine, ocr_input, run_fn=_run_rapidocr
+                                )
+                                if completed and use_cache:
                                     _ocr_cache_put(cache_key, (scan_txt, scan_score))
-                                ocr_pages += 1
-                                if scan_score is not None:
-                                    page_ocr_scores.append(scan_score)
-                                if scan_txt:
-                                    page_ocr_chars += len(scan_txt)
-                                    page_sections.append(f"[OCR · Page {i + 1}]\n{scan_txt}")
                             except Exception:
                                 pass
                             finally:
                                 pix = None
-                        elif ocr_next_page is None:
+                        if completed:
+                            ocr_pages += 1
+                            if scan_score is not None:
+                                page_ocr_scores.append(scan_score)
+                            if scan_txt:
+                                page_ocr_chars += len(scan_txt)
+                                page_sections.append(f"[OCR · Page {i + 1}]\n{scan_txt}")
+                        elif budget.truncated and ocr_next_page is None:
                             ocr_next_page = page_num
                 elif page_imgs:
                     engine = _ensure_ocr()
@@ -1721,34 +1737,19 @@ def _extract_pdf(
                             if hit:
                                 img_txt, img_score = cached_val
                                 ocr_cache_hits += 1
-                                ocr_images += 1
                             else:
-                                if not _ocr_budget_ok():
-                                    if ocr_next_page is None:
-                                        ocr_next_page = page_num
-                                    break
-                                if ocr_start is None:
-                                    ocr_start = time.monotonic()
-                                img_txt, img_score = "", None
-                                try:
-                                    img_txt, img_score = _run_rapidocr(engine, img_bytes, use_cls=False)
-                                    ocr_units += 1
-                                    if (
-                                        img_score is not None
-                                        and img_score < _PDF_OCR_CLS_RETRY_THRESHOLD
-                                        and _ocr_budget_ok()
-                                    ):
-                                        retry_txt, retry_score = _run_rapidocr(engine, img_bytes, use_cls=True)
-                                        ocr_units += 1
-                                        if retry_txt and (
-                                            retry_score is not None and retry_score > img_score
-                                        ):
-                                            img_txt, img_score = retry_txt, retry_score
-                                    if use_cache:
-                                        _ocr_cache_put(img_cache_key, (img_txt, img_score))
-                                except Exception:
-                                    ocr_units += 1
-                                ocr_images += 1
+                                img_txt, img_score, completed = budget.run_with_cls_retry(
+                                    engine, img_bytes, run_fn=_run_rapidocr
+                                )
+                                if not completed:
+                                    if budget.truncated:
+                                        if ocr_next_page is None:
+                                            ocr_next_page = page_num
+                                        break
+                                    continue
+                                if use_cache:
+                                    _ocr_cache_put(img_cache_key, (img_txt, img_score))
+                            ocr_images += 1
                             if img_score is not None:
                                 page_ocr_scores.append(img_score)
                             if img_txt:
@@ -1828,7 +1829,7 @@ def _extract_pdf(
         "ocr_pages": ocr_pages,
         "ocr_images": ocr_images,
         "ocr_cache_hits": ocr_cache_hits,
-        "ocr_truncated": ocr_truncated,
+        "ocr_truncated": budget.truncated,
         "ocr_next_page": ocr_next_page,
         "visual_pages_suggested": suggested_pages,
         "visual_pages_attached": visual_attached,
