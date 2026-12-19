@@ -657,7 +657,7 @@ class _PythonSymbolIndex:
 def _build_python_symbol_index(text: str) -> _PythonSymbolIndex:
     try:
         tree = ast.parse(text)
-    except SyntaxError:
+    except (SyntaxError, RecursionError):
         return _PythonSymbolIndex((), {}, {}, {}, syntax_error=True)
 
     def _outline_span(node: ast.AST) -> str:
@@ -981,6 +981,255 @@ def _attach_enclosing_symbols(
     return matches
 
 
+def _clamp_expand_int(value: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(hi, parsed))
+
+
+def _anchor_centered_slice(
+    lines: list[str],
+    anchor_line: int,
+    max_lines: int,
+    max_chars: int,
+) -> tuple[int, int | None, str, bool]:
+    """Slice up to max_lines / max_chars around anchor_line, prioritizing anchor_line."""
+    if not lines or max_lines <= 0 or max_chars <= 0:
+        return anchor_line, None, "", False
+    anchor_idx = max(1, min(len(lines), anchor_line))
+    anchor_row = f"{anchor_idx}: {lines[anchor_idx - 1]}"
+    if len(anchor_row) > max_chars:
+        return anchor_idx, anchor_idx, anchor_row[:max_chars], True
+
+    lo = anchor_idx
+    hi = anchor_idx
+    total_chars = len(anchor_row)
+    rows_count = 1
+    truncated = False
+    can_prev = lo > 1
+    can_next = hi < len(lines)
+    # Expand symmetrically around anchor_line (alternating before/after) within line & char budgets.
+    prefer_prev = True
+    while rows_count < max_lines and (can_prev or can_next):
+        order = ("prev", "next") if prefer_prev else ("next", "prev")
+        prefer_prev = not prefer_prev
+        progressed = False
+        for side in order:
+            if rows_count >= max_lines:
+                break
+            if side == "prev" and can_prev:
+                cand_idx = lo - 1
+                cand_row = f"{cand_idx}: {lines[cand_idx - 1]}"
+                cost = len(cand_row) + 1  # +1 for joining newline
+                if total_chars + cost <= max_chars:
+                    lo = cand_idx
+                    total_chars += cost
+                    rows_count += 1
+                    can_prev = lo > 1
+                    progressed = True
+                    break
+                truncated = True
+                can_prev = False
+            elif side == "next" and can_next:
+                cand_idx = hi + 1
+                cand_row = f"{cand_idx}: {lines[cand_idx - 1]}"
+                cost = len(cand_row) + 1
+                if total_chars + cost <= max_chars:
+                    hi = cand_idx
+                    total_chars += cost
+                    rows_count += 1
+                    can_next = hi < len(lines)
+                    progressed = True
+                    break
+                truncated = True
+                can_next = False
+        if not progressed:
+            break
+
+    content = "\n".join(f"{num}: {lines[num - 1]}" for num in range(lo, hi + 1))
+    return lo, hi, content, truncated
+
+
+def _expand_inspect_hits(
+    expand_hits: dict[str, Any],
+    *,
+    base: Path,
+    search_hits: list[str] | None,
+    grep_results: dict[str, list[dict[str, Any]]] | None,
+    resolve_candidate,
+    cached_read,
+    cached_outline,
+    cached_py_symbols,
+    outline_limit: int,
+    max_lines_cap: int,
+) -> list[dict[str, Any]]:
+    limit = _clamp_expand_int(expand_hits.get("limit"), 3, 1, 6)
+    raw_outline = expand_hits.get("outline", True)
+    want_outline = raw_outline if isinstance(raw_outline, bool) else True
+    raw_symbols = expand_hits.get("symbols")
+    req_symbols: list[str] = []
+    if isinstance(raw_symbols, (list, tuple)):
+        seen_syms: set[str] = set()
+        for raw_sym in raw_symbols:
+            if not isinstance(raw_sym, str):
+                continue
+            sym = raw_sym.strip()
+            if sym and sym not in seen_syms:
+                seen_syms.add(sym)
+                req_symbols.append(sym)
+                if len(req_symbols) >= 8:
+                    break
+    fallback_lines = _clamp_expand_int(expand_hits.get("fallback_lines"), 0, 0, 200)
+    max_total_chars = _clamp_expand_int(expand_hits.get("max_total_chars"), 12_000, 1_000, 32_000)
+
+    candidates: list[str] = []
+    seen_paths: set[str] = set()
+    first_grep_line: dict[str, int] = {}
+
+    if isinstance(search_hits, list):
+        for raw_rel in search_hits:
+            rel = str(raw_rel or "").strip()
+            if rel and rel not in seen_paths:
+                seen_paths.add(rel)
+                candidates.append(rel)
+
+    if isinstance(grep_results, dict):
+        for rows in grep_results.values():
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                rel = str(row.get("path") or "").strip()
+                if not rel:
+                    continue
+                line_num = int(row.get("line") or 0)
+                if line_num > 0 and not row.get("context") and rel not in first_grep_line:
+                    first_grep_line[rel] = line_num
+                if rel not in seen_paths:
+                    seen_paths.add(rel)
+                    candidates.append(rel)
+
+    expanded: list[dict[str, Any]] = []
+    used_chars = 0
+    for rel in candidates[:limit]:
+        target = resolve_candidate(rel)
+        if target is None:
+            continue
+        rel_posix = target.relative_to(base).as_posix()
+        try:
+            content, digest, lines = cached_read(target, 2 * 1024 * 1024)
+        except (OSError, ValueError):
+            continue
+
+        entry: dict[str, Any] = {"path": rel_posix, "sha256": digest, "total_lines": len(lines)}
+        entry_truncated = False
+
+        if want_outline:
+            try:
+                out_syms, out_trunc, out_status = cached_outline(target, content, target.suffix, outline_limit)
+            except (RecursionError, SyntaxError, ValueError):
+                out_syms, out_trunc, out_status = [], False, "parse_error"
+            if not out_status:
+                kept_outline: list[str] = []
+                for sym_sig in out_syms:
+                    cost = len(sym_sig) + 2
+                    if used_chars + cost > max_total_chars:
+                        entry_truncated = True
+                        break
+                    kept_outline.append(sym_sig)
+                    used_chars += cost
+                entry["outline"] = kept_outline
+                if out_trunc:
+                    entry_truncated = True
+
+        matched_symbols: list[dict[str, Any]] = []
+        if req_symbols:
+            is_py = target.suffix.casefold() in (".py", ".pyi")
+            try:
+                py_idx = cached_py_symbols(target, content) if is_py else None
+            except (RecursionError, SyntaxError, ValueError):
+                py_idx = _PythonSymbolIndex((), {}, {}, {}, syntax_error=True)
+            for sym in req_symbols:
+                budget_left = max_total_chars - used_chars
+                if budget_left <= 0:
+                    entry_truncated = True
+                    break
+                approximate = False
+                if is_py:
+                    matches, status = _locate_python_symbol(content, sym, py_index=py_idx)
+                    if status == "syntax_error":
+                        matches = _locate_approx_symbol(content, sym)
+                        approximate = True
+                else:
+                    matches = _locate_approx_symbol(content, sym)
+                    approximate = True
+                if not matches:
+                    continue
+                start, end_target, matched_name = matches[0]
+                span_lines = min(max_lines_cap, max(1, end_target - start + 1))
+                numbered, actual_end, sym_trunc = _numbered_slice(
+                    lines, start, span_lines, budget_left, end_line=end_target,
+                )
+                if actual_end is not None and actual_end < end_target:
+                    sym_trunc = True
+                used_chars += len(numbered)
+                sym_item: dict[str, Any] = {
+                    "symbol": sym,
+                    "matched_symbol": matched_name,
+                    "start_line": start,
+                    "end_line": actual_end,
+                    "content": numbered,
+                }
+                if sym_trunc:
+                    sym_item["truncated"] = True
+                    entry_truncated = True
+                if approximate:
+                    sym_item["approximate"] = True
+                matched_symbols.append(sym_item)
+            if matched_symbols:
+                entry["symbols"] = matched_symbols
+
+        if fallback_lines > 0 and (not req_symbols or not matched_symbols):
+            hit_line = first_grep_line.get(rel_posix) or first_grep_line.get(rel) or 0
+            budget_left = max_total_chars - used_chars
+            if budget_left > 0:
+                if hit_line > 0:
+                    start_line, actual_end, numbered, snip_trunc = _anchor_centered_slice(
+                        lines, hit_line, fallback_lines, budget_left,
+                    )
+                else:
+                    start_line = 1
+                    numbered, actual_end, snip_trunc = _numbered_slice(
+                        lines, start_line, fallback_lines, budget_left,
+                    )
+                used_chars += len(numbered)
+                snippet: dict[str, Any] = {
+                    "start_line": start_line,
+                    "end_line": actual_end,
+                    "content": numbered,
+                }
+                if hit_line > 0:
+                    snippet["anchor_line"] = hit_line
+                expected_end = min(len(lines), start_line + fallback_lines - 1)
+                if snip_trunc or (actual_end is None and lines) or (hit_line <= 0 and actual_end is not None and actual_end < expected_end and used_chars >= max_total_chars):
+                    snippet["truncated"] = True
+                    entry_truncated = True
+                entry["snippet"] = snippet
+            else:
+                entry_truncated = True
+
+        if entry_truncated:
+            entry["truncated"] = True
+        expanded.append(entry)
+
+    return expanded
+
+
 def project_inspect_impl(
     root: Path,
     *,
@@ -996,6 +1245,7 @@ def project_inspect_impl(
     outline_files: list[str] | None = None,
     read_items: list[Any] | None = None,
     read_symbols: list[Any] | None = None,
+    expand_hits: dict[str, Any] | None = None,
     path_guard: Any = None,
     blocked_roots: tuple[Path, ...] = (),
     compact_limits: bool | None = None,
@@ -1364,6 +1614,20 @@ def project_inspect_impl(
             except Exception as exc:
                 sym_reads.append({"path": rel, "symbol": sym, "error": str(exc)})
         result["symbols"] = sym_reads
+
+    if isinstance(expand_hits, dict):
+        result["expanded_hits"] = _expand_inspect_hits(
+            expand_hits,
+            base=base,
+            search_hits=result.get("search_hits"),
+            grep_results=result.get("grep"),
+            resolve_candidate=resolve_candidate,
+            cached_read=_cached_read,
+            cached_outline=_cached_outline,
+            cached_py_symbols=_cached_py_symbols,
+            outline_limit=outline_limit,
+            max_lines_cap=max_lines_cap,
+        )
 
     return result
 

@@ -313,6 +313,20 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
         eff = str(arguments.get("effort") or "").strip().lower()
         mdl = str(arguments.get("model") or "").strip()
         labels = ENGINE_LABELS
+        if action == "agent_consult":
+            raw_engines = arguments.get("engines")
+            if isinstance(raw_engines, (list, tuple)) and raw_engines:
+                seen_engs: list[str] = []
+                for raw_item in raw_engines:
+                    if isinstance(raw_item, str):
+                        ek = raw_item.strip().lower()
+                        if ek and ek not in seen_engs:
+                            seen_engs.append(ek)
+                            if len(seen_engs) >= 6:
+                                break
+                if seen_engs:
+                    joined = " + ".join(labels.get(k, k) for k in seen_engs)
+                    return Scope(project_id, ("read",), [], f"[{joined}] 只读协同分析"[:240])
         if eng in labels:
             tag_eng = labels[eng]
         else:
@@ -617,10 +631,11 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         outline_files: list[str] | None = None,
         read_items: list[Any] | None = None,
         read_symbols: list[Any] | None = None,
+        expand_hits: dict[str, Any] | None = None,
         project: str | None = None,
         worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Primary 1-step compound read-only project probe (本机项目代码探查首选入口): list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries; supports grep_case_sensitive; when grep_context is omitted and grep_files_only is false, sparse 1-3 hits auto-expand ±5 lines and 4-10 hits ±2 lines; pass 0 to disable), extract file symbol outlines with line ranges (outline_files), read exact symbol bodies with whole-file sha256 (read_symbols: [{path, symbol}]), and batch-read numbered file slices with sha256 (read_items: [{path, start_line, max_lines}]) in a single call. Example: read_symbols=[{"path":"a.py","symbol":"Foo.bar"}], read_items=[{"path":"a.py","start_line":1,"max_lines":60}]."""
+        """Primary 1-step compound read-only project probe (本机项目代码探查首选入口): list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries; supports grep_case_sensitive; when grep_context is omitted and grep_files_only is false, sparse 1-3 hits auto-expand ±5 lines and 4-10 hits ±2 lines; pass 0 to disable), extract file symbol outlines with line ranges (outline_files), read exact symbol bodies with whole-file sha256 (read_symbols: [{path, symbol}]), batch-read numbered file slices with sha256 (read_items: [{path, start_line, max_lines}]), and optionally auto-expand top search/grep hit files in the same call via expand_hits ({limit: 1..6, outline: bool, symbols: [...], fallback_lines: 0..200, max_total_chars: 1000..32000}). Example: read_symbols=[{"path":"a.py","symbol":"Foo.bar"}], read_items=[{"path":"a.py","start_line":1,"max_lines":60}]."""
         _, _, root = ctx.projects.select(project, worktree)
         return await asyncio.to_thread(
             project_inspect_impl,
@@ -637,6 +652,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             outline_files=outline_files,
             read_items=read_items,
             read_symbols=read_symbols,
+            expand_hits=expand_hits,
             path_guard=getattr(ctx.projects, "path", None),
             blocked_roots=(state.resolve(),),
         )
@@ -820,28 +836,159 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         explicit_override: bool = False,
         session_policy: str = "auto",
         project: str | None = None,
+        engines: list[str] | None = None,
+        wait_mode: str = "all",
     ) -> dict[str, Any]:
-        """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via enabled local engines (Codex / AGY / Gemini Web / Copilot Web, no workspace edits). Use engine="auto" (default) for single-call dynamic routing among enabled engines; for parallel multi-model roundtables or cross-reviews, ALWAYS specify explicit engine names ("codex", "agy", "gemini_web", "copilot_web") and never pass "auto" twice in parallel. Prefer passing `anchors` for known locations (auto-inlined locally; e.g. [{"path":"a.py","lines":"10-45"}]) and reusing `conversation_id` on follow-ups to preserve prompt cache. For 3-model roundtable discussions: pass `moderator_take` on Round 1 (recorded for group chat UI only, NOT leaked to peers so Round 1 stays blind) and pass packed peer replies via `relay_context` on Round 2+ (sent to peers, hidden from chat bubbles)."""
+        """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via enabled local engines (Codex / AGY / Gemini Web / Copilot Web, no workspace edits). Use engine="auto" (default) for single-call dynamic routing among enabled engines, or pass `engines=["codex", "agy", ...]` (up to 6 explicit engine names, never "auto") to fan out concurrently in one call with a shared `wait_sec`/`wait_mode` ("all"|"any") deadline returning `{"ok": True, "allDone": ..., "jobs": [...]}`. Prefer passing `anchors` for known locations (auto-inlined locally; e.g. [{"path":"a.py","lines":"10-45"}]) and reusing `conversation_id` on follow-ups to preserve prompt cache. For 3-model roundtable discussions: pass `moderator_take` on Round 1 (recorded for group chat UI only, NOT leaked to peers so Round 1 stays blind) and pass packed peer replies via `relay_context` on Round 2+ (sent to peers, hidden from chat bubbles)."""
+        if engines is None or (isinstance(engines, (list, tuple)) and len(engines) == 0):
+            project_id, _, root = ctx.projects.select(project, None)
+            return await _start_agent_job(
+                project_id=project_id,
+                project_root=root,
+                prompt=prompt,
+                engine=engine,
+                readonly=True,
+                effort=effort,
+                model=model,
+                conversation_id=conversation_id,
+                target_files=target_files,
+                anchors=anchors,
+                relay_context=relay_context,
+                moderator_take=moderator_take,
+                wait_sec=wait_sec,
+                explicit_override=explicit_override,
+                session_policy=session_policy,
+                cp_store=None,
+                connection_id=_current_connection_id(),
+            )
+
+        if not isinstance(engines, (list, tuple)):
+            return {"ok": False, "error": "engines 必须为字符串列表。"}
+        clean_engines: list[str] = []
+        seen_engines: set[str] = set()
+        for raw_eng in engines:
+            if not isinstance(raw_eng, str):
+                return {"ok": False, "error": f"engines 仅支持字符串引擎名，收到非法项: {raw_eng!r}"}
+            eng_key = raw_eng.strip().lower()
+            if not eng_key:
+                continue
+            if eng_key == "auto":
+                return {
+                    "ok": False,
+                    "error": 'engines 批量派发不允许包含 "auto"，请显式指定引擎名（如 "codex"、"agy"、"gemini_web"、"copilot_web"）。',
+                }
+            if eng_key not in seen_engines:
+                seen_engines.add(eng_key)
+                clean_engines.append(eng_key)
+        clean_engines = clean_engines[:6]
+        if not clean_engines:
+            return {"ok": False, "error": "engines 清洗去重后无有效引擎名。"}
+        if not str(prompt or "").strip():
+            raise ValueError("prompt cannot be empty.")
+
         project_id, _, root = ctx.projects.select(project, None)
-        return await _start_agent_job(
-            project_id=project_id,
-            project_root=root,
-            prompt=prompt,
-            engine=engine,
-            readonly=True,
-            effort=effort,
-            model=model,
-            conversation_id=conversation_id,
-            target_files=target_files,
-            anchors=anchors,
-            relay_context=relay_context,
-            moderator_take=moderator_take,
-            wait_sec=wait_sec,
-            explicit_override=explicit_override,
-            session_policy=session_policy,
-            cp_store=None,
-            connection_id=_current_connection_id(),
+        conn_id = _current_connection_id()
+
+        async def _launch_one(eng_name: str) -> tuple[str, dict[str, Any] | None, Exception | None]:
+            try:
+                res = await me_mgr.start_job(
+                    project_id=project_id,
+                    project_root=root,
+                    prompt=prompt,
+                    engine=eng_name,
+                    readonly=True,
+                    effort=effort,
+                    model=model,
+                    conversation_id=conversation_id,
+                    target_files=target_files,
+                    anchors=anchors,
+                    relay_context=relay_context,
+                    moderator_take=moderator_take,
+                    wait_sec=0,
+                    explicit_override=explicit_override,
+                    session_policy=session_policy,
+                    cp_store=None,
+                    connection_id=conn_id,
+                )
+                return eng_name, (res if isinstance(res, dict) else {"engine": eng_name, "status": "failed", "error": "invalid start_job response"}), None
+            except Exception as exc:
+                return eng_name, None, exc
+
+        launched = await asyncio.gather(*(_launch_one(eng_name) for eng_name in clean_engines))
+
+        started_job_ids: list[str] = []
+        for _, res, exc in launched:
+            if exc is None and isinstance(res, dict):
+                jid = str(res.get("jobId") or "").strip()
+                if jid:
+                    started_job_ids.append(jid)
+
+        if wait_sec is not None:
+            effective_wait = max(0, min(40, int(wait_sec)))
+        else:
+            default_grace = 40
+            try:
+                from .multi_engine.config import get_multi_engine_config
+
+                cfg = get_multi_engine_config(me_mgr.state, include_env=False)
+                default_grace = int(cfg.get("syncGraceSec", 40))
+            except Exception:
+                default_grace = 40
+            effective_wait = max(0, min(40, default_grace))
+
+        waited_by_id: dict[str, dict[str, Any]] = {}
+        if started_job_ids and effective_wait > 0:
+            waited_items = await me_mgr.wait_for_jobs(
+                started_job_ids,
+                wait_sec=effective_wait,
+                wait_mode=wait_mode,
+                project_id=project_id,
+            )
+            for item in waited_items:
+                if isinstance(item, dict):
+                    jid = str(item.get("jobId") or "").strip()
+                    if jid:
+                        waited_by_id[jid] = item
+
+        projected_jobs: list[dict[str, Any]] = []
+        for eng_name, res, exc in launched:
+            if exc is not None:
+                projected_jobs.append({"engine": eng_name, "status": "failed", "error": str(exc)})
+                continue
+            if not isinstance(res, dict):
+                projected_jobs.append({
+                    "engine": eng_name,
+                    "status": "failed",
+                    "error": "invalid start_job response",
+                })
+                continue
+            jid = str(res.get("jobId") or "").strip()
+            if not jid:
+                fail_item: dict[str, Any] = {
+                    "engine": eng_name,
+                    "status": str(res.get("status") or "failed"),
+                    "error": str(res.get("error") or "start_job did not return jobId"),
+                }
+                projected_jobs.append(fail_item)
+                continue
+            raw_item = waited_by_id.get(jid, res) if effective_wait > 0 else res
+            if raw_item.get("ok") is False and "status" not in raw_item:
+                projected_jobs.append(raw_item)
+                continue
+            proj = _project_agent_job_for_model(raw_item)
+            proj.setdefault("engine", eng_name)
+            projected_jobs.append(proj)
+
+        all_done = all(
+            (j.get("ok") is False and "status" not in j) or j.get("status") != "running"
+            for j in projected_jobs
         )
+        return {
+            "ok": True,
+            "allDone": all_done,
+            "jobs": projected_jobs,
+            "pilotGuard": me_mgr.get_pilot_guard_watermark(),
+        }
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def agent_delegate(

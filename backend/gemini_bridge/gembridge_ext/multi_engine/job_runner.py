@@ -935,7 +935,11 @@ async def run_start_job(
 
         default_t = cfg.get("defaultTimeoutSec", DEFAULT_TURN_TIMEOUT_SEC)
         t_sec = max(0, int(default_t if timeout_sec is None else timeout_sec))
-        grace = max(5, min(40, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
+        grace = (
+            0
+            if (wait_sec is not None and int(wait_sec) <= 0)
+            else max(5, min(40, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
+        )
         badge = mgr._format_badge(eng, mdl, eff)
         job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
         cancel_ev = asyncio.Event()
@@ -1590,9 +1594,12 @@ async def run_start_job(
     worker.add_done_callback(_on_worker_done)
 
     watermark = mgr.get_pilot_guard_watermark(cfg)
-    try:
-        await asyncio.wait_for(done_ev.wait(), timeout=float(grace))
-    except asyncio.TimeoutError:
+    if grace > 0:
+        try:
+            await asyncio.wait_for(done_ev.wait(), timeout=float(grace))
+        except asyncio.TimeoutError:
+            pass
+    if not done_ev.is_set():
         return {
             "jobId": job_id,
             "status": "running",
