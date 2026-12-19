@@ -330,6 +330,217 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
         self.assertEqual(out_cancel["status"], "interrupted")
         self.assertEqual(out_cancel["errorKind"], "cancelled")
 
+    def test_copilot_web_runner_default_timeout_and_cancel_passthrough(self):
+        from gemini_bridge.gembridge_ext.copilot_web.driver import CopilotWebResult
+        from gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner import run_copilot_web_consult
+
+        ok_res = CopilotWebResult(status="ok", text="done", tab_id="tab-1")
+
+        async def _run_default():
+            ev = asyncio.Event()
+            mock_ask = AsyncMock(return_value=ok_res)
+            with patch(
+                "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
+                new=mock_ask,
+            ):
+                out = await run_copilot_web_consult(prompt="default timeout", cancel_event=ev)
+            return out, mock_ask, ev
+
+        out_default, mock_default, ev_default = asyncio.run(_run_default())
+        self.assertEqual(out_default["status"], "completed")
+        self.assertEqual(mock_default.call_args.kwargs["timeout_s"], 600.0)
+        self.assertIs(mock_default.call_args.kwargs["cancel_event"], ev_default)
+
+        mock_explicit = AsyncMock(return_value=ok_res)
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
+            new=mock_explicit,
+        ):
+            out_explicit = asyncio.run(run_copilot_web_consult(prompt="explicit timeout", timeout_sec=45))
+        self.assertEqual(out_explicit["status"], "completed")
+        self.assertEqual(mock_explicit.call_args.kwargs["timeout_s"], 45.0)
+
+        cancelled_res = CopilotWebResult(status="cancelled", tab_id="tab-2")
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
+            new=AsyncMock(return_value=cancelled_res),
+        ):
+            out_cancelled = asyncio.run(run_copilot_web_consult(prompt="driver cancelled"))
+        self.assertEqual(out_cancelled["status"], "interrupted")
+        self.assertEqual(out_cancelled["errorKind"], "cancelled")
+
+    def test_copilot_total_deadline_submit_cancel_and_graceful_partial_text(self):
+        from gemini_bridge.gembridge_ext.copilot_web.driver import CopilotWebDriver, CopilotWebResult
+        from gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner import run_copilot_web_consult
+
+        # 1. Unified total_deadline budget: retry stage uses remaining <= total_deadline - now
+        now = {"t": 100.0}
+        wait_timeouts: list[float] = []
+
+        class _BudgetCdp:
+            def __init__(self, ws_url: str):
+                self.ws_url = ws_url
+
+            async def connect(self, timeout: float = 8.0) -> None:
+                pass
+
+            async def eval(self, expr: str, timeout: float = 5.0):
+                if "'retry'" in expr:
+                    return True
+                return {"url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True, "generating": False, "count": 0, "reply_text": ""}
+
+            async def send(self, method: str, params: dict, timeout: float = 5.0):
+                return {}
+
+            async def close(self) -> None:
+                pass
+
+        async def _fake_wait(self_drv, cdp, *, baseline_count, prev_text, timeout_s, cancel_event=None, on_progress=None, on_text=None):
+            wait_timeouts.append(timeout_s)
+            if len(wait_timeouts) == 1:
+                now["t"] += 85.0
+                return "stalled", "", "", "https://copilot.cloud.microsoft/c/1", "stalled"
+            return "ok", "recovered", "深度思考", "https://copilot.cloud.microsoft/c/1", ""
+
+        fake_tabs = [{"id": "c-budget", "title": "Copilot", "url": "https://copilot.cloud.microsoft/home", "wsUrl": "ws://127.0.0.1:9222/c"}]
+        drv = CopilotWebDriver(port=9222)
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=fake_tabs)), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _BudgetCdp), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.time.monotonic", side_effect=lambda: now["t"]), \
+             patch.object(CopilotWebDriver, "_submit_prompt", new=AsyncMock(return_value=True)), \
+             patch.object(CopilotWebDriver, "_wait_response", new=_fake_wait):
+            res_budget = asyncio.run(drv.ask("hello", timeout_s=100.0))
+        self.assertEqual(res_budget.status, "ok")
+        self.assertTrue(res_budget.retried)
+        self.assertEqual(wait_timeouts, [100.0, 15.0])
+
+        # 2. _submit_prompt cancels mid-submission without clicking send or pressing Enter
+        sent_methods: list[tuple[str, dict]] = []
+        eval_exprs: list[str] = []
+
+        async def _run_submit_cancel():
+            ev = asyncio.Event()
+
+            class _CancelSubmitCdp:
+                async def send(self, method: str, params: dict, timeout: float = 5.0):
+                    sent_methods.append((method, params))
+                    if method == "Input.insertText":
+                        ev.set()
+                    return {}
+
+                async def eval(self, expr: str, timeout: float = 5.0):
+                    eval_exprs.append(expr)
+                    return True
+
+            return await drv._submit_prompt(_CancelSubmitCdp(), "hello", cancel_event=ev)
+
+        submitted = asyncio.run(_run_submit_cancel())
+        self.assertFalse(submitted)
+        self.assertFalse(any("'send'" in e for e in eval_exprs))
+        self.assertFalse(any(m == "Input.dispatchKeyEvent" and p.get("key") == "Enter" for m, p in sent_methods))
+
+        # 3. run_copilot_web_consult preserves partial text & tab_id on graceful cancel within grace period
+        async def _run_graceful_cancel():
+            ev = asyncio.Event()
+
+            async def _slow_ask(self_drv, *args, **kwargs):
+                await ev.wait()
+                await asyncio.sleep(0.01)
+                return CopilotWebResult(status="cancelled", tab_id="tab-grace", text="部分流式文本")
+
+            async def _trigger_cancel():
+                await asyncio.sleep(0.01)
+                ev.set()
+
+            with patch.object(CopilotWebDriver, "ask", new=_slow_ask):
+                trigger_task = asyncio.create_task(_trigger_cancel())
+                try:
+                    return await run_copilot_web_consult(prompt="graceful", cancel_event=ev)
+                finally:
+                    await trigger_task
+
+        out_grace = asyncio.run(_run_graceful_cancel())
+        self.assertEqual(out_grace["status"], "interrupted")
+        self.assertEqual(out_grace["errorKind"], "cancelled")
+        self.assertEqual(out_grace["threadId"], "tab-grace")
+        self.assertEqual(out_grace["assistantText"], "部分流式文本")
+
+        # 4. Preparation exhausting timeout_s returns timeout without calling _submit_prompt
+        prep_now = {"t": 200.0}
+
+        class _SlowPrepCdp:
+            def __init__(self, ws_url: str):
+                self.ws_url = ws_url
+
+            async def connect(self, timeout: float = 8.0) -> None:
+                prep_now["t"] += 20.0
+
+            async def close(self) -> None:
+                pass
+
+        mock_submit = AsyncMock(return_value=True)
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=fake_tabs)), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _SlowPrepCdp), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.time.monotonic", side_effect=lambda: prep_now["t"]), \
+             patch.object(CopilotWebDriver, "_submit_prompt", new=mock_submit):
+            res_prep_timeout = asyncio.run(drv.ask("hello", timeout_s=10.0))
+        self.assertEqual(res_prep_timeout.status, "timeout")
+        mock_submit.assert_not_awaited()
+
+        # 5. Exhausting total_deadline after Input.insertText returns timeout without clicking send
+        sub_now = {"t": 300.0}
+        sub_evals: list[str] = []
+        sub_sends: list[tuple[str, dict]] = []
+
+        class _SubmitTimeoutCdp:
+            def __init__(self, ws_url: str):
+                self.ws_url = ws_url
+
+            async def connect(self, timeout: float = 8.0) -> None:
+                pass
+
+            async def eval(self, expr: str, timeout: float = 5.0):
+                sub_evals.append(expr)
+                if "ready" in expr and "reply_text" in expr:
+                    return {"url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True, "generating": False, "count": 0, "reply_text": ""}
+                return True
+
+            async def send(self, method: str, params: dict, timeout: float = 5.0):
+                sub_sends.append((method, params))
+                if method == "Input.insertText":
+                    sub_now["t"] += 20.0
+                return {}
+
+            async def close(self) -> None:
+                pass
+
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=fake_tabs)), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _SubmitTimeoutCdp), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.time.monotonic", side_effect=lambda: sub_now["t"]), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver._sleep_or_cancel", new=AsyncMock(return_value=False)):
+            res_sub_timeout = asyncio.run(drv.ask("hello", timeout_s=10.0))
+        self.assertEqual(res_sub_timeout.status, "timeout")
+        self.assertFalse(any("'send'" in e for e in sub_evals))
+        self.assertFalse(any(m == "Input.dispatchKeyEvent" and p.get("key") == "Enter" for m, p in sub_sends))
+
+        # 6. Exhausting total_deadline during repo PDF packaging skips _upload_files
+        pdf_now = {"t": 400.0}
+
+        def _slow_pdf(root, output_path):
+            pdf_now["t"] += 20.0
+            Path(output_path).write_bytes(b"%PDF-1.4\n")
+            return Path(output_path)
+
+        mock_upload = AsyncMock()
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=fake_tabs)), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _BudgetCdp), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.time.monotonic", side_effect=lambda: pdf_now["t"]), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.build_repo_archive_pdf", side_effect=_slow_pdf), \
+             patch.object(CopilotWebDriver, "_upload_files", new=mock_upload):
+            res_pdf_timeout = asyncio.run(drv.ask("hello", attach_repo_root=Path("."), timeout_s=10.0))
+        self.assertEqual(res_pdf_timeout.status, "timeout")
+        mock_upload.assert_not_awaited()
+
     def test_copilot_model_switch_and_repo_pdf_packager(self):
         import io
         import subprocess

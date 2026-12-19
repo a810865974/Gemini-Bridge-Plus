@@ -26,7 +26,7 @@ async def run_copilot_web_consult(
     cfg = config if isinstance(config, dict) else {}
     port = int(cfg.get("geminiWebPort") or DEFAULT_CDP_PORT)
     stall_s = float(cfg.get("geminiWebStallTimeoutSec") or 90)
-    eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else 180.0
+    eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else 600.0
     attach_repo = bool(
         project_root is not None
         and any(str(f or "").strip() == "__REPO_PDF__" for f in (target_files or []))
@@ -59,6 +59,7 @@ async def run_copilot_web_consult(
             model=model,
             attach_repo_root=project_root if attach_repo else None,
             timeout_s=eff_timeout,
+            cancel_event=cancel_event,
             on_progress=on_progress,
             on_text=_emit_stream_text if on_text else None,
         )
@@ -72,15 +73,21 @@ async def run_copilot_web_consult(
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if cancel_waiter in done and not ask_task.done():
-                ask_task.cancel()
+                graceful_res: CopilotWebResult | None = None
                 try:
-                    await ask_task
-                except asyncio.CancelledError:
+                    graceful_res = await asyncio.wait_for(asyncio.shield(ask_task), timeout=2.0)
+                except asyncio.TimeoutError:
+                    ask_task.cancel()
+                    try:
+                        await ask_task
+                    except asyncio.CancelledError:
+                        pass
+                except Exception:
                     pass
                 return {
                     "status": "interrupted",
-                    "threadId": "",
-                    "assistantText": "",
+                    "threadId": (graceful_res.tab_id or "") if graceful_res is not None else "",
+                    "assistantText": (graceful_res.text or "") if graceful_res is not None else "",
                     "error": "任务已取消",
                     "errorKind": "cancelled",
                     "rawLog": "[copilot_web] cancelled by user\n",
@@ -113,6 +120,16 @@ async def run_copilot_web_consult(
     finally:
         if cancel_waiter is not None and not cancel_waiter.done():
             cancel_waiter.cancel()
+
+    if res.status == "cancelled":
+        return {
+            "status": "interrupted",
+            "threadId": res.tab_id or "",
+            "assistantText": res.text or "",
+            "error": "任务已取消",
+            "errorKind": "cancelled",
+            "rawLog": "[copilot_web] cancelled by user\n",
+        }
 
     if on_model_applied and res.model_label:
         try:

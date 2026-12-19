@@ -377,7 +377,7 @@ class CopilotBoundaries(unittest.IsolatedAsyncioTestCase):
             {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "done"},
             {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "done"},
         ]
-        ticks = iter([0.0, 0.0, 239.0, 239.0, 240.0, 240.0, 240.0, 240.0, 241.0, 241.0, 241.0])
+        ticks = iter([0.0, 0.0, 239.0, 239.0, 239.0, 240.0, 240.0, 240.0, 240.0, 241.0, 241.0, 241.0, 241.0])
         with patch.object(copilot.time, "monotonic", side_effect=lambda: next(ticks, 242.0)):
             status, text, _, _, err = await self.driver._wait_response(
                 cdp, baseline_count=0, prev_text="", timeout_s=300.0,
