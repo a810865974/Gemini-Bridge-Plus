@@ -10,9 +10,13 @@ import subprocess
 import sys
 import time
 import uuid
-from ctypes import wintypes
 from pathlib import Path
 from typing import Annotated
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:  # pragma: no cover - non-Windows import safety
+    wintypes = None
 
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
@@ -262,7 +266,10 @@ def capture_window(title, identity, *, lang=None):
         return result.stdout
 
 
-def register_window_screenshot(ctx):
+def register_capture_image_resolver(ctx):
+    """Register platform-independent read_image resolver & cleanup for window_screenshot and parse_doc(render_pages)."""
+    if getattr(ctx, "_capture_image_resolver_registered", False):
+        return
     from .permission_scope import Scope
 
     output = ctx.state.resolve() / "window-captures"
@@ -272,12 +279,49 @@ def register_window_screenshot(ctx):
         with ctx.mcp.permissions.store.tx() as db:
             db.execute("DELETE FROM window_captures WHERE expires <= ?", (now,))
         cutoff = now - DOWNLOAD_TTL
-        for path in output.glob("window-*.png"):
-            try:
-                if path.stat().st_mtime < cutoff:
-                    path.unlink(missing_ok=True)
-            except OSError:
-                continue
+        for pattern in ("window-*.png", "pdf-page-*.png"):
+            for path in output.glob(pattern):
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    continue
+
+    def resolve_image(resolver, cid, action, args):
+        path = Path(args["path"])
+        if path.parent != output or not re.fullmatch(r"(?:window-upright|pdf-page)-[0-9a-f]{32}[.]png", path.name):
+            target = resolver.projects.file_path(args["path"])
+            return resolver.target_scope(
+                None, ("read",), [target], action, impact_key="approval.impact.read_image",
+            )
+        with resolver.store.tx() as db:
+            capture = db.execute(
+                "SELECT project FROM window_captures WHERE path=? AND cid=? AND expires>?",
+                (str(output / path.name), cid, time.time()),
+            ).fetchone()
+        if not capture:
+            raise PermissionError(t("screenshot.expired_or_wrong_connection", directory=resolver.store.directory))
+        try:
+            current = path.resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(t("screenshot.path_changed", directory=resolver.store.directory)) from exc
+        if current != path:
+            raise PermissionError(t("screenshot.path_changed", directory=resolver.store.directory))
+        project, _, _ = resolver.projects.select(capture["project"])
+        return Scope(project, ("read",), [str(output / path.name)], action, impact_key="approval.impact.read_image")
+
+    ctx.register_tools({"read_image"}, resolve_image)
+    ctx.cleanup.append(cleanup)
+    ctx._capture_image_resolver_registered = True
+    ctx._capture_cleanup = cleanup
+
+
+def register_window_screenshot(ctx):
+    from .permission_scope import Scope
+
+    register_capture_image_resolver(ctx)
+    output = ctx.state.resolve() / "window-captures"
+    cleanup = ctx._capture_cleanup
 
     @ctx.mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True))
     async def list_windows(
@@ -329,39 +373,14 @@ def register_window_screenshot(ctx):
         return Scope(project, ("read",), [], f"截取 Windows 窗口「{title}」并将图片返回给 Gemini。",
                      window_identity=identity, impact_key="screenshot.impact", impact_args={"title": title})
 
-    def resolve_image(resolver, cid, action, args):
-        path = Path(args["path"])
-        if path.parent != output or not re.fullmatch(r"window-upright-[0-9a-f]{32}[.]png", path.name):
-            target = resolver.projects.file_path(args["path"])
-            return resolver.target_scope(
-                None, ("read",), [target], action, impact_key="approval.impact.read_image",
-            )
-        with resolver.store.tx() as db:
-            capture = db.execute(
-                "SELECT project FROM window_captures WHERE path=? AND cid=? AND expires>?",
-                (str(output / path.name), cid, time.time()),
-            ).fetchone()
-        if not capture:
-            raise PermissionError(t("screenshot.expired_or_wrong_connection", directory=resolver.store.directory))
-        try:
-            current = path.resolve(strict=True)
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(t("screenshot.path_changed", directory=resolver.store.directory)) from exc
-        if current != path:
-            raise PermissionError(t("screenshot.path_changed", directory=resolver.store.directory))
-        project, _, _ = resolver.projects.select(capture["project"])
-        return Scope(project, ("read",), [str(output / path.name)], action, impact_key="approval.impact.read_image")
-
     def resolve_list(resolver, cid, action, args):
         project, _, _ = resolver.projects.select(args.get("project"))
         return Scope(project, ("read",), [], "列出当前可见的 Windows 顶层窗口标题。",
                      impact_key="screenshot.list_impact")
 
-    ctx.register_tools({"read_image"}, resolve_image)
     ctx.register_tools({LIST_WINDOWS}, resolve_list)
     ctx.register_tools({WINDOW_SCREENSHOT}, resolve, protects_publish={WINDOW_SCREENSHOT})
     ctx.generated_downloads(WINDOW_SCREENSHOT, output, core_permission="read")
-    ctx.cleanup.append(cleanup)
 
 
 if __name__ == "__main__":

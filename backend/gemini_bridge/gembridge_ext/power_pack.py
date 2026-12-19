@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from typing import Any
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -1186,6 +1187,10 @@ _PDF_OCR_SCAN_DPI = 180
 _PDF_OCR_SCAN_MAX_DIM = 2400
 _PDF_OCR_MAX_IMG_BYTES = 16 * 1024 * 1024
 _PDF_OCR_MIN_SCORE = 0.4
+_PDF_RENDER_MAX_PAGES = 8
+_PDF_RENDER_DPI = 160
+_PDF_RENDER_MAX_DIM = 2048
+_PDF_RENDER_MAX_BYTES = 5 * 1024 * 1024
 
 _RAPIDOCR_LOCK = threading.Lock()
 _RAPIDOCR_CALL_LOCK = threading.Lock()
@@ -1349,10 +1354,102 @@ def _extract_pdf_pypdf(path: Path, max_pages: int, *, ocr: bool) -> tuple[str, d
     }
 
 
-def _extract_pdf(path: Path, max_pages: int, *, ocr: bool = True) -> tuple[str, dict[str, Any]]:
+def _render_pdf_pages(
+    fitz_mod: Any,
+    doc: Any,
+    render_pages: list[int],
+    render_dir: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    total = len(doc)
+    normalized: list[int] = []
+    seen: set[int] = set()
+    truncated = False
+    for raw_p in render_pages:
+        try:
+            p = int(raw_p)
+        except (TypeError, ValueError):
+            continue
+        if p < 1 or p > total or p in seen:
+            continue
+        if len(normalized) >= _PDF_RENDER_MAX_PAGES:
+            truncated = True
+            break
+        seen.add(p)
+        normalized.append(p)
+    if not normalized:
+        return [], [], truncated
+
+    render_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base_scale = _PDF_RENDER_DPI / 72.0
+    rendered: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for page_num in normalized:
+        data = b""
+        width = 0
+        height = 0
+        render_err: str | None = None
+        try:
+            page = doc[page_num - 1]
+            rect = page.rect
+            max_side = max(float(rect.width or 0.0), float(rect.height or 0.0), 1.0)
+            scale = min(base_scale, _PDF_RENDER_MAX_DIM / max_side)
+            for attempt in range(2):
+                pix = None
+                try:
+                    cur_scale = scale if attempt == 0 else scale * 0.7
+                    pix = page.get_pixmap(
+                        matrix=fitz_mod.Matrix(cur_scale, cur_scale),
+                        colorspace=fitz_mod.csRGB,
+                        alpha=False,
+                    )
+                    width = int(pix.width)
+                    height = int(pix.height)
+                    data = pix.tobytes("png")
+                finally:
+                    pix = None
+                if data and len(data) <= _PDF_RENDER_MAX_BYTES:
+                    break
+        except Exception as exc:
+            render_err = str(exc)[:160] or exc.__class__.__name__
+        if render_err:
+            skipped.append({"page": page_num, "reason": "render_error", "detail": render_err})
+            continue
+        if not data or len(data) > _PDF_RENDER_MAX_BYTES:
+            skipped.append({"page": page_num, "reason": "exceeds_5mib_limit", "bytes": len(data)})
+            continue
+        out_path = (render_dir / f"pdf-page-{uuid.uuid4().hex}.png").resolve()
+        try:
+            out_path.write_bytes(data)
+        except OSError as exc:
+            out_path.unlink(missing_ok=True)
+            skipped.append({"page": page_num, "reason": "write_error", "detail": str(exc)[:160]})
+            continue
+        rendered.append({
+            "page": page_num,
+            "path": str(out_path),
+            "width": width,
+            "height": height,
+            "bytes": len(data),
+            "mime_type": "image/png",
+        })
+    return rendered, skipped, truncated
+
+
+def _extract_pdf(
+    path: Path,
+    max_pages: int,
+    *,
+    ocr: bool = True,
+    render_pages: list[int] | None = None,
+    render_dir: Path | None = None,
+) -> tuple[str, dict[str, Any]]:
     try:
         import fitz  # PyMuPDF
     except Exception:
+        if render_pages:
+            raise RuntimeError(
+                "PDF 页面渲染需要 pymupdf（当前环境未安装）。可执行 uv pip install pymupdf rapidocr-onnxruntime。"
+            )
         return _extract_pdf_pypdf(path, max_pages=max_pages, ocr=ocr)
 
     ocr_engine: Any = None
@@ -1371,10 +1468,14 @@ def _extract_pdf(path: Path, max_pages: int, *, ocr: bool = True) -> tuple[str, 
         return ocr_engine
 
     parts: list[str] = []
+    image_pages: list[int] = []
     ocr_pages = 0
     ocr_images = 0
     ocr_units = 0
     ocr_truncated = False
+    rendered_pages: list[dict[str, Any]] = []
+    render_skipped: list[dict[str, Any]] = []
+    render_truncated = False
     seen_xrefs: set[int] = set()
     ocr_start: float | None = None
 
@@ -1406,18 +1507,23 @@ def _extract_pdf(path: Path, max_pages: int, *, ocr: bool = True) -> tuple[str, 
             if native_txt:
                 page_sections.append(native_txt)
 
-            if ocr and not ocr_truncated:
-                try:
-                    page_imgs = page.get_images(full=True) or []
-                except Exception:
-                    page_imgs = []
+            try:
+                page_imgs = page.get_images(full=True) or []
+            except Exception:
+                page_imgs = []
+            has_drawings = False
+            if len(native_txt) < _PDF_OCR_SCAN_TEXT_THRESHOLD and not page_imgs:
                 try:
                     has_drawings = bool(page.get_drawings())
                 except Exception:
                     has_drawings = False
-                is_scan_page = len(native_txt) < _PDF_OCR_SCAN_TEXT_THRESHOLD and (
-                    bool(page_imgs) or has_drawings
-                )
+            is_scan_page = len(native_txt) < _PDF_OCR_SCAN_TEXT_THRESHOLD and (
+                bool(page_imgs) or has_drawings
+            )
+            if page_imgs or is_scan_page:
+                image_pages.append(i + 1)
+
+            if ocr and not ocr_truncated:
                 if is_scan_page:
                     engine = _ensure_ocr()
                     if engine is not None and _ocr_budget_ok():
@@ -1471,17 +1577,28 @@ def _extract_pdf(path: Path, max_pages: int, *, ocr: bool = True) -> tuple[str, 
             if page_sections:
                 parts.append(f"--- Page {i + 1}/{total} ---\n" + "\n\n".join(page_sections))
 
+        if render_pages and render_dir is not None:
+            rendered_pages, render_skipped, render_truncated = _render_pdf_pages(
+                fitz, doc, render_pages, render_dir
+            )
+
     meta: dict[str, Any] = {
         "doc_type": "pdf",
         "engine": "pymupdf",
         "total_pages": total,
         "parsed_pages": limit,
+        "image_pages": image_pages,
         "ocr_enabled": bool(ocr),
         "ocr_available": ocr_available if ocr_checked else None,
         "ocr_pages": ocr_pages,
         "ocr_images": ocr_images,
         "ocr_truncated": ocr_truncated,
     }
+    if rendered_pages or render_skipped or render_pages:
+        meta["rendered_pages"] = rendered_pages
+        meta["render_truncated"] = render_truncated
+        if render_skipped:
+            meta["render_skipped"] = render_skipped
     if ocr_err:
         meta["ocr_note"] = f"RapidOCR unavailable: {ocr_err}"
     return "\n\n".join(parts), meta
@@ -1651,6 +1768,8 @@ def parse_doc_impl(
     max_chars: int = 24_000,
     max_pages: int = 40,
     ocr: bool = True,
+    render_pages: list[int] | None = None,
+    render_dir: Path | None = None,
 ) -> dict[str, Any]:
     raw = str(raw_path or "").strip()
     if not raw:
@@ -1681,7 +1800,13 @@ def parse_doc_impl(
         raise ValueError(f"Document exceeds {MAX_DOC_BYTES // (1024 * 1024)} MiB limit.")
 
     if ext == ".pdf":
-        full_text, meta = _extract_pdf(target, max_pages=max_pages, ocr=ocr)
+        full_text, meta = _extract_pdf(
+            target,
+            max_pages=max_pages,
+            ocr=ocr,
+            render_pages=render_pages,
+            render_dir=render_dir,
+        )
     elif ext == ".docx":
         full_text, meta = _extract_docx(target)
     elif ext == ".xlsx":

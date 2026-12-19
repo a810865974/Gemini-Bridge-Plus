@@ -1342,6 +1342,8 @@ class TestGemBridgeExt(unittest.TestCase):
     def test_parse_doc_pdf_pymupdf_and_ocr(self) -> None:
         import importlib.util
         import io
+        import sys
+        import time
         from unittest.mock import patch
 
         missing = [
@@ -1400,6 +1402,7 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(res["total_pages"], 4)
             self.assertEqual(res["ocr_pages"], 1)
             self.assertEqual(res["ocr_images"], 1)  # Page 4 reused xref must be deduplicated
+            self.assertEqual(res["image_pages"], [2, 3, 4])
             self.assertIn("Native text page one", res["content"])
             self.assertIn("Mixed page three header", res["content"])
             self.assertIn("[OCR · Page 2]", res["content"])
@@ -1407,7 +1410,87 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIn("[OCR · Page 3 · Image 1]", res["content"])
             self.assertIn("99", res["content"])
 
-            # 2. ocr=False skips all OCR cleanly
+            # 2. render_pages renders selected PDF pages to PNGs ready for read_image
+            render_dir = root / "_rendered"
+            res_render = parse_doc_impl(
+                "mixed_scan.pdf",
+                project_root=root,
+                ocr=False,
+                render_pages=[2, 3, 3, 99, 0],
+                render_dir=render_dir,
+            )
+            self.assertTrue(res_render["ok"])
+            self.assertEqual(res_render["image_pages"], [2, 3, 4])
+            rendered = res_render["rendered_pages"]
+            self.assertEqual([r["page"] for r in rendered], [2, 3])
+            for item in rendered:
+                png_path = Path(item["path"])
+                self.assertTrue(png_path.is_file())
+                self.assertRegex(png_path.name, r"^pdf-page-[0-9a-f]{32}\.png$")
+                self.assertGreater(item["width"], 0)
+                self.assertGreater(item["height"], 0)
+                self.assertGreater(item["bytes"], 0)
+
+            # 2b. render_pages > 8 pages truncates cleanly, and missing pymupdf raises RuntimeError
+            big_pdf = root / "ten_pages.pdf"
+            big_doc = fitz.open()
+            for idx in range(10):
+                pg = big_doc.new_page()
+                pg.insert_text((72, 72), f"Page {idx + 1}")
+            big_doc.save(str(big_pdf))
+            big_doc.close()
+            res_trunc = parse_doc_impl(
+                "ten_pages.pdf",
+                project_root=root,
+                ocr=False,
+                render_pages=list(range(1, 11)),
+                render_dir=render_dir,
+            )
+            self.assertTrue(res_trunc["render_truncated"])
+            self.assertEqual(len(res_trunc["rendered_pages"]), 8)
+            with patch.dict(sys.modules, {"fitz": None}):
+                with self.assertRaises(RuntimeError):
+                    parse_doc_impl("ten_pages.pdf", project_root=root, ocr=False, render_pages=[1], render_dir=render_dir)
+
+            # 2c. resolve_image allows registered pdf-page PNG for matching cid and rejects wrong cid / expired
+            from types import SimpleNamespace
+            from gemini_bridge.control_store import Store
+            from gemini_bridge.window_screenshot import register_capture_image_resolver
+
+            cap_state = root / "_state"
+            cap_dir = cap_state / "window-captures"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            cap_png = (cap_dir / f"pdf-page-{'a' * 32}.png").resolve()
+            cap_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+            store = Store(cap_state / "control.sqlite3")
+            registered_resolvers: dict[str, Any] = {}
+            fake_ctx = SimpleNamespace(
+                state=cap_state,
+                mcp=SimpleNamespace(permissions=SimpleNamespace(store=store)),
+                cleanup=[],
+                register_tools=lambda names, fn: registered_resolvers.update({n: fn for n in names}),
+            )
+            register_capture_image_resolver(fake_ctx)
+            resolve_image = registered_resolvers["read_image"]
+            fake_resolver = SimpleNamespace(
+                store=store,
+                projects=SimpleNamespace(select=lambda p: (p or "proj", "Proj", root)),
+            )
+            with store.tx() as db:
+                db.execute(
+                    "INSERT INTO window_captures VALUES (?, ?, ?, ?)",
+                    (str(cap_png), "cid-1", "proj", time.time() + 300),
+                )
+            scope = resolve_image(fake_resolver, "cid-1", "read_image", {"path": str(cap_png)})
+            self.assertEqual(scope.targets, [str(cap_png)])
+            with self.assertRaises(PermissionError):
+                resolve_image(fake_resolver, "cid-other", "read_image", {"path": str(cap_png)})
+            with store.tx() as db:
+                db.execute("UPDATE window_captures SET expires=0 WHERE path=?", (str(cap_png),))
+            with self.assertRaises(PermissionError):
+                resolve_image(fake_resolver, "cid-1", "read_image", {"path": str(cap_png)})
+
+            # 3. ocr=False skips all OCR cleanly
             res_no_ocr = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=False)
             self.assertTrue(res_no_ocr["ok"])
             self.assertEqual(res_no_ocr["ocr_pages"], 0)

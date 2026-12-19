@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Annotated, Any
 import asyncio
 import os
+import time
 
 from mcp.types import ToolAnnotations
 from pydantic import Field
@@ -594,11 +595,36 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         max_chars: int = 24_000,
         max_pages: int = 40,
         ocr: bool = True,
+        render_pages: list[int] | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Extract structured text, Markdown tables, and local OCR from embedded/scanned PDF images (.pdf, .docx, .xlsx, .pptx) without manual upload."""
-        _, _, root = ctx.projects.select(project, None)
-        return await asyncio.to_thread(
+        """Extract structured text, Markdown tables, and local OCR from embedded/scanned PDF images (.pdf, .docx, .xlsx, .pptx) without manual upload. Optionally pass render_pages (1-based, max 8) to render specific PDF pages to temporary PNGs ready for read_image."""
+        from ..window_screenshot import DOWNLOAD_TTL
+
+        proj_id, _, root = ctx.projects.select(project, None)
+        render_dir: Path | None = None
+        if render_pages:
+            render_dir = state.resolve() / "window-captures"
+            now = time.time()
+            cutoff = now - DOWNLOAD_TTL
+
+            def _cleanup_stale_renders(target_dir: Path, cut: float) -> None:
+                if not target_dir.is_dir():
+                    return
+                for stale_png in target_dir.glob("pdf-page-*.png"):
+                    try:
+                        if stale_png.stat().st_mtime < cut:
+                            stale_png.unlink(missing_ok=True)
+                    except OSError:
+                        continue
+
+            await asyncio.to_thread(_cleanup_stale_renders, render_dir, cutoff)
+            permissions = getattr(mcp, "permissions", None)
+            if permissions is not None:
+                with permissions.store.tx() as db:
+                    db.execute("DELETE FROM window_captures WHERE expires <= ?", (now,))
+
+        result = await asyncio.to_thread(
             parse_doc_impl,
             path,
             project_root=root,
@@ -608,7 +634,33 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             max_chars=max_chars,
             max_pages=max_pages,
             ocr=ocr,
+            render_pages=render_pages,
+            render_dir=render_dir,
         )
+        rendered = result.get("rendered_pages")
+        if rendered and render_dir is not None:
+            permissions = getattr(mcp, "permissions", None)
+            if permissions is not None:
+                try:
+                    cid, scope, _ = permissions.current_call()
+                    scope_proj = scope.project or proj_id
+                except Exception as exc:
+                    for item in rendered:
+                        Path(item["path"]).unlink(missing_ok=True)
+                    raise RuntimeError("Cannot bind rendered PDF pages to active MCP connection.") from exc
+                if not cid:
+                    for item in rendered:
+                        Path(item["path"]).unlink(missing_ok=True)
+                    raise RuntimeError("Cannot bind rendered PDF pages without an active connection id.")
+                expires = time.time() + DOWNLOAD_TTL
+                with permissions.store.tx() as db:
+                    for item in rendered:
+                        db.execute(
+                            "INSERT OR REPLACE INTO window_captures VALUES (?, ?, ?, ?)",
+                            (item["path"], cid, scope_proj, expires),
+                        )
+                        item["expires_in_seconds"] = DOWNLOAD_TTL
+        return result
 
 
 def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None:
