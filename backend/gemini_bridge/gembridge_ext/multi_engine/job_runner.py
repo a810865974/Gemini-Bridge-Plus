@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -50,7 +51,6 @@ from .delegate_review import (
     verify_missing_paths,
 )
 from .copilot_web_runner import run_copilot_web_consult
-from .digest import _distill_diff_with_flash
 from .gemini_web_runner import run_gemini_web_consult
 from .git_baseline import capture_baselines, collect_changes
 from .job_finalizer import finalize_terminal_job
@@ -738,6 +738,875 @@ def _persist_session_state(
     })
 
 
+@dataclass(eq=False)
+class _JobRunState:
+    """Own the reservation, callbacks and worker state for one job."""
+
+    mgr: Any
+    project_id: str
+    project_root: Path
+    readonly: bool
+    model: str
+    effort: str
+    conversation_id: str
+    target_files: list[str] | None
+    cp_store: CheckpointStore | None
+    norm_session_policy: str
+    eng: str
+    mdl: str
+    eff: str
+    cfg: dict[str, Any]
+
+    # Populated during preparation, before the worker is scheduled.
+    project_root_key: str = field(init=False)
+    norm_cid: str = field(init=False)
+    effective_conv_id: str = field(init=False)
+    prev_sess: dict[str, Any] | None = field(init=False)
+    handoff_source_sess: dict[str, Any] | None = field(init=False)
+    session_route: SessionRouteDecision = field(init=False)
+    usage: TurnUsage = field(init=False)
+    quota_before_5h: int | None = field(init=False)
+    tracked_files: list[str] = field(init=False)
+    guard_enabled: bool = field(init=False)
+    norm_verify_cmds: list[str] = field(init=False)
+    timeout_sec: int = field(init=False)
+    grace: int = field(init=False)
+    badge: str = field(init=False)
+    job_id: str = field(init=False)
+    cancel_ev: asyncio.Event = field(init=False)
+    done_ev: asyncio.Event = field(init=False)
+    relay_clean: str = field(init=False)
+    current_turn: int = field(init=False)
+    retry_round: int = field(init=False)
+    discuss_round: int = field(init=False)
+    visible_prompt: str = field(init=False)
+    full_prompt: str = field(init=False)
+    job: dict[str, Any] = field(init=False)
+
+    slot_reserved: bool = False
+    registered_job_id: str | None = None
+    active_watchdog: ProgressLeaseWatchdog | None = None
+    trip_decision: TripDecision | None = None
+    cumulative: Any = None
+    replay_prior_usage: dict[str, Any] | None = None
+    observed_read_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    baselines: dict[Path, tuple[str, set[Path] | None]] = field(default_factory=dict)
+    cp_id: str | None = None
+    checkpoint_context: dict[str, Any] = field(default_factory=dict)
+    result: dict[str, Any] = field(default_factory=dict)
+    engine_invoked: bool = False
+    final_status: str = "interrupted"
+    final_digest: str = ""
+    verify_summary: str = ""
+    diff_info: dict[str, Any] = field(default_factory=lambda: {
+        "changedFiles": [], "diffSummary": "", "diffTruncated": False,
+    })
+
+    def _reserve_slot(self) -> None:
+        if is_gemini_web_engine(self.eng):
+            res_fn = getattr(self.mgr, "reserve_gemini_web_slot", None)
+            if callable(res_fn):
+                res_fn(self.eng)
+                self.slot_reserved = True
+
+    def _release_reserved_slot(self) -> None:
+        if not self.slot_reserved:
+            return
+        self.slot_reserved = False
+        rel_fn = getattr(self.mgr, "release_gemini_web_slot", None)
+        if callable(rel_fn):
+            try:
+                rel_fn(self.eng)
+            except Exception:
+                pass
+
+    def _rollback_unstarted_job(self) -> None:
+        if self.registered_job_id:
+            self.mgr._jobs.pop(self.registered_job_id, None)
+            self.mgr._cancel_events.pop(self.registered_job_id, None)
+            self.mgr._done_events.pop(self.registered_job_id, None)
+        self._release_reserved_slot()
+
+    async def _prepare(
+        self, *, prompt: str, anchors: list[dict[str, Any]] | None,
+        relay_context: str, moderator_take: str, verify_cmds: list[str] | None,
+        timeout_sec: int | None, wait_sec: int | None, explicit_override: bool,
+        connection_id: str,
+    ) -> None:
+        if not explicit_override:
+            cd_msg = self.mgr._check_cooldown(self.eng)
+            if cd_msg:
+                raise RuntimeError(cd_msg)
+
+        cached_codex_models: list[dict[str, Any]] = []
+        if self.eng == "codex":
+            if self.mgr._models_cache is not None and isinstance(self.mgr._models_cache[1], dict):
+                cached_codex_models = list(self.mgr._models_cache[1].get("codexModels") or [])
+            self.eff = _resolve_supported_effort(self.eff, self.mdl, cached_codex_models)
+
+        # Bind session resumption strictly to (connection_id, project_root, engine) + model guard
+        self.project_root_key = str(Path(self.project_root).resolve())
+        self.norm_cid = str(connection_id or "").strip()
+        prompt_notes: list[str] = []
+        self.effective_conv_id, self.prev_sess, self.handoff_source_sess, self.session_route = _resolve_session_and_route(
+            self.mgr,
+            conversation_id=self.conversation_id,
+            connection_id=self.norm_cid,
+            project_root=self.project_root,
+            project_root_key=self.project_root_key,
+            eng=self.eng,
+            mdl=self.mdl,
+            norm_session_policy=self.norm_session_policy,
+            prompt=prompt,
+            target_files=self.target_files,
+            anchors=anchors,
+            prompt_notes=prompt_notes,
+        )
+        self.usage = TurnUsage(self.eng, self.prev_sess if self.effective_conv_id else None)
+
+        quotas_5h = self.mgr._get_latest_5h_quotas()
+        self.quota_before_5h = quotas_5h.get(self.eng)
+        quota_facts = {"codex5h": quotas_5h.get("codex"), "agy5h": quotas_5h.get("agy")}
+        auto_outline_block = ""
+        self.tracked_files = []
+        self.guard_enabled = DELEGATE_GUARDRAILS
+        effort_policy = str(
+            self.cfg.get("geminiWebEffortPolicy" if is_gemini_web_engine(self.eng) else f"{self.eng}EffortPolicy") or "auto"
+        ).strip().lower()
+        guard_decision = None
+        if not self.readonly and self.guard_enabled:
+            guard_decision = evaluate_delegate_guard(
+                engine=self.eng,
+                prompt=str(prompt or ""),
+                project_root=self.project_root,
+                target_files=self.target_files,
+                anchors=anchors,
+                effort=self.eff,
+                prev_sess=self.prev_sess if self.effective_conv_id else None,
+                effective_conv_id=self.effective_conv_id,
+            )
+            self.eff = guard_decision.effort
+            prompt_notes.extend(guard_decision.notes)
+            auto_outline_block = guard_decision.auto_outline_block
+            self.tracked_files = guard_decision.effective_files
+        else:
+            self.tracked_files = resolve_effective_files(
+                prompt=str(prompt or ""),
+                project_root=self.project_root,
+                target_files=self.target_files,
+                anchors=anchors,
+            )
+
+        enabled_engines = {
+            "codex": bool(self.cfg.get("codexEnabled", True)),
+            "agy": bool(self.cfg.get("agyEnabled", True)),
+            "gemini_web": bool(self.cfg.get("geminiWebEnabled", True) or self.cfg.get("geminiWeb2Enabled", False)),
+            "copilot_web": bool(self.cfg.get("copilotWebEnabled", True)),
+        }
+        self.eff, self.mdl = await _run_preflight_review(
+            self.mgr,
+            eng=self.eng,
+            mdl=self.mdl,
+            eff=self.eff,
+            readonly=self.readonly,
+            guard_enabled=self.guard_enabled,
+            explicit_override=explicit_override,
+            effort_policy=effort_policy,
+            prompt=prompt,
+            project_root=self.project_root,
+            conversation_id=self.conversation_id,
+            effective_conv_id=self.effective_conv_id,
+            prev_sess=self.prev_sess,
+            guard_decision=guard_decision,
+            tracked_files=self.tracked_files,
+            anchors=anchors,
+            quota_before_5h=self.quota_before_5h,
+            quota_facts=quota_facts,
+            cached_codex_models=cached_codex_models,
+            prompt_notes=prompt_notes,
+            enabled_engines=enabled_engines,
+        )
+
+        self.norm_verify_cmds = [str(c).strip() for c in (verify_cmds or []) if str(c).strip()]
+
+        self.timeout_sec = max(0, int(DEFAULT_TURN_TIMEOUT_SEC if timeout_sec is None else timeout_sec))
+        self.grace = DEFAULT_SYNC_GRACE_SEC
+        if wait_sec is not None:
+            wait = int(wait_sec)
+            self.grace = 0 if wait <= 0 else max(5, min(DEFAULT_SYNC_GRACE_SEC, wait))
+        self.badge = self.mgr._format_badge(self.eng, self.mdl, self.eff)
+        self.job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+        self.cancel_ev = asyncio.Event()
+        self.done_ev = asyncio.Event()
+
+        compact_prompt = bool(self.cfg.get("promptHygiene", False))
+        inject_repo_map = bool(self.cfg.get("injectRepoMap", True))
+        self.relay_clean = str(relay_context or "").strip()
+        take_clean = str(moderator_take or "").strip()
+        self.current_turn, self.retry_round, self.discuss_round = _compute_lineage_rounds(
+            cfg=self.cfg,
+            readonly=self.readonly,
+            effective_conv_id=self.effective_conv_id,
+            prev_sess=self.prev_sess,
+            handoff_source_sess=self.handoff_source_sess,
+            relay_clean=self.relay_clean,
+            prompt_notes=prompt_notes,
+        )
+
+        prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
+        prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
+        self.visible_prompt = str(prompt or "").strip()
+
+        self.full_prompt = await asyncio.to_thread(
+            _build_job_prompt,
+            readonly=self.readonly,
+            norm_verify_cmds=self.norm_verify_cmds,
+            target_files=self.target_files,
+            anchors=anchors,
+            eng=self.eng,
+            effective_conv_id=self.effective_conv_id,
+            project_root=self.project_root,
+            compact_prompt=compact_prompt,
+            inject_repo_map=inject_repo_map,
+            project_id=self.project_id,
+            visible_prompt=self.visible_prompt,
+            session_route=self.session_route,
+            relay_clean=self.relay_clean,
+            auto_outline_block=auto_outline_block,
+            guard_enabled=self.guard_enabled,
+            tracked_files=self.tracked_files,
+            prompt_max_chars=prompt_max_chars,
+        )
+        if len(self.full_prompt) > prompt_max_chars:
+            raise ValueError(
+                f"Prompt 长度（{len(self.full_prompt)} 字符）超过上限 {prompt_max_chars} 字符，已本地拦截；请精简描述并改传 anchors 文件行号。"
+            )
+        if len(self.full_prompt) > prompt_warn_chars:
+            prompt_notes.append(f"本次 Prompt 较长（{len(self.full_prompt)} 字符），建议下次改传 anchors 以减少输入 Token。")
+
+        self._register_job(prompt_notes, take_clean)
+
+    def _register_job(self, prompt_notes: list[str], take_clean: str) -> None:
+        self.job = {
+            "jobId": self.job_id,
+            "engine": self.eng,
+            "model": self.mdl,
+            "effort": self.eff,
+            "readonly": self.readonly,
+            "badge": self.badge,
+            "projectId": self.project_id,
+            "status": "running",
+            "progress": f"[{self.badge}] 启动中...",
+            "createdAt": _now_iso(),
+            "createdTs": time.time(),
+            "finishedAt": "",
+            "finishedTs": 0.0,
+            "threadId": self.effective_conv_id,
+            "changedFiles": [],
+            "checkpointId": "",
+            "promptPreview": (
+                f"[[GEMINI_TAKE]]\n{take_clean[:4000]}\n[[/GEMINI_TAKE]]\n{self.visible_prompt}"[:16000]
+                if (self.readonly and take_clean)
+                else self.visible_prompt[:16000]
+            ),
+            "digest": "",
+            "fullLogPath": "",
+            "verifyExitCode": None,
+            "tokenUsage": None,
+            "quotaAfter": None,
+            "error": "",
+            "notes": prompt_notes,
+            "lastEventTs": time.time(),
+            "stderrTail": [],
+            "idleRetried": False,
+            "sessionPolicy": self.norm_session_policy,
+            "sessionRoute": {
+                "action": self.session_route.action,
+                "rotatedFrom": self.session_route.rotated_from,
+                "reasons": list(self.session_route.reasons),
+                "staleFiles": list(self.session_route.stale_files),
+            },
+        }
+        self.mgr._jobs[self.job_id] = self.job
+        self.mgr._cancel_events[self.job_id] = self.cancel_ev
+        self.mgr._done_events[self.job_id] = self.done_ev
+        self.registered_job_id = self.job_id
+        self.mgr._prune_jobs()
+        self.mgr._start_hud_worker(self.mgr._summarize_hud_text(self.job, self.visible_prompt, is_prompt=True))
+        if self.readonly and take_clean:
+            self.mgr._start_hud_worker(self.mgr._summarize_hud_text(self.job, take_clean, is_take=True))
+
+    def _handle_watchdog_trip(self, dec: TripDecision) -> None:
+        if not dec.tripped or self.trip_decision is not None:
+            return
+        self.trip_decision = dec
+        self.cancel_ev.set()
+        self.job["progress"] = f"[{self.badge}] 熔断中止: {dec.reason}"
+        self.job["notes"].append(
+            f"[Progress-Lease 熔断:{dec.reason}] {dec.detail}（已保留现场改动与 Checkpoint，未自动回滚）"
+        )
+
+    def _apply_resolved_model(self, applied_model: Any, applied_effort: Any, *, publish_live: bool = False) -> None:
+        m_str = str(applied_model or "").strip()
+        e_str = str(applied_effort or "").strip()
+        if not m_str and not e_str:
+            return
+        changed = False
+        if m_str and self.job.get("model") != m_str:
+            self.job["model"] = m_str
+            changed = True
+        if e_str and self.job.get("effort") != e_str:
+            self.job["effort"] = e_str
+            changed = True
+        elif m_str and str(self.job.get("effort") or "").strip().lower() == "auto":
+            self.job["effort"] = ""
+            changed = True
+        new_badge = self.mgr._format_badge(self.eng, self.job["model"], self.job["effort"])
+        if new_badge != self.badge or self.job.get("badge") != new_badge:
+            self.badge = new_badge
+            self.job["badge"] = new_badge
+            changed = True
+        if publish_live and changed and self.job.get("status") == "running":
+            from ...permission_engine import executing_job
+
+            call = executing_job.get()
+            live_call_id = call[0] if call else ""
+
+            self.mgr._start_hud_worker(self._publish_live_model(live_call_id))
+
+    async def _publish_live_model(self, live_call_id: str) -> None:
+        try:
+            from ...control_store import get_store
+
+            store = await asyncio.to_thread(get_store, self.mgr.state / "control.sqlite3")
+            if self.job.get("status") != "running":
+                return
+            runtime_key = store.engine_live_runtime_key()
+            if not runtime_key:
+                return
+            projection = {
+                key: self.job.get(key)
+                for key in ("jobId", "engine", "model", "effort", "readonly", "projectId", "createdAt", "promptPreview")
+            }
+            projection.update(status="running", startedTs=self.job.get("createdTs") or 0.0)
+            await asyncio.to_thread(store.publish_engine_prompt_summary, projection, runtime_key, live_call_id)
+        except Exception:
+            pass
+
+    def _set_hud_progress(self, msg: str) -> None:
+        self.job["progress"] = f"[{self.badge}] {msg}"
+        self.job["lastEventTs"] = time.time()
+
+    def _on_progress(self, msg: str) -> None:
+        self._set_hud_progress(msg)
+        if self.active_watchdog is not None and not self.cancel_ev.is_set():
+            dec = _record_progress(self.active_watchdog, msg)
+            if dec.tripped:
+                self._handle_watchdog_trip(dec)
+
+    def _on_cumulative_usage(self, raw):
+        self.cumulative = raw
+
+    def _on_token_usage(self, raw_usage: Any) -> None:
+        cur_usage = self.usage.update(raw_usage, self.cumulative)
+        merged_usage = _merge_replay_usage(self.replay_prior_usage, cur_usage)
+        self.job["tokenUsage"] = merged_usage
+        self.job["lastEventTs"] = time.time()
+        if self.active_watchdog is not None and not self.cancel_ev.is_set() and isinstance(merged_usage, dict):
+            raw_cached = int(merged_usage.get("cachedInputTokens") or 0)
+            total_in = extract_total_input_tokens(merged_usage)
+            dec, warn_note = self.active_watchdog.record_token_usage(
+                total_in,
+                cached_input_tokens=raw_cached,
+                readonly=self.readonly,
+            )
+            if warn_note:
+                self.job["notes"].append(warn_note)
+            if dec.tripped:
+                self._handle_watchdog_trip(dec)
+
+    def _on_stderr(self, lines):
+        self.job["stderrTail"] = lines
+
+    def _on_tool_result(self, evt: dict[str, Any]) -> None:
+        if self.active_watchdog is None or self.cancel_ev.is_set() or evt.get("kind") != "command":
+            return
+        dec = _record_command_result(self.active_watchdog, evt)
+        if dec.tripped:
+            self._handle_watchdog_trip(dec)
+
+    def _on_file_read(self, evt: dict[str, Any]) -> None:
+        raw_path = str((evt or {}).get("path") or "").strip()
+        if not raw_path:
+            return
+        try:
+            p = Path(raw_path)
+            root_p = Path(self.project_root_key)
+            if not p.is_absolute():
+                p = root_p / p
+            resolved = p.resolve()
+            if not CheckpointStore._path_within_root(str(resolved), root_p):
+                return
+            rel_path = resolved.relative_to(root_p).as_posix()
+            if not rel_path or rel_path == ".":
+                return
+            st = os.stat(resolved)
+            if not stat.S_ISREG(st.st_mode):
+                return
+            self.observed_read_meta[rel_path] = {
+                "mtimeNs": str(st.st_mtime_ns),
+                "size": int(st.st_size),
+            }
+        except Exception:
+            pass
+
+    def _on_file_changed(self, evt: dict[str, Any]) -> None:
+        if self.active_watchdog is None or self.cancel_ev.is_set():
+            return
+        dec = self.active_watchdog.record_file_change(evt["path"], content_hash=evt.get("contentHash"))
+        if dec.tripped:
+            self._handle_watchdog_trip(dec)
+
+    def _on_event(self, _mono_ts: float) -> None:
+        self.job["lastEventTs"] = time.time()
+
+    def _on_text(self, preview: str) -> None:
+        self.job["liveText"] = preview[-LIVE_PREVIEW_CHARS:]
+        self.job["progress"] = ""
+        self.job["lastEventTs"] = time.time()
+
+    async def _run(self, session_id: str, request_prompt: str) -> dict[str, Any]:
+        if self.active_watchdog is not None:
+            self.active_watchdog.begin_turn()
+        options = dict(
+            cwd=self.project_root, prompt=request_prompt, readonly=self.readonly, model=self.mdl, effort=self.eff,
+            timeout_sec=self.timeout_sec, idle_timeout_sec=DEFAULT_IDLE_TIMEOUT_SEC, cancel_event=self.cancel_ev,
+            on_progress=self._on_progress, on_token_usage=self._on_token_usage, on_event=self._on_event,
+            on_tool_result=self._on_tool_result, on_file_changed=self._on_file_changed,
+            on_text=self._on_text, on_stderr=self._on_stderr, on_cumulative_usage=self._on_cumulative_usage,
+        )
+        if self.eng == "codex":
+            return await self.mgr.codex.run_turn(thread_id=session_id, **options)
+        if is_gemini_web_engine(self.eng):
+            return await run_gemini_web_consult(
+                prompt=request_prompt,
+                engine=self.eng,
+                routing_prompt=self.visible_prompt,
+                explicit_model=self.model,
+                explicit_effort=self.effort,
+                conversation_id=session_id,
+                force_new_chat=(
+                    self.norm_session_policy in ("fresh_clean", "fresh_with_handoff")
+                    or (bool(str(self.conversation_id or "").strip()) and not session_id)
+                ),
+                timeout_sec=self.timeout_sec,
+                config=self.cfg,
+                cancel_event=self.cancel_ev,
+                on_progress=self._on_progress,
+                on_text=self._on_text,
+                on_event=self._on_event,
+                on_model_applied=lambda m, e: self._apply_resolved_model(m, e, publish_live=True),
+            )
+        if self.eng == "copilot_web":
+            return await run_copilot_web_consult(
+                prompt=request_prompt,
+                model=self.mdl,
+                project_root=self.project_root,
+                target_files=self.target_files,
+                timeout_sec=self.timeout_sec,
+                config=self.cfg,
+                cancel_event=self.cancel_ev,
+                on_progress=self._on_progress,
+                on_text=self._on_text,
+                on_model_applied=lambda m, e: self._apply_resolved_model(m, e, publish_live=True),
+            )
+        return await run_agy_headless(conversation_id=session_id, on_file_read=self._on_file_read, **options)
+
+    def _save_session(
+        self,
+        tid: str,
+        *,
+        digest_text: str = "",
+        quota_after: dict[str, Any] | None = None,
+        changed_files: list[str] | None = None,
+        last_status: str = "",
+    ) -> None:
+        _persist_session_state(
+            self.mgr,
+            tid,
+            usage=self.usage,
+            active_watchdog=self.active_watchdog,
+            eng=self.eng,
+            mdl=self.mdl,
+            readonly=self.readonly,
+            project_id=self.project_id,
+            project_root_key=self.project_root_key,
+            norm_cid=self.norm_cid,
+            effective_conv_id=self.effective_conv_id,
+            prev_sess=self.prev_sess,
+            handoff_source_sess=self.handoff_source_sess,
+            session_route=self.session_route,
+            quota_before_5h=self.quota_before_5h,
+            tracked_files=self.tracked_files,
+            observed_read_meta=self.observed_read_meta,
+            current_turn=self.current_turn,
+            retry_round=self.retry_round,
+            discuss_round=self.discuss_round,
+            relay_clean=self.relay_clean,
+            job_created_ts=self.job["createdTs"],
+            digest_text=digest_text,
+            quota_after=quota_after,
+            changed_files=changed_files,
+            last_status=last_status,
+        )
+
+    async def _retry_readonly_turn(
+        self,
+        previous: dict[str, Any], session_id: str, resume_prompt: str, replay_prompt: str,
+    ) -> tuple[dict[str, Any], str]:
+        resume_id = str(previous.get("threadId") or session_id).strip()
+        if resume_id:
+            try:
+                return await self._run(resume_id, resume_prompt), resume_id
+            except Exception:
+                if self.cancel_ev.is_set():
+                    raise
+        attempt_usage = (
+            self.usage.update(previous.get("tokenUsage"), previous.get("cumulativeTokenUsage"))
+            or self.usage.turn_usage
+            or self.usage.last
+        )
+        self.replay_prior_usage = _merge_replay_usage(self.replay_prior_usage, attempt_usage)
+        self.usage = TurnUsage(self.eng, None)
+        self.cumulative = None
+        self.observed_read_meta.clear()
+        return await self._run("", replay_prompt), ""
+
+    async def _prepare_writes(self, root: Path) -> None:
+        if self.cp_store is not None:
+            self.checkpoint_context = await asyncio.to_thread(self.cp_store.active_context)
+        targets = []
+        for f in self.target_files or self.tracked_files:
+            raw_f = str(f or "").strip()
+            if not raw_f:
+                continue
+            cand = root / raw_f
+            if not CheckpointStore._path_within_root(str(cand), root):
+                raise PermissionError(
+                    f"拒绝越界 target_files 路径 {raw_f!r}：目标文件必须位于当前项目目录内。"
+                )
+            targets.append(cand.resolve())
+        self.baselines = await asyncio.to_thread(
+            capture_baselines, root, targets, self.job["notes"], self.cp_store.root if self.cp_store else None,
+        )
+        if self.cp_store is not None and targets:
+            self.cp_id = await asyncio.to_thread(
+                self.cp_store.capture, [p for p in targets if self.cp_store.can_snapshot(p, root)],
+                action=f"{self.eng}_delegate", project=self.project_id, **self.checkpoint_context,
+            )
+            if self.cp_id:
+                self.job["checkpointId"] = self.cp_id
+
+    async def _execute_engine(self) -> None:
+        self._set_hud_progress("执行中...")
+        session_id = self.effective_conv_id
+        if self.guard_enabled and not is_web_engine(self.eng):
+            self.active_watchdog = ProgressLeaseWatchdog(
+                declared_targets=self.tracked_files,
+                error_loop_limit=2 if not self.readonly else 3,
+                readonly=self.readonly,
+            )
+        self.engine_invoked = True
+        self.result = await self._run(session_id, self.full_prompt)
+        if self.result.get("idleTimedOut") and not self.cancel_ev.is_set():
+            if not self.readonly:
+                self.result["error"] = (
+                    f"{self.result.get('error') or '上游连接静默超时'}；"
+                    "写盘任务未自动重跑，请检查 git diff 后决定继续或回滚。"
+                )
+            else:
+                self.job["idleRetried"] = True
+                self._set_hud_progress("上游连接静默超时，正在重建连接自动续跑 (1/1)...")
+                self.result, session_id = await self._retry_readonly_turn(
+                    self.result, session_id,
+                    "The previous upstream connection stalled after tool execution. "
+                    "Continue from the latest tool output and provide your concise final response.",
+                    self.full_prompt,
+                )
+        elif (
+            self.readonly
+            and self.eng == "agy"
+            and self.result.get("errorKind") == "permission_denied"
+            and not self.cancel_ev.is_set()
+        ):
+            self.job["permissionRetried"] = True
+            self._set_hud_progress("AGY 只读模式触发权限拒绝，正在自动纠偏续跑 (1/1)...")
+            denied_note = str(self.result.get("error") or "headless permission denied").splitlines()[0][:200]
+            correction_prompt = (
+                f"Your previous tool call was denied in headless read-only mode ({denied_note}). "
+                "Do NOT call any external MCP tool, do NOT run shell/Bash/PowerShell commands, "
+                "and do NOT read any path outside the workspace root. "
+                "Use ONLY already-declared native read-only file/search tools inside the workspace "
+                "to complete the analysis and return your concise final response."
+            )
+            self.result, session_id = await self._retry_readonly_turn(
+                self.result, session_id, correction_prompt, self.full_prompt + "\n\n" + correction_prompt,
+            )
+        self._apply_result(session_id)
+
+    def _apply_result(self, session_id: str) -> None:
+        final_tid = str(self.result.get("threadId") or session_id)
+        self.job["threadId"] = final_tid
+        self.final_status = str(self.result.get("status") or "completed")
+        self.job["error"] = str(self.result.get("error") or "")
+        self.job["errorKind"] = self.result.get("errorKind") or ""
+        if isinstance(self.result.get("geminiWebMeta"), dict):
+            gw_meta = self.result["geminiWebMeta"]
+            self.job["geminiWebMeta"] = gw_meta
+            self.job["browserState"] = {
+                k: v for k, v in (
+                    ("visibility", gw_meta.get("pageVisibility")),
+                    ("viewport", gw_meta.get("viewport")),
+                    ("modelApplied", gw_meta.get("modelApplied")),
+                    ("tabResetReason", gw_meta.get("tabResetReason")),
+                    ("zeroSignalRetried", gw_meta.get("zeroSignalRetried") or None),
+                ) if v not in (None, "")
+            }
+            self._apply_resolved_model(gw_meta.get("modelApplied"), gw_meta.get("thinkingLevelApplied"))
+        if self.result.get("retryAfterSec") is not None:
+            self.job["retryAfterSec"] = self.result["retryAfterSec"]
+        if is_gemini_web_engine(self.eng) and (
+            self.job["errorKind"] == "rate_limited"
+            or (isinstance(self.result.get("retryAfterSec"), (int, float)) and float(self.result["retryAfterSec"]) > 0)
+        ):
+            cd_sec = float(self.result.get("retryAfterSec") or self.cfg.get("geminiWebCooldownSec") or 120)
+            self.mgr._record_cooldown(self.eng, time.time() + max(30.0, cd_sec), "gemini_web_rate_limited")
+        if self.trip_decision is not None:
+            self.final_status = "interrupted"
+            self.job["errorKind"] = "watchdog_tripped"
+            self.job["error"] = f"Progress-Lease 熔断（{self.trip_decision.reason}）：{self.trip_decision.detail}"
+        elif self.cancel_ev.is_set() and self.final_status == "completed":
+            self.final_status = "interrupted"
+        if isinstance(self.result.get("stderrTail"), list):
+            self.job["stderrTail"] = self.result["stderrTail"][-10:]
+        if final_tid and self.effective_conv_id and final_tid != self.effective_conv_id:
+            self.usage = TurnUsage(self.eng, None)
+        cur_usage = self.usage.update(self.result.get("tokenUsage"), self.result.get("cumulativeTokenUsage"))
+        self.job["tokenUsage"] = _merge_replay_usage(self.replay_prior_usage, cur_usage)
+        if self.usage.total:
+            self.job["cumulativeTokenUsage"] = self.usage.total
+
+    async def _verify(self) -> None:
+        # Optional local verification command(s) (sequential, short-circuit on failure)
+        if self.norm_verify_cmds and not self.readonly and self.final_status == "completed":
+            self._set_hud_progress(f"本地验证: {self.norm_verify_cmds[0][:60]}")
+            v_rc, v_out = await self.mgr._run_verify_cmds(self.project_root, self.norm_verify_cmds, cancel_event=self.cancel_ev)
+            if self.cancel_ev.is_set():
+                self.final_status = "interrupted"
+            self.job["verifyExitCode"] = v_rc
+            distill_on = is_token_saving_enabled("engineL0Distill", self.mgr.state)
+            verify_spill = (
+                spill_long_output(v_out, "", log_dir=self.mgr.state / "cmd_logs", threshold=4000)
+                if v_rc != 0
+                else None
+            )
+            compacted = compact_command_output(
+                v_out,
+                "",
+                exit_code=v_rc,
+                max_chars=1200 if distill_on else 8000,
+                state_directory=self.mgr.state,
+                spill_info=verify_spill,
+            )
+            self.verify_summary = str(compacted.get("summary") or "") if isinstance(compacted, dict) else str(compacted or "")
+
+    async def _worker(self) -> None:
+        capture = None
+        log_token = None
+        write_lock = None
+        acquired = False
+        root = Path(self.project_root_key)
+        turn_id = ""
+        try:
+            capture = RawLog(self.mgr.state / "cmd_logs")
+            log_token = current_log.set(capture)
+            write_lock = _get_write_lock(self.project_root) if not self.readonly else None
+            turn_id = await asyncio.to_thread(self.mgr._hud_title_turn_id)
+            if write_lock is not None:
+                acquired = write_lock.acquire(blocking=False)
+                if not acquired:
+                    raise RuntimeError("当前工作区已有另一个写盘引擎正在执行，已拦截并发写盘以防文件互相覆盖。请等待上一任务完成或改用只读协同。")
+                await self._prepare_writes(root)
+
+            await self._execute_engine()
+            await self._verify()
+            if self.result.get("rawLog"):
+                capture.write(self.result["rawLog"])
+
+            self.job["progress"] = f"[{self.badge}] finalizing"
+        except Exception as exc:
+            self.final_status = "failed"
+            self.job["error"] = str(exc) or type(exc).__name__
+            self.job["errorKind"] = "timeout" if isinstance(exc, TimeoutError) else "execution"
+            self.job["progress"] = f"[{self.badge}] 失败: {str(exc)[:100]}"
+            self.final_digest = f"[{self.badge}] 执行失败: {self.job['error']}"
+        finally:
+            try:
+                await self._close_log(log_token, capture)
+                # Include verification writes and finish the checkpoint while locked.
+                await self._collect_changes(root)
+            finally:
+                self._publish_terminal(turn_id, write_lock if acquired else None)
+
+    async def _close_log(self, log_token: Any, capture: RawLog | None) -> None:
+        if log_token is not None:
+            try:
+                current_log.reset(log_token)
+            except Exception as exc:
+                self.job["notes"].append(f"重置日志上下文失败: {exc}")
+        if capture is not None:
+            try:
+                if not capture.closed:
+                    self.job["fullLogPath"] = await asyncio.to_thread(capture.finish, 1) or ""
+                if capture.failed:
+                    self.job["notes"].append("Raw log capture failed")
+            except Exception as exc:
+                self.job["notes"].append(f"关闭原始日志失败: {exc}")
+
+    async def _collect_changes(self, root: Path) -> None:
+        preimages = []
+        if self.baselines:
+            try:
+                self.diff_info, preimages = await asyncio.to_thread(
+                    collect_changes, root, self.baselines, self.cp_store, self.job["notes"],
+                )
+                self.job["changedFiles"] = self.diff_info["changedFiles"]
+            except Exception as exc:
+                self.job["notes"].append(f"Git 变更检测失败: {exc}")
+        if self.cp_store is not None and (self.cp_id or preimages):
+            try:
+                self.cp_id = await asyncio.to_thread(
+                    self.cp_store.finish_delegate, self.cp_id, preimages, project_root=root,
+                    project=self.project_id, action=f"{self.eng}_delegate", context=self.checkpoint_context,
+                    started_ts=self.job["createdTs"],
+                )
+                self.job["checkpointId"] = self.cp_id or ""
+            except Exception as exc:
+                self.job["notes"].append(f"记录改后快照哈希失败: {exc}")
+
+    def _publish_terminal(self, turn_id: str, write_lock: Any) -> None:
+        terminal: dict[str, Any] = {"status": "failed", "digest": self.final_digest}
+        try:
+            if write_lock is not None:
+                try:
+                    write_lock.release()
+                except Exception as exc:
+                    self.job["notes"].append(f"释放写锁失败: {exc}")
+            assistant_text = str(self.result.get("assistantText") or "") if isinstance(self.result, dict) else ""
+            terminal = finalize_terminal_job(
+                self.mgr, self.job,
+                final_status=self.final_status,
+                final_digest=self.final_digest,
+                assistant_text=assistant_text,
+                diff_info=self.diff_info,
+                verify_summary=self.verify_summary,
+                active_watchdog=self.active_watchdog,
+                engine_invoked=self.engine_invoked,
+                save_session_fn=self._save_session,
+                now_iso_fn=_now_iso,
+                format_efficiency_fn=format_efficiency_summary_line,
+                get_config_fn=get_multi_engine_config,
+            )
+        finally:
+            if "finishedAt" not in terminal:
+                try:
+                    terminal.setdefault("finishedAt", _now_iso())
+                except (Exception, asyncio.CancelledError):
+                    terminal.setdefault("finishedAt", _now_iso())
+            if "finishedTs" not in terminal:
+                terminal.setdefault("finishedTs", time.time())
+            terminal.setdefault("progress", f"[{self.badge}] {terminal['status']}")
+            self.job.update(terminal)
+            self._release_reserved_slot()
+            self.done_ev.set()
+
+        if self.engine_invoked:
+            self.mgr._start_hud_worker(self._backfill_post_run_quota())
+        if terminal["status"] in ("completed", "failed", "interrupted"):
+            self.mgr._start_hud_worker(self.mgr._summarize_hud_text(self.job, assistant_text))
+            self.mgr._start_hud_worker(self.mgr._generate_hud_title(
+                self.job, self.visible_prompt, assistant_text, turn_id, scope=(self.norm_cid, self.project_root_key),
+            ))
+
+    async def _backfill_post_run_quota(self) -> None:
+        try:
+            quota_after = await self.mgr._capture_post_run_quota(self.eng)
+        except (Exception, asyncio.CancelledError):
+            return
+        if not isinstance(quota_after, dict):
+            return
+        self.job["quotaAfter"] = quota_after
+        await asyncio.to_thread(self.mgr._update_usage_quota_after, self.job_id, quota_after)
+
+    def _on_worker_done(self, task: asyncio.Task[Any]) -> None:
+        self.mgr._workers.discard(task)
+        self._release_reserved_slot()
+        if not self.done_ev.is_set():
+            if not self.job.get("finishedAt"):
+                try:
+                    self.job["finishedAt"] = _now_iso()
+                except Exception:
+                    self.job["finishedAt"] = _now_iso()
+            self.job["status"] = "interrupted"
+            self.job["finishedTs"] = time.time()
+            self.job["progress"] = f"[{self.badge}] interrupted"
+            self.done_ev.set()
+
+    async def _wait_for_result(self) -> dict[str, Any]:
+        watermark = self.mgr.get_pilot_guard_watermark(self.cfg)
+        if self.grace > 0:
+            try:
+                await asyncio.wait_for(self.done_ev.wait(), timeout=float(self.grace))
+            except asyncio.TimeoutError:
+                pass
+        if not self.done_ev.is_set():
+            return {
+                "jobId": self.job_id,
+                "status": "running",
+                "badge": self.job["badge"],
+                "engine": self.eng,
+                "model": self.job["model"],
+                "effort": self.job["effort"],
+                "progress": self.job["progress"],
+                "message": f"[{self.job['badge']}] 任务仍在后台运行（已等待 {self.grace}s），请稍后调用 agent_job_status 查询结果或 agent_job_cancel 中止。",
+                "pilotGuard": watermark,
+            }
+
+        resp: dict[str, Any] = {
+            "jobId": self.job_id,
+            "status": self.job["status"],
+            "badge": self.job["badge"],
+            "engine": self.eng,
+            "model": self.job["model"],
+            "effort": self.job["effort"],
+            "threadId": self.job["threadId"],
+            "changedFiles": self.job["changedFiles"],
+            "checkpointId": self.job["checkpointId"],
+            "verifyExitCode": self.job["verifyExitCode"],
+            "fullLogPath": self.job["fullLogPath"],
+            "tokenUsage": self.job["tokenUsage"],
+            "quotaAfter": self.job["quotaAfter"],
+            "error": self.job["error"],
+            "errorKind": self.job.get("errorKind", ""),
+            "digest": self.job["digest"],
+            "pilotGuard": self.mgr.get_pilot_guard_watermark(self.cfg),
+        }
+        if self.job.get("retryAfterSec") is not None:
+            resp["retryAfterSec"] = self.job["retryAfterSec"]
+        return resp
+
+
 async def run_start_job(
     mgr: Any,
     *,
@@ -773,813 +1642,34 @@ async def run_start_job(
         explicit_override=explicit_override,
         conversation_id=conversation_id,
     )
-    slot_reserved = False
-
-    def _release_reserved_slot() -> None:
-        nonlocal slot_reserved
-        if not slot_reserved:
-            return
-        slot_reserved = False
-        rel_fn = getattr(mgr, "release_gemini_web_slot", None)
-        if callable(rel_fn):
-            try:
-                rel_fn(eng)
-            except Exception:
-                pass
-
-    if is_gemini_web_engine(eng):
-        res_fn = getattr(mgr, "reserve_gemini_web_slot", None)
-        if callable(res_fn):
-            res_fn(eng)
-            slot_reserved = True
-
-    registered_job_id: str | None = None
-
-    def _rollback_unstarted_job() -> None:
-        if registered_job_id:
-            mgr._jobs.pop(registered_job_id, None)
-            mgr._cancel_events.pop(registered_job_id, None)
-            mgr._done_events.pop(registered_job_id, None)
-        _release_reserved_slot()
-
+    state = _JobRunState(
+        mgr=mgr,
+        project_id=project_id,
+        project_root=project_root,
+        readonly=readonly,
+        model=model,
+        effort=effort,
+        conversation_id=conversation_id,
+        target_files=target_files,
+        cp_store=cp_store,
+        norm_session_policy=norm_session_policy,
+        eng=eng,
+        mdl=mdl,
+        eff=eff,
+        cfg=cfg,
+    )
+    state._reserve_slot()
     try:
-        if not explicit_override:
-            cd_msg = mgr._check_cooldown(eng)
-            if cd_msg:
-                raise RuntimeError(cd_msg)
-
-        cached_codex_models: list[dict[str, Any]] = []
-        if eng == "codex":
-            if mgr._models_cache is not None and isinstance(mgr._models_cache[1], dict):
-                cached_codex_models = list(mgr._models_cache[1].get("codexModels") or [])
-            eff = _resolve_supported_effort(eff, mdl, cached_codex_models)
-
-        # Bind session resumption strictly to (connection_id, project_root, engine) + model guard
-        project_root_key = str(Path(project_root).resolve())
-        norm_cid = str(connection_id or "").strip()
-        prompt_notes: list[str] = []
-        effective_conv_id, prev_sess, handoff_source_sess, session_route = _resolve_session_and_route(
-            mgr,
-            conversation_id=conversation_id,
-            connection_id=norm_cid,
-            project_root=project_root,
-            project_root_key=project_root_key,
-            eng=eng,
-            mdl=mdl,
-            norm_session_policy=norm_session_policy,
-            prompt=prompt,
-            target_files=target_files,
-            anchors=anchors,
-            prompt_notes=prompt_notes,
+        await state._prepare(
+            prompt=prompt, anchors=anchors, relay_context=relay_context,
+            moderator_take=moderator_take, verify_cmds=verify_cmds,
+            timeout_sec=timeout_sec, wait_sec=wait_sec,
+            explicit_override=explicit_override, connection_id=connection_id,
         )
-        usage = TurnUsage(eng, prev_sess if effective_conv_id else None)
-
-        quotas_5h = mgr._get_latest_5h_quotas()
-        quota_before_5h = quotas_5h.get(eng)
-        quota_facts = {"codex5h": quotas_5h.get("codex"), "agy5h": quotas_5h.get("agy")}
-        auto_outline_block = ""
-        tracked_files: list[str] = []
-        guard_enabled = DELEGATE_GUARDRAILS
-        effort_policy = str(
-            cfg.get("geminiWebEffortPolicy" if is_gemini_web_engine(eng) else f"{eng}EffortPolicy") or "auto"
-        ).strip().lower()
-        guard_decision = None
-        if not readonly and guard_enabled:
-            guard_decision = evaluate_delegate_guard(
-                engine=eng,
-                prompt=str(prompt or ""),
-                project_root=project_root,
-                target_files=target_files,
-                anchors=anchors,
-                effort=eff,
-                prev_sess=prev_sess if effective_conv_id else None,
-                effective_conv_id=effective_conv_id,
-            )
-            eff = guard_decision.effort
-            prompt_notes.extend(guard_decision.notes)
-            auto_outline_block = guard_decision.auto_outline_block
-            tracked_files = guard_decision.effective_files
-        else:
-            tracked_files = resolve_effective_files(
-                prompt=str(prompt or ""),
-                project_root=project_root,
-                target_files=target_files,
-                anchors=anchors,
-            )
-
-        enabled_engines = {
-            "codex": bool(cfg.get("codexEnabled", True)),
-            "agy": bool(cfg.get("agyEnabled", True)),
-            "gemini_web": bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled", False)),
-            "copilot_web": bool(cfg.get("copilotWebEnabled", True)),
-        }
-        eff, mdl = await _run_preflight_review(
-            mgr,
-            eng=eng,
-            mdl=mdl,
-            eff=eff,
-            readonly=readonly,
-            guard_enabled=guard_enabled,
-            explicit_override=explicit_override,
-            effort_policy=effort_policy,
-            prompt=prompt,
-            project_root=project_root,
-            conversation_id=conversation_id,
-            effective_conv_id=effective_conv_id,
-            prev_sess=prev_sess,
-            guard_decision=guard_decision,
-            tracked_files=tracked_files,
-            anchors=anchors,
-            quota_before_5h=quota_before_5h,
-            quota_facts=quota_facts,
-            cached_codex_models=cached_codex_models,
-            prompt_notes=prompt_notes,
-            enabled_engines=enabled_engines,
-        )
-
-        norm_verify_cmds: list[str] = [str(c).strip() for c in (verify_cmds or []) if str(c).strip()]
-
-        t_sec = max(0, int(DEFAULT_TURN_TIMEOUT_SEC if timeout_sec is None else timeout_sec))
-        grace = DEFAULT_SYNC_GRACE_SEC
-        if wait_sec is not None:
-            wait = int(wait_sec)
-            grace = 0 if wait <= 0 else max(5, min(DEFAULT_SYNC_GRACE_SEC, wait))
-        badge = mgr._format_badge(eng, mdl, eff)
-        job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
-        cancel_ev = asyncio.Event()
-        done_ev = asyncio.Event()
-
-        compact_prompt = bool(cfg.get("promptHygiene", False))
-        inject_repo_map = bool(cfg.get("injectRepoMap", True))
-        relay_clean = str(relay_context or "").strip()
-        take_clean = str(moderator_take or "").strip()
-        current_turn, retry_round, discuss_round = _compute_lineage_rounds(
-            cfg=cfg,
-            readonly=readonly,
-            effective_conv_id=effective_conv_id,
-            prev_sess=prev_sess,
-            handoff_source_sess=handoff_source_sess,
-            relay_clean=relay_clean,
-            prompt_notes=prompt_notes,
-        )
-
-        prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
-        prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
-        visible_prompt = str(prompt or "").strip()
-
-        full_prompt = await asyncio.to_thread(
-            _build_job_prompt,
-            readonly=readonly,
-            norm_verify_cmds=norm_verify_cmds,
-            target_files=target_files,
-            anchors=anchors,
-            eng=eng,
-            effective_conv_id=effective_conv_id,
-            project_root=project_root,
-            compact_prompt=compact_prompt,
-            inject_repo_map=inject_repo_map,
-            project_id=project_id,
-            visible_prompt=visible_prompt,
-            session_route=session_route,
-            relay_clean=relay_clean,
-            auto_outline_block=auto_outline_block,
-            guard_enabled=guard_enabled,
-            tracked_files=tracked_files,
-            prompt_max_chars=prompt_max_chars,
-        )
-        if len(full_prompt) > prompt_max_chars:
-            raise ValueError(
-                f"Prompt 长度（{len(full_prompt)} 字符）超过上限 {prompt_max_chars} 字符，已本地拦截；请精简描述并改传 anchors 文件行号。"
-            )
-        if len(full_prompt) > prompt_warn_chars:
-            prompt_notes.append(f"本次 Prompt 较长（{len(full_prompt)} 字符），建议下次改传 anchors 以减少输入 Token。")
-
-        job: dict[str, Any] = {
-            "jobId": job_id,
-            "engine": eng,
-            "model": mdl,
-            "effort": eff,
-            "readonly": readonly,
-            "badge": badge,
-            "projectId": project_id,
-            "status": "running",
-            "progress": f"[{badge}] 启动中...",
-            "createdAt": _now_iso(),
-            "createdTs": time.time(),
-            "finishedAt": "",
-            "finishedTs": 0.0,
-            "threadId": effective_conv_id,
-            "changedFiles": [],
-            "checkpointId": "",
-            "promptPreview": (
-                f"[[GEMINI_TAKE]]\n{take_clean[:4000]}\n[[/GEMINI_TAKE]]\n{visible_prompt}"[:16000]
-                if (readonly and take_clean)
-                else visible_prompt[:16000]
-            ),
-            "digest": "",
-            "fullLogPath": "",
-            "verifyExitCode": None,
-            "tokenUsage": None,
-            "quotaAfter": None,
-            "error": "",
-            "notes": prompt_notes,
-            "lastEventTs": time.time(),
-            "stderrTail": [],
-            "idleRetried": False,
-            "sessionPolicy": norm_session_policy,
-            "sessionRoute": {
-                "action": session_route.action,
-                "rotatedFrom": session_route.rotated_from,
-                "reasons": list(session_route.reasons),
-                "staleFiles": list(session_route.stale_files),
-            },
-        }
-        mgr._jobs[job_id] = job
-        mgr._cancel_events[job_id] = cancel_ev
-        mgr._done_events[job_id] = done_ev
-        registered_job_id = job_id
-        mgr._prune_jobs()
-        mgr._start_hud_worker(mgr._summarize_hud_text(job, visible_prompt, is_prompt=True))
-        if readonly and take_clean:
-            mgr._start_hud_worker(mgr._summarize_hud_text(job, take_clean, is_take=True))
+        worker = asyncio.create_task(state._worker())
     except BaseException:
-        _rollback_unstarted_job()
-        raise
-
-    active_watchdog: ProgressLeaseWatchdog | None = None
-    trip_decision: TripDecision | None = None
-
-    def _handle_watchdog_trip(dec: TripDecision) -> None:
-        nonlocal trip_decision
-        if not dec.tripped or trip_decision is not None:
-            return
-        trip_decision = dec
-        cancel_ev.set()
-        job["progress"] = f"[{badge}] 熔断中止: {dec.reason}"
-        job["notes"].append(
-            f"[Progress-Lease 熔断:{dec.reason}] {dec.detail}（已保留现场改动与 Checkpoint，未自动回滚）"
-        )
-
-    def _apply_resolved_model(applied_model: Any, applied_effort: Any, *, publish_live: bool = False) -> None:
-        nonlocal badge
-        m_str = str(applied_model or "").strip()
-        e_str = str(applied_effort or "").strip()
-        if not m_str and not e_str:
-            return
-        changed = False
-        if m_str and job.get("model") != m_str:
-            job["model"] = m_str
-            changed = True
-        if e_str and job.get("effort") != e_str:
-            job["effort"] = e_str
-            changed = True
-        elif m_str and str(job.get("effort") or "").strip().lower() == "auto":
-            job["effort"] = ""
-            changed = True
-        new_badge = mgr._format_badge(eng, job["model"], job["effort"])
-        if new_badge != badge or job.get("badge") != new_badge:
-            badge = new_badge
-            job["badge"] = new_badge
-            changed = True
-        if publish_live and changed and job.get("status") == "running":
-            from ...permission_engine import executing_job
-
-            call = executing_job.get()
-            live_call_id = call[0] if call else ""
-
-            async def _publish() -> None:
-                try:
-                    from ...control_store import get_store
-
-                    store = await asyncio.to_thread(get_store, mgr.state / "control.sqlite3")
-                    if job.get("status") != "running":
-                        return
-                    runtime_key = store.engine_live_runtime_key()
-                    if not runtime_key:
-                        return
-                    projection = {
-                        key: job.get(key)
-                        for key in ("jobId", "engine", "model", "effort", "readonly", "projectId", "createdAt", "promptPreview")
-                    }
-                    projection.update(status="running", startedTs=job.get("createdTs") or 0.0)
-                    await asyncio.to_thread(store.publish_engine_prompt_summary, projection, runtime_key, live_call_id)
-                except Exception:
-                    pass
-
-            mgr._start_hud_worker(_publish())
-
-    def _set_hud_progress(msg: str) -> None:
-        job["progress"] = f"[{badge}] {msg}"
-        job["lastEventTs"] = time.time()
-
-    def _on_progress(msg: str) -> None:
-        _set_hud_progress(msg)
-        if active_watchdog is not None and not cancel_ev.is_set():
-            dec = _record_progress(active_watchdog, msg)
-            if dec.tripped:
-                _handle_watchdog_trip(dec)
-
-    cumulative = None
-    replay_prior_usage: dict[str, Any] | None = None
-
-    def _on_cumulative_usage(raw):
-        nonlocal cumulative
-        cumulative = raw
-
-    def _on_token_usage(raw_usage: Any) -> None:
-        cur_usage = usage.update(raw_usage, cumulative)
-        merged_usage = _merge_replay_usage(replay_prior_usage, cur_usage)
-        job["tokenUsage"] = merged_usage
-        job["lastEventTs"] = time.time()
-        if active_watchdog is not None and not cancel_ev.is_set() and isinstance(merged_usage, dict):
-            raw_cached = int(merged_usage.get("cachedInputTokens") or 0)
-            total_in = extract_total_input_tokens(merged_usage)
-            dec, warn_note = active_watchdog.record_token_usage(
-                total_in,
-                cached_input_tokens=raw_cached,
-                readonly=readonly,
-            )
-            if warn_note:
-                job["notes"].append(warn_note)
-            if dec.tripped:
-                _handle_watchdog_trip(dec)
-
-    def _on_stderr(lines):
-        job["stderrTail"] = lines
-
-    def _on_tool_result(evt: dict[str, Any]) -> None:
-        if active_watchdog is None or cancel_ev.is_set() or evt.get("kind") != "command":
-            return
-        dec = _record_command_result(active_watchdog, evt)
-        if dec.tripped:
-            _handle_watchdog_trip(dec)
-
-    observed_read_meta: dict[str, dict[str, Any]] = {}
-
-    def _on_file_read(evt: dict[str, Any]) -> None:
-        raw_path = str((evt or {}).get("path") or "").strip()
-        if not raw_path:
-            return
-        try:
-            p = Path(raw_path)
-            root_p = Path(project_root_key)
-            if not p.is_absolute():
-                p = root_p / p
-            resolved = p.resolve()
-            if not CheckpointStore._path_within_root(str(resolved), root_p):
-                return
-            rel_path = resolved.relative_to(root_p).as_posix()
-            if not rel_path or rel_path == ".":
-                return
-            st = os.stat(resolved)
-            if not stat.S_ISREG(st.st_mode):
-                return
-            observed_read_meta[rel_path] = {
-                "mtimeNs": str(st.st_mtime_ns),
-                "size": int(st.st_size),
-            }
-        except Exception:
-            pass
-
-    def _on_file_changed(evt: dict[str, Any]) -> None:
-        if active_watchdog is None or cancel_ev.is_set():
-            return
-        dec = active_watchdog.record_file_change(evt["path"], content_hash=evt.get("contentHash"))
-        if dec.tripped:
-            _handle_watchdog_trip(dec)
-
-    def _on_event(_mono_ts: float) -> None:
-        job["lastEventTs"] = time.time()
-
-    def _on_text(preview: str) -> None:
-        job["liveText"] = preview[-LIVE_PREVIEW_CHARS:]
-        job["progress"] = ""
-        job["lastEventTs"] = time.time()
-
-    async def _run(session_id: str, request_prompt: str) -> dict[str, Any]:
-        if active_watchdog is not None:
-            active_watchdog.begin_turn()
-        options = dict(
-            cwd=project_root, prompt=request_prompt, readonly=readonly, model=mdl, effort=eff,
-            timeout_sec=t_sec, idle_timeout_sec=DEFAULT_IDLE_TIMEOUT_SEC, cancel_event=cancel_ev,
-            on_progress=_on_progress, on_token_usage=_on_token_usage, on_event=_on_event,
-            on_tool_result=_on_tool_result, on_file_changed=_on_file_changed,
-            on_text=_on_text, on_stderr=_on_stderr, on_cumulative_usage=_on_cumulative_usage,
-        )
-        if eng == "codex":
-            return await mgr.codex.run_turn(thread_id=session_id, **options)
-        if is_gemini_web_engine(eng):
-            return await run_gemini_web_consult(
-                prompt=request_prompt,
-                engine=eng,
-                routing_prompt=visible_prompt,
-                explicit_model=model,
-                explicit_effort=effort,
-                conversation_id=session_id,
-                force_new_chat=(
-                    norm_session_policy in ("fresh_clean", "fresh_with_handoff")
-                    or (bool(str(conversation_id or "").strip()) and not session_id)
-                ),
-                timeout_sec=t_sec,
-                config=cfg,
-                cancel_event=cancel_ev,
-                on_progress=_on_progress,
-                on_text=_on_text,
-                on_event=_on_event,
-                on_model_applied=lambda m, e: _apply_resolved_model(m, e, publish_live=True),
-            )
-        if eng == "copilot_web":
-            return await run_copilot_web_consult(
-                prompt=request_prompt,
-                model=mdl,
-                project_root=project_root,
-                target_files=target_files,
-                timeout_sec=t_sec,
-                config=cfg,
-                cancel_event=cancel_ev,
-                on_progress=_on_progress,
-                on_text=_on_text,
-                on_model_applied=lambda m, e: _apply_resolved_model(m, e, publish_live=True),
-            )
-        return await run_agy_headless(conversation_id=session_id, on_file_read=_on_file_read, **options)
-
-    def _save_session(
-        tid: str,
-        *,
-        digest_text: str = "",
-        quota_after: dict[str, Any] | None = None,
-        changed_files: list[str] | None = None,
-        last_status: str = "",
-    ) -> None:
-        _persist_session_state(
-            mgr,
-            tid,
-            usage=usage,
-            active_watchdog=active_watchdog,
-            eng=eng,
-            mdl=mdl,
-            readonly=readonly,
-            project_id=project_id,
-            project_root_key=project_root_key,
-            norm_cid=norm_cid,
-            effective_conv_id=effective_conv_id,
-            prev_sess=prev_sess,
-            handoff_source_sess=handoff_source_sess,
-            session_route=session_route,
-            quota_before_5h=quota_before_5h,
-            tracked_files=tracked_files,
-            observed_read_meta=observed_read_meta,
-            current_turn=current_turn,
-            retry_round=retry_round,
-            discuss_round=discuss_round,
-            relay_clean=relay_clean,
-            job_created_ts=job["createdTs"],
-            digest_text=digest_text,
-            quota_after=quota_after,
-            changed_files=changed_files,
-            last_status=last_status,
-        )
-
-    async def _retry_readonly_turn(
-        previous: dict[str, Any], session_id: str, resume_prompt: str, replay_prompt: str,
-    ) -> tuple[dict[str, Any], str]:
-        nonlocal usage, cumulative, replay_prior_usage
-        resume_id = str(previous.get("threadId") or session_id).strip()
-        if resume_id:
-            try:
-                return await _run(resume_id, resume_prompt), resume_id
-            except Exception:
-                if cancel_ev.is_set():
-                    raise
-        attempt_usage = (
-            usage.update(previous.get("tokenUsage"), previous.get("cumulativeTokenUsage"))
-            or usage.turn_usage
-            or usage.last
-        )
-        replay_prior_usage = _merge_replay_usage(replay_prior_usage, attempt_usage)
-        usage = TurnUsage(eng, None)
-        cumulative = None
-        observed_read_meta.clear()
-        return await _run("", replay_prompt), ""
-
-    async def _worker() -> None:
-        nonlocal usage, active_watchdog
-        final_status = "interrupted"
-        final_digest = ""
-        capture = None
-        log_token = None
-        write_lock = None
-        acquired = False
-        baselines = {}
-        cp_id: str | None = None
-        context = {}
-        root = Path(project_root_key)
-        diff_info: dict[str, Any] = {"changedFiles": [], "diffSummary": "", "diffTruncated": False}
-        verify_summary = ""
-        res: dict[str, Any] = {}
-        turn_id = ""
-        engine_invoked = False
-        try:
-            capture = RawLog(mgr.state / "cmd_logs")
-            log_token = current_log.set(capture)
-            write_lock = _get_write_lock(project_root) if not readonly else None
-            turn_id = await asyncio.to_thread(mgr._hud_title_turn_id)
-            if write_lock is not None:
-                acquired = write_lock.acquire(blocking=False)
-                if not acquired:
-                    raise RuntimeError("当前工作区已有另一个写盘引擎正在执行，已拦截并发写盘以防文件互相覆盖。请等待上一任务完成或改用只读协同。")
-                if cp_store is not None:
-                    context = await asyncio.to_thread(cp_store.active_context)
-                targets = []
-                for f in target_files or tracked_files:
-                    raw_f = str(f or "").strip()
-                    if not raw_f:
-                        continue
-                    cand = root / raw_f
-                    if not CheckpointStore._path_within_root(str(cand), root):
-                        raise PermissionError(
-                            f"拒绝越界 target_files 路径 {raw_f!r}：目标文件必须位于当前项目目录内。"
-                        )
-                    targets.append(cand.resolve())
-                baselines = await asyncio.to_thread(
-                    capture_baselines, root, targets, job["notes"], cp_store.root if cp_store else None,
-                )
-                if cp_store is not None and targets:
-                    cp_id = await asyncio.to_thread(
-                        cp_store.capture, [p for p in targets if cp_store.can_snapshot(p, root)],
-                        action=f"{eng}_delegate", project=project_id, **context,
-                    )
-                    if cp_id:
-                        job["checkpointId"] = cp_id
-
-            _set_hud_progress("执行中...")
-            session_id = effective_conv_id
-            if guard_enabled and not is_web_engine(eng):
-                active_watchdog = ProgressLeaseWatchdog(
-                    declared_targets=tracked_files,
-                    error_loop_limit=2 if not readonly else 3,
-                    readonly=readonly,
-                )
-            engine_invoked = True
-            res = await _run(session_id, full_prompt)
-            if res.get("idleTimedOut") and not cancel_ev.is_set():
-                if not readonly:
-                    res["error"] = (
-                        f"{res.get('error') or '上游连接静默超时'}；"
-                        "写盘任务未自动重跑，请检查 git diff 后决定继续或回滚。"
-                    )
-                else:
-                    job["idleRetried"] = True
-                    _set_hud_progress("上游连接静默超时，正在重建连接自动续跑 (1/1)...")
-                    res, session_id = await _retry_readonly_turn(
-                        res, session_id,
-                        "The previous upstream connection stalled after tool execution. "
-                        "Continue from the latest tool output and provide your concise final response.",
-                        full_prompt,
-                    )
-            elif (
-                readonly
-                and eng == "agy"
-                and res.get("errorKind") == "permission_denied"
-                and not cancel_ev.is_set()
-            ):
-                job["permissionRetried"] = True
-                _set_hud_progress("AGY 只读模式触发权限拒绝，正在自动纠偏续跑 (1/1)...")
-                denied_note = str(res.get("error") or "headless permission denied").splitlines()[0][:200]
-                correction_prompt = (
-                    f"Your previous tool call was denied in headless read-only mode ({denied_note}). "
-                    "Do NOT call any external MCP tool, do NOT run shell/Bash/PowerShell commands, "
-                    "and do NOT read any path outside the workspace root. "
-                    "Use ONLY already-declared native read-only file/search tools inside the workspace "
-                    "to complete the analysis and return your concise final response."
-                )
-                res, session_id = await _retry_readonly_turn(
-                    res, session_id, correction_prompt, full_prompt + "\n\n" + correction_prompt,
-                )
-
-            final_tid = str(res.get("threadId") or session_id)
-            job["threadId"] = final_tid
-            final_status = str(res.get("status") or "completed")
-            job["error"] = str(res.get("error") or "")
-            job["errorKind"] = res.get("errorKind") or ""
-            if isinstance(res.get("geminiWebMeta"), dict):
-                gw_meta = res["geminiWebMeta"]
-                job["geminiWebMeta"] = gw_meta
-                job["browserState"] = {
-                    k: v for k, v in (
-                        ("visibility", gw_meta.get("pageVisibility")),
-                        ("viewport", gw_meta.get("viewport")),
-                        ("modelApplied", gw_meta.get("modelApplied")),
-                        ("tabResetReason", gw_meta.get("tabResetReason")),
-                        ("zeroSignalRetried", gw_meta.get("zeroSignalRetried") or None),
-                    ) if v not in (None, "")
-                }
-                _apply_resolved_model(gw_meta.get("modelApplied"), gw_meta.get("thinkingLevelApplied"))
-            if res.get("retryAfterSec") is not None:
-                job["retryAfterSec"] = res["retryAfterSec"]
-            if is_gemini_web_engine(eng) and (
-                job["errorKind"] == "rate_limited"
-                or (isinstance(res.get("retryAfterSec"), (int, float)) and float(res["retryAfterSec"]) > 0)
-            ):
-                cd_sec = float(res.get("retryAfterSec") or cfg.get("geminiWebCooldownSec") or 120)
-                mgr._record_cooldown(eng, time.time() + max(30.0, cd_sec), "gemini_web_rate_limited")
-            if trip_decision is not None:
-                final_status = "interrupted"
-                job["errorKind"] = "watchdog_tripped"
-                job["error"] = f"Progress-Lease 熔断（{trip_decision.reason}）：{trip_decision.detail}"
-            elif cancel_ev.is_set() and final_status == "completed":
-                final_status = "interrupted"
-            if isinstance(res.get("stderrTail"), list):
-                job["stderrTail"] = res["stderrTail"][-10:]
-            if final_tid and effective_conv_id and final_tid != effective_conv_id:
-                usage = TurnUsage(eng, None)
-            cur_usage = usage.update(res.get("tokenUsage"), res.get("cumulativeTokenUsage"))
-            job["tokenUsage"] = _merge_replay_usage(replay_prior_usage, cur_usage)
-            if usage.total:
-                job["cumulativeTokenUsage"] = usage.total
-
-            # Optional local verification command(s) (sequential, short-circuit on failure)
-            if norm_verify_cmds and not readonly and final_status == "completed":
-                _set_hud_progress(f"本地验证: {norm_verify_cmds[0][:60]}")
-                v_rc, v_out = await mgr._run_verify_cmds(project_root, norm_verify_cmds, cancel_event=cancel_ev)
-                if cancel_ev.is_set():
-                    final_status = "interrupted"
-                job["verifyExitCode"] = v_rc
-                distill_on = is_token_saving_enabled("engineL0Distill", mgr.state)
-                verify_spill = (
-                    spill_long_output(v_out, "", log_dir=mgr.state / "cmd_logs", threshold=4000)
-                    if v_rc != 0
-                    else None
-                )
-                compacted = compact_command_output(
-                    v_out,
-                    "",
-                    exit_code=v_rc,
-                    max_chars=1200 if distill_on else 8000,
-                    state_directory=mgr.state,
-                    spill_info=verify_spill,
-                )
-                verify_summary = str(compacted.get("summary") or "") if isinstance(compacted, dict) else str(compacted or "")
-
-            if res.get("rawLog"):
-                capture.write(res["rawLog"])
-
-            job["progress"] = f"[{badge}] finalizing"
-        except Exception as exc:
-            final_status = "failed"
-            job["error"] = str(exc) or type(exc).__name__
-            job["errorKind"] = "timeout" if isinstance(exc, TimeoutError) else "execution"
-            job["progress"] = f"[{badge}] 失败: {str(exc)[:100]}"
-            final_digest = f"[{badge}] 执行失败: {job['error']}"
-        finally:
-            # Finalize the checkpoint after all writes, including verify commands.
-            try:
-                if log_token is not None:
-                    try:
-                        current_log.reset(log_token)
-                    except Exception as exc:
-                        job["notes"].append(f"重置日志上下文失败: {exc}")
-                if capture is not None:
-                    try:
-                        if not capture.closed:
-                            job["fullLogPath"] = await asyncio.to_thread(capture.finish, 1) or ""
-                        if capture.failed:
-                            job["notes"].append("Raw log capture failed")
-                    except Exception as exc:
-                        job["notes"].append(f"关闭原始日志失败: {exc}")
-                preimages = []
-                if baselines:
-                    try:
-                        diff_info, preimages = await asyncio.to_thread(
-                            collect_changes, root, baselines, cp_store, job["notes"],
-                        )
-                        job["changedFiles"] = diff_info["changedFiles"]
-                    except Exception as exc:
-                        job["notes"].append(f"Git 变更检测失败: {exc}")
-                if cp_store is not None and (cp_id or preimages):
-                    try:
-                        cp_id = await asyncio.to_thread(
-                            cp_store.finish_delegate, cp_id, preimages, project_root=root,
-                            project=project_id, action=f"{eng}_delegate", context=context,
-                            started_ts=job["createdTs"],
-                        )
-                        job["checkpointId"] = cp_id or ""
-                    except Exception as exc:
-                        job["notes"].append(f"记录改后快照哈希失败: {exc}")
-            finally:
-                terminal: dict[str, Any] = {"status": "failed", "digest": final_digest}
-                try:
-                    if acquired and write_lock is not None:
-                        try:
-                            write_lock.release()
-                        except Exception as exc:
-                            job["notes"].append(f"释放写锁失败: {exc}")
-                    assistant_text = str(res.get("assistantText") or "") if isinstance(res, dict) else ""
-                    terminal = finalize_terminal_job(
-                        mgr, job,
-                        final_status=final_status,
-                        final_digest=final_digest,
-                        assistant_text=assistant_text,
-                        diff_info=diff_info,
-                        verify_summary=verify_summary,
-                        active_watchdog=active_watchdog,
-                        engine_invoked=engine_invoked,
-                        save_session_fn=_save_session,
-                        now_iso_fn=_now_iso,
-                        format_efficiency_fn=format_efficiency_summary_line,
-                        get_config_fn=get_multi_engine_config,
-                    )
-                finally:
-                    if "finishedAt" not in terminal:
-                        try:
-                            terminal.setdefault("finishedAt", _now_iso())
-                        except (Exception, asyncio.CancelledError):
-                            terminal.setdefault("finishedAt", _now_iso())
-                    if "finishedTs" not in terminal:
-                        terminal.setdefault("finishedTs", time.time())
-                    terminal.setdefault("progress", f"[{badge}] {terminal['status']}")
-                    job.update(terminal)
-                    _release_reserved_slot()
-                    done_ev.set()
-
-                async def _backfill_post_run_quota() -> None:
-                    try:
-                        quota_after = await mgr._capture_post_run_quota(eng)
-                    except (Exception, asyncio.CancelledError):
-                        return
-                    if not isinstance(quota_after, dict):
-                        return
-                    job["quotaAfter"] = quota_after
-                    await asyncio.to_thread(mgr._update_usage_quota_after, job_id, quota_after)
-
-                if engine_invoked:
-                    mgr._start_hud_worker(_backfill_post_run_quota())
-                if terminal["status"] in ("completed", "failed", "interrupted"):
-                    mgr._start_hud_worker(mgr._summarize_hud_text(job, assistant_text))
-                    mgr._start_hud_worker(mgr._generate_hud_title(
-                        job, visible_prompt, assistant_text, turn_id, scope=(norm_cid, project_root_key),
-                    ))
-
-    def _on_worker_done(task: asyncio.Task[Any]) -> None:
-        mgr._workers.discard(task)
-        _release_reserved_slot()
-        if not done_ev.is_set():
-            if not job.get("finishedAt"):
-                try:
-                    job["finishedAt"] = _now_iso()
-                except Exception:
-                    job["finishedAt"] = _now_iso()
-            job["status"] = "interrupted"
-            job["finishedTs"] = time.time()
-            job["progress"] = f"[{badge}] interrupted"
-            done_ev.set()
-
-    try:
-        worker = asyncio.create_task(_worker())
-    except BaseException:
-        _rollback_unstarted_job()
+        state._rollback_unstarted_job()
         raise
     mgr._workers.add(worker)
-    worker.add_done_callback(_on_worker_done)
-
-    watermark = mgr.get_pilot_guard_watermark(cfg)
-    if grace > 0:
-        try:
-            await asyncio.wait_for(done_ev.wait(), timeout=float(grace))
-        except asyncio.TimeoutError:
-            pass
-    if not done_ev.is_set():
-        return {
-            "jobId": job_id,
-            "status": "running",
-            "badge": job["badge"],
-            "engine": eng,
-            "model": job["model"],
-            "effort": job["effort"],
-            "progress": job["progress"],
-            "message": f"[{job['badge']}] 任务仍在后台运行（已等待 {grace}s），请稍后调用 agent_job_status 查询结果或 agent_job_cancel 中止。",
-            "pilotGuard": watermark,
-        }
-
-    resp: dict[str, Any] = {
-        "jobId": job_id,
-        "status": job["status"],
-        "badge": job["badge"],
-        "engine": eng,
-        "model": job["model"],
-        "effort": job["effort"],
-        "threadId": job["threadId"],
-        "changedFiles": job["changedFiles"],
-        "checkpointId": job["checkpointId"],
-        "verifyExitCode": job["verifyExitCode"],
-        "fullLogPath": job["fullLogPath"],
-        "tokenUsage": job["tokenUsage"],
-        "quotaAfter": job["quotaAfter"],
-        "error": job["error"],
-        "errorKind": job.get("errorKind", ""),
-        "digest": job["digest"],
-        "pilotGuard": mgr.get_pilot_guard_watermark(cfg),
-    }
-    if job.get("retryAfterSec") is not None:
-        resp["retryAfterSec"] = job["retryAfterSec"]
-    return resp
+    worker.add_done_callback(state._on_worker_done)
+    return await state._wait_for_result()

@@ -1234,7 +1234,12 @@ function makeStreamResp(rid, rcid, text) {{
         asyncio.run(run())
 
     def test_redo_selector_supports_chinese_and_scoped_refresh_icon(self) -> None:
-        src = Path(driver.__file__).read_text(encoding="utf-8")
+        from gemini_bridge.gembridge_ext.gemini_web import dom_scripts
+        src = (
+            Path(driver.__file__).read_text(encoding="utf-8")
+            + "\n"
+            + Path(dom_scripts.__file__).read_text(encoding="utf-8")
+        )
         self.assertIn('button[aria-label*="重做"]', src)
         self.assertIn('button[aria-label*="重試"]', src)
         self.assertIn('if (!btn && last)', src)

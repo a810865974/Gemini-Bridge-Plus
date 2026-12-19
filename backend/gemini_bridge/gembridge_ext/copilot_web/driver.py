@@ -25,6 +25,7 @@ from ..gemini_web.cdp_client import (
     create_tab,
     list_targets,
 )
+from ..gemini_web.cdp_helpers import _safe_int, _sleep_or_cancel
 
 COPILOT_HOME_URL = "https://copilot.cloud.microsoft/"
 _COPILOT_HOSTS = frozenset({"copilot.cloud.microsoft", "m365.cloud.microsoft", "copilot.microsoft.com"})
@@ -320,18 +321,6 @@ class CopilotWebResult:
     @property
     def ok(self) -> bool:
         return self.status == "ok" and bool(self.text)
-
-
-async def _sleep_or_cancel(delay: float, cancel_event: asyncio.Event | None) -> bool:
-    if cancel_event is None:
-        await asyncio.sleep(delay)
-        return False
-    if not cancel_event.is_set():
-        try:
-            await asyncio.wait_for(cancel_event.wait(), timeout=delay)
-        except TimeoutError:
-            return cancel_event.is_set()
-    return True
 
 
 class CopilotWebDriver:
@@ -689,7 +678,7 @@ class CopilotWebDriver:
             if fresh.get("reply_text_omitted"):
                 return False
             last_omitted = False
-            f_count = int(fresh.get("count") or 0)
+            f_count = _safe_int(fresh.get("count"), coerce=True)
             f_text = str(fresh.get("reply_text") or "").strip()
             f_generating = bool(fresh.get("generating"))
             f_done_toolbar = bool(fresh.get("done_toolbar"))
@@ -760,7 +749,7 @@ class CopilotWebDriver:
                 last_model = str(st.get("model_label") or "")
             if st.get("login"):
                 return "login_required", "", last_model, last_url, "Copilot 会话需要登录，请在浏览器中完成微软账号登录后重试。"
-            count = int(st.get("count") or 0)
+            count = _safe_int(st.get("count"), coerce=True)
             reply_omitted = bool(st.get("reply_text_omitted"))
             last_omitted = reply_omitted
             if reply_omitted:
@@ -945,7 +934,7 @@ class CopilotWebDriver:
                         elapsed_ms=int((time.perf_counter() - t0) * 1000),
                     )
 
-                baseline_count = int(st0.get("count") or 0)
+                baseline_count = _safe_int(st0.get("count"), coerce=True)
                 prev_text = str(st0.get("reply_text") or "").strip()
                 if model:
                     try:
