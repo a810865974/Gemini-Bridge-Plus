@@ -4,10 +4,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, Any
 import asyncio
+import json
 import os
-import time
 
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from pydantic import Field
 
 from ..git_tools import (
@@ -595,35 +595,12 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         max_chars: int = 24_000,
         max_pages: int = 40,
         ocr: bool = True,
-        render_pages: list[int] | None = None,
+        visual_pages: list[int] | None = None,
         project: str | None = None,
-    ) -> dict[str, Any]:
-        """Extract structured text, Markdown tables, and local OCR from embedded/scanned PDF images (.pdf, .docx, .xlsx, .pptx) without manual upload. Optionally pass render_pages (1-based, max 8) to render specific PDF pages to temporary PNGs ready for read_image."""
-        from ..window_screenshot import DOWNLOAD_TTL
-
-        proj_id, _, root = ctx.projects.select(project, None)
-        render_dir: Path | None = None
-        if render_pages:
-            render_dir = state.resolve() / "window-captures"
-            now = time.time()
-            cutoff = now - DOWNLOAD_TTL
-
-            def _cleanup_stale_renders(target_dir: Path, cut: float) -> None:
-                if not target_dir.is_dir():
-                    return
-                for stale_png in target_dir.glob("pdf-page-*.png"):
-                    try:
-                        if stale_png.stat().st_mtime < cut:
-                            stale_png.unlink(missing_ok=True)
-                    except OSError:
-                        continue
-
-            await asyncio.to_thread(_cleanup_stale_renders, render_dir, cutoff)
-            permissions = getattr(mcp, "permissions", None)
-            if permissions is not None:
-                with permissions.store.tx() as db:
-                    db.execute("DELETE FROM window_captures WHERE expires <= ?", (now,))
-
+    ) -> CallToolResult:
+        """Extract structured text, Markdown tables, and local OCR from local Office/PDF documents (.pdf, .docx, .xlsx, .pptx). For PDFs, pages that look image-heavy, diagram-dense, or low-OCR-confidence are automatically attached inline as JPEG images (up to 4 pages) so the model can view them directly in 1 call; pass visual_pages=[] for text-only or visual_pages=[5, 12] to view specific pages."""
+        _, _, root = ctx.projects.select(project, None)
+        collected_images: list[dict[str, Any]] = []
         result = await asyncio.to_thread(
             parse_doc_impl,
             path,
@@ -634,39 +611,21 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             max_chars=max_chars,
             max_pages=max_pages,
             ocr=ocr,
-            render_pages=render_pages,
-            render_dir=render_dir,
+            visual_pages=visual_pages,
+            collect_images=collected_images,
         )
-        rendered = result.get("rendered_pages")
-        if rendered and render_dir is not None:
-            permissions = getattr(mcp, "permissions", None)
-            if permissions is not None:
-                try:
-                    cid, scope, _ = permissions.current_call()
-                    scope_proj = scope.project or proj_id
-                except Exception as exc:
-                    for item in rendered:
-                        Path(item["path"]).unlink(missing_ok=True)
-                    raise RuntimeError("Cannot bind rendered PDF pages to active MCP connection.") from exc
-                if not cid:
-                    for item in rendered:
-                        Path(item["path"]).unlink(missing_ok=True)
-                    raise RuntimeError("Cannot bind rendered PDF pages without an active connection id.")
-                expires = time.time() + DOWNLOAD_TTL
-                with permissions.store.tx() as db:
-                    for item in rendered:
-                        db.execute(
-                            "INSERT OR REPLACE INTO window_captures VALUES (?, ?, ?, ?)",
-                            (item["path"], cid, scope_proj, expires),
-                        )
-                        item["expires_in_seconds"] = DOWNLOAD_TTL
-        return result
+        blocks: list[Any] = [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
+        for img in collected_images:
+            blocks.append(ImageContent(type="image", data=img["data_b64"], mimeType=img["mime_type"]))
+        return CallToolResult(structuredContent=result, content=blocks)
 
 
 def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None:
     mcp = ctx.mcp
 
     async def _start_agent_job(**params):
+        if not str(params.get("prompt") or "").strip():
+            raise ValueError("prompt cannot be empty.")
         res = await me_mgr.start_job(**params)
         if isinstance(res, dict) and "pilotGuard" not in res:
             res["pilotGuard"] = me_mgr.get_pilot_guard_watermark()
@@ -674,7 +633,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def agent_consult(
-        prompt: str,
+        prompt: Annotated[str, Field(min_length=1)],
         engine: str = "auto",
         effort: str = "",
         model: str = "",
@@ -712,7 +671,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def agent_delegate(
-        prompt: str,
+        prompt: Annotated[str, Field(min_length=1)],
         engine: str = "auto",
         effort: str = "",
         model: str = "",

@@ -714,6 +714,8 @@ class MultiEngineManager:
         connection_id: str = "",
         _resolved_params: tuple[str, str, str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        if not str(prompt or "").strip():
+            raise ValueError("prompt cannot be empty.")
         return await run_start_job(
             self,
             project_id=project_id,

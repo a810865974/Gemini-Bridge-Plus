@@ -1394,8 +1394,9 @@ class TestGemBridgeExt(unittest.TestCase):
             doc.save(str(pdf_path))
             doc.close()
 
-            # 1. End-to-end real PyMuPDF + RapidOCR run
-            res = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=True)
+            # 1. End-to-end real PyMuPDF + RapidOCR + auto inline visual attachment
+            auto_imgs: list[dict[str, Any]] = []
+            res = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=True, collect_images=auto_imgs)
             self.assertTrue(res["ok"])
             self.assertEqual(res["doc_type"], "pdf")
             self.assertEqual(res["engine"], "pymupdf")
@@ -1409,29 +1410,49 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIn("2026", res["content"])
             self.assertIn("[OCR · Page 3 · Image 1]", res["content"])
             self.assertIn("99", res["content"])
+            # Image-heavy low-text pages auto-attached in memory as JPEG
+            self.assertTrue(len(auto_imgs) >= 1)
+            self.assertEqual(res["visual_pages_attached"], [img["page"] for img in auto_imgs])
+            self.assertEqual(auto_imgs[0]["mime_type"], "image/jpeg")
+            self.assertGreater(auto_imgs[0]["bytes"], 0)
 
-            # 2. render_pages renders selected PDF pages to PNGs ready for read_image
-            render_dir = root / "_rendered"
-            res_render = parse_doc_impl(
+            # 2. Explicit visual_pages=[2, 3] and visual_pages=[] (text-only)
+            explicit_imgs: list[dict[str, Any]] = []
+            res_exp = parse_doc_impl(
                 "mixed_scan.pdf",
                 project_root=root,
                 ocr=False,
-                render_pages=[2, 3, 3, 99, 0],
-                render_dir=render_dir,
+                visual_pages=[2, 3, 3, 99, 0],
+                collect_images=explicit_imgs,
             )
-            self.assertTrue(res_render["ok"])
-            self.assertEqual(res_render["image_pages"], [2, 3, 4])
-            rendered = res_render["rendered_pages"]
-            self.assertEqual([r["page"] for r in rendered], [2, 3])
-            for item in rendered:
-                png_path = Path(item["path"])
-                self.assertTrue(png_path.is_file())
-                self.assertRegex(png_path.name, r"^pdf-page-[0-9a-f]{32}\.png$")
-                self.assertGreater(item["width"], 0)
-                self.assertGreater(item["height"], 0)
-                self.assertGreater(item["bytes"], 0)
+            self.assertEqual(res_exp["visual_pages_attached"], [2, 3])
+            self.assertEqual([img["page"] for img in explicit_imgs], [2, 3])
 
-            # 2b. render_pages > 8 pages truncates cleanly, and missing pymupdf raises RuntimeError
+            none_imgs: list[dict[str, Any]] = []
+            res_none = parse_doc_impl(
+                "mixed_scan.pdf",
+                project_root=root,
+                ocr=False,
+                visual_pages=[],
+                collect_images=none_imgs,
+            )
+            self.assertEqual(none_imgs, [])
+            self.assertEqual(res_none["visual_pages_attached"], [])
+            self.assertTrue(len(res_none["visual_pages_suggested"]) >= 1)
+
+            # 2a. Pagination continuation (start_char > 0) skips auto-attaching duplicate images
+            cont_imgs: list[dict[str, Any]] = []
+            res_cont = parse_doc_impl(
+                "mixed_scan.pdf",
+                project_root=root,
+                ocr=False,
+                start_char=10,
+                collect_images=cont_imgs,
+            )
+            self.assertEqual(cont_imgs, [])
+            self.assertEqual(res_cont["visual_pages_attached"], [])
+
+            # 2b. Explicit visual_pages > 6 pages caps at 6 and lists remaining; missing fitz raises RuntimeError
             big_pdf = root / "ten_pages.pdf"
             big_doc = fitz.open()
             for idx in range(10):
@@ -1439,56 +1460,45 @@ class TestGemBridgeExt(unittest.TestCase):
                 pg.insert_text((72, 72), f"Page {idx + 1}")
             big_doc.save(str(big_pdf))
             big_doc.close()
-            res_trunc = parse_doc_impl(
+            cap_imgs: list[dict[str, Any]] = []
+            res_cap = parse_doc_impl(
                 "ten_pages.pdf",
                 project_root=root,
                 ocr=False,
-                render_pages=list(range(1, 11)),
-                render_dir=render_dir,
+                visual_pages=list(range(1, 11)),
+                collect_images=cap_imgs,
             )
-            self.assertTrue(res_trunc["render_truncated"])
-            self.assertEqual(len(res_trunc["rendered_pages"]), 8)
+            self.assertEqual(len(cap_imgs), 6)
+            self.assertEqual(res_cap["visual_pages_attached"], [1, 2, 3, 4, 5, 6])
+            self.assertEqual(res_cap["visual_pages_remaining"], [7, 8, 9, 10])
             with patch.dict(sys.modules, {"fitz": None}):
                 with self.assertRaises(RuntimeError):
-                    parse_doc_impl("ten_pages.pdf", project_root=root, ocr=False, render_pages=[1], render_dir=render_dir)
+                    parse_doc_impl("ten_pages.pdf", project_root=root, ocr=False, visual_pages=[1], collect_images=[])
 
-            # 2c. resolve_image allows registered pdf-page PNG for matching cid and rejects wrong cid / expired
+            # 2c. MCP parse_doc tool wrapper returns CallToolResult with ImageContent blocks
+            import asyncio
             from types import SimpleNamespace
-            from gemini_bridge.control_store import Store
-            from gemini_bridge.window_screenshot import register_capture_image_resolver
+            from mcp.types import CallToolResult, ImageContent
+            from gemini_bridge.gembridge_ext.hub_mcp_tools import _register_core_tools
 
-            cap_state = root / "_state"
-            cap_dir = cap_state / "window-captures"
-            cap_dir.mkdir(parents=True, exist_ok=True)
-            cap_png = (cap_dir / f"pdf-page-{'a' * 32}.png").resolve()
-            cap_png.write_bytes(b"\x89PNG\r\n\x1a\n")
-            store = Store(cap_state / "control.sqlite3")
-            registered_resolvers: dict[str, Any] = {}
+            reg_tools: dict[str, Any] = {}
+
+            class _FakeMcp:
+                def tool(self, **_kw):
+                    def _dec(fn):
+                        reg_tools[fn.__name__] = fn
+                        return fn
+                    return _dec
+
             fake_ctx = SimpleNamespace(
-                state=cap_state,
-                mcp=SimpleNamespace(permissions=SimpleNamespace(store=store)),
-                cleanup=[],
-                register_tools=lambda names, fn: registered_resolvers.update({n: fn for n in names}),
+                mcp=_FakeMcp(),
+                projects=SimpleNamespace(select=lambda p, _=None: (p or "proj", "Proj", root)),
             )
-            register_capture_image_resolver(fake_ctx)
-            resolve_image = registered_resolvers["read_image"]
-            fake_resolver = SimpleNamespace(
-                store=store,
-                projects=SimpleNamespace(select=lambda p: (p or "proj", "Proj", root)),
-            )
-            with store.tx() as db:
-                db.execute(
-                    "INSERT INTO window_captures VALUES (?, ?, ?, ?)",
-                    (str(cap_png), "cid-1", "proj", time.time() + 300),
-                )
-            scope = resolve_image(fake_resolver, "cid-1", "read_image", {"path": str(cap_png)})
-            self.assertEqual(scope.targets, [str(cap_png)])
-            with self.assertRaises(PermissionError):
-                resolve_image(fake_resolver, "cid-other", "read_image", {"path": str(cap_png)})
-            with store.tx() as db:
-                db.execute("UPDATE window_captures SET expires=0 WHERE path=?", (str(cap_png),))
-            with self.assertRaises(PermissionError):
-                resolve_image(fake_resolver, "cid-1", "read_image", {"path": str(cap_png)})
+            _register_core_tools(fake_ctx, root / "_state", None, None, None, None)
+            mcp_res = asyncio.run(reg_tools["parse_doc"](path="mixed_scan.pdf", ocr=False))
+            self.assertIsInstance(mcp_res, CallToolResult)
+            self.assertTrue(mcp_res.structuredContent["ok"])
+            self.assertTrue(any(isinstance(b, ImageContent) and b.mimeType == "image/jpeg" for b in mcp_res.content))
 
             # 3. ocr=False skips all OCR cleanly
             res_no_ocr = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=False)
@@ -1504,6 +1514,16 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertFalse(res_fallback["ocr_available"])
             self.assertIn("simulated missing", res_fallback.get("ocr_note", ""))
             self.assertIn("Native text page one", res_fallback["content"])
+
+    def test_start_job_rejects_empty_prompt_before_dispatch(self) -> None:
+        import asyncio
+        from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = MultiEngineManager(Path(tmp))
+            for bad in ("", "   \n\t "):
+                with self.assertRaisesRegex(ValueError, "prompt cannot be empty"):
+                    asyncio.run(mgr.start_job(project_id="p", project_root=Path(tmp), prompt=bad))
 
     def test_builtin_plugin_toggles_persistence(self) -> None:
         from gemini_bridge.gembridge_ext.hub_bridge import (

@@ -202,10 +202,9 @@ def build_app(
     from .gembridge_ext.hub_bridge import register_extensions as _register_gembridge_ext
 
     _register_gembridge_ext(extensions, state)
-    from .window_screenshot import register_capture_image_resolver, register_window_screenshot
-
-    register_capture_image_resolver(extensions)
     if sys.platform == "win32":
+        from .window_screenshot import register_window_screenshot
+
         register_window_screenshot(extensions)
     extensions.capabilities["command"] = True
     extensions.capabilities["sessionTickets"] = True
