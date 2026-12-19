@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from mcp import types
+from .gembridge_ext.multi_engine.common import ENGINE_LABELS
 from .gembridge_ext.model_result import (
     COMPACT_TOOLS,
     DIFF_OPT_OUT_TOOLS,
@@ -632,12 +633,8 @@ class Permissions:
         if name in ("agent_consult", "agent_delegate"):
             eng = str((args or {}).get("engine") or "").strip().lower()
             prompt_text = " ".join(str((args or {}).get("prompt") or "").split())
-            prefix = {
-                "agy": "[AGY]",
-                "codex": "[Codex]",
-                "gemini_web": "[Gemini Web]",
-                "gemini_web_2": "[Gemini Web]",
-            }.get(eng, "")
+            label = ENGINE_LABELS.get(eng, "")
+            prefix = f"[{label}]" if label else ""
             if prefix and prompt_text:
                 return f"{prefix} {prompt_text}"[:240]
             if prompt_text:

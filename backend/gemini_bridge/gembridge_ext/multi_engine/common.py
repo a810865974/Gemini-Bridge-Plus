@@ -56,6 +56,31 @@ NEW_MODELS_SEEN_TTL_SEC = 86400.0
 VALID_MODES = {"auto", "off"}
 GEMINI_WEB_ENGINES = ("gemini_web", "gemini_web_2")
 VALID_ENGINES = {"codex", "agy", "gemini_web", "gemini_web_2"}
+ENGINE_LABELS: dict[str, str] = {
+    "codex": "Codex",
+    "agy": "AGY",
+    "gemini_web": "Gemini Web",
+    "gemini_web_2": "Gemini Web 2",
+}
+HUD_SUMMARY_GROUPS: tuple[tuple[str, str, str], ...] = (
+    ("uiSummary", "uiSummaryModel", "uiSummaryStatus"),
+    ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus"),
+    ("takeUiSummary", "takeUiSummaryModel", "takeUiSummaryStatus"),
+    ("uiTitle", "uiTitleModel", "uiTitleStatus"),
+)
+HUD_SUMMARY_FIELDS: tuple[str, ...] = sum(HUD_SUMMARY_GROUPS, ())
+
+
+def project_hud_summary_fields(src: dict[str, Any]) -> dict[str, Any]:
+    """Single source of truth for projecting HUD summary + review fields from a job/record."""
+    out: dict[str, Any] = {field: src.get(field) or "" for field in HUD_SUMMARY_FIELDS}
+    out["uiReview"] = src.get("uiReview")
+    return out
+
+
+def engine_display_label(engine: str | None) -> str:
+    key = str(engine or "").strip().lower()
+    return ENGINE_LABELS.get(key, str(engine or "").strip())
 
 
 def is_gemini_web_engine(engine: str | None) -> bool:

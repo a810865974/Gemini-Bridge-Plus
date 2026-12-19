@@ -21,6 +21,7 @@ from ..permission_scope import Scope
 from ..project_registry import git as _registry_git
 from .builtin_plugins import HUB_ACTIONS, HUB_PLUGIN_KEY, MULTI_ENGINE_ACTIONS, list_builtin_plugins
 from .checkpoints import CheckpointStore
+from .multi_engine.common import ENGINE_LABELS
 from .power_pack import parse_doc_impl, project_inspect_impl
 from .task_progress import TaskProgressStore
 from .workspace_memory import WorkspaceMemoryStore
@@ -297,7 +298,7 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
         eng = str(arguments.get("engine") or "auto").strip().lower()
         eff = str(arguments.get("effort") or "").strip().lower()
         mdl = str(arguments.get("model") or "").strip()
-        labels = {"codex": "Codex", "agy": "AGY", "gemini_web": "Gemini Web", "gemini_web_2": "Gemini Web 2"}
+        labels = ENGINE_LABELS
         if eng in labels:
             tag_eng = labels[eng]
         else:

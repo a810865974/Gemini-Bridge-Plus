@@ -124,7 +124,7 @@ _HEAVY = re.compile(
     r"审计|架构|排错|根因|严格检查|深度分析|推导|证明|重构方案|对比权衡|"
     r"audit|architecture|root\s*cause|deep\s*analysis|proof", re.I,
 )
-_ROUTES = {"light": ("hydrogen", "medium"), "standard": ("neon", "medium"), "heavy": ("carbon", "high")}
+_ROUTES = {"light": ("fast", "medium"), "standard": ("deep", "medium"), "heavy": ("deep", "high")}
 
 
 def classify_gemini_web_complexity(prompt: str) -> Literal["light", "standard", "heavy"]:

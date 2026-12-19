@@ -17,12 +17,12 @@
   function statusFileLabel(st) {
     const s = String(st || "modified").toLowerCase();
     if (state.lang === "en") {
-      if (s === "created" || s === "new") return "Created";
-      if (s === "deleted") return "Deleted";
+      if (s === "created" || s === "new" || s === "added") return "Created";
+      if (s === "deleted" || s === "removed") return "Deleted";
       return "Modified";
     }
-    if (s === "created" || s === "new") return "新增";
-    if (s === "deleted") return "已删除";
+    if (s === "created" || s === "new" || s === "added") return "新增";
+    if (s === "deleted" || s === "removed") return "已删除";
     return "已修改";
   }
 

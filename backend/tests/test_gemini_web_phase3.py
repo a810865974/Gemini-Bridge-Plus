@@ -253,7 +253,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             await run_gemini_web_consult(prompt="hello", effort=resolved, timeout_sec=timeout,
                                          config={"geminiWebTimeoutSec": 180}, driver=fake)
             self.assertEqual(fake.calls[-1]["thinking_level"], "high" if effort == "high" else "medium")
-            self.assertEqual(fake.calls[-1]["model"], "hydrogen")
+            self.assertEqual(fake.calls[-1]["model"], "fast")
             self.assertEqual(fake.calls[-1]["timeout_s"], expected)
 
     def test_rejects_write_delegate_on_gemini_web(self) -> None:
@@ -324,7 +324,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r1["status"], "completed")
             self.assertEqual(fake.calls[0]["timeout_s"], 0)
-            self.assertEqual((fake.calls[0]["model"], fake.calls[0]["thinking_level"]), ("carbon", "low"))
+            self.assertEqual((fake.calls[0]["model"], fake.calls[0]["thinking_level"]), ("deep", "low"))
             self.assertEqual(r1["badge"], "Gemini Web · low")
             self.assertEqual(r1["threadId"], "tab-abc")
             self.assertIn("Native Gemini Web reply!", r1["digest"])

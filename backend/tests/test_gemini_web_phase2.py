@@ -19,8 +19,8 @@ from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner
 class RouteTests(unittest.TestCase):
     def test_complexity_and_defaults(self):
         for size, complexity, model, effort in (
-            (299, "light", "hydrogen", "medium"), (300, "standard", "neon", "medium"),
-            (1500, "standard", "neon", "medium"), (1501, "heavy", "carbon", "high"),
+            (299, "light", "fast", "medium"), (300, "standard", "deep", "medium"),
+            (1500, "standard", "deep", "medium"), (1501, "heavy", "deep", "high"),
         ):
             self.assertEqual(resolve_gemini_web_route("  " + "a" * size + "\n"), {
                 "complexity": complexity, "model": model, "effort": effort,
@@ -238,7 +238,7 @@ class ModeMenuTests(BrowserMock):
         self.assertEqual([e["type"] for e in self.events("Input.dispatchKeyEvent")], ["keyDown", "keyUp"] * 2)
 
     async def test_locked_and_renamed_fallback_and_reopen(self):
-        result = await self.driver.ask("architecture audit")
+        result = await self.driver.ask("architecture audit", model="4 Carbon")
         self.assertTrue(result.ok, result.error)
         self.assertEqual((result.model_applied, result.thinking_level_applied), ("4 Neon", "high"))
         self.assertEqual(self.picks, ["更深入的分析 4 Neon", "高"])

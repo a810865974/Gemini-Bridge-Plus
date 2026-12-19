@@ -486,7 +486,9 @@ test("model labels strip display separators while preserving versions and effort
   assert.equal(format({ model: "gpt-6.2·sol", effort: "medium", lang: "zh-CN" }), "gpt 6.2 sol 中");
   assert.equal(format({ model: "claude-opus-5.5-medium", engine: "agy" }), "claude opus 5.5 medium");
   assert.equal(format({ engine: "codex", effort: "high", lang: "zh-CN" }), "Codex 高");
-  assert.equal(format({ model: "auto", effort: "auto", engine: "gemini_web", lang: "zh-CN" }), "Gemini");
+  assert.equal(format({ model: "auto", effort: "auto", engine: "gemini_web", lang: "zh-CN" }), "Gemini Web");
+  assert.equal(format({ model: "auto", effort: "auto", engine: "gemini_web_2", lang: "zh-CN" }), "Gemini Web 2");
+  assert.equal(format({ model: "claude-opus-5.5-max", engine: "agy", lang: "zh-CN" }), "claude opus 5.5 极高");
   assert.equal(format({ model: "Neon", effort: "auto", engine: "gemini_web", lang: "zh-CN" }), "Neon");
   assert.equal(format({ model: "auto", effort: "auto", lang: "zh-CN" }), "自动");
   assert.equal(format({ model: "auto", effort: "auto", lang: "en" }), "auto");

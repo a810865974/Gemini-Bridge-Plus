@@ -33,13 +33,9 @@ from .gemini_chat_probe import (
 OPS_IDLE_GAP_SECONDS = 600.0
 SEALED_IDLE_GAP_SECONDS = 90.0
 CHAT_PROPAGATE_BURST_SECONDS = 60.0
-_UI_SUMMARY_GROUPS = (
-    ("uiSummary", "uiSummaryModel", "uiSummaryStatus"),
-    ("promptUiSummary", "promptUiSummaryModel", "promptUiSummaryStatus"),
-    ("takeUiSummary", "takeUiSummaryModel", "takeUiSummaryStatus"),
-    ("uiTitle", "uiTitleModel", "uiTitleStatus"),
-)
-_UI_SUMMARY_FIELDS = tuple(field for fields in _UI_SUMMARY_GROUPS for field in fields)
+from .multi_engine.common import HUD_SUMMARY_FIELDS as _UI_SUMMARY_FIELDS
+from .multi_engine.common import HUD_SUMMARY_GROUPS as _UI_SUMMARY_GROUPS
+from .multi_engine.common import is_gemini_web_engine as _is_gemini_web_engine
 
 CLOSURE_KEYWORDS = ("commit", "push", "merge", "rebase", "提交", "推送")
 HIDDEN_OPS_ACTIONS = {"policy.save", "policy.update", "policy.reset"}
@@ -66,7 +62,7 @@ _HIDDEN_STEP_ACTIONS = {"agent_job_status", "ctl_report", "ctl_todo"}
 def _is_gemini_web_root(step: dict[str, Any]) -> bool:
     if str(step.get("action") or "") != "mcp_hub_call" or _is_gemini_web_poll(step):
         return False
-    if str(step.get("engine") or "").lower() in ("gemini_web", "gemini_web_2"):
+    if _is_gemini_web_engine(step.get("engine")):
         return True
     s = str(step.get("summary") or "")
     return (
@@ -314,7 +310,7 @@ def _match_engine_usage(
         summary_low = str(step.get("summary") or "").lower()
         step_eng = str(step.get("engine") or "").strip().lower()
         want_eng = (
-            (step_eng if step_eng in ("gemini_web", "gemini_web_2") else "gemini_web")
+            (step_eng if _is_gemini_web_engine(step_eng) else "gemini_web")
             if is_gwb
             else ("codex" if "codex" in summary_low else ("agy" if "agy" in summary_low else ""))
         )
@@ -775,6 +771,8 @@ _MERGE_DISPLAY_ACTIONS = {
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
     "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
     "write_file", "write_project_files", "run_command", "run_task",
+    "file_access_scope", "delete_file", "move_file", "create_directory", "parse_doc",
+    "window_screenshot", "read_image", "checkpoints_list", "checkpoints_restore",
 }
 
 
@@ -857,7 +855,7 @@ def build_ops_groups(
     gw_recs: list[dict[str, Any]] = []
     seen_alt_jobs: set[tuple[str, str]] = set()
     for rec in engine_matches.values():
-        if rec.get("engine") in ("gemini_web", "gemini_web_2"):
+        if _is_gemini_web_engine(rec.get("engine")):
             tid = str(rec.get("threadId") or "")
             jid = str(rec.get("jobId") or "")
             if (tid, jid) not in seen_alt_jobs:

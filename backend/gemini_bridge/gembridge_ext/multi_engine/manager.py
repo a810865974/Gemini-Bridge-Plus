@@ -189,19 +189,7 @@ class MultiEngineManager:
                     or ""
                 ),
                 "fullLogPath": str(j.get("fullLogPath") or ""),
-                "uiSummary": j.get("uiSummary") or "",
-                "uiSummaryModel": j.get("uiSummaryModel") or "",
-                "uiSummaryStatus": j.get("uiSummaryStatus") or "",
-                "uiReview": j.get("uiReview"),
-                "promptUiSummary": j.get("promptUiSummary") or "",
-                "promptUiSummaryModel": j.get("promptUiSummaryModel") or "",
-                "promptUiSummaryStatus": j.get("promptUiSummaryStatus") or "",
-                "takeUiSummary": j.get("takeUiSummary") or "",
-                "takeUiSummaryModel": j.get("takeUiSummaryModel") or "",
-                "takeUiSummaryStatus": j.get("takeUiSummaryStatus") or "",
-                "uiTitle": j.get("uiTitle") or "",
-                "uiTitleModel": j.get("uiTitleModel") or "",
-                "uiTitleStatus": j.get("uiTitleStatus") or "",
+                **project_hud_summary_fields(j),
             }
             for j in visible
         ]
@@ -542,7 +530,7 @@ class MultiEngineManager:
             "gemini_web": bool(active_cfg.get("geminiWebEnabled", True)),
             "gemini_web_2": bool(active_cfg.get("geminiWeb2Enabled", False)),
         }
-        labels = {"codex": "Codex", "agy": "AGY", "gemini_web": "Gemini Web", "gemini_web_2": "Gemini Web 2"}
+        labels = ENGINE_LABELS
 
         if raw_eng in VALID_ENGINES:
             if is_gemini_web_engine(raw_eng):

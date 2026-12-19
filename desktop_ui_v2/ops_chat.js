@@ -4,7 +4,7 @@
   const ENGINE_META = window.gbLabels?.ENGINE_META;
   const PLUGIN_LABELS = window.gbLabels?.PLUGIN_LABELS;
   const engineLabel = (engine, fallback = engine) => ENGINE_META?.[engine]?.shortName
-    || (engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine === "gemini_web" ? "Gemini" : fallback);
+    || (engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine === "gemini_web" ? "Gemini Web" : engine === "gemini_web_2" ? "Gemini Web 2" : fallback);
 
   const avatarSrc = {
     gemini: "icons/avatar-gemini.png",
@@ -37,9 +37,9 @@
 
   function stripEngineBadgePrefix(text) {
     return String(text || "").replace(/\r\n/g, "\n").trim()
-      .replace(/^\[(?:Codex|AGY|Gemini Web)\b[^\]\n]*\][ \t]+status=[^\n]*(?:\n|$)/i, "").trim()
-      .replace(/^\[(?:Codex|AGY|Gemini Web)\b[^\]\n]*\][ \t]*/i, "").trim()
-      .replace(/^(?:Codex|AGY|Gemini Web)\s*[:：]\s*/i, "").trim();
+      .replace(/^\[(?:Codex|AGY|Gemini Web(?: 2)?)\b[^\]\n]*\][ \t]+status=[^\n]*(?:\n|$)/i, "").trim()
+      .replace(/^\[(?:Codex|AGY|Gemini Web(?: 2)?)\b[^\]\n]*\][ \t]*/i, "").trim()
+      .replace(/^(?:Codex|AGY|Gemini Web(?: 2)?)\s*[:：]\s*/i, "").trim();
   }
 
   function cleanReply(text) {
