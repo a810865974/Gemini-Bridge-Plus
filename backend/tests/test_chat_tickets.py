@@ -708,3 +708,46 @@ class ChatTicketTests(unittest.TestCase):
                     permissions.verify_ticket(info_ro)
 
             asyncio.run(exercise())
+
+    def test_legacy_uuidv4_ticket_migrates_to_short_ticket_on_claim(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "store.db")
+            store.sync_links("local", {"link": "Gemini"})
+            legacy_tok = str(uuid.uuid4())
+            with store.tx() as db:
+                db.execute(
+                    "INSERT INTO chat_sessions(cid,chat_path,token,mode,project,revision) VALUES (?,?,?,?,?,?)",
+                    ("link", "/app/legacy-chat", legacy_tok, "readonly", "projA", 3),
+                )
+                db.execute(
+                    "INSERT INTO owner_notes(id,cid,text,mode,status,created_at,sender,instance,session_token,scope) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    ("n1", "link", "hi", "readonly", "pending", 1.0, "owner", "local", legacy_tok, "session"),
+                )
+                db.execute(
+                    "INSERT INTO reply_bindings(reply_id,instance,cid,session_token,agent_from,expires) "
+                    "VALUES (?,?,?,?,?,?)",
+                    ("r1", "local", "link", legacy_tok, "codex", 9999999999.0),
+                )
+                db.execute(
+                    "INSERT INTO handles(id,kind,cid,project,permission,target,session_token) VALUES (?,?,?,?,?,?,?)",
+                    ("h1", "task", "link", "projA", "read", "t1", legacy_tok),
+                )
+            # lookup_only=True must stay strictly read-only and not mutate the DB.
+            looked_up = store.chat_ticket("local", "link", "/app/legacy-chat", lookup_only=True)
+            self.assertEqual(looked_up["sessionToken"], legacy_tok)
+            with store.tx() as db:
+                self.assertEqual(db.execute("SELECT token FROM chat_sessions WHERE cid='link' AND chat_path='/app/legacy-chat'").fetchone()[0], legacy_tok)
+                self.assertEqual(db.execute("SELECT session_token FROM owner_notes WHERE id='n1'").fetchone()[0], legacy_tok)
+
+            claimed = store.chat_ticket("local", "link", "/app/legacy-chat")
+            new_tok = claimed["sessionToken"]
+            self.assertRegex(new_tok, r"^GB-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$")
+            self.assertEqual(claimed["mode"], "readonly")
+            self.assertEqual(claimed["project"], "projA")
+            self.assertEqual(claimed["revision"], 3)
+            self.assertEqual(store.chat_ticket("local", "link", "/app/legacy-chat")["sessionToken"], new_tok)
+            with store.tx() as db:
+                self.assertEqual(db.execute("SELECT session_token FROM owner_notes WHERE id='n1'").fetchone()[0], new_tok)
+                self.assertEqual(db.execute("SELECT session_token FROM reply_bindings WHERE reply_id='r1'").fetchone()[0], new_tok)
+                self.assertEqual(db.execute("SELECT session_token FROM handles WHERE id='h1'").fetchone()[0], new_tok)

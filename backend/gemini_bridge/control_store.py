@@ -342,10 +342,24 @@ class Store(NoteRouting):
     def _text(self, key, **kwargs):
         return t(key, directory=self.directory, **kwargs)
 
+    _SHORT_SESSION_TICKET_RE = re.compile(r"^GB-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$")
+
     @staticmethod
     def _generate_session_ticket() -> str:
         raw = secrets.token_hex(6).upper()
         return f"GB-{raw[0:4]}-{raw[4:8]}-{raw[8:12]}"
+
+    @classmethod
+    def _ensure_short_session_ticket(cls, db, token: str) -> str:
+        if isinstance(token, str) and cls._SHORT_SESSION_TICKET_RE.fullmatch(token):
+            return token
+        new_token = cls._generate_session_ticket()
+        db.execute("UPDATE chat_sessions SET token=? WHERE token=?", (new_token, token))
+        db.execute("UPDATE approvals SET session_token=? WHERE session_token=?", (new_token, token))
+        db.execute("UPDATE owner_notes SET session_token=? WHERE session_token=?", (new_token, token))
+        db.execute("UPDATE reply_bindings SET session_token=? WHERE session_token=?", (new_token, token))
+        db.execute("UPDATE handles SET session_token=? WHERE session_token=?", (new_token, token))
+        return new_token
 
     @staticmethod
     def _promote_draft_calls(db, instance, draft_path, path):
@@ -435,8 +449,9 @@ class Store(NoteRouting):
             if row:
                 if draft_token and row["token"] != draft_token:
                     raise Problem("conflict", self._text("session.draft_mismatch"))
+                tok = row["token"] if lookup_only else self._ensure_short_session_ticket(db, row["token"])
                 return {
-                    "sessionToken": row["token"],
+                    "sessionToken": tok,
                     "mode": row["mode"],
                     "project": row["project"],
                     "revision": row["revision"],
@@ -452,8 +467,9 @@ class Store(NoteRouting):
                     if permanent:
                         db.execute("UPDATE chat_sessions SET chat_path=? WHERE cid=? AND token=?", (path, cid, draft_token))
                         self._promote_draft_calls(db, instance, draft["path"], path)
+                    tok = self._ensure_short_session_ticket(db, draft_token)
                     return {
-                        "sessionToken": draft_token,
+                        "sessionToken": tok,
                         "mode": draft["mode"],
                         "project": draft["project"],
                         "revision": draft["revision"],
@@ -495,8 +511,9 @@ class Store(NoteRouting):
                                     (path, prior["cid"], draft_token),
                                 )
                                 self._promote_draft_calls(db, instance, prior["chat_path"], path)
+                            tok = self._ensure_short_session_ticket(db, draft_token)
                             return {
-                                "sessionToken": draft_token,
+                                "sessionToken": tok,
                                 "mode": prior["mode"],
                                 "project": prior["project"],
                                 "revision": prior["revision"],
@@ -508,8 +525,9 @@ class Store(NoteRouting):
                         self._migrate_session_owner(db, instance, prior["cid"], cid, draft_token)
                         if prior["chat_path"].startswith("draft:"):
                             self._promote_draft_calls(db, instance, prior["chat_path"], path)
+                        tok = self._ensure_short_session_ticket(db, draft_token)
                         return {
-                            "sessionToken": draft_token,
+                            "sessionToken": tok,
                             "mode": prior["mode"],
                             "project": prior["project"],
                             "revision": prior["revision"],
@@ -529,8 +547,9 @@ class Store(NoteRouting):
                 if stale:
                     db.execute("UPDATE chat_sessions SET cid=? WHERE token=?", (cid, stale["token"]))
                     self._migrate_session_owner(db, instance, stale["cid"], cid, stale["token"])
+                    tok = self._ensure_short_session_ticket(db, stale["token"])
                     return {
-                        "sessionToken": stale["token"],
+                        "sessionToken": tok,
                         "mode": stale["mode"],
                         "project": stale["project"],
                         "revision": stale["revision"],

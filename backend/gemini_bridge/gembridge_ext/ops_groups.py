@@ -426,6 +426,24 @@ _READ_ONLY_PROBE_ACTIONS = frozenset({
     "list_directory", "project_inspect", "git_read", "file_access_scope",
 })
 _SOFT_MISS_RE = re.compile(r"not found|no such file|not exist|不存在|未找到|no matches|无匹配", re.IGNORECASE)
+_HARD_ERR_STATUS_RE = re.compile(r"deny|denied|cancel|expired|interrupted|timed_out|timeout", re.IGNORECASE)
+_HARD_ERR_TEXT_RE = re.compile(
+    r"timed?\s*out|timeout|permission\s+denied|access\s+denied|forbidden|unauthorized|cancelled|canceled|interrupted|已取消|超时|拒绝|无权限",
+    re.IGNORECASE,
+)
+
+
+def _is_soft_miss_step(st: dict[str, Any], act: str, eff: str) -> bool:
+    if act not in _READ_ONLY_PROBE_ACTIONS or _HARD_ERR_STATUS_RE.search(eff):
+        return False
+    all_text = "\n".join(
+        str(st.get(k) or "").strip() for k in ("error", "errorMessage", "message", "summary", "log") if st.get(k)
+    )
+    if not all_text or _HARD_ERR_TEXT_RE.search(all_text):
+        return False
+    explicit_err = "\n".join(str(st.get(k) or "").strip() for k in ("error", "errorMessage", "message") if st.get(k))
+    err_text = explicit_err or str(st.get("summary") or "").strip() or str(st.get("log") or "").strip()
+    return bool(err_text and _SOFT_MISS_RE.search(err_text))
 
 
 def _resolve_card_error_state(group: dict[str, Any]) -> None:
@@ -438,11 +456,9 @@ def _resolve_card_error_state(group: dict[str, Any]) -> None:
         act = str(st.get("action") or "")
         eff = str(st.get("jobStatus") or st.get("status") or "") if _is_engine_root(st) else str(st.get("status") or "")
         if _ERR_RE.search(eff):
-            if act in _READ_ONLY_PROBE_ACTIONS:
-                blob = "\n".join(str(st.get(k) or "") for k in ("error", "errorMessage", "summary", "log", "message"))
-                if _SOFT_MISS_RE.search(blob):
-                    st["outcome"] = "soft_miss"
-                    continue
+            if _is_soft_miss_step(st, act, eff):
+                st["outcome"] = "soft_miss"
+                continue
             st["outcome"] = "real_error"
             had_error = True
             unresolved.append(st)

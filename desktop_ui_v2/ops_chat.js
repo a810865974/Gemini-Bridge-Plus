@@ -79,14 +79,20 @@
   const caret = '<span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 12 12" data-collapse-caret><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>';
   const isRunning = (status) => /^(running|queued|pending)$/i.test(status || "");
   const isError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
+  const hardErrStatusRe = /deny|denied|cancel|expired|interrupted|timed_out|timeout/i;
+  const hardErrTextRe = /timed?\s*out|timeout|permission\s+denied|access\s+denied|forbidden|unauthorized|cancelled|canceled|interrupted|已取消|超时|拒绝|无权限/i;
   function classifyStepOutcome(st) {
     if (!st) return "ok";
     if (st.outcome) return st.outcome;
     if (st.running || isRunning(st.status)) return "running";
     if (!isError(st.status)) return "ok";
-    if (readOnlyProbeActions.has(st.action)) {
-      const text = [st.error, st.errorMessage, st.summary, st.log, st.message].filter(Boolean).join("\n");
-      if (softMissRe.test(text)) return "soft_miss";
+    if (readOnlyProbeActions.has(st.action) && !hardErrStatusRe.test(st.status || "")) {
+      const allText = [st.error, st.errorMessage, st.message, st.summary, st.log].filter(Boolean).join("\n");
+      if (allText && !hardErrTextRe.test(allText)) {
+        const explicitErr = [st.error, st.errorMessage, st.message].filter(Boolean).join("\n");
+        const text = explicitErr || String(st.summary || "").trim() || String(st.log || "").trim();
+        if (text && softMissRe.test(text)) return "soft_miss";
+      }
     }
     return "real_error";
   }
@@ -486,13 +492,13 @@
           </summary>
           <div class="td-ops-list">${items.map(({ st: x }) => {
             const oc = classifyStepOutcome(x);
-            const ci = oc === "running" ? "🔄" : isError(x.status) ? "⚠️" : "✅";
-            const cp = oc === "running" ? "info" : isError(x.status) ? "warn" : "ok";
+            const ci = oc === "running" ? "🔄" : oc === "real_error" ? "⚠️" : oc === "soft_miss" ? "ℹ️" : "✅";
+            const cp = oc === "running" ? "info" : oc === "real_error" ? "warn" : oc === "soft_miss" ? "" : "ok";
             const cs = x.status || (x.running ? "running" : "ok");
             return `<div class="td-ops-step td-merged-step">
               <div class="td-ops-head">
                 <div class="td-ops-meta"><span>${ci}</span>${formatStepMeta(x, options, [x.callId])}</div>
-                <span class="pill ${cp}">${esc(formatStatus(cs))}</span>
+                <span class="pill${cp ? ` ${cp}` : ""}">${esc(formatStatus(cs))}</span>
               </div>
               <div>${stepContent(x, esc, lang)}</div>
             </div>`;
@@ -1088,14 +1094,14 @@
         })}
         <div class="td-ops-list">${items.map(({ st }) => {
           const outcome = classifyStepOutcome(st);
-          const childIcon = outcome === "running" ? "🔄" : isError(st.status) ? "⚠️" : "✅";
-          const childPillCls = outcome === "running" ? "info" : isError(st.status) ? "warn" : "ok";
+          const childIcon = outcome === "running" ? "🔄" : outcome === "real_error" ? "⚠️" : outcome === "soft_miss" ? "ℹ️" : "✅";
+          const childPillCls = outcome === "running" ? "info" : outcome === "real_error" ? "warn" : outcome === "soft_miss" ? "" : "ok";
           const childStatus = st.status || (st.running ? "running" : "ok");
           return `
           <div class="td-ops-step td-merged-step">
             <div class="td-ops-head">
               <div class="td-ops-meta"><span>${childIcon}</span>${formatStepMeta(st, options, [st.callId])}</div>
-              <span class="pill ${childPillCls}">${esc(formatStatus(childStatus))}</span>
+              <span class="pill${childPillCls ? ` ${childPillCls}` : ""}">${esc(formatStatus(childStatus))}</span>
             </div>
             <div>${stepContent(st, esc, lang)}</div>
           </div>`;

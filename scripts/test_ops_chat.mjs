@@ -1224,6 +1224,9 @@ test("extended mergeActions, empty projectId, running steps, and soft_miss vs re
 
   assert.equal(window.opsChat.classifyStepOutcome({ action: "read_file", status: "error", summary: "File not found: foo.js" }), "soft_miss");
   assert.equal(window.opsChat.classifyStepOutcome({ action: "search_files", status: "failed", log: "无匹配结果" }), "soft_miss");
+  assert.equal(window.opsChat.classifyStepOutcome({ action: "search_files", status: "timeout", summary: "not found" }), "real_error");
+  assert.equal(window.opsChat.classifyStepOutcome({ action: "read_file", status: "denied", summary: "File not found" }), "real_error");
+  assert.equal(window.opsChat.classifyStepOutcome({ action: "search_files", status: "error", summary: "not found", log: "Permission denied" }), "real_error");
   assert.equal(window.opsChat.classifyStepOutcome({ action: "delete_file", status: "error", summary: "File not found" }), "real_error");
   assert.equal(window.opsChat.classifyStepOutcome({ action: "read_file", status: "running", running: true }), "running");
 
@@ -1245,6 +1248,8 @@ test("extended mergeActions, empty projectId, running steps, and soft_miss vs re
   });
   const [readCard, delCard] = entriesHtml.split("</details>");
   assert.doesNotMatch(readCard, /td-group-err-badge/);
+  assert.doesNotMatch(readCard, /⚠️/);
+  assert.match(readCard, /ℹ️/);
   assert.match(delCard, /🔄[\s\S]*td-group-err-badge">含 1 项异常<\/span>/);
 
   window.GeminiBridgeHud.createCards({

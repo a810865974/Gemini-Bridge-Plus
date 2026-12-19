@@ -267,7 +267,7 @@
 
 - `draftToken`（字符串）与 `lookupOnly`（布尔值，默认 `false`）均为可选字段。
 - **只读查询（`lookupOnly: true`）**：仅查询 `(cid, path)` 是否已登记凭证；已登记时返回 `{ "sessionToken", "mode", "project", "revision" }`，未登记时返回 `{ "sessionToken": null }`，**不**创建新会话、不触发重绑，也不会将该连接切入强制凭证校验模式。
-- **签发与重复领取**：正常调用（`lookupOnly: false`）返回 `{ "sessionToken", "mode", "project", "revision" }`，重复领取返回原值。新凭证采用 `GB-XXXX-XXXX-XXXX` 短码（每个 `X` 为一位大写十六进制字符）；已登记的 UUIDv4 凭证继续有效。
+- **签发与重复领取**：正常调用（`lookupOnly: false`）返回 `{ "sessionToken", "mode", "project", "revision" }`，重复领取返回原值。凭证采用 `GB-XXXX-XXXX-XXXX` 短码（每个 `X` 为一位大写十六进制字符）；存量历史 UUIDv4 凭证在领取时自动事务性换发为新短码并同步迁移关联记录。
 - **草稿转正**：新聊天先用独立的 `draft:<uuid>` 登记，跳转正式聊天路径后携带首条用户消息里的原 `draftToken` 认领，后端同步将 `chat_path`（及进行中/最近工具调用的 `chat_path`）迁移为正式路径。
 - **跨隧道重启重绑与本地库重置恢复**：
   - 当临时隧道重启并重新配对产生新 Gemini 连接 `cid` 后，对旧聊天携带原消息中的 `draftToken`（匹配相同正式 `chat_path` 或草稿）调用 `session.ticket`，后端会将原会话记录（含原 `sessionToken`、会话 `mode` 与已绑定的 `project`）重绑到新连接；
