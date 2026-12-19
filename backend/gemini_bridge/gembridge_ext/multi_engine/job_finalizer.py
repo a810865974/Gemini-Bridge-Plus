@@ -5,6 +5,7 @@ import time
 from typing import Any, Callable
 
 from .common import _now_iso
+from .delegate_guard import _count_unified_diff_lines, build_review_policy
 
 
 def finalize_terminal_job(
@@ -44,29 +45,19 @@ def finalize_terminal_job(
                 job["notes"].append(f"效率摘要失败: {exc}")
 
         try:
-            if (
-                not job["readonly"]
-                and final_status == "completed"
-                and job.get("verifyExitCode") in (None, 0)
-                and job["changedFiles"]
-            ):
-                latest_cfg = get_config_fn(mgr.state, include_env=False)
-                from .delegate_guard import classify_closed_loop_review
-                diff_text = str(diff_info.get("diffSummary") or "")
-                diff_lines = sum(
-                    1 for ln in diff_text.splitlines()
-                    if (ln.startswith("+") and not ln.startswith("+++"))
-                    or (ln.startswith("-") and not ln.startswith("---"))
+            job.pop("reviewPolicy", None)
+            policy = None
+            if not job["readonly"]:
+                cfg = get_config_fn(mgr.state, include_env=False)
+                policy = job["reviewPolicy"] = build_review_policy(
+                    cfg.get("geminiWebClosedLoopReview", "smart"),
+                    gemini_web_enabled=bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled")),
+                    changed_files=job["changedFiles"], final_status=final_status,
+                    diff_lines=_count_unified_diff_lines(str(diff_info.get("diffSummary") or "")),
+                    verify_exit_code=job.get("verifyExitCode"), job_id=job.get("jobId", ""),
                 )
-                rev_tag, rev_decision = classify_closed_loop_review(
-                    latest_cfg.get("geminiWebClosedLoopReview", "smart"),
-                    gemini_web_enabled=bool(
-                        latest_cfg.get("geminiWebEnabled", True)
-                        or latest_cfg.get("geminiWeb2Enabled", False)
-                    ),
-                    changed_files=job["changedFiles"],
-                    diff_lines=diff_lines,
-                )
+            if policy and policy["tag"]:
+                rev_tag, rev_decision = policy["tag"], policy["decision"]
                 if rev_decision == "needed":
                     job["notes"].append(
                         f"[闭环审查 | {rev_tag}] 请用 gemini_web 盲审本次改动并在修复后同会话复审至无 P0/P1/P2（除非用户本轮显式要求跳过）。"
@@ -75,6 +66,8 @@ def finalize_terminal_job(
                     job["notes"].append(
                         f"[闭环审查 | {rev_tag}] 本次改动命中免审边界，默认跳过自动盲审（除非用户本轮显式要求审查）。"
                     )
+                elif policy["reason"] == "review_engine_unavailable":
+                    job["notes"].append("[闭环审查 | off] Gemini Web 未启用，当前无法自动审查。")
                 else:
                     job["notes"].append(
                         "[闭环审查 | off] 控制台已关闭自动闭环审查，请直接验收交付，勿自动调用 gemini_web 审查（除非用户本轮显式要求）。"

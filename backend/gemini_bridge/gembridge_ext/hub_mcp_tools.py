@@ -66,6 +66,7 @@ _MODEL_JOB_CORE_KEYS = (
     "digestLayout",
 )
 _MODEL_JOB_OPTIONAL_KEYS = (
+    "reviewPolicy",
     "progress",
     "lastEventAgeSec",
     "preview_version",
@@ -74,6 +75,7 @@ _MODEL_JOB_OPTIONAL_KEYS = (
     "browserState",
 )
 _MODEL_JOB_LIST_KEYS = (
+    "reviewPolicy",
     "jobId",
     "engine",
     "model",

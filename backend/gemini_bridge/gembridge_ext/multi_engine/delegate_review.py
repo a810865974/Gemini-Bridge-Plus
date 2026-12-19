@@ -24,7 +24,7 @@ _HIGH_RISK_RE = re.compile(
 def is_high_risk_task(prompt: str, file_facts: dict[str, Any] | None = None) -> bool:
     if _HIGH_RISK_RE.search(prompt or ""):
         return True
-    files = (file_facts or {}).get("effective_files") or []
+    files = (file_facts or {}).get("all_files") or (file_facts or {}).get("effective_files") or []
     return any(_HIGH_RISK_RE.search(str(f)) for f in files)
 
 

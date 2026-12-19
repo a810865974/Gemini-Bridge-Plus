@@ -327,18 +327,22 @@ def evaluate_delegate_guard(
     effort: str,
     prev_sess: dict[str, Any] | None,
     effective_conv_id: str,
+    readonly: bool = False,
 ) -> DelegateGuardDecision:
     facts = collect_file_facts(
         prompt=prompt, project_root=project_root, target_files=target_files, anchors=anchors,
     )
     session = collect_session_facts(prev_sess, effective_conv_id, engine)
-    check_hard_limits(facts, len(prompt or ""))
+    if not readonly:
+        check_hard_limits(facts, len(prompt or ""))
     eff = str(effort or "medium").strip().lower()
     fast_path = is_fast_path(facts, eff, session)
     block, outlined = build_auto_outline_for_large_files(
         effective_files=facts["all_files"], anchors=anchors, project_root=project_root,
     )
     notes: list[str] = []
+    if 5 <= len(facts["all_files"]) <= 8:
+        notes.append("[Delegate Guard 提示] 涉及 5–8 个文件，建议用 anchors 标明重点范围。")
     if outlined:
         notes.append(f"已自动为 {len(outlined)} 个未锚定大文件注入符号大纲。")
     live = session.get("lastCallInputTokens")
@@ -429,6 +433,42 @@ def classify_closed_loop_review(
     if len(non_doc) >= 3:
         return "smart:needed(high)", "needed"
     return "smart:needed(logic)", "needed"
+
+
+def build_review_policy(
+    mode: Any, *, gemini_web_enabled: bool = True, changed_files=(),
+    diff_lines: int | None = None, verify_exit_code: int | None = None, job_id: str = "",
+    final_status: str = "completed",
+) -> dict[str, str]:
+    from .config import normalize_closed_loop_review_mode
+
+    mode = normalize_closed_loop_review_mode(mode, "smart")
+    verification = "not_run" if verify_exit_code is None else "passed" if verify_exit_code == 0 else "failed"
+    skip_reason = ""
+    if final_status != "completed":
+        skip_reason = "not_completed"
+    elif not changed_files:
+        skip_reason = "no_changes"
+    elif verification == "failed":
+        skip_reason = "verification_failed"
+    if skip_reason:
+        return {
+            "mode": mode, "decision": "skip", "reason": skip_reason, "verification": verification,
+            "jobId": job_id, "tag": "",
+        }
+    tag, decision = classify_closed_loop_review(
+        mode, gemini_web_enabled=gemini_web_enabled, changed_files=changed_files, diff_lines=diff_lines,
+    )
+    if mode == "off":
+        reason = "disabled_by_config"
+    elif not gemini_web_enabled:
+        reason = "review_engine_unavailable"
+    else:
+        reason = tag.partition("(")[2].rstrip(")") or "all"
+    return {
+        "mode": mode, "decision": decision, "reason": reason, "verification": verification,
+        "jobId": job_id, "tag": tag,
+    }
 
 
 def _count_unified_diff_lines(diff_text: str) -> int:

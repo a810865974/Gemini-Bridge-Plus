@@ -38,6 +38,7 @@ from .common import (
     spill_long_output,
 )
 from .config import get_multi_engine_config
+from .project_instructions import load_project_instructions
 from .delegate_guard import (
     HANDOFF_DIGEST_MAX_CHARS,
     SESSION_READ_FILES_CAP,
@@ -591,11 +592,12 @@ def _build_job_prompt(
             "[三方讨论互评上下文（仅供你参考并回应分歧点，回复时无需复述原文）]\n"
             f"{relay_clean}"
         )
-    if auto_outline_block and not is_web_engine(eng):
+    if auto_outline_block and (readonly or not is_web_engine(eng)):
         prefix = prefix.rstrip() + "\n" + auto_outline_block + "\n\n"
     if guard_enabled and not is_web_engine(eng):
         prefix = prefix.rstrip() + "\n" + format_budget_hint(tracked_files) + "\n\n"
-    full_prompt = prefix + body
+    instructions = "" if effective_conv_id else load_project_instructions(project_root, engine=eng, readonly=readonly)
+    full_prompt = prefix + instructions + body
     if not is_gemini_web_engine(eng) and readonly and anchors and len(full_prompt) < prompt_max_chars:
         full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root, max_chars=prompt_max_chars)
     return full_prompt
@@ -875,8 +877,9 @@ class _JobRunState:
             self.cfg.get("geminiWebEffortPolicy" if is_gemini_web_engine(self.eng) else f"{self.eng}EffortPolicy") or "auto"
         ).strip().lower()
         guard_decision = None
-        if not self.readonly and self.guard_enabled:
+        if self.guard_enabled:
             guard_decision = evaluate_delegate_guard(
+                readonly=self.readonly,
                 engine=self.eng,
                 prompt=str(prompt or ""),
                 project_root=self.project_root,
@@ -886,7 +889,8 @@ class _JobRunState:
                 prev_sess=self.prev_sess if self.effective_conv_id else None,
                 effective_conv_id=self.effective_conv_id,
             )
-            self.eff = guard_decision.effort
+            if not self.readonly:
+                self.eff = guard_decision.effort
             prompt_notes.extend(guard_decision.notes)
             auto_outline_block = guard_decision.auto_outline_block
             self.tracked_files = guard_decision.effective_files
@@ -940,10 +944,16 @@ class _JobRunState:
         self.cancel_ev = asyncio.Event()
         self.done_ev = asyncio.Event()
 
+        await self._prepare_prompt(prompt, anchors, relay_context, prompt_notes, auto_outline_block)
+        self._register_job(prompt_notes, str(moderator_take or "").strip())
+
+    async def _prepare_prompt(
+        self, prompt: str, anchors: list[dict[str, Any]] | None, relay_context: str,
+        prompt_notes: list[str], auto_outline_block: str,
+    ) -> None:
         compact_prompt = bool(self.cfg.get("promptHygiene", False))
         inject_repo_map = bool(self.cfg.get("injectRepoMap", True))
         self.relay_clean = str(relay_context or "").strip()
-        take_clean = str(moderator_take or "").strip()
         self.current_turn, self.retry_round, self.discuss_round = _compute_lineage_rounds(
             cfg=self.cfg,
             readonly=self.readonly,
@@ -984,8 +994,6 @@ class _JobRunState:
             )
         if len(self.full_prompt) > prompt_warn_chars:
             prompt_notes.append(f"本次 Prompt 较长（{len(self.full_prompt)} 字符），建议下次改传 anchors 以减少输入 Token。")
-
-        self._register_job(prompt_notes, take_clean)
 
     def _register_job(self, prompt_notes: list[str], take_clean: str) -> None:
         self.job = {
@@ -1564,7 +1572,6 @@ class _JobRunState:
             self.done_ev.set()
 
     async def _wait_for_result(self) -> dict[str, Any]:
-        watermark = self.mgr.get_pilot_guard_watermark(self.cfg)
         if self.grace > 0:
             try:
                 await asyncio.wait_for(self.done_ev.wait(), timeout=float(self.grace))
@@ -1580,7 +1587,7 @@ class _JobRunState:
                 "effort": self.job["effort"],
                 "progress": self.job["progress"],
                 "message": f"[{self.job['badge']}] 任务仍在后台运行（已等待 {self.grace}s），请稍后调用 agent_job_status 查询结果或 agent_job_cancel 中止。",
-                "pilotGuard": watermark,
+                "pilotGuard": self.mgr.get_pilot_guard_watermark(self.cfg),
             }
 
         resp: dict[str, Any] = {
@@ -1600,8 +1607,10 @@ class _JobRunState:
             "error": self.job["error"],
             "errorKind": self.job.get("errorKind", ""),
             "digest": self.job["digest"],
-            "pilotGuard": self.mgr.get_pilot_guard_watermark(self.cfg),
+            "pilotGuard": self.mgr.get_pilot_guard_watermark(),
         }
+        if "reviewPolicy" in self.job:
+            resp["reviewPolicy"] = self.job["reviewPolicy"]
         if self.job.get("retryAfterSec") is not None:
             resp["retryAfterSec"] = self.job["retryAfterSec"]
         return resp
