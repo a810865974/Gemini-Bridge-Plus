@@ -192,6 +192,7 @@ class MultiEngineManager:
                 "uiSummary": j.get("uiSummary") or "",
                 "uiSummaryModel": j.get("uiSummaryModel") or "",
                 "uiSummaryStatus": j.get("uiSummaryStatus") or "",
+                "uiReview": j.get("uiReview"),
                 "promptUiSummary": j.get("promptUiSummary") or "",
                 "promptUiSummaryModel": j.get("promptUiSummaryModel") or "",
                 "promptUiSummaryStatus": j.get("promptUiSummaryStatus") or "",

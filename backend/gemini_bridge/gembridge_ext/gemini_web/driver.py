@@ -1303,6 +1303,14 @@ async def _insert_prompt_text(
 
 
 async def _prepare_submission(cdp, prompt, result, *, submit_state: dict[str, bool] | None = None) -> str | None:
+    for method, params in (
+        ("Page.bringToFront", {}),
+        ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
+    ):
+        try:
+            await cdp.send(method, params, timeout=1.5)
+        except Exception:
+            pass
     await _warmup_mouse_if_fresh(cdp)
     connector_name, body = _split_connector_prefix(prompt)
     if connector_name:
