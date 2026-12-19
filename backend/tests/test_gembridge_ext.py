@@ -1494,13 +1494,15 @@ class TestGemBridgeExt(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     parse_doc_impl("ten_pages.pdf", project_root=root, ocr=False, visual_pages=[1], collect_images=[])
 
-            # 2c. MCP parse_doc tool wrapper returns list[str, FastMCP Image...] (identical wire format to read_image)
+            # 2c. MCP parse_doc tool wrapper returns list[str, FastMCP Image...] + one-time download URLs
             import asyncio
             from types import SimpleNamespace
             from mcp.server.fastmcp import Image as FastMcpImage
             from gemini_bridge.gembridge_ext.hub_mcp_tools import _register_core_tools
 
             reg_tools: dict[str, Any] = {}
+            reg_download_roots: list[tuple[str, Path, str | None]] = []
+            issued_tickets: list[tuple[str, int]] = []
 
             class _FakeMcp:
                 def tool(self, **_kw):
@@ -1509,16 +1511,52 @@ class TestGemBridgeExt(unittest.TestCase):
                         return fn
                     return _dec
 
+            def _fake_ticket(target_path: str, ttl: int) -> str:
+                issued_tickets.append((target_path, ttl))
+                return f"tok{len(issued_tickets)}"
+
+            write_calls: list[tuple[Path, int, bool]] = []
+
+            def _fake_write_bytes(target: Path, data: bytes, overwrite: bool = False) -> None:
+                write_calls.append((target, len(data), overwrite))
+                target.write_bytes(data)
+
             fake_ctx = SimpleNamespace(
                 mcp=_FakeMcp(),
                 projects=SimpleNamespace(select=lambda p, _=None: (p or "proj", "Proj", root)),
+                auth=SimpleNamespace(issuer="https://bridge.example", create_download_ticket=_fake_ticket),
+                generated_downloads=lambda key, d, core_permission=None: reg_download_roots.append((key, d, core_permission)),
+                write_bytes=_fake_write_bytes,
+                cleanup=[],
             )
             _register_core_tools(fake_ctx, root / "_state", None, None, None, None)
+            self.assertEqual(len(reg_download_roots), 1)
+            self.assertEqual(reg_download_roots[0][0], "parse_doc")
+            self.assertEqual(reg_download_roots[0][2], "read")
             mcp_res = asyncio.run(reg_tools["parse_doc"](path="mixed_scan.pdf", ocr=False))
             self.assertIsInstance(mcp_res, list)
             payload = json.loads(mcp_res[0])
             self.assertTrue(payload["ok"])
             self.assertTrue(any(isinstance(b, FastMcpImage) for b in mcp_res[1:]))
+            self.assertTrue(payload.get("visual_pages_downloads"))
+            self.assertEqual(len(write_calls), len(payload["visual_pages_downloads"]))
+            self.assertFalse(write_calls[0][2])
+            dl0 = payload["visual_pages_downloads"][0]
+            self.assertTrue(dl0["download_url"].startswith("https://bridge.example/download/tok"))
+            self.assertIn("curl -fsSL", dl0["example_curl"])
+            self.assertTrue(Path(issued_tickets[0][0]).is_file())
+            self.assertEqual(Path(issued_tickets[0][0]).parent, (root / "_state" / "pdf_visual_cache").resolve())
+
+            # 2d. OCR budget truncation records exact ocr_next_page for clean resumption
+            with patch.object(
+                power_pack,
+                "_get_rapidocr",
+                return_value=(lambda _b: ([[None, "OK", 0.99]], None), None),
+            ), patch.object(power_pack, "_PDF_OCR_MAX_UNITS", 1):
+                res_trunc = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=True, visual_pages=[])
+            self.assertTrue(res_trunc["ok"])
+            self.assertTrue(res_trunc["ocr_truncated"])
+            self.assertEqual(res_trunc["ocr_next_page"], 3)
 
             # 3. ocr=False skips all OCR cleanly
             res_no_ocr = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=False)

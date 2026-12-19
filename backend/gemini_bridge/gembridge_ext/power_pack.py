@@ -1180,10 +1180,10 @@ _PDF_OCR_MIN_IMG_SIDE = 80
 _PDF_OCR_MIN_IMG_AREA = 10_000
 _PDF_OCR_MAX_IMG_PIXELS = 25_000_000
 _PDF_OCR_MAX_UNITS = 32
-_PDF_OCR_TIME_BUDGET_SEC = 45.0
+_PDF_OCR_TIME_BUDGET_SEC = 22.0
 _PDF_OCR_SCAN_TEXT_THRESHOLD = 20
-_PDF_OCR_SCAN_DPI = 180
-_PDF_OCR_SCAN_MAX_DIM = 2400
+_PDF_OCR_SCAN_DPI = 150
+_PDF_OCR_SCAN_MAX_DIM = 1800
 _PDF_OCR_MAX_IMG_BYTES = 16 * 1024 * 1024
 _PDF_OCR_MIN_SCORE = 0.4
 _PDF_VISUAL_LOW_OCR_SCORE = 0.75
@@ -1408,6 +1408,7 @@ def _extract_pdf_pypdf(
         "ocr_pages": 0,
         "ocr_images": 0,
         "ocr_truncated": False,
+        "ocr_next_page": None,
     }
 
 
@@ -1527,6 +1528,7 @@ def _extract_pdf(
     ocr_images = 0
     ocr_units = 0
     ocr_truncated = False
+    ocr_next_page: int | None = None
     seen_xrefs: set[int] = set()
     ocr_start: float | None = None
 
@@ -1579,44 +1581,52 @@ def _extract_pdf(
 
             page_ocr_scores: list[float] = []
             page_ocr_chars = 0
-            if ocr and not ocr_truncated:
-                if is_scan_page:
+            if ocr:
+                if ocr_truncated:
+                    if (is_scan_page or page_imgs) and ocr_next_page is None:
+                        ocr_next_page = page_num
+                elif is_scan_page:
                     engine = _ensure_ocr()
-                    if engine is not None and _ocr_budget_ok():
-                        if ocr_start is None:
-                            ocr_start = time.monotonic()
-                        pix = None
-                        try:
-                            rect = page.rect
-                            max_side = max(float(rect.width or 0.0), float(rect.height or 0.0), 1.0)
-                            scale = min(base_scale, _PDF_OCR_SCAN_MAX_DIM / max_side)
-                            pix = page.get_pixmap(
-                                matrix=fitz.Matrix(scale, scale),
-                                colorspace=fitz.csRGB,
-                                alpha=False,
-                            )
-                            scan_txt, scan_score = _run_rapidocr(engine, pix.tobytes("png"))
-                            ocr_units += 1
-                            ocr_pages += 1
-                            if scan_score is not None:
-                                page_ocr_scores.append(scan_score)
-                            if scan_txt:
-                                page_ocr_chars += len(scan_txt)
-                                page_sections.append(f"[OCR · Page {i + 1}]\n{scan_txt}")
-                        except Exception:
-                            pass
-                        finally:
+                    if engine is not None:
+                        if _ocr_budget_ok():
+                            if ocr_start is None:
+                                ocr_start = time.monotonic()
                             pix = None
+                            try:
+                                rect = page.rect
+                                max_side = max(float(rect.width or 0.0), float(rect.height or 0.0), 1.0)
+                                scale = min(base_scale, _PDF_OCR_SCAN_MAX_DIM / max_side)
+                                pix = page.get_pixmap(
+                                    matrix=fitz.Matrix(scale, scale),
+                                    colorspace=fitz.csRGB,
+                                    alpha=False,
+                                )
+                                scan_txt, scan_score = _run_rapidocr(engine, pix.tobytes("png"))
+                                ocr_units += 1
+                                ocr_pages += 1
+                                if scan_score is not None:
+                                    page_ocr_scores.append(scan_score)
+                                if scan_txt:
+                                    page_ocr_chars += len(scan_txt)
+                                    page_sections.append(f"[OCR · Page {i + 1}]\n{scan_txt}")
+                            except Exception:
+                                pass
+                            finally:
+                                pix = None
+                        elif ocr_next_page is None:
+                            ocr_next_page = page_num
                 elif page_imgs:
                     engine = _ensure_ocr()
                     if engine is not None:
                         img_idx = 0
                         for img_info in page_imgs:
-                            if not _ocr_budget_ok():
-                                break
                             xref = int(img_info[0]) if img_info else 0
                             if xref <= 0 or xref in seen_xrefs:
                                 continue
+                            if not _ocr_budget_ok():
+                                if ocr_next_page is None:
+                                    ocr_next_page = page_num
+                                break
                             seen_xrefs.add(xref)
                             img_bytes = _extract_embedded_image_bytes(fitz, doc, xref)
                             if not img_bytes:
@@ -1708,6 +1718,7 @@ def _extract_pdf(
         "ocr_pages": ocr_pages,
         "ocr_images": ocr_images,
         "ocr_truncated": ocr_truncated,
+        "ocr_next_page": ocr_next_page,
         "visual_pages_suggested": suggested_pages,
         "visual_pages_attached": visual_attached,
         "visual_pages_remaining": visual_remaining,

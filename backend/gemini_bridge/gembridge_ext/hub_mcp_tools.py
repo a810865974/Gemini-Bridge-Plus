@@ -5,7 +5,11 @@ from pathlib import Path
 from typing import Annotated, Any
 import asyncio
 import json
+import logging
 import os
+import shlex
+import time
+import uuid
 
 from mcp.server.fastmcp import Image
 from mcp.types import ToolAnnotations
@@ -435,8 +439,48 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
     ctx.register_tools(GIT_SHIP_ACTIONS, resolve_git_ship)
 
 
+_PDF_VISUAL_DOWNLOAD_TTL = 900
+_PDF_VISUAL_CACHE_MAX_FILES = 64
+
+
+def _cleanup_pdf_visual_cache(cache_dir: Path, *, ttl_seconds: int = _PDF_VISUAL_DOWNLOAD_TTL) -> None:
+    if not cache_dir.is_dir():
+        return
+    now = time.time()
+    kept: list[tuple[float, Path]] = []
+    try:
+        for entry in cache_dir.iterdir():
+            if not entry.is_file() or entry.suffix.lower() != ".jpg":
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            if (now - mtime) > ttl_seconds:
+                try:
+                    entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            else:
+                kept.append((mtime, entry))
+    except OSError:
+        return
+    if len(kept) > _PDF_VISUAL_CACHE_MAX_FILES:
+        kept.sort(key=lambda item: item[0], reverse=True)
+        for _, stale in kept[_PDF_VISUAL_CACHE_MAX_FILES:]:
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_store: WorkspaceMemoryStore, task_store: TaskProgressStore) -> None:
     mcp = ctx.mcp
+    pdf_visual_dir = (state / "pdf_visual_cache").resolve()
+    if hasattr(ctx, "generated_downloads"):
+        ctx.generated_downloads("parse_doc", pdf_visual_dir, core_permission="read")
+    if isinstance(getattr(ctx, "cleanup", None), list):
+        ctx.cleanup.append(lambda: _cleanup_pdf_visual_cache(pdf_visual_dir))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
     async def git_ship(
@@ -601,7 +645,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         visual_pages: list[int] | None = None,
         project: str | None = None,
     ) -> list:
-        """Extract structured text, Markdown tables, and local OCR from local Office/PDF documents (.pdf, .docx, .xlsx, .pptx). Supports 1-based start_page/end_page ranges (capped by max_pages). For PDFs, pages that look image-heavy, diagram-dense, or low-OCR-confidence are automatically attached inline as JPEG images (up to 4 pages) using the same multimodal list format as read_image; pass visual_pages=[] for text-only or visual_pages=[79, 80] to view specific pages."""
+        """Extract structured text, Markdown tables, and local OCR from local Office/PDF documents (.pdf, .docx, .xlsx, .pptx). Supports 1-based start_page/end_page ranges (capped by max_pages; for heavy scanned PDFs, use 5-10 pages per call and resume from ocr_next_page if ocr_truncated=true). For PDFs, pages that look image-heavy, diagram-dense, or low-OCR-confidence are attached inline as JPEG images AND exposed via one-time HTTPS visual_pages_downloads URLs (for MCP clients that strip inline ImageContent); pass visual_pages=[] for text-only or visual_pages=[79, 80] to view specific pages."""
         _, _, root = ctx.projects.select(project, None)
         collected_images: list[dict[str, Any]] = []
         result = await asyncio.to_thread(
@@ -619,6 +663,48 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             visual_pages=visual_pages,
             collect_images=collected_images,
         )
+        auth = getattr(ctx, "auth", None)
+        issuer = getattr(auth, "issuer", None)
+        create_ticket = getattr(auth, "create_download_ticket", None)
+        if collected_images and issuer and callable(create_ticket):
+            writer = getattr(ctx, "write_bytes", None)
+
+            def _persist_visual_pages() -> list[dict[str, Any]]:
+                _cleanup_pdf_visual_cache(pdf_visual_dir)
+                pdf_visual_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                items: list[dict[str, Any]] = []
+                for img in collected_images:
+                    target = pdf_visual_dir / f"pdf-p{img['page']}-{uuid.uuid4().hex[:12]}.jpg"
+                    if callable(writer):
+                        writer(target, img["data"], False)
+                    else:
+                        target.write_bytes(img["data"])
+                    ticket = create_ticket(str(target), _PDF_VISUAL_DOWNLOAD_TTL)
+                    url = f"{issuer}/download/{ticket}"
+                    items.append({
+                        "page": img["page"],
+                        "reason": img["reason"],
+                        "mime_type": img["mime_type"],
+                        "width": img["width"],
+                        "height": img["height"],
+                        "bytes": img["bytes"],
+                        "download_url": url,
+                        "expires_in_seconds": _PDF_VISUAL_DOWNLOAD_TTL,
+                        "example_curl": f"curl -fsSL -o page_{img['page']}.jpg {shlex.quote(url)}",
+                    })
+                return items
+
+            try:
+                downloads = await asyncio.to_thread(_persist_visual_pages)
+            except Exception:
+                logging.getLogger(__name__).warning("Failed to persist PDF visual downloads", exc_info=True)
+                downloads = []
+            if downloads:
+                result["visual_pages_downloads"] = downloads
+                result["visual_delivery_note"] = (
+                    "Inline JPEG ImageContent blocks are also attached; if your MCP client strips ImageContent, "
+                    "download via visual_pages_downloads[].download_url and open with your image viewer."
+                )
         out: list[Any] = [json.dumps(result, ensure_ascii=False)]
         for img in collected_images:
             out.append(Image(data=img["data"], format="jpeg"))
