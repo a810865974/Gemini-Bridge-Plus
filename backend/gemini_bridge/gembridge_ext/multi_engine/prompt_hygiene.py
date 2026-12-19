@@ -966,6 +966,8 @@ def build_hygiene_prefix(
     query_text: str = "",
 ) -> str:
     eng_norm = str(engine or "").strip().lower()
+    if eng_norm == "copilot_web":
+        return ""
     if eng_norm in ("gemini_web", "gemini_web_2"):
         scoped = ", ".join(str(f or "").strip() for f in (target_files or [])[:12] if str(f or "").strip())
         anchor_lines = _format_anchor_lines(anchors)

@@ -13,7 +13,7 @@
   }
 
   const hasGeminiWebJob = (jobs) =>
-    Array.isArray(jobs) && jobs.some((job) => job?.status === "running" && /^gemini_web(?:_\d+)?$/i.test(String(job.engine || "")));
+    Array.isArray(jobs) && jobs.some((job) => job?.status === "running" && /^(?:gemini_web(?:_\d+)?|copilot_web)$/i.test(String(job.engine || "")));
 
   function create({ getTaskId, getRunningJobIds, loadFull, dispatch, applyLive }) {
     let generation = 0;

@@ -129,6 +129,10 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
             _pick("geminiWeb2Enabled", DEFAULT_CONFIG["geminiWeb2Enabled"]),
             bool(DEFAULT_CONFIG["geminiWeb2Enabled"]),
         ),
+        "copilotWebEnabled": _parse_bool(
+            _pick("copilotWebEnabled", DEFAULT_CONFIG["copilotWebEnabled"]),
+            bool(DEFAULT_CONFIG["copilotWebEnabled"]),
+        ),
         "geminiWebModelPolicy": web_model or "auto",
         "geminiWebEffortPolicy": _web_choice("geminiWebEffortPolicy", GEMINI_WEB_EFFORT_POLICIES),
         "geminiWebWindowMode": _web_choice("geminiWebWindowMode", {"minimized", "foreground", "secondary_desktop"}),

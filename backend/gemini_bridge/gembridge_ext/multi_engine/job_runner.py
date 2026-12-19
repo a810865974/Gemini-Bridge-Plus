@@ -32,6 +32,7 @@ from .common import (
     _utf8_env,
     compact_command_output,
     is_gemini_web_engine,
+    is_web_engine,
     spill_long_output,
 )
 from .config import get_multi_engine_config
@@ -47,6 +48,7 @@ from .delegate_review import (
     review_delegate_request,
     verify_missing_paths,
 )
+from .copilot_web_runner import run_copilot_web_consult
 from .digest import _distill_diff_with_flash
 from .gemini_web_runner import run_gemini_web_consult
 from .git_baseline import capture_baselines, collect_changes
@@ -240,7 +242,7 @@ def _resolve_session_and_route(
             if prev_eng != eng or not prev_root or prev_root != project_root_key or cid_mismatch:
                 effective_conv_id = ""
                 prompt_notes.append("传入的会话 ID 与当前连接/项目/引擎归属不匹配，已自动新开会话。")
-            elif not is_gemini_web_engine(eng) and mdl and prev_sess.get("model") and prev_sess["model"] != mdl:
+            elif not is_web_engine(eng) and mdl and prev_sess.get("model") and prev_sess["model"] != mdl:
                 effective_conv_id = ""
                 prompt_notes.append(f"模型已从 {prev_sess['model']} 切换为 {mdl}，已自动新开会话。")
 
@@ -252,7 +254,7 @@ def _resolve_session_and_route(
             target_files=target_files,
             anchors=anchors,
         )
-        if (effective_conv_id and norm_session_policy == "auto" and not is_gemini_web_engine(eng))
+        if (effective_conv_id and norm_session_policy == "auto" and not is_web_engine(eng))
         else []
     )
     decide_route_fn = _mgr_attr("decide_session_route", decide_session_route)
@@ -309,7 +311,7 @@ async def _run_preflight_review(
     eff_rank_pre = _EFFORT_RANK.get(str(eff or "medium").strip().lower(), 2)
     consult_needs_precheck = bool(
         readonly
-        and not is_gemini_web_engine(eng)
+        and not is_web_engine(eng)
         and guard_enabled
         and not explicit_override
         and (eff_rank_pre >= 3 or low_quota or reusing_session or (eff == "medium" and high_risk))
@@ -592,9 +594,9 @@ def _build_job_prompt(
             "[三方讨论互评上下文（仅供你参考并回应分歧点，回复时无需复述原文）]\n"
             f"{relay_clean}"
         )
-    if auto_outline_block and not is_gemini_web_engine(eng):
+    if auto_outline_block and not is_web_engine(eng):
         prefix = prefix.rstrip() + "\n" + auto_outline_block + "\n\n"
-    if guard_enabled and not is_gemini_web_engine(eng):
+    if guard_enabled and not is_web_engine(eng):
         budget_fn = _mgr_attr("format_budget_hint", format_budget_hint)
         prefix = prefix.rstrip() + "\n" + budget_fn(tracked_files) + "\n\n"
     full_prompt = prefix + body
@@ -849,6 +851,7 @@ async def run_start_job(
         "codex": bool(cfg.get("codexEnabled", True)),
         "agy": bool(cfg.get("agyEnabled", True)),
         "gemini_web": bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled", False)),
+        "copilot_web": bool(cfg.get("copilotWebEnabled", True)),
     }
     eff, mdl = await _run_preflight_review(
         mgr,
@@ -1162,6 +1165,17 @@ async def run_start_job(
                 on_event=_on_event,
                 on_model_applied=lambda m, e: _apply_resolved_model(m, e, publish_live=True),
             )
+        if eng == "copilot_web":
+            cw_fn = _mgr_attr("run_copilot_web_consult", run_copilot_web_consult)
+            return await cw_fn(
+                prompt=request_prompt,
+                timeout_sec=t_sec,
+                config=cfg,
+                cancel_event=cancel_ev,
+                on_progress=_on_progress,
+                on_text=_on_text,
+                on_model_applied=lambda m, e: _apply_resolved_model(m, e, publish_live=True),
+            )
         agy_fn = _mgr_attr("run_agy_headless", run_agy_headless)
         return await agy_fn(conversation_id=session_id, on_file_read=_on_file_read, **options)
 
@@ -1255,7 +1269,7 @@ async def run_start_job(
 
             _on_progress("执行中...")
             session_id = effective_conv_id
-            if guard_enabled and not is_gemini_web_engine(eng):
+            if guard_enabled and not is_web_engine(eng):
                 watchdog_cls = _mgr_attr("ProgressLeaseWatchdog", ProgressLeaseWatchdog)
                 active_watchdog = watchdog_cls(
                     declared_targets=tracked_files,

@@ -368,11 +368,11 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const defaultOpen = active || Boolean(isLatestTurn);
       const expanded = state.opsCardExpansion.get(g.id) ?? defaultOpen;
       const entries = window.opsChat.displayEntries(g.steps || []);
-      const hasEngine = ["codex", "agy", "gemini_web", "gemini_web_2"].some((engine) => g.usageSummary?.byEngine?.[engine])
+      const hasEngine = ["codex", "agy", "gemini_web", "gemini_web_2", "copilot_web"].some((engine) => g.usageSummary?.byEngine?.[engine])
         || (g.steps || []).some((step) => (["agent_consult", "agent_delegate"].includes(step.action)
-          && ["codex", "agy"].includes(step.engine || step.jobRef?.engine))
-          || step.engine === "gemini_web" || step.engine === "gemini_web_2"
-          || step.jobRef?.engine === "gemini_web" || step.jobRef?.engine === "gemini_web_2");
+          && ["codex", "agy", "copilot_web"].includes(step.engine || step.jobRef?.engine))
+          || step.engine === "gemini_web" || step.engine === "gemini_web_2" || step.engine === "copilot_web"
+          || step.jobRef?.engine === "gemini_web" || step.jobRef?.engine === "gemini_web_2" || step.jobRef?.engine === "copilot_web");
       const statusPill = active
         ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
         : g.hasError
@@ -427,8 +427,9 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               const ref = { ...refsByJob.get(id), ...st.jobRef };
               const engine = String(st.engine || ref.engine || "").toLowerCase();
               const isGeminiWebStep = engine === "gemini_web" || engine === "gemini_web_2";
+              const isCopilotWebStep = engine === "copilot_web";
               const hasBadge = (["codex", "agy"].includes(engine)
-                && ["agent_consult", "agent_delegate"].includes(st.action)) || isGeminiWebStep;
+                && ["agent_consult", "agent_delegate"].includes(st.action)) || isGeminiWebStep || isCopilotWebStep;
               let modelTip = "";
               if (groupCount > 1) {
                 const count = state.lang === "en" ? `${groupCount} times` : `${groupCount} 次`;

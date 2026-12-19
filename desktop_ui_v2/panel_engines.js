@@ -1,10 +1,10 @@
 const { APP_NAME, APP_SHORT_NAME, ENGINE_META, COLLAB_ROUND_OPTIONS, DEFAULT_COLLAB_ROUNDS, PLUGIN_LABELS } = window.gbLabels;
-const { codex, agy, gemini_web: geminiWeb, gemini_web_2: geminiWeb2 } = ENGINE_META;
+const { codex, agy, gemini_web: geminiWeb, gemini_web_2: geminiWeb2, copilot_web: copilotWeb } = ENGINE_META;
 const engineNames = [codex.shortName, agy.shortName].join(" / ");
 const AUTO_SAVE_IDS = new Set([
   "me-mode", "me-max-retry-rounds", "me-codex-enabled", "me-codex-effort",
   "me-agy-enabled", "me-agy-effort", "me-prompt-hygiene", "me-inject-repo-map",
-  "me-gw-enabled", "me-gw2-enabled", "me-gw-switch-threshold",
+  "me-gw-enabled", "me-gw2-enabled", "me-cw-enabled", "me-gw-switch-threshold",
   "me-gw-window-mode", "me-gw-idle-reload", "me-gw-reuse-limit",
   "me-gw-model", "me-gw-effort", "me-gw-max-tabs", "me-gw-closed-loop", "me-gw-auto-approve-mcp", "me-gw-min-interval", "me-gw-cooldown",
   "me-gw-stall-timeout", "me-gw-port", "me-gw-profile-dir",
@@ -78,13 +78,16 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     const aEl = document.getElementById("me-agy-enabled");
     const gwEl = document.getElementById("me-gw-enabled");
     const gw2El = document.getElementById("me-gw2-enabled");
+    const cwEl = document.getElementById("me-cw-enabled");
     const cOn = cEl ? Boolean(cEl.checked) : cfg.codexEnabled !== false;
     const aOn = aEl ? Boolean(aEl.checked) : cfg.agyEnabled !== false;
     const gwOn = gwEl ? Boolean(gwEl.checked) : cfg.geminiWebEnabled !== false;
     const gw2On = gw2El ? Boolean(gw2El.checked) : cfg.geminiWeb2Enabled === true;
+    const cwOn = cwEl ? Boolean(cwEl.checked) : cfg.copilotWebEnabled !== false;
     document.getElementById("me-row-codex")?.classList.toggle("me-row-disabled", !cOn);
     document.getElementById("me-row-agy")?.classList.toggle("me-row-disabled", !aOn);
     document.getElementById("me-row-gemini-web")?.classList.toggle("me-row-disabled", !gwOn && !gw2On);
+    document.getElementById("me-row-copilot-web")?.classList.toggle("me-row-disabled", !cwOn);
     if (!pill) return;
     if (mode === "off") {
       pill.textContent = t("eng.summaryOff");
@@ -96,6 +99,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (aOn) active.push(agy.shortName);
     if (gwOn) active.push(geminiWeb.shortName);
     if (gw2On) active.push(geminiWeb2.shortName);
+    if (cwOn) active.push(copilotWeb.shortName);
     pill.textContent = active.length ? t("eng.summaryAuto", { engines: active.join(" + ") }) : t("eng.summaryIdle");
     pill.className = active.length ? "pill ok" : "pill";
   }
@@ -326,6 +330,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (gwEn) gwEn.checked = cfg.geminiWebEnabled !== false;
     const gw2En = document.getElementById("me-gw2-enabled");
     if (gw2En) gw2En.checked = cfg.geminiWeb2Enabled === true;
+    const cwEn = document.getElementById("me-cw-enabled");
+    if (cwEn) cwEn.checked = cfg.copilotWebEnabled !== false;
     setControlVal("me-gw-switch-threshold", cfg.geminiWebSwitchThresholdPct, 15);
     setControlVal("me-gw-window-mode", cfg.geminiWebWindowMode, "minimized");
     setControlVal("me-gw-idle-reload", cfg.geminiWebIdleReloadMin, 60);
@@ -446,6 +452,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       maxAutoRetryRounds: document.getElementById("me-max-retry-rounds")?.value || prev.maxAutoRetryRounds || DEFAULT_COLLAB_ROUNDS,
       geminiWebEnabled: document.getElementById("me-gw-enabled") ? Boolean(document.getElementById("me-gw-enabled").checked) : (prev.geminiWebEnabled !== false),
       geminiWeb2Enabled: document.getElementById("me-gw2-enabled") ? Boolean(document.getElementById("me-gw2-enabled").checked) : (prev.geminiWeb2Enabled === true),
+      copilotWebEnabled: document.getElementById("me-cw-enabled") ? Boolean(document.getElementById("me-cw-enabled").checked) : (prev.copilotWebEnabled !== false),
       geminiWebSwitchThresholdPct: gwSwitchThreshold,
       geminiWebModelPolicy: document.getElementById("me-gw-model")?.value || prev.geminiWebModelPolicy || "auto",
       geminiWebEffortPolicy: document.getElementById("me-gw-effort")?.value || prev.geminiWebEffortPolicy || "auto",
@@ -900,6 +907,17 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     </label>
                   </div>
                 </details>
+              </div>
+              <div class="me-engine-row" id="me-row-copilot-web">
+                <div class="me-engine-head" data-gb-tip="${esc(t("eng.cw.tip"))}">
+                  <div class="me-engine-title-group">
+                    <label class="me-engine-toggle" title="${esc(t("eng.toggleEngine", { engine: copilotWeb.shortName }))}">
+                      <input type="checkbox" id="me-cw-enabled" ${state.meConfig?.copilotWebEnabled !== false ? "checked" : ""} />
+                      <span class="me-engine-name">${esc(copilotWeb.shortName)}</span>
+                    </label>
+                    <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.cw.tip"))}" style="color:${copilotWeb.color};background:${copilotWeb.background}">${esc(t("eng.gw.readonly"))}</span>
+                  </div>
+                </div>
               </div>
               <div class="tp-sub-row">
                 <div class="tp-sub-main" data-gb-tip="${esc(t("eng.hygieneTip"))}">

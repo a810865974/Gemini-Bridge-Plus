@@ -435,6 +435,8 @@ class MultiEngineManager:
             parts.append("gemini_web(只读)")
         if readonly and cfg.get("geminiWeb2Enabled", False):
             parts.append("gemini_web_2(只读)")
+        if readonly and cfg.get("copilotWebEnabled", True):
+            parts.append("copilot_web(只读)")
         return ", ".join(parts) if parts else "无"
 
     def _pick_gemini_web_slot(
@@ -529,10 +531,15 @@ class MultiEngineManager:
             "agy": bool(active_cfg.get("agyEnabled", True)),
             "gemini_web": bool(active_cfg.get("geminiWebEnabled", True)),
             "gemini_web_2": bool(active_cfg.get("geminiWeb2Enabled", False)),
+            "copilot_web": bool(active_cfg.get("copilotWebEnabled", True)),
         }
         labels = ENGINE_LABELS
 
         if raw_eng in VALID_ENGINES:
+            if raw_eng == "copilot_web" and not readonly:
+                raise ValueError(
+                    "copilot_web 引擎仅用于只读咨询/圆桌（agent_consult），不支持直接改写项目文件。"
+                )
             if is_gemini_web_engine(raw_eng):
                 if not readonly and not explicit_override:
                     raise ValueError(
@@ -565,6 +572,9 @@ class MultiEngineManager:
                 if is_gemini_web_engine(prev_eng):
                     prev_q = self._get_latest_5h_quotas().get(prev_eng)
                     if readonly and not self._check_cooldown(prev_eng) and (not isinstance(prev_q, (int, float)) or prev_q > 0):
+                        return prev_eng, True, f"沿用原会话引擎 {prev_eng}"
+                elif prev_eng == "copilot_web":
+                    if readonly:
                         return prev_eng, True, f"沿用原会话引擎 {prev_eng}"
                 else:
                     return prev_eng, True, f"沿用原会话引擎 {prev_eng}"
@@ -624,6 +634,10 @@ class MultiEngineManager:
         cfg = get_multi_engine_config(self.state)
         raw_eng = str(engine or "").strip().lower()
         if raw_eng in VALID_ENGINES:
+            if raw_eng == "copilot_web" and not readonly:
+                raise ValueError(
+                    "copilot_web 引擎仅用于只读咨询/圆桌（agent_consult），不支持直接改写项目文件。"
+                )
             if is_gemini_web_engine(raw_eng) and not readonly and not explicit_override:
                 raise ValueError(
                     "gemini_web 引擎默认仅用于只读咨询/审查（agent_consult）；"
@@ -657,6 +671,8 @@ class MultiEngineManager:
             if eff not in VALID_EFFORTS:
                 eff = cfg["geminiWebEffortPolicy"]
             return eng, mdl, eff, cfg
+        if eng == "copilot_web":
+            return eng, str(model or "").strip(), "", cfg
         policy = str(cfg.get(f"{eng}EffortPolicy") or "auto").strip().lower()
         if policy != "auto" and not explicit_override:
             eff = policy
@@ -671,6 +687,9 @@ class MultiEngineManager:
     def _format_badge(self, engine: str, model: str, effort: str) -> str:
         if engine == "codex":
             return f"Codex · {effort}"
+        if engine == "copilot_web":
+            m_clean = str(model or "").strip()
+            return f"Copilot Web · {m_clean}" if m_clean and m_clean.lower() != "auto" else "Copilot Web"
         if is_gemini_web_engine(engine):
             prefix = "Gemini Web 2" if engine == "gemini_web_2" else "Gemini Web"
             parts: list[str] = []

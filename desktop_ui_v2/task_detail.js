@@ -320,6 +320,7 @@
           if (key === "codex") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gpt.png" alt="Codex" /></span>`;
           if (key === "gemini_web") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gemini.png" alt="Gemini Web 1" /><span class="td-hu-badge">1</span></span>`;
           if (key === "gemini_web_2") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gemini.png" alt="Gemini Web 2" /><span class="td-hu-badge">2</span></span>`;
+          if (key === "copilot_web") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gpt.png" alt="Copilot Web" /><span class="td-hu-badge">C</span></span>`;
           return `<span class="td-hu-val">${esc(key.toUpperCase())}</span>`;
         };
         const fmtTokShort = (n) => {
@@ -332,7 +333,7 @@
         const webPills = [];
         const mainPills = [];
         for (const [key, entry] of entries) {
-          const isWeb = key === "gemini_web" || key === "gemini_web_2";
+          const isWeb = key === "gemini_web" || key === "gemini_web_2" || key === "copilot_web";
           const engTitle = window.gbLabels?.ENGINE_META?.[key]?.shortName || key.toUpperCase();
           const models = (entry.models || []).map((m) => window.formatModelLabel({ model: m, lang: state.lang })).filter(Boolean).join("/");
           const tokDetail = fmtTokDetail(entry);

@@ -110,6 +110,10 @@
       name: "Gemini Web 2", shortName: "Gemini Web 2", readonly: true, avatar: "icons/avatar-gemini.png",
       color: "#7c3aed", background: "rgba(124, 58, 237, 0.14)",
     }),
+    copilot_web: Object.freeze({
+      name: "Copilot Web", shortName: "Copilot Web", readonly: true, avatar: "icons/avatar-gpt.png",
+      color: "#0284c7", background: "rgba(2, 132, 199, 0.14)",
+    }),
   });
 
   const DEFAULT_COLLAB_ROUNDS = "2";

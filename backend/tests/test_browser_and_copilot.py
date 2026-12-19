@@ -214,5 +214,121 @@ class CopilotWebDriverTests(unittest.TestCase):
             self.assertTrue(res2.ok)
 
 
+class TestCopilotMultiEngineIntegration(unittest.TestCase):
+    def test_config_roundtrip_and_routing(self):
+        import tempfile
+        from gemini_bridge.gembridge_ext.multi_engine.common import VALID_ENGINES, is_web_engine
+        from gemini_bridge.gembridge_ext.multi_engine.config import (
+            get_multi_engine_config,
+            save_multi_engine_config,
+        )
+        from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+
+        self.assertIn("copilot_web", VALID_ENGINES)
+        self.assertTrue(is_web_engine("copilot_web"))
+        self.assertTrue(is_web_engine("gemini_web"))
+        self.assertFalse(is_web_engine("codex"))
+
+        from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import build_hygiene_prefix
+        self.assertEqual(
+            build_hygiene_prefix(
+                target_files=["a.py"],
+                anchors=[{"path": "a.py", "lines": "1-10"}],
+                readonly=True,
+                engine="copilot_web",
+                is_followup=False,
+                inject_repo_map=True,
+            ),
+            "",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg0 = get_multi_engine_config(state)
+            self.assertTrue(cfg0["copilotWebEnabled"])
+
+            mgr = MultiEngineManager(state)
+            eng, auto_routed, _ = mgr.resolve_engine_route(engine="copilot_web", readonly=True, cfg=cfg0)
+            self.assertEqual(eng, "copilot_web")
+            self.assertFalse(auto_routed)
+
+            with self.assertRaises(ValueError):
+                mgr.resolve_engine_route(engine="copilot_web", readonly=False, cfg=cfg0)
+
+            self.assertEqual(mgr._format_badge("copilot_web", "", ""), "Copilot Web")
+            self.assertEqual(mgr._format_badge("copilot_web", "深度思考", ""), "Copilot Web · 深度思考")
+
+            cfg_off = save_multi_engine_config(state, {"copilotWebEnabled": False})
+            self.assertFalse(cfg_off["copilotWebEnabled"])
+            with self.assertRaises(ValueError):
+                mgr.resolve_engine_route(engine="copilot_web", readonly=True, cfg=cfg_off)
+
+            cfg_only_cw = save_multi_engine_config(
+                state,
+                {
+                    "codexEnabled": False,
+                    "agyEnabled": False,
+                    "geminiWebEnabled": False,
+                    "geminiWeb2Enabled": False,
+                    "copilotWebEnabled": True,
+                },
+            )
+            with self.assertRaises(RuntimeError):
+                mgr.resolve_engine_route(engine="auto", readonly=True, cfg=cfg_only_cw)
+            eng_explicit, is_auto, _ = mgr.resolve_engine_route(engine="copilot_web", readonly=True, cfg=cfg_only_cw)
+            self.assertEqual(eng_explicit, "copilot_web")
+            self.assertFalse(is_auto)
+
+    def test_copilot_web_runner_ok_login_and_cancel(self):
+        from gemini_bridge.gembridge_ext.copilot_web.driver import CopilotWebResult
+        from gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner import run_copilot_web_consult
+
+        applied: list[tuple[str, str]] = []
+        streamed: list[str] = []
+
+        ok_res = CopilotWebResult(
+            status="ok",
+            text="Copilot 分析结论",
+            tab_id="tab-99",
+            url="https://copilot.cloud.microsoft/chats/abc",
+            model_label="深度思考",
+            elapsed_ms=1234,
+        )
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
+            new=AsyncMock(return_value=ok_res),
+        ):
+            out = asyncio.run(
+                run_copilot_web_consult(
+                    prompt="帮我看一下这个设计",
+                    on_model_applied=lambda m, e: applied.append((m, e)),
+                    on_text=lambda t: streamed.append(t),
+                )
+            )
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["threadId"], "tab-99")
+        self.assertEqual(out["assistantText"], "Copilot 分析结论")
+        self.assertEqual(applied, [("深度思考", "")])
+        self.assertEqual(streamed, ["Copilot 分析结论"])
+
+        login_res = CopilotWebResult(status="login_required", error="需要登录")
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
+            new=AsyncMock(return_value=login_res),
+        ):
+            out_login = asyncio.run(run_copilot_web_consult(prompt="hi"))
+        self.assertEqual(out_login["status"], "failed")
+        self.assertEqual(out_login["errorKind"], "login_required")
+
+        async def _run_cancel():
+            ev = asyncio.Event()
+            ev.set()
+            return await run_copilot_web_consult(prompt="cancel me", cancel_event=ev)
+
+        out_cancel = asyncio.run(_run_cancel())
+        self.assertEqual(out_cancel["status"], "interrupted")
+        self.assertEqual(out_cancel["errorKind"], "cancelled")
+
+
 if __name__ == "__main__":
     unittest.main()

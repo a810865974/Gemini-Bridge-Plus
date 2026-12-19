@@ -4,12 +4,13 @@
   const ENGINE_META = window.gbLabels?.ENGINE_META;
   const PLUGIN_LABELS = window.gbLabels?.PLUGIN_LABELS;
   const engineLabel = (engine, fallback = engine) => ENGINE_META?.[engine]?.shortName
-    || (engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine === "gemini_web" ? "Gemini Web" : engine === "gemini_web_2" ? "Gemini Web 2" : fallback);
+    || (engine === "codex" ? "Codex" : engine === "agy" ? "AGY" : engine === "gemini_web" ? "Gemini Web" : engine === "gemini_web_2" ? "Gemini Web 2" : engine === "copilot_web" ? "Copilot Web" : fallback);
 
   const avatarSrc = {
     gemini: "icons/avatar-gemini.png",
     codex: ENGINE_META?.codex?.avatar || "icons/avatar-gpt.png",
     agy: ENGINE_META?.agy?.avatar || "icons/avatar-agy.png",
+    copilot_web: ENGINE_META?.copilot_web?.avatar || "icons/avatar-gpt.png",
   };
   const mergeActions = new Set([
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
@@ -37,9 +38,9 @@
 
   function stripEngineBadgePrefix(text) {
     return String(text || "").replace(/\r\n/g, "\n").trim()
-      .replace(/^\[(?:Codex|AGY|Gemini Web(?: 2)?)\b[^\]\n]*\][ \t]+status=[^\n]*(?:\n|$)/i, "").trim()
-      .replace(/^\[(?:Codex|AGY|Gemini Web(?: 2)?)\b[^\]\n]*\][ \t]*/i, "").trim()
-      .replace(/^(?:Codex|AGY|Gemini Web(?: 2)?)\s*[:：]\s*/i, "").trim();
+      .replace(/^\[(?:Codex|AGY|Gemini Web(?: 2)?|Copilot Web)\b[^\]\n]*\][ \t]+status=[^\n]*(?:\n|$)/i, "").trim()
+      .replace(/^\[(?:Codex|AGY|Gemini Web(?: 2)?|Copilot Web)\b[^\]\n]*\][ \t]*/i, "").trim()
+      .replace(/^(?:Codex|AGY|Gemini Web(?: 2)?|Copilot Web)\s*[:：]\s*/i, "").trim();
   }
 
   function cleanReply(text) {
@@ -512,10 +513,11 @@
         if (/^\[AGY\b/i.test(text)) return "agy";
         if (/^\[Codex\b/i.test(text)) return "codex";
         if (/^\[Gemini Web\b/i.test(text)) return "gemini_web";
+        if (/^\[Copilot Web\b/i.test(text)) return "copilot_web";
         return "";
       };
       const engine = first.engine || ref.engine || inferEngineFromSummary(first.summary) || "";
-      const engineKey = engine === "agy" ? "agy" : isGeminiWebEngine(engine) ? "gemini" : engine === "codex" ? "codex" : "neutral";
+      const engineKey = engine === "agy" ? "agy" : isGeminiWebEngine(engine) ? "gemini" : engine === "codex" ? "codex" : engine === "copilot_web" ? "copilot_web" : "neutral";
       const engineName = engineLabel(engine) || (en ? "Engine" : "引擎");
       const status = turnStatus(first, ref);
       const running = isRunning(status);

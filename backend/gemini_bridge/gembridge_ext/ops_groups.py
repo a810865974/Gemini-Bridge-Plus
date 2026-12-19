@@ -293,8 +293,20 @@ def _match_engine_usage(
         step_eng = str(step.get("engine") or "").strip().lower()
         want_eng = (
             step_eng
-            if _is_gemini_web_engine(step_eng)
-            else ("codex" if "codex" in summary_low else ("agy" if "agy" in summary_low else ("gemini_web" if "gemini web" in summary_low else "")))
+            if (_is_gemini_web_engine(step_eng) or step_eng == "copilot_web")
+            else (
+                "codex"
+                if "codex" in summary_low
+                else (
+                    "agy"
+                    if "agy" in summary_low
+                    else (
+                        "gemini_web"
+                        if "gemini web" in summary_low
+                        else ("copilot_web" if "copilot web" in summary_low else "")
+                    )
+                )
+            )
         )
 
         best: tuple[float, dict[str, Any]] | None = None

@@ -55,12 +55,13 @@ MODELS_CACHE_TTL_SEC = 86400.0
 NEW_MODELS_SEEN_TTL_SEC = 86400.0
 VALID_MODES = {"auto", "off"}
 GEMINI_WEB_ENGINES = ("gemini_web", "gemini_web_2")
-VALID_ENGINES = {"codex", "agy", "gemini_web", "gemini_web_2"}
+VALID_ENGINES = {"codex", "agy", "gemini_web", "gemini_web_2", "copilot_web"}
 ENGINE_LABELS: dict[str, str] = {
     "codex": "Codex",
     "agy": "AGY",
     "gemini_web": "Gemini Web",
     "gemini_web_2": "Gemini Web 2",
+    "copilot_web": "Copilot Web",
 }
 HUD_SUMMARY_GROUPS: tuple[tuple[str, str, str], ...] = (
     ("uiSummary", "uiSummaryModel", "uiSummaryStatus"),
@@ -85,6 +86,11 @@ def engine_display_label(engine: str | None) -> str:
 
 def is_gemini_web_engine(engine: str | None) -> bool:
     return str(engine or "").strip().lower() in GEMINI_WEB_ENGINES
+
+
+def is_web_engine(engine: str | None) -> bool:
+    key = str(engine or "").strip().lower()
+    return key in GEMINI_WEB_ENGINES or key == "copilot_web"
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra"}
 VALID_EFFORT_POLICIES = {"auto", "low", "medium", "high", "xhigh", "max", "ultra"}
 GEMINI_WEB_EFFORT_POLICIES = {"auto", "low", "medium", "high"}
@@ -134,6 +140,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "geminiWeb2ProfileDir": "",
     "geminiWebSwitchThresholdPct": 15,
     "geminiWebChromePath": "",
+    "copilotWebEnabled": True,
     "promptHygiene": False,
     "injectRepoMap": True,
     "delegateGuardrails": True,
