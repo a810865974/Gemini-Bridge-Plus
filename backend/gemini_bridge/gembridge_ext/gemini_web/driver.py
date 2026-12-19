@@ -1825,7 +1825,7 @@ def _classify_empty_recheck(
     ):
         return "recovered"
     if not isinstance(state, dict):
-        return "safe_to_retry" if valid_turn else "unknown"
+        return "unknown"
     fresh = int(state.get("count") or 0) > baseline
     if not (fresh and state.get("dom_error_ui")):
         raw = snapshot.get("domText")

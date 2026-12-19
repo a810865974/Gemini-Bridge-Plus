@@ -16,6 +16,7 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_eval_recheck(self):
         fresh = {"count": 2, "last_text_len": 5}
+        valid_turn = {"installed": True, "found": True}
         for snapshot, expected in (
             ({"state": fresh, "domText": "hello"}, "recovered"),
             ({"state": {"generating": True}}, "recovered"),
@@ -30,10 +31,12 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
             ({"turn": {"thoughtsLength": 4}}, "recovered"),
             ({"state": fresh, "domText": "Something went wrong"}, "safe_to_retry"),
             ({"state": {**fresh, "status_hint": "Gemini said"}}, "safe_to_retry"),
-            ({"turn": {"thoughtsLength": 3}}, "safe_to_retry"),
+            ({"turn": {"thoughtsLength": 3}}, "unknown"),
             ({"state": {"count": 1, "media": 1}}, "safe_to_retry"),
             ({"state": {"dom_error_ui": True}, "domText": "error"}, "safe_to_retry"),
             ({"state": None, "turn": None}, "unknown"),
+            ({"state": None, "turn": {**valid_turn, "textLength": 0, "thoughtsLength": 0}}, "unknown"),
+            ({"state": None, "turn": {**valid_turn, "textLength": 12}}, "recovered"),
             ({"state": None, "turn": {"installed": False, "found": False}}, "unknown"),
             ({"state": None, "turn": {"installed": True, "found": False}}, "unknown"),
             ({"state": None, "turn": {"installed": False}}, "unknown"),
