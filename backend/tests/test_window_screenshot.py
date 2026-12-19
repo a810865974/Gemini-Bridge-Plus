@@ -31,10 +31,12 @@ class WindowScreenshotTests(unittest.IsolatedAsyncioTestCase):
     title = "测试窗口"
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
-        self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name).resolve()
-        state, checkout = root / "state", root / "checkout"
+        state_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(state_tmp.cleanup)
+        checkout_tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2])
+        self.addCleanup(checkout_tmp.cleanup)
+        state = Path(state_tmp.name).resolve() / "state"
+        checkout = Path(checkout_tmp.name).resolve() / "checkout"
         state.mkdir()
         save_ui_lang_pref(state, "en")
         checkout.mkdir()
@@ -43,13 +45,14 @@ class WindowScreenshotTests(unittest.IsolatedAsyncioTestCase):
             "demo": {"root": str(checkout), "tasks": {}, "instructions": []},
         }}), encoding="utf-8")
         # 测试仅将临时目录用作项目注册表，模拟截图时无需 Windows 桌面。
-        projects = Projects(config, root, state)
+        projects = Projects(config, checkout, state)
         mcp = ProtectedMCP("窗口截图测试")
         owner = Owner(state / "owner.sqlite3", Owner.issuer, "测试窗口")
         context = PluginContext(mcp, projects, state, owner)
-        add_file_tools(mcp, root, state, projects=projects)
+        add_file_tools(mcp, checkout, state, projects=projects)
         register_window_screenshot(context)
         self.engine = Permissions(mcp, projects, owner, state / "control.sqlite3", context)
+        self.addCleanup(self.engine.store.close)
         self.cid = next(iter(owner.connections()))
         self.owner = owner
         self.projects = projects

@@ -135,7 +135,8 @@ class WindowsRuntime(unittest.TestCase):
                         processes.append(process)
                     self.assertEqual((await jobs.stop(job, "interrupted")).state, "interrupted")
                     for process in processes:
-                        self.assertEqual(win32event.WaitForSingleObject(process, 0), win32event.WAIT_OBJECT_0)
+                        # TerminateJobObject is asynchronous; wait briefly (< child's 3s sleep) for kernel exit signaling.
+                        self.assertEqual(win32event.WaitForSingleObject(process, 2000), win32event.WAIT_OBJECT_0)
                 await asyncio.sleep(3.1)
                 self.assertFalse(list(cwd.glob("*-late")))
             finally:

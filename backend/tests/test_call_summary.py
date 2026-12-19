@@ -3,7 +3,6 @@ import asyncio
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import threading
 from tempfile import TemporaryDirectory
@@ -74,6 +73,7 @@ class ToolSummaryTests(unittest.IsolatedAsyncioTestCase):
             self.mcp, self.projects, self.auth, self.bridge / "control.sqlite3",
             PluginContext(self.mcp, self.projects, self.bridge, self.auth),
         )
+        self.addCleanup(self.engine.store.close)
         self.policy = dict.fromkeys(KEYS, "deny")
         self.policy.update(connectionId=self.cid, read="allow", write="ask", tasks={}, plugins={})
         self.engine.store.save("demo", self.policy, 0, registry["projects"], set())
@@ -187,22 +187,18 @@ class ToolSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((finished["id"], finished["sessionPath"]), (active["id"], chat))
 
     def test_legacy_call_tables_upgrade_and_keep_unscoped_rows(self):
-        path = self.bridge / "legacy.sqlite3"
-        db = sqlite3.connect(path)
-        try:
-            db.executescript("""
-                CREATE TABLE active_tool_calls(
-                    instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
-                    action TEXT NOT NULL, started REAL NOT NULL, summary TEXT, PRIMARY KEY(instance,id));
-                CREATE TABLE last_tool_calls(
-                    instance TEXT PRIMARY KEY, id TEXT NOT NULL, project TEXT NOT NULL,
-                    action TEXT NOT NULL, status TEXT NOT NULL, finished REAL NOT NULL, summary TEXT);
-                INSERT INTO active_tool_calls VALUES ('test','running','demo','read_file',1,'a.txt');
-                INSERT INTO last_tool_calls VALUES ('test','done','demo','write_file','succeeded',1,'b.txt');
-            """)
-        finally:
-            db.close()
+        path = self.bridge / "unscoped.sqlite3"
         store = Store(path)
+        self.addCleanup(store.close)
+        with store.tx() as db:
+            db.execute(
+                "INSERT INTO active_tool_calls(instance,id,project,action,started,summary)"
+                " VALUES ('test','running','demo','read_file',1,'a.txt')"
+            )
+            db.execute(
+                "INSERT INTO last_tool_calls(instance,id,project,action,status,finished,summary)"
+                " VALUES ('test','done','demo','write_file','succeeded',1,'b.txt')"
+            )
         state = store.dashboard("test")
         active, = state["activeCalls"]
         self.assertEqual(active["summary"], "a.txt")
