@@ -1202,10 +1202,20 @@ _RAPIDOCR_LOCK = threading.Lock()
 _RAPIDOCR_CALL_LOCK = threading.Lock()
 _RAPIDOCR_ENGINE: Any = None
 _RAPIDOCR_LOAD_ERROR: str | None = None
+_RAPIDOCR_PROVIDER: str | None = None
+
+
+def _has_dml_provider() -> bool:
+    try:
+        import onnxruntime as ort
+
+        return "DmlExecutionProvider" in (ort.get_available_providers() or ())
+    except Exception:
+        return False
 
 
 def _get_rapidocr() -> tuple[Any, str | None]:
-    global _RAPIDOCR_ENGINE, _RAPIDOCR_LOAD_ERROR
+    global _RAPIDOCR_ENGINE, _RAPIDOCR_LOAD_ERROR, _RAPIDOCR_PROVIDER
     if _RAPIDOCR_ENGINE is not None or _RAPIDOCR_LOAD_ERROR is not None:
         return _RAPIDOCR_ENGINE, _RAPIDOCR_LOAD_ERROR
     with _RAPIDOCR_LOCK:
@@ -1214,7 +1224,16 @@ def _get_rapidocr() -> tuple[Any, str | None]:
         try:
             from rapidocr_onnxruntime import RapidOCR
 
-            _RAPIDOCR_ENGINE = RapidOCR()
+            if _has_dml_provider():
+                try:
+                    _RAPIDOCR_ENGINE = RapidOCR(det_use_dml=True, cls_use_dml=True, rec_use_dml=True)
+                    _RAPIDOCR_PROVIDER = "directml"
+                except Exception:
+                    _RAPIDOCR_ENGINE = RapidOCR()
+                    _RAPIDOCR_PROVIDER = "cpu"
+            else:
+                _RAPIDOCR_ENGINE = RapidOCR()
+                _RAPIDOCR_PROVIDER = "cpu"
         except Exception as exc:
             _RAPIDOCR_LOAD_ERROR = str(exc)
     return _RAPIDOCR_ENGINE, _RAPIDOCR_LOAD_ERROR
@@ -1685,6 +1704,7 @@ def _extract_pdf(
         "image_pages": image_pages,
         "ocr_enabled": bool(ocr),
         "ocr_available": ocr_available if ocr_checked else None,
+        "ocr_provider": _RAPIDOCR_PROVIDER if (ocr_checked and ocr_available) else None,
         "ocr_pages": ocr_pages,
         "ocr_images": ocr_images,
         "ocr_truncated": ocr_truncated,

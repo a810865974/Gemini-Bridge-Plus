@@ -221,6 +221,14 @@ def probe_common_clis() -> dict[str, Any]:
                     ver = f"{dist_name} {importlib.metadata.version(dist_name)}"
                 except Exception:
                     ver = "installed"
+                if spec["id"] == "rapidocr":
+                    try:
+                        import onnxruntime as ort
+
+                        accel = "DirectML" if "DmlExecutionProvider" in (ort.get_available_providers() or ()) else "CPU"
+                        ver = f"{ver} · {accel}"
+                    except Exception:
+                        pass
             return {
                 "id": spec["id"],
                 "name": spec["name"],
