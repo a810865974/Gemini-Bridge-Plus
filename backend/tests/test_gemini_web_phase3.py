@@ -519,6 +519,35 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(st["port"], 9333)
             self.assertEqual(st["geminiTabs"], 1)
 
+    async def test_prepare_submission_skips_bring_to_front_when_disabled(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_web.driver import GeminiWebResult, _prepare_submission
+
+        sent_methods: list[str] = []
+
+        class _FakeCdp:
+            async def send(self, method: str, params: dict | None = None, timeout: float = 2.0):
+                sent_methods.append(method)
+                return {}
+
+            async def eval(self, _expr: str, timeout: float = 2.0):
+                return True
+
+        with patch(
+            "gemini_bridge.gembridge_ext.gemini_web.driver._warmup_mouse_if_fresh",
+            new=AsyncMock(return_value=None),
+        ), patch(
+            "gemini_bridge.gembridge_ext.gemini_web.driver._insert_prompt_text",
+            new=AsyncMock(return_value=None),
+        ):
+            await _prepare_submission(_FakeCdp(), "hello", GeminiWebResult(ok=False, text=""), bring_to_front=False)
+            self.assertNotIn("Page.bringToFront", sent_methods)
+            self.assertIn("Emulation.setFocusEmulationEnabled", sent_methods)
+
+            sent_methods.clear()
+            await _prepare_submission(_FakeCdp(), "hello", GeminiWebResult(ok=False, text=""), bring_to_front=True)
+            self.assertIn("Page.bringToFront", sent_methods)
+            self.assertIn("Emulation.setFocusEmulationEnabled", sent_methods)
+
 
 if __name__ == "__main__":
     unittest.main()

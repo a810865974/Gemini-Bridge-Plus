@@ -335,7 +335,7 @@ def _windows_move_to_secondary_desktop(cfg: ChromePoolConfig) -> dict[str, Any]:
     for win in windows:
         hwnd = int(win["hwnd"])
         if win.get("minimized"):
-            user.ShowWindow(wt.HWND(hwnd), 9)  # SW_RESTORE
+            user.ShowWindow(wt.HWND(hwnd), 4)  # SW_SHOWNOACTIVATE (avoid stealing focus / switching virtual desktop)
         if win.get("onCurrentDesktop") is False and not win.get("minimized"):
             moved_any = True
             last_res = {"ok": True, "moved": True, "alreadyOnSecondary": True}

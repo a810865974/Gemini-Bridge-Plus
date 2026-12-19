@@ -1302,11 +1302,19 @@ async def _insert_prompt_text(
     raise CdpError("Chunked prompt insertion verification failed (incomplete editor text or missing connector pill)")
 
 
-async def _prepare_submission(cdp, prompt, result, *, submit_state: dict[str, bool] | None = None) -> str | None:
-    for method, params in (
-        ("Page.bringToFront", {}),
-        ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
-    ):
+async def _prepare_submission(
+    cdp,
+    prompt,
+    result,
+    *,
+    submit_state: dict[str, bool] | None = None,
+    bring_to_front: bool = True,
+) -> str | None:
+    cdp_cmds: list[tuple[str, dict[str, Any]]] = []
+    if bring_to_front:
+        cdp_cmds.append(("Page.bringToFront", {}))
+    cdp_cmds.append(("Emulation.setFocusEmulationEnabled", {"enabled": True}))
+    for method, params in cdp_cmds:
         try:
             await cdp.send(method, params, timeout=1.5)
         except Exception:
@@ -1817,9 +1825,16 @@ class GeminiWebDriver:
                                 submit_state["in_progress"] = False
                             else:
                                 raise
+                    allow_bring_to_front = (
+                        str(getattr(self.config, "window_mode", "") or "").strip().lower() != "secondary_desktop"
+                    )
                     if _submit is _DEFAULT_SUBMIT:
                         prepared_connector = await _prepare_submission(
-                            cdp, send_prompt, result, submit_state=submit_state,
+                            cdp,
+                            send_prompt,
+                            result,
+                            submit_state=submit_state,
+                            bring_to_front=allow_bring_to_front,
                         )
                         async with self.pool.send_lock:
                             await self.pool.wait_pacing()
@@ -1950,7 +1965,11 @@ class GeminiWebDriver:
                                 submit_state["in_progress"] = True
                                 if _submit is _DEFAULT_SUBMIT:
                                     prepared_connector = await _prepare_submission(
-                                        cdp, send_prompt, result, submit_state=submit_state,
+                                        cdp,
+                                        send_prompt,
+                                        result,
+                                        submit_state=submit_state,
+                                        bring_to_front=allow_bring_to_front,
                                     )
                                     submit_state["submitted"] = True
                                     await _dispatch_submission(
