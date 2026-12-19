@@ -1,6 +1,8 @@
 """Local environment and MCP endpoint diagnostics."""
 from __future__ import annotations
 
+import importlib.metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -67,6 +69,28 @@ COMMON_CLI_SPECS: tuple[dict[str, Any], ...] = (
         "versionArgs": ["--version"],
         "level": "recommended",
         "installCmd": "winget install --exact --id astral-sh.ruff",
+    },
+    {
+        "id": "pymupdf",
+        "name": "PyMuPDF (PDF)",
+        "command": "pymupdf",
+        "kind": "python_pkg",
+        "pythonModule": "fitz",
+        "distName": "PyMuPDF",
+        "packages": "pymupdf rapidocr-onnxruntime",
+        "level": "recommended",
+        "installCmd": "uv pip install pymupdf rapidocr-onnxruntime",
+    },
+    {
+        "id": "rapidocr",
+        "name": "RapidOCR (PDF OCR)",
+        "command": "rapidocr-onnxruntime",
+        "kind": "python_pkg",
+        "pythonModule": "rapidocr_onnxruntime",
+        "distName": "rapidocr-onnxruntime",
+        "packages": "pymupdf rapidocr-onnxruntime",
+        "level": "recommended",
+        "installCmd": "uv pip install pymupdf rapidocr-onnxruntime",
     },
     {
         "id": "jq",
@@ -156,13 +180,26 @@ def _read_cli_version(executable: str, version_args: list[str]) -> str:
     return ""
 
 
+def _running_python_exe() -> str:
+    exe = Path(sys.executable)
+    if sys.platform == "win32" and exe.name.lower() == "pythonw.exe":
+        console_py = exe.with_name("python.exe")
+        if console_py.is_file():
+            return str(console_py)
+    return str(exe)
+
+
 def probe_common_clis() -> dict[str, Any]:
-    """Check installation status and version of common developer CLIs."""
+    """Check installation status and version of common developer CLIs and runtime Python extras."""
     from concurrent.futures import ThreadPoolExecutor
 
     merged_path = _merged_system_path()
+    py_exe = _running_python_exe()
     resolved_entries: list[tuple[dict[str, Any], str | None, bool]] = []
     for spec in COMMON_CLI_SPECS:
+        if spec.get("kind") == "python_pkg":
+            resolved_entries.append((spec, None, True))
+            continue
         cmd = str(spec["command"])
         in_proc = shutil.which(cmd)
         resolved = in_proc or shutil.which(cmd, path=merged_path)
@@ -170,6 +207,31 @@ def probe_common_clis() -> dict[str, Any]:
 
     def _probe_one(entry: tuple[dict[str, Any], str | None, bool]) -> dict[str, Any]:
         spec, resolved, in_process_path = entry
+        if spec.get("kind") == "python_pkg":
+            mod_name = str(spec.get("pythonModule") or "")
+            dist_name = str(spec.get("distName") or mod_name)
+            pkgs = str(spec.get("packages") or dist_name)
+            try:
+                found_spec = importlib.util.find_spec(mod_name) if mod_name else None
+            except Exception:
+                found_spec = None
+            ver = ""
+            if found_spec is not None:
+                try:
+                    ver = f"{dist_name} {importlib.metadata.version(dist_name)}"
+                except Exception:
+                    ver = "installed"
+            return {
+                "id": spec["id"],
+                "name": spec["name"],
+                "command": str(spec["command"]),
+                "level": spec["level"],
+                "installed": found_spec is not None,
+                "inProcessPath": found_spec is not None,
+                "version": ver,
+                "path": (getattr(found_spec, "origin", "") or "") if found_spec is not None else "",
+                "installCmd": f'uv pip install --python "{py_exe}" {pkgs}',
+            }
         version = _read_cli_version(resolved, list(spec.get("versionArgs") or ["--version"])) if resolved else ""
         return {
             "id": spec["id"],
