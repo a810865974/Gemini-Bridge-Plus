@@ -598,6 +598,105 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res.zero_signal_fresh)
         self.assertLess(clock[0] - 100.0, 30.0)
 
+    async def test_dom_fallback_recovers_completed_reply_when_net_tap_missed_text(self) -> None:
+        clock = [200.0]
+
+        async def fake_sleep(dt: float) -> None:
+            clock[0] += max(0.25, dt)
+
+        async def fake_read_turn(_cdp, _task_id, summary_only=True):
+            return {
+                "installed": True,
+                "found": True,
+                "protocol": "process_session",
+                "sawRequest": True,
+                "sawActivity": True,
+                "chunkCount": 6,
+                "textLength": 0,
+                "thoughtsLength": 201,
+                "done": False,
+                "end": False,
+            }
+
+        async def fake_state(_cdp, _res):
+            return {
+                "count": 1,
+                "media": 0,
+                "downloads": 0,
+                "generating": False,
+                "loading_ui": False,
+                "retry_visible": True,
+                "last_text_len": 636,
+                "status_hint": "Gemini 说",
+                "nonempty": False,
+            }
+
+        fake_cdp = AsyncMock()
+        fake_cdp.eval = AsyncMock(return_value="结论：PASS（无 P0 / P1 / P2 问题）")
+
+        driver = drv.GeminiWebDriver()
+        res = drv.GeminiWebResult(ok=False, text="", model_applied="Neon")
+        with (
+            patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_read_turn", side_effect=fake_read_turn),
+            patch.object(drv, "_state", side_effect=fake_state),
+            patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
+        ):
+            await driver._stream(fake_cdp, "task-dom-fb", res, baseline=0, download_media=False, cancel_event=None)
+        self.assertEqual(res.text, "结论：PASS（无 P0 / P1 / P2 问题）")
+        self.assertEqual(res.source, "dom_fallback")
+        self.assertNotEqual(res.status, "stalled")
+        self.assertLess(clock[0] - 200.0, 10.0)
+
+    async def test_mid_thinking_stall_exits_early_instead_of_waiting_360s(self) -> None:
+        clock = [300.0]
+
+        async def fake_sleep(dt: float) -> None:
+            clock[0] += 5.0
+
+        async def fake_read_turn(_cdp, _task_id, summary_only=True):
+            return {
+                "installed": True,
+                "found": True,
+                "protocol": "process_session",
+                "sawRequest": True,
+                "sawActivity": True,
+                "chunkCount": 5,
+                "textLength": 0,
+                "thoughtsLength": 201,
+                "done": False,
+                "end": False,
+            }
+
+        async def fake_state(_cdp, _res):
+            return {
+                "count": 1,
+                "media": 0,
+                "downloads": 0,
+                "generating": True,
+                "loading_ui": False,
+                "retry_visible": False,
+                "last_text_len": 0,
+                "status_hint": "Reviewing code changes",
+                "nonempty": False,
+            }
+
+        driver = drv.GeminiWebDriver()
+        res = drv.GeminiWebResult(ok=False, text="", model_applied="Neon")
+        with (
+            patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_read_turn", side_effect=fake_read_turn),
+            patch.object(drv, "_state", side_effect=fake_state),
+            patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
+        ):
+            await driver._stream(object(), "task-think-stall", res, baseline=0, download_media=False, cancel_event=None)
+        self.assertEqual(res.status, "zero_signal_stall")
+        self.assertTrue(res.zero_signal_fresh)
+        self.assertIn("思考阶段停滞", res.error)
+        self.assertLess(clock[0] - 300.0, 110.0)
+
 
 if __name__ == "__main__":
     unittest.main()

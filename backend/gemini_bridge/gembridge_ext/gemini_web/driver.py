@@ -194,7 +194,9 @@ const retryVisible = !!(last && (
     )].some(visible)
     || [...last.querySelectorAll('button:has(mat-icon[fonticon="refresh"])')].some(visible)
 ));
-const lastBody = last?.querySelector('message-content, .model-response-text, .markdown');
+const isThoughtNode = e => !!e.closest('model-thoughts, .thoughts-container, [data-test-id*="thought"]');
+const lastBody = last && [...last.querySelectorAll('message-content .markdown, message-content, .model-response-text, .markdown')]
+    .find(e => !isThoughtNode(e) && visible(e));
 const lastTextLen = (lastBody?.innerText || '').trim().length;
 const statusEl = last && [...last.querySelectorAll(
     'tool-use-chip, extension-chip, model-thoughts button, .thinking-header, '
@@ -222,6 +224,22 @@ return {
     visibility: document.visibilityState || '',
     viewport: (window.innerWidth || 0) + 'x' + (window.innerHeight || 0)
 };
+""")
+_DOM_FALLBACK_GRACE_S = 2.5
+_DOM_INLINE_ERROR_RE = re.compile(
+    r"^(?:something went wrong|an error occurred|you stopped this response|"
+    r"出了点问题|发生了错误|你已停止生成此回答|您已停止生成此回答)",
+    re.IGNORECASE,
+)
+_TOOL_ACTIVE_HINT_RE = re.compile(
+    r"(?:gemini\s*bridge|extension|tool|连接|插件|调用|执行)",
+    re.IGNORECASE,
+)
+_READ_LAST_DOM_TEXT = _js("""
+const isThoughtNode = e => !!e.closest('model-thoughts, .thoughts-container, [data-test-id*="thought"]');
+const lastBody = last && [...last.querySelectorAll('message-content .markdown, message-content, .model-response-text, .markdown')]
+    .find(e => !isThoughtNode(e) && visible(e));
+return (lastBody?.innerText || '').trim();
 """)
 _MENU = r"""
 const trigger = first('button[data-test-id="bard-mode-menu-button"], button.input-area-switch');
@@ -2100,6 +2118,7 @@ class GeminiWebDriver:
         fallback_at = changed + 1.5
         pending = True
         empty_dead_since: float | None = None
+        dom_settled_since: float | None = None
         zero_signal_since: float | None = None
         last_progress_phase = ""
         last_progress_msg = ""
@@ -2293,6 +2312,46 @@ class GeminiWebDriver:
                             _emit(on_progress, approved_msg)
             last_dom_text_len = int(state.get("last_text_len") or 0) if fresh else 0
             retry_visible = bool(state.get("retry_visible"))
+            dom_settled = bool(
+                fresh
+                and last_dom_text_len > 0
+                and not has_text
+                and not generating
+                and not loading_ui
+                and not mcp_card
+                and not turn.get("error")
+                and not state.get("rate_limited")
+            )
+            if dom_settled:
+                if dom_settled_since is None:
+                    dom_settled_since = now
+                elif now - dom_settled_since >= _DOM_FALLBACK_GRACE_S:
+                    try:
+                        full = await _read_turn(cdp, task_id, summary_only=False)
+                        if isinstance(full, dict) and not full.get("error"):
+                            _apply_turn_fields(full)
+                    except Exception:
+                        pass
+                    if not result.text:
+                        try:
+                            dom_text = await cdp.eval(_READ_LAST_DOM_TEXT)
+                        except Exception:
+                            dom_text = ""
+                        cleaned_dom = dom_text.strip() if isinstance(dom_text, str) else ""
+                        if cleaned_dom and not _DOM_INLINE_ERROR_RE.match(cleaned_dom):
+                            result.text = cleaned_dom
+                            result.source = "dom_fallback"
+                    if result.text:
+                        if len(result.text) > last_emitted_text_len:
+                            last_emitted_text_len = len(result.text)
+                            _emit(on_text, result.text)
+                        if download_media and fresh and state.get("downloads"):
+                            async with self.pool.download_lock:
+                                await _download(cdp, result, state["downloads"])
+                        return
+                    dom_settled_since = now
+            else:
+                dom_settled_since = None
             empty_dead = bool(
                 fresh
                 and not progressed
@@ -2315,7 +2374,8 @@ class GeminiWebDriver:
             stall_s = self.config.stall_timeout_s
             if not (has_text or media):
                 stall_s = max(self.config.no_output_stall_s, stall_s + 60.0)
-            zero_signal_s = 22.0 if "hydrogen" in (result.model_applied or "").lower() else 32.0
+            is_hydrogen = "hydrogen" in (result.model_applied or "").lower()
+            zero_signal_s = 22.0 if is_hydrogen else 32.0
             is_zero_signal = bool(
                 not result.zero_signal_retried
                 and result.connector_activated is not False
@@ -2346,6 +2406,37 @@ class GeminiWebDriver:
                     return
             else:
                 zero_signal_since = None
+            thinking_stall_s = 75.0 if is_hydrogen else 95.0
+            is_thinking_stall = bool(
+                turn.get("sawRequest")
+                and not has_text
+                and media == 0
+                and (thoughts_len > 0 or bool(status_hint))
+                and not mcp_card
+                and not mcp_card_clicks
+                and not _TOOL_ACTIVE_HINT_RE.search(status_hint)
+                and last_dom_text_len == 0
+                and (generating or loading_ui or bool(status_hint))
+            )
+            if is_thinking_stall and thinking_stall_s < stall_s and now - changed >= thinking_stall_s:
+                stall_snap = (
+                    f"stall_snap:proto={turn.get('protocol') or 'none'}"
+                    f",req={int(bool(turn.get('sawRequest')))}"
+                    f",act={int(bool(turn.get('sawActivity')))}"
+                    f",chunks={chunk_count},text={text_len},thoughts={thoughts_len}"
+                    f",dom={last_dom_text_len},fresh={int(fresh)},gen={int(generating)},load={int(loading_ui)}"
+                    f",card={int(bool(mcp_card))},vis={result.page_visibility or '-'}"
+                    f",hint={status_hint[:40]!r}"
+                )
+                result.net_tap_diag = (list(result.net_tap_diag or []) + [stall_snap])[-24:]
+                if not result.zero_signal_retried and result.connector_activated is not False:
+                    result.zero_signal_fresh = bool(fresh)
+                    result.status = "zero_signal_stall"
+                    result.error = f"Gemini Web 思考阶段停滞超过 {int(thinking_stall_s)}s"
+                else:
+                    result.status = "stalled"
+                    result.error = f"Gemini Web 思考阶段停滞超过 {int(thinking_stall_s)}s"
+                return
             if now - changed >= stall_s:
                 if text_len > 0 or thoughts_len > 0:
                     try:
