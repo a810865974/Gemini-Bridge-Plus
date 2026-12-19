@@ -150,9 +150,9 @@ def _op_hud_org_delete(request: dict[str, Any], directory: Path) -> dict[str, An
     ctrl_path = directory / "control.sqlite3"
     if ctrl_path.is_file() and (act_ids or chat_id or turn_id):
         try:
-            from ..control_store import Store
+            from ..control_store import get_store
 
-            store = Store(ctrl_path, note_instance="")
+            store = get_store(ctrl_path, note_instance="")
             deleted_acts = store.delete_activity(
                 ids=act_ids or None,
                 chat_id=chat_id if scope == "chat" else None,
@@ -470,12 +470,12 @@ def _op_multi_engine_jobs_cancel(request: dict[str, Any], directory: Path) -> di
 
 
 def _op_multi_engine_usage_list(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    from ..control_store import Store
+    from ..control_store import get_store
 
     limit = int(request.get("limit") or 200)
     proj = str(request.get("projectId") or "").strip() or None
     ctrl_path = directory / "control.sqlite3"
-    items = Store(ctrl_path).list_engine_usage(limit=limit, project_id=proj) if ctrl_path.is_file() else []
+    items = get_store(ctrl_path).list_engine_usage(limit=limit, project_id=proj) if ctrl_path.is_file() else []
     return {"items": items, "count": len(items)}
 
 

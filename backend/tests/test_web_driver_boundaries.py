@@ -234,6 +234,24 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
         self.begin.assert_awaited_once_with(self.cdp, self.attempts[0][0])
         self.assertFalse(self.retry_queries)
 
+    async def test_snapshot_js_deduplicates_mcp_approval_card_detector(self):
+        cdp = AsyncMock()
+        cdp.eval.return_value = {"state": {"count": 1}, "turn": {"installed": True, "found": True}}
+        await gemini._poll_stream_snapshot(cdp, "task", 1)
+        stream_expr = cdp.eval.await_args.args[0]
+        self.assertEqual(stream_expr.count("const PROVIDER_RE ="), 1)
+        self.assertEqual(stream_expr.count("const collectButtons ="), 1)
+        self.assertIn("const detectCard =", stream_expr)
+        self.assertIn("detectCard(fresh)", stream_expr)
+
+        cdp.eval.reset_mock()
+        await gemini._poll_empty_recheck_snapshot(cdp, "task", 1)
+        recheck_expr = cdp.eval.await_args.args[0]
+        self.assertEqual(recheck_expr.count("const PROVIDER_RE ="), 1)
+        self.assertEqual(recheck_expr.count("const collectButtons ="), 1)
+        self.assertIn("const detectCard =", recheck_expr)
+        self.assertIn("detectCard(!!fresh)", recheck_expr)
+
 
 class CopilotBoundaries(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -408,3 +426,287 @@ class CopilotBoundaries(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual((status, text), ("stalled", ""))
         self.assertIn("90s", err)
+
+    async def test_adaptive_poll_interval_scales_and_resets(self):
+        sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float, _cancel=None) -> bool:
+            sleeps.append(round(seconds, 2))
+            return False
+
+        cdp = AsyncMock()
+        cdp.eval.side_effect = [
+            # 1) Waiting for first response -> 0.35s
+            {"count": 0, "generating": False, "done_toolbar": False, "reply_text": ""},
+            # 2) Text actively changing -> 0.45s
+            {"count": 1, "generating": True, "done_toolbar": False, "reply_text": "hello"},
+            # 3) Generating, text steady for 5s -> 0.9s
+            {"count": 1, "generating": True, "done_toolbar": False, "reply_text": None, "reply_text_omitted": True},
+            # 4) Generating, text steady for 20s -> 1.5s
+            {"count": 1, "generating": True, "done_toolbar": False, "reply_text": None, "reply_text_omitted": True},
+            # 5) Approaching completion (done_toolbar=True, first settle check) -> resets to 0.4s
+            {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "hello"},
+            # 6) Settled -> returns ok
+            {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "hello"},
+        ]
+        # Monotonic sequence aligned to calls inside _wait_response
+        ticks = iter([
+            0.0, 0.0,                      # deadline, last_change
+            0.5, 0.5, 0.5,                 # poll 1: while, eval_timeout, now (unchanged=0.5 -> 0.35)
+            1.0, 1.0, 1.0, 1.0,            # poll 2: while, eval_timeout, last_change=1.0, now=1.0 (changed -> 0.45)
+            6.0, 6.0, 6.0,                 # poll 3: while, eval_timeout, now=6.0 (unchanged=5.0 -> 0.9)
+            21.0, 21.0, 21.0,              # poll 4: while, eval_timeout, now=21.0 (unchanged=20.0 -> 1.5)
+            22.0, 22.0, 22.0, 22.0,        # poll 5: while, eval_timeout, settled_since=22.0, now=22.0 (near_done -> 0.4)
+            24.0, 24.0, 24.0,              # poll 6: while, eval_timeout, settled check -> ok
+        ])
+        with (
+            patch.object(copilot, "_POLL_INTERVAL_S", 0.4),
+            patch.object(copilot, "_SETTLE_GRACE_S", 1.0),
+            patch.object(copilot, "_sleep_or_cancel", side_effect=fake_sleep),
+            patch.object(copilot.time, "monotonic", side_effect=lambda: next(ticks, 25.0)),
+        ):
+            status, text, _, _, err = await self.driver._wait_response(
+                cdp, baseline_count=0, prev_text="", timeout_s=300.0,
+            )
+        self.assertEqual((status, text, err), ("ok", "hello", ""))
+        self.assertEqual(sleeps, [0.35, 0.45, 0.9, 1.5, 0.4])
+
+    async def test_prev_len_omission_preserves_last_text(self):
+        seen_exprs: list[str] = []
+        seen_texts: list[str] = []
+        responses = iter([
+            {"count": 1, "generating": True, "done_toolbar": False, "reply_text": "hello world", "reply_sig": "11:abcd1234", "reply_text_omitted": False},
+            {"count": 1, "generating": True, "done_toolbar": False, "reply_text": None, "reply_sig": "11:abcd1234", "reply_text_omitted": True, "reply_len": 11},
+            {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "hello world!", "reply_sig": "12:ef567890", "reply_text_omitted": False},
+            {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "hello world!", "reply_sig": "12:ef567890", "reply_text_omitted": False},
+        ])
+
+        async def fake_eval(expr, timeout=5.0):
+            seen_exprs.append(expr)
+            return next(responses)
+
+        cdp = AsyncMock()
+        cdp.eval.side_effect = fake_eval
+        status, text, _, _, err = await self.driver._wait_response(
+            cdp, baseline_count=0, prev_text="", timeout_s=30.0, on_text=seen_texts.append,
+        )
+        self.assertEqual((status, text, err), ("ok", "hello world!", ""))
+        self.assertEqual(seen_texts, ["hello world", "hello world!"])
+        self.assertTrue(seen_exprs[0].endswith("(null)"))
+        self.assertTrue(seen_exprs[1].endswith('("11:abcd1234")'))
+        self.assertTrue(seen_exprs[2].endswith('("11:abcd1234")'))
+        self.assertTrue(seen_exprs[3].endswith('("12:ef567890")'))
+
+    async def test_equal_length_text_replacement_refreshes_last_text_and_last_change(self):
+        seen_exprs: list[str] = []
+        seen_texts: list[str] = []
+        responses = iter([
+            {"count": 1, "generating": False, "done_toolbar": False, "reply_text": "hello", "reply_sig": "5:aaaa1111", "reply_text_omitted": False},
+            {"count": 1, "generating": False, "done_toolbar": False, "reply_text": "world", "reply_sig": "5:bbbb2222", "reply_text_omitted": False},
+            {"count": 1, "generating": False, "done_toolbar": False, "reply_text": None, "reply_sig": "5:bbbb2222", "reply_text_omitted": True},
+            {"count": 1, "generating": False, "done_toolbar": False, "reply_text": None, "reply_sig": "5:bbbb2222", "reply_text_omitted": True},
+            # Forced full refresh reveals actual new progress -> resumes instead of premature stalled
+            {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "world-final", "reply_sig": "11:cccc3333", "reply_text_omitted": False},
+            {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "world-final", "reply_sig": "11:cccc3333", "reply_text_omitted": False},
+        ])
+
+        cur_time = [0.0]
+        poll_times = [1.0, 50.0, 139.0, 140.0, 140.5, 141.6]
+
+        async def fake_eval(expr, timeout=5.0):
+            idx = len(seen_exprs)
+            if idx < len(poll_times):
+                cur_time[0] = poll_times[idx]
+            seen_exprs.append(expr)
+            return next(responses)
+
+        cdp = AsyncMock()
+        cdp.eval.side_effect = fake_eval
+        with (
+            patch.object(copilot, "_SETTLE_GRACE_S", 1.0),
+            patch.object(copilot.time, "monotonic", side_effect=lambda: cur_time[0]),
+        ):
+            status, text, _, _, err = await self.driver._wait_response(
+                cdp, baseline_count=0, prev_text="", timeout_s=300.0, on_text=seen_texts.append,
+            )
+        self.assertEqual((status, text, err), ("ok", "world-final", ""))
+        self.assertEqual(seen_texts, ["hello", "world", "world-final"])
+        self.assertTrue(seen_exprs[0].endswith("(null)"))
+        self.assertTrue(seen_exprs[1].endswith('("5:aaaa1111")'))
+        self.assertTrue(seen_exprs[2].endswith('("5:bbbb2222")'))
+        self.assertTrue(seen_exprs[3].endswith('("5:bbbb2222")'))
+        self.assertTrue(seen_exprs[4].endswith("(null)"))
+
+    async def test_generating_stall_over_240s_with_unchanged_refresh_returns_stalled(self):
+        for done_toolbar in (False, True):
+            with self.subTest(done_toolbar=done_toolbar):
+                seen_exprs: list[str] = []
+                responses = iter([
+                    {"count": 1, "generating": True, "done_toolbar": done_toolbar, "reply_text": "partial", "reply_sig": "7:11112222", "reply_text_omitted": False},
+                    {"count": 1, "generating": True, "done_toolbar": done_toolbar, "reply_text": None, "reply_sig": "7:11112222", "reply_text_omitted": True},
+                    # Forced full refresh returns identical text and still generating -> must stall, not loop
+                    {"count": 1, "generating": True, "done_toolbar": done_toolbar, "reply_text": "partial", "reply_sig": "7:11112222", "reply_text_omitted": False},
+                ])
+                cur_time = [0.0]
+                poll_times = [1.0, 242.0, 242.1]
+
+                async def fake_eval(expr, timeout=5.0, _seen=seen_exprs, _resp=responses, _ct=cur_time, _pt=poll_times):
+                    idx = len(_seen)
+                    if idx < len(_pt):
+                        _ct[0] = _pt[idx]
+                    _seen.append(expr)
+                    return next(_resp)
+
+                cdp = AsyncMock()
+                cdp.eval.side_effect = fake_eval
+                with patch.object(copilot.time, "monotonic", side_effect=lambda _ct=cur_time: _ct[0]):
+                    status, text, _, _, err = await self.driver._wait_response(
+                        cdp, baseline_count=0, prev_text="", timeout_s=600.0,
+                    )
+                self.assertEqual(status, "stalled")
+                self.assertEqual(text, "partial")
+                self.assertIn("240s", err)
+                self.assertEqual(len(seen_exprs), 3)
+                self.assertTrue(seen_exprs[2].endswith("(null)"))
+
+    async def test_deadline_exhausted_skips_extra_refresh_and_clamps_20ms_budget(self):
+        from pathlib import Path
+
+        # 1. When deadline expires after an omitted poll, no extra CDP refresh is issued.
+        cdp_exp = AsyncMock()
+        eval_timeouts: list[float] = []
+        cur_t = [0.0]
+
+        async def fake_eval_exp(expr, timeout=5.0):
+            eval_timeouts.append(float(timeout))
+            cur_t[0] = 10.0  # exhaust deadline immediately
+            return {
+                "count": 1, "generating": True, "done_toolbar": False,
+                "reply_text": None, "reply_sig": "5:aaaa1111", "reply_text_omitted": True,
+            }
+
+        cdp_exp.eval.side_effect = fake_eval_exp
+        with patch.object(copilot.time, "monotonic", side_effect=lambda: cur_t[0]):
+            status, _, _, _, _ = await self.driver._wait_response(
+                cdp_exp, baseline_count=0, prev_text="", timeout_s=10.0,
+            )
+        self.assertEqual(status, "timeout")
+        self.assertEqual(cdp_exp.eval.call_count, 1)
+
+        # 2. With 20ms remaining budget, neither _wait_response nor _upload_files exceeds 0.02s.
+        cdp_20ms = AsyncMock()
+        t_20ms: list[float] = []
+
+        async def fake_eval_20ms(expr, timeout=5.0):
+            t_20ms.append(float(timeout))
+            return {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "ok"}
+
+        cdp_20ms.eval.side_effect = fake_eval_20ms
+        ticks_20ms = iter([0.0, 0.0, 9.98, 9.98, 9.98, 10.01])
+        with (
+            patch.object(copilot, "_SETTLE_GRACE_S", 0.0),
+            patch.object(copilot.time, "monotonic", side_effect=lambda: next(ticks_20ms, 10.01)),
+        ):
+            await self.driver._wait_response(cdp_20ms, baseline_count=0, prev_text="", timeout_s=10.0)
+        self.assertTrue(t_20ms and all(t <= 0.02 + 1e-6 for t in t_20ms))
+
+        cdp_up = AsyncMock()
+        up_timeouts: list[float] = []
+
+        async def fake_send_20ms(method, params=None, timeout=5.0):
+            up_timeouts.append(float(timeout))
+            if method == "Runtime.evaluate":
+                return {"result": {"objectId": "obj-20ms"}}
+            return {}
+
+        cdp_up.send.side_effect = fake_send_20ms
+        cdp_up.eval.return_value = True
+        with (
+            patch.object(copilot, "_sleep_or_cancel", AsyncMock(return_value=False)),
+            patch.object(copilot.time, "monotonic", return_value=10.0),
+        ):
+            await self.driver._upload_files(cdp_up, [Path(__file__)], deadline=10.02)
+        self.assertTrue(up_timeouts and all(t <= 0.02 + 1e-6 for t in up_timeouts))
+
+    async def test_adaptive_poll_clamps_sleep_near_deadline_and_captures_final_response(self):
+        from pathlib import Path
+
+        sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float, _cancel=None) -> bool:
+            sleeps.append(round(seconds, 2))
+            return False
+
+        cdp = AsyncMock()
+        cdp.eval.side_effect = [
+            {"count": 1, "generating": True, "done_toolbar": False, "reply_text": ""},
+            {"count": 1, "generating": True, "done_toolbar": False, "reply_text": ""},
+            {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "late finish", "reply_sig": "11:deadbeef"},
+            {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "late finish", "reply_sig": "11:deadbeef"},
+        ]
+        ticks = iter([
+            0.0, 0.0,                      # deadline=30.0, last_change=0.0
+            28.5, 28.5, 28.5,              # poll 1: rem=1.5 < 3.0 -> clamp 1.5s poll to 0.35s
+            29.8, 29.8, 29.8,              # poll 2: rem=0.2 -> clamp to 0.15s
+            29.95, 29.95, 29.95, 29.95, 29.95,  # poll 3: late completion arrives before deadline
+            29.96, 29.96, 29.96,           # poll 4: settled -> ok
+        ])
+        with (
+            patch.object(copilot, "_POLL_INTERVAL_S", 0.4),
+            patch.object(copilot, "_SETTLE_GRACE_S", 0.0),
+            patch.object(copilot, "_sleep_or_cancel", side_effect=fake_sleep),
+            patch.object(copilot.time, "monotonic", side_effect=lambda: next(ticks, 29.99)),
+        ):
+            status, text, _, _, err = await self.driver._wait_response(
+                cdp, baseline_count=0, prev_text="", timeout_s=30.0,
+            )
+        self.assertEqual((status, text, err), ("ok", "late finish", ""))
+        self.assertEqual(sleeps, [0.35, 0.15, 0.0])
+
+        # Verify _upload_files clamps CDP timeouts to the remaining deadline budget.
+        cdp_up = AsyncMock()
+        recorded_timeouts: list[tuple[str, float]] = []
+
+        async def fake_send(method, params=None, timeout=5.0):
+            recorded_timeouts.append((method, float(timeout)))
+            if method == "Runtime.evaluate":
+                return {"result": {"objectId": "obj-1"}}
+            return {}
+
+        cdp_up.send.side_effect = fake_send
+        cdp_up.eval.return_value = True
+        with (
+            patch.object(copilot, "_sleep_or_cancel", AsyncMock(return_value=False)),
+            patch.object(copilot.time, "monotonic", return_value=10.0),
+        ):
+            await self.driver._upload_files(cdp_up, [Path(__file__)], deadline=10.5)
+        self.assertEqual(
+            [m for m, _ in recorded_timeouts],
+            ["Runtime.evaluate", "DOM.setFileInputFiles", "Runtime.releaseObject"],
+        )
+        for method, t_val in recorded_timeouts:
+            self.assertLessEqual(t_val, 0.5, msg=f"{method} exceeded deadline budget: {t_val}")
+
+    async def test_upload_files_prefers_object_id_without_full_dom_tree(self):
+        from pathlib import Path
+
+        cdp = AsyncMock()
+        sent_calls: list[tuple[str, dict]] = []
+
+        async def fake_send(method, params=None, timeout=5.0):
+            sent_calls.append((method, dict(params or {})))
+            if method == "Runtime.evaluate":
+                return {"result": {"type": "object", "subtype": "node", "objectId": "obj-file-1"}}
+            return {}
+
+        cdp.send.side_effect = fake_send
+        cdp.eval.return_value = True
+        with patch.object(copilot, "_sleep_or_cancel", AsyncMock(return_value=False)):
+            await self.driver._upload_files(cdp, [Path(__file__)])
+        methods = [m for m, _ in sent_calls]
+        self.assertNotIn("DOM.getDocument", methods)
+        self.assertIn("DOM.setFileInputFiles", methods)
+        set_files_params = next(p for m, p in sent_calls if m == "DOM.setFileInputFiles")
+        self.assertEqual(set_files_params["objectId"], "obj-file-1")
+        self.assertEqual(set_files_params["files"], [str(Path(__file__).resolve())])
+        self.assertIn("Runtime.releaseObject", methods)

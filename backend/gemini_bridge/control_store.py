@@ -30,7 +30,33 @@ TTL = 600
 
 _STORE_SCHEMA_LOCK = threading.Lock()
 _STORE_SCHEMA_CACHE: dict[tuple[str, int], int] = {}
+_STORE_CACHE_LOCK = threading.Lock()
+_STORE_CACHE: dict[tuple[str, str], tuple["Store", tuple[int, int] | None]] = {}
+_RO_CONN_TOKEN_LOCK = threading.Lock()
+_RO_CONN_TOKEN_SEQ = 0
 logger = logging.getLogger(__name__)
+
+
+def _next_ro_conn_token() -> int:
+    global _RO_CONN_TOKEN_SEQ
+    with _RO_CONN_TOKEN_LOCK:
+        _RO_CONN_TOKEN_SEQ += 1
+        return _RO_CONN_TOKEN_SEQ
+
+
+def _store_cache_key(path, note_instance: str = "") -> tuple[str, str] | None:
+    raw = str(path or "")
+    if not raw or raw == ":memory:" or raw.startswith("file:"):
+        return None
+    return (os.path.normcase(os.path.abspath(raw)), str(note_instance or ""))
+
+
+def _store_file_identity(path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (int(st.st_ino), int(getattr(st, "st_ctime_ns", 0)))
 
 
 def _sqlite_file_key(path) -> tuple[str, int] | None:
@@ -67,7 +93,7 @@ def _is_temp_db_path(path) -> bool:
 class _LocalConnHolder:
     """Per-thread SQLite connection holder; closes its own connections when the thread exits."""
 
-    __slots__ = ("rw", "ro", "rw_in_use", "ro_in_use", "rw_epoch", "ro_epoch")
+    __slots__ = ("rw", "ro", "rw_in_use", "ro_in_use", "rw_epoch", "ro_epoch", "ro_token")
 
     def __init__(self) -> None:
         self.rw: sqlite3.Connection | None = None
@@ -76,10 +102,13 @@ class _LocalConnHolder:
         self.ro_in_use: bool = False
         self.rw_epoch: int = -1
         self.ro_epoch: int = -1
+        self.ro_token: int = 0
 
     def close_slot(self, attr: str) -> None:
         conn = getattr(self, attr, None)
         setattr(self, attr, None)
+        if attr == "ro":
+            self.ro_token = 0
         if conn is not None:
             try:
                 conn.close()
@@ -105,6 +134,8 @@ class Store(NoteRouting):
         self._conn_local = threading.local()
         self._conn_lock = threading.Lock()
         self._pool_epoch = 0
+        self._closed = False
+        self._cache_key: tuple[str, str] | None = None
         self._stale_reap_lock = threading.Lock()
         self._stale_reap_failures: int = 0
         self._last_stale_reap_warn_ts: float = 0.0
@@ -119,6 +150,7 @@ class Store(NoteRouting):
 
     def close(self) -> None:
         with self._conn_lock:
+            self._closed = True
             self._pool_epoch += 1
             cur_epoch = self._pool_epoch
         holder = getattr(self._conn_local, "holder", None)
@@ -127,6 +159,23 @@ class Store(NoteRouting):
                 if not getattr(holder, f"{attr}_in_use", False):
                     holder.close_slot(attr)
                     setattr(holder, f"{attr}_epoch", cur_epoch)
+        cache_key = getattr(self, "_cache_key", None)
+        if cache_key is not None:
+            with _STORE_CACHE_LOCK:
+                entry = _STORE_CACHE.get(cache_key)
+                if entry is not None and entry[0] is self:
+                    _STORE_CACHE.pop(cache_key, None)
+
+    def current_ro_conn_token(self, db: Any = None) -> int | None:
+        """Return a unique token for the current thread's persistent read-only connection, or None."""
+        if not self._persistent_pool or self._closed:
+            return None
+        holder = getattr(self._conn_local, "holder", None)
+        if holder is None or not holder.ro_in_use or holder.ro is None:
+            return None
+        if db is not None and holder.ro is not db:
+            return None
+        return holder.ro_token or None
 
     @contextmanager
     def _borrow_conn(self, *, readonly: bool = False):
@@ -157,6 +206,8 @@ class Store(NoteRouting):
         if db is None:
             db = self._connect(readonly=readonly)
             setattr(holder, attr, db)
+            if attr == "ro":
+                holder.ro_token = _next_ro_conn_token()
         setattr(holder, in_use_attr, True)
         try:
             yield db
@@ -257,6 +308,7 @@ class Store(NoteRouting):
                         job_id TEXT, chat_id TEXT, chat_title TEXT, turn_id TEXT,
                         turn_prompt TEXT, call_id TEXT, started REAL);
                     CREATE INDEX IF NOT EXISTS idx_activity_chat_id ON activity(chat_id);
+                    CREATE INDEX IF NOT EXISTS idx_activity_chat_seq ON activity(chat_id, seq DESC);
                     CREATE INDEX IF NOT EXISTS idx_activity_turn_id ON activity(turn_id);
                     CREATE TABLE IF NOT EXISTS active_tool_calls(
                         instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
@@ -782,10 +834,26 @@ class Store(NoteRouting):
         return json.loads(row[0])
 
     def sync_links(self, instance, links):
+        normalized = {str(cid): str(label) for cid, label in links.items()}
         with self.tx() as db:
+            old_rows = db.execute(
+                "SELECT cl.cid, c.label FROM current_links cl "
+                "LEFT JOIN connections c ON c.id = cl.cid "
+                "WHERE cl.instance=?",
+                (instance,),
+            ).fetchall()
+            old_active = {str(row[0]) for row in old_rows}
+            old_labels = {
+                str(row[0]): str(row[1])
+                for row in old_rows
+                if row[1] is not None
+            }
+            if old_active == set(normalized) and old_labels == normalized:
+                return
             db.execute("DELETE FROM current_links WHERE instance=?", (instance,))
-            db.executemany("INSERT OR REPLACE INTO connections VALUES (?,?)", links.items())
-            db.executemany("INSERT INTO current_links VALUES (?,?)", ((instance, cid) for cid in links))
+            db.executemany("INSERT OR REPLACE INTO connections VALUES (?,?)", normalized.items())
+            db.executemany("INSERT INTO current_links VALUES (?,?)", ((instance, cid) for cid in normalized))
+            self._bump_state_meta(db)
 
     @staticmethod
     def policy(db, cid, project):
@@ -1585,15 +1653,20 @@ class Store(NoteRouting):
         hidden = hidden_actions or set()
         limits_map = chat_turn_limits or {}
         base_turns = max(1, int(default_turns_per_chat or 20))
-        chat_rows = snapshot.execute(
-            "SELECT coalesce(chat_id, '') AS cid_key, MAX(seq) AS max_seq "
-            "FROM activity GROUP BY coalesce(chat_id, '') ORDER BY max_seq DESC"
+        raw_chat_rows = snapshot.execute(
+            "SELECT chat_id, MAX(seq) AS max_seq FROM activity GROUP BY chat_id"
         ).fetchall()
+        max_seq_by_cid: dict[str, int] = {}
+        for cr in raw_chat_rows:
+            cid_key = str(cr["chat_id"] or "")
+            mseq = int(cr["max_seq"] or 0)
+            prev = max_seq_by_cid.get(cid_key)
+            if prev is None or mseq > prev:
+                max_seq_by_cid[cid_key] = mseq
 
         active_cids: list[str] = []
         has_more_chats = False
-        for cr in chat_rows:
-            cid_key = str(cr["cid_key"] or "")
+        for cid_key, _mseq in sorted(max_seq_by_cid.items(), key=lambda kv: kv[1], reverse=True):
             if cid_key and cid_key in arch_chats:
                 continue
             if len(active_cids) >= max_chats:
@@ -2068,3 +2141,66 @@ class Store(NoteRouting):
                         failure_count,
                     )
         return out
+
+
+_STORE_CLS = Store
+
+
+def get_store(path, note_instance: str = "") -> Store:
+    """Return a cached process-wide Store instance for (normalized path, note_instance)."""
+    inst = str(note_instance or "")
+    if Store is not _STORE_CLS:
+        return Store(path, note_instance=inst)
+    key = _store_cache_key(path, inst)
+    if key is None:
+        return Store(path, note_instance=inst)
+    norm_path = key[0]
+    evicted: Store | None = None
+    try:
+        with _STORE_CACHE_LOCK:
+            entry = _STORE_CACHE.get(key)
+            if entry is not None:
+                cached_store, cached_ident = entry
+                cur_ident = _store_file_identity(norm_path)
+                if (
+                    not cached_store._closed
+                    and cached_ident is not None
+                    and cur_ident == cached_ident
+                ):
+                    return cached_store
+                _STORE_CACHE.pop(key, None)
+                evicted = cached_store
+            store = Store(path, note_instance=inst)
+            store._cache_key = key
+            _STORE_CACHE[key] = (store, _store_file_identity(norm_path))
+            return store
+    finally:
+        if evicted is not None:
+            try:
+                evicted.close()
+            except Exception:
+                pass
+
+
+def clear_store_cache(path=None) -> None:
+    """Evict and close cached Store instances (all, or those matching path)."""
+    evicted: list[Store] = []
+    norm_target = (
+        os.path.normcase(os.path.abspath(str(path)))
+        if path is not None and str(path)
+        else None
+    )
+    with _STORE_CACHE_LOCK:
+        if norm_target is None:
+            evicted = [entry[0] for entry in _STORE_CACHE.values()]
+            _STORE_CACHE.clear()
+        else:
+            for key in [k for k in _STORE_CACHE if k[0] == norm_target]:
+                entry = _STORE_CACHE.pop(key, None)
+                if entry is not None:
+                    evicted.append(entry[0])
+    for store in evicted:
+        try:
+            store.close()
+        except Exception:
+            pass

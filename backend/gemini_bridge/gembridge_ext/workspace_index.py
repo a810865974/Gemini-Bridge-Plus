@@ -16,7 +16,7 @@ _MAX_TOTAL_BYTES = 24 * 1024 * 1024  # 24 MiB total UTF-8 cache budget
 
 
 class _CacheEntry:
-    __slots__ = ("mtime_ns", "size", "max_bytes", "text", "sha256", "lines", "byte_cost", "outlines")
+    __slots__ = ("mtime_ns", "size", "max_bytes", "text", "sha256", "lines", "byte_cost", "outlines", "py_symbols")
 
     def __init__(
         self,
@@ -35,6 +35,7 @@ class _CacheEntry:
         self.lines = lines
         self.byte_cost = max(1, len(text.encode("utf-8", errors="ignore")))
         self.outlines: dict[tuple[str, int], tuple[list[str], bool, str | None]] = {}
+        self.py_symbols: Any = None
 
 
 class WorkspaceFileIndex:
@@ -82,7 +83,6 @@ class WorkspaceFileIndex:
                 entry is not None
                 and entry.mtime_ns == mtime_ns
                 and entry.size == size
-                and entry.max_bytes >= max_bytes
                 and entry.size <= max_bytes
             ):
                 self._entries.move_to_end(key)
@@ -125,6 +125,25 @@ class WorkspaceFileIndex:
             entry = self._entries.get(key)
             if entry is not None and entry.text is text:
                 entry.outlines[outline_key] = result
+        return result
+
+    def get_or_py_symbols(
+        self,
+        path: Path,
+        text: str,
+        builder: Callable[[str], Any],
+    ) -> Any:
+        key = os.path.normcase(str(path))
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry.text is text and entry.py_symbols is not None:
+                self._entries.move_to_end(key)
+                return entry.py_symbols
+        result = builder(text)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry.text is text:
+                entry.py_symbols = result
         return result
 
 

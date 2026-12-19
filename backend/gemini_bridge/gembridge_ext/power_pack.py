@@ -455,6 +455,42 @@ def _rg_matches(stream, max_matches, line_len, context_lines, allowed):
     return matches, None
 
 
+def _casefold_offset(line: str, folded: str, offset: int) -> int:
+    if offset < 0 or len(folded) == len(line):
+        return offset
+    folded_offset = offset
+    mapped = 0
+    for char in line:
+        folded_offset -= len(char.casefold())
+        if folded_offset < 0:
+            break
+        mapped += 1
+    return mapped
+
+
+def _emit_python_grep_hits(
+    rel: str,
+    lines: list[str],
+    hits: dict[int, int],
+    context_lines: int,
+    line_len: int,
+    out: list[dict[str, Any]],
+) -> None:
+    last_emitted = 0
+    for idx in hits:
+        lo = max(1, idx - context_lines, last_emitted + 1)
+        hi = min(len(lines), idx + context_lines)
+        for number in range(lo, hi + 1):
+            line = lines[number - 1]
+            row = {"path": rel, "line": number, "text": line[:line_len]}
+            if number in hits:
+                row["text"] = _hit_window(line, hits[number], line_len)
+            else:
+                row["context"] = True
+            out.append(row)
+        last_emitted = hi
+
+
 def _grep_python(
     base, query, *, regex, max_matches, max_files, file_hit_limit, line_len,
     globs, context_lines, files_only, blocked_roots, resolve_candidate,
@@ -489,15 +525,7 @@ def _grep_python(
                 offset = line.find(q_low)
             else:
                 folded = line.casefold()
-                offset = folded.find(q_low)
-                if offset >= 0 and len(folded) != len(line):
-                    folded_offset = offset
-                    offset = 0
-                    for char in line:
-                        folded_offset -= len(char.casefold())
-                        if folded_offset < 0:
-                            break
-                        offset += 1
+                offset = _casefold_offset(line, folded, folded.find(q_low))
             if offset < 0:
                 continue
             if match_count >= max_matches:
@@ -511,32 +539,142 @@ def _grep_python(
             if len(hits) >= file_hit_limit:
                 break
         if hits:
-            last_emitted = 0
-            for idx in hits:
-                lo = max(1, idx - context_lines, last_emitted + 1)
-                hi = min(len(lines), idx + context_lines)
-                for number in range(lo, hi + 1):
-                    line = lines[number - 1]
-                    row = {"path": rel, "line": number, "text": line[:line_len]}
-                    if number in hits:
-                        row["text"] = _hit_window(line, hits[number], line_len)
-                    else:
-                        row["context"] = True
-                    matches.append(row)
-                last_emitted = hi
+            _emit_python_grep_hits(rel, lines, hits, context_lines, line_len, matches)
         if reason:
             break
     return matches, reason, None
 
 
-def _outline_python_symbols(text: str, *, max_syms: int = 80) -> tuple[list[str], bool]:
-    tree = ast.parse(text)
-    syms: list[str] = []
+class _PyGrepState:
+    __slots__ = ("pattern", "q_low", "matches", "match_count", "reason", "error", "file_hits")
 
-    def _span(node: ast.AST) -> str:
+    def __init__(self, pattern: re.Pattern[str] | None, q_low: str) -> None:
+        self.pattern = pattern
+        self.q_low = q_low
+        self.matches: list[Any] = []
+        self.match_count = 0
+        self.reason: str | None = None
+        self.error: str | None = None
+        self.file_hits: dict[int, int] = {}
+
+
+def _grep_multi_python(
+    base, queries, *, regex, max_matches, max_files, file_hit_limit, line_len,
+    globs, context_lines, files_only, blocked_roots, resolve_candidate,
+    case_sensitive: bool = False,
+):
+    """Scan multiple queries in a single Python filesystem pass when ripgrep is unavailable."""
+    states: list[_PyGrepState] = []
+    active_states: list[_PyGrepState] = []
+    for query in queries:
+        if regex:
+            try:
+                pat = re.compile(query, 0 if case_sensitive else re.IGNORECASE)
+            except (re.error, ValueError, RecursionError, OverflowError) as exc:
+                st = _PyGrepState(None, "")
+                st.error = str(exc)
+                states.append(st)
+                continue
+            st = _PyGrepState(pat, "")
+        else:
+            st = _PyGrepState(None, query if case_sensitive else query.casefold())
+        states.append(st)
+        active_states.append(st)
+
+    if not active_states:
+        return [(st.matches, st.reason, st.error) for st in states]
+
+    need_casefold = not regex and not case_sensitive
+    for path in _iter_project_files(base, max_files=max_files, blocked_roots=blocked_roots):
+        if path is None:
+            for st in active_states:
+                if st.reason is None:
+                    st.reason = "scan_limit"
+            break
+        rel = path.relative_to(base).as_posix()
+        if not _matches_globs(rel, path.name, globs):
+            continue
+        target = resolve_candidate(rel)
+        if target is None:
+            continue
+        try:
+            text, _ = _read_inspect_text(target, 2 * 1024 * 1024, hash_content=False)
+        except (OSError, ValueError):
+            continue
+        lines = text.splitlines()
+        file_active = list(active_states)
+        for idx, line in enumerate(lines, 1):
+            if not file_active:
+                break
+            folded = line.casefold() if need_casefold else ""
+            next_file_active: list[_PyGrepState] = []
+            for st in file_active:
+                if st.pattern is not None:
+                    try:
+                        match = st.pattern.search(line)
+                    except (re.error, RecursionError) as exc:
+                        st.error = str(exc)
+                        st.file_hits.clear()
+                        continue
+                    offset = match.start() if match else -1
+                elif case_sensitive:
+                    offset = line.find(st.q_low)
+                else:
+                    offset = _casefold_offset(line, folded, folded.find(st.q_low))
+                if offset < 0:
+                    next_file_active.append(st)
+                    continue
+                if st.match_count >= max_matches:
+                    st.reason = "hit_limit"
+                    continue
+                st.match_count += 1
+                if files_only:
+                    st.matches.append(rel)
+                    continue
+                st.file_hits[idx] = offset
+                if len(st.file_hits) < file_hit_limit:
+                    next_file_active.append(st)
+            file_active = next_file_active
+        for st in active_states:
+            if st.file_hits:
+                _emit_python_grep_hits(rel, lines, st.file_hits, context_lines, line_len, st.matches)
+                st.file_hits.clear()
+        active_states = [st for st in active_states if st.reason is None and st.error is None]
+        if not active_states:
+            break
+    return [(st.matches, st.reason, st.error) for st in states]
+
+
+@dataclass(frozen=True)
+class _PythonSymbolIndex:
+    outline_lines: tuple[str, ...]
+    top_symbols: dict[str, list[tuple[int, int, str]]]
+    qualified_methods: dict[str, list[tuple[int, int, str]]]
+    unqualified_methods: dict[str, list[tuple[int, int, str]]]
+    syntax_error: bool = False
+
+
+def _build_python_symbol_index(text: str) -> _PythonSymbolIndex:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return _PythonSymbolIndex((), {}, {}, {}, syntax_error=True)
+
+    def _outline_span(node: ast.AST) -> str:
         start = getattr(node, "lineno", 0) or 0
         end = getattr(node, "end_lineno", None)
         return f"L{start}-L{end}" if end and end > start else f"L{start}"
+
+    def _node_span(node: ast.AST) -> tuple[int, int]:
+        decs = getattr(node, "decorator_list", None) or []
+        start = min([getattr(node, "lineno", 1) or 1, *(getattr(d, "lineno", 1) or 1 for d in decs)])
+        end = getattr(node, "end_lineno", None) or start
+        return int(start), max(int(start), int(end))
+
+    outline: list[str] = []
+    top_symbols: dict[str, list[tuple[int, int, str]]] = {}
+    qualified_methods: dict[str, list[tuple[int, int, str]]] = {}
+    unqualified_methods: dict[str, list[tuple[int, int, str]]] = {}
 
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
@@ -545,23 +683,58 @@ def _outline_python_symbols(text: str, *, max_syms: int = 80) -> tuple[list[str]
                 for b in node.bases[:2]
             ]
             base_s = f"({','.join(b for b in bases if b)})" if any(bases) else ""
-            syms.append(f"class {node.name}{base_s}:{_span(node)}")
+            outline.append(f"class {node.name}{base_s}:{_outline_span(node)}")
+            s, e = _node_span(node)
+            top_symbols.setdefault(node.name, []).append((s, e, node.name))
             for child in node.body:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     prefix = "async " if isinstance(child, ast.AsyncFunctionDef) else ""
-                    syms.append(f"  {prefix}{node.name}.{child.name}:{_span(child)}")
+                    qname = f"{node.name}.{child.name}"
+                    outline.append(f"  {prefix}{qname}:{_outline_span(child)}")
+                    cs, ce = _node_span(child)
+                    entry = (cs, ce, qname)
+                    qualified_methods.setdefault(qname, []).append(entry)
+                    unqualified_methods.setdefault(child.name, []).append(entry)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-            syms.append(f"{prefix} {node.name}:{_span(node)}")
+            outline.append(f"{prefix} {node.name}:{_outline_span(node)}")
+            s, e = _node_span(node)
+            top_symbols.setdefault(node.name, []).append((s, e, node.name))
+
+    return _PythonSymbolIndex(
+        outline_lines=tuple(outline),
+        top_symbols=top_symbols,
+        qualified_methods=qualified_methods,
+        unqualified_methods=unqualified_methods,
+        syntax_error=False,
+    )
+
+
+def _outline_python_symbols(
+    text: str,
+    *,
+    max_syms: int = 80,
+    py_index: _PythonSymbolIndex | None = None,
+) -> tuple[list[str], bool]:
+    idx = py_index if py_index is not None else _build_python_symbol_index(text)
+    if idx.syntax_error:
+        raise SyntaxError("invalid syntax")
+    syms = list(idx.outline_lines)
     truncated = len(syms) > max_syms
     return syms[:max_syms], truncated
 
 
-def _outline_file_symbols(text: str, ext: str, *, max_syms: int):
+def _outline_file_symbols(
+    text: str,
+    ext: str,
+    *,
+    max_syms: int,
+    py_index: _PythonSymbolIndex | None = None,
+):
     ext = ext.casefold()
     if ext == ".py":
         try:
-            symbols, truncated = _outline_python_symbols(text, max_syms=max_syms)
+            symbols, truncated = _outline_python_symbols(text, max_syms=max_syms, py_index=py_index)
         except SyntaxError:
             return [], False, "syntax_error"
         return symbols, truncated, None
@@ -612,11 +785,12 @@ def _read_inspect_text(path: Path, limit: int, *, hash_content: bool = True):
     return data.decode("utf-8-sig", errors="replace"), digest
 
 
-def _numbered_slice(lines, start, count, max_chars):
+def _numbered_slice(lines, start, count, max_chars, *, end_line: int | None = None):
+    limit = len(lines) if end_line is None else max(0, min(len(lines), end_line))
     chunks = []
     used = 0
     end = None
-    for number in range(start, min(len(lines) + 1, start + count)):
+    for number in range(start, min(limit + 1, start + count)):
         chunk = ("\n" if chunks else "") + f"{number}: {lines[number - 1]}"
         if used + len(chunk) > max_chars:
             out_end = end if chunks else (number if max_chars > 0 else None)
@@ -624,53 +798,28 @@ def _numbered_slice(lines, start, count, max_chars):
         chunks.append(chunk)
         used += len(chunk)
         end = number
-    return "".join(chunks), end, end is not None and end < len(lines)
+    return "".join(chunks), end, end is not None and end < limit
 
 
-def _locate_python_symbol(text: str, symbol: str) -> tuple[list[tuple[int, int, str]], str | None]:
+def _locate_python_symbol(
+    text: str,
+    symbol: str,
+    *,
+    py_index: _PythonSymbolIndex | None = None,
+) -> tuple[list[tuple[int, int, str]], str | None]:
     """Locate exact Python symbol line spans (supporting decorators, classes, functions, Class.method)."""
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
+    idx = py_index if py_index is not None else _build_python_symbol_index(text)
+    if idx.syntax_error:
         return [], "syntax_error"
     target = str(symbol or "").strip()
     if not target:
         return [], "empty_symbol"
-
-    def _node_span(node: ast.AST) -> tuple[int, int]:
-        decs = getattr(node, "decorator_list", None) or []
-        start = min([getattr(node, "lineno", 1) or 1, *(getattr(d, "lineno", 1) or 1 for d in decs)])
-        end = getattr(node, "end_lineno", None) or start
-        return int(start), max(int(start), int(end))
-
-    exact_top: list[tuple[int, int, str]] = []
-    exact_method: list[tuple[int, int, str]] = []
-    suffix_method: list[tuple[int, int, str]] = []
-
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            if node.name == target:
-                s, e = _node_span(node)
-                exact_top.append((s, e, node.name))
-            for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    qname = f"{node.name}.{child.name}"
-                    if qname == target:
-                        s, e = _node_span(child)
-                        exact_method.append((s, e, qname))
-                    elif "." not in target and child.name == target:
-                        s, e = _node_span(child)
-                        suffix_method.append((s, e, qname))
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name == target:
-                s, e = _node_span(node)
-                exact_top.append((s, e, node.name))
-
     if "." in target:
-        return exact_method, None
+        return list(idx.qualified_methods.get(target, ())), None
+    exact_top = idx.top_symbols.get(target)
     if exact_top:
-        return exact_top, None
-    return suffix_method, None
+        return list(exact_top), None
+    return list(idx.unqualified_methods.get(target, ())), None
 
 
 def _locate_approx_symbol(text: str, symbol: str) -> list[tuple[int, int, str]]:
@@ -703,6 +852,7 @@ def _expand_adaptive_grep_context(
     line_len: int,
     resolve_candidate,
     char_budget: int = 12_000,
+    cached_read=None,
 ) -> list[dict[str, Any]]:
     """Expand sparse grep matches with ±5 (1-3 hits) or ±2 (4-10 hits) merged context lines."""
     hit_count = sum(1 for row in matches if isinstance(row, dict) and not row.get("context"))
@@ -733,11 +883,14 @@ def _expand_adaptive_grep_context(
             expanded.extend(hit_map.values())
             continue
         try:
-            text, _ = _read_inspect_text(target, 2 * 1024 * 1024, hash_content=False)
+            if cached_read is not None:
+                _, _, lines = cached_read(target, 2 * 1024 * 1024)
+            else:
+                text, _ = _read_inspect_text(target, 2 * 1024 * 1024, hash_content=False)
+                lines = text.splitlines()
         except (OSError, ValueError):
             expanded.extend(hit_map.values())
             continue
-        lines = text.splitlines()
         last_emitted = 0
         for ln in sorted(hit_map):
             lo = max(1, ln - radius, last_emitted + 1)
@@ -939,20 +1092,43 @@ def project_inspect_impl(
 
     shared_index = get_shared_workspace_index()
     use_shared_index = _read_inspect_text is _DEFAULT_READ_INSPECT_TEXT
+    cache_lock = threading.Lock()
     file_cache: dict[Path, tuple[str, str, list[str], int]] = {}
+    py_sym_cache: dict[Path, tuple[str, _PythonSymbolIndex]] = {}
 
     def _cached_read(p: Path, max_bytes: int) -> tuple[str, str, list[str]]:
         if use_shared_index:
             return shared_index.get_or_read(p, max_bytes, _read_inspect_text)
-        cached = file_cache.get(p)
-        if cached is not None and cached[3] <= max_bytes:
-            return cached[0], cached[1], cached[2]
+        with cache_lock:
+            cached = file_cache.get(p)
+            if cached is not None and cached[3] <= max_bytes:
+                return cached[0], cached[1], cached[2]
         content, digest = _read_inspect_text(p, max_bytes)
         lines = content.splitlines()
-        file_cache[p] = (content, digest, lines, max_bytes)
+        with cache_lock:
+            file_cache[p] = (content, digest, lines, max_bytes)
         return content, digest, lines
 
+    def _cached_py_symbols(p: Path, text: str) -> _PythonSymbolIndex:
+        if use_shared_index:
+            return shared_index.get_or_py_symbols(p, text, _build_python_symbol_index)
+        with cache_lock:
+            cached = py_sym_cache.get(p)
+            if cached is not None and cached[0] is text:
+                return cached[1]
+        idx = _build_python_symbol_index(text)
+        with cache_lock:
+            py_sym_cache[p] = (text, idx)
+        return idx
+
     def _cached_outline(p: Path, text: str, ext: str, max_syms: int):
+        if ext.casefold() == ".py":
+            def _py_outliner(t: str, e: str, m: int):
+                return _outline_file_symbols(t, e, max_syms=m, py_index=_cached_py_symbols(p, t))
+
+            if use_shared_index:
+                return shared_index.get_or_outline(p, text, ext, max_syms, _py_outliner)
+            return _py_outliner(text, ext, max_syms)
         if use_shared_index:
             return shared_index.get_or_outline(
                 p, text, ext, max_syms, lambda t, e, m: _outline_file_symbols(t, e, max_syms=m)
@@ -989,6 +1165,7 @@ def project_inspect_impl(
                 if auto_context and not err and matches:
                     matches = _expand_adaptive_grep_context(
                         base, matches, line_len=line_len, resolve_candidate=resolve_candidate,
+                        cached_read=_cached_read,
                     )
                 return matches, reason, err
             except (re.error, OSError, ValueError, RecursionError) as exc:
@@ -1010,17 +1187,32 @@ def project_inspect_impl(
                 line_len=line_len, globs=globs, rg_bin=rg_bin,
                 prefixes=prefixes, allowed=allowed, case_sensitive=bool(grep_case_sensitive),
             )
-            if batched_rows is not None and auto_context:
-                batched_rows = [
-                    (
-                        _expand_adaptive_grep_context(
-                            base, m, line_len=line_len, resolve_candidate=resolve_candidate,
-                        ) if (not err and m) else m,
-                        reason,
-                        err,
-                    )
-                    for m, reason, err in batched_rows
-                ]
+        elif (
+            len(clean_queries) > 1
+            and not glob_error
+            and scan_allowed
+            and not rg_bin
+        ):
+            batched_rows = _grep_multi_python(
+                base, clean_queries,
+                regex=grep_regex, max_matches=grep_limit, max_files=max_files,
+                file_hit_limit=file_hit_limit, line_len=line_len, globs=globs,
+                context_lines=ctx_lines, files_only=bool(grep_files_only),
+                blocked_roots=blocked_roots, resolve_candidate=resolve_candidate,
+                case_sensitive=bool(grep_case_sensitive),
+            )
+        if batched_rows is not None and auto_context:
+            batched_rows = [
+                (
+                    _expand_adaptive_grep_context(
+                        base, m, line_len=line_len, resolve_candidate=resolve_candidate,
+                        cached_read=_cached_read,
+                    ) if (not err and m) else m,
+                    reason,
+                    err,
+                )
+                for m, reason, err in batched_rows
+            ]
 
         if batched_rows is not None:
             rows = batched_rows
@@ -1126,7 +1318,9 @@ def project_inspect_impl(
                 rel_posix = path.relative_to(base).as_posix()
                 approximate = False
                 if path.suffix.casefold() in (".py", ".pyi"):
-                    matches, status = _locate_python_symbol(content, sym)
+                    matches, status = _locate_python_symbol(
+                        content, sym, py_index=_cached_py_symbols(path, content),
+                    )
                     if status == "syntax_error":
                         matches = _locate_approx_symbol(content, sym)
                         approximate = True
@@ -1148,7 +1342,7 @@ def project_inspect_impl(
                 start, end_target, matched_name = matches[0]
                 span_lines = min(cap_lines, max(1, end_target - start + 1))
                 numbered, actual_end, truncated = _numbered_slice(
-                    lines[:end_target], start, span_lines, max_read_chars,
+                    lines, start, span_lines, max_read_chars, end_line=end_target,
                 )
                 if actual_end is not None and actual_end < end_target:
                     truncated = True

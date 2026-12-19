@@ -210,3 +210,202 @@ class PersistenceDoctorTests(unittest.TestCase):
                 unavailable = check()
                 self.assertEqual(unavailable["status"], "warn")
                 self.assertEqual(unavailable["detail"], "无法读取会话持久化状态")
+
+
+class StoreCacheAndActivityIndexTests(unittest.TestCase):
+    def test_get_store_reuses_instance_and_rebuilds_after_close_delete_or_replace(self):
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "control.sqlite3"
+            self.addCleanup(control_store.clear_store_cache, db_path)
+
+            s1 = control_store.get_store(db_path)
+            s2 = control_store.get_store(str(db_path))
+            self.assertIs(s1, s2)
+
+            s_other_inst = control_store.get_store(db_path, note_instance="inst-2")
+            self.assertIsNot(s_other_inst, s1)
+            self.assertIs(control_store.get_store(db_path, note_instance="inst-2"), s_other_inst)
+
+            # Closing evicts self from cache and next get_store creates a fresh instance
+            s1.close()
+            s3 = control_store.get_store(db_path)
+            self.assertIsNot(s3, s1)
+
+            # Write marker row into s3, then delete and replace DB file externally
+            with s3.tx() as db:
+                db.execute("INSERT INTO connections(id, label) VALUES ('c1', 'old')")
+            s3.close()
+            s4 = control_store.get_store(db_path)
+            with s4.read_snapshot() as db:
+                self.assertEqual(
+                    db.execute("SELECT label FROM connections WHERE id='c1'").fetchone()[0],
+                    "old",
+                )
+
+            # Replace file with a brand-new SQLite database containing different data
+            replacement = Path(tmp) / "replacement.sqlite3"
+            fresh = Store(replacement, persistent_pool=False)
+            with fresh.tx() as db:
+                db.execute("INSERT INTO connections(id, label) VALUES ('c1', 'replaced')")
+            fresh.close()
+
+            for suffix in ("-wal", "-shm"):
+                side = Path(f"{db_path}{suffix}")
+                if side.exists():
+                    side.unlink()
+            replacement.replace(db_path)
+
+            s5 = control_store.get_store(db_path)
+            self.assertIsNot(s5, s4)
+            with s5.read_snapshot() as db:
+                self.assertEqual(
+                    db.execute("SELECT label FROM connections WHERE id='c1'").fetchone()[0],
+                    "replaced",
+                )
+
+            # Deleting the file entirely forces eviction and clean recreation
+            s5.close()
+            s6 = control_store.get_store(db_path)
+            db_path.unlink()
+            for suffix in ("-wal", "-shm"):
+                side = Path(f"{db_path}{suffix}")
+                if side.exists():
+                    side.unlink()
+            s7 = control_store.get_store(db_path)
+            self.assertIsNot(s7, s6)
+            self.assertTrue(db_path.is_file())
+            with s7.read_snapshot() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM connections").fetchone()[0], 0)
+
+    def test_activity_chat_seq_index_and_per_chat_null_empty_merge(self):
+        with TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "activity.sqlite3", persistent_pool=False)
+            self.addCleanup(store.close)
+            with store.tx() as db:
+                idx_row = db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_activity_chat_seq'"
+                ).fetchone()
+                self.assertIsNotNone(idx_row)
+                db.execute("INSERT INTO connections(id, label) VALUES ('conn1', 'Chrome')")
+                db.executemany(
+                    "INSERT INTO activity(aid, cid, project, action, status, created, summary, chat_id, turn_id) "
+                    "VALUES (?, 'conn1', 'proj', 'read_file', 'ok', ?, 's', ?, ?)",
+                    [
+                        ("a1", 10.0, None, "t_null"),
+                        ("a2", 11.0, "chat_a", "t_a1"),
+                        ("a3", 12.0, "", "t_empty"),
+                        ("a4", 13.0, "chat_b", "t_b1"),
+                    ],
+                )
+            items, chat_has_more, has_more_chats = store.activity_per_chat(
+                default_turns_per_chat=5, max_chats=10
+            )
+            self.assertFalse(has_more_chats)
+            self.assertEqual(set(chat_has_more.keys()), {"", "chat_a", "chat_b"})
+            self.assertEqual([it["turnId"] for it in items], ["t_b1", "t_empty", "t_a1", "t_null"])
+
+    def test_hud_state_version_data_version_fast_path_and_mutation_invalidation(self):
+        from gemini_bridge.gembridge_ext import hub_hud_ops
+
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            db_path = directory / "control.sqlite3"
+            store = Store(db_path, persistent_pool=True)
+            try:
+                req = {"limit": 10, "lang": "zh-CN"}
+                with patch.object(
+                    hub_hud_ops, "_query_hud_db_sig", wraps=hub_hud_ops._query_hud_db_sig
+                ) as query_spy:
+                    v1 = hub_hud_ops._hud_state_version(
+                        directory, req, instance="inst", store=store, active_chat=None
+                    )
+                    self.assertEqual(query_spy.call_count, 1)
+
+                    # Unchanged DB + unchanged non-DB dims hits PRAGMA data_version fast path
+                    v2 = hub_hud_ops._hud_state_version(
+                        directory, req, instance="inst", store=store, active_chat=None
+                    )
+                    self.assertEqual(v1, v2)
+                    self.assertEqual(query_spy.call_count, 1)
+
+                    # Non-DB change recomputes hash without re-querying DB tables
+                    v_en = hub_hud_ops._hud_state_version(
+                        directory, {"limit": 10, "lang": "en"}, instance="inst", store=store, active_chat=None
+                    )
+                    self.assertNotEqual(v_en, v1)
+                    self.assertEqual(query_spy.call_count, 1)
+
+                    # Cross-connection write (rw slot) bumps data_version and invalidates cache
+                    store.record_engine_usage({
+                        "jobId": "me_fastpath_1",
+                        "engine": "codex",
+                        "model": "gpt-5.4",
+                        "status": "completed",
+                        "startedTs": 100.0,
+                        "finishedTs": 101.0,
+                    })
+                    v3 = hub_hud_ops._hud_state_version(
+                        directory, req, instance="inst", store=store, active_chat=None
+                    )
+                    self.assertNotEqual(v3, v1)
+                    self.assertEqual(query_spy.call_count, 2)
+            finally:
+                store.close()
+                control_store.clear_store_cache(db_path)
+
+    def test_sync_links_rename_bumps_hud_version_and_noop_preserves_cache(self):
+        from gemini_bridge.gembridge_ext import hub_hud_ops
+
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            db_path = directory / "control.sqlite3"
+            store = Store(db_path, persistent_pool=True)
+            try:
+                req = {"limit": 10, "lang": "zh-CN"}
+                store.sync_links("inst", {"c1": "Chrome"})
+                with store.read_snapshot() as db:
+                    meta_1 = int(db.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()[0])
+
+                with patch.object(
+                    hub_hud_ops, "_query_hud_db_sig", wraps=hub_hud_ops._query_hud_db_sig
+                ) as query_spy:
+                    v1 = hub_hud_ops._hud_state_version(
+                        directory, req, instance="inst", store=store, active_chat=None
+                    )
+                    self.assertEqual(query_spy.call_count, 1)
+
+                    # Repeating identical sync_links must not bump state_meta or invalidate HUD cache.
+                    store.sync_links("inst", {"c1": "Chrome"})
+                    v2 = hub_hud_ops._hud_state_version(
+                        directory, req, instance="inst", store=store, active_chat=None
+                    )
+                    self.assertEqual(v2, v1)
+                    self.assertEqual(query_spy.call_count, 1)
+                    with store.read_snapshot() as db:
+                        meta_2 = int(db.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()[0])
+                    self.assertEqual(meta_2, meta_1)
+
+                    # Equal-count rename must bump state_meta and invalidate old ETag.
+                    store.sync_links("inst", {"c1": "Edge"})
+                    v3 = hub_hud_ops._hud_state_version(
+                        directory, req, instance="inst", store=store, active_chat=None
+                    )
+                    self.assertNotEqual(v3, v1)
+                    self.assertEqual(query_spy.call_count, 2)
+                    with store.read_snapshot() as db:
+                        meta_3 = int(db.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()[0])
+                    self.assertEqual(meta_3, meta_1 + 1)
+
+                    # Equal-count member switch must also bump state_meta and invalidate ETag.
+                    store.sync_links("inst", {"c2": "Edge"})
+                    v4 = hub_hud_ops._hud_state_version(
+                        directory, req, instance="inst", store=store, active_chat=None
+                    )
+                    self.assertNotEqual(v4, v3)
+                    self.assertEqual(query_spy.call_count, 3)
+                    with store.read_snapshot() as db:
+                        meta_4 = int(db.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()[0])
+                    self.assertEqual(meta_4, meta_1 + 2)
+            finally:
+                store.close()
+                control_store.clear_store_cache(db_path)

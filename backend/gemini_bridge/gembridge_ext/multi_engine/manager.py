@@ -87,6 +87,7 @@ class MultiEngineManager:
         self.state = state.resolve()
         self.codex = CodexRpcClient()
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._slot_inflight: dict[str, int] = {"1": 0, "2": 0}
         self._workers: set[asyncio.Task] = set()
         self._hud = HudSummarizer(self.state, self)
         self._hud_summary_workers: set[asyncio.Task] = self._hud.workers
@@ -442,6 +443,27 @@ class MultiEngineManager:
             parts.append("copilot_web(只读)")
         return ", ".join(parts) if parts else "无"
 
+    def _gemini_web_slot_key(self, engine_or_slot: str) -> str | None:
+        raw = str(engine_or_slot or "").strip().lower()
+        if raw in ("gemini_web", "1"):
+            return "1"
+        if raw in ("gemini_web_2", "2"):
+            return "2"
+        return None
+
+    def reserve_gemini_web_slot(self, engine_or_slot: str) -> str | None:
+        slot = self._gemini_web_slot_key(engine_or_slot)
+        if slot is None:
+            return None
+        self._slot_inflight[slot] = self._slot_inflight.get(slot, 0) + 1
+        return slot
+
+    def release_gemini_web_slot(self, engine_or_slot: str) -> None:
+        slot = self._gemini_web_slot_key(engine_or_slot)
+        if slot is None:
+            return
+        self._slot_inflight[slot] = max(0, self._slot_inflight.get(slot, 0) - 1)
+
     def _pick_gemini_web_slot(
         self,
         active_cfg: dict[str, Any],
@@ -511,10 +533,23 @@ class MultiEngineManager:
             if not cd2 and (not isinstance(q2, (int, float)) or q2 > q1):
                 return "gemini_web_2", True, f"Gemini Web 1 5h 额度偏低({int(q1)}% < {threshold}%)，自动切至分身 2"
 
-        busy1 = any(j.get("status") == "running" and j.get("engine") == "gemini_web" for j in self._jobs.values())
-        busy2 = any(j.get("status") == "running" and j.get("engine") == "gemini_web_2" for j in self._jobs.values())
-        if busy1 and not busy2 and not cd2 and (not isinstance(q2, (int, float)) or q2 >= threshold):
-            return "gemini_web_2", True, "Gemini Web 1 执行中，自动分流至空闲分身 2"
+        running1 = sum(
+            1 for j in self._jobs.values()
+            if j.get("status") == "running" and j.get("engine") == "gemini_web"
+        )
+        running2 = sum(
+            1 for j in self._jobs.values()
+            if j.get("status") == "running" and j.get("engine") == "gemini_web_2"
+        )
+        load1 = max(int(self._slot_inflight.get("1", 0)), running1)
+        load2 = max(int(self._slot_inflight.get("2", 0)), running2)
+        if load2 < load1 and not cd2 and (not isinstance(q2, (int, float)) or q2 >= threshold):
+            note = (
+                "Gemini Web 1 执行中，自动分流至空闲分身 2"
+                if load2 == 0
+                else "Gemini Web 1 负载较高，自动分流至分身 2"
+            )
+            return "gemini_web_2", True, note
 
         return "gemini_web", False, ""
 
@@ -771,9 +806,9 @@ class MultiEngineManager:
             ctrl_path = self.state / "control.sqlite3"
             if not ctrl_path.parent.is_dir():
                 return
-            from ...control_store import Store
+            from ...control_store import get_store
 
-            Store(ctrl_path).record_engine_usage(
+            get_store(ctrl_path).record_engine_usage(
                 {
                     "jobId": job.get("jobId"),
                     "startedTs": job.get("createdTs") or time.time(),
@@ -812,10 +847,10 @@ class MultiEngineManager:
             ctrl_path = self.state / "control.sqlite3"
             if not ctrl_path.is_file():
                 return False
-            from ...control_store import Store
+            from ...control_store import get_store
 
             quota_json = json.dumps(quota_after, ensure_ascii=False)
-            store = Store(ctrl_path)
+            store = get_store(ctrl_path)
             with store.tx() as db:
                 updated = db.execute(
                     "UPDATE engine_usage_records SET quota_after_json=? WHERE job_id=?",

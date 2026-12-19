@@ -803,207 +803,241 @@ async def run_start_job(
         explicit_override=explicit_override,
         conversation_id=conversation_id,
     )
-    if not explicit_override:
-        cd_msg = mgr._check_cooldown(eng)
-        if cd_msg:
-            raise RuntimeError(cd_msg)
+    slot_reserved = False
 
-    cached_codex_models: list[dict[str, Any]] = []
-    if eng == "codex":
-        if mgr._models_cache is not None and isinstance(mgr._models_cache[1], dict):
-            cached_codex_models = list(mgr._models_cache[1].get("codexModels") or [])
-        resolve_eff_fn = _mgr_attr("_resolve_supported_effort", _resolve_supported_effort)
-        eff = resolve_eff_fn(eff, mdl, cached_codex_models)
+    def _release_reserved_slot() -> None:
+        nonlocal slot_reserved
+        if not slot_reserved:
+            return
+        slot_reserved = False
+        rel_fn = getattr(mgr, "release_gemini_web_slot", None)
+        if callable(rel_fn):
+            try:
+                rel_fn(eng)
+            except Exception:
+                pass
 
-    # Bind session resumption strictly to (connection_id, project_root, engine) + model guard
-    project_root_key = str(Path(project_root).resolve())
-    norm_cid = str(connection_id or "").strip()
-    prompt_notes: list[str] = []
-    effective_conv_id, prev_sess, handoff_source_sess, session_route = _resolve_session_and_route(
-        mgr,
-        conversation_id=conversation_id,
-        connection_id=norm_cid,
-        project_root=project_root,
-        project_root_key=project_root_key,
-        eng=eng,
-        mdl=mdl,
-        norm_session_policy=norm_session_policy,
-        prompt=prompt,
-        target_files=target_files,
-        anchors=anchors,
-        prompt_notes=prompt_notes,
-    )
-    turn_usage_cls = _mgr_attr("TurnUsage", TurnUsage)
-    usage = turn_usage_cls(eng, prev_sess if effective_conv_id else None)
+    if is_gemini_web_engine(eng):
+        res_fn = getattr(mgr, "reserve_gemini_web_slot", None)
+        if callable(res_fn):
+            res_fn(eng)
+            slot_reserved = True
 
-    quotas_5h = mgr._get_latest_5h_quotas()
-    quota_before_5h = quotas_5h.get(eng)
-    quota_facts = {"codex5h": quotas_5h.get("codex"), "agy5h": quotas_5h.get("agy")}
-    auto_outline_block = ""
-    tracked_files: list[str] = []
-    guard_enabled = bool(cfg.get("delegateGuardrails", True))
-    effort_policy = str(
-        cfg.get("geminiWebEffortPolicy" if is_gemini_web_engine(eng) else f"{eng}EffortPolicy") or "auto"
-    ).strip().lower()
-    guard_decision = None
-    if not readonly and guard_enabled:
-        eval_guard_fn = _mgr_attr("evaluate_delegate_guard", evaluate_delegate_guard)
-        guard_decision = eval_guard_fn(
-            engine=eng,
-            prompt=str(prompt or ""),
+    registered_job_id: str | None = None
+
+    def _rollback_unstarted_job() -> None:
+        if registered_job_id:
+            mgr._jobs.pop(registered_job_id, None)
+            mgr._cancel_events.pop(registered_job_id, None)
+            mgr._done_events.pop(registered_job_id, None)
+        _release_reserved_slot()
+
+    try:
+        if not explicit_override:
+            cd_msg = mgr._check_cooldown(eng)
+            if cd_msg:
+                raise RuntimeError(cd_msg)
+
+        cached_codex_models: list[dict[str, Any]] = []
+        if eng == "codex":
+            if mgr._models_cache is not None and isinstance(mgr._models_cache[1], dict):
+                cached_codex_models = list(mgr._models_cache[1].get("codexModels") or [])
+            resolve_eff_fn = _mgr_attr("_resolve_supported_effort", _resolve_supported_effort)
+            eff = resolve_eff_fn(eff, mdl, cached_codex_models)
+
+        # Bind session resumption strictly to (connection_id, project_root, engine) + model guard
+        project_root_key = str(Path(project_root).resolve())
+        norm_cid = str(connection_id or "").strip()
+        prompt_notes: list[str] = []
+        effective_conv_id, prev_sess, handoff_source_sess, session_route = _resolve_session_and_route(
+            mgr,
+            conversation_id=conversation_id,
+            connection_id=norm_cid,
             project_root=project_root,
+            project_root_key=project_root_key,
+            eng=eng,
+            mdl=mdl,
+            norm_session_policy=norm_session_policy,
+            prompt=prompt,
             target_files=target_files,
             anchors=anchors,
-            effort=eff,
-            prev_sess=prev_sess if effective_conv_id else None,
+            prompt_notes=prompt_notes,
+        )
+        turn_usage_cls = _mgr_attr("TurnUsage", TurnUsage)
+        usage = turn_usage_cls(eng, prev_sess if effective_conv_id else None)
+
+        quotas_5h = mgr._get_latest_5h_quotas()
+        quota_before_5h = quotas_5h.get(eng)
+        quota_facts = {"codex5h": quotas_5h.get("codex"), "agy5h": quotas_5h.get("agy")}
+        auto_outline_block = ""
+        tracked_files: list[str] = []
+        guard_enabled = bool(cfg.get("delegateGuardrails", True))
+        effort_policy = str(
+            cfg.get("geminiWebEffortPolicy" if is_gemini_web_engine(eng) else f"{eng}EffortPolicy") or "auto"
+        ).strip().lower()
+        guard_decision = None
+        if not readonly and guard_enabled:
+            eval_guard_fn = _mgr_attr("evaluate_delegate_guard", evaluate_delegate_guard)
+            guard_decision = eval_guard_fn(
+                engine=eng,
+                prompt=str(prompt or ""),
+                project_root=project_root,
+                target_files=target_files,
+                anchors=anchors,
+                effort=eff,
+                prev_sess=prev_sess if effective_conv_id else None,
+                effective_conv_id=effective_conv_id,
+            )
+            eff = guard_decision.effort
+            prompt_notes.extend(guard_decision.notes)
+            auto_outline_block = guard_decision.auto_outline_block
+            tracked_files = guard_decision.effective_files
+        else:
+            resolve_files_fn = _mgr_attr("resolve_effective_files", resolve_effective_files)
+            tracked_files = resolve_files_fn(
+                prompt=str(prompt or ""),
+                project_root=project_root,
+                target_files=target_files,
+                anchors=anchors,
+            )
+
+        enabled_engines = {
+            "codex": bool(cfg.get("codexEnabled", True)),
+            "agy": bool(cfg.get("agyEnabled", True)),
+            "gemini_web": bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled", False)),
+            "copilot_web": bool(cfg.get("copilotWebEnabled", True)),
+        }
+        eff, mdl = await _run_preflight_review(
+            mgr,
+            eng=eng,
+            mdl=mdl,
+            eff=eff,
+            readonly=readonly,
+            guard_enabled=guard_enabled,
+            explicit_override=explicit_override,
+            effort_policy=effort_policy,
+            prompt=prompt,
+            project_root=project_root,
+            conversation_id=conversation_id,
             effective_conv_id=effective_conv_id,
+            prev_sess=prev_sess,
+            guard_decision=guard_decision,
+            tracked_files=tracked_files,
+            anchors=anchors,
+            quota_before_5h=quota_before_5h,
+            quota_facts=quota_facts,
+            cached_codex_models=cached_codex_models,
+            prompt_notes=prompt_notes,
+            enabled_engines=enabled_engines,
         )
-        eff = guard_decision.effort
-        prompt_notes.extend(guard_decision.notes)
-        auto_outline_block = guard_decision.auto_outline_block
-        tracked_files = guard_decision.effective_files
-    else:
-        resolve_files_fn = _mgr_attr("resolve_effective_files", resolve_effective_files)
-        tracked_files = resolve_files_fn(
-            prompt=str(prompt or ""),
-            project_root=project_root,
+
+        norm_verify_cmds: list[str] = [str(c).strip() for c in (verify_cmds or []) if str(c).strip()]
+
+        default_t = cfg.get("defaultTimeoutSec", DEFAULT_TURN_TIMEOUT_SEC)
+        t_sec = max(0, int(default_t if timeout_sec is None else timeout_sec))
+        grace = max(5, min(40, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
+        badge = mgr._format_badge(eng, mdl, eff)
+        job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+        cancel_ev = asyncio.Event()
+        done_ev = asyncio.Event()
+
+        compact_prompt = bool(cfg.get("promptHygiene", False))
+        inject_repo_map = bool(cfg.get("injectRepoMap", True))
+        relay_clean = str(relay_context or "").strip()
+        take_clean = str(moderator_take or "").strip()
+        current_turn, retry_round, discuss_round = _compute_lineage_rounds(
+            cfg=cfg,
+            readonly=readonly,
+            effective_conv_id=effective_conv_id,
+            prev_sess=prev_sess,
+            handoff_source_sess=handoff_source_sess,
+            relay_clean=relay_clean,
+            prompt_notes=prompt_notes,
+        )
+
+        prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
+        prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
+        visible_prompt = str(prompt or "").strip()
+
+        full_prompt = await asyncio.to_thread(
+            _build_job_prompt,
+            readonly=readonly,
+            norm_verify_cmds=norm_verify_cmds,
             target_files=target_files,
             anchors=anchors,
+            eng=eng,
+            effective_conv_id=effective_conv_id,
+            project_root=project_root,
+            compact_prompt=compact_prompt,
+            inject_repo_map=inject_repo_map,
+            project_id=project_id,
+            visible_prompt=visible_prompt,
+            session_route=session_route,
+            relay_clean=relay_clean,
+            auto_outline_block=auto_outline_block,
+            guard_enabled=guard_enabled,
+            tracked_files=tracked_files,
+            prompt_max_chars=prompt_max_chars,
         )
+        if len(full_prompt) > prompt_max_chars:
+            raise ValueError(
+                f"Prompt 长度（{len(full_prompt)} 字符）超过上限 {prompt_max_chars} 字符，已本地拦截；请精简描述并改传 anchors 文件行号。"
+            )
+        if len(full_prompt) > prompt_warn_chars:
+            prompt_notes.append(f"本次 Prompt 较长（{len(full_prompt)} 字符），建议下次改传 anchors 以减少输入 Token。")
 
-    enabled_engines = {
-        "codex": bool(cfg.get("codexEnabled", True)),
-        "agy": bool(cfg.get("agyEnabled", True)),
-        "gemini_web": bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled", False)),
-        "copilot_web": bool(cfg.get("copilotWebEnabled", True)),
-    }
-    eff, mdl = await _run_preflight_review(
-        mgr,
-        eng=eng,
-        mdl=mdl,
-        eff=eff,
-        readonly=readonly,
-        guard_enabled=guard_enabled,
-        explicit_override=explicit_override,
-        effort_policy=effort_policy,
-        prompt=prompt,
-        project_root=project_root,
-        conversation_id=conversation_id,
-        effective_conv_id=effective_conv_id,
-        prev_sess=prev_sess,
-        guard_decision=guard_decision,
-        tracked_files=tracked_files,
-        anchors=anchors,
-        quota_before_5h=quota_before_5h,
-        quota_facts=quota_facts,
-        cached_codex_models=cached_codex_models,
-        prompt_notes=prompt_notes,
-        enabled_engines=enabled_engines,
-    )
-
-    norm_verify_cmds: list[str] = [str(c).strip() for c in (verify_cmds or []) if str(c).strip()]
-
-    default_t = cfg.get("defaultTimeoutSec", DEFAULT_TURN_TIMEOUT_SEC)
-    t_sec = max(0, int(default_t if timeout_sec is None else timeout_sec))
-    grace = max(5, min(40, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
-    badge = mgr._format_badge(eng, mdl, eff)
-    job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
-    cancel_ev = asyncio.Event()
-    done_ev = asyncio.Event()
-
-    compact_prompt = bool(cfg.get("promptHygiene", False))
-    inject_repo_map = bool(cfg.get("injectRepoMap", True))
-    relay_clean = str(relay_context or "").strip()
-    take_clean = str(moderator_take or "").strip()
-    current_turn, retry_round, discuss_round = _compute_lineage_rounds(
-        cfg=cfg,
-        readonly=readonly,
-        effective_conv_id=effective_conv_id,
-        prev_sess=prev_sess,
-        handoff_source_sess=handoff_source_sess,
-        relay_clean=relay_clean,
-        prompt_notes=prompt_notes,
-    )
-
-    prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
-    prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
-    visible_prompt = str(prompt or "").strip()
-
-    full_prompt = await asyncio.to_thread(
-        _build_job_prompt,
-        readonly=readonly,
-        norm_verify_cmds=norm_verify_cmds,
-        target_files=target_files,
-        anchors=anchors,
-        eng=eng,
-        effective_conv_id=effective_conv_id,
-        project_root=project_root,
-        compact_prompt=compact_prompt,
-        inject_repo_map=inject_repo_map,
-        project_id=project_id,
-        visible_prompt=visible_prompt,
-        session_route=session_route,
-        relay_clean=relay_clean,
-        auto_outline_block=auto_outline_block,
-        guard_enabled=guard_enabled,
-        tracked_files=tracked_files,
-        prompt_max_chars=prompt_max_chars,
-    )
-    if len(full_prompt) > prompt_max_chars:
-        raise ValueError(
-            f"Prompt 长度（{len(full_prompt)} 字符）超过上限 {prompt_max_chars} 字符，已本地拦截；请精简描述并改传 anchors 文件行号。"
-        )
-    if len(full_prompt) > prompt_warn_chars:
-        prompt_notes.append(f"本次 Prompt 较长（{len(full_prompt)} 字符），建议下次改传 anchors 以减少输入 Token。")
-
-    now_iso_fn = _mgr_attr("_now_iso", _now_iso)
-    job: dict[str, Any] = {
-        "jobId": job_id,
-        "engine": eng,
-        "model": mdl,
-        "effort": eff,
-        "readonly": readonly,
-        "badge": badge,
-        "projectId": project_id,
-        "status": "running",
-        "progress": f"[{badge}] 启动中...",
-        "createdAt": now_iso_fn(),
-        "createdTs": time.time(),
-        "finishedAt": "",
-        "finishedTs": 0.0,
-        "threadId": effective_conv_id,
-        "changedFiles": [],
-        "checkpointId": "",
-        "promptPreview": (
-            f"[[GEMINI_TAKE]]\n{take_clean[:4000]}\n[[/GEMINI_TAKE]]\n{visible_prompt}"[:16000]
-            if (readonly and take_clean)
-            else visible_prompt[:16000]
-        ),
-        "digest": "",
-        "fullLogPath": "",
-        "verifyExitCode": None,
-        "tokenUsage": None,
-        "quotaAfter": None,
-        "error": "",
-        "notes": prompt_notes,
-        "lastEventTs": time.time(),
-        "stderrTail": [],
-        "idleRetried": False,
-        "sessionPolicy": norm_session_policy,
-        "sessionRoute": {
-            "action": session_route.action,
-            "rotatedFrom": session_route.rotated_from,
-            "reasons": list(session_route.reasons),
-            "staleFiles": list(session_route.stale_files),
-        },
-    }
-    mgr._jobs[job_id] = job
-    mgr._cancel_events[job_id] = cancel_ev
-    mgr._done_events[job_id] = done_ev
-    mgr._prune_jobs()
-    mgr._start_hud_worker(mgr._summarize_hud_text(job, visible_prompt, is_prompt=True))
-    if readonly and take_clean:
-        mgr._start_hud_worker(mgr._summarize_hud_text(job, take_clean, is_take=True))
+        now_iso_fn = _mgr_attr("_now_iso", _now_iso)
+        job: dict[str, Any] = {
+            "jobId": job_id,
+            "engine": eng,
+            "model": mdl,
+            "effort": eff,
+            "readonly": readonly,
+            "badge": badge,
+            "projectId": project_id,
+            "status": "running",
+            "progress": f"[{badge}] 启动中...",
+            "createdAt": now_iso_fn(),
+            "createdTs": time.time(),
+            "finishedAt": "",
+            "finishedTs": 0.0,
+            "threadId": effective_conv_id,
+            "changedFiles": [],
+            "checkpointId": "",
+            "promptPreview": (
+                f"[[GEMINI_TAKE]]\n{take_clean[:4000]}\n[[/GEMINI_TAKE]]\n{visible_prompt}"[:16000]
+                if (readonly and take_clean)
+                else visible_prompt[:16000]
+            ),
+            "digest": "",
+            "fullLogPath": "",
+            "verifyExitCode": None,
+            "tokenUsage": None,
+            "quotaAfter": None,
+            "error": "",
+            "notes": prompt_notes,
+            "lastEventTs": time.time(),
+            "stderrTail": [],
+            "idleRetried": False,
+            "sessionPolicy": norm_session_policy,
+            "sessionRoute": {
+                "action": session_route.action,
+                "rotatedFrom": session_route.rotated_from,
+                "reasons": list(session_route.reasons),
+                "staleFiles": list(session_route.stale_files),
+            },
+        }
+        mgr._jobs[job_id] = job
+        mgr._cancel_events[job_id] = cancel_ev
+        mgr._done_events[job_id] = done_ev
+        registered_job_id = job_id
+        mgr._prune_jobs()
+        mgr._start_hud_worker(mgr._summarize_hud_text(job, visible_prompt, is_prompt=True))
+        if readonly and take_clean:
+            mgr._start_hud_worker(mgr._summarize_hud_text(job, take_clean, is_take=True))
+    except BaseException:
+        _rollback_unstarted_job()
+        raise
 
     active_watchdog: ProgressLeaseWatchdog | None = None
     trip_decision: TripDecision | None = None
@@ -1050,9 +1084,9 @@ async def run_start_job(
 
             async def _publish() -> None:
                 try:
-                    from ...control_store import Store
+                    from ...control_store import get_store
 
-                    store = await asyncio.to_thread(Store, mgr.state / "control.sqlite3")
+                    store = await asyncio.to_thread(get_store, mgr.state / "control.sqlite3")
                     if job.get("status") != "running":
                         return
                     runtime_key = store.engine_live_runtime_key()
@@ -1512,6 +1546,7 @@ async def run_start_job(
                         terminal.setdefault("finishedTs", time.time())
                     terminal.setdefault("progress", f"[{badge}] {terminal['status']}")
                     job.update(terminal)
+                    _release_reserved_slot()
                     done_ev.set()
 
                 async def _backfill_post_run_quota() -> None:
@@ -1532,9 +1567,27 @@ async def run_start_job(
                         job, visible_prompt, assistant_text, turn_id, scope=(norm_cid, project_root_key),
                     ))
 
-    worker = asyncio.create_task(_worker())
+    def _on_worker_done(task: asyncio.Task[Any]) -> None:
+        mgr._workers.discard(task)
+        _release_reserved_slot()
+        if not done_ev.is_set():
+            if not job.get("finishedAt"):
+                try:
+                    job["finishedAt"] = now_iso_fn()
+                except Exception:
+                    job["finishedAt"] = _now_iso()
+            job["status"] = "interrupted"
+            job["finishedTs"] = time.time()
+            job["progress"] = f"[{badge}] interrupted"
+            done_ev.set()
+
+    try:
+        worker = asyncio.create_task(_worker())
+    except BaseException:
+        _rollback_unstarted_job()
+        raise
     mgr._workers.add(worker)
-    worker.add_done_callback(mgr._workers.discard)
+    worker.add_done_callback(_on_worker_done)
 
     watermark = mgr.get_pilot_guard_watermark(cfg)
     try:

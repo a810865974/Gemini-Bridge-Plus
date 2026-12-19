@@ -5,6 +5,7 @@ from functools import lru_cache
 import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -184,6 +185,135 @@ def _stat_sig(path: Path) -> tuple[int, int]:
         return (0, 0)
 
 
+_HUD_STATE_VER_CACHE_LOCK = threading.Lock()
+# Maps (db_path_norm, conn_token) -> (data_version, next_pending_exp, db_sig, non_db_key, version_str)
+_HUD_STATE_VER_CACHE: dict[
+    tuple[str, int], tuple[int, float | None, tuple[Any, ...], tuple[Any, ...], str]
+] = {}
+_HUD_STATE_VER_CACHE_MAX = 64
+
+_HUD_DB_SIG_SQL = (
+    "SELECT "
+    "(SELECT COUNT(*) FROM activity), "
+    "(SELECT COALESCE(MAX(seq), 0) FROM activity), "
+    "(SELECT COUNT(*) FROM active_tool_calls), "
+    "(SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls), "
+    "(SELECT COUNT(*) FROM approvals WHERE status='pending' AND expires>?), "
+    "(SELECT MIN(expires) FROM approvals WHERE status='pending' AND expires>?), "
+    "(SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records), "
+    "(SELECT v FROM state_meta WHERE k='ui_meta'), "
+    "(SELECT COUNT(*) FROM engine_live_prompts), "
+    "(SELECT COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts), "
+    "(SELECT COUNT(*) FROM connections), "
+    "(SELECT COUNT(*) FROM owner_notes), "
+    "(SELECT COALESCE(MAX(rowid), 0) FROM owner_notes), "
+    "(SELECT COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) FROM owner_notes), "
+    "(SELECT COUNT(*) FROM chat_sessions), "
+    "(SELECT COALESCE(SUM(revision), 0) FROM chat_sessions)"
+)
+
+
+def _query_hud_db_sig(db, now_ts: float) -> tuple[tuple[Any, ...], float | None]:
+    try:
+        row = db.execute(_HUD_DB_SIG_SQL, (now_ts, now_ts)).fetchone()
+        if row is not None and len(row) >= 16:
+            db_sig = (
+                int(row[0] or 0),
+                int(row[1] or 0),
+                int(row[2] or 0),
+                round(float(row[3] or 0.0), 3),
+                int(row[4] or 0),
+                int(row[6] or 0),
+                int(row[7] or 0) if row[7] is not None else 0,
+                (int(row[8] or 0), int(row[9] or 0)),
+                int(row[10] or 0),
+                (int(row[11] or 0), int(row[12] or 0), int(row[13] or 0)),
+                (int(row[14] or 0), int(row[15] or 0)),
+            )
+            next_exp = float(row[5]) if row[5] is not None else None
+            return db_sig, next_exp
+    except Exception:
+        pass
+    act_row = db.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM activity").fetchone()
+    act_total = int(act_row[0] or 0) if act_row else 0
+    max_act = int(act_row[1] or 0) if act_row else 0
+    act_cnt = int(db.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0] or 0)
+    max_last = round(float(db.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0] or 0.0), 3)
+    pending_cnt = int(
+        db.execute(
+            "SELECT COUNT(*) FROM approvals WHERE status='pending' AND expires>?",
+            (now_ts,),
+        ).fetchone()[0]
+        or 0
+    )
+    try:
+        u_row = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records").fetchone()
+        max_usage = int(u_row[0] or 0) if u_row else 0
+    except Exception:
+        max_usage = 0
+    try:
+        m_row = db.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()
+        ui_meta = int(m_row[0] or 0) if m_row else 0
+    except Exception:
+        ui_meta = 0
+    try:
+        lp_row = db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts"
+        ).fetchone()
+        live_sig = (int(lp_row[0] or 0), int(lp_row[1] or 0)) if lp_row else (0, 0)
+    except Exception:
+        live_sig = (0, 0)
+    try:
+        conn_cnt = int(db.execute("SELECT COUNT(*) FROM connections").fetchone()[0] or 0)
+    except Exception:
+        conn_cnt = 0
+    try:
+        note_row = db.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), "
+            "COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) "
+            "FROM owner_notes"
+        ).fetchone()
+        note_sig = (
+            (int(note_row[0] or 0), int(note_row[1] or 0), int(note_row[2] or 0))
+            if note_row else (0, 0, 0)
+        )
+    except Exception:
+        note_sig = (0, 0, 0)
+    try:
+        cs_row = db.execute("SELECT COUNT(*), COALESCE(SUM(revision), 0) FROM chat_sessions").fetchone()
+        cs_sig = (int(cs_row[0] or 0), int(cs_row[1] or 0)) if cs_row else (0, 0)
+    except Exception:
+        cs_sig = (0, 0)
+    return (
+        act_total, max_act, act_cnt, max_last, pending_cnt, max_usage,
+        ui_meta, live_sig, conn_cnt, note_sig, cs_sig,
+    ), None
+
+
+def _hash_hud_state_version(
+    lang: str,
+    limit_norm: str,
+    per_chat: bool,
+    chat_limits_norm: list[tuple[str, int]],
+    max_chats_norm: str,
+    include_timeline: bool,
+    instance_str: str,
+    chat_sig: Any,
+    db_sig: tuple[Any, ...],
+    live_jobs_sig: list[tuple[str, str, str]],
+    file_sigs: list[tuple[int, int]],
+) -> str:
+    payload = json.dumps(
+        [
+            lang, limit_norm, per_chat, chat_limits_norm, max_chats_norm, include_timeline,
+            instance_str, chat_sig, db_sig, live_jobs_sig, file_sigs,
+        ],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return "v1:" + hashlib.sha1(payload.encode("ascii")).hexdigest()[:16]
+
+
 def _hud_state_version(
     directory: Path,
     request: dict[str, Any],
@@ -202,6 +332,7 @@ def _hud_state_version(
     max_chats_raw = request.get("maxChats")
     max_chats_norm = "" if max_chats_raw in (None, "") else str(max_chats_raw)
     include_timeline = bool(request.get("includeTimeline"))
+    instance_str = str(instance or "")
     chat_sig = (
         (
             str(active_chat.get("chatId") or ""),
@@ -211,71 +342,6 @@ def _hud_state_version(
         if isinstance(active_chat, dict)
         else None
     )
-    db_sig: tuple[Any, ...] = ()
-    if store is not None and hasattr(store, "read_snapshot"):
-        try:
-            now_ts = time.time()
-            with store.read_snapshot() as db:
-                act_row = db.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM activity").fetchone()
-                act_total = int(act_row[0] or 0) if act_row else 0
-                max_act = int(act_row[1] or 0) if act_row else 0
-                act_cnt = int(db.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0] or 0)
-                max_last = round(float(db.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0] or 0.0), 3)
-                pending_cnt = int(
-                    db.execute(
-                        "SELECT COUNT(*) FROM approvals WHERE status='pending' AND expires>?",
-                        (now_ts,),
-                    ).fetchone()[0]
-                    or 0
-                )
-                try:
-                    u_row = db.execute(
-                        "SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records"
-                    ).fetchone()
-                    max_usage = int(u_row[0] or 0) if u_row else 0
-                except Exception:
-                    max_usage = 0
-                try:
-                    m_row = db.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()
-                    ui_meta = int(m_row[0] or 0) if m_row else 0
-                except Exception:
-                    ui_meta = 0
-                try:
-                    lp_row = db.execute(
-                        "SELECT COUNT(*), COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts"
-                    ).fetchone()
-                    live_sig = (int(lp_row[0] or 0), int(lp_row[1] or 0)) if lp_row else (0, 0)
-                except Exception:
-                    live_sig = (0, 0)
-                try:
-                    conn_cnt = int(db.execute("SELECT COUNT(*) FROM connections").fetchone()[0] or 0)
-                except Exception:
-                    conn_cnt = 0
-                try:
-                    note_row = db.execute(
-                        "SELECT COUNT(*), COALESCE(MAX(rowid), 0), "
-                        "COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) "
-                        "FROM owner_notes"
-                    ).fetchone()
-                    note_sig = (
-                        (int(note_row[0] or 0), int(note_row[1] or 0), int(note_row[2] or 0))
-                        if note_row else (0, 0, 0)
-                    )
-                except Exception:
-                    note_sig = (0, 0, 0)
-                try:
-                    cs_row = db.execute("SELECT COUNT(*), COALESCE(SUM(revision), 0) FROM chat_sessions").fetchone()
-                    cs_sig = (int(cs_row[0] or 0), int(cs_row[1] or 0)) if cs_row else (0, 0)
-                except Exception:
-                    cs_sig = (0, 0)
-                db_sig = (
-                    act_total, max_act, act_cnt, max_last, pending_cnt, max_usage,
-                    ui_meta, live_sig, conn_cnt, note_sig, cs_sig,
-                )
-        except Exception:
-            db_sig = (_stat_sig(directory / "control.sqlite3"), _stat_sig(directory / "control.sqlite3-wal"))
-    else:
-        db_sig = (_stat_sig(directory / "control.sqlite3"), _stat_sig(directory / "control.sqlite3-wal"))
 
     live_jobs_sig: list[tuple[str, str, str]] = []
     if get_multi_engine_manager is not None:
@@ -297,15 +363,69 @@ def _hud_state_version(
     ]
     if include_timeline:
         file_sigs.append(_stat_sig(directory / "task_progress.json"))
-    payload = json.dumps(
-        [
-            lang, limit_norm, per_chat, chat_limits_norm, max_chats_norm, include_timeline,
-            str(instance or ""), chat_sig, db_sig, live_jobs_sig, file_sigs,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=True,
+
+    non_db_key = (
+        lang, limit_norm, per_chat, tuple(chat_limits_norm), max_chats_norm,
+        include_timeline, instance_str, chat_sig, tuple(live_jobs_sig), tuple(file_sigs),
     )
-    return "v1:" + hashlib.sha1(payload.encode("ascii")).hexdigest()[:16]
+
+    db_sig: tuple[Any, ...] = ()
+    cache_key: tuple[str, int] | None = None
+    data_ver = 0
+    next_exp: float | None = None
+    if store is not None and hasattr(store, "read_snapshot"):
+        try:
+            now_ts = time.time()
+            with store.read_snapshot() as db:
+                conn_token = (
+                    store.current_ro_conn_token(db)
+                    if hasattr(store, "current_ro_conn_token")
+                    else None
+                )
+                if conn_token is not None:
+                    db_path_norm = os.path.normcase(
+                        os.path.abspath(str(getattr(store, "path", directory / "control.sqlite3")))
+                    )
+                    cache_key = (db_path_norm, conn_token)
+                    dv_row = db.execute("PRAGMA data_version").fetchone()
+                    data_ver = int(dv_row[0] or 0) if dv_row else 0
+                    if data_ver > 0:
+                        with _HUD_STATE_VER_CACHE_LOCK:
+                            cached = _HUD_STATE_VER_CACHE.get(cache_key)
+                        if (
+                            cached is not None
+                            and cached[0] == data_ver
+                            and (cached[1] is None or now_ts < cached[1])
+                        ):
+                            if cached[3] == non_db_key:
+                                return cached[4]
+                            ver = _hash_hud_state_version(
+                                lang, limit_norm, per_chat, chat_limits_norm, max_chats_norm,
+                                include_timeline, instance_str, chat_sig, cached[2],
+                                live_jobs_sig, file_sigs,
+                            )
+                            with _HUD_STATE_VER_CACHE_LOCK:
+                                _HUD_STATE_VER_CACHE[cache_key] = (
+                                    data_ver, cached[1], cached[2], non_db_key, ver,
+                                )
+                            return ver
+                db_sig, next_exp = _query_hud_db_sig(db, now_ts)
+        except Exception:
+            cache_key = None
+            db_sig = (_stat_sig(directory / "control.sqlite3"), _stat_sig(directory / "control.sqlite3-wal"))
+    else:
+        db_sig = (_stat_sig(directory / "control.sqlite3"), _stat_sig(directory / "control.sqlite3-wal"))
+
+    ver = _hash_hud_state_version(
+        lang, limit_norm, per_chat, chat_limits_norm, max_chats_norm,
+        include_timeline, instance_str, chat_sig, db_sig, live_jobs_sig, file_sigs,
+    )
+    if cache_key is not None and data_ver > 0:
+        with _HUD_STATE_VER_CACHE_LOCK:
+            if len(_HUD_STATE_VER_CACHE) >= _HUD_STATE_VER_CACHE_MAX and cache_key not in _HUD_STATE_VER_CACHE:
+                _HUD_STATE_VER_CACHE.pop(next(iter(_HUD_STATE_VER_CACHE)), None)
+            _HUD_STATE_VER_CACHE[cache_key] = (data_ver, next_exp, db_sig, non_db_key, ver)
+    return ver
 
 
 def _resolve_hud_limit(
@@ -553,13 +673,13 @@ def hud_batch(
     build_unified_timeline,
     get_multi_engine_manager=None,
 ) -> dict[str, Any]:
-    from ..control_store import Store
+    from ..control_store import get_store
     from ..native_host import dashboard, health
 
     captured_ns = time.monotonic_ns()
     instance, service = _hud_read(health, directory) or (None, {})
     ctrl_path = directory / "control.sqlite3"
-    store = _hud_read(Store, ctrl_path, note_instance=instance or "") if _hud_read(ctrl_path.is_file) else None
+    store = _hud_read(get_store, ctrl_path, note_instance=instance or "") if _hud_read(ctrl_path.is_file) else None
 
     active_chat = _active_chat_for_hud()
     current_ver = _hud_state_version(
@@ -676,9 +796,9 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
         ctrl_path = directory / "control.sqlite3"
         if ctrl_path.is_file():
             try:
-                from ..control_store import Store
+                from ..control_store import get_store
 
-                for row in Store(ctrl_path).list_live_engine_prompts():
+                for row in get_store(ctrl_path).list_live_engine_prompts():
                     jid = str(row.get("jobId") or "").strip()
                     if jid:
                         live_prompts_by_id[jid] = row
@@ -766,7 +886,7 @@ def read_ops(
     build_unified_timeline,
     apply_hud_org,
 ) -> dict[str, Any]:
-    from ..control_store import Store
+    from ..control_store import get_store
     from ..native_host import health
 
     active_calls: list[dict[str, Any]] = []
@@ -774,7 +894,7 @@ def read_ops(
     ctrl_path = directory / "control.sqlite3"
     if ctrl_path.is_file():
         instance, _service = health(directory)
-        store = Store(ctrl_path, note_instance=instance or "")
+        store = get_store(ctrl_path, note_instance=instance or "")
         if instance:
             try:
                 active_calls = store.active_calls(instance)

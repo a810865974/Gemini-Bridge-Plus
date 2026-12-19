@@ -152,8 +152,8 @@ async def list_copilot_tabs(port: int = DEFAULT_CDP_PORT, *, timeout: float = 3.
     return out
 
 
-_COPILOT_STATE_JS = r"""
-(() => {
+_COPILOT_STATE_FN_JS = r"""
+(prevSig) => {
   const vis = el => {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
@@ -174,27 +174,85 @@ _COPILOT_STATE_JS = r"""
   const hasCopyBtn = !!(last && last.querySelector('[data-testid="CopyButtonTestId"]'));
   const hasRetryBtn = !!(last && [...last.querySelectorAll('button')].some(b => vis(b) && /重试|try again|retry|regenerate/i.test(b.getAttribute('aria-label') || b.innerText || '')));
   const stopBtn = [...document.querySelectorAll('button')].find(b => vis(b) && /停止响应|停止生成|stop responding|stop generating/i.test(b.getAttribute('aria-label') || b.innerText || ''));
+  const thinkingRe = /^(?:正在思考|正在推理|已推理|思考中|Thinking|Reasoning|Analyzing)/i;
   const thinkingNode = last && [...last.querySelectorAll('button, span, div')].find(el => {
-    if (!vis(el) || el.children.length > 2) return false;
-    const t = (el.innerText || '').trim();
-    return t.length > 0 && t.length <= 40 && /^(?:正在思考|正在推理|已推理|思考中|Thinking|Reasoning|Analyzing)/i.test(t);
+    if (el.children.length > 2) return false;
+    if (el.closest && el.closest('[data-testid="markdown-reply"]')) return false;
+    const t = (el.textContent || '').trim();
+    if (!t || t.length > 40 || !thinkingRe.test(t)) return false;
+    return vis(el);
   });
   const modelBtn = document.querySelector('button[aria-label*="模型选择器"], button[aria-label*="model selector" i]');
+  const doneToolbar = !!(actionsBar && vis(actionsBar)) || hasCopyBtn;
+  const generating = !!stopBtn;
+  const done = doneToolbar && !generating;
+  let h = 2166136261;
+  for (let i = 0; i < replyText.length; i++) {
+    h ^= replyText.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const sig = replyText.length + ':' + (h >>> 0).toString(16);
+  const omitText = typeof prevSig === 'string' && prevSig.length > 0 && sig === prevSig && !done;
   return {
     url: location.href || '',
     login: /login\.microsoftonline\.com|login\.live\.com/i.test(location.hostname || ''),
     ready: document.readyState === 'complete' && !!(box && vis(box)),
     count: responses.length,
-    reply_text: replyText,
+    reply_text: omitText ? null : replyText,
+    reply_text_omitted: omitText,
     reply_len: replyText.length,
-    done_toolbar: !!(actionsBar && vis(actionsBar)) || hasCopyBtn,
+    reply_sig: sig,
+    done_toolbar: doneToolbar,
     has_retry: hasRetryBtn,
-    generating: !!stopBtn,
-    thinking_text: (thinkingNode?.innerText || '').trim(),
+    generating,
+    thinking_text: (thinkingNode?.innerText || thinkingNode?.textContent || '').trim(),
     model_label: (modelBtn?.innerText || modelBtn?.getAttribute('aria-label') || '').trim().slice(0, 40),
   };
-})()
+}
 """
+
+
+def _copilot_state_js(prev_sig: str | int | None = None) -> str:
+    if isinstance(prev_sig, int) and not isinstance(prev_sig, bool):
+        return f"({_COPILOT_STATE_FN_JS})({int(prev_sig)})"
+    arg = json.dumps(prev_sig) if isinstance(prev_sig, str) and prev_sig else "null"
+    return f"({_COPILOT_STATE_FN_JS})({arg})"
+
+
+_COPILOT_STATE_JS = _copilot_state_js(None)
+
+
+def _compute_poll_interval(
+    *,
+    is_new_turn: bool,
+    changed: bool,
+    generating: bool,
+    near_done: bool,
+    has_error: bool,
+    unchanged_s: float,
+) -> float:
+    base = max(0.0, float(_POLL_INTERVAL_S))
+    if base <= 0.0:
+        return 0.0
+    scale = base / 0.4
+    if has_error or near_done:
+        target = 0.4
+    elif changed:
+        target = 0.45
+    elif not is_new_turn:
+        if unchanged_s >= 15.0:
+            target = 1.5
+        elif unchanged_s >= 5.0:
+            target = 0.9
+        else:
+            target = 0.35
+    elif unchanged_s >= 15.0:
+        target = 1.5
+    elif generating and unchanged_s >= 3.0:
+        target = 0.9
+    else:
+        target = 0.45
+    return target * scale
 
 _FOCUS_INPUT_JS = r"""
 (() => {
@@ -415,31 +473,100 @@ class CopilotWebDriver:
         resolved = [str(p.resolve()) for p in files if p.is_file()]
         if not resolved:
             return
-        await cdp.send("DOM.enable", {}, timeout=3.0)
-        root = await cdp.send("DOM.getDocument", {"depth": -1}, timeout=5.0)
-        root_id = int((root.get("root") or {}).get("nodeId") or 0)
-        if not root_id:
-            raise CdpError("Cannot query DOM document root for Copilot file upload.")
-        q = await cdp.send(
-            "DOM.querySelector",
-            {"nodeId": root_id, "selector": 'input[type="file"]#upload-file-button, input[type="file"]'},
-            timeout=3.0,
-        )
-        nid = int(q.get("nodeId") or 0)
-        if not nid:
-            raise CdpError("Copilot file input element not found.")
+
+        def _rem_timeout(cap: float) -> float | None:
+            if deadline is None:
+                return cap
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return None
+            return min(cap, rem)
+
+        selector = 'input[type="file"]#upload-file-button, input[type="file"]'
+        object_id = ""
+        eval_t = _rem_timeout(3.0)
+        if eval_t is None:
+            return
+        try:
+            eval_res = await cdp.send(
+                "Runtime.evaluate",
+                {
+                    "expression": f"document.querySelector({json.dumps(selector)})",
+                    "returnByValue": False,
+                },
+                timeout=eval_t,
+            )
+            if isinstance(eval_res, dict):
+                result_obj = eval_res.get("result")
+                if isinstance(result_obj, dict):
+                    object_id = str(result_obj.get("objectId") or "")
+        except Exception:
+            object_id = ""
         if cancel_event is not None and cancel_event.is_set():
             return
         if deadline is not None and time.monotonic() >= deadline:
             return
-        await cdp.send("DOM.setFileInputFiles", {"nodeId": nid, "files": resolved}, timeout=10.0)
+        uploaded = False
+        if object_id:
+            try:
+                set_t = _rem_timeout(10.0)
+                if set_t is None:
+                    return
+                await cdp.send("DOM.setFileInputFiles", {"objectId": object_id, "files": resolved}, timeout=set_t)
+                uploaded = True
+            except Exception:
+                uploaded = False
+            finally:
+                rel_t = _rem_timeout(2.0)
+                if rel_t is not None:
+                    try:
+                        await cdp.send("Runtime.releaseObject", {"objectId": object_id}, timeout=rel_t)
+                    except Exception:
+                        pass
+        if not uploaded:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            dom_en_t = _rem_timeout(3.0)
+            if dom_en_t is None:
+                return
+            await cdp.send("DOM.enable", {}, timeout=dom_en_t)
+            doc_t = _rem_timeout(5.0)
+            if doc_t is None:
+                return
+            root = await cdp.send("DOM.getDocument", {"depth": -1}, timeout=doc_t)
+            root_id = int((root.get("root") or {}).get("nodeId") or 0)
+            if not root_id:
+                raise CdpError("Cannot query DOM document root for Copilot file upload.")
+            q_t = _rem_timeout(3.0)
+            if q_t is None:
+                return
+            q = await cdp.send(
+                "DOM.querySelector",
+                {"nodeId": root_id, "selector": selector},
+                timeout=q_t,
+            )
+            nid = int(q.get("nodeId") or 0)
+            if not nid:
+                raise CdpError("Copilot file input element not found.")
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            set_t = _rem_timeout(10.0)
+            if set_t is None:
+                return
+            await cdp.send("DOM.setFileInputFiles", {"nodeId": nid, "files": resolved}, timeout=set_t)
         stems = [Path(f).stem.lower() for f in resolved]
         stems_json = json.dumps(stems, ensure_ascii=False)
         wait_deadline = time.monotonic() + 12.0
         if deadline is not None:
             wait_deadline = min(wait_deadline, deadline)
         while time.monotonic() < wait_deadline:
-            if await _sleep_or_cancel(0.5, cancel_event):
+            rem_wait = wait_deadline - time.monotonic()
+            if rem_wait <= 0.0:
+                break
+            if await _sleep_or_cancel(min(0.5, rem_wait), cancel_event):
+                return
+            ready_t = _rem_timeout(3.0)
+            if ready_t is None:
                 return
             ready = await cdp.eval(
                 f"""(() => {{
@@ -450,10 +577,12 @@ class CopilotWebDriver:
                     const busy = scope && scope.querySelector('[role="progressbar"], [aria-busy="true"]');
                     return !busy;
                 }})()""",
-                timeout=3.0,
+                timeout=ready_t,
             )
             if ready:
-                await _sleep_or_cancel(0.8, cancel_event)
+                rem_after = wait_deadline - time.monotonic()
+                if rem_after > 0.0:
+                    await _sleep_or_cancel(min(0.8, rem_after), cancel_event)
                 break
 
     async def _submit_prompt(
@@ -509,18 +638,103 @@ class CopilotWebDriver:
         deadline = time.monotonic() + timeout_s
         last_change = time.monotonic()
         last_text = ""
+        last_sig: str | None = None
+        last_omitted = False
         last_thinking = ""
         last_model = ""
         last_url = ""
         settled_since: float | None = None
         retry_err_since: float | None = None
 
+        def _clamp_poll_sleep(poll_s: float, rem: float) -> float | None:
+            if rem <= 0.0:
+                return None
+            if poll_s <= 0.0:
+                return 0.0
+            if rem < 3.0:
+                poll_s = min(poll_s, 0.35)
+            return min(poll_s, max(0.0, rem - 0.05))
+
+        def _rem_eval_timeout(cap: float) -> float | None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return None
+            return min(cap, rem)
+
+        async def _refresh_if_omitted(was_generating: bool = False) -> bool:
+            """Force a full snapshot if the latest poll omitted text.
+
+            Returns True when the full snapshot reveals actual progress
+            (new text, active generation, or completion toolbar) within the
+            remaining deadline so the main loop should continue instead of
+            emitting a premature stalled/empty_response verdict.
+            """
+            nonlocal last_text, last_sig, last_model, last_url, last_omitted
+            nonlocal last_change, settled_since, retry_err_since
+            if not last_omitted:
+                return False
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            rem_t = _rem_eval_timeout(1.5)
+            if rem_t is None:
+                return False
+            try:
+                fresh = await cdp.eval(_copilot_state_js(None), timeout=rem_t)
+            except Exception:
+                return False
+            if not isinstance(fresh, dict):
+                return False
+            if fresh.get("url"):
+                last_url = str(fresh.get("url") or "")
+            if fresh.get("model_label"):
+                last_model = str(fresh.get("model_label") or "")
+            if fresh.get("reply_text_omitted"):
+                return False
+            last_omitted = False
+            f_count = int(fresh.get("count") or 0)
+            f_text = str(fresh.get("reply_text") or "").strip()
+            f_generating = bool(fresh.get("generating"))
+            f_done_toolbar = bool(fresh.get("done_toolbar"))
+            f_is_new = f_count > baseline_count or (
+                f_count == baseline_count and bool(f_text) and f_text != prev_text
+            )
+            if not f_is_new:
+                return False
+            progressed = False
+            if f_text:
+                sig_val = fresh.get("reply_sig")
+                last_sig = sig_val if isinstance(sig_val, str) and sig_val else None
+            if f_text != last_text:
+                last_text = f_text
+                last_change = time.monotonic()
+                settled_since = None
+                retry_err_since = None
+                progressed = True
+                if on_text and f_text:
+                    try:
+                        on_text(f_text)
+                    except Exception:
+                        pass
+            if f_generating and not was_generating:
+                last_change = time.monotonic()
+                retry_err_since = None
+                settled_since = None
+                progressed = True
+            elif f_text and f_done_toolbar and not f_generating:
+                retry_err_since = None
+                if settled_since is None:
+                    settled_since = time.monotonic()
+                progressed = True
+            return progressed and time.monotonic() < deadline
+
         while time.monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 return "cancelled", last_text, last_model, last_url, ""
-            eval_timeout = min(5.0, max(0.1, deadline - time.monotonic()))
+            eval_timeout = _rem_eval_timeout(5.0)
+            if eval_timeout is None:
+                break
             try:
-                st = await cdp.eval(_COPILOT_STATE_JS, timeout=eval_timeout)
+                st = await cdp.eval(_copilot_state_js(last_sig), timeout=eval_timeout)
             except TimeoutError:
                 if time.monotonic() >= deadline:
                     break
@@ -528,7 +742,18 @@ class CopilotWebDriver:
             if cancel_event is not None and cancel_event.is_set():
                 return "cancelled", last_text, last_model, last_url, ""
             if not isinstance(st, dict):
-                if await _sleep_or_cancel(_POLL_INTERVAL_S, cancel_event):
+                poll_s = _compute_poll_interval(
+                    is_new_turn=bool(last_text),
+                    changed=False,
+                    generating=False,
+                    near_done=False,
+                    has_error=True,
+                    unchanged_s=0.0,
+                )
+                sleep_s = _clamp_poll_sleep(poll_s, deadline - time.monotonic())
+                if sleep_s is None:
+                    break
+                if await _sleep_or_cancel(sleep_s, cancel_event):
                     return "cancelled", last_text, last_model, last_url, ""
                 continue
             if st.get("url"):
@@ -538,17 +763,27 @@ class CopilotWebDriver:
             if st.get("login"):
                 return "login_required", "", last_model, last_url, "Copilot 会话需要登录，请在浏览器中完成微软账号登录后重试。"
             count = int(st.get("count") or 0)
-            cur_text = str(st.get("reply_text") or "").strip()
+            reply_omitted = bool(st.get("reply_text_omitted"))
+            last_omitted = reply_omitted
+            if reply_omitted:
+                cur_text = last_text
+            else:
+                cur_text = str(st.get("reply_text") or "").strip()
             thinking_text = str(st.get("thinking_text") or "").strip()
             generating = bool(st.get("generating"))
             done_toolbar = bool(st.get("done_toolbar"))
             has_retry = bool(st.get("has_retry"))
 
+            changed = False
             is_new_turn = count > baseline_count or (count == baseline_count and bool(cur_text) and cur_text != prev_text)
             if is_new_turn:
+                if not reply_omitted:
+                    sig_val = st.get("reply_sig")
+                    last_sig = (sig_val if isinstance(sig_val, str) and sig_val else None) if cur_text else None
                 if cur_text != last_text:
                     last_text = cur_text
                     last_change = time.monotonic()
+                    changed = True
                     settled_since = None
                     retry_err_since = None
                     if on_text and cur_text:
@@ -561,6 +796,7 @@ class CopilotWebDriver:
                 if thinking_text and thinking_text != last_thinking:
                     last_thinking = thinking_text
                     last_change = time.monotonic()
+                    changed = True
                     settled_since = None
                     retry_err_since = None
                     if on_progress:
@@ -571,7 +807,9 @@ class CopilotWebDriver:
                     if retry_err_since is None:
                         retry_err_since = time.monotonic()
                     elif (time.monotonic() - retry_err_since) >= _RETRY_ERROR_GRACE_S:
-                        return "empty_response", cur_text, last_model, last_url, "Copilot 生成异常中止（页面出现重试按钮）"
+                        if await _refresh_if_omitted(was_generating=generating):
+                            continue
+                        return "empty_response", last_text or cur_text, last_model, last_url, "Copilot 生成异常中止（页面出现重试按钮）"
                 else:
                     retry_err_since = None
                 if cur_text and not generating and done_toolbar:
@@ -583,10 +821,27 @@ class CopilotWebDriver:
                     settled_since = None
             else:
                 retry_err_since = None
+                if not last_text:
+                    last_sig = None
+            now = time.monotonic()
+            unchanged_s = max(0.0, now - last_change)
             eff_stall_s = max(self.stall_timeout_s, 240.0) if generating else self.stall_timeout_s
-            if (time.monotonic() - last_change) >= eff_stall_s:
+            if unchanged_s >= eff_stall_s:
+                if await _refresh_if_omitted(was_generating=generating):
+                    continue
                 return "stalled", last_text, last_model, last_url, f"Copilot 超过 {int(eff_stall_s)}s 未完成生成"
-            if await _sleep_or_cancel(_POLL_INTERVAL_S, cancel_event):
+            poll_s = _compute_poll_interval(
+                is_new_turn=is_new_turn,
+                changed=changed,
+                generating=generating,
+                near_done=settled_since is not None or done_toolbar,
+                has_error=retry_err_since is not None,
+                unchanged_s=unchanged_s,
+            )
+            sleep_s = _clamp_poll_sleep(poll_s, deadline - now)
+            if sleep_s is None:
+                break
+            if await _sleep_or_cancel(sleep_s, cancel_event):
                 return "cancelled", last_text, last_model, last_url, ""
 
         return "timeout", last_text, last_model, last_url, f"Copilot 响应超时（>{int(timeout_s)}s）"

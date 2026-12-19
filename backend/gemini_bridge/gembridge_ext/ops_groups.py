@@ -702,7 +702,10 @@ def _merge_step_context(cur, item):
         cur["turnPrompt"] = cur["turnPrompt"] or item["turnPrompt"]
 
 
-def _restore_root_context(steps, followups, source):
+def _restore_root_context(steps, followups, source) -> bool:
+    grouping_changed = False
+    if not followups:
+        return False
     for root in steps:
         related = followups.get(id(root))
         if not related or root.get("_ambiguousJob"):
@@ -736,9 +739,13 @@ def _restore_root_context(steps, followups, source):
             early.append(poll)
         if not early:
             continue
+        before_group_key = (root.get("chatId"), root.get("projectId"), root.get("connectionId"))
         root["turnId"] = expected
         for candidate in early:
             _merge_step_context(root, candidate)
+        if (root.get("chatId"), root.get("projectId"), root.get("connectionId")) != before_group_key:
+            grouping_changed = True
+    return grouping_changed
 
 
 def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
@@ -874,8 +881,8 @@ def build_ops_groups(
     steps.sort(key=sort_key)
     engine_matches = _match_engine_usage(steps, engine_usage)
     followups_by_root = _index_engine_followups(steps, engine_matches)
-    _restore_root_context(steps, followups_by_root, source)
-    followups_by_root = _index_engine_followups(steps, engine_matches)
+    if followups_by_root and _restore_root_context(steps, followups_by_root, source):
+        followups_by_root = _index_engine_followups(steps, engine_matches)
     for step in steps:
         step.pop("_ambiguousJob", None)
     attached_ids = {id(step) for entries in followups_by_root.values() for step in entries}
@@ -951,6 +958,7 @@ def build_ops_groups(
         return best[1] if best is not None else None
 
     if alt_chat_recs or gw_recs:
+        changed_seen_by_rec: dict[int, set[str]] = {}
         for step in steps:
             if id(step) in attached_ids or step.get("action") in ("mcp_hub_call", "agent_consult", "agent_delegate", "agent_job_status", "agent_job_cancel"):
                 continue
@@ -980,11 +988,19 @@ def build_ops_groups(
                             "connectionId": step.get("connectionId") or "",
                         }
                     )
-                for fp in _extract_step_changed_files(step):
+                step_changed = _extract_step_changed_files(step)
+                if step_changed:
                     changed = rec.setdefault("changedFiles", [])
-                    norm_fp = fp.replace("\\", "/")
-                    if not any(str(existing).replace("\\", "/") == norm_fp for existing in changed):
-                        changed.append(fp)
+                    rec_key = id(rec)
+                    seen_norm = changed_seen_by_rec.get(rec_key)
+                    if seen_norm is None:
+                        seen_norm = {str(existing).replace("\\", "/") for existing in changed}
+                        changed_seen_by_rec[rec_key] = seen_norm
+                    for fp in step_changed:
+                        norm_fp = fp.replace("\\", "/")
+                        if norm_fp not in seen_norm:
+                            seen_norm.add(norm_fp)
+                            changed.append(fp)
                 attached_ids.add(id(step))
     grouped_followups = []
 

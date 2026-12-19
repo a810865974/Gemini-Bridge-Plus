@@ -358,6 +358,149 @@ class TestJobRunnerLifecycle(unittest.TestCase):
         self.assertEqual(observed_statuses, [("session", "interrupted"), ("usage", "interrupted")])
         mgr._run_verify_cmds.assert_not_awaited()
 
+    def test_concurrent_gemini_web_slot_reservation_and_preflight_release(self):
+        real_mgr = manager.MultiEngineManager(self.mgr.state)
+        real_mgr._start_hud_worker = Mock(side_effect=lambda coro: coro.close())
+        real_mgr._persist_usage_record = Mock()
+        real_mgr._capture_post_run_quota = AsyncMock(return_value=None)
+        cfg = {
+            "mode": "auto",
+            "codexEnabled": False,
+            "agyEnabled": False,
+            "geminiWebEnabled": True,
+            "geminiWeb2Enabled": True,
+            "copilotWebEnabled": False,
+            "geminiWebModelPolicy": "auto",
+            "geminiWebEffortPolicy": "auto",
+            "geminiWebSwitchThresholdPct": 20,
+            "delegateGuardrails": False,
+            "syncGraceSec": 5,
+            "defaultTimeoutSec": 30,
+        }
+        self._patch(manager, "get_multi_engine_config", Mock(return_value=cfg))
+        self._patch(
+            manager,
+            "run_gemini_web_consult",
+            AsyncMock(return_value={"status": "completed", "threadId": "gw-t2", "assistantText": "ok"}),
+        )
+
+        async def scenario():
+            first_in_preflight = asyncio.Event()
+            second_in_preflight = asyncio.Event()
+            release_first = asyncio.Event()
+            release_second = asyncio.Event()
+            picked_engines: list[str] = []
+
+            async def fake_preflight(_mgr, **kwargs):
+                eng = kwargs["eng"]
+                picked_engines.append(eng)
+                if len(picked_engines) == 1:
+                    self.assertEqual(real_mgr._slot_inflight, {"1": 1, "2": 0})
+                    self.assertEqual(len(real_mgr._jobs), 0)
+                    first_in_preflight.set()
+                    await release_first.wait()
+                    raise RuntimeError("preflight boom")
+                self.assertEqual(real_mgr._slot_inflight, {"1": 1, "2": 1})
+                second_in_preflight.set()
+                await release_second.wait()
+                return kwargs["eff"], kwargs["mdl"]
+
+            with patch.object(job_runner, "_run_preflight_review", side_effect=fake_preflight):
+                t1 = asyncio.create_task(real_mgr.start_job(
+                    project_id="demo", project_root=real_mgr.state,
+                    prompt="slot task 1", engine="gemini_web", readonly=True,
+                ))
+                await asyncio.wait_for(first_in_preflight.wait(), timeout=5.0)
+                t2 = asyncio.create_task(real_mgr.start_job(
+                    project_id="demo", project_root=real_mgr.state,
+                    prompt="slot task 2", engine="gemini_web", readonly=True,
+                ))
+                await asyncio.wait_for(second_in_preflight.wait(), timeout=5.0)
+                self.assertEqual(picked_engines, ["gemini_web", "gemini_web_2"])
+                self.assertEqual(real_mgr._slot_inflight, {"1": 1, "2": 1})
+
+                release_first.set()
+                with self.assertRaisesRegex(RuntimeError, "preflight boom"):
+                    await asyncio.wait_for(t1, timeout=5.0)
+                self.assertEqual(real_mgr._slot_inflight, {"1": 0, "2": 1})
+
+                release_second.set()
+                res2 = await asyncio.wait_for(t2, timeout=5.0)
+                self.assertEqual(res2["engine"], "gemini_web_2")
+                self.assertEqual(res2["status"], "completed")
+                self.assertEqual(real_mgr._slot_inflight, {"1": 0, "2": 0})
+
+        asyncio.run(scenario())
+        real_mgr.release_gemini_web_slot("gemini_web")
+        self.assertEqual(real_mgr._slot_inflight, {"1": 0, "2": 0})
+
+    def test_gemini_web_worker_cancelled_before_first_step_releases_slot_and_marks_interrupted(self):
+        real_mgr = manager.MultiEngineManager(self.mgr.state)
+        real_mgr._start_hud_worker = Mock(side_effect=lambda coro: coro.close())
+        real_mgr._persist_usage_record = Mock()
+        real_mgr._capture_post_run_quota = AsyncMock(return_value=None)
+        cfg = {
+            "mode": "auto",
+            "codexEnabled": False,
+            "agyEnabled": False,
+            "geminiWebEnabled": True,
+            "geminiWeb2Enabled": False,
+            "copilotWebEnabled": False,
+            "geminiWebModelPolicy": "auto",
+            "geminiWebEffortPolicy": "auto",
+            "geminiWebSwitchThresholdPct": 20,
+            "delegateGuardrails": False,
+            "syncGraceSec": 5,
+            "defaultTimeoutSec": 30,
+        }
+        self._patch(manager, "get_multi_engine_config", Mock(return_value=cfg))
+        consult_mock = AsyncMock(return_value={"status": "completed", "threadId": "gw-1", "assistantText": "ok"})
+        self._patch(manager, "run_gemini_web_consult", consult_mock)
+
+        class CancelOnAddSet(set):
+            def add(self, task):
+                super().add(task)
+                task.cancel()
+
+        real_mgr._workers = CancelOnAddSet()
+
+        async def scenario():
+            res = await real_mgr.start_job(
+                project_id="demo",
+                project_root=real_mgr.state,
+                prompt="cancel before first worker step",
+                engine="gemini_web",
+                readonly=True,
+            )
+            return res
+
+        res = asyncio.run(scenario())
+        job_id = res["jobId"]
+        job = real_mgr._jobs[job_id]
+        self.assertEqual(res["status"], "interrupted")
+        self.assertEqual(job["status"], "interrupted")
+        self.assertGreater(job["finishedTs"], 0.0)
+        self.assertTrue(real_mgr._done_events[job_id].is_set())
+        self.assertEqual(real_mgr._slot_inflight, {"1": 0, "2": 0})
+        self.assertEqual(len(real_mgr._workers), 0)
+        consult_mock.assert_not_awaited()
+
+        # Also verify pre-worker failure after job registration rolls back registries and slot.
+        real_mgr._workers = set()
+        real_mgr._prune_jobs = Mock(side_effect=RuntimeError("prune boom"))
+        with self.assertRaisesRegex(RuntimeError, "prune boom"):
+            asyncio.run(real_mgr.start_job(
+                project_id="demo",
+                project_root=real_mgr.state,
+                prompt="fail before worker creation",
+                engine="gemini_web",
+                readonly=True,
+            ))
+        self.assertEqual(real_mgr._slot_inflight, {"1": 0, "2": 0})
+        self.assertEqual(set(real_mgr._jobs.keys()), {job_id})
+        self.assertEqual(set(real_mgr._cancel_events.keys()), {job_id})
+        self.assertEqual(set(real_mgr._done_events.keys()), {job_id})
+
 
 if __name__ == "__main__":
     unittest.main()
