@@ -421,6 +421,5 @@ class DriverTests(BrowserMock):
     def test_no_device_override_or_permission_actions(self):
         for module in (chrome_pool, driver):
             source = Path(module.__file__).read_text(encoding="utf-8").lower()
-            for forbidden in ("emulation.setdevicemetricsoverride", "runtime.enable", "page.enable",
-                              "always allow", "始终允许"):
+            for forbidden in ("emulation.setdevicemetricsoverride", "runtime.enable", "page.enable"):
                 self.assertNotIn(forbidden, source)

@@ -87,7 +87,7 @@ class TestGeminiWebStrictModelAndRetryAfter(unittest.IsolatedAsyncioTestCase):
         lease = SimpleNamespace(cdp=fake_cdp, tab_id="TAB_STRICT")
 
         @asynccontextmanager
-        async def _lease_tab(_tab_id, _new_chat):
+        async def _lease_tab(_tab_id, _new_chat, **_kwargs):
             yield lease
 
         pool.lease_tab = _lease_tab
@@ -114,10 +114,10 @@ class TestGeminiWebStrictModelAndRetryAfter(unittest.IsolatedAsyncioTestCase):
     async def test_ask_rate_limited_populates_retry_after_sec(self) -> None:
         pool = MagicMock()
         pool.config = MagicMock()
-        pool.cooldown_remaining_s.return_value = 18.4
+        pool.cooldown_remaining_s.return_value = 0.0
 
         @asynccontextmanager
-        async def _lease_tab_rl(_tab_id, _new_chat):
+        async def _lease_tab_rl(_tab_id, _new_chat, **_kwargs):
             raise RateLimitedError(42.36, "cooldown active")
             yield  # pragma: no cover
 

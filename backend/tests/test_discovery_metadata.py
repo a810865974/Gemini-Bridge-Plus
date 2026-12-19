@@ -97,7 +97,10 @@ class DiscoveryMetadataTests(unittest.TestCase):
         from gemini_bridge.file_cards import FileCards
         from gemini_bridge.control_store import Store
 
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as tmp:
+        with tempfile.TemporaryDirectory(
+            dir=Path(__file__).resolve().parent,
+            ignore_cleanup_errors=True,
+        ) as tmp:
             root = Path(tmp).resolve()
             project = root / "project"
             project.mkdir()
