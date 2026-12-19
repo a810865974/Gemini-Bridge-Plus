@@ -593,9 +593,10 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         start_char: int = 0,
         max_chars: int = 24_000,
         max_pages: int = 40,
+        ocr: bool = True,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Extract structured text and Markdown tables from local Office/PDF documents (.pdf, .docx, .xlsx, .pptx) without manual upload."""
+        """Extract structured text, Markdown tables, and local OCR from embedded/scanned PDF images (.pdf, .docx, .xlsx, .pptx) without manual upload."""
         _, _, root = ctx.projects.select(project, None)
         return await asyncio.to_thread(
             parse_doc_impl,
@@ -606,6 +607,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             start_char=start_char,
             max_chars=max_chars,
             max_pages=max_pages,
+            ocr=ocr,
         )
 
 

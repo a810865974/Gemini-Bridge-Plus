@@ -8,6 +8,7 @@ import ast
 import base64
 import fnmatch
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
 from typing import Any
 import xml.etree.ElementTree as ET
 import zipfile
@@ -1173,14 +1176,156 @@ def project_inspect_impl(
 # 2. parse_doc: local Office & PDF text extraction (.pdf/.docx/.xlsx/.pptx)
 # ---------------------------------------------------------------------------
 
-def _extract_pdf(path: Path, max_pages: int) -> tuple[str, dict[str, Any]]:
+_PDF_OCR_MIN_IMG_SIDE = 80
+_PDF_OCR_MIN_IMG_AREA = 10_000
+_PDF_OCR_MAX_IMG_PIXELS = 25_000_000
+_PDF_OCR_MAX_UNITS = 32
+_PDF_OCR_TIME_BUDGET_SEC = 45.0
+_PDF_OCR_SCAN_TEXT_THRESHOLD = 20
+_PDF_OCR_SCAN_DPI = 180
+_PDF_OCR_SCAN_MAX_DIM = 2400
+_PDF_OCR_MAX_IMG_BYTES = 16 * 1024 * 1024
+_PDF_OCR_MIN_SCORE = 0.4
+
+_RAPIDOCR_LOCK = threading.Lock()
+_RAPIDOCR_CALL_LOCK = threading.Lock()
+_RAPIDOCR_ENGINE: Any = None
+_RAPIDOCR_LOAD_ERROR: str | None = None
+
+
+def _get_rapidocr() -> tuple[Any, str | None]:
+    global _RAPIDOCR_ENGINE, _RAPIDOCR_LOAD_ERROR
+    if _RAPIDOCR_ENGINE is not None or _RAPIDOCR_LOAD_ERROR is not None:
+        return _RAPIDOCR_ENGINE, _RAPIDOCR_LOAD_ERROR
+    with _RAPIDOCR_LOCK:
+        if _RAPIDOCR_ENGINE is not None or _RAPIDOCR_LOAD_ERROR is not None:
+            return _RAPIDOCR_ENGINE, _RAPIDOCR_LOAD_ERROR
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+
+            _RAPIDOCR_ENGINE = RapidOCR()
+        except Exception as exc:
+            _RAPIDOCR_LOAD_ERROR = str(exc)
+    return _RAPIDOCR_ENGINE, _RAPIDOCR_LOAD_ERROR
+
+
+def _run_rapidocr(ocr_engine: Any, img_bytes: bytes) -> str:
+    if not img_bytes or len(img_bytes) > _PDF_OCR_MAX_IMG_BYTES:
+        return ""
+    with _RAPIDOCR_CALL_LOCK:
+        result, _ = ocr_engine(img_bytes)
+    if not result:
+        return ""
+    lines: list[str] = []
+    for item in result:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        text = str(item[1] or "").strip()
+        if not text:
+            continue
+        if len(item) >= 3 and item[2] is not None:
+            try:
+                if float(item[2]) < _PDF_OCR_MIN_SCORE:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        lines.append(text)
+    return "\n".join(lines).strip()
+
+
+def _flatten_alpha_to_white_png(png_bytes: bytes) -> bytes:
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                out = io.BytesIO()
+                bg.save(out, format="PNG")
+                return out.getvalue()
+    except Exception:
+        pass
+    return png_bytes
+
+
+def _extract_embedded_image_bytes(fitz_mod: Any, doc: Any, xref: int) -> bytes | None:
+    try:
+        info = doc.extract_image(xref)
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    w = int(info.get("width") or 0)
+    h = int(info.get("height") or 0)
+    if (
+        w < _PDF_OCR_MIN_IMG_SIDE
+        or h < _PDF_OCR_MIN_IMG_SIDE
+        or (w * h) < _PDF_OCR_MIN_IMG_AREA
+        or (w * h) > _PDF_OCR_MAX_IMG_PIXELS
+    ):
+        return None
+    ext = str(info.get("ext") or "").lower()
+    cs = int(info.get("colorspace") or 0)
+    smask = int(info.get("smask") or 0)
+    raw = info.get("image")
+    # Only pass raw bytes directly for opaque Gray/RGB non-alpha formats without external SMask.
+    if (
+        ext in ("jpg", "jpeg", "bmp", "webp")
+        and cs in (1, 3)
+        and smask == 0
+        and isinstance(raw, (bytes, bytearray))
+    ):
+        if 0 < len(raw) <= _PDF_OCR_MAX_IMG_BYTES:
+            return bytes(raw)
+        return None
+    pix = None
+    mask_pix = None
+    merged = None
+    rgb = None
+    try:
+        pix = fitz_mod.Pixmap(doc, xref)
+        if smask > 0:
+            try:
+                mask_pix = fitz_mod.Pixmap(doc, smask)
+                if mask_pix.width == pix.width and mask_pix.height == pix.height:
+                    merged = fitz_mod.Pixmap(pix, mask_pix)
+                    pix = merged
+            except Exception:
+                pass
+        if pix.n - pix.alpha > 3:
+            rgb = fitz_mod.Pixmap(fitz_mod.csRGB, pix)
+            pix = rgb
+        if pix.alpha:
+            data = _flatten_alpha_to_white_png(pix.tobytes("png"))
+        else:
+            data = pix.tobytes("png")
+        return data if 0 < len(data) <= _PDF_OCR_MAX_IMG_BYTES else None
+    except Exception:
+        return None
+    finally:
+        rgb = None
+        merged = None
+        mask_pix = None
+        pix = None
+
+
+def _extract_pdf_pypdf(path: Path, max_pages: int, *, ocr: bool) -> tuple[str, dict[str, Any]]:
     try:
         from pypdf import PdfReader
     except Exception as exc:
         raise RuntimeError(
-            f"PDF 解析需要 pypdf（当前环境未安装）：{exc}。可在虚拟环境执行 pip install pypdf。"
+            f"PDF 解析需要 pymupdf 或 pypdf（当前环境均未安装）：{exc}。可执行 uv pip install pymupdf rapidocr-onnxruntime。"
         ) from exc
     reader = PdfReader(str(path))
+    if reader.is_encrypted:
+        try:
+            decrypted = reader.decrypt("")
+        except Exception as exc:
+            raise ValueError("PDF is password-protected and cannot be parsed.") from exc
+        if not decrypted:
+            raise ValueError("PDF is password-protected and cannot be parsed.")
     total = len(reader.pages)
     limit = min(total, max(1, max_pages))
     parts: list[str] = []
@@ -1191,7 +1336,155 @@ def _extract_pdf(path: Path, max_pages: int) -> tuple[str, dict[str, Any]]:
             txt = ""
         if txt:
             parts.append(f"--- Page {i + 1}/{total} ---\n{txt}")
-    return "\n\n".join(parts), {"doc_type": "pdf", "total_pages": total, "parsed_pages": limit}
+    return "\n\n".join(parts), {
+        "doc_type": "pdf",
+        "engine": "pypdf",
+        "total_pages": total,
+        "parsed_pages": limit,
+        "ocr_enabled": bool(ocr),
+        "ocr_available": False,
+        "ocr_pages": 0,
+        "ocr_images": 0,
+        "ocr_truncated": False,
+    }
+
+
+def _extract_pdf(path: Path, max_pages: int, *, ocr: bool = True) -> tuple[str, dict[str, Any]]:
+    try:
+        import fitz  # PyMuPDF
+    except Exception:
+        return _extract_pdf_pypdf(path, max_pages=max_pages, ocr=ocr)
+
+    ocr_engine: Any = None
+    ocr_available = False
+    ocr_err: str | None = None
+    ocr_checked = False
+
+    def _ensure_ocr() -> Any:
+        nonlocal ocr_engine, ocr_available, ocr_err, ocr_checked
+        if not ocr:
+            return None
+        if not ocr_checked:
+            ocr_checked = True
+            ocr_engine, ocr_err = _get_rapidocr()
+            ocr_available = ocr_engine is not None
+        return ocr_engine
+
+    parts: list[str] = []
+    ocr_pages = 0
+    ocr_images = 0
+    ocr_units = 0
+    ocr_truncated = False
+    seen_xrefs: set[int] = set()
+    ocr_start: float | None = None
+
+    def _ocr_budget_ok() -> bool:
+        nonlocal ocr_truncated
+        if ocr_units >= _PDF_OCR_MAX_UNITS:
+            ocr_truncated = True
+            return False
+        if ocr_start is not None and (time.monotonic() - ocr_start) >= _PDF_OCR_TIME_BUDGET_SEC:
+            ocr_truncated = True
+            return False
+        return True
+
+    with fitz.open(str(path)) as doc:
+        if doc.is_encrypted and not doc.authenticate(""):
+            raise ValueError("PDF is password-protected and cannot be parsed.")
+        total = len(doc)
+        limit = min(total, max(1, max_pages))
+        base_scale = _PDF_OCR_SCAN_DPI / 72.0
+
+        for i in range(limit):
+            page = doc[i]
+            try:
+                native_txt = (page.get_text("text") or "").strip()
+            except Exception:
+                native_txt = ""
+
+            page_sections: list[str] = []
+            if native_txt:
+                page_sections.append(native_txt)
+
+            if ocr and not ocr_truncated:
+                try:
+                    page_imgs = page.get_images(full=True) or []
+                except Exception:
+                    page_imgs = []
+                try:
+                    has_drawings = bool(page.get_drawings())
+                except Exception:
+                    has_drawings = False
+                is_scan_page = len(native_txt) < _PDF_OCR_SCAN_TEXT_THRESHOLD and (
+                    bool(page_imgs) or has_drawings
+                )
+                if is_scan_page:
+                    engine = _ensure_ocr()
+                    if engine is not None and _ocr_budget_ok():
+                        if ocr_start is None:
+                            ocr_start = time.monotonic()
+                        pix = None
+                        try:
+                            rect = page.rect
+                            max_side = max(float(rect.width or 0.0), float(rect.height or 0.0), 1.0)
+                            scale = min(base_scale, _PDF_OCR_SCAN_MAX_DIM / max_side)
+                            pix = page.get_pixmap(
+                                matrix=fitz.Matrix(scale, scale),
+                                colorspace=fitz.csRGB,
+                                alpha=False,
+                            )
+                            scan_txt = _run_rapidocr(engine, pix.tobytes("png"))
+                            ocr_units += 1
+                            ocr_pages += 1
+                            if scan_txt:
+                                page_sections.append(f"[OCR · Page {i + 1}]\n{scan_txt}")
+                        except Exception:
+                            pass
+                        finally:
+                            pix = None
+                elif page_imgs:
+                    engine = _ensure_ocr()
+                    if engine is not None:
+                        img_idx = 0
+                        for img_info in page_imgs:
+                            if not _ocr_budget_ok():
+                                break
+                            xref = int(img_info[0]) if img_info else 0
+                            if xref <= 0 or xref in seen_xrefs:
+                                continue
+                            seen_xrefs.add(xref)
+                            img_bytes = _extract_embedded_image_bytes(fitz, doc, xref)
+                            if not img_bytes:
+                                continue
+                            if ocr_start is None:
+                                ocr_start = time.monotonic()
+                            try:
+                                img_txt = _run_rapidocr(engine, img_bytes)
+                            except Exception:
+                                img_txt = ""
+                            ocr_units += 1
+                            ocr_images += 1
+                            if img_txt:
+                                img_idx += 1
+                                page_sections.append(f"[OCR · Page {i + 1} · Image {img_idx}]\n{img_txt}")
+
+            if page_sections:
+                parts.append(f"--- Page {i + 1}/{total} ---\n" + "\n\n".join(page_sections))
+
+    meta: dict[str, Any] = {
+        "doc_type": "pdf",
+        "engine": "pymupdf",
+        "total_pages": total,
+        "parsed_pages": limit,
+        "ocr_enabled": bool(ocr),
+        "ocr_available": ocr_available if ocr_checked else None,
+        "ocr_pages": ocr_pages,
+        "ocr_images": ocr_images,
+        "ocr_truncated": ocr_truncated,
+    }
+    if ocr_err:
+        meta["ocr_note"] = f"RapidOCR unavailable: {ocr_err}"
+    return "\n\n".join(parts), meta
 
 
 def _extract_docx(path: Path) -> tuple[str, dict[str, Any]]:
@@ -1357,6 +1650,7 @@ def parse_doc_impl(
     start_char: int = 0,
     max_chars: int = 24_000,
     max_pages: int = 40,
+    ocr: bool = True,
 ) -> dict[str, Any]:
     raw = str(raw_path or "").strip()
     if not raw:
@@ -1387,7 +1681,7 @@ def parse_doc_impl(
         raise ValueError(f"Document exceeds {MAX_DOC_BYTES // (1024 * 1024)} MiB limit.")
 
     if ext == ".pdf":
-        full_text, meta = _extract_pdf(target, max_pages=max_pages)
+        full_text, meta = _extract_pdf(target, max_pages=max_pages, ocr=ocr)
     elif ext == ".docx":
         full_text, meta = _extract_docx(target)
     elif ext == ".xlsx":

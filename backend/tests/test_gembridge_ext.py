@@ -1339,6 +1339,89 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(ppt_res["ok"])
             self.assertIn("Slide Title", ppt_res["content"])
 
+    def test_parse_doc_pdf_pymupdf_and_ocr(self) -> None:
+        import importlib.util
+        import io
+        from unittest.mock import patch
+
+        missing = [
+            mod for mod in ("fitz", "PIL", "rapidocr_onnxruntime") if importlib.util.find_spec(mod) is None
+        ]
+        if missing:
+            self.skipTest(f"Optional PDF OCR dependencies not installed: {', '.join(missing)}")
+
+        import fitz
+        from PIL import Image, ImageDraw, ImageFont
+        from gemini_bridge.gembridge_ext import power_pack
+        from gemini_bridge.gembridge_ext.power_pack import parse_doc_impl
+
+        def _make_text_png(label: str, size: tuple[int, int] = (520, 140)) -> bytes:
+            img = Image.new("RGB", size, "white")
+            draw = ImageDraw.Draw(img)
+            try:
+                font = ImageFont.load_default(size=32)
+            except TypeError:
+                font = ImageFont.load_default()
+            draw.text((24, 48), label, fill="black", font=font)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdf_path = root / "mixed_scan.pdf"
+            scan_png = _make_text_png("SCAN PAGE 2026")
+            embed_png = _make_text_png("EMBEDDED DIAGRAM 99")
+
+            doc = fitz.open()
+            # Page 1: pure native text (must not trigger OCR)
+            p1 = doc.new_page()
+            p1.insert_text((72, 72), "Native text page one with plenty of selectable text.")
+            # Page 2: image-only scanned page (triggers full-page scan OCR)
+            p2 = doc.new_page()
+            p2.insert_image(fitz.Rect(40, 40, 560, 180), stream=scan_png)
+            # Page 3: mixed text + embedded image (triggers embedded image OCR)
+            p3 = doc.new_page()
+            p3.insert_text((72, 72), "Mixed page three header with native selectable text.")
+            p3.insert_image(fitz.Rect(40, 140, 560, 280), stream=embed_png)
+            p3_xref = p3.get_images(full=True)[0][0]
+            # Page 4: mixed text + reused same xref image (must be deduplicated)
+            p4 = doc.new_page()
+            p4.insert_text((72, 72), "Mixed page four header with native selectable text.")
+            p4.insert_image(fitz.Rect(40, 140, 560, 280), xref=p3_xref)
+            doc.save(str(pdf_path))
+            doc.close()
+
+            # 1. End-to-end real PyMuPDF + RapidOCR run
+            res = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["doc_type"], "pdf")
+            self.assertEqual(res["engine"], "pymupdf")
+            self.assertEqual(res["total_pages"], 4)
+            self.assertEqual(res["ocr_pages"], 1)
+            self.assertEqual(res["ocr_images"], 1)  # Page 4 reused xref must be deduplicated
+            self.assertIn("Native text page one", res["content"])
+            self.assertIn("Mixed page three header", res["content"])
+            self.assertIn("[OCR · Page 2]", res["content"])
+            self.assertIn("2026", res["content"])
+            self.assertIn("[OCR · Page 3 · Image 1]", res["content"])
+            self.assertIn("99", res["content"])
+
+            # 2. ocr=False skips all OCR cleanly
+            res_no_ocr = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=False)
+            self.assertTrue(res_no_ocr["ok"])
+            self.assertEqual(res_no_ocr["ocr_pages"], 0)
+            self.assertEqual(res_no_ocr["ocr_images"], 0)
+            self.assertNotIn("[OCR", res_no_ocr["content"])
+
+            # 3. Graceful fallback when RapidOCR is unavailable
+            with patch.object(power_pack, "_get_rapidocr", return_value=(None, "simulated missing")):
+                res_fallback = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=True)
+            self.assertTrue(res_fallback["ok"])
+            self.assertFalse(res_fallback["ocr_available"])
+            self.assertIn("simulated missing", res_fallback.get("ocr_note", ""))
+            self.assertIn("Native text page one", res_fallback["content"])
+
     def test_builtin_plugin_toggles_persistence(self) -> None:
         from gemini_bridge.gembridge_ext.hub_bridge import (
             get_disabled_builtin_plugins,
