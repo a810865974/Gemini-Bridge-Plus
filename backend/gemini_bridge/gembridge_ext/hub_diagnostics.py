@@ -61,6 +61,14 @@ COMMON_CLI_SPECS: tuple[dict[str, Any], ...] = (
         "installCmd": "irm https://raw.githubusercontent.com/rtk-ai/rtk/master/install.ps1 | iex",
     },
     {
+        "id": "ruff",
+        "name": "Ruff",
+        "command": "ruff",
+        "versionArgs": ["--version"],
+        "level": "recommended",
+        "installCmd": "winget install --exact --id astral-sh.ruff",
+    },
+    {
         "id": "jq",
         "name": "jq",
         "command": "jq",
