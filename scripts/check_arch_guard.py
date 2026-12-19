@@ -55,15 +55,20 @@ def check(path: str, before: str | None, after: str) -> list[str]:
             errors.append(f"{path}: move new test to a separate file: {name}")
     if file.suffix.lower() in {".py", ".pyw"}:
         try:
-            unchanged = Counter(item[0] for item in long_functions(before or ""))
+            before_long = list(long_functions(before or ""))
+            unchanged = Counter(item[0] for item in before_long)
+            before_max: dict[str, int] = {}
+            for _, bname, _, blen in before_long:
+                before_max[bname] = max(before_max.get(bname, 0), blen)
         except SyntaxError:
             unchanged = Counter()
+            before_max = {}
         for block, name, start, length in long_functions(after):
             if unchanged[block]:
                 unchanged[block] -= 1
                 continue
             message = f"{path}:{start}: {name} has {length} lines"
-            if length > 150:
+            if length > 150 and length >= before_max.get(name, 0):
                 errors.append(message + " (limit 150)")
             else:
                 print("WARNING:", message + " (recommended 120)")

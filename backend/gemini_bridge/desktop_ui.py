@@ -253,8 +253,16 @@ def normalize_hud_page_size(value, *, default: int = DEFAULT_HUD_MAX_ITEMS) -> i
         return 50
     return 100
 
-_console_settings_lock = threading.Lock()
-_CONSOLE_SETTING_KEYS = ("theme", "hudMaxItems", "hudMaxSplitRatio", "skipSessionTicket")
+_console_settings_lock = threading.RLock()
+_CONSOLE_SETTING_KEYS = (
+    "theme",
+    "hudMaxItems",
+    "hudMaxSplitRatio",
+    "skipSessionTicket",
+    "desktopNotify",
+    "hudDockEnabled",
+    "hudFollowMinimize",
+)
 
 DEFAULT_DESKTOP_PREFS = {
     "mode": "tunnel",
@@ -388,10 +396,18 @@ def load_desktop_prefs(directory: Path) -> dict:
 
 
 def save_desktop_prefs(directory: Path, prefs: dict) -> dict:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cleaned = sanitize_desktop_prefs(prefs)
-    write_json(directory / "desktop_prefs.json", cleaned)
-    return cleaned
+    with _console_settings_lock:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cleaned = sanitize_desktop_prefs(prefs)
+        write_json(directory / "desktop_prefs.json", cleaned)
+        return cleaned
+
+
+def _update_desktop_pref(directory: Path, key: str, value) -> dict:
+    with _console_settings_lock:
+        prefs = load_desktop_prefs(directory)
+        prefs[key] = value
+        return save_desktop_prefs(directory, prefs)
 
 
 LOG_LIMIT = 256 * 1024
@@ -1243,9 +1259,7 @@ class DesktopBridgeApi:
         return {"ok": True, "enabled": bool(prefs.get("desktopNotify", True))}
 
     def set_desktop_notify(self, enabled: bool) -> dict:
-        prefs = load_desktop_prefs(self.directory)
-        prefs["desktopNotify"] = bool(enabled)
-        saved = save_desktop_prefs(self.directory, prefs)
+        saved = _update_desktop_pref(self.directory, "desktopNotify", bool(enabled))
         return {"ok": True, "enabled": bool(saved.get("desktopNotify", True))}
 
     def get_console_settings(self) -> dict:
@@ -1674,13 +1688,19 @@ class ApprovalWatcher:
                             act_cnt = conn.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0]
                             self._last_active_calls = int(act_cnt or 0)
                             max_last = conn.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0]
-                            usage_engine = ""
+                            usage_engines: list[str] = []
                             try:
                                 u_row = conn.execute(
                                     "SELECT rowid, engine FROM engine_usage_records ORDER BY rowid DESC LIMIT 1"
                                 ).fetchone()
                                 usage_id = int(u_row[0] or 0) if u_row else 0
-                                usage_engine = str(u_row[1] or "").strip().lower() if u_row and len(u_row) > 1 else ""
+                                if self._last_usage_id is not None and usage_id > self._last_usage_id:
+                                    u_rows = conn.execute(
+                                        "SELECT DISTINCT LOWER(TRIM(COALESCE(engine, ''))) "
+                                        "FROM engine_usage_records WHERE rowid > ?",
+                                        (self._last_usage_id,),
+                                    ).fetchall()
+                                    usage_engines = [str(r[0]) for r in u_rows if r and r[0] and str(r[0]) != "copilot_web"]
                             except sqlite3.Error:
                                 usage_id = 0
                             ui_meta_ver = -1
@@ -1746,9 +1766,10 @@ class ApprovalWatcher:
                 self._last_usage_id = usage_id
                 self._last_quota_mtime = quota_mtime
                 try:
-                    payload = {"reason": "quota"} if (usage_changed or quota_changed) else {"reason": "state"}
-                    if usage_changed and not quota_changed and usage_engine in ("codex", "agy"):
-                        payload["engine"] = usage_engine
+                    is_quota_usage = usage_changed and bool(usage_engines)
+                    payload = {"reason": "quota"} if (is_quota_usage or quota_changed) else {"reason": "state"}
+                    if is_quota_usage and not quota_changed and len(usage_engines) == 1 and usage_engines[0] in ("codex", "agy", "gemini_web", "gemini_web_2"):
+                        payload["engine"] = usage_engines[0]
                     self.on_state_change(payload)
                 except Exception:
                     pass
@@ -1998,16 +2019,12 @@ def run_desktop_companion(
 
     def hud_set_dock_pref(enabled: bool) -> dict:
         val = bool(enabled)
-        prefs = load_desktop_prefs(directory)
-        prefs["hudDockEnabled"] = val
-        save_desktop_prefs(directory, prefs)
+        _update_desktop_pref(directory, "hudDockEnabled", val)
         return dock_follower.set_enabled(val)
 
     def hud_set_follow_min_pref(enabled: bool) -> dict:
         val = bool(enabled)
-        prefs = load_desktop_prefs(directory)
-        prefs["hudFollowMinimize"] = val
-        save_desktop_prefs(directory, prefs)
+        _update_desktop_pref(directory, "hudFollowMinimize", val)
         return dock_follower.set_follow_minimize(val)
 
     def get_hud_state() -> dict:

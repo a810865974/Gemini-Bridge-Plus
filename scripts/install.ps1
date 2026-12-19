@@ -36,22 +36,16 @@ $packages = @($backendSpec)
 if ($Web) { $packages += Join-Path $repo 'plugins\web' }
 Run $python (@('-m','pip','install') + $packages)
 if ($Desktop) {
-    # 将独立桌面伴侣所需的只读前端静态资源与内置 Skill 同步进安装后的包目录
+    # 将独立桌面伴侣所需的 V2 前端静态资源与内置 Skill 同步进安装后的包目录
     $pkgRoot = (& $python -c "import gemini_bridge, pathlib; print(pathlib.Path(gemini_bridge.__file__).parent)").Trim()
-    $uiDest = Join-Path $pkgRoot 'ui_assets'
-    New-Item -ItemType Directory -Force (Join-Path $uiDest 'icons') | Out-Null
-    New-Item -ItemType Directory -Force (Join-Path $uiDest 'locales') | Out-Null
-    foreach ($rel in @('api.js','client.js','i18n.js','index.html','panel.js','renderers.js','style.css','locales\en.js','locales\zh-CN.js','icons\icon.svg','icons\icon.ico','icons\icon-16.png','icons\icon-32.png','icons\icon-48.png','icons\icon-128.png','icons\icon-256.png')) {
-        $src = Join-Path (Join-Path $repo 'extension\src') $rel
-        if (Test-Path $src) {
-            Copy-Item $src (Join-Path $uiDest $rel) -Force
-        }
-    }
     $v2Src = Join-Path $repo 'desktop_ui_v2'
+    $v2Dest = Join-Path $pkgRoot 'desktop_ui_v2'
     if (Test-Path $v2Src) {
-        $v2Dest = Join-Path $pkgRoot 'desktop_ui_v2'
-        New-Item -ItemType Directory -Force $v2Dest | Out-Null
-        Copy-Item (Join-Path $v2Src '*') $v2Dest -Recurse -Force
+        if (Test-Path $v2Dest) {
+            Remove-Item -LiteralPath $v2Dest -Recurse -Force -ErrorAction Stop
+        }
+        New-Item -ItemType Directory -Force -Path $v2Dest -ErrorAction Stop | Out-Null
+        Copy-Item (Join-Path $v2Src '*') $v2Dest -Recurse -Force -ErrorAction Stop
     }
     $skillSrc = Join-Path $repo 'skills\gemini-bridge-local-code'
     if (Test-Path $skillSrc) {
@@ -102,7 +96,7 @@ if ($Desktop -and $Shortcut) {
     $sc.TargetPath = Join-Path $bin 'pythonw.exe'
     $sc.Arguments = '-m gemini_bridge.cli app'
     $sc.WorkingDirectory = $env:USERPROFILE
-    $icoPath = Join-Path $uiDest 'icons\icon.ico'
+    $icoPath = Join-Path $v2Dest 'icons\icon.ico'
     if (Test-Path $icoPath) {
         $sc.IconLocation = "$icoPath,0"
     }

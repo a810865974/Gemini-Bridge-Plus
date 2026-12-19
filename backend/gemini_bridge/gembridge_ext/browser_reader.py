@@ -257,10 +257,28 @@ async def read_browser_tab_impl(
         if not ready or cfg is None:
             raise RuntimeError(f"请先在控制台配置并测通轻量小模型（当前状态: {vlm_reason or 'not_ready'}）。")
 
+        async def _verify_live_page() -> tuple[str, str]:
+            meta = await sess.eval("({url: location.href, title: document.title})", timeout=min(3.0, timeout))
+            if not isinstance(meta, dict):
+                raise CdpError("Failed to verify live browser tab URL for visual inspection.")
+            live_url = str(meta.get("url") or "").strip()
+            if not live_url:
+                raise CdpError("Browser tab returned empty URL for visual inspection.")
+            ok_live, reason_live = check_url_read_allowed(live_url)
+            if not ok_live:
+                raise PermissionError(f"Reading this page is blocked for privacy/security ({reason_live}): {live_url}")
+            return live_url, str(meta.get("title") or "")
+
+        before_url, _ = await _verify_live_page()
         shot = await sess.send("Page.captureScreenshot", {"format": "jpeg", "quality": 85}, timeout=timeout)
         raw_b64 = str((shot or {}).get("data") or "")
         if not raw_b64:
             raise CdpError("Page.captureScreenshot returned empty image data.")
+        actual_url, actual_title = await _verify_live_page()
+        if actual_url != before_url:
+            raise PermissionError(
+                f"Browser tab navigated during visual capture ({before_url} -> {actual_url}); screenshot discarded."
+            )
         jpeg_bytes = base64.b64decode(raw_b64)
     finally:
         await sess.close()
@@ -276,8 +294,8 @@ async def read_browser_tab_impl(
         "mode": "visual",
         "port": cdp_port,
         "tab_id": clean_id,
-        "title": str(target.get("title") or ""),
-        "url": url,
+        "title": actual_title or str(target.get("title") or ""),
+        "url": actual_url,
         "bytes": len(jpeg_bytes),
         "model": str(cfg.get("model") or ""),
         "elapsed_ms": elapsed_ms,

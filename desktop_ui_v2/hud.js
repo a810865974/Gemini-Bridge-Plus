@@ -1227,16 +1227,22 @@
 
   let _pushTimer = null;
   let _pushNeedQuota = false;
+  let _pushQuotaAll = false;
   const _pushQuotaEngines = new Set();
+  const _QUOTA_PUSH_ENGINES = new Set(["codex", "agy", "gemini_web", "gemini_web_2"]);
   function flushPendingQuotaRefresh() {
     if (!_pushNeedQuota) return;
     _pushNeedQuota = false;
+    const refreshAll = _pushQuotaAll;
+    _pushQuotaAll = false;
     const engines = Array.from(_pushQuotaEngines);
     _pushQuotaEngines.clear();
-    if (engines.length === 1) {
-      loadDualQuota({ force: false, engine: engines[0] }).catch(() => {});
-    } else {
+    if (refreshAll || engines.length === 0) {
       loadDualQuota({ force: false }).catch(() => {});
+    } else {
+      for (const eng of engines) {
+        loadDualQuota({ force: false, engine: eng }).catch(() => {});
+      }
     }
   }
   function applyHudDelta(delta) {
@@ -1313,7 +1319,8 @@
     if (payload && payload.reason === "quota") {
       _pushNeedQuota = true;
       const eng = String(payload.engine || "").trim().toLowerCase();
-      if (eng === "codex" || eng === "agy") _pushQuotaEngines.add(eng);
+      if (_QUOTA_PUSH_ENGINES.has(eng)) _pushQuotaEngines.add(eng);
+      else _pushQuotaAll = true;
     }
     if (!document.hidden && payload && payload.delta && applyHudDelta(payload.delta)) {
       if (_pushTimer) {

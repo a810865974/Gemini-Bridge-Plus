@@ -101,6 +101,42 @@ class BrowserReaderTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 asyncio.run(browser_reader.read_browser_tab_impl("t1", mode="text", port=9222))
 
+        # Visual mode must also block pre-screenshot and post-screenshot redirects to sensitive URLs
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            fake_cfg = {"baseUrl": "https://vlm.example/v1", "model": "Qwen3.8-Flash", "apiKey": "k"}
+
+            class _MidRedirectSess(_FakeSess):
+                def __init__(self, ws_url: str) -> None:
+                    super().__init__(ws_url)
+                    self._calls = 0
+
+                async def eval(self, expr: str, timeout: float = 5.0):
+                    self._calls += 1
+                    if self._calls == 1:
+                        return {"title": "Docs", "url": "https://copilot.cloud.microsoft/home"}
+                    return {"title": "Sign in", "url": "https://accounts.google.com/v3/signin"}
+
+            with patch.object(browser_reader, "list_targets", new=AsyncMock(return_value=fake_targets)), \
+                 patch.object(browser_reader.ai_reviewer, "is_flash_model_ready", return_value=(True, fake_cfg, "")), \
+                 patch.object(browser_reader.visual_inspector, "_call_flash_vlm") as mock_vlm:
+                with patch.object(browser_reader, "CdpSession", _RedirectSess):
+                    with self.assertRaises(PermissionError):
+                        asyncio.run(
+                            browser_reader.read_browser_tab_impl(
+                                "t1", mode="visual", question="check", port=9222, state_dir=state
+                            )
+                        )
+                with patch.object(browser_reader, "CdpSession", _MidRedirectSess):
+                    with self.assertRaises(PermissionError):
+                        asyncio.run(
+                            browser_reader.read_browser_tab_impl(
+                                "t1", mode="visual", question="check", port=9222, state_dir=state
+                            )
+                        )
+                mock_vlm.assert_not_called()
+
         class _LongSess(_FakeSess):
             async def eval(self, expr: str, timeout: float = 5.0):
                 return {"title": "Docs", "url": "https://copilot.cloud.microsoft/home", "text": "A" * 1200}
