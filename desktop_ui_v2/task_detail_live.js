@@ -58,6 +58,7 @@
     function reset() {
       clearPush();
       generation++;
+      inFlight = null;
       clearQueued();
       finalizing.clear();
       settled.clear();
@@ -155,12 +156,11 @@
         pollTimer = null;
       }
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      clearPush();
+      reset();
     }
 
     function dispose() {
       stop();
-      reset();
     }
 
     return { loadTask, onStateChanged, start, stop, dispose, reset };
