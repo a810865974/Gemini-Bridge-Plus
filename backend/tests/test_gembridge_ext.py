@@ -1558,6 +1558,11 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(res_trunc["ocr_truncated"])
             self.assertEqual(res_trunc["ocr_next_page"], 3)
 
+            # 2e. Second OCR pass on unchanged PDF hits page/image LRU cache
+            res_cached = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=True, visual_pages=[])
+            self.assertTrue(res_cached["ok"])
+            self.assertGreaterEqual(res_cached.get("ocr_cache_hits", 0), 2)
+
             # 3. ocr=False skips all OCR cleanly
             res_no_ocr = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=False)
             self.assertTrue(res_no_ocr["ok"])

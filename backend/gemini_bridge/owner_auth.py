@@ -402,8 +402,19 @@ class OwnerAuth:
         with self.tx() as db:
             db.execute("BEGIN IMMEDIATE")
             row = self.get(db, kind, key)
-            db.execute("DELETE FROM records WHERE kind=? AND k=?", (kind, key))
-        return json.loads(row[0]) if row else None
+            if not row:
+                return None
+            payload = json.loads(row[0])
+            remaining = int(payload.get("remaining_uses", 1) or 1)
+            if remaining > 1:
+                payload["remaining_uses"] = remaining - 1
+                db.execute(
+                    "UPDATE records SET data=? WHERE kind=? AND k=?",
+                    (json.dumps(payload), kind, key),
+                )
+            else:
+                db.execute("DELETE FROM records WHERE kind=? AND k=?", (kind, key))
+        return payload
 
     def create_upload_ticket(self, path: str, overwrite: bool, ttl_seconds: int) -> str:
         """Issue a one-time upload ticket bound to a validated target path."""
@@ -413,9 +424,13 @@ class OwnerAuth:
         """Atomically consume a one-time upload ticket and return its target metadata."""
         return self._consume_ticket("upload", ticket)
 
-    def create_download_ticket(self, path: str, ttl_seconds: int) -> str:
-        """Issue a one-time download ticket bound to a validated source file."""
-        return self._create_ticket("download", {"path": path}, ttl_seconds)
+    def create_download_ticket(self, path: str, ttl_seconds: int, *, max_uses: int = 1) -> str:
+        """Issue a download ticket bound to a validated source file (default one-time, optionally multi-use)."""
+        payload: dict[str, object] = {"path": path}
+        uses = max(1, int(max_uses))
+        if uses > 1:
+            payload["remaining_uses"] = uses
+        return self._create_ticket("download", payload, ttl_seconds)
 
     def consume_download_ticket(self, ticket: str) -> dict | None:
         """Atomically consume a one-time download ticket and return its file metadata."""

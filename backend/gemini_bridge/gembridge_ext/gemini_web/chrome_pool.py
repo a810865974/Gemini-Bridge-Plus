@@ -106,10 +106,16 @@ async def ensure_chrome_running(cfg: ChromePoolConfig, *, skip_initial_probe: bo
     streams = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if os.name == "nt":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        popen_kw: dict[str, Any] = dict(streams)
+        if mode == "secondary_desktop":
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = 4  # SW_SHOWNOACTIVATE
+            popen_kw["startupinfo"] = startupinfo
         try:
-            subprocess.Popen(args, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **streams)
+            subprocess.Popen(args, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **popen_kw)
         except PermissionError:
-            subprocess.Popen(args, creationflags=flags, **streams)
+            subprocess.Popen(args, creationflags=flags, **popen_kw)
     else:
         subprocess.Popen(args, start_new_session=True, **streams)
     async with asyncio.timeout(15):
@@ -232,7 +238,8 @@ def _windows_browser_action(cfg: ChromePoolConfig, *, terminate: bool) -> int:
             kernel.CloseHandle(handle)
     for hwnd_int in restore_hwnds:
         if is_window_on_current_desktop(hwnd_int) is False:
-            move_window_to_current_desktop(hwnd_int)
+            if not move_window_to_current_desktop(hwnd_int):
+                continue
         window = wt.HWND(hwnd_int)
         user.ShowWindow(window, 9)  # SW_RESTORE
         user.SetForegroundWindow(window)
@@ -416,7 +423,7 @@ async def bring_chrome_to_front(cfg: ChromePoolConfig) -> dict[str, Any]:
 async def move_chrome_to_secondary_desktop(cfg: ChromePoolConfig) -> dict[str, Any]:
     if not await _cdp_available(cfg.port):
         await ensure_chrome_running(
-            replace(cfg, foreground=True, window_mode="secondary_desktop"),
+            replace(cfg, foreground=False, window_mode="secondary_desktop"),
             skip_initial_probe=True,
         )
         state = await inspect_chrome_window_state(cfg, cdp_running=True)
@@ -599,7 +606,8 @@ class ChromeTabPool:
                                 await self._sessions.close_tab(cand_key)
                                 self._released.pop(cand_key, None)
                         if cdp is None:
-                            tab = await create_tab(APP_URL, cfg.port, background=not cfg.foreground)
+                            bg = _effective_window_mode(cfg) != "foreground"
+                            tab = await create_tab(APP_URL, cfg.port, background=bg)
                             key = str(tab.get("id") or "")
                             ws = str(tab.get("wsUrl") or tab.get("webSocketDebuggerUrl") or "")
                             cdp = await self._sessions.acquire(key, ws)

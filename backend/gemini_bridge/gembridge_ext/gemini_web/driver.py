@@ -228,7 +228,8 @@ return {
 _DOM_FALLBACK_GRACE_S = 2.5
 _DOM_INLINE_ERROR_RE = re.compile(
     r"^(?:something went wrong|an error occurred|you stopped this response|"
-    r"出了点问题|发生了错误|你已停止生成此回答|您已停止生成此回答)",
+    r"出了点问题|发生了错误|你已停止生成此回答|您已停止生成此回答|"
+    r"你已让系统停止这条回答|您已让系统停止这条回答)",
     re.IGNORECASE,
 )
 _TOOL_ACTIVE_HINT_RE = re.compile(

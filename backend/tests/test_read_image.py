@@ -84,8 +84,9 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
         result = await engine.call("fixture-link", "read_image", {"path": path.name})
         meta_block, image = result.content
         meta = json.loads(meta_block.text)
-        issue.assert_called_once_with(str(path), 600)
+        issue.assert_called_once_with(str(path), 600, max_uses=3)
         self.assertEqual(meta["expires_in_seconds"], 600)
+        self.assertEqual(meta["max_uses"], 3)
         url = meta["download_url"]
         self.assertTrue(url.startswith(f"{self.auth.issuer}/download/"))
         self.assertEqual(shlex.split(meta["example_curl"]), ["curl", "-fsSL", "-o", path.name, url])
@@ -94,9 +95,10 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
         handle = make_download_handler(self.auth.consume_download_ticket, authorize=engine.verify_ticket)
         app = Starlette(routes=[Route("/download/{ticket}", handle)])
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
-            response = await client.get(url)
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.content, PNG)
+            for _ in range(3):
+                response = await client.get(url)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.content, PNG)
             self.assertEqual((await client.get(url)).status_code, 404)
 
     async def test_missing_issuer_skips_ticket_creation(self):

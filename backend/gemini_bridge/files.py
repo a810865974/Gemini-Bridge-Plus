@@ -198,11 +198,17 @@ def image_result(
     meta = {"path": str(path), "format": fmt, "mime_type": f"image/{fmt}", "bytes": len(data)}
     if upload_issuer and create_download_ticket:
         ttl_seconds = 600
-        ticket = create_download_ticket(str(path), ttl_seconds)
+        try:
+            ticket = create_download_ticket(str(path), ttl_seconds, max_uses=3)
+            actual_max_uses = 3
+        except TypeError:
+            ticket = create_download_ticket(str(path), ttl_seconds)
+            actual_max_uses = 1
         url = f"{upload_issuer}/download/{ticket}"
         meta.update(
             download_url=url,
             expires_in_seconds=ttl_seconds,
+            max_uses=actual_max_uses,
             example_curl=f"curl -fsSL -o {shlex.quote(path.name)} {shlex.quote(url)}",
         )
     return [json.dumps(meta), Image(data=data, format=fmt)]

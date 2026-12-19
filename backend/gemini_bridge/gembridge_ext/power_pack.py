@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import base64
+from collections import OrderedDict
 import fnmatch
 import hashlib
 import io
@@ -1203,6 +1204,39 @@ _RAPIDOCR_CALL_LOCK = threading.Lock()
 _RAPIDOCR_ENGINE: Any = None
 _RAPIDOCR_LOAD_ERROR: str | None = None
 _RAPIDOCR_PROVIDER: str | None = None
+_PDF_OCR_CACHE_LOCK = threading.Lock()
+_PDF_OCR_CACHE_MAX = 512
+_PDF_OCR_CACHE: OrderedDict[tuple[Any, ...], tuple[str, float | None]] = OrderedDict()
+_PDF_OCR_CLS_RETRY_THRESHOLD = 0.65
+
+
+def _ocr_cache_get(key: tuple[Any, ...]) -> tuple[bool, tuple[str, float | None]]:
+    with _PDF_OCR_CACHE_LOCK:
+        val = _PDF_OCR_CACHE.get(key)
+        if val is None:
+            return False, ("", None)
+        _PDF_OCR_CACHE.move_to_end(key)
+        return True, val
+
+
+def _ocr_cache_put(key: tuple[Any, ...], val: tuple[str, float | None]) -> None:
+    with _PDF_OCR_CACHE_LOCK:
+        _PDF_OCR_CACHE[key] = val
+        _PDF_OCR_CACHE.move_to_end(key)
+        while len(_PDF_OCR_CACHE) > _PDF_OCR_CACHE_MAX:
+            _PDF_OCR_CACHE.popitem(last=False)
+
+
+def _pixmap_to_ocr_input(pix: Any) -> Any:
+    try:
+        import numpy as np
+
+        if getattr(pix, "n", 0) == 3 and pix.width > 0 and pix.height > 0:
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+            return np.ascontiguousarray(arr[:, :, ::-1])
+    except Exception:
+        pass
+    return pix.tobytes("png")
 
 
 def _has_dml_provider() -> bool:
@@ -1239,11 +1273,21 @@ def _get_rapidocr() -> tuple[Any, str | None]:
     return _RAPIDOCR_ENGINE, _RAPIDOCR_LOAD_ERROR
 
 
-def _run_rapidocr(ocr_engine: Any, img_bytes: bytes) -> tuple[str, float | None]:
-    if not img_bytes or len(img_bytes) > _PDF_OCR_MAX_IMG_BYTES:
+def _run_rapidocr(ocr_engine: Any, img_input: Any, *, use_cls: bool = False) -> tuple[str, float | None]:
+    if img_input is None:
         return "", None
+    if isinstance(img_input, (bytes, bytearray, memoryview)):
+        if not img_input or len(img_input) > _PDF_OCR_MAX_IMG_BYTES:
+            return "", None
+    else:
+        nbytes = getattr(img_input, "nbytes", 0)
+        if nbytes <= 0 or nbytes > (_PDF_OCR_MAX_IMG_BYTES * 4):
+            return "", None
     with _RAPIDOCR_CALL_LOCK:
-        result, _ = ocr_engine(img_bytes)
+        try:
+            result, _ = ocr_engine(img_input, use_cls=use_cls)
+        except TypeError:
+            result, _ = ocr_engine(img_input)
     if not result:
         return "", None
     lines: list[str] = []
@@ -1542,6 +1586,13 @@ def _extract_pdf(
             return False
         return True
 
+    try:
+        st = path.stat()
+        file_sig = (str(path.resolve()), int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        file_sig = (str(path), 0, 0)
+    ocr_cache_hits = 0
+
     with fitz.open(str(path)) as doc:
         if doc.is_encrypted and not doc.authenticate(""):
             raise ValueError("PDF is password-protected and cannot be parsed.")
@@ -1588,7 +1639,26 @@ def _extract_pdf(
                 elif is_scan_page:
                     engine = _ensure_ocr()
                     if engine is not None:
-                        if _ocr_budget_ok():
+                        use_cache = engine is _RAPIDOCR_ENGINE
+                        cache_key = (
+                            "scan",
+                            file_sig,
+                            page_num,
+                            _PDF_OCR_SCAN_DPI,
+                            _PDF_OCR_SCAN_MAX_DIM,
+                            _RAPIDOCR_PROVIDER or "cpu",
+                        )
+                        hit, cached_val = _ocr_cache_get(cache_key) if use_cache else (False, ("", None))
+                        if hit:
+                            scan_txt, scan_score = cached_val
+                            ocr_cache_hits += 1
+                            ocr_pages += 1
+                            if scan_score is not None:
+                                page_ocr_scores.append(scan_score)
+                            if scan_txt:
+                                page_ocr_chars += len(scan_txt)
+                                page_sections.append(f"[OCR · Page {i + 1}]\n{scan_txt}")
+                        elif _ocr_budget_ok():
                             if ocr_start is None:
                                 ocr_start = time.monotonic()
                             pix = None
@@ -1601,8 +1671,22 @@ def _extract_pdf(
                                     colorspace=fitz.csRGB,
                                     alpha=False,
                                 )
-                                scan_txt, scan_score = _run_rapidocr(engine, pix.tobytes("png"))
+                                ocr_input = _pixmap_to_ocr_input(pix)
+                                scan_txt, scan_score = _run_rapidocr(engine, ocr_input, use_cls=False)
                                 ocr_units += 1
+                                if (
+                                    scan_score is not None
+                                    and scan_score < _PDF_OCR_CLS_RETRY_THRESHOLD
+                                    and _ocr_budget_ok()
+                                ):
+                                    retry_txt, retry_score = _run_rapidocr(engine, ocr_input, use_cls=True)
+                                    ocr_units += 1
+                                    if retry_txt and (
+                                        retry_score is not None and retry_score > scan_score
+                                    ):
+                                        scan_txt, scan_score = retry_txt, retry_score
+                                if use_cache:
+                                    _ocr_cache_put(cache_key, (scan_txt, scan_score))
                                 ocr_pages += 1
                                 if scan_score is not None:
                                     page_ocr_scores.append(scan_score)
@@ -1618,27 +1702,53 @@ def _extract_pdf(
                 elif page_imgs:
                     engine = _ensure_ocr()
                     if engine is not None:
+                        use_cache = engine is _RAPIDOCR_ENGINE
                         img_idx = 0
                         for img_info in page_imgs:
                             xref = int(img_info[0]) if img_info else 0
                             if xref <= 0 or xref in seen_xrefs:
                                 continue
-                            if not _ocr_budget_ok():
-                                if ocr_next_page is None:
-                                    ocr_next_page = page_num
-                                break
                             seen_xrefs.add(xref)
                             img_bytes = _extract_embedded_image_bytes(fitz, doc, xref)
                             if not img_bytes:
                                 continue
-                            if ocr_start is None:
-                                ocr_start = time.monotonic()
-                            try:
-                                img_txt, img_score = _run_rapidocr(engine, img_bytes)
-                            except Exception:
+                            img_cache_key = (
+                                "img",
+                                hashlib.blake2b(img_bytes, digest_size=16).hexdigest(),
+                                _RAPIDOCR_PROVIDER or "cpu",
+                            )
+                            hit, cached_val = _ocr_cache_get(img_cache_key) if use_cache else (False, ("", None))
+                            if hit:
+                                img_txt, img_score = cached_val
+                                ocr_cache_hits += 1
+                                ocr_images += 1
+                            else:
+                                if not _ocr_budget_ok():
+                                    if ocr_next_page is None:
+                                        ocr_next_page = page_num
+                                    break
+                                if ocr_start is None:
+                                    ocr_start = time.monotonic()
                                 img_txt, img_score = "", None
-                            ocr_units += 1
-                            ocr_images += 1
+                                try:
+                                    img_txt, img_score = _run_rapidocr(engine, img_bytes, use_cls=False)
+                                    ocr_units += 1
+                                    if (
+                                        img_score is not None
+                                        and img_score < _PDF_OCR_CLS_RETRY_THRESHOLD
+                                        and _ocr_budget_ok()
+                                    ):
+                                        retry_txt, retry_score = _run_rapidocr(engine, img_bytes, use_cls=True)
+                                        ocr_units += 1
+                                        if retry_txt and (
+                                            retry_score is not None and retry_score > img_score
+                                        ):
+                                            img_txt, img_score = retry_txt, retry_score
+                                    if use_cache:
+                                        _ocr_cache_put(img_cache_key, (img_txt, img_score))
+                                except Exception:
+                                    ocr_units += 1
+                                ocr_images += 1
                             if img_score is not None:
                                 page_ocr_scores.append(img_score)
                             if img_txt:
@@ -1717,6 +1827,7 @@ def _extract_pdf(
         "ocr_provider": _RAPIDOCR_PROVIDER if (ocr_checked and ocr_available) else None,
         "ocr_pages": ocr_pages,
         "ocr_images": ocr_images,
+        "ocr_cache_hits": ocr_cache_hits,
         "ocr_truncated": ocr_truncated,
         "ocr_next_page": ocr_next_page,
         "visual_pages_suggested": suggested_pages,

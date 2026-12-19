@@ -172,12 +172,18 @@ async def create_tab(
             await sess.close()
 
     if background:
-        try:
-            created = await _try_browser_target()
-            if created:
-                return created
-        except Exception:
-            pass
+        last_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                created = await _try_browser_target()
+                if created:
+                    return created
+            except Exception as exc:
+                last_err = exc
+            if attempt == 0:
+                await asyncio.sleep(0.2)
+        detail = f": {last_err}" if last_err else ""
+        raise CdpError(f"Failed to create background CDP tab for {url} on port {port}{detail}")
 
     endpoint = f"{cdp_base_url(port)}/json/new?{quote(url, safe='')}"
     async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:

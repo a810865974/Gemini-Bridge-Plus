@@ -41,9 +41,23 @@ class TestGeminiWebWindowState(unittest.TestCase):
         loaded = get_multi_engine_config(self.state_dir)
         self.assertEqual(loaded["geminiWebWindowMode"], "secondary_desktop")
         pool_cfg = build_chrome_pool_config(loaded, engine="gemini_web")
-        self.assertTrue(pool_cfg.foreground)
+        self.assertFalse(pool_cfg.foreground)
         self.assertEqual(pool_cfg.window_mode, "secondary_desktop")
         self.assertEqual(chrome_pool._effective_window_mode(pool_cfg), "secondary_desktop")
+
+    def test_secondary_desktop_create_tab_never_activates_foreground(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_web import cdp_client
+
+        # Even if foreground=True is manually passed with secondary_desktop, _effective_window_mode stays background
+        cfg = chrome_pool.ChromePoolConfig(port=9333, foreground=True, window_mode="secondary_desktop")
+        self.assertEqual(chrome_pool._effective_window_mode(cfg), "secondary_desktop")
+
+        # background=True must NEVER silently fall back to foreground PUT /json/new
+        with patch.object(cdp_client, "get_cdp_version", new=AsyncMock(side_effect=RuntimeError("ws down"))), patch.object(
+            cdp_client.httpx, "AsyncClient", side_effect=AssertionError("must not call /json/new")
+        ):
+            with self.assertRaises(cdp_client.CdpError):
+                asyncio.run(cdp_client.create_tab("https://gemini.google.com/app", port=9333, background=True))
 
     def test_inspect_chrome_window_state_all_four_states(self) -> None:
         cfg = chrome_pool.ChromePoolConfig(port=9333)

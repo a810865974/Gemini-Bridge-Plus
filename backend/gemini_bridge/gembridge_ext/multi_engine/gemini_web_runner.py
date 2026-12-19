@@ -119,7 +119,7 @@ def _pool_config_from_settings(
     port = settings["geminiWeb2Port"] if eng == "gemini_web_2" else settings["geminiWebPort"]
     win_mode = str(settings.get("geminiWebWindowMode") or "minimized")
     config = ChromePoolConfig(
-        foreground=win_mode in ("foreground", "secondary_desktop"),
+        foreground=win_mode == "foreground",
         window_mode=win_mode,
         idle_reload_s=settings["geminiWebIdleReloadMin"] * 60,
         max_tabs=settings["geminiWebMaxTabs"],

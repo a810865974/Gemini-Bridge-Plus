@@ -679,7 +679,12 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
                         writer(target, img["data"], False)
                     else:
                         target.write_bytes(img["data"])
-                    ticket = create_ticket(str(target), _PDF_VISUAL_DOWNLOAD_TTL)
+                    try:
+                        ticket = create_ticket(str(target), _PDF_VISUAL_DOWNLOAD_TTL, max_uses=3)
+                        actual_max_uses = 3
+                    except TypeError:
+                        ticket = create_ticket(str(target), _PDF_VISUAL_DOWNLOAD_TTL)
+                        actual_max_uses = 1
                     url = f"{issuer}/download/{ticket}"
                     items.append({
                         "page": img["page"],
@@ -690,6 +695,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
                         "bytes": img["bytes"],
                         "download_url": url,
                         "expires_in_seconds": _PDF_VISUAL_DOWNLOAD_TTL,
+                        "max_uses": actual_max_uses,
                         "example_curl": f"curl -fsSL -o page_{img['page']}.jpg {shlex.quote(url)}",
                     })
                 return items
