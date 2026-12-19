@@ -1890,15 +1890,89 @@ class GeminiWebDriver:
                         and result.connector_activated is not False
                     ):
                         retry_reason = "zero_signal_stall"
-                    if retry_reason:
-                        if retry_reason == "zero_signal_stall":
-                            _emit(on_progress, "检测到 Gemini Web 蓝点零输出停滞，自动停止并重试 1 次...")
+                    if retry_reason == "zero_signal_stall":
+                        _emit(on_progress, "检测到 Gemini Web 零输出停滞，正在停止生成并原地重发 1 次...")
+                        try:
+                            await _try_stop_generation(cdp)
+                        except Exception:
+                            pass
+                        st_after_stop: dict | None = None
+                        stop_deadline = monotonic() + 5.0
+                        while monotonic() < stop_deadline:
+                            if cancel_event is not None and cancel_event.is_set():
+                                result.status = "cancelled"
+                                break
                             try:
-                                await _try_stop_generation(cdp)
+                                st_cand = await _state(cdp, result)
                             except Exception:
-                                pass
-                            delay = random.uniform(0.8, 1.5)
-                        elif retry_reason == "empty_response":
+                                st_cand = None
+                            if (
+                                isinstance(st_cand, dict)
+                                and st_cand.get("ready") is True
+                                and not st_cand.get("generating")
+                            ):
+                                st_after_stop = st_cand
+                                break
+                            if cancel_event is None:
+                                await asyncio.sleep(0.25)
+                            else:
+                                try:
+                                    await asyncio.wait_for(cancel_event.wait(), timeout=0.25)
+                                    result.status = "cancelled"
+                                    break
+                                except TimeoutError:
+                                    pass
+                        if (
+                            result.status != "cancelled"
+                            and st_after_stop is not None
+                            and not files
+                            and tmp_prompt_file is None
+                        ):
+                            did_retry = False
+                            async with self.pool.send_lock:
+                                await self.pool.wait_pacing()
+                                baseline = int(st_after_stop.get("count", baseline) or 0)
+                                await clear_net_tap_turn(cdp, cur_task_id)
+                                cur_task_id = uuid.uuid4().hex
+                                retry_turn = await begin_net_tap_turn(cdp, cur_task_id)
+                                _check(retry_turn)
+                                if not retry_turn.get("ok"):
+                                    raise CdpError("Cannot start network tap turn for zero_signal_stall resubmit")
+                                result.status = "ok"
+                                result.error = ""
+                                result.text = ""
+                                result.thoughts = ""
+                                result.rid = ""
+                                result.rcid = ""
+                                result.protocol = ""
+                                result.zero_signal_fresh = True
+                                self.pool.check_cooldown()
+                                submit_state["in_progress"] = True
+                                if _submit is _DEFAULT_SUBMIT:
+                                    prepared_connector = await _prepare_submission(
+                                        cdp, send_prompt, result, submit_state=submit_state,
+                                    )
+                                    submit_state["submitted"] = True
+                                    await _dispatch_submission(
+                                        cdp, cur_task_id, prepared_connector, self.pool, result,
+                                    )
+                                else:
+                                    submit_state["submitted"] = True
+                                    await _submit(
+                                        cdp, cur_task_id, send_prompt, self.pool, result,
+                                        submit_state=submit_state,
+                                    )
+                                submit_state["in_progress"] = False
+                                result.zero_signal_retried = True
+                                self.pool.mark_sent()
+                                did_retry = True
+                            if did_retry:
+                                await _stream_guarded(cur_task_id, active_connector=connector_name)
+                        elif result.status != "cancelled":
+                            result.status = "stalled"
+                            result.error = "Gemini Web 零输出停滞且未能停止生成"
+                    elif retry_reason:
+                        if retry_reason == "empty_response":
                             _emit(on_progress, "检测到 Gemini Web 空响应（仅刷新图标），自动点击刷新重试 1 次...")
                             delay = random.uniform(1.0, 1.8)
                         else:
@@ -1982,65 +2056,12 @@ class GeminiWebDriver:
                                     submit_state["in_progress"] = False
                                     if retry_reason == "empty_response":
                                         result.empty_retried = True
-                                    elif retry_reason == "zero_signal_stall":
-                                        result.zero_signal_retried = True
                                     else:
                                         result.refusal_retried = True
                                     self.pool.mark_sent()
                                     did_retry = True
-                                elif (
-                                    retry_reason == "zero_signal_stall"
-                                    and not result.zero_signal_fresh
-                                    and not files
-                                    and tmp_prompt_file is None
-                                ):
-                                    st_after_stop = await _state(cdp, result)
-                                    if (
-                                        isinstance(st_after_stop, dict)
-                                        and st_after_stop.get("ready") is True
-                                        and not st_after_stop.get("generating")
-                                    ):
-                                        _emit(on_progress, "检测到 Gemini Web 空白转圈零输出停滞，自动停止并重新发送 1 次...")
-                                        baseline = int(st_after_stop.get("count", baseline) or 0)
-                                        await clear_net_tap_turn(cdp, cur_task_id)
-                                        cur_task_id = uuid.uuid4().hex
-                                        retry_turn = await begin_net_tap_turn(cdp, cur_task_id)
-                                        _check(retry_turn)
-                                        if not retry_turn.get("ok"):
-                                            raise CdpError("Cannot start network tap turn for zero_signal_stall resubmit")
-                                        result.status = "ok"
-                                        result.error = ""
-                                        result.text = ""
-                                        result.thoughts = ""
-                                        result.rid = ""
-                                        result.rcid = ""
-                                        result.protocol = ""
-                                        result.zero_signal_fresh = True
-                                        self.pool.check_cooldown()
-                                        submit_state["in_progress"] = True
-                                        if _submit is _DEFAULT_SUBMIT:
-                                            prepared_connector = await _prepare_submission(
-                                                cdp, send_prompt, result, submit_state=submit_state,
-                                            )
-                                            submit_state["submitted"] = True
-                                            await _dispatch_submission(
-                                                cdp, cur_task_id, prepared_connector, self.pool, result,
-                                            )
-                                        else:
-                                            submit_state["submitted"] = True
-                                            await _submit(
-                                                cdp, cur_task_id, send_prompt, self.pool, result,
-                                                submit_state=submit_state,
-                                            )
-                                        submit_state["in_progress"] = False
-                                        result.zero_signal_retried = True
-                                        self.pool.mark_sent()
-                                        did_retry = True
                             if did_retry:
                                 await _stream_guarded(cur_task_id, active_connector=connector_name)
-                            elif retry_reason == "zero_signal_stall":
-                                result.status = "stalled"
-                                result.error = "Gemini Web 零输出停滞且未找到重试按钮"
                     if result.status == "zero_signal_stall":
                         result.status = "stalled"
                         result.error = result.error or "Gemini response stopped progressing"
