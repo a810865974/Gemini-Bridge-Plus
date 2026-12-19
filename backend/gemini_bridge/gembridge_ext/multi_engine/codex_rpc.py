@@ -306,7 +306,7 @@ class CodexRpcClient:
         effort: str = "medium",
         model: str = "",
         thread_id: str = "",
-        timeout_sec: int | None = DEFAULT_CODEX_TIMEOUT_SEC,
+        timeout_sec: int | None = DEFAULT_TURN_TIMEOUT_SEC,
         idle_timeout_sec: float = DEFAULT_IDLE_TIMEOUT_SEC,
         cancel_event: asyncio.Event | None = None,
         on_progress: Any = None,

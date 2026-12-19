@@ -199,11 +199,11 @@
   function mergeArchivedItems(opsList, tlList) {
     const map = new Map();
     for (const g of opsList || []) {
-      const key = g.orgKey || g.turnId || g.id;
+      const key = g.orgKey;
       map.set(key, {
         key,
         id: g.id,
-        chatKey: g.chatKey || g.chatId || (g.chatTitle ? `title:${g.chatTitle}` : "legacy"),
+        chatKey: g.chatKey,
         chatId: g.chatId || "",
         chatTitle: g.chatTitle || "",
         chatTitleFull: g.chatTitleFull || g.chatTitle || "",
@@ -222,7 +222,7 @@
       });
     }
     for (const c of tlList || []) {
-      const key = c.orgKey || c.turnId || c.id;
+      const key = c.orgKey;
       const existing = map.get(key);
       if (existing) {
         for (const cpId of c.checkpointIds || []) {
@@ -235,7 +235,7 @@
         map.set(key, {
           key,
           id: c.id,
-          chatKey: c.chatKey || c.chatId || (c.chatTitle ? `title:${c.chatTitle}` : "legacy"),
+          chatKey: c.chatKey,
           chatId: c.chatId || "",
           chatTitle: c.chatTitle || "",
           chatTitleFull: c.chatTitleFull || c.chatTitle || "",

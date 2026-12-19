@@ -147,9 +147,6 @@ def merged_system_path() -> str:
     return os.pathsep.join(parts)
 
 
-_merged_system_path = merged_system_path
-
-
 def refresh_process_path() -> str:
     """Merge fresh Windows Registry Machine/User PATH into os.environ['PATH'] in place."""
     merged = merged_system_path()
@@ -193,7 +190,7 @@ def probe_common_clis() -> dict[str, Any]:
     """Check installation status and version of common developer CLIs and runtime Python extras."""
     from concurrent.futures import ThreadPoolExecutor
 
-    merged_path = _merged_system_path()
+    merged_path = merged_system_path()
     py_exe = _running_python_exe()
     resolved_entries: list[tuple[dict[str, Any], str | None, bool]] = []
     for spec in COMMON_CLI_SPECS:

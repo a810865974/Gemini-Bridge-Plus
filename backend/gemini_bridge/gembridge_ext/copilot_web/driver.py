@@ -212,9 +212,7 @@ _COPILOT_STATE_FN_JS = r"""
 """
 
 
-def _copilot_state_js(prev_sig: str | int | None = None) -> str:
-    if isinstance(prev_sig, int) and not isinstance(prev_sig, bool):
-        return f"({_COPILOT_STATE_FN_JS})({int(prev_sig)})"
+def _copilot_state_js(prev_sig: str | None = None) -> str:
     arg = json.dumps(prev_sig) if isinstance(prev_sig, str) and prev_sig else "null"
     return f"({_COPILOT_STATE_FN_JS})({arg})"
 

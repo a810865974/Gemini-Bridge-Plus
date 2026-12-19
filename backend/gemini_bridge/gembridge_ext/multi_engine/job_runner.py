@@ -72,9 +72,9 @@ from .usage import TurnUsage
 VALID_SESSION_POLICIES = {"auto", "resume", "fresh_with_handoff", "fresh_clean"}
 
 
-def _record_progress(watchdog: ProgressLeaseWatchdog, msg: str, project_root: Path | None = None) -> TripDecision:
+def _record_progress(watchdog: ProgressLeaseWatchdog, msg: str) -> TripDecision:
     if not isinstance(msg, ProgressMessage):
-        return watchdog.observe_progress_message(msg, project_root=project_root)
+        return watchdog.observe_progress_message(msg)
     if msg.kind not in ("command", "tool"):
         return TripDecision(False)
     return watchdog.record_operation(
@@ -510,18 +510,8 @@ def _compute_lineage_rounds(
         else handoff_source_sess
     )
     if isinstance(pre_lineage_src, dict):
-        if "lineageRetryRound" in pre_lineage_src:
-            prev_retry_base = int(pre_lineage_src.get("lineageRetryRound") or 0)
-        elif not pre_lineage_src.get("readonly"):
-            prev_retry_base = max(0, int(pre_lineage_src.get("turnCount") or 0) - 1)
-        else:
-            prev_retry_base = 0
-        if "lineageDiscussRound" in pre_lineage_src:
-            prev_discuss_base = int(pre_lineage_src.get("lineageDiscussRound") or 0)
-        elif pre_lineage_src.get("readonly"):
-            prev_discuss_base = int(pre_lineage_src.get("turnCount") or 0)
-        else:
-            prev_discuss_base = 0
+        prev_retry_base = int(pre_lineage_src.get("lineageRetryRound") or 0)
+        prev_discuss_base = int(pre_lineage_src.get("lineageDiscussRound") or 0)
     else:
         prev_retry_base = 0
         prev_discuss_base = 0
@@ -1114,7 +1104,7 @@ async def run_start_job(
     def _on_progress(msg: str) -> None:
         _set_hud_progress(msg)
         if active_watchdog is not None and not cancel_ev.is_set():
-            dec = _record_progress(active_watchdog, msg, project_root)
+            dec = _record_progress(active_watchdog, msg)
             if dec.tripped:
                 _handle_watchdog_trip(dec)
 

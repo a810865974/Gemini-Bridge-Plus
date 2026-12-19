@@ -249,7 +249,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     const buckets = [];
     const bucketMap = new Map();
     for (const g of groups) {
-      const key = g.chatKey || g.chatId || (g.chatTitle ? `title:${g.chatTitle}` : "legacy");
+      const key = g.chatKey || g.chatId || "legacy";
       let b = bucketMap.get(key);
       if (!b) {
         b = {
@@ -500,7 +500,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const usageTip = buildTurnUsageTooltip(g.usageSummary);
       const baseTitleTip = g.turnPrompt || g.title;
       const titleTooltip = usageTip ? `${baseTitleTip}\n${usageTip}` : baseTitleTip;
-      const orgKey = g.orgKey || g.turnId || g.id;
+      const orgKey = g.orgKey;
       const actIds = (g.steps || []).map((s) => s.id).filter(Boolean).join(",");
       const cpIds = (g.checkpointIds || []).join(",");
 

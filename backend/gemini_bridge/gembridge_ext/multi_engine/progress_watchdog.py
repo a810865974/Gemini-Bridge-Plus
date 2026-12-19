@@ -10,7 +10,6 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 import hashlib
-from pathlib import Path
 import re
 import time
 from typing import Any
@@ -223,10 +222,6 @@ class ProgressLeaseWatchdog:
             return self._trip("hard_fuse", f"非推理步数达到灾难兜底上限（{self.steps}/{self.hard_step_fuse} 步），强制熔断以防死锁。")
         return TripDecision(False)
 
-    def seed_workspace_hashes(self, project_root: Path | None) -> None:
-        """No-op compatibility stub (disk hash polling removed)."""
-        del project_root
-
     def record_file_change(
         self,
         path: str,
@@ -367,9 +362,8 @@ class ProgressLeaseWatchdog:
                 )
         return self._check_hard_fuse()
 
-    def observe_progress_message(self, msg: str, *, project_root: Path | None = None) -> TripDecision:
+    def observe_progress_message(self, msg: str) -> TripDecision:
         """Compatibility shim for TurnRuntime `on_progress` strings (no disk polling)."""
-        del project_root
         if self.tripped_decision is not None:
             return self.tripped_decision
         text = str(msg or "").strip()

@@ -214,11 +214,11 @@ class CopilotWebDriverTests(unittest.TestCase):
             res2 = asyncio.run(drv.ask("second loop test"))
             self.assertTrue(res2.ok)
 
-    def test_copilot_state_js_skips_markdown_reply_and_supports_prev_len(self) -> None:
+    def test_copilot_state_js_skips_markdown_reply_and_supports_prev_sig(self) -> None:
         from gemini_bridge.gembridge_ext.copilot_web.driver import _copilot_state_js
 
-        js = _copilot_state_js(42)
-        self.assertTrue(js.endswith("(42)"))
+        js = _copilot_state_js("42:abcd")
+        self.assertTrue(js.endswith('("42:abcd")'))
         self.assertIn("closest('[data-testid=\"markdown-reply\"]')", js)
         self.assertIn("reply_text_omitted", js)
 

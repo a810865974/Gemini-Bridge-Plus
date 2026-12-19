@@ -17,7 +17,7 @@ from .builtin_plugins import (
 from .checkpoints import CheckpointStore
 from .config import get_token_policy, save_token_policy
 from .hud_org import mark_hud_deleted, rename_hud_item, set_hud_archived
-from .hud_support import assemble_context_markdown, estimate_tokens, list_project_tree
+from .hud_support import estimate_tokens
 from .multi_engine import get_multi_engine_config, save_multi_engine_config
 from .task_progress import TaskProgressStore
 from .workspace_memory import WorkspaceMemoryStore
@@ -202,41 +202,6 @@ def _op_hud_open_project_folder(request: dict[str, Any], directory: Path) -> dic
     return {"ok": True, "path": target_dir}
 
 
-def _op_hud_context_stats(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    resolved_proj_id, proj_path = _resolve_hud_project(directory, request)
-    spill_count = 0
-    spill_bytes = 0
-    cmd_log_dir = directory / "cmd_logs"
-    if cmd_log_dir.is_dir():
-        for p in cmd_log_dir.glob("cmd_*.log"):
-            try:
-                spill_bytes += p.stat().st_size
-                spill_count += 1
-            except OSError:
-                pass
-    mem_tokens = 0
-    if proj_path and Path(proj_path).is_dir():
-        try:
-            mem_res = WorkspaceMemoryStore(directory / "workspace_memory").read(Path(proj_path))
-            mem_text = str(mem_res.get("markdown") or "") if isinstance(mem_res, dict) else ""
-            mem_tokens = estimate_tokens(len(mem_text))
-        except Exception:
-            mem_tokens = 0
-    t_state = TaskProgressStore(directory).get_state()
-    todos = t_state.get("todos") if isinstance(t_state, dict) else []
-    done_todos = sum(1 for item in (todos or []) if isinstance(item, dict) and item.get("status") == "completed")
-    cps = CheckpointStore(directory / "checkpoints").list_checkpoints(limit=30)
-    return {
-        "projectId": resolved_proj_id,
-        "memoryTokens": mem_tokens,
-        "spillCount": spill_count,
-        "spillSavedTokens": estimate_tokens(spill_bytes),
-        "checkpointCount": len(cps),
-        "todoTotal": len(todos or []),
-        "todoDone": done_todos,
-    }
-
-
 def _op_hud_handoff(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     resolved_proj_id, proj_path = _resolve_hud_project(directory, request)
     lines: list[str] = ["# 新对话上下文交接摘要"]
@@ -292,28 +257,6 @@ def _op_hud_handoff(request: dict[str, Any], directory: Path) -> dict[str, Any]:
         "estimatedTokens": estimate_tokens(len(md)),
         "fileCount": len(seen_files),
     }
-
-
-def _op_hud_tree(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    _, proj_path = _resolve_hud_project(directory, request)
-    if not proj_path:
-        raise ValueError("未找到已登记的项目目录，请先在「项目与权限」中添加工作区。")
-    return list_project_tree(
-        Path(proj_path),
-        max_files=int(request.get("maxFiles") or 800),
-        max_depth=int(request.get("maxDepth") or 6),
-    )
-
-
-def _op_hud_assemble(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    _, proj_path = _resolve_hud_project(directory, request)
-    if not proj_path:
-        raise ValueError("未找到已登记的项目目录，请先在「项目与权限」中添加工作区。")
-    return assemble_context_markdown(
-        Path(proj_path),
-        list(request.get("paths") or []),
-        include_line_numbers=bool(request.get("includeLineNumbers", True)),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -459,24 +402,9 @@ def _op_multi_engine_engine_test(request: dict[str, Any], directory: Path) -> di
     return bridge._run_coro_sync(bridge.get_multi_engine_manager(directory).test_engine(eng))
 
 
-def _op_multi_engine_jobs_list(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    limit = int(request.get("limit") or 20)
-    return {"items": _bridge().get_multi_engine_manager(directory).list_jobs(limit=limit)}
-
-
 def _op_multi_engine_jobs_cancel(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     jid = str(request.get("jobId") or request.get("job_id") or "").strip()
     return _bridge().get_multi_engine_manager(directory).cancel_job(jid)
-
-
-def _op_multi_engine_usage_list(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    from ..control_store import get_store
-
-    limit = int(request.get("limit") or 200)
-    proj = str(request.get("projectId") or "").strip() or None
-    ctrl_path = directory / "control.sqlite3"
-    items = get_store(ctrl_path).list_engine_usage(limit=limit, project_id=proj) if ctrl_path.is_file() else []
-    return {"items": items, "count": len(items)}
 
 
 # ---------------------------------------------------------------------------
@@ -485,7 +413,8 @@ def _op_multi_engine_usage_list(request: dict[str, Any], directory: Path) -> dic
 
 
 def _op_tasks_get(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    return TaskProgressStore(directory).get_state()
+    tasks = TaskProgressStore(directory)
+    return tasks.get_progress() if request.get("summaryOnly") is True else tasks.get_state()
 
 
 def _op_tasks_clear(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -548,14 +477,6 @@ def _op_checkpoints_restore(request: dict[str, Any], directory: Path) -> dict[st
 # ---------------------------------------------------------------------------
 # Network & Diagnostics handlers
 # ---------------------------------------------------------------------------
-
-
-def _op_net_probe(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    return _bridge().probe_endpoint(
-        str(request.get("endpoint") or ""),
-        auth_mode=str(request.get("authMode") or "secret-url"),
-        local_port=request.get("port"),
-    )
 
 
 def _op_net_doctor(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -704,13 +625,9 @@ NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
     "checkpoints.diff": _op_checkpoints_diff,
     "checkpoints.restore": _op_checkpoints_restore,
     # Network & Diagnostics
-    "net.probe": _op_net_probe,
     "net.doctor": _op_net_doctor,
     "env.cli_check": _op_env_cli_check,
     # HUD Context & AI Summary
-    "hud.tree": _op_hud_tree,
-    "hud.assemble": _op_hud_assemble,
-    "hud.context_stats": _op_hud_context_stats,
     "hud.handoff": _op_hud_handoff,
     "hud.ai_summary": _op_hud_ai_summary,
     "hud.ai_summary.append_memory": _op_hud_ai_summary_append_memory,
@@ -751,9 +668,7 @@ NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
     "multi_engine.models.list": _op_multi_engine_models_list,
     "multi_engine.models.seen": _op_multi_engine_models_seen,
     "multi_engine.engine.test": _op_multi_engine_engine_test,
-    "multi_engine.jobs.list": _op_multi_engine_jobs_list,
     "multi_engine.jobs.cancel": _op_multi_engine_jobs_cancel,
-    "multi_engine.usage.list": _op_multi_engine_usage_list,
 }
 
 NATIVE_OPS: frozenset[str] = frozenset(NATIVE_OP_HANDLERS)

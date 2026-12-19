@@ -277,9 +277,6 @@ def _summarize_command(cmd_str: str) -> str:
     return f"{collapsed[:86]}… [{digest}]"
 
 
-_summarize_codex_command = _summarize_command
-
-
 def _parse_anchor_range(lines_spec: str) -> tuple[int, int] | None:
     s = str(lines_spec or "").strip().lstrip("L").lstrip("l")
     if not s:

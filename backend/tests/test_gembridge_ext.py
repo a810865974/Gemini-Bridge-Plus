@@ -1,7 +1,6 @@
 """Unit tests for GemBridge modular extensions integrated into Gemini-Bridge-Plus."""
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -649,60 +648,6 @@ class TestGemBridgeExt(unittest.TestCase):
             if prev_ui is not None:
                 os.environ["GEMINI_BRIDGE_UI_DIR"] = prev_ui
 
-    def test_net_probe_secret_url_and_error_classification(self):
-        class _Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length") or "0")
-                if length:
-                    self.rfile.read(length)
-                if self.path == "/mcp/secret-ok":
-                    body = json.dumps({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "result": {"protocolVersion": "2024-11-05", "serverInfo": {"name": "gemini-bridge"}},
-                    }).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                elif self.path == "/mcp/bad-gw":
-                    self.send_response(502)
-                    self.end_headers()
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def log_message(self, *_args):
-                return
-
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                state = Path(tmp)
-                ok = native_host.dispatch(
-                    {"v": 1, "op": "net.probe", "endpoint": f"http://127.0.0.1:{port}/mcp/secret-ok", "authMode": "secret-url", "port": port},
-                    directory=state,
-                )
-                self.assertTrue(ok["ok"], ok)
-                self.assertTrue(ok["data"]["ok"], ok)
-                self.assertEqual(ok["data"]["status"], 200)
-
-                bad = native_host.dispatch(
-                    {"v": 1, "op": "net.probe", "endpoint": f"http://127.0.0.1:{port}/mcp/bad-gw", "authMode": "secret-url", "port": port},
-                    directory=state,
-                )
-                self.assertTrue(bad["ok"], bad)
-                self.assertFalse(bad["data"]["ok"], bad)
-                self.assertEqual(bad["data"]["status"], 502)
-                self.assertIn("502", bad["data"]["message"])
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
     def test_workspace_memory_and_secret_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -987,45 +932,6 @@ class TestGemBridgeExt(unittest.TestCase):
             ids = {c["id"] for c in doc["data"]["checks"]}
             self.assertTrue({"python", "cloudflared", "node", "git", "mcp_hub", "endpoint"}.issubset(ids))
 
-    def test_hud_tree_and_context_assembler(self):
-        import json
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            proj = root / "proj"
-            (proj / "src").mkdir(parents=True)
-            (proj / ".git").mkdir(parents=True)
-            (proj / "src" / "app.py").write_text("def hello():\n    return 42\n", encoding="utf-8")
-            (proj / "README.md").write_text("# Demo\n", encoding="utf-8")
-            (proj / ".git" / "config").write_text("[core]\n", encoding="utf-8")
-            (proj / "logo.png").write_bytes(b"\x89PNG\r\n")
-
-            state = root / "state"
-            state.mkdir(parents=True)
-            (state / "projects.json").write_text(
-                json.dumps({"default": "demo", "projects": {"demo": {"path": str(proj)}}}),
-                encoding="utf-8",
-            )
-
-            tree_res = native_host.dispatch({"v": 1, "op": "hud.tree", "projectId": "demo"}, directory=state)
-            self.assertTrue(tree_res["ok"], tree_res)
-            self.assertEqual(tree_res["data"]["totalFiles"], 2)
-
-            asm_res = native_host.dispatch(
-                {
-                    "v": 1,
-                    "op": "hud.assemble",
-                    "projectId": "demo",
-                    "paths": ["src/app.py", "../outside.txt"],
-                    "includeLineNumbers": True,
-                },
-                directory=state,
-            )
-            self.assertTrue(asm_res["ok"], asm_res)
-            self.assertEqual(asm_res["data"]["fileCount"], 1)
-            self.assertIn("1: def hello():", asm_res["data"]["markdown"])
-            self.assertTrue(any(s["reason"] == "outside_project" for s in asm_res["data"]["skipped"]))
-
     def test_five_state_permission_precedence(self):
         from gemini_bridge.permission_scope import Scope
 
@@ -1224,6 +1130,10 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertTrue(fetched["ok"], fetched)
             self.assertEqual(fetched["data"]["latestReport"]["message"], "Backend patched")
             self.assertEqual(fetched["data"]["title"], "重构 HUD 与本地审批引擎")
+
+            summary = native_host.dispatch({"v": 1, "op": "tasks.get", "summaryOnly": True}, directory=state)
+            self.assertTrue(summary["ok"], summary)
+            self.assertEqual(summary["data"], store.get_progress())
 
             # Unified timeline groups both checkpoints into the single active task card
             tl = native_host.dispatch({"v": 1, "op": "timeline.get"}, directory=state)
@@ -1632,7 +1542,7 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertIn("mcp_hub", res2["disabled_builtin_plugins"])
             self.assertNotIn("parse_doc", get_disabled_tool_map(state_dir))
 
-    def test_hud_context_stats_and_handoff(self) -> None:
+    def test_hud_handoff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"
             proj_dir = Path(tmp) / "proj"
@@ -1642,16 +1552,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 json.dumps({"default": "demo", "projects": {"demo": {"root": str(proj_dir)}}}),
                 encoding="utf-8",
             )
-            # Create a fake spill log and workspace memory
-            spill_dir = state_dir / "cmd_logs"
-            spill_dir.mkdir()
-            (spill_dir / "cmd_1.log").write_text("x" * 700, encoding="utf-8")
             WorkspaceMemoryStore(state_dir / "workspace_memory").update(proj_dir, "目标", "完成插件页优化")
-
-            stats = handle_native_op("hud.context_stats", {"projectId": "demo"}, directory=state_dir)
-            self.assertEqual(stats["spillCount"], 1)
-            self.assertGreater(stats["spillSavedTokens"], 0)
-            self.assertGreater(stats["memoryTokens"], 0)
 
             handoff = handle_native_op("hud.handoff", {"projectId": "demo"}, directory=state_dir)
             self.assertTrue(handoff["ok"])
@@ -2546,7 +2447,7 @@ class TestGemBridgeExt(unittest.TestCase):
         from gemini_bridge.gembridge_ext.multi_engine import (
             _distill_readonly_text,
             _normalize_token_usage,
-            _summarize_codex_command,
+            _summarize_command,
         )
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 
@@ -2584,7 +2485,7 @@ class TestGemBridgeExt(unittest.TestCase):
 
         # 3. Command progress summary extracts target file
         self.assertEqual(
-            _summarize_codex_command("powershell.exe -NoProfile -Command \"Get-Content -Encoding UTF8 'backend/foo.py' | Select-Object -First 20\""),
+            _summarize_command("powershell.exe -NoProfile -Command \"Get-Content -Encoding UTF8 'backend/foo.py' | Select-Object -First 20\""),
             "读取 foo.py",
         )
 
@@ -2738,17 +2639,17 @@ class TestGemBridgeExt(unittest.TestCase):
         from gemini_bridge.gembridge_ext.multi_engine import (
             CodexRpcClient,
             MultiEngineManager,
-            _summarize_codex_command,
+            _summarize_command,
             run_agy_headless,
         )
 
-        # 1. _summarize_codex_command skips PowerShell flags like -Encoding
+        # 1. _summarize_command skips PowerShell flags like -Encoding
         self.assertEqual(
-            _summarize_codex_command("Get-Content -Encoding UTF8 E:\\work\\demo.py | Select-Object -First 20"),
+            _summarize_command("Get-Content -Encoding UTF8 E:\\work\\demo.py | Select-Object -First 20"),
             "读取 demo.py",
         )
         self.assertEqual(
-            _summarize_codex_command("Get-Content -Raw -Path 'src/app.ts'"),
+            _summarize_command("Get-Content -Raw -Path 'src/app.ts'"),
             "读取 app.ts",
         )
 
@@ -3785,7 +3686,7 @@ class TestGemBridgeExt(unittest.TestCase):
         from gemini_bridge.gembridge_ext.multi_engine.config import _sanitize_config
 
         self.assertEqual(_sanitize_config({})["defaultTimeoutSec"], 0)
-        self.assertEqual(me.DEFAULT_AGY_TIMEOUT_SEC, me.DEFAULT_CODEX_TIMEOUT_SEC)
+        self.assertEqual(me.DEFAULT_TURN_TIMEOUT_SEC, 0)
 
         async def run(engine):
             texts, progress, samples, ticks = [], [], [], []

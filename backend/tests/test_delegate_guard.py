@@ -116,7 +116,7 @@ class TestDelegateGuard(unittest.TestCase):
         self.assertEqual(facts["all_files"], [])
         self.assertCountEqual(facts["out_of_root"], ["../target.py", outside, "../prompt.py", r"..\other.py"])
         with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
-            check_hard_limits(facts, 0, {})
+            check_hard_limits(facts, 0)
 
     def test_file_and_prompt_limits_do_not_truncate(self) -> None:
         paths = [f"backend/app/item_{i}.py" for i in range(21)]
@@ -126,24 +126,20 @@ class TestDelegateGuard(unittest.TestCase):
         self.assertEqual(facts["all_files"], paths)
         self.assertEqual(len(facts["files"]), 21)
         with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
-            check_hard_limits(facts, 0, {})
+            check_hard_limits(facts, 0)
         at_limit = {"all_files": paths[:-1]}
-        check_hard_limits(at_limit, 120_000, {"lastCallInputTokens": 160_000})
+        check_hard_limits(at_limit, 120_000)
         with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
-            check_hard_limits(at_limit, 120_001, {})
+            check_hard_limits(at_limit, 120_001)
 
     def test_live_input_tokens_above_160k_warns_without_hard_blocking(self) -> None:
-        files = {"all_files": []}
         session = {"lastTurnInputTokens": 300_000, "lastUsage": {"inputTokens": 400_000}}
         legacy = collect_session_facts(session, "id", "codex")
         self.assertIsNone(legacy["lastCallInputTokens"])
         self.assertEqual(legacy["turnConsumedInputTokens"], 300_000)
-        check_hard_limits(files, 0, legacy)
         session.update(lastCallInputTokens=160_001, turnConsumedInputTokens=250_000)
         codex = collect_session_facts(session, "id", "codex")
         self.assertEqual(codex["turnConsumedInputTokens"], 250_000)
-        # Phase 1: >160k no longer raises ValueError in check_hard_limits
-        check_hard_limits(files, 0, codex)
         decision = evaluate_delegate_guard(
             engine="codex", prompt="edit backend/app/mod_1.py", project_root=self.repo,
             target_files=["backend/app/mod_1.py"], anchors=None, effort="medium",
@@ -152,7 +148,6 @@ class TestDelegateGuard(unittest.TestCase):
         self.assertTrue(any("160,001" in n for n in decision.notes))
         agy = collect_session_facts(session, "id", "agy")
         self.assertIsNone(agy["lastCallInputTokens"])
-        check_hard_limits(files, 0, agy)
 
     def test_fast_path_boundaries(self) -> None:
         def fast(paths: list[str], effort: str = "medium", live: int | None = None) -> bool:

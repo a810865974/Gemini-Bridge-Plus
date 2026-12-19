@@ -291,10 +291,9 @@ def collect_session_facts(
 
 
 def check_hard_limits(
-    file_facts: dict[str, Any], prompt_chars: int, session_facts: dict[str, Any],
-    max_files: int = 20, max_prompt_chars: int = 120_000, max_live_input_tokens: int = 160_000,
+    file_facts: dict[str, Any], prompt_chars: int,
+    max_files: int = 20, max_prompt_chars: int = 120_000,
 ) -> None:
-    del session_facts, max_live_input_tokens
     outside = file_facts.get("out_of_root")
     if outside:
         raise ValueError(f"[Delegate Guard] 路径越界: {', '.join(outside)}")
@@ -333,7 +332,7 @@ def evaluate_delegate_guard(
         prompt=prompt, project_root=project_root, target_files=target_files, anchors=anchors,
     )
     session = collect_session_facts(prev_sess, effective_conv_id, engine)
-    check_hard_limits(facts, len(prompt or ""), session)
+    check_hard_limits(facts, len(prompt or ""))
     eff = str(effort or "medium").strip().lower()
     fast_path = is_fast_path(facts, eff, session)
     block, outlined = build_auto_outline_for_large_files(

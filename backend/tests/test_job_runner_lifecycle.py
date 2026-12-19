@@ -116,6 +116,16 @@ class TestJobRunnerLifecycle(unittest.TestCase):
     def test_timeout_without_verify(self):
         self._interruption_without_verify("timeout")
 
+    def test_missing_lineage_rounds_ignore_turn_count(self):
+        for readonly, expected in ((False, (8, 1, 0)), (True, (8, 0, 1))):
+            with self.subTest(readonly=readonly):
+                rounds = job_runner._compute_lineage_rounds(
+                    cfg={}, readonly=readonly, effective_conv_id="thread",
+                    prev_sess={"turnCount": 7, "readonly": readonly},
+                    handoff_source_sess=None, relay_clean="", prompt_notes=[],
+                )
+                self.assertEqual(rounds, expected)
+
     def test_watchdog_without_verify(self):
         self._interruption_without_verify("watchdog")
 
@@ -141,6 +151,7 @@ class TestJobRunnerLifecycle(unittest.TestCase):
                     "watchdog": ("interrupted", "watchdog_tripped")}
         self.assertEqual((job["status"], job["errorKind"]), expected[cause])
         if cause == "watchdog":
+            watchdog.observe_progress_message.assert_called_once_with("repeat")
             self.assertIn("watchdog summary", str(job["notes"]))
             mgr._save_session_entry.assert_called_once()
 

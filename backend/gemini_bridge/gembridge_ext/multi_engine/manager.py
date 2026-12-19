@@ -113,23 +113,11 @@ class MultiEngineManager:
     def persistence_status(self) -> dict[str, Any]:
         return self._session_store.persistence_status()
 
-    def _sessions_path(self) -> Path:
-        return self._session_store.sessions_path()
-
-    def _load_sessions_index(self) -> dict[str, dict[str, Any]]:
-        return self._session_store.load_sessions_index()
-
     def _save_session_entry(self, conv_id: str, entry: dict[str, Any]) -> None:
         self._session_store.save_session_entry(conv_id, entry)
 
     def _get_session_entry(self, conv_id: str) -> dict[str, Any] | None:
         return self._session_store.get_session_entry(conv_id)
-
-    def _cooldown_path(self) -> Path:
-        return self._session_store.cooldown_path()
-
-    def _load_cooldowns(self) -> dict[str, dict[str, Any]]:
-        return self._session_store.load_cooldowns()
 
     def _record_cooldown(self, engine: str, resets_at_ts: float, reason: str) -> None:
         self._session_store.record_cooldown(engine, resets_at_ts, reason)
@@ -672,15 +660,6 @@ class MultiEngineManager:
         cfg = get_multi_engine_config(self.state)
         raw_eng = str(engine or "").strip().lower()
         if raw_eng in VALID_ENGINES:
-            if raw_eng == "copilot_web" and not readonly:
-                raise ValueError(
-                    "copilot_web 引擎仅用于只读咨询/圆桌（agent_consult），不支持直接改写项目文件。"
-                )
-            if is_gemini_web_engine(raw_eng) and not readonly and not explicit_override:
-                raise ValueError(
-                    "gemini_web 引擎默认仅用于只读咨询/审查（agent_consult）；"
-                    "如用户明确要求由网页分身写代码，请传 explicit_override=True。"
-                )
             eng, _, _ = self.resolve_engine_route(
                 engine=raw_eng,
                 readonly=readonly,

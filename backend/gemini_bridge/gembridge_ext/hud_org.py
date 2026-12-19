@@ -187,8 +187,7 @@ def apply_hud_org(
         # Compute stable keys BEFORE applying aliases so keys never drift when renamed
         ckey = chat_bucket_key(item.get("chatId"), item.get("chatTitle"))
         card_id = str(item.get("id") or "").strip()
-        turn_id = str(item.get("turnId") or "").strip()
-        okey = turn_id or card_id
+        okey = card_org_key(item)
 
         if ckey in deleted_chats and _item_timestamp(item) <= deleted_chats[ckey]:
             continue

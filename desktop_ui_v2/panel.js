@@ -255,13 +255,6 @@ function switchView(view) {
   });
 }
 
-function selectMaxItems(select, value) {
-  const num = Number(value);
-  const normalized = num === 50 ? "50" : (num === 100 ? "100" : (num > 75 ? "100" : (num > 35 ? "50" : "20")));
-  select.querySelector("[data-legacy-limit]")?.remove();
-  select.value = normalized;
-}
-
 let consoleSettingsWrite = Promise.resolve();
 let themeRevision = 0;
 
@@ -278,7 +271,7 @@ async function loadConsoleSettings({ applySavedTheme = false } = {}) {
     const ratioEl = document.getElementById("set-hud-max-ratio");
     const skipTicketEl = document.getElementById("set-skip-session-ticket");
     if (maxEl && document.activeElement !== maxEl) {
-      selectMaxItems(maxEl, res.hudMaxItems);
+      maxEl.value = String(res.hudMaxItems);
     }
     if (ratioEl && document.activeElement !== ratioEl) {
       ratioEl.value = String(res.hudMaxSplitRatio || "3:1");
@@ -307,7 +300,7 @@ async function saveConsoleSettings(patch) {
     const ratioEl = document.getElementById("set-hud-max-ratio");
     const skipTicketEl = document.getElementById("set-skip-session-ticket");
     if (maxEl && "hudMaxItems" in patch && res.hudMaxItems !== undefined) {
-      selectMaxItems(maxEl, res.hudMaxItems);
+      maxEl.value = String(res.hudMaxItems);
     }
     if (ratioEl && "hudMaxSplitRatio" in patch && res.hudMaxSplitRatio) ratioEl.value = String(res.hudMaxSplitRatio);
     if (skipTicketEl && "skipSessionTicket" in patch) skipTicketEl.checked = Boolean(res.skipSessionTicket);

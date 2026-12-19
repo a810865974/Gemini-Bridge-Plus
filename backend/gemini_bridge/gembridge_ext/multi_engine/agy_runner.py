@@ -237,7 +237,7 @@ async def run_agy_headless(
     model: str = "",
     effort: str = "",
     conversation_id: str = "",
-    timeout_sec: int | None = DEFAULT_AGY_TIMEOUT_SEC,
+    timeout_sec: int | None = DEFAULT_TURN_TIMEOUT_SEC,
     cancel_event: asyncio.Event | None = None,
     on_progress: Any = None,
     on_token_usage: Any = None,

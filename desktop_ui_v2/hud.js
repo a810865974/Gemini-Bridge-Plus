@@ -7,19 +7,12 @@
       "hud.loadingProj": "加载项目中...",
       "hud.noProjOpt": "未登记项目（请先在主控制台添加）",
       "hud.noProjBody": "尚未登记工作区目录。",
-      "hud.widthToggleTitle": "切换侧窗宽度（窄窗 / 宽屏对比）",
-      "hud.narrow": "窄",
-      "hud.wide": "宽",
       "hud.dockTitle": "开启后自动吸附到 Gemini.exe 或 Gemini 浏览器右侧",
       "hud.dockOn": "磁吸：开",
       "hud.dockOff": "磁吸：关",
       "hud.dockIdle": "未开启磁吸",
       "hud.dockWaiting": "等待 Gemini 窗口...",
       "hud.dockAttached": "已吸附 {proc}",
-      "hud.layout31Title": "将 Gemini 排到左 75%、侧窗排到右 25%",
-      "hud.layout31": "3:1 排版",
-      "hud.layout31Ok": "已完成 3:1 排版（{proc} 左 75% · 侧窗右 25%）",
-      "hud.layout31Fail": "3:1 排版失败",
       "hud.followMin": "随主窗最小化",
       "hud.followMinOnBtn": "随主窗最小化：开",
       "hud.followMinOffBtn": "随主窗最小化：关",
@@ -94,9 +87,6 @@
       "hud.approvalDone": "已处理审批",
       "hud.approvalFail": "审批失败",
       "hud.bridgeNotReady": "桌面桥接未就绪",
-      "hud.ctxStatsTitle": "本地工作区记忆体积与 24 小时内超长命令输出自动截断保护次数",
-      "hud.ctxStats": "记忆 {mem} tok · 截断 {spill} 次",
-      "hud.ctxStatsSaved": "记忆 {mem} tok · 截断 {spill} 次(省 {saved})",
       "hud.handoffBtn": "复制交接摘要",
       "hud.handoffTitle": "把当前工作区记忆、任务进度和最近改动文件打包成精简摘要，粘贴到新对话即可无缝继续",
       "hud.handoffOk": "已复制新对话交接摘要（约 {tokens} tokens），粘贴到新对话即可继续",
@@ -107,19 +97,12 @@
       "hud.loadingProj": "Loading projects...",
       "hud.noProjOpt": "No workspace registered (add in main console)",
       "hud.noProjBody": "No workspace folder registered yet.",
-      "hud.widthToggleTitle": "Toggle HUD width (Narrow / Wide Diff)",
-      "hud.narrow": "Narrow",
-      "hud.wide": "Wide",
       "hud.dockTitle": "Auto-dock beside Gemini.exe or Gemini browser window",
       "hud.dockOn": "Dock: ON",
       "hud.dockOff": "Dock: OFF",
       "hud.dockIdle": "Docking off",
       "hud.dockWaiting": "Waiting for Gemini...",
       "hud.dockAttached": "Docked to {proc}",
-      "hud.layout31Title": "Arrange Gemini 75% left and Sidecar HUD 25% right",
-      "hud.layout31": "3:1 Split",
-      "hud.layout31Ok": "3:1 split applied ({proc} 75% left · HUD 25% right)",
-      "hud.layout31Fail": "3:1 split failed",
       "hud.followMin": "Sync minimize with host",
       "hud.followMinOnBtn": "Sync Min: ON",
       "hud.followMinOffBtn": "Sync Min: OFF",
@@ -194,9 +177,6 @@
       "hud.approvalDone": "Approval processed",
       "hud.approvalFail": "Approval failed",
       "hud.bridgeNotReady": "Desktop bridge unavailable",
-      "hud.ctxStatsTitle": "Workspace memory size & 24h long-output auto-spill count",
-      "hud.ctxStats": "Mem {mem} tok · Spills {spill}",
-      "hud.ctxStatsSaved": "Mem {mem} tok · Spills {spill} (-{saved})",
       "hud.handoffBtn": "Copy Handoff",
       "hud.handoffTitle": "Pack workspace memory, task progress, and recent edited files into a compact handoff summary for a new chat",
       "hud.handoffOk": "Copied new-chat handoff (~{tokens} tokens)",
@@ -582,21 +562,6 @@
         }
         await syncDockStatus();
         toast(next ? t("hud.followMinOn") : t("hud.followMinOff"));
-      });
-    }
-
-    const btn31 = document.getElementById("btn-hud-31");
-    if (btn31) {
-      btn31.addEventListener("click", async () => {
-        const bridge = api();
-        if (!bridge || !bridge.hud_arrange_3_1) return;
-        const res = await bridge.hud_arrange_3_1();
-        if (res.ok) {
-          toast(t("hud.layout31Ok", { proc: res.target?.process || "Gemini" }));
-          await syncDockStatus();
-        } else {
-          toast(res.error || t("hud.layout31Fail"), true);
-        }
       });
     }
 
@@ -1240,7 +1205,7 @@
         if (state.opsChatLimits && state.opsChatLimits.size > 0) {
           const activeKeys = new Set();
           for (const g of state.opsGroups) {
-            const k = g.chatKey || g.chatId || (g.chatTitle ? `title:${g.chatTitle}` : "legacy");
+            const k = g.chatKey;
             activeKeys.add(k);
           }
           for (const key of Array.from(state.opsChatLimits.keys())) {
