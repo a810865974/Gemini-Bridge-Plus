@@ -74,11 +74,9 @@ def resolve_ui_dir(*, directory: Path | None = None) -> Path:
     if env_dir:
         candidates.append(Path(env_dir).expanduser())
     pkg_dir = Path(__file__).resolve().parent
-    use_legacy = os.environ.get("GEMINI_BRIDGE_UI_LEGACY", "").strip() in ("1", "true", "yes")
-    if not use_legacy:
-        if len(pkg_dir.parents) >= 2:
-            candidates.append(pkg_dir.parents[1] / "desktop_ui_v2")
-        candidates.append(pkg_dir / "desktop_ui_v2")
+    if len(pkg_dir.parents) >= 2:
+        candidates.append(pkg_dir.parents[1] / "desktop_ui_v2")
+    candidates.append(pkg_dir / "desktop_ui_v2")
     # 仓库结构：<repo>/backend/gemini_bridge/desktop_ui.py -> <repo>/extension/src
     if len(pkg_dir.parents) >= 2:
         candidates.append(pkg_dir.parents[1] / "extension" / "src")

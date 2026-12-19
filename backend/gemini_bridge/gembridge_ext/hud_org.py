@@ -58,11 +58,7 @@ def _load_hud_org_locked(directory: Path) -> dict[str, Any]:
                 if str(mk).strip() and str(mv or "").strip()
             }
     deleted = raw.get("deletedChats")
-    if isinstance(deleted, list):
-        migrated_at = time.time()
-        out["deletedChats"] = {key: migrated_at for key in deleted if isinstance(key, str) and key.strip()}
-        _save_hud_org_locked(directory, {**raw, "deletedChats": out["deletedChats"]})
-    elif isinstance(deleted, dict):
+    if isinstance(deleted, dict):
         out["deletedChats"] = {
             key: float(ts) for key, ts in deleted.items()
             if key.strip() and type(ts) in (int, float) and math.isfinite(ts) and ts >= 0

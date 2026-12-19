@@ -772,8 +772,8 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
   runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
   const { entriesHtml } = window.opsChat.render([
     {
-      action: "mcp_hub_call",
-      jobId: "gwb_20261213_01",
+      action: "agent_consult",
+      jobId: "me_1797170400000_0001",
       engine: "gemini_web",
       model: "4 Neon",
       effort: "high",
@@ -781,9 +781,9 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
       status: "succeeded",
       createdAt: "2026-12-13T14:00:00Z",
       durationMs: 48000,
-      summary: "分身派发 [4 Neon] @Gemini Bridge：修复气泡",
+      summary: "[Gemini Web] 修复气泡",
       promptPreview: "完整的分身提问正文 <prompt>",
-      responsePreview: "[Gemini Web | taskId=gwb_20261213_01 | status=done]\n详细的分身回复正文 <reply>",
+      responsePreview: "[Gemini Web | taskId=me_1797170400000_0001 | status=done]\n详细的分身回复正文 <reply>",
       promptUiSummary: "提问 AI 摘要：修复气泡展示。",
       promptUiSummaryModel: "qwen3.8-flash",
       promptUiSummaryStatus: "ready",
@@ -800,13 +800,13 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
       ],
     },
     {
-      action: "mcp_hub_call",
-      jobId: "gwb_20261213_01",
+      action: "agent_job_status",
+      jobId: "me_1797170400000_0001",
       ts: 1797170450,
       status: "succeeded",
-      summary: "分身轮询进度 (gwb_20261213_01)",
+      summary: "查询任务进度 (me_1797170400000_0001)",
       jobRef: {
-        jobId: "gwb_20261213_01",
+        jobId: "me_1797170400000_0001",
         engine: "gemini_web",
         model: "4 Neon",
         effort: "high",
@@ -831,20 +831,20 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
   assert.match(entriesHtml, /回复 AI 摘要：已完成全部修改。/);
   assert.match(entriesHtml, /详细的分身回复正文 &lt;reply>/);
   assert.doesNotMatch(entriesHtml, /\[Gemini Web \|/);
-  assert.match(entriesHtml, /data-reply-raw-key="substeps:gwb_20261213_01">/);
+  assert.match(entriesHtml, /data-reply-raw-key="substeps:me_1797170400000_0001">/);
   assert.doesNotMatch(entriesHtml, /data-substeps-running="1"/);
   assert.match(entriesHtml, /调查过程（2 步）/);
 
   const { entriesHtml: runningHtml } = window.opsChat.render([
     {
       id: "step_gw_run",
-      action: "mcp_hub_call",
+      action: "agent_consult",
       engine: "gemini_web",
-      jobId: "gwb_20261213_run",
+      jobId: "me_1797170400000_0002",
       status: "running",
       createdAt: "2026-12-13T10:00:00Z",
       jobRef: {
-        jobId: "gwb_20261213_run",
+        jobId: "me_1797170400000_0002",
         engine: "gemini_web",
         model: "4 Neon",
         status: "running",
@@ -862,7 +862,7 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
     formatStatus: (s) => window.gbLabels.formatStepStatus(s, "zh-CN"),
     renderStep: () => "",
   });
-  assert.match(runningHtml, /data-reply-raw-key="substeps:gwb_20261213_run" data-substeps-running="1" open>/);
+  assert.match(runningHtml, /data-reply-raw-key="substeps:me_1797170400000_0002" data-substeps-running="1" open>/);
   const closedPass = window.opsChat.formatReviewBadge({
     first: {
       engine: "gemini_web",
@@ -952,12 +952,12 @@ test("Codex/AGY bubbles also render relative changedFiles and HUD highlights gem
           usageSummary: { byEngine: { gemini_web: { runs: 1, models: ["4 Neon"], efforts: ["high"] } } },
           steps: [
             {
-              action: "mcp_hub_call",
+              action: "agent_consult",
               engine: "gemini_web",
               model: "4 Neon",
               effort: "high",
               status: "succeeded",
-              summary: "分身派发 [4 Neon]：排查问题",
+              summary: "[Gemini Web] 排查问题",
             },
           ],
         },
@@ -1071,8 +1071,8 @@ test("reply bubble renders AI review verdict badge inside summary head for all e
   runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
   const renderOne = (step) => window.opsChat.render([
     {
-      action: "mcp_hub_call",
-      jobId: "gwb_rev",
+      action: "agent_consult",
+      jobId: "me_1797170400000_0003",
       engine: "gemini_web",
       model: "4 Neon",
       createdAt: "2026-12-15T07:00:00Z",
@@ -1194,8 +1194,8 @@ test("multi-engine prompt deduplication survives verify nodes and matches substr
       responsePreview: "AGY 观点",
     },
     {
-      action: "mcp_hub_call",
-      jobId: "gwb_1",
+      action: "agent_consult",
+      jobId: "me_1797170400000_0004",
       engine: "gemini_web",
       ts: 220,
       status: "completed",
@@ -1273,7 +1273,7 @@ test("verify fold persists open state across replaceCard and data-live-reply cov
   const html = window.opsChat.render([
     { action: "agent_consult", jobId: "me_a", engine: "agy", ts: 1, jobStatus: "running", responsePreview: "AGY stream" },
     { action: "run_command", callId: "ver_1", ts: 2, status: "running", running: true, summary: "npm test" },
-    { action: "mcp_hub_call", jobId: "gwb_s", engine: "gemini_web", ts: 3, jobStatus: "running", responsePreview: "Gemini stream" },
+    { action: "agent_consult", jobId: "me_1797170400000_0005", engine: "gemini_web", ts: 3, jobStatus: "running", responsePreview: "Gemini stream" },
   ], {
     lang: "zh-CN", esc: escapeHtml, formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "",
   }).entriesHtml;

@@ -579,7 +579,7 @@ async def run_gemini_web_consult(
         thinking_level=level,
         complexity=route["complexity"],
         skip_if_followup=(tab_id is not None and explicit_model.lower() in ("", "auto")
-                          and explicit_effort in ("", "auto", "follow_web")),
+                          and explicit_effort in ("", "auto")),
         strict_model=strict_model,
         new_chat=tab_id is None,
         tab_id=tab_id,

@@ -20,30 +20,6 @@ def stamp(value):
 
 
 class NoteRouting:
-    def migrate_notes(self, db):
-        columns = {r["name"] for r in db.execute("PRAGMA table_info(owner_notes)")}
-        if "sender" not in columns:
-            db.execute("ALTER TABLE owner_notes ADD COLUMN sender TEXT NOT NULL DEFAULT 'owner'")
-        if "instance" not in columns:
-            db.execute("ALTER TABLE owner_notes ADD COLUMN instance TEXT NOT NULL DEFAULT ''")
-            # Open-source installs previously used a private database per service.
-            db.execute("UPDATE owner_notes SET instance=coalesce((SELECT CASE WHEN count(*)=1 "
-                       "THEN min(instance) END FROM catalogs), ?)", (self.note_instance or "",))
-        if "session_token" not in columns:
-            db.execute("ALTER TABLE owner_notes ADD COLUMN session_token TEXT")
-        if "scope" not in columns:
-            db.execute("ALTER TABLE owner_notes ADD COLUMN scope TEXT NOT NULL DEFAULT 'unassigned'")
-            db.execute("UPDATE owner_notes SET status='unassigned' WHERE status='queued'")
-        db.execute("""CREATE TABLE IF NOT EXISTS note_deliveries(
-            note_id TEXT NOT NULL, cid TEXT NOT NULL, recipient TEXT NOT NULL,
-            PRIMARY KEY(note_id,cid,recipient))""")
-        db.execute("""CREATE TABLE IF NOT EXISTS reply_bindings(
-            reply_id TEXT PRIMARY KEY, instance TEXT NOT NULL, cid TEXT NOT NULL,
-            session_token TEXT NOT NULL, agent_from TEXT NOT NULL, expires REAL NOT NULL,
-            note_id TEXT)""")
-        db.execute("CREATE INDEX IF NOT EXISTS reply_expiry ON reply_bindings(expires)")
-        db.execute("CREATE INDEX IF NOT EXISTS owner_note_route ON owner_notes(instance,scope,created_at)")
-
     def _note(self, db, row):
         path = None
         if row["session_token"]:

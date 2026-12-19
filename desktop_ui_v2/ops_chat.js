@@ -72,11 +72,8 @@
     </div>`;
   }
   const isGeminiWebEngine = (eng) => eng === "gemini_web" || eng === "gemini_web_2";
-  const isGeminiWebPoll = (st) => st.action === "mcp_hub_call" && /分身轮询进度|poll_gemini_web_task/i.test(st.summary || "");
-  const isGeminiWebRoot = (st) => st.action === "mcp_hub_call" && !isGeminiWebPoll(st)
-    && (isGeminiWebEngine(st.engine) || isGeminiWebEngine(st.jobRef?.engine) || /分身派发|gemini_web:(submit_gemini_web_task|ask_gemini_web)/i.test(st.summary || ""));
-  const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate" || isGeminiWebRoot(st);
-  const isPoll = (st) => st.action === "agent_job_status" || isGeminiWebPoll(st);
+  const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate";
+  const isPoll = (st) => st.action === "agent_job_status";
   const isCancel = (st) => st.action === "agent_job_cancel";
   const isHiddenControl = (st) => (st.action === "ctl_report" || st.action === "ctl_todo") && !isError(st.status);
   const caret = '<span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 12 12" data-collapse-caret><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>';
@@ -98,7 +95,7 @@
   };
   const timestamp = (st) => Number(st.ts) || parseTsSec(st.createdAt);
   const jobId = (st) => st.jobId || st.jobRef?.jobId
-    || /\b(me_\d+_[0-9a-f]{4,12}|gwb_[a-z0-9_]+)\b/i.exec([st.summary, st.log].join(" "))?.[1].toLowerCase();
+    || /\b(me_\d+_[0-9a-f]{4,12})\b/i.exec([st.summary, st.log].join(" "))?.[1].toLowerCase();
 
   function groupSteps(steps) {
     const ordered = [...steps].sort((a, b) => timestamp(a) - timestamp(b));
@@ -510,7 +507,7 @@
         if (/^\[Gemini Web\b/i.test(text)) return "gemini_web";
         return "";
       };
-      const engine = first.engine || ref.engine || inferEngineFromSummary(first.summary) || (isGeminiWebRoot(first) ? "gemini_web" : "");
+      const engine = first.engine || ref.engine || inferEngineFromSummary(first.summary) || "";
       const engineKey = engine === "agy" ? "agy" : isGeminiWebEngine(engine) ? "gemini" : engine === "codex" ? "codex" : "neutral";
       const engineName = engineLabel(engine) || (en ? "Engine" : "引擎");
       const status = turnStatus(first, ref);

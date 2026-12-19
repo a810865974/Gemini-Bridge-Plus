@@ -173,25 +173,15 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
 
 
 def normalize_closed_loop_review_mode(value: Any, default: str = "smart") -> str:
-    if isinstance(value, bool):
-        return "smart" if value else "off"
     raw = str(value if value is not None else "").strip().lower()
-    if raw in ("off", "false", "0", "no", "disabled"):
-        return "off"
-    if raw in ("all", "strict"):
-        return "all"
-    if raw in ("smart", "on", "true", "1", "yes", "enabled", "auto"):
-        return "smart"
+    if raw in ("off", "smart", "all"):
+        return raw
     return default if default in ("off", "smart", "all") else "smart"
 
 
 def _read_config(path: Path) -> dict[str, Any]:
     raw = read_json(path, {})
-    if not isinstance(raw, dict):
-        return {}
-    if "allowAgyInAuto" in raw and "agyEnabled" not in raw:
-        raw["agyEnabled"] = bool(raw["allowAgyInAuto"])
-    return raw
+    return raw if isinstance(raw, dict) else {}
 
 
 def get_multi_engine_config(

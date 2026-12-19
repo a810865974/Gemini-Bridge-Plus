@@ -641,20 +641,12 @@ class TestGemBridgeExt(unittest.TestCase):
 
     def test_desktop_ui_v2_resolution_and_legacy_fallback(self):
         prev_ui = os.environ.pop("GEMINI_BRIDGE_UI_DIR", None)
-        prev_legacy = os.environ.pop("GEMINI_BRIDGE_UI_LEGACY", None)
         try:
             ui_dir = desktop_ui.resolve_ui_dir()
             self.assertEqual(ui_dir.name, "desktop_ui_v2")
-            os.environ["GEMINI_BRIDGE_UI_LEGACY"] = "1"
-            legacy_dir = desktop_ui.resolve_ui_dir()
-            self.assertNotEqual(legacy_dir.name, "desktop_ui_v2")
         finally:
             if prev_ui is not None:
                 os.environ["GEMINI_BRIDGE_UI_DIR"] = prev_ui
-            if prev_legacy is not None:
-                os.environ["GEMINI_BRIDGE_UI_LEGACY"] = prev_legacy
-            else:
-                os.environ.pop("GEMINI_BRIDGE_UI_LEGACY", None)
 
     def test_net_probe_secret_url_and_error_classification(self):
         class _Handler(BaseHTTPRequestHandler):
@@ -2245,11 +2237,11 @@ class TestGemBridgeExt(unittest.TestCase):
             loaded = config.get_multi_engine_config(state, include_env=False)
             saved = config.save_multi_engine_config(state, {"allowAgyInAuto": True})
             for cfg in (loaded, saved, json.loads(path.read_text(encoding="utf-8"))):
-                self.assertIs(cfg["agyEnabled"], False)
+                self.assertIs(cfg["agyEnabled"], True)
                 self.assertEqual(cfg["agyModel"], "")
                 self.assertTrue(legacy.keys().isdisjoint(cfg))
-            path.write_text(json.dumps({**legacy, "agyEnabled": True}), encoding="utf-8")
-            self.assertIs(config.get_multi_engine_config(state, include_env=False)["agyEnabled"], True)
+            path.write_text(json.dumps({"agyEnabled": False}), encoding="utf-8")
+            self.assertIs(config.get_multi_engine_config(state, include_env=False)["agyEnabled"], False)
 
     def test_codex_rpc_crash_wakes_listener_and_replies_server_request(self) -> None:
         import asyncio
@@ -4040,7 +4032,7 @@ class TestGemBridgeExt(unittest.TestCase):
             store = Store(Path(tmp) / "control.sqlite3")
             old_ts = time.time() - 3600.0
             store.record_engine_usage({
-                "jobId": "gwb_stale_done",
+                "jobId": "me_1797170000000_0001",
                 "startedTs": old_ts - 60.0,
                 "finishedTs": old_ts,
                 "engine": "gemini_web",
@@ -4048,7 +4040,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 "summaryPreview": "Final answer text",
             })
             store.record_engine_usage({
-                "jobId": "gwb_stale_empty",
+                "jobId": "me_1797170000000_0002",
                 "startedTs": old_ts - 60.0,
                 "finishedTs": old_ts,
                 "engine": "gemini_web",
@@ -4056,8 +4048,8 @@ class TestGemBridgeExt(unittest.TestCase):
                 "summaryPreview": "",
             })
             items = {item["jobId"]: item["status"] for item in store.list_engine_usage(limit=10)}
-            self.assertEqual(items["gwb_stale_done"], "completed")
-            self.assertEqual(items["gwb_stale_empty"], "interrupted")
+            self.assertEqual(items["me_1797170000000_0001"], "completed")
+            self.assertEqual(items["me_1797170000000_0002"], "interrupted")
 
     def test_ps_syntax_hint_appended_on_parser_error(self) -> None:
         from gemini_bridge.command_runtime import _maybe_append_ps_hint
@@ -5941,9 +5933,10 @@ class TestGemBridgeExt(unittest.TestCase):
                 mode = str(check_conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
             self.assertEqual(mode, "wal")
 
-            with patch.object(Store, "migrate_notes", wraps=store.migrate_notes) as mig_spy:
+            with patch.object(Store, "_connect", wraps=store._connect) as conn_spy:
                 _store2 = Store(ctrl_path, note_instance="host")
-                self.assertEqual(mig_spy.call_count, 0)
+                self.assertGreaterEqual(conn_spy.call_count, 1)
+                self.assertTrue(all(call.kwargs.get("readonly") is True for call in conn_spy.call_args_list))
 
             auth_path = state / "auth.sqlite3"
             auth = OwnerAuth(auth_path, "http://127.0.0.1:47645", "local")
@@ -6156,13 +6149,13 @@ class TestGemBridgeExt(unittest.TestCase):
         from datetime import datetime, timezone
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 
-        # ops_groups binds gemini_web root + poll to gwb_* usage record, folds subSteps,
+        # ops_groups binds gemini_web root + poll to me_* usage record, folds subSteps,
         #    and extracts changedFiles from all 6 file-mutating tool actions.
         t0 = 1765632000.0
         iso = lambda dt: datetime.fromtimestamp(t0 + dt, timezone.utc).isoformat()
         usage = [
             {
-                "jobId": "gwb_20261213_01",
+                "jobId": "me_1765632000000_0001",
                 "startedTs": t0,
                 "finishedTs": t0 + 48.0,
                 "durationMs": 48000,
@@ -6186,13 +6179,13 @@ class TestGemBridgeExt(unittest.TestCase):
         acts = [
             {
                 "id": "1",
-                "action": "mcp_hub_call",
+                "action": "agent_consult",
                 "projectId": "demo",
                 "connectionId": "c1",
                 "status": "succeeded",
                 "startedAt": iso(1),
                 "createdAt": iso(2),
-                "summary": "分身派发 [4 Neon] @Gemini Bridge：请排查 ops_groups 绑定问题",
+                "summary": "[Gemini Web] 请排查 ops_groups 绑定问题",
                 "chatId": "main_chat",
                 "turnId": "main_turn_1",
                 "turnPrompt": "修复 gemini_web 气泡",
@@ -6299,23 +6292,23 @@ class TestGemBridgeExt(unittest.TestCase):
             },
             {
                 "id": "11",
-                "action": "mcp_hub_call",
+                "action": "agent_job_status",
                 "projectId": "demo",
                 "connectionId": "c1",
                 "status": "succeeded",
                 "createdAt": iso(40),
-                "summary": "分身轮询进度 (gwb_20261213_01)",
+                "summary": "查询任务进度 (me_1765632000000_0001)",
                 "chatId": "main_chat",
                 "turnId": "main_turn_1",
             },
             {
                 "id": "12",
-                "action": "mcp_hub_call",
+                "action": "agent_job_status",
                 "projectId": "demo",
                 "connectionId": "c1",
                 "status": "succeeded",
                 "createdAt": iso(49),
-                "summary": "分身轮询进度 (gwb_20261213_01)",
+                "summary": "查询任务进度 (me_1765632000000_0001)",
                 "chatId": "main_chat",
                 "turnId": "main_turn_1",
             },
@@ -6326,7 +6319,7 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(card["chatId"], "main_chat")
         self.assertEqual(card["displayStepCount"], 1)
         root_step = card["steps"][0]
-        self.assertEqual(root_step["jobId"], "gwb_20261213_01")
+        self.assertEqual(root_step["jobId"], "me_1765632000000_0001")
         self.assertEqual(root_step["engine"], "gemini_web")
         self.assertEqual(root_step["model"], "4 Neon")
         self.assertEqual(root_step["effort"], "high")

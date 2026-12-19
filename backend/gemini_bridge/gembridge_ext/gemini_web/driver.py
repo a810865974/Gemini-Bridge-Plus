@@ -1735,7 +1735,7 @@ class GeminiWebDriver:
         task_id = uuid.uuid4().hex
         if skip_if_followup is None:
             skip_if_followup = (str(model or "").strip().lower() in ("", "auto")
-                                and str(thinking_level or "").strip().lower() in ("", "auto", "follow_web"))
+                                and str(thinking_level or "").strip().lower() in ("", "auto"))
         if complexity is None:
             route = resolve_gemini_web_route(prompt, explicit_model=model, explicit_effort=thinking_level)
             model, thinking_level, complexity = route["model"], route["effort"], route["complexity"]

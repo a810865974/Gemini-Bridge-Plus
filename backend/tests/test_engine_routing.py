@@ -255,8 +255,9 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
             classify_closed_loop_review,
         )
 
-        # Backward compatibility for legacy bool config values
-        self.assertEqual(normalize_closed_loop_review_mode(False), "off")
+        # Canonical modes only ("off" / "smart" / "all"); non-canonical values fall back to default
+        self.assertEqual(normalize_closed_loop_review_mode(False), "smart")
+        self.assertEqual(normalize_closed_loop_review_mode(False, default="off"), "off")
         self.assertEqual(normalize_closed_loop_review_mode(True), "smart")
         self.assertEqual(normalize_closed_loop_review_mode("all"), "all")
         self.assertEqual(normalize_closed_loop_review_mode("off"), "off")

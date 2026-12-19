@@ -334,17 +334,9 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (gwProbe && !state.meGwProbe) state.meGwProbe = gwProbe;
     renderGeminiWebModelOptions(gwProbe?.models, cfg.geminiWebModelPolicy || "auto");
     updateGeminiWebLiveHint(gwProbe);
-    const rawGwEffort = cfg.geminiWebEffortPolicy;
-    const normalizedGwEffort = rawGwEffort === "follow_web" ? "auto" : rawGwEffort;
-    setControlVal("me-gw-effort", normalizedGwEffort, "auto");
+    setControlVal("me-gw-effort", cfg.geminiWebEffortPolicy, "auto");
     setControlVal("me-gw-max-tabs", cfg.geminiWebMaxTabs, 2);
-    const rawClosedLoop = cfg.geminiWebClosedLoopReview;
-    const normalizedClosedLoop = rawClosedLoop === false || rawClosedLoop === "off"
-      ? "off"
-      : rawClosedLoop === "all"
-        ? "all"
-        : "smart";
-    setControlVal("me-gw-closed-loop", normalizedClosedLoop, "smart");
+    setControlVal("me-gw-closed-loop", cfg.geminiWebClosedLoopReview, "smart");
     setControlVal("me-gw-auto-approve-mcp", cfg.geminiWebAutoApproveMcp !== false ? "on" : "off", "on");
     setControlVal("me-gw-min-interval", cfg.geminiWebMinSendIntervalSec, 4);
     setControlVal("me-gw-cooldown", cfg.geminiWebCooldownSec, 120);
@@ -455,10 +447,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       geminiWeb2Enabled: document.getElementById("me-gw2-enabled") ? Boolean(document.getElementById("me-gw2-enabled").checked) : (prev.geminiWeb2Enabled === true),
       geminiWebSwitchThresholdPct: gwSwitchThreshold,
       geminiWebModelPolicy: document.getElementById("me-gw-model")?.value || prev.geminiWebModelPolicy || "auto",
-      geminiWebEffortPolicy: (() => {
-        const val = document.getElementById("me-gw-effort")?.value || prev.geminiWebEffortPolicy || "auto";
-        return val === "follow_web" ? "auto" : val;
-      })(),
+      geminiWebEffortPolicy: document.getElementById("me-gw-effort")?.value || prev.geminiWebEffortPolicy || "auto",
       geminiWebWindowMode: document.getElementById("me-gw-window-mode")?.value || prev.geminiWebWindowMode || "minimized",
       geminiWebIdleReloadMin: parseIntSafe("me-gw-idle-reload", prev.geminiWebIdleReloadMin ?? 60, { min: 0, max: 10080 }),
       geminiWebReuseChatLimit: document.getElementById("me-gw-reuse-limit")?.value || prev.geminiWebReuseChatLimit || "1",

@@ -85,27 +85,7 @@ class TaskProgressStore:
         raw = read_json(self.path, {})
         if not isinstance(raw, dict):
             raw = {}
-        # Migrate legacy flat {todos, reports} schema seamlessly
-        tasks = raw.get("tasks")
-        if not isinstance(tasks, list):
-            tasks = []
-            legacy_todos = raw.get("todos") if isinstance(raw.get("todos"), list) else []
-            legacy_reports = raw.get("reports") if isinstance(raw.get("reports"), list) else []
-            if legacy_todos or legacy_reports:
-                st = _task_stats(legacy_todos)
-                done = st["total"] > 0 and st["completed"] == st["total"]
-                now = str(raw.get("updatedAt") or _now_iso())
-                tasks.append({
-                    "id": f"task_{uuid.uuid4().hex[:8]}",
-                    "title": _derive_title(legacy_todos, legacy_reports),
-                    "project": "",
-                    "status": "completed" if done else "in_progress",
-                    "todos": legacy_todos,
-                    "reports": legacy_reports,
-                    "createdAt": now,
-                    "updatedAt": now,
-                    "completedAt": now if done else "",
-                })
+        tasks = raw.get("tasks") if isinstance(raw.get("tasks"), list) else []
         active_id = str(raw.get("activeTaskId") or "")
         if not active_id and tasks and tasks[0].get("status") == "in_progress":
             active_id = str(tasks[0].get("id") or "")

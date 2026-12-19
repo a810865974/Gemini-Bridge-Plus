@@ -372,8 +372,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         || (g.steps || []).some((step) => (["agent_consult", "agent_delegate"].includes(step.action)
           && ["codex", "agy"].includes(step.engine || step.jobRef?.engine))
           || step.engine === "gemini_web" || step.engine === "gemini_web_2"
-          || step.jobRef?.engine === "gemini_web" || step.jobRef?.engine === "gemini_web_2"
-          || (step.action === "mcp_hub_call" && /分身派发|gemini_web:(submit_gemini_web_task|ask_gemini_web)/i.test(step.summary || "")));
+          || step.jobRef?.engine === "gemini_web" || step.jobRef?.engine === "gemini_web_2");
       const statusPill = active
         ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
         : g.hasError
@@ -432,8 +431,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               const engine = String(st.engine || ref.engine || matchedEng || "").toLowerCase();
               const legacy = engMatch?.[2]?.trim() || "";
               const legacyEffort = legacy.match(/^(low|medium|high|xhigh|max|ultra)$/i)?.[1];
-              const isGeminiWebStep = engine === "gemini_web" || engine === "gemini_web_2"
-                || (st.action === "mcp_hub_call" && /分身派发|gemini_web:(submit_gemini_web_task|ask_gemini_web)/i.test(rawSummary));
+              const isGeminiWebStep = engine === "gemini_web" || engine === "gemini_web_2";
               const hasBadge = (["codex", "agy"].includes(engine)
                 && (engMatch || ["agent_consult", "agent_delegate"].includes(st.action))) || isGeminiWebStep;
               let modelTip = "";

@@ -54,37 +54,17 @@ MUTATING_OR_EXEC_ACTIONS = {
     "agent_delegate",
 }
 _ERR_RE = re.compile(r"err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout", re.IGNORECASE)
-_JOB_ID_RE = re.compile(r"\b(me_\d+_[0-9a-f]{4,12}|gwb_[a-z0-9_]+)\b", re.IGNORECASE)
+_JOB_ID_RE = re.compile(r"\b(me_\d+_[0-9a-f]{4,12})\b", re.IGNORECASE)
 _ENGINE_ROOT_ACTIONS = {"agent_consult", "agent_delegate"}
 _HIDDEN_STEP_ACTIONS = {"agent_job_status", "ctl_report", "ctl_todo"}
 
 
-def _is_gemini_web_root(step: dict[str, Any]) -> bool:
-    if str(step.get("action") or "") != "mcp_hub_call" or _is_gemini_web_poll(step):
-        return False
-    if _is_gemini_web_engine(step.get("engine")):
-        return True
-    s = str(step.get("summary") or "")
-    return (
-        "分身派发" in s
-        or "gemini_web:submit_gemini_web_task" in s
-        or "gemini_web:ask_gemini_web" in s
-    )
-
-
-def _is_gemini_web_poll(step: dict[str, Any]) -> bool:
-    if str(step.get("action") or "") != "mcp_hub_call":
-        return False
-    s = str(step.get("summary") or "")
-    return "分身轮询进度" in s or "gemini_web:poll_gemini_web_task" in s
-
-
 def _is_engine_root(step: dict[str, Any]) -> bool:
-    return str(step.get("action") or "") in _ENGINE_ROOT_ACTIONS or _is_gemini_web_root(step)
+    return str(step.get("action") or "") in _ENGINE_ROOT_ACTIONS
 
 
 def _is_engine_followup(step: dict[str, Any]) -> bool:
-    return str(step.get("action") or "") in ("agent_job_status", "agent_job_cancel") or _is_gemini_web_poll(step)
+    return str(step.get("action") or "") in ("agent_job_status", "agent_job_cancel")
 
 ACTION_ZH: dict[str, str] = {
     "file_access_scope": "查看项目范围",
@@ -243,7 +223,7 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
             step["engine"] = "codex"
         elif s_low.startswith("[gemini web]"):
             step["engine"] = "gemini_web"
-    if (step["action"] in _HIDDEN_STEP_ACTIONS or _is_gemini_web_poll(step)) and not _ERR_RE.search(step["status"]):
+    if step["action"] in _HIDDEN_STEP_ACTIONS and not _ERR_RE.search(step["status"]):
         step["hiddenInSteps"] = True
     return step
 
@@ -301,18 +281,17 @@ def _match_engine_usage(
         jid = _extract_step_job_id(step)
         if jid:
             return by_id.get(jid)
-        is_gwb = _is_gemini_web_root(step)
-        if action not in _ENGINE_ROOT_ACTIONS and not is_gwb:
+        if action not in _ENGINE_ROOT_ACTIONS:
             return None
-        want_ro = True if is_gwb else (action == "agent_consult")
+        want_ro = action == "agent_consult"
         proj = str(step.get("projectId") or "")
         ts = float(step.get("ts") or 0.0)
         summary_low = str(step.get("summary") or "").lower()
         step_eng = str(step.get("engine") or "").strip().lower()
         want_eng = (
-            (step_eng if _is_gemini_web_engine(step_eng) else "gemini_web")
-            if is_gwb
-            else ("codex" if "codex" in summary_low else ("agy" if "agy" in summary_low else ""))
+            step_eng
+            if _is_gemini_web_engine(step_eng)
+            else ("codex" if "codex" in summary_low else ("agy" if "agy" in summary_low else ("gemini_web" if "gemini web" in summary_low else "")))
         )
 
         best: tuple[float, dict[str, Any]] | None = None
@@ -472,7 +451,7 @@ def _attach_engine_usage(
         turn_recs: dict[str, dict[str, Any]] = {}
         for st in g.get("steps") or []:
             act = str(st.get("action") or "")
-            if act in _ENGINE_ROOT_ACTIONS or _is_gemini_web_root(st):
+            if act in _ENGINE_ROOT_ACTIONS:
                 rec = matches.get(id(st))
                 if rec is not None:
                     st["jobId"] = rec["jobId"]
@@ -690,7 +669,7 @@ def _restore_root_context(steps, followups, source):
         for poll in related:
             if poll["ts"] > end + CHAT_PROPAGATE_BURST_SECONDS:
                 break
-            if (poll["ts"] < root["ts"] or (poll["action"] != "agent_job_status" and not _is_gemini_web_poll(poll))
+            if (poll["ts"] < root["ts"] or poll["action"] != "agent_job_status"
                     or not poll["chatId"] or _ERR_RE.search(poll["status"])
                     or permission_choice(poll["turnPrompt"])):
                 continue
@@ -722,8 +701,8 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
         folded: list[dict[str, Any]] = []
         changed = False
         for st in raw_steps:
-            st_is_poll = st.get("action") == "agent_job_status" or _is_gemini_web_poll(st)
-            prev_is_poll = bool(folded) and (folded[-1].get("action") == "agent_job_status" or _is_gemini_web_poll(folded[-1]))
+            st_is_poll = st.get("action") == "agent_job_status"
+            prev_is_poll = bool(folded) and folded[-1].get("action") == "agent_job_status"
             if (
                 folded
                 and st_is_poll
@@ -784,7 +763,7 @@ def _display_step_count(steps: list[dict[str, Any]]) -> int:
         action = step["action"]
         if _is_engine_followup(step) and _extract_step_job_id(step) in root_jobs:
             continue
-        if action == "agent_job_status" or _is_gemini_web_poll(step):
+        if action == "agent_job_status":
             if not _ERR_RE.search(step["status"]):
                 continue
         elif not _is_engine_root(step) and step.get("hiddenInSteps"):

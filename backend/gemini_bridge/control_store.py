@@ -225,19 +225,37 @@ class Store(NoteRouting):
                     CREATE TABLE IF NOT EXISTS approvals(
                         id TEXT PRIMARY KEY, instance TEXT, cid TEXT, project TEXT, action TEXT,
                         targets TEXT, impact TEXT, diff TEXT, args TEXT, snapshot TEXT, revision INTEGER,
-                        created REAL, expires REAL, status TEXT, result TEXT, session_token TEXT);
+                        created REAL, expires REAL, status TEXT, result TEXT, session_token TEXT,
+                        compact_result INTEGER NOT NULL DEFAULT 0, omit_diff INTEGER NOT NULL DEFAULT 0);
                     CREATE INDEX IF NOT EXISTS approvals_state ON approvals(instance,status);
+                    CREATE INDEX IF NOT EXISTS idx_approvals_status_expires ON approvals(status, expires);
                     CREATE TABLE IF NOT EXISTS owner_notes(
                         id TEXT PRIMARY KEY, cid TEXT NOT NULL, text TEXT NOT NULL, mode TEXT NOT NULL,
                         status TEXT NOT NULL, created_at REAL NOT NULL, delivered_at REAL, delivered_tool TEXT,
-                        sender TEXT NOT NULL DEFAULT 'owner');
+                        sender TEXT NOT NULL DEFAULT 'owner', instance TEXT NOT NULL DEFAULT '',
+                        session_token TEXT, scope TEXT NOT NULL DEFAULT 'unassigned');
                     CREATE INDEX IF NOT EXISTS owner_notes_queue ON owner_notes(status,created_at);
+                    CREATE INDEX IF NOT EXISTS owner_note_route ON owner_notes(instance,scope,created_at);
+                    CREATE TABLE IF NOT EXISTS note_deliveries(
+                        note_id TEXT NOT NULL, cid TEXT NOT NULL, recipient TEXT NOT NULL,
+                        PRIMARY KEY(note_id,cid,recipient));
+                    CREATE TABLE IF NOT EXISTS reply_bindings(
+                        reply_id TEXT PRIMARY KEY, instance TEXT NOT NULL, cid TEXT NOT NULL,
+                        session_token TEXT NOT NULL, agent_from TEXT NOT NULL, expires REAL NOT NULL,
+                        note_id TEXT);
+                    CREATE INDEX IF NOT EXISTS reply_expiry ON reply_bindings(expires);
                     CREATE TABLE IF NOT EXISTS activity(
                         seq INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, cid TEXT, project TEXT,
-                        action TEXT, status TEXT, created REAL, summary TEXT, log TEXT);
+                        action TEXT, status TEXT, created REAL, summary TEXT, log TEXT,
+                        job_id TEXT, chat_id TEXT, chat_title TEXT, turn_id TEXT,
+                        turn_prompt TEXT, call_id TEXT, started REAL);
+                    CREATE INDEX IF NOT EXISTS idx_activity_chat_id ON activity(chat_id);
+                    CREATE INDEX IF NOT EXISTS idx_activity_turn_id ON activity(turn_id);
                     CREATE TABLE IF NOT EXISTS active_tool_calls(
                         instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
                         action TEXT NOT NULL, started REAL NOT NULL, summary TEXT, chat_path TEXT,
+                        connection_id TEXT, job_id TEXT, observed_chat_id TEXT,
+                        chat_title TEXT, turn_id TEXT, turn_prompt TEXT,
                         PRIMARY KEY(instance,id));
                     CREATE TABLE IF NOT EXISTS local_job_controls(
                         instance TEXT, id TEXT, approval_id TEXT, cid TEXT, requested INTEGER DEFAULT 0,
@@ -289,89 +307,13 @@ class Store(NoteRouting):
                         changed_files_json TEXT DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
+                    CREATE INDEX IF NOT EXISTS idx_engine_usage_project_ts ON engine_usage_records(project_id, finished_ts DESC);
                     CREATE TABLE IF NOT EXISTS engine_live_prompts(
                         job_id TEXT PRIMARY KEY, runtime_key TEXT NOT NULL, projection_json TEXT NOT NULL
                     );
+                    PRAGMA user_version = 1;
+                    COMMIT;
                 """)
-                with db:
-                    self.migrate_notes(db)
-                    cols = {row["name"] for row in db.execute("PRAGMA table_info(chat_sessions)").fetchall()}
-                    if "mode" not in cols:
-                        db.execute("ALTER TABLE chat_sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'inherit'")
-                    if "project" not in cols:
-                        db.execute("ALTER TABLE chat_sessions ADD COLUMN project TEXT")
-                    if "revision" not in cols:
-                        db.execute("ALTER TABLE chat_sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
-                    for tbl in ("approvals", "handles"):
-                        scols = {row["name"] for row in db.execute(f"PRAGMA table_info({tbl})")}
-                        if "session_token" not in scols:
-                            db.execute(f"ALTER TABLE {tbl} ADD COLUMN session_token TEXT")
-                    for tbl in ("active_tool_calls", "last_tool_calls"):
-                        tcols = {row["name"] for row in db.execute(f"PRAGMA table_info({tbl})").fetchall()}
-                        if "summary" not in tcols:
-                            db.execute(f"ALTER TABLE {tbl} ADD COLUMN summary TEXT")
-                        if "chat_path" not in tcols:
-                            db.execute(f"ALTER TABLE {tbl} ADD COLUMN chat_path TEXT")
-                    act_cols = {row["name"] for row in db.execute("PRAGMA table_info(active_tool_calls)").fetchall()}
-                    for column in ("connection_id", "job_id", "observed_chat_id"):
-                        if column not in act_cols:
-                            db.execute(f"ALTER TABLE active_tool_calls ADD COLUMN {column} TEXT")
-                    if "chat_title" not in act_cols:
-                        db.execute("ALTER TABLE active_tool_calls ADD COLUMN chat_title TEXT")
-                    if "turn_id" not in act_cols:
-                        db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_id TEXT")
-                    if "turn_prompt" not in act_cols:
-                        db.execute("ALTER TABLE active_tool_calls ADD COLUMN turn_prompt TEXT")
-                    app_cols = {row["name"] for row in db.execute("PRAGMA table_info(approvals)")}
-                    if "compact_result" not in app_cols:
-                        db.execute("ALTER TABLE approvals ADD COLUMN compact_result INTEGER NOT NULL DEFAULT 0")
-                    if "omit_diff" not in app_cols:
-                        db.execute("ALTER TABLE approvals ADD COLUMN omit_diff INTEGER NOT NULL DEFAULT 0")
-                    acols = {row["name"] for row in db.execute("PRAGMA table_info(activity)").fetchall()}
-                    if "job_id" not in acols:
-                        db.execute("ALTER TABLE activity ADD COLUMN job_id TEXT")
-                    if "chat_id" not in acols:
-                        db.execute("ALTER TABLE activity ADD COLUMN chat_id TEXT")
-                    if "chat_title" not in acols:
-                        db.execute("ALTER TABLE activity ADD COLUMN chat_title TEXT")
-                    if "turn_id" not in acols:
-                        db.execute("ALTER TABLE activity ADD COLUMN turn_id TEXT")
-                    if "turn_prompt" not in acols:
-                        db.execute("ALTER TABLE activity ADD COLUMN turn_prompt TEXT")
-                    if "call_id" not in acols:
-                        db.execute("ALTER TABLE activity ADD COLUMN call_id TEXT")
-                    if "started" not in acols:
-                        db.execute("ALTER TABLE activity ADD COLUMN started REAL")
-                    eu_cols = {row["name"] for row in db.execute("PRAGMA table_info(engine_usage_records)").fetchall()}
-                    if "prompt_preview" not in eu_cols:
-                        db.execute("ALTER TABLE engine_usage_records ADD COLUMN prompt_preview TEXT")
-                    if "full_log_path" not in eu_cols:
-                        db.execute("ALTER TABLE engine_usage_records ADD COLUMN full_log_path TEXT")
-                    for column in (
-                        "ui_summary", "ui_summary_model", "ui_summary_status", "ui_review_json",
-                        "prompt_ui_summary", "prompt_ui_summary_model", "prompt_ui_summary_status",
-                        "take_ui_summary", "take_ui_summary_model", "take_ui_summary_status",
-                        "ui_title", "ui_title_model", "ui_title_status",
-                        "assistant_preview", "changed_files_json",
-                    ):
-                        if column not in eu_cols:
-                            db.execute(f"ALTER TABLE engine_usage_records ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
-                    db.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_approvals_status_expires "
-                        "ON approvals(status, expires)"
-                    )
-                    db.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_activity_chat_id "
-                        "ON activity(chat_id)"
-                    )
-                    db.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_activity_turn_id "
-                        "ON activity(turn_id)"
-                    )
-                    db.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_engine_usage_project_ts "
-                        "ON engine_usage_records(project_id, finished_ts DESC)"
-                    )
                 schema_ver = int(db.execute("PRAGMA schema_version").fetchone()[0] or 0)
             new_key = _sqlite_file_key(self.path)
             if new_key is not None and schema_ver > 0:
