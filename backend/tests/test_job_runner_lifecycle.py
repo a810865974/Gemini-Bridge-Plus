@@ -1,0 +1,258 @@
+"""Fault injection at the job runner's lifecycle boundaries."""
+import asyncio
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+from gemini_bridge.gembridge_ext.multi_engine import delegate_guard, job_runner, manager  # noqa: E402
+
+
+class TestJobRunnerLifecycle(unittest.TestCase):
+    def _patch(self, target, name, value, *, create=False):
+        patcher = patch.object(target, name, value, create=create)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        tmp_path = Path(temp.name).resolve()
+        self.mgr = mgr = Mock(state=tmp_path, _jobs={}, _workers=set(), _done_events={}, _cancel_events={}, _models_cache=None)
+        mgr._get_latest_5h_quotas.return_value = {}
+        mgr._format_badge.return_value = "test"
+        mgr._build_l0_digest.return_value = "digest"
+        mgr._summarize_hud_text = AsyncMock()
+        mgr._generate_hud_title = AsyncMock()
+        mgr._start_hud_worker.side_effect = lambda coro: coro.close()
+        mgr.codex.run_turn = AsyncMock(return_value={
+            "threadId": "thread", "status": "completed", "assistantText": "ok",
+            "tokenUsage": {"inputTokens": 7, "outputTokens": 2},
+        })
+        mgr.lock = threading.Lock()
+        mgr.log = Mock(closed=False, failed=False)
+        mgr.log.finish.return_value = ""
+        self._patch(manager, "RawLog", Mock(return_value=mgr.log))
+        self._patch(manager, "_get_write_lock", Mock(return_value=mgr.lock))
+        self._patch(manager, "capture_baselines", Mock(return_value={}))
+        self._patch(manager, "get_multi_engine_config", Mock(return_value={}))
+        self._patch(job_runner, "_build_job_prompt", Mock(return_value="prompt"))
+        self._patch(job_runner, "_run_preflight_review", AsyncMock(return_value=("low", "model")))
+
+    def _run(self, *, engine="codex", readonly=False, guard=False, **kwargs):
+        mgr = self.mgr
+        cfg = {"delegateGuardrails": guard, "syncGraceSec": 5}
+        result = asyncio.run(job_runner.run_start_job(
+            mgr, project_id="demo", project_root=mgr.state, prompt="prompt", readonly=readonly,
+            explicit_override=True, _resolved_params=(engine, "model", "low", cfg), **kwargs,
+        ))
+        key = result["jobId"]
+        self.assertTrue(mgr._done_events[key].is_set())
+        job = mgr._jobs[key]
+        self.assertEqual(result["status"], job["status"])
+        self.assertNotEqual(job["status"], "running")
+        self.assertTrue(job["finishedAt"] and job["finishedTs"])
+        return job
+
+    def test_raw_log_init_failure(self):
+        self._initialization_failure("RawLog")
+
+    def test_lock_lookup_failure(self):
+        self._initialization_failure("_get_write_lock")
+
+    def test_log_context_init_failure(self):
+        self._initialization_failure("current_log")
+
+    def _initialization_failure(self, hook):
+        mgr = self.mgr
+        failure = Mock(side_effect=RuntimeError("init failed"))
+        self._patch(manager, hook, Mock(set=failure) if hook == "current_log" else failure)
+        job = self._run()
+        self.assertEqual((job["status"], job["error"]), ("failed", "init failed"))
+        mgr.codex.run_turn.assert_not_called()
+        if hook != "RawLog":
+            mgr.log.finish.assert_called_once_with(1)
+
+    def test_lock_conflict_and_engine_failure(self):
+        mgr = self.mgr
+        mgr.lock.acquire()
+        try:
+            self.assertEqual(self._run()["status"], "failed")
+            mgr.codex.run_turn.assert_not_called()
+            self.assertTrue(mgr.lock.locked())
+        finally:
+            mgr.lock.release()
+        mgr.codex.run_turn.side_effect = RuntimeError("engine failed")
+        self.assertEqual(self._run()["error"], "engine failed")
+        self.assertFalse(mgr.lock.locked())
+        mgr.codex.run_turn.side_effect = None
+        self.assertEqual(self._run()["status"], "completed")
+        self.assertFalse(mgr.lock.locked())
+
+    def test_engine_failure_replaces_finalizing_progress(self):
+        self.mgr.codex.run_turn.return_value = {"status": "failed", "error": "rate limited"}
+        job = self._run()
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(job["progress"], f"[{job['badge']}] 失败: rate limited")
+
+    def test_cancelled_finalizer_publishes_terminal_fields(self):
+        finalize = Mock(side_effect=asyncio.CancelledError())
+        self._patch(job_runner, "finalize_terminal_job", finalize)
+        job = self._run()
+        finalize.assert_called_once()
+        self.assertEqual(job["status"], "failed")
+        self.assertGreater(job["finishedTs"], 0)
+        self.assertEqual(job["progress"], f"[{job['badge']}] failed")
+
+    def test_cancel_without_verify(self):
+        self._interruption_without_verify("cancel")
+
+    def test_timeout_without_verify(self):
+        self._interruption_without_verify("timeout")
+
+    def test_watchdog_without_verify(self):
+        self._interruption_without_verify("watchdog")
+
+    def _interruption_without_verify(self, cause):
+        mgr = self.mgr
+        watchdog = Mock(steps=1)
+        watchdog.observe_progress_message.return_value = Mock(tripped=True, reason="loop", detail="repeat")
+        watchdog.format_efficiency_summary.side_effect = RuntimeError("watchdog summary")
+        self._patch(manager, "ProgressLeaseWatchdog", Mock(return_value=watchdog))
+
+        async def execute(**options):
+            if cause == "timeout":
+                raise TimeoutError("deadline")
+            if cause == "watchdog":
+                options["on_progress"]("repeat")
+            else:
+                options["cancel_event"].set()
+            return {"status": "completed", "threadId": "thread"}
+
+        mgr.codex.run_turn.side_effect = execute
+        job = self._run(readonly=True, guard=cause == "watchdog")
+        expected = {"cancel": ("interrupted", ""), "timeout": ("failed", "timeout"),
+                    "watchdog": ("interrupted", "watchdog_tripped")}
+        self.assertEqual((job["status"], job["errorKind"]), expected[cause])
+        if cause == "watchdog":
+            self.assertIn("watchdog summary", str(job["notes"]))
+            mgr._save_session_entry.assert_called_once()
+
+    def test_cleanup_order_despite_log_failures(self):
+        mgr = self.mgr
+        events = []
+        context = Mock()
+        context.reset.side_effect = RuntimeError("reset failed")
+        self._patch(manager, "current_log", context)
+        mgr.log.finish.side_effect = RuntimeError("finish failed")
+        manager.capture_baselines.return_value = {"a": {}}
+        cp = Mock()
+        cp.active_context.return_value = {}
+
+        def collect(*args):
+            events.append(("collect", mgr.lock.locked()))
+            return {"changedFiles": ["a"]}, ["preimage"]
+
+        def finish(*args, **kwargs):
+            events.append(("checkpoint", mgr.lock.locked()))
+            return "checkpoint"
+
+        def hud(coro):
+            coro.close()
+            job = next(iter(mgr._jobs.values()))
+            events.append(("hud", job["status"], mgr._done_events[job["jobId"]].is_set()))
+
+        self._patch(manager, "collect_changes", collect)
+        self._patch(manager, "is_token_saving_enabled", Mock(return_value=False), create=True)
+        self._patch(manager, "compact_command_output", Mock(return_value={}), create=True)
+        cp.finish_delegate.side_effect = finish
+
+        async def verify(*args, **kwargs):
+            events.append(("verify", mgr.lock.locked()))
+            return 0, ""
+
+        mgr._run_verify_cmds = verify
+        mgr._save_session_entry.side_effect = lambda *a: events.append(("session", mgr.lock.locked()))
+        mgr._persist_usage_record.side_effect = lambda *a, **kw: events.append(("usage", mgr.lock.locked()))
+        mgr._start_hud_worker.side_effect = hud
+        job = self._run(cp_store=cp, verify_cmds=["verify"])
+        self.assertTrue(job["checkpointId"] == "checkpoint" and not mgr.lock.locked())
+        self.assertTrue("reset failed" in str(job["notes"]) and "finish failed" in str(job["notes"]))
+        self.assertEqual(events, [
+            ("hud", "running", False), ("verify", True), ("collect", True), ("checkpoint", True),
+            ("session", False), ("usage", False), *[("hud", "completed", True)] * 3,
+        ])
+
+    def test_efficiency_failure(self):
+        self._independent_terminal_steps("efficiency")
+
+    def test_review_failure(self):
+        self._independent_terminal_steps("review")
+
+    def test_digest_failure(self):
+        self._independent_terminal_steps("digest")
+
+    def test_session_failure(self):
+        self._independent_terminal_steps("session")
+
+    def test_usage_failure(self):
+        self._independent_terminal_steps("usage")
+
+    def _independent_terminal_steps(self, fault):
+        mgr = self.mgr
+        manager.capture_baselines.return_value = {"a": {}}
+        self._patch(manager, "collect_changes", Mock(return_value=({"changedFiles": ["a"]}, [])))
+        formatter = Mock(return_value="summary")
+        classify = Mock(return_value=("smart", "skip"))
+        self._patch(manager, "format_efficiency_summary_line", formatter)
+        self._patch(delegate_guard, "classify_closed_loop_review", classify)
+        steps = {
+            "efficiency": formatter, "review": classify, "digest": mgr._build_l0_digest,
+            "session": mgr._save_session_entry, "usage": mgr._persist_usage_record,
+        }
+        steps[fault].side_effect = RuntimeError(f"fault-{fault}")
+        job = self._run()
+        self.assertEqual(job["status"], "completed")
+        self.assertIn(f"fault-{fault}", str(job["notes"]))
+        for step in steps.values():
+            step.assert_called_once()
+        saved = mgr._save_session_entry.call_args.args[1]
+        self.assertEqual(saved["lastStatus"], "completed")
+        self.assertEqual(saved["lastDigest"], job["digest"])
+        self.assertEqual(job["digest"], "fault-digest" if fault == "digest" else "digest")
+        self.assertEqual(mgr._persist_usage_record.call_args.args[0], job)
+
+    def test_idle_resume_failure(self):
+        self._resume_failure_replays_usage("codex", "idleRetried")
+
+    def test_permission_resume_failure(self):
+        self._resume_failure_replays_usage("agy", "permissionRetried")
+
+    def _resume_failure_replays_usage(self, engine, flag):
+        mgr = self.mgr
+        trigger = {"idleTimedOut": True} if engine == "codex" else {"errorKind": "permission_denied"}
+        execute = AsyncMock(side_effect=[
+            dict(trigger, status="failed", threadId="old", tokenUsage={"inputTokens": 10, "outputTokens": 2}),
+            RuntimeError("resume failed"),
+            {"threadId": "new", "status": "completed", "tokenUsage": {"inputTokens": 5, "outputTokens": 1}},
+        ])
+        mgr.codex.run_turn = execute
+        self._patch(manager, "run_agy_headless", execute)
+        job = self._run(engine=engine, readonly=True)
+        key = "thread_id" if engine == "codex" else "conversation_id"
+        self.assertEqual([call.kwargs[key] for call in execute.await_args_list], ["", "old", ""])
+        self.assertTrue(job[flag] and job["threadId"] == "new" and job["status"] == "completed")
+        self.assertEqual(job["tokenUsage"]["inputTokens"], 15)
+        self.assertEqual(job["tokenUsage"]["outputTokens"], 3)
+        if engine == "agy":
+            self.assertIn("Do NOT call", execute.await_args_list[-1].kwargs["prompt"])
+
+
+if __name__ == "__main__":
+    unittest.main()

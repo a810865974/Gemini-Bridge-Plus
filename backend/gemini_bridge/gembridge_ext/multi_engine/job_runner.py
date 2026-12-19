@@ -52,6 +52,7 @@ from .copilot_web_runner import run_copilot_web_consult
 from .digest import _distill_diff_with_flash
 from .gemini_web_runner import run_gemini_web_consult
 from .git_baseline import capture_baselines, collect_changes
+from .job_finalizer import finalize_terminal_job
 from .progress_watchdog import (
     ProgressLeaseWatchdog,
     TripDecision,
@@ -1219,16 +1220,35 @@ async def run_start_job(
             last_status=last_status,
         )
 
+    async def _retry_readonly_turn(
+        previous: dict[str, Any], session_id: str, resume_prompt: str, replay_prompt: str,
+    ) -> tuple[dict[str, Any], str]:
+        nonlocal usage, cumulative, replay_prior_usage
+        resume_id = str(previous.get("threadId") or session_id).strip()
+        if resume_id:
+            try:
+                return await _run(resume_id, resume_prompt), resume_id
+            except Exception:
+                if cancel_ev.is_set():
+                    raise
+        attempt_usage = (
+            usage.update(previous.get("tokenUsage"), previous.get("cumulativeTokenUsage"))
+            or usage.turn_usage
+            or usage.last
+        )
+        replay_prior_usage = merge_usage_fn(replay_prior_usage, attempt_usage)
+        usage = turn_usage_cls(eng, None)
+        cumulative = None
+        observed_read_meta.clear()
+        return await _run("", replay_prompt), ""
+
     async def _worker() -> None:
-        nonlocal usage, cumulative, replay_prior_usage, active_watchdog, trip_decision
+        nonlocal usage, active_watchdog
         final_status = "interrupted"
         final_digest = ""
-        raw_log_cls = _mgr_attr("RawLog", RawLog)
-        cur_log_var = _mgr_attr("current_log", current_log)
-        capture = raw_log_cls(mgr.state / "cmd_logs")
-        log_token = cur_log_var.set(capture)
-        get_lock_fn = _mgr_attr("_get_write_lock", _get_write_lock)
-        write_lock = get_lock_fn(project_root) if not readonly else None
+        capture = None
+        log_token = None
+        write_lock = None
         acquired = False
         baselines = {}
         cp_id: str | None = None
@@ -1240,6 +1260,12 @@ async def run_start_job(
         turn_id = ""
         engine_invoked = False
         try:
+            raw_log_cls = _mgr_attr("RawLog", RawLog)
+            cur_log_var = _mgr_attr("current_log", current_log)
+            capture = raw_log_cls(mgr.state / "cmd_logs")
+            log_token = cur_log_var.set(capture)
+            get_lock_fn = _mgr_attr("_get_write_lock", _get_write_lock)
+            write_lock = get_lock_fn(project_root) if not readonly else None
             turn_id = await asyncio.to_thread(mgr._hud_title_turn_id)
             if write_lock is not None:
                 acquired = write_lock.acquire(blocking=False)
@@ -1290,28 +1316,12 @@ async def run_start_job(
                 else:
                     job["idleRetried"] = True
                     _on_progress("上游连接静默超时，正在重建连接自动续跑 (1/1)...")
-                    session_id = str(res.get("threadId") or session_id).strip()
-                    if session_id:
-                        try:
-                            res = await _run(session_id, (
-                                "The previous upstream connection stalled after tool execution. "
-                                "Continue from the latest tool output and provide your concise final response."
-                            ))
-                        except Exception:
-                            if cancel_ev.is_set():
-                                raise
-                            session_id = ""
-                    if not session_id:
-                        attempt_usage = (
-                            usage.update(res.get("tokenUsage"), res.get("cumulativeTokenUsage"))
-                            or usage.turn_usage
-                            or usage.last
-                        )
-                        replay_prior_usage = merge_usage_fn(replay_prior_usage, attempt_usage)
-                        usage = turn_usage_cls(eng, None)
-                        cumulative = None
-                        observed_read_meta.clear()
-                        res = await _run("", full_prompt)
+                    res, session_id = await _retry_readonly_turn(
+                        res, session_id,
+                        "The previous upstream connection stalled after tool execution. "
+                        "Continue from the latest tool output and provide your concise final response.",
+                        full_prompt,
+                    )
             elif (
                 readonly
                 and eng == "agy"
@@ -1321,7 +1331,6 @@ async def run_start_job(
                 job["permissionRetried"] = True
                 _on_progress("AGY 只读模式触发权限拒绝，正在自动纠偏续跑 (1/1)...")
                 denied_note = str(res.get("error") or "headless permission denied").splitlines()[0][:200]
-                session_id = str(res.get("threadId") or session_id).strip()
                 correction_prompt = (
                     f"Your previous tool call was denied in headless read-only mode ({denied_note}). "
                     "Do NOT call any external MCP tool, do NOT run shell/Bash/PowerShell commands, "
@@ -1329,24 +1338,9 @@ async def run_start_job(
                     "Use ONLY already-declared native read-only file/search tools inside the workspace "
                     "to complete the analysis and return your concise final response."
                 )
-                if session_id:
-                    try:
-                        res = await _run(session_id, correction_prompt)
-                    except Exception:
-                        if cancel_ev.is_set():
-                            raise
-                        session_id = ""
-                if not session_id:
-                    attempt_usage = (
-                        usage.update(res.get("tokenUsage"), res.get("cumulativeTokenUsage"))
-                        or usage.turn_usage
-                        or usage.last
-                    )
-                    replay_prior_usage = merge_usage_fn(replay_prior_usage, attempt_usage)
-                    usage = turn_usage_cls(eng, None)
-                    cumulative = None
-                    observed_read_meta.clear()
-                    res = await _run("", full_prompt + "\n\n" + correction_prompt)
+                res, session_id = await _retry_readonly_turn(
+                    res, session_id, correction_prompt, full_prompt + "\n\n" + correction_prompt,
+                )
 
             final_tid = str(res.get("threadId") or session_id)
             job["threadId"] = final_tid
@@ -1378,6 +1372,8 @@ async def run_start_job(
                 final_status = "interrupted"
                 job["errorKind"] = "watchdog_tripped"
                 job["error"] = f"Progress-Lease 熔断（{trip_decision.reason}）：{trip_decision.detail}"
+            elif cancel_ev.is_set() and final_status == "completed":
+                final_status = "interrupted"
             if isinstance(res.get("stderrTail"), list):
                 job["stderrTail"] = res["stderrTail"][-10:]
             if final_tid and effective_conv_id and final_tid != effective_conv_id:
@@ -1386,12 +1382,6 @@ async def run_start_job(
             job["tokenUsage"] = merge_usage_fn(replay_prior_usage, cur_usage)
             if usage.total:
                 job["cumulativeTokenUsage"] = usage.total
-            if final_tid:
-                _save_session(
-                    final_tid,
-                    digest_text=str(res.get("assistantText") or ""),
-                    last_status=final_status,
-                )
 
             # Optional local verification command(s) (sequential, short-circuit on failure)
             if norm_verify_cmds and not readonly and final_status == "completed":
@@ -1421,7 +1411,6 @@ async def run_start_job(
 
             if res.get("rawLog"):
                 capture.write(res["rawLog"])
-            job["fullLogPath"] = await asyncio.to_thread(capture.finish, 1) or ""
 
             job["progress"] = f"[{badge}] finalizing"
         except Exception as exc:
@@ -1433,11 +1422,19 @@ async def run_start_job(
         finally:
             # Finalize the checkpoint after all writes, including verify commands.
             try:
-                cur_log_var.reset(log_token)
-                if not capture.closed:
-                    job["fullLogPath"] = capture.finish(1) or ""
-                if capture.failed:
-                    job["notes"].append("Raw log capture failed")
+                if log_token is not None:
+                    try:
+                        cur_log_var.reset(log_token)
+                    except Exception as exc:
+                        job["notes"].append(f"重置日志上下文失败: {exc}")
+                if capture is not None:
+                    try:
+                        if not capture.closed:
+                            job["fullLogPath"] = await asyncio.to_thread(capture.finish, 1) or ""
+                        if capture.failed:
+                            job["notes"].append("Raw log capture failed")
+                    except Exception as exc:
+                        job["notes"].append(f"关闭原始日志失败: {exc}")
                 preimages = []
                 if baselines:
                     try:
@@ -1449,137 +1446,47 @@ async def run_start_job(
                     except Exception as exc:
                         job["notes"].append(f"Git 变更检测失败: {exc}")
                 if cp_store is not None and (cp_id or preimages):
-                    cp_id = await asyncio.to_thread(
-                        cp_store.finish_delegate, cp_id, preimages, project_root=root,
-                        project=project_id, action=f"{eng}_delegate", context=context,
-                        started_ts=job["createdTs"],
-                    )
-                    job["checkpointId"] = cp_id or ""
-            except Exception as exc:
-                job.setdefault("notes", []).append(f"记录改后快照哈希失败: {exc}")
-            finally:
-                if acquired and write_lock is not None:
-                    write_lock.release()
-                terminal: dict[str, Any] | None = None
-                assistant_text = ""
-                try:
-                    assistant_text = str(res.get("assistantText") or "") if isinstance(res, dict) else ""
-                    if eng in ("codex", "agy") and (job.get("tokenUsage") or active_watchdog is not None):
-                        duration_s = max(0.0, time.time() - float(job.get("createdTs") or time.time()))
-                        if active_watchdog is not None:
-                            eff_note = active_watchdog.format_efficiency_summary(
-                                duration_s=duration_s,
-                                token_usage=job.get("tokenUsage"),
-                                quota_delta_5h=None,
-                            )
-                        else:
-                            eff_line_fn = _mgr_attr("format_efficiency_summary_line", format_efficiency_summary_line)
-                            eff_note = eff_line_fn(
-                                duration_s=duration_s,
-                                token_usage=job.get("tokenUsage"),
-                                quota_delta_5h=None,
-                            )
-                        if eff_note:
-                            job["notes"].append(eff_note)
-                    if (
-                        not readonly
-                        and final_status == "completed"
-                        and job.get("verifyExitCode") in (None, 0)
-                        and job["changedFiles"]
-                    ):
-                        get_cfg_fn = _mgr_attr("get_multi_engine_config", get_multi_engine_config)
-                        latest_cfg = get_cfg_fn(mgr.state, include_env=False)
-                        from .delegate_guard import classify_closed_loop_review
-                        diff_text = str(diff_info.get("diffSummary") or "")
-                        diff_lines = sum(
-                            1 for ln in diff_text.splitlines()
-                            if (ln.startswith("+") and not ln.startswith("+++"))
-                            or (ln.startswith("-") and not ln.startswith("---"))
-                        )
-                        rev_tag, rev_decision = classify_closed_loop_review(
-                            latest_cfg.get("geminiWebClosedLoopReview", "smart"),
-                            gemini_web_enabled=bool(
-                                latest_cfg.get("geminiWebEnabled", True)
-                                or latest_cfg.get("geminiWeb2Enabled", False)
-                            ),
-                            changed_files=job["changedFiles"],
-                            diff_lines=diff_lines,
-                        )
-                        if rev_decision == "needed":
-                            job["notes"].append(
-                                f"[闭环审查 | {rev_tag}] 请用 gemini_web 盲审本次改动并在修复后同会话复审至无 P0/P1/P2（除非用户本轮显式要求跳过）。"
-                            )
-                        elif rev_decision == "skip":
-                            job["notes"].append(
-                                f"[闭环审查 | {rev_tag}] 本次改动命中免审边界，默认跳过自动盲审（除非用户本轮显式要求审查）。"
-                            )
-                        else:
-                            job["notes"].append(
-                                "[闭环审查 | off] 控制台已关闭自动闭环审查，请直接验收交付，勿自动调用 gemini_web 审查（除非用户本轮显式要求）。"
-                            )
-                    if not final_digest or job["changedFiles"]:
-                        try:
-                            final_digest = mgr._build_l0_digest(
-                                job={**job, "status": final_status},
-                                assistant_text=assistant_text,
-                                diff_info=diff_info, verify_summary=verify_summary,
-                            )
-                        except Exception as exc:
-                            job["notes"].append(f"构建摘要失败: {exc}")
-                            final_digest = final_digest or job["error"] or str(exc)
-                    terminal = dict(job, status=final_status, digest=final_digest,
-                                    finishedAt=now_iso_fn(), finishedTs=time.time())
-                    if final_status != "failed":
-                        terminal["progress"] = f"[{badge}] {final_status}"
-                    if terminal.get("threadId") and engine_invoked:
-                        try:
-                            _save_session(
-                                str(terminal["threadId"]),
-                                digest_text=final_digest or assistant_text,
-                                quota_after=terminal.get("quotaAfter"),
-                                changed_files=terminal.get("changedFiles") or [],
-                                last_status=final_status,
-                            )
-                        except Exception as exc:
-                            notes_copy = list(terminal.get("notes") or [])
-                            notes_copy.append(f"保存会话状态失败: {exc}")
-                            terminal["notes"] = notes_copy
-                            job["notes"] = notes_copy
                     try:
-                        mgr._persist_usage_record(terminal, assistant_text=assistant_text)
-                    except Exception as exc:
-                        notes_copy = list(terminal.get("notes") or [])
-                        notes_copy.append(f"持久化用量记录失败: {exc}")
-                        terminal["notes"] = notes_copy
-                        job["notes"] = notes_copy
-                except Exception as exc:
-                    fallback_status = final_status if final_status != "running" else "failed"
-                    job.setdefault("notes", []).append(f"终态整理异常: {exc}")
-                    terminal = dict(
-                        job,
-                        status=fallback_status,
-                        error=job.get("error") or str(exc),
-                        errorKind=job.get("errorKind") or "finalization",
-                        digest=final_digest or job.get("digest") or f"[{badge}] 终态整理异常: {exc}",
-                        finishedAt=now_iso_fn(),
-                        finishedTs=time.time(),
-                    )
-                    if fallback_status != "failed":
-                        terminal["progress"] = f"[{badge}] {fallback_status}"
-                    else:
-                        terminal["progress"] = f"[{badge}] 失败: {str(exc)[:100]}"
-                finally:
-                    if terminal is None:
-                        fallback_status = final_status if final_status != "running" else "interrupted"
-                        terminal = dict(
-                            job,
-                            status=fallback_status,
-                            digest=final_digest or job.get("digest") or "",
-                            finishedAt=now_iso_fn(),
-                            finishedTs=time.time(),
+                        cp_id = await asyncio.to_thread(
+                            cp_store.finish_delegate, cp_id, preimages, project_root=root,
+                            project=project_id, action=f"{eng}_delegate", context=context,
+                            started_ts=job["createdTs"],
                         )
-                        if fallback_status != "failed":
-                            terminal["progress"] = f"[{badge}] {fallback_status}"
+                        job["checkpointId"] = cp_id or ""
+                    except Exception as exc:
+                        job["notes"].append(f"记录改后快照哈希失败: {exc}")
+            finally:
+                terminal: dict[str, Any] = {"status": "failed", "digest": final_digest}
+                try:
+                    if acquired and write_lock is not None:
+                        try:
+                            write_lock.release()
+                        except Exception as exc:
+                            job["notes"].append(f"释放写锁失败: {exc}")
+                    assistant_text = str(res.get("assistantText") or "") if isinstance(res, dict) else ""
+                    terminal = finalize_terminal_job(
+                        mgr, job,
+                        final_status=final_status,
+                        final_digest=final_digest,
+                        assistant_text=assistant_text,
+                        diff_info=diff_info,
+                        verify_summary=verify_summary,
+                        active_watchdog=active_watchdog,
+                        engine_invoked=engine_invoked,
+                        save_session_fn=_save_session,
+                        now_iso_fn=now_iso_fn,
+                        format_efficiency_fn=_mgr_attr("format_efficiency_summary_line", format_efficiency_summary_line),
+                        get_config_fn=_mgr_attr("get_multi_engine_config", get_multi_engine_config),
+                    )
+                finally:
+                    if "finishedAt" not in terminal:
+                        try:
+                            terminal.setdefault("finishedAt", now_iso_fn())
+                        except (Exception, asyncio.CancelledError):
+                            terminal.setdefault("finishedAt", _now_iso())
+                    if "finishedTs" not in terminal:
+                        terminal.setdefault("finishedTs", time.time())
+                    terminal.setdefault("progress", f"[{badge}] {terminal['status']}")
                     job.update(terminal)
                     done_ev.set()
 
@@ -1595,7 +1502,7 @@ async def run_start_job(
 
                 if engine_invoked:
                     mgr._start_hud_worker(_backfill_post_run_quota())
-                if final_status in ("completed", "failed", "interrupted"):
+                if terminal["status"] in ("completed", "failed", "interrupted"):
                     mgr._start_hud_worker(mgr._summarize_hud_text(job, assistant_text))
                     mgr._start_hud_worker(mgr._generate_hud_title(
                         job, visible_prompt, assistant_text, turn_id, scope=(norm_cid, project_root_key),
