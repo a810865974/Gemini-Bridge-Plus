@@ -1045,7 +1045,7 @@ class Store(NoteRouting):
         if not isinstance(snapshot, dict) or not snapshot.get("permissions"):
             raise Problem(
                 "approval_refresh_required",
-                self._text("approval.legacy"),
+                self._text("approval.policy_changed"),
             )
         if snapshot.get("allowOptions") == []:
             raise Problem("invalid_decision", self._text("approval.only_once"))

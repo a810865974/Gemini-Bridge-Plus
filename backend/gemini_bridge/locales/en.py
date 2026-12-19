@@ -76,7 +76,6 @@ MESSAGES = {
     "approval.invalid_decision": "Unknown decision.",
     "approval.invalid_policy": "Unknown project or invalid policy.",
     "approval.invalid_policy_options": "Invalid permission names, modes or revision.",
-    "approval.legacy": "This request was created by an older version. Allow it once, or submit it again to allow all.",
     "approval.only_once": "This request only supports one-time approval.",
     "approval.permissions_already_updated": "These permissions have already been updated. Submit a new request.",
     "approval.policy_changed": "Project permissions changed. Submit a new request.",

@@ -47,13 +47,13 @@ export function createApprovalsPanel({
     if (state.view === "plugins") renderBuiltinPlugins();
   }
 
-  function normalizeAiTimeoutSeconds(seconds) {
+  const normalizeAiTimeoutSeconds = (seconds) => {
+    if (typeof window !== "undefined" && window.gbLabels?.normalizeAiTimeoutSeconds) {
+      return window.gbLabels.normalizeAiTimeoutSeconds(seconds);
+    }
     const n = Number(seconds);
-    if (!Number.isFinite(n) || n <= 0) return 0;
-    if (n <= 10) return 10;
-    if (n <= 20) return 20;
-    return 30;
-  }
+    return (!Number.isFinite(n) || n <= 0) ? 0 : Math.round(Math.max(3, Math.min(300, n)));
+  };
 
   async function loadAiConfig() {
     const res = await dispatch("review.config.get");
@@ -229,7 +229,6 @@ export function createApprovalsPanel({
       apiKey: document.getElementById("ai-api-key")?.value.trim() || "",
       delegatePrecheck: precheckEl ? precheckEl.checked : (saved.delegatePrecheck !== false),
       timeoutSeconds: timeoutSec,
-      delegatePrecheckTimeoutSec: timeoutSec,
     };
   }
 
@@ -338,7 +337,7 @@ export function createApprovalsPanel({
         target.disabled = true;
         try {
           const res = await dispatch("review.config.save", {
-            config: { timeoutSeconds: timeoutSec, delegatePrecheckTimeoutSec: timeoutSec },
+            config: { timeoutSeconds: timeoutSec },
           });
           if (!res.ok) {
             target.value = String(normalizeAiTimeoutSeconds(state.aiConfig?.timeoutSeconds));

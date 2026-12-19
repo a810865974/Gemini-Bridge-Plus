@@ -138,7 +138,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "maxAutoRetryRounds": "2",
     "defaultTimeoutSec": DEFAULT_TURN_TIMEOUT_SEC,
     "syncGraceSec": 40,
-    "quotaCacheTtlSec": 150,
 }
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)

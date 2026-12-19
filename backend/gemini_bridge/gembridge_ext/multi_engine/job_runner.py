@@ -882,7 +882,8 @@ async def run_start_job(
     elif verify_cmd and str(verify_cmd).strip():
         norm_verify_cmds = [str(verify_cmd).strip()]
 
-    t_sec = max(0, int(timeout_sec or DEFAULT_TURN_TIMEOUT_SEC))
+    default_t = cfg.get("defaultTimeoutSec", DEFAULT_TURN_TIMEOUT_SEC)
+    t_sec = max(0, int(default_t if timeout_sec is None else timeout_sec))
     grace = max(5, min(40, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
     badge = mgr._format_badge(eng, mdl, eff)
     job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"

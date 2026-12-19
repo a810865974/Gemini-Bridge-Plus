@@ -36,7 +36,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "model": "gpt-4o-mini",
     "timeoutSeconds": 0.0,
     "delegatePrecheck": True,
-    "delegatePrecheckTimeoutSec": 10,
     "configVersion": 1,
     "verifiedFingerprint": "",
     "verifiedAt": "",
@@ -175,19 +174,6 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
             timeout_sec = 0.0
     timeout_sec = 0.0 if (not math.isfinite(timeout_sec) or timeout_sec <= 0) else max(3.0, min(300.0, timeout_sec))
     precheck = src.get("delegatePrecheck", prev.get("delegatePrecheck", True))
-    precheck_timeout = src.get("delegatePrecheckTimeoutSec", prev.get("delegatePrecheckTimeoutSec", 10))
-    if type(precheck_timeout) is not int:
-        precheck_timeout = 10
-    if precheck_timeout <= 0:
-        norm_precheck_timeout = 0
-    elif precheck_timeout <= 5:
-        norm_precheck_timeout = 5
-    elif precheck_timeout <= 10:
-        norm_precheck_timeout = 10
-    elif precheck_timeout <= 20:
-        norm_precheck_timeout = 20
-    else:
-        norm_precheck_timeout = 30
 
     enabled = src.get("enabled", prev.get("enabled", True))
     return {
@@ -198,7 +184,6 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "model": model,
         "timeoutSeconds": timeout_sec,
         "delegatePrecheck": precheck if isinstance(precheck, bool) else True,
-        "delegatePrecheckTimeoutSec": norm_precheck_timeout,
     }
 
 
@@ -317,7 +302,6 @@ def get_public_review_config(cfg: dict[str, Any] | Path) -> dict[str, Any]:
         "model": cfg["model"],
         "timeoutSeconds": cfg["timeoutSeconds"],
         "delegatePrecheck": cfg.get("delegatePrecheck", True),
-        "delegatePrecheckTimeoutSec": cfg.get("delegatePrecheckTimeoutSec", 10),
         "hasApiKey": bool(cfg["apiKey"]),
         "apiKeyMasked": _mask_secret(cfg["apiKey"]),
         "configured": ready,

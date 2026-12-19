@@ -108,13 +108,13 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     return raw;
   }
 
-  function _normalizeAiTimeout(seconds) {
+  const _normalizeAiTimeout = (seconds) => {
+    if (typeof window !== "undefined" && window.gbLabels?.normalizeAiTimeoutSeconds) {
+      return window.gbLabels.normalizeAiTimeoutSeconds(seconds);
+    }
     const n = Number(seconds);
-    if (!Number.isFinite(n) || n <= 0) return 0;
-    if (n <= 10) return 10;
-    if (n <= 20) return 20;
-    return 30;
-  }
+    return (!Number.isFinite(n) || n <= 0) ? 0 : Math.round(Math.max(3, Math.min(300, n)));
+  };
 
   function renderAiModelDrawerHtml(policy) {
     const masterOn = Boolean(policy.enabled);
@@ -226,6 +226,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
             <option value="10" ${timeoutVal === 10 ? "selected" : ""}>10s</option>
             <option value="20" ${timeoutVal === 20 ? "selected" : ""}>20s</option>
             <option value="30" ${timeoutVal === 30 ? "selected" : ""}>30s</option>
+            ${timeoutVal > 0 && ![10, 20, 30].includes(timeoutVal) ? `<option value="${timeoutVal}" selected>${timeoutVal}s</option>` : ""}
             <option value="0" ${timeoutVal === 0 ? "selected" : ""}>${esc(t("settings.unlimited"))}</option>
           </select>
         </div>

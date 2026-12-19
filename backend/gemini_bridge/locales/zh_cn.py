@@ -76,7 +76,6 @@ MESSAGES = {
     "approval.invalid_decision": "未知的审批决定。",
     "approval.invalid_policy": "未知项目或无效的权限策略。",
     "approval.invalid_policy_options": "无效的权限名称、模式或版本。",
-    "approval.legacy": "此审批由旧版本创建。可允许一次，或重新发起后再选择允许全部。",
     "approval.only_once": "此审批只支持单次放行。",
     "approval.permissions_already_updated": "这些权限已更新，请重新发起请求。",
     "approval.policy_changed": "项目权限已更新，请重新发起请求。",

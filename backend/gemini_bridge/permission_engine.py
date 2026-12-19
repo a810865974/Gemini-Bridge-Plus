@@ -917,23 +917,19 @@ class Permissions:
                     return
                 rev, policy = self.store.policy(db, cid, scope.project)
                 snapshot = json.loads(latest["snapshot"])
-                # Legacy rows stored only the file fingerprint and support single approval.
+                if not isinstance(snapshot, dict) or "permissions" not in snapshot or "signature" not in snapshot:
+                    self.store.finish(db, row, "stale", t("permission.approval_stale", lang=lang))
+                    return
                 expected_mode = "ask"
-                sess_snap = None
-                decision = None
-                if isinstance(snapshot, dict):
-                    decision = snapshot.get("decision")
-                    saved_mode = snapshot.get("mode")
-                    if saved_mode in ("ask", "ai_assist", "ai_auto"):
-                        expected_mode = saved_mode
-                    if decision in ("allow_all", "allow_similar"):
-                        expected_mode = "allow"
-                    expected_permissions = tuple(snapshot["permissions"])
-                    expected_signature = snapshot["signature"]
-                    sess_snap = snapshot.get("session")
-                else:
-                    expected_permissions = scope.permissions
-                    expected_signature = snapshot
+                decision = snapshot.get("decision")
+                saved_mode = snapshot.get("mode")
+                if saved_mode in ("ask", "ai_assist", "ai_auto"):
+                    expected_mode = saved_mode
+                if decision in ("allow_all", "allow_similar"):
+                    expected_mode = "allow"
+                expected_permissions = tuple(snapshot["permissions"])
+                expected_signature = snapshot["signature"]
+                sess_snap = snapshot.get("session")
                 cur_sess = None
                 session_ok = True
                 if isinstance(sess_snap, dict):

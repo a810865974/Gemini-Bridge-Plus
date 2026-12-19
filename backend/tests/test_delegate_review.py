@@ -63,15 +63,16 @@ class DelegateReviewTests(unittest.TestCase):
         self.verify_model()
         initial = ai_reviewer.load_review_config(self.state)
         self.assertIs(initial["delegatePrecheck"], True)
-        self.assertEqual(initial["delegatePrecheckTimeoutSec"], 10)
+        self.assertNotIn("delegatePrecheckTimeoutSec", initial)
         ai_reviewer.save_review_config(self.state, {"delegatePrecheck": False})
-        for value, expected in ((0, 0), (1, 5), (5, 5), (10, 10), (18, 20), (30, 30), (40, 30), (None, 10)):
+        for value, expected in ((0, 0.0), (1, 3.0), (10, 10.0), (120, 120.0), (400, 300.0), (None, 0.0)):
             with self.subTest(value=value):
-                public = ai_reviewer.save_review_config(self.state, {"delegatePrecheckTimeoutSec": value})
+                public = ai_reviewer.save_review_config(self.state, {"timeoutSeconds": value})
                 saved = ai_reviewer.load_review_config(self.state)
                 for cfg in (public, saved):
                     self.assertIs(cfg["delegatePrecheck"], False)
-                    self.assertEqual(cfg["delegatePrecheckTimeoutSec"], expected)
+                    self.assertEqual(cfg["timeoutSeconds"], expected)
+                    self.assertNotIn("delegatePrecheckTimeoutSec", cfg)
                 self.assertTrue(public["verified"])
                 self.assertEqual(saved["verifiedFingerprint"], initial["verifiedFingerprint"])
 

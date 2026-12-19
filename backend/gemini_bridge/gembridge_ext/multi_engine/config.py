@@ -79,12 +79,6 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         grace_sec = DEFAULT_CONFIG["syncGraceSec"]
     grace_sec = max(5, min(40, grace_sec))
 
-    try:
-        quota_ttl = int(_pick("quotaCacheTtlSec", DEFAULT_CONFIG["quotaCacheTtlSec"]))
-    except (TypeError, ValueError):
-        quota_ttl = 150
-    quota_ttl = max(30, min(900, quota_ttl))
-
     def _parse_bool(val: Any, default: bool) -> bool:
         if isinstance(val, bool):
             return val
@@ -168,7 +162,6 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "maxAutoRetryRounds": max_auto_retry,
         "defaultTimeoutSec": timeout_sec,
         "syncGraceSec": grace_sec,
-        "quotaCacheTtlSec": quota_ttl,
     }
 
 
