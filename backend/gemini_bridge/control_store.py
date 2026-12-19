@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -28,6 +29,7 @@ TTL = 600
 
 _STORE_SCHEMA_LOCK = threading.Lock()
 _STORE_SCHEMA_CACHE: dict[tuple[str, int], int] = {}
+logger = logging.getLogger(__name__)
 
 
 def _sqlite_file_key(path) -> tuple[str, int] | None:
@@ -102,6 +104,9 @@ class Store(NoteRouting):
         self._conn_local = threading.local()
         self._conn_lock = threading.Lock()
         self._pool_epoch = 0
+        self._stale_reap_lock = threading.Lock()
+        self._stale_reap_failures: int = 0
+        self._last_stale_reap_warn_ts: float = 0.0
         self._ensure_schema()
 
     def _local_holder(self) -> _LocalConnHolder:
@@ -2029,6 +2034,20 @@ class Store(NoteRouting):
         if has_stale_gw:
             try:
                 self.reap_stale_gemini_web_usage(max_age_sec=1800.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                should_warn = False
+                with self._stale_reap_lock:
+                    self._stale_reap_failures += 1
+                    failure_count = self._stale_reap_failures
+                    warn_now = time.monotonic()
+                    if failure_count == 1 or (warn_now - self._last_stale_reap_warn_ts) >= 60.0:
+                        self._last_stale_reap_warn_ts = warn_now
+                        should_warn = True
+                if should_warn:
+                    logger.warning(
+                        "reap_stale_gemini_web_usage failed (%s: %s); total failures=%d",
+                        type(exc).__name__,
+                        exc,
+                        failure_count,
+                    )
         return out

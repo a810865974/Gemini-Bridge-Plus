@@ -33,7 +33,11 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
             ({"state": {**fresh, "status_hint": "Gemini said"}}, "safe_to_retry"),
             ({"turn": {"thoughtsLength": 3}}, "unknown"),
             ({"state": {"count": 1, "media": 1}}, "safe_to_retry"),
-            ({"state": {"dom_error_ui": True}, "domText": "error"}, "safe_to_retry"),
+            ({"state": {"count": 2, "dom_error_ui": True}, "domText": "error"}, "safe_to_retry"),
+            ({"state": {}}, "unknown"),
+            ({"state": {"count": None}}, "unknown"),
+            ({"state": {"count": True}}, "unknown"),
+            ({"state": {"count": "2"}}, "unknown"),
             ({"state": None, "turn": None}, "unknown"),
             ({"state": None, "turn": {**valid_turn, "textLength": 0, "thoughtsLength": 0}}, "unknown"),
             ({"state": None, "turn": {**valid_turn, "textLength": 12}}, "recovered"),
@@ -80,6 +84,19 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
             snapshot = await gemini._poll_empty_recheck_snapshot(cdp, "task", 1)
         detect.assert_awaited_once_with(cdp, include_last=False)
         self.assertEqual(gemini._classify_empty_recheck(snapshot, 1, 0), "recovered")
+
+    async def test_fallback_snapshot_invalid_count_classifies_unknown(self):
+        for bad_count in ("abc", [1], 2.5, True):
+            with self.subTest(bad_count=bad_count):
+                cdp = AsyncMock()
+                cdp.eval.return_value = {"count": bad_count, "last_text_len": 10}
+                with (
+                    patch.object(gemini, "is_net_tap_enabled", return_value=False),
+                    patch.object(gemini, "_read_turn", AsyncMock(return_value=None)),
+                    patch.object(gemini, "_detect_mcp_approval_card", AsyncMock(return_value=None)),
+                ):
+                    snapshot = await gemini._poll_empty_recheck_snapshot(cdp, "task", 1)
+                self.assertEqual(gemini._classify_empty_recheck(snapshot, 1, 0), "unknown")
 
     async def run_attempt(self, reason, snapshot=None, cancel=None, *, legacy=False):
         self.cdp = AsyncMock()

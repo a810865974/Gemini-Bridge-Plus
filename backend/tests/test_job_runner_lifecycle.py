@@ -253,6 +253,111 @@ class TestJobRunnerLifecycle(unittest.TestCase):
         if engine == "agy":
             self.assertIn("Do NOT call", execute.await_args_list[-1].kwargs["prompt"])
 
+    def test_write_lock_release_failure_still_publishes_terminal_state(self):
+        bad_lock = Mock()
+        bad_lock.acquire.return_value = True
+        bad_lock.release.side_effect = RuntimeError("release boom")
+        self._patch(manager, "_get_write_lock", Mock(return_value=bad_lock))
+        job = self._run(readonly=False)
+        bad_lock.acquire.assert_called_once_with(blocking=False)
+        bad_lock.release.assert_called_once_with()
+        self.assertEqual(job["status"], "completed")
+        self.assertTrue(any("release boom" in str(n) for n in job["notes"]))
+
+    def test_post_run_quota_failure_after_done_preserves_terminal_state(self):
+        mgr = self.mgr
+        quota_calls = []
+        bg_tasks = []
+
+        async def fail_quota(engine):
+            job = next(iter(mgr._jobs.values()))
+            quota_calls.append((engine, mgr._done_events[job["jobId"]].is_set(), job["status"]))
+            raise RuntimeError("quota fetch failed")
+
+        mgr._capture_post_run_quota = AsyncMock(side_effect=fail_quota)
+        mgr._start_hud_worker.side_effect = lambda coro: bg_tasks.append(asyncio.create_task(coro))
+
+        async def scenario():
+            cfg = {"delegateGuardrails": False, "syncGraceSec": 5}
+            result = await job_runner.run_start_job(
+                mgr, project_id="demo", project_root=mgr.state, prompt="prompt", readonly=True,
+                explicit_override=True, _resolved_params=("codex", "model", "low", cfg),
+            )
+            await asyncio.gather(*bg_tasks)
+            return result
+
+        result = asyncio.run(scenario())
+        key = result["jobId"]
+        job = mgr._jobs[key]
+        self.assertTrue(mgr._done_events[key].is_set())
+        self.assertEqual(quota_calls, [("codex", True, "completed")])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(job["status"], "completed")
+        self.assertIsNone(job["quotaAfter"])
+        mgr._update_usage_quota_after.assert_not_called()
+
+    def test_concurrent_cancel_and_completion_stabilizes_as_interrupted(self):
+        mgr = self.mgr
+        observed_statuses = []
+        late_progress = []
+
+        async def scenario():
+            turn_started = asyncio.Event()
+            allow_finish = asyncio.Event()
+
+            async def racing_turn(**options):
+                late_progress.append(options["on_progress"])
+                turn_started.set()
+                await allow_finish.wait()
+                return {
+                    "threadId": "thread", "status": "completed", "assistantText": "ok",
+                    "tokenUsage": {"inputTokens": 7, "outputTokens": 2},
+                }
+
+            mgr.codex.run_turn = AsyncMock(side_effect=racing_turn)
+            mgr._run_verify_cmds = AsyncMock(return_value=(0, ""))
+            mgr._save_session_entry.side_effect = lambda _cid, entry: observed_statuses.append(
+                ("session", entry["lastStatus"]),
+            )
+            mgr._persist_usage_record.side_effect = lambda rec, **_kw: observed_statuses.append(
+                ("usage", rec["status"]),
+            )
+
+            cfg = {"delegateGuardrails": False, "syncGraceSec": 5}
+            run_task = asyncio.create_task(job_runner.run_start_job(
+                mgr, project_id="demo", project_root=mgr.state, prompt="prompt", readonly=False,
+                explicit_override=True, verify_cmds=["echo ok"],
+                _resolved_params=("codex", "model", "low", cfg),
+            ))
+            try:
+                await asyncio.wait_for(turn_started.wait(), timeout=10.0)
+                job_id = next(iter(mgr._cancel_events))
+                # Trigger cancellation and completion concurrently on the same event-loop turn.
+                mgr._cancel_events[job_id].set()
+                allow_finish.set()
+                result = await asyncio.wait_for(run_task, timeout=10.0)
+            finally:
+                allow_finish.set()
+                if not run_task.done():
+                    run_task.cancel()
+                    try:
+                        await run_task
+                    except BaseException:
+                        pass
+            # Late progress callback after terminal publication must never flip status back to running.
+            late_progress[0]("late progress")
+            return result
+
+        result = asyncio.run(scenario())
+        key = result["jobId"]
+        job = mgr._jobs[key]
+        self.assertTrue(mgr._done_events[key].is_set())
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(job["status"], "interrupted")
+        self.assertNotEqual(job["status"], "running")
+        self.assertEqual(observed_statuses, [("session", "interrupted"), ("usage", "interrupted")])
+        mgr._run_verify_cmds.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

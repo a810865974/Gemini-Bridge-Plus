@@ -1742,6 +1742,10 @@ _DEFAULT_DETECT_MCP_CARD = _detect_mcp_approval_card
 _DEFAULT_READ_NET_TAP_TURN = read_net_tap_turn
 
 
+def _valid_response_count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 async def _poll_empty_recheck_snapshot(
     cdp: CdpSession, task_id: str, baseline: int, *, result: GeminiWebResult | None = None,
 ) -> dict[str, Any]:
@@ -1793,7 +1797,8 @@ async def _poll_empty_recheck_snapshot(
         turn = None
     dom_text = ""
     card = None
-    fresh = isinstance(state, dict) and int(state.get("count") or 0) > baseline
+    count = _valid_response_count(state.get("count")) if isinstance(state, dict) else None
+    fresh = count is not None and count > baseline
     if isinstance(state, dict) and not (fresh and state.get("dom_error_ui")):
         if fresh and int(state.get("last_text_len") or 0) > 0:
             try:
@@ -1826,7 +1831,8 @@ def _classify_empty_recheck(
         return "recovered"
     if not isinstance(state, dict):
         return "unknown"
-    fresh = int(state.get("count") or 0) > baseline
+    count = _valid_response_count(state.get("count"))
+    fresh = count is not None and count > baseline
     if not (fresh and state.get("dom_error_ui")):
         raw = snapshot.get("domText")
         text = raw.strip() if isinstance(raw, str) else ""
@@ -1840,6 +1846,8 @@ def _classify_empty_recheck(
             or snapshot.get("mcpCard")
         ):
             return "recovered"
+    if count is None:
+        return "unknown"
     return "safe_to_retry"
 
 

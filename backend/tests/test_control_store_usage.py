@@ -1,8 +1,10 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from gemini_bridge import control_store
 from gemini_bridge.control_store import Store
 from gemini_bridge.gembridge_ext import hub_diagnostics
 from gemini_bridge.gembridge_ext.multi_engine import manager, session_store
@@ -65,6 +67,85 @@ class EngineUsageTests(unittest.TestCase):
         self.assertIsNone(rows[0]["tokenUsage"])
         for key in ("summaryPreview", "assistantPreview", "promptPreview"):
             self.assertEqual(rows[0][key], "")
+
+    def test_stale_reap_failure_warns_rate_limited_and_returns_rows(self):
+        with self.store.tx() as db:
+            db.execute(
+                "INSERT INTO engine_usage_records "
+                "(job_id, started_ts, finished_ts, engine, status, summary_preview) "
+                "VALUES ('stale-1', 1, 2, 'gemini_web', 'running', 'done')"
+            )
+        with (
+            patch.object(
+                self.store,
+                "reap_stale_gemini_web_usage",
+                side_effect=RuntimeError("db locked"),
+            ) as reap,
+            patch.object(control_store.time, "monotonic", side_effect=[100.0, 130.0, 160.0]),
+            patch.object(control_store.logger, "warning") as warn,
+        ):
+            first = self.store.list_engine_usage()
+            second = self.store.list_engine_usage()
+            self.assertEqual(len(first), 1)
+            self.assertEqual(first[0]["jobId"], "stale-1")
+            self.assertEqual(first[0]["status"], "completed")
+            self.assertEqual(len(second), 1)
+            self.assertEqual(reap.call_count, 2)
+            self.assertEqual(self.store._stale_reap_failures, 2)
+            warn.assert_called_once()
+            self.assertEqual(warn.call_args.args[1:], ("RuntimeError", reap.side_effect, 1))
+
+            third = self.store.list_engine_usage()
+            self.assertEqual(len(third), 1)
+            self.assertEqual(reap.call_count, 3)
+            self.assertEqual(self.store._stale_reap_failures, 3)
+            self.assertEqual(warn.call_count, 2)
+            self.assertEqual(warn.call_args.args[1:], ("RuntimeError", reap.side_effect, 3))
+
+    def test_stale_reap_failure_thread_safe_counter_and_rate_limit(self):
+        with self.store.tx() as db:
+            db.execute(
+                "INSERT INTO engine_usage_records "
+                "(job_id, started_ts, finished_ts, engine, status, summary_preview) "
+                "VALUES ('stale-concurrent', 1, 2, 'gemini_web', 'running', 'done')"
+            )
+        worker_count = 8
+        barrier = threading.Barrier(worker_count)
+        results: list[list[dict]] = []
+        errors: list[BaseException] = []
+        result_lock = threading.Lock()
+
+        def worker():
+            try:
+                barrier.wait(timeout=5.0)
+                rows = self.store.list_engine_usage()
+                with result_lock:
+                    results.append(rows)
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion
+                with result_lock:
+                    errors.append(exc)
+
+        with (
+            patch.object(
+                self.store,
+                "reap_stale_gemini_web_usage",
+                side_effect=RuntimeError("db locked"),
+            ),
+            patch.object(control_store.time, "monotonic", return_value=100.0),
+            patch.object(control_store.logger, "warning") as warn,
+        ):
+            threads = [threading.Thread(target=worker) for _ in range(worker_count)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+                self.assertFalse(t.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), worker_count)
+        self.assertTrue(all(len(rows) == 1 for rows in results))
+        self.assertEqual(self.store._stale_reap_failures, worker_count)
+        warn.assert_called_once()
 
 
 class PersistenceDoctorTests(unittest.TestCase):

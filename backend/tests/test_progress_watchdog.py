@@ -213,6 +213,45 @@ class TestStructuredProgress(unittest.TestCase):
             self.assertFalse(self.wd.record_command_result(code, "failure", command_sig=sig).tripped)
         self.assertEqual(self.wd.record_command_result(2, "failure", command_sig="b").reason, "error_loop")
 
+    def test_opaque_upgrade_with_duplicate_operation_ids_counts_and_dedups_accurately(self):
+        sig = "op:v1:tool:view_file:a.py"
+        opaque_sig = "op:v1:tool:view_file:"
+        # First concrete op plus duplicate concrete and stale opaque updates for the same operation_id.
+        self.assertFalse(self.wd.record_operation(sig, kind="tool", is_read=True, operation_id="op_0").tripped)
+        self.assertFalse(self.wd.record_operation(sig, kind="tool", is_read=True, operation_id="op_0").tripped)
+        self.assertFalse(
+            self.wd.record_operation(opaque_sig, kind="tool", is_read=True, opaque=True, operation_id="op_0").tripped
+        )
+        self.assertEqual((self.wd.steps, self.wd.consecutive_same_op, self.wd.read_ops_total), (1, 1, 1))
+
+        # Subsequent ops arrive as opaque -> duplicate opaque -> upgraded concrete -> duplicate concrete -> stale opaque.
+        for i in range(1, 6):
+            op_id = f"op_{i}"
+            self.assertFalse(
+                self.wd.record_operation(opaque_sig, kind="tool", is_read=True, opaque=True, operation_id=op_id).tripped
+            )
+            self.assertFalse(
+                self.wd.record_operation(opaque_sig, kind="tool", is_read=True, opaque=True, operation_id=op_id).tripped
+            )
+            dec = self.wd.record_operation(sig, kind="tool", is_read=True, opaque=False, operation_id=op_id)
+            self.assertEqual(dec.tripped, i == 5)
+            if i < 5:
+                # Duplicate concrete and late opaque updates after upgrade must be ignored.
+                self.assertFalse(
+                    self.wd.record_operation(sig, kind="tool", is_read=True, opaque=False, operation_id=op_id).tripped
+                )
+                self.assertFalse(
+                    self.wd.record_operation(
+                        opaque_sig, kind="tool", is_read=True, opaque=True, operation_id=op_id,
+                    ).tripped
+                )
+            self.assertEqual(self.wd.steps, i + 1)
+            self.assertEqual(self.wd.consecutive_same_op, i + 1)
+            self.assertEqual(self.wd.read_ops_total, i + 1)
+
+        self.assertEqual(dec.reason, "repeat_loop")
+        self.assertEqual(len(self.wd.read_ops_unique), 1)
+
 
 class TestProgressWatchdog(unittest.TestCase):
     def test_error_loop_trips_after_3_identical_failures_without_file_change(self) -> None:
@@ -494,6 +533,38 @@ class TestProgressWatchdog(unittest.TestCase):
         for _ in range(5):
             self.assertFalse(wd.observe_progress_message(same_msg).tripped)
         self.assertEqual(wd.observe_progress_message(same_msg).reason, "repeat_loop")
+
+    def test_error_loop_and_repeat_loop_interleave_independently(self) -> None:
+        # 1) Interleaved repeated tool reads below repeat threshold do not disrupt error_loop tracking.
+        wd_err = ProgressLeaseWatchdog(["a.py"], error_loop_limit=3, repeat_loop_limit=6)
+        self.assertFalse(wd_err.record_operation("read_file a.py", kind="tool").tripped)
+        self.assertFalse(wd_err.record_command_result(1, "AssertionError: boom at line 1", command="pytest -q").tripped)
+        self.assertFalse(wd_err.record_operation("read_file a.py", kind="tool").tripped)
+        self.assertFalse(wd_err.record_command_result(1, "AssertionError: boom at line 2", command="pytest -q").tripped)
+        self.assertFalse(wd_err.record_operation("read_file a.py", kind="tool").tripped)
+        self.assertEqual((wd_err.consecutive_same_op, wd_err.consecutive_same_error), (3, 2))
+        dec_err = wd_err.record_command_result(1, "AssertionError: boom at line 3", command="pytest -q")
+        self.assertTrue(dec_err.tripped)
+        self.assertEqual(dec_err.reason, "error_loop")
+        self.assertEqual(wd_err.consecutive_same_op, 3)
+
+        # 2) Interleaved non-tripping command errors/successes do not reset repeat_loop tracking.
+        wd_rep = ProgressLeaseWatchdog(["a.py"], error_loop_limit=3, repeat_loop_limit=6)
+        interleaved_cmds = [
+            (1, "TypeError: err A"),
+            (1, "ValueError: err B"),
+            (0, "ok"),
+            (1, "TypeError: err A"),
+            (1, "ValueError: err B"),
+        ]
+        for rc, out in interleaved_cmds:
+            self.assertFalse(wd_rep.record_operation("read_file a.py", kind="tool").tripped)
+            self.assertFalse(wd_rep.record_command_result(rc, out, command="pytest -q").tripped)
+        self.assertEqual(wd_rep.consecutive_same_op, 5)
+        self.assertFalse(wd_rep.tripped)
+        dec_rep = wd_rep.record_operation("read_file a.py", kind="tool")
+        self.assertTrue(dec_rep.tripped)
+        self.assertEqual(dec_rep.reason, "repeat_loop")
 
 if __name__ == "__main__":
     unittest.main()
