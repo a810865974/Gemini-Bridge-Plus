@@ -654,7 +654,7 @@ class MultiEngineManager:
             mdl = str(model or "").strip()
             if not mdl or mdl.lower() == "auto":
                 mdl = cfg["geminiWebModelPolicy"]
-            if eff not in ("low", "medium", "high", "xhigh", "max", "ultra"):
+            if eff not in VALID_EFFORTS:
                 eff = cfg["geminiWebEffortPolicy"]
             return eng, mdl, eff, cfg
         policy = str(cfg.get(f"{eng}EffortPolicy") or "auto").strip().lower()
@@ -671,7 +671,7 @@ class MultiEngineManager:
     def _format_badge(self, engine: str, model: str, effort: str) -> str:
         if engine == "codex":
             return f"Codex · {effort}"
-        if engine in ("gemini_web", "gemini_web_2"):
+        if is_gemini_web_engine(engine):
             prefix = "Gemini Web 2" if engine == "gemini_web_2" else "Gemini Web"
             parts: list[str] = []
             m_clean = str(model or "").strip()
@@ -705,7 +705,6 @@ class MultiEngineManager:
         anchors: list[dict[str, Any]] | None = None,
         relay_context: str = "",
         moderator_take: str = "",
-        verify_cmd: str = "",
         verify_cmds: list[str] | None = None,
         timeout_sec: int | None = None,
         wait_sec: int | None = None,
@@ -729,7 +728,6 @@ class MultiEngineManager:
             anchors=anchors,
             relay_context=relay_context,
             moderator_take=moderator_take,
-            verify_cmd=verify_cmd,
             verify_cmds=verify_cmds,
             timeout_sec=timeout_sec,
             wait_sec=wait_sec,

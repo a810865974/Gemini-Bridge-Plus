@@ -431,7 +431,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (gw2PortEl && String(gw2PortEl.value).trim() !== String(gw2Port)) {
       gw2PortEl.value = String(gw2Port);
     }
-    const gwSwitchThreshold = parseIntSafe("me-gw-switch-threshold", prev.geminiWebSwitchThresholdPct ?? 15, { min: 10, max: 20 });
+    const rawSwitchThreshold = parseIntSafe("me-gw-switch-threshold", prev.geminiWebSwitchThresholdPct ?? 15, { min: 10, max: 20 });
+    const gwSwitchThreshold = [10, 15, 20].includes(rawSwitchThreshold) ? rawSwitchThreshold : (prev.geminiWebSwitchThresholdPct ?? 15);
     const payload = {
       mode: document.getElementById("me-mode")?.value || "auto",
       codexEnabled: Boolean(document.getElementById("me-codex-enabled")?.checked),

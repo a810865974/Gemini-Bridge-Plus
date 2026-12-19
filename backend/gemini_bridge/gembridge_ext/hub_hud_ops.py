@@ -12,7 +12,7 @@ from typing import Any
 
 from ..settings import read_json
 from .checkpoints import CheckpointStore
-from .multi_engine.common import LIVE_PREVIEW_CHARS
+from .multi_engine.common import LIVE_PREVIEW_CHARS, QUOTA_CACHE_FILENAME
 
 
 @lru_cache(maxsize=8)
@@ -292,7 +292,7 @@ def _hud_state_version(
         _stat_sig(directory / "projects.json"),
         _stat_sig(directory / "desktop_prefs.json"),
         _stat_sig(directory / "hud_org.json"),
-        _stat_sig(directory / "multi_engine_quota_cache.json"),
+        _stat_sig(directory / QUOTA_CACHE_FILENAME),
         _stat_sig(directory / "checkpoints"),
     ]
     if include_timeline:

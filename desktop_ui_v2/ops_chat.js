@@ -81,6 +81,7 @@
   const isError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
   function classifyStepOutcome(st) {
     if (!st) return "ok";
+    if (st.outcome) return st.outcome;
     if (st.running || isRunning(st.status)) return "running";
     if (!isError(st.status)) return "ok";
     if (readOnlyProbeActions.has(st.action)) {

@@ -421,19 +421,37 @@ def _step_recovers_failure(failed_step: dict[str, Any], later_step: dict[str, An
     return l_act == f_act
 
 
+_READ_ONLY_PROBE_ACTIONS = frozenset({
+    "read_file", "read_lines", "read_project_files", "search_files",
+    "list_directory", "project_inspect", "git_read", "file_access_scope",
+})
+_SOFT_MISS_RE = re.compile(r"not found|no such file|not exist|不存在|未找到|no matches|无匹配", re.IGNORECASE)
+
+
 def _resolve_card_error_state(group: dict[str, Any]) -> None:
     unresolved: list[dict[str, Any]] = []
     had_error = False
     for st in group.get("steps") or []:
         if st.get("running"):
+            st["outcome"] = "running"
             continue
         act = str(st.get("action") or "")
         eff = str(st.get("jobStatus") or st.get("status") or "") if _is_engine_root(st) else str(st.get("status") or "")
         if _ERR_RE.search(eff):
+            if act in _READ_ONLY_PROBE_ACTIONS:
+                blob = "\n".join(str(st.get(k) or "") for k in ("error", "errorMessage", "summary", "log", "message"))
+                if _SOFT_MISS_RE.search(blob):
+                    st["outcome"] = "soft_miss"
+                    continue
+            st["outcome"] = "real_error"
             had_error = True
             unresolved.append(st)
-        elif eff and eff.lower() not in {"running", "queued", "pending"} and unresolved:
-            unresolved = [f for f in unresolved if not _step_recovers_failure(f, st)]
+        elif eff and eff.lower() in {"running", "queued", "pending"}:
+            st["outcome"] = "running"
+        else:
+            st["outcome"] = "ok"
+            if eff and unresolved:
+                unresolved = [f for f in unresolved if not _step_recovers_failure(f, st)]
     group["hasError"] = bool(unresolved)
     if had_error and not unresolved:
         group["recoveredError"] = True

@@ -757,7 +757,6 @@ async def run_start_job(
     anchors: list[dict[str, Any]] | None = None,
     relay_context: str = "",
     moderator_take: str = "",
-    verify_cmd: str = "",
     verify_cmds: list[str] | None = None,
     timeout_sec: int | None = None,
     wait_sec: int | None = None,
@@ -875,11 +874,7 @@ async def run_start_job(
         enabled_engines=enabled_engines,
     )
 
-    norm_verify_cmds: list[str] = []
-    if verify_cmds:
-        norm_verify_cmds = [str(c).strip() for c in verify_cmds if str(c).strip()]
-    elif verify_cmd and str(verify_cmd).strip():
-        norm_verify_cmds = [str(verify_cmd).strip()]
+    norm_verify_cmds: list[str] = [str(c).strip() for c in (verify_cmds or []) if str(c).strip()]
 
     default_t = cfg.get("defaultTimeoutSec", DEFAULT_TURN_TIMEOUT_SEC)
     t_sec = max(0, int(default_t if timeout_sec is None else timeout_sec))

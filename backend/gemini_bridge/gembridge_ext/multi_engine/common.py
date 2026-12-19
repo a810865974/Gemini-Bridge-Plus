@@ -87,6 +87,8 @@ def is_gemini_web_engine(engine: str | None) -> bool:
     return str(engine or "").strip().lower() in GEMINI_WEB_ENGINES
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra"}
 VALID_EFFORT_POLICIES = {"auto", "low", "medium", "high", "xhigh", "max", "ultra"}
+GEMINI_WEB_EFFORT_POLICIES = {"auto", "low", "medium", "high"}
+VALID_GW_SWITCH_THRESHOLDS = (10, 15, 20)
 VALID_AUTO_RETRY_ROUNDS = {"1", "2", "5", "unlimited"}
 AGY_EFFORT_ORDER = ("low", "medium", "high", "xhigh")
 _EFFORT_SCALE = ("low", "medium", "high", "xhigh", "max")

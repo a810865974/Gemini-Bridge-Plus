@@ -1643,7 +1643,8 @@ class ApprovalWatcher:
             proj_mtime = proj_path.stat().st_mtime_ns if proj_path.is_file() else 0
         except OSError:
             proj_mtime = 0
-        quota_path = self.directory / "multi_engine_quota_cache.json"
+        from .gembridge_ext.multi_engine.common import QUOTA_CACHE_FILENAME
+        quota_path = self.directory / QUOTA_CACHE_FILENAME
         try:
             quota_mtime = quota_path.stat().st_mtime_ns if quota_path.is_file() else 0
         except OSError:

@@ -22,13 +22,26 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
             return prev[key]
         return default
 
+    def _parse_bool(val: Any, default: bool) -> bool:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)) and val in (0, 1):
+            return bool(val)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"true", "1", "on", "yes"}:
+                return True
+            if low in {"false", "0", "off", "no"}:
+                return False
+        return default
+
     mode = str(_pick("mode", DEFAULT_CONFIG["mode"]) or "auto").strip().lower()
     if mode not in VALID_MODES:
         mode = "auto"
 
-    codex_enabled = bool(_pick("codexEnabled", DEFAULT_CONFIG["codexEnabled"]))
+    codex_enabled = _parse_bool(_pick("codexEnabled", DEFAULT_CONFIG["codexEnabled"]), bool(DEFAULT_CONFIG["codexEnabled"]))
 
-    agy_enabled = bool(_pick("agyEnabled", DEFAULT_CONFIG["agyEnabled"]))
+    agy_enabled = _parse_bool(_pick("agyEnabled", DEFAULT_CONFIG["agyEnabled"]), bool(DEFAULT_CONFIG["agyEnabled"]))
 
     effort_policy = str(_pick("codexEffortPolicy", DEFAULT_CONFIG["codexEffortPolicy"]) or "auto").strip().lower()
     if effort_policy not in VALID_EFFORT_POLICIES:
@@ -38,7 +51,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     if agy_effort_policy not in VALID_EFFORT_POLICIES:
         agy_effort_policy = "auto"
 
-    gemini_web_enabled = bool(_pick("geminiWebEnabled", DEFAULT_CONFIG["geminiWebEnabled"]))
+    gemini_web_enabled = _parse_bool(_pick("geminiWebEnabled", DEFAULT_CONFIG["geminiWebEnabled"]), bool(DEFAULT_CONFIG["geminiWebEnabled"]))
     web_model = _pick("geminiWebModelPolicy", DEFAULT_CONFIG["geminiWebModelPolicy"])
     web_model = web_model.strip()[:120].rstrip() if isinstance(web_model, str) else ""
 
@@ -79,19 +92,6 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         grace_sec = DEFAULT_CONFIG["syncGraceSec"]
     grace_sec = max(5, min(40, grace_sec))
 
-    def _parse_bool(val: Any, default: bool) -> bool:
-        if isinstance(val, bool):
-            return val
-        if isinstance(val, (int, float)) and val in (0, 1):
-            return bool(val)
-        if isinstance(val, str):
-            low = val.strip().lower()
-            if low in {"true", "1", "on", "yes"}:
-                return True
-            if low in {"false", "0", "off", "no"}:
-                return False
-        return default
-
     default_retry = DEFAULT_CONFIG["maxAutoRetryRounds"]
     raw_retry_val = _pick("maxAutoRetryRounds", default_retry)
     raw_retry = str(raw_retry_val).strip().lower() if raw_retry_val is not None else default_retry
@@ -105,7 +105,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
             sw_num = int(raw_sw)
         except (TypeError, ValueError, OverflowError):
             sw_num = int(DEFAULT_CONFIG["geminiWebSwitchThresholdPct"])
-        switch_threshold_pct = sw_num if sw_num in (10, 15, 20) else int(DEFAULT_CONFIG["geminiWebSwitchThresholdPct"])
+        switch_threshold_pct = sw_num if sw_num in VALID_GW_SWITCH_THRESHOLDS else int(DEFAULT_CONFIG["geminiWebSwitchThresholdPct"])
 
     web_port = _web_int("geminiWebPort", 1024, 65535)
     web2_port = _web_int("geminiWeb2Port", 1024, 65535)
@@ -130,7 +130,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
             bool(DEFAULT_CONFIG["geminiWeb2Enabled"]),
         ),
         "geminiWebModelPolicy": web_model or "auto",
-        "geminiWebEffortPolicy": _web_choice("geminiWebEffortPolicy", {"auto", "low", "medium", "high"}),
+        "geminiWebEffortPolicy": _web_choice("geminiWebEffortPolicy", GEMINI_WEB_EFFORT_POLICIES),
         "geminiWebWindowMode": _web_choice("geminiWebWindowMode", {"minimized", "foreground", "secondary_desktop"}),
         "geminiWebIdleReloadMin": _web_int("geminiWebIdleReloadMin", 1, 10080, allow_zero=True),
         "geminiWebReuseChatLimit": _web_choice("geminiWebReuseChatLimit", {"1", "5", "20", "auto"}),
@@ -152,9 +152,18 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "geminiWeb2ProfileDir": web2_profile_dir,
         "geminiWebSwitchThresholdPct": switch_threshold_pct,
         "geminiWebChromePath": _web_path("geminiWebChromePath"),
-        "promptHygiene": bool(_pick("promptHygiene", DEFAULT_CONFIG["promptHygiene"])),
-        "injectRepoMap": bool(_pick("injectRepoMap", DEFAULT_CONFIG["injectRepoMap"])),
-        "delegateGuardrails": bool(_pick("delegateGuardrails", DEFAULT_CONFIG["delegateGuardrails"])),
+        "promptHygiene": _parse_bool(
+            _pick("promptHygiene", DEFAULT_CONFIG["promptHygiene"]),
+            bool(DEFAULT_CONFIG["promptHygiene"]),
+        ),
+        "injectRepoMap": _parse_bool(
+            _pick("injectRepoMap", DEFAULT_CONFIG["injectRepoMap"]),
+            bool(DEFAULT_CONFIG["injectRepoMap"]),
+        ),
+        "delegateGuardrails": _parse_bool(
+            _pick("delegateGuardrails", DEFAULT_CONFIG["delegateGuardrails"]),
+            bool(DEFAULT_CONFIG["delegateGuardrails"]),
+        ),
         "maxAutoRetryRounds": max_auto_retry,
         "defaultTimeoutSec": timeout_sec,
         "syncGraceSec": grace_sec,
