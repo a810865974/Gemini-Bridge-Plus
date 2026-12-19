@@ -15,7 +15,7 @@
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
     "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
     "write_file", "write_project_files", "run_command", "run_task",
-    "file_access_scope", "delete_file", "move_file", "create_directory", "parse_doc", "inspect_visual",
+    "file_access_scope", "delete_file", "move_file", "create_directory", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab",
     "window_screenshot", "read_image", "checkpoints_list", "checkpoints_restore",
   ]);
   const verifyActions = new Set([
@@ -946,7 +946,7 @@
           : hasFail
             ? (en ? "Has errors" : "含异常")
             : (en ? "Done" : "完成");
-        const readCnt = stepList.filter((s) => /^(read_|list_|search_|project_inspect|git_read|file_access_scope|parse_doc|inspect_visual)/.test(s.action || "")).length;
+        const readCnt = stepList.filter((s) => /^(read_|list_|search_|project_inspect|git_read|file_access_scope|parse_doc|inspect_visual|browser_list_tabs|browser_read_tab)/.test(s.action || "")).length;
         const editCnt = stepList.filter((s) => /^(apply_patch|patch_project_files|write_file|write_project_files|delete_file|move_file)/.test(s.action || "")).length;
         const cmdCnt = stepList.filter((s) => /^(run_command|run_task|git_exec|git_ship)/.test(s.action || "")).length;
         const summaryTags = [];

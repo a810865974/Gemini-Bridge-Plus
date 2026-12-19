@@ -26,6 +26,8 @@
     permission_confirm: "权限确认",
     parse_doc: "解析本地文档",
     inspect_visual: "视觉精读图片/图纸",
+    browser_list_tabs: "列出浏览器标签页",
+    browser_read_tab: "读取浏览器网页",
     mcp_hub_search: "检索本地 MCP",
     mcp_hub_call: "调用本地 MCP",
     workspace_memory_read: "读取工作区记忆",

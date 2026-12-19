@@ -1,0 +1,315 @@
+"""Read-only universal Chrome CDP tab listing and page reader (text + Flash VLM visual).
+
+Reuses the existing local Chrome CDP endpoint (default port 9222) without stealing
+focus or switching Windows virtual desktops. Never accesses cookies, localStorage,
+or password inputs, and blocks sensitive authentication/banking origins by default.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+from pathlib import Path
+import shlex
+from typing import Any, Callable
+from urllib.parse import urlparse
+import uuid
+
+from . import ai_reviewer, visual_inspector
+from .gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError, CdpSession, list_targets
+from .multi_engine.config import get_multi_engine_config
+
+_BLOCKED_SCHEMES = frozenset({"chrome", "chrome-extension", "edge", "about", "devtools", "file", "view-source"})
+_BLOCKED_HOST_SUFFIXES = (
+    "accounts.google.com",
+    "login.microsoftonline.com",
+    "login.live.com",
+    "appleid.apple.com",
+    "signin.aws.amazon.com",
+    "1password.com",
+    "bitwarden.com",
+    "lastpass.com",
+    "dashlane.com",
+    "paypal.com",
+    "stripe.com",
+    "alipay.com",
+    "tenpay.com",
+    "icbc.com.cn",
+    "ccb.com",
+    "cmbchina.com",
+    "abchina.com",
+    "boc.cn",
+    "bankofchina.com",
+)
+_BLOCKED_PATH_HINTS = ("/signin", "/login", "/oauth", "/auth/login", "/checkout", "/pay/")
+
+_EXTRACT_TEXT_JS = r"""
+(() => {
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'CANVAS', 'TEMPLATE', 'IFRAME']);
+  const isVisible = el => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+    if (s.display === 'contents') return true;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 || r.height > 0;
+  };
+  const chunks = [];
+  const walk = (root, depth) => {
+    if (!root || depth > 48) return;
+    const children = root.childNodes || [];
+    for (const node of children) {
+      if (node.nodeType === 3) {
+        const t = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (t) chunks.push(t);
+      } else if (node.nodeType === 1) {
+        const tag = node.tagName;
+        if (skipTags.has(tag)) continue;
+        if (tag === 'INPUT' && String(node.type || '').toLowerCase() === 'password') continue;
+        if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') continue;
+        if (!isVisible(node)) continue;
+        if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {
+          const assigned = node.assignedNodes({ flatten: true });
+          if (assigned && assigned.length) {
+            for (const an of assigned) {
+              if (an.nodeType === 3) {
+                const t = (an.nodeValue || '').replace(/\s+/g, ' ').trim();
+                if (t) chunks.push(t);
+              } else if (an.nodeType === 1) {
+                walk(an, depth + 1);
+              }
+            }
+          } else {
+            walk(node, depth + 1);
+          }
+        } else if (node.shadowRoot) {
+          walk(node.shadowRoot, depth + 1);
+        } else {
+          walk(node, depth + 1);
+        }
+        if (/^(P|DIV|LI|TR|H[1-6]|SECTION|ARTICLE|BLOCKQUOTE|PRE|BR)$/.test(tag)) {
+          chunks.push('\n');
+        }
+      }
+    }
+  };
+  const mainRoot = document.querySelector('main, [role="main"], article') || document.body;
+  walk(mainRoot, 0);
+  if (!chunks.length && mainRoot !== document.body) {
+    walk(document.body, 0);
+  }
+  let text = chunks
+    .join(' ')
+    .replace(/[ \t]*\n[ \t]*/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!text) {
+    text = String((mainRoot && mainRoot.innerText) || (document.body && document.body.innerText) || '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+  return {
+    title: document.title || '',
+    url: location.href || '',
+    text,
+  };
+})()
+"""
+
+
+def _resolve_cdp_port(port: int | None, state_dir: Path | None) -> int:
+    if port is not None and int(port) > 0:
+        return int(port)
+    if state_dir is not None:
+        try:
+            cfg = get_multi_engine_config(state_dir)
+            p = int(cfg.get("geminiWebPort") or DEFAULT_CDP_PORT)
+            if p > 0:
+                return p
+        except Exception:
+            pass
+    return DEFAULT_CDP_PORT
+
+
+def check_url_read_allowed(url: str) -> tuple[bool, str]:
+    raw = str(url or "").strip()
+    if not raw:
+        return False, "empty_url"
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme in _BLOCKED_SCHEMES or scheme not in ("http", "https"):
+        return False, f"blocked_scheme:{scheme or 'none'}"
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False, "missing_host"
+    for suffix in _BLOCKED_HOST_SUFFIXES:
+        if host == suffix or host.endswith("." + suffix):
+            return False, f"sensitive_host:{suffix}"
+    path = (parsed.path or "").lower()
+    for hint in _BLOCKED_PATH_HINTS:
+        if hint in path:
+            return False, f"sensitive_path:{hint}"
+    return True, ""
+
+
+async def list_browser_tabs_impl(
+    *,
+    port: int | None = None,
+    state_dir: Path | None = None,
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    cdp_port = _resolve_cdp_port(port, state_dir)
+    targets = await list_targets(cdp_port, timeout=timeout)
+    tabs: list[dict[str, Any]] = []
+    for t in targets:
+        if t.get("type") != "page":
+            continue
+        url = str(t.get("url") or "")
+        allowed, reason = check_url_read_allowed(url)
+        tabs.append({
+            "tab_id": str(t.get("id") or ""),
+            "title": str(t.get("title") or ""),
+            "url": url,
+            "readable": allowed,
+            "block_reason": "" if allowed else reason,
+        })
+    return {
+        "ok": True,
+        "port": cdp_port,
+        "count": len(tabs),
+        "tabs": tabs,
+    }
+
+
+async def read_browser_tab_impl(
+    tab_id: str,
+    *,
+    mode: str = "text",
+    question: str = "",
+    start_char: int = 0,
+    max_chars: int = 24_000,
+    port: int | None = None,
+    state_dir: Path | None = None,
+    cache_dir: Path | None = None,
+    cleanup_fn: Callable[[Path], None] | None = None,
+    write_bytes_fn: Callable[[Path, bytes, bool], None] | None = None,
+    issuer: str | None = None,
+    create_download_ticket: Callable[..., str] | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    clean_id = str(tab_id or "").strip()
+    if not clean_id:
+        raise ValueError("tab_id is required.")
+    clean_mode = str(mode or "text").strip().lower()
+    if clean_mode not in ("text", "visual"):
+        raise ValueError("mode must be 'text' or 'visual'.")
+    if clean_mode == "visual" and not str(question or "").strip():
+        raise ValueError("question is required when mode='visual'.")
+
+    cdp_port = _resolve_cdp_port(port, state_dir)
+    targets = await list_targets(cdp_port, timeout=min(5.0, timeout))
+    target = next((t for t in targets if t.get("type") == "page" and str(t.get("id") or "") == clean_id), None)
+    if target is None:
+        raise LookupError(f"Browser tab not found on port {cdp_port}: {clean_id}")
+
+    url = str(target.get("url") or "")
+    allowed, reason = check_url_read_allowed(url)
+    if not allowed:
+        raise PermissionError(f"Reading this page is blocked for privacy/security ({reason}): {url}")
+    ws_url = str(target.get("webSocketDebuggerUrl") or "")
+    if not ws_url:
+        raise CdpError(f"Tab {clean_id} has no WebSocket debugger URL.")
+
+    sess = CdpSession(ws_url)
+    await sess.connect(timeout=min(5.0, timeout))
+    try:
+        if clean_mode == "text":
+            data = await sess.eval(_EXTRACT_TEXT_JS, timeout=timeout)
+            if not isinstance(data, dict):
+                raise CdpError("Failed to extract page text from tab.")
+            actual_url = str(data.get("url") or url)
+            allowed2, reason2 = check_url_read_allowed(actual_url)
+            if not allowed2:
+                raise PermissionError(f"Reading this page is blocked for privacy/security ({reason2}): {actual_url}")
+            full_text = str(data.get("text") or "")
+            sc = max(0, int(start_char or 0))
+            mc = max(500, min(100_000, int(max_chars or 24_000)))
+            sliced = full_text[sc : sc + mc]
+            truncated = (sc + mc) < len(full_text)
+            return {
+                "ok": True,
+                "mode": "text",
+                "port": cdp_port,
+                "tab_id": clean_id,
+                "title": str(data.get("title") or target.get("title") or ""),
+                "url": actual_url,
+                "total_chars": len(full_text),
+                "start_char": sc,
+                "next_char": (sc + len(sliced)) if truncated else None,
+                "truncated": truncated,
+                "content": sliced,
+            }
+
+        # mode == "visual": silent CDP screenshot -> Flash VLM
+        if state_dir is None:
+            raise RuntimeError("state_dir is required for visual browser inspection.")
+        ready, cfg, vlm_reason = ai_reviewer.is_flash_model_ready(state_dir)
+        if not ready or cfg is None:
+            raise RuntimeError(f"请先在控制台配置并测通轻量小模型（当前状态: {vlm_reason or 'not_ready'}）。")
+
+        shot = await sess.send("Page.captureScreenshot", {"format": "jpeg", "quality": 85}, timeout=timeout)
+        raw_b64 = str((shot or {}).get("data") or "")
+        if not raw_b64:
+            raise CdpError("Page.captureScreenshot returned empty image data.")
+        jpeg_bytes = base64.b64decode(raw_b64)
+    finally:
+        await sess.close()
+
+    answer, usage, elapsed_ms = await asyncio.to_thread(
+        visual_inspector._call_flash_vlm,
+        cfg,
+        jpeg_bytes=jpeg_bytes,
+        question=str(question).strip(),
+    )
+    out: dict[str, Any] = {
+        "ok": True,
+        "mode": "visual",
+        "port": cdp_port,
+        "tab_id": clean_id,
+        "title": str(target.get("title") or ""),
+        "url": url,
+        "bytes": len(jpeg_bytes),
+        "model": str(cfg.get("model") or ""),
+        "elapsed_ms": elapsed_ms,
+        "usage": usage,
+        "answer": answer,
+    }
+    if cache_dir is not None and issuer and callable(create_download_ticket):
+        def _persist_preview() -> dict[str, Any]:
+            if callable(cleanup_fn):
+                cleanup_fn(cache_dir)
+            cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            out_file = cache_dir / f"tab-{clean_id[:8]}-{uuid.uuid4().hex[:8]}.jpg"
+            if callable(write_bytes_fn):
+                write_bytes_fn(out_file, jpeg_bytes, False)
+            else:
+                out_file.write_bytes(jpeg_bytes)
+            try:
+                ticket = create_download_ticket(str(out_file), 900, max_uses=3)
+                actual_uses = 3
+            except TypeError:
+                ticket = create_download_ticket(str(out_file), 900)
+                actual_uses = 1
+            dl_url = f"{issuer}/download/{ticket}"
+            return {
+                "download_url": dl_url,
+                "expires_in_seconds": 900,
+                "max_uses": actual_uses,
+                "example_curl": f"curl -fsSL -o tab_shot.jpg {shlex.quote(dl_url)}",
+            }
+
+        try:
+            out.update(await asyncio.to_thread(_persist_preview))
+        except Exception:
+            logging.getLogger(__name__).warning("Failed to persist browser_read_tab preview", exc_info=True)
+    return out

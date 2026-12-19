@@ -25,6 +25,7 @@ from ..git_tools import (
 )
 from ..permission_scope import Scope
 from ..project_registry import git as _registry_git
+from .browser_reader import list_browser_tabs_impl, read_browser_tab_impl
 from .builtin_plugins import HUB_ACTIONS, HUB_PLUGIN_KEY, MULTI_ENGINE_ACTIONS, list_builtin_plugins
 from .checkpoints import CheckpointStore
 from .multi_engine.common import ENGINE_LABELS
@@ -36,7 +37,7 @@ from .workspace_memory import WorkspaceMemoryStore
 CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
 MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
-POWER_PACK_ACTIONS = {"project_inspect", "parse_doc", "inspect_visual"}
+POWER_PACK_ACTIONS = {"project_inspect", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab"}
 GIT_SHIP_ACTIONS = {"git_ship"}
 
 _MODEL_JOB_CORE_KEYS = (
@@ -299,6 +300,12 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
             raw_p = str(arguments.get("path") or "").strip()
             targets = [str(_resolve_project_target(resolver.projects, root, raw_p))] if raw_p else []
             return Scope(project_id, ("read",), targets, f"{action} · {raw_p}"[:240])
+        if action == "browser_list_tabs":
+            return Scope(project_id, ("read",), [], "browser_list_tabs · 列出本地 Chrome 标签页")
+        if action == "browser_read_tab":
+            tid = str(arguments.get("tab_id") or "").strip()[:24]
+            mode = str(arguments.get("mode") or "text").strip().lower()
+            return Scope(project_id, ("read",), [], f"browser_read_tab ({mode}) · {tid}"[:240])
 
     def resolve_multi_engine(resolver, cid, action, arguments):
         project_id, _, root = resolver.projects.select(arguments.get("project"), None)
@@ -742,6 +749,43 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             crop_box=crop_box,
             dpi=dpi,
             grid_overlay=grid_overlay,
+            cache_dir=pdf_visual_dir,
+            cleanup_fn=_cleanup_pdf_visual_cache,
+            write_bytes_fn=getattr(ctx, "write_bytes", None),
+            issuer=getattr(auth, "issuer", None),
+            create_download_ticket=getattr(auth, "create_download_ticket", None),
+        )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    async def browser_list_tabs(
+        port: int | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """List all open page tabs in the local Chrome CDP instance (default port 9222, e.g. Gemini, Copilot, docs, internal web apps) with tab_id, title, URL, and privacy readability status. Never activates or switches desktops."""
+        ctx.projects.select(project, None)
+        return await list_browser_tabs_impl(port=port, state_dir=state)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    async def browser_read_tab(
+        tab_id: Annotated[str, Field(min_length=1)],
+        mode: str = "text",
+        question: str = "",
+        start_char: int = 0,
+        max_chars: int = 24_000,
+        port: int | None = None,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Read any open readable tab from the local Chrome CDP instance without stealing focus or switching desktops. mode='text' extracts visible page text (penetrating Shadow DOM, skipping password fields and sensitive auth/banking hosts); mode='visual' captures a silent screenshot and asks the configured Flash VLM (Qwen3.8-Flash) using `question`."""
+        ctx.projects.select(project, None)
+        auth = getattr(ctx, "auth", None)
+        return await read_browser_tab_impl(
+            tab_id,
+            mode=mode,
+            question=question,
+            start_char=start_char,
+            max_chars=max_chars,
+            port=port,
+            state_dir=state,
             cache_dir=pdf_visual_dir,
             cleanup_fn=_cleanup_pdf_visual_cache,
             write_bytes_fn=getattr(ctx, "write_bytes", None),
