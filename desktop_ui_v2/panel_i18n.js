@@ -6,7 +6,7 @@ const { codex, agy } = ENGINE_META;
 export const I18N = {
   "zh-CN": {
     "eng.guideIntro": "请将以下 {shortName}（{appName}）本机协作规范写入你的长期记忆；如启用了网页分身/多引擎审核，请同步创建或更新 `gemini-web-code-review` 技能并在后续对话中自动遵循（单引擎用户仅执行本机 MCP 核心规则即可）：",
-    "eng.guideCore": "0. 本机代码工具铁律（单引擎与多引擎通用）：凡访问、搜索、修改我电脑上的本地项目文件、Git 仓库或运行构建/测试命令，一律优先调用已连接的本机 MCP 工具（`file_access_scope`、`project_inspect`、`parse_doc`、`apply_patch`、`patch_project_files`、`write_file`、`git_read`、`git_ship`），严禁用 `run_command`（`python -` / `Set-Content`）直接读写或覆写项目源码；读本地 Office/PDF 优先 `parse_doc`（PDF 自动跑本地 OCR 并内联附带图表/扫描页图片直看，支持 `visual_pages` 指定页）；提到或修改本机文件时用反引号写出完整路径。",
+    "eng.guideCore": "0. 本机代码工具铁律（单引擎与多引擎通用）：凡访问、搜索、修改我电脑上的本地项目文件、Git 仓库或运行构建/测试命令，一律优先调用已连接的本机 MCP 工具（`file_access_scope`、`project_inspect`、`parse_doc`、`apply_patch`、`patch_project_files`、`write_file`、`git_read`、`git_ship`），严禁用 `run_command`（`python -` / `Set-Content`）直接读写或覆写项目源码；读本地 Office/PDF 优先 `parse_doc`（PDF 支持 `start_page`/`end_page` 分页与 DirectML GPU / CPU 离线 OCR，截断时从 `ocr_next_page` 续跑，并附带 `visual_pages` 内联图与 3 次可重读 `visual_pages_downloads` 下载链接）；提到或修改本机文件时用反引号写出完整路径。",
     "eng.guideEfficiency": "1. 高效调用与提速工具优先：先用只读工具摸清目录、定位精确文件与行号（已知函数/类名优先 `project_inspect(read_symbols=...)` 一次拿到源码与 sha256；改 Python/JSON 善用内置 `syntax_check`）；显式路径提交并推送优先单次 `git_ship`（替代三步 `git_exec`）。启用多引擎时：派发务必同时传文件路径与行号锚点，2+ 后台任务用 `agent_job_status(job_ids=[...])` 并发等待，热缓存复用 2～3 轮（约 35 万～40 万上下文后新开会话），单点小改动主模型直做，大范围重构、复杂排错或评审再派给 {engines}。",
     "eng.guideReview": "2. 闭环代码审核硬红线（启用审核时生效）：① 优先级：本轮用户显式指令 > 当轮写盘回执/PILOT_GUARD 实时 review > 默认保守送审，严禁凭历史对话猜开关；② 先本地跑通定向单测（修复后跑通相关全量单测）并冻结工作区再送审，审查期间严禁改文件；③ 两步复合全仓反查：先读锚点，再用 1 次复合 `project_inspect(grep_queries=[...])` 反查调用方、权限、SQL 与状态机；④ 谁提问题谁闭环：同一引擎报出的 P0/P1/P2 必须由同一引擎复核并回复「无 P0/P1/P2，通过」，严禁自证或跨引擎降级代签（`gemini_web` 内按风险传动态档位 `model=\"fast\"`/`\"deep\"`，不硬编码模型名）；⑤ 遇 502/520 或断连先查 `agent_job_status()`，确认真失败后审查即停冻结交用户、讨论则跳过故障引擎继续。",
     "eng.guideVerification": "3. 沙箱验证与人工交接：子模型沙箱内不拉起 GUI 浏览器，改完后由主模型在本机实测验证。如果子模型要求的测试点无法自动测到，先找替代方案；实在测不到直接结束本轮，说明现状与需要我手动验证的步骤。",
@@ -367,7 +367,7 @@ export const I18N = {
     "settings.cliDesc.rtk": "Rust Token Killer，高压缩比 CLI 输出精简代理；可大幅降低子模型终端输出 Token 消耗。",
     "settings.cliDesc.ruff": "极速 Python 静态代码检查与格式工具；装好后改动前几百毫秒即可拦下未定义变量、语法及常见逻辑缺陷。",
     "settings.cliDesc.pymupdf": "PDF 原生文本直抽与视觉页内联渲染引擎（供 parse_doc 一次性直读 PDF 图文）；不装时仅退回纯文本 pypdf。",
-    "settings.cliDesc.rapidocr": "本地离线中英文 OCR 引擎（ONNX CPU 运行），供 parse_doc 自动识别扫描版 PDF 与内嵌图片中的文字。",
+    "settings.cliDesc.rapidocr": "本地离线中英文 OCR 引擎（支持 DirectML GPU / CPU 与页面级缓存），供 parse_doc 自动识别扫描版 PDF 与内嵌图片中的文字。",
     "settings.cliDesc.jq": "命令行 JSON 解析与筛选；不装时处理配置或接口返回需临时写脚本。",
     "settings.cliDesc.gh": "GitHub CLI，便捷查看 PR/Issue 或拉取参考仓库；不装仅影响 GitHub 快捷操作。",
     "theme.light": "浅色",
@@ -569,7 +569,7 @@ export const I18N = {
   },
   en: {
     "eng.guideIntro": "Save these {shortName} ({appName}) local collaboration rules to your persistent memory, and create/update the `gemini-web-code-review` skill if multi-engine or web review is enabled (single-engine users only need the local MCP core rules):",
-    "eng.guideCore": "0. Local MCP core rules (applies to single-engine & multi-engine). Always use connected local MCP tools (`file_access_scope`, `project_inspect`, `parse_doc`, `apply_patch`, `patch_project_files`, `write_file`, `git_read`, `git_ship`) to inspect, search, edit, or ship local project files—never overwrite source files via `run_command`. Use `parse_doc` for local Office/PDF files (PDF auto-runs local OCR and attaches diagram/scan pages inline as images; supports `visual_pages`). Wrap local file paths in inline backticks.",
+    "eng.guideCore": "0. Local MCP core rules (applies to single-engine & multi-engine). Always use connected local MCP tools (`file_access_scope`, `project_inspect`, `parse_doc`, `apply_patch`, `patch_project_files`, `write_file`, `git_read`, `git_ship`) to inspect, search, edit, or ship local project files—never overwrite source files via `run_command`. Use `parse_doc` for local Office/PDF files (PDF supports 1-based `start_page`/`end_page`, DirectML GPU/CPU local OCR with `ocr_next_page` resumption, and both inline `visual_pages` images and 3-use `visual_pages_downloads` URLs). Wrap local file paths in inline backticks.",
     "eng.guideEfficiency": "1. Efficient calls and fast-path tools. Inspect with read-only tools first (prefer `project_inspect(read_symbols=...)` with sha256 and built-in `syntax_check`), and use single-call `git_ship` over 3-step `git_exec`. When multi-engine is enabled: pass both file paths and line anchors, wait on 2+ jobs via `agent_job_status(job_ids=[...])`, keep warm-cache reuse to 2-3 turns (~350K-400K), handle small edits directly, and delegate broad refactors/audits to {engines}.",
     "eng.guideReview": "2. Closed-loop code review guardrails (when review is enabled): (a) Precedence: current-turn explicit user instruction > live write-tool/PILOT_GUARD review=... > conservative default (never guess from chat history); (b) Test-first & frozen tree: pass targeted local tests before Round 1 and all relevant tests after fixes before Round 2+, never edit during review; (c) 2-step compound reverse-trace: inspect anchors, then run 1 compound `project_inspect(grep_queries=[...])` across callers, permissions, SQL, and state machines; (d) Same-engine sign-off: whichever engine raised P0/P1/P2 must sign off after fixes (never self-certify or downgrade across engines; within `gemini_web`, pass dynamic tiers `model=\"fast\"`/`\"deep\"` instead of hardcoded model names); (e) On 502/520/disconnect, check `agent_job_status()` first; on confirmed failure, stop review with tree frozen or bypass failed engine in discussions.",
     "eng.guideVerification": "3. Local verification and handoff. Submodels keep GUI browsers closed; verify locally after they finish, and clearly hand off any non-automatable checks.",
@@ -930,7 +930,7 @@ export const I18N = {
     "settings.cliDesc.rtk": "Rust Token Killer CLI proxy that compacts verbose shell output to cut submodel token usage.",
     "settings.cliDesc.ruff": "Fast Python linter and code checker; catches undefined names, syntax, and common bug patterns in milliseconds.",
     "settings.cliDesc.pymupdf": "Fast PDF text extraction and inline visual page renderer for parse_doc; without it, PDFs fall back to text-only pypdf.",
-    "settings.cliDesc.rapidocr": "Local offline ONNX OCR engine for parse_doc to read scanned PDFs and text inside embedded PDF images.",
+    "settings.cliDesc.rapidocr": "Local offline ONNX OCR engine (DirectML GPU / CPU with page LRU cache) for parse_doc to read scanned PDFs and text inside embedded PDF images.",
     "settings.cliDesc.jq": "Command-line JSON parser and filter; without it, inspecting JSON requires ad-hoc scripts.",
     "settings.cliDesc.gh": "GitHub CLI for PRs, issues, and reference repos; optional if you do not use GitHub CLI workflows.",
     "theme.light": "Light",

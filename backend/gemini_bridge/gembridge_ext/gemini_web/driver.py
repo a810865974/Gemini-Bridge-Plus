@@ -185,6 +185,7 @@ const signIn = !box && (first('a[href*="accounts.google.com/ServiceLogin"], a[hr
 const modeReady = !!first('button[data-test-id="bard-mode-menu-button"], button.input-area-switch');
 const sidebarReady = !!first('bard-sidenav, side-navigation-content, [data-test-id="new-chat-button"], [data-test-id="conversation"], nav, [role="navigation"]');
 const loadingUi = !!first('mat-spinner, mat-progress-bar, [role="progressbar"]');
+const domErrorUi = !!(last && [...last.querySelectorAll('[role="alert"], .error-message, .response-error')].some(visible));
 const retryVisible = !!(last && (
     [...last.querySelectorAll(
         'button[aria-label*="Redo" i], button[aria-label*="Regenerate" i], '
@@ -218,6 +219,7 @@ return {
     media: last?.querySelectorAll('generated-image, generated-video, .markdown img[src], video, audio').length || 0,
     downloads: downloads().length,
     generating: !!first('button.stop-button, button[aria-label*="Stop response" i], button[aria-label*="停止回答"]'),
+    dom_error_ui: domErrorUi,
     retry_visible: retryVisible,
     last_text_len: lastTextLen,
     status_hint: statusHint,
@@ -2080,6 +2082,55 @@ class GeminiWebDriver:
                                         result.refusal_retried = True
                                     self.pool.mark_sent()
                                     did_retry = True
+                                elif (
+                                    retry_reason == "empty_response"
+                                    and not files
+                                    and tmp_prompt_file is None
+                                ):
+                                    st_cur = None
+                                    try:
+                                        st_cur = await _state(cdp, result)
+                                    except Exception:
+                                        st_cur = None
+                                    if isinstance(st_cur, dict) and st_cur.get("count") is not None:
+                                        baseline = int(st_cur.get("count", baseline) or baseline)
+                                    await clear_net_tap_turn(cdp, cur_task_id)
+                                    cur_task_id = uuid.uuid4().hex
+                                    retry_turn = await begin_net_tap_turn(cdp, cur_task_id)
+                                    _check(retry_turn)
+                                    if not retry_turn.get("ok"):
+                                        raise CdpError("Cannot start network tap turn for empty_response resubmit")
+                                    result.status = "ok"
+                                    result.error = ""
+                                    result.text = ""
+                                    result.thoughts = ""
+                                    result.rid = ""
+                                    result.rcid = ""
+                                    result.protocol = ""
+                                    self.pool.check_cooldown()
+                                    submit_state["in_progress"] = True
+                                    if _submit is _DEFAULT_SUBMIT:
+                                        prepared_connector = await _prepare_submission(
+                                            cdp,
+                                            send_prompt,
+                                            result,
+                                            submit_state=submit_state,
+                                            bring_to_front=allow_bring_to_front,
+                                        )
+                                        submit_state["submitted"] = True
+                                        await _dispatch_submission(
+                                            cdp, cur_task_id, prepared_connector, self.pool, result,
+                                        )
+                                    else:
+                                        submit_state["submitted"] = True
+                                        await _submit(
+                                            cdp, cur_task_id, send_prompt, self.pool, result,
+                                            submit_state=submit_state,
+                                        )
+                                    submit_state["in_progress"] = False
+                                    result.empty_retried = True
+                                    self.pool.mark_sent()
+                                    did_retry = True
                             if did_retry:
                                 await _stream_guarded(cur_task_id, active_connector=connector_name)
                     if result.status == "zero_signal_stall":
@@ -2093,7 +2144,7 @@ class GeminiWebDriver:
                             else "Gemini Web 返回模型套话拒答"
                         )
                     elif result.status == "empty_response" and result.empty_retried:
-                        result.error = "Gemini Web 返回空响应（已自动点击刷新重试 1 次仍无内容）"
+                        result.error = "Gemini Web 返回空响应或异常中止（已自动重试 1 次仍无内容）"
                     if result.status in ("cancelled", "stalled", "refused", "empty_response"):
                         self.pool.mark_dirty(lease.tab_id)
                     if result.status == "ok":
@@ -2408,6 +2459,7 @@ class GeminiWebDriver:
                             _emit(on_progress, approved_msg)
             last_dom_text_len = int(state.get("last_text_len") or 0) if fresh else 0
             retry_visible = bool(state.get("retry_visible"))
+            dom_error_ui = bool(state.get("dom_error_ui"))
             dom_settled = bool(
                 fresh
                 and last_dom_text_len > 0
@@ -2434,9 +2486,15 @@ class GeminiWebDriver:
                         except Exception:
                             dom_text = ""
                         cleaned_dom = dom_text.strip() if isinstance(dom_text, str) else ""
-                        if cleaned_dom and not _DOM_INLINE_ERROR_RE.match(cleaned_dom):
+                        is_inline_err = dom_error_ui or bool(cleaned_dom and _DOM_INLINE_ERROR_RE.match(cleaned_dom))
+                        if cleaned_dom and not is_inline_err:
                             result.text = cleaned_dom
                             result.source = "dom_fallback"
+                        elif is_inline_err:
+                            snippet = cleaned_dom[:60] if cleaned_dom else "页面报错"
+                            result.status = "empty_response"
+                            result.error = f"Gemini Web 异常中止（{snippet}）"
+                            return
                     if result.text:
                         if len(result.text) > last_emitted_text_len:
                             last_emitted_text_len = len(result.text)
@@ -2454,9 +2512,9 @@ class GeminiWebDriver:
                 and not generating
                 and not loading_ui
                 and not has_text
-                and last_dom_text_len == 0
+                and (last_dom_text_len == 0 or dom_error_ui)
                 and media == 0
-                and (retry_visible or turn.get("done") or turn.get("end"))
+                and (retry_visible or dom_error_ui or turn.get("done") or turn.get("end"))
             )
             if empty_dead and not mcp_card:
                 if empty_dead_since is None:

@@ -43,7 +43,7 @@ class _FakePool(ChromeTabPool):
         self._fake_tab_id = tab_id
 
     @asynccontextmanager
-    async def lease_tab(self, preferred_tab_id=None, new_chat=False):
+    async def lease_tab(self, preferred_tab_id=None, new_chat=False, strict_affinity=False):
         yield TabLease(self._fake_tab_id, "ws://127.0.0.1/devtools/page/1", self._fake_cdp, True, 0.0, 0.0)
 
 
@@ -1743,6 +1743,61 @@ function makeStreamResp(rid, rcid, text) {{
             self.assertEqual(retries["n"], 1)
             self.assertIn("重试 1 次", res2.error)
             self.assertTrue(pool2.is_dirty("tab_1"))
+
+            # 2b) Inline stopped/error bubble (last_dom_text_len > 0, no retry button) aborts immediately and resubmits once
+            now3 = {"t": 0.0}
+            submits3 = {"n": 0}
+
+            async def fake_sleep3(sec: float):
+                now3["t"] += sec
+
+            async def fake_submit3(_cdp, _tid, _prompt, _pool, _result, submit_state=None):
+                submits3["n"] += 1
+
+            async def fake_read3(_cdp, _tid, summary_only=True):
+                if submits3["n"] >= 2:
+                    return {
+                        "ok": True, "done": True, "end": True,
+                        "text": "Recovered answer", "textLen": 16,
+                        "thoughtsLen": 0, "chunks": 1, "sawRequest": True,
+                    }
+                return {"ok": True, "done": False, "end": False, "textLen": 0, "thoughtsLen": 0, "chunks": 0, "sawRequest": True}
+
+            def eval_stopped_bubble(expr: str):
+                if expr == driver._STATE:
+                    return {
+                        "ready": True, "url": "https://gemini.google.com/app/test",
+                        "count": submits3["n"],
+                        "generating": False, "loading_ui": False,
+                        "dom_error_ui": False,
+                        "retry_visible": False,
+                        "last_text_len": 10 if submits3["n"] == 1 else 16,
+                        "nonempty": False, "media": 0, "downloads": 0,
+                    }
+                if expr == driver._READ_LAST_DOM_TEXT:
+                    return "你已让系统停止这条回答" if submits3["n"] == 1 else "Recovered answer"
+                if "regenerate" in expr or "redo" in expr:
+                    return None
+                return None
+
+            cdp3 = _FakeCdp(eval_handler=eval_stopped_bubble)
+            pool3 = _FakePool(cdp3)
+            drv3 = driver.GeminiWebDriver(pool=pool3)
+            with patch.object(driver, "_ready", new=AsyncMock()), \
+                 patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
+                 patch.object(driver, "_submit", side_effect=fake_submit3), \
+                 patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "_read_turn", side_effect=fake_read3), \
+                 patch.object(driver, "monotonic", side_effect=lambda: now3["t"]), \
+                 patch.object(driver.asyncio, "sleep", side_effect=fake_sleep3), \
+                 patch.object(driver, "_human_sleep", new=AsyncMock()):
+                res3 = await drv3.ask("stopped bubble test")
+            self.assertTrue(res3.ok)
+            self.assertEqual(res3.text, "Recovered answer")
+            self.assertTrue(res3.empty_retried)
+            self.assertEqual(submits3["n"], 2)
+            self.assertLess(now3["t"], 20.0)
 
             # 3) P1: _select_mode_and_level closes remaining main menu when picking level closes only submenu
             models = [
