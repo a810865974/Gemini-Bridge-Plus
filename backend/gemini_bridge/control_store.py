@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .command_policy import command_allow_options, command_prefix, valid_prefixes
+from .control_store_usage import fetch_rows_by_job_ids, is_stale_gemini_web_row, usage_row_to_dict
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .note_routing import NoteRouting, Problem, stamp
 from .settings import read_json
@@ -1976,38 +1977,24 @@ class Store(NoteRouting):
             if time_window is not None:
                 by_jid: dict[str, Any] = {}
                 t_start, t_end = float(time_window[0]), float(time_window[1])
+                project_clause = " AND project_id = ?" if project_id else ""
+                params = (t_start, t_end, t_start, t_end)
+                if project_id:
+                    params += (str(project_id),)
                 win_rows = db.execute(
                     f"SELECT {select_cols} FROM engine_usage_records "
-                    "WHERE (finished_ts BETWEEN ? AND ?) OR (started_ts BETWEEN ? AND ?) "
-                    "ORDER BY finished_ts DESC LIMIT ?",
-                    (t_start, t_end, t_start, t_end, cap),
+                    "WHERE (finished_ts BETWEEN ? AND ? OR started_ts BETWEEN ? AND ?) "
+                    f"{project_clause} ORDER BY finished_ts DESC LIMIT ?",
+                    (*params, cap),
                 ).fetchall()
                 for row in win_rows:
                     by_jid[str(row["job_id"])] = row
                 if job_ids:
-                    ids = sorted(job_ids)
-                    for start in range(0, len(ids), 500):
-                        chunk = ids[start:start + 500]
-                        marks = ",".join("?" for _ in chunk)
-                        for row in db.execute(
-                            f"SELECT {select_cols} FROM engine_usage_records WHERE job_id IN ({marks})", chunk,
-                        ).fetchall():
-                            by_jid[str(row["job_id"])] = row
-                rows = sorted(by_jid.values(), key=lambda row: row["finished_ts"], reverse=True)
-                if project_id:
-                    rows = [row for row in rows if row["project_id"] == str(project_id)]
+                    for row in fetch_rows_by_job_ids(db, select_cols, job_ids):
+                        by_jid[str(row["job_id"])] = row
+                rows = list(by_jid.values())
             elif job_ids is not None:
-                rows = []
-                ids = sorted(job_ids)
-                for start in range(0, len(ids), 500):
-                    chunk = ids[start:start + 500]
-                    marks = ",".join("?" for _ in chunk)
-                    rows.extend(db.execute(
-                        f"SELECT {select_cols} FROM engine_usage_records WHERE job_id IN ({marks})", chunk,
-                    ).fetchall())
-                rows.sort(key=lambda row: row["finished_ts"], reverse=True)
-                if project_id:
-                    rows = [row for row in rows if row["project_id"] == str(project_id)]
+                rows = fetch_rows_by_job_ids(db, select_cols, job_ids)
             elif project_id:
                 rows = db.execute(
                     f"SELECT {select_cols} FROM engine_usage_records WHERE project_id=? ORDER BY finished_ts DESC LIMIT ?",
@@ -2018,93 +2005,30 @@ class Store(NoteRouting):
                     f"SELECT {select_cols} FROM engine_usage_records ORDER BY finished_ts DESC LIMIT ?",
                     (cap,),
                 ).fetchall()
-        has_stale_gw = any(
-            (r["engine"] or "") in ("gemini_web", "gemini_web_2")
-            and (r["status"] or "") == "running"
-            and float(r["finished_ts"] or 0.0) > 0.0
-            and (now_ts - float(r["finished_ts"] or 0.0)) > 1800.0
-            for r in rows
-        )
-        if has_stale_gw:
-            try:
-                self.reap_stale_gemini_web_usage(max_age_sec=1800.0)
-            except Exception:
-                pass
+        if job_ids:
+            if project_id:
+                rows = [row for row in rows if row["project_id"] == str(project_id)]
+            rows.sort(key=lambda row: row["finished_ts"], reverse=True)
+        has_stale_gw = False
         out: list[dict] = []
         for r in rows:
             row_status = r["status"] or ""
-            if (
-                has_stale_gw
-                and (r["engine"] or "") in ("gemini_web", "gemini_web_2")
-                and row_status == "running"
-                and float(r["finished_ts"] or 0.0) > 0.0
-                and (now_ts - float(r["finished_ts"] or 0.0)) > 1800.0
-            ):
+            if is_stale_gemini_web_row(r, now_ts):
+                has_stale_gw = True
                 has_summary = (
                     bool(str(r["summary_preview"] or "").strip())
                     if include_previews
                     else bool(r["_has_summary"])
                 )
                 row_status = "completed" if has_summary else "interrupted"
-            quota_after = None
-            if r["quota_after_json"]:
-                try:
-                    quota_after = json.loads(r["quota_after_json"])
-                except Exception:
-                    quota_after = None
-            has_tokens = any(
-                int(r[k] or 0) > 0
-                for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "total_tokens")
-            )
-            token_usage = (
-                {
-                    "inputTokens": int(r["input_tokens"] or 0),
-                    "cachedInputTokens": int(r["cached_input_tokens"] or 0),
-                    "outputTokens": int(r["output_tokens"] or 0),
-                    "reasoningTokens": int(r["reasoning_tokens"] or 0),
-                    "totalTokens": int(r["total_tokens"] or 0),
-                    "cacheHitPct": r["cache_hit_pct"],
-                }
-                if has_tokens
-                else None
-            )
-            out.append(
-                {
-                    "jobId": r["job_id"],
-                    "startedTs": float(r["started_ts"] or 0.0),
-                    "finishedTs": float(r["finished_ts"] or 0.0),
-                    "createdAt": stamp(r["started_ts"]),
-                    "finishedAt": stamp(r["finished_ts"]),
-                    "projectId": r["project_id"] or "",
-                    "engine": r["engine"] or "",
-                    "model": r["model"] or "",
-                    "effort": r["effort"] or "",
-                    "readonly": bool(r["readonly"]),
-                    "status": row_status,
-                    "durationMs": int(r["duration_ms"] or 0),
-                    "tokenUsage": token_usage,
-                    "quotaAfter": quota_after,
-                    "threadId": r["thread_id"] or "",
-                    "summaryPreview": (r["summary_preview"] or "") if include_previews else "",
-                    "changedFiles": json.loads(r["changed_files_json"] or "[]"),
-                    **({
-                        "assistantPreview": (r["assistant_preview"] or "") if include_previews else "",
-                    } if include_handoff_content else {}),
-                    "promptPreview": (r["prompt_preview"] or "") if include_previews else "",
-                    "fullLogPath": r["full_log_path"] or "",
-                    "uiSummary": r["ui_summary"] or "",
-                    "uiSummaryModel": r["ui_summary_model"] or "",
-                    "uiSummaryStatus": r["ui_summary_status"] or "",
-                    "uiReview": self._parse_review_json(r["ui_review_json"]),
-                    "promptUiSummary": r["prompt_ui_summary"] or "",
-                    "promptUiSummaryModel": r["prompt_ui_summary_model"] or "",
-                    "promptUiSummaryStatus": r["prompt_ui_summary_status"] or "",
-                    "takeUiSummary": r["take_ui_summary"] or "",
-                    "takeUiSummaryModel": r["take_ui_summary_model"] or "",
-                    "takeUiSummaryStatus": r["take_ui_summary_status"] or "",
-                    "uiTitle": r["ui_title"] or "",
-                    "uiTitleModel": r["ui_title_model"] or "",
-                    "uiTitleStatus": r["ui_title_status"] or "",
-                }
-            )
+            out.append(usage_row_to_dict(
+                r, row_status=row_status, include_previews=include_previews,
+                include_handoff_content=include_handoff_content,
+                parse_review_json=self._parse_review_json, stamp_fn=stamp,
+            ))
+        if has_stale_gw:
+            try:
+                self.reap_stale_gemini_web_usage(max_age_sec=1800.0)
+            except Exception:
+                pass
         return out

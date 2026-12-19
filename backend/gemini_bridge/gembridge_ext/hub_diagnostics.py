@@ -549,6 +549,32 @@ def run_doctor(
         "detail": f"已配置 {total_servers} 个服务，启用 {enabled_servers} 个，已缓存 {cached_tools} 个工具",
     })
 
+    try:
+        from .multi_engine.manager import get_multi_engine_manager
+
+        persistence = get_multi_engine_manager(directory).persistence_status()
+        failure_count = int(persistence["failure_count"])
+        persistence_ok = persistence["ok"]
+        if persistence_ok:
+            detail = f"当前正常（进程内历史失败 {failure_count} 次）" if failure_count else "正常"
+        else:
+            failures = []
+            for operation, error in persistence["errors"].items():
+                error_type = error["error_type"]
+                safe_op = operation if operation.isidentifier() else "unknown"
+                safe_type = error_type if error_type.isidentifier() else "unknown"
+                failures.append(f"{safe_op} ({safe_type})")
+            detail = f"{'、'.join(failures)}，累计失败 {failure_count} 次"
+    except Exception:
+        persistence_ok = False
+        detail = "无法读取会话持久化状态"
+    checks.append({
+        "id": "session_persistence",
+        "label": "多模型会话持久化",
+        "status": "ok" if persistence_ok else "warn",
+        "detail": detail,
+    })
+
     if endpoint and endpoint.startswith(("http://", "https://")):
         probe = probe_endpoint(endpoint, auth_mode=auth_mode, local_port=local_port, timeout=6.0)
         checks.append({

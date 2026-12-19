@@ -109,6 +109,9 @@ class MultiEngineManager:
         self._sessions_index: dict[str, dict[str, Any]] = self._session_store.sessions_index
         self._cooldowns: dict[str, dict[str, Any]] = self._session_store.cooldowns
 
+    def persistence_status(self) -> dict[str, Any]:
+        return self._session_store.persistence_status()
+
     def _sessions_path(self) -> Path:
         return self._session_store.sessions_path()
 
