@@ -168,10 +168,10 @@ class ChatTicketTests(unittest.TestCase):
                     result = await request("tools/call", name="write_file", arguments={**args, "session_id": token})
                     self.assertFalse(result["isError"], result)
                     self.assertEqual((project / "out.txt").read_text(), "ok")
-                    # 兼容旧参数 session_token 仍可通过
+                    # 旧参数 session_token 不再兼容，会被拒绝
                     result_legacy = await request("tools/call", name="write_file", arguments={"path": "out2.txt", "content": "legacy", "session_token": token})
-                    self.assertFalse(result_legacy["isError"], result_legacy)
-                    self.assertEqual((project / "out2.txt").read_text(), "legacy")
+                    self.assertTrue(result_legacy["isError"], result_legacy)
+                    self.assertFalse((project / "out2.txt").exists())
             asyncio.run(exercise())
 
     def test_session_modes_isolate_concurrent_chats_and_respect_project_deny(self):
@@ -226,10 +226,10 @@ class ChatTicketTests(unittest.TestCase):
 
                     # 并发验证：A 读成功、A 写被拒；B 读成功、B 写成功
                     read_a, write_a, read_b, write_b = await asyncio.gather(
-                        call_tool("read_file", path="readme.txt", session_token=token_a),
-                        call_tool("write_file", path="a.txt", content="from-a", session_token=token_a),
-                        call_tool("read_file", path="readme.txt", session_token=token_b),
-                        call_tool("write_file", path="b.txt", content="from-b", session_token=token_b),
+                        call_tool("read_file", path="readme.txt", session_id=token_a),
+                        call_tool("write_file", path="a.txt", content="from-a", session_id=token_a),
+                        call_tool("read_file", path="readme.txt", session_id=token_b),
+                        call_tool("write_file", path="b.txt", content="from-b", session_id=token_b),
                     )
                     self.assertFalse(read_a["isError"], read_a)
                     result_a = json.loads(read_a["content"][0]["text"])
@@ -247,8 +247,8 @@ class ChatTicketTests(unittest.TestCase):
 
                     # A 设为 disabled：A 连读也被拒，B 仍可读
                     native("session.mode", cid=cid, path="/app/A", mode="disabled")
-                    dis_a = await call_tool("read_file", path="readme.txt", session_token=token_a)
-                    ok_b = await call_tool("read_file", path="readme.txt", session_token=token_b)
+                    dis_a = await call_tool("read_file", path="readme.txt", session_id=token_a)
+                    ok_b = await call_tool("read_file", path="readme.txt", session_id=token_b)
                     self.assertTrue(dis_a["isError"])
                     self.assertIn("暂停", dis_a["content"][0]["text"])
                     self.assertFalse(ok_b["isError"], ok_b)
@@ -256,8 +256,8 @@ class ChatTicketTests(unittest.TestCase):
                     # A 设为 ask：写操作降级为 pending 审批，A 切回 readonly 时仅 A 的待审批变 stale，不影响 B
                     native("session.mode", cid=cid, path="/app/A", mode="ask")
                     native("session.mode", cid=cid, path="/app/B", mode="ask")
-                    pend_a = await call_tool("write_file", path="a_ask.txt", content="1", session_token=token_a)
-                    pend_b = await call_tool("write_file", path="b_ask.txt", content="2", session_token=token_b)
+                    pend_a = await call_tool("write_file", path="a_ask.txt", content="1", session_id=token_a)
+                    pend_b = await call_tool("write_file", path="b_ask.txt", content="2", session_id=token_b)
                     aid_a = pend_a["structuredContent"]["id"]
                     aid_b = pend_b["structuredContent"]["id"]
                     self.assertEqual(pend_a["structuredContent"]["status"], "pending")
@@ -268,8 +268,8 @@ class ChatTicketTests(unittest.TestCase):
                         Store(state / "control.sqlite3").decide(aid_b, "allow_all", instance=origin)
 
                     native("session.mode", cid=cid, path="/app/A", mode="readonly")
-                    st_a = await call_tool("approval_status", id=aid_a, session_token=token_a)
-                    st_b = await call_tool("approval_status", id=aid_b, session_token=token_b)
+                    st_a = await call_tool("approval_status", id=aid_a, session_id=token_a)
+                    st_b = await call_tool("approval_status", id=aid_b, session_id=token_b)
                     self.assertEqual(st_a["structuredContent"]["status"], "stale")
                     self.assertEqual(st_b["structuredContent"]["status"], "pending")
                     self.assertFalse((project / "a_ask.txt").exists())
@@ -285,7 +285,7 @@ class ChatTicketTests(unittest.TestCase):
                     native("policy.save", projectId="demo", revision=1, policy=dict(
                         connectionId=cid, read="allow", write="deny", delete="deny", command="ask",
                         push="deny", power="deny", tasks={}, plugins={}))
-                    denied_b = await call_tool("write_file", path="b_denied.txt", content="no", session_token=token_b)
+                    denied_b = await call_tool("write_file", path="b_denied.txt", content="no", session_id=token_b)
                     self.assertTrue(denied_b["isError"])
                     self.assertFalse((project / "b_denied.txt").exists())
             asyncio.run(exercise())

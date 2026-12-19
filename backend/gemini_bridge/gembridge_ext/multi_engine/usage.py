@@ -81,15 +81,13 @@ def _compute_codex_usage_delta(current_total, previous_total, *, is_new_thread):
 
 
 class TurnUsage:
-    """Apply the same baseline to live and terminal samples, including legacy session entries."""
+    """Apply the same cumulative baseline to live and terminal usage samples."""
 
     def __init__(self, engine, session):
         self.disjoint = engine == "agy"
         self.new = not session
         session = session or {}
         self.previous = session.get("lastCumulativeUsage")
-        if self.disjoint and not self.previous:
-            self.previous = session.get("lastUsage")
         self.gap = session.get("usageGap", False)
         self.last = self.total = None
         self._reliable_last = None

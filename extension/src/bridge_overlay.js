@@ -950,11 +950,10 @@ function moveCaretToEnd(editor, doc) {
   sel.addRange(range);
 }
 
-const TICKET_ID_PATTERN =
-  "(?:GB-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})";
+const TICKET_ID_PATTERN = "GB-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}";
 const TICKET_VALUE_RE = new RegExp(`^${TICKET_ID_PATTERN}$`, "i");
 const TICKET_MARKER = new RegExp(
-  `(?:会话编号[：:]\\s*(${TICKET_ID_PATTERN})|\\[Gemini Bridge · session_token=(${TICKET_ID_PATTERN})\\])`,
+  `会话编号[：:]\\s*(${TICKET_ID_PATTERN})`,
   "gi"
 );
 
@@ -968,7 +967,7 @@ function extractTicketTokens(text) {
   TICKET_MARKER.lastIndex = 0;
   let m;
   while ((m = TICKET_MARKER.exec(raw)) !== null) {
-    const val = m[1] || m[2];
+    const val = m[1];
     if (val) out.push(val);
   }
   TICKET_MARKER.lastIndex = 0;
@@ -1449,7 +1448,7 @@ function findFirstTicketTextNode(root) {
 }
 
 function stripTicketMarkersFromText(text) {
-  return String(text ?? "").replace(new RegExp(`[ \\t]*${TICKET_MARKER.source}[ \\t]*`, "gi"), (m, _g1, _g2, offset, full) => {
+  return String(text ?? "").replace(new RegExp(`[ \\t]*${TICKET_MARKER.source}[ \\t]*`, "gi"), (m, _g1, offset, full) => {
     const beforeCh = offset > 0 ? full[offset - 1] : "";
     const afterCh = offset + m.length < full.length ? full[offset + m.length] : "";
     return beforeCh && afterCh && !/\s/.test(beforeCh) && !/\s/.test(afterCh) ? " " : "";
@@ -2497,7 +2496,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   isolateOverlayEvents(bottomRoot);
 
   let toastTimer = null;
-  let pollTimer = null;
   let liveTimer = null;
   let countdownTimer = null;
   let recentCallTimer = null;
@@ -4213,7 +4211,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       clearTimeout(glowFadeTimer);
       glowFadeTimer = null;
       state.domMcpCalling = false;
-      ensureRunningPoll();
       // 首页激活工具后发出首条消息跳进具体对话时，自动将该会话记为已激活
       if (
         isHomeUrlPath(prevPath) &&
@@ -4642,7 +4639,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (idx >= 0 && updated) state.approvals[idx] = updated;
 
       await refreshAll(decision === "allow_all" || decision === "allow_similar", true);
-      ensureRunningPoll();
     } catch (error) {
       if (error?.code === "already_decided" || error?.code === "revision_conflict") {
         showToast(error?.message || tr("overlay.errStateUpdated"), "error");
@@ -7163,12 +7159,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return !item?.sessionPath || item.sessionPath === (location.pathname || "/");
   }
 
-  function getLegacyRunningApproval() {
-    // 新版以 activeCalls 为准；全局审批队列可能没有会话路径。
-    if (Array.isArray(state.dashboard?.activeCalls)) return null;
-    return state.approvals.find((item) => item.status === "running" && isCurrentSessionItem(item));
-  }
-
   function triggerRecentMcpGlow(action, risk = "normal", durationMs = 4800, summary = "", sessionPath = null) {
     const now = Date.now();
     const fadeMs = Math.min(RECENT_CALL_FADE_MS, Math.max(400, Math.floor(durationMs * 0.35)));
@@ -7265,21 +7255,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       };
     }
 
-    // 2) 本机审批队列中正在执行
-    const runningApp = getLegacyRunningApproval();
-    if (runningApp) {
-      const appDetail =
-        runningApp.command ||
-        (Array.isArray(runningApp.targets) && runningApp.targets[0] ? String(runningApp.targets[0]) : "");
-      return {
-        active: true,
-        mode: "running",
-        risk: isHighRiskItem(runningApp) ? "high" : "normal",
-        label: formatLiveCallLabel(runningApp.action, appDetail),
-      };
-    }
-
-    // 3) 网页 DOM 检测到当前回答正在调我方 MCP 工具
+    // 2) 网页 DOM 检测到当前回答正在调我方 MCP 工具
     if (state.domMcpCalling) {
       return {
         active: true,
@@ -8380,22 +8356,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
-  function ensureRunningPoll() {
-    const hasRunning = Boolean(getLegacyRunningApproval());
-    if (hasRunning && !pollTimer) {
-      pollTimer = setInterval(async () => {
-        await refreshAll(false, true);
-        if (!getLegacyRunningApproval()) {
-          clearInterval(pollTimer);
-          pollTimer = null;
-        }
-      }, 1200);
-    } else if (!hasRunning && pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
-  }
-
   let refreshSeq = 0;
   let queuedRefresh = null;
   let queuedRefreshPromise = null;
@@ -8518,7 +8478,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       }
       if (destroyed || seq !== refreshSeq) return;
       syncPolicySelection(resetDraft);
-      ensureRunningPoll();
     } catch (error) {
       if (destroyed || seq !== refreshSeq) return;
       state.transportError = error?.message || tr("overlay.errNotConnected");
@@ -8979,8 +8938,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       const busy =
         !document.hidden &&
         (scanDomMcpActivity() ||
-          state.dashboard?.activeCalls?.some((call) => call && isCurrentSessionItem(call)) ||
-          getLegacyRunningApproval());
+          state.dashboard?.activeCalls?.some((call) => call && isCurrentSessionItem(call)));
       const delay = document.hidden ? 6000 : busy ? 850 : 3000;
       liveTimer = setTimeout(async () => {
         if (destroyed) return;
@@ -9050,7 +9008,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     clearTimeout(mutateTimer);
     clearTimeout(hiddenConsentTimer);
     hiddenConsentTimer = null;
-    clearInterval(pollTimer);
     clearInterval(routeWatchTimer);
     clearTimeout(liveTimer);
     clearTimeout(recentCallTimer);

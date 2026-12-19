@@ -421,19 +421,14 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
                 : (classify ? (classify(st) === "real_error" ? 1 : 0) : (isOpsError(st.status) ? 1 : 0));
               const icon = groupHasRunning ? "🔄" : groupRealErrors > 0 ? "⚠️" : "✅";
               const rawSummary = String(st.summary || "");
-              const engMatch = rawSummary.match(/^\[(Codex|AGY|Gemini Web(?: 2)?)\s*·\s*([^\]]+)\]\s*(.*)$/i);
               const actionLabel = window.gbLabels.formatActionLabel(st.action, state.lang);
               let labelHtml = "";
               const id = st.jobId || st.jobRef?.jobId;
               const ref = { ...refsByJob.get(id), ...st.jobRef };
-              const rawMatchedEng = String(engMatch?.[1] || "").toLowerCase();
-              const matchedEng = rawMatchedEng === "gemini web" ? "gemini_web" : rawMatchedEng === "gemini web 2" ? "gemini_web_2" : rawMatchedEng;
-              const engine = String(st.engine || ref.engine || matchedEng || "").toLowerCase();
-              const legacy = engMatch?.[2]?.trim() || "";
-              const legacyEffort = legacy.match(/^(low|medium|high|xhigh|max|ultra)$/i)?.[1];
+              const engine = String(st.engine || ref.engine || "").toLowerCase();
               const isGeminiWebStep = engine === "gemini_web" || engine === "gemini_web_2";
               const hasBadge = (["codex", "agy"].includes(engine)
-                && (engMatch || ["agent_consult", "agent_delegate"].includes(st.action))) || isGeminiWebStep;
+                && ["agent_consult", "agent_delegate"].includes(st.action)) || isGeminiWebStep;
               let modelTip = "";
               if (groupCount > 1) {
                 const count = state.lang === "en" ? `${groupCount} times` : `${groupCount} 次`;
@@ -445,15 +440,14 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
                 const badgeEngine = isGeminiWebStep ? (engine === "gemini_web_2" ? "gemini_web_2" : "gemini_web") : engine;
                 const nonAuto = (v) => (v && String(v).trim().toLowerCase() !== "auto" ? v : "");
                 modelTip = window.formatModelLabel({
-                  model: nonAuto(st.model) || nonAuto(ref.model) || (!legacyEffort && legacy) || st.model || ref.model || "",
-                  effort: nonAuto(st.effort) || nonAuto(ref.effort) || legacyEffort || st.effort || ref.effort,
+                  model: nonAuto(st.model) || nonAuto(ref.model) || st.model || ref.model || "",
+                  effort: nonAuto(st.effort) || nonAuto(ref.effort) || st.effort || ref.effort,
                   engine: badgeEngine, lang: state.lang,
                 });
                 const meta = ENGINE_META[badgeEngine]
                   || { avatar: "icons/avatar-gemini.png", color: "#7c3aed", background: "rgba(124, 58, 237, 0.14)" };
                 const { avatar, color, background } = meta;
-                const rest = engMatch?.[3] ? ` · ${engMatch[3].slice(0, 48)}` : "";
-                labelHtml = `<span class="ops-engine-tag eng-${isGeminiWebStep ? "gemini" : badgeEngine}" style="color:${color};background:${background}" title="${esc(modelTip)}" aria-label="${esc(modelTip)}"><img src="${avatar}" alt="" /><span>${esc(modelTip)}</span></span><span class="ops-step-brief">${esc((isGeminiWebStep ? (state.lang === "en" ? (ENGINE_META[badgeEngine]?.shortName || "Gemini Web") : "分身协同") : actionLabel) + rest)}</span>`;
+                labelHtml = `<span class="ops-engine-tag eng-${isGeminiWebStep ? "gemini" : badgeEngine}" style="color:${color};background:${background}" title="${esc(modelTip)}" aria-label="${esc(modelTip)}"><img src="${avatar}" alt="" /><span>${esc(modelTip)}</span></span><span class="ops-step-brief">${esc(isGeminiWebStep ? (state.lang === "en" ? (ENGINE_META[badgeEngine]?.shortName || "Gemini Web") : "分身协同") : actionLabel)}</span>`;
               } else {
                 let cleanSummary = rawSummary.trim();
                 if (actionLabel && cleanSummary.startsWith(actionLabel)) {

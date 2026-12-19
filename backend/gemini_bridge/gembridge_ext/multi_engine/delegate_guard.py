@@ -326,13 +326,9 @@ def evaluate_delegate_guard(
     target_files: list[str] | None,
     anchors: list[dict[str, Any]] | None,
     effort: str,
-    effort_policy: str,
     prev_sess: dict[str, Any] | None,
     effective_conv_id: str,
-    quotas_5h: dict[str, int | None] | None = None,
-    enabled_engines: dict[str, bool] | None = None,
 ) -> DelegateGuardDecision:
-    """Legacy quota and effort policy parameters have no effect on dispatch."""
     facts = collect_file_facts(
         prompt=prompt, project_root=project_root, target_files=target_files, anchors=anchors,
     )

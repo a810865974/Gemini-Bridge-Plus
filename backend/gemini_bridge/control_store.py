@@ -1579,12 +1579,6 @@ class Store(NoteRouting):
         chat_has_more: dict[str, bool] = {}
         for cid_key in active_cids:
             req_lim = limits_map.get(cid_key)
-            if req_lim is None and not cid_key:
-                legacy_candidates = [
-                    v for k, v in limits_map.items()
-                    if k in ("", "legacy") or k.startswith("title:")
-                ]
-                req_lim = max(legacy_candidates) if legacy_candidates else None
             target_turns = max(1, int(req_lim or base_turns))
             turn_stop = target_turns + 4
             row_cap = min(15000, max(300, target_turns * 35))
@@ -1636,7 +1630,7 @@ class Store(NoteRouting):
                     if tid:
                         seen_turns.add(tid)
                     else:
-                        seen_turns.add(f"legacy:{str(item.get('createdAt') or '')[:15]}")
+                        seen_turns.add(f"unassigned:{int(r['seq'])}")
                 cursor_seq = int(batch[-1]["seq"])
                 if len(seen_turns) >= turn_stop:
                     more_in_chat = has_next_page or len(seen_turns) > target_turns

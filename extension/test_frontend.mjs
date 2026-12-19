@@ -60,15 +60,15 @@ import {
   assert.equal(editor.value, "原有草稿\n会话编号：" + ticket);
   assert.throws(() => fillChatTicketDraft(editor, "GB-4F8A-9C2E-1B7E", {}), /其他会话凭证/);
   assert.deepEqual(events, ["input"]);
-  // 兼容旧 UUIDv4 凭证格式
+  // 旧 UUIDv4 凭证格式不再兼容，应被拒绝
   const legacyEd = {
     tagName: "TEXTAREA", value: "",
     setRangeText(text, start, end) { this.value = this.value.slice(0, start) + text + this.value.slice(end); },
     dispatchEvent() {},
   };
   const legacyUuid = "70000000-0000-4000-a000-000000000001";
-  fillChatTicketDraft(legacyEd, legacyUuid, {});
-  assert.equal(legacyEd.value, "会话编号：" + legacyUuid);
+  assert.throws(() => fillChatTicketDraft(legacyEd, legacyUuid, {}));
+  assert.equal(legacyEd.value, "");
 }
 
 class MockElement {
@@ -1837,7 +1837,7 @@ function makeDoc(...cards) {
     ticketScene.editor.setRangeText = function (value, start, end) {
       this.value = this.value.slice(0, start) + value + this.value.slice(end);
     };
-    const token = "70000000-0000-4000-a000-000000000002";
+    const token = "GB-7000-4000-0002";
     const ticketRequests = [];
     const dashboard = await transport.getDashboard();
     dashboard.capabilities.sessionTickets = true;

@@ -830,7 +830,6 @@ async def run_start_job(
             target_files=target_files,
             anchors=anchors,
             effort=eff,
-            effort_policy=effort_policy,
             prev_sess=prev_sess if effective_conv_id else None,
             effective_conv_id=effective_conv_id,
         )

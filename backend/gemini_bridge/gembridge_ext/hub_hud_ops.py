@@ -520,9 +520,7 @@ def _ops_activity(
                             if turn_id:
                                 seen_turns.add((chat_id, turn_id))
                             else:
-                                # Legacy rows without turnId: group by coarse 5-min time bucket
-                                ts_bucket = str(it.get("createdAt") or "")[:15]
-                                seen_turns.add((chat_id, f"legacy:{ts_bucket}"))
+                                seen_turns.add((chat_id, f"unassigned:{it.get('id') or it.get('seq') or len(seen_turns)}"))
                         if len(seen_turns) >= turn_target:
                             break
             db_has_more = bool(cursor) and len(activity) < hard_cap

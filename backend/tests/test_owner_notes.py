@@ -63,14 +63,15 @@ class OwnerNotesTests(unittest.TestCase):
         self.assertNotIn(b, json.dumps(self.store.list_notes()))
 
     def test_existing_unaddressed_notes_remain_on_dashboard(self):
-        path = self.state / "legacy.sqlite3"
-        with closing(sqlite3.connect(path)) as db, db:
-            db.execute("""CREATE TABLE owner_notes (
-                id TEXT PRIMARY KEY, cid TEXT NOT NULL, text TEXT NOT NULL, mode TEXT NOT NULL,
-                status TEXT NOT NULL, created_at REAL NOT NULL, delivered_at REAL, delivered_tool TEXT)""")
-            db.execute("INSERT INTO owner_notes VALUES ('old','*','旧留言','note','queued',?,NULL,NULL)", (time.time(),))
+        path = self.state / "unassigned.sqlite3"
         with ThreadPoolExecutor(2) as pool:
             first, second = pool.map(Store, (path, path))
+        with first.tx() as db:
+            db.execute(
+                "INSERT INTO owner_notes (id, cid, text, mode, status, created_at, delivered_at, delivered_tool, sender, instance, session_token, scope) "
+                "VALUES ('old','*','旧留言','note','unassigned',?,NULL,NULL,'owner','',NULL,'unassigned')",
+                (time.time(),),
+            )
         old, = first.list_notes()
         self.assertEqual((old["id"], old["text"], old["from"]), ("old", "旧留言", "owner"))
         self.assertEqual(second.claim_pending_notes("A", "read_file"), [])
@@ -183,7 +184,7 @@ class OwnerNotesTests(unittest.TestCase):
                     return response.json()["result"]
 
                 async def call(name, **arguments):
-                    result = await request("tools/call", name=name, arguments={**arguments, "session_token": ticket})
+                    result = await request("tools/call", name=name, arguments={**arguments, "session_id": ticket})
                     self.assertFalse(result["isError"], result)
                     return result
 
@@ -232,7 +233,7 @@ class OwnerNotesTests(unittest.TestCase):
 
                 async def call_as(chat_token, command):
                     reply = await request("tools/call", name="run_command",
-                                          arguments={"session_token": chat_token, "command": command})
+                                          arguments={"session_id": chat_token, "command": command})
                     self.assertFalse(reply["isError"], reply)
                     return reply["structuredContent"]
 
@@ -251,7 +252,7 @@ class OwnerNotesTests(unittest.TestCase):
                 self.assertEqual(send_reply(key_a, "完成 A")["sessionPath"], "/app/A")
                 for chat_token, msg in ((ticket_b, "完成 B"), (ticket, "完成 A")):
                     response = await request("tools/call", name="list_directory",
-                                             arguments={"session_token": chat_token, "path": "."})
+                                             arguments={"session_id": chat_token, "path": "."})
                     self.assertEqual([n["text"] for n in response["structuredContent"]["_owner_messages"]], [msg])
 
                 # The worker mints a binding on approved execution, tied to the original chat.
@@ -273,7 +274,7 @@ class OwnerNotesTests(unittest.TestCase):
                 async with asyncio.timeout(5):
                     while True:
                         done = await request("tools/call", name="approval_status",
-                                             arguments={"session_token": ticket_b, "id": waiting["id"]})
+                                             arguments={"session_id": ticket_b, "id": waiting["id"]})
                         status = done["structuredContent"]
                         if status["status"] == "succeeded":
                             break

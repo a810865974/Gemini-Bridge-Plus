@@ -93,13 +93,9 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         return default
 
     default_retry = DEFAULT_CONFIG["maxAutoRetryRounds"]
-    raw_retry = str(_pick("maxAutoRetryRounds", default_retry) or default_retry).strip().lower()
-    if raw_retry in {"0", "inf", "infinite", "unlimited"}:
-        max_auto_retry = "unlimited"
-    elif raw_retry in VALID_AUTO_RETRY_ROUNDS:
-        max_auto_retry = raw_retry
-    else:
-        max_auto_retry = default_retry
+    raw_retry_val = _pick("maxAutoRetryRounds", default_retry)
+    raw_retry = str(raw_retry_val).strip().lower() if raw_retry_val is not None else default_retry
+    max_auto_retry = raw_retry if raw_retry in VALID_AUTO_RETRY_ROUNDS else default_retry
 
     raw_sw = _pick("geminiWebSwitchThresholdPct", DEFAULT_CONFIG["geminiWebSwitchThresholdPct"])
     if isinstance(raw_sw, bool):

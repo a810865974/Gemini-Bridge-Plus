@@ -74,10 +74,9 @@ class TestDelegateGuard(unittest.TestCase):
             with self.subTest(engine=engine):
                 decision = evaluate_delegate_guard(
                     engine=engine, prompt="edit backend/app/mod_14.py", project_root=self.repo,
-                    target_files=files, anchors=None, effort="high", effort_policy="auto",
+                    target_files=files, anchors=None, effort="high",
                     prev_sess={"cumDelta5h": 90, "lastDelta5h": 30, "readFiles": ["other.js"]},
-                    effective_conv_id="session", quotas_5h={"codex": 5, "agy": 5},
-                    enabled_engines={"codex": False},
+                    effective_conv_id="session",
                 )
                 self.assertEqual(decision.effort, "high")
                 self.assertEqual(decision.effective_files, files + ["backend/app/mod_14.py"])
@@ -146,7 +145,7 @@ class TestDelegateGuard(unittest.TestCase):
         check_hard_limits(files, 0, codex)
         decision = evaluate_delegate_guard(
             engine="codex", prompt="edit backend/app/mod_1.py", project_root=self.repo,
-            target_files=["backend/app/mod_1.py"], anchors=None, effort="medium", effort_policy="auto",
+            target_files=["backend/app/mod_1.py"], anchors=None, effort="medium",
             prev_sess=session, effective_conv_id="id",
         )
         self.assertTrue(any("160,001" in n for n in decision.notes))

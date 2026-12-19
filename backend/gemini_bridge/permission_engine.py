@@ -318,8 +318,7 @@ class Permissions:
         compact = name in COMPACT_TOOLS and arguments.pop("compact_result", False) is True
         omit_diff = name in DIFF_OPT_OUT_TOOLS and arguments.pop("include_diff", True) is False
         session_id = arguments.pop("session_id", None)
-        legacy_token = arguments.pop("session_token", None)
-        session = self.store.check_chat_ticket(cid, session_id if session_id is not None else legacy_token)
+        session = self.store.check_chat_ticket(cid, session_id)
         sess_ctx = current_session.set(session)
         try:
             with self.projects.snapshot(default_project=self._bound_project(session)):

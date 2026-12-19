@@ -3602,7 +3602,7 @@ class TestGemBridgeExt(unittest.TestCase):
             baseline = {"inputTokens": 100, "outputTokens": 20, "cachedInputTokens": 10}
             mgr._save_session_entry("session", {
                 "engine": engine, "projectRoot": str(root), "connectionId": "owner",
-                "lastCumulativeUsage" if engine == "codex" else "lastUsage": baseline,
+                "lastCumulativeUsage": baseline,
             })
             calls = []
             live = []

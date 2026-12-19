@@ -37,13 +37,7 @@ def _positive_int(val: Any) -> int | None:
 
 
 def _observed_context_tokens(prev_sess: dict[str, Any], engine: str) -> int | None:
-    src = prev_sess.get("contextSource")
-    if src is not None:
-        if src != "observed":
-            return None
-        return _positive_int(prev_sess.get("lastCallInputTokens"))
-    # Legacy pre-Phase 2 session entry without contextSource
-    if (engine or "").strip().lower() == "agy":
+    if prev_sess.get("contextSource") != "observed":
         return None
     return _positive_int(prev_sess.get("lastCallInputTokens"))
 
