@@ -7,7 +7,8 @@ import asyncio
 import json
 import os
 
-from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
+from mcp.server.fastmcp import Image
+from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from ..git_tools import (
@@ -593,12 +594,14 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         path: str,
         start_char: int = 0,
         max_chars: int = 24_000,
+        start_page: int = 1,
+        end_page: int | None = None,
         max_pages: int = 40,
         ocr: bool = True,
         visual_pages: list[int] | None = None,
         project: str | None = None,
-    ) -> CallToolResult:
-        """Extract structured text, Markdown tables, and local OCR from local Office/PDF documents (.pdf, .docx, .xlsx, .pptx). For PDFs, pages that look image-heavy, diagram-dense, or low-OCR-confidence are automatically attached inline as JPEG images (up to 4 pages) so the model can view them directly in 1 call; pass visual_pages=[] for text-only or visual_pages=[5, 12] to view specific pages."""
+    ) -> list:
+        """Extract structured text, Markdown tables, and local OCR from local Office/PDF documents (.pdf, .docx, .xlsx, .pptx). Supports 1-based start_page/end_page ranges (capped by max_pages). For PDFs, pages that look image-heavy, diagram-dense, or low-OCR-confidence are automatically attached inline as JPEG images (up to 4 pages) using the same multimodal list format as read_image; pass visual_pages=[] for text-only or visual_pages=[79, 80] to view specific pages."""
         _, _, root = ctx.projects.select(project, None)
         collected_images: list[dict[str, Any]] = []
         result = await asyncio.to_thread(
@@ -609,15 +612,17 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             path_guard=getattr(ctx.projects, "path", None),
             start_char=start_char,
             max_chars=max_chars,
+            start_page=start_page,
+            end_page=end_page,
             max_pages=max_pages,
             ocr=ocr,
             visual_pages=visual_pages,
             collect_images=collected_images,
         )
-        blocks: list[Any] = [TextContent(type="text", text=json.dumps(result, ensure_ascii=False))]
+        out: list[Any] = [json.dumps(result, ensure_ascii=False)]
         for img in collected_images:
-            blocks.append(ImageContent(type="image", data=img["data_b64"], mimeType=img["mime_type"]))
-        return CallToolResult(structuredContent=result, content=blocks)
+            out.append(Image(data=img["data"], format="jpeg"))
+        return out
 
 
 def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None:

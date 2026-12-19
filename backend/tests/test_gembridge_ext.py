@@ -1471,14 +1471,33 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(len(cap_imgs), 6)
             self.assertEqual(res_cap["visual_pages_attached"], [1, 2, 3, 4, 5, 6])
             self.assertEqual(res_cap["visual_pages_remaining"], [7, 8, 9, 10])
+            # Page-range slicing (start_page / end_page) skips earlier pages accurately
+            res_slice = parse_doc_impl(
+                "ten_pages.pdf",
+                project_root=root,
+                ocr=False,
+                start_page=6,
+                end_page=8,
+                visual_pages=[],
+            )
+            self.assertEqual(res_slice["start_page"], 6)
+            self.assertEqual(res_slice["end_page"], 8)
+            self.assertEqual(res_slice["parsed_pages"], 3)
+            self.assertEqual(res_slice["next_page"], 9)
+            self.assertNotIn("Page 5", res_slice["content"])
+            self.assertIn("Page 6", res_slice["content"])
+            self.assertIn("Page 8", res_slice["content"])
+            self.assertNotIn("Page 9", res_slice["content"])
+            with self.assertRaises(ValueError):
+                parse_doc_impl("ten_pages.pdf", project_root=root, ocr=False, start_page=8, end_page=6)
             with patch.dict(sys.modules, {"fitz": None}):
                 with self.assertRaises(RuntimeError):
                     parse_doc_impl("ten_pages.pdf", project_root=root, ocr=False, visual_pages=[1], collect_images=[])
 
-            # 2c. MCP parse_doc tool wrapper returns CallToolResult with ImageContent blocks
+            # 2c. MCP parse_doc tool wrapper returns list[str, FastMCP Image...] (identical wire format to read_image)
             import asyncio
             from types import SimpleNamespace
-            from mcp.types import CallToolResult, ImageContent
+            from mcp.server.fastmcp import Image as FastMcpImage
             from gemini_bridge.gembridge_ext.hub_mcp_tools import _register_core_tools
 
             reg_tools: dict[str, Any] = {}
@@ -1496,9 +1515,10 @@ class TestGemBridgeExt(unittest.TestCase):
             )
             _register_core_tools(fake_ctx, root / "_state", None, None, None, None)
             mcp_res = asyncio.run(reg_tools["parse_doc"](path="mixed_scan.pdf", ocr=False))
-            self.assertIsInstance(mcp_res, CallToolResult)
-            self.assertTrue(mcp_res.structuredContent["ok"])
-            self.assertTrue(any(isinstance(b, ImageContent) and b.mimeType == "image/jpeg" for b in mcp_res.content))
+            self.assertIsInstance(mcp_res, list)
+            payload = json.loads(mcp_res[0])
+            self.assertTrue(payload["ok"])
+            self.assertTrue(any(isinstance(b, FastMcpImage) for b in mcp_res[1:]))
 
             # 3. ocr=False skips all OCR cleanly
             res_no_ocr = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=False)

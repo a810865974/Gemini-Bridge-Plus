@@ -1328,7 +1328,29 @@ def _extract_embedded_image_bytes(fitz_mod: Any, doc: Any, xref: int) -> bytes |
         pix = None
 
 
-def _extract_pdf_pypdf(path: Path, max_pages: int, *, ocr: bool) -> tuple[str, dict[str, Any]]:
+def _resolve_page_range(total: int, start_page: int, end_page: int | None, max_pages: int) -> tuple[int, int]:
+    first = max(1, int(start_page))
+    cap = max(1, int(max_pages))
+    if end_page is not None:
+        req_end = int(end_page)
+        if req_end < first:
+            raise ValueError(f"end_page ({req_end}) cannot be less than start_page ({first}).")
+    else:
+        req_end = first + cap - 1
+    if total <= 0 or first > total:
+        return first, first - 1
+    last = min(total, req_end, first + cap - 1)
+    return first, last
+
+
+def _extract_pdf_pypdf(
+    path: Path,
+    max_pages: int,
+    *,
+    ocr: bool,
+    start_page: int = 1,
+    end_page: int | None = None,
+) -> tuple[str, dict[str, Any]]:
     try:
         from pypdf import PdfReader
     except Exception as exc:
@@ -1344,20 +1366,24 @@ def _extract_pdf_pypdf(path: Path, max_pages: int, *, ocr: bool) -> tuple[str, d
         if not decrypted:
             raise ValueError("PDF is password-protected and cannot be parsed.")
     total = len(reader.pages)
-    limit = min(total, max(1, max_pages))
+    first_page, last_page = _resolve_page_range(total, start_page, end_page, max_pages)
     parts: list[str] = []
-    for i in range(limit):
+    for page_num in range(first_page, last_page + 1):
         try:
-            txt = (reader.pages[i].extract_text() or "").strip()
+            txt = (reader.pages[page_num - 1].extract_text() or "").strip()
         except Exception:
             txt = ""
         if txt:
-            parts.append(f"--- Page {i + 1}/{total} ---\n{txt}")
+            parts.append(f"--- Page {page_num}/{total} ---\n{txt}")
+    parsed_count = max(0, last_page - first_page + 1)
     return "\n\n".join(parts), {
         "doc_type": "pdf",
         "engine": "pypdf",
         "total_pages": total,
-        "parsed_pages": limit,
+        "start_page": first_page,
+        "end_page": last_page if parsed_count > 0 else None,
+        "parsed_pages": parsed_count,
+        "next_page": (last_page + 1) if parsed_count > 0 and last_page < total else None,
         "ocr_enabled": bool(ocr),
         "ocr_available": False,
         "ocr_pages": 0,
@@ -1430,7 +1456,7 @@ def _collect_visual_pdf_pages(
             "width": width,
             "height": height,
             "bytes": len(data),
-            "data_b64": base64.b64encode(data).decode("ascii"),
+            "data": data,
         })
     return attached, remaining, skipped
 
@@ -1440,6 +1466,8 @@ def _extract_pdf(
     max_pages: int,
     *,
     ocr: bool = True,
+    start_page: int = 1,
+    end_page: int | None = None,
     visual_pages: list[int] | None = None,
     collect_images: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
@@ -1450,7 +1478,13 @@ def _extract_pdf(
             raise RuntimeError(
                 "PDF 页面视觉直读需要 pymupdf（当前环境未安装）。可执行 uv pip install pymupdf rapidocr-onnxruntime。"
             )
-        return _extract_pdf_pypdf(path, max_pages=max_pages, ocr=ocr)
+        return _extract_pdf_pypdf(
+            path,
+            max_pages=max_pages,
+            ocr=ocr,
+            start_page=start_page,
+            end_page=end_page,
+        )
 
     ocr_engine: Any = None
     ocr_available = False
@@ -1491,10 +1525,12 @@ def _extract_pdf(
         if doc.is_encrypted and not doc.authenticate(""):
             raise ValueError("PDF is password-protected and cannot be parsed.")
         total = len(doc)
-        limit = min(total, max(1, max_pages))
+        first_page, last_page = _resolve_page_range(total, start_page, end_page, max_pages)
+        parsed_count = max(0, last_page - first_page + 1)
         base_scale = _PDF_OCR_SCAN_DPI / 72.0
 
-        for i in range(limit):
+        for page_num in range(first_page, last_page + 1):
+            i = page_num - 1
             page = doc[i]
             try:
                 native_txt = (page.get_text("text") or "").strip()
@@ -1642,7 +1678,10 @@ def _extract_pdf(
         "doc_type": "pdf",
         "engine": "pymupdf",
         "total_pages": total,
-        "parsed_pages": limit,
+        "start_page": first_page,
+        "end_page": last_page if parsed_count > 0 else None,
+        "parsed_pages": parsed_count,
+        "next_page": (last_page + 1) if parsed_count > 0 and last_page < total else None,
         "image_pages": image_pages,
         "ocr_enabled": bool(ocr),
         "ocr_available": ocr_available if ocr_checked else None,
@@ -1788,7 +1827,13 @@ def _extract_xlsx(path: Path, max_sheets: int = 12, max_rows: int = 300) -> tupl
     }
 
 
-def _extract_pptx(path: Path, max_slides: int = 80) -> tuple[str, dict[str, Any]]:
+def _extract_pptx(
+    path: Path,
+    max_slides: int = 80,
+    *,
+    start_page: int = 1,
+    end_page: int | None = None,
+) -> tuple[str, dict[str, Any]]:
     a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
     with zipfile.ZipFile(path, "r") as zf:
         slides = []
@@ -1797,8 +1842,11 @@ def _extract_pptx(path: Path, max_slides: int = 80) -> tuple[str, dict[str, Any]
             if m:
                 slides.append((int(m.group(1)), nm))
         slides.sort(key=lambda x: x[0])
+        total = len(slides)
+        first_slide, last_slide = _resolve_page_range(total, start_page, end_page, max_slides)
+        parsed_count = max(0, last_slide - first_slide + 1)
         parts: list[str] = []
-        for idx, nm in slides[:max_slides]:
+        for idx, nm in slides[first_slide - 1 : last_slide] if parsed_count > 0 else []:
             root = ET.fromstring(zf.read(nm))
             paras = [
                 "".join(t.text or "" for t in p.iter(f"{a_ns}t")).strip()
@@ -1806,11 +1854,14 @@ def _extract_pptx(path: Path, max_slides: int = 80) -> tuple[str, dict[str, Any]
             ]
             paras = [p for p in paras if p]
             if paras:
-                parts.append(f"--- Slide {idx}/{len(slides)} ---\n" + "\n".join(paras))
+                parts.append(f"--- Slide {idx}/{total} ---\n" + "\n".join(paras))
     return "\n\n".join(parts), {
         "doc_type": "pptx",
-        "total_slides": len(slides),
-        "parsed_slides": min(len(slides), max_slides),
+        "total_slides": total,
+        "start_page": first_slide,
+        "end_page": last_slide if parsed_count > 0 else None,
+        "parsed_slides": parsed_count,
+        "next_page": (last_slide + 1) if parsed_count > 0 and last_slide < total else None,
     }
 
 
@@ -1822,6 +1873,8 @@ def parse_doc_impl(
     path_guard: Any = None,
     start_char: int = 0,
     max_chars: int = 24_000,
+    start_page: int = 1,
+    end_page: int | None = None,
     max_pages: int = 40,
     ocr: bool = True,
     visual_pages: list[int] | None = None,
@@ -1862,6 +1915,8 @@ def parse_doc_impl(
             target,
             max_pages=max_pages,
             ocr=ocr,
+            start_page=start_page,
+            end_page=end_page,
             visual_pages=effective_visual_pages,
             collect_images=collect_images,
         )
@@ -1870,7 +1925,7 @@ def parse_doc_impl(
     elif ext == ".xlsx":
         full_text, meta = _extract_xlsx(target)
     else:
-        full_text, meta = _extract_pptx(target, max_slides=max_pages)
+        full_text, meta = _extract_pptx(target, max_slides=max_pages, start_page=start_page, end_page=end_page)
 
     limit = max(1000, min(int(max_chars), 60_000))
     chunk = full_text[offset : offset + limit]
