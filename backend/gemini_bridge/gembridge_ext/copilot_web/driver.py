@@ -35,28 +35,42 @@ _POLL_INTERVAL_S = 0.4
 _MAX_REPO_ZIP_BYTES = 40 * 1024 * 1024
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-_MODEL_TIER_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "auto": ("自动", "auto"),
-    "自动": ("自动", "auto"),
-    "fast": ("快速响应", "quick response", "fast"),
-    "quick": ("快速响应", "quick response", "fast"),
-    "快速": ("快速响应", "quick response", "fast"),
-    "快速响应": ("快速响应", "quick response", "fast"),
-    "deep": ("深度思考", "think deeper", "deep"),
-    "think": ("深度思考", "think deeper", "deep"),
-    "thinking": ("深度思考", "think deeper", "deep"),
-    "深度": ("深度思考", "think deeper", "deep"),
-    "深度思考": ("深度思考", "think deeper", "deep"),
+_MODEL_ALIASES = {
+    "auto": ("auto", "自动"),
+    "fast": ("fast", "low", "quick", "快速", "快速响应"),
+    "deep": ("deep", "high", "medium", "xhigh", "max", "ultra", "think", "thinking", "深度", "深度思考"),
 }
+_MODEL_TIERS = {alias: tier for tier, aliases in _MODEL_ALIASES.items() for alias in aliases}
+_TIER_KEYWORDS = {
+    "auto": ("自动", "auto"),
+    "fast": ("快速响应", "quick response", "fast"),
+    "deep": ("深度思考", "think deeper", "deep"),
+}
+_MODEL_TIER_KEYWORDS = {alias: _TIER_KEYWORDS[tier] for alias, tier in _MODEL_TIERS.items()}
+
+
+def normalize_copilot_model(model: str) -> str:
+    name = str(model or "").strip()
+    return _MODEL_TIERS.get(name.lower(), name)
+
+
+def copilot_model_label(model: str) -> str:
+    name = normalize_copilot_model(model)
+    return _TIER_KEYWORDS.get(name, (name,))[0]
 
 
 def _resolve_model_keywords(model: str) -> tuple[str, ...]:
     key = str(model or "").strip().lower()
-    if not key:
-        return ()
-    if key in _MODEL_TIER_KEYWORDS:
-        return _MODEL_TIER_KEYWORDS[key]
-    return (key,)
+    return _MODEL_TIER_KEYWORDS.get(key, (key,) if key else ())
+
+
+def _model_timeout(deadline: float | None, limit: float) -> float:
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return min(limit, remaining)
 
 
 def build_repo_archive_pdf(repo_root: str | Path, *, output_path: str | Path | None = None) -> Path:
@@ -353,26 +367,53 @@ class CopilotWebDriver:
             "wsUrl": str(created.get("wsUrl") or created.get("webSocketDebuggerUrl") or ""),
         }
 
-    async def _cdp_click(self, cdp: CdpSession, x: float, y: float) -> None:
-        await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=2.0)
+    async def _cdp_click(self, cdp: CdpSession, x: float, y: float, deadline: float | None = None) -> None:
+        await cdp.send(
+            "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=_model_timeout(deadline, 2.0),
+        )
         await cdp.send(
             "Input.dispatchMouseEvent",
             {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
-            timeout=2.0,
+            timeout=_model_timeout(deadline, 2.0),
         )
         await cdp.send(
             "Input.dispatchMouseEvent",
             {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
-            timeout=2.0,
+            timeout=_model_timeout(deadline, 2.0),
         )
 
-    async def _select_model(self, cdp: CdpSession, model: str, current_label: str = "") -> str:
+    async def _select_model(
+        self, cdp: CdpSession, model: str, current_label: str = "", cancel_event: asyncio.Event | None = None,
+        deadline: float | None = None,
+    ) -> str:
         keywords = _resolve_model_keywords(model)
-        if not keywords:
+        if not keywords or (cancel_event is not None and cancel_event.is_set()):
             return current_label
         cur_low = str(current_label or "").lower()
         if cur_low and any(k in cur_low for k in keywords):
             return current_label
+        focus_timeout = _model_timeout(deadline, 2.0)
+        try:
+            await cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=focus_timeout)
+        except Exception:
+            pass
+        for _ in range(2):
+            if cancel_event is not None and cancel_event.is_set():
+                return current_label
+            after = await self._select_model_once(cdp, keywords, cancel_event=cancel_event, deadline=deadline)
+            if cancel_event is not None and cancel_event.is_set():
+                return current_label
+            _model_timeout(deadline, 3.0)
+            if any(k in after.lower() for k in keywords):
+                return after
+        raise RuntimeError(f"目标模式为 {keywords[0]}，当前模式为 {after or '未知'}")
+
+    async def _select_model_once(
+        self, cdp: CdpSession, keywords: tuple[str, ...], cancel_event: asyncio.Event | None = None,
+        deadline: float | None = None,
+    ) -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            return ""
         btn = await cdp.eval(
             r"""(() => {
                 const b = document.querySelector('button[aria-label*="模型选择器"], button[aria-label*="model selector" i]');
@@ -381,74 +422,92 @@ class CopilotWebDriver:
                 if (r.width < 2 || r.height < 2) return null;
                 return {x: r.x + r.width / 2, y: r.y + r.height / 2, text: (b.innerText || '').trim()};
             })()""",
-            timeout=3.0,
+            timeout=_model_timeout(deadline, 3.0),
         )
-        if not isinstance(btn, dict):
-            return current_label
-        await self._cdp_click(cdp, float(btn["x"]), float(btn["y"]))
-        await asyncio.sleep(0.4)
-        sub = await cdp.eval(
-            r"""(() => {
-                const el = [...document.querySelectorAll('[role="menuitem"], .fui-MenuItem')].find(item => {
-                    const r = item.getBoundingClientRect();
-                    return r.width > 2 && r.height > 2 && item.getAttribute('aria-haspopup') === 'menu';
-                });
-                if (!el) return null;
-                const r = el.getBoundingClientRect();
-                return {x: r.x + r.width / 2, y: r.y + r.height / 2};
-            })()""",
-            timeout=3.0,
-        )
-        if isinstance(sub, dict):
-            await cdp.send(
-                "Input.dispatchMouseEvent",
-                {"type": "mouseMoved", "x": float(sub["x"]), "y": float(sub["y"])},
-                timeout=2.0,
-            )
-            await asyncio.sleep(0.4)
-        kw_json = json.dumps(list(keywords), ensure_ascii=False)
-        target = await cdp.eval(
-            f"""(() => {{
-                const kws = {kw_json};
-                const items = [...document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')];
-                const match = items.find(el => {{
-                    if (el.getAttribute('aria-haspopup') === 'menu') return false;
+        if not isinstance(btn, dict) or (cancel_event is not None and cancel_event.is_set()):
+            return ""
+        label = str(btn.get("text") or "")
+        if any(k in label.lower() for k in keywords):
+            return label
+        await self._cdp_click(cdp, float(btn["x"]), float(btn["y"]), deadline=deadline)
+        menu_opened = True
+        try:
+            if await _sleep_or_cancel(_model_timeout(deadline, 0.4), cancel_event):
+                return ""
+            sub = await cdp.eval(
+                r"""(() => {
+                    const el = [...document.querySelectorAll('[role="menuitem"], .fui-MenuItem')].find(item => {
+                        const r = item.getBoundingClientRect();
+                        return r.width > 2 && r.height > 2 && item.getAttribute('aria-haspopup') === 'menu';
+                    });
+                    if (!el) return null;
                     const r = el.getBoundingClientRect();
-                    if (r.width < 2 || r.height < 2) return false;
-                    const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
-                    return kws.some(k => txt.includes(k));
-                }});
-                if (!match) return null;
-                const r = match.getBoundingClientRect();
-                return {{x: r.x + r.width / 2, y: r.y + r.height / 2}};
-            }})()""",
-            timeout=3.0,
-        )
-        if isinstance(target, dict):
-            await self._cdp_click(cdp, float(target["x"]), float(target["y"]))
-            await asyncio.sleep(0.35)
-        else:
-            try:
+                    return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+                })()""",
+                timeout=_model_timeout(deadline, 3.0),
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
+            if isinstance(sub, dict):
                 await cdp.send(
-                    "Input.dispatchKeyEvent",
-                    {"type": "rawKeyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
-                    timeout=1.5,
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": float(sub["x"]), "y": float(sub["y"])},
+                    timeout=_model_timeout(deadline, 2.0),
                 )
-                await cdp.send(
-                    "Input.dispatchKeyEvent",
-                    {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
-                    timeout=1.5,
-                )
-            except Exception:
-                pass
+                if await _sleep_or_cancel(_model_timeout(deadline, 0.4), cancel_event):
+                    return ""
+            kw_json = json.dumps(list(keywords), ensure_ascii=False)
+            target_js = f"""(() => {{
+                    const kws = {kw_json};
+                    const items = [...document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')];
+                    const match = items.find(el => {{
+                        if (el.getAttribute('aria-haspopup') === 'menu') return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 2 || r.height < 2) return false;
+                        const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
+                        return kws.some(k => txt.includes(k));
+                    }});
+                    if (!match) return null;
+                    const r = match.getBoundingClientRect();
+                    return {{x: r.x + r.width / 2, y: r.y + r.height / 2}};
+                }})()"""
+            target = await cdp.eval(target_js, timeout=_model_timeout(deadline, 3.0))
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
+            if not isinstance(target, dict) and isinstance(sub, dict):
+                await self._cdp_click(cdp, float(sub["x"]), float(sub["y"]), deadline=deadline)
+                if await _sleep_or_cancel(_model_timeout(deadline, 0.4), cancel_event):
+                    return ""
+                target = await cdp.eval(target_js, timeout=_model_timeout(deadline, 3.0))
+                if cancel_event is not None and cancel_event.is_set():
+                    return ""
+            if isinstance(target, dict):
+                await self._cdp_click(cdp, float(target["x"]), float(target["y"]), deadline=deadline)
+                menu_opened = False
+                if await _sleep_or_cancel(_model_timeout(deadline, 0.35), cancel_event):
+                    return ""
+        finally:
+            if menu_opened:
+                try:
+                    async with asyncio.timeout(0.8):
+                        for event_type in ("rawKeyDown", "keyUp"):
+                            await cdp.send(
+                                "Input.dispatchKeyEvent",
+                                {"type": event_type, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+                                timeout=0.8,
+                            )
+                except Exception:
+                    pass
+        if cancel_event is not None and cancel_event.is_set():
+            return ""
         after = await cdp.eval(
             r"""(() => {
                 const b = document.querySelector('button[aria-label*="模型选择器"], button[aria-label*="model selector" i]');
                 return b ? (b.innerText || b.getAttribute('aria-label') || '').trim().slice(0, 40) : '';
             })()""",
-            timeout=3.0,
+            timeout=_model_timeout(deadline, 3.0),
         )
-        return str(after or current_label)
+        return str(after or "")
 
     async def _upload_files(
         self,
@@ -837,7 +896,7 @@ class CopilotWebDriver:
         self,
         prompt: str,
         *,
-        model: str = "",
+        model: str = "deep",
         files: list[str | Path] | None = None,
         attach_repo_root: str | Path | None = None,
         timeout_s: float = 600.0,
@@ -936,12 +995,29 @@ class CopilotWebDriver:
 
                 baseline_count = _safe_int(st0.get("count"), coerce=True)
                 prev_text = str(st0.get("reply_text") or "").strip()
-                if model:
-                    try:
-                        await self._select_model(cdp, model, str(st0.get("model_label") or ""))
-                    except Exception:
-                        pass
+                model = str(model or "").strip() or "deep"
+                try:
+                    await self._select_model(
+                        cdp, model, str(st0.get("model_label") or ""),
+                        cancel_event=cancel_event, deadline=total_deadline,
+                    )
+                except CdpError:
+                    raise
+                except TimeoutError:
+                    return timed_out(str(st0.get("url") or tab["url"]))
+                except Exception as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return cancelled()
+                    return CopilotWebResult(
+                        status="error", error=f"Copilot 模式切换失败：{exc}",
+                        tab_id=tab_id, url=str(st0.get("url") or tab["url"]),
+                        elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    )
+                if cancel_event is not None and cancel_event.is_set():
+                    return cancelled()
 
+                if time.monotonic() >= total_deadline:
+                    return timed_out(str(st0.get("url") or tab["url"]))
                 upload_paths: list[Path] = [Path(f) for f in (files or []) if str(f or "").strip()]
                 tmp_repo_pdf: Path | None = None
                 try:

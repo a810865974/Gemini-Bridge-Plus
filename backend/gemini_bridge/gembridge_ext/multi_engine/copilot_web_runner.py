@@ -12,7 +12,7 @@ from ..gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError
 async def run_copilot_web_consult(
     *,
     prompt: str,
-    model: str = "",
+    model: str = "deep",
     project_root: Path | None = None,
     target_files: list[str] | None = None,
     timeout_sec: int = 0,
@@ -56,7 +56,7 @@ async def run_copilot_web_consult(
     ask_task = asyncio.create_task(
         driver.ask(
             prompt,
-            model=model,
+            model=str(model or "").strip() or "deep",
             attach_repo_root=project_root if attach_repo else None,
             timeout_s=eff_timeout,
             cancel_event=cancel_event,

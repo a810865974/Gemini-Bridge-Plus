@@ -299,10 +299,78 @@ class CopilotBoundaries(unittest.IsolatedAsyncioTestCase):
         cdp.close.assert_awaited_once()
         self.assertFalse(self.driver._lock().locked())
 
+    async def test_model_selection_propagates_cdp_disconnect(self):
+        cdp = self.sessions.return_value = AsyncMock()
+        cdp.eval.side_effect = [{"ready": True, "model_label": "自动"}, copilot.CdpError("disconnected")]
+        with self.assertRaises(copilot.CdpError):
+            await self.driver.ask("hello")
+        self.driver._submit_prompt.assert_not_awaited()
+        cdp.close.assert_awaited_once()
+        self.assertFalse(self.driver._lock().locked())
+
+    async def test_deadline_at_model_confirmation_skips_packaging(self):
+        cdp = self.sessions.return_value = AsyncMock()
+        cdp.eval.return_value = {"ready": True, "model_label": "自动"}
+        with patch.object(copilot, "time", wraps=copilot.time) as clock, \
+             patch.object(copilot, "build_repo_archive_pdf") as package:
+            clock.monotonic.return_value = 10.0
+
+            async def confirm(*args, deadline, **kwargs):
+                clock.monotonic.return_value = deadline
+                return "深度思考"
+
+            with patch.object(self.driver, "_select_model", side_effect=confirm) as select:
+                result = await self.driver.ask("hello", timeout_s=1, attach_repo_root=".")
+        self.assertEqual(select.await_args.kwargs["deadline"], 11.0)
+        self.assertEqual(result.status, "timeout")
+        package.assert_not_called()
+        self.driver._submit_prompt.assert_not_awaited()
+
+    async def test_model_deadline_closes_menu_and_skips_packaging(self):
+        cdp = self.sessions.return_value = AsyncMock()
+        cdp.eval.side_effect = [{"ready": True, "model_label": "自动"}, {"x": 30, "y": 20}]
+        with patch.object(copilot, "time", wraps=copilot.time) as clock, \
+             patch.object(copilot, "build_repo_archive_pdf") as package:
+            clock.monotonic.return_value = 10.0
+
+            async def sleep(delay, cancel_event):
+                clock.monotonic.return_value += delay
+                return False
+
+            with patch.object(copilot, "_sleep_or_cancel", side_effect=sleep) as wait:
+                result = await self.driver.ask("hello", timeout_s=0.25, attach_repo_root=".")
+            wait.assert_awaited_once_with(0.25, None)
+        self.assertEqual(result.status, "timeout")
+        self.assertEqual(cdp.eval.await_count, 2)
+        self.assertEqual(cdp.eval.await_args.kwargs["timeout"], 0.25)
+        self.assertEqual(cdp.send.await_args.args[1]["key"], "Escape")
+        package.assert_not_called()
+        self.driver._submit_prompt.assert_not_awaited()
+        cdp.close.assert_awaited_once()
+
+    async def test_cancel_interrupts_model_selection_without_retry(self):
+        cancel = asyncio.Event()
+        cdp = self.sessions.return_value = AsyncMock()
+        cdp.eval.side_effect = [{"ready": True, "model_label": "自动"}, {"x": 30, "y": 20}]
+
+        def send(method, params, **kwargs):
+            if params.get("type") == "mouseReleased":
+                asyncio.get_running_loop().call_soon(cancel.set)
+
+        cdp.send.side_effect = send
+        result = await self.driver.ask("hello", cancel_event=cancel)
+        self.assertEqual((result.status, result.tab_id, result.error), ("cancelled", "tab", ""))
+        self.assertEqual(cdp.eval.await_count, 2)
+        escape = [c.args[1]["type"] for c in cdp.send.await_args_list if c.args[1].get("key") == "Escape"]
+        self.assertEqual(escape, ["rawKeyDown", "keyUp"])
+        self.driver._submit_prompt.assert_not_awaited()
+        cdp.close.assert_awaited_once()
+        self.assertFalse(self.driver._lock().locked())
+
     async def test_cancel_interrupts_upload_wait(self):
         cancel = asyncio.Event()
         cdp = self.sessions.return_value = AsyncMock()
-        cdp.eval.return_value = {"ready": True}
+        cdp.eval.return_value = {"ready": True, "model_label": "深度思考"}
 
         def send(method, *args, **kwargs):
             if method == "DOM.setFileInputFiles":
@@ -327,7 +395,7 @@ class CopilotBoundaries(unittest.IsolatedAsyncioTestCase):
             if self.driver._submit_prompt.await_count:
                 cancel.set()
                 return {"generating": True}
-            return {"ready": True}
+            return {"ready": True, "model_label": "深度思考"}
 
         cdp.eval.side_effect = evaluate
         with patch.object(copilot, "time", wraps=copilot.time) as clock:
@@ -342,7 +410,7 @@ class CopilotBoundaries(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_before_retry_stops_without_retrying(self):
         cancel = asyncio.Event()
         cdp = self.sessions.return_value = AsyncMock()
-        cdp.eval.side_effect = [{"ready": True}, True]
+        cdp.eval.side_effect = [{"ready": True, "model_label": "深度思考"}, True]
 
         async def stalled(*args, **kwargs):
             cancel.set()
@@ -368,7 +436,7 @@ class CopilotBoundaries(unittest.IsolatedAsyncioTestCase):
         first.close.side_effect = hold_first
         for session, text in ((first, "one"), (second, "two")):
             done = {"count": 1, "reply_text": text, "done_toolbar": True}
-            session.eval.side_effect = [{"ready": True}, done, done]
+            session.eval.side_effect = [{"ready": True, "model_label": "深度思考"}, done, done]
 
         async with asyncio.timeout(3):
             one = asyncio.create_task(self.driver.ask("first"))

@@ -6,6 +6,7 @@ import stat
 from .. import ai_reviewer
 from .. import config as token_config
 from ..config import is_token_saving_enabled
+from ..copilot_web.driver import copilot_model_label, normalize_copilot_model
 from ..raw_log import RawLog, current_log, read_tail
 from .common import *  # noqa
 from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
@@ -689,7 +690,7 @@ class MultiEngineManager:
                 eff = cfg["geminiWebEffortPolicy"]
             return eng, mdl, eff, cfg
         if eng == "copilot_web":
-            return eng, str(model or "").strip(), "", cfg
+            return eng, normalize_copilot_model(str(model or "").strip() or eff or "deep"), "", cfg
         policy = str(cfg.get(f"{eng}EffortPolicy") or "auto").strip().lower()
         if policy != "auto" and not explicit_override:
             eff = policy
@@ -705,8 +706,8 @@ class MultiEngineManager:
         if engine == "codex":
             return f"Codex · {effort}"
         if engine == "copilot_web":
-            m_clean = str(model or "").strip()
-            return f"Copilot Web · {m_clean}" if m_clean and m_clean.lower() != "auto" else "Copilot Web"
+            label = copilot_model_label(str(model or "").strip() or effort)
+            return f"Copilot Web · {label}" if label else "Copilot Web"
         if is_gemini_web_engine(engine):
             prefix = "Gemini Web 2" if engine == "gemini_web_2" else "Gemini Web"
             parts: list[str] = []

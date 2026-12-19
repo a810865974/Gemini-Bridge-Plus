@@ -139,9 +139,17 @@ class CopilotWebDriverTests(unittest.TestCase):
                     return True
                 if "('send')" in expr:
                     return True
+                if "menuitemradio" in expr:
+                    return {"x": 680, "y": 220}
+                if "fui-MenuItem" in expr:
+                    return None
+                if "模型选择器" in expr and "reply_text" not in expr:
+                    if "slice(0, 40)" in expr:
+                        return "深度思考"
+                    return {"x": 300, "y": 24, "text": "自动"}
                 poll_step["n"] += 1
                 if poll_step["n"] == 1:
-                    return {"url": "https://copilot.cloud.microsoft/home", "login": False, "ready": True, "count": 1, "reply_text": "你好", "done_toolbar": True, "generating": False, "model_label": "深度思考"}
+                    return {"url": "https://copilot.cloud.microsoft/home", "login": False, "ready": True, "count": 1, "reply_text": "你好", "done_toolbar": True, "generating": False, "model_label": "自动"}
                 if poll_step["n"] == 2:
                     return {"url": "https://copilot.cloud.microsoft/home", "login": False, "ready": True, "count": 2, "reply_text": "正在回答...", "done_toolbar": False, "generating": True, "model_label": "深度思考"}
                 return {"url": "https://copilot.cloud.microsoft/home", "login": False, "ready": True, "count": 2, "reply_text": "最终完整答复", "done_toolbar": True, "generating": False, "model_label": "深度思考"}
@@ -153,16 +161,35 @@ class CopilotWebDriverTests(unittest.TestCase):
         drv = CopilotWebDriver(port=9222)
         with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=fake_tabs)), \
              patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _FakeCdp), \
+             patch.object(drv, "_select_model", wraps=drv._select_model) as select_model, \
              patch("gemini_bridge.gembridge_ext.copilot_web.driver._SETTLE_GRACE_S", 0.01), \
              patch("gemini_bridge.gembridge_ext.copilot_web.driver._POLL_INTERVAL_S", 0.01):
             res = asyncio.run(drv.ask("测试提问"))
 
+        self.assertEqual(select_model.await_args.args[1:], ("deep", "自动"))
+        self.assertLess(sent_methods.index("Emulation.setFocusEmulationEnabled"), sent_methods.index("Input.dispatchMouseEvent"))
+        self.assertLess(sent_methods.index("Input.dispatchMouseEvent"), sent_methods.index("Input.insertText"))
         self.assertTrue(res.ok)
         self.assertEqual(res.text, "最终完整答复")
         self.assertEqual(res.model_label, "深度思考")
         self.assertNotIn("Page.bringToFront", sent_methods)
         self.assertIn("Emulation.setFocusEmulationEnabled", sent_methods)
         self.assertIn("Input.insertText", sent_methods)
+
+    def test_empty_model_stops_before_submit_if_deep_switch_fails(self) -> None:
+        drv = CopilotWebDriver(port=9222)
+        tab = {"id": "c1", "url": "https://copilot.cloud.microsoft/home", "wsUrl": "ws://localhost/c1"}
+        cdp = AsyncMock()
+        cdp.eval.return_value = {"ready": True, "model_label": "自动"}
+        with patch.object(drv, "_acquire_tab", new=AsyncMock(return_value=tab)), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", return_value=cdp), \
+             patch.object(drv, "_select_model_once", new=AsyncMock(return_value="自动")) as attempt, \
+             patch.object(drv, "_submit_prompt", new=AsyncMock()) as submit:
+            result = asyncio.run(drv.ask("测试提问", model=""))
+        self.assertEqual(result.status, "error")
+        self.assertIn("深度思考", result.error)
+        self.assertEqual(attempt.await_count, 2)
+        submit.assert_not_awaited()
 
     def test_copilot_driver_fast_retry_and_multi_loop_lock(self) -> None:
         retried_click = {"n": 0}
@@ -206,7 +233,7 @@ class CopilotWebDriverTests(unittest.TestCase):
              patch("gemini_bridge.gembridge_ext.copilot_web.driver._RETRY_ERROR_GRACE_S", 0.01), \
              patch("gemini_bridge.gembridge_ext.copilot_web.driver._POLL_INTERVAL_S", 0.01):
             # Run in two separate asyncio.run() event loops to verify WeakKeyDictionary lock safety
-            res = asyncio.run(drv.ask("retry test"))
+            res = asyncio.run(drv.ask("retry test", model="auto"))
             self.assertTrue(res.ok)
             self.assertTrue(res.retried)
             self.assertEqual(retried_click["n"], 1)
@@ -265,7 +292,29 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
                 mgr.resolve_engine_route(engine="copilot_web", readonly=False, cfg=cfg0)
 
             self.assertEqual(mgr._format_badge("copilot_web", "", ""), "Copilot Web")
+            self.assertEqual(mgr._format_badge("copilot_web", "deep", ""), "Copilot Web · 深度思考")
+            for model, effort, expected in (
+                ("", "", "deep"), ("", "deep", "deep"), ("", "fast", "fast"),
+                ("", "auto", "auto"), (" fast ", "deep", "fast"), ("auto", "fast", "auto"),
+            ):
+                with self.subTest(model=model, effort=effort):
+                    params = mgr._resolve_params(
+                        engine="copilot_web", readonly=True, effort=effort, model=model, explicit_override=True,
+                    )
+                    self.assertEqual(params[:3], ("copilot_web", expected, ""))
             self.assertEqual(mgr._format_badge("copilot_web", "深度思考", ""), "Copilot Web · 深度思考")
+            for tier, label, aliases in (
+                ("deep", "深度思考", ("deep", "high", "medium", "xhigh", "max", "ultra", "think", "thinking", "深度", "深度思考")),
+                ("fast", "快速响应", ("fast", "low", "quick", "快速", "快速响应")),
+                ("auto", "自动", ("auto", "自动")),
+            ):
+                for alias in aliases:
+                    with self.subTest(alias=alias):
+                        params = mgr._resolve_params(
+                            engine="copilot_web", readonly=True, effort=alias, model="", explicit_override=True,
+                        )
+                        self.assertEqual(params[:3], ("copilot_web", tier, ""))
+                        self.assertEqual(mgr._format_badge("copilot_web", alias, ""), f"Copilot Web · {label}")
 
             cfg_off = save_multi_engine_config(state, {"copilotWebEnabled": False})
             self.assertFalse(cfg_off["copilotWebEnabled"])
@@ -357,6 +406,7 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
         out_default, mock_default, ev_default = asyncio.run(_run_default())
         self.assertEqual(out_default["status"], "completed")
         self.assertEqual(mock_default.call_args.kwargs["timeout_s"], 600.0)
+        self.assertEqual(mock_default.call_args.kwargs["model"], "deep")
         self.assertIs(mock_default.call_args.kwargs["cancel_event"], ev_default)
 
         mock_explicit = AsyncMock(return_value=ok_res)
@@ -364,7 +414,8 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
             "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
             new=mock_explicit,
         ):
-            out_explicit = asyncio.run(run_copilot_web_consult(prompt="explicit timeout", timeout_sec=45))
+            out_explicit = asyncio.run(run_copilot_web_consult(prompt="explicit timeout", timeout_sec=45, model=" "))
+        self.assertEqual(mock_explicit.call_args.kwargs["model"], "deep")
         self.assertEqual(out_explicit["status"], "completed")
         self.assertEqual(mock_explicit.call_args.kwargs["timeout_s"], 45.0)
 
@@ -395,7 +446,7 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
             async def eval(self, expr: str, timeout: float = 5.0):
                 if "'retry'" in expr:
                     return True
-                return {"url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True, "generating": False, "count": 0, "reply_text": ""}
+                return {"url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True, "generating": False, "count": 0, "reply_text": "", "model_label": "深度思考"}
 
             async def send(self, method: str, params: dict, timeout: float = 5.0):
                 return {}
@@ -510,7 +561,7 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
             async def eval(self, expr: str, timeout: float = 5.0):
                 sub_evals.append(expr)
                 if "ready" in expr and "reply_text" in expr:
-                    return {"url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True, "generating": False, "count": 0, "reply_text": ""}
+                    return {"url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True, "generating": False, "count": 0, "reply_text": "", "model_label": "深度思考"}
                 return True
 
             async def send(self, method: str, params: dict, timeout: float = 5.0):
@@ -564,6 +615,10 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
         from gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner import run_copilot_web_consult
 
         self.assertIn("深度思考", _resolve_model_keywords("deep"))
+        self.assertIn("深度思考", _resolve_model_keywords("high"))
+        for effort in ("medium", "xhigh", "max", "ultra"):
+            self.assertEqual(_resolve_model_keywords(effort), _resolve_model_keywords("deep"))
+        self.assertIn("快速响应", _resolve_model_keywords("low"))
         self.assertIn("快速响应", _resolve_model_keywords("fast"))
         self.assertIn("自动", _resolve_model_keywords("auto"))
 
@@ -595,6 +650,9 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
         sent: list[tuple[str, dict]] = []
 
         class _ModelCdp:
+            searches = 0
+            reads = 0
+
             async def send(self, method: str, params: dict, timeout: float = 5.0):
                 sent.append((method, params))
                 return {}
@@ -603,17 +661,22 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
                 if "aria-haspopup" in expr and "fui-MenuItem" in expr:
                     return {"x": 400, "y": 90}
                 if "menuitemradio" in expr:
+                    self.searches += 1
+                    if self.searches == 1:
+                        return None
                     return {"x": 680, "y": 220}
                 if "slice(0, 40)" in expr:
-                    return "深度思考"
+                    self.reads += 1
+                    return "自动" if self.reads == 1 else "深度思考"
                 return {"x": 300, "y": 24, "text": "自动"}
 
         drv = CopilotWebDriver(port=9222)
         with patch("gemini_bridge.gembridge_ext.copilot_web.driver.asyncio.sleep", new=AsyncMock()):
             applied_label = asyncio.run(drv._select_model(_ModelCdp(), "deep", "自动"))
         self.assertEqual(applied_label, "深度思考")
-        mouse_events = [p.get("type") for m, p in sent if m == "Input.dispatchMouseEvent"]
-        self.assertGreaterEqual(mouse_events.count("mousePressed"), 2)
+        self.assertEqual(sent[0], ("Emulation.setFocusEmulationEnabled", {"enabled": True}))
+        presses = [p["x"] for m, p in sent if m == "Input.dispatchMouseEvent" and p["type"] == "mousePressed"]
+        self.assertEqual(presses, [300, 400, 680, 300, 680])
 
         # Test runner forwards model & attach_repo_root when __REPO_PDF__ is requested
         mock_ask = AsyncMock(return_value=CopilotWebResult(status="ok", text="ok", model_label="深度思考"))
