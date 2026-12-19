@@ -432,6 +432,66 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tab-1", pool2.dirty)
         self.assertTrue(any(x.startswith("stall_snap:") for x in r2.net_tap_diag))
 
+        # Case 3: fresh=0 (blank spinner, no response container) + no retry button + page idle -> 1-shot resubmit recovers
+        pool3 = _MockPool(_MockCDP(retry_pt=None))
+        d3 = drv.GeminiWebDriver(pool3, ChromePoolConfig(min_send_interval_s=0.0))
+        stream_calls3 = [0]
+
+        async def fake_stream_fresh0_recover(self_drv, cdp, tid, res, *a, **kw):
+            stream_calls3[0] += 1
+            if stream_calls3[0] == 1:
+                res.status = "zero_signal_stall"
+                res.zero_signal_fresh = False
+                res.net_tap_diag.append("stall_snap:proto=process_session,fresh=0,vis=visible")
+            else:
+                res.status = "ok"
+                res.text = "recovered_via_resubmit"
+
+        mock_submit3 = AsyncMock()
+        with (
+            patch.object(drv, "_ready", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": False})),
+            patch.object(drv, "_state", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": False})),
+            patch.object(drv, "_select_mode_and_level", new=AsyncMock()),
+            patch.object(drv, "_submit", new=mock_submit3),
+            patch.object(drv, "_try_stop_generation", new=AsyncMock()) as mock_stop3,
+            patch.object(drv, "clear_net_tap_turn", new=AsyncMock()),
+            patch.object(drv, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})),
+            patch.object(drv.asyncio, "sleep", new=AsyncMock()),
+            patch.object(drv.GeminiWebDriver, "_stream", fake_stream_fresh0_recover),
+        ):
+            r3 = await d3.ask("hello")
+        self.assertTrue(r3.ok)
+        self.assertEqual(r3.text, "recovered_via_resubmit")
+        self.assertTrue(r3.zero_signal_retried)
+        self.assertEqual(mock_submit3.await_count, 2)
+        mock_stop3.assert_awaited()
+
+        # Case 4: fresh=0 but page still generating after stop -> skips resubmit and converts cleanly to stalled
+        pool4 = _MockPool(_MockCDP(retry_pt=None))
+        d4 = drv.GeminiWebDriver(pool4, ChromePoolConfig(min_send_interval_s=0.0))
+
+        async def fake_stream_fresh0_busy(self_drv, cdp, tid, res, *a, **kw):
+            res.status = "zero_signal_stall"
+            res.zero_signal_fresh = False
+
+        mock_submit4 = AsyncMock()
+        with (
+            patch.object(drv, "_ready", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": False})),
+            patch.object(drv, "_state", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": True})),
+            patch.object(drv, "_select_mode_and_level", new=AsyncMock()),
+            patch.object(drv, "_submit", new=mock_submit4),
+            patch.object(drv, "_try_stop_generation", new=AsyncMock()),
+            patch.object(drv, "clear_net_tap_turn", new=AsyncMock()),
+            patch.object(drv.asyncio, "sleep", new=AsyncMock()),
+            patch.object(drv.GeminiWebDriver, "_stream", fake_stream_fresh0_busy),
+        ):
+            r4 = await d4.ask("hello")
+        self.assertFalse(r4.ok)
+        self.assertEqual(r4.status, "stalled")
+        self.assertFalse(r4.zero_signal_retried)
+        self.assertEqual(mock_submit4.await_count, 1)
+        self.assertIn("tab-1", pool4.dirty)
+
     async def test_batched_stream_poll_uses_single_cdp_eval(self) -> None:
         eval_calls: list[str] = []
 

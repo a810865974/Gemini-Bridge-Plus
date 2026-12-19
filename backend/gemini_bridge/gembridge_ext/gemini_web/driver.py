@@ -1887,7 +1887,6 @@ class GeminiWebDriver:
                     elif (
                         result.status == "zero_signal_stall"
                         and not result.zero_signal_retried
-                        and result.zero_signal_fresh
                         and result.connector_activated is not False
                     ):
                         retry_reason = "zero_signal_stall"
@@ -1989,6 +1988,54 @@ class GeminiWebDriver:
                                         result.refusal_retried = True
                                     self.pool.mark_sent()
                                     did_retry = True
+                                elif (
+                                    retry_reason == "zero_signal_stall"
+                                    and not result.zero_signal_fresh
+                                    and not files
+                                    and tmp_prompt_file is None
+                                ):
+                                    st_after_stop = await _state(cdp, result)
+                                    if (
+                                        isinstance(st_after_stop, dict)
+                                        and st_after_stop.get("ready") is True
+                                        and not st_after_stop.get("generating")
+                                    ):
+                                        _emit(on_progress, "检测到 Gemini Web 空白转圈零输出停滞，自动停止并重新发送 1 次...")
+                                        baseline = int(st_after_stop.get("count", baseline) or 0)
+                                        await clear_net_tap_turn(cdp, cur_task_id)
+                                        cur_task_id = uuid.uuid4().hex
+                                        retry_turn = await begin_net_tap_turn(cdp, cur_task_id)
+                                        _check(retry_turn)
+                                        if not retry_turn.get("ok"):
+                                            raise CdpError("Cannot start network tap turn for zero_signal_stall resubmit")
+                                        result.status = "ok"
+                                        result.error = ""
+                                        result.text = ""
+                                        result.thoughts = ""
+                                        result.rid = ""
+                                        result.rcid = ""
+                                        result.protocol = ""
+                                        result.zero_signal_fresh = True
+                                        self.pool.check_cooldown()
+                                        submit_state["in_progress"] = True
+                                        if _submit is _DEFAULT_SUBMIT:
+                                            prepared_connector = await _prepare_submission(
+                                                cdp, send_prompt, result, submit_state=submit_state,
+                                            )
+                                            submit_state["submitted"] = True
+                                            await _dispatch_submission(
+                                                cdp, cur_task_id, prepared_connector, self.pool, result,
+                                            )
+                                        else:
+                                            submit_state["submitted"] = True
+                                            await _submit(
+                                                cdp, cur_task_id, send_prompt, self.pool, result,
+                                                submit_state=submit_state,
+                                            )
+                                        submit_state["in_progress"] = False
+                                        result.zero_signal_retried = True
+                                        self.pool.mark_sent()
+                                        did_retry = True
                             if did_retry:
                                 await _stream_guarded(cur_task_id, active_connector=connector_name)
                             elif retry_reason == "zero_signal_stall":
