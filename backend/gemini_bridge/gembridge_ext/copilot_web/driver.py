@@ -546,7 +546,7 @@ class CopilotWebDriver:
                     settled_since = None
             else:
                 retry_err_since = None
-            eff_stall_s = max(self.stall_timeout_s, 180.0) if (generating and thinking_text) else self.stall_timeout_s
+            eff_stall_s = max(self.stall_timeout_s, 240.0) if generating else self.stall_timeout_s
             if (time.monotonic() - last_change) >= eff_stall_s:
                 return "stalled", last_text, last_model, last_url, f"Copilot 超过 {int(eff_stall_s)}s 未完成生成"
             if await _sleep_or_cancel(_POLL_INTERVAL_S, cancel_event):
@@ -561,7 +561,7 @@ class CopilotWebDriver:
         model: str = "",
         files: list[str | Path] | None = None,
         attach_repo_root: str | Path | None = None,
-        timeout_s: float = 180.0,
+        timeout_s: float = 300.0,
         cancel_event: asyncio.Event | None = None,
         on_progress: Callable[[str], None] | None = None,
         on_text: Callable[[str], None] | None = None,
@@ -685,7 +685,7 @@ class CopilotWebDriver:
                             cdp,
                             baseline_count=baseline_count,
                             prev_text=prev_text,
-                            timeout_s=min(timeout_s, 120.0),
+                            timeout_s=min(timeout_s, 240.0),
                             cancel_event=cancel_event,
                             on_progress=on_progress,
                             on_text=on_text,

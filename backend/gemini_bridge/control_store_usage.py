@@ -12,7 +12,9 @@ def is_stale_gemini_web_row(row, now_ts, max_age_sec=1800.0) -> bool:
 
 
 def fetch_rows_by_job_ids(db, select_cols, job_ids, chunk_size=500) -> list[Any]:
-    ids = sorted(job_ids)
+    ids = sorted({str(x).strip() for x in job_ids if x is not None and str(x).strip()})
+    if not ids:
+        return []
     rows = []
     for start in range(0, len(ids), chunk_size):
         chunk = ids[start:start + chunk_size]

@@ -147,6 +147,25 @@ class EngineUsageTests(unittest.TestCase):
         self.assertEqual(self.store._stale_reap_failures, worker_count)
         warn.assert_called_once()
 
+    def test_list_engine_usage_defensive_inputs(self):
+        with self.store.tx() as db:
+            db.executemany(
+                "INSERT INTO engine_usage_records "
+                "(job_id, project_id, started_ts, finished_ts, engine, status) "
+                "VALUES (?, 'P', 10, 20, 'codex', 'completed')",
+                [("a",), ("5",)],
+            )
+        rows = self.store.list_engine_usage(job_ids={"a", None, 5})
+        self.assertEqual({r["jobId"] for r in rows}, {"a", "5"})
+        self.assertEqual(self.store.list_engine_usage(job_ids={None, "   "}), [])
+        self.assertEqual(len(self.store.list_engine_usage(limit="abc")), 2)
+        self.assertEqual(len(self.store.list_engine_usage(limit=True)), 2)
+        self.assertEqual(len(self.store.list_engine_usage(time_window=("abc", 10))), 2)
+        self.assertEqual(len(self.store.list_engine_usage(time_window=(float("nan"), 10))), 2)
+        self.assertEqual(len(self.store.list_engine_usage(limit=float("inf"))), 2)
+        self.assertEqual(len(self.store.list_engine_usage(time_window=(10**400, 20))), 2)
+        self.assertEqual(len(self.store.list_engine_usage(time_window=(10, 10**400))), 2)
+
 
 class PersistenceDoctorTests(unittest.TestCase):
     def test_redaction_and_recovery(self):

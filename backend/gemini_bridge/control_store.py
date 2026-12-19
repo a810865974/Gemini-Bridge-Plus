@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -1962,7 +1963,23 @@ class Store(NoteRouting):
         time_window: tuple[float, float] | None = None,
     ) -> list[dict]:
         """List persisted multi-engine token usage & post-run remaining quota records (newest first)."""
-        cap = max(1, min(1000, int(limit or 200)))
+        raw_limit = 200 if limit is None or isinstance(limit, bool) else limit
+        try:
+            parsed_limit = int(raw_limit)
+        except (TypeError, ValueError, OverflowError):
+            parsed_limit = 200
+        cap = max(1, min(1000, parsed_limit or 200))
+        valid_window: tuple[float, float] | None = None
+        if isinstance(time_window, (tuple, list)) and len(time_window) == 2:
+            t0_raw, t1_raw = time_window
+            if not isinstance(t0_raw, bool) and not isinstance(t1_raw, bool):
+                try:
+                    t_start, t_end = float(t0_raw), float(t1_raw)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                else:
+                    if math.isfinite(t_start) and math.isfinite(t_end):
+                        valid_window = (t_start, t_end)
         now_ts = time.time()
         select_cols = (
             "*"
@@ -1979,9 +1996,9 @@ class Store(NoteRouting):
             )
         )
         with self.read_snapshot() as db:
-            if time_window is not None:
+            if valid_window is not None:
                 by_jid: dict[str, Any] = {}
-                t_start, t_end = float(time_window[0]), float(time_window[1])
+                t_start, t_end = valid_window
                 project_clause = " AND project_id = ?" if project_id else ""
                 params = (t_start, t_end, t_start, t_end)
                 if project_id:

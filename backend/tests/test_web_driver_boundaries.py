@@ -38,6 +38,10 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
             ({"state": {"count": None}}, "unknown"),
             ({"state": {"count": True}}, "unknown"),
             ({"state": {"count": "2"}}, "unknown"),
+            ({"state": {"count": 2, "media": [1]}}, "safe_to_retry"),
+            ({"state": {"count": 2, "media": "abc"}}, "safe_to_retry"),
+            ({"state": {"count": 2}, "turn": {"textLength": "abc"}}, "safe_to_retry"),
+            ({"state": {"count": 2}, "turn": {"thoughtsLength": [1]}}, "safe_to_retry"),
             ({"state": None, "turn": None}, "unknown"),
             ({"state": None, "turn": {**valid_turn, "textLength": 0, "thoughtsLength": 0}}, "unknown"),
             ({"state": None, "turn": {**valid_turn, "textLength": 12}}, "recovered"),
@@ -97,6 +101,20 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
                 ):
                     snapshot = await gemini._poll_empty_recheck_snapshot(cdp, "task", 1)
                 self.assertEqual(gemini._classify_empty_recheck(snapshot, 1, 0), "unknown")
+
+    async def test_fallback_snapshot_invalid_last_text_len_does_not_crash(self):
+        for bad_len in ([1], "abc", True):
+            with self.subTest(bad_len=bad_len):
+                cdp = AsyncMock()
+                cdp.eval.return_value = {"count": 2, "last_text_len": bad_len}
+                with (
+                    patch.object(gemini, "is_net_tap_enabled", return_value=False),
+                    patch.object(gemini, "_read_turn", AsyncMock(return_value=None)),
+                    patch.object(gemini, "_detect_mcp_approval_card", AsyncMock(return_value=None)),
+                ):
+                    snapshot = await gemini._poll_empty_recheck_snapshot(cdp, "task", 1)
+                cdp.eval.assert_awaited_once()
+                self.assertEqual(gemini._classify_empty_recheck(snapshot, 1, 0), "safe_to_retry")
 
     async def run_attempt(self, reason, snapshot=None, cancel=None, *, legacy=False):
         self.cdp = AsyncMock()
@@ -351,3 +369,42 @@ class CopilotBoundaries(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(r.status, r.text) for r in results], [("ok", "one"), ("ok", "two")])
         second.close.assert_awaited_once()
         self.assertFalse(self.driver._lock().locked())
+
+    async def test_generating_without_thinking_text_waits_at_239s_and_stalls_at_240s(self):
+        cdp = AsyncMock()
+        cdp.eval.side_effect = [
+            {"count": 1, "generating": True, "thinking_text": "", "reply_text": ""},
+            {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "done"},
+            {"count": 1, "generating": False, "done_toolbar": True, "reply_text": "done"},
+        ]
+        ticks = iter([0.0, 0.0, 239.0, 239.0, 240.0, 240.0, 240.0, 240.0, 241.0, 241.0, 241.0])
+        with patch.object(copilot.time, "monotonic", side_effect=lambda: next(ticks, 242.0)):
+            status, text, _, _, err = await self.driver._wait_response(
+                cdp, baseline_count=0, prev_text="", timeout_s=300.0,
+            )
+        self.assertEqual((status, text, err), ("ok", "done", ""))
+
+        cdp_stall = AsyncMock()
+        cdp_stall.eval.side_effect = [
+            {"count": 1, "generating": True, "thinking_text": "", "reply_text": ""},
+        ]
+        stall_ticks = iter([0.0, 0.0, 240.0, 240.0])
+        with patch.object(copilot.time, "monotonic", side_effect=lambda: next(stall_ticks, 240.0)):
+            status, text, _, _, err = await self.driver._wait_response(
+                cdp_stall, baseline_count=0, prev_text="", timeout_s=300.0,
+            )
+        self.assertEqual((status, text), ("stalled", ""))
+        self.assertIn("240s", err)
+
+    async def test_not_generating_stalls_at_90s(self):
+        cdp = AsyncMock()
+        cdp.eval.side_effect = [
+            {"count": 1, "generating": False, "thinking_text": "", "reply_text": ""},
+        ]
+        ticks = iter([0.0, 0.0, 90.0, 90.0])
+        with patch.object(copilot.time, "monotonic", side_effect=lambda: next(ticks, 90.0)):
+            status, text, _, _, err = await self.driver._wait_response(
+                cdp, baseline_count=0, prev_text="", timeout_s=300.0,
+            )
+        self.assertEqual((status, text), ("stalled", ""))
+        self.assertIn("90s", err)

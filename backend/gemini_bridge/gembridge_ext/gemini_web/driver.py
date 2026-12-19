@@ -1746,6 +1746,10 @@ def _valid_response_count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else default
+
+
 async def _poll_empty_recheck_snapshot(
     cdp: CdpSession, task_id: str, baseline: int, *, result: GeminiWebResult | None = None,
 ) -> dict[str, Any]:
@@ -1800,7 +1804,7 @@ async def _poll_empty_recheck_snapshot(
     count = _valid_response_count(state.get("count")) if isinstance(state, dict) else None
     fresh = count is not None and count > baseline
     if isinstance(state, dict) and not (fresh and state.get("dom_error_ui")):
-        if fresh and int(state.get("last_text_len") or 0) > 0:
+        if fresh and _safe_int(state.get("last_text_len")) > 0:
             try:
                 dom_text = await cdp.eval(_READ_LAST_DOM_TEXT)
             except Exception:
@@ -1825,8 +1829,8 @@ def _classify_empty_recheck(
         and turn.get("found") is not False
     )
     if valid_turn and (
-        int(turn.get("textLength") or 0) > 0
-        or int(turn.get("thoughtsLength") or 0) > prior_thoughts_len
+        _safe_int(turn.get("textLength")) > 0
+        or _safe_int(turn.get("thoughtsLength")) > prior_thoughts_len
     ):
         return "recovered"
     if not isinstance(state, dict):
@@ -1841,7 +1845,7 @@ def _classify_empty_recheck(
             state.get("generating")
             or state.get("loading_ui")
             or (fresh and text and not _DOM_INLINE_ERROR_RE.match(text))
-            or (fresh and int(state.get("media") or 0) > 0)
+            or (fresh and _safe_int(state.get("media")) > 0)
             or (fresh and hint and not _GENERIC_STATUS_HINT_RE.match(hint))
             or snapshot.get("mcpCard")
         ):
