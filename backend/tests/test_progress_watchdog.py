@@ -75,6 +75,10 @@ class TestProgressWatchdog(unittest.TestCase):
         self.assertEqual(wd_small.hard_step_fuse, 40)
         wd_large = ProgressLeaseWatchdog([f"f{i}.py" for i in range(10)])
         self.assertEqual(wd_large.hard_step_fuse, 50)  # max(40, 10 + 4*10)
+        wd_readonly = ProgressLeaseWatchdog([], readonly=True)
+        self.assertEqual(wd_readonly.hard_step_fuse, 120)
+        for i in range(60):
+            self.assertFalse(wd_readonly.record_operation(f"read_{i}", kind="tool").tripped)
 
         for i in range(39):
             self.assertFalse(wd_small.record_operation(f"op_{i}", kind="tool").tripped)

@@ -1265,6 +1265,7 @@ async def run_start_job(
                 active_watchdog = watchdog_cls(
                     declared_targets=tracked_files,
                     error_loop_limit=2 if not readonly else 3,
+                    readonly=readonly,
                 )
             engine_invoked = True
             res = await _run(session_id, full_prompt)

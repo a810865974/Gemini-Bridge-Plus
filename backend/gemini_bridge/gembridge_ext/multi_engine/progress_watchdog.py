@@ -164,6 +164,7 @@ class ProgressLeaseWatchdog:
         hard_trip_input_tokens: int = 300_000,
         stall_steps_limit: int = 5,
         edit_grace_sec: float = 30.0,
+        readonly: bool = False,
     ) -> None:
         norm_targets: list[str] = []
         seen: set[str] = set()
@@ -181,7 +182,9 @@ class ProgressLeaseWatchdog:
         self.hard_trip_input_tokens: int = max(1, int(hard_trip_input_tokens))
         self.stall_steps_limit: int = max(1, int(stall_steps_limit))
         self.edit_grace_sec: float = max(0.0, float(edit_grace_sec))
-        self.hard_step_fuse: int = max(40, 10 + 4 * max(1, len(self.declared_targets)))
+        self.readonly: bool = bool(readonly)
+        min_fuse = 120 if self.readonly else 40
+        self.hard_step_fuse: int = max(min_fuse, 10 + 4 * max(1, len(self.declared_targets)))
 
         self.steps: int = 0
         self.steps_since_change: int = 0
