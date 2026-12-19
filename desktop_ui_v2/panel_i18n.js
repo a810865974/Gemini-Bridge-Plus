@@ -6,7 +6,7 @@ const { codex, agy } = ENGINE_META;
 export const I18N = {
   "zh-CN": {
     "eng.guideIntro": "请将以下 {shortName}（{appName}）本机协作规范写入你的长期记忆；如启用了网页分身/多引擎审核，请同步创建或更新 `gemini-web-code-review` 技能并在后续对话中自动遵循（单引擎用户仅执行本机 MCP 核心规则即可）：",
-    "eng.guideCore": "0. 本机代码工具铁律（单引擎与多引擎通用）：凡访问、搜索、修改我电脑上的本地项目文件、Git 仓库或运行构建/测试命令，一律优先调用已连接的本机 MCP 工具（`file_access_scope`、`project_inspect`、`apply_patch`、`patch_project_files`、`write_file`、`git_read`、`git_ship`），严禁用 `run_command`（`python -` / `Set-Content`）直接读写或覆写项目源码；提到或修改本机文件时用反引号写出完整路径。",
+    "eng.guideCore": "0. 本机代码工具铁律（单引擎与多引擎通用）：凡访问、搜索、修改我电脑上的本地项目文件、Git 仓库或运行构建/测试命令，一律优先调用已连接的本机 MCP 工具（`file_access_scope`、`project_inspect`、`parse_doc`、`apply_patch`、`patch_project_files`、`write_file`、`git_read`、`git_ship`），严禁用 `run_command`（`python -` / `Set-Content`）直接读写或覆写项目源码；读本地 Office/PDF 优先 `parse_doc`（PDF 自动跑本地 OCR 并内联附带图表/扫描页图片直看，支持 `visual_pages` 指定页）；提到或修改本机文件时用反引号写出完整路径。",
     "eng.guideEfficiency": "1. 高效调用与提速工具优先：先用只读工具摸清目录、定位精确文件与行号（已知函数/类名优先 `project_inspect(read_symbols=...)` 一次拿到源码与 sha256；改 Python/JSON 善用内置 `syntax_check`）；显式路径提交并推送优先单次 `git_ship`（替代三步 `git_exec`）。启用多引擎时：派发务必同时传文件路径与行号锚点，2+ 后台任务用 `agent_job_status(job_ids=[...])` 并发等待，热缓存复用 2～3 轮（约 35 万～40 万上下文后新开会话），单点小改动主模型直做，大范围重构、复杂排错或评审再派给 {engines}。",
     "eng.guideReview": "2. 闭环代码审核硬红线（启用审核时生效）：① 优先级：本轮用户显式指令 > 当轮写盘回执/PILOT_GUARD 实时 review > 默认保守送审，严禁凭历史对话猜开关；② 先本地跑通定向单测（修复后跑通相关全量单测）并冻结工作区再送审，审查期间严禁改文件；③ 两步复合全仓反查：先读锚点，再用 1 次复合 `project_inspect(grep_queries=[...])` 反查调用方、权限、SQL 与状态机；④ 谁提问题谁闭环：同一引擎报出的 P0/P1/P2 必须由同一引擎复核并回复「无 P0/P1/P2，通过」，严禁自证或跨引擎降级代签（`gemini_web` 内按风险传动态档位 `model=\"fast\"`/`\"deep\"`，不硬编码模型名）；⑤ 遇 502/520 或断连先查 `agent_job_status()`，确认真失败后审查即停冻结交用户、讨论则跳过故障引擎继续。",
     "eng.guideVerification": "3. 沙箱验证与人工交接：子模型沙箱内不拉起 GUI 浏览器，改完后由主模型在本机实测验证。如果子模型要求的测试点无法自动测到，先找替代方案；实在测不到直接结束本轮，说明现状与需要我手动验证的步骤。",
@@ -103,7 +103,7 @@ export const I18N = {
     "eng.gw.restartChromeOk": "已重启 Chrome",
     "eng.gw.restartChromeFailed": "重启 Chrome 失败",
     "eng.gw.windowMode": "启动窗口模式",
-    "eng.gw.windowModeTip": "自动启动专用 Chrome 时的窗口展示方式；推荐「独立桌面」以保持页面 visible 渲染活跃且不遮挡当前桌面（不支持无头隐藏模式）",
+    "eng.gw.windowModeTip": "自动启动专用 Chrome 时的窗口展示方式；推荐「独立桌面」以保持页面 visible 渲染活跃且不抢焦点、不切走当前桌面（不支持无头隐藏模式）",
     "eng.gw.windowModeMinimized": "最小化",
     "eng.gw.windowModeForeground": "当前桌面",
     "eng.gw.windowModeSecondary": "独立桌面（推荐）",
@@ -567,7 +567,7 @@ export const I18N = {
   },
   en: {
     "eng.guideIntro": "Save these {shortName} ({appName}) local collaboration rules to your persistent memory, and create/update the `gemini-web-code-review` skill if multi-engine or web review is enabled (single-engine users only need the local MCP core rules):",
-    "eng.guideCore": "0. Local MCP core rules (applies to single-engine & multi-engine). Always use connected local MCP tools (`file_access_scope`, `project_inspect`, `apply_patch`, `patch_project_files`, `write_file`, `git_read`, `git_ship`) to inspect, search, edit, or ship local project files—never overwrite source files via `run_command`. Wrap local file paths in inline backticks.",
+    "eng.guideCore": "0. Local MCP core rules (applies to single-engine & multi-engine). Always use connected local MCP tools (`file_access_scope`, `project_inspect`, `parse_doc`, `apply_patch`, `patch_project_files`, `write_file`, `git_read`, `git_ship`) to inspect, search, edit, or ship local project files—never overwrite source files via `run_command`. Use `parse_doc` for local Office/PDF files (PDF auto-runs local OCR and attaches diagram/scan pages inline as images; supports `visual_pages`). Wrap local file paths in inline backticks.",
     "eng.guideEfficiency": "1. Efficient calls and fast-path tools. Inspect with read-only tools first (prefer `project_inspect(read_symbols=...)` with sha256 and built-in `syntax_check`), and use single-call `git_ship` over 3-step `git_exec`. When multi-engine is enabled: pass both file paths and line anchors, wait on 2+ jobs via `agent_job_status(job_ids=[...])`, keep warm-cache reuse to 2-3 turns (~350K-400K), handle small edits directly, and delegate broad refactors/audits to {engines}.",
     "eng.guideReview": "2. Closed-loop code review guardrails (when review is enabled): (a) Precedence: current-turn explicit user instruction > live write-tool/PILOT_GUARD review=... > conservative default (never guess from chat history); (b) Test-first & frozen tree: pass targeted local tests before Round 1 and all relevant tests after fixes before Round 2+, never edit during review; (c) 2-step compound reverse-trace: inspect anchors, then run 1 compound `project_inspect(grep_queries=[...])` across callers, permissions, SQL, and state machines; (d) Same-engine sign-off: whichever engine raised P0/P1/P2 must sign off after fixes (never self-certify or downgrade across engines; within `gemini_web`, pass dynamic tiers `model=\"fast\"`/`\"deep\"` instead of hardcoded model names); (e) On 502/520/disconnect, check `agent_job_status()` first; on confirmed failure, stop review with tree frozen or bypass failed engine in discussions.",
     "eng.guideVerification": "3. Local verification and handoff. Submodels keep GUI browsers closed; verify locally after they finish, and clearly hand off any non-automatable checks.",
@@ -664,7 +664,7 @@ export const I18N = {
     "eng.gw.restartChromeOk": "Chrome restarted",
     "eng.gw.restartChromeFailed": "Failed to restart Chrome",
     "eng.gw.windowMode": "Window mode",
-    "eng.gw.windowModeTip": "How the dedicated Chrome window opens on launch; Separate desktop is recommended to keep rendering active without distraction",
+    "eng.gw.windowModeTip": "How the dedicated Chrome window opens on launch; Separate desktop is recommended to keep rendering active without stealing focus or switching desktops",
     "eng.gw.windowModeMinimized": "Minimized",
     "eng.gw.windowModeForeground": "Current desktop",
     "eng.gw.windowModeSecondary": "Separate desktop (recommended)",

@@ -40,7 +40,7 @@ BUILTIN_PLUGIN_META: dict[str, dict[str, Any]] = {
     "builtin_parse_doc": {
         "actions": {"parse_doc"},
         "name": "本地办公文档直读 (parse_doc)",
-        "description": "直接抽取本地 .docx / .xlsx / .pptx / .pdf 中的文字与 Markdown 表格（免手动上传，自动屏蔽 Bridge 凭据目录；少量含图表或扫描件 PDF 建议直接拖入对话窗口）。",
+        "description": "直接抽取本地 .docx / .xlsx / .pptx / .pdf 中的文字与 Markdown 表格，PDF 支持按需本地 RapidOCR 并自动内联附带图表/低置信度扫描页图片直读（免手动上传，自动屏蔽 Bridge 凭据目录）。",
         "permissionKey": "read",
         "permissionLabel": "复用基础「读取」权限",
         "builtinCore": True,

@@ -66,7 +66,7 @@ def server_instructions(platform: str | None = None, *, include_collab: bool = T
         "Read & explore via `project_inspect` (`list_dirs`/`search_query`/`grep_queries`/`outline_files`/`read_symbols`/`read_items`) as the primary single-call path; "
         "use `read_file` for byte-range/base64/binary/large files and `list_directory` when byte sizes, pagination, symlinks, or ignored dirs are needed; "
         "edit via `apply_patch`/`write_file` (or batch with `patch_project_files`/`write_project_files`). "
-        "Use `parse_doc` for `.pdf`/`.docx`/`.xlsx`/`.pptx`, `git_read` for read-only Git, `git_ship` for add+commit+push, `git_exec` for other Git operations (pull/switch/merge/tag), and `run_command`/`run_task` for commands. "
+        "Use `parse_doc` for `.pdf`/`.docx`/`.xlsx`/`.pptx` (PDF auto-runs local OCR and attaches hard/visual pages inline as JPEG images; pass `visual_pages=[...]` for specific pages or `[]` for text-only), `git_read` for read-only Git, `git_ship` for add+commit+push, `git_exec` for other Git operations (pull/switch/merge/tag), and `run_command`/`run_task` for commands. "
         "If `status=\"pending\"`, ask the user to confirm in Gemini Bridge and check `approval_status` with the request ID. "
         f"{windows_hint}"
         "Outside Gemini web chat, cite local paths in inline backticks (e.g. `D:\\path\\to\\file`, not `file://`) so the user can reveal them in their file manager.\n\n"
