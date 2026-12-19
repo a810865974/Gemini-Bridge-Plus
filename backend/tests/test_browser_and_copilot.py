@@ -410,6 +410,71 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
         self.assertEqual(mock_ask.call_args.kwargs["model"], "deep")
         self.assertEqual(mock_ask.call_args.kwargs["attach_repo_root"], Path("."))
 
+    def test_session_store_persistence_status_and_copilot_connect_cleanup_streaming(self):
+        import tempfile
+        from gemini_bridge.gembridge_ext.copilot_web.driver import CopilotWebDriver
+        from gemini_bridge.gembridge_ext.multi_engine.session_store import SessionStore
+
+        # 1. SessionStore records persistence failure and clears it on subsequent success
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            with patch(
+                "gemini_bridge.gembridge_ext.multi_engine.session_store.write_json",
+                side_effect=PermissionError("disk readonly"),
+            ):
+                store.save_session_entry("conv-1", {"engine": "codex", "updatedTs": 1.0})
+            st_fail = store.persistence_status()
+            self.assertFalse(st_fail["ok"])
+            self.assertEqual(st_fail["failure_count"], 1)
+            self.assertIn("sessions", st_fail["errors"])
+
+            store.save_session_entry("conv-1", {"engine": "codex", "updatedTs": 2.0})
+            st_ok = store.persistence_status()
+            self.assertTrue(st_ok["ok"])
+            self.assertEqual(st_ok["failure_count"], 1)
+            self.assertEqual(st_ok["errors"], {})
+
+        # 2. CopilotWebDriver closes CDP even when connect() raises
+        closed = {"n": 0}
+
+        class _FailConnectCdp:
+            def __init__(self, ws_url: str):
+                self.ws_url = ws_url
+
+            async def connect(self, timeout: float = 8.0) -> None:
+                raise RuntimeError("handshake failed")
+
+            async def close(self) -> None:
+                closed["n"] += 1
+
+        fake_tabs = [{"id": "c1", "title": "Copilot", "url": "https://copilot.cloud.microsoft/home", "wsUrl": "ws://127.0.0.1:9222/c1"}]
+        drv = CopilotWebDriver(port=9222)
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=fake_tabs)), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _FailConnectCdp):
+            with self.assertRaisesRegex(RuntimeError, "handshake failed"):
+                asyncio.run(drv.ask("hello"))
+        self.assertEqual(closed["n"], 1)
+
+        # 3. CopilotWebDriver streams on_text during _wait_response
+        chunks_seen: list[str] = []
+        poll_n = {"n": 0}
+
+        class _StreamCdp:
+            async def eval(self, expr: str, timeout: float = 5.0):
+                poll_n["n"] += 1
+                if poll_n["n"] == 1:
+                    return {"url": "https://copilot.cloud.microsoft/c/1", "login": False, "count": 1, "reply_text": "第一段", "done_toolbar": False, "has_retry": False, "generating": True, "model_label": "深度思考"}
+                return {"url": "https://copilot.cloud.microsoft/c/1", "login": False, "count": 1, "reply_text": "第一段+完整回复", "done_toolbar": True, "has_retry": False, "generating": False, "model_label": "深度思考"}
+
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver._SETTLE_GRACE_S", 0.01), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver._POLL_INTERVAL_S", 0.01):
+            st, txt, _, _, _ = asyncio.run(
+                drv._wait_response(_StreamCdp(), baseline_count=0, prev_text="", timeout_s=5.0, on_text=chunks_seen.append)
+            )
+        self.assertEqual(st, "ok")
+        self.assertEqual(txt, "第一段+完整回复")
+        self.assertEqual(chunks_seen, ["第一段", "第一段+完整回复"])
+
 
 if __name__ == "__main__":
     unittest.main()

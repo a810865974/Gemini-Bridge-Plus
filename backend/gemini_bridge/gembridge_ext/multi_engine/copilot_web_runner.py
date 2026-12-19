@@ -44,6 +44,15 @@ async def run_copilot_web_consult(
             "rawLog": "[copilot_web] cancelled before start\n",
         }
 
+    last_streamed_text = ""
+
+    def _emit_stream_text(chunk: str) -> None:
+        nonlocal last_streamed_text
+        if not on_text or not chunk or chunk == last_streamed_text:
+            return
+        last_streamed_text = chunk
+        on_text(chunk)
+
     ask_task = asyncio.create_task(
         driver.ask(
             prompt,
@@ -51,6 +60,7 @@ async def run_copilot_web_consult(
             attach_repo_root=project_root if attach_repo else None,
             timeout_s=eff_timeout,
             on_progress=on_progress,
+            on_text=_emit_stream_text if on_text else None,
         )
     )
     cancel_waiter: asyncio.Task[bool] | None = None
@@ -109,7 +119,7 @@ async def run_copilot_web_consult(
             on_model_applied(res.model_label, "")
         except Exception:
             pass
-    if on_text and res.text:
+    if on_text and res.text and res.text != last_streamed_text:
         try:
             on_text(res.text)
         except Exception:

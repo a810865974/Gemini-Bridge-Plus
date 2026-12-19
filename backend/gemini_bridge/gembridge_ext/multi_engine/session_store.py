@@ -1,6 +1,7 @@
 """Session index persistence and engine quota-cooldown tracking."""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import threading
 import time
@@ -9,6 +10,8 @@ from typing import Any
 from ...settings import read_json, write_json
 from .common import COOLDOWN_FILENAME, MAX_PERSISTED_SESSIONS, SESSIONS_INDEX_FILENAME
 
+_LOG = logging.getLogger(__name__)
+
 
 class SessionStore:
     """Thread-safe persisted index of engine sessions and rate-limit cooldown windows."""
@@ -16,8 +19,43 @@ class SessionStore:
     def __init__(self, state: Path) -> None:
         self.state = state
         self.lock = threading.Lock()
+        self.persistence_errors: dict[str, dict[str, Any]] = {}
+        self.persistence_failure_count = 0
         self.sessions_index: dict[str, dict[str, Any]] = self.load_sessions_index()
         self.cooldowns: dict[str, dict[str, Any]] = self.load_cooldowns()
+
+    def _persist(self, operation: str, path: Path, data: dict[str, Any]) -> None:
+        """Keep best-effort API compatibility while making failed disk writes observable."""
+        try:
+            write_json(path, data)
+        except Exception as exc:
+            self.persistence_failure_count += 1
+            self.persistence_errors[operation] = {
+                "operation": operation,
+                "path": str(path),
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+                "timestamp": time.time(),
+            }
+            _LOG.error(
+                "session_store_persistence_failed op=%s path=%s err=%s",
+                operation,
+                path,
+                exc,
+                extra={"operation": operation, "path": str(path), "error_type": type(exc).__name__},
+                exc_info=True,
+            )
+        else:
+            self.persistence_errors.pop(operation, None)
+
+    def persistence_status(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of recent persistence failures."""
+        with self.lock:
+            return {
+                "ok": not self.persistence_errors,
+                "failure_count": self.persistence_failure_count,
+                "errors": {k: dict(v) for k, v in self.persistence_errors.items()},
+            }
 
     def sessions_path(self) -> Path:
         return self.state / SESSIONS_INDEX_FILENAME
@@ -45,10 +83,7 @@ class SessionStore:
                 )
                 for old_k, _ in ordered[:-MAX_PERSISTED_SESSIONS]:
                     self.sessions_index.pop(old_k, None)
-            try:
-                write_json(self.sessions_path(), self.sessions_index)
-            except Exception:
-                pass
+            self._persist("sessions", self.sessions_path(), self.sessions_index)
 
     def get_session_entry(self, conv_id: str) -> dict[str, Any] | None:
         cid = str(conv_id or "").strip()
@@ -70,10 +105,7 @@ class SessionStore:
             return
         with self.lock:
             self.cooldowns[engine] = {"resetsAtTs": float(resets_at_ts), "reason": reason}
-            try:
-                write_json(self.cooldown_path(), self.cooldowns)
-            except Exception:
-                pass
+            self._persist("cooldowns", self.cooldown_path(), self.cooldowns)
 
     def check_cooldown(self, engine: str) -> str | None:
         with self.lock:
@@ -84,10 +116,7 @@ class SessionStore:
             now = time.time()
             if until <= now:
                 self.cooldowns.pop(engine, None)
-                try:
-                    write_json(self.cooldown_path(), self.cooldowns)
-                except Exception:
-                    pass
+                self._persist("cooldowns", self.cooldown_path(), self.cooldowns)
                 return None
             rem_min = max(1, int((until - now + 59) // 60))
             reason = str(entry.get("reason") or "quota_exhausted")

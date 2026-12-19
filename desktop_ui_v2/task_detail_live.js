@@ -22,6 +22,7 @@
     let finalizing = new Set();
     const settled = new Set();
     let pushTimer = null;
+    let pollTimer = null;
     let lastRefreshAt = 0;
     let lastGwDetailAt = 0;
 
@@ -137,15 +138,32 @@
       }, 220);
     }
 
-    function start() {
-      document.addEventListener("visibilitychange", () => {
-        if (document.hidden) clearPush();
-        else refreshVisible();
-      });
-      setInterval(() => refreshVisible(true), 1000);
+    function onVisibilityChange() {
+      if (document.hidden) clearPush();
+      else refreshVisible();
     }
 
-    return { loadTask, onStateChanged, start, reset };
+    function start() {
+      if (pollTimer !== null) return;
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      pollTimer = setInterval(() => refreshVisible(true), 1000);
+    }
+
+    function stop() {
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      clearPush();
+    }
+
+    function dispose() {
+      stop();
+      reset();
+    }
+
+    return { loadTask, onStateChanged, start, stop, dispose, reset };
   }
 
   window.taskDetailLive = { create, runningJobIds };

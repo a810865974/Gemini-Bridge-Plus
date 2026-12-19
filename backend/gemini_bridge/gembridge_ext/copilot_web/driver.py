@@ -28,7 +28,7 @@ from ..gemini_web.cdp_client import (
 
 COPILOT_HOME_URL = "https://copilot.cloud.microsoft/"
 _COPILOT_HOSTS = frozenset({"copilot.cloud.microsoft", "m365.cloud.microsoft", "copilot.microsoft.com"})
-_SETTLE_GRACE_S = 1.8
+_SETTLE_GRACE_S = 1.0
 _RETRY_ERROR_GRACE_S = 3.0
 _POLL_INTERVAL_S = 0.4
 _MAX_REPO_ZIP_BYTES = 40 * 1024 * 1024
@@ -448,6 +448,7 @@ class CopilotWebDriver:
         prev_text: str,
         timeout_s: float,
         on_progress: Callable[[str], None] | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> tuple[str, str, str, str, str]:
         """Return (status, text, model_label, latest_url, error)."""
         deadline = time.monotonic() + timeout_s
@@ -484,6 +485,11 @@ class CopilotWebDriver:
                     last_change = time.monotonic()
                     settled_since = None
                     retry_err_since = None
+                    if on_text and cur_text:
+                        try:
+                            on_text(cur_text)
+                        except Exception:
+                            pass
                     if on_progress and cur_text:
                         on_progress(f"Copilot 正在生成（已输出 {len(cur_text)} 字）...")
                 if thinking_text and thinking_text != last_thinking:
@@ -527,6 +533,7 @@ class CopilotWebDriver:
         attach_repo_root: str | Path | None = None,
         timeout_s: float = 180.0,
         on_progress: Callable[[str], None] | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> CopilotWebResult:
         clean_prompt = str(prompt or "").strip()
         if not clean_prompt:
@@ -539,8 +546,8 @@ class CopilotWebDriver:
             if not ws_url:
                 return CopilotWebResult(status="error", error="Copilot tab has no WebSocket URL.")
             cdp = CdpSession(ws_url)
-            await cdp.connect(timeout=8.0)
             try:
+                await cdp.connect(timeout=8.0)
                 # Wait briefly for page input ready (up to 15s for newly opened tab)
                 ready_deadline = time.monotonic() + 15.0
                 st0: dict[str, Any] = {}
@@ -607,6 +614,7 @@ class CopilotWebDriver:
                     prev_text=prev_text,
                     timeout_s=timeout_s,
                     on_progress=on_progress,
+                    on_text=on_text,
                 )
                 retried = False
                 if status in ("stalled", "empty_response"):
@@ -619,6 +627,7 @@ class CopilotWebDriver:
                             prev_text=prev_text,
                             timeout_s=min(timeout_s, 120.0),
                             on_progress=on_progress,
+                            on_text=on_text,
                         )
                 return CopilotWebResult(
                     status=status,
