@@ -83,7 +83,7 @@ class TestAgentConsultBatchEngines(unittest.TestCase):
                 return [
                     {
                         "jobId": jid,
-                        "status": "done",
+                        "status": "completed",
                         "engine": jid.removeprefix("j_"),
                         "badge": f"{jid} · done",
                         "digest": f"result for {jid}",
@@ -125,7 +125,8 @@ class TestAgentConsultBatchEngines(unittest.TestCase):
             self.assertEqual(wait_kwargs["project_id"], "proj_1")
 
             self.assertEqual([j["engine"] for j in res["jobs"]], ["codex", "agy"])
-            self.assertEqual([j["status"] for j in res["jobs"]], ["done", "done"])
+            self.assertEqual([j["status"] for j in res["jobs"]], ["completed", "completed"])
+            self.assertNotIn("waitError", res)
             for j in res["jobs"]:
                 self.assertNotIn("promptPreview", j)
 
@@ -133,6 +134,58 @@ class TestAgentConsultBatchEngines(unittest.TestCase):
             projected = project_result("agent_consult", res)
             self.assertTrue(projected["ok"])
             self.assertEqual(len(projected["jobs"]), 2)
+
+    def test_batch_wait_failure_preserves_started_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx, registered, _ = _make_fake_ctx(root)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            hub_bridge.register_extensions(ctx, state_dir)
+
+            async def start_job(self_mgr, **kwargs):
+                engine = kwargs["engine"]
+                status = "completed" if engine == "codex" else "running"
+                return {"jobId": f"j_{engine}", "engine": engine, "status": status}
+
+            with (
+                patch.object(MultiEngineManager, "start_job", new=start_job),
+                patch.object(MultiEngineManager, "wait_for_jobs", side_effect=RuntimeError("wait failed")),
+            ):
+                res = asyncio.run(
+                    registered["agent_consult"](prompt="review", engines=["codex", "agy"], wait_sec=5)
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["allDone"])
+            self.assertEqual(res["waitError"], "wait failed")
+            self.assertEqual(
+                [(job["jobId"], job["status"]) for job in res["jobs"]],
+                [("j_codex", "completed"), ("j_agy", "running")],
+            )
+
+    def test_batch_all_done_requires_terminal_statuses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx, registered, _ = _make_fake_ctx(root)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            hub_bridge.register_extensions(ctx, state_dir)
+
+            terminal = ("completed", "failed", "cancelled", "interrupted")
+            for status in (*terminal, "queued", "pending", "starting", "done"):
+                jobs = [
+                    {"jobId": "j_codex", "engine": "codex", "status": "completed"},
+                    {"jobId": "j_agy", "engine": "agy", "status": status},
+                ]
+                with (
+                    self.subTest(status=status),
+                    patch.object(MultiEngineManager, "start_job", new=AsyncMock(side_effect=jobs)),
+                ):
+                    res = asyncio.run(
+                        registered["agent_consult"](prompt="review", engines=["codex", "agy"], wait_sec=0)
+                    )
+                    self.assertEqual(res["allDone"], status in terminal)
 
     def test_batch_engines_wait_sec_zero_returns_initial_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -182,7 +235,7 @@ class TestAgentConsultBatchEngines(unittest.TestCase):
                 return {"jobId": f"j_{eng}", "status": "running", "engine": eng}
 
             async def _fake_wait_for_jobs(job_ids, **kwargs):
-                return [{"jobId": jid, "status": "done", "engine": "agy"} for jid in job_ids]
+                return [{"jobId": jid, "status": "completed", "engine": "agy"} for jid in job_ids]
 
             with (
                 patch.object(MultiEngineManager, "start_job", new=_fake_start_job),
@@ -207,7 +260,7 @@ class TestAgentConsultBatchEngines(unittest.TestCase):
             self.assertEqual(res["jobs"][0]["status"], "failed")
             self.assertIn("codex offline", res["jobs"][0]["error"])
             self.assertEqual(res["jobs"][1]["engine"], "agy")
-            self.assertEqual(res["jobs"][1]["status"], "done")
+            self.assertEqual(res["jobs"][1]["status"], "completed")
             self.assertEqual(mock_wait.call_args.args[0], ["j_agy"])
 
     def test_batch_engines_rejects_auto_and_invalid_inputs(self) -> None:

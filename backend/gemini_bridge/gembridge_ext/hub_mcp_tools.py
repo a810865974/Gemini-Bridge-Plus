@@ -40,6 +40,8 @@ TASK_ACTIONS = {"ctl_todo", "ctl_report"}
 POWER_PACK_ACTIONS = {"project_inspect", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab"}
 GIT_SHIP_ACTIONS = {"git_ship"}
 
+_TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
+
 _MODEL_JOB_CORE_KEYS = (
     "jobId",
     "status",
@@ -928,13 +930,18 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
             effective_wait = max(0, min(DEFAULT_SYNC_GRACE_SEC, int(wait_sec)))
 
         waited_by_id: dict[str, dict[str, Any]] = {}
+        wait_error: str | None = None
         if started_job_ids and effective_wait > 0:
-            waited_items = await me_mgr.wait_for_jobs(
-                started_job_ids,
-                wait_sec=effective_wait,
-                wait_mode=wait_mode,
-                project_id=project_id,
-            )
+            try:
+                waited_items = await me_mgr.wait_for_jobs(
+                    started_job_ids,
+                    wait_sec=effective_wait,
+                    wait_mode=wait_mode,
+                    project_id=project_id,
+                )
+            except Exception as wait_exc:
+                wait_error = str(wait_exc)
+                waited_items = []
             for item in waited_items:
                 if isinstance(item, dict):
                     jid = str(item.get("jobId") or "").strip()
@@ -971,13 +978,15 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
             projected_jobs.append(proj)
 
         all_done = all(
-            (j.get("ok") is False and "status" not in j) or j.get("status") != "running"
+            (j.get("ok") is False and "status" not in j)
+            or str(j.get("status") or "").lower() in _TERMINAL_JOB_STATUSES
             for j in projected_jobs
         )
         return {
             "ok": True,
             "allDone": all_done,
             "jobs": projected_jobs,
+            **({"waitError": wait_error} if wait_error is not None else {}),
             "pilotGuard": me_mgr.get_pilot_guard_watermark(),
         }
 
@@ -1077,7 +1086,8 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
                 delta_item = item if (include_log_tail or item.get("status") != "running") else preview_delta(item, item_pv)
                 projected_jobs.append(_project_agent_job_for_model(delta_item))
             all_done = all(
-                (j.get("ok") is False and "status" not in j) or j.get("status") != "running"
+                (j.get("ok") is False and "status" not in j)
+                or str(j.get("status") or "").lower() in _TERMINAL_JOB_STATUSES
                 for j in projected_jobs
             )
             return {

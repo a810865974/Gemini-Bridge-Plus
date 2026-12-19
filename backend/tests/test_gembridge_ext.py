@@ -1282,7 +1282,7 @@ class TestGemBridgeExt(unittest.TestCase):
 
         import fitz
         from PIL import Image, ImageDraw, ImageFont
-        from gemini_bridge.gembridge_ext import power_pack
+        from gemini_bridge.gembridge_ext import doc_parser
         from gemini_bridge.gembridge_ext.power_pack import parse_doc_impl
 
         def _make_text_png(label: str, size: tuple[int, int] = (520, 140)) -> bytes:
@@ -1477,10 +1477,10 @@ class TestGemBridgeExt(unittest.TestCase):
 
             # 2d. OCR budget truncation records exact ocr_next_page for clean resumption
             with patch.object(
-                power_pack,
+                doc_parser,
                 "_get_rapidocr",
                 return_value=(lambda _b: ([[None, "OK", 0.99]], None), None),
-            ), patch.object(power_pack, "_PDF_OCR_MAX_UNITS", 1):
+            ), patch.object(doc_parser, "_PDF_OCR_MAX_UNITS", 1):
                 res_trunc = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=True, visual_pages=[])
             self.assertTrue(res_trunc["ok"])
             self.assertTrue(res_trunc["ocr_truncated"])
@@ -1499,7 +1499,7 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertNotIn("[OCR", res_no_ocr["content"])
 
             # 3. Graceful fallback when RapidOCR is unavailable
-            with patch.object(power_pack, "_get_rapidocr", return_value=(None, "simulated missing")):
+            with patch.object(doc_parser, "_get_rapidocr", return_value=(None, "simulated missing")):
                 res_fallback = parse_doc_impl("mixed_scan.pdf", project_root=root, ocr=True)
             self.assertTrue(res_fallback["ok"])
             self.assertFalse(res_fallback["ocr_available"])

@@ -18,10 +18,8 @@ import stat
 import subprocess
 import sys
 import threading
-from types import ModuleType as _ModuleType
 from typing import Any
 
-from . import doc_parser as _doc_parser
 from .doc_parser import (
     MAX_DOC_BYTES as MAX_DOC_BYTES,
     SUPPORTED_DOC_EXTS as SUPPORTED_DOC_EXTS,
@@ -1629,50 +1627,3 @@ def project_inspect_impl(
         )
 
     return result
-
-
-# Keep legacy reads and mock.patch.object writes on the same OCR state.
-_DOC_PRIVATE = frozenset({
-    "_ocr_cache_get",
-    "_ocr_cache_put",
-    "_pixmap_to_ocr_input",
-    "_has_dml_provider",
-    "_get_rapidocr",
-    "_run_rapidocr",
-    "_flatten_alpha_to_white_png",
-    "_extract_embedded_image_bytes",
-    "_resolve_page_range",
-    "_extract_pdf_pypdf",
-    "_encode_pdf_visual_page",
-    "_collect_visual_pdf_pages",
-    "_extract_pdf",
-    "_extract_docx",
-    "_col_letters_to_idx",
-    "_extract_xlsx",
-    "_extract_pptx",
-} | {name for name in vars(_doc_parser) if name.startswith(("_PDF_", "_RAPIDOCR_"))})
-
-
-class _PowerPackModule(_ModuleType):
-    def __getattr__(self, name: str) -> Any:
-        if name in _DOC_PRIVATE:
-            return getattr(_doc_parser, name)
-        raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in _DOC_PRIVATE:
-            setattr(_doc_parser, name, value)
-        else:
-            super().__setattr__(name, value)
-
-    def __delattr__(self, name: str) -> None:
-        if name in _DOC_PRIVATE:
-            delattr(_doc_parser, name)
-        else:
-            super().__delattr__(name)
-
-    def __dir__(self) -> list[str]:
-        return sorted(set(super().__dir__()) | _DOC_PRIVATE)
-
-
-sys.modules[__name__].__class__ = _PowerPackModule
