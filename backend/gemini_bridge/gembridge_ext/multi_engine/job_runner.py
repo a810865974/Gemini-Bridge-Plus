@@ -65,11 +65,34 @@ from .prompt_hygiene import (
     _resolve_supported_effort,
     build_hygiene_prefix,
 )
-from .runtime import _terminate_subprocess_tree
+from .runtime import ProgressMessage, _terminate_subprocess_tree, build_operation_signature
 from .session_router import SessionRouteDecision, decide_session_route
 from .usage import TurnUsage
 
 VALID_SESSION_POLICIES = {"auto", "resume", "fresh_with_handoff", "fresh_clean"}
+
+
+def _record_progress(watchdog: ProgressLeaseWatchdog, msg: str, project_root: Path | None = None) -> TripDecision:
+    if not isinstance(msg, ProgressMessage):
+        return watchdog.observe_progress_message(msg, project_root=project_root)
+    if msg.kind not in ("command", "tool"):
+        return TripDecision(False)
+    return watchdog.record_operation(
+        msg.signature, kind=msg.kind, is_read=msg.is_read, opaque=msg.opaque,
+        display=str(msg), operation_id=msg.operation_id,
+    )
+
+
+def _record_command_result(watchdog: ProgressLeaseWatchdog, evt: dict[str, Any]) -> TripDecision:
+    command = evt.get("command", "")
+    sig = evt.get("commandSig") or build_operation_signature("command", command=command)[0]
+    started = watchdog.consume_command_start(sig)
+    if evt.get("exitCode") is None:
+        return TripDecision(False)
+    return watchdog.record_command_result(
+        evt["exitCode"], evt.get("output", ""), command=command,
+        count_step=not started, command_sig=sig,
+    )
 
 
 def _mgr_attr(name: str, default: Any) -> Any:
@@ -1046,11 +1069,14 @@ async def run_start_job(
 
             mgr._start_hud_worker(_publish())
 
-    def _on_progress(msg: str) -> None:
+    def _set_hud_progress(msg: str) -> None:
         job["progress"] = f"[{badge}] {msg}"
         job["lastEventTs"] = time.time()
+
+    def _on_progress(msg: str) -> None:
+        _set_hud_progress(msg)
         if active_watchdog is not None and not cancel_ev.is_set():
-            dec = active_watchdog.observe_progress_message(msg, project_root=project_root)
+            dec = _record_progress(active_watchdog, msg, project_root)
             if dec.tripped:
                 _handle_watchdog_trip(dec)
 
@@ -1085,11 +1111,7 @@ async def run_start_job(
     def _on_tool_result(evt: dict[str, Any]) -> None:
         if active_watchdog is None or cancel_ev.is_set() or evt.get("kind") != "command":
             return
-        if evt.get("exitCode") is None:
-            return
-        dec = active_watchdog.record_command_result(
-            evt["exitCode"], evt.get("output", ""), command=evt.get("command", ""),
-        )
+        dec = _record_command_result(active_watchdog, evt)
         if dec.tripped:
             _handle_watchdog_trip(dec)
 
@@ -1136,6 +1158,8 @@ async def run_start_job(
         job["lastEventTs"] = time.time()
 
     async def _run(session_id: str, request_prompt: str) -> dict[str, Any]:
+        if active_watchdog is not None:
+            active_watchdog.begin_turn()
         options = dict(
             cwd=project_root, prompt=request_prompt, readonly=readonly, model=mdl, effort=eff,
             timeout_sec=t_sec, idle_timeout_sec=DEFAULT_IDLE_TIMEOUT_SEC, cancel_event=cancel_ev,
@@ -1296,7 +1320,7 @@ async def run_start_job(
                     if cp_id:
                         job["checkpointId"] = cp_id
 
-            _on_progress("执行中...")
+            _set_hud_progress("执行中...")
             session_id = effective_conv_id
             if guard_enabled and not is_web_engine(eng):
                 watchdog_cls = _mgr_attr("ProgressLeaseWatchdog", ProgressLeaseWatchdog)
@@ -1315,7 +1339,7 @@ async def run_start_job(
                     )
                 else:
                     job["idleRetried"] = True
-                    _on_progress("上游连接静默超时，正在重建连接自动续跑 (1/1)...")
+                    _set_hud_progress("上游连接静默超时，正在重建连接自动续跑 (1/1)...")
                     res, session_id = await _retry_readonly_turn(
                         res, session_id,
                         "The previous upstream connection stalled after tool execution. "
@@ -1329,7 +1353,7 @@ async def run_start_job(
                 and not cancel_ev.is_set()
             ):
                 job["permissionRetried"] = True
-                _on_progress("AGY 只读模式触发权限拒绝，正在自动纠偏续跑 (1/1)...")
+                _set_hud_progress("AGY 只读模式触发权限拒绝，正在自动纠偏续跑 (1/1)...")
                 denied_note = str(res.get("error") or "headless permission denied").splitlines()[0][:200]
                 correction_prompt = (
                     f"Your previous tool call was denied in headless read-only mode ({denied_note}). "
@@ -1385,7 +1409,7 @@ async def run_start_job(
 
             # Optional local verification command(s) (sequential, short-circuit on failure)
             if norm_verify_cmds and not readonly and final_status == "completed":
-                _on_progress(f"本地验证: {norm_verify_cmds[0][:60]}")
+                _set_hud_progress(f"本地验证: {norm_verify_cmds[0][:60]}")
                 v_rc, v_out = await mgr._run_verify_cmds(project_root, norm_verify_cmds, cancel_event=cancel_ev)
                 if cancel_ev.is_set():
                     final_status = "interrupted"

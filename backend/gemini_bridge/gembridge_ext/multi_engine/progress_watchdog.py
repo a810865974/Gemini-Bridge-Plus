@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -196,7 +197,11 @@ class ProgressLeaseWatchdog:
         self.change_revision: int = 0
         self.file_edit_counts: dict[str, int] = {}
         self.file_hash_history: dict[str, list[str]] = {}
-        self._last_error_key: tuple[str, str] | None = None
+        self._last_error_key: tuple[str, int, str] | None = None
+        self._seen_operations: dict[str, bool] = {}  # True until the first concrete update.
+        self._opaque_commands: dict[str, str] = {}
+        self._before_opaque: tuple[str, str, int, int] | None = None
+        self._pending_commands: Counter[str] = Counter()
         self._last_error_rev: int = -1
         self.consecutive_same_error: int = 0
         self._last_op_sig: str = ""
@@ -238,6 +243,7 @@ class ProgressLeaseWatchdog:
         self.steps_since_change = 0
         self.last_change_mono = time.monotonic() if now is None else float(now)
         self.change_revision += 1
+        self._before_opaque = None
         self._last_error_key = None
         self.consecutive_same_error = 0
         self._last_op_sig = ""
@@ -255,19 +261,36 @@ class ProgressLeaseWatchdog:
             return self._trip("churn", f"文件 {rel} 在单次任务内被累计改写 {self.file_edit_counts[key]} 次（阈值 {self.churn_limit}）。")
         return self._check_hard_fuse()
 
-    def record_command_result(self, exit_code: int, output: str = "", *, command: str = "") -> TripDecision:
+    def begin_turn(self) -> None:
+        """Transport IDs and outstanding starts only belong to one engine invocation."""
+        self._seen_operations.clear()
+        self._opaque_commands.clear()
+        self._before_opaque = None
+        self._pending_commands.clear()
+
+    def consume_command_start(self, signature: str) -> bool:
+        if not self._pending_commands[signature]:
+            return False
+        self._pending_commands[signature] -= 1
+        return True
+
+    def record_command_result(
+        self, exit_code: int, output: str = "", *, command: str = "",
+        count_step: bool = True, command_sig: str = "",
+    ) -> TripDecision:
         if self.tripped_decision is not None:
             return self.tripped_decision
-        self.steps += 1
-        self.steps_since_change += 1
+        if count_step:
+            self.steps += 1
+            self.steps_since_change += 1
         rc = int(exit_code)
         if rc == 0:
             self._last_error_key = None
             self.consecutive_same_error = 0
             return self._check_hard_fuse()
-        norm_cmd = " ".join(str(command or "").split()).strip().lower()
+        cmd_key = command_sig or " ".join(str(command or "").split()).strip().lower()
         fp = normalize_error_fingerprint(output) or f"exit:{rc}"
-        err_key = (norm_cmd, fp)
+        err_key = (cmd_key, rc, fp)
         if err_key == self._last_error_key and self._last_error_rev == self.change_revision:
             self.consecutive_same_error += 1
         else:
@@ -281,21 +304,50 @@ class ProgressLeaseWatchdog:
             )
         return self._check_hard_fuse()
 
-    def record_operation(self, signature: str, *, kind: str = "tool") -> TripDecision:
+    def record_operation(
+        self, signature: str, *, kind: str = "tool", is_read: bool | None = None,
+        opaque: bool = False, display: str = "", operation_id: str = "",
+    ) -> TripDecision:
         """Record a non-reasoning tool/command operation for repeat-loop & hard-fuse tracking."""
         if self.tripped_decision is not None:
             return self.tripped_decision
         if str(kind or "").strip().lower() == "reasoning":
             return TripDecision(False)
-        self.steps += 1
-        self.steps_since_change += 1
-        sig = " ".join(str(signature or "").split()).strip().lower()
+        upgrading = False
+        if operation_id:
+            previous = self._seen_operations.get(operation_id)
+            if previous is False or (previous is True and opaque):
+                return TripDecision(False)
+            upgrading = previous is True
+            self._seen_operations[operation_id] = opaque
+        if upgrading:
+            old_sig = self._opaque_commands.pop(operation_id, None)
+            if old_sig:
+                self.consume_command_start(old_sig)
+            # Replace an immediately preceding placeholder without breaking a real repeat run.
+            if self._before_opaque and self._before_opaque[0] == operation_id:
+                _, self._last_op_sig, self._last_op_rev, self.consecutive_same_op = self._before_opaque
+        else:
+            self.steps += 1
+            self.steps_since_change += 1
+        self._before_opaque = None
+        if kind == "command" and signature:
+            self._pending_commands[signature] += 1
+            if opaque and operation_id:
+                self._opaque_commands[operation_id] = signature
+        sig = str(signature or "")
+        if not sig.startswith("op:v1:"):
+            sig = " ".join(sig.split()).lower()
+        if opaque or _OPAQUE_REPEAT_SKIP_RE.fullmatch(sig):
+            if opaque and operation_id:
+                self._before_opaque = (operation_id, self._last_op_sig, self._last_op_rev, self.consecutive_same_op)
+            self._last_op_sig = ""
+            self.consecutive_same_op = 0
+            return self._check_hard_fuse()
         if sig:
-            if _OPAQUE_REPEAT_SKIP_RE.fullmatch(sig):
-                self._last_op_sig = ""
-                self.consecutive_same_op = 0
-                return self._check_hard_fuse()
-            if _READ_OP_RE.search(sig):
+            if is_read is None:
+                is_read = bool(_READ_OP_RE.search(sig))
+            if is_read:
                 self.read_ops_total += 1
                 self.read_ops_unique.add(sig)
             if sig == self._last_op_sig and self._last_op_rev == self.change_revision:
@@ -305,9 +357,13 @@ class ProgressLeaseWatchdog:
                 self._last_op_rev = self.change_revision
                 self.consecutive_same_op = 1
             if self.consecutive_same_op >= self.repeat_loop_limit:
+                label = re.sub(
+                    r"(?i)\b(token|password|secret|api[_-]?key|bearer)[\s:=]+\S+",
+                    r"\1 ***", display or sig,
+                )
                 return self._trip(
                     "repeat_loop",
-                    f"完全相同的操作（{sig[:80]}）在 0 次文件修改期间连续重复 {self.consecutive_same_op} 次（阈值 {self.repeat_loop_limit}）。",
+                    f"完全相同的操作（{label[:80]}）在 0 次文件修改期间连续重复 {self.consecutive_same_op} 次（阈值 {self.repeat_loop_limit}）。",
                 )
         return self._check_hard_fuse()
 

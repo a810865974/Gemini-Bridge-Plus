@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from collections.abc import Awaitable, Callable
@@ -113,6 +115,90 @@ async def drain_stderr(stream, listeners, capture=None, raw=None):
             sink.feed(block)
 
 
+_READ_TOOLS = {
+    "read_file", "read_slices", "view_file", "read_lines", "read_project_files",
+    "read", "view", "open", "cat", "grep", "rg", "search", "batch_search",
+    "glob", "find", "list_dir", "outline", "quick_outline", "web_search",
+    "websearch", "google_search", "googlesearch", "select-string", "get-content",
+}
+_READ_COMMAND = re.compile(
+    r"(?<![\w.-])(?:get-content|select-string|get-childitem|cat|rg|grep|findstr|"
+    r"head|tail|ls|dir|gc|sls|read_text|read_bytes)\b|\.read_(?:text|bytes)\(",
+    re.IGNORECASE,
+)
+_COMMAND_NAMES = {"run_command", "command_execution", "run_shell_command", "commandexecution", "command"}
+_PATH_KEYS = {"path", "paths", "file", "files", "filepath", "filepaths", "targetfile",
+              "targetfiles", "directory", "directorypath", "dir", "cwd", "root", "searchpath",
+              "absolutepath", "searchdirectory"}
+_TARGET_SUFFIXES = ("path", "paths", "file", "files", "dir", "directory", "query", "queries",
+                    "pattern", "patterns", "url", "urls", "symbol", "symbols", "range", "ranges")
+_TARGET_KEYS = _PATH_KEYS | {"query", "queries", "pattern", "patterns", "glob", "url",
+                             "urls", "target", "symbol", "symbols", "lineranges", "outlines",
+                             "text", "searchterm", "id", "uri"}
+
+
+def _canonical_args(value, key=""):
+    if isinstance(value, dict):
+        return {str(k): _canonical_args(v, str(k).replace("_", "").lower()) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_args(v, key) for v in value]
+    if isinstance(value, (str, os.PathLike)) and key in _PATH_KEYS:
+        return str(value).replace("\\", "/")
+    return value
+
+
+def _has_target(value, target=None):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            key = str(k).replace("_", "").lower()
+            if _has_target(v, target or key in _TARGET_KEYS or key.endswith(_TARGET_SUFFIXES)):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_has_target(v, target) for v in value)
+    return target is not False and (bool(value.strip()) if isinstance(value, str) else value is not None)
+
+
+def build_operation_signature(kind, *, command="", name="", params=None) -> tuple[str, bool, bool]:
+    """Return stable identity, read classification and whether the target is unknown."""
+    if kind == "command":
+        payload = [str(part) for part in command] if isinstance(command, (list, tuple)) else str(command or "")
+        text = " ".join(payload) if isinstance(payload, list) else payload
+        opaque = not text.strip() or text.strip().casefold() in _COMMAND_NAMES or text.strip() == name
+        is_read = bool(_READ_COMMAND.search(text))
+        prefix = "op:v1:command:"
+    elif kind == "tool":
+        tool = str(name or "tool").strip()
+        payload = [tool, _canonical_args(params)]
+        is_read = tool.casefold() in _READ_TOOLS
+        opaque = is_read and not _has_target(params)
+        prefix = f"op:v1:tool:{tool}:"
+    else:
+        return "", False, False
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return prefix + hashlib.sha256(raw.encode("utf-8")).hexdigest(), is_read, opaque
+
+
+class ProgressMessage(str):
+    """HUD-compatible text with immutable, parameter-free operation metadata."""
+    __slots__ = ("kind", "signature", "is_read", "opaque", "operation_id")
+
+    def __new__(cls, display, *, kind, signature="", is_read=False, opaque=False, operation_id=""):
+        obj = super().__new__(cls, display)
+        object.__setattr__(obj, "kind", kind)
+        object.__setattr__(obj, "signature", signature)
+        object.__setattr__(obj, "is_read", is_read)
+        object.__setattr__(obj, "opaque", opaque)
+        object.__setattr__(obj, "operation_id", operation_id)
+        return obj
+
+    def __setattr__(self, key, value):
+        raise AttributeError("immutable progress metadata")
+
+    def __delattr__(self, key):
+        raise AttributeError("immutable progress metadata")
+
+
 def tool_label(name, params):
     if not isinstance(params, dict):
         return name[:80]
@@ -209,11 +295,17 @@ class TurnRuntime:
         _emit(self.on_text, "\n\n".join(self.preview.values())[-LIVE_PREVIEW_CHARS:])
 
     def progress(self, kind, *, command="", name="", params=None, started=False):
+        return self.progress_for_step("", kind, command=command, name=name, params=params, started=started)
+
+    def progress_for_step(self, operation_id, kind, *, command="", name="", params=None, started=False):
+        signature, is_read, opaque = build_operation_signature(kind, command=command, name=name, params=params)
         if kind == "command":
             if started:
                 self.commands += 1
-            if isinstance(command, list):
+            if isinstance(command, (list, tuple)):
                 command = " ".join(map(str, command))
+            elif command is None:
+                command = ""
             message = f"运行命令: {_summarize_command(command)}"
         elif kind == "command_done":
             self.commands = max(0, self.commands - 1)
@@ -229,7 +321,10 @@ class TurnRuntime:
             message = "正在编辑工作区文件"
         else:
             message = f"{self.label}: {tool_label(name or 'tool', params)}"
-        _emit(self.on_progress, message)
+        msg = ProgressMessage(message, kind=kind, signature=signature, is_read=is_read,
+                              opaque=opaque, operation_id=operation_id)
+        _emit(self.on_progress, msg)
+        return msg
 
     def tool_result(
         self,
@@ -241,14 +336,17 @@ class TurnRuntime:
         output: str = "",
         params: Any = None,
     ) -> None:
-        _emit(self.on_tool_result, {
+        result = {
             "kind": str(kind or "tool"),
             "name": str(name or ""),
             "command": str(command or ""),
             "exitCode": exit_code,
             "output": str(output or ""),
             "params": params,
-        })
+        }
+        if kind == "command":
+            result["commandSig"] = build_operation_signature("command", command=command)[0]
+        _emit(self.on_tool_result, result)
 
     def file_changed(self, path: str, *, content_hash: str | None = None) -> None:
         rel = str(path or "").strip()

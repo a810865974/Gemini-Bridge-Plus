@@ -8,6 +8,13 @@ from .runtime import StderrTail, TurnRuntime, _terminate_subprocess_tree, cancel
 # ---------------------------------------------------------------------------
 
 def _codex_item(turn, item, method, item_id):
+    op_id = item.get("id")
+
+    def progress(operation, **kwargs):
+        if op_id is not None and isinstance(turn, TurnRuntime):
+            return turn.progress_for_step(str(op_id), operation, **kwargs)
+        return turn.progress(operation, **kwargs)
+
     kind = item.get("type")
     if method == "item/completed":
         if kind == "agentMessage" and isinstance(item.get("text"), str):
@@ -30,7 +37,7 @@ def _codex_item(turn, item, method, item_id):
             if error:
                 turn.tool_error = str(error.get("message") if isinstance(error, dict) else error)[:180]
     elif kind == "commandExecution":
-        turn.progress("command", command=item.get("command"), started=method == "item/started")
+        progress("command", command=item.get("command"), started=method == "item/started")
     elif kind == "fileChange":
         turn.progress("edit")
     elif kind == "reasoning":
@@ -52,7 +59,7 @@ def _codex_item(turn, item, method, item_id):
                     candidates.append(joined)
             ws_target = next((v.strip() for v in candidates if isinstance(v, str) and v.strip()), None)
             params = {"query": ws_target} if ws_target else None
-        turn.progress("tool", name=str(item.get("tool") or kind), params=params)
+        progress("tool", name=str(item.get("tool") or kind), params=params)
 
 
 class CodexRpcClient:

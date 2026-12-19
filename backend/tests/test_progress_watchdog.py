@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -14,8 +15,203 @@ from gemini_bridge.gembridge_ext.multi_engine.progress_watchdog import (
     format_budget_hint,
     normalize_error_fingerprint,
 )
-from gemini_bridge.gembridge_ext.multi_engine.runtime import TurnRuntime
+from gemini_bridge.gembridge_ext.multi_engine.runtime import ProgressMessage, TurnRuntime, build_operation_signature
 from gemini_bridge.gembridge_ext.multi_engine.usage import TurnUsage
+
+
+class TestStructuredProgress(unittest.TestCase):
+    def setUp(self):
+        from gemini_bridge.gembridge_ext.multi_engine.job_runner import _record_command_result, _record_progress
+
+        self.wd = ProgressLeaseWatchdog(readonly=True)
+        self.messages = []
+        self.results = []
+        self.turn = TurnRuntime(
+            "agy", "session", "model", on_text=None, on_event=None, on_token_usage=None,
+            on_progress=self.messages.append, on_tool_result=self.results.append,
+        )
+        self.record = _record_progress
+        self.finish = _record_command_result
+
+    def emit(self, kind, **kwargs):
+        msg = self.turn.progress(kind, **kwargs)
+        self.assertIsInstance(msg, ProgressMessage)
+        self.assertIs(self.messages[-1], msg)
+        return self.record(self.wd, msg)
+
+    def test_paths_and_ranges_survive_identical_labels(self):
+        for i in range(6):
+            self.assertFalse(self.emit("tool", name="read_file", params={"path": f"{i}/driver.py"}).tripped)
+        self.assertEqual(len(set(self.messages)), 1)
+        for i in range(6):
+            params = {"path": "test_gembridge_ext.py", "start_line": i * 1000 + 1,
+                      "end_line": (i + 1) * 1000 if i < 5 else 6400}
+            self.assertFalse(self.emit("tool", name="read_file", params=params).tripped)
+        self.assertEqual(self.wd.read_ops_total, 12)
+        self.assertEqual(len(self.wd.read_ops_unique), 12)
+        for _ in range(4):
+            self.assertFalse(self.emit("tool", name="read_file", params=params).tripped)
+        self.assertEqual(self.emit("tool", name="read_file", params=params).reason, "repeat_loop")
+
+    def test_command_identity_independent_of_hud(self):
+        with patch("gemini_bridge.gembridge_ext.multi_engine.runtime._summarize_command") as summary:
+            summary.return_value = "读取 $t"
+            for i in range(6):
+                command = f'pwsh -Command "Get-Content $t | Select-Object -Skip {i}"'
+                self.assertFalse(self.emit("command", command=command).tripped)
+            self.assertEqual(len(set(self.messages)), 1)
+            self.assertEqual(len(self.wd.read_ops_unique), 6)
+            for i in range(5):
+                summary.return_value = f"new HUD {i}"
+                dec = self.emit("command", command=command)
+                self.assertEqual(dec.tripped, i == 4)
+            self.assertEqual(dec.reason, "repeat_loop")
+            self.assertIn("new HUD 4", dec.detail)
+
+    def test_exact_parameters_and_argv(self):
+        def key(**params):
+            return build_operation_signature("tool", name="grep", params=params)[0]
+
+        self.assertEqual(key(path=r"a\b", query="x"), key(query="x", path="a/b"))
+        for value in (0, False, []):
+            self.assertNotEqual(key(query="x"), key(query="x", id=value))
+        self.assertNotEqual(key(query="UserID"), key(query="userid"))
+        self.assertNotEqual(key(query="a b"), key(query="a  b"))
+        self.assertNotEqual(build_operation_signature("command", command=["cmd", "a b"]),
+                            build_operation_signature("command", command=["cmd", "a", "b"]))
+        msg = self.turn.progress("tool", name="view_file", params={"path": "a.py"})
+        with self.assertRaises(AttributeError):
+            msg.signature = "changed"
+
+    def test_opaque_interrupts_repeats_and_status_is_free(self):
+        for kind in ("reasoning", "command_done", "tool_done", "edit"):
+            self.emit(kind)
+        self.assertEqual(self.wd.steps, 0)
+        self.emit("tool", name="read_file", params={"path": "a"})
+        for _ in range(6):
+            self.assertFalse(self.emit("tool", name="read_file").tripped)
+        self.assertEqual(self.wd.steps, 7)
+        self.assertEqual(self.wd.read_ops_total, 1)
+        self.assertEqual(self.wd.consecutive_same_op, 0)
+
+    def test_command_completion_consumes_one_matching_start(self):
+        cmd = ["pwsh", "-Command", "Get-Content a.py"]
+        self.emit("command", command=cmd, started=True)
+        self.emit("command_done")
+        for i, command in enumerate(("other", cmd, cmd)):
+            self.turn.tool_result(kind="command", command=command, exit_code=0)
+            self.finish(self.wd, self.results[-1])
+            self.assertEqual(self.wd.steps, (2, 2, 3)[i])
+
+    def test_agy_step_updates_and_distinct_calls(self):
+        from gemini_bridge.gembridge_ext.multi_engine.agy_runner import _agy_event
+
+        def update(step_id):
+            _agy_event(self.turn, {"type": "step_update", "step_update": {
+                "step_id": step_id, "step_type": "tool", "state": "RUNNING",
+                "tool_name": "read_file", "tool_info": {"parameters": {"path": "a.py"}},
+            }})
+            return self.record(self.wd, self.messages[-1])
+
+        for _ in range(6):
+            self.assertFalse(update(0).tripped)
+        self.assertEqual(self.wd.steps, 1)
+        for i in range(1, 5):
+            self.assertFalse(update(i).tripped)
+        self.assertEqual(update(5).reason, "repeat_loop")
+        self.assertEqual(self.wd.steps, 6)
+
+    def test_agy_absolute_path_and_slice_targets(self):
+        for tool, params in (
+            ("view_file", {"AbsolutePath": r"C:\src\driver.py"}),
+            ("read_slices", {"lineRanges": [{"start": 0, "end": 10}]}),
+        ):
+            with self.subTest(tool=tool):
+                self.wd = ProgressLeaseWatchdog()
+                for i in range(6):
+                    dec = self.emit("tool", name=tool, params=params)
+                    self.assertFalse(self.messages[-1].opaque)
+                    self.assertEqual(dec.tripped, i == 5)
+                self.assertEqual(dec.reason, "repeat_loop")
+                self.assertEqual(self.wd.read_ops_total, 6)
+        for key in ("AbsolutePath", "SearchDirectory"):
+            first = build_operation_signature("tool", name="view_file", params={key: r"C:\src\a.py"})
+            second = build_operation_signature("tool", name="view_file", params={key: "C:/src/a.py"})
+            self.assertEqual(first, second)
+            self.assertFalse(first[2])
+        for key in ("symbols", "outlines", "includeFiles", "searchQueries", "sourceURLs", "pageRanges"):
+            self.assertFalse(build_operation_signature("tool", name="read_slices", params={key: ["a"]})[2])
+
+    def test_empty_command_and_tuple_argv(self):
+        self.emit("command", command=None, started=True)
+        self.turn.tool_result(kind="command", command="", exit_code=0)
+        self.finish(self.wd, self.results[-1])
+        self.assertEqual(self.wd.steps, 1)
+        self.assertFalse(self.wd.consume_command_start(self.messages[-1].signature))
+        argv = ("pwsh", "-Command", "Get-Content a.py")
+        first = self.turn.progress("command", command=argv)
+        second = self.turn.progress("command", command=list(argv))
+        self.assertEqual(first, second)
+        self.assertEqual(first.signature, second.signature)
+
+    def test_non_json_tool_args(self):
+        msg = self.turn.progress("tool", name="view_file", params={
+            1: {2: b"bytes"}, "AbsolutePath": Path("src/driver.py"), "tags": {"test"},
+        })
+        self.assertFalse(msg.opaque)
+        self.assertTrue(msg.signature.startswith("op:v1:tool:view_file:"))
+
+    def test_codex_item_updates_count_once_and_replace_pending_signature(self):
+        from gemini_bridge.gembridge_ext.multi_engine.codex_rpc import _codex_item
+
+        item = {"id": "cmd", "type": "commandExecution"}
+        _codex_item(self.turn, item, "item/started", None)
+        placeholder = self.messages[-1]
+        self.record(self.wd, placeholder)
+        item["command"] = "Get-Content a.py"
+        for _ in range(6):
+            _codex_item(self.turn, item, "item/updated", None)
+            self.assertFalse(self.record(self.wd, self.messages[-1]).tripped)
+        self.assertFalse(self.wd.consume_command_start(placeholder.signature))
+        self.turn.tool_result(kind="command", command=item["command"], exit_code=0)
+        self.finish(self.wd, self.results[-1])
+        self.assertFalse(self.wd.consume_command_start(self.messages[-1].signature))
+        self.assertEqual(self.wd.steps, 1)
+        self.assertEqual(self.wd.read_ops_total, 1)
+        for _ in range(6):
+            _codex_item(self.turn, {"id": "search", "type": "webSearch", "query": "abc"}, "item/updated", None)
+            self.assertFalse(self.record(self.wd, self.messages[-1]).tripped)
+        self.assertEqual(self.wd.steps, 2)
+
+    def test_agy_outer_step_id_upgrades_opaque_once(self):
+        from gemini_bridge.gembridge_ext.multi_engine.agy_runner import _agy_event
+
+        for i in range(6):
+            for params in (None, None, {"AbsolutePath": "a.py"}):
+                _agy_event(self.turn, {"type": "step_update", "step_id": i, "step_update": {
+                    "step_id": None, "step_type": "tool", "state": "RUNNING",
+                    "tool_name": "view_file", "tool_info": {"parameters": params},
+                }})
+                msg = self.messages[-1]
+                self.assertEqual(msg.operation_id, str(i))
+                dec = self.record(self.wd, msg)
+                self.assertEqual(dec.tripped, i == 5 and params is not None)
+            self.assertEqual(self.wd.steps, i + 1)
+            self.assertEqual(self.wd.steps_since_change, i + 1)
+            self.assertEqual(self.wd.read_ops_total, i + 1)
+        self.assertEqual(dec.reason, "repeat_loop")
+        self.assertEqual(len(self.wd.read_ops_unique), 1)
+
+    def test_retry_reuses_ids_but_preserves_repeat_history(self):
+        for _ in range(2):
+            self.wd.begin_turn()
+            self.wd.record_operation("same", operation_id="1")
+        self.assertEqual(self.wd.consecutive_same_op, 2)
+
+    def test_error_key_includes_exit_code_and_command_signature(self):
+        for code, sig in ((1, "a"), (1, "a"), (2, "a"), (2, "a"), (2, "b"), (2, "b")):
+            self.assertFalse(self.wd.record_command_result(code, "failure", command_sig=sig).tripped)
+        self.assertEqual(self.wd.record_command_result(2, "failure", command_sig="b").reason, "error_loop")
 
 
 class TestProgressWatchdog(unittest.TestCase):

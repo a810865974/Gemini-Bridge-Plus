@@ -150,6 +150,15 @@ def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
         if turn.status == "completed":
             turn.finish(result.get("status") or event.get("status"), error)
     elif kind == "step_update":
+        step_id = step.get("step_id")
+        if step_id is None:
+            step_id = event.get("step_id")
+
+        def progress(operation, **kwargs):
+            if step_id is not None and isinstance(turn, TurnRuntime):
+                return turn.progress_for_step(str(step_id), operation, **kwargs)
+            return turn.progress(operation, **kwargs)
+
         typ = str(step.get("step_type") or "").lower()
         state = str(step.get("state") or "").upper()
         info = step["tool_info"] if isinstance(step.get("tool_info"), dict) else {}
@@ -188,7 +197,7 @@ def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
                     output=output or error or result_data or "",
                 )
             else:
-                turn.progress("command", command=command or name, started=not turn.commands)
+                progress("command", command=command or name, started=not turn.commands)
         else:
             if completed and not error and name.lower() in _AGY_FILE_TOOLS:
                 for key in ("TargetFile", "file_path", "path", "Path", "FilePath", "filePath", "target_file"):
@@ -206,7 +215,7 @@ def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
                 if typ not in ("", "user_input", "system_message"):
                     turn.progress("tool_done", name=name)
             elif typ not in ("", "user_input", "system_message"):
-                turn.progress("tool", name=name, params=params)
+                progress("tool", name=name, params=params)
     elif kind in ("assistant", "message", "delta", "text"):
         piece = event.get("delta") or event.get("text") or event.get("content")
         if isinstance(piece, list):
