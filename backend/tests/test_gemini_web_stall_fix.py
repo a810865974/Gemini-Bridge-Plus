@@ -713,6 +713,232 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         self.assertIn("思考阶段停滞", res.error)
         self.assertLess(clock[0] - 300.0, 110.0)
 
+    async def test_empty_shell_with_generic_hint_triggers_empty_response_quickly(self) -> None:
+        clock = [500.0]
+
+        async def fake_sleep(dt: float):
+            clock[0] += 2.0
+
+        async def fake_read_turn(_cdp, _tid, summary_only=True):
+            return {
+                "found": True,
+                "summaryOnly": summary_only,
+                "protocol": "process_session",
+                "sawRequest": True,
+                "sawActivity": True,
+                "chunkCount": 5,
+                "textLength": 0,
+                "thoughtsLength": 0,
+                "done": False,
+                "end": False,
+            }
+
+        async def fake_state(_cdp, _res):
+            return {
+                "count": 1,
+                "media": 0,
+                "downloads": 0,
+                "generating": False,
+                "loading_ui": False,
+                "retry_visible": False,
+                "last_text_len": 0,
+                "status_hint": "Gemini 说",
+                "nonempty": False,
+            }
+
+        driver = drv.GeminiWebDriver()
+        res = drv.GeminiWebResult(ok=False, text="", model_applied="Neon")
+        with (
+            patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_read_turn", side_effect=fake_read_turn),
+            patch.object(drv, "_state", side_effect=fake_state),
+            patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
+        ):
+            await driver._stream(object(), "task-empty-shell", res, baseline=0, download_media=False, cancel_event=None)
+        self.assertEqual(res.status, "empty_response")
+        self.assertIn("空壳", res.error)
+        self.assertLess(clock[0] - 500.0, 20.0)
+
+    async def test_heartbeat_chunks_after_thoughts_do_not_extend_stall_timer(self) -> None:
+        clock = [600.0]
+        chunks = [3]
+
+        async def fake_sleep(dt: float):
+            clock[0] += 10.0
+
+        async def fake_read_turn(_cdp, _tid, summary_only=True):
+            chunks[0] += 1
+            return {
+                "found": True,
+                "summaryOnly": summary_only,
+                "protocol": "process_session",
+                "sawRequest": True,
+                "sawActivity": True,
+                "chunkCount": chunks[0],
+                "textLength": 0,
+                "thoughtsLength": 201,
+                "done": False,
+                "end": False,
+            }
+
+        async def fake_state(_cdp, _res):
+            return {
+                "count": 1,
+                "media": 0,
+                "downloads": 0,
+                "generating": True,
+                "loading_ui": False,
+                "retry_visible": False,
+                "last_text_len": 0,
+                "status_hint": "",
+                "nonempty": False,
+            }
+
+        driver = drv.GeminiWebDriver()
+        res = drv.GeminiWebResult(ok=False, text="", model_applied="Neon")
+        with (
+            patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_read_turn", side_effect=fake_read_turn),
+            patch.object(drv, "_state", side_effect=fake_state),
+            patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
+        ):
+            await driver._stream(object(), "task-hb-stall", res, baseline=0, download_media=False, cancel_event=None)
+        self.assertEqual(res.status, "zero_signal_stall")
+        self.assertIn("思考阶段停滞", res.error)
+        self.assertLess(clock[0] - 600.0, 115.0)
+
+    async def test_empty_shell_does_not_fire_during_active_tool_hint(self) -> None:
+        clock = [700.0]
+        step = [0]
+
+        async def fake_sleep(dt: float):
+            clock[0] += 3.0
+
+        async def fake_read_turn(_cdp, _tid, summary_only=True):
+            step[0] += 1
+            if step[0] >= 6:
+                return {
+                    "found": True,
+                    "summaryOnly": summary_only,
+                    "protocol": "process_session",
+                    "sawRequest": True,
+                    "sawActivity": True,
+                    "chunkCount": 6,
+                    "text": "工具执行完毕后的回复",
+                    "textLength": 10,
+                    "thoughtsLength": 0,
+                    "done": True,
+                    "end": True,
+                }
+            return {
+                "found": True,
+                "summaryOnly": summary_only,
+                "protocol": "process_session",
+                "sawRequest": True,
+                "sawActivity": True,
+                "chunkCount": 2,
+                "textLength": 0,
+                "thoughtsLength": 0,
+                "done": False,
+                "end": False,
+            }
+
+        async def fake_state(_cdp, _res):
+            return {
+                "count": 1,
+                "media": 0,
+                "downloads": 0,
+                "generating": False,
+                "loading_ui": False,
+                "retry_visible": False,
+                "last_text_len": 0,
+                "status_hint": "正在连接 ArcPilot",
+                "nonempty": False,
+            }
+
+        driver = drv.GeminiWebDriver()
+        res = drv.GeminiWebResult(ok=False, text="", model_applied="Neon")
+        with (
+            patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_read_turn", side_effect=fake_read_turn),
+            patch.object(drv, "_state", side_effect=fake_state),
+            patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
+        ):
+            await driver._stream(object(), "task-tool-wait", res, baseline=0, download_media=False, cancel_event=None)
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.text, "工具执行完毕后的回复")
+
+    async def test_empty_shell_does_not_fire_after_mcp_card_click_with_empty_hint(self) -> None:
+        clock = [800.0]
+        step = [0]
+
+        async def fake_sleep(dt: float):
+            clock[0] += 8.0
+
+        async def fake_read_turn(_cdp, _tid, summary_only=True):
+            step[0] += 1
+            if step[0] >= 8:
+                return {
+                    "found": True,
+                    "summaryOnly": summary_only,
+                    "protocol": "process_session",
+                    "sawRequest": True,
+                    "sawActivity": True,
+                    "chunkCount": 4,
+                    "text": "MCP 审批后正常回复",
+                    "textLength": 10,
+                    "thoughtsLength": 0,
+                    "done": True,
+                    "end": True,
+                }
+            return {
+                "found": True,
+                "summaryOnly": summary_only,
+                "protocol": "process_session",
+                "sawRequest": True,
+                "sawActivity": True,
+                "chunkCount": 2,
+                "textLength": 0,
+                "thoughtsLength": 0,
+                "done": False,
+                "end": False,
+            }
+
+        async def fake_state(_cdp, _res):
+            return {
+                "count": 1,
+                "media": 0,
+                "downloads": 0,
+                "generating": False,
+                "loading_ui": False,
+                "retry_visible": False,
+                "last_text_len": 0,
+                "status_hint": "",
+                "nonempty": False,
+            }
+
+        async def fake_detect_card(_cdp, include_last=False):
+            if step[0] <= 2:
+                return {"found": True, "fingerprint": "tool-fp-1", "choice": "allow_once", "buttonText": "允许"}
+            return None
+
+        driver = drv.GeminiWebDriver()
+        res = drv.GeminiWebResult(ok=False, text="", model_applied="Neon")
+        with (
+            patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_read_turn", side_effect=fake_read_turn),
+            patch.object(drv, "_state", side_effect=fake_state),
+            patch.object(drv, "_detect_mcp_approval_card", side_effect=fake_detect_card),
+            patch.object(drv, "_click_mcp_approval_card", new=AsyncMock(return_value={"cdpClicked": True})),
+        ):
+            await driver._stream(object(), "task-mcp-click-wait", res, baseline=0, download_media=False, cancel_event=None)
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.text, "MCP 审批后正常回复")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -565,6 +565,11 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       const data = (res.ok && res.data) ? res.data : { ok: false, message: res.error?.message || t(failKey) };
       toast(data.message || (data.ok ? t(okKey) : t(failKey)), !data.ok);
       if (data.windowState) nextWindowState = data.windowState;
+      if (data.windowMode) {
+        if (state.meConfig) state.meConfig.geminiWebWindowMode = data.windowMode;
+        const wmEl = document.getElementById("me-gw-window-mode");
+        if (wmEl) wmEl.value = data.windowMode;
+      }
     } finally {
       if (btnEl) {
         delete btnEl.dataset.busy;

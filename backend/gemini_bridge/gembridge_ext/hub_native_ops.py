@@ -405,7 +405,11 @@ def _op_gemini_web_move_secondary_desktop(request: dict[str, Any], directory: Pa
     from .multi_engine.gemini_web_runner import move_gemini_web_to_secondary_desktop
 
     eng = str(request.get("engine") or "gemini_web").strip().lower() or "gemini_web"
-    return _bridge()._run_coro_sync(move_gemini_web_to_secondary_desktop(get_multi_engine_config(directory), engine=eng))
+    res = _bridge()._run_coro_sync(move_gemini_web_to_secondary_desktop(get_multi_engine_config(directory), engine=eng))
+    if isinstance(res, dict) and res.get("ok") and (res.get("moved") or res.get("windowState") == "other_desktop"):
+        save_multi_engine_config(directory, {"geminiWebWindowMode": "secondary_desktop"})
+        res["windowMode"] = "secondary_desktop"
+    return res
 
 
 def _op_gemini_web_window_states(_request: dict[str, Any], directory: Path) -> dict[str, Any]:

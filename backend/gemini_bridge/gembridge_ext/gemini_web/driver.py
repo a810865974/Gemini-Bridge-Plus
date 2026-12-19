@@ -19,7 +19,14 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from .cdp_client import CdpError, CdpSession
-from .chrome_pool import APP_URL, ChromePoolConfig, ChromeTabPool, RateLimitedError, TabLease
+from .chrome_pool import (
+    APP_URL,
+    ChromePoolConfig,
+    ChromeTabPool,
+    RateLimitedError,
+    TabLease,
+    is_chrome_on_current_desktop,
+)
 from .net_tap import (
     begin_net_tap_turn,
     build_read_net_tap_turn_expr,
@@ -322,7 +329,9 @@ _HYDRATION_GRACE_S = 15.0
 _STALE_NAV_GRACE_S = 3.0
 _POST_LOAD_SETTLE_S = 0.8
 _EMPTY_RESPONSE_GRACE_S = 4.0
+_EMPTY_SHELL_GRACE_S = 8.0
 _PROGRESS_HEARTBEAT_S = 4.0
+_GENERIC_STATUS_HINT_RE = re.compile(r"^(?:gemini\s*(?:说|said)|model|assistant)$", re.IGNORECASE)
 _MARKDOWN_LIST_PREFIX_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+(.*)$")
 
 
@@ -1311,7 +1320,7 @@ async def _prepare_submission(
     result,
     *,
     submit_state: dict[str, bool] | None = None,
-    bring_to_front: bool = True,
+    bring_to_front: bool = False,
 ) -> str | None:
     cdp_cmds: list[tuple[str, dict[str, Any]]] = []
     if bring_to_front:
@@ -1386,8 +1395,19 @@ async def _dispatch_submission(cdp, task_id, connector_name, pool, result) -> No
     raise CdpError("Send button unavailable")
 
 
-async def _submit(cdp, task_id, prompt, pool, result, *, submit_state: dict[str, bool] | None = None):
-    connector_name = await _prepare_submission(cdp, prompt, result, submit_state=submit_state)
+async def _submit(
+    cdp,
+    task_id,
+    prompt,
+    pool,
+    result,
+    *,
+    submit_state: dict[str, bool] | None = None,
+    bring_to_front: bool = False,
+):
+    connector_name = await _prepare_submission(
+        cdp, prompt, result, submit_state=submit_state, bring_to_front=bring_to_front
+    )
     await _dispatch_submission(cdp, task_id, connector_name, pool, result)
 
 
@@ -1728,6 +1748,17 @@ class GeminiWebDriver:
         self.config = config or self.pool.config
         self._tab_modes: dict[str, tuple[str, str, str]] = {}
 
+    async def _should_bring_to_front(self) -> bool:
+        """Allow Page.bringToFront only in explicit foreground mode on the current desktop."""
+        if str(getattr(self.config, "window_mode", "") or "").strip().lower() != "foreground":
+            return False
+        if os.name != "nt":
+            return True
+        try:
+            return bool(await asyncio.to_thread(is_chrome_on_current_desktop, self.config))
+        except Exception:
+            return False
+
     async def ask(self, prompt, *, thinking_level="auto", model="auto", new_chat=False, tab_id=None,
                   complexity=None, skip_if_followup=None, strict_model: bool = False,
                   files=None, download_media=False, timeout_s=0.0, reuse_chat_limit: str | None = None,
@@ -1828,9 +1859,7 @@ class GeminiWebDriver:
                                 submit_state["in_progress"] = False
                             else:
                                 raise
-                    allow_bring_to_front = (
-                        str(getattr(self.config, "window_mode", "") or "").strip().lower() != "secondary_desktop"
-                    )
+                    allow_bring_to_front = await self._should_bring_to_front()
                     if _submit is _DEFAULT_SUBMIT:
                         prepared_connector = await _prepare_submission(
                             cdp,
@@ -1947,6 +1976,7 @@ class GeminiWebDriver:
                             and tmp_prompt_file is None
                         ):
                             did_retry = False
+                            first_attempt_diag = list(result.net_tap_diag or [])[-12:]
                             async with self.pool.send_lock:
                                 await self.pool.wait_pacing()
                                 baseline = int(st_after_stop.get("count", baseline) or 0)
@@ -1967,12 +1997,13 @@ class GeminiWebDriver:
                                 self.pool.check_cooldown()
                                 submit_state["in_progress"] = True
                                 if _submit is _DEFAULT_SUBMIT:
+                                    retry_btf = await self._should_bring_to_front()
                                     prepared_connector = await _prepare_submission(
                                         cdp,
                                         send_prompt,
                                         result,
                                         submit_state=submit_state,
-                                        bring_to_front=allow_bring_to_front,
+                                        bring_to_front=retry_btf,
                                     )
                                     submit_state["submitted"] = True
                                     await _dispatch_submission(
@@ -1990,11 +2021,30 @@ class GeminiWebDriver:
                                 did_retry = True
                             if did_retry:
                                 await _stream_guarded(cur_task_id, active_connector=connector_name)
+                                if first_attempt_diag:
+                                    prefixed = [
+                                        d if d.startswith("attempt1:") else f"attempt1:{d}"
+                                        for d in first_attempt_diag
+                                    ]
+                                    merged_diag = prefixed + [
+                                        d for d in (result.net_tap_diag or []) if d not in prefixed
+                                    ]
+                                    result.net_tap_diag = merged_diag[-32:]
                         elif result.status != "cancelled":
                             result.status = "stalled"
                             result.error = "Gemini Web 零输出停滞且未能停止生成"
                     elif retry_reason:
+                        prior_thoughts_len = len(result.thoughts or "")
                         if retry_reason == "empty_response":
+                            try:
+                                _pre_turn = await _read_turn(cdp, cur_task_id, summary_only=True)
+                                if isinstance(_pre_turn, dict):
+                                    prior_thoughts_len = max(
+                                        prior_thoughts_len,
+                                        int(_pre_turn.get("thoughtsLength") or 0),
+                                    )
+                            except Exception:
+                                pass
                             _emit(on_progress, "检测到 Gemini Web 空响应（仅刷新图标），自动点击刷新重试 1 次...")
                             delay = random.uniform(1.0, 1.8)
                         else:
@@ -2010,9 +2060,94 @@ class GeminiWebDriver:
                                 pass
                         if result.status != "cancelled":
                             did_retry = False
+                            resumed_orig = False
+                            first_attempt_diag = list(result.net_tap_diag or [])[-12:]
                             async with self.pool.send_lock:
                                 await self.pool.wait_pacing()
-                                retry_pt = await cdp.eval(_js(f"""
+                                if retry_reason == "empty_response":
+                                    # Re-verify DOM & original turn before clearing/resubmitting:
+                                    # if the original request recovered during the grace/pacing window,
+                                    # resume consuming it instead of discarding or double-submitting.
+                                    st_recheck = None
+                                    turn_recheck = None
+                                    try:
+                                        st_recheck = await _state(cdp, result)
+                                    except Exception:
+                                        st_recheck = None
+                                    try:
+                                        turn_recheck = await _read_turn(cdp, cur_task_id, summary_only=True)
+                                    except Exception:
+                                        turn_recheck = None
+                                    recheck_fresh = bool(
+                                        isinstance(st_recheck, dict)
+                                        and int(st_recheck.get("count") or 0) > baseline
+                                    )
+                                    recheck_dom_text_ok = False
+                                    if (
+                                        isinstance(st_recheck, dict)
+                                        and not st_recheck.get("dom_error_ui")
+                                        and recheck_fresh
+                                        and int(st_recheck.get("last_text_len") or 0) > 0
+                                    ):
+                                        try:
+                                            recheck_dom_raw = await cdp.eval(_READ_LAST_DOM_TEXT)
+                                        except Exception:
+                                            recheck_dom_raw = ""
+                                        recheck_dom_clean = (
+                                            recheck_dom_raw.strip()
+                                            if isinstance(recheck_dom_raw, str)
+                                            else ""
+                                        )
+                                        if recheck_dom_clean and not _DOM_INLINE_ERROR_RE.match(recheck_dom_clean):
+                                            recheck_dom_text_ok = True
+                                    recheck_hint_raw = (
+                                        str(st_recheck.get("status_hint") or "").strip()
+                                        if isinstance(st_recheck, dict)
+                                        else ""
+                                    )
+                                    recheck_hint = (
+                                        ""
+                                        if (recheck_hint_raw and _GENERIC_STATUS_HINT_RE.match(recheck_hint_raw))
+                                        else recheck_hint_raw
+                                    )
+                                    recheck_media = (
+                                        int(st_recheck.get("media") or 0)
+                                        if (isinstance(st_recheck, dict) and recheck_fresh)
+                                        else 0
+                                    )
+                                    recheck_mcp_card = None
+                                    if isinstance(st_recheck, dict) and not st_recheck.get("dom_error_ui"):
+                                        try:
+                                            recheck_mcp_card = await _detect_mcp_approval_card(
+                                                cdp, include_last=recheck_fresh
+                                            )
+                                        except Exception:
+                                            recheck_mcp_card = None
+                                    recheck_dom_ok = bool(
+                                        isinstance(st_recheck, dict)
+                                        and not st_recheck.get("dom_error_ui")
+                                        and (
+                                            st_recheck.get("generating")
+                                            or st_recheck.get("loading_ui")
+                                            or recheck_dom_text_ok
+                                            or recheck_media > 0
+                                            or bool(recheck_hint)
+                                            or bool(recheck_mcp_card)
+                                        )
+                                    )
+                                    recheck_turn_ok = bool(
+                                        isinstance(turn_recheck, dict)
+                                        and not turn_recheck.get("error")
+                                        and (
+                                            int(turn_recheck.get("textLength") or 0) > 0
+                                            or int(turn_recheck.get("thoughtsLength") or 0) > prior_thoughts_len
+                                        )
+                                    )
+                                    if recheck_dom_ok or recheck_turn_ok:
+                                        result.status = "ok"
+                                        result.error = ""
+                                        resumed_orig = True
+                                retry_pt = None if resumed_orig else await cdp.eval(_js(f"""
                                     if (responses.length <= {int(baseline)}) return null;
                                     const scope = last || document;
                                     let btn = [...scope.querySelectorAll(
@@ -2083,7 +2218,8 @@ class GeminiWebDriver:
                                     self.pool.mark_sent()
                                     did_retry = True
                                 elif (
-                                    retry_reason == "empty_response"
+                                    not resumed_orig
+                                    and retry_reason == "empty_response"
                                     and not files
                                     and tmp_prompt_file is None
                                 ):
@@ -2110,12 +2246,13 @@ class GeminiWebDriver:
                                     self.pool.check_cooldown()
                                     submit_state["in_progress"] = True
                                     if _submit is _DEFAULT_SUBMIT:
+                                        retry_btf = await self._should_bring_to_front()
                                         prepared_connector = await _prepare_submission(
                                             cdp,
                                             send_prompt,
                                             result,
                                             submit_state=submit_state,
-                                            bring_to_front=allow_bring_to_front,
+                                            bring_to_front=retry_btf,
                                         )
                                         submit_state["submitted"] = True
                                         await _dispatch_submission(
@@ -2131,8 +2268,20 @@ class GeminiWebDriver:
                                     result.empty_retried = True
                                     self.pool.mark_sent()
                                     did_retry = True
-                            if did_retry:
+                            if resumed_orig:
+                                _emit(on_progress, "原请求已恢复输出，继续等待完成...")
                                 await _stream_guarded(cur_task_id, active_connector=connector_name)
+                            elif did_retry:
+                                await _stream_guarded(cur_task_id, active_connector=connector_name)
+                                if first_attempt_diag:
+                                    prefixed = [
+                                        d if d.startswith("attempt1:") else f"attempt1:{d}"
+                                        for d in first_attempt_diag
+                                    ]
+                                    merged_diag = prefixed + [
+                                        d for d in (result.net_tap_diag or []) if d not in prefixed
+                                    ]
+                                    result.net_tap_diag = merged_diag[-32:]
                     if result.status == "zero_signal_stall":
                         result.status = "stalled"
                         result.error = result.error or "Gemini response stopped progressing"
@@ -2322,13 +2471,13 @@ class GeminiWebDriver:
             fresh = state.get("count", 0) > baseline
             media = state.get("media", 0) if fresh else 0
             status_hint = str(state.get("status_hint") or "").strip()
+            meaningful_hint = "" if (status_hint and _GENERIC_STATUS_HINT_RE.match(status_hint)) else status_hint
             generating = bool(state.get("generating"))
             loading_ui = bool(state.get("loading_ui"))
             has_real_output = bool(text_len > 0 or thoughts_len > 0 or media > 0)
-            # Only treat chunk_count as progress once real text/thoughts/media exists;
-            # metadata-only frames (cid/rid/rcid with 0 text & 0 thoughts) must NOT reset the stall timer.
-            effective_chunks = chunk_count if has_real_output else 0
-            cur = (text_len, thoughts_len, media, effective_chunks, status_hint)
+            # Only actual content/thought/media/hint growth resets the stall timer;
+            # empty protobuf/WebChannel heartbeat chunks must NEVER extend stall waits.
+            cur = (text_len, thoughts_len, media, meaningful_hint)
             now = monotonic()
             progressed = cur != prev
             if progressed:
@@ -2516,13 +2665,32 @@ class GeminiWebDriver:
                 and media == 0
                 and (retry_visible or dom_error_ui or turn.get("done") or turn.get("end"))
             )
-            if empty_dead and not mcp_card:
+            empty_shell_dead = bool(
+                fresh
+                and not progressed
+                and not generating
+                and not loading_ui
+                and not has_text
+                and thoughts_len == 0
+                and last_dom_text_len == 0
+                and media == 0
+                and not meaningful_hint
+                and not mcp_card_clicks
+                and turn.get("sawRequest")
+            )
+            if (empty_dead or empty_shell_dead) and not mcp_card:
                 if empty_dead_since is None:
                     empty_dead_since = now
-                elif now - empty_dead_since >= _EMPTY_RESPONSE_GRACE_S:
-                    result.status = "empty_response"
-                    result.error = "Gemini Web 返回空响应（生成已停止且无正文输出）"
-                    return
+                else:
+                    grace_s = _EMPTY_RESPONSE_GRACE_S if empty_dead else _EMPTY_SHELL_GRACE_S
+                    if now - empty_dead_since >= grace_s:
+                        result.status = "empty_response"
+                        result.error = (
+                            "Gemini Web 返回空响应（生成已停止且无正文输出）"
+                            if empty_dead
+                            else "Gemini Web 返回空壳响应（生成已停止且无正文输出）"
+                        )
+                        return
             else:
                 empty_dead_since = None
             stall_s = self.config.stall_timeout_s
@@ -2535,8 +2703,9 @@ class GeminiWebDriver:
                 and result.connector_activated is not False
                 and turn.get("sawRequest")
                 and not has_real_output
-                and not status_hint
+                and not meaningful_hint
                 and not mcp_card
+                and not mcp_card_clicks
                 and last_dom_text_len == 0
                 and (generating or loading_ui or chunk_count > 0)
             )
@@ -2565,12 +2734,12 @@ class GeminiWebDriver:
                 turn.get("sawRequest")
                 and not has_text
                 and media == 0
-                and (thoughts_len > 0 or bool(status_hint))
+                and (thoughts_len > 0 or bool(meaningful_hint))
                 and not mcp_card
                 and not mcp_card_clicks
-                and not _TOOL_ACTIVE_HINT_RE.search(status_hint)
+                and not _TOOL_ACTIVE_HINT_RE.search(meaningful_hint)
                 and last_dom_text_len == 0
-                and (generating or loading_ui or bool(status_hint))
+                and (generating or loading_ui or bool(meaningful_hint))
             )
             if is_thinking_stall and thinking_stall_s < stall_s and now - changed >= thinking_stall_s:
                 stall_snap = (

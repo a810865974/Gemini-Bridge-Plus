@@ -138,6 +138,8 @@ class TestGeminiWebWindowState(unittest.TestCase):
         ) as move_mock:
             out = _op_gemini_web_move_secondary_desktop({"engine": "gemini_web_2"}, self.state_dir)
         self.assertTrue(out["ok"])
+        self.assertEqual(out.get("windowMode"), "secondary_desktop")
+        self.assertEqual(get_multi_engine_config(self.state_dir)["geminiWebWindowMode"], "secondary_desktop")
         self.assertEqual(move_mock.call_args.kwargs["engine"], "gemini_web_2")
 
         with patch(
@@ -173,6 +175,30 @@ class TestGeminiWebWindowState(unittest.TestCase):
         # Single unlocked model gracefully maps both fast and deep to the sole model
         only_one = [models[0], models[1], {**models[2], "locked": True}]
         self.assertEqual(gw_driver._choose_model(only_one, "deep", res, strict=True)["testId"], "m1")
+
+    def test_should_bring_to_front_blocks_non_foreground_and_other_desktop(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_web import driver as gw_driver
+        from gemini_bridge.gembridge_ext.gemini_web.chrome_pool import ChromePoolConfig, ChromeTabPool
+
+        for mode in ("minimized", "secondary_desktop", ""):
+            cfg = ChromePoolConfig(window_mode=mode)
+            d = gw_driver.GeminiWebDriver(ChromeTabPool(cfg), cfg)
+            self.assertFalse(asyncio.run(d._should_bring_to_front()))
+
+        cfg_fg = ChromePoolConfig(window_mode="foreground")
+        d_fg = gw_driver.GeminiWebDriver(ChromeTabPool(cfg_fg), cfg_fg)
+        with (
+            patch.object(gw_driver.os, "name", "nt"),
+            patch.object(gw_driver, "is_chrome_on_current_desktop", return_value=False),
+        ):
+            self.assertFalse(asyncio.run(d_fg._should_bring_to_front()))
+        with (
+            patch.object(gw_driver.os, "name", "nt"),
+            patch.object(gw_driver, "is_chrome_on_current_desktop", return_value=True),
+        ):
+            self.assertTrue(asyncio.run(d_fg._should_bring_to_front()))
+        with patch.object(gw_driver.os, "name", "posix"):
+            self.assertTrue(asyncio.run(d_fg._should_bring_to_front()))
 
 
 if __name__ == "__main__":

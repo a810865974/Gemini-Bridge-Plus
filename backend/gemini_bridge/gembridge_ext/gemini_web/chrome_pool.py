@@ -237,7 +237,7 @@ def _windows_browser_action(cfg: ChromePoolConfig, *, terminate: bool) -> int:
         finally:
             kernel.CloseHandle(handle)
     for hwnd_int in restore_hwnds:
-        if is_window_on_current_desktop(hwnd_int) is False:
+        if is_window_on_current_desktop(hwnd_int) is not True:
             if not move_window_to_current_desktop(hwnd_int):
                 continue
         window = wt.HWND(hwnd_int)
@@ -352,6 +352,16 @@ def _windows_move_to_secondary_desktop(cfg: ChromePoolConfig) -> dict[str, Any]:
         if res.get("moved"):
             moved_any = True
     return {**last_res, "ok": moved_any, "moved": moved_any, "hwndCount": len(windows)}
+
+
+def is_chrome_on_current_desktop(cfg: ChromePoolConfig) -> bool:
+    """Fail-closed check: True only when Chrome has a window confirmed on the current desktop."""
+    if os.name != "nt":
+        return True
+    windows = _windows_find_chrome_windows(cfg)
+    if not windows:
+        return False
+    return all(w.get("onCurrentDesktop") is True for w in windows)
 
 
 async def inspect_chrome_window_state(
