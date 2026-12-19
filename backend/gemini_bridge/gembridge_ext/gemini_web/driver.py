@@ -1742,6 +1742,107 @@ _DEFAULT_DETECT_MCP_CARD = _detect_mcp_approval_card
 _DEFAULT_READ_NET_TAP_TURN = read_net_tap_turn
 
 
+async def _poll_empty_recheck_snapshot(
+    cdp: CdpSession, task_id: str, baseline: int, *, result: GeminiWebResult | None = None,
+) -> dict[str, Any]:
+    if (
+        _state is _DEFAULT_STATE
+        and _read_turn is _DEFAULT_READ_TURN
+        and _detect_mcp_approval_card is _DEFAULT_DETECT_MCP_CARD
+        and read_net_tap_turn is _DEFAULT_READ_NET_TAP_TURN
+        and is_net_tap_enabled()
+    ):
+        turn_expr = build_read_net_tap_turn_expr(task_id, summary_only=True)
+        detect_true = _mcp_approval_card_js(include_last=True, action="detect")
+        detect_false = _mcp_approval_card_js(include_last=False, action="detect")
+        expr = f"""(() => {{
+            let turn = null, state = null, domText = "", mcpCard = null;
+            try {{ turn = ({turn_expr}); }} catch (_) {{}}
+            try {{ state = ({_STATE}); }} catch (_) {{}}
+            const fresh = state && state.count > {int(baseline)};
+            if (state && !(fresh && state.dom_error_ui)) {{
+                if (fresh && state.last_text_len > 0) {{
+                    try {{ domText = ({_READ_LAST_DOM_TEXT}); }} catch (_) {{}}
+                }}
+                try {{
+                    const card = fresh ? ({detect_true}) : ({detect_false});
+                    if (card && card.found) mcpCard = card;
+                }} catch (_) {{}}
+            }}
+            return {{ turn, state, domText, mcpCard }};
+        }})()"""
+        try:
+            snapshot = await cdp.eval(expr, timeout=5.0)
+        except Exception:
+            return {}
+        if not isinstance(snapshot, dict):
+            return {}
+        if result is not None and isinstance(snapshot.get("state"), dict):
+            _apply_state_to_result(snapshot["state"], result)
+        return snapshot
+
+    try:
+        state = await _state(cdp, result or GeminiWebResult(False, ""))
+    except (_LoginRequired, RateLimitedError):
+        raise
+    except Exception:
+        state = None
+    try:
+        turn = await _read_turn(cdp, task_id, summary_only=True)
+    except Exception:
+        turn = None
+    dom_text = ""
+    card = None
+    fresh = isinstance(state, dict) and int(state.get("count") or 0) > baseline
+    if isinstance(state, dict) and not (fresh and state.get("dom_error_ui")):
+        if fresh and int(state.get("last_text_len") or 0) > 0:
+            try:
+                dom_text = await cdp.eval(_READ_LAST_DOM_TEXT)
+            except Exception:
+                pass
+        try:
+            card = await _detect_mcp_approval_card(cdp, include_last=fresh)
+        except Exception:
+            pass
+    return {"state": state, "turn": turn, "domText": dom_text, "mcpCard": card}
+
+
+def _classify_empty_recheck(
+    snapshot: dict[str, Any], baseline: int, prior_thoughts_len: int,
+) -> Literal["recovered", "safe_to_retry", "unknown"]:
+    state = snapshot.get("state")
+    turn = snapshot.get("turn")
+    valid_turn = (
+        isinstance(turn, dict)
+        and not turn.get("error")
+        and not turn.get("disabled")
+        and turn.get("installed") is not False
+        and turn.get("found") is not False
+    )
+    if valid_turn and (
+        int(turn.get("textLength") or 0) > 0
+        or int(turn.get("thoughtsLength") or 0) > prior_thoughts_len
+    ):
+        return "recovered"
+    if not isinstance(state, dict):
+        return "safe_to_retry" if valid_turn else "unknown"
+    fresh = int(state.get("count") or 0) > baseline
+    if not (fresh and state.get("dom_error_ui")):
+        raw = snapshot.get("domText")
+        text = raw.strip() if isinstance(raw, str) else ""
+        hint = str(state.get("status_hint") or "").strip()
+        if (
+            state.get("generating")
+            or state.get("loading_ui")
+            or (fresh and text and not _DOM_INLINE_ERROR_RE.match(text))
+            or (fresh and int(state.get("media") or 0) > 0)
+            or (fresh and hint and not _GENERIC_STATUS_HINT_RE.match(hint))
+            or snapshot.get("mcpCard")
+        ):
+            return "recovered"
+    return "safe_to_retry"
+
+
 class GeminiWebDriver:
     def __init__(self, pool: ChromeTabPool | None = None, config: ChromePoolConfig | None = None):
         self.pool = pool or ChromeTabPool(config)
@@ -1916,6 +2017,52 @@ class GeminiWebDriver:
                                     self.pool.mark_dirty(lease.tab_id)
                             raise
 
+                    async def _resubmit_turn(reason: Literal["zero_signal_stall", "empty_response"]) -> None:
+                        nonlocal cur_task_id
+                        await clear_net_tap_turn(cdp, cur_task_id)
+                        cur_task_id = uuid.uuid4().hex
+                        if _submit is not _DEFAULT_SUBMIT:
+                            retry_turn = await begin_net_tap_turn(cdp, cur_task_id)
+                            _check(retry_turn)
+                            if not retry_turn.get("ok"):
+                                raise CdpError(f"Cannot start network tap turn for {reason} resubmit")
+                        result.status = "ok"
+                        result.error = ""
+                        result.text = ""
+                        result.thoughts = ""
+                        result.rid = ""
+                        result.rcid = ""
+                        result.protocol = ""
+                        if reason == "zero_signal_stall":
+                            result.zero_signal_fresh = True
+                        self.pool.check_cooldown()
+                        submit_state["in_progress"] = True
+                        if _submit is _DEFAULT_SUBMIT:
+                            retry_btf = await self._should_bring_to_front()
+                            prepared_connector = await _prepare_submission(
+                                cdp,
+                                send_prompt,
+                                result,
+                                submit_state=submit_state,
+                                bring_to_front=retry_btf,
+                            )
+                            submit_state["submitted"] = True
+                            await _dispatch_submission(
+                                cdp, cur_task_id, prepared_connector, self.pool, result,
+                            )
+                        else:
+                            submit_state["submitted"] = True
+                            await _submit(
+                                cdp, cur_task_id, send_prompt, self.pool, result,
+                                submit_state=submit_state,
+                            )
+                        submit_state["in_progress"] = False
+                        if reason == "zero_signal_stall":
+                            result.zero_signal_retried = True
+                        else:
+                            result.empty_retried = True
+                        self.pool.mark_sent()
+
                     await _stream_guarded(cur_task_id, active_connector=connector_name)
                     retry_reason = ""
                     if (
@@ -1980,44 +2127,7 @@ class GeminiWebDriver:
                             async with self.pool.send_lock:
                                 await self.pool.wait_pacing()
                                 baseline = int(st_after_stop.get("count", baseline) or 0)
-                                await clear_net_tap_turn(cdp, cur_task_id)
-                                cur_task_id = uuid.uuid4().hex
-                                retry_turn = await begin_net_tap_turn(cdp, cur_task_id)
-                                _check(retry_turn)
-                                if not retry_turn.get("ok"):
-                                    raise CdpError("Cannot start network tap turn for zero_signal_stall resubmit")
-                                result.status = "ok"
-                                result.error = ""
-                                result.text = ""
-                                result.thoughts = ""
-                                result.rid = ""
-                                result.rcid = ""
-                                result.protocol = ""
-                                result.zero_signal_fresh = True
-                                self.pool.check_cooldown()
-                                submit_state["in_progress"] = True
-                                if _submit is _DEFAULT_SUBMIT:
-                                    retry_btf = await self._should_bring_to_front()
-                                    prepared_connector = await _prepare_submission(
-                                        cdp,
-                                        send_prompt,
-                                        result,
-                                        submit_state=submit_state,
-                                        bring_to_front=retry_btf,
-                                    )
-                                    submit_state["submitted"] = True
-                                    await _dispatch_submission(
-                                        cdp, cur_task_id, prepared_connector, self.pool, result,
-                                    )
-                                else:
-                                    submit_state["submitted"] = True
-                                    await _submit(
-                                        cdp, cur_task_id, send_prompt, self.pool, result,
-                                        submit_state=submit_state,
-                                    )
-                                submit_state["in_progress"] = False
-                                result.zero_signal_retried = True
-                                self.pool.mark_sent()
+                                await _resubmit_turn("zero_signal_stall")
                                 did_retry = True
                             if did_retry:
                                 await _stream_guarded(cur_task_id, active_connector=connector_name)
@@ -2061,93 +2171,23 @@ class GeminiWebDriver:
                         if result.status != "cancelled":
                             did_retry = False
                             resumed_orig = False
+                            skip_retry = False
                             first_attempt_diag = list(result.net_tap_diag or [])[-12:]
                             async with self.pool.send_lock:
                                 await self.pool.wait_pacing()
                                 if retry_reason == "empty_response":
-                                    # Re-verify DOM & original turn before clearing/resubmitting:
-                                    # if the original request recovered during the grace/pacing window,
-                                    # resume consuming it instead of discarding or double-submitting.
-                                    st_recheck = None
-                                    turn_recheck = None
-                                    try:
-                                        st_recheck = await _state(cdp, result)
-                                    except Exception:
-                                        st_recheck = None
-                                    try:
-                                        turn_recheck = await _read_turn(cdp, cur_task_id, summary_only=True)
-                                    except Exception:
-                                        turn_recheck = None
-                                    recheck_fresh = bool(
-                                        isinstance(st_recheck, dict)
-                                        and int(st_recheck.get("count") or 0) > baseline
+                                    snapshot = await _poll_empty_recheck_snapshot(
+                                        cdp, cur_task_id, baseline, result=result,
                                     )
-                                    recheck_dom_text_ok = False
-                                    if (
-                                        isinstance(st_recheck, dict)
-                                        and not st_recheck.get("dom_error_ui")
-                                        and recheck_fresh
-                                        and int(st_recheck.get("last_text_len") or 0) > 0
-                                    ):
-                                        try:
-                                            recheck_dom_raw = await cdp.eval(_READ_LAST_DOM_TEXT)
-                                        except Exception:
-                                            recheck_dom_raw = ""
-                                        recheck_dom_clean = (
-                                            recheck_dom_raw.strip()
-                                            if isinstance(recheck_dom_raw, str)
-                                            else ""
-                                        )
-                                        if recheck_dom_clean and not _DOM_INLINE_ERROR_RE.match(recheck_dom_clean):
-                                            recheck_dom_text_ok = True
-                                    recheck_hint_raw = (
-                                        str(st_recheck.get("status_hint") or "").strip()
-                                        if isinstance(st_recheck, dict)
-                                        else ""
-                                    )
-                                    recheck_hint = (
-                                        ""
-                                        if (recheck_hint_raw and _GENERIC_STATUS_HINT_RE.match(recheck_hint_raw))
-                                        else recheck_hint_raw
-                                    )
-                                    recheck_media = (
-                                        int(st_recheck.get("media") or 0)
-                                        if (isinstance(st_recheck, dict) and recheck_fresh)
-                                        else 0
-                                    )
-                                    recheck_mcp_card = None
-                                    if isinstance(st_recheck, dict) and not st_recheck.get("dom_error_ui"):
-                                        try:
-                                            recheck_mcp_card = await _detect_mcp_approval_card(
-                                                cdp, include_last=recheck_fresh
-                                            )
-                                        except Exception:
-                                            recheck_mcp_card = None
-                                    recheck_dom_ok = bool(
-                                        isinstance(st_recheck, dict)
-                                        and not st_recheck.get("dom_error_ui")
-                                        and (
-                                            st_recheck.get("generating")
-                                            or st_recheck.get("loading_ui")
-                                            or recheck_dom_text_ok
-                                            or recheck_media > 0
-                                            or bool(recheck_hint)
-                                            or bool(recheck_mcp_card)
-                                        )
-                                    )
-                                    recheck_turn_ok = bool(
-                                        isinstance(turn_recheck, dict)
-                                        and not turn_recheck.get("error")
-                                        and (
-                                            int(turn_recheck.get("textLength") or 0) > 0
-                                            or int(turn_recheck.get("thoughtsLength") or 0) > prior_thoughts_len
-                                        )
-                                    )
-                                    if recheck_dom_ok or recheck_turn_ok:
+                                    decision = _classify_empty_recheck(snapshot, baseline, prior_thoughts_len)
+                                    if decision == "recovered":
                                         result.status = "ok"
                                         result.error = ""
                                         resumed_orig = True
-                                retry_pt = None if resumed_orig else await cdp.eval(_js(f"""
+                                    elif decision == "unknown":
+                                        result.net_tap_diag.append("empty_recheck:unknown_skip_retry")
+                                        skip_retry = True
+                                retry_pt = None if resumed_orig or skip_retry else await cdp.eval(_js(f"""
                                     if (responses.length <= {int(baseline)}) return null;
                                     const scope = last || document;
                                     let btn = [...scope.querySelectorAll(
@@ -2219,6 +2259,7 @@ class GeminiWebDriver:
                                     did_retry = True
                                 elif (
                                     not resumed_orig
+                                    and not skip_retry
                                     and retry_reason == "empty_response"
                                     and not files
                                     and tmp_prompt_file is None
@@ -2226,47 +2267,13 @@ class GeminiWebDriver:
                                     st_cur = None
                                     try:
                                         st_cur = await _state(cdp, result)
+                                    except (_LoginRequired, RateLimitedError):
+                                        raise
                                     except Exception:
                                         st_cur = None
                                     if isinstance(st_cur, dict) and st_cur.get("count") is not None:
                                         baseline = int(st_cur.get("count", baseline) or baseline)
-                                    await clear_net_tap_turn(cdp, cur_task_id)
-                                    cur_task_id = uuid.uuid4().hex
-                                    retry_turn = await begin_net_tap_turn(cdp, cur_task_id)
-                                    _check(retry_turn)
-                                    if not retry_turn.get("ok"):
-                                        raise CdpError("Cannot start network tap turn for empty_response resubmit")
-                                    result.status = "ok"
-                                    result.error = ""
-                                    result.text = ""
-                                    result.thoughts = ""
-                                    result.rid = ""
-                                    result.rcid = ""
-                                    result.protocol = ""
-                                    self.pool.check_cooldown()
-                                    submit_state["in_progress"] = True
-                                    if _submit is _DEFAULT_SUBMIT:
-                                        retry_btf = await self._should_bring_to_front()
-                                        prepared_connector = await _prepare_submission(
-                                            cdp,
-                                            send_prompt,
-                                            result,
-                                            submit_state=submit_state,
-                                            bring_to_front=retry_btf,
-                                        )
-                                        submit_state["submitted"] = True
-                                        await _dispatch_submission(
-                                            cdp, cur_task_id, prepared_connector, self.pool, result,
-                                        )
-                                    else:
-                                        submit_state["submitted"] = True
-                                        await _submit(
-                                            cdp, cur_task_id, send_prompt, self.pool, result,
-                                            submit_state=submit_state,
-                                        )
-                                    submit_state["in_progress"] = False
-                                    result.empty_retried = True
-                                    self.pool.mark_sent()
+                                    await _resubmit_turn("empty_response")
                                     did_retry = True
                             if resumed_orig:
                                 _emit(on_progress, "原请求已恢复输出，继续等待完成...")

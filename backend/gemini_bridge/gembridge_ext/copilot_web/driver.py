@@ -223,6 +223,14 @@ _CLICK_SEND_OR_RETRY_JS = r"""
     const s = getComputedStyle(el);
     return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
   };
+  if (mode === 'stop') {
+    const btn = [...document.querySelectorAll('button')].find(b =>
+      vis(b) && !b.disabled && /停止响应|停止生成|stop responding|stop generating/i.test(
+        b.getAttribute('aria-label') || b.innerText || b.title || '')
+    );
+    if (btn) btn.click();
+    return !!btn;
+  }
   if (mode === 'send') {
     const btn = [...document.querySelectorAll('button')].find(b =>
       vis(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
@@ -244,7 +252,7 @@ _CLICK_SEND_OR_RETRY_JS = r"""
 
 @dataclass
 class CopilotWebResult:
-    status: str = "ok"  # ok | login_required | stalled | timeout | empty_response | error
+    status: str = "ok"  # ok | login_required | stalled | timeout | empty_response | cancelled | error
     text: str = ""
     error: str = ""
     tab_id: str = ""
@@ -256,6 +264,18 @@ class CopilotWebResult:
     @property
     def ok(self) -> bool:
         return self.status == "ok" and bool(self.text)
+
+
+async def _sleep_or_cancel(delay: float, cancel_event: asyncio.Event | None) -> bool:
+    if cancel_event is None:
+        await asyncio.sleep(delay)
+        return False
+    if not cancel_event.is_set():
+        try:
+            await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+        except TimeoutError:
+            return cancel_event.is_set()
+    return True
 
 
 class CopilotWebDriver:
@@ -385,7 +405,9 @@ class CopilotWebDriver:
         )
         return str(after or current_label)
 
-    async def _upload_files(self, cdp: CdpSession, files: list[Path]) -> None:
+    async def _upload_files(
+        self, cdp: CdpSession, files: list[Path], cancel_event: asyncio.Event | None = None,
+    ) -> None:
         resolved = [str(p.resolve()) for p in files if p.is_file()]
         if not resolved:
             return
@@ -407,7 +429,8 @@ class CopilotWebDriver:
         stems_json = json.dumps(stems, ensure_ascii=False)
         wait_deadline = time.monotonic() + 12.0
         while time.monotonic() < wait_deadline:
-            await asyncio.sleep(0.5)
+            if await _sleep_or_cancel(0.5, cancel_event):
+                return
             ready = await cdp.eval(
                 f"""(() => {{
                     const stems = {stems_json};
@@ -420,7 +443,7 @@ class CopilotWebDriver:
                 timeout=3.0,
             )
             if ready:
-                await asyncio.sleep(0.8)
+                await _sleep_or_cancel(0.8, cancel_event)
                 break
 
     async def _submit_prompt(self, cdp: CdpSession, prompt: str) -> None:
@@ -447,6 +470,7 @@ class CopilotWebDriver:
         baseline_count: int,
         prev_text: str,
         timeout_s: float,
+        cancel_event: asyncio.Event | None = None,
         on_progress: Callable[[str], None] | None = None,
         on_text: Callable[[str], None] | None = None,
     ) -> tuple[str, str, str, str, str]:
@@ -461,9 +485,14 @@ class CopilotWebDriver:
         retry_err_since: float | None = None
 
         while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return "cancelled", last_text, last_model, last_url, ""
             st = await cdp.eval(_COPILOT_STATE_JS, timeout=5.0)
+            if cancel_event is not None and cancel_event.is_set():
+                return "cancelled", last_text, last_model, last_url, ""
             if not isinstance(st, dict):
-                await asyncio.sleep(_POLL_INTERVAL_S)
+                if await _sleep_or_cancel(_POLL_INTERVAL_S, cancel_event):
+                    return "cancelled", last_text, last_model, last_url, ""
                 continue
             if st.get("url"):
                 last_url = str(st.get("url") or "")
@@ -520,7 +549,8 @@ class CopilotWebDriver:
             eff_stall_s = max(self.stall_timeout_s, 180.0) if (generating and thinking_text) else self.stall_timeout_s
             if (time.monotonic() - last_change) >= eff_stall_s:
                 return "stalled", last_text, last_model, last_url, f"Copilot 超过 {int(eff_stall_s)}s 未完成生成"
-            await asyncio.sleep(_POLL_INTERVAL_S)
+            if await _sleep_or_cancel(_POLL_INTERVAL_S, cancel_event):
+                return "cancelled", last_text, last_model, last_url, ""
 
         return "timeout", last_text, last_model, last_url, f"Copilot 响应超时（>{int(timeout_s)}s）"
 
@@ -532,6 +562,7 @@ class CopilotWebDriver:
         files: list[str | Path] | None = None,
         attach_repo_root: str | Path | None = None,
         timeout_s: float = 180.0,
+        cancel_event: asyncio.Event | None = None,
         on_progress: Callable[[str], None] | None = None,
         on_text: Callable[[str], None] | None = None,
     ) -> CopilotWebResult:
@@ -540,11 +571,28 @@ class CopilotWebDriver:
             raise ValueError("prompt cannot be empty.")
 
         t0 = time.perf_counter()
+        tab_id = ""
+
+        def cancelled() -> CopilotWebResult:
+            return CopilotWebResult(
+                status="cancelled", tab_id=tab_id, elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
+
+        if cancel_event is not None and cancel_event.is_set():
+            return cancelled()
         async with self._lock():
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled()
             tab = await self._acquire_tab()
+            tab_id = tab.get("id") or ""
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled()
             ws_url = tab.get("wsUrl") or ""
             if not ws_url:
-                return CopilotWebResult(status="error", error="Copilot tab has no WebSocket URL.")
+                return CopilotWebResult(
+                    status="error", error="Copilot tab has no WebSocket URL.",
+                    tab_id=tab_id, elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                )
             cdp = CdpSession(ws_url)
             try:
                 await cdp.connect(timeout=8.0)
@@ -552,7 +600,11 @@ class CopilotWebDriver:
                 ready_deadline = time.monotonic() + 15.0
                 st0: dict[str, Any] = {}
                 while time.monotonic() < ready_deadline:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return cancelled()
                     cand = await cdp.eval(_COPILOT_STATE_JS, timeout=4.0)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return cancelled()
                     if isinstance(cand, dict):
                         st0 = cand
                         if st0.get("login"):
@@ -563,10 +615,11 @@ class CopilotWebDriver:
                                 url=str(st0.get("url") or tab["url"]),
                                 elapsed_ms=int((time.perf_counter() - t0) * 1000),
                             )
-                        if st0.get("ready"):
+                        if st0.get("ready") and not st0.get("generating"):
                             break
-                    await asyncio.sleep(0.4)
-                if not st0.get("ready"):
+                    if await _sleep_or_cancel(0.4, cancel_event):
+                        return cancelled()
+                else:
                     return CopilotWebResult(
                         status="error",
                         error="Copilot 页面输入框未就绪，请确认标签页已加载完成。",
@@ -599,8 +652,12 @@ class CopilotWebDriver:
                         tmp_repo_pdf = Path(tmp_name)
                         await asyncio.to_thread(build_repo_archive_pdf, attach_repo_root, output_path=tmp_repo_pdf)
                         upload_paths.append(tmp_repo_pdf)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return cancelled()
                     if upload_paths:
-                        await self._upload_files(cdp, upload_paths)
+                        await self._upload_files(cdp, upload_paths, cancel_event=cancel_event)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return cancelled()
                     await self._submit_prompt(cdp, clean_prompt)
                 finally:
                     if tmp_repo_pdf is not None:
@@ -613,11 +670,14 @@ class CopilotWebDriver:
                     baseline_count=baseline_count,
                     prev_text=prev_text,
                     timeout_s=timeout_s,
+                    cancel_event=cancel_event,
                     on_progress=on_progress,
                     on_text=on_text,
                 )
                 retried = False
-                if status in ("stalled", "empty_response"):
+                if cancel_event is not None and cancel_event.is_set():
+                    status, err = "cancelled", ""
+                elif status in ("stalled", "empty_response"):
                     clicked_retry = await cdp.eval(f"({_CLICK_SEND_OR_RETRY_JS})('retry')", timeout=3.0)
                     if clicked_retry:
                         retried = True
@@ -626,9 +686,18 @@ class CopilotWebDriver:
                             baseline_count=baseline_count,
                             prev_text=prev_text,
                             timeout_s=min(timeout_s, 120.0),
+                            cancel_event=cancel_event,
                             on_progress=on_progress,
                             on_text=on_text,
                         )
+                if cancel_event is not None and cancel_event.is_set():
+                    status, err = "cancelled", ""
+                if status == "cancelled":
+                    try:
+                        async with asyncio.timeout(1.0):
+                            await cdp.eval(f"({_CLICK_SEND_OR_RETRY_JS})('stop')", timeout=0.8)
+                    except Exception:
+                        pass
                 return CopilotWebResult(
                     status=status,
                     text=text,
