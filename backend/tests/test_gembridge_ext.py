@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+from typing import Any
 import unittest
 
 from gemini_bridge import desktop_ui, files, native_host
@@ -2086,22 +2087,17 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(grouped["items"][1]["title"], "修复磁吸窗口吸附问题")
         self.assertEqual(grouped["items"][1]["stepCount"], 2)
 
-    def test_hud_org_migrates_deleted_chats_once(self) -> None:
-        from unittest.mock import patch
-
+    def test_hud_org_ignores_legacy_deleted_chat_lists_without_rewriting(self) -> None:
         from gemini_bridge.gembridge_ext import hud_org
 
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             path = directory / "hud_org.json"
             path.write_text('{"deletedChats": ["old-chat"], "deletedCards": ["card-x"]}', encoding="utf-8")
-            with patch.object(hud_org.time, "time", return_value=1000.5):
-                org = hud_org.load_hud_org(directory)
-            self.assertEqual(org["deletedChats"], {"old-chat": 1000.5})
+            org = hud_org.load_hud_org(directory)
+            self.assertEqual(org["deletedChats"], {})
             self.assertEqual(org["deletedCards"], ["card-x"])
-            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["deletedChats"], {"old-chat": 1000.5})
-            with patch.object(hud_org.time, "time", return_value=2000.0):
-                self.assertEqual(hud_org.load_hud_org(directory)["deletedChats"], {"old-chat": 1000.5})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["deletedChats"], ["old-chat"])
 
     def test_hud_org_deleted_chat_only_reveals_new_turns(self) -> None:
         from unittest.mock import patch
@@ -3005,9 +3001,9 @@ class TestGemBridgeExt(unittest.TestCase):
 
         # 2. AGY headless readonly hygiene prefix forbids external MCP & shell
         prefix = build_hygiene_prefix(readonly=True, has_verify_cmd=False, engine="agy")
-        self.assertIn("read_file", prefix)
-        self.assertIn("grep", prefix)
-        self.assertIn("MCP", prefix)
+        self.assertIn("use ONLY AGY native read-only file/search tools", prefix)
+        self.assertIn("Do NOT invoke any MCP tool or shell command", prefix)
+        self.assertIn("do NOT read any path outside the workspace root", prefix)
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -3537,7 +3533,7 @@ class TestGemBridgeExt(unittest.TestCase):
                         elif isinstance(n, ast.Assign):
                             for t in n.targets:
                                 self._bind(t, loc)
-                        elif isinstance(n, (ast.AnnAssign, ast.For, ast.AsyncFor, ast.comprehension, ast.NamedExpr)):
+                        elif isinstance(n, (ast.AnnAssign, ast.For, ast.AsyncFor, ast.NamedExpr)):
                             self._bind(n.target, loc)
                         elif isinstance(n, (ast.With, ast.AsyncWith)):
                             for it in n.items:
@@ -3577,6 +3573,22 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.scopes.append(loc)
                     self.visit(node.body)
                     self.scopes.pop()
+
+                def visit_DictComp(self, node):
+                    self.scopes.append(set())
+                    for generator in node.generators:
+                        self.visit(generator.iter)
+                        self._bind(generator.target, self.scopes[-1])
+                        for condition in generator.ifs:
+                            self.visit(condition)
+                    if isinstance(node, ast.DictComp):
+                        self.visit(node.key)
+                        self.visit(node.value)
+                    else:
+                        self.visit(node.elt)
+                    self.scopes.pop()
+
+                visit_ListComp = visit_SetComp = visit_GeneratorExp = visit_DictComp
 
                 def visit_Name(self, node):
                     if isinstance(node.ctx, ast.Load) and not any(node.id in s for s in self.scopes):
@@ -4002,8 +4014,6 @@ class TestGemBridgeExt(unittest.TestCase):
 
     def test_ops_detail_redirects_after_atomic_completion_with_original_context(self) -> None:
         import asyncio
-        from contextlib import closing
-        import sqlite3
         from unittest.mock import Mock, patch
 
         from mcp import types
@@ -4016,12 +4026,6 @@ class TestGemBridgeExt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             path = directory / "control.sqlite3"
-            with closing(sqlite3.connect(path)) as db:
-                db.execute("""CREATE TABLE activity(
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, cid TEXT, project TEXT,
-                    action TEXT, status TEXT, created REAL, summary TEXT, log TEXT,
-                    chat_id TEXT, chat_title TEXT, turn_id TEXT, turn_prompt TEXT
-                )""")
             store = Store(path)
             permissions = Permissions.__new__(Permissions)
             permissions.store, permissions.instance = store, "fixture"
@@ -4062,7 +4066,7 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.assertEqual(live["id"], live_id)
                     self.assertEqual(live["turnId"], original["turnId"])
                     probe.return_value = changed
-                    return types.CallToolResult(content=[], structuredContent={"result": job_id})
+                    return types.CallToolResult(content=[], structuredContent={"jobId": job_id})
 
                 live_call = None
                 permissions._invoke_tool = invoke
@@ -4071,6 +4075,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertEqual(store.dashboard("fixture")["activeCalls"], [])
                 row, = store.activity(None)["items"]
                 self.assertEqual(row["callId"], live_call["id"])
+                self.assertEqual(row["jobId"], job_id)
                 self.assertEqual(row["startedAt"], live_call["startedAt"])
                 for key, value in original.items():
                     self.assertEqual(row[key], value)
@@ -5226,7 +5231,7 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertFalse(config.is_flash_feature_enabled("hudChatSummary", state))
             self.assertFalse(config.is_flash_feature_enabled("hudCardTitle", state))
 
-    def test_engine_usage_summary_migration_preview_limits_and_notifications(self):
+    def test_engine_usage_summary_defaults_preview_limits_and_notifications(self):
         from gemini_bridge.control_store import Store
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -5235,16 +5240,8 @@ class TestGemBridgeExt(unittest.TestCase):
             store = Store(path)
             record = {"jobId": "old-job", "promptPreview": "研" * 17000, "summaryPreview": "结" * 25000}
             store.record_engine_usage(record)
-            with store.tx() as db:
-                for column in (
-                    "ui_summary", "ui_summary_model", "ui_summary_status",
-                    "prompt_ui_summary", "prompt_ui_summary_model", "prompt_ui_summary_status",
-                    "take_ui_summary", "take_ui_summary_model", "take_ui_summary_status",
-                    "ui_title", "ui_title_model", "ui_title_status",
-                ):
-                    db.execute(f"ALTER TABLE engine_usage_records DROP COLUMN {column}")
             store = Store(path)
-            saved, = Store(path).list_engine_usage()
+            saved, = store.list_engine_usage()
             self.assertEqual(saved["promptPreview"], "研" * 16000)
             self.assertEqual(saved["summaryPreview"], "结" * 24000)
             self.assertEqual((saved["uiSummary"], saved["uiSummaryModel"], saved["uiSummaryStatus"]), ("", "", ""))
@@ -5569,10 +5566,11 @@ class TestGemBridgeExt(unittest.TestCase):
                 short_job = await finish("codex", "[[GEMINI_TAKE]]" + "评" * 800 + "[[/GEMINI_TAKE]]\n请检查。")
                 await asyncio.gather(*mgr._hud_summary_workers)
                 llm.assert_called_once()
-                failed_job = await finish("agy", "\n".join(["请检查这项要求。"] * 10))
+                failed_prompt = "\n".join(["请检查这项要求。"] * 10)
+                failed_job = await finish("agy", failed_prompt)
                 await asyncio.gather(*mgr._hud_summary_workers)
                 self.assertEqual(failed_job["status"], "completed")
-                self.assertEqual(llm.call_count, 2)
+                self.assertEqual([call.args[2] for call in llm.call_args_list], [prompt, failed_prompt, failed_prompt])
 
             records = {row["jobId"]: row for row in store.list_engine_usage()}
             for job in (codex_job, agy_job, cached_job):
@@ -5695,7 +5693,10 @@ class TestGemBridgeExt(unittest.TestCase):
                 failed_job = await finish("agy", "turn-two", "独立核对呈现结果")
                 await asyncio.gather(*mgr._hud_summary_workers)
                 self.assertEqual(failed_job["status"], "completed")
-                self.assertEqual(llm.call_count, 2)
+                self.assertEqual(
+                    [json.loads(call.args[2])["提问"] for call in llm.call_args_list],
+                    ["修复任务卡片标题", "独立核对呈现结果", "独立核对呈现结果"],
+                )
 
             records = {row["jobId"]: row for row in store.list_engine_usage()}
             for job in (codex_job, agy_job, cached_job):
@@ -6331,8 +6332,10 @@ class TestGemBridgeExt(unittest.TestCase):
             with store.tx() as db:
                 store.event(
                     db, None, "owner", "demo", "agent_delegate", "succeeded",
-                    "Codex 改码 me_1700000088888_abcd12",
-                    chat_id="chat-b23", chat_title="性能优化", turn_id="turn-b23-1", turn_prompt="优化 HUD 载荷",
+                    "Codex 改码",
+                    call={"job_id": "me_1700000088888_abcd12", "started": 1700000088.0,
+                          "chat_path": "/app/chat-b23", "chat_title": "性能优化",
+                          "turn_id": "turn-b23-1", "turn_prompt": "优化 HUD 载荷"},
                 )
             with patch("gemini_bridge.native_host.health", return_value=("host", False)):
                 batch_data = hub_bridge.handle_native_op("hud.batch", {"lang": "zh-CN"}, state)
