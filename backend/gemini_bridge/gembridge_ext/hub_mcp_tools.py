@@ -30,12 +30,13 @@ from .checkpoints import CheckpointStore
 from .multi_engine.common import ENGINE_LABELS
 from .power_pack import parse_doc_impl, project_inspect_impl
 from .task_progress import TaskProgressStore
+from .visual_inspector import inspect_visual_impl
 from .workspace_memory import WorkspaceMemoryStore
 
 CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
 MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
-POWER_PACK_ACTIONS = {"project_inspect", "parse_doc"}
+POWER_PACK_ACTIONS = {"project_inspect", "parse_doc", "inspect_visual"}
 GIT_SHIP_ACTIONS = {"git_ship"}
 
 _MODEL_JOB_CORE_KEYS = (
@@ -294,10 +295,10 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
                 if len(resolved_targets) >= 24:
                     break
             return Scope(project_id, ("read",), resolved_targets, _project_inspect_summary(arguments))
-        if action == "parse_doc":
+        if action in ("parse_doc", "inspect_visual"):
             raw_p = str(arguments.get("path") or "").strip()
             targets = [str(_resolve_project_target(resolver.projects, root, raw_p))] if raw_p else []
-            return Scope(project_id, ("read",), targets, f"parse_doc · {raw_p}"[:240])
+            return Scope(project_id, ("read",), targets, f"{action} · {raw_p}"[:240])
 
     def resolve_multi_engine(resolver, cid, action, arguments):
         project_id, _, root = resolver.projects.select(arguments.get("project"), None)
@@ -715,6 +716,38 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         for img in collected_images:
             out.append(Image(data=img["data"], format="jpeg"))
         return out
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    async def inspect_visual(
+        path: str,
+        question: Annotated[str, Field(min_length=1)],
+        page: int | None = None,
+        crop_box: list[float] | None = None,
+        dpi: int | None = None,
+        grid_overlay: bool = False,
+        project: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect a local image or PDF page using the configured Flash multimodal model (e.g. Qwen3.8-Flash) and return structured text directly—bypassing MCP clients that strip inline ImageContent. Supports normalized crop_box=[x0,y0,x1,y1] (300 DPI vector re-render on PDFs) and optional 0..1 grid_overlay for two-stage zoom, plus a 3-use preview download_url."""
+        _, _, root = ctx.projects.select(project, None)
+        auth = getattr(ctx, "auth", None)
+        return await asyncio.to_thread(
+            inspect_visual_impl,
+            path,
+            question,
+            project_root=root,
+            state_dir=state,
+            blocked_roots=(state.resolve(),),
+            path_guard=getattr(ctx.projects, "path", None),
+            page=page,
+            crop_box=crop_box,
+            dpi=dpi,
+            grid_overlay=grid_overlay,
+            cache_dir=pdf_visual_dir,
+            cleanup_fn=_cleanup_pdf_visual_cache,
+            write_bytes_fn=getattr(ctx, "write_bytes", None),
+            issuer=getattr(auth, "issuer", None),
+            create_download_ticket=getattr(auth, "create_download_ticket", None),
+        )
 
 
 def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None:

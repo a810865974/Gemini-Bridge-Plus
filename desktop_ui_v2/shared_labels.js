@@ -25,6 +25,7 @@
     project_inspect: "复合项目探针",
     permission_confirm: "权限确认",
     parse_doc: "解析本地文档",
+    inspect_visual: "视觉精读图片/图纸",
     mcp_hub_search: "检索本地 MCP",
     mcp_hub_call: "调用本地 MCP",
     workspace_memory_read: "读取工作区记忆",

@@ -38,9 +38,9 @@ BUILTIN_PLUGIN_META: dict[str, dict[str, Any]] = {
         "risk": "normal",
     },
     "builtin_parse_doc": {
-        "actions": {"parse_doc"},
-        "name": "本地办公文档直读 (parse_doc)",
-        "description": "直接抽取本地 .docx / .xlsx / .pptx / .pdf 中的文字与 Markdown 表格，PDF 支持 start_page/end_page 分页、DirectML GPU / CPU RapidOCR 与结果缓存（截断时返回 ocr_next_page），并附带图表/低置信度扫描页内联图片及限次下载链接（免手动上传，自动屏蔽 Bridge 凭据目录）。",
+        "actions": {"parse_doc", "inspect_visual"},
+        "name": "本地办公文档与视觉精读 (parse_doc / inspect_visual)",
+        "description": "直接抽取本地 .docx / .xlsx / .pptx / .pdf 中的文字与 Markdown 表格，PDF 支持 start_page/end_page 分页、DirectML GPU / CPU RapidOCR 与结果缓存（截断时返回 ocr_next_page），并提供 inspect_visual 轻量多模态看图与 300 DPI 局部裁剪放大（免手动上传，自动屏蔽 Bridge 凭据目录）。",
         "permissionKey": "read",
         "permissionLabel": "复用基础「读取」权限",
         "builtinCore": True,

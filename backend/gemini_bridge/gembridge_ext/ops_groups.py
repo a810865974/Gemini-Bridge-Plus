@@ -87,6 +87,7 @@ ACTION_ZH: dict[str, str] = {
     "project_inspect": "复合项目探针",
     "permission_confirm": "权限确认",
     "parse_doc": "解析本地文档",
+    "inspect_visual": "视觉精读图片/图纸",
     "mcp_hub_search": "检索本地 MCP",
     "mcp_hub_call": "调用本地 MCP",
     "workspace_memory_read": "读取工作区记忆",
@@ -784,7 +785,7 @@ _MERGE_DISPLAY_ACTIONS = {
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
     "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
     "write_file", "write_project_files", "run_command", "run_task",
-    "file_access_scope", "delete_file", "move_file", "create_directory", "parse_doc",
+    "file_access_scope", "delete_file", "move_file", "create_directory", "parse_doc", "inspect_visual",
     "window_screenshot", "read_image", "checkpoints_list", "checkpoints_restore",
 }
 
@@ -889,6 +890,7 @@ def build_ops_groups(
         "list_directory",
         "git_read",
         "parse_doc",
+        "inspect_visual",
         "file_access_scope",
     })
 
