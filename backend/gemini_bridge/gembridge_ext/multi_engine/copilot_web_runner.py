@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any, Callable
 
 from ..copilot_web.driver import CopilotWebDriver, CopilotWebResult
@@ -11,6 +12,9 @@ from ..gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError
 async def run_copilot_web_consult(
     *,
     prompt: str,
+    model: str = "",
+    project_root: Path | None = None,
+    target_files: list[str] | None = None,
     timeout_sec: int = 0,
     config: dict[str, Any] | None = None,
     cancel_event: asyncio.Event | None = None,
@@ -23,6 +27,10 @@ async def run_copilot_web_consult(
     port = int(cfg.get("geminiWebPort") or DEFAULT_CDP_PORT)
     stall_s = float(cfg.get("geminiWebStallTimeoutSec") or 90)
     eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else 180.0
+    attach_repo = bool(
+        project_root is not None
+        and any(str(f or "").strip() == "__REPO_PDF__" for f in (target_files or []))
+    )
 
     driver = CopilotWebDriver(port=port, stall_timeout_s=stall_s)
 
@@ -37,7 +45,13 @@ async def run_copilot_web_consult(
         }
 
     ask_task = asyncio.create_task(
-        driver.ask(prompt, timeout_s=eff_timeout, on_progress=on_progress)
+        driver.ask(
+            prompt,
+            model=model,
+            attach_repo_root=project_root if attach_repo else None,
+            timeout_s=eff_timeout,
+            on_progress=on_progress,
+        )
     )
     cancel_waiter: asyncio.Task[bool] | None = None
     try:

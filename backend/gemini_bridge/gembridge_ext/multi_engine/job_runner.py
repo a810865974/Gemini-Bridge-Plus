@@ -1169,6 +1169,9 @@ async def run_start_job(
             cw_fn = _mgr_attr("run_copilot_web_consult", run_copilot_web_consult)
             return await cw_fn(
                 prompt=request_prompt,
+                model=mdl,
+                project_root=project_root,
+                target_files=target_files,
                 timeout_sec=t_sec,
                 config=cfg,
                 cancel_event=cancel_ev,

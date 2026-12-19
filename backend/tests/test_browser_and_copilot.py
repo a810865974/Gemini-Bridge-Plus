@@ -189,9 +189,9 @@ class CopilotWebDriverTests(unittest.TestCase):
                 step["n"] += 1
                 if step["n"] == 1:
                     return {"url": "https://copilot.cloud.microsoft/home", "login": False, "ready": True, "count": 0, "reply_text": "", "done_toolbar": False, "has_retry": False, "generating": False, "model_label": "自动"}
-                if step["n"] == 2:
+                if step["n"] in (2, 3):
                     return {"url": "https://copilot.cloud.microsoft/chats/new1", "login": False, "ready": True, "count": 1, "reply_text": "", "done_toolbar": False, "has_retry": True, "generating": False, "model_label": "自动"}
-                if step["n"] <= 5:
+                if step["n"] <= 6:
                     return {"url": "https://copilot.cloud.microsoft/chats/new1", "login": False, "ready": True, "count": 1, "reply_text": "重试成功答复", "done_toolbar": True, "has_retry": False, "generating": False, "model_label": "深度思考"}
                 return {"url": "https://copilot.cloud.microsoft/chats/new1", "login": False, "ready": True, "count": 2, "reply_text": "第二轮答复", "done_toolbar": True, "has_retry": False, "generating": False, "model_label": "深度思考"}
 
@@ -203,6 +203,7 @@ class CopilotWebDriverTests(unittest.TestCase):
         with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=fake_tabs)), \
              patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _RetryCdp), \
              patch("gemini_bridge.gembridge_ext.copilot_web.driver._SETTLE_GRACE_S", 0.01), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver._RETRY_ERROR_GRACE_S", 0.01), \
              patch("gemini_bridge.gembridge_ext.copilot_web.driver._POLL_INTERVAL_S", 0.01):
             # Run in two separate asyncio.run() event loops to verify WeakKeyDictionary lock safety
             res = asyncio.run(drv.ask("retry test"))
@@ -328,6 +329,86 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
         out_cancel = asyncio.run(_run_cancel())
         self.assertEqual(out_cancel["status"], "interrupted")
         self.assertEqual(out_cancel["errorKind"], "cancelled")
+
+    def test_copilot_model_switch_and_repo_pdf_packager(self):
+        import io
+        import subprocess
+        import tempfile
+        import zipfile
+        import pymupdf
+        from gemini_bridge.gembridge_ext.copilot_web.driver import (
+            CopilotWebDriver,
+            CopilotWebResult,
+            _resolve_model_keywords,
+            build_repo_archive_pdf,
+        )
+        from gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner import run_copilot_web_consult
+
+        self.assertIn("深度思考", _resolve_model_keywords("deep"))
+        self.assertIn("快速响应", _resolve_model_keywords("fast"))
+        self.assertIn("自动", _resolve_model_keywords("auto"))
+
+        # Test build_repo_archive_pdf on a tiny temp git repository
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "sample_repo"
+            repo.mkdir()
+            (repo / "hello.py").write_text("print('hi')\n", encoding="utf-8")
+            subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "add", "hello.py"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+            out_pdf = Path(tmp) / "out.pdf"
+            res_pdf = build_repo_archive_pdf(repo, output_path=out_pdf)
+            self.assertEqual(res_pdf, out_pdf)
+            doc = pymupdf.open(str(out_pdf))
+            try:
+                self.assertIn("sample_repo.zip", doc.embfile_names())
+                raw_zip = doc.embfile_get("sample_repo.zip")
+                with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+                    self.assertIn("hello.py", zf.namelist())
+                    self.assertEqual(zf.read("hello.py").decode("utf-8").strip(), "print('hi')")
+            finally:
+                doc.close()
+
+        # Test 2-level model switching via mocked CDP
+        sent: list[tuple[str, dict]] = []
+
+        class _ModelCdp:
+            async def send(self, method: str, params: dict, timeout: float = 5.0):
+                sent.append((method, params))
+                return {}
+
+            async def eval(self, expr: str, timeout: float = 5.0):
+                if "aria-haspopup" in expr and "fui-MenuItem" in expr:
+                    return {"x": 400, "y": 90}
+                if "menuitemradio" in expr:
+                    return {"x": 680, "y": 220}
+                if "slice(0, 40)" in expr:
+                    return "深度思考"
+                return {"x": 300, "y": 24, "text": "自动"}
+
+        drv = CopilotWebDriver(port=9222)
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.asyncio.sleep", new=AsyncMock()):
+            applied_label = asyncio.run(drv._select_model(_ModelCdp(), "deep", "自动"))
+        self.assertEqual(applied_label, "深度思考")
+        mouse_events = [p.get("type") for m, p in sent if m == "Input.dispatchMouseEvent"]
+        self.assertGreaterEqual(mouse_events.count("mousePressed"), 2)
+
+        # Test runner forwards model & attach_repo_root when __REPO_PDF__ is requested
+        mock_ask = AsyncMock(return_value=CopilotWebResult(status="ok", text="ok", model_label="深度思考"))
+        with patch("gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask", mock_ask):
+            asyncio.run(
+                run_copilot_web_consult(
+                    prompt="review repo",
+                    model="deep",
+                    project_root=Path("."),
+                    target_files=["__REPO_PDF__"],
+                )
+            )
+        self.assertEqual(mock_ask.call_args.kwargs["model"], "deep")
+        self.assertEqual(mock_ask.call_args.kwargs["attach_repo_root"], Path("."))
 
 
 if __name__ == "__main__":

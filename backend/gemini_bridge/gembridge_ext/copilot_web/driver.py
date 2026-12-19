@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import json
+from pathlib import Path
+import subprocess
+import tempfile
 import time
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -24,8 +28,99 @@ from ..gemini_web.cdp_client import (
 
 COPILOT_HOME_URL = "https://copilot.cloud.microsoft/"
 _COPILOT_HOSTS = frozenset({"copilot.cloud.microsoft", "m365.cloud.microsoft", "copilot.microsoft.com"})
-_SETTLE_GRACE_S = 1.2
+_SETTLE_GRACE_S = 1.8
+_RETRY_ERROR_GRACE_S = 3.0
 _POLL_INTERVAL_S = 0.4
+_MAX_REPO_ZIP_BYTES = 40 * 1024 * 1024
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+_MODEL_TIER_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "auto": ("自动", "auto"),
+    "自动": ("自动", "auto"),
+    "fast": ("快速响应", "quick response", "fast"),
+    "quick": ("快速响应", "quick response", "fast"),
+    "快速": ("快速响应", "quick response", "fast"),
+    "快速响应": ("快速响应", "quick response", "fast"),
+    "deep": ("深度思考", "think deeper", "deep"),
+    "think": ("深度思考", "think deeper", "deep"),
+    "thinking": ("深度思考", "think deeper", "deep"),
+    "深度": ("深度思考", "think deeper", "deep"),
+    "深度思考": ("深度思考", "think deeper", "deep"),
+}
+
+
+def _resolve_model_keywords(model: str) -> tuple[str, ...]:
+    key = str(model or "").strip().lower()
+    if not key:
+        return ()
+    if key in _MODEL_TIER_KEYWORDS:
+        return _MODEL_TIER_KEYWORDS[key]
+    return (key,)
+
+
+def build_repo_archive_pdf(repo_root: str | Path, *, output_path: str | Path | None = None) -> Path:
+    """Pack a git repository HEAD into a ZIP and embed it inside a 1-page PDF (/EmbeddedFiles)."""
+    root = Path(repo_root).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Repository directory not found: {root}")
+    proc = subprocess.run(
+        ["git", "archive", "--format=zip", "HEAD"],
+        cwd=str(root),
+        capture_output=True,
+        check=False,
+        timeout=30,
+        creationflags=_CREATE_NO_WINDOW,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git archive failed for {root}: {err or f'exit={proc.returncode}'}")
+    zip_bytes = proc.stdout
+    if len(zip_bytes) > _MAX_REPO_ZIP_BYTES:
+        raise ValueError(f"Repository archive too large ({len(zip_bytes)} bytes > {_MAX_REPO_ZIP_BYTES} limit)")
+
+    import pymupdf
+
+    zip_name = f"{root.name}.zip"
+    created_tmp = output_path is None
+    if output_path is not None:
+        out_pdf = Path(output_path)
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix=f"{root.name}-archive-", suffix=".pdf")
+        try:
+            import os
+            os.close(fd)
+        except Exception:
+            pass
+        out_pdf = Path(tmp_name)
+
+    doc = pymupdf.open()
+    try:
+        page = doc.new_page()
+        page.insert_text(
+            (72, 72),
+            f"{root.name} Repository Archive Container\n\n"
+            f"Embedded ZIP attachment: '{zip_name}' (PDF /EmbeddedFiles).\n"
+            "Extract with Python PyMuPDF (fitz) or pypdf, then unpack with zipfile.",
+            fontsize=11,
+        )
+        doc.embfile_add(
+            zip_name,
+            zip_bytes,
+            filename=zip_name,
+            ufilename=zip_name,
+            desc=f"Git HEAD archive of {root.name}",
+        )
+        doc.save(str(out_pdf))
+    except Exception:
+        if created_tmp:
+            try:
+                out_pdf.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
+    finally:
+        doc.close()
+    return out_pdf
 
 
 def is_copilot_url(url: str) -> bool:
@@ -71,15 +166,19 @@ _COPILOT_STATE_JS = r"""
   );
   const responses = [...document.querySelectorAll('[data-testid="copilot-message-div"], .fai-CopilotMessage[role="article"]')].filter(vis);
   const last = responses.length ? responses[responses.length - 1] : null;
-  const replyNode = last && (
-    last.querySelector('[data-testid="markdown-reply"]')
-    || last.querySelector('.fai-CopilotMessage__content')
-  );
-  const replyText = (replyNode?.innerText || '').trim();
+  const replyNodes = last ? [...last.querySelectorAll('[data-testid="markdown-reply"]')] : [];
+  const replyText = replyNodes.length
+    ? replyNodes.map(n => (n.innerText || '').trim()).filter(Boolean).join('\n\n')
+    : ((last?.querySelector('.fai-CopilotMessage__content')?.innerText || '').trim());
   const actionsBar = last && last.querySelector('.fai-CopilotMessage__actions[role="toolbar"], [data-testid="CopyButtonTestId"]');
   const hasCopyBtn = !!(last && last.querySelector('[data-testid="CopyButtonTestId"]'));
   const hasRetryBtn = !!(last && [...last.querySelectorAll('button')].some(b => vis(b) && /重试|try again|retry|regenerate/i.test(b.getAttribute('aria-label') || b.innerText || '')));
   const stopBtn = [...document.querySelectorAll('button')].find(b => vis(b) && /停止响应|停止生成|stop responding|stop generating/i.test(b.getAttribute('aria-label') || b.innerText || ''));
+  const thinkingNode = last && [...last.querySelectorAll('button, span, div')].find(el => {
+    if (!vis(el) || el.children.length > 2) return false;
+    const t = (el.innerText || '').trim();
+    return t.length > 0 && t.length <= 40 && /^(?:正在思考|正在推理|已推理|思考中|Thinking|Reasoning|Analyzing)/i.test(t);
+  });
   const modelBtn = document.querySelector('button[aria-label*="模型选择器"], button[aria-label*="model selector" i]');
   return {
     url: location.href || '',
@@ -91,6 +190,7 @@ _COPILOT_STATE_JS = r"""
     done_toolbar: !!(actionsBar && vis(actionsBar)) || hasCopyBtn,
     has_retry: hasRetryBtn,
     generating: !!stopBtn,
+    thinking_text: (thinkingNode?.innerText || '').trim(),
     model_label: (modelBtn?.innerText || modelBtn?.getAttribute('aria-label') || '').trim().slice(0, 40),
   };
 })()
@@ -188,6 +288,141 @@ class CopilotWebDriver:
             "wsUrl": str(created.get("wsUrl") or created.get("webSocketDebuggerUrl") or ""),
         }
 
+    async def _cdp_click(self, cdp: CdpSession, x: float, y: float) -> None:
+        await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=2.0)
+        await cdp.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+            timeout=2.0,
+        )
+        await cdp.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+            timeout=2.0,
+        )
+
+    async def _select_model(self, cdp: CdpSession, model: str, current_label: str = "") -> str:
+        keywords = _resolve_model_keywords(model)
+        if not keywords:
+            return current_label
+        cur_low = str(current_label or "").lower()
+        if cur_low and any(k in cur_low for k in keywords):
+            return current_label
+        btn = await cdp.eval(
+            r"""(() => {
+                const b = document.querySelector('button[aria-label*="模型选择器"], button[aria-label*="model selector" i]');
+                if (!b) return null;
+                const r = b.getBoundingClientRect();
+                if (r.width < 2 || r.height < 2) return null;
+                return {x: r.x + r.width / 2, y: r.y + r.height / 2, text: (b.innerText || '').trim()};
+            })()""",
+            timeout=3.0,
+        )
+        if not isinstance(btn, dict):
+            return current_label
+        await self._cdp_click(cdp, float(btn["x"]), float(btn["y"]))
+        await asyncio.sleep(0.4)
+        sub = await cdp.eval(
+            r"""(() => {
+                const el = [...document.querySelectorAll('[role="menuitem"], .fui-MenuItem')].find(item => {
+                    const r = item.getBoundingClientRect();
+                    return r.width > 2 && r.height > 2 && item.getAttribute('aria-haspopup') === 'menu';
+                });
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+            })()""",
+            timeout=3.0,
+        )
+        if isinstance(sub, dict):
+            await cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": float(sub["x"]), "y": float(sub["y"])},
+                timeout=2.0,
+            )
+            await asyncio.sleep(0.4)
+        kw_json = json.dumps(list(keywords), ensure_ascii=False)
+        target = await cdp.eval(
+            f"""(() => {{
+                const kws = {kw_json};
+                const items = [...document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')];
+                const match = items.find(el => {{
+                    if (el.getAttribute('aria-haspopup') === 'menu') return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 2 || r.height < 2) return false;
+                    const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
+                    return kws.some(k => txt.includes(k));
+                }});
+                if (!match) return null;
+                const r = match.getBoundingClientRect();
+                return {{x: r.x + r.width / 2, y: r.y + r.height / 2}};
+            }})()""",
+            timeout=3.0,
+        )
+        if isinstance(target, dict):
+            await self._cdp_click(cdp, float(target["x"]), float(target["y"]))
+            await asyncio.sleep(0.35)
+        else:
+            try:
+                await cdp.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "rawKeyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+                    timeout=1.5,
+                )
+                await cdp.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27},
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
+        after = await cdp.eval(
+            r"""(() => {
+                const b = document.querySelector('button[aria-label*="模型选择器"], button[aria-label*="model selector" i]');
+                return b ? (b.innerText || b.getAttribute('aria-label') || '').trim().slice(0, 40) : '';
+            })()""",
+            timeout=3.0,
+        )
+        return str(after or current_label)
+
+    async def _upload_files(self, cdp: CdpSession, files: list[Path]) -> None:
+        resolved = [str(p.resolve()) for p in files if p.is_file()]
+        if not resolved:
+            return
+        await cdp.send("DOM.enable", {}, timeout=3.0)
+        root = await cdp.send("DOM.getDocument", {"depth": -1}, timeout=5.0)
+        root_id = int((root.get("root") or {}).get("nodeId") or 0)
+        if not root_id:
+            raise CdpError("Cannot query DOM document root for Copilot file upload.")
+        q = await cdp.send(
+            "DOM.querySelector",
+            {"nodeId": root_id, "selector": 'input[type="file"]#upload-file-button, input[type="file"]'},
+            timeout=3.0,
+        )
+        nid = int(q.get("nodeId") or 0)
+        if not nid:
+            raise CdpError("Copilot file input element not found.")
+        await cdp.send("DOM.setFileInputFiles", {"nodeId": nid, "files": resolved}, timeout=10.0)
+        stems = [Path(f).stem.lower() for f in resolved]
+        stems_json = json.dumps(stems, ensure_ascii=False)
+        wait_deadline = time.monotonic() + 12.0
+        while time.monotonic() < wait_deadline:
+            await asyncio.sleep(0.5)
+            ready = await cdp.eval(
+                f"""(() => {{
+                    const stems = {stems_json};
+                    const scope = document.querySelector('[data-testid="chat-input-wrapper"]') || document.body;
+                    const txt = (scope?.innerText || '').toLowerCase();
+                    if (!stems.every(s => txt.includes(s))) return false;
+                    const busy = scope && scope.querySelector('[role="progressbar"], [aria-busy="true"]');
+                    return !busy;
+                }})()""",
+                timeout=3.0,
+            )
+            if ready:
+                await asyncio.sleep(0.8)
+                break
+
     async def _submit_prompt(self, cdp: CdpSession, prompt: str) -> None:
         try:
             await cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=2.0)
@@ -218,9 +453,11 @@ class CopilotWebDriver:
         deadline = time.monotonic() + timeout_s
         last_change = time.monotonic()
         last_text = ""
+        last_thinking = ""
         last_model = ""
         last_url = ""
         settled_since: float | None = None
+        retry_err_since: float | None = None
 
         while time.monotonic() < deadline:
             st = await cdp.eval(_COPILOT_STATE_JS, timeout=5.0)
@@ -235,6 +472,7 @@ class CopilotWebDriver:
                 return "login_required", "", last_model, last_url, "Copilot 会话需要登录，请在浏览器中完成微软账号登录后重试。"
             count = int(st.get("count") or 0)
             cur_text = str(st.get("reply_text") or "").strip()
+            thinking_text = str(st.get("thinking_text") or "").strip()
             generating = bool(st.get("generating"))
             done_toolbar = bool(st.get("done_toolbar"))
             has_retry = bool(st.get("has_retry"))
@@ -245,19 +483,37 @@ class CopilotWebDriver:
                     last_text = cur_text
                     last_change = time.monotonic()
                     settled_since = None
+                    retry_err_since = None
                     if on_progress and cur_text:
                         on_progress(f"Copilot 正在生成（已输出 {len(cur_text)} 字）...")
-                if has_retry and not generating and (not cur_text or not done_toolbar):
-                    return "empty_response", cur_text, last_model, last_url, "Copilot 生成异常中止（页面出现重试按钮）"
+                if thinking_text and thinking_text != last_thinking:
+                    last_thinking = thinking_text
+                    last_change = time.monotonic()
+                    settled_since = None
+                    retry_err_since = None
+                    if on_progress:
+                        on_progress(f"Copilot：{thinking_text}")
+                # Only treat retry button as an error when this is genuinely a new turn
+                # that has stayed stopped (not generating, no done_toolbar) for _RETRY_ERROR_GRACE_S.
+                if count > baseline_count and has_retry and not generating and not done_toolbar:
+                    if retry_err_since is None:
+                        retry_err_since = time.monotonic()
+                    elif (time.monotonic() - retry_err_since) >= _RETRY_ERROR_GRACE_S:
+                        return "empty_response", cur_text, last_model, last_url, "Copilot 生成异常中止（页面出现重试按钮）"
+                else:
+                    retry_err_since = None
                 if cur_text and not generating and done_toolbar:
                     if settled_since is None:
                         settled_since = time.monotonic()
                     elif (time.monotonic() - settled_since) >= _SETTLE_GRACE_S:
                         return "ok", cur_text, last_model, last_url, ""
-            elif has_retry and not generating and count > baseline_count:
-                return "empty_response", "", last_model, last_url, "Copilot 返回空响应（页面出现重试按钮）"
-            if (time.monotonic() - last_change) >= self.stall_timeout_s:
-                return "stalled", last_text, last_model, last_url, f"Copilot 超过 {int(self.stall_timeout_s)}s 未完成生成"
+                else:
+                    settled_since = None
+            else:
+                retry_err_since = None
+            eff_stall_s = max(self.stall_timeout_s, 180.0) if (generating and thinking_text) else self.stall_timeout_s
+            if (time.monotonic() - last_change) >= eff_stall_s:
+                return "stalled", last_text, last_model, last_url, f"Copilot 超过 {int(eff_stall_s)}s 未完成生成"
             await asyncio.sleep(_POLL_INTERVAL_S)
 
         return "timeout", last_text, last_model, last_url, f"Copilot 响应超时（>{int(timeout_s)}s）"
@@ -266,6 +522,9 @@ class CopilotWebDriver:
         self,
         prompt: str,
         *,
+        model: str = "",
+        files: list[str | Path] | None = None,
+        attach_repo_root: str | Path | None = None,
         timeout_s: float = 180.0,
         on_progress: Callable[[str], None] | None = None,
     ) -> CopilotWebResult:
@@ -311,7 +570,37 @@ class CopilotWebDriver:
 
                 baseline_count = int(st0.get("count") or 0)
                 prev_text = str(st0.get("reply_text") or "").strip()
-                await self._submit_prompt(cdp, clean_prompt)
+                if model:
+                    try:
+                        await self._select_model(cdp, model, str(st0.get("model_label") or ""))
+                    except Exception:
+                        pass
+
+                upload_paths: list[Path] = [Path(f) for f in (files or []) if str(f or "").strip()]
+                tmp_repo_pdf: Path | None = None
+                try:
+                    if attach_repo_root:
+                        if on_progress:
+                            on_progress("正在打包仓库为 PDF 附件并上传至 Copilot...")
+                        repo_name = Path(attach_repo_root).resolve().name or "repo"
+                        fd, tmp_name = tempfile.mkstemp(prefix=f"{repo_name}-archive-", suffix=".pdf")
+                        try:
+                            import os
+                            os.close(fd)
+                        except Exception:
+                            pass
+                        tmp_repo_pdf = Path(tmp_name)
+                        await asyncio.to_thread(build_repo_archive_pdf, attach_repo_root, output_path=tmp_repo_pdf)
+                        upload_paths.append(tmp_repo_pdf)
+                    if upload_paths:
+                        await self._upload_files(cdp, upload_paths)
+                    await self._submit_prompt(cdp, clean_prompt)
+                finally:
+                    if tmp_repo_pdf is not None:
+                        try:
+                            tmp_repo_pdf.unlink(missing_ok=True)
+                        except Exception:
+                            pass
                 status, text, model_label, latest_url, err = await self._wait_response(
                     cdp,
                     baseline_count=baseline_count,
