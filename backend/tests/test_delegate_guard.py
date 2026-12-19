@@ -12,6 +12,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from gemini_bridge.control_store import Store
 from gemini_bridge.gembridge_ext.multi_engine.config import (
     get_multi_engine_config,
     save_multi_engine_config,
@@ -225,6 +226,17 @@ class TestDelegateGuard(unittest.TestCase):
             "[PILOT_GUARD | engines=off]",
         )
 
+    async def _start_and_check_backfill(self, mgr, expected_quota, **kwargs):
+        result = await mgr.start_job(**kwargs)
+        # Keep the loop alive after done_ev so the usage update can finish.
+        await asyncio.gather(*mgr._hud_summary_workers)
+        job_id = result["jobId"]
+        self.assertEqual(mgr._jobs[job_id]["quotaAfter"], expected_quota)
+        rows = Store(self.state / "control.sqlite3").list_engine_usage(job_ids={job_id})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["quotaAfter"], expected_quota)
+        return result
+
     def test_config_switch_and_manager_end_to_end_delta_persistence(self) -> None:
         cfg_default = get_multi_engine_config(self.state)
         self.assertTrue(cfg_default["delegateGuardrails"])
@@ -247,7 +259,8 @@ class TestDelegateGuard(unittest.TestCase):
             mgr, "_capture_post_run_quota", fake_quota
         ):
             res = asyncio.run(
-                mgr.start_job(
+                self._start_and_check_backfill(
+                    mgr, fake_quota.return_value,
                     project_id="demo",
                     project_root=self.repo,
                     prompt="edit mod_1.py",
@@ -264,8 +277,9 @@ class TestDelegateGuard(unittest.TestCase):
             sess = mgr._get_session_entry("thr_e2e_1")
             self.assertIsNotNone(sess)
             self.assertEqual(sess["lastTurnInputTokens"], 24_000)
-            self.assertEqual(sess["lastDelta5h"], 4.0)
-            self.assertEqual(sess["cumDelta5h"], 4.0)
+            # Backfill must not rewrite the session saved at completion.
+            self.assertEqual(sess["lastDelta5h"], 0.0)
+            self.assertEqual(sess["cumDelta5h"], 0.0)
             self.assertIn("backend/app/mod_1.py", sess["readFiles"])
             self.assertTrue(bool(sess["lastDigest"]))
 
@@ -361,7 +375,8 @@ class TestDelegateGuard(unittest.TestCase):
             mgr, "_capture_post_run_quota", fake_quota
         ):
             res = asyncio.run(
-                mgr.start_job(
+                self._start_and_check_backfill(
+                    mgr, fake_quota.return_value,
                     project_id="demo",
                     project_root=self.repo,
                     prompt="analyze mod_1.py",
@@ -378,7 +393,7 @@ class TestDelegateGuard(unittest.TestCase):
             self.assertEqual(res["tokenUsage"]["outputTokens"], 900)
             self.assertIn("[效率体检]", res["digest"])
             self.assertIn("累计输入 80,000", res["digest"])
-            self.assertIn("5h额度参考 -2%", res["digest"])
+            self.assertNotIn("5h额度参考", res["digest"])
 
     def test_write_job_high_tokens_warns_without_tripping_watchdog(self) -> None:
         mgr = MultiEngineManager(self.state)
