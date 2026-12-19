@@ -109,6 +109,8 @@ _CODEX_DISABLE_NON_CODE_PLUGINS = (
 )
 
 DEFAULT_TURN_TIMEOUT_SEC = 0
+DEFAULT_SYNC_GRACE_SEC = 40
+DELEGATE_GUARDRAILS = True
 DEFAULT_IDLE_TIMEOUT_SEC = 0.0
 LIVE_PREVIEW_CHARS = 2400
 
@@ -142,10 +144,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "copilotWebEnabled": True,
     "promptHygiene": False,
     "injectRepoMap": True,
-    "delegateGuardrails": True,
     "maxAutoRetryRounds": "2",
-    "defaultTimeoutSec": DEFAULT_TURN_TIMEOUT_SEC,
-    "syncGraceSec": 40,
 }
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)

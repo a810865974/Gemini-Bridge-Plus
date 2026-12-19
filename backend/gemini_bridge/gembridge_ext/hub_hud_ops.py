@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from functools import lru_cache
 import hashlib
-import inspect
 import json
 import os
 from pathlib import Path
@@ -64,20 +63,6 @@ def _load_hud_max_items(directory: Path) -> int:
     return _DEFAULT_HUD_PAGE_SIZE
 
 
-def _supported_kwargs(fn) -> tuple[frozenset[str], bool]:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return frozenset(), False
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    return frozenset(sig.parameters), has_var_kw
-
-
-def _supports_kwarg(fn, name: str) -> bool:
-    params, has_var_kw = _supported_kwargs(fn)
-    return has_var_kw or name in params
-
-
 def _parse_chat_limits(raw: Any) -> dict[str, int]:
     if not isinstance(raw, dict):
         return {}
@@ -108,41 +93,6 @@ def _chat_bucket_key(item: dict[str, Any]) -> str:
     return "legacy"
 
 
-def _call_ops_activity(
-    ops_activity_fn,
-    directory: Path,
-    store,
-    *,
-    include_heavy: bool,
-    max_items: int | None = None,
-    card_limit: int | None = None,
-    meta: dict[str, Any] | None = None,
-    org: dict[str, Any] | None = None,
-    detail_query: dict[str, Any] | None = None,
-    per_chat: bool = False,
-    chat_limits: dict[str, int] | None = None,
-    max_chats: int | None = None,
-):
-    params, has_var_kw = _supported_kwargs(ops_activity_fn)
-    candidates = (
-        ("include_heavy", include_heavy, True),
-        ("max_items", max_items, max_items is not None),
-        ("card_limit", card_limit, card_limit is not None),
-        ("meta", meta, meta is not None),
-        ("org", org, org is not None),
-        ("detail_query", detail_query, detail_query is not None),
-        ("per_chat", True, bool(per_chat)),
-        ("chat_limits", chat_limits, bool(chat_limits)),
-        ("max_chats", max_chats, max_chats is not None),
-    )
-    kwargs = {
-        key: val
-        for key, val, enabled in candidates
-        if enabled and (has_var_kw or key in params)
-    }
-    return ops_activity_fn(directory, store, **kwargs)
-
-
 def _build_group_cards(
     hud_cards_fn,
     grouped: dict[str, Any],
@@ -154,27 +104,16 @@ def _build_group_cards(
     per_chat: bool,
     chat_limits: dict[str, int],
 ) -> dict[str, Any]:
-    params, has_var_kw = _supported_kwargs(hud_cards_fn)
-    if per_chat and (has_var_kw or "per_chat" in params):
-        return hud_cards_fn(
-            grouped,
-            org,
-            limit,
-            page_size=max_items,
-            db_has_more=bool(meta.get("hasMoreActivity")),
-            per_chat=True,
-            chat_limits=chat_limits or None,
-            chat_db_has_more=meta.get("chatHasMore") if isinstance(meta.get("chatHasMore"), dict) else None,
-        )
-    if has_var_kw or "page_size" in params:
-        return hud_cards_fn(
-            grouped,
-            org,
-            limit,
-            page_size=max_items,
-            db_has_more=bool(meta.get("hasMoreActivity")),
-        )
-    return hud_cards_fn(grouped, org, limit)
+    return hud_cards_fn(
+        grouped,
+        org,
+        limit,
+        page_size=max_items,
+        db_has_more=bool(meta.get("hasMoreActivity")),
+        per_chat=per_chat,
+        chat_limits=chat_limits or None,
+        chat_db_has_more=meta.get("chatHasMore") if isinstance(meta.get("chatHasMore"), dict) else None,
+    )
 
 
 def _stat_sig(path: Path) -> tuple[int, int]:
@@ -548,7 +487,7 @@ def _ops_activity(
                 if jid:
                     job_ids.add(jid)
             win = (ts_window[0] - 120.0, ts_window[1] + 1800.0) if ts_window else None
-            if win is not None and _supports_kwarg(store.list_engine_usage, "time_window"):
+            if win is not None:
                 usage = _hud_read(
                     store.list_engine_usage,
                     limit=200,
@@ -613,12 +552,11 @@ def _ops_activity(
             cursor = None
             from contextlib import nullcontext
             with (store.read_snapshot() if hasattr(store, "read_snapshot") else nullcontext()) as snapshot:
-                options: dict[str, Any] = {"snapshot": snapshot} if snapshot is not None else {}
-                if not include_heavy and _supports_kwarg(store.activity, "include_log"):
-                    options["include_log"] = False
                 while len(activity) < row_cap:
                     page_sz = min(200, row_cap - len(activity))
-                    page = _hud_read(lambda: store.activity(cursor, limit=page_sz, **options))
+                    page = _hud_read(lambda: store.activity(
+                        cursor, limit=page_sz, snapshot=snapshot, include_log=include_heavy,
+                    ))
                     if not isinstance(page, dict) or not page.get("items"):
                         cursor = None
                         break
@@ -652,10 +590,7 @@ def _ops_activity(
         else min(5000, max(240, resolved_cards * 6, (len(activity) // 2) if per_chat else 0))
     )
     if store is not None:
-        if not include_heavy and _supports_kwarg(store.list_engine_usage, "include_previews"):
-            usage = _hud_read(store.list_engine_usage, limit=usage_limit, include_previews=False) or []
-        else:
-            usage = _hud_read(store.list_engine_usage, limit=usage_limit) or []
+        usage = _hud_read(store.list_engine_usage, limit=usage_limit, include_previews=include_heavy) or []
     else:
         usage = []
     live_jobs = _hud_read(lambda: get_multi_engine_manager(directory).list_jobs(limit=60, include_running=True)) or []
@@ -712,8 +647,7 @@ def hud_batch(
 
         def read_ops() -> dict[str, Any]:
             meta: dict[str, Any] = {}
-            activity, usage = _call_ops_activity(
-                _ops_activity,
+            activity, usage = _ops_activity(
                 directory,
                 store,
                 include_heavy=False,
@@ -912,8 +846,7 @@ def read_ops(
         req_max_chats = request.get("maxChats")
         max_chats = max(1, min(200, int(req_max_chats))) if req_max_chats not in (None, "") else None
         meta: dict[str, Any] = {}
-        recent_activity, engine_usage = _call_ops_activity(
-            _ops_activity,
+        recent_activity, engine_usage = _ops_activity(
             directory,
             store,
             include_heavy=False,
@@ -941,8 +874,7 @@ def read_ops(
             chat_limits=chat_limits,
         )
     if op == "hud.archive.list":
-        recent_activity, engine_usage = _call_ops_activity(
-            _ops_activity,
+        recent_activity, engine_usage = _ops_activity(
             directory,
             store,
             include_heavy=True,
@@ -1019,47 +951,26 @@ def read_ops(
                 "jobIds": q_jobs,
             }
 
-    detail_meta: dict[str, Any] = {}
-    recent_activity, engine_usage = _call_ops_activity(
-        _ops_activity,
-        directory,
-        store,
-        include_heavy=True,
-        max_items=max_items,
-        card_limit=0,
-        meta=detail_meta,
-        org=None,
-        detail_query=detail_query,
-    )
     active_chat_cached = _active_chat_for_hud(probe=False)
-    grouped = build_ops_groups(
-        active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage,
-        limit=0, lang=lang, active_chat=active_chat_cached,
-    )
-    # Allow viewing details for both active and archived items
-    active_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=False)
-    arch_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)
-    items = [*active_items, *arch_items]
-    card = _find_detail_card(items)
-    if card is None and detail_meta.get("detailFastPath"):
-        # Seamless fallback to full scan if targeted window missed an edge-case card
-        recent_activity, engine_usage = _call_ops_activity(
-            _ops_activity,
-            directory,
-            store,
-            include_heavy=True,
-            max_items=max_items,
-            card_limit=0,
-            org=None,
+
+    def _load_detail_card(query, meta=None):
+        activity, usage = _ops_activity(
+            directory, store, include_heavy=True, max_items=max_items,
+            card_limit=0, meta=meta, detail_query=query,
         )
         grouped = build_ops_groups(
-            active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage,
+            active_calls, activity, checkpoints=cps, engine_usage=usage,
             limit=0, lang=lang, active_chat=active_chat_cached,
         )
-        active_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=False)
-        arch_items, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)
-        items = [*active_items, *arch_items]
-        card = _find_detail_card(items)
+        items = grouped.get("items") or []
+        active, _ = apply_hud_org(items, org, archived_only=False)
+        archived, _ = apply_hud_org(items, org, archived_only=True)
+        return _find_detail_card([*active, *archived])
+
+    detail_meta: dict[str, Any] = {}
+    card = _load_detail_card(detail_query, detail_meta)
+    if card is None and detail_meta.get("detailFastPath"):
+        card = _load_detail_card(None)
     diffs: list[dict[str, Any]] = []
     include_diffs = request.get("includeDiffs") is not False
     if include_diffs and card and card.get("checkpointIds"):

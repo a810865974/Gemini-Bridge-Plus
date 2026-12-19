@@ -38,16 +38,16 @@ class TestJobRunnerLifecycle(unittest.TestCase):
         mgr.lock = threading.Lock()
         mgr.log = Mock(closed=False, failed=False)
         mgr.log.finish.return_value = ""
-        self._patch(manager, "RawLog", Mock(return_value=mgr.log))
-        self._patch(manager, "_get_write_lock", Mock(return_value=mgr.lock))
-        self._patch(manager, "capture_baselines", Mock(return_value={}))
-        self._patch(manager, "get_multi_engine_config", Mock(return_value={}))
+        self._patch(job_runner, "RawLog", Mock(return_value=mgr.log))
+        self._patch(job_runner, "_get_write_lock", Mock(return_value=mgr.lock))
+        self._patch(job_runner, "capture_baselines", Mock(return_value={}))
+        self._patch(job_runner, "get_multi_engine_config", Mock(return_value={}))
         self._patch(job_runner, "_build_job_prompt", Mock(return_value="prompt"))
         self._patch(job_runner, "_run_preflight_review", AsyncMock(return_value=("low", "model")))
 
-    def _run(self, *, engine="codex", readonly=False, guard=False, **kwargs):
+    def _run(self, *, engine="codex", readonly=False, **kwargs):
         mgr = self.mgr
-        cfg = {"delegateGuardrails": guard, "syncGraceSec": 5}
+        cfg = {}
         result = asyncio.run(job_runner.run_start_job(
             mgr, project_id="demo", project_root=mgr.state, prompt="prompt", readonly=readonly,
             explicit_override=True, _resolved_params=(engine, "model", "low", cfg), **kwargs,
@@ -72,7 +72,7 @@ class TestJobRunnerLifecycle(unittest.TestCase):
     def _initialization_failure(self, hook):
         mgr = self.mgr
         failure = Mock(side_effect=RuntimeError("init failed"))
-        self._patch(manager, hook, Mock(set=failure) if hook == "current_log" else failure)
+        self._patch(job_runner, hook, Mock(set=failure) if hook == "current_log" else failure)
         job = self._run()
         self.assertEqual((job["status"], job["error"]), ("failed", "init failed"))
         mgr.codex.run_turn.assert_not_called()
@@ -134,7 +134,7 @@ class TestJobRunnerLifecycle(unittest.TestCase):
         watchdog = Mock(steps=1)
         watchdog.observe_progress_message.return_value = Mock(tripped=True, reason="loop", detail="repeat")
         watchdog.format_efficiency_summary.side_effect = RuntimeError("watchdog summary")
-        self._patch(manager, "ProgressLeaseWatchdog", Mock(return_value=watchdog))
+        self._patch(job_runner, "ProgressLeaseWatchdog", Mock(return_value=watchdog))
 
         async def execute(**options):
             if cause == "timeout":
@@ -146,7 +146,7 @@ class TestJobRunnerLifecycle(unittest.TestCase):
             return {"status": "completed", "threadId": "thread"}
 
         mgr.codex.run_turn.side_effect = execute
-        job = self._run(readonly=True, guard=cause == "watchdog")
+        job = self._run(readonly=True)
         expected = {"cancel": ("interrupted", ""), "timeout": ("failed", "timeout"),
                     "watchdog": ("interrupted", "watchdog_tripped")}
         self.assertEqual((job["status"], job["errorKind"]), expected[cause])
@@ -160,9 +160,9 @@ class TestJobRunnerLifecycle(unittest.TestCase):
         events = []
         context = Mock()
         context.reset.side_effect = RuntimeError("reset failed")
-        self._patch(manager, "current_log", context)
+        self._patch(job_runner, "current_log", context)
         mgr.log.finish.side_effect = RuntimeError("finish failed")
-        manager.capture_baselines.return_value = {"a": {}}
+        job_runner.capture_baselines.return_value = {"a": {}}
         cp = Mock()
         cp.active_context.return_value = {}
 
@@ -179,9 +179,9 @@ class TestJobRunnerLifecycle(unittest.TestCase):
             job = next(iter(mgr._jobs.values()))
             events.append(("hud", job["status"], mgr._done_events[job["jobId"]].is_set()))
 
-        self._patch(manager, "collect_changes", collect)
-        self._patch(manager, "is_token_saving_enabled", Mock(return_value=False), create=True)
-        self._patch(manager, "compact_command_output", Mock(return_value={}), create=True)
+        self._patch(job_runner, "collect_changes", collect)
+        self._patch(job_runner, "is_token_saving_enabled", Mock(return_value=False), create=True)
+        self._patch(job_runner, "compact_command_output", Mock(return_value={}), create=True)
         cp.finish_delegate.side_effect = finish
 
         async def verify(*args, **kwargs):
@@ -217,11 +217,11 @@ class TestJobRunnerLifecycle(unittest.TestCase):
 
     def _independent_terminal_steps(self, fault):
         mgr = self.mgr
-        manager.capture_baselines.return_value = {"a": {}}
-        self._patch(manager, "collect_changes", Mock(return_value=({"changedFiles": ["a"]}, [])))
+        job_runner.capture_baselines.return_value = {"a": {}}
+        self._patch(job_runner, "collect_changes", Mock(return_value=({"changedFiles": ["a"]}, [])))
         formatter = Mock(return_value="summary")
         classify = Mock(return_value=("smart", "skip"))
-        self._patch(manager, "format_efficiency_summary_line", formatter)
+        self._patch(job_runner.ProgressLeaseWatchdog, "format_efficiency_summary", formatter)
         self._patch(delegate_guard, "classify_closed_loop_review", classify)
         steps = {
             "efficiency": formatter, "review": classify, "digest": mgr._build_l0_digest,
@@ -254,7 +254,7 @@ class TestJobRunnerLifecycle(unittest.TestCase):
             {"threadId": "new", "status": "completed", "tokenUsage": {"inputTokens": 5, "outputTokens": 1}},
         ])
         mgr.codex.run_turn = execute
-        self._patch(manager, "run_agy_headless", execute)
+        self._patch(job_runner, "run_agy_headless", execute)
         job = self._run(engine=engine, readonly=True)
         key = "thread_id" if engine == "codex" else "conversation_id"
         self.assertEqual([call.kwargs[key] for call in execute.await_args_list], ["", "old", ""])
@@ -268,7 +268,7 @@ class TestJobRunnerLifecycle(unittest.TestCase):
         bad_lock = Mock()
         bad_lock.acquire.return_value = True
         bad_lock.release.side_effect = RuntimeError("release boom")
-        self._patch(manager, "_get_write_lock", Mock(return_value=bad_lock))
+        self._patch(job_runner, "_get_write_lock", Mock(return_value=bad_lock))
         job = self._run(readonly=False)
         bad_lock.acquire.assert_called_once_with(blocking=False)
         bad_lock.release.assert_called_once_with()
@@ -289,7 +289,7 @@ class TestJobRunnerLifecycle(unittest.TestCase):
         mgr._start_hud_worker.side_effect = lambda coro: bg_tasks.append(asyncio.create_task(coro))
 
         async def scenario():
-            cfg = {"delegateGuardrails": False, "syncGraceSec": 5}
+            cfg = {}
             result = await job_runner.run_start_job(
                 mgr, project_id="demo", project_root=mgr.state, prompt="prompt", readonly=True,
                 explicit_override=True, _resolved_params=("codex", "model", "low", cfg),
@@ -334,7 +334,7 @@ class TestJobRunnerLifecycle(unittest.TestCase):
                 ("usage", rec["status"]),
             )
 
-            cfg = {"delegateGuardrails": False, "syncGraceSec": 5}
+            cfg = {}
             run_task = asyncio.create_task(job_runner.run_start_job(
                 mgr, project_id="demo", project_root=mgr.state, prompt="prompt", readonly=False,
                 explicit_override=True, verify_cmds=["echo ok"],
@@ -384,13 +384,10 @@ class TestJobRunnerLifecycle(unittest.TestCase):
             "geminiWebModelPolicy": "auto",
             "geminiWebEffortPolicy": "auto",
             "geminiWebSwitchThresholdPct": 20,
-            "delegateGuardrails": False,
-            "syncGraceSec": 5,
-            "defaultTimeoutSec": 30,
         }
         self._patch(manager, "get_multi_engine_config", Mock(return_value=cfg))
         self._patch(
-            manager,
+            job_runner,
             "run_gemini_web_consult",
             AsyncMock(return_value={"status": "completed", "threadId": "gw-t2", "assistantText": "ok"}),
         )
@@ -460,13 +457,10 @@ class TestJobRunnerLifecycle(unittest.TestCase):
             "geminiWebModelPolicy": "auto",
             "geminiWebEffortPolicy": "auto",
             "geminiWebSwitchThresholdPct": 20,
-            "delegateGuardrails": False,
-            "syncGraceSec": 5,
-            "defaultTimeoutSec": 30,
         }
         self._patch(manager, "get_multi_engine_config", Mock(return_value=cfg))
         consult_mock = AsyncMock(return_value={"status": "completed", "threadId": "gw-1", "assistantText": "ok"})
-        self._patch(manager, "run_gemini_web_consult", consult_mock)
+        self._patch(job_runner, "run_gemini_web_consult", consult_mock)
 
         class CancelOnAddSet(set):
             def add(self, task):

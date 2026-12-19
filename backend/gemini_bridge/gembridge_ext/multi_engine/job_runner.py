@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import sys
 import time
 from typing import Any
 import uuid
@@ -21,7 +20,9 @@ from .common import (
     CREATE_NO_WINDOW,
     DEFAULT_CONFIG,
     DEFAULT_IDLE_TIMEOUT_SEC,
+    DEFAULT_SYNC_GRACE_SEC,
     DEFAULT_TURN_TIMEOUT_SEC,
+    DELEGATE_GUARDRAILS,
     LIVE_PREVIEW_CHARS,
     PROMPT_MAX_CHARS,
     PROMPT_WARN_CHARS,
@@ -95,12 +96,6 @@ def _record_command_result(watchdog: ProgressLeaseWatchdog, evt: dict[str, Any])
     )
 
 
-def _mgr_attr(name: str, default: Any) -> Any:
-    """Resolve symbol through manager module so monkeypatches on manager.* remain effective."""
-    mod = sys.modules.get("gemini_bridge.gembridge_ext.multi_engine.manager")
-    return getattr(mod, name, default) if mod is not None else default
-
-
 def _merge_replay_usage(
     prior: dict[str, Any] | None,
     current: dict[str, Any] | None,
@@ -168,20 +163,17 @@ async def run_verify_cmd(
 ) -> tuple[int, str]:
     if cancel_event is not None and cancel_event.is_set():
         return 130, "verify_cmd cancelled before start"
-    utf8_env_fn = _mgr_attr("_utf8_env", _utf8_env)
-    ps_re = _mgr_attr("_POWERSHELL_SYNTAX_RE", _POWERSHELL_SYNTAX_RE)
-    terminate_tree = _mgr_attr("_terminate_subprocess_tree", _terminate_subprocess_tree)
     kwargs: dict[str, Any] = {
         "cwd": str(cwd.resolve()),
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.STDOUT,
-        "env": utf8_env_fn(),
+        "env": _utf8_env(),
     }
     if os.name == "nt":
         kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     proc: asyncio.subprocess.Process | None = None
     try:
-        if os.name == "nt" and ps_re.search(cmd):
+        if os.name == "nt" and _POWERSHELL_SYNTAX_RE.search(cmd):
             ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
             proc = await asyncio.create_subprocess_exec(
                 ps_bin, "-NoProfile", "-Command", cmd, **kwargs
@@ -199,7 +191,7 @@ async def run_verify_cmd(
             if comm_task in done:
                 out_b, _ = comm_task.result()
                 return int(proc.returncode or 0), out_b.decode("utf-8", errors="replace")
-            await terminate_tree(proc)
+            await _terminate_subprocess_tree(proc)
             if not comm_task.done():
                 comm_task.cancel()
                 try:
@@ -213,7 +205,7 @@ async def run_verify_cmd(
             if cancel_task is not None and not cancel_task.done():
                 cancel_task.cancel()
     except Exception as exc:
-        await terminate_tree(proc)
+        await _terminate_subprocess_tree(proc)
         return 1, str(exc)
 
 
@@ -270,9 +262,8 @@ def _resolve_session_and_route(
                 effective_conv_id = ""
                 prompt_notes.append(f"模型已从 {prev_sess['model']} 切换为 {mdl}，已自动新开会话。")
 
-    resolve_files_fn = _mgr_attr("resolve_effective_files", resolve_effective_files)
     route_tracked = (
-        resolve_files_fn(
+        resolve_effective_files(
             prompt=str(prompt or ""),
             project_root=project_root,
             target_files=target_files,
@@ -281,8 +272,7 @@ def _resolve_session_and_route(
         if (effective_conv_id and norm_session_policy == "auto" and not is_web_engine(eng))
         else []
     )
-    decide_route_fn = _mgr_attr("decide_session_route", decide_session_route)
-    session_route: SessionRouteDecision = decide_route_fn(
+    session_route: SessionRouteDecision = decide_session_route(
         policy=norm_session_policy,
         engine=eng,
         prev_sess=prev_sess if effective_conv_id else None,
@@ -330,8 +320,7 @@ async def _run_preflight_review(
     file_facts_for_check = getattr(guard_decision, "file_facts", {
         "effective_files": tracked_files, "anchor_count": len(anchors or []),
     })
-    high_risk_fn = _mgr_attr("is_high_risk_task", is_high_risk_task)
-    high_risk = high_risk_fn(str(prompt or ""), file_facts_for_check)
+    high_risk = is_high_risk_task(str(prompt or ""), file_facts_for_check)
     eff_rank_pre = _EFFORT_RANK.get(str(eff or "medium").strip().lower(), 2)
     consult_needs_precheck = bool(
         readonly
@@ -389,14 +378,11 @@ async def _run_preflight_review(
             session_facts_for_check["cacheHitPct"] = round(float(cache_pct), 1)
 
     root_path = Path(project_root) if project_root else None
-    reviewer_mod = _mgr_attr("ai_reviewer", ai_reviewer)
-    review_fn = _mgr_attr("review_delegate_request", review_delegate_request)
     try:
-        review_cfg = reviewer_mod.load_review_config(mgr.state)
-        resolve_fn = getattr(reviewer_mod, "resolve_llm_timeout", ai_reviewer.resolve_llm_timeout)
-        shared_timeout = resolve_fn(review_cfg)
+        review_cfg = ai_reviewer.load_review_config(mgr.state)
+        shared_timeout = ai_reviewer.resolve_llm_timeout(review_cfg)
         review_coro = asyncio.to_thread(
-            review_fn,
+            review_delegate_request,
             state_dir=mgr.state, engine=eng, prompt=str(prompt or ""),
             effort=eff, effort_policy=effort_policy, explicit_override=explicit_override,
             file_facts=file_facts_for_check,
@@ -435,8 +421,7 @@ async def _run_preflight_review(
     elapsed_ms = int(review.get("elapsedMs") or 0)
 
     if decision == "block":
-        verify_missing_fn = _mgr_attr("verify_missing_paths", verify_missing_paths)
-        verified_missing = verify_missing_fn(review.get("missingPaths") or [], root_path)
+        verified_missing = verify_missing_paths(review.get("missingPaths") or [], root_path)
         if verified_missing:
             raise ValueError(f"[Delegate Precheck] {reason or '目标文件不存在'}")
         decision = "warn"
@@ -484,8 +469,7 @@ async def _run_preflight_review(
         prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] 建议后续新开会话以节省额度（本次继续放行）")
     # Iron Law: strictly downward-only clamping (high confidence pauses above; medium clamps silently; low never clamps).
     if effort_policy == "auto" and not explicit_override and is_downgrade and confidence == "medium":
-        resolve_eff_fn = _mgr_attr("_resolve_supported_effort", _resolve_supported_effort)
-        eff = resolve_eff_fn(suggestion, mdl, cached_codex_models) if eng == "codex" else suggestion
+        eff = _resolve_supported_effort(suggestion, mdl, cached_codex_models) if eng == "codex" else suggestion
         if eng == "agy" and mdl and _AGY_EFFORT_SUFFIX_RE.search(mdl):
             mdl = _AGY_EFFORT_SUFFIX_RE.sub(f"-{eff}", mdl)
     return eff, mdl
@@ -577,8 +561,7 @@ def _build_job_prompt(
     tracked_files: list[str],
     prompt_max_chars: int,
 ) -> str:
-    hygiene_fn = _mgr_attr("build_hygiene_prefix", build_hygiene_prefix)
-    prefix = hygiene_fn(
+    prefix = build_hygiene_prefix(
         readonly=readonly,
         target_files=target_files,
         anchors=anchors,
@@ -611,12 +594,10 @@ def _build_job_prompt(
     if auto_outline_block and not is_web_engine(eng):
         prefix = prefix.rstrip() + "\n" + auto_outline_block + "\n\n"
     if guard_enabled and not is_web_engine(eng):
-        budget_fn = _mgr_attr("format_budget_hint", format_budget_hint)
-        prefix = prefix.rstrip() + "\n" + budget_fn(tracked_files) + "\n\n"
+        prefix = prefix.rstrip() + "\n" + format_budget_hint(tracked_files) + "\n\n"
     full_prompt = prefix + body
     if not is_gemini_web_engine(eng) and readonly and anchors and len(full_prompt) < prompt_max_chars:
-        inline_fn = _mgr_attr("_inline_anchor_slices", _inline_anchor_slices)
-        full_prompt = inline_fn(full_prompt, anchors, project_root, max_chars=prompt_max_chars)
+        full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root, max_chars=prompt_max_chars)
     return full_prompt
 
 
@@ -696,7 +677,6 @@ def _persist_session_state(
         if isinstance(raw_prev_ts, (int, float)) and not isinstance(raw_prev_ts, bool):
             resume_idle_seconds = round(max(0.0, float(job_created_ts) - float(raw_prev_ts)), 1)
 
-    cp_cls = _mgr_attr("CheckpointStore", CheckpointStore)
     merged_observed: dict[str, dict[str, Any]] = {}
     if is_resumed and isinstance(prev_sess.get("observedReadFiles"), dict):
         for k, v in prev_sess["observedReadFiles"].items():
@@ -719,7 +699,7 @@ def _persist_session_state(
             merged_observed.pop(existing_k, None)
         try:
             fp_cf = (root_p_refresh / ncf).resolve()
-            if cp_cls._path_within_root(str(fp_cf), root_p_refresh):
+            if CheckpointStore._path_within_root(str(fp_cf), root_p_refresh):
                 st_cf = os.stat(fp_cf)
                 if stat.S_ISREG(st_cf.st_mode):
                     canon_cf = fp_cf.relative_to(root_p_refresh).as_posix()
@@ -832,8 +812,7 @@ async def run_start_job(
         if eng == "codex":
             if mgr._models_cache is not None and isinstance(mgr._models_cache[1], dict):
                 cached_codex_models = list(mgr._models_cache[1].get("codexModels") or [])
-            resolve_eff_fn = _mgr_attr("_resolve_supported_effort", _resolve_supported_effort)
-            eff = resolve_eff_fn(eff, mdl, cached_codex_models)
+            eff = _resolve_supported_effort(eff, mdl, cached_codex_models)
 
         # Bind session resumption strictly to (connection_id, project_root, engine) + model guard
         project_root_key = str(Path(project_root).resolve())
@@ -853,22 +832,20 @@ async def run_start_job(
             anchors=anchors,
             prompt_notes=prompt_notes,
         )
-        turn_usage_cls = _mgr_attr("TurnUsage", TurnUsage)
-        usage = turn_usage_cls(eng, prev_sess if effective_conv_id else None)
+        usage = TurnUsage(eng, prev_sess if effective_conv_id else None)
 
         quotas_5h = mgr._get_latest_5h_quotas()
         quota_before_5h = quotas_5h.get(eng)
         quota_facts = {"codex5h": quotas_5h.get("codex"), "agy5h": quotas_5h.get("agy")}
         auto_outline_block = ""
         tracked_files: list[str] = []
-        guard_enabled = bool(cfg.get("delegateGuardrails", True))
+        guard_enabled = DELEGATE_GUARDRAILS
         effort_policy = str(
             cfg.get("geminiWebEffortPolicy" if is_gemini_web_engine(eng) else f"{eng}EffortPolicy") or "auto"
         ).strip().lower()
         guard_decision = None
         if not readonly and guard_enabled:
-            eval_guard_fn = _mgr_attr("evaluate_delegate_guard", evaluate_delegate_guard)
-            guard_decision = eval_guard_fn(
+            guard_decision = evaluate_delegate_guard(
                 engine=eng,
                 prompt=str(prompt or ""),
                 project_root=project_root,
@@ -883,8 +860,7 @@ async def run_start_job(
             auto_outline_block = guard_decision.auto_outline_block
             tracked_files = guard_decision.effective_files
         else:
-            resolve_files_fn = _mgr_attr("resolve_effective_files", resolve_effective_files)
-            tracked_files = resolve_files_fn(
+            tracked_files = resolve_effective_files(
                 prompt=str(prompt or ""),
                 project_root=project_root,
                 target_files=target_files,
@@ -923,13 +899,11 @@ async def run_start_job(
 
         norm_verify_cmds: list[str] = [str(c).strip() for c in (verify_cmds or []) if str(c).strip()]
 
-        default_t = cfg.get("defaultTimeoutSec", DEFAULT_TURN_TIMEOUT_SEC)
-        t_sec = max(0, int(default_t if timeout_sec is None else timeout_sec))
-        grace = (
-            0
-            if (wait_sec is not None and int(wait_sec) <= 0)
-            else max(5, min(40, int(wait_sec if wait_sec is not None else cfg["syncGraceSec"])))
-        )
+        t_sec = max(0, int(DEFAULT_TURN_TIMEOUT_SEC if timeout_sec is None else timeout_sec))
+        grace = DEFAULT_SYNC_GRACE_SEC
+        if wait_sec is not None:
+            wait = int(wait_sec)
+            grace = 0 if wait <= 0 else max(5, min(DEFAULT_SYNC_GRACE_SEC, wait))
         badge = mgr._format_badge(eng, mdl, eff)
         job_id = f"me_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
         cancel_ev = asyncio.Event()
@@ -980,7 +954,6 @@ async def run_start_job(
         if len(full_prompt) > prompt_warn_chars:
             prompt_notes.append(f"本次 Prompt 较长（{len(full_prompt)} 字符），建议下次改传 anchors 以减少输入 Token。")
 
-        now_iso_fn = _mgr_attr("_now_iso", _now_iso)
         job: dict[str, Any] = {
             "jobId": job_id,
             "engine": eng,
@@ -991,7 +964,7 @@ async def run_start_job(
             "projectId": project_id,
             "status": "running",
             "progress": f"[{badge}] 启动中...",
-            "createdAt": now_iso_fn(),
+            "createdAt": _now_iso(),
             "createdTs": time.time(),
             "finishedAt": "",
             "finishedTs": 0.0,
@@ -1035,8 +1008,6 @@ async def run_start_job(
 
     active_watchdog: ProgressLeaseWatchdog | None = None
     trip_decision: TripDecision | None = None
-    merge_usage_fn = _mgr_attr("_merge_replay_usage", _merge_replay_usage)
-    cp_cls = _mgr_attr("CheckpointStore", CheckpointStore)
 
     def _handle_watchdog_trip(dec: TripDecision) -> None:
         nonlocal trip_decision
@@ -1117,7 +1088,7 @@ async def run_start_job(
 
     def _on_token_usage(raw_usage: Any) -> None:
         cur_usage = usage.update(raw_usage, cumulative)
-        merged_usage = merge_usage_fn(replay_prior_usage, cur_usage)
+        merged_usage = _merge_replay_usage(replay_prior_usage, cur_usage)
         job["tokenUsage"] = merged_usage
         job["lastEventTs"] = time.time()
         if active_watchdog is not None and not cancel_ev.is_set() and isinstance(merged_usage, dict):
@@ -1155,7 +1126,7 @@ async def run_start_job(
             if not p.is_absolute():
                 p = root_p / p
             resolved = p.resolve()
-            if not cp_cls._path_within_root(str(resolved), root_p):
+            if not CheckpointStore._path_within_root(str(resolved), root_p):
                 return
             rel_path = resolved.relative_to(root_p).as_posix()
             if not rel_path or rel_path == ".":
@@ -1198,8 +1169,7 @@ async def run_start_job(
         if eng == "codex":
             return await mgr.codex.run_turn(thread_id=session_id, **options)
         if is_gemini_web_engine(eng):
-            gw_fn = _mgr_attr("run_gemini_web_consult", run_gemini_web_consult)
-            return await gw_fn(
+            return await run_gemini_web_consult(
                 prompt=request_prompt,
                 engine=eng,
                 routing_prompt=visible_prompt,
@@ -1219,8 +1189,7 @@ async def run_start_job(
                 on_model_applied=lambda m, e: _apply_resolved_model(m, e, publish_live=True),
             )
         if eng == "copilot_web":
-            cw_fn = _mgr_attr("run_copilot_web_consult", run_copilot_web_consult)
-            return await cw_fn(
+            return await run_copilot_web_consult(
                 prompt=request_prompt,
                 model=mdl,
                 project_root=project_root,
@@ -1232,8 +1201,7 @@ async def run_start_job(
                 on_text=_on_text,
                 on_model_applied=lambda m, e: _apply_resolved_model(m, e, publish_live=True),
             )
-        agy_fn = _mgr_attr("run_agy_headless", run_agy_headless)
-        return await agy_fn(conversation_id=session_id, on_file_read=_on_file_read, **options)
+        return await run_agy_headless(conversation_id=session_id, on_file_read=_on_file_read, **options)
 
     def _save_session(
         tid: str,
@@ -1288,8 +1256,8 @@ async def run_start_job(
             or usage.turn_usage
             or usage.last
         )
-        replay_prior_usage = merge_usage_fn(replay_prior_usage, attempt_usage)
-        usage = turn_usage_cls(eng, None)
+        replay_prior_usage = _merge_replay_usage(replay_prior_usage, attempt_usage)
+        usage = TurnUsage(eng, None)
         cumulative = None
         observed_read_meta.clear()
         return await _run("", replay_prompt), ""
@@ -1312,12 +1280,9 @@ async def run_start_job(
         turn_id = ""
         engine_invoked = False
         try:
-            raw_log_cls = _mgr_attr("RawLog", RawLog)
-            cur_log_var = _mgr_attr("current_log", current_log)
-            capture = raw_log_cls(mgr.state / "cmd_logs")
-            log_token = cur_log_var.set(capture)
-            get_lock_fn = _mgr_attr("_get_write_lock", _get_write_lock)
-            write_lock = get_lock_fn(project_root) if not readonly else None
+            capture = RawLog(mgr.state / "cmd_logs")
+            log_token = current_log.set(capture)
+            write_lock = _get_write_lock(project_root) if not readonly else None
             turn_id = await asyncio.to_thread(mgr._hud_title_turn_id)
             if write_lock is not None:
                 acquired = write_lock.acquire(blocking=False)
@@ -1331,14 +1296,13 @@ async def run_start_job(
                     if not raw_f:
                         continue
                     cand = root / raw_f
-                    if not cp_cls._path_within_root(str(cand), root):
+                    if not CheckpointStore._path_within_root(str(cand), root):
                         raise PermissionError(
                             f"拒绝越界 target_files 路径 {raw_f!r}：目标文件必须位于当前项目目录内。"
                         )
                     targets.append(cand.resolve())
-                capture_base_fn = _mgr_attr("capture_baselines", capture_baselines)
                 baselines = await asyncio.to_thread(
-                    capture_base_fn, root, targets, job["notes"], cp_store.root if cp_store else None,
+                    capture_baselines, root, targets, job["notes"], cp_store.root if cp_store else None,
                 )
                 if cp_store is not None and targets:
                     cp_id = await asyncio.to_thread(
@@ -1351,8 +1315,7 @@ async def run_start_job(
             _set_hud_progress("执行中...")
             session_id = effective_conv_id
             if guard_enabled and not is_web_engine(eng):
-                watchdog_cls = _mgr_attr("ProgressLeaseWatchdog", ProgressLeaseWatchdog)
-                active_watchdog = watchdog_cls(
+                active_watchdog = ProgressLeaseWatchdog(
                     declared_targets=tracked_files,
                     error_loop_limit=2 if not readonly else 3,
                     readonly=readonly,
@@ -1429,9 +1392,9 @@ async def run_start_job(
             if isinstance(res.get("stderrTail"), list):
                 job["stderrTail"] = res["stderrTail"][-10:]
             if final_tid and effective_conv_id and final_tid != effective_conv_id:
-                usage = turn_usage_cls(eng, None)
+                usage = TurnUsage(eng, None)
             cur_usage = usage.update(res.get("tokenUsage"), res.get("cumulativeTokenUsage"))
-            job["tokenUsage"] = merge_usage_fn(replay_prior_usage, cur_usage)
+            job["tokenUsage"] = _merge_replay_usage(replay_prior_usage, cur_usage)
             if usage.total:
                 job["cumulativeTokenUsage"] = usage.total
 
@@ -1442,16 +1405,13 @@ async def run_start_job(
                 if cancel_ev.is_set():
                     final_status = "interrupted"
                 job["verifyExitCode"] = v_rc
-                token_saving_fn = _mgr_attr("is_token_saving_enabled", is_token_saving_enabled)
-                distill_on = token_saving_fn("engineL0Distill", mgr.state)
-                spill_fn = _mgr_attr("spill_long_output", spill_long_output)
-                compact_fn = _mgr_attr("compact_command_output", compact_command_output)
+                distill_on = is_token_saving_enabled("engineL0Distill", mgr.state)
                 verify_spill = (
-                    spill_fn(v_out, "", log_dir=mgr.state / "cmd_logs", threshold=4000)
+                    spill_long_output(v_out, "", log_dir=mgr.state / "cmd_logs", threshold=4000)
                     if v_rc != 0
                     else None
                 )
-                compacted = compact_fn(
+                compacted = compact_command_output(
                     v_out,
                     "",
                     exit_code=v_rc,
@@ -1476,7 +1436,7 @@ async def run_start_job(
             try:
                 if log_token is not None:
                     try:
-                        cur_log_var.reset(log_token)
+                        current_log.reset(log_token)
                     except Exception as exc:
                         job["notes"].append(f"重置日志上下文失败: {exc}")
                 if capture is not None:
@@ -1490,9 +1450,8 @@ async def run_start_job(
                 preimages = []
                 if baselines:
                     try:
-                        collect_fn = _mgr_attr("collect_changes", collect_changes)
                         diff_info, preimages = await asyncio.to_thread(
-                            collect_fn, root, baselines, cp_store, job["notes"],
+                            collect_changes, root, baselines, cp_store, job["notes"],
                         )
                         job["changedFiles"] = diff_info["changedFiles"]
                     except Exception as exc:
@@ -1526,14 +1485,14 @@ async def run_start_job(
                         active_watchdog=active_watchdog,
                         engine_invoked=engine_invoked,
                         save_session_fn=_save_session,
-                        now_iso_fn=now_iso_fn,
-                        format_efficiency_fn=_mgr_attr("format_efficiency_summary_line", format_efficiency_summary_line),
-                        get_config_fn=_mgr_attr("get_multi_engine_config", get_multi_engine_config),
+                        now_iso_fn=_now_iso,
+                        format_efficiency_fn=format_efficiency_summary_line,
+                        get_config_fn=get_multi_engine_config,
                     )
                 finally:
                     if "finishedAt" not in terminal:
                         try:
-                            terminal.setdefault("finishedAt", now_iso_fn())
+                            terminal.setdefault("finishedAt", _now_iso())
                         except (Exception, asyncio.CancelledError):
                             terminal.setdefault("finishedAt", _now_iso())
                     if "finishedTs" not in terminal:
@@ -1567,7 +1526,7 @@ async def run_start_job(
         if not done_ev.is_set():
             if not job.get("finishedAt"):
                 try:
-                    job["finishedAt"] = now_iso_fn()
+                    job["finishedAt"] = _now_iso()
                 except Exception:
                     job["finishedAt"] = _now_iso()
             job["status"] = "interrupted"

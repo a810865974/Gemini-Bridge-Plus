@@ -28,7 +28,7 @@ from ..project_registry import git as _registry_git
 from .browser_reader import list_browser_tabs_impl, read_browser_tab_impl
 from .builtin_plugins import HUB_ACTIONS, HUB_PLUGIN_KEY, MULTI_ENGINE_ACTIONS, list_builtin_plugins
 from .checkpoints import CheckpointStore
-from .multi_engine.common import ENGINE_LABELS
+from .multi_engine.common import DEFAULT_SYNC_GRACE_SEC, ENGINE_LABELS
 from .power_pack import parse_doc_impl, project_inspect_impl
 from .task_progress import TaskProgressStore
 from .visual_inspector import inspect_visual_impl
@@ -923,18 +923,9 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
                 if jid:
                     started_job_ids.append(jid)
 
+        effective_wait = DEFAULT_SYNC_GRACE_SEC
         if wait_sec is not None:
-            effective_wait = max(0, min(40, int(wait_sec)))
-        else:
-            default_grace = 40
-            try:
-                from .multi_engine.config import get_multi_engine_config
-
-                cfg = get_multi_engine_config(me_mgr.state, include_env=False)
-                default_grace = int(cfg.get("syncGraceSec", 40))
-            except Exception:
-                default_grace = 40
-            effective_wait = max(0, min(40, default_grace))
+            effective_wait = max(0, min(DEFAULT_SYNC_GRACE_SEC, int(wait_sec)))
 
         waited_by_id: dict[str, dict[str, Any]] = {}
         if started_job_ids and effective_wait > 0:

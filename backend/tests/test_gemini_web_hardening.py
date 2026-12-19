@@ -272,7 +272,8 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
             res = driver.GeminiWebResult(False, "")
             with patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
                  patch.object(driver.asyncio, "sleep", new=AsyncMock()):
-                await driver._submit(cdp, "t1", "@Gemini Bridge\n- 项目：Demo\n\n请审查", pool, res)
+                connector = await driver._prepare_submission(cdp, "@Gemini Bridge\n- 项目：Demo\n\n请审查", res)
+                await driver._dispatch_submission(cdp, "t1", connector, pool, res)
             self.assertTrue(state["cleared"])
             self.assertTrue(res.connector_activated)
             self.assertNotIn("stale draft", state["bodyText"])
@@ -324,7 +325,8 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
             with patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
                  patch.object(driver.asyncio, "sleep", new=AsyncMock()):
                 with self.assertRaises(CdpError):
-                    await driver._submit(cdp_lost, "t2", "@Gemini Bridge 请审查", pool_lost, res_lost)
+                    connector = await driver._prepare_submission(cdp_lost, "@Gemini Bridge 请审查", res_lost)
+                    await driver._dispatch_submission(cdp_lost, "t2", connector, pool_lost, res_lost)
             self.assertFalse(res_lost.connector_activated)
             self.assertIn("胶囊丢失", res_lost.connector_warning)
             self.assertFalse(any(m == "Input.dispatchMouseEvent" and p.get("x") == 500 for m, p in cdp_lost.calls))
@@ -353,7 +355,7 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
                     return True
                 return None
 
-            async def fake_read(_cdp, _tid):
+            async def fake_read(_cdp, _tid, *, summary_only):
                 return turns[min(turn_idx["i"], len(turns) - 1)]
 
             cdp = _FakeCdp(eval_handler=eval_handler)
@@ -379,6 +381,7 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
 
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                  patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "read_net_tap_turn", side_effect=fake_read), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
@@ -400,6 +403,7 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
             always_refuse = AsyncMock(return_value={"done": True, "text": "由于程序代码的局限，我没法办到。", "protocol": "process_session"})
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                  patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "read_net_tap_turn", new=always_refuse), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
@@ -411,13 +415,14 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
             self.assertTrue(res2.refusal_retried)
             self.assertTrue(pool2.is_dirty("tab_1"))
 
-            # Scenario C: F03 CancelledError during _submit MUST still mark tab dirty
+            # Scenario C: F03 CancelledError during dispatch MUST still mark tab dirty
             cdp3 = _FakeCdp(eval_handler=eval_handler)
             pool3 = _FakePool(cdp3)
             drv3 = driver.GeminiWebDriver(pool=pool3)
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
-                 patch.object(driver, "_submit", new=AsyncMock(side_effect=asyncio.CancelledError())), \
+                 patch.object(driver, "_prepare_submission", return_value=None), \
+                 patch.object(driver, "_dispatch_submission", new=AsyncMock(side_effect=asyncio.CancelledError())), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()):
                 with self.assertRaises(asyncio.CancelledError):
                     await drv3.ask("review code", tab_id="tab_1", new_chat=False)
@@ -446,6 +451,7 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
             drv4 = driver.GeminiWebDriver(pool=pool4)
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                  patch.object(driver, "begin_net_tap_turn", side_effect=begin_d), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "read_net_tap_turn", new=AsyncMock(side_effect=CdpError("tap lost"))), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
@@ -470,12 +476,13 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
                 pool5 = _FakePool(cdp5)
                 drv5 = driver.GeminiWebDriver(pool=pool5)
 
-                async def fail_read(_cdp, _tid):
+                async def fail_read(_cdp, _tid, *, summary_only):
                     calls_e["after_submit"] = True
                     raise CdpError("tap lost")
 
                 with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                      patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                     patch.object(driver, "is_net_tap_enabled", return_value=False), \
                      patch.object(driver, "read_net_tap_turn", side_effect=fail_read), \
                      patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                      patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
@@ -543,6 +550,7 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
             drv = driver.GeminiWebDriver(pool=pool)
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                  patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "read_net_tap_turn", new=AsyncMock(return_value={"done": True, "text": "ok", "protocol": "process_session"})), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
@@ -629,6 +637,7 @@ class ConnectorAndDriverFlowTests(unittest.TestCase):
             drv = driver.GeminiWebDriver(pool=pool)
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                  patch.object(driver, "begin_net_tap_turn", side_effect=fake_begin), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "read_net_tap_turn", side_effect=fake_read), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
@@ -864,6 +873,7 @@ function makeStreamResp(rid, rcid, text) {{
             drv = driver.GeminiWebDriver(pool=pool)
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                  patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "read_net_tap_turn", side_effect=fake_read), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
@@ -915,6 +925,7 @@ function makeStreamResp(rid, rcid, text) {{
 
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                  patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "read_net_tap_turn", side_effect=fake_read), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
@@ -977,7 +988,7 @@ function makeStreamResp(rid, rcid, text) {{
             self.assertEqual(order, ["releasing_a", "closed_a", "acquired_b"])
             await runner.close_gemini_web_driver()
 
-            # When _DRIVER is None, _probe_existing_tab must NOT pollute _DRIVER with default config;
+            # When the primary slot is empty, _probe_existing_tab must not populate it with default config;
             # it runs the fallback probe path guarded by _FALLBACK_PROBES[port].
             seen_fallback: list[tuple[bool, int]] = []
 
@@ -992,7 +1003,7 @@ function makeStreamResp(rid, rcid, text) {{
                     return None
 
             async def fake_probe_menu(_cdp):
-                seen_fallback.append((runner._DRIVER is None, runner._FALLBACK_PROBES.get(9555, 0)))
+                seen_fallback.append((runner._DRIVERS["gemini_web"] is None, runner._FALLBACK_PROBES.get(9555, 0)))
                 return {"ok": True}
 
             with patch.object(runner, "CdpSession", _FakeCdp), \
@@ -1000,7 +1011,7 @@ function makeStreamResp(rid, rcid, text) {{
                 info = await runner._probe_existing_tab(9555, [{"id": "tab_p", "wsUrl": "ws://p"}])
             self.assertTrue(info["ok"])
             self.assertEqual(seen_fallback, [(True, 1)])
-            self.assertIsNone(runner._DRIVER)
+            self.assertIsNone(runner._DRIVERS["gemini_web"])
             self.assertEqual(runner._FALLBACK_PROBES.get(9555, 0), 0)
 
         try:
@@ -1126,7 +1137,7 @@ function makeStreamResp(rid, rcid, text) {{
             t2.join(timeout=5.0)
             self.assertEqual(len(results), 2)
             # The surviving global driver must be one of the two, and the displaced one (if any) closed or not active.
-            self.assertIn(runner._DRIVER, results)
+            self.assertIn(runner._DRIVERS["gemini_web"], results)
             await runner.close_gemini_web_driver()
 
         asyncio.run(run())
@@ -1238,7 +1249,7 @@ function makeStreamResp(rid, rcid, text) {{
         import inspect
 
         self.assertNotIn("geminiWebTimeoutSec", DEFAULT_CONFIG)
-        self.assertEqual(DEFAULT_CONFIG["defaultTimeoutSec"], 0)
+        self.assertNotIn("defaultTimeoutSec", DEFAULT_CONFIG)
         sig = inspect.signature(driver.GeminiWebDriver.ask)
         self.assertEqual(sig.parameters["timeout_s"].default, 0.0)
 
@@ -1309,7 +1320,8 @@ function makeStreamResp(rid, rcid, text) {{
             drv2 = driver.GeminiWebDriver(pool=pool2)
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
-                 patch.object(driver, "_submit", new=AsyncMock()), \
+                 patch.object(driver, "_prepare_submission", return_value=None), \
+                 patch.object(driver, "_dispatch_submission", new=AsyncMock()), \
                  patch.object(driver, "_try_stop_generation", new=stop_mock), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                  patch.object(drv2, "_stream", new=AsyncMock(side_effect=asyncio.CancelledError())):
@@ -1324,7 +1336,8 @@ function makeStreamResp(rid, rcid, text) {{
             drv3 = driver.GeminiWebDriver(pool=pool3)
             with patch.object(driver, "install_net_tap", new=AsyncMock(return_value={"installed": True})), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
-                 patch.object(driver, "_submit", new=AsyncMock()), \
+                 patch.object(driver, "_prepare_submission", return_value=None), \
+                 patch.object(driver, "_dispatch_submission", new=AsyncMock()), \
                  patch.object(driver, "_try_stop_generation", new=stop_mock2), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
                  patch.object(drv3, "_stream", new=AsyncMock(side_effect=CdpError("tap lost"))):
@@ -1587,10 +1600,12 @@ function makeStreamResp(rid, rcid, text) {{
 
             with patch.object(driver, "_ready", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
-                 patch.object(driver, "_submit", side_effect=fake_submit), \
+                 patch.object(driver, "_prepare_submission", return_value=None), \
+                 patch.object(driver, "_dispatch_submission", side_effect=fake_submit), \
                  patch.object(driver, "_click", side_effect=fake_click), \
                  patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "_read_turn", side_effect=fake_read), \
                  patch.object(driver, "monotonic", side_effect=lambda: now["t"]), \
                  patch.object(driver.asyncio, "sleep", side_effect=fake_sleep), \
@@ -1668,8 +1683,10 @@ function makeStreamResp(rid, rcid, text) {{
             drv = driver.GeminiWebDriver(pool=pool)
             with patch.object(driver, "_ready", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
-                 patch.object(driver, "_submit", new=AsyncMock()), \
+                 patch.object(driver, "_prepare_submission", return_value=None), \
+                 patch.object(driver, "_dispatch_submission", new=AsyncMock()), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "_read_turn", side_effect=fake_read), \
                  patch.object(driver, "monotonic", side_effect=lambda: now["t"]), \
                  patch.object(driver.asyncio, "sleep", side_effect=fake_sleep):
@@ -1728,10 +1745,12 @@ function makeStreamResp(rid, rcid, text) {{
             drv2 = driver.GeminiWebDriver(pool=pool2)
             with patch.object(driver, "_ready", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
-                 patch.object(driver, "_submit", side_effect=fake_submit2), \
+                 patch.object(driver, "_prepare_submission", return_value=None), \
+                 patch.object(driver, "_dispatch_submission", side_effect=fake_submit2), \
                  patch.object(driver, "_click", side_effect=count_click), \
                  patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "_read_turn", side_effect=fake_read_always_empty), \
                  patch.object(driver, "monotonic", side_effect=lambda: now2["t"]), \
                  patch.object(driver.asyncio, "sleep", side_effect=fake_sleep2), \
@@ -1751,7 +1770,7 @@ function makeStreamResp(rid, rcid, text) {{
             async def fake_sleep3(sec: float):
                 now3["t"] += sec
 
-            async def fake_submit3(_cdp, _tid, _prompt, _pool, _result, submit_state=None):
+            async def fake_submit3(_cdp, _tid, _connector, _pool, _result):
                 submits3["n"] += 1
 
             async def fake_read3(_cdp, _tid, summary_only=True):
@@ -1785,9 +1804,11 @@ function makeStreamResp(rid, rcid, text) {{
             drv3 = driver.GeminiWebDriver(pool=pool3)
             with patch.object(driver, "_ready", new=AsyncMock()), \
                  patch.object(driver, "_select_mode_and_level", new=AsyncMock()), \
-                 patch.object(driver, "_submit", side_effect=fake_submit3), \
+                 patch.object(driver, "_prepare_submission", return_value=None), \
+                 patch.object(driver, "_dispatch_submission", side_effect=fake_submit3), \
                  patch.object(driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})), \
                  patch.object(driver, "clear_net_tap_turn", new=AsyncMock()), \
+                 patch.object(driver, "is_net_tap_enabled", return_value=False), \
                  patch.object(driver, "_read_turn", side_effect=fake_read3), \
                  patch.object(driver, "monotonic", side_effect=lambda: now3["t"]), \
                  patch.object(driver.asyncio, "sleep", side_effect=fake_sleep3), \

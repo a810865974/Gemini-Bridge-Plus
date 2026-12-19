@@ -13,7 +13,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from gemini_bridge.gembridge_ext.multi_engine import manager as manager_mod
+from gemini_bridge.gembridge_ext.multi_engine import job_runner
 from gemini_bridge.gembridge_ext.multi_engine.agy_runner import _agy_event
 from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager, VALID_SESSION_POLICIES
 from gemini_bridge.gembridge_ext.multi_engine.runtime import TurnRuntime
@@ -189,7 +189,7 @@ class TestSessionTelemetry(unittest.TestCase):
                 "cumulativeTokenUsage": {"input_tokens": 6_000, "cache_read_tokens": 6_000, "output_tokens": 250},
             }
 
-        with patch.object(manager_mod, "run_agy_headless", side_effect=fake_agy_turn1), patch.object(
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn1), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
         ):
             res1 = asyncio.run(
@@ -229,7 +229,7 @@ class TestSessionTelemetry(unittest.TestCase):
         sess1["updatedTs"] = time.time() - 45.0
         mgr._save_session_entry("agy_thr_1", sess1)
 
-        with patch.object(manager_mod, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
         ):
             res2 = asyncio.run(
@@ -265,7 +265,7 @@ class TestSessionTelemetry(unittest.TestCase):
         self.assertIsInstance(sess2["observedReadFiles"]["src/beta.py"]["mtimeNs"], str)
 
         # Turn 3: resumed consult on same session must preserve lineageRetryRound=1 while incrementing lineageDiscussRound=1
-        with patch.object(manager_mod, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
         ):
             res3 = asyncio.run(

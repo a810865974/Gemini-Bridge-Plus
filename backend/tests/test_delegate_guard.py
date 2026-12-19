@@ -232,9 +232,9 @@ class TestDelegateGuard(unittest.TestCase):
         self.assertEqual(rows[0]["quotaAfter"], expected_quota)
         return result
 
-    def test_config_switch_and_manager_end_to_end_delta_persistence(self) -> None:
+    def test_fixed_guard_and_manager_end_to_end_delta_persistence(self) -> None:
         cfg_default = get_multi_engine_config(self.state)
-        self.assertTrue(cfg_default["delegateGuardrails"])
+        self.assertNotIn("delegateGuardrails", cfg_default)
 
         mgr = MultiEngineManager(self.state)
         mgr._latest_5h_quota["codex"] = 80
@@ -278,15 +278,16 @@ class TestDelegateGuard(unittest.TestCase):
             self.assertIn("backend/app/mod_1.py", sess["readFiles"])
             self.assertTrue(bool(sess["lastDigest"]))
 
-        save_multi_engine_config(self.state, {"delegateGuardrails": False})
+        saved = save_multi_engine_config(self.state, {"delegateGuardrails": False})
+        self.assertNotIn("delegateGuardrails", saved)
         with patch.object(mgr.codex, "run_turn", fake_run), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
         ):
-            res_off = asyncio.run(
+            res_legacy = asyncio.run(
                 mgr.start_job(
                     project_id="demo",
                     project_root=self.repo,
-                    prompt="edit 8 files with guard off",
+                    prompt="edit 8 files",
                     engine="codex",
                     readonly=False,
                     effort="high",
@@ -294,8 +295,9 @@ class TestDelegateGuard(unittest.TestCase):
                     wait_sec=10,
                 )
             )
-            self.assertEqual(res_off["status"], "completed")
-            self.assertEqual(res_off["effort"], "high")
+            self.assertEqual(res_legacy["status"], "completed")
+            self.assertEqual(res_legacy["effort"], "high")
+            self.assertIn("[PILOT_GUARD |", res_legacy["pilotGuard"])
 
     def test_merge_replay_usage_preserves_prior_attempt_tokens(self) -> None:
         first = {

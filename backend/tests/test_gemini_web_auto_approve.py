@@ -55,9 +55,9 @@ class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saved_str["geminiWebAutoApproveMcp"])
 
         drv = GeminiWebDriver(config=ChromePoolConfig(auto_approve_mcp=True))
-        with patch.object(runner, "_DRIVER", drv):
+        with patch.dict(runner._DRIVERS, gemini_web=drv):
             runner.sync_gemini_web_config({**saved_str, "geminiWebAutoApproveMcp": False})
-            self.assertIs(runner._DRIVER, drv)
+            self.assertIs(runner._DRIVERS["gemini_web"], drv)
             self.assertFalse(drv.config.auto_approve_mcp)
 
     def test_js_builder_contains_three_element_guards_and_priority(self) -> None:
@@ -68,7 +68,7 @@ class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
         self.assertIn("拒绝|不允许|deny|decline|reject", js_detect)
         self.assertIn(".markdown, message-content", js_detect)
         self.assertIn("shadowRoot", js_detect)
-        self.assertIn('const action = "detect";', js_detect)
+        self.assertIn("const action = 'detect';", js_detect)
         # Always-allow must be prioritized over allow-once
         self.assertLess(js_detect.index("const alwaysBtn"), js_detect.index("const onceBtn"))
         self.assertIn("const targetBtn = alwaysBtn || onceBtn;", js_detect)
@@ -165,6 +165,7 @@ class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(gw_driver, "monotonic", side_effect=clock),
             patch.object(gw_driver.random, "uniform", return_value=1.7) as mock_uniform,
+            patch.object(gw_driver, "_poll_stream_snapshot", return_value=None),
             patch.object(gw_driver, "_read_turn", new=AsyncMock(side_effect=turns)),
             patch.object(gw_driver, "_state", new=AsyncMock(side_effect=states)),
             patch.object(gw_driver, "_detect_mcp_approval_card", new=AsyncMock(side_effect=detect_seq)),
@@ -219,6 +220,7 @@ class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(gw_driver, "monotonic", side_effect=clock),
+            patch.object(gw_driver, "_poll_stream_snapshot", return_value=None),
             patch.object(gw_driver, "_read_turn", new=AsyncMock(side_effect=turns)),
             patch.object(gw_driver, "_state", new=AsyncMock(side_effect=states)),
             patch.object(gw_driver, "_detect_mcp_approval_card", new=AsyncMock(side_effect=detect_seq)),

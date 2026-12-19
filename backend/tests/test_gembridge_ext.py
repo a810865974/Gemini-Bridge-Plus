@@ -639,14 +639,31 @@ class TestGemBridgeExt(unittest.TestCase):
             self.assertEqual(snapshot["agyModels"], cached["agyModels"])
             self.assertEqual(json.loads(manager._models_cache_path().read_text(encoding="utf-8")), cached)
 
-    def test_desktop_ui_v2_resolution_and_legacy_fallback(self):
-        prev_ui = os.environ.pop("GEMINI_BRIDGE_UI_DIR", None)
-        try:
-            ui_dir = desktop_ui.resolve_ui_dir()
-            self.assertEqual(ui_dir.name, "desktop_ui_v2")
-        finally:
-            if prev_ui is not None:
-                os.environ["GEMINI_BRIDGE_UI_DIR"] = prev_ui
+    def test_desktop_ui_v2_resolution(self):
+        from unittest.mock import patch
+
+        with patch.dict(os.environ):
+            os.environ.pop("GEMINI_BRIDGE_UI_DIR", None)
+            self.assertEqual(desktop_ui.resolve_ui_dir().name, "desktop_ui_v2")
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                pkg = root / "backend" / "gemini_bridge"
+
+                def add_ui(path):
+                    path.mkdir(parents=True)
+                    for name in ("index.html", "panel.js"):
+                        (path / name).touch()
+
+                with patch.object(desktop_ui, "__file__", str(pkg / "desktop_ui.py")):
+                    add_ui(root / "extension" / "src")
+                    add_ui(pkg / "ui_assets")
+                    with self.assertRaises(FileNotFoundError):
+                        desktop_ui.resolve_ui_dir()
+                    add_ui(pkg / "desktop_ui_v2")
+                    self.assertEqual(desktop_ui.resolve_ui_dir(), pkg / "desktop_ui_v2")
+                    add_ui(root / "custom")
+                    os.environ["GEMINI_BRIDGE_UI_DIR"] = str(root / "custom")
+                    self.assertEqual(desktop_ui.resolve_ui_dir(), root / "custom")
 
     def test_workspace_memory_and_secret_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3685,7 +3702,7 @@ class TestGemBridgeExt(unittest.TestCase):
         from gemini_bridge.gembridge_ext import multi_engine as me
         from gemini_bridge.gembridge_ext.multi_engine.config import _sanitize_config
 
-        self.assertEqual(_sanitize_config({})["defaultTimeoutSec"], 0)
+        self.assertNotIn("defaultTimeoutSec", _sanitize_config({"defaultTimeoutSec": 30}))
         self.assertEqual(me.DEFAULT_TURN_TIMEOUT_SEC, 0)
 
         async def run(engine):
@@ -3756,7 +3773,7 @@ class TestGemBridgeExt(unittest.TestCase):
     def test_dual_engine_idle_retry_and_live_usage(self):
         import asyncio
         from unittest.mock import AsyncMock, patch
-        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.multi_engine import job_runner, manager
 
         async def run(engine, readonly, root):
             mgr = manager.MultiEngineManager(root)
@@ -3782,11 +3799,11 @@ class TestGemBridgeExt(unittest.TestCase):
                 return dict(status="completed", threadId="session", tokenUsage=last,
                             cumulativeTokenUsage=total, assistantText="ok")
 
-            target, attr = (mgr.codex, "run_turn") if engine == "codex" else (manager, "run_agy_headless")
+            target, attr = (mgr.codex, "run_turn") if engine == "codex" else (job_runner, "run_agy_headless")
             with (
                 patch.object(target, attr, execute),
-                patch.object(manager, "capture_baselines", return_value={}),
-                patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(job_runner, "capture_baselines", return_value={}),
+                patch.object(job_runner, "build_hygiene_prefix", return_value=""),
                 patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
                 patch.object(mgr, "_persist_usage_record"),
             ):
@@ -4124,13 +4141,17 @@ class TestGemBridgeExt(unittest.TestCase):
                     self.assertEqual(card["steps"][1]["jobRef"]["summaryPreview"], "Review complete")
                     self.assertEqual(card["usageSummary"]["totalTokens"], 42)
 
-    def test_sync_grace_defaults_to_40_seconds(self) -> None:
+    def test_fixed_engine_defaults_ignore_legacy_settings(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.common import (
+            DEFAULT_CONFIG, DEFAULT_SYNC_GRACE_SEC, DELEGATE_GUARDRAILS,
+        )
         from gemini_bridge.gembridge_ext.multi_engine.config import _sanitize_config
 
-        self.assertEqual(_sanitize_config({})["syncGraceSec"], 40)
-        self.assertEqual(_sanitize_config({"syncGraceSec": "invalid"})["syncGraceSec"], 40)
-        self.assertEqual(_sanitize_config({"syncGraceSec": 120})["syncGraceSec"], 40)
-        self.assertEqual(_sanitize_config({}, {"syncGraceSec": 35})["syncGraceSec"], 35)
+        self.assertEqual(DEFAULT_SYNC_GRACE_SEC, 40)
+        self.assertIs(DELEGATE_GUARDRAILS, True)
+        legacy = {"defaultTimeoutSec": 30, "syncGraceSec": 35, "delegateGuardrails": False}
+        for cfg in (DEFAULT_CONFIG, _sanitize_config(legacy), _sanitize_config({}, legacy)):
+            self.assertTrue(legacy.keys().isdisjoint(cfg))
 
     def test_agy_tool_done_progress_and_watchdog_ignore(self) -> None:
         from gemini_bridge.gembridge_ext.multi_engine.agy_runner import _agy_event
@@ -4379,14 +4400,14 @@ class TestGemBridgeExt(unittest.TestCase):
         all_rows = [{"id": str(i), "action": "read_file", "status": "ok", "createdAt": f"2026-12-11T00:00:{i % 60:02d}Z", "summary": f"s{i}"} for i in range(350, 0, -1)]
 
         class _FakeStore:
-            def activity(self, cursor, limit=30):
+            def activity(self, cursor, limit=30, **_kw):
                 start = 0 if cursor is None else next((idx + 1 for idx, r in enumerate(all_rows) if r["id"] == str(cursor)), len(all_rows))
                 page_sz = min(200, int(limit))
                 chunk = all_rows[start : start + page_sz]
                 nxt = chunk[-1]["id"] if (start + page_sz) < len(all_rows) and chunk else None
                 return {"items": chunk, "nextCursor": nxt}
 
-            def list_engine_usage(self, limit=240):
+            def list_engine_usage(self, limit=240, **_kw):
                 return []
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -5201,7 +5222,7 @@ class TestGemBridgeExt(unittest.TestCase):
         from unittest.mock import AsyncMock, patch
         from gemini_bridge.control_store import Store
         from gemini_bridge.gembridge_ext import ai_reviewer, config
-        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.multi_engine import job_runner, manager
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 
         async def run(state):
@@ -5237,7 +5258,7 @@ class TestGemBridgeExt(unittest.TestCase):
             with (
                 patch.object(mgr.codex, "run_turn", reply),
                 patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
-                patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(job_runner, "build_hygiene_prefix", return_value=""),
                 patch.object(mgr, "_get_hud_prompt_summary", new_callable=AsyncMock, return_value=("请检查。", "small")),
                 patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
             ):
@@ -5307,7 +5328,7 @@ class TestGemBridgeExt(unittest.TestCase):
         from unittest.mock import AsyncMock, patch
         from gemini_bridge.control_store import Store
         from gemini_bridge.gembridge_ext import ai_reviewer, config, hub_bridge
-        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.multi_engine import job_runner, manager
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 
         async def run(state):
@@ -5347,7 +5368,7 @@ class TestGemBridgeExt(unittest.TestCase):
             with (
                 patch.object(mgr.codex, "run_turn", side_effect=run_turn),
                 patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
-                patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(job_runner, "build_hygiene_prefix", return_value=""),
                 patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
             ):
                 jobs = [
@@ -5402,7 +5423,7 @@ class TestGemBridgeExt(unittest.TestCase):
         from unittest.mock import AsyncMock, patch
         from gemini_bridge.control_store import Store
         from gemini_bridge.gembridge_ext import ai_reviewer, config
-        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.multi_engine import job_runner, manager
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 
         async def run(state):
@@ -5441,9 +5462,9 @@ class TestGemBridgeExt(unittest.TestCase):
 
             with (
                 patch.object(mgr.codex, "run_turn", reply),
-                patch.object(manager, "run_agy_headless", reply),
+                patch.object(job_runner, "run_agy_headless", reply),
                 patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
-                patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(job_runner, "build_hygiene_prefix", return_value=""),
                 patch.object(mgr, "_get_hud_prompt_summary", side_effect=observe_follower),
                 patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
             ):
@@ -5508,7 +5529,7 @@ class TestGemBridgeExt(unittest.TestCase):
         from unittest.mock import AsyncMock, patch
         from gemini_bridge.control_store import Store
         from gemini_bridge.gembridge_ext import ai_reviewer, config
-        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.multi_engine import job_runner, manager
         from gemini_bridge.permission_engine import executing_job
 
         async def run(state):
@@ -5561,12 +5582,12 @@ class TestGemBridgeExt(unittest.TestCase):
             with (
                 patch.object(mgr.codex, "run_turn", new_callable=AsyncMock,
                              return_value={"status": "completed", "assistantText": "\x1b[32m已完成标题迁移。\x1b[0m"}),
-                patch.object(manager, "run_agy_headless", new_callable=AsyncMock,
+                patch.object(job_runner, "run_agy_headless", new_callable=AsyncMock,
                              return_value={"status": "completed", "assistantText": "已独立核对标题。"}),
                 patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
-                patch.object(manager, "build_hygiene_prefix", return_value=""),
-                patch.object(manager, "capture_baselines", return_value={state: ("before", set())}),
-                patch.object(manager, "collect_changes", return_value=({"changedFiles": ["title.py"]}, [])),
+                patch.object(job_runner, "build_hygiene_prefix", return_value=""),
+                patch.object(job_runner, "capture_baselines", return_value={state: ("before", set())}),
+                patch.object(job_runner, "collect_changes", return_value=({"changedFiles": ["title.py"]}, [])),
                 patch.object(mgr, "_get_cached_hud_text", side_effect=observe_follower),
                 patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
             ):
@@ -6834,7 +6855,7 @@ class TestGemBridgeExt(unittest.TestCase):
         from unittest.mock import AsyncMock, patch
         from gemini_bridge.control_store import Store
         from gemini_bridge.gembridge_ext import ai_reviewer, config
-        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.multi_engine import job_runner, manager
 
         async def run(state: Path) -> None:
             mgr = manager.MultiEngineManager(state)
@@ -6866,7 +6887,7 @@ class TestGemBridgeExt(unittest.TestCase):
             with (
                 patch.object(mgr.codex, "run_turn", reply),
                 patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
-                patch.object(manager, "build_hygiene_prefix", return_value=""),
+                patch.object(job_runner, "build_hygiene_prefix", return_value=""),
                 patch.object(ai_reviewer, "_call_llm", side_effect=fake_llm),
             ):
                 reply.return_value = {"status": "completed", "assistantText": reply_80}
@@ -7027,7 +7048,7 @@ class TestGemBridgeExt(unittest.TestCase):
         import asyncio
         from unittest.mock import patch
         from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import build_hygiene_prefix
-        from gemini_bridge.gembridge_ext.multi_engine import manager
+        from gemini_bridge.gembridge_ext.multi_engine import job_runner, manager
 
         # 1. No anchors/target_files/project -> empty prefix (plain Q&A untouched)
         self.assertEqual(
@@ -7071,7 +7092,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 return {"status": "completed", "assistantText": "复审通过（无 P0/P1/P2）"}
 
             mgr = manager.MultiEngineManager(state)
-            with patch.object(manager, "run_gemini_web_consult", side_effect=fake_gw):
+            with patch.object(job_runner, "run_gemini_web_consult", side_effect=fake_gw):
                 await mgr.start_job(
                     project_id="DemoProj",
                     project_root=proj,

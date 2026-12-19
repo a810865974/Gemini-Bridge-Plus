@@ -101,7 +101,7 @@ class TestGeminiWebStrictModelAndRetryAfter(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(gw_driver, "_ready", new=AsyncMock()),
             patch.object(gw_driver, "_ModeMenu", return_value=fake_menu),
-            patch.object(gw_driver, "_submit", new=AsyncMock()) as mock_submit,
+            patch.object(gw_driver, "_prepare_submission", new=AsyncMock()) as prepare,
             patch.object(gw_driver, "clear_net_tap_turn", new=AsyncMock()),
         ):
             res = await drv.ask("hello", model="carbon", thinking_level="high", complexity="heavy", strict_model=True)
@@ -109,7 +109,7 @@ class TestGeminiWebStrictModelAndRetryAfter(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res.ok)
         self.assertEqual(res.status, "error")
         self.assertIn("已上锁", res.error)
-        mock_submit.assert_not_awaited()
+        prepare.assert_not_awaited()
 
     async def test_ask_rate_limited_populates_retry_after_sec(self) -> None:
         pool = MagicMock()

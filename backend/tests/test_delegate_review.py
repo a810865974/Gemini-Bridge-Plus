@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from gemini_bridge.command_runtime import _detect_source_overwrite_command
 from gemini_bridge.gembridge_ext import ai_reviewer
-from gemini_bridge.gembridge_ext.multi_engine import manager
+from gemini_bridge.gembridge_ext.multi_engine import job_runner, manager
 from gemini_bridge.gembridge_ext.multi_engine.delegate_review import (
     _sample_prompt_for_review,
     is_high_risk_task,
@@ -343,15 +343,15 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                 effective_files=["main.py"], file_facts={}, session_facts={},
             )
             with (
-                patch.object(manager, "evaluate_delegate_guard", return_value=guard),
-                patch.object(manager, "_get_write_lock") as lock,
+                patch.object(job_runner, "evaluate_delegate_guard", return_value=guard),
+                patch.object(job_runner, "_get_write_lock") as lock,
                 patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
                 patch.object(ai_reviewer, "_call_llm", return_value=json.dumps({**REPLY, "decision": "block"})),
             ):
                 with self.assertRaisesRegex(ValueError, r"^\[Delegate Precheck\] missing target$"):
                     await mgr.start_job(
                         project_id="test", project_root=root, prompt="edit main.py", readonly=False,
-                        _resolved_params=("codex", "", "medium", {"syncGraceSec": 5}),
+                        _resolved_params=("codex", "", "medium", {}),
                     )
                 lock.assert_not_called()
                 lock.return_value.acquire.assert_not_called()
@@ -372,8 +372,8 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                 "reason": "codex5h low, switch to agy",
             })
             with (
-                patch.object(manager, "evaluate_delegate_guard", return_value=guard),
-                patch.object(manager, "_get_write_lock") as lock,
+                patch.object(job_runner, "evaluate_delegate_guard", return_value=guard),
+                patch.object(job_runner, "_get_write_lock") as lock,
                 patch.object(mgr, "_get_latest_5h_quotas", return_value={"codex": 4, "agy": 98}),
                 patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test", "timeoutSeconds": 12}, "")),
                 patch.object(ai_reviewer, "_call_llm", return_value=advisory_reply),
@@ -384,7 +384,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     await mgr.start_job(
                         project_id="test", project_root=root, prompt="tweak main.py", readonly=False,
-                        _resolved_params=("codex", "", "medium", {"syncGraceSec": 5}),
+                        _resolved_params=("codex", "", "medium", {}),
                     )
                 lock.assert_not_called()
                 self.assertFalse(mgr._jobs)
@@ -406,7 +406,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(verify_missing_paths(["extra.py"], root), [])
             self.assertEqual(verify_missing_paths(["does_not_exist.py"], root), ["does_not_exist.py"])
             with (
-                patch.object(manager, "evaluate_delegate_guard", return_value=guard),
+                patch.object(job_runner, "evaluate_delegate_guard", return_value=guard),
                 patch.object(mgr.codex, "run_turn", fake_run),
                 patch.object(mgr, "_capture_post_run_quota", fake_quota),
                 patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
@@ -424,7 +424,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
             ):
                 res = await mgr.start_job(
                     project_id="test", project_root=root, prompt="edit extra.py", readonly=False,
-                    _resolved_params=("codex", "", "medium", {"syncGraceSec": 5}),
+                    _resolved_params=("codex", "", "medium", {}),
                 )
                 self.assertEqual(res["status"], "completed")
                 self.assertEqual(res["effort"], "medium")
@@ -456,8 +456,8 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
             ):
                 with self.subTest(case=label):
                     with (
-                        patch.object(manager, "evaluate_delegate_guard", return_value=guard),
-                        patch.object(manager, "_get_write_lock") as lock,
+                        patch.object(job_runner, "evaluate_delegate_guard", return_value=guard),
+                        patch.object(job_runner, "_get_write_lock") as lock,
                         patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
                         patch.object(ai_reviewer, "_call_llm", return_value=json.dumps({**REPLY, **payload})),
                     ):
@@ -467,7 +467,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                         ):
                             await mgr.start_job(
                                 project_id="test", project_root=root, prompt="check main.py", readonly=False,
-                                _resolved_params=("codex", "", "high", {"syncGraceSec": 5}),
+                                _resolved_params=("codex", "", "high", {}),
                             )
                         lock.assert_not_called()
 
@@ -478,7 +478,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
             })
             fake_quota = AsyncMock(return_value={"codex5h": 90, "codex7d": 90})
             with (
-                patch.object(manager, "evaluate_delegate_guard", return_value=guard),
+                patch.object(job_runner, "evaluate_delegate_guard", return_value=guard),
                 patch.object(mgr.codex, "run_turn", fake_run),
                 patch.object(mgr, "_capture_post_run_quota", fake_quota),
                 patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
@@ -487,7 +487,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                 res = await mgr.start_job(
                     project_id="test", project_root=root, prompt="check main.py", readonly=False,
                     explicit_override=True,
-                    _resolved_params=("codex", "", "high", {"syncGraceSec": 5}),
+                    _resolved_params=("codex", "", "high", {}),
                 )
                 call_llm.assert_not_called()
                 self.assertEqual(res["status"], "completed")
@@ -511,8 +511,8 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                 "reason": "低档修改并发锁存在返工风险",
             })
             with (
-                patch.object(manager, "evaluate_delegate_guard", return_value=guard_low),
-                patch.object(manager, "_get_write_lock") as lock,
+                patch.object(job_runner, "evaluate_delegate_guard", return_value=guard_low),
+                patch.object(job_runner, "_get_write_lock") as lock,
                 patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
                 patch.object(ai_reviewer, "_call_llm", return_value=rework_reply),
             ):
@@ -522,7 +522,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                 ):
                     await mgr.start_job(
                         project_id="test", project_root=root, prompt="fix concurrency lock", readonly=False,
-                        _resolved_params=("codex", "", "low", {"syncGraceSec": 5}),
+                        _resolved_params=("codex", "", "low", {}),
                     )
                 lock.assert_not_called()
 
@@ -537,7 +537,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
             })
             fake_quota = AsyncMock(return_value={"codex5h": 90, "codex7d": 90})
             with (
-                patch.object(manager, "evaluate_delegate_guard", return_value=guard_high),
+                patch.object(job_runner, "evaluate_delegate_guard", return_value=guard_high),
                 patch.object(mgr.codex, "run_turn", fake_run),
                 patch.object(mgr, "_capture_post_run_quota", fake_quota),
                 patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
@@ -555,7 +555,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
             ):
                 res = await mgr.start_job(
                     project_id="test", project_root=root, prompt="edit main.py", readonly=False,
-                    _resolved_params=("codex", "", "high", {"syncGraceSec": 5}),
+                    _resolved_params=("codex", "", "high", {}),
                 )
                 self.assertEqual(res["status"], "completed")
                 self.assertEqual(res["effort"], "medium")
@@ -580,7 +580,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
             })
             fake_quota = AsyncMock(return_value={"codex5h": 90, "codex7d": 90})
             with (
-                patch.object(manager, "evaluate_delegate_guard", return_value=guard),
+                patch.object(job_runner, "evaluate_delegate_guard", return_value=guard),
                 patch.object(mgr.codex, "run_turn", fake_run),
                 patch.object(mgr, "_capture_post_run_quota", fake_quota),
                 patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "test"}, "")),
@@ -600,7 +600,7 @@ class ManagerPrecheckTests(unittest.IsolatedAsyncioTestCase):
                 res = await mgr.start_job(
                     project_id="test", project_root=root, prompt="edit main.py", readonly=False,
                     conversation_id="thr_old",
-                    _resolved_params=("codex", "", "medium", {"syncGraceSec": 5}),
+                    _resolved_params=("codex", "", "medium", {}),
                 )
                 self.assertEqual(res["status"], "completed")
                 self.assertEqual(res["threadId"], "thr_old")

@@ -96,6 +96,7 @@ class BrowserMock(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(driver, "_human_sleep", side_effect=lambda lo, hi: self.advance(lo)))
         self.install = self.enterContext(patch.object(driver, "install_net_tap", return_value={"installed": True}))
         self.begin = self.enterContext(patch.object(driver, "begin_net_tap_turn", return_value={"ok": True}))
+        self.enterContext(patch.object(driver, "_poll_stream_snapshot", return_value=None))
         self.read = self.enterContext(patch.object(driver, "read_net_tap_turn", return_value={
             "done": True, "text": "hello", "sawRequest": True,
         }))
@@ -363,7 +364,7 @@ class DriverTests(BrowserMock):
     async def test_cancel_during_stream(self):
         event = asyncio.Event()
 
-        def cancel(*args):
+        def cancel(*args, summary_only):
             event.set()
             return {"sawRequest": True}
 
@@ -376,7 +377,7 @@ class DriverTests(BrowserMock):
         self.assertEqual(self.pool.get_status()["busy"], 0)
 
     async def test_media_and_thought_progress_reset_stall_timer(self):
-        def progress(*args):
+        def progress(*args, summary_only):
             self.advance(30)
             self.state.update(count=1, media=1 + int(self.now >= 190))
             return {"sawRequest": True, "thoughts": "a" if self.now < 250 else "ab"}
@@ -391,7 +392,7 @@ class DriverTests(BrowserMock):
         self.begin.assert_awaited_once()
 
     async def test_no_output_stall_and_single_enter(self):
-        def pending(*args):
+        def pending(*args, summary_only):
             if self.now >= 101:
                 self.advance(30)
             return {"sawRequest": False}

@@ -5,7 +5,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from gemini_bridge.gembridge_ext import hub_bridge
 from gemini_bridge.gembridge_ext.gemini_web import ChromeTabPool, GeminiWebDriver, GeminiWebResult
@@ -134,7 +134,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cfg["geminiWebWindowMode"], "minimized")
             self.assertEqual(cfg["geminiWebReuseChatLimit"], "1")
             self.assertNotIn("geminiWebTimeoutSec", cfg)
-            self.assertEqual(cfg["defaultTimeoutSec"], 0)
+            self.assertNotIn("defaultTimeoutSec", cfg)
             self.assertEqual(runner.build_chrome_pool_config(cfg).idle_reload_s, 0)
 
     def test_reuse_chat_limits(self) -> None:
@@ -161,15 +161,15 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
         for key, value in (("geminiWebPort", 9333), ("geminiWebProfileDir", "profile"),
                            ("geminiWebChromePath", "browser.exe")):
             drv = GeminiWebDriver()
-            with patch.object(runner, "_DRIVER", drv):
+            with patch.dict(runner._DRIVERS, gemini_web=drv):
                 saved = hub_bridge.handle_native_op("multi_engine.config.save", {"config": {
                     "geminiWebMaxTabs": 4, "geminiWebIdleReloadMin": 0,
                 }}, self.state_dir)
-                self.assertIs(runner._DRIVER, drv)
+                self.assertIs(runner._DRIVERS["gemini_web"], drv)
                 self.assertIs(drv.config, drv.pool.config)
                 self.assertEqual((drv.config.max_tabs, drv.config.idle_reload_s), (4, 0))
                 runner.sync_gemini_web_config({**saved, key: value})
-                self.assertIsNone(runner._DRIVER)
+                self.assertIsNone(runner._DRIVERS["gemini_web"])
 
     def test_hub_window_ops(self) -> None:
         save_multi_engine_config(self.state_dir, {"geminiWebPort": 9333})
@@ -218,12 +218,13 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
     async def test_existing_tab_probe_and_status_failure_isolation(self):
         modes = {"ok": True, "models": [{"subtitle": "4 Neon"}], "thinkingLevels": [],
                  "currentMode": "Neon", "currentThinkingLevel": "", "hasThinkingSubmenu": False}
+        drv = Mock()
         tabs = [{"id": "busy", "wsUrl": "ws://busy"}, {"id": "free", "wsUrl": "ws://free"}]
         with patch.object(runner, "get_cdp_version", return_value={}), patch.object(
             runner, "list_gemini_tabs", return_value=tabs
         ), patch.object(runner, "CdpSession", return_value=AsyncMock()) as session, patch.object(
             runner, "probe_mode_menu", return_value=modes
-        ) as probe, patch.object(runner, "_DRIVER") as drv:
+        ) as probe, patch.dict(runner._DRIVERS, gemini_web=drv):
             drv.config.port = 9333
             drv.pool.get_status.return_value = {"tab_ids": ["busy"]}
             info = await runner.probe_gemini_web_modes({"geminiWebPort": 9333})
@@ -243,7 +244,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
                 await runner.restart_gemini_web_chrome({"geminiWebPort": 9333})
             self.assertIs(restart.await_args.args[0], drv.pool)
             self.assertEqual(restart.await_args.args[1].port, 9333)
-            self.assertIsNone(runner._DRIVER)
+            self.assertIsNone(runner._DRIVERS["gemini_web"])
 
     async def test_web_effort_and_timeout_precedence(self) -> None:
         fake = _FakeDriver()

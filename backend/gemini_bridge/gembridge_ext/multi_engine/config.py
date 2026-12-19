@@ -80,18 +80,6 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         s = str(val if val is not None else fallback).strip()
         return s[:120]
 
-    try:
-        timeout_sec = int(_pick("defaultTimeoutSec", DEFAULT_CONFIG["defaultTimeoutSec"]))
-    except (TypeError, ValueError):
-        timeout_sec = DEFAULT_TURN_TIMEOUT_SEC
-    timeout_sec = max(0, timeout_sec)
-
-    try:
-        grace_sec = int(_pick("syncGraceSec", DEFAULT_CONFIG["syncGraceSec"]))
-    except (TypeError, ValueError):
-        grace_sec = DEFAULT_CONFIG["syncGraceSec"]
-    grace_sec = max(5, min(40, grace_sec))
-
     default_retry = DEFAULT_CONFIG["maxAutoRetryRounds"]
     raw_retry_val = _pick("maxAutoRetryRounds", default_retry)
     raw_retry = str(raw_retry_val).strip().lower() if raw_retry_val is not None else default_retry
@@ -164,13 +152,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
             _pick("injectRepoMap", DEFAULT_CONFIG["injectRepoMap"]),
             bool(DEFAULT_CONFIG["injectRepoMap"]),
         ),
-        "delegateGuardrails": _parse_bool(
-            _pick("delegateGuardrails", DEFAULT_CONFIG["delegateGuardrails"]),
-            bool(DEFAULT_CONFIG["delegateGuardrails"]),
-        ),
         "maxAutoRetryRounds": max_auto_retry,
-        "defaultTimeoutSec": timeout_sec,
-        "syncGraceSec": grace_sec,
     }
 
 

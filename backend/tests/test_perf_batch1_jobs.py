@@ -15,7 +15,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from gemini_bridge.control_store import Store  # noqa: E402
 from gemini_bridge.gembridge_ext import hub_bridge  # noqa: E402
-from gemini_bridge.gembridge_ext.multi_engine import manager as manager_mod  # noqa: E402
+from gemini_bridge.gembridge_ext.multi_engine import job_runner, manager as manager_mod  # noqa: E402
 from gemini_bridge.gembridge_ext.multi_engine.config import save_multi_engine_config  # noqa: E402
 from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager  # noqa: E402
 
@@ -92,7 +92,7 @@ class TestPerfBatch1Jobs(unittest.TestCase):
 
         async def _scenario():
             with (
-                patch.object(manager_mod, "run_agy_headless", side_effect=fake_agy),
+                patch.object(job_runner, "run_agy_headless", side_effect=fake_agy),
                 patch.object(self.mgr, "_capture_post_run_quota", side_effect=slow_quota),
             ):
                 t0 = time.monotonic()
@@ -152,7 +152,7 @@ class TestPerfBatch1Jobs(unittest.TestCase):
 
         async def _scenario():
             with (
-                patch.object(manager_mod, "run_agy_headless", side_effect=fake_agy),
+                patch.object(job_runner, "run_agy_headless", side_effect=fake_agy),
                 patch.object(self.mgr, "_save_session_entry", side_effect=RuntimeError("disk full")),
                 patch.object(self.mgr, "_capture_post_run_quota", side_effect=fast_quota),
             ):

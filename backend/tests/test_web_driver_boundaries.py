@@ -59,13 +59,12 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(part, expr)
                 self.assertEqual(gemini._classify_empty_recheck(data, 1, 3), expected)
 
-    async def test_snapshot_updates_result_with_custom_submit(self):
+    async def test_snapshot_updates_result(self):
         cdp = AsyncMock()
         result = gemini.GeminiWebResult(False, "")
         state = {"url": "test", "visibility": "visible", "viewport": "800x600"}
         cdp.eval.return_value = {"state": state}
-        with patch.object(gemini, "_submit", AsyncMock()):
-            await gemini._poll_empty_recheck_snapshot(cdp, "task", 1, result=result)
+        await gemini._poll_empty_recheck_snapshot(cdp, "task", 1, result=result)
         cdp.eval.assert_awaited_once()
         self.assertEqual((result.url, result.page_visibility, result.viewport), ("test", "visible", "800x600"))
 
@@ -84,7 +83,10 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
     async def test_stale_error_allows_card_outside_last_response(self):
         cdp = AsyncMock()
         cdp.eval.side_effect = [{"count": 1, "dom_error_ui": True}, {}]
-        with patch.object(gemini, "_detect_mcp_approval_card", return_value={"found": True}) as detect:
+        with (
+            patch.object(gemini, "is_net_tap_enabled", return_value=False),
+            patch.object(gemini, "_detect_mcp_approval_card", return_value={"found": True}) as detect,
+        ):
             snapshot = await gemini._poll_empty_recheck_snapshot(cdp, "task", 1)
         detect.assert_awaited_once_with(cdp, include_last=False)
         self.assertEqual(gemini._classify_empty_recheck(snapshot, 1, 0), "recovered")
@@ -116,7 +118,7 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
                 cdp.eval.assert_awaited_once()
                 self.assertEqual(gemini._classify_empty_recheck(snapshot, 1, 0), "safe_to_retry")
 
-    async def run_attempt(self, reason, snapshot=None, cancel=None, *, legacy=False):
+    async def run_attempt(self, reason, snapshot=None, cancel=None):
         self.cdp = AsyncMock()
         self.pool = Mock(config=SimpleNamespace(window_mode="background"), send_lock=asyncio.Lock())
         self.pool.is_dirty.return_value = False
@@ -162,7 +164,7 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
             return 0
 
         driver._stream = stream
-        self.submit = AsyncMock() if legacy else AsyncMock(wraps=gemini._dispatch_submission)
+        self.submit = AsyncMock(wraps=gemini._dispatch_submission)
         self.begin = AsyncMock(return_value={"ok": True})
         with (
             patch.multiple(
@@ -173,9 +175,6 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
                 begin_net_tap_turn=self.begin,
             ),
             patch.object(gemini.random, "uniform", side_effect=delay),
-            patch.object(gemini, "_submit", self.submit) if legacy else nullcontext(),
-            patch.object(gemini, "_detect_mcp_approval_card", AsyncMock(return_value=None))
-            if legacy else nullcontext(),
         ):
             return await driver.ask("hello", complexity="standard", cancel_event=cancel)
 
@@ -202,30 +201,28 @@ class GeminiBoundaries(unittest.IsolatedAsyncioTestCase):
             (gemini.RateLimitedError(30, "limited"), "rate_limited"),
         ):
             with self.subTest(status=status):
-                states = [{"count": 1}, {"count": 2}, error]
+                states = [{"count": 1}, error]
                 with patch.object(gemini, "_state", side_effect=states):
-                    result = await self.run_attempt("empty_response", legacy=True)
+                    result = await self.run_attempt("empty_response", {"state": {"count": 2}})
                 self.assertEqual(result.status, status, result.error)
                 self.submit.assert_awaited_once()
-                self.begin.assert_not_awaited()
+                self.begin.assert_awaited_once_with(self.cdp, self.attempts[0][0])
 
     async def test_resubmit_resets_result_and_keeps_diagnostics(self):
         for reason in ("zero_signal_stall", "empty_response"):
-            for legacy in (False, True):
-                with self.subTest(reason=reason, legacy=legacy):
-                    result = await self.run_attempt(reason, {"state": {"count": 2}}, legacy=legacy)
-                    self.assertEqual(result.status, "ok", result.error)
-                    self.assertEqual(self.submit.await_count, 2)
-                    self.assertEqual(self.pool.mark_sent.call_count, 2)
-                    first, second = self.attempts
-                    self.assertNotEqual(first[0], second[0])
-                    expected = [second] if legacy else [first, second]
-                    self.assertEqual(self.begin.await_args_list, [call(self.cdp, attempt[0]) for attempt in expected])
-                    self.assertEqual(second[1:], ("ok", "", "", "", "", "", ""))
-                    self.assertEqual(result.zero_signal_fresh, reason == "zero_signal_stall")
-                    self.assertEqual(result.zero_signal_retried, reason == "zero_signal_stall")
-                    self.assertEqual(result.empty_retried, reason == "empty_response")
-                    self.assertEqual(result.net_tap_diag, ["attempt1:first", "attempt1:kept", "second"])
+            with self.subTest(reason=reason):
+                result = await self.run_attempt(reason, {"state": {"count": 2}})
+                self.assertEqual(result.status, "ok", result.error)
+                self.assertEqual(self.submit.await_count, 2)
+                self.assertEqual(self.pool.mark_sent.call_count, 2)
+                first, second = self.attempts
+                self.assertNotEqual(first[0], second[0])
+                self.assertEqual(self.begin.await_args_list, [call(self.cdp, attempt[0]) for attempt in self.attempts])
+                self.assertEqual(second[1:], ("ok", "", "", "", "", "", ""))
+                self.assertEqual(result.zero_signal_fresh, reason == "zero_signal_stall")
+                self.assertEqual(result.zero_signal_retried, reason == "zero_signal_stall")
+                self.assertEqual(result.empty_retried, reason == "empty_response")
+                self.assertEqual(result.net_tap_diag, ["attempt1:first", "attempt1:kept", "second"])
 
     async def test_cancel_during_backoff(self):
         result = await self.run_attempt("empty_response", cancel=asyncio.Event())

@@ -234,7 +234,7 @@ class TestP1OversizedUploadFallbackAndCleanup(unittest.IsolatedAsyncioTestCase):
 
         d = drv.GeminiWebDriver(_FakePool())
 
-        async def fake_submit(cdp, tid, prompt, pool, result, submit_state=None):
+        async def fake_prepare(cdp, prompt, result, *, submit_state, bring_to_front):
             submitted_prompts.append(prompt)
 
         async def fake_stream(cdp, tid, result, baseline, *a, **kw):
@@ -248,13 +248,15 @@ class TestP1OversizedUploadFallbackAndCleanup(unittest.IsolatedAsyncioTestCase):
             patch.object(drv, "_ready", new=AsyncMock(return_value=None)),
             patch.object(drv, "_select_mode_and_level", new=AsyncMock(return_value=None)),
             patch.object(drv, "_state", new=AsyncMock(return_value={"count": 0})),
-            patch.object(drv, "_submit", side_effect=fake_submit),
+            patch.object(drv, "_prepare_submission", side_effect=fake_prepare),
+            patch.object(drv, "_dispatch_submission") as dispatch,
             patch.object(drv, "clear_net_tap_turn", new=AsyncMock(return_value=None)),
             patch.object(d, "_stream", side_effect=fake_stream),
         ):
             res = await d.ask(big_prompt, new_chat=True)
 
         self.assertTrue(res.ok)
+        dispatch.assert_awaited_once()
         self.assertEqual(submitted_prompts, [big_prompt])
         self.assertEqual(len(created_tmp), 1)
         self.assertFalse(Path(created_tmp[0]).exists(), "Temp prompt file must be unlinked in finally")

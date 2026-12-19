@@ -23,11 +23,9 @@ from ..gemini_web import (
     resolve_gemini_web_route,
     restart_chrome,
 )
-from .common import GEMINI_WEB_ENGINES, is_gemini_web_engine
+from .common import DEFAULT_TURN_TIMEOUT_SEC, GEMINI_WEB_ENGINES, is_gemini_web_engine
 from .config import _sanitize_config
 
-_DRIVER_LOOP: asyncio.AbstractEventLoop | None = None
-_DRIVER: GeminiWebDriver | None = None
 _DRIVER_LOOPS: dict[str, asyncio.AbstractEventLoop | None] = {k: None for k in GEMINI_WEB_ENGINES}
 _DRIVERS: dict[str, GeminiWebDriver | None] = {k: None for k in GEMINI_WEB_ENGINES}
 _LAST_BROWSER_STATES: dict[str, dict[str, Any]] = {}
@@ -51,8 +49,6 @@ def _web_label(engine: str | None) -> str:
 
 def _get_slot_unlocked(engine: str) -> tuple[GeminiWebDriver | None, asyncio.AbstractEventLoop | None]:
     eng = _norm_web_engine(engine)
-    if eng == "gemini_web":
-        return _DRIVER, _DRIVER_LOOP
     return _DRIVERS.get(eng), _DRIVER_LOOPS.get(eng)
 
 
@@ -61,13 +57,9 @@ def _set_slot_unlocked(
     drv: GeminiWebDriver | None,
     loop: asyncio.AbstractEventLoop | None,
 ) -> None:
-    global _DRIVER, _DRIVER_LOOP
     eng = _norm_web_engine(engine)
     _DRIVERS[eng] = drv
     _DRIVER_LOOPS[eng] = loop
-    if eng == "gemini_web":
-        _DRIVER = drv
-        _DRIVER_LOOP = loop
 
 
 async def _wait_for_owner_drain(
@@ -554,7 +546,7 @@ async def run_gemini_web_consult(
     )
     level = route["effort"]
     if timeout_sec is None:
-        timeout_sec = settings["defaultTimeoutSec"]
+        timeout_sec = DEFAULT_TURN_TIMEOUT_SEC
     drv = driver or await get_gemini_web_driver(_pool_config_from_settings(settings, engine=eng), engine=eng)
 
     def _emit(cb: Any, *args: Any) -> None:

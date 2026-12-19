@@ -14,7 +14,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from gemini_bridge.gembridge_ext.multi_engine import manager as manager_mod
+from gemini_bridge.gembridge_ext.multi_engine import job_runner
 from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import collect_session_facts
 from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
 from gemini_bridge.gembridge_ext.multi_engine.session_router import (
@@ -262,7 +262,7 @@ class TestSessionRouter(unittest.TestCase):
                 "cumulativeTokenUsage": {"input_tokens": 3_000, "cache_read_tokens": 0, "output_tokens": 80},
             }
 
-        with patch.object(manager_mod, "run_agy_headless", side_effect=fake_agy_turn1), patch.object(
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn1), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
         ):
             r1 = asyncio.run(
@@ -283,7 +283,7 @@ class TestSessionRouter(unittest.TestCase):
         # Externally modify src/alpha.py so auto policy detects stale_observed_files
         self.alpha.write_text("print('alpha changed outside')\n", encoding="utf-8")
 
-        with patch.object(manager_mod, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
         ):
             r2 = asyncio.run(
@@ -355,10 +355,10 @@ class TestSessionRouter(unittest.TestCase):
             }
 
         fake_diff = {"changedFiles": ["src/alpha.py", "src/beta.py"], "diffSummary": "", "diffTruncated": False}
-        with patch.object(manager_mod, "run_agy_headless", side_effect=fake_agy_turn1), patch.object(
-            manager_mod, "capture_baselines", return_value={"_test": True}
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn1), patch.object(
+            job_runner, "capture_baselines", return_value={"_test": True}
         ), patch.object(
-            manager_mod, "collect_changes", return_value=(fake_diff, [])
+            job_runner, "collect_changes", return_value=(fake_diff, [])
         ), patch.object(mgr, "_capture_post_run_quota", fake_quota):
             r1 = asyncio.run(
                 mgr.start_job(
@@ -379,7 +379,7 @@ class TestSessionRouter(unittest.TestCase):
         self.assertNotIn("src/beta.py", sess1["observedReadFiles"])
 
         # Turn 2 must resume cleanly (NOT falsely rotate on stale_observed_files)
-        with patch.object(manager_mod, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
         ):
             r2 = asyncio.run(
@@ -416,7 +416,7 @@ class TestSessionRouter(unittest.TestCase):
                 "cumulativeTokenUsage": {"input_tokens": 2_000, "cache_read_tokens": 0, "output_tokens": 50},
             }
 
-        with patch.object(manager_mod, "run_agy_headless", side_effect=fake_agy), patch.object(
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
         ):
             # Turn 1: new readonly consult -> lineageDiscussRound == 1
@@ -472,7 +472,7 @@ class TestSessionRouter(unittest.TestCase):
             "contextSource": "observed",
             "lastCallInputTokens": 10_000,
         })
-        lock = manager_mod._get_write_lock(self.repo)
+        lock = job_runner._get_write_lock(self.repo)
         self.assertTrue(lock.acquire(blocking=False))
         try:
             r = asyncio.run(mgr.start_job(

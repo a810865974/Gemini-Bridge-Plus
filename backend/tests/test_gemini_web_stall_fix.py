@@ -62,6 +62,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_poll_stream_snapshot", return_value=None),
             patch.object(drv, "_read_turn", side_effect=fake_read_turn),
             patch.object(drv, "_state", side_effect=fake_state),
             patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
@@ -130,6 +131,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
             patch.object(drv, "_MCP_APPROVAL_DELAY_MIN_S", 0.0),
             patch.object(drv, "_MCP_APPROVAL_DELAY_MAX_S", 0.0),
+            patch.object(drv, "_poll_stream_snapshot", return_value=None),
             patch.object(drv, "_read_turn", side_effect=fake_read_turn),
             patch.object(drv, "_state", side_effect=fake_state),
             patch.object(
@@ -220,52 +222,51 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
             state.mkdir()
             me_cfg.save_multi_engine_config(state, {"geminiWebEnabled": True})
             mgr = MultiEngineManager(state)
-            with patch.object(mgr, "run_gemini_web_consult", side_effect=fake_gw, create=True):
-                from gemini_bridge.gembridge_ext.multi_engine import manager as mgr_mod
-                with patch.object(mgr_mod, "run_gemini_web_consult", side_effect=fake_gw):
-                    # 1) Normal auto without conversation_id -> force_new_chat=False
-                    await mgr.start_job(
-                        engine="gemini_web",
-                        prompt="p1",
-                        project_root=root,
-                        project_id="proj",
-                        readonly=True,
-                        session_policy="auto",
-                        wait_sec=5,
-                    )
-                    # 2) Explicit fresh_clean -> force_new_chat=True
-                    await mgr.start_job(
-                        engine="gemini_web",
-                        prompt="p2",
-                        project_root=root,
-                        project_id="proj",
-                        readonly=True,
-                        conversation_id="tab-web-1",
-                        session_policy="fresh_clean",
-                        wait_sec=5,
-                    )
-                    # 3) Explicit fresh_with_handoff -> force_new_chat=True
-                    await mgr.start_job(
-                        engine="gemini_web",
-                        prompt="p3",
-                        project_root=root,
-                        project_id="proj",
-                        readonly=True,
-                        conversation_id="tab-web-1",
-                        session_policy="fresh_with_handoff",
-                        wait_sec=5,
-                    )
-                    # 4) Unknown/rejected conversation_id under auto -> cleared + force_new_chat=True
-                    await mgr.start_job(
-                        engine="gemini_web",
-                        prompt="p4",
-                        project_root=root,
-                        project_id="proj",
-                        readonly=True,
-                        conversation_id="unknown-foreign-conv",
-                        session_policy="auto",
-                        wait_sec=5,
-                    )
+            from gemini_bridge.gembridge_ext.multi_engine import job_runner
+            with patch.object(job_runner, "run_gemini_web_consult", side_effect=fake_gw):
+                # 1) Normal auto without conversation_id -> force_new_chat=False
+                await mgr.start_job(
+                    engine="gemini_web",
+                    prompt="p1",
+                    project_root=root,
+                    project_id="proj",
+                    readonly=True,
+                    session_policy="auto",
+                    wait_sec=5,
+                )
+                # 2) Explicit fresh_clean -> force_new_chat=True
+                await mgr.start_job(
+                    engine="gemini_web",
+                    prompt="p2",
+                    project_root=root,
+                    project_id="proj",
+                    readonly=True,
+                    conversation_id="tab-web-1",
+                    session_policy="fresh_clean",
+                    wait_sec=5,
+                )
+                # 3) Explicit fresh_with_handoff -> force_new_chat=True
+                await mgr.start_job(
+                    engine="gemini_web",
+                    prompt="p3",
+                    project_root=root,
+                    project_id="proj",
+                    readonly=True,
+                    conversation_id="tab-web-1",
+                    session_policy="fresh_with_handoff",
+                    wait_sec=5,
+                )
+                # 4) Unknown/rejected conversation_id under auto -> cleared + force_new_chat=True
+                await mgr.start_job(
+                    engine="gemini_web",
+                    prompt="p4",
+                    project_root=root,
+                    project_id="proj",
+                    readonly=True,
+                    conversation_id="unknown-foreign-conv",
+                    session_policy="auto",
+                    wait_sec=5,
+                )
 
         self.assertEqual(
             seen,
@@ -317,6 +318,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
                 with (
                     patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
                     patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+                    patch.object(drv, "_poll_stream_snapshot", return_value=None),
                     patch.object(drv, "_read_turn", side_effect=fake_read_turn),
                     patch.object(drv, "_state", side_effect=fake_state),
                     patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
@@ -400,7 +402,8 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
             patch.object(drv, "_ready", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": False})),
             patch.object(drv, "_state", new=AsyncMock(side_effect=lambda *a, **kw: next(state_seq))),
             patch.object(drv, "_select_mode_and_level", new=AsyncMock()),
-            patch.object(drv, "_submit", new=mock_submit1),
+            patch.object(drv, "_prepare_submission", return_value=None),
+            patch.object(drv, "_dispatch_submission", new=mock_submit1),
             patch.object(drv, "_try_stop_generation", new=AsyncMock()) as mock_stop,
             patch.object(drv, "clear_net_tap_turn", new=AsyncMock()),
             patch.object(drv, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})),
@@ -433,7 +436,8 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
             patch.object(drv, "_ready", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": False})),
             patch.object(drv, "_state", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": True})),
             patch.object(drv, "_select_mode_and_level", new=AsyncMock()),
-            patch.object(drv, "_submit", new=mock_submit2),
+            patch.object(drv, "_prepare_submission", return_value=None),
+            patch.object(drv, "_dispatch_submission", new=mock_submit2),
             patch.object(drv, "_try_stop_generation", new=AsyncMock()),
             patch.object(drv, "clear_net_tap_turn", new=AsyncMock()),
             patch.object(drv, "monotonic", side_effect=fake_mono),
@@ -605,6 +609,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_poll_stream_snapshot", return_value=None),
             patch.object(drv, "_read_turn", side_effect=fake_read_turn),
             patch.object(drv, "_state", side_effect=fake_state),
             patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
@@ -655,6 +660,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_poll_stream_snapshot", return_value=None),
             patch.object(drv, "_read_turn", side_effect=fake_read_turn),
             patch.object(drv, "_state", side_effect=fake_state),
             patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
@@ -703,6 +709,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_poll_stream_snapshot", return_value=None),
             patch.object(drv, "_read_turn", side_effect=fake_read_turn),
             patch.object(drv, "_state", side_effect=fake_state),
             patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
@@ -751,6 +758,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_poll_stream_snapshot", return_value=None),
             patch.object(drv, "_read_turn", side_effect=fake_read_turn),
             patch.object(drv, "_state", side_effect=fake_state),
             patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
@@ -800,6 +808,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_poll_stream_snapshot", return_value=None),
             patch.object(drv, "_read_turn", side_effect=fake_read_turn),
             patch.object(drv, "_state", side_effect=fake_state),
             patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
@@ -863,6 +872,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_poll_stream_snapshot", return_value=None),
             patch.object(drv, "_read_turn", side_effect=fake_read_turn),
             patch.object(drv, "_state", side_effect=fake_state),
             patch.object(drv, "_detect_mcp_approval_card", new=AsyncMock(return_value=None)),
@@ -930,6 +940,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),
+            patch.object(drv, "_poll_stream_snapshot", return_value=None),
             patch.object(drv, "_read_turn", side_effect=fake_read_turn),
             patch.object(drv, "_state", side_effect=fake_state),
             patch.object(drv, "_detect_mcp_approval_card", side_effect=fake_detect_card),

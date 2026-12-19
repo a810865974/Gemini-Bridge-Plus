@@ -40,8 +40,8 @@ OWNER_URL_TICKET_RE = re.compile(r"/owner/([A-Za-z0-9_-]{32}|[0-9a-f]{48})(?:[/?
 APPROVE_CMD_TICKET_RE = re.compile(r"\bapprove\s+(?:--\s+)?([A-Za-z0-9_-]{32}|[0-9a-f]{48})\b")
 
 
-def _desktop_window_title(base_title: str, *, plus: bool) -> str:
-    return base_title.replace(APP_NAME_BASE, APP_NAME_PLUS, 1) if plus else base_title
+def _desktop_window_title(base_title: str) -> str:
+    return base_title.replace(APP_NAME_BASE, APP_NAME_PLUS, 1)
 
 
 def _plus_window_title(section: str) -> str:
@@ -77,10 +77,6 @@ def resolve_ui_dir(*, directory: Path | None = None) -> Path:
     if len(pkg_dir.parents) >= 2:
         candidates.append(pkg_dir.parents[1] / "desktop_ui_v2")
     candidates.append(pkg_dir / "desktop_ui_v2")
-    # 仓库结构：<repo>/backend/gemini_bridge/desktop_ui.py -> <repo>/extension/src
-    if len(pkg_dir.parents) >= 2:
-        candidates.append(pkg_dir.parents[1] / "extension" / "src")
-    candidates.append(pkg_dir / "ui_assets")
     for candidate in candidates:
         if (candidate / "index.html").is_file() and (candidate / "panel.js").is_file():
             return candidate.resolve()
@@ -1958,16 +1954,15 @@ def run_desktop_companion(
     lang = resolve_lang(load_ui_lang_pref(directory))
     tray_lang = lang
 
-    is_v2_ui = ui_dir.name == "desktop_ui_v2"
     base_title = t("desktop.window_title", lang=lang)
-    window_title = _desktop_window_title(base_title, plus=is_v2_ui)
+    window_title = _desktop_window_title(base_title)
     window = webview.create_window(
         title=window_title,
         url=assets.index_url,
         js_api=api,
-        width=1080 if is_v2_ui else 440,
-        height=740 if is_v2_ui else 760,
-        min_size=(760, 540) if is_v2_ui else (360, 520),
+        width=1080,
+        height=740,
+        min_size=(760, 540),
         resizable=True,
         hidden=start_hidden and use_tray,
     )
@@ -2040,8 +2035,6 @@ def run_desktop_companion(
         }
 
     def open_hud_window() -> dict:
-        if not is_v2_ui:
-            return {"ok": False, "error": "仅宽屏 Plus 控制台支持伴随侧窗"}
         with hud_lock:
             hw = hud_holder["window"]
             if hw is not None:
@@ -2110,8 +2103,6 @@ def run_desktop_companion(
             return {"ok": False, "error": str(exc)}
 
     def open_task_detail_window(task_id: str = "") -> dict:
-        if not is_v2_ui:
-            return {"ok": False, "error": "仅宽屏 Plus 控制台支持独立任务详情窗口"}
         tid = str(task_id or "")
         with hud_lock:
             open_seq = int(detail_holder.get("hide_seq") or 0) + 1
@@ -2196,8 +2187,6 @@ def run_desktop_companion(
         return {"ok": True, "created": True}
 
     def open_archive_viewer_window() -> dict:
-        if not is_v2_ui:
-            return {"ok": False, "error": "仅宽屏 Plus 控制台支持归档窗口"}
         with hud_lock:
             aw = archive_holder["window"]
             if aw is not None:
@@ -2372,7 +2361,7 @@ def run_desktop_companion(
             icon.update_menu()
             tray_lang = lang
         base_t = t("desktop.window_title", lang=lang)
-        title = _desktop_window_title(base_t, plus=is_v2_ui)
+        title = _desktop_window_title(base_t)
         if window.events.loaded.is_set() and window.title != title:
             window.title = title
 
@@ -2489,23 +2478,23 @@ def run_desktop_companion(
         items = [
             pystray.MenuItem(label("desktop.tray_open_console"), lambda _i, _m: show_window(), default=True),
         ]
-        if is_v2_ui:
-            def _tray_hud_label(_item):
-                st = get_hud_state()
-                if st["open"] and not st["minimized"]:
-                    return "隐藏伴随侧窗 (HUD)" if lang == "zh-CN" else "Hide Sidecar HUD"
-                if st["open"] and st["minimized"]:
-                    return "唤出伴随侧窗 (HUD)" if lang == "zh-CN" else "Restore Sidecar HUD"
-                return "打开伴随侧窗 (HUD)" if lang == "zh-CN" else "Open Sidecar HUD"
 
-            def _tray_hud_toggle(_i, _m):
-                st = get_hud_state()
-                if st["open"] and not st["minimized"]:
-                    close_hud_window()
-                else:
-                    open_hud_window()
+        def _tray_hud_label(_item):
+            st = get_hud_state()
+            if st["open"] and not st["minimized"]:
+                return "隐藏伴随侧窗 (HUD)" if lang == "zh-CN" else "Hide Sidecar HUD"
+            if st["open"] and st["minimized"]:
+                return "唤出伴随侧窗 (HUD)" if lang == "zh-CN" else "Restore Sidecar HUD"
+            return "打开伴随侧窗 (HUD)" if lang == "zh-CN" else "Open Sidecar HUD"
 
-            items.append(pystray.MenuItem(_tray_hud_label, _tray_hud_toggle))
+        def _tray_hud_toggle(_i, _m):
+            st = get_hud_state()
+            if st["open"] and not st["minimized"]:
+                close_hud_window()
+            else:
+                open_hud_window()
+
+        items.append(pystray.MenuItem(_tray_hud_label, _tray_hud_toggle))
         items.append(pystray.MenuItem(label("desktop.tray_copy_mcp_url"), copy_endpoint_action))
         if controller is not None:
             items.append(pystray.MenuItem(service_label, toggle_service_action))
@@ -2523,8 +2512,8 @@ def run_desktop_companion(
             pystray.MenuItem(label("desktop.tray_quit"), lambda _i, _m: shutdown_all()),
         ])
         menu = pystray.Menu(*items)
-        tray_name = "gemini-bridge-plus" if is_v2_ui else "gemini-bridge"
-        tray_title = APP_NAME_PLUS if is_v2_ui else APP_NAME_BASE
+        tray_name = "gemini-bridge-plus"
+        tray_title = APP_NAME_PLUS
         icon = pystray.Icon(tray_name, _load_tray_image(ui_dir), tray_title, menu)
         tray_holder["icon"] = icon
         threading.Thread(target=icon.run, daemon=True).start()
@@ -2551,12 +2540,12 @@ def run_desktop_companion(
             clear_restart_state(directory)
             if pending_restart.get("userPinned"):
                 api.set_always_on_top(True)
-            if is_v2_ui and pending_restart.get("hudOpen"):
+            if pending_restart.get("hudOpen"):
                 open_hud_window()
                 hud_opened = True
-            if is_v2_ui and pending_restart.get("archiveOpen"):
+            if pending_restart.get("archiveOpen"):
                 open_archive_viewer_window()
-        if open_hud and is_v2_ui and not hud_opened:
+        if open_hud and not hud_opened:
             open_hud_window()
 
     try:

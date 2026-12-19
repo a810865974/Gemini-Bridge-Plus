@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import math
 import os
@@ -1395,22 +1394,6 @@ async def _dispatch_submission(cdp, task_id, connector_name, pool, result) -> No
     raise CdpError("Send button unavailable")
 
 
-async def _submit(
-    cdp,
-    task_id,
-    prompt,
-    pool,
-    result,
-    *,
-    submit_state: dict[str, bool] | None = None,
-    bring_to_front: bool = False,
-):
-    connector_name = await _prepare_submission(
-        cdp, prompt, result, submit_state=submit_state, bring_to_front=bring_to_front
-    )
-    await _dispatch_submission(cdp, task_id, connector_name, pool, result)
-
-
 async def _enter(cdp, *, jitter: bool = False) -> bool:
     if await cdp.eval(_js("if (!box) return false; box.focus(); return document.activeElement === box;")):
         if jitter:
@@ -1420,23 +1403,8 @@ async def _enter(cdp, *, jitter: bool = False) -> bool:
     return False
 
 
-def _supports_summary_only(fn: Any) -> bool:
-    target = getattr(fn, "side_effect", None)
-    if callable(target):
-        fn = target
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    return "summary_only" in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-
-
 async def _read_turn(cdp: CdpSession, task_id: str, *, summary_only: bool) -> dict[str, Any]:
-    if _supports_summary_only(read_net_tap_turn):
-        return await read_net_tap_turn(cdp, task_id, summary_only=summary_only)
-    return await read_net_tap_turn(cdp, task_id)
+    return await read_net_tap_turn(cdp, task_id, summary_only=summary_only)
 
 
 async def _download(cdp, result, count):
@@ -1747,13 +1715,6 @@ async def _poll_stream_snapshot(
     return res if isinstance(res, dict) else None
 
 
-_DEFAULT_STATE = _state
-_DEFAULT_SUBMIT = _submit
-_DEFAULT_READ_TURN = _read_turn
-_DEFAULT_DETECT_MCP_CARD = _detect_mcp_approval_card
-_DEFAULT_READ_NET_TAP_TURN = read_net_tap_turn
-
-
 def _valid_response_count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -1765,13 +1726,7 @@ def _safe_int(value: Any, default: int = 0) -> int:
 async def _poll_empty_recheck_snapshot(
     cdp: CdpSession, task_id: str, baseline: int, *, result: GeminiWebResult | None = None,
 ) -> dict[str, Any]:
-    if (
-        _state is _DEFAULT_STATE
-        and _read_turn is _DEFAULT_READ_TURN
-        and _detect_mcp_approval_card is _DEFAULT_DETECT_MCP_CARD
-        and read_net_tap_turn is _DEFAULT_READ_NET_TAP_TURN
-        and is_net_tap_enabled()
-    ):
+    if is_net_tap_enabled():
         turn_expr = build_read_net_tap_turn_expr(task_id, summary_only=True)
         expr = f"""(() => {{
             let turn = null, state = null, domText = "", mcpCard = null;
@@ -1984,31 +1939,22 @@ class GeminiWebDriver:
                             else:
                                 raise
                     allow_bring_to_front = await self._should_bring_to_front()
-                    if _submit is _DEFAULT_SUBMIT:
-                        prepared_connector = await _prepare_submission(
-                            cdp,
-                            send_prompt,
-                            result,
-                            submit_state=submit_state,
-                            bring_to_front=allow_bring_to_front,
+                    prepared_connector = await _prepare_submission(
+                        cdp,
+                        send_prompt,
+                        result,
+                        submit_state=submit_state,
+                        bring_to_front=allow_bring_to_front,
+                    )
+                    async with self.pool.send_lock:
+                        await self.pool.wait_pacing()
+                        baseline = (await _state(cdp, result)).get("count", 0)
+                        submit_state["submitted"] = True
+                        await _dispatch_submission(
+                            cdp, cur_task_id, prepared_connector, self.pool, result,
                         )
-                        async with self.pool.send_lock:
-                            await self.pool.wait_pacing()
-                            baseline = (await _state(cdp, result)).get("count", 0)
-                            submit_state["submitted"] = True
-                            await _dispatch_submission(
-                                cdp, cur_task_id, prepared_connector, self.pool, result,
-                            )
-                            submit_state["in_progress"] = False
-                            self.pool.mark_sent()
-                    else:
-                        async with self.pool.send_lock:
-                            await self.pool.wait_pacing()
-                            baseline = (await _state(cdp, result)).get("count", 0)
-                            submit_state["submitted"] = True
-                            await _submit(cdp, cur_task_id, send_prompt, self.pool, result, submit_state=submit_state)
-                            submit_state["in_progress"] = False
-                            self.pool.mark_sent()
+                        submit_state["in_progress"] = False
+                        self.pool.mark_sent()
                     _emit(on_progress, "已发送至 Gemini Web，等待响应...")
                     _emit(on_event, monotonic())
                     connector_name, _ = _split_connector_prefix(prompt)
@@ -2044,11 +1990,6 @@ class GeminiWebDriver:
                         nonlocal cur_task_id
                         await clear_net_tap_turn(cdp, cur_task_id)
                         cur_task_id = uuid.uuid4().hex
-                        if _submit is not _DEFAULT_SUBMIT:
-                            retry_turn = await begin_net_tap_turn(cdp, cur_task_id)
-                            _check(retry_turn)
-                            if not retry_turn.get("ok"):
-                                raise CdpError(f"Cannot start network tap turn for {reason} resubmit")
                         result.status = "ok"
                         result.error = ""
                         result.text = ""
@@ -2060,25 +2001,18 @@ class GeminiWebDriver:
                             result.zero_signal_fresh = True
                         self.pool.check_cooldown()
                         submit_state["in_progress"] = True
-                        if _submit is _DEFAULT_SUBMIT:
-                            retry_btf = await self._should_bring_to_front()
-                            prepared_connector = await _prepare_submission(
-                                cdp,
-                                send_prompt,
-                                result,
-                                submit_state=submit_state,
-                                bring_to_front=retry_btf,
-                            )
-                            submit_state["submitted"] = True
-                            await _dispatch_submission(
-                                cdp, cur_task_id, prepared_connector, self.pool, result,
-                            )
-                        else:
-                            submit_state["submitted"] = True
-                            await _submit(
-                                cdp, cur_task_id, send_prompt, self.pool, result,
-                                submit_state=submit_state,
-                            )
+                        retry_btf = await self._should_bring_to_front()
+                        prepared_connector = await _prepare_submission(
+                            cdp,
+                            send_prompt,
+                            result,
+                            submit_state=submit_state,
+                            bring_to_front=retry_btf,
+                        )
+                        submit_state["submitted"] = True
+                        await _dispatch_submission(
+                            cdp, cur_task_id, prepared_connector, self.pool, result,
+                        )
                         submit_state["in_progress"] = False
                         if reason == "zero_signal_stall":
                             result.zero_signal_retried = True
@@ -2455,19 +2389,11 @@ class GeminiWebDriver:
         mcp_card_delay: dict[str, float] = {}
         mcp_card_last_click: dict[str, float] = {}
         mcp_card_clicks: dict[str, int] = {}
-        use_batched_poll = (
-            _read_turn is _DEFAULT_READ_TURN
-            and _state is _DEFAULT_STATE
-            and _detect_mcp_approval_card is _DEFAULT_DETECT_MCP_CARD
-            and read_net_tap_turn is _DEFAULT_READ_NET_TAP_TURN
-        )
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 result.status = "cancelled"
                 return
-            batched: dict[str, Any] | None = None
-            if use_batched_poll:
-                batched = await _poll_stream_snapshot(cdp, task_id, baseline)
+            batched = await _poll_stream_snapshot(cdp, task_id, baseline)
             if batched is not None:
                 raw_turn = batched.get("turn")
                 turn = raw_turn if isinstance(raw_turn, dict) else {"installed": False, "found": False}
