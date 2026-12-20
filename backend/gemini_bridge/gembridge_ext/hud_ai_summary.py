@@ -11,7 +11,7 @@ from . import ai_reviewer
 from .config import redact_secrets
 from .hud_support import estimate_tokens
 from .multi_engine.manager import _clean_hud_text
-from .ops_groups import _extract_step_job_id
+from .ops_groups import _extract_step_job_ids
 from .workspace_memory import WorkspaceMemoryStore
 
 _HUD_AI_CARD_LIMIT = 36_000
@@ -77,7 +77,11 @@ def _hud_ai_cards(
                 cursor = page["nextCursor"]
                 if not cursor:
                     break
-        job_ids = {_extract_step_job_id(row) for row in (*activity, *active)} - {""}
+        job_ids = {
+            jid
+            for row in (*activity, *active)
+            for jid in _extract_step_job_ids(row)
+        }
         persisted = store.list_engine_usage(limit=1000, include_handoff_content=True)
         persisted.extend(store.list_engine_usage(
             job_ids=job_ids - {row["jobId"] for row in persisted}, include_handoff_content=True,
@@ -97,10 +101,10 @@ def _hud_ai_cards(
     visible, _ = bridge.apply_hud_org(cards, org)
     archived, _ = bridge.apply_hud_org(cards, org, archived_only=True)
     links = {
-        f"{prefix}{row['id']}": job_id
+        f"{prefix}{row['id']}": jids[0]
         for prefix, rows in (("", activity), ("live_", active))
         for row in rows
-        if (job_id := _extract_step_job_id(row))
+        if (jids := _extract_step_job_ids(row))
     }
     return [*visible, *archived], by_job, links
 
@@ -191,7 +195,7 @@ def _hud_ai_turns(
             )
             for step in card.get("steps") or []:
                 ref = step.get("jobRef") or {}
-                job_id = links.get(step["id"]) or next(
+                job_id = str(step.get("jobId") or ref.get("jobId") or "") or links.get(step["id"]) or next(
                     (links[alias] for alias in step.get("aliases", ()) if alias in links), "",
                 )
                 if job_id:

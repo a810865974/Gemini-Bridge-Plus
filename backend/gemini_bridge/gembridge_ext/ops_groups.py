@@ -277,7 +277,7 @@ def _match_engine_usage(
         for proj in {None, project}:
             for eng in {None, engine}:
                 candidates.setdefault((ro, proj, eng), []).append(rec)
-    claimed_ids = {_extract_step_job_id(step) for step in steps if _is_engine_root(step)} - {""}
+    claimed_ids = {jid for step in steps if _is_engine_root(step) for jid in _extract_step_job_ids(step)}
 
     def _find_rec_for_step(step: dict[str, Any]) -> dict[str, Any] | None:
         action = step["action"]
@@ -655,14 +655,50 @@ def _attach_engine_usage(
         }
 
 
-def _extract_step_job_id(step: dict[str, Any]) -> str:
-    if step.get("jobId"):
-        return str(step["jobId"])
+def _extract_step_job_ids(step: dict[str, Any]) -> list[str]:
+    if step.get("_fanoutJobId"):
+        return [str(step["_fanoutJobId"])]
     ref = step.get("jobRef")
-    if isinstance(ref, dict) and ref.get("jobId"):
-        return str(ref["jobId"])
-    m = _JOB_ID_RE.search(f"{step.get('summary') or ''} {step.get('log') or ''}")
-    return m.group(1).lower() if m else ""
+    raw = [step.get("jobId"), ref.get("jobId") if isinstance(ref, dict) else ""]
+    raw.extend(m.lower() for m in _JOB_ID_RE.findall(f"{step.get('summary') or ''} {step.get('log') or ''}"))
+    seen: dict[str, str] = {}
+    for val in raw:
+        text = str(val or "").strip()
+        if text:
+            seen.setdefault(text.lower(), text)
+    return list(seen.values())
+
+
+def _extract_step_job_id(step: dict[str, Any]) -> str:
+    ids = _extract_step_job_ids(step)
+    return ids[0] if ids else ""
+
+
+def _expand_fanout_engine_steps(steps: list[dict[str, Any]], source: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Split a single agent_consult activity with multiple jobIds into one step per engine."""
+    expanded: list[dict[str, Any]] = []
+    for step in steps:
+        jids = _extract_step_job_ids(step) if _is_engine_root(step) else []
+        if len(jids) < 2:
+            expanded.append(step)
+            continue
+        raw, base_id = source.get(id(step)), str(step.get("id") or "")
+        orig_ref = step.get("jobRef") if isinstance(step.get("jobRef"), dict) else None
+        orig_ref_jid = str((orig_ref or {}).get("jobId") or "").strip().lower()
+        for idx, jid in enumerate(jids):
+            clone = dict(step, jobId=jid, _fanoutJobId=jid)
+            if orig_ref is not None and orig_ref_jid != jid:
+                clone.pop("jobRef", None)
+            if idx > 0:
+                clone.pop("engine", None)
+                clone.pop("model", None)
+            if base_id and idx > 0:
+                clone["id"] = f"{base_id}#{jid}"
+                clone["aliases"] = [*step.get("aliases", ()), base_id]
+            if raw is not None:
+                source[id(clone)] = raw
+            expanded.append(clone)
+    return expanded
 
 
 def _index_engine_followups(
@@ -671,20 +707,25 @@ def _index_engine_followups(
     roots: dict[str, list[dict[str, Any]]] = {}
     for step in steps:
         if _is_engine_root(step):
-            job_id = _extract_step_job_id(step) or str(matches.get(id(step), {}).get("jobId") or "")
-            if job_id:
+            job_ids = _extract_step_job_ids(step)
+            if not job_ids and (m_jid := str(matches.get(id(step), {}).get("jobId") or "")):
+                job_ids = [m_jid]
+            for job_id in job_ids:
                 roots.setdefault(job_id, []).append(step)
 
     followups: dict[int, list[dict[str, Any]]] = {}
     for step in steps:
         if not _is_engine_followup(step):
             continue
-        poll_jid = _extract_step_job_id(step) or str(matches.get(id(step), {}).get("jobId") or "")
-        for root in roots.get(poll_jid, ()):
-            if all(not step[key] or not root[key] or step[key] == root[key]
-                   for key in ("projectId", "connectionId", "chatId")):
-                followups.setdefault(id(root), []).append(step)
-                break
+        poll_jids = _extract_step_job_ids(step)
+        if not poll_jids and (m_jid := str(matches.get(id(step), {}).get("jobId") or "")):
+            poll_jids = [m_jid]
+        for poll_jid in poll_jids:
+            for root in roots.get(poll_jid, ()):
+                if all(not step[key] or not root[key] or step[key] == root[key]
+                       for key in ("projectId", "connectionId", "chatId")):
+                    followups.setdefault(id(root), []).append(step)
+                    break
     return followups
 
 
@@ -745,6 +786,10 @@ def _restore_root_context(steps, followups, source) -> bool:
             _merge_step_context(root, candidate)
         if (root.get("chatId"), root.get("projectId"), root.get("connectionId")) != before_group_key:
             grouping_changed = True
+            if root.get("_fanoutJobId"):
+                for sib in steps:
+                    if sib is not root and sib.get("_fanoutJobId") and source.get(id(sib)) is raw:
+                        _merge_step_context(sib, root)
     return grouping_changed
 
 
@@ -812,12 +857,13 @@ _MERGE_DISPLAY_ACTIONS = {
 
 
 def _display_step_count(steps: list[dict[str, Any]]) -> int:
-    root_jobs = {_extract_step_job_id(step) for step in steps if _is_engine_root(step)} - {""}
+    root_jobs = {jid for step in steps if _is_engine_root(step) for jid in _extract_step_job_ids(step)}
     count = 0
     previous = None
     for step in steps:
         action = step["action"]
-        if _is_engine_followup(step) and _extract_step_job_id(step) in root_jobs:
+        poll_jids = _extract_step_job_ids(step) if _is_engine_followup(step) else []
+        if poll_jids and all(jid in root_jobs for jid in poll_jids):
             continue
         if action == "agent_job_status":
             if not _ERR_RE.search(step["status"]):
@@ -833,6 +879,24 @@ def _display_step_count(steps: list[dict[str, Any]]) -> int:
             count += 1
         previous = merge_key
     return count
+
+
+def _attach_grouped_followups(
+    grouped_followups: list[tuple[dict[str, Any], list[dict[str, Any]]]],
+    sort_key: Any,
+) -> None:
+    seen_followups: dict[int, set[int]] = {}
+    for group, followups in grouped_followups:
+        seen = seen_followups.setdefault(id(group), set())
+        fresh = [s for s in followups if id(s) not in seen and not seen.add(id(s))]
+        if not fresh:
+            continue
+        group["steps"].extend(fresh)
+        group["steps"].sort(key=sort_key)
+        for step in fresh:
+            if step["action"] == "agent_job_cancel":
+                group["isActive"] |= step["running"]
+                group["_newestTs"] = max(group["_newestTs"], step["ts"])
 
 
 def build_ops_groups(
@@ -879,6 +943,7 @@ def build_ops_groups(
         return step["ts"], step["running"], step["id"]
 
     steps.sort(key=sort_key)
+    steps = _expand_fanout_engine_steps(steps, source)
     engine_matches = _match_engine_usage(steps, engine_usage)
     followups_by_root = _index_engine_followups(steps, engine_matches)
     if followups_by_root and _restore_root_context(steps, followups_by_root, source):
@@ -1148,13 +1213,7 @@ def build_ops_groups(
             grouped_followups.append((cur, followups))
 
     # Follow-ups belong to the job and can arrive in later Gemini turns.
-    for group, followups in grouped_followups:
-        group["steps"].extend(followups)
-        group["steps"].sort(key=sort_key)
-        for step in followups:
-            if step["action"] == "agent_job_cancel":
-                group["isActive"] |= step["running"]
-                group["_newestTs"] = max(group["_newestTs"], step["ts"])
+    _attach_grouped_followups(grouped_followups, sort_key)
     # Finalize presentation fields before engine usage & checkpoint attachment
     for g in groups:
         visible_steps = [step for step in g["steps"] if not step.get("hiddenInSteps")] or g["steps"]
@@ -1237,6 +1296,8 @@ def build_ops_groups(
     _fold_job_status_polls(groups)
     for group in groups:
         group["displayStepCount"] = _display_step_count(group["steps"])
+        for step in group["steps"]:
+            step.pop("_fanoutJobId", None)
 
     # Active groups pinned on top, then newest first
     groups.sort(key=lambda g: (1 if g["isActive"] else 0, g["_newestTs"]), reverse=True)
