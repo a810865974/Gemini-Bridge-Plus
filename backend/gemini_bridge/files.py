@@ -214,6 +214,47 @@ def image_result(
     return [json.dumps(meta), Image(data=data, format=fmt)]
 
 
+def _attach_scope_guards(result: dict, bridge_dir) -> None:
+    skill_guard = (
+        "改源码必用 apply_patch/patch_project_files（禁 python - 覆写，Python/JSON 善用内置 syntax_check）；"
+        "已知函数/类优先 project_inspect(read_symbols=...) 直取源码与 sha256；"
+        "多任务并发等待优先 agent_job_status(job_ids=[...])；"
+        "显式路径提交推送优先单次 git_ship（替代 3 步 git_exec）；"
+        "提出改码方案或动手/派发前必先向用户输出一行：[分工 | 难度: 低/中/高 | 写: 宿主/AGY/Codex | 审: gemini_web + copilot_web | 额度: ...]；"
+        "路由不唯文件数，按风险×特长×写审分离×额度：常规/脚本/机械批改直做，"
+        "核心/并发/安全优先自写+异构盲审（架构/看图 AGY，终端/安全 Codex）；"
+        "派活给 anchors、不传 timeout_sec。"
+    )
+    try:
+        from .gembridge_ext.multi_engine.config import get_multi_engine_config, normalize_closed_loop_review_mode
+        from .gembridge_ext.multi_engine.delegate_guard import format_pilot_guard_watermark
+        me_cfg = get_multi_engine_config(bridge_dir, include_env=False)
+        web_on = bool(me_cfg.get("geminiWebEnabled", True) or me_cfg.get("geminiWeb2Enabled", False))
+        effective_rev = normalize_closed_loop_review_mode(me_cfg.get("geminiWebClosedLoopReview", "smart")) if web_on else "off"
+        result["pilotGuard"] = format_pilot_guard_watermark(
+            codex_enabled=bool(me_cfg.get("codexEnabled", True)),
+            agy_enabled=bool(me_cfg.get("agyEnabled", True)),
+            gemini_web_enabled=web_on,
+            copilot_web_enabled=bool(me_cfg.get("copilotWebEnabled", True)),
+            closed_loop_review=effective_rev,
+        )
+        if effective_rev == "off":
+            skill_guard += (
+                "闭环审查已关闭(review=off)：除非用户本轮显式要求，改完代码后直接验收交付，勿自动调用 gemini_web 审查。"
+            )
+        elif effective_rev == "all":
+            skill_guard += (
+                "改后闭环审查为全审模式(review=all)：除纯文档外改动默认走 gemini_web 0额度盲审（以用户本轮显式指令和最新写盘回执 pilotGuard 为准）。"
+            )
+        else:
+            skill_guard += (
+                "改后闭环审查为智能模式(review=smart)：纯样式/图标/文案/文档自动免审，逻辑与高危改动走 gemini_web 0额度盲审（以用户本轮显式指令和最新写盘回执 pilotGuard 为准）。"
+            )
+    except Exception:
+        pass
+    result["skillGuard"] = skill_guard
+
+
 def add_file_tools(
     mcp,
     root,
@@ -250,47 +291,11 @@ def add_file_tools(
                 " web_open for a browser session, and web_interact for page interactions."
                 " These tools access local loopback addresses."
             )
-        skill_guard = (
-            "改源码必用 apply_patch/patch_project_files（禁 python - 覆写，Python/JSON 善用内置 syntax_check）；"
-            "已知函数/类优先 project_inspect(read_symbols=...) 直取源码与 sha256；"
-            "多任务并发等待优先 agent_job_status(job_ids=[...])；"
-            "显式路径提交推送优先单次 git_ship（替代 3 步 git_exec）；"
-            "路由不唯文件数，按风险×特长×写审分离×额度：常规/脚本/机械批改直做，"
-            "核心/并发/安全优先自写+异构盲审（架构/看图 AGY，终端/安全 Codex）；"
-            "派活给 anchors、不传 timeout_sec。"
-        )
-        try:
-            from .gembridge_ext.multi_engine.config import get_multi_engine_config, normalize_closed_loop_review_mode
-            from .gembridge_ext.multi_engine.delegate_guard import format_pilot_guard_watermark
-            me_cfg = get_multi_engine_config(bridge_dir, include_env=False)
-            web_on = bool(me_cfg.get("geminiWebEnabled", True) or me_cfg.get("geminiWeb2Enabled", False))
-            effective_rev = normalize_closed_loop_review_mode(me_cfg.get("geminiWebClosedLoopReview", "smart")) if web_on else "off"
-            result["pilotGuard"] = format_pilot_guard_watermark(
-                codex_enabled=bool(me_cfg.get("codexEnabled", True)),
-                agy_enabled=bool(me_cfg.get("agyEnabled", True)),
-                gemini_web_enabled=web_on,
-                copilot_web_enabled=bool(me_cfg.get("copilotWebEnabled", True)),
-                closed_loop_review=effective_rev,
-            )
-            if effective_rev == "off":
-                skill_guard += (
-                    "闭环审查已关闭(review=off)：除非用户本轮显式要求，改完代码后直接验收交付，勿自动调用 gemini_web 审查。"
-                )
-            elif effective_rev == "all":
-                skill_guard += (
-                    "改后闭环审查为全审模式(review=all)：除纯文档外改动默认走 gemini_web 0额度盲审（以用户本轮显式指令和最新写盘回执 pilotGuard 为准）。"
-                )
-            else:
-                skill_guard += (
-                    "改后闭环审查为智能模式(review=smart)：纯样式/图标/文案/文档自动免审，逻辑与高危改动走 gemini_web 0额度盲审（以用户本轮显式指令和最新写盘回执 pilotGuard 为准）。"
-                )
-        except Exception:
-            pass
-        result["skillGuard"] = skill_guard
+        _attach_scope_guards(result, bridge_dir)
         try:
             checkout_root = Path(result["filesystem_root"])
             gemini_md = checkout_root / "GEMINI.md"
-            if gemini_md.is_file() and gemini_md.stat().st_size <= 2048:
+            if gemini_md.is_file() and gemini_md.stat().st_size <= 4096:
                 result["project_instructions"] = gemini_md.read_text(encoding="utf-8").strip()
         except OSError:
             pass
