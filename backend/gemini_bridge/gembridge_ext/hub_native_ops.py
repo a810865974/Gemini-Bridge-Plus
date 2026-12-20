@@ -191,6 +191,33 @@ def _op_hud_open_project_folder(request: dict[str, Any], directory: Path) -> dic
     return {"ok": True, "path": target_dir}
 
 
+def _recent_ui_summaries(directory: Path, project_id: str, *, limit: int = 5) -> list[str]:
+    db_path = directory / "control.sqlite3"
+    if not db_path.is_file():
+        return []
+    try:
+        from ..control_store import Store
+
+        rows = Store(db_path).list_engine_usage(
+            limit=20, project_id=project_id or None, include_previews=True,
+        )
+    except Exception:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for row in rows or ():
+        if not isinstance(row, dict) or str(row.get("status") or "") != "completed":
+            continue
+        text = " ".join(str(row.get("uiSummary") or "").split()).strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text[:240])
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _op_hud_handoff(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     resolved_proj_id, proj_path = _resolve_hud_project(directory, request)
     lines: list[str] = ["# 新对话上下文交接摘要"]
@@ -224,7 +251,14 @@ def _op_hud_handoff(request: dict[str, Any], directory: Path) -> dict[str, Any]:
                 lines.append(f"- [{mark}] {txt}")
         lines.append("")
 
-    cps = CheckpointStore(directory / "checkpoints").list_checkpoints(limit=10)
+    recent_summaries = _recent_ui_summaries(directory, resolved_proj_id, limit=5)
+    if recent_summaries:
+        lines.append("## 最近进展摘要")
+        for s in recent_summaries:
+            lines.append(f"- {s}")
+        lines.append("")
+
+    cps = CheckpointStore(directory / "checkpoints").list_checkpoints(limit=10, project=resolved_proj_id or None)
     seen_files: list[str] = []
     for cp in cps:
         for f in (cp.get("files") or []):

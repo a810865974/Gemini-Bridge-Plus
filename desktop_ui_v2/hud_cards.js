@@ -524,6 +524,33 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       </div>`;
     };
 
+    const _quotaSig = (q) => (q && typeof q === "object" ? `${q.codex5h ?? ""}/${q.codex7d ?? ""}/${q.agy5h ?? ""}/${q.agy7d ?? ""}` : "");
+    const _turnsRenderFingerprint = (turns) => {
+      if (!Array.isArray(turns) || !turns.length) return "";
+      let out = String(turns.length);
+      for (let i = 0; i < turns.length; i++) {
+        const tr = turns[i];
+        if (!tr) { out += "\n"; continue; }
+        const steps = Array.isArray(tr.steps) ? tr.steps : [];
+        const cpLen = Array.isArray(tr.checkpointIds) ? tr.checkpointIds.length : 0;
+        const u = tr.usageSummary;
+        const uSig = u && typeof u === "object"
+          ? `${u.totalTokens ?? ""}/${u.inputTokens ?? ""}/${u.outputTokens ?? ""}/${u.cachedTokens ?? ""}/${u.engine ?? ""}/${_quotaSig(u.quotaAfter)}`
+          : "";
+        out += `\n${tr.id || ""}\x1f${tr.orgKey || ""}\x1f${tr.turnId || ""}\x1f${tr.chatId || ""}\x1f${tr.status || ""}\x1f${tr.active || tr.isActive ? 1 : 0}\x1f${tr.hasError ? 1 : 0}\x1f${tr.fileCount || 0}\x1f${tr.updatedAt || ""}\x1f${tr.title || ""}\x1f${tr.turnPrompt || ""}\x1f${tr.summary || ""}\x1f${tr.uiSummary || ""}\x1f${uSig}\x1f${steps.length}\x1f${cpLen}`;
+        for (let j = 0; j < steps.length; j++) {
+          const s = steps[j];
+          if (!s) continue;
+          const jr = s.jobRef && typeof s.jobRef === "object" ? s.jobRef : null;
+          const jrSig = jr
+            ? `${jr.status || ""}/${jr.engine || ""}/${jr.model || ""}/${jr.effort || ""}/${jr.uiSummary || ""}/${jr.tokenUsage?.totalTokens ?? ""}/${_quotaSig(jr.quotaAfter)}`
+            : "";
+          out += `\x1e${s.id || ""}\x1f${s.action || ""}\x1f${s.status || ""}\x1f${s.running ? 1 : 0}\x1f${s.summary || ""}\x1f${s.uiSummary || ""}\x1f${s.engine || ""}\x1f${s.model || ""}\x1f${s.effort || ""}\x1f${s.createdAt || ""}\x1f${s.tokenUsage?.totalTokens ?? ""}\x1f${_quotaSig(s.quotaAfter)}\x1f${jrSig}`;
+        }
+      }
+      return out;
+    };
+
     const bucketItems = buckets.map((b, idx) => {
       const defaultOpen = idx === 0 || b.hasActive;
       const chatExpanded = state.opsChatExpansion.get(b.key) ?? defaultOpen;
@@ -560,7 +587,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         allActIds,
         allCpIds,
         chatExpanded ? expandedTurnStates : b.turns.length,
-        chatExpanded ? b.turns : null,
+        chatExpanded ? _turnsRenderFingerprint(b.turns) : null,
       ]);
       return {
         key: b.key,

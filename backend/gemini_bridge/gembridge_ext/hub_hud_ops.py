@@ -253,6 +253,25 @@ def _hash_hud_state_version(
     return "v1:" + hashlib.sha1(payload.encode("ascii")).hexdigest()[:16]
 
 
+def _live_jobs_state_sig(directory: Path, get_multi_engine_manager) -> tuple[tuple[str, str, str], ...]:
+    if get_multi_engine_manager is None:
+        return ()
+
+    def _read() -> tuple[tuple[str, str, str], ...]:
+        mgr = get_multi_engine_manager(directory)
+        sig_fn = getattr(mgr, "jobs_state_signature", None)
+        if callable(sig_fn):
+            return tuple(sig_fn(limit=60, include_running=True))
+        live_jobs = mgr.list_jobs(limit=60, include_running=True) or []
+        return tuple(
+            (str(j.get("jobId") or ""), str(j.get("status") or ""), str(j.get("progress") or ""))
+            for j in live_jobs
+            if isinstance(j, dict)
+        )
+
+    return _hud_read(_read) or ()
+
+
 def _hud_state_version(
     directory: Path,
     request: dict[str, Any],
@@ -282,16 +301,7 @@ def _hud_state_version(
         else None
     )
 
-    live_jobs_sig: list[tuple[str, str, str]] = []
-    if get_multi_engine_manager is not None:
-        live_jobs = _hud_read(lambda: get_multi_engine_manager(directory).list_jobs(limit=60, include_running=True)) or []
-        for j in live_jobs:
-            if isinstance(j, dict):
-                live_jobs_sig.append((
-                    str(j.get("jobId") or ""),
-                    str(j.get("status") or ""),
-                    str(j.get("progress") or ""),
-                ))
+    live_jobs_sig = _live_jobs_state_sig(directory, get_multi_engine_manager)
 
     file_sigs = [
         _stat_sig(directory / "projects.json"),

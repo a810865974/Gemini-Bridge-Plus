@@ -351,6 +351,7 @@ def _collect_visual_pdf_pages(
     max_pages: int,
     max_total_bytes: int,
     collect_images: list[dict[str, Any]],
+    pre_rendered: dict[int, tuple[bytes, int, int]] | None = None,
 ) -> tuple[list[int], list[int], list[dict[str, Any]]]:
     attached: list[int] = []
     remaining: list[int] = []
@@ -361,7 +362,11 @@ def _collect_visual_pdf_pages(
             remaining.append(page_num)
             continue
         try:
-            data, width, height = _encode_pdf_visual_page(fitz_mod, doc[page_num - 1])
+            cached = pre_rendered.pop(page_num, None) if pre_rendered else None
+            if cached is not None:
+                data, width, height = cached
+            else:
+                data, width, height = _encode_pdf_visual_page(fitz_mod, doc[page_num - 1])
         except Exception as exc:
             skipped.append({"page": page_num, "reason": "render_error", "detail": str(exc)[:160]})
             continue
@@ -428,6 +433,24 @@ class OcrBudget:
         return text, score, True
 
 
+def _cache_ocr_visual_jpeg(
+    pix: Any, page_num: int, cache: dict[int, tuple[bytes, int, int]], visual_pages: list[int] | None,
+) -> None:
+    if pix is None or (visual_pages is not None and page_num not in visual_pages):
+        return
+    if visual_pages is None and len(cache) >= _PDF_VISUAL_AUTO_MAX_PAGES * 2:
+        return
+    width, height = int(pix.width), int(pix.height)
+    if max(width, height) > max(_PDF_VISUAL_MAX_DIM, _PDF_OCR_SCAN_MAX_DIM):
+        return
+    try:
+        data = pix.tobytes("jpeg", jpg_quality=_PDF_VISUAL_JPEG_QUALITY)
+        if data and len(data) <= _PDF_VISUAL_SINGLE_MAX_BYTES:
+            cache[page_num] = (data, width, height)
+    except Exception:
+        pass
+
+
 def _extract_pdf(
     path: Path,
     max_pages: int,
@@ -476,6 +499,7 @@ def _extract_pdf(
     budget = OcrBudget(_PDF_OCR_MAX_UNITS, _PDF_OCR_TIME_BUDGET_SEC)
     ocr_next_page: int | None = None
     seen_xrefs: set[int] = set()
+    pre_jpegs: dict[int, tuple[bytes, int, int]] = {}
 
     try:
         st = path.stat()
@@ -546,15 +570,11 @@ def _extract_pdf(
                                 rect = page.rect
                                 max_side = max(float(rect.width or 0.0), float(rect.height or 0.0), 1.0)
                                 scale = min(base_scale, _PDF_OCR_SCAN_MAX_DIM / max_side)
-                                pix = page.get_pixmap(
-                                    matrix=fitz.Matrix(scale, scale),
-                                    colorspace=fitz.csRGB,
-                                    alpha=False,
-                                )
+                                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
+                                if collect_images is not None:
+                                    _cache_ocr_visual_jpeg(pix, page_num, pre_jpegs, visual_pages)
                                 ocr_input = _pixmap_to_ocr_input(pix)
-                                scan_txt, scan_score, completed = budget.run_with_cls_retry(
-                                    engine, ocr_input, run_fn=_run_rapidocr
-                                )
+                                scan_txt, scan_score, completed = budget.run_with_cls_retry(engine, ocr_input, run_fn=_run_rapidocr)
                                 if completed and use_cache:
                                     _ocr_cache_put(cache_key, (scan_txt, scan_score))
                             except Exception:
@@ -636,12 +656,8 @@ def _extract_pdf(
                 # Auto mode: attach top hard/visual pages directly in memory
                 selected = [(p, reason) for _, p, reason in visual_candidates]
                 visual_attached, visual_remaining, visual_skipped = _collect_visual_pdf_pages(
-                    fitz,
-                    doc,
-                    selected,
-                    max_pages=_PDF_VISUAL_AUTO_MAX_PAGES,
-                    max_total_bytes=_PDF_VISUAL_AUTO_MAX_BYTES,
-                    collect_images=collect_images,
+                    fitz, doc, selected, max_pages=_PDF_VISUAL_AUTO_MAX_PAGES,
+                    max_total_bytes=_PDF_VISUAL_AUTO_MAX_BYTES, collect_images=collect_images, pre_rendered=pre_jpegs,
                 )
             elif len(visual_pages) > 0:
                 # Explicit mode: render caller-specified pages
@@ -656,12 +672,8 @@ def _extract_pdf(
                         seen_vp.add(p)
                         explicit_selected.append((p, "explicit_request"))
                 visual_attached, visual_remaining, visual_skipped = _collect_visual_pdf_pages(
-                    fitz,
-                    doc,
-                    explicit_selected,
-                    max_pages=_PDF_VISUAL_EXPLICIT_MAX_PAGES,
-                    max_total_bytes=_PDF_VISUAL_EXPLICIT_MAX_BYTES,
-                    collect_images=collect_images,
+                    fitz, doc, explicit_selected, max_pages=_PDF_VISUAL_EXPLICIT_MAX_PAGES,
+                    max_total_bytes=_PDF_VISUAL_EXPLICIT_MAX_BYTES, collect_images=collect_images, pre_rendered=pre_jpegs,
                 )
             else:
                 # visual_pages=[] -> text-only mode, report suggested pages as remaining

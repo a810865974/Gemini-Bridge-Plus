@@ -368,6 +368,138 @@ class TestPerfBatch1Jobs(unittest.TestCase):
         self.assertTrue(single["ok"])
         self.assertEqual(single["job"]["digest"], "FULL_UNCOMPRESSED_DIGEST_A1")
 
+    def test_jobs_state_signature_matches_list_jobs_and_hud_fallback(self) -> None:
+        from gemini_bridge.gembridge_ext import hub_hud_ops
+
+        base_ts = time.time() - 100.0
+        specs = [
+            ("j_old_run", "running", base_ts + 1.0, "still working"),
+            ("j_mid_done", "completed", base_ts + 2.0, "done mid"),
+            ("j_new_done", "completed", base_ts + 3.0, "done new"),
+            ("j_newest_run", "running", base_ts + 4.0, "running newest"),
+        ]
+        for jid, status, ts, progress in specs:
+            job = _make_fake_job(jid, project_id="proj_a", status=status)
+            job["createdTs"] = ts
+            job["progress"] = progress
+            self.mgr._jobs[jid] = job
+
+        expected = tuple(
+            (j["jobId"], j["status"], j["progress"])
+            for j in self.mgr.list_jobs(limit=2, include_running=True)
+        )
+        actual = self.mgr.jobs_state_signature(limit=2, include_running=True)
+        self.assertEqual(actual, expected)
+        self.assertEqual([item[0] for item in actual], ["j_newest_run", "j_new_done", "j_old_run"])
+
+        # hub_hud_ops prefers jobs_state_signature when available
+        sig_calls: list[tuple[int, bool]] = []
+
+        class _SigMgr:
+            def jobs_state_signature(self, *, limit: int = 60, include_running: bool = True):
+                sig_calls.append((limit, include_running))
+                return (("j1", "running", "p1"),)
+
+            def list_jobs(self, **_kwargs):
+                raise AssertionError("list_jobs should not be called when jobs_state_signature exists")
+
+        self.assertEqual(
+            hub_hud_ops._live_jobs_state_sig(self.state, lambda _d: _SigMgr()),
+            (("j1", "running", "p1"),),
+        )
+        self.assertEqual(sig_calls, [(60, True)])
+
+        # Fallback to list_jobs for test stubs without jobs_state_signature
+        class _StubMgr:
+            def list_jobs(self, *, limit: int = 60, include_running: bool = True):
+                return [{"jobId": "j2", "status": "completed", "progress": "ok"}]
+
+        self.assertEqual(
+            hub_hud_ops._live_jobs_state_sig(self.state, lambda _d: _StubMgr()),
+            (("j2", "completed", "ok"),),
+        )
+
+    def test_prompt_hygiene_uses_shared_workspace_index_cache(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine import prompt_hygiene
+        from gemini_bridge.gembridge_ext.workspace_index import get_shared_workspace_index
+
+        sample = self.repo / "alpha.py"
+        sample.write_text("class AlphaWorker:\n    pass\n\ndef run_alpha():\n    return 1\n", encoding="utf-8")
+
+        idx = get_shared_workspace_index()
+        idx.clear()
+        hits_before = idx.hits
+
+        anchors = [{"path": "alpha.py", "lines": "1-4"}]
+        out1 = prompt_hygiene._inline_anchor_slices("Task", anchors, self.repo)
+        out2 = prompt_hygiene._inline_anchor_slices("Task", anchors, self.repo)
+        self.assertEqual(out1, out2)
+        self.assertIn("alpha.py#L1-4", out1)
+        self.assertIn("1: class AlphaWorker:", out1)
+        self.assertGreater(idx.hits, hits_before)
+
+        hits_mid = idx.hits
+        repo_map1 = prompt_hygiene._build_repo_symbol_map(self.repo, focus_files=["alpha.py"])
+        repo_map2 = prompt_hygiene._build_repo_symbol_map(self.repo, focus_files=["alpha.py"])
+        self.assertEqual(repo_map1, repo_map2)
+        self.assertIn("class AlphaWorker:L1", repo_map1)
+        self.assertIn("def run_alpha:L4", repo_map1)
+        self.assertGreater(idx.hits, hits_mid)
+
+    def test_op_hud_handoff_filters_project_and_includes_recent_ui_summaries(self) -> None:
+        import json
+        from gemini_bridge.gembridge_ext import hub_native_ops
+
+        proj_a = self.root / "proj_a"
+        proj_a.mkdir(exist_ok=True)
+        (self.state / "projects.json").write_text(
+            json.dumps({"default": "proj_a", "projects": {"proj_a": {"root": str(proj_a)}}}),
+            encoding="utf-8",
+        )
+
+        store = Store(self.state / "control.sqlite3")
+        store.record_engine_usage({
+            "jobId": "u_a1",
+            "projectId": "proj_a",
+            "engine": "codex",
+            "status": "completed",
+            "startedTs": 100.0,
+            "finishedTs": 110.0,
+        })
+        store.update_engine_usage_summary("u_a1", "Completed proj_a cache refactor.", "flash", "ready")
+        store.record_engine_usage({
+            "jobId": "u_b1",
+            "projectId": "proj_b",
+            "engine": "codex",
+            "status": "completed",
+            "startedTs": 120.0,
+            "finishedTs": 130.0,
+        })
+        store.update_engine_usage_summary("u_b1", "Secret proj_b summary.", "flash", "ready")
+
+        seen_projects: list[str | None] = []
+
+        class _FakeCpStore:
+            def __init__(self, _root):
+                pass
+
+            def list_checkpoints(self, *, limit: int = 30, project: str | None = None, **_kwargs):
+                seen_projects.append(project)
+                if project == "proj_a":
+                    return [{"files": [{"path": "proj_a/app.py"}]}]
+                return [{"files": [{"path": "proj_b/other.py"}]}]
+
+        with patch.object(hub_native_ops, "CheckpointStore", _FakeCpStore):
+            res = hub_native_ops._op_hud_handoff({"projectId": "proj_a"}, self.state)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(seen_projects, ["proj_a"])
+        self.assertIn("## 最近进展摘要", res["markdown"])
+        self.assertIn("Completed proj_a cache refactor.", res["markdown"])
+        self.assertNotIn("Secret proj_b summary.", res["markdown"])
+        self.assertIn("proj_a/app.py", res["markdown"])
+        self.assertNotIn("proj_b/other.py", res["markdown"])
+
 
 if __name__ == "__main__":
     unittest.main()

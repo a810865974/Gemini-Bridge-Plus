@@ -291,6 +291,25 @@ def _parse_anchor_range(lines_spec: str) -> tuple[int, int] | None:
     return start, end
 
 
+_HYGIENE_ANCHOR_MAX_BYTES = 4 * 1024 * 1024
+_HYGIENE_MAP_MAX_BYTES = 262_144
+
+
+def _read_hygiene_text(path: Path, limit: int) -> tuple[str, str]:
+    if path.stat().st_size > limit:
+        raise ValueError("file_too_large")
+    data = path.read_bytes()
+    if len(data) > limit:
+        raise ValueError("file_too_large")
+    return data.decode("utf-8-sig", errors="replace"), hashlib.sha256(data).hexdigest()
+
+
+def _extract_repo_map_outline(text: str, ext_key: str, max_syms: int) -> tuple[list[str], bool, str | None]:
+    ext = ext_key.removeprefix("repo_map:")
+    syms = _extract_python_symbols(text, max_syms=max_syms) if ext == ".py" else _extract_regex_symbols(text, ext, max_syms=max_syms)
+    return syms, False, None
+
+
 def _inline_anchor_slices(
     prompt: str,
     anchors: list[dict[str, Any]] | None,
@@ -342,11 +361,15 @@ def _inline_anchor_slices(
 
     result = prompt
     sep = "\n\nAnchored file excerpts (source text with line numbers):\n\n"
-    cache = {}
+    from ..workspace_index import get_shared_workspace_index
+
+    shared_index = get_shared_workspace_index()
+    cache: dict[Path, list[str]] = {}
     for target, ap, start, end in parsed:
         try:
             if target not in cache:
-                cache[target] = target.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff").splitlines()
+                _text, _digest, lines = shared_index.get_or_read(target, _HYGIENE_ANCHOR_MAX_BYTES, _read_hygiene_text)
+                cache[target] = lines
             raw_lines = cache[target]
             chunk = raw_lines[start - 1 : end]
             if not chunk:
@@ -846,18 +869,23 @@ def _build_repo_symbol_map(
     included = 0
     total_candidates = len(code_files)
 
+    from ..workspace_index import get_shared_workspace_index
+
+    shared_index = get_shared_workspace_index()
     for _prio, rel_posix, fp in code_files[:max_files]:
         if time.monotonic() > deadline:
             break
         try:
             st = fp.stat()
-            if st.st_size <= 0 or st.st_size > 262_144:
+            if st.st_size <= 0 or st.st_size > _HYGIENE_MAP_MAX_BYTES:
                 continue
-            text = fp.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            text, _digest, _lines = shared_index.get_or_read(fp, _HYGIENE_MAP_MAX_BYTES, _read_hygiene_text)
+        except (OSError, ValueError):
             continue
         ext = fp.suffix.lower()
-        syms = _extract_python_symbols(text) if ext == ".py" else _extract_regex_symbols(text, ext)
+        syms, _trunc, _err = shared_index.get_or_outline(
+            fp, text, f"repo_map:{ext}", 8, _extract_repo_map_outline,
+        )
         if not syms:
             continue
         entry = f"  - {rel_posix}: {', '.join(syms)}"

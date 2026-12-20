@@ -188,6 +188,18 @@ class MultiEngineManager:
             for j in visible
         ]
 
+    def jobs_state_signature(
+        self, *, limit: int = 60, include_running: bool = True,
+    ) -> tuple[tuple[str, str, str], ...]:
+        items = sorted(self._jobs.values(), key=lambda j: j.get("createdTs", 0.0), reverse=True)
+        visible = items[:limit]
+        if include_running:
+            visible.extend(j for j in items[limit:] if j["status"] == "running")
+        return tuple(
+            (str(j.get("jobId") or ""), str(j.get("status") or ""), str(j.get("progress") or ""))
+            for j in visible
+        )
+
     async def wait_for_job(
         self,
         job_id: str,
