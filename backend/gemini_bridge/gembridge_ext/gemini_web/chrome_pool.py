@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import subprocess
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -362,7 +363,9 @@ class ChromeTabPool:
             self.mark_sent()
 
     def mark_sent(self) -> None:
-        self._next_send = monotonic() + self.config.min_send_interval_s
+        interval = float(self.config.min_send_interval_s)
+        jitter = interval * random.uniform(1.0, 1.45) if interval > 0 else 0.0
+        self._next_send = monotonic() + jitter
 
     async def acquire_tab(self, preferred_tab_id=None, new_chat=False, *, strict_affinity: bool = False) -> TabLease:
         # The driver resets a reused conversation after checking for sign-in.
@@ -609,7 +612,13 @@ class ChromeTabPool:
         try:
             yield lease
         finally:
-            await self.release_tab(lease)
+            try:
+                if getattr(lease.cdp, "is_connected", True):
+                    await lease.cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": False}, timeout=1.0)
+            except Exception:
+                pass
+            finally:
+                await self.release_tab(lease)
 
     def get_status(self) -> dict:
         return {"max_tabs": self.config.max_tabs, "busy": len(self._busy),

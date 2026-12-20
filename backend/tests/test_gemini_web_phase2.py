@@ -93,6 +93,7 @@ class BrowserMock(unittest.IsolatedAsyncioTestCase):
         for module in (driver, chrome_pool):
             self.enterContext(patch.object(module, "monotonic", side_effect=lambda: self.now))
         self.sleep = self.enterContext(patch.object(asyncio, "sleep", side_effect=self.advance))
+        self.enterContext(patch.object(chrome_pool.random, "uniform", return_value=1.0))
         self.enterContext(patch.object(driver, "_human_sleep", side_effect=lambda lo, hi: self.advance(lo)))
         self.install = self.enterContext(patch.object(driver, "install_net_tap", return_value={"installed": True}))
         self.begin = self.enterContext(patch.object(driver, "begin_net_tap_turn", return_value={"ok": True}))

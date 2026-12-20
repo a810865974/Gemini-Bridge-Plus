@@ -323,8 +323,8 @@ def _resolve_tab_reset_state(
     if tab_id and lease_tab_id != tab_id and not resume_by_url:
         return False, True, "tab_changed"
     if reuse_chat_limit is not None and not tab_id and not resume_by_url:
-        if pool.decide_new_chat(lease_tab_id, reuse_chat_limit, False):
-            return False, True, f"reuse_limit:{reuse_chat_limit}"
+        reset = pool.decide_new_chat(lease_tab_id, reuse_chat_limit, False)
+        return False, reset, (f"reuse_limit:{reuse_chat_limit}" if reset else "")
     return False, new_chat, ("new_chat" if new_chat else "")
 
 
@@ -528,6 +528,8 @@ async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool =
             deadline = loop_start + (_RELOAD_READY_TIMEOUT_S if did_load else _READY_TIMEOUT_S)
             first_ready_at: float | None = None
             redirect_seen_at: float | None = None
+            stable_ready_hits = 0
+            required_ready_hits = 2 if (did_load and not lease.reused) else 1
             while True:
                 url_ready = (
                     _is_new_chat_url(result.url)
@@ -548,15 +550,20 @@ async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool =
                             first_ready_at = now_t
                         ui_ready = now_t - first_ready_at >= _HYDRATION_GRACE_S
                     if ui_ready:
-                        if did_load:
-                            await asyncio.sleep(_POST_LOAD_SETTLE_S)
-                        installed = await install_net_tap(cdp)
-                        _check(installed)
-                        if not installed.get("installed"):
-                            raise CdpError(installed.get("error") or "Network tap unavailable")
-                        return bool(did_load)
+                        stable_ready_hits += 1
+                        if stable_ready_hits >= required_ready_hits:
+                            if did_load:
+                                await asyncio.sleep(_POST_LOAD_SETTLE_S)
+                            installed = await install_net_tap(cdp)
+                            _check(installed)
+                            if not installed.get("installed"):
+                                raise CdpError(installed.get("error") or "Network tap unavailable")
+                            return bool(did_load)
+                    else:
+                        stable_ready_hits = 0
                 elif (want_target and did_load and state.get("ready") and not state.get("stale_page")
                       and not state.get("generating") and _is_new_chat_url(result.url)):
+                    stable_ready_hits = 0
                     now_t = monotonic()
                     redirect_seen_at = now_t if redirect_seen_at is None else redirect_seen_at
                     if now_t - redirect_seen_at >= _TARGET_REDIRECT_GRACE_S:
@@ -564,6 +571,8 @@ async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool =
                 elif did_load and state.get("stale_page") and monotonic() - loop_start >= _STALE_NAV_GRACE_S:
                     # Same-URL Page.navigate did not trigger an actual document unload; fall through to Page.reload.
                     break
+                else:
+                    stable_ready_hits = 0
                 if monotonic() >= deadline:
                     break
                 await asyncio.sleep(0.2)
@@ -572,6 +581,8 @@ async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool =
                 except CdpError as exc:
                     if not _is_transient_ready_error(exc):
                         raise
+                    state = {}
+                    stable_ready_hits = 0
         if not attempt:
             if state.get("sign_in_prompt"):
                 raise _LoginRequired("Gemini sign-in required")
