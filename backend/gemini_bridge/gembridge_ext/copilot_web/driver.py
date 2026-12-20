@@ -73,13 +73,82 @@ def _model_timeout(deadline: float | None, limit: float) -> float:
     return min(limit, remaining)
 
 
+def _resolve_archive_tree(root: Path) -> str:
+    """Return a Git tree-ish reflecting the live working tree (or HEAD when clean)."""
+    import os
+
+    try:
+        st = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(root),
+            capture_output=True,
+            check=False,
+            timeout=15,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return "HEAD"
+    if st.returncode != 0 or not (st.stdout or b"").strip():
+        return "HEAD"
+    fd, tmp_idx = tempfile.mkstemp(prefix="arcpilot-git-idx-")
+    try:
+        os.close(fd)
+        os.unlink(tmp_idx)
+    except OSError:
+        pass
+    env = {**os.environ, "GIT_INDEX_FILE": tmp_idx}
+    try:
+        r_read = subprocess.run(
+            ["git", "read-tree", "HEAD"],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if r_read.returncode != 0:
+            return "HEAD"
+        r_add = subprocess.run(
+            ["git", "add", "-A"],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=20,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if r_add.returncode != 0:
+            return "HEAD"
+        r_tree = subprocess.run(
+            ["git", "write-tree"],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=15,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        tree_oid = (r_tree.stdout or b"").decode("utf-8", errors="replace").strip()
+        return tree_oid if r_tree.returncode == 0 and tree_oid else "HEAD"
+    except (subprocess.TimeoutExpired, OSError):
+        return "HEAD"
+    finally:
+        for cleanup_path in (tmp_idx, f"{tmp_idx}.lock"):
+            try:
+                Path(cleanup_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def build_repo_archive_pdf(repo_root: str | Path, *, output_path: str | Path | None = None) -> Path:
-    """Pack a git repository HEAD into a ZIP and embed it inside a 1-page PDF (/EmbeddedFiles)."""
+    """Pack a git repository working tree (or HEAD when clean) into a ZIP embedded inside a 1-page PDF."""
     root = Path(repo_root).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Repository directory not found: {root}")
+    tree_ref = _resolve_archive_tree(root)
     proc = subprocess.run(
-        ["git", "archive", "--format=zip", "HEAD"],
+        ["git", "archive", "--format=zip", tree_ref],
         cwd=str(root),
         capture_output=True,
         check=False,
@@ -993,8 +1062,17 @@ class CopilotWebDriver:
                 except Exception:
                     pass
                 tmp_repo_pdf = Path(tmp_name)
-                await asyncio.to_thread(build_repo_archive_pdf, attach_repo_root, output_path=tmp_repo_pdf)
-                upload_paths.append(tmp_repo_pdf)
+                try:
+                    await asyncio.to_thread(build_repo_archive_pdf, attach_repo_root, output_path=tmp_repo_pdf)
+                    upload_paths.append(tmp_repo_pdf)
+                except (FileNotFoundError, RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                    if on_progress:
+                        on_progress(f"仓库 PDF 打包跳过（{exc}），继续纯文本提问...")
+                    try:
+                        tmp_repo_pdf.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    tmp_repo_pdf = None
             if cancel_event is not None and cancel_event.is_set():
                 return cancelled()
             if time.monotonic() >= total_deadline:

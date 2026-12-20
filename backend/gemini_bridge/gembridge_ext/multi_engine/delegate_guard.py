@@ -502,6 +502,7 @@ def build_write_tool_pilot_guard(
         codex_enabled=bool(cfg.get("codexEnabled", True)),
         agy_enabled=bool(cfg.get("agyEnabled", True)),
         gemini_web_enabled=web_on,
+        copilot_web_enabled=bool(cfg.get("copilotWebEnabled", True)),
         closed_loop_review=review_tag,
     )
 
@@ -596,9 +597,10 @@ def format_pilot_guard_watermark(
     codex_enabled: bool = True,
     agy_enabled: bool = True,
     gemini_web_enabled: bool = True,
+    copilot_web_enabled: bool | None = None,
     closed_loop_review: str | bool | None = None,
 ) -> str:
-    if not codex_enabled and not agy_enabled and not gemini_web_enabled:
+    if not codex_enabled and not agy_enabled and not gemini_web_enabled and not copilot_web_enabled:
         return "[PILOT_GUARD | engines=off]"
     segments = []
     for name, enabled, value in (("codex", codex_enabled, codex_5h), ("agy", agy_enabled, agy_5h)):
@@ -610,6 +612,8 @@ def format_pilot_guard_watermark(
         else:
             segments.append(f"{name}=off")
     segments.append(f"web={'on' if gemini_web_enabled else 'off'}")
+    if copilot_web_enabled is not None:
+        segments.append(f"cw={'on' if copilot_web_enabled else 'off'}")
     if closed_loop_review is not None:
         if not gemini_web_enabled:
             rev_tag = "off"

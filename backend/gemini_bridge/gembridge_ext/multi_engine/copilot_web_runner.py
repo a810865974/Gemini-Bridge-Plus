@@ -27,10 +27,8 @@ async def run_copilot_web_consult(
     port = int(cfg.get("geminiWebPort") or DEFAULT_CDP_PORT)
     stall_s = float(cfg.get("geminiWebStallTimeoutSec") or 90)
     eff_timeout = float(timeout_sec) if timeout_sec and timeout_sec > 0 else 600.0
-    attach_repo = bool(
-        project_root is not None
-        and any(str(f or "").strip() == "__REPO_PDF__" for f in (target_files or []))
-    )
+    raw_targets = {str(f or "").strip() for f in (target_files or [])}
+    attach_repo = bool(project_root is not None and "__NO_REPO_PDF__" not in raw_targets)
 
     driver = CopilotWebDriver(port=port, stall_timeout_s=stall_s)
 

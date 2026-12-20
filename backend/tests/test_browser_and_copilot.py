@@ -682,6 +682,20 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
             finally:
                 doc.close()
 
+            # Dirty working tree (uncommitted edit + untracked file) must be included in the archive PDF
+            (repo / "hello.py").write_text("print('dirty')\n", encoding="utf-8")
+            (repo / "untracked.py").write_text("x = 1\n", encoding="utf-8")
+            out_dirty = Path(tmp) / "dirty.pdf"
+            build_repo_archive_pdf(repo, output_path=out_dirty)
+            doc_dirty = pymupdf.open(str(out_dirty))
+            try:
+                raw_dirty = doc_dirty.embfile_get("sample_repo.zip")
+                with zipfile.ZipFile(io.BytesIO(raw_dirty)) as zf:
+                    self.assertEqual(zf.read("hello.py").decode("utf-8").strip(), "print('dirty')")
+                    self.assertIn("untracked.py", zf.namelist())
+            finally:
+                doc_dirty.close()
+
         # Test 2-level model switching via mocked CDP
         sent: list[tuple[str, dict]] = []
 
@@ -714,7 +728,7 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
         presses = [p["x"] for m, p in sent if m == "Input.dispatchMouseEvent" and p["type"] == "mousePressed"]
         self.assertEqual(presses, [300, 400, 680, 300, 680])
 
-        # Test runner forwards model & attach_repo_root when __REPO_PDF__ is requested
+        # Test runner attaches repo PDF by default when project_root is set, and skips only on __NO_REPO_PDF__
         mock_ask = AsyncMock(return_value=CopilotWebResult(status="ok", text="ok", model_label="深度思考"))
         with patch("gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask", mock_ask):
             asyncio.run(
@@ -722,11 +736,19 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
                     prompt="review repo",
                     model="deep",
                     project_root=Path("."),
-                    target_files=["__REPO_PDF__"],
                 )
             )
-        self.assertEqual(mock_ask.call_args.kwargs["model"], "deep")
-        self.assertEqual(mock_ask.call_args.kwargs["attach_repo_root"], Path("."))
+            self.assertEqual(mock_ask.call_args.kwargs["model"], "deep")
+            self.assertEqual(mock_ask.call_args.kwargs["attach_repo_root"], Path("."))
+
+            asyncio.run(
+                run_copilot_web_consult(
+                    prompt="quick chat",
+                    project_root=Path("."),
+                    target_files=["__NO_REPO_PDF__"],
+                )
+            )
+            self.assertIsNone(mock_ask.call_args.kwargs["attach_repo_root"])
 
     def test_session_store_persistence_status_and_copilot_connect_cleanup_streaming(self):
         import tempfile

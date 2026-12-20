@@ -181,6 +181,7 @@ class QuotaModelsManager:
             codex_enabled=bool(active_cfg.get("codexEnabled", True)),
             agy_enabled=bool(active_cfg.get("agyEnabled", True)),
             gemini_web_enabled=web_any_on,
+            copilot_web_enabled=bool(active_cfg.get("copilotWebEnabled", True)),
             closed_loop_review=active_cfg.get("geminiWebClosedLoopReview", "smart"),
         )
 

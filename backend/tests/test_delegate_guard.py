@@ -20,6 +20,7 @@ from gemini_bridge.gembridge_ext.multi_engine.config import (
 from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import (
     AUTO_OUTLINE_MAX_CHARS,
     build_auto_outline_for_large_files,
+    build_write_tool_pilot_guard,
     evaluate_delegate_guard,
     extract_verified_repo_paths,
     format_pilot_guard_watermark,
@@ -220,6 +221,28 @@ class TestDelegateGuard(unittest.TestCase):
             format_pilot_guard_watermark(codex_enabled=False, agy_enabled=False, gemini_web_enabled=False),
             "[PILOT_GUARD | engines=off]",
         )
+        self.assertEqual(
+            format_pilot_guard_watermark(
+                codex_enabled=False, agy_enabled=False, gemini_web_enabled=False, copilot_web_enabled=True
+            ),
+            "[PILOT_GUARD | codex=off | agy=off | web=off | cw=on]",
+        )
+        self.assertEqual(
+            format_pilot_guard_watermark(
+                codex_enabled=False, agy_enabled=False, gemini_web_enabled=False, copilot_web_enabled=False
+            ),
+            "[PILOT_GUARD | engines=off]",
+        )
+        save_multi_engine_config(
+            self.state,
+            {"codexEnabled": False, "agyEnabled": False, "geminiWebEnabled": False, "copilotWebEnabled": True},
+        )
+        self.assertIn("cw=on", build_write_tool_pilot_guard(self.state, changed_files=["a.py"]))
+        save_multi_engine_config(
+            self.state,
+            {"codexEnabled": True, "agyEnabled": True, "geminiWebEnabled": True, "copilotWebEnabled": False},
+        )
+        self.assertIn("cw=off", build_write_tool_pilot_guard(self.state, changed_files=["a.py"]))
 
     async def _start_and_check_backfill(self, mgr, expected_quota, **kwargs):
         result = await mgr.start_job(**kwargs)

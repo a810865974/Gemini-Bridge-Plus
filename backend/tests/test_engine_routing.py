@@ -127,14 +127,17 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
         self.mgr._latest_5h_quota["agy"] = 66
         self.assertEqual(
             self.mgr.get_pilot_guard_watermark(),
-            "[PILOT_GUARD | codex=off | agy5h=66% | web=on | review=smart]",
+            "[PILOT_GUARD | codex=off | agy5h=66% | web=on | cw=on | review=smart]",
         )
 
-        save_multi_engine_config(self.state, {"codexEnabled": True, "agyEnabled": True, "geminiWebEnabled": False})
+        save_multi_engine_config(
+            self.state,
+            {"codexEnabled": True, "agyEnabled": True, "geminiWebEnabled": False, "copilotWebEnabled": False},
+        )
         self.mgr._latest_5h_quota["codex"] = 90
         self.assertEqual(
             self.mgr.get_pilot_guard_watermark(),
-            "[PILOT_GUARD | codex5h=90% | agy5h=66% | web=off | review=off]",
+            "[PILOT_GUARD | codex5h=90% | agy5h=66% | web=off | cw=off | review=off]",
         )
 
     def test_delegate_review_filters_disabled_recommended_engine(self) -> None:

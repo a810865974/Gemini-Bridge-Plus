@@ -263,15 +263,13 @@ def add_file_tools(
             from .gembridge_ext.multi_engine.config import get_multi_engine_config, normalize_closed_loop_review_mode
             from .gembridge_ext.multi_engine.delegate_guard import format_pilot_guard_watermark
             me_cfg = get_multi_engine_config(bridge_dir, include_env=False)
-            codex_on = bool(me_cfg.get("codexEnabled", True))
-            agy_on = bool(me_cfg.get("agyEnabled", True))
             web_on = bool(me_cfg.get("geminiWebEnabled", True) or me_cfg.get("geminiWeb2Enabled", False))
-            rev_mode = normalize_closed_loop_review_mode(me_cfg.get("geminiWebClosedLoopReview", "smart"))
-            effective_rev = rev_mode if web_on else "off"
+            effective_rev = normalize_closed_loop_review_mode(me_cfg.get("geminiWebClosedLoopReview", "smart")) if web_on else "off"
             result["pilotGuard"] = format_pilot_guard_watermark(
-                codex_enabled=codex_on,
-                agy_enabled=agy_on,
+                codex_enabled=bool(me_cfg.get("codexEnabled", True)),
+                agy_enabled=bool(me_cfg.get("agyEnabled", True)),
                 gemini_web_enabled=web_on,
+                copilot_web_enabled=bool(me_cfg.get("copilotWebEnabled", True)),
                 closed_loop_review=effective_rev,
             )
             if effective_rev == "off":
