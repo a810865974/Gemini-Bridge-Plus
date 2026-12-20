@@ -8,7 +8,7 @@ Virtual Desktop 2 isolation.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import subprocess
@@ -26,6 +26,7 @@ from ..gemini_web.cdp_client import (
     list_targets,
 )
 from ..gemini_web.cdp_helpers import _safe_int, _sleep_or_cancel
+from .downloads import extract_copilot_blob_downloads
 
 COPILOT_HOME_URL = "https://copilot.cloud.microsoft/"
 _COPILOT_HOSTS = frozenset({"copilot.cloud.microsoft", "m365.cloud.microsoft", "copilot.microsoft.com"})
@@ -351,6 +352,9 @@ _COPILOT_STATE_FN_JS = r"""
     ah = Math.imul(ah, 16777619);
   }
   const activitySig = last ? (domCount + ':' + actLen + ':' + (ah >>> 0).toString(16)) : '';
+  const hasBlobDownloads = !!(last && [...last.querySelectorAll('a[download][href^="blob:"]')].some(
+    a => a.getAttribute('data-testid') !== 'fl-link' && !a.classList.contains('sef-entity-link')
+  ));
   const omitText = typeof prevSig === 'string' && prevSig.length > 0 && sig === prevSig && !done;
   return {
     url: location.href || '',
@@ -363,6 +367,7 @@ _COPILOT_STATE_FN_JS = r"""
     reply_sig: sig,
     activity_sig: activitySig,
     activity_len: actLen,
+    has_blob_downloads: hasBlobDownloads,
     done_toolbar: doneToolbar,
     has_retry: hasRetryBtn,
     generating,
@@ -477,6 +482,7 @@ class CopilotWebResult:
     model_label: str = ""
     elapsed_ms: int = 0
     retried: bool = False
+    downloaded_files: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -546,6 +552,7 @@ class CopilotWebDriver:
     def __init__(self, *, port: int = DEFAULT_CDP_PORT, stall_timeout_s: float = 90.0) -> None:
         self.port = int(port or DEFAULT_CDP_PORT)
         self.stall_timeout_s = max(20.0, float(stall_timeout_s or 90.0))
+        self._last_turn_has_downloads = False
 
     def _lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -871,6 +878,15 @@ class CopilotWebDriver:
             await cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}, timeout=2.0)
         return True
 
+    def _sync_state_meta(self, st: dict[str, Any], last_url: str, last_model: str) -> tuple[str, str]:
+        if st.get("url"):
+            last_url = str(st.get("url") or "")
+        if st.get("model_label"):
+            last_model = str(st.get("model_label") or "")
+        if "has_blob_downloads" in st:
+            self._last_turn_has_downloads = bool(st.get("has_blob_downloads"))
+        return last_url, last_model
+
     async def _wait_response(
         self,
         cdp: CdpSession,
@@ -883,6 +899,7 @@ class CopilotWebDriver:
         on_text: Callable[[str], None] | None = None,
     ) -> tuple[str, str, str, str, str]:
         """Return (status, text, model_label, latest_url, error)."""
+        self._last_turn_has_downloads = False
         deadline = time.monotonic() + timeout_s
         last_change = time.monotonic()
         last_text = ""
@@ -934,10 +951,7 @@ class CopilotWebDriver:
                 return False
             if not isinstance(fresh, dict):
                 return False
-            if fresh.get("url"):
-                last_url = str(fresh.get("url") or "")
-            if fresh.get("model_label"):
-                last_model = str(fresh.get("model_label") or "")
+            last_url, last_model = self._sync_state_meta(fresh, last_url, last_model)
             if fresh.get("reply_text_omitted"):
                 return False
             last_omitted = False
@@ -1006,10 +1020,7 @@ class CopilotWebDriver:
                 if await _sleep_or_cancel(sleep_s, cancel_event):
                     return "cancelled", last_text, last_model, last_url, ""
                 continue
-            if st.get("url"):
-                last_url = str(st.get("url") or "")
-            if st.get("model_label"):
-                last_model = str(st.get("model_label") or "")
+            last_url, last_model = self._sync_state_meta(st, last_url, last_model)
             if st.get("login"):
                 return "login_required", "", last_model, last_url, "Copilot 会话需要登录，请在浏览器中完成微软账号登录后重试。"
             count = _safe_int(st.get("count"), coerce=True)
@@ -1336,10 +1347,17 @@ class CopilotWebDriver:
                                 on_progress=on_progress, on_text=on_text,
                             )
                 response_done = status == "ok"
+                downloaded_files: list[dict[str, Any]] = []
                 if cancel_event is not None and cancel_event.is_set():
                     status, err = "cancelled", ""
                 else:
                     response_done = status != "cancelled"
+                    if status == "ok" and self._last_turn_has_downloads:
+                        dl_rem = max(3.0, min(15.0, total_deadline - time.monotonic()))
+                        try:
+                            downloaded_files = await extract_copilot_blob_downloads(cdp, timeout_s=dl_rem)
+                        except Exception:
+                            downloaded_files = []
                 return CopilotWebResult(
                     status=status,
                     text=text,
@@ -1349,6 +1367,7 @@ class CopilotWebDriver:
                     model_label=model_label,
                     elapsed_ms=int((time.perf_counter() - t0) * 1000),
                     retried=retried,
+                    downloaded_files=downloaded_files,
                 )
             except asyncio.CancelledError as exc:
                 cancellation = exc

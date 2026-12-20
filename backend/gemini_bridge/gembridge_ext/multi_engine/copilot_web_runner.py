@@ -6,6 +6,7 @@ from pathlib import Path
 import time
 from typing import Any, Callable
 
+from ..copilot_web.downloads import format_downloaded_files_note, summarize_downloaded_files
 from ..copilot_web.driver import COPILOT_HOME_URL, CopilotWebDriver, CopilotWebResult
 from ..gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError
 from ..gemini_web.chrome_pool import ChromePoolConfig, ensure_chrome_running
@@ -249,28 +250,37 @@ def _format_result(res: CopilotWebResult, port: int, prompt: str) -> dict[str, A
         status = "failed"
         error_kind = res.status or "error"
 
+    dl_note = format_downloaded_files_note(res.downloaded_files)
+    assistant_text = res.text or ""
+    if dl_note:
+        assistant_text = f"{assistant_text}\n\n{dl_note}" if assistant_text else dl_note
+
     raw_parts = [
         f"[copilot_web] status={res.status} port={port} tab={res.tab_id or '-'} "
         f"model={res.model_label or '-'} retried={res.retried} "
         f"elapsedMs={res.elapsed_ms} promptChars={len(prompt)}",
     ]
-    if res.text:
-        raw_parts.append(f"\n[assistant]\n{res.text}")
+    if assistant_text:
+        raw_parts.append(f"\n[assistant]\n{assistant_text}")
     if res.error:
         raw_parts.append(f"\n[error] {res.error}")
+
+    meta: dict[str, Any] = {
+        "url": res.url,
+        "modelLabel": res.model_label,
+        "retried": res.retried,
+        "elapsedMs": res.elapsed_ms,
+        "promptChars": len(prompt),
+    }
+    if res.downloaded_files:
+        meta["downloadedFiles"] = summarize_downloaded_files(res.downloaded_files)
 
     return {
         "status": status,
         "threadId": res.tab_id or "",
-        "assistantText": res.text or "",
+        "assistantText": assistant_text,
         "error": res.error or ("" if res.ok else f"Copilot Web {res.status}"),
         "errorKind": error_kind,
         "rawLog": "\n".join(raw_parts) + "\n",
-        "copilotWebMeta": {
-            "url": res.url,
-            "modelLabel": res.model_label,
-            "retried": res.retried,
-            "elapsedMs": res.elapsed_ms,
-            "promptChars": len(prompt),
-        },
+        "copilotWebMeta": meta,
     }
