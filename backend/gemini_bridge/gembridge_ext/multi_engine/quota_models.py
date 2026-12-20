@@ -22,6 +22,7 @@ from .common import (
 )
 from .config import get_multi_engine_config
 from .delegate_guard import format_pilot_guard_watermark
+from ..copilot_web.driver import get_copilot_web_status
 from .gemini_web_runner import get_gemini_web_status
 from .prompt_hygiene import _resolve_cli_binary
 from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
@@ -33,6 +34,13 @@ def _mgr_attr(name: str, default: Any) -> Any:
     """Resolve symbol through manager module so monkeypatches on manager.* remain effective."""
     mod = sys.modules.get("gemini_bridge.gembridge_ext.multi_engine.manager")
     return getattr(mod, name, default) if mod is not None else default
+
+
+async def _test_copilot_web(state: Any) -> dict[str, Any]:
+    cfg = get_multi_engine_config(state)
+    port = int(cfg.get("geminiWebPort") or 9222)
+    probe = _mgr_attr("get_copilot_web_status", get_copilot_web_status)
+    return await probe(port=port)
 
 
 class QuotaModelsManager:
@@ -769,5 +777,8 @@ class QuotaModelsManager:
                 chrome_path=cfg.get("geminiWebChromePath") or "",
                 engine=eng,
             )
+
+        if eng == "copilot_web":
+            return await _test_copilot_web(self._mgr.state)
 
         return {"ok": False, "engine": eng, "binary": "", "message": f"未知引擎：{eng}"}

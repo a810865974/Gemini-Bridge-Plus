@@ -3,10 +3,89 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import time
 from typing import Any, Callable
 
 from ..copilot_web.driver import CopilotWebDriver, CopilotWebResult
 from ..gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError
+from ..gemini_web.chrome_pool import ChromePoolConfig, ensure_chrome_running
+
+
+def _build_copilot_pool_config(cfg: dict[str, Any], port: int) -> ChromePoolConfig:
+    pool_cfg = ChromePoolConfig(
+        port=port,
+        window_mode=str(cfg.get("geminiWebWindowMode") or "minimized"),
+    )
+    chrome_path = str(cfg.get("geminiWebChromePath") or "").strip()
+    if chrome_path:
+        pool_cfg.chrome_path = chrome_path
+    profile_dir = str(cfg.get("geminiWebProfileDir") or "").strip()
+    if profile_dir:
+        pool_cfg.profile_dir = Path(profile_dir)
+    return pool_cfg
+
+
+async def _ensure_copilot_chrome(
+    cfg: dict[str, Any],
+    port: int,
+    *,
+    cancel_event: asyncio.Event | None = None,
+    timeout_s: float = 600.0,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[bool, float]:
+    """Ensure Chrome CDP is running; returns (cancelled, remaining_timeout_s)."""
+    t0 = time.monotonic()
+    pool_cfg = _build_copilot_pool_config(cfg, port)
+    ensure_task = asyncio.create_task(ensure_chrome_running(pool_cfg))
+    cancel_waiter: asyncio.Task[bool] | None = None
+    try:
+        if cancel_event is not None:
+            cancel_waiter = asyncio.create_task(cancel_event.wait())
+            done, _ = await asyncio.wait(
+                {ensure_task, cancel_waiter},
+                timeout=max(0.5, timeout_s),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_waiter in done or cancel_event.is_set():
+                ensure_task.cancel()
+                try:
+                    await ensure_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                return True, max(0.0, timeout_s - (time.monotonic() - t0))
+            if ensure_task not in done:
+                ensure_task.cancel()
+                try:
+                    await ensure_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                raise TimeoutError("Chrome 冷启动超时")
+            started = ensure_task.result()
+        else:
+            started = await asyncio.wait_for(ensure_task, timeout=max(0.5, timeout_s))
+    finally:
+        if cancel_waiter is not None and not cancel_waiter.done():
+            cancel_waiter.cancel()
+            try:
+                await cancel_waiter
+            except (asyncio.CancelledError, Exception):
+                pass
+    if started and on_progress:
+        on_progress(f"已后台启动 Chrome（端口 {port}），正在打开 Copilot...")
+    elapsed = time.monotonic() - t0
+    rem = max(1.0, timeout_s - elapsed) if elapsed >= 0.05 else timeout_s
+    return False, rem
+
+
+def _cancelled_result(note: str) -> dict[str, Any]:
+    return {
+        "status": "interrupted",
+        "threadId": "",
+        "assistantText": "",
+        "error": "任务已取消",
+        "errorKind": "cancelled",
+        "rawLog": f"[copilot_web] {note}\n",
+    }
 
 
 async def run_copilot_web_consult(
@@ -33,14 +112,25 @@ async def run_copilot_web_consult(
     driver = CopilotWebDriver(port=port, stall_timeout_s=stall_s)
 
     if cancel_event is not None and cancel_event.is_set():
+        return _cancelled_result("cancelled before start")
+
+    try:
+        cancelled_boot, eff_timeout = await _ensure_copilot_chrome(
+            cfg, port, cancel_event=cancel_event, timeout_s=eff_timeout, on_progress=on_progress
+        )
+    except Exception as exc:
+        err = f"Copilot Web Chrome 启动失败（端口 {port}）：{exc}"
         return {
-            "status": "interrupted",
+            "status": "failed",
             "threadId": "",
             "assistantText": "",
-            "error": "任务已取消",
-            "errorKind": "cancelled",
-            "rawLog": "[copilot_web] cancelled before start\n",
+            "error": err,
+            "errorKind": "cdp_error",
+            "rawLog": f"[copilot_web] error={err}\n",
         }
+
+    if cancelled_boot or (cancel_event is not None and cancel_event.is_set()):
+        return _cancelled_result("cancelled after chrome start")
 
     last_streamed_text = ""
 

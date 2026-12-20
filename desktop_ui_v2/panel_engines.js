@@ -922,6 +922,9 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     </label>
                     <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.cw.tip"))}" style="color:${copilotWeb.color};background:${copilotWeb.background}">${esc(t("eng.gw.readonly"))}</span>
                   </div>
+                  <div class="me-gw-actions">
+                    <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="copilot_web" title="${esc(t("eng.testTip", { engine: copilotWeb.shortName }))}">${esc(t("common.test"))}</button>
+                  </div>
                 </div>
               </div>
               <div class="tp-sub-row">

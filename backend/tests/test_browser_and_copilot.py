@@ -389,6 +389,9 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
             elapsed_ms=1234,
         )
         with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.ensure_chrome_running",
+            new=AsyncMock(return_value=False),
+        ), patch(
             "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
             new=AsyncMock(return_value=ok_res),
         ):
@@ -407,6 +410,9 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
 
         login_res = CopilotWebResult(status="login_required", error="需要登录")
         with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.ensure_chrome_running",
+            new=AsyncMock(return_value=False),
+        ), patch(
             "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
             new=AsyncMock(return_value=login_res),
         ):
@@ -433,6 +439,9 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
             ev = asyncio.Event()
             mock_ask = AsyncMock(return_value=ok_res)
             with patch(
+                "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.ensure_chrome_running",
+                new=AsyncMock(return_value=False),
+            ), patch(
                 "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
                 new=mock_ask,
             ):
@@ -447,6 +456,9 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
 
         mock_explicit = AsyncMock(return_value=ok_res)
         with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.ensure_chrome_running",
+            new=AsyncMock(return_value=False),
+        ), patch(
             "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
             new=mock_explicit,
         ):
@@ -457,6 +469,9 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
 
         cancelled_res = CopilotWebResult(status="cancelled", tab_id="tab-2")
         with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.ensure_chrome_running",
+            new=AsyncMock(return_value=False),
+        ), patch(
             "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask",
             new=AsyncMock(return_value=cancelled_res),
         ):
@@ -547,7 +562,10 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
                 await asyncio.sleep(0.01)
                 ev.set()
 
-            with patch.object(CopilotWebDriver, "ask", new=_slow_ask):
+            with patch(
+                "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.ensure_chrome_running",
+                new=AsyncMock(return_value=False),
+            ), patch.object(CopilotWebDriver, "ask", new=_slow_ask):
                 trigger_task = asyncio.create_task(_trigger_cancel())
                 try:
                     return await run_copilot_web_consult(prompt="graceful", cancel_event=ev)
@@ -618,17 +636,37 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
         self.assertFalse(any("'send'" in e for e in sub_evals))
         self.assertFalse(any(m == "Input.dispatchKeyEvent" and p.get("key") == "Enter" for m, p in sub_sends))
 
-        # 6. Exhausting total_deadline during repo PDF packaging skips _upload_files
+    def test_copilot_repo_pdf_timeout_skips_upload(self):
+        from gemini_bridge.gembridge_ext.copilot_web.driver import CopilotWebDriver
+
         pdf_now = {"t": 400.0}
+
+        class _PdfCdp:
+            def __init__(self, ws_url: str):
+                self.ws_url = ws_url
+
+            async def connect(self, timeout: float = 8.0) -> None:
+                pass
+
+            async def eval(self, expr: str, timeout: float = 5.0):
+                return {"url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True, "generating": False, "count": 0, "reply_text": "", "model_label": "深度思考"}
+
+            async def send(self, method: str, params: dict, timeout: float = 5.0):
+                return {}
+
+            async def close(self) -> None:
+                pass
 
         def _slow_pdf(root, output_path):
             pdf_now["t"] += 20.0
             Path(output_path).write_bytes(b"%PDF-1.4\n")
             return Path(output_path)
 
+        fake_tabs = [{"id": "c-budget", "title": "Copilot", "url": "https://copilot.cloud.microsoft/home", "wsUrl": "ws://127.0.0.1:9222/c"}]
+        drv = CopilotWebDriver(port=9222)
         mock_upload = AsyncMock()
         with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=fake_tabs)), \
-             patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _BudgetCdp), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _PdfCdp), \
              patch("gemini_bridge.gembridge_ext.copilot_web.driver.time.monotonic", side_effect=lambda: pdf_now["t"]), \
              patch("gemini_bridge.gembridge_ext.copilot_web.driver.build_repo_archive_pdf", side_effect=_slow_pdf), \
              patch.object(CopilotWebDriver, "_upload_files", new=mock_upload):
@@ -730,7 +768,10 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
 
         # Test runner attaches repo PDF by default when project_root is set, and skips only on __NO_REPO_PDF__
         mock_ask = AsyncMock(return_value=CopilotWebResult(status="ok", text="ok", model_label="深度思考"))
-        with patch("gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask", mock_ask):
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.ensure_chrome_running",
+            new=AsyncMock(return_value=False),
+        ), patch("gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask", mock_ask):
             asyncio.run(
                 run_copilot_web_consult(
                     prompt="review repo",
@@ -814,6 +855,91 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
         self.assertEqual(st, "ok")
         self.assertEqual(txt, "第一段+完整回复")
         self.assertEqual(chunks_seen, ["第一段", "第一段+完整回复"])
+
+    def test_get_copilot_web_status_and_cold_start_runner(self):
+        from gemini_bridge.gembridge_ext.copilot_web.driver import (
+            CopilotWebDriver,
+            CopilotWebResult,
+            get_copilot_web_status,
+        )
+        from gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner import run_copilot_web_consult
+
+        # 1. CDP unreachable
+        with patch(
+            "gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs",
+            new=AsyncMock(side_effect=ConnectionRefusedError("refused")),
+        ):
+            res_down = asyncio.run(get_copilot_web_status(port=9222))
+        self.assertFalse(res_down["ok"])
+        self.assertEqual(res_down["engine"], "copilot_web")
+        self.assertEqual(res_down["binary"], "cdp:9222")
+        self.assertIn("未启动", res_down["message"])
+
+        # 2. CDP reachable, no Copilot tab
+        with patch(
+            "gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs",
+            new=AsyncMock(return_value=[]),
+        ):
+            res_notab = asyncio.run(get_copilot_web_status(port=9222))
+        self.assertFalse(res_notab["ok"])
+        self.assertIn("未打开 Copilot 标签页", res_notab["message"])
+
+        # 3. Copilot tab ready
+        closed = {"n": 0}
+
+        class _ReadyCdp:
+            def __init__(self, ws_url: str):
+                self.ws_url = ws_url
+
+            async def connect(self, timeout: float = 4.0) -> None:
+                pass
+
+            async def eval(self, expr: str, timeout: float = 4.0):
+                return {"url": "https://copilot.cloud.microsoft/", "login": False, "ready": True, "model_label": "深度思考"}
+
+            async def close(self) -> None:
+                closed["n"] += 1
+
+        fake_tabs = [{"id": "c1", "title": "Copilot", "url": "https://copilot.cloud.microsoft/", "wsUrl": "ws://127.0.0.1:9222/c1"}]
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=fake_tabs)), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _ReadyCdp):
+            res_ok = asyncio.run(get_copilot_web_status(port=9222))
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["binary"], "cdp:9222")
+        self.assertIn("已就绪", res_ok["message"])
+        self.assertIn("深度思考", res_ok["message"])
+        self.assertEqual(closed["n"], 1)
+
+        # 4. Controlled cold start passes chrome_path & profile_dir to ensure_chrome_running
+        progress: list[str] = []
+        mock_ensure = AsyncMock(return_value=True)
+        mock_ask = AsyncMock(return_value=CopilotWebResult(status="ok", text="cold-ok"))
+        with patch("gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.ensure_chrome_running", new=mock_ensure), \
+             patch("gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner.CopilotWebDriver.ask", new=mock_ask):
+            out = asyncio.run(
+                run_copilot_web_consult(
+                    prompt="cold start",
+                    config={
+                        "geminiWebPort": 9333,
+                        "geminiWebChromePath": "C:/Chrome/chrome.exe",
+                        "geminiWebProfileDir": "C:/profile",
+                    },
+                    on_progress=progress.append,
+                )
+            )
+        self.assertEqual(out["status"], "completed")
+        pool_cfg = mock_ensure.call_args.args[0]
+        self.assertEqual(pool_cfg.port, 9333)
+        self.assertEqual(pool_cfg.chrome_path, "C:/Chrome/chrome.exe")
+        self.assertEqual(pool_cfg.profile_dir, Path("C:/profile"))
+        self.assertTrue(any("已后台启动 Chrome" in p for p in progress))
+
+        # 5. _acquire_tab marks newly created tabs for extended readiness wait
+        drv = CopilotWebDriver(port=9222)
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=[])), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.create_tab", new=AsyncMock(return_value={"id": "new1", "url": "https://copilot.cloud.microsoft/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/new1"})):
+            tab = asyncio.run(drv._acquire_tab())
+        self.assertTrue(tab.get("_created"))
 
 
 if __name__ == "__main__":

@@ -32,6 +32,8 @@ _COPILOT_HOSTS = frozenset({"copilot.cloud.microsoft", "m365.cloud.microsoft", "
 _SETTLE_GRACE_S = 1.0
 _RETRY_ERROR_GRACE_S = 3.0
 _POLL_INTERVAL_S = 0.4
+_EXISTING_TAB_READY_TIMEOUT_S = 15.0
+_COLD_OPEN_READY_TIMEOUT_S = 35.0
 _MAX_REPO_ZIP_BYTES = 40 * 1024 * 1024
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -236,6 +238,61 @@ async def list_copilot_tabs(port: int = DEFAULT_CDP_PORT, *, timeout: float = 3.
     return out
 
 
+async def get_copilot_web_status(port: int = DEFAULT_CDP_PORT, *, timeout_s: float = 8.0) -> dict[str, Any]:
+    """Read-only CDP connectivity and Copilot tab readiness probe (never sends prompts or opens tabs)."""
+    eff_port = int(port or DEFAULT_CDP_PORT)
+    binary = f"cdp:{eff_port}"
+    t0 = time.monotonic()
+    deadline = t0 + max(0.5, float(timeout_s or 8.0))
+
+    def _result(ok: bool, message: str) -> dict[str, Any]:
+        return {
+            "ok": ok,
+            "engine": "copilot_web",
+            "binary": binary,
+            "latencyMs": int((time.monotonic() - t0) * 1000),
+            "message": message,
+        }
+
+    try:
+        list_timeout = min(3.0, max(0.5, deadline - time.monotonic()))
+        tabs = await list_copilot_tabs(eff_port, timeout=list_timeout)
+    except Exception as exc:
+        return _result(False, f"Chrome CDP 未启动或不可达（127.0.0.1:{eff_port}）：{exc}")
+
+    if not tabs:
+        return _result(False, f"Chrome CDP 已可达（端口 {eff_port}），但未打开 Copilot 标签页")
+
+    last_err = "已发现 Copilot 标签页，但输入框尚未就绪，请确认页面已加载完成"
+    for tab in tabs:
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            break
+        cdp = CdpSession(tab["wsUrl"])
+        try:
+            await cdp.connect(timeout=min(4.0, rem))
+            rem2 = deadline - time.monotonic()
+            if rem2 <= 0.05:
+                break
+            st = await cdp.eval(_COPILOT_STATE_JS, timeout=min(4.0, rem2))
+        except Exception as exc:
+            last_err = f"已发现 Copilot 标签页，但状态探测失败：{exc}"
+            continue
+        finally:
+            try:
+                await cdp.close()
+            except Exception:
+                pass
+        if isinstance(st, dict) and st.get("ready"):
+            ms = int((time.monotonic() - t0) * 1000)
+            model_lbl = str(st.get("model_label") or "").strip()
+            model_hint = f"，模式：{model_lbl}" if model_lbl else ""
+            return _result(True, f"Copilot Web 已就绪（{ms}ms{model_hint}）")
+        if isinstance(st, dict) and st.get("login"):
+            last_err = "Copilot 需要登录，请在浏览器中完成微软账号登录"
+    return _result(False, last_err)
+
+
 _COPILOT_STATE_FN_JS = r"""
 (prevSig) => {
   const vis = el => {
@@ -434,6 +491,7 @@ class CopilotWebDriver:
             "title": str(created.get("title") or ""),
             "url": str(created.get("url") or COPILOT_HOME_URL),
             "wsUrl": str(created.get("wsUrl") or created.get("webSocketDebuggerUrl") or ""),
+            "_created": True,
         }
 
     async def _cdp_click(self, cdp: CdpSession, x: float, y: float, deadline: float | None = None) -> None:
@@ -984,9 +1042,10 @@ class CopilotWebDriver:
         timed_out: Callable[[str], CopilotWebResult],
     ) -> dict[str, Any] | CopilotWebResult:
         tab_id = tab.get("id") or ""
-        # Wait briefly for page input ready (up to 15s for newly opened tab)
+        # Wait for page input ready (longer for newly opened tab after cold start)
         started = time.monotonic()
-        ready_deadline = min(started + 15.0, total_deadline)
+        ready_wait_s = _COLD_OPEN_READY_TIMEOUT_S if tab.get("_created") else _EXISTING_TAB_READY_TIMEOUT_S
+        ready_deadline = min(started + ready_wait_s, total_deadline)
         stopped = False
         st0: dict[str, Any] = {}
         while time.monotonic() < ready_deadline:

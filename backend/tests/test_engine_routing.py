@@ -248,6 +248,39 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
         self.assertEqual(self.mgr._latest_5h_quota["codex"], 88)
         self.assertEqual(self.mgr._latest_5h_quota["agy"], 95)
 
+    def test_test_engine_copilot_web_ok_and_failure(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from gemini_bridge.gembridge_ext.multi_engine import quota_models
+
+        ok_payload = {
+            "ok": True,
+            "engine": "copilot_web",
+            "binary": "cdp:9222",
+            "latencyMs": 120,
+            "message": "Copilot Web 已就绪（120ms，模式：深度思考）",
+        }
+        fail_payload = {
+            "ok": False,
+            "engine": "copilot_web",
+            "binary": "cdp:9222",
+            "latencyMs": 50,
+            "message": "Chrome CDP 未启动或不可达（127.0.0.1:9222）",
+        }
+        with patch.object(quota_models, "get_copilot_web_status", new=AsyncMock(return_value=ok_payload)) as mock_ok:
+            res_ok = asyncio.run(self.mgr.test_engine("copilot_web"))
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["engine"], "copilot_web")
+        self.assertIn("已就绪", res_ok["message"])
+        mock_ok.assert_awaited_once()
+
+        with patch.object(quota_models, "get_copilot_web_status", new=AsyncMock(return_value=fail_payload)) as mock_fail:
+            res_fail = asyncio.run(self.mgr.test_engine("copilot_web"))
+        self.assertFalse(res_fail["ok"])
+        self.assertIn("未启动", res_fail["message"])
+        mock_fail.assert_awaited_once()
+
     def test_closed_loop_review_modes_classification_and_watermark(self) -> None:
         from gemini_bridge.gembridge_ext.multi_engine.config import (
             get_multi_engine_config,
