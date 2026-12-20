@@ -18,10 +18,15 @@ from gemini_bridge.gembridge_ext.multi_engine import job_runner
 from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import collect_session_facts
 from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
 from gemini_bridge.gembridge_ext.multi_engine.session_router import (
+    AGY_CONTROLLED_RESUME_MAX_IDLE_SECONDS,
+    AGY_CONTROLLED_RESUME_MAX_TOKENS,
     AUTO_ROTATE_CONTEXT_TOKENS,
     AUTO_ROTATE_IDLE_SECONDS,
+    RESUME_CACHE_MISS_THRESHOLD_PCT,
+    _format_rotation_note,
     decide_session_route,
     detect_stale_observed_files,
+    estimate_session_cost,
 )
 
 
@@ -146,8 +151,8 @@ class TestSessionRouter(unittest.TestCase):
         )
         self.assertEqual(d_unk.action, "resume")
 
-        # Observed high context -> auto-rotate with handoff
-        high_ctx = {**healthy, "lastCallInputTokens": AUTO_ROTATE_CONTEXT_TOKENS}
+        # Observed high context -> auto-rotate with handoff (AGY hard cap 450k; Codex 180k)
+        high_ctx = {**healthy, "lastCallInputTokens": AGY_CONTROLLED_RESUME_MAX_TOKENS}
         d_ctx = decide_session_route(
             policy="auto",
             engine="agy",
@@ -495,6 +500,305 @@ class TestSessionRouter(unittest.TestCase):
         self.assertEqual(sess["lastStatus"], "completed")
         self.assertEqual(sess["lastDigest"], "Healthy digest.")
         self.assertEqual(sess["turnCount"], 1)
+
+    def test_estimate_session_cost_difficulty_cache_and_breakeven(self) -> None:
+        base_sess = {
+            "engine": "agy",
+            "contextSource": "observed",
+            "lastCallInputTokens": 260_000,
+            "firstCallUsageReliable": True,
+            "firstCallCacheHitPct": 90.0,
+        }
+        low_est = estimate_session_cost("agy", base_sess, effort="low", readonly=True, tracked_files=["a.py"])
+        med_est = estimate_session_cost("agy", base_sess, effort="medium", tracked_files=["a.py", "b.py"])
+        high_est = estimate_session_cost("agy", base_sess, effort="high", tracked_files=["a.py"])
+        many_files_est = estimate_session_cost(
+            "agy", base_sess, effort="low", readonly=True, tracked_files=[f"f{i}.py" for i in range(6)]
+        )
+
+        self.assertEqual(low_est["difficulty"], "low")
+        self.assertEqual(low_est["expectedSteps"], 2)
+        self.assertEqual(low_est["recommendedAction"], "resume")
+        self.assertLess(low_est["resumeCostEst"], low_est["freshCostEst"])
+
+        self.assertEqual(med_est["difficulty"], "medium")
+        self.assertEqual(med_est["expectedSteps"], 6)
+
+        self.assertEqual(high_est["difficulty"], "high")
+        self.assertEqual(high_est["expectedSteps"], 11)
+        self.assertEqual(high_est["recommendedAction"], "fresh_with_handoff")
+        self.assertGreater(high_est["resumeCostEst"], high_est["freshCostEst"])
+
+        self.assertEqual(many_files_est["difficulty"], "high")
+
+        # At 300k, low difficulty favors resume while high difficulty favors fresh_with_handoff
+        high_ctx = {**base_sess, "lastCallInputTokens": 300_000}
+        low_300 = estimate_session_cost("agy", high_ctx, effort="low", readonly=True, tracked_files=["a.py"])
+        high_300 = estimate_session_cost("agy", high_ctx, effort="high", tracked_files=["a.py"])
+        self.assertEqual(low_300["recommendedAction"], "resume")
+        self.assertEqual(high_300["recommendedAction"], "fresh_with_handoff")
+        self.assertLess(low_300["resumeCostEst"], high_300["resumeCostEst"])
+        # Exact break-even algebra: C * ((1 - h) * (1 - alpha) + k * alpha)
+        self.assertEqual(low_300["resumeCostEst"], round(300_000 * ((1.0 - 0.90) * (1.0 - 0.10) + 2 * 0.10)))
+
+        # Unreliable telemetry falls back to engine prior (codex=0.90, agy=0.85)
+        unreliable = {**base_sess, "firstCallUsageReliable": False, "firstCallCacheHitPct": 10.0}
+        self.assertAlmostEqual(estimate_session_cost("agy", unreliable)["cacheHitEst"], 0.85, places=4)
+        self.assertAlmostEqual(estimate_session_cost("codex", unreliable)["cacheHitEst"], 0.90, places=4)
+
+        # Idle decay gently reduces hit estimate with a 0.1 floor
+        decayed = estimate_session_cost("agy", base_sess, idle_seconds=1800.0)
+        self.assertAlmostEqual(decayed["cacheHitEst"], 0.90 * 0.7, places=4)
+
+        # Stale, idle-expired, or prior cache miss forces cacheHitEst to 0.0
+        self.assertEqual(estimate_session_cost("agy", base_sess, stale=True)["cacheHitEst"], 0.0)
+        self.assertEqual(
+            estimate_session_cost("agy", base_sess, idle_seconds=AUTO_ROTATE_IDLE_SECONDS)["cacheHitEst"], 0.0
+        )
+        miss_est = estimate_session_cost("agy", {**base_sess, "lastResumeCacheMiss": True})
+        self.assertEqual(miss_est["cacheHitEst"], 0.0)
+        self.assertTrue(miss_est["prevCacheMiss"])
+
+    def test_agy_controlled_resume_sampling_and_boundaries(self) -> None:
+        now = time.time()
+        sample_sess = {
+            "engine": "agy",
+            "contextSource": "observed",
+            "lastCallInputTokens": 260_000,
+            "firstCallUsageReliable": False,
+            "updatedTs": now - 120.0,
+            "lastStatus": "completed",
+            "observedReadFiles": {"src/alpha.py": self._stat_meta(self.alpha)},
+        }
+
+        # Allowed at default 180k threshold: AGY 260k (< 450k), idle < 1200s, low difficulty recommends resume
+        d_sample = decide_session_route(
+            policy="auto",
+            engine="agy",
+            prev_sess=sample_sess,
+            conv_id="agy_sample",
+            project_root=self.repo,
+            tracked_files=["src/alpha.py"],
+            now_ts=now,
+            effort="low",
+            readonly=True,
+        )
+        self.assertEqual(d_sample.action, "resume")
+        self.assertEqual(d_sample.effective_conv_id, "agy_sample")
+        self.assertEqual(d_sample.reasons, ["agy_controlled_resume_sample"])
+        self.assertIsNotNone(d_sample.shadow_cost)
+        self.assertEqual(d_sample.shadow_cost["recommendedAction"], "resume")
+
+        # Blocked: context >= 450k
+        d_450 = decide_session_route(
+            policy="auto",
+            engine="agy",
+            prev_sess={**sample_sess, "lastCallInputTokens": AGY_CONTROLLED_RESUME_MAX_TOKENS},
+            conv_id="agy_sample",
+            project_root=self.repo,
+            tracked_files=["src/alpha.py"],
+            now_ts=now,
+            context_rotate_tokens=100_000,
+            effort="low",
+            readonly=True,
+        )
+        self.assertEqual(d_450.action, "fresh_with_handoff")
+        self.assertIn("context_high", d_450.reasons)
+
+        # Blocked: idle >= 1200s
+        d_idle = decide_session_route(
+            policy="auto",
+            engine="agy",
+            prev_sess={**sample_sess, "updatedTs": now - AGY_CONTROLLED_RESUME_MAX_IDLE_SECONDS},
+            conv_id="agy_sample",
+            project_root=self.repo,
+            tracked_files=["src/alpha.py"],
+            now_ts=now,
+            context_rotate_tokens=100_000,
+            effort="low",
+            readonly=True,
+        )
+        self.assertEqual(d_idle.action, "fresh_with_handoff")
+        self.assertIn("context_high", d_idle.reasons)
+
+        # Blocked: high difficulty makes shadow_cost recommend fresh_with_handoff
+        d_high = decide_session_route(
+            policy="auto",
+            engine="agy",
+            prev_sess=sample_sess,
+            conv_id="agy_sample",
+            project_root=self.repo,
+            tracked_files=["src/alpha.py"],
+            now_ts=now,
+            context_rotate_tokens=100_000,
+            effort="high",
+            readonly=False,
+        )
+        self.assertEqual(d_high.action, "fresh_with_handoff")
+        self.assertEqual(d_high.shadow_cost["recommendedAction"], "fresh_with_handoff")
+
+        # Blocked: invalid, missing, non-finite, or future updatedTs must not allow AGY controlled resume
+        for bad_ts in (None, True, float("nan"), float("inf"), now + 60.0):
+            bad_sess = dict(sample_sess)
+            if bad_ts is None:
+                bad_sess.pop("updatedTs", None)
+            else:
+                bad_sess["updatedTs"] = bad_ts
+            d_bad_ts = decide_session_route(
+                policy="auto",
+                engine="agy",
+                prev_sess=bad_sess,
+                conv_id="agy_sample",
+                project_root=self.repo,
+                tracked_files=["src/alpha.py"],
+                now_ts=now,
+                effort="low",
+                readonly=True,
+            )
+            self.assertEqual(d_bad_ts.action, "fresh_with_handoff")
+            self.assertIn("context_high", d_bad_ts.reasons)
+
+        # Codex keeps rotating on context_high while attaching shadow_cost
+        d_codex = decide_session_route(
+            policy="auto",
+            engine="codex",
+            prev_sess={**sample_sess, "engine": "codex"},
+            conv_id="codex_thr",
+            project_root=self.repo,
+            tracked_files=["src/alpha.py"],
+            now_ts=now,
+            context_rotate_tokens=100_000,
+            effort="low",
+            readonly=True,
+        )
+        self.assertEqual(d_codex.action, "fresh_with_handoff")
+        self.assertIn("context_high", d_codex.reasons)
+        self.assertIsNotNone(d_codex.shadow_cost)
+
+    def test_resume_cache_miss_triggers_immediate_rotation_and_persists(self) -> None:
+        now = time.time()
+        miss_sess = {
+            "engine": "agy",
+            "contextSource": "observed",
+            "lastCallInputTokens": 40_000,
+            "updatedTs": now - 60.0,
+            "lastStatus": "completed",
+            "lastResumeCacheMiss": True,
+        }
+        d_miss = decide_session_route(
+            policy="auto",
+            engine="agy",
+            prev_sess=miss_sess,
+            conv_id="thr_miss",
+            project_root=self.repo,
+            now_ts=now,
+        )
+        self.assertEqual(d_miss.action, "fresh_with_handoff")
+        self.assertIn("resume_cache_miss", d_miss.reasons)
+        self.assertIn("上轮续接缓存命中率过低，自动止损轮换", d_miss.note)
+        self.assertIn(
+            "上轮续接缓存命中率过低，自动止损轮换",
+            _format_rotation_note("fresh_with_handoff", ["resume_cache_miss"], [], miss_sess),
+        )
+
+        # Non-bool persisted values must not falsely trigger resume_cache_miss
+        for non_bool in ("false", "true", 1, 0, None):
+            d_non_bool = decide_session_route(
+                policy="auto",
+                engine="agy",
+                prev_sess={**miss_sess, "lastResumeCacheMiss": non_bool},
+                conv_id="thr_non_bool",
+                project_root=self.repo,
+                now_ts=now,
+            )
+            self.assertEqual(d_non_bool.action, "resume")
+            self.assertNotIn("resume_cache_miss", d_non_bool.reasons)
+            self.assertFalse(d_non_bool.shadow_cost["prevCacheMiss"])
+
+        # End-to-end persistence of lastResumeCacheMiss across new -> resumed(miss) -> rotated
+        mgr = MultiEngineManager(self.state)
+        fake_quota = AsyncMock(return_value={"agy5h": 92})
+        captured_cids: list[str] = []
+
+        async def fake_turn1(**kwargs):
+            captured_cids.append(str(kwargs.get("conversation_id") or ""))
+            return {
+                "status": "completed",
+                "threadId": "cm_thr_1",
+                "assistantText": "Turn 1.",
+                "tokenUsage": {"input_tokens": 10_000, "cache_read_tokens": 0, "output_tokens": 50},
+                "cumulativeTokenUsage": {"input_tokens": 10_000, "cache_read_tokens": 0, "output_tokens": 50},
+            }
+
+        async def fake_turn2(**kwargs):
+            captured_cids.append(str(kwargs.get("conversation_id") or ""))
+            on_tok = kwargs.get("on_token_usage")
+            if callable(on_tok):
+                # 10% cache hit (< 50% threshold) on resumed call
+                on_tok({"input_tokens": 12_000, "cache_read_tokens": 1_200, "output_tokens": 50})
+            return {
+                "status": "completed",
+                "threadId": "cm_thr_1",
+                "assistantText": "Turn 2 cache miss.",
+                "tokenUsage": {"input_tokens": 12_000, "cache_read_tokens": 1_200, "output_tokens": 50},
+                "cumulativeTokenUsage": {"input_tokens": 22_000, "cache_read_tokens": 1_200, "output_tokens": 100},
+            }
+
+        async def fake_turn3(**kwargs):
+            captured_cids.append(str(kwargs.get("conversation_id") or ""))
+            return {
+                "status": "completed",
+                "threadId": "cm_thr_2",
+                "assistantText": "Turn 3 fresh.",
+                "tokenUsage": {"input_tokens": 8_000, "cache_read_tokens": 0, "output_tokens": 50},
+                "cumulativeTokenUsage": {"input_tokens": 8_000, "cache_read_tokens": 0, "output_tokens": 50},
+            }
+
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_turn1), patch.object(
+            mgr, "_capture_post_run_quota", fake_quota
+        ):
+            r1 = asyncio.run(
+                mgr.start_job(
+                    project_id="demo", project_root=self.repo, prompt="turn 1",
+                    engine="agy", readonly=True, effort="low", explicit_override=True, wait_sec=10,
+                )
+            )
+        self.assertEqual(r1["status"], "completed")
+        self.assertFalse(mgr._get_session_entry("cm_thr_1")["lastResumeCacheMiss"])
+
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_turn2), patch.object(
+            mgr, "_capture_post_run_quota", fake_quota
+        ):
+            r2 = asyncio.run(
+                mgr.start_job(
+                    project_id="demo", project_root=self.repo, prompt="turn 2",
+                    engine="agy", readonly=True, effort="low", conversation_id="cm_thr_1",
+                    explicit_override=True, session_policy="auto", wait_sec=10,
+                )
+            )
+        self.assertEqual(r2["status"], "completed")
+        self.assertEqual(captured_cids[1], "cm_thr_1")
+        self.assertIn("shadowCost", mgr._jobs[r2["jobId"]]["sessionRoute"])
+        sess1_after = mgr._get_session_entry("cm_thr_1")
+        self.assertTrue(sess1_after["firstCallUsageReliable"])
+        self.assertLess(sess1_after["firstCallCacheHitPct"], RESUME_CACHE_MISS_THRESHOLD_PCT)
+        self.assertTrue(sess1_after["lastResumeCacheMiss"])
+
+        with patch.object(job_runner, "run_agy_headless", side_effect=fake_turn3), patch.object(
+            mgr, "_capture_post_run_quota", fake_quota
+        ):
+            r3 = asyncio.run(
+                mgr.start_job(
+                    project_id="demo", project_root=self.repo, prompt="turn 3",
+                    engine="agy", readonly=True, effort="low", conversation_id="cm_thr_1",
+                    explicit_override=True, session_policy="auto", wait_sec=10,
+                )
+            )
+        self.assertEqual(r3["status"], "completed")
+        self.assertEqual(captured_cids[2], "")
+        self.assertEqual(mgr._jobs[r3["jobId"]]["sessionRoute"]["action"], "fresh_with_handoff")
+        self.assertIn("resume_cache_miss", mgr._jobs[r3["jobId"]]["sessionRoute"]["reasons"])
+        self.assertFalse(mgr._get_session_entry("cm_thr_2")["lastResumeCacheMiss"])
 
 
 if __name__ == "__main__":

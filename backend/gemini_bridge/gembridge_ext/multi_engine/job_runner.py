@@ -68,7 +68,11 @@ from .prompt_hygiene import (
     build_hygiene_prefix,
 )
 from .runtime import ProgressMessage, _terminate_subprocess_tree, build_operation_signature
-from .session_router import SessionRouteDecision, decide_session_route
+from .session_router import (
+    RESUME_CACHE_MISS_THRESHOLD_PCT,
+    SessionRouteDecision,
+    decide_session_route,
+)
 from .usage import TurnUsage
 
 VALID_SESSION_POLICIES = {"auto", "resume", "fresh_with_handoff", "fresh_clean"}
@@ -242,6 +246,8 @@ def _resolve_session_and_route(
     target_files: list[str] | None,
     anchors: list[dict[str, Any]] | None,
     prompt_notes: list[str],
+    effort: str = "",
+    readonly: bool = False,
 ) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None, SessionRouteDecision]:
     effective_conv_id = str(conversation_id or "").strip()
     norm_cid = str(connection_id or "").strip()
@@ -280,6 +286,8 @@ def _resolve_session_and_route(
         conv_id=effective_conv_id,
         project_root=project_root,
         tracked_files=route_tracked,
+        effort=effort,
+        readonly=readonly,
     )
     handoff_source_sess = (
         prev_sess
@@ -717,6 +725,14 @@ def _persist_session_state(
         keep_keys = list(merged_observed.keys())[-SESSION_READ_FILES_CAP:]
         merged_observed = {k: merged_observed[k] for k in keep_keys}
 
+    if is_resumed:
+        if usage_fields.get("firstCallUsageReliable") and usage_fields.get("firstCallCacheHitPct") is not None:
+            last_resume_cache_miss = float(usage_fields["firstCallCacheHitPct"]) < RESUME_CACHE_MISS_THRESHOLD_PCT
+        else:
+            last_resume_cache_miss = prev_sess.get("lastResumeCacheMiss") is True
+    else:
+        last_resume_cache_miss = False
+
     mgr._save_session_entry(tid, {
         "engine": eng, "model": mdl, "readonly": readonly,
         "projectId": project_id, "projectRoot": project_root_key,
@@ -736,6 +752,7 @@ def _persist_session_state(
         "lastStatus": last_status,
         "declaredFiles": list(tracked_files),
         "observedReadFiles": merged_observed,
+        "lastResumeCacheMiss": last_resume_cache_miss,
         **usage_fields,
     })
 
@@ -864,6 +881,8 @@ class _JobRunState:
             target_files=self.target_files,
             anchors=anchors,
             prompt_notes=prompt_notes,
+            effort=self.eff,
+            readonly=self.readonly,
         )
         self.usage = TurnUsage(self.eng, self.prev_sess if self.effective_conv_id else None)
 
@@ -1034,6 +1053,11 @@ class _JobRunState:
                 "rotatedFrom": self.session_route.rotated_from,
                 "reasons": list(self.session_route.reasons),
                 "staleFiles": list(self.session_route.stale_files),
+                **(
+                    {"shadowCost": self.session_route.shadow_cost}
+                    if self.session_route.shadow_cost is not None
+                    else {}
+                ),
             },
         }
         self.mgr._jobs[self.job_id] = self.job

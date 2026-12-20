@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import stat
@@ -15,6 +16,13 @@ AUTO_ROTATE_CONTEXT_TOKENS = 180_000
 AUTO_ROTATE_IDLE_SECONDS = 3600.0
 AUTO_ROTATE_STALE_FILES_ANY = 3
 HANDOFF_FILES_CAP = 12
+AGY_CONTROLLED_RESUME_MAX_TOKENS = 450_000
+AGY_CONTROLLED_RESUME_MAX_IDLE_SECONDS = 1200.0
+RESUME_CACHE_MISS_THRESHOLD_PCT = 50.0
+CACHE_TOKEN_WEIGHT = 0.2
+_CACHE_TOKEN_WEIGHTS = {"codex": 0.20, "agy": 0.10}
+FRESH_REBUILD_TOKENS = {"codex": 40_000, "agy": 120_000}
+_CACHE_HIT_PRIORS = {"codex": 0.90, "agy": 0.85}
 
 
 @dataclass
@@ -26,6 +34,64 @@ class SessionRouteDecision:
     reasons: list[str] = field(default_factory=list)
     note: str = ""
     stale_files: list[str] = field(default_factory=list)
+    shadow_cost: dict[str, Any] | None = None
+
+
+def estimate_session_cost(
+    engine: str,
+    prev_sess: dict[str, Any] | None,
+    *,
+    effort: str = "",
+    readonly: bool = False,
+    tracked_files: list[str] | None = None,
+    idle_seconds: float = 0.0,
+    stale: bool = False,
+) -> dict[str, Any]:
+    """Estimate break-even resume vs fresh-with-handoff token cost for shadow logging."""
+    eng = str(engine or "").strip().lower()
+    eff = str(effort or "").strip().lower()
+    sess = prev_sess if isinstance(prev_sess, dict) else {}
+    file_count = len([p for p in (tracked_files or []) if str(p or "").strip()])
+
+    if eff in ("high", "xhigh") or file_count >= 6:
+        difficulty, expected_steps = "high", 11
+    elif (readonly or eff == "low") and file_count <= 2:
+        difficulty, expected_steps = "low", 2
+    else:
+        difficulty, expected_steps = "medium", 6
+
+    idle_sec = max(0.0, float(idle_seconds or 0.0))
+    prev_cache_miss = sess.get("lastResumeCacheMiss") is True
+    if stale or idle_sec >= AUTO_ROTATE_IDLE_SECONDS or prev_cache_miss:
+        cache_hit_est = 0.0
+    else:
+        raw_hit = sess.get("firstCallCacheHitPct")
+        if sess.get("firstCallUsageReliable") and isinstance(raw_hit, (int, float)) and not isinstance(raw_hit, bool):
+            base_hit = max(0.0, min(1.0, float(raw_hit) / 100.0))
+        else:
+            base_hit = _CACHE_HIT_PRIORS.get(eng, 0.75)
+        decay = 1.0 - 0.6 * min(idle_sec / 3600.0, 1.0)
+        cache_hit_est = max(0.1, base_hit * decay)
+
+    rebuild_b = float(FRESH_REBUILD_TOKENS.get(eng, FRESH_REBUILD_TOKENS["agy"]))
+    ctx = _observed_context_tokens(sess, eng)
+    ctx_c = float(ctx if ctx is not None else rebuild_b)
+    alpha = float(_CACHE_TOKEN_WEIGHTS.get(eng, CACHE_TOKEN_WEIGHT))
+    k = expected_steps
+
+    resume_cost = round(ctx_c * ((1.0 - cache_hit_est) * (1.0 - alpha) + k * alpha))
+    fresh_cost = round(rebuild_b * (1.0 + (k - 1) * alpha))
+    recommended = "resume" if resume_cost < fresh_cost else "fresh_with_handoff"
+
+    return {
+        "difficulty": difficulty,
+        "expectedSteps": expected_steps,
+        "cacheHitEst": round(cache_hit_est, 4),
+        "resumeCostEst": resume_cost,
+        "freshCostEst": fresh_cost,
+        "recommendedAction": recommended,
+        "prevCacheMiss": prev_cache_miss,
+    }
 
 
 def _positive_int(val: Any) -> int | None:
@@ -157,6 +223,8 @@ def _format_rotation_note(action: str, reasons: list[str], stale_files: list[str
             reason_parts.append("会话空闲超过 1 小时（缓存大概率已失效）")
         elif r == "prev_failed":
             reason_parts.append("上一轮会话异常失败")
+        elif r == "resume_cache_miss":
+            reason_parts.append("上轮续接缓存命中率过低，自动止损轮换")
         elif r == "stale_observed_files":
             reason_parts.append(f"已读文件在外部被修改（{', '.join(stale_files[:3])}）")
     detail = "、".join(reason_parts) or "自动策略触发"
@@ -174,6 +242,8 @@ def decide_session_route(
     now_ts: float | None = None,
     context_rotate_tokens: int = AUTO_ROTATE_CONTEXT_TOKENS,
     idle_rotate_seconds: float = AUTO_ROTATE_IDLE_SECONDS,
+    effort: str = "",
+    readonly: bool = False,
 ) -> SessionRouteDecision:
     """Decide whether to resume an existing session or rotate to a fresh session (with or without handoff)."""
     cid = str(conv_id or "").strip()
@@ -231,16 +301,26 @@ def decide_session_route(
     # 2. Idle expiry past prompt-cache lifetime
     ts_now = time.time() if now_ts is None else float(now_ts)
     raw_prev_ts = prev_sess.get("updatedTs")
+    idle_seconds: float | None = None
     if isinstance(raw_prev_ts, (int, float)) and not isinstance(raw_prev_ts, bool):
-        if (ts_now - float(raw_prev_ts)) >= idle_rotate_seconds:
-            reasons.append("idle_expired")
+        prev_ts_f = float(raw_prev_ts)
+        if math.isfinite(prev_ts_f) and math.isfinite(ts_now):
+            elapsed = ts_now - prev_ts_f
+            if elapsed >= 0.0:
+                idle_seconds = elapsed
+                if idle_seconds >= idle_rotate_seconds:
+                    reasons.append("idle_expired")
 
     # 3. Previous turn ended in hard failure
     last_status = str(prev_sess.get("lastStatus") or "").strip().lower()
     if last_status in ("failed", "error"):
         reasons.append("prev_failed")
 
-    # 4. External modification of files already read into prior session context
+    # 4. Prior resume suffered a severe cache miss -> immediate circuit-breaker rotation
+    if prev_sess.get("lastResumeCacheMiss") is True:
+        reasons.append("resume_cache_miss")
+
+    # 5. External modification of files already read into prior session context
     stale = detect_stale_observed_files(prev_sess, project_root)
     if stale:
         tracked_lower = {str(p or "").replace("\\", "/").strip().lower() for p in (tracked_files or []) if p}
@@ -248,8 +328,34 @@ def decide_session_route(
         if stale_hits_target or len(stale) >= AUTO_ROTATE_STALE_FILES_ANY:
             reasons.append("stale_observed_files")
 
+    shadow_cost = estimate_session_cost(
+        eng,
+        prev_sess,
+        effort=effort,
+        readonly=readonly,
+        tracked_files=tracked_files,
+        idle_seconds=idle_seconds if idle_seconds is not None else AUTO_ROTATE_IDLE_SECONDS,
+        stale="stale_observed_files" in reasons,
+    )
+
     if not reasons:
-        return SessionRouteDecision(action="resume", effective_conv_id=cid)
+        return SessionRouteDecision(action="resume", effective_conv_id=cid, shadow_cost=shadow_cost)
+
+    if (
+        eng == "agy"
+        and reasons == ["context_high"]
+        and live_ctx is not None
+        and live_ctx < AGY_CONTROLLED_RESUME_MAX_TOKENS
+        and idle_seconds is not None
+        and idle_seconds < AGY_CONTROLLED_RESUME_MAX_IDLE_SECONDS
+        and shadow_cost["recommendedAction"] == "resume"
+    ):
+        return SessionRouteDecision(
+            action="resume",
+            effective_conv_id=cid,
+            reasons=["agy_controlled_resume_sample"],
+            shadow_cost=shadow_cost,
+        )
 
     return SessionRouteDecision(
         action="fresh_with_handoff",
@@ -264,4 +370,5 @@ def decide_session_route(
         reasons=reasons,
         note=_format_rotation_note("fresh_with_handoff", reasons, stale, prev_sess),
         stale_files=stale,
+        shadow_cost=shadow_cost,
     )
