@@ -892,6 +892,136 @@ class CopilotWebDriver:
 
         return "timeout", last_text, last_model, last_url, f"Copilot 响应超时（>{int(timeout_s)}s）"
 
+    @staticmethod
+    async def _stop_generation(cdp: CdpSession) -> None:
+        try:
+            async with asyncio.timeout(1.2):
+                await cdp.eval(f"({_CLICK_SEND_OR_RETRY_JS})('stop')", timeout=1.0)
+        except Exception:
+            pass
+
+    async def _finish_session(self, cdp: CdpSession, stop: bool) -> None:
+        try:
+            if stop:
+                await self._stop_generation(cdp)
+        finally:
+            await cdp.close()
+
+    async def _prepare_and_submit(
+        self, cdp: CdpSession, tab: dict[str, Any], clean_prompt: str, model: str,
+        files: list[str | Path] | None, attach_repo_root: str | Path | None,
+        cancel_event: asyncio.Event | None, on_progress: Callable[[str], None] | None,
+        total_deadline: float, t0: float, cancelled: Callable[[], CopilotWebResult],
+        timed_out: Callable[[str], CopilotWebResult],
+    ) -> dict[str, Any] | CopilotWebResult:
+        tab_id = tab.get("id") or ""
+        # Wait briefly for page input ready (up to 15s for newly opened tab)
+        started = time.monotonic()
+        ready_deadline = min(started + 15.0, total_deadline)
+        stopped = False
+        st0: dict[str, Any] = {}
+        while time.monotonic() < ready_deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled()
+            if time.monotonic() >= total_deadline:
+                return timed_out(str(st0.get("url") or tab["url"]))
+            cand = await cdp.eval(_COPILOT_STATE_JS, timeout=4.0)
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled()
+            if isinstance(cand, dict):
+                st0 = cand
+                if st0.get("login"):
+                    return CopilotWebResult(
+                        status="login_required",
+                        error="Copilot 需要登录，请在浏览器中完成微软账号登录。",
+                        tab_id=tab["id"],
+                        url=str(st0.get("url") or tab["url"]),
+                        elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    )
+                if st0.get("ready") and not st0.get("generating"):
+                    break
+                if st0.get("generating") and not stopped and time.monotonic() >= started + 2.0:
+                    stopped = True
+                    await self._stop_generation(cdp)
+            if await _sleep_or_cancel(0.4, cancel_event):
+                return cancelled()
+        else:
+            if time.monotonic() >= total_deadline:
+                return timed_out(str(st0.get("url") or tab["url"]))
+            return CopilotWebResult(
+                status="error",
+                error="Copilot 页面输入框未就绪，请确认标签页已加载完成。",
+                tab_id=tab["id"],
+                url=str(st0.get("url") or tab["url"]),
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
+
+        model = str(model or "").strip() or "deep"
+        try:
+            await self._select_model(
+                cdp, model, str(st0.get("model_label") or ""),
+                cancel_event=cancel_event, deadline=total_deadline,
+            )
+        except CdpError:
+            raise
+        except TimeoutError:
+            return timed_out(str(st0.get("url") or tab["url"]))
+        except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled()
+            return CopilotWebResult(
+                status="error", error=f"Copilot 模式切换失败：{exc}",
+                tab_id=tab_id, url=str(st0.get("url") or tab["url"]),
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            return cancelled()
+
+        if time.monotonic() >= total_deadline:
+            return timed_out(str(st0.get("url") or tab["url"]))
+        upload_paths: list[Path] = [Path(f) for f in (files or []) if str(f or "").strip()]
+        tmp_repo_pdf: Path | None = None
+        try:
+            if attach_repo_root:
+                if on_progress:
+                    on_progress("正在打包仓库为 PDF 附件并上传至 Copilot...")
+                repo_name = Path(attach_repo_root).resolve().name or "repo"
+                fd, tmp_name = tempfile.mkstemp(prefix=f"{repo_name}-archive-", suffix=".pdf")
+                try:
+                    import os
+                    os.close(fd)
+                except Exception:
+                    pass
+                tmp_repo_pdf = Path(tmp_name)
+                await asyncio.to_thread(build_repo_archive_pdf, attach_repo_root, output_path=tmp_repo_pdf)
+                upload_paths.append(tmp_repo_pdf)
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled()
+            if time.monotonic() >= total_deadline:
+                return timed_out(str(st0.get("url") or tab["url"]))
+            if upload_paths:
+                await self._upload_files(
+                    cdp, upload_paths, cancel_event=cancel_event, deadline=total_deadline
+                )
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled()
+            if time.monotonic() >= total_deadline:
+                return timed_out(str(st0.get("url") or tab["url"]))
+            submitted = await self._submit_prompt(
+                cdp, clean_prompt, cancel_event=cancel_event, deadline=total_deadline
+            )
+            if not submitted:
+                if cancel_event is not None and cancel_event.is_set():
+                    return cancelled()
+                return timed_out(str(st0.get("url") or tab["url"]))
+        finally:
+            if tmp_repo_pdf is not None:
+                try:
+                    tmp_repo_pdf.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        return st0
+
     async def ask(
         self,
         prompt: str,
@@ -953,163 +1083,53 @@ class CopilotWebDriver:
                     tab_id=tab_id, elapsed_ms=int((time.perf_counter() - t0) * 1000),
                 )
             cdp = CdpSession(ws_url)
+            prompt_submitted = False
+            response_done = False
+            cancellation: asyncio.CancelledError | None = None
             try:
                 await cdp.connect(timeout=8.0)
                 if time.monotonic() >= total_deadline:
                     return timed_out(str(tab.get("url") or ""))
-                # Wait briefly for page input ready (up to 15s for newly opened tab)
-                ready_deadline = min(time.monotonic() + 15.0, total_deadline)
-                st0: dict[str, Any] = {}
-                while time.monotonic() < ready_deadline:
-                    if cancel_event is not None and cancel_event.is_set():
-                        return cancelled()
-                    if time.monotonic() >= total_deadline:
-                        return timed_out(str(st0.get("url") or tab["url"]))
-                    cand = await cdp.eval(_COPILOT_STATE_JS, timeout=4.0)
-                    if cancel_event is not None and cancel_event.is_set():
-                        return cancelled()
-                    if isinstance(cand, dict):
-                        st0 = cand
-                        if st0.get("login"):
-                            return CopilotWebResult(
-                                status="login_required",
-                                error="Copilot 需要登录，请在浏览器中完成微软账号登录。",
-                                tab_id=tab["id"],
-                                url=str(st0.get("url") or tab["url"]),
-                                elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                            )
-                        if st0.get("ready") and not st0.get("generating"):
-                            break
-                    if await _sleep_or_cancel(0.4, cancel_event):
-                        return cancelled()
-                else:
-                    if time.monotonic() >= total_deadline:
-                        return timed_out(str(st0.get("url") or tab["url"]))
-                    return CopilotWebResult(
-                        status="error",
-                        error="Copilot 页面输入框未就绪，请确认标签页已加载完成。",
-                        tab_id=tab["id"],
-                        url=str(st0.get("url") or tab["url"]),
-                        elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                    )
-
+                prepared = await self._prepare_and_submit(
+                    cdp, tab, clean_prompt, model, files, attach_repo_root, cancel_event,
+                    on_progress, total_deadline, t0, cancelled, timed_out,
+                )
+                if isinstance(prepared, CopilotWebResult):
+                    return prepared
+                prompt_submitted = True
+                st0 = prepared
                 baseline_count = _safe_int(st0.get("count"), coerce=True)
                 prev_text = str(st0.get("reply_text") or "").strip()
-                model = str(model or "").strip() or "deep"
-                try:
-                    await self._select_model(
-                        cdp, model, str(st0.get("model_label") or ""),
-                        cancel_event=cancel_event, deadline=total_deadline,
-                    )
-                except CdpError:
-                    raise
-                except TimeoutError:
+                remaining = total_deadline - time.monotonic()
+                if remaining <= 0:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return cancelled()
                     return timed_out(str(st0.get("url") or tab["url"]))
-                except Exception as exc:
-                    if cancel_event is not None and cancel_event.is_set():
-                        return cancelled()
-                    return CopilotWebResult(
-                        status="error", error=f"Copilot 模式切换失败：{exc}",
-                        tab_id=tab_id, url=str(st0.get("url") or tab["url"]),
-                        elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                    )
-                if cancel_event is not None and cancel_event.is_set():
-                    return cancelled()
-
-                if time.monotonic() >= total_deadline:
-                    return timed_out(str(st0.get("url") or tab["url"]))
-                upload_paths: list[Path] = [Path(f) for f in (files or []) if str(f or "").strip()]
-                tmp_repo_pdf: Path | None = None
-                try:
-                    if attach_repo_root:
-                        if on_progress:
-                            on_progress("正在打包仓库为 PDF 附件并上传至 Copilot...")
-                        repo_name = Path(attach_repo_root).resolve().name or "repo"
-                        fd, tmp_name = tempfile.mkstemp(prefix=f"{repo_name}-archive-", suffix=".pdf")
-                        try:
-                            import os
-                            os.close(fd)
-                        except Exception:
-                            pass
-                        tmp_repo_pdf = Path(tmp_name)
-                        await asyncio.to_thread(build_repo_archive_pdf, attach_repo_root, output_path=tmp_repo_pdf)
-                        upload_paths.append(tmp_repo_pdf)
-                    if cancel_event is not None and cancel_event.is_set():
-                        return cancelled()
-                    if time.monotonic() >= total_deadline:
-                        return timed_out(str(st0.get("url") or tab["url"]))
-                    if upload_paths:
-                        await self._upload_files(
-                            cdp, upload_paths, cancel_event=cancel_event, deadline=total_deadline
-                        )
-                    if cancel_event is not None and cancel_event.is_set():
-                        return cancelled()
-                    if time.monotonic() >= total_deadline:
-                        return timed_out(str(st0.get("url") or tab["url"]))
-                    submitted = await self._submit_prompt(
-                        cdp, clean_prompt, cancel_event=cancel_event, deadline=total_deadline
-                    )
-                    if not submitted:
-                        if cancel_event is not None and cancel_event.is_set():
-                            return cancelled()
-                        return timed_out(str(st0.get("url") or tab["url"]))
-                finally:
-                    if tmp_repo_pdf is not None:
-                        try:
-                            tmp_repo_pdf.unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                remaining = max(0.0, total_deadline - time.monotonic())
-                if remaining <= 0.0:
-                    status, text, model_label, latest_url, err = (
-                        "timeout",
-                        "",
-                        "",
-                        str(st0.get("url") or tab["url"]),
-                        f"Copilot 响应超时（>{int(timeout_s)}s）",
-                    )
-                else:
-                    status, text, model_label, latest_url, err = await self._wait_response(
-                        cdp,
-                        baseline_count=baseline_count,
-                        prev_text=prev_text,
-                        timeout_s=remaining,
-                        cancel_event=cancel_event,
-                        on_progress=on_progress,
-                        on_text=on_text,
-                    )
+                status, text, model_label, latest_url, err = await self._wait_response(
+                    cdp, baseline_count=baseline_count, prev_text=prev_text, timeout_s=remaining,
+                    cancel_event=cancel_event, on_progress=on_progress, on_text=on_text,
+                )
                 retried = False
+                if status in ("stalled", "empty_response") and not (cancel_event and cancel_event.is_set()):
+                    remaining = total_deadline - time.monotonic()
+                    if remaining <= 0:
+                        status, err = "timeout", timed_out().error
+                    elif await cdp.eval(f"({_CLICK_SEND_OR_RETRY_JS})('retry')", timeout=3.0):
+                        retried = True
+                        remaining = total_deadline - time.monotonic()
+                        if remaining <= 0:
+                            status, err = "timeout", timed_out().error
+                        else:
+                            status, text, model_label, latest_url, err = await self._wait_response(
+                                cdp, baseline_count=baseline_count, prev_text=prev_text,
+                                timeout_s=min(remaining, 240.0), cancel_event=cancel_event,
+                                on_progress=on_progress, on_text=on_text,
+                            )
+                response_done = status == "ok"
                 if cancel_event is not None and cancel_event.is_set():
                     status, err = "cancelled", ""
-                elif status in ("stalled", "empty_response"):
-                    remaining = max(0.0, total_deadline - time.monotonic())
-                    if remaining <= 0.0:
-                        status, err = "timeout", f"Copilot 响应超时（>{int(timeout_s)}s）"
-                    else:
-                        clicked_retry = await cdp.eval(f"({_CLICK_SEND_OR_RETRY_JS})('retry')", timeout=3.0)
-                        if clicked_retry:
-                            retried = True
-                            remaining = max(0.0, total_deadline - time.monotonic())
-                            if remaining <= 0.0:
-                                status, err = "timeout", f"Copilot 响应超时（>{int(timeout_s)}s）"
-                            else:
-                                status, text, model_label, latest_url, err = await self._wait_response(
-                                    cdp,
-                                    baseline_count=baseline_count,
-                                    prev_text=prev_text,
-                                    timeout_s=min(remaining, 240.0),
-                                    cancel_event=cancel_event,
-                                    on_progress=on_progress,
-                                    on_text=on_text,
-                                )
-                if cancel_event is not None and cancel_event.is_set():
-                    status, err = "cancelled", ""
-                if status == "cancelled":
-                    try:
-                        async with asyncio.timeout(1.0):
-                            await cdp.eval(f"({_CLICK_SEND_OR_RETRY_JS})('stop')", timeout=0.8)
-                    except Exception:
-                        pass
+                else:
+                    response_done = status != "cancelled"
                 return CopilotWebResult(
                     status=status,
                     text=text,
@@ -1120,7 +1140,26 @@ class CopilotWebDriver:
                     elapsed_ms=int((time.perf_counter() - t0) * 1000),
                     retried=retried,
                 )
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+                raise
             finally:
-                await cdp.close()
+                stop = prompt_submitted and not response_done and (
+                    cancellation is not None or (cancel_event is not None and cancel_event.is_set())
+                )
+                # Keep the port locked until Stop and close finish, even on a second cancel.
+                cleanup = asyncio.create_task(self._finish_session(cdp, stop))
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError as exc:
+                        cancellation = cancellation or exc
+                    except Exception:
+                        break
+                if cancellation is not None:
+                    if not cleanup.cancelled():
+                        cleanup.exception()
+                    raise cancellation
+                cleanup.result()
         finally:
             lock.release()

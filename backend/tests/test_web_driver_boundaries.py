@@ -385,6 +385,103 @@ class CopilotBoundaries(unittest.IsolatedAsyncioTestCase):
         self.driver._submit_prompt.assert_not_awaited()
         cdp.close.assert_awaited_once()
 
+    async def test_forced_cancel_stops_before_close_even_if_cancelled_again(self):
+        cdp = self.sessions.return_value = AsyncMock()
+        waiting, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def evaluate(expr, **kwargs):
+            if expr.endswith("('stop')"):
+                stopping.set()
+                await release.wait()
+                return True
+            return {"ready": True, "model_label": "深度思考"}
+
+        async def wait_response(*args, **kwargs):
+            waiting.set()
+            await asyncio.Event().wait()
+
+        cdp.eval.side_effect = evaluate
+        self.driver._submit_prompt.return_value = True
+        self.driver._wait_response = wait_response
+        async with asyncio.timeout(3):
+            task = asyncio.create_task(self.driver.ask("hello"))
+            await waiting.wait()
+            task.cancel()
+            await stopping.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            cdp.close.assert_not_awaited()
+            self.assertTrue(self.driver._lock().locked())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(sum(c.args[0].endswith("('stop')") for c in cdp.eval.await_args_list), 1)
+        cdp.close.assert_awaited_once()
+        self.assertFalse(self.driver._lock().locked())
+
+    async def test_forced_cancel_before_submission_skips_stop(self):
+        cdp = self.sessions.return_value = AsyncMock()
+        cdp.eval.return_value = {"ready": True, "model_label": "深度思考"}
+        entering = asyncio.Event()
+
+        async def submit(*args, **kwargs):
+            entering.set()
+            await asyncio.Event().wait()
+
+        self.driver._submit_prompt.side_effect = submit
+        async with asyncio.timeout(3):
+            task = asyncio.create_task(self.driver.ask("hello"))
+            await entering.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertFalse(any(c.args[0].endswith("('stop')") for c in cdp.eval.await_args_list))
+        cdp.close.assert_awaited_once()
+        self.assertFalse(self.driver._lock().locked())
+
+    async def test_cancel_coinciding_with_completed_reply_skips_stop(self):
+        cancel = asyncio.Event()
+        cdp = self.sessions.return_value = AsyncMock()
+        cdp.eval.return_value = {"ready": True, "model_label": "深度思考"}
+
+        async def completed(*args, **kwargs):
+            cancel.set()
+            return "ok", "answer", "", "", ""
+
+        self.driver._wait_response = completed
+        result = await self.driver.ask("hello", cancel_event=cancel)
+        self.assertEqual(result.status, "cancelled")
+        self.assertFalse(any(c.args[0].endswith("('stop')") for c in cdp.eval.await_args_list))
+        cdp.close.assert_awaited_once()
+
+    async def test_ready_poll_stops_stale_generation_once(self):
+        cdp = self.sessions.return_value = AsyncMock()
+        elapsed = 0.0
+        stops = []
+
+        async def advance(seconds, event):
+            nonlocal elapsed
+            elapsed += seconds
+            return False
+
+        def evaluate(expr, **kwargs):
+            if expr.endswith("('stop')"):
+                stops.append(elapsed)
+                return True
+            return {"ready": True, "generating": elapsed < 3 or not stops, "model_label": "深度思考"}
+
+        cdp.eval.side_effect = evaluate
+        self.driver._wait_response = AsyncMock(return_value=("ok", "answer", "", "", ""))
+        with patch.object(copilot, "time", wraps=copilot.time) as clock, \
+                patch.object(copilot, "_sleep_or_cancel", advance):
+            clock.monotonic.side_effect = lambda: elapsed
+            result = await self.driver.ask("hello")
+        self.assertTrue(result.ok)
+        self.assertEqual(len(stops), 1)
+        self.assertTrue(2 <= stops[0] < 2.5)
+        self.driver._submit_prompt.assert_awaited_once()
+        cdp.close.assert_awaited_once()
+
     async def test_cancel_while_polling(self):
         cancel = asyncio.Event()
         cdp = self.sessions.return_value = AsyncMock()

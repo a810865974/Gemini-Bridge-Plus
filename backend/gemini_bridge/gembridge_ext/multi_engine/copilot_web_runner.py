@@ -96,6 +96,7 @@ async def run_copilot_web_consult(
     except asyncio.CancelledError:
         if not ask_task.done():
             ask_task.cancel()
+            await asyncio.gather(ask_task, return_exceptions=True)
         raise
     except CdpError as exc:
         err = f"Copilot Web CDP 连接失败（端口 {port}）：{exc}"
@@ -142,6 +143,10 @@ async def run_copilot_web_consult(
         except Exception:
             pass
 
+    return _format_result(res, port, prompt)
+
+
+def _format_result(res: CopilotWebResult, port: int, prompt: str) -> dict[str, Any]:
     if res.ok:
         status = "completed"
         error_kind = ""

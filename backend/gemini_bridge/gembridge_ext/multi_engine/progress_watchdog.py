@@ -1,13 +1,13 @@
-"""Minimal high-SNR runtime watchdog for write-mode multi-engine delegation.
+"""Minimal high-SNR runtime watchdog for multi-engine delegation.
 
 3 physical circuit breakers (+ explicit-edit A->B->A churn check):
 1. error_loop: same command + same normalized error fingerprint fails 3x in a row with 0 file changes.
-2. repeat_loop: identical non-reasoning tool/command operation repeats >= 6x in a row with 0 file changes.
-3. hard_fuse: loose disaster step fuse max(40, 10 + 4 * max(1, len(declared_targets))) (non-reasoning only).
+2. repeat_loop: identical operations or short cycles repeat with 0 file changes.
+3. hard_fuse: write-only loose disaster step fuse max(40, 10 + 4 * max(1, len(declared_targets))) (non-reasoning only).
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 import hashlib
 import re
@@ -150,7 +150,10 @@ def format_budget_hint(declared_targets: list[str] | None = None) -> str:
 
 
 class ProgressLeaseWatchdog:
-    """Minimal physical circuit breaker for `agent_delegate` write jobs."""
+    """Minimal physical circuit breaker for `agent_delegate` jobs."""
+
+    _HISTORY_LIMIT = 4096
+    _HASH_LIMIT = 64
 
     def __init__(
         self,
@@ -183,8 +186,8 @@ class ProgressLeaseWatchdog:
         self.stall_steps_limit: int = max(1, int(stall_steps_limit))
         self.edit_grace_sec: float = max(0.0, float(edit_grace_sec))
         self.readonly: bool = bool(readonly)
-        min_fuse = 120 if self.readonly else 40
-        self.hard_step_fuse: int = max(min_fuse, 10 + 4 * max(1, len(self.declared_targets)))
+        # Only write tasks enforce a cumulative step hard_fuse; readonly tasks rely on loop/error detection.
+        self.hard_step_fuse: int = 0 if self.readonly else max(40, 10 + 4 * max(1, len(self.declared_targets)))
 
         self.steps: int = 0
         self.steps_since_change: int = 0
@@ -203,6 +206,7 @@ class ProgressLeaseWatchdog:
         self._pending_commands: Counter[str] = Counter()
         self._last_error_rev: int = -1
         self.consecutive_same_error: int = 0
+        self._recent_ops: deque[str] = deque(maxlen=32)
         self._last_op_sig: str = ""
         self._last_op_rev: int = -1
         self.consecutive_same_op: int = 0
@@ -218,9 +222,18 @@ class ProgressLeaseWatchdog:
         return dec
 
     def _check_hard_fuse(self) -> TripDecision:
+        if self.readonly:
+            return TripDecision(False)
         if self.steps >= self.hard_step_fuse:
             return self._trip("hard_fuse", f"非推理步数达到灾难兜底上限（{self.steps}/{self.hard_step_fuse} 步），强制熔断以防死锁。")
         return TripDecision(False)
+
+    def _make_room(self, history: dict, key: str) -> str | None:
+        if len(history) >= self._HISTORY_LIMIT and key not in history:
+            oldest = next(iter(history))
+            del history[oldest]
+            return oldest
+        return None
 
     def record_file_change(
         self,
@@ -238,6 +251,7 @@ class ProgressLeaseWatchdog:
         self.steps_since_change = 0
         self.last_change_mono = time.monotonic() if now is None else float(now)
         self.change_revision += 1
+        self._recent_ops.clear()
         self._before_opaque = None
         self._last_error_key = None
         self.consecutive_same_error = 0
@@ -245,6 +259,9 @@ class ProgressLeaseWatchdog:
         self.consecutive_same_op = 0
 
         key = rel.lower()
+        evicted = self._make_room(self.file_edit_counts, key)
+        if evicted is not None:
+            self.file_hash_history.pop(evicted, None)
         self.file_edit_counts[key] = self.file_edit_counts.get(key, 0) + 1
         if content_hash:
             hist = self.file_hash_history.setdefault(key, [])
@@ -252,6 +269,7 @@ class ProgressLeaseWatchdog:
                 if len(hist) >= 2 and content_hash in hist[:-1]:
                     return self._trip("churn", f"文件 {rel} 出现内容哈希回摆（A -> B -> A 摇摆修改）。")
                 hist.append(content_hash)
+                del hist[:-self._HASH_LIMIT]
         if self.file_edit_counts[key] >= self.churn_limit:
             return self._trip("churn", f"文件 {rel} 在单次任务内被累计改写 {self.file_edit_counts[key]} 次（阈值 {self.churn_limit}）。")
         return self._check_hard_fuse()
@@ -267,6 +285,8 @@ class ProgressLeaseWatchdog:
         if not self._pending_commands[signature]:
             return False
         self._pending_commands[signature] -= 1
+        if not self._pending_commands[signature]:
+            del self._pending_commands[signature]
         return True
 
     def record_command_result(
@@ -299,6 +319,15 @@ class ProgressLeaseWatchdog:
             )
         return self._check_hard_fuse()
 
+    def _repeated_period(self, sig: str) -> int:
+        self._recent_ops.append(sig)
+        recent = list(self._recent_ops)
+        for period in (2, 3):
+            cycle = recent[-period:]
+            if "" not in cycle and len(set(cycle)) > 1 and recent[-3 * period:] == cycle * 3:
+                return period
+        return 0
+
     def record_operation(
         self, signature: str, *, kind: str = "tool", is_read: bool | None = None,
         opaque: bool = False, display: str = "", operation_id: str = "",
@@ -314,6 +343,9 @@ class ProgressLeaseWatchdog:
             if previous is False or (previous is True and opaque):
                 return TripDecision(False)
             upgrading = previous is True
+            evicted = self._make_room(self._seen_operations, operation_id)
+            if evicted is not None:
+                self._opaque_commands.pop(evicted, None)
             self._seen_operations[operation_id] = opaque
         if upgrading:
             old_sig = self._opaque_commands.pop(operation_id, None)
@@ -321,19 +353,22 @@ class ProgressLeaseWatchdog:
                 self.consume_command_start(old_sig)
             # Replace an immediately preceding placeholder without breaking a real repeat run.
             if self._before_opaque and self._before_opaque[0] == operation_id:
+                self._recent_ops.pop()  # Replace the opaque separator with its concrete update.
                 _, self._last_op_sig, self._last_op_rev, self.consecutive_same_op = self._before_opaque
         else:
             self.steps += 1
             self.steps_since_change += 1
         self._before_opaque = None
         if kind == "command" and signature:
+            self._make_room(self._pending_commands, signature)
             self._pending_commands[signature] += 1
             if opaque and operation_id:
                 self._opaque_commands[operation_id] = signature
         sig = str(signature or "")
         if not sig.startswith("op:v1:"):
             sig = " ".join(sig.split()).lower()
-        if opaque or _OPAQUE_REPEAT_SKIP_RE.fullmatch(sig):
+        if not sig or opaque or _OPAQUE_REPEAT_SKIP_RE.fullmatch(sig):
+            self._recent_ops.append("")
             if opaque and operation_id:
                 self._before_opaque = (operation_id, self._last_op_sig, self._last_op_rev, self.consecutive_same_op)
             self._last_op_sig = ""
@@ -344,7 +379,8 @@ class ProgressLeaseWatchdog:
                 is_read = bool(_READ_OP_RE.search(sig))
             if is_read:
                 self.read_ops_total += 1
-                self.read_ops_unique.add(sig)
+                if len(self.read_ops_unique) < self._HISTORY_LIMIT:
+                    self.read_ops_unique.add(sig)
             if sig == self._last_op_sig and self._last_op_rev == self.change_revision:
                 self.consecutive_same_op += 1
             else:
@@ -360,6 +396,9 @@ class ProgressLeaseWatchdog:
                     "repeat_loop",
                     f"完全相同的操作（{label[:80]}）在 0 次文件修改期间连续重复 {self.consecutive_same_op} 次（阈值 {self.repeat_loop_limit}）。",
                 )
+            period = self._repeated_period(sig)
+            if period:
+                return self._trip("repeat_loop", f"连续 3 轮重复相同的 {period} 步操作，期间无文件修改。")
         return self._check_hard_fuse()
 
     def observe_progress_message(self, msg: str) -> TripDecision:
@@ -408,7 +447,8 @@ class ProgressLeaseWatchdog:
             token_usage=token_usage,
             quota_delta_5h=quota_delta_5h,
             steps=self.steps,
-            read_ops_total=self.read_ops_total,
+            # Suppress the ratio once unique reads can no longer be counted exactly.
+            read_ops_total=self.read_ops_total if len(self.read_ops_unique) < self._HISTORY_LIMIT else 0,
             read_ops_unique=len(self.read_ops_unique),
             fallback_input_tokens=self.last_input_tokens,
         )

@@ -311,15 +311,63 @@ class TestProgressWatchdog(unittest.TestCase):
         wd_large = ProgressLeaseWatchdog([f"f{i}.py" for i in range(10)])
         self.assertEqual(wd_large.hard_step_fuse, 50)  # max(40, 10 + 4*10)
         wd_readonly = ProgressLeaseWatchdog([], readonly=True)
-        self.assertEqual(wd_readonly.hard_step_fuse, 120)
-        for i in range(60):
-            self.assertFalse(wd_readonly.record_operation(f"read_{i}", kind="tool").tripped)
+        self.assertEqual(wd_readonly.hard_step_fuse, 0)
+        for i in range(300):
+            self.assertFalse(wd_readonly.record_operation(f"read_{i}", is_read=True).tripped)
+        self.assertEqual((wd_readonly.steps, wd_readonly.read_ops_total), (300, 300))
 
         for i in range(39):
             self.assertFalse(wd_small.record_operation(f"op_{i}", kind="tool").tripped)
         dec = wd_small.record_operation("op_39", kind="tool")
         self.assertTrue(dec.tripped)
         self.assertEqual(dec.reason, "hard_fuse")
+
+    def test_short_cycles_trip_only_after_three_full_rounds(self):
+        for readonly in (False, True):
+            for sequence in ("ababab", "abcabcabc"):
+                with self.subTest(readonly=readonly, sequence=sequence):
+                    wd = ProgressLeaseWatchdog(readonly=readonly)
+                    for sig in sequence[:-1]:
+                        self.assertFalse(wd.record_operation(sig).tripped)
+                    self.assertEqual(wd.record_operation(sequence[-1]).reason, "repeat_loop")
+
+    def test_short_cycle_separators_and_retries(self):
+        for separator in ("edit", "opaque", "empty"):
+            wd = ProgressLeaseWatchdog(readonly=True)
+            for sig in "ababa":
+                wd.record_operation(sig)
+            if separator == "edit":
+                wd.record_file_change("a.py")
+                wd.begin_turn()
+            else:
+                wd.record_operation("" if separator == "empty" else "unknown", opaque=separator == "opaque")
+            for sig in "babab":
+                self.assertFalse(wd.record_operation(sig).tripped)
+            wd.begin_turn()
+            self.assertEqual(wd.record_operation("a").reason, "repeat_loop")
+
+    def test_short_cycle_upgrades_replace_opaque_placeholders(self):
+        wd = ProgressLeaseWatchdog(readonly=True)
+        for i, sig in enumerate("ababab"):
+            wd.record_operation("unknown", opaque=True, operation_id=str(i))
+            decision = wd.record_operation(sig, operation_id=str(i))
+            self.assertEqual(decision.tripped, i == 5)
+        self.assertEqual(decision.reason, "repeat_loop")
+
+    def test_readonly_histories_are_bounded(self):
+        wd = ProgressLeaseWatchdog(readonly=True, churn_limit=100)
+        wd._HISTORY_LIMIT = 16
+        for i in range(100):
+            wd.record_operation(str(i), kind="command", operation_id=str(i), opaque=i % 2 == 0, is_read=True)
+            wd.record_file_change(f"{i}.py", content_hash=str(i))
+        for i in range(80):
+            wd.record_file_change("same.py", content_hash=str(i))
+        self.assertFalse(wd.tripped)
+        for history in (wd._seen_operations, wd._opaque_commands, wd._pending_commands,
+                        wd.read_ops_unique, wd.file_edit_counts, wd.file_hash_history):
+            self.assertLessEqual(len(history), wd._HISTORY_LIMIT)
+        self.assertEqual(len(wd.file_hash_history["same.py"]), wd._HASH_LIMIT)
+        self.assertNotIn("重复读取率", wd.format_efficiency_summary(duration_s=1, token_usage=None))
 
     def test_explicit_edit_aba_oscillation_and_relaxed_churn_limit(self) -> None:
         # Churn limit is relaxed to 6
