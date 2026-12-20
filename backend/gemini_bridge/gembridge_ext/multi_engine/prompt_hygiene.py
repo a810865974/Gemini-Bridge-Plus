@@ -296,12 +296,10 @@ _HYGIENE_MAP_MAX_BYTES = 262_144
 
 
 def _read_hygiene_text(path: Path, limit: int) -> tuple[str, str]:
-    if path.stat().st_size > limit:
-        raise ValueError("file_too_large")
-    data = path.read_bytes()
-    if len(data) > limit:
-        raise ValueError("file_too_large")
-    return data.decode("utf-8-sig", errors="replace"), hashlib.sha256(data).hexdigest()
+    from ..power_pack import _read_inspect_text
+
+    text, digest = _read_inspect_text(path, limit, hash_content=True)
+    return text, digest or ""
 
 
 def _extract_repo_map_outline(text: str, ext_key: str, max_syms: int) -> tuple[list[str], bool, str | None]:
@@ -612,6 +610,14 @@ _PRISMA_MODEL_RE = re.compile(r"^\s*(model|enum|type)\s+([A-Za-z_]\w*)")
 _PROTO_MSG_RE = re.compile(r"^\s*(message|enum|service)\s+([A-Za-z_]\w*)")
 
 
+def _format_py_class_bases(node: ast.ClassDef) -> str:
+    bases = [
+        getattr(b, "id", None) or getattr(b, "attr", None) or ""
+        for b in node.bases[:2]
+    ]
+    return f"({','.join(b for b in bases if b)})" if any(bases) else ""
+
+
 def _extract_python_symbols(text: str, *, max_syms: int = 8) -> list[str]:
     try:
         tree = ast.parse(text)
@@ -622,12 +628,7 @@ def _extract_python_symbols(text: str, *, max_syms: int = 8) -> list[str]:
     consts: list[str] = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
-            bases = [
-                getattr(b, "id", None) or getattr(b, "attr", None) or ""
-                for b in node.bases[:2]
-            ]
-            base_s = f"({','.join(b for b in bases if b)})" if any(bases) else ""
-            classes.append(f"class {node.name}{base_s}:L{node.lineno}")
+            classes.append(f"class {node.name}{_format_py_class_bases(node)}:L{node.lineno}")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if not node.name.startswith("__"):
                 funcs.append(f"def {node.name}:L{node.lineno}")

@@ -675,12 +675,9 @@ def _build_python_symbol_index(text: str) -> _PythonSymbolIndex:
 
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
-            bases = [
-                getattr(b, "id", None) or getattr(b, "attr", None) or ""
-                for b in node.bases[:2]
-            ]
-            base_s = f"({','.join(b for b in bases if b)})" if any(bases) else ""
-            outline.append(f"class {node.name}{base_s}:{_outline_span(node)}")
+            from .multi_engine.prompt_hygiene import _format_py_class_bases
+
+            outline.append(f"class {node.name}{_format_py_class_bases(node)}:{_outline_span(node)}")
             s, e = _node_span(node)
             top_symbols.setdefault(node.name, []).append((s, e, node.name))
             for child in node.body:
