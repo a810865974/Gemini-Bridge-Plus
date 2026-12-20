@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +58,8 @@ from .ops_groups import build_ops_groups
 from .task_progress import build_unified_timeline
 
 _HUB_CACHE: dict[str, McpHub] = {}
+_HUB_CACHE_LOCK = threading.RLock()
+_SHUTDOWN_TASKS: set[asyncio.Task[Any]] = set()
 
 
 def get_disabled_tool_map(directory: Path | None = None) -> dict[str, str]:
@@ -74,25 +78,81 @@ def get_disabled_tool_map(directory: Path | None = None) -> dict[str, str]:
 def get_hub(directory: Path | None = None) -> McpHub:
     base = (directory if directory is not None else state_dir()).resolve()
     key = str(base)
-    hub = _HUB_CACHE.get(key)
-    if hub is None:
-        hub = McpHub(home_dir=base)
-        hub.sync_grace_sec = max(float(hub.call_timeout_sec), 600.0)
-        _HUB_CACHE[key] = hub
-    return hub
+    with _HUB_CACHE_LOCK:
+        hub = _HUB_CACHE.get(key)
+        if hub is None:
+            hub = McpHub(home_dir=base)
+            hub.sync_grace_sec = max(float(hub.call_timeout_sec), 600.0)
+            _HUB_CACHE[key] = hub
+        return hub
 
 
-def _run_coro_sync(coro):
+def _running_loop():
     try:
-        loop = asyncio.get_running_loop()
+        return asyncio.get_running_loop()
     except RuntimeError:
-        loop = None
-    if loop is not None and loop.is_running():
-        import concurrent.futures
+        return None
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, coro).result(timeout=45)
-    return asyncio.run(coro)
+
+def _run_coro_sync(coro, *, target_loop=None, timeout=45.0):
+    loop = _running_loop()
+    if target_loop is not None and not target_loop.is_closed() and target_loop.is_running():
+        if target_loop is loop:
+            coro.close()
+            raise RuntimeError("Cannot synchronously wait on the current event loop")
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, target_loop)
+        except RuntimeError:
+            coro.close()
+            raise
+        try:
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise
+    async def _bounded():
+        if timeout is not None and timeout > 0:
+            return await asyncio.wait_for(coro, timeout=timeout)
+        return await coro
+
+    if loop is not None:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        timed_out = False
+        try:
+            future = pool.submit(asyncio.run, _bounded())
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            timed_out = True
+            raise
+        finally:
+            pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
+    return asyncio.run(_bounded())
+
+
+async def _close_hub(hub, timeout):
+    try:
+        await asyncio.wait_for(hub.close_all(), timeout=timeout)
+    except (Exception, asyncio.CancelledError):
+        pass
+
+
+def close_cached_hubs(timeout=5.0) -> None:
+    """Detach cached hubs before waiting for shutdown on their owning loops."""
+    with _HUB_CACHE_LOCK:
+        hubs = list(_HUB_CACHE.values())
+        _HUB_CACHE.clear()
+    current = _running_loop()
+    for hub in hubs:
+        try:
+            target = getattr(hub, "_loop", None)
+            if current is not None and target is current:
+                task = current.create_task(_close_hub(hub, timeout))
+                _SHUTDOWN_TASKS.add(task)
+                task.add_done_callback(_SHUTDOWN_TASKS.discard)
+            else:
+                _run_coro_sync(_close_hub(hub, timeout), target_loop=target, timeout=timeout)
+        except (Exception, asyncio.CancelledError):
+            continue
 
 
 def run_doctor(

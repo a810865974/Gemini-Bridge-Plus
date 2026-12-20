@@ -1940,6 +1940,47 @@ def _load_tray_image(ui_dir: Path):
     return img
 
 
+def _make_desktop_cleanup(on_shutdown, hub_prewarm_timer):
+    lock = threading.Lock()
+    done = threading.Event()
+    started = False
+    owner_tid: int | None = None
+
+    def cleanup():
+        nonlocal started, owner_tid
+        tid = threading.get_ident()
+        with lock:
+            if started:
+                if owner_tid == tid:
+                    return
+                wait_for_owner = True
+            else:
+                started = True
+                owner_tid = tid
+                wait_for_owner = False
+        if wait_for_owner:
+            done.wait(timeout=8.0)
+            return
+        try:
+            hub_prewarm_timer.cancel()
+            try:
+                if on_shutdown is not None:
+                    on_shutdown()
+            except Exception:
+                logger.debug("Desktop shutdown callback failed", exc_info=True)
+            finally:
+                try:
+                    from .gembridge_ext import hub_bridge
+
+                    hub_bridge.close_cached_hubs()
+                except Exception:
+                    logger.debug("Hub cleanup failed", exc_info=True)
+        finally:
+            done.set()
+
+    return cleanup
+
+
 def run_desktop_companion(
     directory: Path,
     *,
@@ -2303,11 +2344,7 @@ def run_desktop_companion(
                 tray_holder["icon"].stop()
             except Exception:
                 pass
-        if on_shutdown is not None:
-            try:
-                on_shutdown()
-            except Exception:
-                pass
+        cleanup_desktop()
         if archive_holder["window"] is not None:
             try:
                 archive_holder["window"].destroy()
@@ -2535,8 +2572,6 @@ def run_desktop_companion(
         tray_holder["icon"] = icon
         threading.Thread(target=icon.run, daemon=True).start()
 
-    hub_prewarm_timer: dict[str, threading.Timer | None] = {"timer": None}
-
     def _prewarm_hub_status():
         if exiting.is_set():
             return
@@ -2545,13 +2580,14 @@ def run_desktop_companion(
         except Exception:
             pass
 
+    hub_prewarm_timer = threading.Timer(0.5, _prewarm_hub_status)
+    hub_prewarm_timer.daemon = True
+    cleanup_desktop = _make_desktop_cleanup(on_shutdown, hub_prewarm_timer)
+
     def on_loaded():
         watcher.start()
         start_tray()
-        timer = threading.Timer(0.5, _prewarm_hub_status)
-        timer.daemon = True
-        hub_prewarm_timer["timer"] = timer
-        timer.start()
+        hub_prewarm_timer.start()
         hud_opened = False
         if pending_restart is not None:
             clear_restart_state(directory)
@@ -2573,8 +2609,7 @@ def run_desktop_companion(
         )
     finally:
         exiting.set()
-        if hub_prewarm_timer["timer"] is not None:
-            hub_prewarm_timer["timer"].cancel()
+        cleanup_desktop()
         dock_follower.stop()
         watcher.stop()
         state_broadcaster.stop()
@@ -2584,10 +2619,5 @@ def run_desktop_companion(
             except Exception:
                 pass
         assets.stop()
-        if on_shutdown is not None:
-            try:
-                on_shutdown()
-            except Exception:
-                pass
         if restart_requested.is_set():
             spawn_restart_process()

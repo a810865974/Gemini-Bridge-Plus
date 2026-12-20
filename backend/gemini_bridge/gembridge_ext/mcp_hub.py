@@ -2332,19 +2332,38 @@ class McpHub:
 
     async def close_all(self) -> None:
         """Shut down idle reaper and all running bridged child processes cleanly."""
+        current_loop = asyncio.get_running_loop()
         self._capture_loop()
         self._closed = True
+
+        async def _cancel_if_alive(tasks: list[asyncio.Task[Any]]) -> None:
+            same_loop: list[asyncio.Task[Any]] = []
+            for task in tasks:
+                if task.done():
+                    continue
+                task_loop = task.get_loop()
+                try:
+                    if task_loop is current_loop:
+                        task.cancel()
+                        same_loop.append(task)
+                    elif task_loop.is_running() and not task_loop.is_closed():
+                        task_loop.call_soon_threadsafe(task.cancel)
+                    elif not task_loop.is_closed():
+                        task.cancel()
+                except RuntimeError:
+                    pass
+            if same_loop:
+                await asyncio.gather(*same_loop, return_exceptions=True)
+
         reaper = self._reaper_task
         self._reaper_task = None
-        if reaper is not None and not reaper.done():
-            reaper.cancel()
-            await asyncio.gather(reaper, return_exceptions=True)
+        if reaper is not None:
+            await _cancel_if_alive([reaper])
 
         prewarm = self._prewarm_task
         self._prewarm_task = None
-        if prewarm is not None and not prewarm.done():
-            prewarm.cancel()
-            await asyncio.gather(prewarm, return_exceptions=True)
+        if prewarm is not None:
+            await _cancel_if_alive([prewarm])
 
         running_tasks: list[asyncio.Task[Any]] = []
         for job in list(self._hub_jobs.values()):
@@ -2353,14 +2372,23 @@ class McpHub:
                 job.finished_at = time.time()
                 job.error = "Gateway shutting down"
                 job.done_event.set()
-                job.task.cancel()
                 running_tasks.append(job.task)
         if running_tasks:
-            await asyncio.gather(*running_tasks, return_exceptions=True)
+            await _cancel_if_alive(running_tasks)
 
         names = list(self._runtimes.keys())
         if names:
-            await asyncio.gather(*(self.stop_server(n) for n in names), return_exceptions=True)
+            results = await asyncio.gather(*(self.stop_server(n) for n in names), return_exceptions=True)
+            for name, res in zip(names, results):
+                if isinstance(res, BaseException):
+                    rt = self._runtimes.get(name)
+                    proc = getattr(rt, "proc", None) if rt is not None else None
+                    pid = getattr(proc, "pid", None)
+                    if pid and getattr(proc, "returncode", None) is None:
+                        try:
+                            self._kill_tree_fn(int(pid))
+                        except Exception:
+                            pass
 
     async def _fetch_tools_list(
         self,

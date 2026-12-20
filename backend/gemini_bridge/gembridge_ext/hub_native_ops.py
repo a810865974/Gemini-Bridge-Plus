@@ -579,7 +579,7 @@ def _op_hub_remove(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     name = str(request.get("name") or "").strip()
     if not name:
         raise ValueError("Server name is required.")
-    res = bridge._run_coro_sync(hub.delete_server(name))
+    res = bridge._run_coro_sync(hub.delete_server(name), target_loop=getattr(hub, "_loop", None))
     return bridge._ui_mutation(res, hub, directory, summary_only=summary_only)
 
 
@@ -589,7 +589,7 @@ def _op_hub_probe(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     name = str(request.get("name") or "").strip()
     if not name:
         raise ValueError("Server name is required.")
-    res = bridge._run_coro_sync(hub.probe_server(name))
+    res = bridge._run_coro_sync(hub.probe_server(name), target_loop=getattr(hub, "_loop", None))
     return bridge._ui_mutation(res, hub, directory, summary_only=summary_only, key="probe")
 
 

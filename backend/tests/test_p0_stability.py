@@ -1,14 +1,17 @@
 import asyncio
 import contextlib
 import socket
-import threading
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from gemini_bridge import cli
+from gemini_bridge import cli, desktop_ui
+from gemini_bridge.gembridge_ext import hub_bridge
 from gemini_bridge.gembridge_ext.gemini_web.chrome_pool import (
     ChromePoolConfig,
     ChromeTabPool,
@@ -396,6 +399,120 @@ class TestP0NamedTunnelRecovery(unittest.TestCase):
                 cli.run(Path(tmp), self._make_args(tunnel_token=None), mode="tunnel")
 
         self.assertTrue(fake_service.should_exit)
+
+
+class TestP0HubShutdown(unittest.TestCase):
+    def test_get_hub_constructs_once_across_threads(self):
+        barrier = threading.Barrier(8, timeout=5)
+
+        def construct(*, home_dir):
+            time.sleep(0.02)  # Allow competing callers to reach the cache lookup.
+            return SimpleNamespace(call_timeout_sec=5)
+
+        def lookup(_):
+            barrier.wait()
+            return hub_bridge.get_hub(Path.cwd())
+
+        with (
+            patch.object(hub_bridge, "_HUB_CACHE", {}),
+            patch.object(hub_bridge, "McpHub", side_effect=construct) as factory,
+            ThreadPoolExecutor(max_workers=8) as pool,
+        ):
+            hubs = list(pool.map(lookup, range(8)))
+        factory.assert_called_once()
+        self.assertTrue(all(hub is hubs[0] for hub in hubs))
+
+    def test_close_cached_hubs_drains_once_despite_failure(self):
+        failed = SimpleNamespace(close_all=AsyncMock(side_effect=RuntimeError("closed")))
+        good = SimpleNamespace(close_all=AsyncMock())
+        with patch.object(hub_bridge, "_HUB_CACHE", {"a": failed, "b": good}):
+            hub_bridge.close_cached_hubs()
+            hub_bridge.close_cached_hubs()
+            self.assertEqual(hub_bridge._HUB_CACHE, {})
+        failed.close_all.assert_awaited_once()
+        good.close_all.assert_awaited_once()
+
+    def test_desktop_cleanup_runs_once_even_if_shutdown_raises(self):
+        calls = []
+        timer = Mock()
+
+        def shutdown():
+            calls.append("shutdown")
+            raise RuntimeError("shutdown failed")
+
+        cleanup = desktop_ui._make_desktop_cleanup(shutdown, timer)
+        with patch.object(hub_bridge, "close_cached_hubs", side_effect=lambda: calls.append("close")):
+            cleanup()
+            cleanup()
+        timer.cancel.assert_called_once_with()
+        self.assertEqual(calls, ["shutdown", "close"])
+
+
+class TestP0HubLoop(unittest.IsolatedAsyncioTestCase):
+    async def test_sync_call_uses_live_owner_loop(self):
+        live_loop = asyncio.get_running_loop()
+
+        async def identify():
+            return asyncio.get_running_loop()
+
+        actual = await asyncio.to_thread(
+            hub_bridge._run_coro_sync, identify(), target_loop=live_loop, timeout=2
+        )
+        self.assertIs(actual, live_loop)
+
+    async def test_timeout_cancels_owner_loop_task(self):
+        cancelled = asyncio.Event()
+
+        async def wait():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        with self.assertRaises(TimeoutError):
+            await asyncio.to_thread(
+                hub_bridge._run_coro_sync, wait(), target_loop=asyncio.get_running_loop(), timeout=0.1
+            )
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
+
+    async def test_sync_call_rejects_same_loop_and_bounds_fallback_timeout(self):
+        live_loop = asyncio.get_running_loop()
+
+        async def noop():
+            return 1
+
+        with self.assertRaises(RuntimeError):
+            hub_bridge._run_coro_sync(noop(), target_loop=live_loop, timeout=1)
+
+        async def never():
+            await asyncio.Event().wait()
+
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            hub_bridge._run_coro_sync(never(), target_loop=None, timeout=0.1)
+        self.assertLess(time.monotonic() - t0, 1.5)
+
+    def test_hub_close_all_survives_foreign_loop_tasks(self):
+        from gemini_bridge.gembridge_ext.mcp_hub import McpHub
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = McpHub(home_dir=Path(tmp))
+            old_loop = asyncio.new_event_loop()
+            try:
+                async def sleepy():
+                    await asyncio.sleep(60)
+
+                foreign_task = old_loop.create_task(sleepy())
+                hub._reaper_task = foreign_task
+                hub._runtimes["demo"] = SimpleNamespace(proc=None)
+                hub.stop_server = AsyncMock(return_value=True)
+                asyncio.run(hub.close_all())
+                hub.stop_server.assert_awaited_once_with("demo")
+            finally:
+                foreign_task.cancel()
+                with contextlib.suppress(BaseException):
+                    old_loop.run_until_complete(foreign_task)
+                old_loop.close()
 
 
 if __name__ == "__main__":
