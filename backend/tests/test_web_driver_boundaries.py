@@ -439,6 +439,84 @@ class CopilotBoundaries(unittest.IsolatedAsyncioTestCase):
         cdp.close.assert_awaited_once()
         self.assertFalse(self.driver._lock().locked())
 
+    async def test_collapsed_activity_heartbeat_prevents_false_stall(self):
+        from gemini_bridge.gembridge_ext.copilot_web.driver import CopilotWebDriver
+
+        now = {"t": 100.0}
+        step = {"i": 0}
+        progress: list[str] = []
+
+        class _ReasoningCdp:
+            async def eval(self, expr: str, timeout: float = 5.0):
+                step["i"] += 1
+                idx = step["i"]
+                if idx <= 6:
+                    now["t"] += 50.0
+                    return {
+                        "url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True,
+                        "count": 2, "reply_text": "正在检查…", "reply_text_omitted": False,
+                        "reply_sig": "5:abc", "activity_sig": f"{10 + idx}:{200 * idx}:h{idx}",
+                        "activity_len": 200 * idx, "done_toolbar": False, "has_retry": False,
+                        "generating": True, "thinking_text": "", "model_label": "深度思考",
+                    }
+                now["t"] += 2.0
+                return {
+                    "url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True,
+                    "count": 2, "reply_text": "无 P0/P1/P2，通过", "reply_text_omitted": False,
+                    "reply_sig": "12:done", "activity_sig": "30:2000:done", "activity_len": 2000,
+                    "done_toolbar": True, "has_retry": False, "generating": False,
+                    "thinking_text": "", "model_label": "深度思考",
+                }
+
+        drv = CopilotWebDriver(port=9222, stall_timeout_s=20.0)
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.time.monotonic", side_effect=lambda: now["t"]), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver._sleep_or_cancel", new=AsyncMock(return_value=False)):
+            status, text, _model, _url, err = await drv._wait_response(
+                _ReasoningCdp(), baseline_count=1, prev_text="", timeout_s=600.0, on_progress=progress.append,
+            )
+        self.assertEqual((status, text, err), ("ok", "无 P0/P1/P2，通过", ""))
+        self.assertTrue(any("深度推理中" in msg for msg in progress))
+
+    async def test_activity_sig_ignored_when_not_generating_and_progress_error_isolated(self):
+        from gemini_bridge.gembridge_ext.copilot_web.driver import CopilotWebDriver
+
+        now = {"t": 100.0}
+        step = {"i": 0}
+
+        class _SettleCdp:
+            async def eval(self, expr: str, timeout: float = 5.0):
+                step["i"] += 1
+                idx = step["i"]
+                now["t"] += 1.0
+                if idx <= 2:
+                    return {
+                        "url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True,
+                        "count": 2, "reply_text": "正在检查…", "reply_text_omitted": False,
+                        "reply_sig": "5:abc", "activity_sig": f"10:{200 * idx}:gen{idx}",
+                        "activity_len": 200 * idx, "done_toolbar": False, "has_retry": False,
+                        "generating": True, "thinking_text": "", "model_label": "深度思考",
+                    }
+                # Not generating anymore; activity_sig keeps mutating (e.g. toolbar hover) but must not reset settle.
+                return {
+                    "url": "https://copilot.cloud.microsoft/c/1", "login": False, "ready": True,
+                    "count": 2, "reply_text": "最终回答", "reply_text_omitted": False,
+                    "reply_sig": "4:done", "activity_sig": f"12:{500 + idx}:post{idx}",
+                    "activity_len": 500 + idx, "done_toolbar": True, "has_retry": False,
+                    "generating": False, "thinking_text": "", "model_label": "深度思考",
+                }
+
+        def _boom(_msg: str) -> None:
+            raise RuntimeError("progress callback failed")
+
+        drv = CopilotWebDriver(port=9222, stall_timeout_s=20.0)
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.time.monotonic", side_effect=lambda: now["t"]), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver._sleep_or_cancel", new=AsyncMock(return_value=False)):
+            status, text, _model, _url, err = await drv._wait_response(
+                _SettleCdp(), baseline_count=1, prev_text="", timeout_s=60.0, on_progress=_boom,
+            )
+        self.assertEqual((status, text, err), ("ok", "最终回答", ""))
+        self.assertLessEqual(step["i"], 6)
+
     async def test_cancel_coinciding_with_completed_reply_skips_stop(self):
         cancel = asyncio.Event()
         cdp = self.sessions.return_value = AsyncMock()

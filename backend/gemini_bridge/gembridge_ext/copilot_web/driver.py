@@ -315,7 +315,7 @@ _COPILOT_STATE_FN_JS = r"""
   const hasCopyBtn = !!(last && last.querySelector('[data-testid="CopyButtonTestId"]'));
   const hasRetryBtn = !!(last && [...last.querySelectorAll('button')].some(b => vis(b) && /重试|try again|retry|regenerate/i.test(b.getAttribute('aria-label') || b.innerText || '')));
   const stopBtn = [...document.querySelectorAll('button')].find(b => vis(b) && /停止响应|停止生成|stop responding|stop generating/i.test(b.getAttribute('aria-label') || b.innerText || ''));
-  const thinkingRe = /^(?:正在思考|正在推理|已推理|思考中|Thinking|Reasoning|Analyzing)/i;
+  const thinkingRe = /^(?:正在思考|正在推理|正在检查|正在分析|正在运行|已推理|思考中|Thinking|Reasoning|Analyzing|Checking|Running|Searching)/i;
   const thinkingNode = last && [...last.querySelectorAll('button, span, div')].find(el => {
     if (el.children.length > 2) return false;
     if (el.closest && el.closest('[data-testid="markdown-reply"]')) return false;
@@ -333,6 +333,24 @@ _COPILOT_STATE_FN_JS = r"""
     h = Math.imul(h, 16777619);
   }
   const sig = replyText.length + ':' + (h >>> 0).toString(16);
+  let actText = '';
+  if (last) {
+    const tw = document.createTreeWalker(last, NodeFilter.SHOW_TEXT);
+    let tn;
+    while ((tn = tw.nextNode())) {
+      if (actionsBar && actionsBar.contains(tn)) continue;
+      actText += tn.nodeValue || '';
+    }
+  }
+  const actionsDomCount = actionsBar ? (actionsBar.querySelectorAll('*').length + 1) : 0;
+  const domCount = last ? Math.max(0, last.querySelectorAll('*').length - actionsDomCount) : 0;
+  const actLen = actText.length;
+  let ah = 2166136261 ^ domCount;
+  for (let i = 0; i < actText.length; i++) {
+    ah ^= actText.charCodeAt(i);
+    ah = Math.imul(ah, 16777619);
+  }
+  const activitySig = last ? (domCount + ':' + actLen + ':' + (ah >>> 0).toString(16)) : '';
   const omitText = typeof prevSig === 'string' && prevSig.length > 0 && sig === prevSig && !done;
   return {
     url: location.href || '',
@@ -343,6 +361,8 @@ _COPILOT_STATE_FN_JS = r"""
     reply_text_omitted: omitText,
     reply_len: replyText.length,
     reply_sig: sig,
+    activity_sig: activitySig,
+    activity_len: actLen,
     done_toolbar: doneToolbar,
     has_retry: hasRetryBtn,
     generating,
@@ -461,6 +481,61 @@ class CopilotWebResult:
     @property
     def ok(self) -> bool:
         return self.status == "ok" and bool(self.text)
+
+
+def _emit_turn_progress(
+    *,
+    cur_text: str,
+    last_text: str,
+    thinking_text: str,
+    last_thinking: str,
+    activity_sig: str,
+    last_activity_sig: str,
+    activity_len: int,
+    last_activity_report_ts: float,
+    generating: bool,
+    on_text: Callable[[str], None] | None,
+    on_progress: Callable[[str], None] | None,
+) -> tuple[bool, str, str, str, float, float | None]:
+    """Process visible text, thinking header, and collapsed DOM activity heartbeat."""
+    changed = False
+    change_ts: float | None = None
+
+    def _safe_progress(msg: str) -> None:
+        if on_progress:
+            try:
+                on_progress(msg)
+            except Exception:
+                pass
+
+    if cur_text != last_text:
+        last_text = cur_text
+        change_ts = time.monotonic()
+        changed = True
+        if on_text and cur_text:
+            try:
+                on_text(cur_text)
+            except Exception:
+                pass
+        if cur_text:
+            _safe_progress(f"Copilot 正在生成（已输出 {len(cur_text)} 字）...")
+    if thinking_text and thinking_text != last_thinking:
+        last_thinking = thinking_text
+        if change_ts is None:
+            change_ts = time.monotonic()
+        changed = True
+        _safe_progress(f"Copilot：{thinking_text}")
+    if activity_sig and activity_sig != last_activity_sig:
+        had_prev = bool(last_activity_sig)
+        last_activity_sig = activity_sig
+        if generating:
+            if change_ts is None:
+                change_ts = time.monotonic()
+            changed = True
+            if had_prev and (change_ts - last_activity_report_ts) >= 3.0:
+                last_activity_report_ts = change_ts
+                _safe_progress(f"Copilot 深度推理中（折叠推理内容 {activity_len} 字）...")
+    return changed, last_text, last_thinking, last_activity_sig, last_activity_report_ts, change_ts
 
 
 class CopilotWebDriver:
@@ -814,6 +889,8 @@ class CopilotWebDriver:
         last_sig: str | None = None
         last_omitted = False
         last_thinking = ""
+        last_activity_sig = ""
+        last_activity_report_ts = 0.0
         last_model = ""
         last_url = ""
         settled_since: float | None = None
@@ -953,27 +1030,23 @@ class CopilotWebDriver:
                 if not reply_omitted:
                     sig_val = st.get("reply_sig")
                     last_sig = (sig_val if isinstance(sig_val, str) and sig_val else None) if cur_text else None
-                if cur_text != last_text:
-                    last_text = cur_text
-                    last_change = time.monotonic()
-                    changed = True
+                changed, last_text, last_thinking, last_activity_sig, last_activity_report_ts, change_ts = _emit_turn_progress(
+                    cur_text=cur_text,
+                    last_text=last_text,
+                    thinking_text=thinking_text,
+                    last_thinking=last_thinking,
+                    activity_sig=str(st.get("activity_sig") or ""),
+                    last_activity_sig=last_activity_sig,
+                    activity_len=_safe_int(st.get("activity_len"), coerce=True),
+                    last_activity_report_ts=last_activity_report_ts,
+                    generating=generating,
+                    on_text=on_text,
+                    on_progress=on_progress,
+                )
+                if changed:
+                    last_change = change_ts if change_ts is not None else time.monotonic()
                     settled_since = None
                     retry_err_since = None
-                    if on_text and cur_text:
-                        try:
-                            on_text(cur_text)
-                        except Exception:
-                            pass
-                    if on_progress and cur_text:
-                        on_progress(f"Copilot 正在生成（已输出 {len(cur_text)} 字）...")
-                if thinking_text and thinking_text != last_thinking:
-                    last_thinking = thinking_text
-                    last_change = time.monotonic()
-                    changed = True
-                    settled_since = None
-                    retry_err_since = None
-                    if on_progress:
-                        on_progress(f"Copilot：{thinking_text}")
                 # Only treat retry button as an error when this is genuinely a new turn
                 # that has stayed stopped (not generating, no done_toolbar) for _RETRY_ERROR_GRACE_S.
                 if count > baseline_count and has_retry and not generating and not done_toolbar:
