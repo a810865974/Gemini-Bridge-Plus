@@ -14,6 +14,37 @@
     diffCache: new Map(),
   };
 
+  const { api, dispatch, esc, toast: rawToast, fmtTime, fmtFullTime, applyTheme, syncSavedTheme } = window.GBUiCommon;
+  const { countDiffLines, renderSideBySideTable } = window.taskDetailDiff;
+
+  const toast = (msg, isErr = false) => rawToast(msg, isErr, 3000);
+
+  const AV_DIFF_I18N = {
+    "zh-CN": {
+      "td.diffEmpty": "当前磁盘与任务开始前一致，无文本差异。",
+      "td.diffOld": "旧",
+      "td.diffBefore": "任务开始前",
+      "td.diffNew": "新",
+      "td.diffCurrent": "当前磁盘",
+      "td.diffNoText": "无文本差异",
+      "td.diffTruncated": "文件较大，Diff 已截断显示。",
+    },
+    en: {
+      "td.diffEmpty": "No text diff",
+      "td.diffOld": "Old",
+      "td.diffBefore": "Before Task",
+      "td.diffNew": "New",
+      "td.diffCurrent": "Current Disk",
+      "td.diffNoText": "No text diff",
+      "td.diffTruncated": "Diff truncated for large file.",
+    },
+  };
+
+  function tDiff(key) {
+    const dict = AV_DIFF_I18N[state.lang] || AV_DIFF_I18N["zh-CN"];
+    return dict[key] || AV_DIFF_I18N["zh-CN"][key] || key;
+  }
+
   function statusFileLabel(st) {
     const s = String(st || "modified").toLowerCase();
     if (state.lang === "en") {
@@ -24,150 +55,6 @@
     if (s === "created" || s === "new" || s === "added") return "新增";
     if (s === "deleted" || s === "removed") return "已删除";
     return "已修改";
-  }
-
-  function api() {
-    return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
-  }
-
-  async function dispatch(op, payload = {}) {
-    const bridge = api();
-    if (!bridge) return { ok: false, error: { message: "Desktop bridge unavailable" } };
-    try {
-      return await bridge.dispatch({ v: 1, op, ...payload });
-    } catch (err) {
-      return { ok: false, error: { message: String(err) } };
-    }
-  }
-
-  function esc(str) {
-    return String(str ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-
-  function toast(msg, isErr = false) {
-    const wrap = document.getElementById("toast-wrap");
-    if (!wrap) return;
-    const el = document.createElement("div");
-    el.className = "toast" + (isErr ? " err" : "");
-    el.textContent = msg;
-    wrap.appendChild(el);
-    setTimeout(() => el.remove(), 3000);
-  }
-
-  function fmtTime(iso) {
-    if (!iso) return "";
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return String(iso);
-    const pad = (n) => String(n).padStart(2, "0");
-    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  }
-
-  function fmtFullTime(iso) {
-    if (!iso) return "";
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return String(iso);
-    const pad = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-  }
-
-  function countDiffLines(diffText) {
-    let added = 0;
-    let removed = 0;
-    for (const line of String(diffText || "").split(/\r?\n/)) {
-      if (line.startsWith("+++") || line.startsWith("---")) continue;
-      if (line.startsWith("+")) added++;
-      else if (line.startsWith("-")) removed++;
-    }
-    return { added, removed };
-  }
-
-  function renderSideBySideTable(entry) {
-    const raw = entry.diff || "";
-    if (!raw.trim()) {
-      return `<div class="td-empty">${state.lang === "en" ? "No text diff" : "当前磁盘与任务开始前一致，无文本差异。"}</div>`;
-    }
-    const lines = raw.split(/\r?\n/);
-    let leftNo = 0;
-    let rightNo = 0;
-    const rows = [];
-    let delBuf = [];
-    let addBuf = [];
-
-    const renderCodeCell = (item, kind) => {
-      if (!item) return `<td class="sbs-code"></td>`;
-      const txt = String(item.text ?? "");
-      const isLong = txt.length > 90;
-      const cls = kind === "del" ? "sbs-del" : kind === "add" ? "sbs-add" : "";
-      const sign = kind === "del" ? `<span class="sbs-sign sbs-sign-del">-</span>` : kind === "add" ? `<span class="sbs-sign sbs-sign-add">+</span>` : `<span class="sbs-sign"></span>`;
-      const tipAttr = isLong ? ` title="${esc(txt)}"` : "";
-      return `<td class="sbs-code ${cls}"${tipAttr}><div class="sbs-line-inner">${sign}<span class="sbs-line-text${isLong ? " sbs-long" : ""}">${esc(txt)}</span></div></td>`;
-    };
-
-    const flushBuf = () => {
-      const maxLen = Math.max(delBuf.length, addBuf.length);
-      for (let i = 0; i < maxLen; i++) {
-        const l = delBuf[i];
-        const r = addBuf[i];
-        rows.push(
-          `<tr>` +
-            `<td class="sbs-ln${l ? " sbs-ln-del" : ""}">${l ? l.ln : ""}</td>` +
-            renderCodeCell(l, "del") +
-            `<td class="sbs-ln${r ? " sbs-ln-add" : ""}">${r ? r.ln : ""}</td>` +
-            renderCodeCell(r, "add") +
-          `</tr>`
-        );
-      }
-      delBuf = [];
-      addBuf = [];
-    };
-
-    for (const line of lines) {
-      if (line.startsWith("---") || line.startsWith("+++")) continue;
-      const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-      if (hunk) {
-        flushBuf();
-        leftNo = parseInt(hunk[1], 10);
-        rightNo = parseInt(hunk[2], 10);
-        rows.push(`<tr><td colspan="4" class="sbs-hunk">${esc(line)}</td></tr>`);
-        continue;
-      }
-      if (line.startsWith("-")) {
-        delBuf.push({ ln: leftNo++, text: line.slice(1) });
-      } else if (line.startsWith("+")) {
-        addBuf.push({ ln: rightNo++, text: line.slice(1) });
-      } else if (line.startsWith(" ")) {
-        flushBuf();
-        const ctx = { text: line.slice(1) };
-        rows.push(
-          `<tr>` +
-            `<td class="sbs-ln">${leftNo++}</td>${renderCodeCell(ctx, "ctx")}` +
-            `<td class="sbs-ln">${rightNo++}</td>${renderCodeCell(ctx, "ctx")}` +
-          `</tr>`
-        );
-      }
-    }
-    flushBuf();
-
-    return `
-      <table class="sbs-table">
-        <thead>
-          <tr>
-            <th class="sbs-ln">${state.lang === "en" ? "Old" : "旧"}</th>
-            <th>${state.lang === "en" ? "Before Task" : "任务开始前"}</th>
-            <th class="sbs-ln">${state.lang === "en" ? "New" : "新"}</th>
-            <th>${state.lang === "en" ? "Current Disk" : "当前磁盘"}</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${rows.join("") || `<tr><td colspan="4" class="muted">${state.lang === "en" ? "No text diff" : "无文本差异"}</td></tr>`}
-        </tbody>
-      </table>
-      ${entry.truncated ? `<div class="muted" style="padding:8px 12px;font-size:11.5px;">${state.lang === "en" ? "Diff truncated for large file." : "文件较大，Diff 已截断显示。"}</div>` : ""}
-    `;
   }
 
   function confirmDelete(title, body) {
@@ -511,7 +398,7 @@
                 </div>
               </div>
               <div class="td-diff-wrap">
-                ${renderSideBySideTable(entry)}
+                ${renderSideBySideTable(entry, { t: tDiff, esc })}
               </div>
             </div>
           `;
@@ -579,21 +466,6 @@
   }
 
   window.__gbRefreshArchive = loadArchive;
-
-  function applyTheme() {
-    document.documentElement.dataset.theme = localStorage.getItem("gb_plus_theme") || "light";
-  }
-
-  async function syncSavedTheme() {
-    try {
-      const current = localStorage.getItem("gb_plus_theme");
-      const settings = await api()?.get_console_settings?.();
-      if (settings?.ok && settings.theme && current === localStorage.getItem("gb_plus_theme")) {
-        localStorage.setItem("gb_plus_theme", settings.theme);
-        applyTheme();
-      }
-    } catch (_) {}
-  }
 
   function boot() {
     applyTheme();

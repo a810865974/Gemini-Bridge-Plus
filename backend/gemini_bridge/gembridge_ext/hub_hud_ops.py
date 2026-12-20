@@ -382,15 +382,41 @@ def _resolve_hud_limit(
 ) -> tuple[int, int]:
     """Return (card_limit, fetch_limit) where 0 means unlimited."""
     req_raw = request.get("limit")
-    if req_raw not in (None, ""):
-        req_lim = int(req_raw)
-        if req_lim <= 0:
-            return 0, 0
-        return req_lim, req_lim + 16
-    page_size = _load_hud_max_items(directory) if max_items is None else max_items
-    if page_size <= 0:
+    card_lim = (
+        int(req_raw)
+        if req_raw not in (None, "")
+        else (_load_hud_max_items(directory) if max_items is None else max_items)
+    )
+    if card_lim <= 0:
         return 0, 0
-    return page_size, page_size + 16
+    return card_lim, card_lim + 16
+
+
+def _build_hud_card_page(
+    page: dict[str, Any],
+    items: list[dict[str, Any]],
+    *,
+    archived_count: int,
+    has_more: bool,
+    page_size: int | None = None,
+    limit: int = 0,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        **page,
+        "items": items,
+        "count": len(items),
+        "activeCount": sum(1 for item in items if item.get("isActive")),
+        "archivedCount": archived_count,
+        "hasMore": has_more,
+    }
+    if extra:
+        out.update(extra)
+    if page_size is not None:
+        out["pageSize"] = int(page_size)
+    if limit > 0:
+        out["cardLimit"] = int(limit)
+    return out
 
 
 def _hud_cards(
@@ -428,39 +454,30 @@ def _hud_cards(
         for bkey, raw_cid in raw_cid_by_bucket.items():
             if overflow_by_bucket.get(bkey) or db_more_map.get(raw_cid) or (not raw_cid and db_more_map.get("")):
                 chat_has_more[bkey] = True
-        has_more_chats = bool(db_has_more)
-        out: dict[str, Any] = {
-            **page,
-            "items": items,
-            "count": len(items),
-            "activeCount": sum(1 for item in items if item.get("isActive")),
-            "archivedCount": archived_count,
-            "hasMore": False,
-            "hasMoreChats": has_more_chats,
-            "perChat": True,
-            "chatHasMore": chat_has_more,
-        }
-        if page_size is not None:
-            out["pageSize"] = int(page_size)
-        if limit > 0:
-            out["cardLimit"] = int(limit)
-        return out
+        return _build_hud_card_page(
+            page,
+            items,
+            archived_count=archived_count,
+            has_more=False,
+            page_size=page_size,
+            limit=limit,
+            extra={
+                "hasMoreChats": bool(db_has_more),
+                "perChat": True,
+                "chatHasMore": chat_has_more,
+            },
+        )
 
     items = filtered if limit <= 0 else filtered[:limit]
     has_more = bool(limit > 0 and (len(filtered) > limit or db_has_more))
-    out = {
-        **page,
-        "items": items,
-        "count": len(items),
-        "activeCount": sum(1 for item in items if item.get("isActive")),
-        "archivedCount": archived_count,
-        "hasMore": has_more,
-    }
-    if page_size is not None:
-        out["pageSize"] = int(page_size)
-    if limit > 0:
-        out["cardLimit"] = int(limit)
-    return out
+    return _build_hud_card_page(
+        page,
+        items,
+        archived_count=archived_count,
+        has_more=has_more,
+        page_size=page_size,
+        limit=limit,
+    )
 
 
 def _ops_activity(

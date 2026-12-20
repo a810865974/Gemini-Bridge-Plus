@@ -43,6 +43,22 @@ async def _test_copilot_web(state: Any) -> dict[str, Any]:
     return await probe(port=port)
 
 
+def _format_quota_remaining(parsed: dict[str, Any], slots: tuple[tuple[str, str], ...]) -> str:
+    parts = [
+        f"{label} {rem}%"
+        for slot_key, label in slots
+        if isinstance((rem := (parsed.get(slot_key) or {}).get("remaining")), int)
+    ]
+    return f"，{' · '.join(parts)}" if parts else ""
+
+
+def _engine_test_result(ok: bool, engine: str, binary: str, message: str, latency_ms: int | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"ok": ok, "engine": engine, "binary": binary, "message": message}
+    if latency_ms is not None:
+        out["latencyMs"] = latency_ms
+    return out
+
+
 class QuotaModelsManager:
     """Handles dual-engine quota caching, model discovery refresh, and engine diagnostics."""
 
@@ -691,83 +707,30 @@ class QuotaModelsManager:
         if eng == "codex":
             bin_path = resolve_cli("codex")
             if not bin_path:
-                return {
-                    "ok": False,
-                    "engine": "codex",
-                    "binary": "",
-                    "message": "未找到本机 codex CLI（请安装 Codex Desktop 或 npm i -g @openai/codex 并登录）",
-                }
+                return _engine_test_result(False, "codex", "", "未找到本机 codex CLI（请安装 Codex Desktop 或 npm i -g @openai/codex 并登录）")
             try:
                 payload = await self._mgr._run_codex_probe(lambda c: c.read_rate_limits())
                 parsed = parse_codex(payload)
                 ms = int((time.monotonic() - t0) * 1000)
                 if parsed.get("ok"):
                     self._persist_test_quota("codex", parsed)
-                    r5 = (parsed.get("gpt5h") or {}).get("remaining")
-                    r7 = (parsed.get("gpt7d") or {}).get("remaining")
-                    parts = []
-                    if isinstance(r5, int):
-                        parts.append(f"5h 剩余 {r5}%")
-                    if isinstance(r7, int):
-                        parts.append(f"周额度剩余 {r7}%")
-                    rem_str = f"，{' · '.join(parts)}" if parts else ""
-                    return {
-                        "ok": True,
-                        "engine": "codex",
-                        "binary": bin_path,
-                        "latencyMs": ms,
-                        "message": f"Codex 连接正常（{ms}ms{rem_str}）",
-                    }
-                return {
-                    "ok": False,
-                    "engine": "codex",
-                    "binary": bin_path,
-                    "latencyMs": ms,
-                    "message": f"Codex 已安装但读取额度失败：{parsed.get('error') or '请确认已登录 Codex 账号'}",
-                }
+                    rem_str = _format_quota_remaining(parsed, (("gpt5h", "5h 剩余"), ("gpt7d", "周额度剩余")))
+                    return _engine_test_result(True, "codex", bin_path, f"Codex 连接正常（{ms}ms{rem_str}）", ms)
+                return _engine_test_result(False, "codex", bin_path, f"Codex 已安装但读取额度失败：{parsed.get('error') or '请确认已登录 Codex 账号'}", ms)
             except Exception as exc:
-                return {
-                    "ok": False,
-                    "engine": "codex",
-                    "binary": bin_path,
-                    "message": f"Codex 连接失败：{exc}",
-                }
+                return _engine_test_result(False, "codex", bin_path, f"Codex 连接失败：{exc}")
 
         if eng == "agy":
             bin_path = resolve_cli("agy")
             if not bin_path:
-                return {
-                    "ok": False,
-                    "engine": "agy",
-                    "binary": "",
-                    "message": "未找到本机 agy CLI（请安装官方 Antigravity CLI 并在终端执行 agy 完成登录）",
-                }
+                return _engine_test_result(False, "agy", "", "未找到本机 agy CLI（请安装官方 Antigravity CLI 并在终端执行 agy 完成登录）")
             res = await fetch_agy()
             ms = int((time.monotonic() - t0) * 1000)
             if res.get("ok"):
                 self._persist_test_quota("agy", res)
-                r5 = (res.get("agy5h") or {}).get("remaining")
-                r7 = (res.get("agy7d") or {}).get("remaining")
-                parts = []
-                if isinstance(r5, int):
-                    parts.append(f"Gemini 5h 剩余 {r5}%")
-                if isinstance(r7, int):
-                    parts.append(f"7d 剩余 {r7}%")
-                extra = f"，{' · '.join(parts)}" if parts else ""
-                return {
-                    "ok": True,
-                    "engine": "agy",
-                    "binary": bin_path,
-                    "latencyMs": ms,
-                    "message": f"AGY 连接正常（{ms}ms{extra}）",
-                }
-            return {
-                "ok": False,
-                "engine": "agy",
-                "binary": bin_path,
-                "latencyMs": ms,
-                "message": f"AGY 已安装但连通测试失败：{res.get('error') or '请确认已在终端登录 agy 账号'}",
-            }
+                extra = _format_quota_remaining(res, (("agy5h", "Gemini 5h 剩余"), ("agy7d", "7d 剩余")))
+                return _engine_test_result(True, "agy", bin_path, f"AGY 连接正常（{ms}ms{extra}）", ms)
+            return _engine_test_result(False, "agy", bin_path, f"AGY 已安装但连通测试失败：{res.get('error') or '请确认已在终端登录 agy 账号'}", ms)
 
         if eng in ("gemini_web", "gemini_web_2"):
             cfg = get_multi_engine_config(self._mgr.state)

@@ -125,21 +125,16 @@
     return str;
   }
 
-  function applyTheme() {
-    const saved = localStorage.getItem("gb_plus_theme") || "light";
-    document.documentElement.setAttribute("data-theme", saved);
-  }
-
-  async function syncSavedTheme() {
-    try {
-      const current = localStorage.getItem("gb_plus_theme");
-      const settings = await api()?.get_console_settings?.();
-      if (settings?.ok && settings.theme && current === localStorage.getItem("gb_plus_theme")) {
-        localStorage.setItem("gb_plus_theme", settings.theme);
-        applyTheme();
-      }
-    } catch (_) {}
-  }
+  const uiCommon = window.GBUiCommon || {};
+  const esc = uiCommon.esc || ((str) => String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"));
+  const api = uiCommon.api || (() => (window.pywebview && window.pywebview.api ? window.pywebview.api : null));
+  const toast = uiCommon.toast || (() => {});
+  const formatLocalTime = uiCommon.fmtFullTime || ((iso) => (iso ? String(iso) : ""));
+  const applyTheme = uiCommon.applyTheme || (() => { document.documentElement.dataset.theme = localStorage.getItem("gb_plus_theme") || "light"; });
+  const syncSavedTheme = uiCommon.syncSavedTheme || (async () => {});
+  const dispatch = (op, payload = {}) => uiCommon.dispatch
+    ? uiCommon.dispatch(op, payload, t("td.bridgeNotReady"))
+    : Promise.resolve({ ok: false, error: { message: t("td.bridgeNotReady") } });
 
   function applyLanguage(lang, { render = true } = {}) {
     state.lang = lang === "en" ? "en" : "zh-CN";
@@ -149,38 +144,6 @@
       if (k) el.textContent = t(k);
     });
     if (render) renderAll();
-  }
-
-  function esc(str) {
-    return String(str ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-
-  function api() {
-    return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
-  }
-
-  async function dispatch(op, payload = {}) {
-    const bridge = api();
-    if (!bridge) return { ok: false, error: { message: t("td.bridgeNotReady") } };
-    try {
-      return await bridge.dispatch({ v: 1, op, ...payload });
-    } catch (err) {
-      return { ok: false, error: { message: String(err) } };
-    }
-  }
-
-  function toast(msg, isErr = false) {
-    const wrap = document.getElementById("toast-wrap");
-    if (!wrap) return;
-    const el = document.createElement("div");
-    el.className = "toast" + (isErr ? " err" : "");
-    el.textContent = msg;
-    wrap.appendChild(el);
-    setTimeout(() => el.remove(), 3200);
   }
 
   function shortFileName(p) {
@@ -193,14 +156,6 @@
     const s = String(p || "");
     const idx = Math.max(s.lastIndexOf("\\"), s.lastIndexOf("/"));
     return idx > 0 ? s.slice(0, idx) : "";
-  }
-
-  function formatLocalTime(iso) {
-    if (!iso) return "";
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return String(iso);
-    const pad = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
   function showConfirmModal({ title, body, okLabel, cancelLabel }) {
