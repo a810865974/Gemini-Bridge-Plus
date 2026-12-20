@@ -88,7 +88,7 @@ const overview = createOverviewPanel({
 const { renderOverview, renderCliCheck, loadCliCheck } = overview;
 
 function api() {
-  return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
+  return window.GBUiCommon ? window.GBUiCommon.api() : (window.pywebview && window.pywebview.api ? window.pywebview.api : null);
 }
 
 async function dispatch(op, extra = {}) {
@@ -143,21 +143,11 @@ async function dispatchBackground(op, extra = {}, { signal, onSnapshot, timeoutM
 }
 
 function toast(msg, isError = false) {
-  const wrap = document.getElementById("toast-wrap");
-  if (!wrap) return;
-  const el = document.createElement("div");
-  el.className = "toast" + (isError ? " err" : "");
-  el.textContent = msg;
-  wrap.appendChild(el);
-  setTimeout(() => el.remove(), 3200);
+  window.GBUiCommon?.toast(msg, isError, 3200);
 }
 
 function esc(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return window.GBUiCommon ? window.GBUiCommon.esc(str) : String(str ?? "");
 }
 
 function applyLanguage(lang) {

@@ -253,35 +253,21 @@
   }
 
   function api() {
-    return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
+    return window.GBUiCommon ? window.GBUiCommon.api() : (window.pywebview && window.pywebview.api ? window.pywebview.api : null);
   }
 
-  async function dispatch(op, payload = {}) {
-    const bridge = api();
-    if (!bridge) return { ok: false, error: { message: t("hud.bridgeNotReady") } };
-    try {
-      return await bridge.dispatch({ v: 1, op, ...payload });
-    } catch (err) {
-      return { ok: false, error: { message: String(err) } };
-    }
+  function dispatch(op, payload = {}) {
+    return window.GBUiCommon
+      ? window.GBUiCommon.dispatch(op, payload, t("hud.bridgeNotReady"))
+      : Promise.resolve({ ok: false, error: { message: t("hud.bridgeNotReady") } });
   }
 
   function esc(str) {
-    return String(str ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+    return window.GBUiCommon ? window.GBUiCommon.esc(str) : String(str ?? "");
   }
 
   function toast(msg, isErr = false) {
-    const wrap = document.getElementById("toast-wrap");
-    if (!wrap) return;
-    const el = document.createElement("div");
-    el.className = "toast" + (isErr ? " err" : "");
-    el.textContent = msg;
-    wrap.appendChild(el);
-    setTimeout(() => el.remove(), 3200);
+    window.GBUiCommon?.toast(msg, isErr, 3200);
   }
 
   async function openArchiveViewer() {
