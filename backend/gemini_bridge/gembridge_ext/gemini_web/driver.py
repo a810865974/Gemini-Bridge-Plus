@@ -17,8 +17,9 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from . import dom_scripts as dom
-from .cdp_client import CdpError, CdpSession
+from .cdp_client import CdpError, CdpSession, is_gemini_chat_url
 from .cdp_helpers import _safe_int, _sleep_or_cancel
+from .chat_pruner import extract_gemini_chat_id
 from .chrome_pool import (
     APP_URL,
     ChromePoolConfig,
@@ -284,6 +285,49 @@ def _is_new_chat_url(url: str) -> bool:
     )
 
 
+def _extract_chat_id(url: str) -> str:
+    return extract_gemini_chat_id(url) or ""
+
+
+def _chat_url_identity(url: str) -> tuple[str, str]:
+    chat_id = _extract_chat_id(url)
+    if not chat_id:
+        return "", ""
+    m = re.search(r"/u/(\d+)/app/", str(url or ""), re.IGNORECASE)
+    return (m.group(1) if m else "0"), chat_id
+
+
+def _is_resumable_chat_url(url: str) -> bool:
+    return bool(url and is_gemini_chat_url(url) and _extract_chat_id(url))
+
+
+_TARGET_REDIRECT_GRACE_S = 2.0
+
+
+async def _navigate_to_url(cdp: CdpSession, url: str) -> None:
+    await _mark_pre_reload(cdp)
+    nav = await cdp.send("Page.navigate", {"url": url})
+    _check(nav)
+    if nav.get("errorText"):
+        raise CdpError(nav["errorText"])
+    _clear_mouse_pos(cdp)
+
+
+def _resolve_tab_reset_state(
+    pool: ChromeTabPool, lease_tab_id: str, tab_id: str | None,
+    new_chat: bool, reuse_chat_limit: str | None, resume_by_url: bool,
+) -> tuple[bool, bool, str]:
+    was_dirty = pool.is_dirty(lease_tab_id)
+    if was_dirty:
+        return True, not resume_by_url, ("dirty_tab_reload" if resume_by_url else "dirty_tab")
+    if tab_id and lease_tab_id != tab_id and not resume_by_url:
+        return False, True, "tab_changed"
+    if reuse_chat_limit is not None and not tab_id and not resume_by_url:
+        if pool.decide_new_chat(lease_tab_id, reuse_chat_limit, False):
+            return False, True, f"reuse_limit:{reuse_chat_limit}"
+    return False, new_chat, ("new_chat" if new_chat else "")
+
+
 class _LoginRequired(Exception):
     pass
 
@@ -405,7 +449,7 @@ async def _try_spa_new_chat(cdp: CdpSession, result: GeminiWebResult) -> tuple[b
         return False, {}
 
 
-async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool = False):
+async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool = False, target_url: str = ""):
     cdp = lease.cdp
     try:
         await cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=2.0)
@@ -420,6 +464,7 @@ async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool =
     navigated = False
     did_load = not lease.reused
     idle_expired = cfg.idle_reload_s > 0 and lease.idle_seconds > cfg.idle_reload_s
+    want_target = not new_chat and _is_resumable_chat_url(target_url)
     if new_chat and lease.reused:
         if state.get("generating"):
             await _try_stop_generation(cdp)
@@ -447,15 +492,27 @@ async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool =
                 else:
                     need_navigate = True
         if need_navigate:
-            await _mark_pre_reload(cdp)
-            nav = await cdp.send("Page.navigate", {"url": APP_URL})
-            _check(nav)
-            if nav.get("errorText"):
-                raise CdpError(nav["errorText"])
-            _clear_mouse_pos(cdp)
+            await _navigate_to_url(cdp, APP_URL)
             navigated = True
             did_load = True
             state = {}
+    elif want_target:
+        target_ident = _chat_url_identity(target_url)
+        if _chat_url_identity(result.url) != target_ident or force_reload or idle_expired:
+            if state.get("generating"):
+                await _try_stop_generation(cdp)
+            await _navigate_to_url(cdp, target_url)
+            navigated = True
+            did_load = True
+            state = {}
+        elif state.get("generating"):
+            await _try_stop_generation(cdp)
+            try:
+                state = await _state(cdp, result)
+            except CdpError as exc:
+                if not _is_transient_ready_error(exc):
+                    raise
+                state = {}
     elif not new_chat and state.get("generating"):
         await _try_stop_generation(cdp)
         try:
@@ -464,17 +521,24 @@ async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool =
             if not _is_transient_ready_error(exc):
                 raise
             state = {}
+    target_ident = _chat_url_identity(target_url) if want_target else ("", "")
     for attempt in range(2):
         if attempt or navigated or cfg.idle_reload_s <= 0 or lease.idle_seconds <= cfg.idle_reload_s:
             loop_start = monotonic()
             deadline = loop_start + (_RELOAD_READY_TIMEOUT_S if did_load else _READY_TIMEOUT_S)
             first_ready_at: float | None = None
+            redirect_seen_at: float | None = None
             while True:
+                url_ready = (
+                    _is_new_chat_url(result.url)
+                    if new_chat
+                    else (_chat_url_identity(result.url) == target_ident if want_target else True)
+                )
                 base_ready = (
                     bool(state.get("ready"))
                     and not state.get("stale_page")
                     and not state.get("generating")
-                    and (not new_chat or _is_new_chat_url(result.url))
+                    and url_ready
                 )
                 if base_ready:
                     ui_ready = state.get("mode_ready") is not False and state.get("ui_settled") is not False
@@ -490,7 +554,13 @@ async def _ready(lease: TabLease, cfg, result, new_chat, *, force_reload: bool =
                         _check(installed)
                         if not installed.get("installed"):
                             raise CdpError(installed.get("error") or "Network tap unavailable")
-                        return
+                        return bool(did_load)
+                elif (want_target and did_load and state.get("ready") and not state.get("stale_page")
+                      and not state.get("generating") and _is_new_chat_url(result.url)):
+                    now_t = monotonic()
+                    redirect_seen_at = now_t if redirect_seen_at is None else redirect_seen_at
+                    if now_t - redirect_seen_at >= _TARGET_REDIRECT_GRACE_S:
+                        raise CdpError("目标会话不存在或已重定向到新对话页")
                 elif did_load and state.get("stale_page") and monotonic() - loop_start >= _STALE_NAV_GRACE_S:
                     # Same-URL Page.navigate did not trigger an actual document unload; fall through to Page.reload.
                     break
@@ -1328,6 +1398,7 @@ class GeminiWebDriver:
     async def ask(self, prompt, *, thinking_level="auto", model="auto", new_chat=False, tab_id=None,
                   complexity=None, skip_if_followup=None, strict_model: bool = False,
                   files=None, download_media=False, timeout_s=0.0, reuse_chat_limit: str | None = None,
+                  target_url: str = "",
                   cancel_event: asyncio.Event | None = None,
                   on_progress: Any = None, on_event: Any = None, on_text: Any = None,
                   on_model_applied: Any = None) -> GeminiWebResult:
@@ -1350,8 +1421,9 @@ class GeminiWebDriver:
 
         async def run():
             cur_task_id = task_id
+            resume_by_url = not new_chat and _is_resumable_chat_url(target_url)
             async with self.pool.lease_tab(
-                tab_id, new_chat, strict_affinity=bool(tab_id and not new_chat)
+                tab_id, new_chat, strict_affinity=bool(tab_id and not new_chat and not resume_by_url)
             ) as lease:
                 cdp = lease.cdp
                 result.tab_id = lease.tab_id
@@ -1359,21 +1431,15 @@ class GeminiWebDriver:
                 aborted_err = False
                 tmp_prompt_file: Path | None = None
                 try:
-                    was_dirty = self.pool.is_dirty(lease.tab_id)
-                    reset = new_chat
-                    if was_dirty:
-                        reset = True
-                        result.tab_reset_reason = "dirty_tab"
-                    elif tab_id and lease.tab_id != tab_id:
-                        reset = True
-                        result.tab_reset_reason = "tab_changed"
-                    elif reuse_chat_limit is not None and not tab_id:
-                        reset = self.pool.decide_new_chat(lease.tab_id, reuse_chat_limit, False)
-                        if reset:
-                            result.tab_reset_reason = f"reuse_limit:{reuse_chat_limit}"
-                    elif new_chat:
-                        result.tab_reset_reason = "new_chat"
-                    await _ready(lease, self.config, result, reset, force_reload=was_dirty)
+                    was_dirty, reset, reason = _resolve_tab_reset_state(
+                        self.pool, lease.tab_id, tab_id, new_chat, reuse_chat_limit, resume_by_url,
+                    )
+                    if reason:
+                        result.tab_reset_reason = reason
+                    did_load = await _ready(lease, self.config, result, reset, force_reload=was_dirty,
+                                            target_url=target_url if resume_by_url else "")
+                    if did_load:
+                        self._tab_modes.pop(lease.tab_id, None)
                     if was_dirty:
                         self.pool.consume_dirty(lease.tab_id)
                     previous = self._tab_modes.get(lease.tab_id)
@@ -1385,6 +1451,7 @@ class GeminiWebDriver:
                         and skip_if_followup
                         and tab_id == lease.tab_id
                         and not reset
+                        and not did_load
                         and not escalated
                     )
                     if skip and previous:

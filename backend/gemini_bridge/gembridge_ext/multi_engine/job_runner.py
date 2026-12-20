@@ -639,6 +639,7 @@ def _persist_session_state(
     quota_after: dict[str, Any] | None = None,
     changed_files: list[str] | None = None,
     last_status: str = "",
+    chat_url: str = "",
 ) -> None:
     if not tid:
         return
@@ -753,6 +754,9 @@ def _persist_session_state(
         "declaredFiles": list(tracked_files),
         "observedReadFiles": merged_observed,
         "lastResumeCacheMiss": last_resume_cache_miss,
+        "chatUrl": (
+            str(chat_url or "").strip() if last_status not in ("failed", "error", "interrupted") else ""
+        ) or (str(prev_sess.get("chatUrl") or "").strip() if is_resumed else ""),
         **usage_fields,
     })
 
@@ -1228,6 +1232,11 @@ class _JobRunState:
                 explicit_model=self.model,
                 explicit_effort=self.effort,
                 conversation_id=session_id,
+                target_url=(
+                    str(self.prev_sess.get("chatUrl") or "").strip()
+                    if (session_id and isinstance(self.prev_sess, dict))
+                    else ""
+                ),
                 force_new_chat=(
                     self.norm_session_policy in ("fresh_clean", "fresh_with_handoff")
                     or (bool(str(self.conversation_id or "").strip()) and not session_id)
@@ -1291,6 +1300,7 @@ class _JobRunState:
             quota_after=quota_after,
             changed_files=changed_files,
             last_status=last_status,
+            chat_url=str((self.result or {}).get("chatUrl") or "") if isinstance(self.result, dict) else "",
         )
 
     async def _retry_readonly_turn(

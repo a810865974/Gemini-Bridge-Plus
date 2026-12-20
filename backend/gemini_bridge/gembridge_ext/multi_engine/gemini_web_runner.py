@@ -25,6 +25,7 @@ from ..gemini_web import (
     resolve_gemini_web_route,
     restart_chrome,
 )
+from ..gemini_web.cdp_client import is_gemini_chat_url
 from ..gemini_web.chat_pruner import (
     DEFAULT_MAX_OWNED_CHATS,
     extract_gemini_chat_id,
@@ -596,9 +597,11 @@ def _build_consult_output(
     if res.error:
         raw_parts.append(f"\n[error] {res.error}")
 
+    valid_chat_url = _resolve_target_chat_url(str(getattr(res, "url", "") or ""), "", False) if res.ok else ""
     out: dict[str, Any] = {
         "status": status,
         "threadId": res.tab_id or "",
+        "chatUrl": valid_chat_url,
         "assistantText": res.text or "",
         "error": res.error or ("" if res.ok else f"{label} {res.status}"),
         "errorKind": error_kind,
@@ -634,6 +637,15 @@ def _build_consult_output(
     return out
 
 
+def _resolve_target_chat_url(target_url: str, conversation_id: str, force_new_chat: bool) -> str:
+    if force_new_chat:
+        return ""
+    for candidate in (str(target_url or "").strip(), str(conversation_id or "").strip()):
+        if candidate and is_gemini_chat_url(candidate) and extract_gemini_chat_id(candidate):
+            return candidate
+    return ""
+
+
 async def run_gemini_web_consult(
     *,
     prompt: str,
@@ -643,6 +655,7 @@ async def run_gemini_web_consult(
     explicit_effort: str = "",
     routing_prompt: str | None = None,
     conversation_id: str = "",
+    target_url: str = "",
     force_new_chat: bool = False,
     timeout_sec: int | None = None,
     cancel_event: asyncio.Event | None = None,
@@ -680,9 +693,11 @@ async def run_gemini_web_consult(
     _emit(on_progress, f"连接 {label}（{level}）...")
     _emit(on_event, time.monotonic())
 
+    resolved_target_url = _resolve_target_chat_url(target_url, conversation_id, force_new_chat)
     tab_id = None if force_new_chat else (str(conversation_id or "").strip() or None)
+    new_chat = False if resolved_target_url else (tab_id is None)
     reuse = {}
-    if tab_id is None and driver is None and not force_new_chat:
+    if tab_id is None and not resolved_target_url and driver is None and not force_new_chat:
         # Only the driver knows which free tab was actually leased.
         reuse["reuse_chat_limit"] = settings["geminiWebReuseChatLimit"]
     strict_model = explicit_model.lower() not in ("", "auto", "web_auto")
@@ -691,11 +706,12 @@ async def run_gemini_web_consult(
         model=route["model"],
         thinking_level=level,
         complexity=route["complexity"],
-        skip_if_followup=(tab_id is not None and explicit_model.lower() in ("", "auto")
+        skip_if_followup=((tab_id is not None or bool(resolved_target_url)) and explicit_model.lower() in ("", "auto")
                           and explicit_effort in ("", "auto")),
         strict_model=strict_model,
-        new_chat=tab_id is None,
+        new_chat=new_chat,
         tab_id=tab_id,
+        target_url=resolved_target_url,
         timeout_s=float(timeout_sec),
         cancel_event=cancel_event,
         on_progress=on_progress,
@@ -712,7 +728,10 @@ async def run_gemini_web_consult(
         status, error_kind = "completed", ""
         if driver is None and not (cancel_event is not None and cancel_event.is_set()):
             port = int(getattr(getattr(drv, "config", None), "port", DEFAULT_CDP_PORT) or DEFAULT_CDP_PORT)
-            allow_register_new = bool(force_new_chat or getattr(res, "tab_reset_reason", ""))
+            allow_register_new = bool(
+                not resolved_target_url
+                and (force_new_chat or getattr(res, "tab_reset_reason", ""))
+            )
             await _maybe_prune_owned_chats(
                 drv, res, default_state_dir(), port, allow_register_new=allow_register_new,
             )
