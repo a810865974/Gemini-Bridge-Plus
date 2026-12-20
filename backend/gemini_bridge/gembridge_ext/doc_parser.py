@@ -891,6 +891,8 @@ def parse_doc_impl(
         if any(part.casefold() == ".git" for part in p.parts):
             raise PermissionError("Git metadata is not a project document.")
         target = p.resolve()
+        if any(part.casefold() == ".git" for part in target.parts):
+            raise PermissionError("Git metadata is not a project document.")
         if _is_blocked_path(target, blocked_roots):
             raise PermissionError("Refused: cannot read documents inside Gemini Bridge internal state directory.")
     if not target.is_file():

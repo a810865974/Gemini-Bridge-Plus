@@ -24,6 +24,8 @@ from . import ai_reviewer
 _SUPPORTED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"})
 _VISUAL_MAX_DIM = 1800
 _VISUAL_MAX_BYTES = 2 * 1024 * 1024
+_VISUAL_MAX_INPUT_BYTES = 50 * 1024 * 1024
+_VISUAL_MAX_IMAGE_PIXELS = 40_000_000
 _VISUAL_DEFAULT_FULL_DPI = 150
 _VISUAL_DEFAULT_CROP_DPI = 300
 _VISUAL_MIN_DPI = 72
@@ -46,29 +48,14 @@ def _resolve_target_path(
     blocked_roots: tuple[Path, ...] = (),
     path_guard: Callable[[Path, str], Path] | None = None,
 ) -> Path:
-    text = str(raw_path or "").strip()
-    if not text:
-        raise ValueError("path is required.")
-    root_resolved = project_root.resolve()
-    if path_guard is not None:
-        resolved = Path(path_guard(root_resolved, text)).resolve()
-    else:
-        p = Path(text)
-        if not p.is_absolute():
-            p = root_resolved / p
-        resolved = p.resolve()
-    try:
-        rel = resolved.relative_to(root_resolved)
-    except ValueError as exc:
-        raise PermissionError(f"Path escapes project root: {raw_path}") from exc
-    if ".git" in rel.parts:
-        raise PermissionError(f"Access to .git directory is blocked: {raw_path}")
-    for blk in blocked_roots:
-        try:
-            resolved.relative_to(blk.resolve())
-            raise PermissionError(f"Access to protected directory is blocked: {raw_path}")
-        except ValueError:
-            pass
+    from .power_pack import _safe_resolve_in_root
+
+    resolved = _safe_resolve_in_root(
+        project_root,
+        raw_path,
+        path_guard=path_guard,
+        blocked_roots=blocked_roots,
+    )
     if not resolved.is_file():
         raise FileNotFoundError(f"File not found: {resolved}")
     return resolved
@@ -152,6 +139,11 @@ def _render_visual_jpeg(
     grid_overlay: bool,
 ) -> tuple[bytes, int, int, dict[str, Any]]:
     ext = target.suffix.lower()
+    fsize = target.stat().st_size
+    if fsize > _VISUAL_MAX_INPUT_BYTES:
+        raise ValueError(
+            f"Visual file exceeds {_VISUAL_MAX_INPUT_BYTES // (1024 * 1024)} MiB input limit ({fsize} bytes)."
+        )
     if ext == ".pdf":
         try:
             import pymupdf as fitz
@@ -212,8 +204,18 @@ def _render_visual_jpeg(
     if ext in _SUPPORTED_IMAGE_EXTS:
         from PIL import Image
 
-        with Image.open(target) as im:
-            work = im.copy()
+        try:
+            with Image.open(target) as im:
+                w0, h0 = im.size
+                if w0 <= 0 or h0 <= 0:
+                    raise ValueError(f"Invalid image dimensions: {w0}x{h0}.")
+                if w0 * h0 > _VISUAL_MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"Image exceeds {_VISUAL_MAX_IMAGE_PIXELS:,} pixel limit ({w0}x{h0} = {w0 * h0:,} px)."
+                    )
+                work = im.copy()
+        except Image.DecompressionBombError as exc:
+            raise ValueError(f"Image exceeds safe pixel decompression limit: {exc}") from exc
         if crop_box is not None:
             x0, y0, x1, y1 = crop_box
             w0, h0 = work.size

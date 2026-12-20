@@ -191,6 +191,25 @@ class VisualInspectorTests(unittest.TestCase):
                     visual_inspector.inspect_visual_impl(
                         "_state/secret.png", "q", project_root=root, state_dir=state, blocked_roots=(state.resolve(),),
                     )
+                git_dir = root / ".GIT"
+                git_dir.mkdir(exist_ok=True)
+                Image.new("RGB", (20, 20), (255, 255, 255)).save(git_dir / "leak.png")
+                with self.assertRaises(PermissionError):
+                    visual_inspector.inspect_visual_impl(
+                        ".GIT/leak.png", "q", project_root=root, state_dir=state, blocked_roots=(state.resolve(),),
+                    )
+                normal_img = root / "normal.png"
+                Image.new("RGB", (60, 60), (255, 255, 255)).save(normal_img)
+                with patch.object(visual_inspector, "_VISUAL_MAX_INPUT_BYTES", 10):
+                    with self.assertRaises(ValueError):
+                        visual_inspector.inspect_visual_impl(
+                            "normal.png", "q", project_root=root, state_dir=state,
+                        )
+                with patch.object(visual_inspector, "_VISUAL_MAX_IMAGE_PIXELS", 1000):
+                    with self.assertRaises(ValueError):
+                        visual_inspector.inspect_visual_impl(
+                            "normal.png", "q", project_root=root, state_dir=state,
+                        )
 
         # Verify _call_flash_vlm: sends Authorization header, enable_thinking=False, falls back on HTTP 400
         seen_reqs: list[tuple[dict, dict]] = []
