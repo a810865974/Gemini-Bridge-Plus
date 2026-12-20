@@ -10,7 +10,7 @@
     gemini: "icons/avatar-gemini.png",
     codex: ENGINE_META?.codex?.avatar || "icons/avatar-gpt.png",
     agy: ENGINE_META?.agy?.avatar || "icons/avatar-agy.png",
-    copilot_web: ENGINE_META?.copilot_web?.avatar || "icons/avatar-gpt.png",
+    copilot_web: ENGINE_META?.copilot_web?.avatar || "icons/avatar-copilot.png",
   };
   const mergeActions = new Set([
     "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",

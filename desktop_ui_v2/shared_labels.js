@@ -111,7 +111,7 @@
       color: "#7c3aed", background: "rgba(124, 58, 237, 0.14)",
     }),
     copilot_web: Object.freeze({
-      name: "Copilot Web", shortName: "Copilot Web", readonly: true, avatar: "icons/avatar-gpt.png",
+      name: "Copilot Web", shortName: "Copilot Web", readonly: true, avatar: "icons/avatar-copilot.png",
       color: "#0284c7", background: "rgba(2, 132, 199, 0.14)",
     }),
   });

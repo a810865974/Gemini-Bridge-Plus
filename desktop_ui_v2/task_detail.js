@@ -275,7 +275,7 @@
           if (key === "codex") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gpt.png" alt="Codex" /></span>`;
           if (key === "gemini_web") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gemini.png" alt="Gemini Web 1" /><span class="td-hu-badge">1</span></span>`;
           if (key === "gemini_web_2") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gemini.png" alt="Gemini Web 2" /><span class="td-hu-badge">2</span></span>`;
-          if (key === "copilot_web") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-gpt.png" alt="Copilot Web" /><span class="td-hu-badge">C</span></span>`;
+          if (key === "copilot_web") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-copilot.png" alt="Copilot Web" /></span>`;
           return `<span class="td-hu-val">${esc(key.toUpperCase())}</span>`;
         };
         const fmtTokShort = (n) => {
