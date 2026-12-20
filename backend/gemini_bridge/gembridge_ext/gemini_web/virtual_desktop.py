@@ -8,8 +8,11 @@ cross-process window moves with graceful fallback if a future build changes IIDs
 from __future__ import annotations
 
 import ctypes as ct
+import logging
 import os
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # Public documented COM CLSID / IID (stable across Win10 1507 through Win11 24H2+).
 CLSID_VIRTUAL_DESKTOP_MANAGER = "{AA509086-5CA9-4C25-8F95-589D3C07B48A}"
@@ -240,7 +243,7 @@ def _com_same_object(ptr_a: ct.c_void_p | None, ptr_b: ct.c_void_p | None) -> bo
 
 
 def move_window_to_secondary_desktop(hwnd: int, *, create_if_missing: bool = True) -> dict[str, Any]:
-    """Move ``hwnd`` to a non-active Virtual Desktop (index 1, or index 0 if user is currently on index 1). Never raises."""
+    """Move ``hwnd`` to fixed Virtual Desktop index 1 (Desktop 2); never bounce back to index 0. Never raises."""
     if os.name != "nt" or not hwnd:
         return {"ok": False, "moved": False, "reason": "unsupported_platform"}
     try:
@@ -265,15 +268,28 @@ def move_window_to_secondary_desktop(hwnd: int, *, create_if_missing: bool = Tru
                         hr_cur = get_cur(mgr, ct.byref(cur))
                     if hr_cur == 0 and cur.value:
                         current_desktop = cur
-                        if _com_same_object(current_desktop, target_desktop):
-                            alt_desktop, _ = _get_desktop_at(mgr, spec, 0, create_if_missing=False)
-                            _com_release(target_desktop)
-                            target_desktop = alt_desktop
+                        if _com_same_object(current_desktop, target_desktop) and is_window_on_current_desktop(hwnd) is True:
+                            res = {
+                                "ok": True, "moved": True, "alreadyOnTarget": True,
+                                "targetIndex": 1, "createdDesktop": False, "build": spec[1],
+                            }
+                            logger.info("virtual_desktop_move hwnd=%s target_index=1 result=%s", hwnd, res)
+                            return res
                 move_fn = _vtable_fn(mgr, move_slot, ct.c_long, ct.c_void_p, ct.c_void_p)
                 hr = move_fn(mgr, view, target_desktop)
                 if hr != 0:
-                    return {"ok": False, "moved": False, "reason": f"move_hr_0x{hr & 0xFFFFFFFF:08X}", "build": spec[1]}
-                return {"ok": True, "moved": True, "createdDesktop": created, "build": spec[1]}
+                    res = {
+                        "ok": False, "moved": False, "targetIndex": 1,
+                        "reason": f"move_hr_0x{hr & 0xFFFFFFFF:08X}", "build": spec[1],
+                    }
+                    logger.info("virtual_desktop_move hwnd=%s target_index=1 result=%s", hwnd, res)
+                    return res
+                res = {
+                    "ok": True, "moved": True, "alreadyOnTarget": False,
+                    "targetIndex": 1, "createdDesktop": created, "build": spec[1],
+                }
+                logger.info("virtual_desktop_move hwnd=%s target_index=1 result=%s", hwnd, res)
+                return res
             finally:
                 _com_release(current_desktop)
                 _com_release(target_desktop)
@@ -281,7 +297,9 @@ def move_window_to_secondary_desktop(hwnd: int, *, create_if_missing: bool = Tru
                 _com_release(mgr)
                 _com_release(sp)
     except Exception as exc:
-        return {"ok": False, "moved": False, "reason": str(exc) or exc.__class__.__name__}
+        res = {"ok": False, "moved": False, "reason": str(exc) or exc.__class__.__name__}
+        logger.info("virtual_desktop_move hwnd=%s target_index=1 result=%s", hwnd, res)
+        return res
 
 
 def move_window_to_current_desktop(hwnd: int) -> bool:
@@ -309,7 +327,9 @@ def move_window_to_current_desktop(hwnd: int) -> bool:
                 if hr != 0 or not current_desktop.value:
                     return False
                 move_fn = _vtable_fn(mgr, move_slot, ct.c_long, ct.c_void_p, ct.c_void_p)
-                return move_fn(mgr, view, current_desktop) == 0
+                ok = move_fn(mgr, view, current_desktop) == 0
+                logger.info("virtual_desktop_move_current hwnd=%s ok=%s", hwnd, ok)
+                return ok
             finally:
                 _com_release(current_desktop)
                 _com_release(view)

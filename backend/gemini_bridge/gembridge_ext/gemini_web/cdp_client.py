@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import uuid
 from typing import Any, Callable
@@ -19,6 +20,8 @@ from urllib.parse import quote, urlparse
 import httpx
 import websockets
 from websockets.exceptions import ConnectionClosed
+
+logger = logging.getLogger(__name__)
 
 CDP_HOST = "127.0.0.1"
 DEFAULT_CDP_PORT = int(os.environ.get("GEMINI_CDP_PORT") or 9222)
@@ -158,6 +161,7 @@ async def create_tab(
             target_id = str(res.get("targetId") or "")
             if not target_id:
                 return None
+            logger.info("cdp_tab_created tab_id=%s url=%s port=%s source=Target.createTarget", target_id, url, port)
             for t in await list_targets(port, timeout=timeout):
                 if str(t.get("id") or "") == target_id:
                     return t
@@ -193,6 +197,7 @@ async def create_tab(
         if res.status_code == 200:
             data = res.json()
             if isinstance(data, dict):
+                logger.info("cdp_tab_created tab_id=%s url=%s port=%s source=json_new", data.get("id"), url, port)
                 return data
 
     fallback = await _try_browser_target()

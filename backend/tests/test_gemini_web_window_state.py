@@ -200,6 +200,184 @@ class TestGeminiWebWindowState(unittest.TestCase):
         with patch.object(gw_driver.os, "name", "posix"):
             self.assertTrue(asyncio.run(d_fg._should_bring_to_front()))
 
+    def test_move_window_to_secondary_desktop_fixed_index1_and_idempotent(self) -> None:
+        import ctypes as ct
+        from gemini_bridge.gembridge_ext.gemini_web import virtual_desktop as vd
+
+        fake_mgr = ct.c_void_p(0x1000)
+        fake_view = ct.c_void_p(0x2000)
+        fake_d1 = ct.c_void_p(0x3001)
+        fake_spec = ("{IID}", "win11_24h2", False, 4, 6, 7, 11)
+        move_calls: list[tuple[int, int]] = []
+
+        def fake_vtable_fn(obj, slot, restype, *argtypes):
+            if slot == 6:  # GetCurrentDesktop -> returns same ptr as index 1
+                def _get_cur(_m, out_ptr):
+                    out_ptr._obj.value = 0x3001
+                    return 0
+                return _get_cur
+            if slot == 4:  # MoveWindowToDesktop
+                def _move(_m, view_p, desk_p):
+                    move_calls.append((view_p.value, desk_p.value))
+                    return 0
+                return _move
+            raise AssertionError(f"unexpected slot {slot}")
+
+        # Case 1: User is on Desktop 2 AND window is already on Desktop 2 -> alreadyOnTarget, no move, never index 0
+        with patch.object(vd.os, "name", "nt"), \
+             patch.object(vd, "_ComScope"), \
+             patch.object(vd, "_co_create_instance", return_value=ct.c_void_p(0x500)), \
+             patch.object(vd, "_acquire_internal_manager", return_value=(fake_mgr, fake_spec)), \
+             patch.object(vd, "_get_view_for_hwnd", return_value=fake_view), \
+             patch.object(vd, "_get_desktop_at", return_value=(fake_d1, False)) as get_desk, \
+             patch.object(vd, "_vtable_fn", side_effect=fake_vtable_fn), \
+             patch.object(vd, "_com_same_object", return_value=True), \
+             patch.object(vd, "is_window_on_current_desktop", return_value=True), \
+             patch.object(vd, "_com_release"):
+            res = vd.move_window_to_secondary_desktop(777)
+        self.assertTrue(res["ok"] and res["moved"] and res["alreadyOnTarget"])
+        self.assertEqual(res["targetIndex"], 1)
+        self.assertEqual(move_calls, [])
+        get_desk.assert_called_once_with(fake_mgr, fake_spec, 1, create_if_missing=True)
+
+        # Case 2: User is on Desktop 2, window is on Desktop 1 -> moves to fixed index 1 (never index 0)
+        with patch.object(vd.os, "name", "nt"), \
+             patch.object(vd, "_ComScope"), \
+             patch.object(vd, "_co_create_instance", return_value=ct.c_void_p(0x500)), \
+             patch.object(vd, "_acquire_internal_manager", return_value=(fake_mgr, fake_spec)), \
+             patch.object(vd, "_get_view_for_hwnd", return_value=fake_view), \
+             patch.object(vd, "_get_desktop_at", return_value=(fake_d1, False)) as get_desk2, \
+             patch.object(vd, "_vtable_fn", side_effect=fake_vtable_fn), \
+             patch.object(vd, "_com_same_object", return_value=True), \
+             patch.object(vd, "is_window_on_current_desktop", return_value=False), \
+             patch.object(vd, "_com_release"):
+            res2 = vd.move_window_to_secondary_desktop(777)
+        self.assertTrue(res2["ok"] and res2["moved"] and not res2["alreadyOnTarget"])
+        self.assertEqual(move_calls, [(0x2000, 0x3001)])
+        get_desk2.assert_called_once_with(fake_mgr, fake_spec, 1, create_if_missing=True)
+
+    def test_move_window_to_current_desktop_releases_com_pointers(self) -> None:
+        import ctypes as ct
+        from gemini_bridge.gembridge_ext.gemini_web import virtual_desktop as vd
+
+        fake_mgr = ct.c_void_p(0x1000)
+        fake_view = ct.c_void_p(0x2000)
+        fake_spec = ("{IID}", "win11_24h2", False, 4, 6, 7, 11)
+        released: list[int] = []
+
+        def fake_vtable_fn(obj, slot, restype, *argtypes):
+            if slot == 6:
+                def _get_cur(_m, out_ptr):
+                    out_ptr._obj.value = 0x4001
+                    return 0
+                return _get_cur
+            if slot == 4:
+                return lambda _m, _v, _d: 0
+            raise AssertionError(f"unexpected slot {slot}")
+
+        with patch.object(vd.os, "name", "nt"), \
+             patch.object(vd, "_ComScope"), \
+             patch.object(vd, "_co_create_instance", return_value=ct.c_void_p(0x500)), \
+             patch.object(vd, "_acquire_internal_manager", return_value=(fake_mgr, fake_spec)), \
+             patch.object(vd, "_get_view_for_hwnd", return_value=fake_view), \
+             patch.object(vd, "_vtable_fn", side_effect=fake_vtable_fn), \
+             patch.object(vd, "_com_release", side_effect=lambda p: released.append(p.value) if p else None):
+            ok = vd.move_window_to_current_desktop(888)
+        self.assertTrue(ok)
+        self.assertIn(0x4001, released)
+
+    def test_copilot_cold_start_uses_copilot_url_and_secondary_move_no_skip(self) -> None:
+        from gemini_bridge.gembridge_ext.copilot_web.driver import COPILOT_HOME_URL
+        from gemini_bridge.gembridge_ext.multi_engine.copilot_web_runner import _build_copilot_pool_config
+
+        self.assertEqual(_build_copilot_pool_config({}, 9222).startup_url, COPILOT_HOME_URL)
+        self.assertEqual(chrome_pool.ChromePoolConfig().startup_url, chrome_pool.APP_URL)
+
+        cfg = chrome_pool.ChromePoolConfig(port=9222)
+        with patch.object(chrome_pool.os, "name", "nt"), \
+             patch.object(chrome_pool, "_windows_find_chrome_windows", return_value=[
+                 {"hwnd": 101, "minimized": False, "onCurrentDesktop": False},
+             ]), \
+             patch.object(chrome_pool, "move_window_to_secondary_desktop", return_value={"moved": True}) as move, \
+             patch("ctypes.WinDLL", create=True):
+            result = chrome_pool._windows_move_to_secondary_desktop(cfg)
+        self.assertTrue(result["moved"])
+        move.assert_called_once_with(101, create_if_missing=True)
+
+    def test_reap_owned_blank_tabs_respects_warm_strict_waiters_and_errors(self) -> None:
+        pool = chrome_pool.ChromeTabPool()
+        pool._owned_tabs.update({"stale_blank", "warm_blank", "strict_blank", "chat_tab", "busy_tab"})
+        pool._released["stale_blank"] = 10.0
+        pool._released["warm_blank"] = 99.0
+        pool._strict_waiters["strict_blank"] = 1
+        pool._busy["busy_tab"] = object()
+        tabs = [
+            {"id": "stale_blank", "url": chrome_pool.APP_URL},
+            {"id": "warm_blank", "url": chrome_pool.APP_URL},
+            {"id": "strict_blank", "url": chrome_pool.APP_URL},
+            {"id": "chat_tab", "url": chrome_pool.APP_URL + "/real_chat"},
+            {"id": "busy_tab", "url": chrome_pool.APP_URL},
+            {"id": "manual_blank", "url": chrome_pool.APP_URL},
+        ]
+        with patch.object(chrome_pool, "list_gemini_tabs", new=AsyncMock(return_value=tabs)), \
+             patch.object(chrome_pool, "close_tab", new=AsyncMock(return_value=True)) as close_mock, \
+             patch.object(pool._sessions, "close_tab", new=AsyncMock()):
+            asyncio.run(pool._reap_owned_blank_tabs())
+        close_mock.assert_awaited_once_with("stale_blank", pool.config.port)
+        self.assertNotIn("stale_blank", pool._owned_tabs)
+        self.assertIn("warm_blank", pool._owned_tabs)
+        self.assertIn("strict_blank", pool._owned_tabs)
+        self.assertIn("chat_tab", pool._owned_tabs)
+        self.assertEqual(pool._reaping_tabs, set())
+
+        # Errors in close_tab must be isolated and leave _reaping_tabs clean.
+        pool._owned_tabs.add("err_blank")
+        pool._released["err_blank"] = 1.0
+        tabs_err = [
+            {"id": "err_blank", "url": chrome_pool.APP_URL},
+            {"id": "warm_blank", "url": chrome_pool.APP_URL},
+        ]
+        with patch.object(chrome_pool, "list_gemini_tabs", new=AsyncMock(return_value=tabs_err)), \
+             patch.object(chrome_pool, "close_tab", new=AsyncMock(side_effect=RuntimeError("cdp err"))):
+            asyncio.run(pool._reap_owned_blank_tabs(keep_tab_id="warm_blank"))
+        self.assertEqual(pool._reaping_tabs, set())
+        self.assertIn("err_blank", pool._owned_tabs)
+
+    def test_reap_rechecks_url_before_close_and_drain_waits_for_reaping(self) -> None:
+        pool = chrome_pool.ChromeTabPool()
+        pool._owned_tabs.update({"navigated", "warm"})
+        pool._released["navigated"] = 10.0
+        pool._released["warm"] = 50.0
+        initial_tabs = [
+            {"id": "navigated", "url": chrome_pool.APP_URL},
+            {"id": "warm", "url": chrome_pool.APP_URL},
+        ]
+        # User navigates `navigated` to a real conversation before close_tab executes.
+        after_nav_tabs = [
+            {"id": "navigated", "url": chrome_pool.APP_URL + "/user_chat"},
+            {"id": "warm", "url": chrome_pool.APP_URL},
+        ]
+        with patch.object(chrome_pool, "list_gemini_tabs", new=AsyncMock(side_effect=[initial_tabs, after_nav_tabs])), \
+             patch.object(chrome_pool, "close_tab", new=AsyncMock(return_value=True)) as close_mock:
+            asyncio.run(pool._reap_owned_blank_tabs(keep_tab_id="warm"))
+        close_mock.assert_not_awaited()
+        self.assertEqual(pool._reaping_tabs, set())
+
+        # drain_and_close must wait until in-flight _reaping_tabs finishes.
+        async def _check_drain() -> bool:
+            p2 = chrome_pool.ChromeTabPool()
+            p2._reaping_tabs.add("r1")
+            drain_task = asyncio.create_task(p2.drain_and_close())
+            await asyncio.sleep(0.02)
+            still_waiting = not drain_task.done()
+            async with p2._lock:
+                p2._reaping_tabs.clear()
+                p2._changed.set()
+            await drain_task
+            return still_waiting
+
+        self.assertTrue(asyncio.run(_check_drain()))
+
 
 if __name__ == "__main__":
     unittest.main()

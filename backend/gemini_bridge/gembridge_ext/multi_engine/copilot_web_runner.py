@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 from typing import Any, Callable
 
-from ..copilot_web.driver import CopilotWebDriver, CopilotWebResult
+from ..copilot_web.driver import COPILOT_HOME_URL, CopilotWebDriver, CopilotWebResult
 from ..gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError
 from ..gemini_web.chrome_pool import ChromePoolConfig, ensure_chrome_running
 
@@ -15,6 +15,7 @@ def _build_copilot_pool_config(cfg: dict[str, Any], port: int) -> ChromePoolConf
     pool_cfg = ChromePoolConfig(
         port=port,
         window_mode=str(cfg.get("geminiWebWindowMode") or "minimized"),
+        startup_url=COPILOT_HOME_URL,
     )
     chrome_path = str(cfg.get("geminiWebChromePath") or "").strip()
     if chrome_path:
