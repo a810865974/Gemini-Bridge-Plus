@@ -27,6 +27,7 @@ from ..gemini_web.cdp_client import (
 )
 from ..gemini_web.cdp_helpers import _safe_int, _sleep_or_cancel
 from .downloads import extract_copilot_blob_downloads
+from .upload_guard import CopilotUploadMonitor, click_send_and_verify, wait_for_upload_ready
 
 COPILOT_HOME_URL = "https://copilot.cloud.microsoft/"
 _COPILOT_HOSTS = frozenset({"copilot.cloud.microsoft", "m365.cloud.microsoft", "copilot.microsoft.com"})
@@ -458,8 +459,8 @@ _CLICK_SEND_OR_RETRY_JS = r"""
       vis(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
       && /发送|submit|send/i.test(b.getAttribute('aria-label') || b.title || '')
     );
-    if (btn) { btn.click(); return true; }
-    return false;
+    if (btn) { btn.click(); return { clicked: true }; }
+    return { clicked: false };
   }
   const responses = [...document.querySelectorAll('[data-testid="copilot-message-div"], .fai-CopilotMessage[role="article"]')].filter(vis);
   const last = responses.length ? responses[responses.length - 1] : null;
@@ -724,10 +725,11 @@ class CopilotWebDriver:
         files: list[Path],
         cancel_event: asyncio.Event | None = None,
         deadline: float | None = None,
-    ) -> None:
+        on_progress: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
         resolved = [str(p.resolve()) for p in files if p.is_file()]
         if not resolved:
-            return
+            return {"ok": True, "reason": "no_files"}
 
         def _rem_timeout(cap: float) -> float | None:
             if deadline is None:
@@ -737,108 +739,84 @@ class CopilotWebDriver:
                 return None
             return min(cap, rem)
 
-        selector = 'input[type="file"]#upload-file-button, input[type="file"]'
-        object_id = ""
-        eval_t = _rem_timeout(3.0)
-        if eval_t is None:
-            return
-        try:
-            eval_res = await cdp.send(
-                "Runtime.evaluate",
-                {
-                    "expression": f"document.querySelector({json.dumps(selector)})",
-                    "returnByValue": False,
-                },
-                timeout=eval_t,
-            )
-            if isinstance(eval_res, dict):
-                result_obj = eval_res.get("result")
-                if isinstance(result_obj, dict):
-                    object_id = str(result_obj.get("objectId") or "")
-        except Exception:
+        async with CopilotUploadMonitor(cdp, deadline=deadline) as monitor:
+            selector = 'input[type="file"]#upload-file-button, input[type="file"]'
             object_id = ""
-        if cancel_event is not None and cancel_event.is_set():
-            return
-        if deadline is not None and time.monotonic() >= deadline:
-            return
-        uploaded = False
-        if object_id:
+            eval_t = _rem_timeout(3.0)
+            if eval_t is None:
+                return {"ok": False, "reason": "deadline_exceeded"}
             try:
+                eval_res = await cdp.send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": f"document.querySelector({json.dumps(selector)})",
+                        "returnByValue": False,
+                    },
+                    timeout=eval_t,
+                )
+                if isinstance(eval_res, dict):
+                    result_obj = eval_res.get("result")
+                    if isinstance(result_obj, dict):
+                        object_id = str(result_obj.get("objectId") or "")
+            except Exception:
+                object_id = ""
+            if cancel_event is not None and cancel_event.is_set():
+                return {"ok": False, "reason": "cancelled"}
+            if deadline is not None and time.monotonic() >= deadline:
+                return {"ok": False, "reason": "deadline_exceeded"}
+            uploaded = False
+            if object_id:
+                try:
+                    set_t = _rem_timeout(10.0)
+                    if set_t is None:
+                        return {"ok": False, "reason": "deadline_exceeded"}
+                    await cdp.send("DOM.setFileInputFiles", {"objectId": object_id, "files": resolved}, timeout=set_t)
+                    uploaded = True
+                except Exception:
+                    uploaded = False
+                finally:
+                    rel_t = _rem_timeout(2.0)
+                    if rel_t is not None:
+                        try:
+                            await cdp.send("Runtime.releaseObject", {"objectId": object_id}, timeout=rel_t)
+                        except Exception:
+                            pass
+            if not uploaded:
+                if cancel_event is not None and cancel_event.is_set():
+                    return {"ok": False, "reason": "cancelled"}
+                dom_en_t = _rem_timeout(3.0)
+                if dom_en_t is None:
+                    return {"ok": False, "reason": "deadline_exceeded"}
+                await cdp.send("DOM.enable", {}, timeout=dom_en_t)
+                doc_t = _rem_timeout(5.0)
+                if doc_t is None:
+                    return {"ok": False, "reason": "deadline_exceeded"}
+                root = await cdp.send("DOM.getDocument", {"depth": -1}, timeout=doc_t)
+                root_id = int((root.get("root") or {}).get("nodeId") or 0)
+                if not root_id:
+                    raise CdpError("Cannot query DOM document root for Copilot file upload.")
+                q_t = _rem_timeout(3.0)
+                if q_t is None:
+                    return {"ok": False, "reason": "deadline_exceeded"}
+                q = await cdp.send(
+                    "DOM.querySelector",
+                    {"nodeId": root_id, "selector": selector},
+                    timeout=q_t,
+                )
+                nid = int(q.get("nodeId") or 0)
+                if not nid:
+                    raise CdpError("Copilot file input element not found.")
+                if cancel_event is not None and cancel_event.is_set():
+                    return {"ok": False, "reason": "cancelled"}
                 set_t = _rem_timeout(10.0)
                 if set_t is None:
-                    return
-                await cdp.send("DOM.setFileInputFiles", {"objectId": object_id, "files": resolved}, timeout=set_t)
-                uploaded = True
-            except Exception:
-                uploaded = False
-            finally:
-                rel_t = _rem_timeout(2.0)
-                if rel_t is not None:
-                    try:
-                        await cdp.send("Runtime.releaseObject", {"objectId": object_id}, timeout=rel_t)
-                    except Exception:
-                        pass
-        if not uploaded:
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            dom_en_t = _rem_timeout(3.0)
-            if dom_en_t is None:
-                return
-            await cdp.send("DOM.enable", {}, timeout=dom_en_t)
-            doc_t = _rem_timeout(5.0)
-            if doc_t is None:
-                return
-            root = await cdp.send("DOM.getDocument", {"depth": -1}, timeout=doc_t)
-            root_id = int((root.get("root") or {}).get("nodeId") or 0)
-            if not root_id:
-                raise CdpError("Cannot query DOM document root for Copilot file upload.")
-            q_t = _rem_timeout(3.0)
-            if q_t is None:
-                return
-            q = await cdp.send(
-                "DOM.querySelector",
-                {"nodeId": root_id, "selector": selector},
-                timeout=q_t,
+                    return {"ok": False, "reason": "deadline_exceeded"}
+                await cdp.send("DOM.setFileInputFiles", {"nodeId": nid, "files": resolved}, timeout=set_t)
+            stems = [Path(f).stem.lower() for f in resolved]
+            return await wait_for_upload_ready(
+                cdp, stems, monitor, cancel_event=cancel_event, deadline=deadline,
+                on_progress=on_progress, sleep_fn=_sleep_or_cancel,
             )
-            nid = int(q.get("nodeId") or 0)
-            if not nid:
-                raise CdpError("Copilot file input element not found.")
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            set_t = _rem_timeout(10.0)
-            if set_t is None:
-                return
-            await cdp.send("DOM.setFileInputFiles", {"nodeId": nid, "files": resolved}, timeout=set_t)
-        stems = [Path(f).stem.lower() for f in resolved]
-        stems_json = json.dumps(stems, ensure_ascii=False)
-        wait_deadline = time.monotonic() + 12.0
-        if deadline is not None:
-            wait_deadline = min(wait_deadline, deadline)
-        while time.monotonic() < wait_deadline:
-            rem_wait = wait_deadline - time.monotonic()
-            if rem_wait <= 0.0:
-                break
-            if await _sleep_or_cancel(min(0.5, rem_wait), cancel_event):
-                return
-            ready_t = _rem_timeout(3.0)
-            if ready_t is None:
-                return
-            ready = await cdp.eval(
-                f"""(() => {{
-                    const stems = {stems_json};
-                    const scope = document.querySelector('[data-testid="chat-input-wrapper"]') || document.body;
-                    const txt = (scope?.innerText || '').toLowerCase();
-                    if (!stems.every(s => txt.includes(s))) return false;
-                    const busy = scope && scope.querySelector('[role="progressbar"], [aria-busy="true"]');
-                    return !busy;
-                }})()""",
-                timeout=ready_t,
-            )
-            if ready:
-                rem_after = wait_deadline - time.monotonic()
-                if rem_after > 0.0:
-                    await _sleep_or_cancel(min(0.8, rem_after), cancel_event)
-                break
 
     async def _submit_prompt(
         self,
@@ -870,13 +848,12 @@ class CopilotWebDriver:
             return False
         if _stopped():
             return False
-        clicked = await cdp.eval(f"({_CLICK_SEND_OR_RETRY_JS})('send')", timeout=3.0)
-        if not clicked:
-            if _stopped():
-                return False
-            await cdp.send("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}, timeout=2.0)
-            await cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}, timeout=2.0)
-        return True
+        ok, err_msg = await click_send_and_verify(
+            cdp, click_send_js=_CLICK_SEND_OR_RETRY_JS, cancel_event=cancel_event, deadline=deadline,
+        )
+        if not ok and err_msg:
+            raise CdpError(err_msg)
+        return ok
 
     def _sync_state_meta(self, st: dict[str, Any], last_url: str, last_model: str) -> tuple[str, str]:
         if st.get("url"):
@@ -1221,9 +1198,27 @@ class CopilotWebDriver:
             if time.monotonic() >= total_deadline:
                 return timed_out(str(st0.get("url") or tab["url"]))
             if upload_paths:
-                await self._upload_files(
-                    cdp, upload_paths, cancel_event=cancel_event, deadline=total_deadline
+                up_res = await self._upload_files(
+                    cdp, upload_paths, cancel_event=cancel_event, deadline=total_deadline, on_progress=on_progress,
                 )
+                if isinstance(up_res, dict) and not up_res.get("ok"):
+                    reason = str(up_res.get("reason") or "")
+                    if reason == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
+                        return cancelled()
+                    if reason in ("deadline_exceeded", "upload_max_timeout"):
+                        return timed_out(str(st0.get("url") or tab["url"]))
+                    return CopilotWebResult(
+                        status="error",
+                        error=f"Copilot 附件上传未就绪（{reason}，无上传活动超时），已中止发送以避免干等。",
+                        tab_id=tab_id,
+                        url=str(st0.get("url") or tab["url"]),
+                        elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    )
+                if on_progress:
+                    try:
+                        on_progress("附件已上传就绪，正在发送提示词...")
+                    except Exception:
+                        pass
             if cancel_event is not None and cancel_event.is_set():
                 return cancelled()
             if time.monotonic() >= total_deadline:
@@ -1235,6 +1230,11 @@ class CopilotWebDriver:
                 if cancel_event is not None and cancel_event.is_set():
                     return cancelled()
                 return timed_out(str(st0.get("url") or tab["url"]))
+            if on_progress:
+                try:
+                    on_progress("已发送至 Copilot，等待响应...")
+                except Exception:
+                    pass
         finally:
             if tmp_repo_pdf is not None:
                 try:

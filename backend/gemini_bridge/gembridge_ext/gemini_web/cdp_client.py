@@ -280,6 +280,17 @@ class CdpSession:
     def on_event(self, method: str, handler: Callable[[dict[str, Any]], Any]) -> None:
         self._event_handlers.setdefault(method, []).append(handler)
 
+    def off_event(self, method: str, handler: Callable[[dict[str, Any]], Any]) -> None:
+        handlers = self._event_handlers.get(method)
+        if not handlers:
+            return
+        try:
+            handlers.remove(handler)
+        except ValueError:
+            pass
+        if not handlers:
+            self._event_handlers.pop(method, None)
+
     async def _read_loop(self, ws: Any, gen: int) -> None:
         err: Exception = CdpError("CDP WebSocket closed")
         try:
