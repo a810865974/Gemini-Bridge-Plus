@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
+from ...settings import state_dir as default_state_dir
 from ..gemini_web import (
     DEFAULT_CDP_PORT,
     CdpSession,
@@ -23,8 +25,17 @@ from ..gemini_web import (
     resolve_gemini_web_route,
     restart_chrome,
 )
+from ..gemini_web.chat_pruner import (
+    DEFAULT_MAX_OWNED_CHATS,
+    extract_gemini_chat_id,
+    get_prune_candidates,
+    prune_old_owned_chats,
+    record_owned_chat,
+)
 from .common import DEFAULT_TURN_TIMEOUT_SEC, GEMINI_WEB_ENGINES, is_gemini_web_engine
 from .config import _sanitize_config
+
+logger = logging.getLogger(__name__)
 
 _DRIVER_LOOPS: dict[str, asyncio.AbstractEventLoop | None] = {k: None for k in GEMINI_WEB_ENGINES}
 _DRIVERS: dict[str, GeminiWebDriver | None] = {k: None for k in GEMINI_WEB_ENGINES}
@@ -513,6 +524,116 @@ async def get_gemini_web_status(
         }
 
 
+async def _maybe_prune_owned_chats(
+    drv: Any,
+    res: Any,
+    state_dir: Path | None,
+    port: int,
+    *,
+    allow_register_new: bool = True,
+) -> dict[str, Any] | None:
+    """Best-effort record and prune older clone-owned chats without failing the turn."""
+    if not getattr(res, "ok", False) or not state_dir:
+        return None
+    url = str(getattr(res, "url", "") or "")
+    chat_id = extract_gemini_chat_id(url)
+    if not chat_id:
+        return None
+    try:
+        record_owned_chat(Path(state_dir), int(port), url, create_if_missing=allow_register_new)
+        if not get_prune_candidates(
+            Path(state_dir), int(port), keep=DEFAULT_MAX_OWNED_CHATS, exclude_chat_id=chat_id,
+        ):
+            return None
+        pool = getattr(drv, "pool", None)
+        if pool is None or not hasattr(pool, "lease_tab"):
+            return None
+        async with pool.lease_tab(getattr(res, "tab_id", None) or None, False) as lease:
+            return await prune_old_owned_chats(
+                lease.cdp,
+                Path(state_dir),
+                int(port),
+                keep=DEFAULT_MAX_OWNED_CHATS,
+                exclude_chat_id=chat_id,
+            )
+    except Exception as exc:
+        logger.debug("gemini_web chat pruning skipped: %s", exc)
+        return None
+
+
+def _build_consult_output(
+    eng: str,
+    label: str,
+    route: dict[str, Any],
+    prompt: str,
+    res: Any,
+    *,
+    status: str,
+    error_kind: str,
+) -> dict[str, Any]:
+    raw_parts = [
+        f"[{eng}] status={res.status} level={res.thinking_level_applied or '-'} "
+        f"targetModel={route['model']} targetLevel={route['effort']} "
+        f"complexity={route['complexity']} modelApplied={res.model_applied or '-'} "
+        f"protocol={res.protocol or '-'} elapsed={res.elapsed_s:.1f}s tab={res.tab_id or '-'} "
+        f"connector={res.connector_activated} input={res.input_method or '-'} "
+        f"reset={res.tab_reset_reason or '-'} refusalRetried={res.refusal_retried} "
+        f"emptyRetried={res.empty_retried} zeroSigRetried={res.zero_signal_retried} "
+        f"vis={res.page_visibility or '-'} vp={res.viewport or '-'} promptChars={len(prompt)}",
+    ]
+    if res.model_warning:
+        raw_parts.append(f"[warning] modelWarning={res.model_warning}")
+    if res.thinking_level_warning:
+        raw_parts.append(f"[warning] {res.thinking_level_warning}")
+    if res.connector_warning:
+        raw_parts.append(f"[warning] connectorWarning={res.connector_warning}")
+    if res.net_tap_diag and (not res.ok or res.zero_signal_retried or res.empty_retried or res.refusal_retried):
+        raw_parts.append("[net_tap_diag] " + " | ".join(res.net_tap_diag))
+    if res.thoughts:
+        raw_parts.append(f"\n[thoughts]\n{res.thoughts}")
+    if res.text:
+        raw_parts.append(f"\n[assistant]\n{res.text}")
+    if res.error:
+        raw_parts.append(f"\n[error] {res.error}")
+
+    out: dict[str, Any] = {
+        "status": status,
+        "threadId": res.tab_id or "",
+        "assistantText": res.text or "",
+        "error": res.error or ("" if res.ok else f"{label} {res.status}"),
+        "errorKind": error_kind,
+        "rawLog": "\n".join(raw_parts) + "\n",
+        "geminiWebMeta": {
+            "url": res.url,
+            "cid": res.cid,
+            "rid": res.rid,
+            "rcid": res.rcid,
+            "protocol": res.protocol,
+            "source": res.source,
+            "complexity": route["complexity"],
+            "modelApplied": res.model_applied,
+            "modelWarning": res.model_warning,
+            "thinkingLevelApplied": res.thinking_level_applied,
+            "thinkingLevelWarning": res.thinking_level_warning,
+            "connectorActivated": res.connector_activated,
+            "connectorWarning": res.connector_warning,
+            "inputMethod": res.input_method,
+            "tabResetReason": res.tab_reset_reason,
+            "refusalRetried": res.refusal_retried,
+            "emptyRetried": res.empty_retried,
+            "zeroSignalRetried": res.zero_signal_retried,
+            "pageVisibility": res.page_visibility,
+            "viewport": res.viewport,
+            "promptChars": len(prompt),
+            "elapsedS": round(res.elapsed_s, 2),
+            "retryAfterSec": res.retry_after_sec,
+        },
+    }
+    if res.retry_after_sec is not None:
+        out["retryAfterSec"] = res.retry_after_sec
+    return out
+
+
 async def run_gemini_web_consult(
     *,
     prompt: str,
@@ -587,75 +708,20 @@ async def run_gemini_web_consult(
     _emit(on_event, time.monotonic())
     if res.text:
         _emit(on_text, res.text)
-
     if res.ok:
-        status = "completed"
-        error_kind = ""
+        status, error_kind = "completed", ""
+        if driver is None and not (cancel_event is not None and cancel_event.is_set()):
+            port = int(getattr(getattr(drv, "config", None), "port", DEFAULT_CDP_PORT) or DEFAULT_CDP_PORT)
+            allow_register_new = bool(force_new_chat or getattr(res, "tab_reset_reason", ""))
+            await _maybe_prune_owned_chats(
+                drv, res, default_state_dir(), port, allow_register_new=allow_register_new,
+            )
     elif res.status == "cancelled":
-        status = "interrupted"
-        error_kind = "cancelled"
+        status, error_kind = "interrupted", "cancelled"
     else:
-        status = "failed"
-        error_kind = res.status or "execution"
+        status, error_kind = "failed", res.status or "execution"
 
-    raw_parts = [
-        f"[{eng}] status={res.status} level={res.thinking_level_applied or '-'} "
-        f"targetModel={route['model']} targetLevel={level} "
-        f"complexity={route['complexity']} modelApplied={res.model_applied or '-'} "
-        f"protocol={res.protocol or '-'} elapsed={res.elapsed_s:.1f}s tab={res.tab_id or '-'} "
-        f"connector={res.connector_activated} input={res.input_method or '-'} "
-        f"reset={res.tab_reset_reason or '-'} refusalRetried={res.refusal_retried} "
-        f"emptyRetried={res.empty_retried} zeroSigRetried={res.zero_signal_retried} "
-        f"vis={res.page_visibility or '-'} vp={res.viewport or '-'} promptChars={len(prompt)}",
-    ]
-    if res.model_warning:
-        raw_parts.append(f"[warning] modelWarning={res.model_warning}")
-    if res.thinking_level_warning:
-        raw_parts.append(f"[warning] {res.thinking_level_warning}")
-    if res.connector_warning:
-        raw_parts.append(f"[warning] connectorWarning={res.connector_warning}")
-    if res.net_tap_diag and (not res.ok or res.zero_signal_retried or res.empty_retried or res.refusal_retried):
-        raw_parts.append("[net_tap_diag] " + " | ".join(res.net_tap_diag))
-    if res.thoughts:
-        raw_parts.append(f"\n[thoughts]\n{res.thoughts}")
-    if res.text:
-        raw_parts.append(f"\n[assistant]\n{res.text}")
-    if res.error:
-        raw_parts.append(f"\n[error] {res.error}")
-
-    out: dict[str, Any] = {
-        "status": status,
-        "threadId": res.tab_id or "",
-        "assistantText": res.text or "",
-        "error": res.error or ("" if res.ok else f"{label} {res.status}"),
-        "errorKind": error_kind,
-        "rawLog": "\n".join(raw_parts) + "\n",
-        "geminiWebMeta": {
-            "url": res.url,
-            "cid": res.cid,
-            "rid": res.rid,
-            "rcid": res.rcid,
-            "protocol": res.protocol,
-            "source": res.source,
-            "complexity": route["complexity"],
-            "modelApplied": res.model_applied,
-            "modelWarning": res.model_warning,
-            "thinkingLevelApplied": res.thinking_level_applied,
-            "thinkingLevelWarning": res.thinking_level_warning,
-            "connectorActivated": res.connector_activated,
-            "connectorWarning": res.connector_warning,
-            "inputMethod": res.input_method,
-            "tabResetReason": res.tab_reset_reason,
-            "refusalRetried": res.refusal_retried,
-            "emptyRetried": res.empty_retried,
-            "zeroSignalRetried": res.zero_signal_retried,
-            "pageVisibility": res.page_visibility,
-            "viewport": res.viewport,
-            "promptChars": len(prompt),
-            "elapsedS": round(res.elapsed_s, 2),
-            "retryAfterSec": res.retry_after_sec,
-        },
-    }
+    out = _build_consult_output(eng, label, route, prompt, res, status=status, error_kind=error_kind)
     with _STATE_LOCK:
         _LAST_BROWSER_STATES[eng] = {
             k: v for k, v in (
@@ -666,6 +732,4 @@ async def run_gemini_web_consult(
                 ("zeroSignalRetried", res.zero_signal_retried),
             ) if v is not None and v != ""
         }
-    if res.retry_after_sec is not None:
-        out["retryAfterSec"] = res.retry_after_sec
     return out
