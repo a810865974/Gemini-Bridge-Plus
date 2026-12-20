@@ -243,7 +243,14 @@ async def wait_for_upload_ready(
             }
 
 
-_SEND_VERIFY_JS = r"""
+COPILOT_MSG_SELECTOR = (
+    '[data-testid="user-message"], [data-testid="copilot-message"], '
+    '[data-testid="copilot-message-div"], .fai-CopilotMessage[role="article"], '
+    '.fai-UserMessage[role="article"], [data-content="user-message"], [data-content="ai-message"]'
+)
+
+_SEND_VERIFY_JS = (
+    r"""
 (() => {
   const vis = el => {
     if (!el || !el.getBoundingClientRect) return false;
@@ -261,14 +268,37 @@ _SEND_VERIFY_JS = r"""
   const sendBtn = [...document.querySelectorAll('button')].find(b =>
     vis(b) && /发送|submit|send/i.test(b.getAttribute('aria-label') || b.title || '')
   );
+  const msgCount = document.querySelectorAll('"""
+    + COPILOT_MSG_SELECTOR
+    + r"""').length;
   return {
+    boxFound: !!box,
     boxLen: (box?.innerText || '').trim().length,
+    msgCount,
     generating: !!stopBtn,
     sendFound: !!sendBtn,
     sendDisabled: !!(sendBtn && (sendBtn.disabled || sendBtn.getAttribute('aria-disabled') === 'true')),
   };
 })()
 """
+)
+
+
+def _extract_pre_state(click_res: Any, fallback: dict[str, Any] | None) -> dict[str, Any] | None:
+    if isinstance(fallback, dict):
+        return fallback
+    if not isinstance(click_res, dict):
+        return None
+    if not any(k in click_res for k in ("preBoxLen", "preMsgCount", "preGenerating")):
+        return None
+    out: dict[str, Any] = {}
+    if isinstance(click_res.get("preBoxLen"), int) and not isinstance(click_res.get("preBoxLen"), bool):
+        out["boxLen"] = click_res["preBoxLen"]
+    if isinstance(click_res.get("preMsgCount"), int) and not isinstance(click_res.get("preMsgCount"), bool):
+        out["msgCount"] = click_res["preMsgCount"]
+    if "preGenerating" in click_res:
+        out["generating"] = bool(click_res["preGenerating"])
+    return out or None
 
 
 async def _verify_sent_state(
@@ -276,6 +306,7 @@ async def _verify_sent_state(
     *,
     cancel_event: asyncio.Event | None,
     deadline: float | None,
+    pre_state: dict[str, Any] | None = None,
     polls: int = 8,
     interval_s: float = 0.3,
 ) -> str:
@@ -289,6 +320,10 @@ async def _verify_sent_state(
         if deadline is None:
             return cap
         return max(0.05, min(cap, deadline - time.monotonic()))
+
+    pre_box_len = pre_state.get("boxLen") if isinstance(pre_state, dict) and isinstance(pre_state.get("boxLen"), int) else None
+    pre_generating = bool(pre_state.get("generating")) if isinstance(pre_state, dict) else False
+    pre_msg_count = pre_state.get("msgCount") if isinstance(pre_state, dict) and isinstance(pre_state.get("msgCount"), int) else None
 
     saw_valid = False
     for idx in range(max(1, polls)):
@@ -304,9 +339,17 @@ async def _verify_sent_state(
                 return "stopped"
             continue
         if not isinstance(ver, dict) or "boxLen" not in ver:
-            return "sent"
+            continue
         saw_valid = True
-        if ver.get("boxLen", 0) == 0 or ver.get("generating"):
+        box_found = ver.get("boxFound", True) is True
+        box_cleared = box_found and ver.get("boxLen", 0) == 0 and (pre_box_len is None or pre_box_len > 0)
+        msg_grew = (
+            pre_msg_count is not None
+            and isinstance(ver.get("msgCount"), int)
+            and ver["msgCount"] > pre_msg_count
+        )
+        gen_started = bool(ver.get("generating")) and not pre_generating
+        if box_cleared or msg_grew or gen_started:
             return "sent"
     if _stopped():
         return "stopped"
@@ -320,6 +363,7 @@ async def click_send_and_verify(
     wait_send_ready_s: float = SEND_READY_WAIT_S,
     cancel_event: asyncio.Event | None = None,
     deadline: float | None = None,
+    pre_state: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Wait for Send button to enable, click Send (or Enter), and verify the textbox cleared or generation started."""
     def _stopped() -> bool:
@@ -339,6 +383,7 @@ async def click_send_and_verify(
     # Legacy mock compatibility: bare bool True skips extra _SEND_VERIFY_JS eval calls.
     if clicked is True:
         return True, ""
+    effective_pre = _extract_pre_state(clicked, pre_state)
     was_clicked = bool(clicked.get("clicked")) if isinstance(clicked, dict) else bool(clicked)
     if not was_clicked:
         # Send button was not clickable (likely temporarily disabled while attachment finalizes).
@@ -351,12 +396,15 @@ async def click_send_and_verify(
             retry_res = await cdp.eval(f"({click_send_js})('send')", timeout=_rem(3.0))
             if retry_res is True:
                 return True, ""
+            effective_pre = _extract_pre_state(retry_res, pre_state) or effective_pre
             if bool(retry_res.get("clicked")) if isinstance(retry_res, dict) else bool(retry_res):
                 was_clicked = True
                 break
 
     if was_clicked:
-        state = await _verify_sent_state(cdp, cancel_event=cancel_event, deadline=deadline, polls=8, interval_s=0.3)
+        state = await _verify_sent_state(
+            cdp, cancel_event=cancel_event, deadline=deadline, pre_state=effective_pre, polls=8, interval_s=0.3,
+        )
         if state == "sent":
             return True, ""
         if state == "stopped":
@@ -372,7 +420,9 @@ async def click_send_and_verify(
     await cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}, timeout=_rem(2.0))
     if await _sleep_or_cancel(0.4, cancel_event) or _stopped():
         return False, ""
-    state_end = await _verify_sent_state(cdp, cancel_event=cancel_event, deadline=deadline, polls=3, interval_s=0.3)
+    state_end = await _verify_sent_state(
+        cdp, cancel_event=cancel_event, deadline=deadline, pre_state=effective_pre, polls=3, interval_s=0.3,
+    )
     if state_end == "sent":
         return True, ""
     if state_end == "stopped":

@@ -27,7 +27,7 @@ from ..gemini_web.cdp_client import (
 )
 from ..gemini_web.cdp_helpers import _safe_int, _sleep_or_cancel
 from .downloads import extract_copilot_blob_downloads
-from .upload_guard import CopilotUploadMonitor, click_send_and_verify, wait_for_upload_ready
+from .upload_guard import COPILOT_MSG_SELECTOR, CopilotUploadMonitor, click_send_and_verify, wait_for_upload_ready
 
 COPILOT_HOME_URL = "https://copilot.cloud.microsoft/"
 _COPILOT_HOSTS = frozenset({"copilot.cloud.microsoft", "m365.cloud.microsoft", "copilot.microsoft.com"})
@@ -455,12 +455,20 @@ _CLICK_SEND_OR_RETRY_JS = r"""
     return !!btn;
   }
   if (mode === 'send') {
+    const box = document.querySelector(
+      'span[role="textbox"].fai-EditorInput__input, [data-testid="chat-input-wrapper"] [role="textbox"], [role="textbox"][aria-label*="Copilot" i]'
+    );
+    const stopBtn = [...document.querySelectorAll('button')].find(b =>
+      vis(b) && /停止响应|停止生成|stop responding|stop generating/i.test(b.getAttribute('aria-label') || b.innerText || '')
+    );
+    const preMsgCount = document.querySelectorAll('__COPILOT_MSG_SELECTOR__').length;
+    const preBoxLen = (box?.innerText || '').trim().length;
     const btn = [...document.querySelectorAll('button')].find(b =>
       vis(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
       && /发送|submit|send/i.test(b.getAttribute('aria-label') || b.title || '')
     );
-    if (btn) { btn.click(); return { clicked: true }; }
-    return { clicked: false };
+    if (btn) btn.click();
+    return { clicked: !!btn, preBoxLen, preMsgCount, preGenerating: !!stopBtn };
   }
   const responses = [...document.querySelectorAll('[data-testid="copilot-message-div"], .fai-CopilotMessage[role="article"]')].filter(vis);
   const last = responses.length ? responses[responses.length - 1] : null;
@@ -470,7 +478,7 @@ _CLICK_SEND_OR_RETRY_JS = r"""
   if (btn) { btn.click(); return true; }
   return false;
 })
-"""
+""".replace("__COPILOT_MSG_SELECTOR__", COPILOT_MSG_SELECTOR)
 
 
 @dataclass

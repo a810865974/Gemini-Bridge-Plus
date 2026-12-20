@@ -209,6 +209,63 @@ class TestCopilotUploadGuard(unittest.TestCase):
         asyncio.run(_run())
         self.assertEqual(cdp._event_handlers, {})
 
+    def test_verify_sent_rejects_stale_generating_and_missing_or_empty_box(self) -> None:
+        # 1. Leftover generating=True from prior turn with uncleared box must NOT pass as sent.
+        async def _eval_stale_gen(expr: str, timeout: float = 3.0):
+            if "('send')" in expr:
+                return {"clicked": True}
+            return {"boxFound": True, "boxLen": 320, "msgCount": 4, "generating": True}
+
+        cdp1 = AsyncMock()
+        cdp1.eval = _eval_stale_gen
+        with patch.object(ug, "_sleep_or_cancel", new=AsyncMock(return_value=False)):
+            ok1, err1 = asyncio.run(
+                ug.click_send_and_verify(
+                    cdp1,
+                    click_send_js="(m)=>({clicked:true})",
+                    pre_state={"boxFound": True, "boxLen": 320, "msgCount": 4, "generating": True},
+                )
+            )
+        self.assertFalse(ok1)
+        self.assertIn("未清空", err1)
+
+        # 2. Missing textbox (boxFound=False) or pre_box_len=0 without msgCount growth must NOT pass as sent.
+        async def _eval_missing_box(expr: str, timeout: float = 3.0):
+            if "('send')" in expr:
+                return {"clicked": True}
+            return {"boxFound": False, "boxLen": 0, "msgCount": 4, "generating": False}
+
+        cdp2 = AsyncMock()
+        cdp2.eval = _eval_missing_box
+        with patch.object(ug, "_sleep_or_cancel", new=AsyncMock(return_value=False)):
+            ok2, _ = asyncio.run(
+                ug.click_send_and_verify(
+                    cdp2,
+                    click_send_js="(m)=>({clicked:true})",
+                    pre_state={"boxFound": True, "boxLen": 0, "msgCount": 4, "generating": False},
+                )
+            )
+        self.assertFalse(ok2)
+
+        # 3. msgCount increment confirms sent even if pre_generating was True.
+        async def _eval_msg_grew(expr: str, timeout: float = 3.0):
+            if "('send')" in expr:
+                return {"clicked": True}
+            return {"boxFound": True, "boxLen": 10, "msgCount": 5, "generating": True}
+
+        cdp3 = AsyncMock()
+        cdp3.eval = _eval_msg_grew
+        with patch.object(ug, "_sleep_or_cancel", new=AsyncMock(return_value=False)):
+            ok3, err3 = asyncio.run(
+                ug.click_send_and_verify(
+                    cdp3,
+                    click_send_js="(m)=>({clicked:true})",
+                    pre_state={"boxFound": True, "boxLen": 320, "msgCount": 4, "generating": True},
+                )
+            )
+        self.assertTrue(ok3)
+        self.assertEqual(err3, "")
+
 
 if __name__ == "__main__":
     unittest.main()
