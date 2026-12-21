@@ -565,35 +565,32 @@
         : (Array.isArray(ref.subSteps) ? ref.subSteps : []);
       const rawExpansion = (hasUiSummary || hasPromptUiSummary || hasTakeUiSummary || subSteps.length) ? readReplyRawExpansion() : null;
       const renderSummaryFold = (summaryText, rawText, foldKey, isOpen, { showBadge = true, pairedSubSteps = null } = {}) => {
-        const foldsHtml = pairedSubSteps
-          ? `<div class="td-chat-fold-pair">
+        const subBtnHtml = pairedSubSteps
+          ? `<button type="button" class="td-chat-raw-toggle" aria-expanded="${pairedSubSteps.isOpen ? "true" : "false"}" data-reply-raw-key="${esc(pairedSubSteps.key)}"${pairedSubSteps.running ? ' data-substeps-running="1"' : ""}>
+                ${caret}
+                <span class="td-chat-raw-label-closed">${esc(pairedSubSteps.closedLabel)}</span>
+                <span class="td-chat-raw-label-open">${esc(pairedSubSteps.openLabel)}</span>
+              </button>`
+          : "";
+        const subPanelHtml = pairedSubSteps
+          ? `<div class="td-chat-fold-panel td-chat-substeps" data-fold-panel-key="${esc(pairedSubSteps.key)}"${pairedSubSteps.isOpen ? "" : " hidden"}>
+              ${pairedSubSteps.bodyHtml}
+            </div>`
+          : "";
+        const foldsHtml = `<div class="td-chat-fold-pair">
             <div class="td-chat-fold-bar">
               <button type="button" class="td-chat-raw-toggle" aria-expanded="${isOpen ? "true" : "false"}" data-reply-raw-key="${esc(foldKey)}">
                 ${caret}
                 <span class="td-chat-raw-label-closed">${en ? "Expand original" : "展开原文"}</span>
                 <span class="td-chat-raw-label-open">${en ? "Collapse original" : "收起原文"}</span>
               </button>
-              <button type="button" class="td-chat-raw-toggle" aria-expanded="${pairedSubSteps.isOpen ? "true" : "false"}" data-reply-raw-key="${esc(pairedSubSteps.key)}"${pairedSubSteps.running ? ' data-substeps-running="1"' : ""}>
-                ${caret}
-                <span class="td-chat-raw-label-closed">${esc(pairedSubSteps.closedLabel)}</span>
-                <span class="td-chat-raw-label-open">${esc(pairedSubSteps.openLabel)}</span>
-              </button>
+              ${subBtnHtml}
             </div>
             <div class="td-chat-fold-panel" data-fold-panel-key="${esc(foldKey)}"${isOpen ? "" : " hidden"}>
               <div class="td-chat-text td-chat-raw-body">${esc(rawText)}</div>
             </div>
-            <div class="td-chat-fold-panel td-chat-substeps" data-fold-panel-key="${esc(pairedSubSteps.key)}"${pairedSubSteps.isOpen ? "" : " hidden"}>
-              ${pairedSubSteps.bodyHtml}
-            </div>
-          </div>`
-          : `<details class="td-chat-raw-fold" data-reply-raw-key="${esc(foldKey)}"${isOpen ? " open" : ""}>
-            <summary class="td-chat-raw-toggle">
-              ${caret}
-              <span class="td-chat-raw-label-closed">${en ? "Expand original" : "展开原文"}</span>
-              <span class="td-chat-raw-label-open">${en ? "Collapse original" : "收起原文"}</span>
-            </summary>
-            <div class="td-chat-text td-chat-raw-body">${esc(rawText)}</div>
-          </details>`;
+            ${subPanelHtml}
+          </div>`;
         const headHtml = showBadge
           ? `<div class="td-chat-summary-head">
               <span class="td-chat-summary-badge"><span class="td-chat-pill-icon" aria-hidden="true">${statusIcons.ai}</span><span>${en ? "AI Summary" : "AI 总结"}</span></span>
@@ -614,14 +611,18 @@
         ? { key: subStepsRawKey, isOpen: subStepsOpen, running, closedLabel: subStepsClosedLabel, openLabel: subStepsOpenLabel, bodyHtml: subStepsBodyHtml }
         : null;
       const subStepsHtml = subSteps.length
-        ? `<details class="td-chat-raw-fold td-chat-substeps" data-reply-raw-key="${esc(subStepsRawKey)}"${running ? ' data-substeps-running="1"' : ""}${subStepsOpen ? " open" : ""}>
-            <summary class="td-chat-raw-toggle">
-              ${caret}
-              <span class="td-chat-raw-label-closed">${esc(subStepsClosedLabel)}</span>
-              <span class="td-chat-raw-label-open">${esc(subStepsOpenLabel)}</span>
-            </summary>
-            ${subStepsBodyHtml}
-          </details>`
+        ? `<div class="td-chat-fold-pair">
+            <div class="td-chat-fold-bar">
+              <button type="button" class="td-chat-raw-toggle" aria-expanded="${subStepsOpen ? "true" : "false"}" data-reply-raw-key="${esc(subStepsRawKey)}"${running ? ' data-substeps-running="1"' : ""}>
+                ${caret}
+                <span class="td-chat-raw-label-closed">${esc(subStepsClosedLabel)}</span>
+                <span class="td-chat-raw-label-open">${esc(subStepsOpenLabel)}</span>
+              </button>
+            </div>
+            <div class="td-chat-fold-panel td-chat-substeps" data-fold-panel-key="${esc(subStepsRawKey)}"${subStepsOpen ? "" : " hidden"}>
+              ${subStepsBodyHtml}
+            </div>
+          </div>`
         : "";
       const guardNotice = (error && !jobId(first)) ? (formatGuardNotice(prompt || rawPrompt, { en }) || formatGuardNotice(first.log, { en })) : null;
       const reqBodyHtml = guardNotice
@@ -876,14 +877,18 @@
               <span class="pill">${esc(countText)}</span>
               <span class="td-verify-local-tag">${esc(localTag)}</span>
             </div>
-            <details class="td-verify-fold" data-verify-key="${esc(verifyKey)}"${verifyOpen ? " open" : ""}>
-              <summary class="td-chat-raw-toggle">
-                ${caret}
-                <span class="td-chat-raw-label-closed">${en ? "Expand verification" : "展开验证步骤"}</span>
-                <span class="td-chat-raw-label-open">${en ? "Collapse verification" : "收起验证步骤"}</span>
-              </summary>
-              <div class="td-verify-list">${rowsHtml}</div>
-            </details>
+            <div class="td-chat-fold-pair td-verify-fold">
+              <div class="td-chat-fold-bar">
+                <button type="button" class="td-chat-raw-toggle" aria-expanded="${verifyOpen ? "true" : "false"}" data-verify-key="${esc(verifyKey)}">
+                  ${caret}
+                  <span class="td-chat-raw-label-closed">${en ? "Expand verification" : "展开验证步骤"}</span>
+                  <span class="td-chat-raw-label-open">${en ? "Collapse verification" : "收起验证步骤"}</span>
+                </button>
+              </div>
+              <div class="td-chat-fold-panel" data-fold-panel-key="${esc(verifyKey)}"${verifyOpen ? "" : " hidden"}>
+                <div class="td-verify-list">${rowsHtml}</div>
+              </div>
+            </div>
           </div>
           ${avatar("gemini", "Gemini")}
         </div>
@@ -1081,14 +1086,18 @@
                 ${summaryTags.length ? `<span class="td-host-ops-tags">${esc(summaryTags.join(" · "))}</span>` : ""}
               </div>
               ${digestText ? `<div class="td-host-ops-digest">${esc(digestText)}</div>` : ""}
-              <details class="td-verify-fold" data-verify-key="${esc(foldKey)}"${foldOpen ? " open" : ""}>
-                <summary class="td-chat-raw-toggle">
-                  ${caret}
-                  <span class="td-chat-raw-label-closed">${en ? "Expand steps" : "展开操作步骤"}</span>
-                  <span class="td-chat-raw-label-open">${en ? "Collapse steps" : "收起操作步骤"}</span>
-                </summary>
-                ${renderStepCardsBlock(stepList, "host")}
-              </details>
+              <div class="td-chat-fold-pair td-verify-fold">
+                <div class="td-chat-fold-bar">
+                  <button type="button" class="td-chat-raw-toggle" aria-expanded="${foldOpen ? "true" : "false"}" data-verify-key="${esc(foldKey)}">
+                    ${caret}
+                    <span class="td-chat-raw-label-closed">${en ? "Expand steps" : "展开操作步骤"}</span>
+                    <span class="td-chat-raw-label-open">${en ? "Collapse steps" : "收起操作步骤"}</span>
+                  </button>
+                </div>
+                <div class="td-chat-fold-panel" data-fold-panel-key="${esc(foldKey)}"${foldOpen ? "" : " hidden"}>
+                  ${renderStepCardsBlock(stepList, "host")}
+                </div>
+              </div>
             </div>
             ${avatarWithTime("gemini", "Gemini", timeIso)}
           </div>
@@ -1263,8 +1272,7 @@
     const durRaw = cs?.getPropertyValue?.("--fold-anim-duration")?.trim() || "";
     const duration = durRaw.endsWith("ms") ? parseFloat(durRaw) : durRaw.endsWith("s") ? parseFloat(durRaw) * 1000 : 220;
     const easing = cs?.getPropertyValue?.("--fold-anim-ease")?.trim() || "cubic-bezier(0.22, 1, 0.36, 1)";
-    const shift = cs?.getPropertyValue?.("--fold-anim-shift")?.trim() || "8px";
-    return { duration: Number.isFinite(duration) && duration > 0 ? duration : 220, easing, shift };
+    return { duration: Number.isFinite(duration) && duration > 0 ? duration : 220, easing };
   };
   function animateFoldPanel(panel, opening, { scroller, followBottom, onDone, onCancel } = {}) {
     if (!panel) { onDone?.(); return; }
@@ -1278,9 +1286,9 @@
     if (prefersReducedMotion() || typeof panel.animate !== "function") { onDone?.(); if (trackBottom) scrollFoldBottom(scroller); return; }
     const cs = window.getComputedStyle?.(panel);
     const fullH = panel.offsetHeight || panel.scrollHeight || 0, origOverflow = panel.style.overflow;
-    const { duration, easing, shift } = readFoldAnimParams(panel);
-    const collapsed = { height: "0px", marginTop: "0px", paddingTop: "0px", paddingBottom: "0px", borderTopWidth: "0px", borderBottomWidth: "0px", opacity: 0, transform: `translateY(${shift})` };
-    const expanded = { height: `${fullH}px`, marginTop: cs?.marginTop || "0px", paddingTop: cs?.paddingTop || "0px", paddingBottom: cs?.paddingBottom || "0px", borderTopWidth: cs?.borderTopWidth || "0px", borderBottomWidth: cs?.borderBottomWidth || "0px", opacity: 1, transform: "translateY(0)" };
+    const { duration, easing } = readFoldAnimParams(panel);
+    const collapsed = { height: "0px", marginTop: "0px", opacity: 0 };
+    const expanded = { height: `${fullH}px`, marginTop: cs?.marginTop || "0px", opacity: 1 };
     panel.style.overflow = "hidden";
     const anim = panel.animate(opening ? [collapsed, expanded] : [expanded, collapsed], { duration, easing });
     foldAnimMap.set(panel, { anim, origOverflow });
@@ -1298,100 +1306,38 @@
     anim.onfinish = () => finish(true);
     anim.oncancel = () => finish(false);
   }
-  function bindAnimatedDetails(fold, onToggle) {
-    const summary = fold.querySelector?.(":scope > summary") || Array.from(fold.children || []).find((c) => c.tagName === "SUMMARY");
-    const getBody = () => fold.querySelector?.(":scope > :not(summary)") || Array.from(fold.children || []).find((c) => c.tagName !== "SUMMARY");
-    let animated = false, closing = false, seq = 0;
-    summary?.addEventListener("click", (ev) => {
-      const body = getBody();
-      if (!body || prefersReducedMotion() || typeof body.animate !== "function") return;
-      ev.preventDefault();
-      const scroller = findFoldScroll(fold), followBottom = isBottomTurn(fold), opening = closing || !isDetailsOpen(fold), mySeq = ++seq;
-      animated = true; closing = !opening;
-      if (opening) {
-        fold.open = true; onToggle(true);
-        animateFoldPanel(body, true, { scroller, followBottom, onDone: () => { if (mySeq === seq) animated = false; }, onCancel: () => { if (mySeq === seq) animated = false; } });
-      } else {
-        animateFoldPanel(body, false, { scroller, followBottom, onDone: () => { if (mySeq !== seq) return; closing = false; fold.open = false; onToggle(false); animated = false; }, onCancel: () => { if (mySeq === seq) { closing = false; animated = false; } } });
-      }
-    });
-    fold.addEventListener("toggle", () => {
-      const nextOpen = isDetailsOpen(fold);
-      if (!onToggle(nextOpen) || animated) return;
-      if (nextOpen && isBottomTurn(fold)) scrollFoldBottom(findFoldScroll(fold));
-    });
-  }
 
-  function bindReplyRawFold(fold, previousOpen) {
-    const rawKey = fold.dataset?.replyRawKey;
-    if (!rawKey) return;
-    const stored = readReplyRawExpansion();
-    let lastOpen = previousOpen.has(rawKey)
-      ? previousOpen.get(rawKey) === true
-      : stored.has(rawKey)
-        ? stored.get(rawKey) === true
-        : Boolean(fold.open);
-    fold.open = lastOpen;
-    if (previousOpen.has(rawKey) && stored.get(rawKey) !== lastOpen) {
-      writeReplyRawExpansion(rawKey, lastOpen);
-    }
-    bindAnimatedDetails(fold, (nextOpen) => {
-      if (nextOpen === lastOpen) return false;
-      lastOpen = nextOpen;
-      writeReplyRawExpansion(rawKey, lastOpen);
-      return true;
-    });
-  }
-
-  function bindFoldPair(pair, previousOpen) {
+  function bindFoldPair(pair, previousRawOpen, previousVerifyOpen) {
     if (!pair?.querySelectorAll) return;
     const panels = Array.from(pair.querySelectorAll(".td-chat-fold-panel[data-fold-panel-key]"));
-    const stored = readReplyRawExpansion();
-    for (const btn of pair.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key]")) {
-      const rawKey = btn.dataset?.replyRawKey;
-      if (!rawKey) continue;
-      const panel = panels.find((el) => el.dataset?.foldPanelKey === rawKey);
+    const storedRaw = readReplyRawExpansion();
+    const storedVerify = readVerifyFoldExpansion();
+    for (const btn of pair.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key], button.td-chat-raw-toggle[data-verify-key]")) {
+      const isVerify = Boolean(btn.dataset?.verifyKey);
+      const key = isVerify ? btn.dataset.verifyKey : btn.dataset?.replyRawKey;
+      if (!key) continue;
+      const panel = panels.find((el) => el.dataset?.foldPanelKey === key);
       if (!panel) continue;
-      let lastOpen = previousOpen.has(rawKey)
-        ? previousOpen.get(rawKey) === true
-        : stored.has(rawKey)
-          ? stored.get(rawKey) === true
+      const prevMap = isVerify ? previousVerifyOpen : previousRawOpen;
+      const stored = isVerify ? storedVerify : storedRaw;
+      const write = isVerify ? writeVerifyFoldExpansion : writeReplyRawExpansion;
+      let lastOpen = prevMap?.has(key)
+        ? prevMap.get(key) === true
+        : stored.has(key)
+          ? stored.get(key) === true
           : btn.getAttribute("aria-expanded") === "true";
       btn.setAttribute("aria-expanded", lastOpen ? "true" : "false");
       panel.hidden = !lastOpen;
-      if (previousOpen.has(rawKey) && stored.get(rawKey) !== lastOpen) {
-        writeReplyRawExpansion(rawKey, lastOpen);
-      }
+      if (prevMap?.has(key) && stored.get(key) !== lastOpen) write(key, lastOpen);
       btn.addEventListener("click", () => {
         const scroller = findFoldScroll(panel), followBottom = isBottomTurn(panel);
         lastOpen = !lastOpen;
         btn.setAttribute("aria-expanded", lastOpen ? "true" : "false");
-        writeReplyRawExpansion(rawKey, lastOpen);
+        write(key, lastOpen);
         if (lastOpen) { panel.hidden = false; animateFoldPanel(panel, true, { scroller, followBottom }); }
         else animateFoldPanel(panel, false, { scroller, followBottom, onDone: () => { panel.hidden = true; } });
       });
     }
-  }
-
-  function bindVerifyFold(fold, previousOpen) {
-    const verifyKey = fold.dataset?.verifyKey;
-    if (!verifyKey) return;
-    const stored = readVerifyFoldExpansion();
-    let lastOpen = previousOpen.has(verifyKey)
-      ? previousOpen.get(verifyKey) === true
-      : stored.has(verifyKey)
-        ? stored.get(verifyKey) === true
-        : Boolean(fold.open);
-    fold.open = lastOpen;
-    if (previousOpen.has(verifyKey) && stored.get(verifyKey) !== lastOpen) {
-      writeVerifyFoldExpansion(verifyKey, lastOpen);
-    }
-    bindAnimatedDetails(fold, (nextOpen) => {
-      if (nextOpen === lastOpen) return false;
-      lastOpen = nextOpen;
-      writeVerifyFoldExpansion(verifyKey, lastOpen);
-      return true;
-    });
   }
 
   function restoreExpansion(card, taskId) {
@@ -1460,18 +1406,15 @@
       for (const group of mainEl.querySelectorAll(".td-step-group[data-turn-key]")) {
         if (group.dataset?.turnKey) previousGroupOpen.set(group.dataset.turnKey, isDetailsOpen(group));
       }
-      for (const fold of mainEl.querySelectorAll("details.td-chat-raw-fold[data-reply-raw-key]")) {
-        if (fold.dataset?.replyRawKey && !fold.dataset?.substepsRunning) {
-          previousRawOpen.set(fold.dataset.replyRawKey, isDetailsOpen(fold));
-        }
-      }
       for (const btn of mainEl.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key]")) {
         if (btn.dataset?.replyRawKey && !btn.dataset?.substepsRunning) {
           previousRawOpen.set(btn.dataset.replyRawKey, btn.getAttribute("aria-expanded") === "true");
         }
       }
-      for (const fold of mainEl.querySelectorAll("details.td-verify-fold[data-verify-key]")) {
-        if (fold.dataset?.verifyKey) previousVerifyOpen.set(fold.dataset.verifyKey, isDetailsOpen(fold));
+      for (const btn of mainEl.querySelectorAll("button.td-chat-raw-toggle[data-verify-key]")) {
+        if (btn.dataset?.verifyKey) {
+          previousVerifyOpen.set(btn.dataset.verifyKey, btn.getAttribute("aria-expanded") === "true");
+        }
       }
     }
     const outerTop = sameCard ? mainEl.scrollTop : 0;
@@ -1508,14 +1451,8 @@
         card.open = previousGroupOpen.get(card.dataset.turnKey);
       }
     }
-    for (const fold of mainEl.querySelectorAll("details.td-chat-raw-fold[data-reply-raw-key]")) {
-      bindReplyRawFold(fold, previousRawOpen);
-    }
     for (const pair of mainEl.querySelectorAll(".td-chat-fold-pair")) {
-      bindFoldPair(pair, previousRawOpen);
-    }
-    for (const fold of mainEl.querySelectorAll("details.td-verify-fold[data-verify-key]")) {
-      bindVerifyFold(fold, previousVerifyOpen);
+      bindFoldPair(pair, previousRawOpen, previousVerifyOpen);
     }
     if (sameCard) {
       mainEl.scrollTop = outerTop;

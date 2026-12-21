@@ -24,7 +24,6 @@
   --chat-bubble-border-color: var(--card-border, var(--border));
   --fold-anim-duration: 220ms;
   --fold-anim-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --fold-anim-shift: 8px;
   --fold-panel-gap: 8px;
   --text: #09090b;
   --text-2: #3f3f46;

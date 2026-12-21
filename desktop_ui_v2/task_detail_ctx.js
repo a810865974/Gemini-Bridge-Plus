@@ -11,20 +11,13 @@
 
   function findExpandedFoldTrigger(target) {
     const openPanel = target?.closest?.(".td-chat-fold-panel:not([hidden])");
-    if (openPanel) {
-      const key = openPanel.dataset?.foldPanelKey;
-      const pair = openPanel.closest(".td-chat-fold-pair");
-      if (key && pair) {
-        const btn = Array.from(pair.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key]"))
-          .find((el) => el.dataset?.replyRawKey === key);
-        if (btn) return btn;
-      }
-    }
-    const openDetails = target?.closest?.("details.td-chat-raw-fold[open], details.td-verify-fold[open]");
-    if (openDetails) {
-      return openDetails.querySelector(":scope > summary") || openDetails.querySelector("summary");
-    }
-    return null;
+    if (!openPanel) return null;
+    const key = openPanel.dataset?.foldPanelKey;
+    const pair = openPanel.closest(".td-chat-fold-pair");
+    if (!key || !pair) return null;
+    const btn = Array.from(pair.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key], button.td-chat-raw-toggle[data-verify-key]"))
+      .find((el) => el.dataset?.replyRawKey === key || el.dataset?.verifyKey === key);
+    return btn && btn.getAttribute?.("aria-expanded") === "true" ? btn : null;
   }
 
   function extractBubbleBody(bubble) {
@@ -193,5 +186,5 @@
     mainEl.addEventListener("scroll", hideMenu, { passive: true });
   }
 
-  window.tdContextMenu = { bind, extractBubbleBody };
+  window.tdContextMenu = { bind, extractBubbleBody, findExpandedFoldTrigger };
 })();

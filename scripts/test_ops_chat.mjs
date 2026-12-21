@@ -390,7 +390,7 @@ test("tool steps and grouped engine turns render in timestamp order with usage i
   assert.equal(summaryHtml, "");
   assert.match(entriesHtml, /<summary[\s\S]*150 tok[\s\S]*5h 80%[\s\S]*<\/summary>/);
   assert.doesNotMatch(entriesHtml, /<details[^>]*\bopen\b/);
-  assert.equal((entriesHtml.match(/<details/g) || []).length, 2);
+  assert.equal((entriesHtml.match(/<details/g) || []).length, 1);
   assert.match(entriesHtml, /Before requests[\s\S]*data-turn-key="chat:unified"[\s\S]*First request[\s\S]*Cancelled first[\s\S]*td-verify-fold[\s\S]*Between requests[\s\S]*Second request[\s\S]*Second response/);
 });
 
@@ -737,8 +737,8 @@ test("Gemini request bubble folds original prompt when promptUiSummary is presen
   });
   assert.match(collapsedHtml, /class="td-chat-summary-block"[\s\S]*AI 总结[\s\S]*总结：完成前端折叠改造 &lt;ok>/);
   assert.doesNotMatch(collapsedHtml, /td-chat-summary-model|qwen3\.8 flash/i);
-  assert.match(collapsedHtml, /<details class="td-chat-raw-fold" data-reply-raw-key="prompt:job1">/);
-  assert.doesNotMatch(collapsedHtml, /data-reply-raw-key="prompt:job1" open/);
+  assert.match(collapsedHtml, /<button[^>]*class="td-chat-raw-toggle" aria-expanded="false" data-reply-raw-key="prompt:job1">/);
+  assert.match(collapsedHtml, /data-fold-panel-key="prompt:job1" hidden>/);
   assert.match(collapsedHtml, /class="td-chat-text td-chat-raw-body">Original long prompt &lt;details><\/div>/);
 
   // 2. Respects persisted open state in localStorage
@@ -751,7 +751,8 @@ test("Gemini request bubble folds original prompt when promptUiSummary is presen
     lang: "en",
   });
   assert.match(expandedHtml, /AI Summary/);
-  assert.match(expandedHtml, /<details class="td-chat-raw-fold" data-reply-raw-key="prompt:job1" open>/);
+  assert.match(expandedHtml, /<button[^>]*class="td-chat-raw-toggle" aria-expanded="true" data-reply-raw-key="prompt:job1">/);
+  assert.doesNotMatch(expandedHtml, /data-fold-panel-key="prompt:job1" hidden/);
 
   // 3. Flat rendering when promptUiSummary is absent or skipped_short
   const plainHtml = renderPromptTurn({
@@ -761,7 +762,7 @@ test("Gemini request bubble folds original prompt when promptUiSummary is presen
     },
   });
   assert.doesNotMatch(plainHtml, /td-chat-summary-block/);
-  assert.doesNotMatch(plainHtml, /td-chat-raw-fold/);
+  assert.doesNotMatch(plainHtml, /td-chat-fold-pair/);
   assert.match(plainHtml, /class="td-chat-text">Original long prompt &lt;details><\/div>/);
 });
 
@@ -1167,12 +1168,11 @@ test("GEMINI_TAKE bubble folds with takeUiSummary and respects persisted expansi
   };
   const collapsed = window.opsChat.render(steps, opts).entriesHtml;
   assert.match(collapsed, /td-chat-take-bubble[\s\S]*精简判断：优先保持无破坏合并。/);
-  assert.match(collapsed, /data-reply-raw-key="take:me_take_1"/);
-  assert.doesNotMatch(collapsed, /data-reply-raw-key="take:me_take_1" open/);
+  assert.match(collapsed, /aria-expanded="false" data-reply-raw-key="take:me_take_1"/);
 
   store.set("gb_plus_reply_raw_expansion", JSON.stringify([["take:me_take_1", true]]));
   const expanded = window.opsChat.render(steps, opts).entriesHtml;
-  assert.match(expanded, /data-reply-raw-key="take:me_take_1" open/);
+  assert.match(expanded, /aria-expanded="true" data-reply-raw-key="take:me_take_1"/);
 });
 
 test("multi-engine prompt deduplication survives verify nodes and matches substring or promptUiSummary within 180s", () => {
@@ -1295,23 +1295,39 @@ test("verify fold persists open state across replaceCard and data-live-reply cov
     lang: "zh-CN", esc: escapeHtml, formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "",
   }).entriesHtml;
   assert.equal((html.match(/data-live-reply/g) || []).length, 2);
-  assert.match(html, /class="td-verify-fold" data-verify-key="ver_1"/);
+  assert.match(html, /class="td-chat-fold-pair td-verify-fold"[\s\S]*data-verify-key="ver_1"/);
 
-  const oldFold = { dataset: { verifyKey: "ver_1" }, open: false, _animOpen: true, addEventListener() {} };
-  const newFold = { dataset: { verifyKey: "ver_1" }, open: false, addEventListener(_t, cb) { this.onToggle = cb; } };
+  const oldBtn = { dataset: { verifyKey: "ver_1" }, getAttribute: () => "true" };
+  let newExpanded = "false";
+  const newBtn = {
+    dataset: { verifyKey: "ver_1" },
+    getAttribute: () => newExpanded,
+    setAttribute: (_k, v) => { newExpanded = v; },
+    addEventListener() {},
+  };
+  const newPanel = { dataset: { foldPanelKey: "ver_1" }, hidden: true };
+  const newPair = {
+    querySelectorAll(sel) {
+      if (sel.includes("td-chat-fold-panel")) return [newPanel];
+      if (sel.includes("td-chat-raw-toggle")) return [newBtn];
+      return [];
+    },
+  };
   let phase = 0;
   const main = {
     dataset: { opsChatId: "ops_v1" },
     scrollTop: 0,
     set innerHTML(_v) { phase = 1; },
     querySelectorAll(sel) {
-      if (sel.includes("td-verify-fold")) return phase === 0 ? [oldFold] : [newFold];
+      if (phase === 0 && sel.includes("data-verify-key")) return [oldBtn];
+      if (phase === 1 && sel === ".td-chat-fold-pair") return [newPair];
       return [];
     },
     addEventListener() {},
   };
   window.opsChat.replaceCard(main, "ops_v1", html);
-  assert.equal(newFold.open, true);
+  assert.equal(newExpanded, "true");
+  assert.equal(newPanel.hidden, false);
   assert.match(store.get("gb_plus_verify_fold_expansion") || "", /ver_1/);
 });
 
@@ -1857,37 +1873,72 @@ test("Bottom-most fold auto-scrolls smoothly on expand and collapse with Web Ani
     scrollTo: (opts) => { scrollTop = opts.top; }, querySelectorAll: () => [], addEventListener: () => {},
   };
   const anims = [];
-  const body = {
-    tagName: "DIV", style: { overflow: "" }, scrollHeight: 240,
-    animate: (kf, opt) => { const a = { kf, opt, cancel() { this.oncancel?.(); } }; anims.push(a); return a; },
-  };
-  const summaryListeners = {};
-  const summary = { tagName: "SUMMARY", addEventListener: (ev, fn) => { summaryListeners[ev] = fn; } };
   const bottomTurn = { classList: { contains: (c) => c === "td-chat-turn" }, parentElement: { children: [{ classList: { contains: (c) => c === "td-chat-turn" } }] } };
   bottomTurn.parentElement.children.push(bottomTurn);
-  const fold = { dataset: { verifyKey: "host-ops:last" }, open: false, children: [summary, body], addEventListener: () => {}, closest: (sel) => (sel === ".td-chat-turn" ? bottomTurn : null), parentElement: scroller };
-  scroller.querySelectorAll = (sel) => (sel === "details.td-verify-fold[data-verify-key]" ? [fold] : []);
+  const panel = {
+    dataset: { foldPanelKey: "host-ops:last" }, hidden: true, style: { overflow: "" }, scrollHeight: 240,
+    closest: (sel) => (sel === ".td-chat-turn" ? bottomTurn : null), parentElement: scroller,
+    animate: (kf, opt) => { const a = { kf, opt, cancel() { this.oncancel?.(); } }; anims.push(a); return a; },
+  };
+  const btnListeners = {};
+  let expanded = "false";
+  const btn = {
+    dataset: { verifyKey: "host-ops:last" },
+    getAttribute: () => expanded, setAttribute: (_k, v) => { expanded = v; },
+    addEventListener: (ev, fn) => { btnListeners[ev] = fn; },
+  };
+  const pair = {
+    querySelectorAll: (sel) => (sel.includes("td-chat-fold-panel") ? [panel] : sel.includes("td-chat-raw-toggle") ? [btn] : []),
+  };
+  scroller.querySelectorAll = (sel) => (sel === ".td-chat-fold-pair" ? [pair] : []);
   window.opsChat.replaceCard(scroller, "task_1", "<div></div>");
-  summaryListeners.click({ preventDefault() {} });
-  assert.equal(fold.open, true);
+  btnListeners.click();
+  assert.equal(expanded, "true");
+  assert.equal(panel.hidden, false);
   assert.equal(anims.length, 1);
   assert.equal(anims[0].kf[0].height, "0px");
-  assert.equal(anims[0].kf[0].transform, "translateY(8px)");
   assert.equal(anims[0].kf[1].height, "240px");
-  assert.equal(anims[0].kf[1].transform, "translateY(0)");
+  assert.equal(anims[0].kf[0].transform, undefined);
   anims[0].onfinish();
   assert.equal(scrollTop, 900);
   // Scrolling up slightly before collapsing should NOT force-jump scrollTop down
   scrollTop = 200;
   scroller.scrollHeight = 660;
-  summaryListeners.click({ preventDefault() {} });
+  btnListeners.click();
+  assert.equal(expanded, "false");
+  assert.equal(panel.hidden, false);
   assert.equal(anims.length, 2);
   assert.equal(anims[1].kf[0].height, "240px");
   assert.equal(anims[1].kf[1].height, "0px");
   assert.equal(anims[1].kf[1].marginTop, "0px");
-  assert.equal(anims[1].kf[1].transform, "translateY(8px)");
-  assert.equal(fold.open, true);
+  assert.equal(anims[1].kf[1].transform, undefined);
   anims[1].onfinish();
-  assert.equal(fold.open, false);
+  assert.equal(panel.hidden, true);
   assert.equal(scrollTop, 200);
+  // Rapid toggle cancels in-flight expand animation cleanly without leaving overflow hidden
+  btnListeners.click();
+  let cancelled = false;
+  anims[2].cancel = () => { cancelled = true; anims[2].oncancel?.(); };
+  btnListeners.click();
+  assert.equal(cancelled, true);
+  assert.equal(panel.style.overflow, "hidden");
+  anims[3].onfinish();
+  assert.equal(panel.hidden, true);
+  assert.equal(panel.style.overflow, "");
+});
+
+test("tdContextMenu.findExpandedFoldTrigger matches expanded verify folds and ignores closing panels", () => {
+  const ctxSource = readFileSync(new URL("../desktop_ui_v2/task_detail_ctx.js", import.meta.url), "utf8");
+  const window = {};
+  runInNewContext(ctxSource, { window });
+  let expanded = "true";
+  const btn = { dataset: { verifyKey: "ver_ctx_1" }, getAttribute: () => expanded };
+  const pair = { querySelectorAll: () => [btn] };
+  const panel = {
+    dataset: { foldPanelKey: "ver_ctx_1" }, hidden: false,
+    closest: (sel) => (sel === ".td-chat-fold-pair" ? pair : sel.includes("td-chat-fold-panel") ? panel : null),
+  };
+  assert.equal(window.tdContextMenu.findExpandedFoldTrigger(panel), btn);
+  expanded = "false"; // during close animation, hidden is still false
+  assert.equal(window.tdContextMenu.findExpandedFoldTrigger(panel), null);
 });
