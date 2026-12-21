@@ -5,7 +5,11 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from gemini_bridge.gembridge_ext.copilot_web.driver import CopilotWebDriver
+from gemini_bridge.gembridge_ext.copilot_web.driver import (
+    CopilotWebDriver,
+    _poll_eval_dict,
+    _poll_model_menu,
+)
 
 
 class TestCopilotModelSwitch(unittest.TestCase):
@@ -115,6 +119,108 @@ class TestCopilotModelSwitch(unittest.TestCase):
         self.assertEqual(label, "自动")
         esc_events = [p for m, p in sent if m == "Input.dispatchKeyEvent" and p.get("key") == "Escape"]
         self.assertEqual(len(esc_events), 2)
+
+    def test_poll_helpers_clamp_local_eval_timeout_and_respect_global_deadline(self) -> None:
+        timeouts: list[float] = []
+
+        class _SlowTimeoutCdp:
+            async def eval(self, expr: str, timeout: float = 5.0):
+                timeouts.append(timeout)
+                raise TimeoutError
+
+        # Local poll timeout expires while global deadline still has plenty of time -> returns None
+        res_dict = asyncio.run(
+            _poll_eval_dict(_SlowTimeoutCdp(), "expr", max_wait_s=0.4, deadline=10**12)
+        )
+        self.assertIsNone(res_dict)
+        self.assertEqual(len(timeouts), 1)
+        self.assertLessEqual(timeouts[0], 0.45)
+
+        timeouts.clear()
+        sub, target = asyncio.run(
+            _poll_model_menu(_SlowTimeoutCdp(), "sub", "target", max_wait_s=0.5, deadline=10**12)
+        )
+        self.assertIsNone(sub)
+        self.assertIsNone(target)
+        self.assertEqual(len(timeouts), 1)
+        self.assertLessEqual(timeouts[0], 0.55)
+
+        # Global deadline already exceeded -> re-raises TimeoutError
+        with self.assertRaises(TimeoutError):
+            asyncio.run(_poll_eval_dict(_SlowTimeoutCdp(), "expr", max_wait_s=0.4, deadline=0.0))
+
+    def test_wait_response_detects_new_turn_when_virtual_scroll_shrinks_count(self) -> None:
+        class _VirtualizedCdp:
+            async def eval(self, expr: str, timeout: float = 5.0):
+                return {
+                    "url": "https://copilot.cloud.microsoft/chat/conversation/1",
+                    "login": False,
+                    "ready": True,
+                    "count": 6,  # Shrunk below baseline_count=8 after virtual scroll unmounts older turns
+                    "reply_text": "Round 1 独立盲审完成",
+                    "reply_text_omitted": False,
+                    "reply_sig": "15:abc",
+                    "activity_sig": "10:15:abc",
+                    "activity_len": 15,
+                    "has_blob_downloads": False,
+                    "done_toolbar": True,
+                    "has_retry": True,
+                    "generating": False,
+                    "thinking_text": "已推理 43秒",
+                    "model_label": "深度思考",
+                }
+
+        drv = CopilotWebDriver(port=9222)
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver._SETTLE_GRACE_S", 0.01), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver._POLL_INTERVAL_S", 0.01):
+            st, txt, model_label, _, err = asyncio.run(
+                drv._wait_response(
+                    _VirtualizedCdp(),
+                    baseline_count=8,
+                    prev_text="上一轮的回复内容",
+                    timeout_s=5.0,
+                )
+            )
+        self.assertEqual(st, "ok")
+        self.assertEqual(txt, "Round 1 独立盲审完成")
+        self.assertEqual(model_label, "深度思考")
+        self.assertEqual(err, "")
+
+    def test_wait_response_fast_fails_retry_button_under_virtual_scroll(self) -> None:
+        class _VirtualizedRetryCdp:
+            async def eval(self, expr: str, timeout: float = 5.0):
+                return {
+                    "url": "https://copilot.cloud.microsoft/chat/conversation/1",
+                    "login": False,
+                    "ready": True,
+                    "count": 6,  # Shrunk below baseline_count=8
+                    "reply_text": "部分输出后中断",
+                    "reply_text_omitted": False,
+                    "reply_sig": "7:err",
+                    "activity_sig": "5:7:err",
+                    "activity_len": 7,
+                    "has_blob_downloads": False,
+                    "done_toolbar": False,
+                    "has_retry": True,
+                    "generating": False,
+                    "thinking_text": "",
+                    "model_label": "深度思考",
+                }
+
+        drv = CopilotWebDriver(port=9222)
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver._RETRY_ERROR_GRACE_S", 0.01), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver._POLL_INTERVAL_S", 0.01):
+            st, txt, _, _, err = asyncio.run(
+                drv._wait_response(
+                    _VirtualizedRetryCdp(),
+                    baseline_count=8,
+                    prev_text="上一轮的回复内容",
+                    timeout_s=5.0,
+                )
+            )
+        self.assertEqual(st, "empty_response")
+        self.assertEqual(txt, "部分输出后中断")
+        self.assertIn("重试按钮", err)
 
 
 if __name__ == "__main__":

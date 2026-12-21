@@ -68,6 +68,65 @@ def _resolve_model_keywords(model: str) -> tuple[str, ...]:
     return _MODEL_TIER_KEYWORDS.get(key, (key,) if key else ())
 
 
+def _clamp_poll_sleep(poll_s: float, rem: float) -> float | None:
+    if rem <= 0.0:
+        return None
+    if poll_s <= 0.0:
+        return 0.0
+    if rem < 3.0:
+        poll_s = min(poll_s, 0.35)
+    return min(poll_s, max(0.0, rem - 0.05))
+
+
+def _is_new_copilot_turn(count: int, baseline_count: int, text: str, prev_text: str) -> bool:
+    return count > baseline_count or (count > 0 and bool(text) and text != prev_text)
+
+
+def _sync_omitted_snapshot_state(
+    fresh: dict[str, Any],
+    *,
+    baseline_count: int,
+    prev_text: str,
+    was_generating: bool,
+    deadline: float,
+    state: dict[str, Any],
+    on_text: Callable[[str], None] | None,
+) -> bool:
+    state["last_omitted"] = False
+    f_count = _safe_int(fresh.get("count"), coerce=True)
+    f_text = str(fresh.get("reply_text") or "").strip()
+    f_generating = bool(fresh.get("generating"))
+    f_done_toolbar = bool(fresh.get("done_toolbar"))
+    if not _is_new_copilot_turn(f_count, baseline_count, f_text, prev_text):
+        return False
+    progressed = False
+    if f_text:
+        sig_val = fresh.get("reply_sig")
+        state["last_sig"] = sig_val if isinstance(sig_val, str) and sig_val else None
+    if f_text != state["last_text"]:
+        state["last_text"] = f_text
+        state["last_change"] = time.monotonic()
+        state["settled_since"] = None
+        state["retry_err_since"] = None
+        progressed = True
+        if on_text and f_text:
+            try:
+                on_text(f_text)
+            except Exception:
+                pass
+    if f_generating and not was_generating:
+        state["last_change"] = time.monotonic()
+        state["retry_err_since"] = None
+        state["settled_since"] = None
+        progressed = True
+    elif f_text and f_done_toolbar and not f_generating:
+        state["retry_err_since"] = None
+        if state["settled_since"] is None:
+            state["settled_since"] = time.monotonic()
+        progressed = True
+    return progressed and time.monotonic() < deadline
+
+
 def _model_timeout(deadline: float | None, limit: float) -> float:
     if deadline is None:
         return limit
@@ -92,7 +151,15 @@ async def _poll_eval_dict(
     for attempt in range(max_attempts):
         if cancel_event is not None and cancel_event.is_set():
             return None
-        res = await cdp.eval(expr, timeout=_model_timeout(deadline, 3.0))
+        rem = poll_end - time.monotonic()
+        if rem <= 0:
+            return None
+        try:
+            res = await cdp.eval(expr, timeout=_model_timeout(deadline, min(3.0, rem)))
+        except TimeoutError:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+            return None
         if isinstance(res, dict):
             return res
         rem = poll_end - time.monotonic()
@@ -119,12 +186,28 @@ async def _poll_model_menu(
     for attempt in range(max_attempts):
         if cancel_event is not None and cancel_event.is_set():
             return None, None
-        sub = await cdp.eval(sub_js, timeout=_model_timeout(deadline, 3.0))
+        rem = poll_end - time.monotonic()
+        if rem <= 0:
+            return None, None
+        try:
+            sub = await cdp.eval(sub_js, timeout=_model_timeout(deadline, min(3.0, rem)))
+        except TimeoutError:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+            return None, None
         if isinstance(sub, dict):
             return sub, None
         if cancel_event is not None and cancel_event.is_set():
             return None, None
-        target = await cdp.eval(target_js, timeout=_model_timeout(deadline, 3.0))
+        rem = poll_end - time.monotonic()
+        if rem <= 0:
+            return None, None
+        try:
+            target = await cdp.eval(target_js, timeout=_model_timeout(deadline, min(3.0, rem)))
+        except TimeoutError:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+            return None, None
         if isinstance(target, dict):
             return None, target
         rem = poll_end - time.monotonic()
@@ -934,6 +1017,43 @@ class CopilotWebDriver:
             self._last_turn_has_downloads = bool(st.get("has_blob_downloads"))
         return last_url, last_model
 
+    async def _refresh_if_omitted(
+        self,
+        cdp: CdpSession,
+        *,
+        baseline_count: int,
+        prev_text: str,
+        deadline: float,
+        cancel_event: asyncio.Event | None,
+        was_generating: bool,
+        state: dict[str, Any],
+        on_text: Callable[[str], None] | None,
+    ) -> bool:
+        """Force a full snapshot if the latest poll omitted text."""
+        if not state["last_omitted"] or (cancel_event is not None and cancel_event.is_set()):
+            return False
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return False
+        try:
+            fresh = await cdp.eval(_copilot_state_js(None), timeout=min(1.5, rem))
+        except Exception:
+            return False
+        if not isinstance(fresh, dict):
+            return False
+        state["last_url"], state["last_model"] = self._sync_state_meta(fresh, state["last_url"], state["last_model"])
+        if fresh.get("reply_text_omitted"):
+            return False
+        return _sync_omitted_snapshot_state(
+            fresh,
+            baseline_count=baseline_count,
+            prev_text=prev_text,
+            was_generating=was_generating,
+            deadline=deadline,
+            state=state,
+            on_text=on_text,
+        )
+
     async def _wait_response(
         self,
         cdp: CdpSession,
@@ -948,207 +1068,120 @@ class CopilotWebDriver:
         """Return (status, text, model_label, latest_url, error)."""
         self._last_turn_has_downloads = False
         deadline = time.monotonic() + timeout_s
-        last_change = time.monotonic()
-        last_text = ""
-        last_sig: str | None = None
-        last_omitted = False
         last_thinking = ""
         last_activity_sig = ""
         last_activity_report_ts = 0.0
-        last_model = ""
-        last_url = ""
-        settled_since: float | None = None
-        retry_err_since: float | None = None
-
-        def _clamp_poll_sleep(poll_s: float, rem: float) -> float | None:
-            if rem <= 0.0:
-                return None
-            if poll_s <= 0.0:
-                return 0.0
-            if rem < 3.0:
-                poll_s = min(poll_s, 0.35)
-            return min(poll_s, max(0.0, rem - 0.05))
-
-        def _rem_eval_timeout(cap: float) -> float | None:
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                return None
-            return min(cap, rem)
-
-        async def _refresh_if_omitted(was_generating: bool = False) -> bool:
-            """Force a full snapshot if the latest poll omitted text.
-
-            Returns True when the full snapshot reveals actual progress
-            (new text, active generation, or completion toolbar) within the
-            remaining deadline so the main loop should continue instead of
-            emitting a premature stalled/empty_response verdict.
-            """
-            nonlocal last_text, last_sig, last_model, last_url, last_omitted
-            nonlocal last_change, settled_since, retry_err_since
-            if not last_omitted:
-                return False
-            if cancel_event is not None and cancel_event.is_set():
-                return False
-            rem_t = _rem_eval_timeout(1.5)
-            if rem_t is None:
-                return False
-            try:
-                fresh = await cdp.eval(_copilot_state_js(None), timeout=rem_t)
-            except Exception:
-                return False
-            if not isinstance(fresh, dict):
-                return False
-            last_url, last_model = self._sync_state_meta(fresh, last_url, last_model)
-            if fresh.get("reply_text_omitted"):
-                return False
-            last_omitted = False
-            f_count = _safe_int(fresh.get("count"), coerce=True)
-            f_text = str(fresh.get("reply_text") or "").strip()
-            f_generating = bool(fresh.get("generating"))
-            f_done_toolbar = bool(fresh.get("done_toolbar"))
-            f_is_new = f_count > baseline_count or (
-                f_count == baseline_count and bool(f_text) and f_text != prev_text
-            )
-            if not f_is_new:
-                return False
-            progressed = False
-            if f_text:
-                sig_val = fresh.get("reply_sig")
-                last_sig = sig_val if isinstance(sig_val, str) and sig_val else None
-            if f_text != last_text:
-                last_text = f_text
-                last_change = time.monotonic()
-                settled_since = None
-                retry_err_since = None
-                progressed = True
-                if on_text and f_text:
-                    try:
-                        on_text(f_text)
-                    except Exception:
-                        pass
-            if f_generating and not was_generating:
-                last_change = time.monotonic()
-                retry_err_since = None
-                settled_since = None
-                progressed = True
-            elif f_text and f_done_toolbar and not f_generating:
-                retry_err_since = None
-                if settled_since is None:
-                    settled_since = time.monotonic()
-                progressed = True
-            return progressed and time.monotonic() < deadline
+        st_ctx: dict[str, Any] = {
+            "last_change": time.monotonic(),
+            "last_text": "",
+            "last_sig": None,
+            "last_omitted": False,
+            "last_model": "",
+            "last_url": "",
+            "settled_since": None,
+            "retry_err_since": None,
+        }
 
         while time.monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
-                return "cancelled", last_text, last_model, last_url, ""
-            eval_timeout = _rem_eval_timeout(5.0)
-            if eval_timeout is None:
+                return "cancelled", st_ctx["last_text"], st_ctx["last_model"], st_ctx["last_url"], ""
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
                 break
             try:
-                st = await cdp.eval(_copilot_state_js(last_sig), timeout=eval_timeout)
+                st = await cdp.eval(_copilot_state_js(st_ctx["last_sig"]), timeout=min(5.0, rem))
             except TimeoutError:
                 if time.monotonic() >= deadline:
                     break
                 raise
             if cancel_event is not None and cancel_event.is_set():
-                return "cancelled", last_text, last_model, last_url, ""
+                return "cancelled", st_ctx["last_text"], st_ctx["last_model"], st_ctx["last_url"], ""
             if not isinstance(st, dict):
                 poll_s = _compute_poll_interval(
-                    is_new_turn=bool(last_text),
-                    changed=False,
-                    generating=False,
-                    near_done=False,
-                    has_error=True,
-                    unchanged_s=0.0,
+                    is_new_turn=bool(st_ctx["last_text"]),
+                    changed=False, generating=False, near_done=False, has_error=True, unchanged_s=0.0,
                 )
                 sleep_s = _clamp_poll_sleep(poll_s, deadline - time.monotonic())
                 if sleep_s is None:
                     break
                 if await _sleep_or_cancel(sleep_s, cancel_event):
-                    return "cancelled", last_text, last_model, last_url, ""
+                    return "cancelled", st_ctx["last_text"], st_ctx["last_model"], st_ctx["last_url"], ""
                 continue
-            last_url, last_model = self._sync_state_meta(st, last_url, last_model)
+            st_ctx["last_url"], st_ctx["last_model"] = self._sync_state_meta(st, st_ctx["last_url"], st_ctx["last_model"])
             if st.get("login"):
-                return "login_required", "", last_model, last_url, "Copilot 会话需要登录，请在浏览器中完成微软账号登录后重试。"
+                return "login_required", "", st_ctx["last_model"], st_ctx["last_url"], "Copilot 会话需要登录，请在浏览器中完成微软账号登录后重试。"
             count = _safe_int(st.get("count"), coerce=True)
             reply_omitted = bool(st.get("reply_text_omitted"))
-            last_omitted = reply_omitted
-            if reply_omitted:
-                cur_text = last_text
-            else:
-                cur_text = str(st.get("reply_text") or "").strip()
+            st_ctx["last_omitted"] = reply_omitted
+            cur_text = st_ctx["last_text"] if reply_omitted else str(st.get("reply_text") or "").strip()
             thinking_text = str(st.get("thinking_text") or "").strip()
             generating = bool(st.get("generating"))
             done_toolbar = bool(st.get("done_toolbar"))
             has_retry = bool(st.get("has_retry"))
 
             changed = False
-            is_new_turn = count > baseline_count or (count == baseline_count and bool(cur_text) and cur_text != prev_text)
+            is_new_turn = _is_new_copilot_turn(count, baseline_count, cur_text, prev_text)
             if is_new_turn:
                 if not reply_omitted:
                     sig_val = st.get("reply_sig")
-                    last_sig = (sig_val if isinstance(sig_val, str) and sig_val else None) if cur_text else None
-                changed, last_text, last_thinking, last_activity_sig, last_activity_report_ts, change_ts = _emit_turn_progress(
-                    cur_text=cur_text,
-                    last_text=last_text,
-                    thinking_text=thinking_text,
-                    last_thinking=last_thinking,
-                    activity_sig=str(st.get("activity_sig") or ""),
-                    last_activity_sig=last_activity_sig,
+                    st_ctx["last_sig"] = (sig_val if isinstance(sig_val, str) and sig_val else None) if cur_text else None
+                changed, st_ctx["last_text"], last_thinking, last_activity_sig, last_activity_report_ts, change_ts = _emit_turn_progress(
+                    cur_text=cur_text, last_text=st_ctx["last_text"],
+                    thinking_text=thinking_text, last_thinking=last_thinking,
+                    activity_sig=str(st.get("activity_sig") or ""), last_activity_sig=last_activity_sig,
                     activity_len=_safe_int(st.get("activity_len"), coerce=True),
                     last_activity_report_ts=last_activity_report_ts,
-                    generating=generating,
-                    on_text=on_text,
-                    on_progress=on_progress,
+                    generating=generating, on_text=on_text, on_progress=on_progress,
                 )
                 if changed:
-                    last_change = change_ts if change_ts is not None else time.monotonic()
-                    settled_since = None
-                    retry_err_since = None
-                # Only treat retry button as an error when this is genuinely a new turn
-                # that has stayed stopped (not generating, no done_toolbar) for _RETRY_ERROR_GRACE_S.
-                if count > baseline_count and has_retry and not generating and not done_toolbar:
-                    if retry_err_since is None:
-                        retry_err_since = time.monotonic()
-                    elif (time.monotonic() - retry_err_since) >= _RETRY_ERROR_GRACE_S:
-                        if await _refresh_if_omitted(was_generating=generating):
+                    st_ctx["last_change"] = change_ts if change_ts is not None else time.monotonic()
+                    st_ctx["settled_since"] = None
+                    st_ctx["retry_err_since"] = None
+                if has_retry and not generating and not done_toolbar:
+                    if st_ctx["retry_err_since"] is None:
+                        st_ctx["retry_err_since"] = time.monotonic()
+                    elif (time.monotonic() - st_ctx["retry_err_since"]) >= _RETRY_ERROR_GRACE_S:
+                        if await self._refresh_if_omitted(
+                            cdp, baseline_count=baseline_count, prev_text=prev_text, deadline=deadline,
+                            cancel_event=cancel_event, was_generating=generating, state=st_ctx, on_text=on_text,
+                        ):
                             continue
-                        return "empty_response", last_text or cur_text, last_model, last_url, "Copilot 生成异常中止（页面出现重试按钮）"
+                        return "empty_response", st_ctx["last_text"] or cur_text, st_ctx["last_model"], st_ctx["last_url"], "Copilot 生成异常中止（页面出现重试按钮）"
                 else:
-                    retry_err_since = None
+                    st_ctx["retry_err_since"] = None
                 if cur_text and not generating and done_toolbar:
-                    if settled_since is None:
-                        settled_since = time.monotonic()
-                    elif (time.monotonic() - settled_since) >= _SETTLE_GRACE_S:
-                        return "ok", cur_text, last_model, last_url, ""
+                    if st_ctx["settled_since"] is None:
+                        st_ctx["settled_since"] = time.monotonic()
+                    elif (time.monotonic() - st_ctx["settled_since"]) >= _SETTLE_GRACE_S:
+                        return "ok", cur_text, st_ctx["last_model"], st_ctx["last_url"], ""
                 else:
-                    settled_since = None
+                    st_ctx["settled_since"] = None
             else:
-                retry_err_since = None
-                if not last_text:
-                    last_sig = None
+                st_ctx["retry_err_since"] = None
+                if not st_ctx["last_text"]:
+                    st_ctx["last_sig"] = None
             now = time.monotonic()
-            unchanged_s = max(0.0, now - last_change)
+            unchanged_s = max(0.0, now - st_ctx["last_change"])
             eff_stall_s = max(self.stall_timeout_s, 240.0) if generating else self.stall_timeout_s
             if unchanged_s >= eff_stall_s:
-                if await _refresh_if_omitted(was_generating=generating):
+                if await self._refresh_if_omitted(
+                    cdp, baseline_count=baseline_count, prev_text=prev_text, deadline=deadline,
+                    cancel_event=cancel_event, was_generating=generating, state=st_ctx, on_text=on_text,
+                ):
                     continue
-                return "stalled", last_text, last_model, last_url, f"Copilot 超过 {int(eff_stall_s)}s 未完成生成"
+                return "stalled", st_ctx["last_text"], st_ctx["last_model"], st_ctx["last_url"], f"Copilot 超过 {int(eff_stall_s)}s 未完成生成"
             poll_s = _compute_poll_interval(
-                is_new_turn=is_new_turn,
-                changed=changed,
-                generating=generating,
-                near_done=settled_since is not None or done_toolbar,
-                has_error=retry_err_since is not None,
-                unchanged_s=unchanged_s,
+                is_new_turn=is_new_turn, changed=changed, generating=generating,
+                near_done=st_ctx["settled_since"] is not None or done_toolbar,
+                has_error=st_ctx["retry_err_since"] is not None, unchanged_s=unchanged_s,
             )
             sleep_s = _clamp_poll_sleep(poll_s, deadline - now)
             if sleep_s is None:
                 break
             if await _sleep_or_cancel(sleep_s, cancel_event):
-                return "cancelled", last_text, last_model, last_url, ""
+                return "cancelled", st_ctx["last_text"], st_ctx["last_model"], st_ctx["last_url"], ""
 
-        return "timeout", last_text, last_model, last_url, f"Copilot 响应超时（>{int(timeout_s)}s）"
+        return "timeout", st_ctx["last_text"], st_ctx["last_model"], st_ctx["last_url"], f"Copilot 响应超时（>{int(timeout_s)}s）"
 
     @staticmethod
     async def _stop_generation(cdp: CdpSession) -> None:
