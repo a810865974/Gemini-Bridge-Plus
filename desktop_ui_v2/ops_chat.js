@@ -1202,10 +1202,10 @@
   const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
   const readFoldAnimParams = (el) => {
     const cs = el && window.getComputedStyle?.(el);
-    const durRaw = cs?.getPropertyValue?.("--fold-anim-duration")?.trim() || "";
-    const duration = durRaw.endsWith("ms") ? parseFloat(durRaw) : durRaw.endsWith("s") ? parseFloat(durRaw) * 1000 : 220;
-    const easing = cs?.getPropertyValue?.("--fold-anim-ease")?.trim() || "cubic-bezier(0.22, 1, 0.36, 1)";
-    return { duration: Number.isFinite(duration) && duration > 0 ? duration : 220, easing };
+    const durRaw = cs?.getPropertyValue?.("--anim-drawer")?.trim() || cs?.getPropertyValue?.("--fold-anim-duration")?.trim() || "";
+    const duration = durRaw.endsWith("ms") ? parseFloat(durRaw) : durRaw.endsWith("s") ? parseFloat(durRaw) * 1000 : 200;
+    const easing = cs?.getPropertyValue?.("--anim-ease")?.trim() || cs?.getPropertyValue?.("--fold-anim-ease")?.trim() || "cubic-bezier(0.22, 1, 0.36, 1)";
+    return { duration: Number.isFinite(duration) && duration > 0 ? duration : 200, easing };
   };
   function animateFoldPanel(panel, opening, { onDone, onCancel } = {}) {
     if (!panel) { onDone?.(); return; }

@@ -156,6 +156,11 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
             list.removeChild(existing.node);
           }
           if (prevTops.size && typeof node.querySelectorAll === "function") {
+            const cs = typeof getComputedStyle === "function" ? getComputedStyle(document.documentElement) : null;
+            const rawDur = cs?.getPropertyValue?.("--anim-drawer")?.trim() || "";
+            const animDur = rawDur.endsWith("ms") ? parseFloat(rawDur) : rawDur.endsWith("s") ? parseFloat(rawDur) * 1000 : 200;
+            const animEase = cs?.getPropertyValue?.("--anim-ease")?.trim() || "cubic-bezier(0.22, 1, 0.36, 1)";
+            const dur = Number.isFinite(animDur) && animDur > 0 ? animDur : 200;
             for (const row of node.querySelectorAll(".ops-step-row[data-step-key]")) {
               const k = row.dataset?.stepKey;
               if (!k || !prevTops.has(k) || typeof row.animate !== "function" || typeof row.getBoundingClientRect !== "function") continue;
@@ -165,7 +170,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               if (Math.abs(delta) >= 1 && Math.abs(delta) <= 400) {
                 row.animate(
                   [{ transform: `translateY(${delta}px)` }, { transform: "translateY(0)" }],
-                  { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+                  { duration: dur, easing: animEase },
                 );
               }
             }

@@ -20,11 +20,13 @@
   const running = new WeakMap();
   const detailTargets = new WeakMap();
   const canAnimate = (element) => element?.animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  function measure(element, heightOverride = null) {
+  function measure(element, heightOverride = null, opacityOverride = null) {
     const style = element && getComputedStyle(element);
     const height = heightOverride !== null ? heightOverride : (element?.getBoundingClientRect().height || 0);
+    const opacity = opacityOverride !== null ? opacityOverride : (height > 0 ? 1 : 0);
     return {
       height: `${height}px`,
+      opacity,
       paddingTop: style?.paddingTop || "0px",
       paddingBottom: style?.paddingBottom || "0px",
       borderTopWidth: style?.borderTopWidth || "0px",
