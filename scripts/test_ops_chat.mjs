@@ -834,7 +834,7 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
   assert.match(entriesHtml, /data-reply-raw-key="substeps:me_1797170400000_0001">/);
   assert.doesNotMatch(entriesHtml, /data-substeps-running="1"/);
   assert.match(entriesHtml, /展开调查过程（2 步）/);
-  assert.match(entriesHtml, /td-chat-fold-pair[\s\S]*展开原文[\s\S]*展开调查过程（2 步）/);
+  assert.match(entriesHtml, /td-chat-fold-pair[\s\S]*td-chat-fold-bar[\s\S]*展开原文[\s\S]*展开调查过程（2 步）[\s\S]*td-chat-fold-panel[\s\S]*td-chat-fold-panel td-chat-substeps/);
 
   const { entriesHtml: runningHtml } = window.opsChat.render([
     {

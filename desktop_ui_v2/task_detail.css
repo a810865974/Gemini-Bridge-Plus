@@ -194,7 +194,8 @@ html, body.td-body {
 .td-unified-stream .td-chat-log,
 .td-unified-stream .td-chat-changed-files,
 .td-unified-stream .td-verify-fold,
-.td-unified-stream .td-chat-raw-fold {
+.td-unified-stream .td-chat-raw-fold,
+.td-unified-stream .td-chat-fold-pair {
   border-top: none !important;
 }
 
@@ -216,7 +217,9 @@ html, body.td-body {
   }
 }
 
-.td-unified-stream .td-chat-raw-fold[open] > :not(summary) {
+.td-unified-stream .td-chat-raw-fold.is-just-opened[open] > :not(summary),
+.td-unified-stream .td-verify-fold.is-just-opened[open] > :not(summary),
+.td-unified-stream .td-chat-fold-panel.is-just-opened {
   animation: td-fold-reveal 160ms ease-out;
 }
 
@@ -1412,25 +1415,20 @@ mark.diff-hl-add {
 }
 
 .td-chat-fold-pair {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 6px 8px;
   margin-top: 6px;
   padding-top: 6px;
   border-top: 1px dashed var(--border);
 }
 
-.td-chat-fold-pair > .td-chat-raw-fold {
-  margin-top: 0;
-  padding-top: 0;
-  border-top: none;
-  flex: 0 0 auto;
-  max-width: 100%;
+.td-chat-fold-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
 }
 
-.td-chat-fold-pair > .td-chat-raw-fold[open] {
-  flex: 1 0 100%;
+.td-chat-fold-panel {
+  margin-top: 6px;
 }
 
 .td-chat-raw-toggle {
@@ -1461,22 +1459,26 @@ mark.diff-hl-add {
 }
 
 .td-chat-raw-fold[open] > .td-chat-raw-toggle .td-usage-chat-caret svg,
-.td-verify-fold[open] > .td-chat-raw-toggle .td-usage-chat-caret svg {
+.td-verify-fold[open] > .td-chat-raw-toggle .td-usage-chat-caret svg,
+.td-chat-raw-toggle[aria-expanded="true"] .td-usage-chat-caret svg {
   transform: rotate(90deg);
 }
 
 .td-chat-raw-fold > .td-chat-raw-toggle .td-chat-raw-label-open,
-.td-verify-fold > .td-chat-raw-toggle .td-chat-raw-label-open {
+.td-verify-fold > .td-chat-raw-toggle .td-chat-raw-label-open,
+.td-chat-raw-toggle[aria-expanded="false"] .td-chat-raw-label-open {
   display: none;
 }
 
 .td-chat-raw-fold[open] > .td-chat-raw-toggle .td-chat-raw-label-closed,
-.td-verify-fold[open] > .td-chat-raw-toggle .td-chat-raw-label-closed {
+.td-verify-fold[open] > .td-chat-raw-toggle .td-chat-raw-label-closed,
+.td-chat-raw-toggle[aria-expanded="true"] .td-chat-raw-label-closed {
   display: none;
 }
 
 .td-chat-raw-fold[open] > .td-chat-raw-toggle .td-chat-raw-label-open,
-.td-verify-fold[open] > .td-chat-raw-toggle .td-chat-raw-label-open {
+.td-verify-fold[open] > .td-chat-raw-toggle .td-chat-raw-label-open,
+.td-chat-raw-toggle[aria-expanded="true"] .td-chat-raw-label-open {
   display: inline;
 }
 

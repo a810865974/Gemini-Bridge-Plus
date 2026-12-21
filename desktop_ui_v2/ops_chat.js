@@ -552,9 +552,30 @@
       const formatSummaryModel = (modelName) => modelName
         ? (window.formatModelLabel ? window.formatModelLabel({ model: modelName, lang: lang === "zh" ? "zh-CN" : lang }) : modelName)
         : "";
-      const renderSummaryFold = (summaryText, modelName, rawText, foldKey, isOpen, reviewBadgeHtml = "", extraFoldHtml = "") => {
+      const renderSummaryFold = (summaryText, modelName, rawText, foldKey, isOpen, reviewBadgeHtml = "", pairedSubSteps = null) => {
         const modelLabel = formatSummaryModel(modelName);
-        const rawFoldHtml = `<details class="td-chat-raw-fold" data-reply-raw-key="${esc(foldKey)}"${isOpen ? " open" : ""}>
+        const foldsHtml = pairedSubSteps
+          ? `<div class="td-chat-fold-pair">
+            <div class="td-chat-fold-bar">
+              <button type="button" class="td-chat-raw-toggle" aria-expanded="${isOpen ? "true" : "false"}" data-reply-raw-key="${esc(foldKey)}">
+                ${caret}
+                <span class="td-chat-raw-label-closed">${en ? "Expand original" : "展开原文"}</span>
+                <span class="td-chat-raw-label-open">${en ? "Collapse original" : "收起原文"}</span>
+              </button>
+              <button type="button" class="td-chat-raw-toggle" aria-expanded="${pairedSubSteps.isOpen ? "true" : "false"}" data-reply-raw-key="${esc(pairedSubSteps.key)}"${pairedSubSteps.running ? ' data-substeps-running="1"' : ""}>
+                ${caret}
+                <span class="td-chat-raw-label-closed">${esc(pairedSubSteps.closedLabel)}</span>
+                <span class="td-chat-raw-label-open">${esc(pairedSubSteps.openLabel)}</span>
+              </button>
+            </div>
+            <div class="td-chat-fold-panel" data-fold-panel-key="${esc(foldKey)}"${isOpen ? "" : " hidden"}>
+              <div class="td-chat-text td-chat-raw-body">${esc(rawText)}</div>
+            </div>
+            <div class="td-chat-fold-panel td-chat-substeps" data-fold-panel-key="${esc(pairedSubSteps.key)}"${pairedSubSteps.isOpen ? "" : " hidden"}>
+              ${pairedSubSteps.bodyHtml}
+            </div>
+          </div>`
+          : `<details class="td-chat-raw-fold" data-reply-raw-key="${esc(foldKey)}"${isOpen ? " open" : ""}>
             <summary class="td-chat-raw-toggle">
               ${caret}
               <span class="td-chat-raw-label-closed">${en ? "Expand original" : "展开原文"}</span>
@@ -562,9 +583,6 @@
             </summary>
             <div class="td-chat-text td-chat-raw-body">${esc(rawText)}</div>
           </details>`;
-        const foldsHtml = extraFoldHtml
-          ? `<div class="td-chat-fold-pair">${rawFoldHtml}${extraFoldHtml}</div>`
-          : rawFoldHtml;
         return `<div class="td-chat-summary-block">
             <div class="td-chat-summary-head">
               <span class="td-chat-summary-badge">${en ? "AI Summary" : "AI 总结"}</span>
@@ -577,14 +595,20 @@
       };
       const hasStoredSubSteps = Boolean(rawExpansion && rawExpansion.has(subStepsRawKey));
       const subStepsOpen = hasStoredSubSteps ? rawExpansion.get(subStepsRawKey) === true : false;
+      const subStepsClosedLabel = en ? `Expand steps (${subSteps.length})` : `展开调查过程（${subSteps.length} 步）`;
+      const subStepsOpenLabel = en ? `Collapse steps (${subSteps.length})` : `收起调查过程（${subSteps.length} 步）`;
+      const subStepsBodyHtml = subSteps.length ? renderStepCardsBlock(subSteps, "sub") : "";
+      const pairedSubSteps = subSteps.length
+        ? { key: subStepsRawKey, isOpen: subStepsOpen, running, closedLabel: subStepsClosedLabel, openLabel: subStepsOpenLabel, bodyHtml: subStepsBodyHtml }
+        : null;
       const subStepsHtml = subSteps.length
         ? `<details class="td-chat-raw-fold td-chat-substeps" data-reply-raw-key="${esc(subStepsRawKey)}"${running ? ' data-substeps-running="1"' : ""}${subStepsOpen ? " open" : ""}>
             <summary class="td-chat-raw-toggle">
               ${caret}
-              <span class="td-chat-raw-label-closed">${en ? `Expand steps (${subSteps.length})` : `展开调查过程（${subSteps.length} 步）`}</span>
-              <span class="td-chat-raw-label-open">${en ? `Collapse steps (${subSteps.length})` : `收起调查过程（${subSteps.length} 步）`}</span>
+              <span class="td-chat-raw-label-closed">${esc(subStepsClosedLabel)}</span>
+              <span class="td-chat-raw-label-open">${esc(subStepsOpenLabel)}</span>
             </summary>
-            ${renderStepCardsBlock(subSteps, "sub")}
+            ${subStepsBodyHtml}
           </details>`
         : "";
       const reqBodyHtml = !prompt
@@ -597,7 +621,7 @@
         ? `<span class="td-chat-review-status td-chat-review-${esc(reviewBadge.kind)}"><span class="td-chat-review-icon" aria-hidden="true">${reviewBadge.icon}</span><span>${esc(reviewBadge.label)}</span></span>`
         : "";
       const replyBodyHtml = hasUiSummary
-        ? renderSummaryFold(uiSummary, uiSummaryModel, reply, rawKey, rawExpansion.get(rawKey) === true, reviewBadgeHtml, subStepsHtml)
+        ? renderSummaryFold(uiSummary, uiSummaryModel, reply, rawKey, rawExpansion.get(rawKey) === true, reviewBadgeHtml, pairedSubSteps)
         : `<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini") ? " data-live-reply" : ""}>${esc(reply)}</div>`;
       const progressText = cleanProgress(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
@@ -1199,7 +1223,47 @@
       if (nextOpen === lastOpen) return;
       lastOpen = nextOpen;
       writeReplyRawExpansion(rawKey, lastOpen);
+      if (lastOpen) {
+        fold.classList?.add("is-just-opened");
+        fold.addEventListener("animationend", () => fold.classList?.remove("is-just-opened"), { once: true });
+      } else {
+        fold.classList?.remove("is-just-opened");
+      }
     });
+  }
+
+  function bindFoldPair(pair, previousOpen) {
+    if (!pair?.querySelectorAll) return;
+    const panels = Array.from(pair.querySelectorAll(".td-chat-fold-panel[data-fold-panel-key]"));
+    const stored = readReplyRawExpansion();
+    for (const btn of pair.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key]")) {
+      const rawKey = btn.dataset?.replyRawKey;
+      if (!rawKey) continue;
+      const panel = panels.find((el) => el.dataset?.foldPanelKey === rawKey);
+      if (!panel) continue;
+      let lastOpen = previousOpen.has(rawKey)
+        ? previousOpen.get(rawKey) === true
+        : stored.has(rawKey)
+          ? stored.get(rawKey) === true
+          : btn.getAttribute("aria-expanded") === "true";
+      btn.setAttribute("aria-expanded", lastOpen ? "true" : "false");
+      panel.hidden = !lastOpen;
+      if (previousOpen.has(rawKey) && stored.get(rawKey) !== lastOpen) {
+        writeReplyRawExpansion(rawKey, lastOpen);
+      }
+      btn.addEventListener("click", () => {
+        lastOpen = !lastOpen;
+        btn.setAttribute("aria-expanded", lastOpen ? "true" : "false");
+        panel.hidden = !lastOpen;
+        writeReplyRawExpansion(rawKey, lastOpen);
+        if (lastOpen) {
+          panel.classList?.add("is-just-opened");
+          panel.addEventListener("animationend", () => panel.classList?.remove("is-just-opened"), { once: true });
+        } else {
+          panel.classList?.remove("is-just-opened");
+        }
+      });
+    }
   }
 
   function bindVerifyFold(fold, previousOpen) {
@@ -1220,6 +1284,12 @@
       if (nextOpen === lastOpen) return;
       lastOpen = nextOpen;
       writeVerifyFoldExpansion(verifyKey, lastOpen);
+      if (lastOpen) {
+        fold.classList?.add("is-just-opened");
+        fold.addEventListener("animationend", () => fold.classList?.remove("is-just-opened"), { once: true });
+      } else {
+        fold.classList?.remove("is-just-opened");
+      }
     });
   }
 
@@ -1294,6 +1364,11 @@
           previousRawOpen.set(fold.dataset.replyRawKey, isDetailsOpen(fold));
         }
       }
+      for (const btn of mainEl.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key]")) {
+        if (btn.dataset?.replyRawKey && !btn.dataset?.substepsRunning) {
+          previousRawOpen.set(btn.dataset.replyRawKey, btn.getAttribute("aria-expanded") === "true");
+        }
+      }
       for (const fold of mainEl.querySelectorAll("details.td-verify-fold[data-verify-key]")) {
         if (fold.dataset?.verifyKey) previousVerifyOpen.set(fold.dataset.verifyKey, isDetailsOpen(fold));
       }
@@ -1334,6 +1409,9 @@
     }
     for (const fold of mainEl.querySelectorAll("details.td-chat-raw-fold[data-reply-raw-key]")) {
       bindReplyRawFold(fold, previousRawOpen);
+    }
+    for (const pair of mainEl.querySelectorAll(".td-chat-fold-pair")) {
+      bindFoldPair(pair, previousRawOpen);
     }
     for (const fold of mainEl.querySelectorAll("details.td-verify-fold[data-verify-key]")) {
       bindVerifyFold(fold, previousVerifyOpen);
