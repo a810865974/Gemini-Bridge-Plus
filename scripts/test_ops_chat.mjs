@@ -1900,6 +1900,7 @@ test("Fold toggle uses delegated smooth drawer animation (height + opacity, no t
   assert.equal(anims[0].kf[1].height, "240px");
   assert.equal(anims[0].kf[1].opacity, 1);
   assert.equal(anims[0].kf[0].transform, undefined);
+  assert.equal(anims[0].kf[0].marginTop, undefined);
   assert.equal(panel.style.overflow, "hidden");
   anims[0].onfinish();
   assert.equal(panel.style.overflow, "");
@@ -1917,6 +1918,7 @@ test("Fold toggle uses delegated smooth drawer animation (height + opacity, no t
   assert.equal(anims[1].kf[1].height, "0px");
   assert.equal(anims[1].kf[1].opacity, 0);
   assert.equal(anims[1].kf[1].transform, undefined);
+  assert.equal(anims[1].kf[1].marginTop, undefined);
   anims[1].onfinish();
   assert.equal(panel.hidden, true);
   assert.equal(panel.style.overflow, "");

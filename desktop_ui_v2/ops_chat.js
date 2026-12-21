@@ -1222,12 +1222,11 @@
       panel.style.overflow = prev.origOverflow;
     }
     if (prefersReducedMotion() || typeof panel.animate !== "function") { onDone?.(); return; }
-    const cs = window.getComputedStyle?.(panel);
     const fullH = panel.offsetHeight || panel.scrollHeight || 0;
     const origOverflow = panel.style.overflow;
     const { duration, easing } = readFoldAnimParams(panel);
-    const collapsed = { height: "0px", marginTop: "0px", opacity: 0 };
-    const expanded = { height: `${fullH}px`, marginTop: cs?.marginTop || "0px", opacity: 1 };
+    const collapsed = { height: "0px", opacity: 0 };
+    const expanded = { height: `${fullH}px`, opacity: 1 };
     panel.style.overflow = "hidden";
     const anim = panel.animate(opening ? [collapsed, expanded] : [expanded, collapsed], { duration, easing });
     foldAnimMap.set(panel, { anim, origOverflow });

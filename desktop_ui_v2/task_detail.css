@@ -1472,14 +1472,20 @@ mark.diff-hl-add {
 }
 
 .td-chat-fold-panel {
-  margin-top: var(--fold-panel-gap, 8px);
+  display: flow-root;
+  margin-top: 0;
   box-sizing: border-box;
 }
 
-.td-chat-fold-panel > .td-chat-raw-body,
-.td-chat-fold-panel > .td-ops-list,
-.td-chat-fold-panel > .td-verify-list {
-  margin-top: 0;
+.td-chat-fold-panel[hidden] {
+  display: none;
+}
+
+.td-chat-fold-panel > :first-child {
+  margin-top: var(--fold-panel-gap, 8px);
+}
+
+.td-chat-fold-panel > :last-child {
   margin-bottom: 0;
 }
 
