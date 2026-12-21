@@ -1862,7 +1862,7 @@ test("Delegate Guard pre-dispatch error renders friendly Chinese notice and hide
   assert.match(entriesHtml, /CLI 进程异常退出/);
 });
 
-test("Fold toggle uses delegated pure opacity fade without auto-scrolling and suppresses replaceCard jump", () => {
+test("Fold toggle uses delegated smooth drawer animation (height + opacity, no translateY/auto-scroll) and suppresses replaceCard jump", () => {
   const window = { localStorage: { getItem: () => null, setItem: () => {} }, setTimeout: () => 1, clearTimeout: () => {} };
   let now = 1000;
   runInNewContext([labelsSource, modelSource, source].join("\n"), { window, performance: { now: () => now } });
@@ -1877,7 +1877,7 @@ test("Fold toggle uses delegated pure opacity fade without auto-scrolling and su
   };
   const anims = [];
   const panel = {
-    dataset: { foldPanelKey: "host-ops:last" }, hidden: true, style: { overflow: "" },
+    dataset: { foldPanelKey: "host-ops:last" }, hidden: true, style: { overflow: "" }, scrollHeight: 240,
     animate: (kf, opt) => { const a = { kf, opt, cancel() { this.oncancel?.(); } }; anims.push(a); return a; },
   };
   let expanded = "false";
@@ -1895,32 +1895,41 @@ test("Fold toggle uses delegated pure opacity fade without auto-scrolling and su
   assert.equal(expanded, "true");
   assert.equal(panel.hidden, false);
   assert.equal(anims.length, 1);
-  assert.deepEqual(Array.from(anims[0].kf, (k) => ({ ...k })), [{ opacity: 0 }, { opacity: 1 }]);
-  assert.equal(anims[0].kf[0].height, undefined);
-  assert.equal(anims[0].kf[0].marginTop, undefined);
+  assert.equal(anims[0].kf[0].height, "0px");
+  assert.equal(anims[0].kf[0].opacity, 0);
+  assert.equal(anims[0].kf[1].height, "240px");
+  assert.equal(anims[0].kf[1].opacity, 1);
   assert.equal(anims[0].kf[0].transform, undefined);
+  assert.equal(panel.style.overflow, "hidden");
   anims[0].onfinish();
+  assert.equal(panel.style.overflow, "");
   assert.equal(scrollTop, 100);
   // replaceCard right after fold toggle must NOT auto-scroll to bottom even if scrollHeight grew
   scroller.scrollHeight = 800;
   now += 200;
   window.opsChat.replaceCard(scroller, "task_1", "<div>updated</div>");
   assert.equal(scrollToCalls, 0);
-  // Collapse uses pure opacity fade and hides on finish
+  // Collapse uses smooth drawer + fade and hides on finish
   listeners.click({ target: btn });
   assert.equal(expanded, "false");
   assert.equal(panel.hidden, false);
-  assert.deepEqual(Array.from(anims[1].kf, (k) => ({ ...k })), [{ opacity: 1 }, { opacity: 0 }]);
+  assert.equal(anims[1].kf[0].height, "240px");
+  assert.equal(anims[1].kf[1].height, "0px");
+  assert.equal(anims[1].kf[1].opacity, 0);
+  assert.equal(anims[1].kf[1].transform, undefined);
   anims[1].onfinish();
   assert.equal(panel.hidden, true);
-  // Rapid toggle cancels in-flight expand animation cleanly
+  assert.equal(panel.style.overflow, "");
+  // Rapid toggle cancels in-flight expand animation cleanly without leaving overflow hidden
   listeners.click({ target: btn });
   let cancelled = false;
   anims[2].cancel = () => { cancelled = true; anims[2].oncancel?.(); };
   listeners.click({ target: btn });
   assert.equal(cancelled, true);
+  assert.equal(panel.style.overflow, "hidden");
   anims[3].onfinish();
   assert.equal(panel.hidden, true);
+  assert.equal(panel.style.overflow, "");
 });
 
 test("patchLiveText updates reply, duration, progress, copilot_web and ignores fold toggles without innerHTML rebuild", () => {

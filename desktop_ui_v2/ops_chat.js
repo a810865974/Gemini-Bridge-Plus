@@ -1206,21 +1206,36 @@
   const foldAnimMap = new WeakMap();
   const prefersReducedMotion = () => Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+  const readFoldAnimParams = (el) => {
+    const cs = el && window.getComputedStyle?.(el);
+    const durRaw = cs?.getPropertyValue?.("--fold-anim-duration")?.trim() || "";
+    const duration = durRaw.endsWith("ms") ? parseFloat(durRaw) : durRaw.endsWith("s") ? parseFloat(durRaw) * 1000 : 220;
+    const easing = cs?.getPropertyValue?.("--fold-anim-ease")?.trim() || "cubic-bezier(0.22, 1, 0.36, 1)";
+    return { duration: Number.isFinite(duration) && duration > 0 ? duration : 220, easing };
+  };
   function animateFoldPanel(panel, opening, { onDone, onCancel } = {}) {
     if (!panel) { onDone?.(); return; }
     const prev = foldAnimMap.get(panel);
     if (prev) {
       foldAnimMap.delete(panel);
-      try { prev.cancel(); } catch {}
+      try { prev.anim.cancel(); } catch {}
+      panel.style.overflow = prev.origOverflow;
     }
     if (prefersReducedMotion() || typeof panel.animate !== "function") { onDone?.(); return; }
-    const anim = panel.animate(
-      opening ? [{ opacity: 0 }, { opacity: 1 }] : [{ opacity: 1 }, { opacity: 0 }],
-      { duration: opening ? 150 : 120, easing: opening ? "ease-out" : "ease-in" },
-    );
-    foldAnimMap.set(panel, anim);
+    const cs = window.getComputedStyle?.(panel);
+    const fullH = panel.offsetHeight || panel.scrollHeight || 0;
+    const origOverflow = panel.style.overflow;
+    const { duration, easing } = readFoldAnimParams(panel);
+    const collapsed = { height: "0px", marginTop: "0px", opacity: 0 };
+    const expanded = { height: `${fullH}px`, marginTop: cs?.marginTop || "0px", opacity: 1 };
+    panel.style.overflow = "hidden";
+    const anim = panel.animate(opening ? [collapsed, expanded] : [expanded, collapsed], { duration, easing });
+    foldAnimMap.set(panel, { anim, origOverflow });
     const finish = (done) => {
-      if (foldAnimMap.get(panel) === anim) foldAnimMap.delete(panel);
+      if (foldAnimMap.get(panel)?.anim === anim) {
+        foldAnimMap.delete(panel);
+        panel.style.overflow = origOverflow;
+      }
       if (done) onDone?.(); else onCancel?.();
     };
     anim.onfinish = () => finish(true);
