@@ -77,6 +77,64 @@ def _model_timeout(deadline: float | None, limit: float) -> float:
     return min(limit, remaining)
 
 
+async def _poll_eval_dict(
+    cdp: CdpSession,
+    expr: str,
+    *,
+    max_wait_s: float,
+    interval_s: float = 0.15,
+    cancel_event: asyncio.Event | None = None,
+    deadline: float | None = None,
+) -> dict[str, Any] | None:
+    """Poll a CDP eval expression until it returns a dict or times out."""
+    poll_end = time.monotonic() + max_wait_s
+    max_attempts = max(1, int(max_wait_s / max(interval_s, 0.05)) + 1)
+    for attempt in range(max_attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        res = await cdp.eval(expr, timeout=_model_timeout(deadline, 3.0))
+        if isinstance(res, dict):
+            return res
+        rem = poll_end - time.monotonic()
+        if rem <= 0 or attempt + 1 >= max_attempts:
+            return None
+        if await _sleep_or_cancel(_model_timeout(deadline, min(interval_s, rem)), cancel_event):
+            return None
+    return None
+
+
+async def _poll_model_menu(
+    cdp: CdpSession,
+    sub_js: str,
+    target_js: str,
+    *,
+    max_wait_s: float = 2.5,
+    interval_s: float = 0.15,
+    cancel_event: asyncio.Event | None = None,
+    deadline: float | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Wait for Copilot's model dropdown to render either a submenu trigger or the target item."""
+    poll_end = time.monotonic() + max_wait_s
+    max_attempts = max(1, int(max_wait_s / max(interval_s, 0.05)) + 1)
+    for attempt in range(max_attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            return None, None
+        sub = await cdp.eval(sub_js, timeout=_model_timeout(deadline, 3.0))
+        if isinstance(sub, dict):
+            return sub, None
+        if cancel_event is not None and cancel_event.is_set():
+            return None, None
+        target = await cdp.eval(target_js, timeout=_model_timeout(deadline, 3.0))
+        if isinstance(target, dict):
+            return None, target
+        rem = poll_end - time.monotonic()
+        if rem <= 0 or attempt + 1 >= max_attempts:
+            return None, None
+        if await _sleep_or_cancel(_model_timeout(deadline, min(interval_s, rem)), cancel_event):
+            return None, None
+    return None, None
+
+
 def _resolve_archive_tree(root: Path) -> str:
     """Return a Git tree-ish reflecting the live working tree (or HEAD when clean)."""
     import os
@@ -650,30 +708,17 @@ class CopilotWebDriver:
         await self._cdp_click(cdp, float(btn["x"]), float(btn["y"]), deadline=deadline)
         menu_opened = True
         try:
-            if await _sleep_or_cancel(_model_timeout(deadline, 0.4), cancel_event):
+            if await _sleep_or_cancel(_model_timeout(deadline, 0.15), cancel_event):
                 return ""
-            sub = await cdp.eval(
-                r"""(() => {
-                    const el = [...document.querySelectorAll('[role="menuitem"], .fui-MenuItem')].find(item => {
-                        const r = item.getBoundingClientRect();
-                        return r.width > 2 && r.height > 2 && item.getAttribute('aria-haspopup') === 'menu';
-                    });
-                    if (!el) return null;
-                    const r = el.getBoundingClientRect();
-                    return {x: r.x + r.width / 2, y: r.y + r.height / 2};
-                })()""",
-                timeout=_model_timeout(deadline, 3.0),
-            )
-            if cancel_event is not None and cancel_event.is_set():
-                return ""
-            if isinstance(sub, dict):
-                await cdp.send(
-                    "Input.dispatchMouseEvent",
-                    {"type": "mouseMoved", "x": float(sub["x"]), "y": float(sub["y"])},
-                    timeout=_model_timeout(deadline, 2.0),
-                )
-                if await _sleep_or_cancel(_model_timeout(deadline, 0.4), cancel_event):
-                    return ""
+            sub_js = r"""(() => {
+                const el = [...document.querySelectorAll('[role="menuitem"], .fui-MenuItem')].find(item => {
+                    const r = item.getBoundingClientRect();
+                    return r.width > 2 && r.height > 2 && item.getAttribute('aria-haspopup') === 'menu';
+                });
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+            })()"""
             kw_json = json.dumps(list(keywords), ensure_ascii=False)
             target_js = f"""(() => {{
                     const kws = {kw_json};
@@ -689,16 +734,33 @@ class CopilotWebDriver:
                     const r = match.getBoundingClientRect();
                     return {{x: r.x + r.width / 2, y: r.y + r.height / 2}};
                 }})()"""
-            target = await cdp.eval(target_js, timeout=_model_timeout(deadline, 3.0))
+            sub, target = await _poll_model_menu(
+                cdp, sub_js, target_js, max_wait_s=2.5, interval_s=0.15,
+                cancel_event=cancel_event, deadline=deadline,
+            )
             if cancel_event is not None and cancel_event.is_set():
                 return ""
-            if not isinstance(target, dict) and isinstance(sub, dict):
-                await self._cdp_click(cdp, float(sub["x"]), float(sub["y"]), deadline=deadline)
-                if await _sleep_or_cancel(_model_timeout(deadline, 0.4), cancel_event):
+            if isinstance(sub, dict):
+                await cdp.send(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": float(sub["x"]), "y": float(sub["y"])},
+                    timeout=_model_timeout(deadline, 2.0),
+                )
+                if await _sleep_or_cancel(_model_timeout(deadline, 0.35), cancel_event):
                     return ""
                 target = await cdp.eval(target_js, timeout=_model_timeout(deadline, 3.0))
                 if cancel_event is not None and cancel_event.is_set():
                     return ""
+                if not isinstance(target, dict):
+                    await self._cdp_click(cdp, float(sub["x"]), float(sub["y"]), deadline=deadline)
+                    if await _sleep_or_cancel(_model_timeout(deadline, 0.15), cancel_event):
+                        return ""
+                    target = await _poll_eval_dict(
+                        cdp, target_js, max_wait_s=1.5, interval_s=0.15,
+                        cancel_event=cancel_event, deadline=deadline,
+                    )
+                    if cancel_event is not None and cancel_event.is_set():
+                        return ""
             if isinstance(target, dict):
                 await self._cdp_click(cdp, float(target["x"]), float(target["y"]), deadline=deadline)
                 menu_opened = False
