@@ -1335,6 +1335,8 @@ mark.diff-hl-add {
   align-items: center;
   gap: 5px;
   padding: 3px 9px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
   border: 1px solid color-mix(in srgb, var(--text) 18%, var(--border));
   font-family: var(--chat-bubble-font, var(--font-sans));
   font-size: var(--chat-bubble-pill-size, 11.5px);
