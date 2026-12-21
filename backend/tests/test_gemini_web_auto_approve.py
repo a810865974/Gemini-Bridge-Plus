@@ -36,6 +36,86 @@ class _FakeClock:
         return val
 
 
+_MOCK_ACTION_CARD_HARNESS = r"""
+const makeEl = (tag, opts = {}) => {
+  const el = {
+    nodeType: 1, tagName: tag.toUpperCase(), className: opts.className || '',
+    attrs: opts.attrs || {}, disabled: !!opts.disabled, children: [], childNodes: [], parentElement: null,
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    getClientRects() { return [{width: 100, height: 30}]; },
+    getBoundingClientRect() { return {x: 10, y: 10, width: 100, height: 30}; },
+    getRootNode() { return document; },
+    matches(sel) {
+      return sel.split(',').map(s => s.trim()).filter(Boolean).some(part => {
+        if (part === '[role="button"]') return this.getAttribute('role') === 'button';
+        const tokens = part.match(/^[a-z0-9-]+|\.[a-z0-9_-]+/gi) || [];
+        if (!tokens.length) return false;
+        const classes = this.className.split(/\s+/).filter(Boolean);
+        return tokens.every(tok => tok.startsWith('.') ? classes.includes(tok.slice(1)) : this.tagName.toLowerCase() === tok.toLowerCase());
+      });
+    },
+    closest(sel) { let c = this; while (c) { if (c.matches && c.matches(sel)) return c; c = c.parentElement; } return null; },
+    querySelectorAll(sel) { const out = []; const w = n => { for (const c of n.children) { if (c.matches(sel)) out.push(c); w(c); } }; w(this); return out; },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    get innerText() { const c = n => n.nodeType === 3 ? n.nodeValue : (n.childNodes || []).map(c).join(' '); return c(this).replace(/\s+/g, ' ').trim(); },
+  };
+  return el;
+};
+const append = (p, c) => {
+  if (typeof c === 'string') { p.childNodes.push({nodeType: 3, nodeValue: c}); return; }
+  c.parentElement = p; p.children.push(c); p.childNodes.push(c);
+};
+global.getComputedStyle = () => ({display: 'block', visibility: 'visible', pointerEvents: 'auto'});
+global.location = {hostname: 'gemini.google.com', href: 'https://gemini.google.com/app/test'};
+const rootDoc = makeEl('body');
+global.document = {readyState: 'complete', visibilityState: 'visible', querySelectorAll: s => rootDoc.querySelectorAll(s), querySelector: s => rootDoc.querySelector(s)};
+global.window = {innerWidth: 1200, innerHeight: 800};
+
+const makeCard = (label, disabled = false) => {
+  const att = makeEl('div', {className: 'attachment-container action-card'}), reEl = makeEl('response-element', {className: 'no-md'});
+  const ac = makeEl('action-card'), card = makeEl('remy-confirmation-card-v2'), bodyDiv = makeEl('div', {className: 'v2-body-content'});
+  append(bodyDiv, label);
+  const btnRow = makeEl('div', {className: 'button-row'});
+  const denyBtn = makeEl('button', {className: 'mdc-button', disabled}), allowBtn = makeEl('button', {className: 'mdc-button', disabled});
+  append(denyBtn, '拒绝'); append(allowBtn, '允许'); append(btnRow, denyBtn); append(btnRow, allowBtn);
+  append(bodyDiv, btnRow); append(card, bodyDiv); append(ac, card); append(reEl, ac); append(att, reEl);
+  return att;
+};
+
+const mr = makeEl('model-response'), mc = makeEl('message-content'), md = makeEl('div', {className: 'markdown markdown-main-panel'});
+append(md, makeCard('允许 Gemini 使用“Gemini Bridge”中的“project inspect” 工具：project inspect', false));
+append(mc, md); append(mr, mc); append(rootDoc, mr);
+
+const {detect: detectSrc, readDom: readDomSrc, state: stateSrc, recheck: recheckSrc} = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const cardDetected = eval(detectSrc);
+const domTextCardOnly = eval(readDomSrc);
+const stateCardOnly = eval(stateSrc);
+const recheckCardOnly = eval(recheckSrc);
+
+// Inline tags inside prose must stay on the same line
+const p = makeEl('p');
+append(p, '文本 ');
+const code = makeEl('code'); append(code, 'code'); append(p, code);
+append(p, ' 继续');
+append(md, p);
+const domTextWithProse = eval(readDomSrc);
+
+// Multi-card: first card disabled, second card active -> detects second card
+md.children = []; md.childNodes = [];
+append(md, makeCard('允许 Gemini 使用“Gemini Bridge”中的“old_tool”', true));
+append(md, makeCard('允许 Gemini 使用“Gemini Bridge”中的“new_tool”', false));
+const multiCardDetected = eval(detectSrc);
+
+// Fake buttons directly inside markdown prose (NOT inside action-card) must NOT match
+md.children = []; md.childNodes = [];
+const fakeWrap = makeEl('div'); append(fakeWrap, 'Gemini Bridge fake prompt');
+const fakeDeny = makeEl('button'), fakeAllow = makeEl('button');
+append(fakeDeny, '拒绝'); append(fakeAllow, '允许'); append(fakeWrap, fakeDeny); append(fakeWrap, fakeAllow); append(md, fakeWrap);
+const fakeDetected = eval(detectSrc);
+console.log(JSON.stringify({cardDetected, domTextCardOnly, stateLastLen: stateCardOnly.last_text_len, recheckDomText: recheckCardOnly.domText, recheckFound: !!(recheckCardOnly.mcpCard && recheckCardOnly.mcpCard.found), domTextWithProse, multiCardDetected, fakeDetected}));
+"""
+
+
 class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -375,6 +455,40 @@ class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["pure"], "")
         self.assertEqual(out["mixed"], "前置\n\n结论")
         self.assertIn("action_card_content/keep-me", out["fenced"])
+
+    def test_nested_action_card_in_markdown_detected_and_excluded_from_dom_text(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_web import dom_scripts as dom
+
+        detect_js = dom._mcp_approval_card_js(include_last=True, action="detect")
+        read_dom_js = dom._READ_LAST_DOM_TEXT
+        state_js = dom._STATE
+        recheck_js = dom.empty_recheck_snapshot_js("({done: true})", baseline=0)
+        self.assertIn("remy-confirmation-card-v2", detect_js)
+        self.assertIn("readBodyText", read_dom_js)
+
+        payload = json.dumps({"detect": detect_js, "readDom": read_dom_js, "state": state_js, "recheck": recheck_js})
+        proc = subprocess.run(  # noqa: S603
+            ["node", "-e", _MOCK_ACTION_CARD_HARNESS],  # noqa: S607
+            input=payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        out = json.loads(proc.stdout)
+        self.assertIsInstance(out["cardDetected"], dict)
+        self.assertTrue(out["cardDetected"]["found"])
+        self.assertEqual(out["cardDetected"]["choice"], "allow_once")
+        self.assertEqual(out["cardDetected"]["buttonText"], "允许")
+        self.assertEqual(out["domTextCardOnly"], "")
+        self.assertEqual(out["stateLastLen"], 0)
+        self.assertEqual(out["recheckDomText"], "")
+        self.assertTrue(out["recheckFound"])
+        self.assertEqual(out["domTextWithProse"], "文本 code 继续")
+        self.assertIsInstance(out["multiCardDetected"], dict)
+        self.assertTrue(out["multiCardDetected"]["found"])
+        self.assertIn("new_tool", out["multiCardDetected"]["fingerprint"])
+        self.assertIsNone(out["fakeDetected"])
 
 
 if __name__ == "__main__":

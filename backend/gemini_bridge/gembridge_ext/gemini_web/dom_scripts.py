@@ -15,6 +15,32 @@ const last = responses.at(-1);
 const downloads = () => [...(last?.querySelectorAll(
     'button[aria-label*="Download" i],button[aria-label*="下载"],button[data-test-id*="download"]'
 ) || [])].filter(visible);
+const ACTION_CARD_SEL = 'remy-confirmation-card-v2, action-card, response-element.no-md';
+const _BODY_BLOCKS = new Set(['P', 'DIV', 'LI', 'PRE', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TR', 'SECTION', 'ARTICLE']);
+const readBodyText = el => {
+    if (!el) return '';
+    if (!el.querySelector(ACTION_CARD_SEL)) return (el.innerText || '').trim();
+    const walk = n => {
+        if (!n) return '';
+        if (n.nodeType === 3) return n.nodeValue || '';
+        if (n.nodeType !== 1) return '';
+        if ((n.matches && n.matches(ACTION_CARD_SEL)) || n.tagName === 'SCRIPT' || n.tagName === 'STYLE' || n.tagName === 'NOSCRIPT') return '';
+        if (n.tagName === 'BR') return '\\n';
+        const cs = getComputedStyle(n);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return '';
+        let out = '';
+        for (const c of n.childNodes) {
+            const sub = walk(c);
+            if (!sub) continue;
+            const isBlk = c.nodeType === 1 && _BODY_BLOCKS.has(c.tagName);
+            if (isBlk && out && !out.endsWith('\\n')) out += '\\n';
+            out += sub;
+            if (isBlk && !out.endsWith('\\n')) out += '\\n';
+        }
+        return out;
+    };
+    return walk(el).replace(/\\n{3,}/g, '\\n\\n').trim();
+};
 const point = e => {
     if (!e || e.disabled || e.getAttribute('aria-disabled') === 'true') return null;
     e.scrollIntoView({block:'center',behavior:'instant'});
@@ -48,7 +74,7 @@ const retryVisible = !!(last && (
 const isThoughtNode = e => !!e.closest('model-thoughts, .thoughts-container, [data-test-id*="thought"]');
 const lastBody = last && [...last.querySelectorAll('message-content .markdown, message-content, .model-response-text, .markdown')]
     .find(e => !isThoughtNode(e) && visible(e));
-const lastTextLen = (lastBody?.innerText || '').trim().length;
+const lastTextLen = readBodyText(lastBody).length;
 const statusEl = last && [...last.querySelectorAll(
     'tool-use-chip, extension-chip, model-thoughts button, .thinking-header, '
     + '[data-test-id*="thinking"], [data-test-id*="extension"], [aria-live="polite"], [role="status"]'
@@ -83,7 +109,7 @@ _READ_LAST_DOM_TEXT = _js("""
 const isThoughtNode = e => !!e.closest('model-thoughts, .thoughts-container, [data-test-id*="thought"]');
 const lastBody = last && [...last.querySelectorAll('message-content .markdown, message-content, .model-response-text, .markdown')]
     .find(e => !isThoughtNode(e) && visible(e));
-return (lastBody?.innerText || '').trim();
+return readBodyText(lastBody);
 """)
 _MENU = r"""
 const trigger = first('button[data-test-id="bard-mode-menu-button"], button.input-area-switch');
@@ -314,7 +340,13 @@ const deepElementFromPoint = (x, y) => {
 };
 
 const roots = [];
-if (includeLast && last) roots.push({el: last, skipMd: true});
+if (includeLast && last) {
+    for (const card of last.querySelectorAll(ACTION_CARD_SEL)) {
+        if (card.parentElement && card.parentElement.closest && card.parentElement.closest(ACTION_CARD_SEL)) continue;
+        if (visible(card)) roots.push({el: card, skipMd: false});
+    }
+    roots.push({el: last, skipMd: true});
+}
 for (const ov of document.querySelectorAll('[role="dialog"], [role="alertdialog"], .cdk-overlay-container')) {
     if (visible(ov)) roots.push({el: ov, skipMd: false});
 }
