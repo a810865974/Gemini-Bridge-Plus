@@ -199,9 +199,10 @@ html, body.td-body {
 }
 
 .td-unified-stream .td-chat-bubble {
-  width: min(74%, 640px);
-  min-width: min(74%, 640px);
-  max-width: min(74%, 640px);
+  width: min(calc(100% - 56px), 640px);
+  max-width: min(calc(100% - 56px), 640px);
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 @keyframes td-fold-reveal {
@@ -1233,6 +1234,7 @@ mark.diff-hl-add {
 
 .td-chat-turn {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 8px 0;
 }
@@ -1245,6 +1247,8 @@ mark.diff-hl-add {
   display: flex;
   align-items: flex-start;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .td-chat-request {

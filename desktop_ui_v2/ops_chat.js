@@ -628,7 +628,7 @@
           ${avatarWithTime("gemini", "Gemini", reqTimeIso)}
         </div>` : "";
       const hasStoredSubSteps = Boolean(rawExpansion && rawExpansion.has(subStepsRawKey));
-      const subStepsOpen = hasStoredSubSteps ? rawExpansion.get(subStepsRawKey) === true : Boolean(running);
+      const subStepsOpen = hasStoredSubSteps ? rawExpansion.get(subStepsRawKey) === true : false;
       const subStepsHtml = subSteps.length
         ? `<details class="td-chat-raw-fold td-chat-substeps" data-reply-raw-key="${esc(subStepsRawKey)}"${running ? ' data-substeps-running="1"' : ""}${subStepsOpen ? " open" : ""}>
             <summary class="td-chat-raw-toggle">

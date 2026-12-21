@@ -27,6 +27,7 @@ from ..gemini_web.cdp_client import (
 )
 from ..gemini_web.cdp_helpers import _safe_int, _sleep_or_cancel
 from .downloads import extract_copilot_blob_downloads
+from .repo_archive import _ARCHIVE_TRACKER
 from .upload_guard import COPILOT_MSG_SELECTOR, CopilotUploadMonitor, click_send_and_verify, wait_for_upload_ready
 
 COPILOT_HOME_URL = "https://copilot.cloud.microsoft/"
@@ -1285,28 +1286,26 @@ class CopilotWebDriver:
             return timed_out(str(st0.get("url") or tab["url"]))
         upload_paths: list[Path] = [Path(f) for f in (files or []) if str(f or "").strip()]
         tmp_repo_pdf: Path | None = None
+        effective_prompt = clean_prompt
+        self._pending_archive_commit = None
         try:
             if attach_repo_root:
                 if on_progress:
                     on_progress("正在打包仓库为 PDF 附件并上传至 Copilot...")
-                repo_name = Path(attach_repo_root).resolve().name or "repo"
-                fd, tmp_name = tempfile.mkstemp(prefix=f"{repo_name}-archive-", suffix=".pdf")
                 try:
-                    import os
-                    os.close(fd)
-                except Exception:
-                    pass
-                tmp_repo_pdf = Path(tmp_name)
-                try:
-                    await asyncio.to_thread(build_repo_archive_pdf, attach_repo_root, output_path=tmp_repo_pdf)
-                    upload_paths.append(tmp_repo_pdf)
+                    plan = await asyncio.to_thread(
+                        _ARCHIVE_TRACKER.prepare, self.port, tab_id, attach_repo_root,
+                        tab_created=bool(tab.get("_created")), full_builder=build_repo_archive_pdf,
+                    )
+                    if plan.pdf_path is not None:
+                        tmp_repo_pdf = plan.pdf_path
+                        upload_paths.append(tmp_repo_pdf)
+                    if plan.prompt_prefix:
+                        effective_prompt = plan.prompt_prefix + clean_prompt
+                    self._pending_archive_commit = (tab_id, Path(attach_repo_root), plan.hashes)
                 except (FileNotFoundError, RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
                     if on_progress:
                         on_progress(f"仓库 PDF 打包跳过（{exc}），继续纯文本提问...")
-                    try:
-                        tmp_repo_pdf.unlink(missing_ok=True)
-                    except OSError:
-                        pass
                     tmp_repo_pdf = None
             if cancel_event is not None and cancel_event.is_set():
                 return cancelled()
@@ -1339,7 +1338,7 @@ class CopilotWebDriver:
             if time.monotonic() >= total_deadline:
                 return timed_out(str(st0.get("url") or tab["url"]))
             submitted = await self._submit_prompt(
-                cdp, clean_prompt, cancel_event=cancel_event, deadline=total_deadline
+                cdp, effective_prompt, cancel_event=cancel_event, deadline=total_deadline
             )
             if not submitted:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1466,6 +1465,7 @@ class CopilotWebDriver:
                                 on_progress=on_progress, on_text=on_text,
                             )
                 response_done = status == "ok"
+                _ARCHIVE_TRACKER.finalize_turn(self.port, getattr(self, "_pending_archive_commit", None), status=status, text=text)
                 downloaded_files: list[dict[str, Any]] = []
                 if cancel_event is not None and cancel_event.is_set():
                     status, err = "cancelled", ""
