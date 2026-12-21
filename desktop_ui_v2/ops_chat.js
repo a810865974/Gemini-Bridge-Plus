@@ -1258,23 +1258,41 @@
     if (!immediate && typeof scroller.scrollTo === "function") scroller.scrollTo({ top: scroller.scrollHeight, behavior: prefersReducedMotion() ? "auto" : "smooth" });
     else scroller.scrollTop = scroller.scrollHeight;
   };
+  const readFoldAnimParams = (el) => {
+    const cs = el && window.getComputedStyle?.(el);
+    const durRaw = cs?.getPropertyValue?.("--fold-anim-duration")?.trim() || "";
+    const duration = durRaw.endsWith("ms") ? parseFloat(durRaw) : durRaw.endsWith("s") ? parseFloat(durRaw) * 1000 : 220;
+    const easing = cs?.getPropertyValue?.("--fold-anim-ease")?.trim() || "cubic-bezier(0.22, 1, 0.36, 1)";
+    const shift = cs?.getPropertyValue?.("--fold-anim-shift")?.trim() || "8px";
+    return { duration: Number.isFinite(duration) && duration > 0 ? duration : 220, easing, shift };
+  };
   function animateFoldPanel(panel, opening, { scroller, followBottom, onDone, onCancel } = {}) {
     if (!panel) { onDone?.(); return; }
     const prev = foldAnimMap.get(panel);
-    if (prev) { try { prev.cancel(); } catch {} foldAnimMap.delete(panel); }
+    if (prev) {
+      foldAnimMap.delete(panel);
+      try { prev.anim.cancel(); } catch {}
+      panel.style.overflow = prev.origOverflow;
+    }
     const trackBottom = Boolean(opening && followBottom && scroller);
     if (prefersReducedMotion() || typeof panel.animate !== "function") { onDone?.(); if (trackBottom) scrollFoldBottom(scroller); return; }
-    const fullH = panel.scrollHeight || panel.offsetHeight || 0, prevOverflow = panel.style.overflow;
+    const cs = window.getComputedStyle?.(panel);
+    const fullH = panel.offsetHeight || panel.scrollHeight || 0, origOverflow = panel.style.overflow;
+    const { duration, easing, shift } = readFoldAnimParams(panel);
+    const collapsed = { height: "0px", marginTop: "0px", paddingTop: "0px", paddingBottom: "0px", borderTopWidth: "0px", borderBottomWidth: "0px", opacity: 0, transform: `translateY(${shift})` };
+    const expanded = { height: `${fullH}px`, marginTop: cs?.marginTop || "0px", paddingTop: cs?.paddingTop || "0px", paddingBottom: cs?.paddingBottom || "0px", borderTopWidth: cs?.borderTopWidth || "0px", borderBottomWidth: cs?.borderBottomWidth || "0px", opacity: 1, transform: "translateY(0)" };
     panel.style.overflow = "hidden";
-    const anim = panel.animate([{ height: `${opening ? 0 : fullH}px`, opacity: opening ? 0 : 1 }, { height: `${opening ? fullH : 0}px`, opacity: opening ? 1 : 0 }], { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
-    foldAnimMap.set(panel, anim);
+    const anim = panel.animate(opening ? [collapsed, expanded] : [expanded, collapsed], { duration, easing });
+    foldAnimMap.set(panel, { anim, origOverflow });
     let rafId = 0;
-    const sync = () => { if (!trackBottom) return; scroller.scrollTop = scroller.scrollHeight; if (foldAnimMap.get(panel) === anim) rafId = window.requestAnimationFrame?.(sync) || 0; };
+    const sync = () => { if (!trackBottom) return; scroller.scrollTop = scroller.scrollHeight; if (foldAnimMap.get(panel)?.anim === anim) rafId = window.requestAnimationFrame?.(sync) || 0; };
     if (trackBottom) rafId = window.requestAnimationFrame?.(sync) || 0;
     const finish = (done) => {
       if (rafId) window.cancelAnimationFrame?.(rafId);
-      if (foldAnimMap.get(panel) === anim) foldAnimMap.delete(panel);
-      panel.style.overflow = prevOverflow;
+      if (foldAnimMap.get(panel)?.anim === anim) {
+        foldAnimMap.delete(panel);
+        panel.style.overflow = origOverflow;
+      }
       if (done) { onDone?.(); if (trackBottom) scrollFoldBottom(scroller, true); } else onCancel?.();
     };
     anim.onfinish = () => finish(true);

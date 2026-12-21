@@ -1496,7 +1496,19 @@ mark.diff-hl-add {
 }
 
 .td-chat-fold-panel {
-  margin-top: 6px;
+  margin-top: var(--fold-panel-gap, 8px);
+  box-sizing: border-box;
+}
+
+.td-chat-fold-panel > .td-chat-raw-body,
+.td-chat-fold-panel > .td-ops-list {
+  margin-top: 0;
+}
+
+.td-verify-fold > .td-ops-list,
+details.td-chat-substeps > .td-ops-list {
+  margin-top: var(--fold-panel-gap, 8px);
+  box-sizing: border-box;
 }
 
 .td-chat-raw-toggle {
@@ -1553,8 +1565,9 @@ mark.diff-hl-add {
 }
 
 .td-chat-raw-body {
-  margin-top: 8px;
+  margin-top: var(--fold-panel-gap, 8px);
   padding: 8px 10px;
+  box-sizing: border-box;
   border-radius: var(--radius-sm, 8px);
   background: var(--card-bg, var(--bg));
   border: 1px solid var(--border);
@@ -1694,8 +1707,9 @@ mark.diff-hl-add {
 .td-verify-list {
   display: grid;
   gap: 6px;
-  margin-top: 6px;
+  margin-top: var(--fold-panel-gap, 8px);
   padding-top: 6px;
+  box-sizing: border-box;
   border-top: 1px dashed var(--border);
 }
 

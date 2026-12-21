@@ -1872,7 +1872,9 @@ test("Bottom-most fold auto-scrolls smoothly on expand and collapse with Web Ani
   assert.equal(fold.open, true);
   assert.equal(anims.length, 1);
   assert.equal(anims[0].kf[0].height, "0px");
+  assert.equal(anims[0].kf[0].transform, "translateY(8px)");
   assert.equal(anims[0].kf[1].height, "240px");
+  assert.equal(anims[0].kf[1].transform, "translateY(0)");
   anims[0].onfinish();
   assert.equal(scrollTop, 900);
   // Scrolling up slightly before collapsing should NOT force-jump scrollTop down
@@ -1882,6 +1884,8 @@ test("Bottom-most fold auto-scrolls smoothly on expand and collapse with Web Ani
   assert.equal(anims.length, 2);
   assert.equal(anims[1].kf[0].height, "240px");
   assert.equal(anims[1].kf[1].height, "0px");
+  assert.equal(anims[1].kf[1].marginTop, "0px");
+  assert.equal(anims[1].kf[1].transform, "translateY(8px)");
   assert.equal(fold.open, true);
   anims[1].onfinish();
   assert.equal(fold.open, false);
