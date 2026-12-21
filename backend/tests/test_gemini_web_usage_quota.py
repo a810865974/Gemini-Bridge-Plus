@@ -84,7 +84,7 @@ class TestGeminiWebUsageQuota(unittest.TestCase):
                 self.assertEqual(fake_read.await_count, 1)
 
                 # Simulate 125s elapsed -> triggers refresh
-                cached = mgr._load_quota_disk_cache()
+                cached = mgr._quota_models.load_quota_disk_cache()
                 cached["webFetchedTs"] = time.time() - 125.0
                 mgr._save_quota_cache(cached)
                 snap3 = asyncio.run(mgr.get_dual_quota(force=True, engine="gemini_web"))
@@ -113,7 +113,7 @@ class TestGeminiWebUsageQuota(unittest.TestCase):
             save_multi_engine_config(state, {"geminiWebEnabled": True})
             mgr = MultiEngineManager(state)
             # Seed a recent failed web snapshot (within 120s)
-            fail_snap = mgr._merge_quota_snapshot(
+            fail_snap = mgr._quota_models.merge_quota_snapshot(
                 None,
                 cfg={"geminiWebEnabled": True},
                 web_res={"ok": False, "error": "Gemini Web Chrome 未运行"},

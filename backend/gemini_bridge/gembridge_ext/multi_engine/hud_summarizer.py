@@ -124,30 +124,24 @@ class HudSummarizer:
                 return
 
             try:
-                get_cached = self._mgr._get_cached_hud_text if self._mgr is not None else self.get_cached_text
-                get_prompt = self._mgr._get_hud_prompt_summary if self._mgr is not None else self.get_prompt_summary
-                gen_text = self._mgr._generate_hud_text if self._mgr is not None else self.generate_text
                 review: dict[str, Any] | None = None
                 if is_take:
-                    summary, model = await get_cached(
+                    summary, model = await self.get_cached_text(
                         clean_text,
                         f"take:{digest}",
                         "精简提炼 Gemini 的独立观点与核心判断，保留关键结论和分歧点，仅使用原文内容。",
                         feature="hudChatSummary",
                     )
                 elif is_prompt:
-                    summary, model = await get_prompt(clean_text, digest)
-                elif (
-                    (self._mgr is None or "_generate_hud_text" not in self._mgr.__dict__)
-                    and "generate_text" not in self.__dict__
-                ):
+                    summary, model = await self.get_prompt_summary(clean_text, digest)
+                elif "generate_text" not in self.__dict__:
                     summary, model, review = await self.generate_reply_summary(
                         clean_text,
                         "概括助手回复，保留关键结论，仅使用回复中的内容。",
                         feature="hudChatSummary",
                     )
                 else:
-                    summary, model = await gen_text(
+                    summary, model = await self.generate_text(
                         clean_text, "概括助手回复，保留关键结论，仅使用回复中的内容。",
                         feature="hudChatSummary",
                     )
@@ -158,8 +152,7 @@ class HudSummarizer:
             pass
 
     async def get_prompt_summary(self, text: str, digest: str) -> tuple[str, str]:
-        get_cached = self._mgr._get_cached_hud_text if self._mgr is not None else self.get_cached_text
-        return await get_cached(
+        return await self.get_cached_text(
             text, digest, "概括 Gemini 派发或讨论的任务及关键要求，省略客套，仅使用提问正文中的内容。",
             feature="hudChatSummary",
         )
@@ -217,8 +210,7 @@ class HudSummarizer:
             if not await set_title("pending"):
                 return
             try:
-                get_cached = self._mgr._get_cached_hud_text if self._mgr is not None else self.get_cached_text
-                title, model = await get_cached(
+                title, model = await self.get_cached_text(
                     json.dumps(evidence, ensure_ascii=False), fingerprint,
                     "根据提问、助手回复和变更文件，为本轮任务拟一个语义标题。"
                     "优先概括已完成的工作，证据不足时只写任务主题。",
@@ -255,8 +247,7 @@ class HudSummarizer:
         inflight[key] = pending
         result = None
         try:
-            gen_text = self._mgr._generate_hud_text if self._mgr is not None else self.generate_text
-            result, model = await gen_text(text, instruction, feature=feature, expected_model=model)
+            result, model = await self.generate_text(text, instruction, feature=feature, expected_model=model)
             cache[key] = result
             if len(cache) > _HUD_TEXT_CACHE_SIZE:
                 cache.popitem(last=False)

@@ -587,7 +587,7 @@ class TestGemBridgeExt(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=2) as pool:
             manager = MultiEngineManager(Path(tmp))
             entered, release, both_joined = threading.Event(), threading.Event(), threading.Event()
-            original_start = manager.start_models_refresh
+            original_start = manager._quota_models.start_models_refresh
             seen = []
             expected = {"codexModels": [{"id": "test-model"}]}
 
@@ -608,7 +608,7 @@ class TestGemBridgeExt(unittest.TestCase):
                     return await asyncio.wait_for(manager.list_available_models(force=force), 5)
                 return asyncio.run(run(), debug=True)
 
-            with patch.object(manager, "start_models_refresh", side_effect=start), patch.object(manager, "_fetch_models", side_effect=fetch) as probe:
+            with patch.object(manager._quota_models, "start_models_refresh", side_effect=start), patch.object(manager, "_fetch_models", side_effect=fetch) as probe:
                 first = pool.submit(refresh, False)
                 try:
                     self.assertTrue(entered.wait(2))
@@ -624,7 +624,7 @@ class TestGemBridgeExt(unittest.TestCase):
     def test_models_refresh_timeout_returns_expired_snapshot(self):
         import asyncio
         from unittest.mock import patch
-        from gemini_bridge.gembridge_ext.multi_engine import manager as models
+        from gemini_bridge.gembridge_ext.multi_engine import manager as models, quota_models
 
         async def stalled(_cached):
             await asyncio.Future()
@@ -633,7 +633,7 @@ class TestGemBridgeExt(unittest.TestCase):
             manager = models.MultiEngineManager(Path(tmp))
             cached = {"fetchedTs": 1, "agyModels": [{"id": "cached"}]}
             manager._models_cache_path().write_text(json.dumps(cached), encoding="utf-8")
-            with patch.object(manager, "_fetch_models", side_effect=stalled), patch.object(models, "_MODEL_PROBE_TIMEOUT", 0.01):
+            with patch.object(manager, "_fetch_models", side_effect=stalled), patch.object(quota_models, "_MODEL_PROBE_TIMEOUT", 0.01):
                 snapshot = asyncio.run(manager.list_available_models())
             self.assertTrue(snapshot["stale"])
             self.assertEqual(snapshot["agyModels"], cached["agyModels"])
@@ -4535,7 +4535,7 @@ class TestGemBridgeExt(unittest.TestCase):
 
             with (
                 patch.object(mgr_mcp, "_run_codex_probe", side_effect=fake_codex_probe),
-                patch("gemini_bridge.gembridge_ext.multi_engine.manager._fetch_agy_quota_official", side_effect=fake_agy_quota),
+                patch("gemini_bridge.gembridge_ext.multi_engine.quota_models._fetch_agy_quota_official", side_effect=fake_agy_quota),
             ):
                 # 1. Startup full refresh queries both engines once
                 snap1 = asyncio.run(mgr_mcp.get_dual_quota(force=True))
@@ -4557,7 +4557,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 mgr_ui = MultiEngineManager(state)
                 with (
                     patch.object(mgr_ui, "_run_codex_probe", new_callable=AsyncMock) as ui_codex,
-                    patch("gemini_bridge.gembridge_ext.multi_engine.manager._fetch_agy_quota_official", new_callable=AsyncMock) as ui_agy,
+                    patch("gemini_bridge.gembridge_ext.multi_engine.quota_models._fetch_agy_quota_official", new_callable=AsyncMock) as ui_agy,
                 ):
                     snap_ui = asyncio.run(mgr_ui.get_dual_quota(force=False, engine="agy"))
                     self.assertEqual(snap_ui["agy5h"]["remaining"], 80)
@@ -5259,7 +5259,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 patch.object(mgr.codex, "run_turn", reply),
                 patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
                 patch.object(job_runner, "build_hygiene_prefix", return_value=""),
-                patch.object(mgr, "_get_hud_prompt_summary", new_callable=AsyncMock, return_value=("请检查。", "small")),
+                patch.object(mgr._hud, "get_prompt_summary", new_callable=AsyncMock, return_value=("请检查。", "small")),
                 patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
             ):
                 try:
@@ -5442,7 +5442,7 @@ class TestGemBridgeExt(unittest.TestCase):
             follower_started = asyncio.Event()
             release = threading.Event()
             loop = asyncio.get_running_loop()
-            get_prompt_summary = mgr._get_hud_prompt_summary
+            get_prompt_summary = mgr._hud.get_prompt_summary
 
             def summarize(_cfg, _instruction, text, *, max_tokens):
                 if text != prompt:
@@ -5465,7 +5465,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 patch.object(job_runner, "run_agy_headless", reply),
                 patch.object(mgr, "_capture_post_run_quota", new_callable=AsyncMock),
                 patch.object(job_runner, "build_hygiene_prefix", return_value=""),
-                patch.object(mgr, "_get_hud_prompt_summary", side_effect=observe_follower),
+                patch.object(mgr._hud, "get_prompt_summary", side_effect=observe_follower),
                 patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
             ):
                 try:
@@ -5547,7 +5547,7 @@ class TestGemBridgeExt(unittest.TestCase):
             release = threading.Event()
             loop = asyncio.get_running_loop()
             long_title = "修复任务卡片标题并验证文件变更后的自动刷新及数据库迁移流程"
-            cached_text = mgr._get_cached_hud_text
+            cached_text = mgr._hud.get_cached_text
 
             def summarize(_cfg, _system, text, *, max_tokens):
                 evidence = json.loads(text)
@@ -5588,7 +5588,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 patch.object(job_runner, "build_hygiene_prefix", return_value=""),
                 patch.object(job_runner, "capture_baselines", return_value={state: ("before", set())}),
                 patch.object(job_runner, "collect_changes", return_value=({"changedFiles": ["title.py"]}, [])),
-                patch.object(mgr, "_get_cached_hud_text", side_effect=observe_follower),
+                patch.object(mgr._hud, "get_cached_text", side_effect=observe_follower),
                 patch.object(ai_reviewer, "_call_llm", side_effect=summarize) as llm,
             ):
                 try:
@@ -5876,11 +5876,9 @@ class TestGemBridgeExt(unittest.TestCase):
                     fail_log, "", exit_code=1, enable_flash_distill=True, state_directory=state,
                 )
                 # Outbound path C: MultiEngineManager HUD summary/title
-                mgr = MultiEngineManager(state)
-                asyncio.run(mgr._generate_hud_text(
+                asyncio.run(MultiEngineManager(state)._hud.generate_text(
                     "请检查 github_pat_11ABCDEF0123456789_abcdefghijklmnop " + ("背景描述" * 120),
-                    "Summarize.",
-                    feature="hudChatSummary",
+                    "Summarize.", feature="hudChatSummary",
                 ))
                 self.assertEqual(len(captured_bodies), 3)
                 joined_outbound = "\n".join(captured_bodies)

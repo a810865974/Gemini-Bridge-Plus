@@ -14,8 +14,6 @@ from .gemini_web_runner import close_gemini_web_driver
 from .usage import _compute_codex_usage_delta  # noqa: F401
 
 VALID_SESSION_POLICIES = {"auto", "resume", "fresh_with_handoff", "fresh_clean"}
-from .prompt_hygiene import _resolve_cli_binary  # noqa: F401
-from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload  # noqa: F401
 from .digest import (
     _distill_diff_with_flash,  # noqa: F401
     build_l0_digest,
@@ -27,7 +25,7 @@ from .hud_summarizer import (
     HudSummarizer,
     _clean_hud_text,
 )
-from .quota_models import _MODEL_PROBE_TIMEOUT, QuotaModelsManager  # noqa: F401
+from .quota_models import QuotaModelsManager
 from .session_store import SessionStore
 from .job_runner import (
     _merge_replay_usage,  # noqa: F401
@@ -325,9 +323,6 @@ class MultiEngineManager:
     async def _run_codex_probe(self, fn: Any) -> Any:
         return await self._quota_models.run_codex_probe(fn)
 
-    def _load_quota_disk_cache(self) -> dict[str, Any] | None:
-        return self._quota_models.load_quota_disk_cache()
-
     def _save_quota_cache(self, snap: dict[str, Any]) -> None:
         self._quota_models.save_quota_cache(snap)
 
@@ -336,20 +331,6 @@ class MultiEngineManager:
 
     def get_pilot_guard_watermark(self, cfg: dict[str, Any] | None = None) -> str:
         return self._quota_models.get_pilot_guard_watermark(cfg)
-
-    def _merge_quota_snapshot(
-        self,
-        base: dict[str, Any] | None,
-        *,
-        cfg: dict[str, Any],
-        codex_res: dict[str, Any] | None = None,
-        agy_res: dict[str, Any] | None = None,
-        web_res: dict[str, Any] | None = None,
-        web2_res: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        return self._quota_models.merge_quota_snapshot(
-            base, cfg=cfg, codex_res=codex_res, agy_res=agy_res, web_res=web_res, web2_res=web2_res,
-        )
 
     async def get_dual_quota(self, *, force: bool = False, engine: str | None = None) -> dict[str, Any]:
         return await self._quota_models.get_dual_quota(force=force, engine=engine)
@@ -812,9 +793,6 @@ class MultiEngineManager:
     ) -> None:
         await self._hud.summarize_text(job, text, is_prompt=is_prompt, is_take=is_take)
 
-    async def _get_hud_prompt_summary(self, text: str, digest: str) -> tuple[str, str]:
-        return await self._hud.get_prompt_summary(text, digest)
-
     def _hud_title_turn_id(self) -> str:
         return self._hud.title_turn_id()
 
@@ -822,16 +800,6 @@ class MultiEngineManager:
         self, job: dict[str, Any], prompt: str, assistant_text: str, turn_id: str, *, scope: tuple[str, str],
     ) -> None:
         await self._hud.generate_title(job, prompt, assistant_text, turn_id, scope=scope)
-
-    async def _get_cached_hud_text(
-        self, text: str, digest: str, instruction: str, *, feature: str,
-    ) -> tuple[str, str]:
-        return await self._hud.get_cached_text(text, digest, instruction, feature=feature)
-
-    async def _generate_hud_text(
-        self, text: str, instruction: str, *, feature: str, expected_model: str | None = None,
-    ) -> tuple[str, str]:
-        return await self._hud.generate_text(text, instruction, feature=feature, expected_model=expected_model)
 
     async def _run_verify_cmd(
         self,

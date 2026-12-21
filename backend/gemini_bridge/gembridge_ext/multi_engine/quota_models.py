@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future
 from pathlib import Path
-import sys
 import threading
 import time
 from typing import Any
@@ -28,12 +27,6 @@ from .prompt_hygiene import _resolve_cli_binary
 from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
 
 _MODEL_PROBE_TIMEOUT = 25.0
-
-
-def _mgr_attr(name: str, default: Any) -> Any:
-    """Resolve symbol through manager module so monkeypatches on manager.* remain effective."""
-    mod = sys.modules.get("gemini_bridge.gembridge_ext.multi_engine.manager")
-    return getattr(mod, name, default) if mod is not None else default
 
 
 async def _test_copilot_web(state: Any) -> dict[str, Any]:
@@ -112,7 +105,7 @@ class QuotaModelsManager:
             if self._mgr._quota_cache is not None:
                 snap = self._mgr._quota_cache[1]
             else:
-                snap = self._mgr._load_quota_disk_cache()
+                snap = self.load_quota_disk_cache()
                 self._disk_quota_loaded = True
             if isinstance(snap, dict):
                 for eng_k, slot_k in (
@@ -147,7 +140,7 @@ class QuotaModelsManager:
                 if isinstance(data, dict):
                     disk = data
             base = disk or fallback_base
-            snap = self._mgr._merge_quota_snapshot(
+            snap = self.merge_quota_snapshot(
                 base,
                 cfg=cfg,
                 codex_res=codex_res,
@@ -185,7 +178,7 @@ class QuotaModelsManager:
             )
             if not isinstance(base, dict):
                 return False
-            snap = self._mgr._merge_quota_snapshot(base, cfg=cfg)
+            snap = self.merge_quota_snapshot(base, cfg=cfg)
             self._mgr._quota_cache = (time.monotonic(), dict(snap))
             self._disk_quota_loaded = True
             try:
@@ -300,7 +293,7 @@ class QuotaModelsManager:
         if target_eng not in ("codex", "agy", "gemini_web", "gemini_web_2"):
             target_eng = ""
 
-        disk = self._mgr._load_quota_disk_cache()
+        disk = self.load_quota_disk_cache()
         mem = dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
         base = disk or mem
         if disk is not None and mem is not None:
@@ -330,7 +323,7 @@ class QuotaModelsManager:
             if not target_eng:
                 missing_web2 = web2_enabled and web2_last_ts <= 0.0
                 if not missing_web2:
-                    snap = self._mgr._merge_quota_snapshot(base, cfg=cfg)
+                    snap = self.merge_quota_snapshot(base, cfg=cfg)
                     self._mgr._quota_cache = (time.monotonic(), dict(snap))
                     return snap
                 web2_res = await self._read_gemini_web_quota(cfg, force_reload=False, engine="gemini_web_2")
@@ -342,13 +335,13 @@ class QuotaModelsManager:
             )
             min_ttl = 120.0 if target_eng in ("gemini_web", "gemini_web_2") else 15.0
             if (now_ts - float(base.get(ts_key) or 0.0)) < min_ttl:
-                snap = self._mgr._merge_quota_snapshot(base, cfg=cfg)
+                snap = self.merge_quota_snapshot(base, cfg=cfg)
                 self._mgr._quota_cache = (time.monotonic(), dict(snap))
                 return snap
 
         if target_eng == "gemini_web":
             if not web_enabled or (base is not None and not web_cooldown_ok and base.get("webOk")):
-                snap = self._mgr._merge_quota_snapshot(base, cfg=cfg)
+                snap = self.merge_quota_snapshot(base, cfg=cfg)
                 self._mgr._quota_cache = (time.monotonic(), dict(snap))
                 return dict(snap)
             web_res = await self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web")
@@ -356,19 +349,16 @@ class QuotaModelsManager:
 
         if target_eng == "gemini_web_2":
             if not web2_enabled or (base is not None and not web2_cooldown_ok and base.get("web2Ok")):
-                snap = self._mgr._merge_quota_snapshot(base, cfg=cfg)
+                snap = self.merge_quota_snapshot(base, cfg=cfg)
                 self._mgr._quota_cache = (time.monotonic(), dict(snap))
                 return dict(snap)
             web2_res = await self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web_2")
             return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web2_res=web2_res)
 
-        parse_codex = _mgr_attr("_parse_codex_quota_payload", _parse_codex_quota_payload)
-        fetch_agy = _mgr_attr("_fetch_agy_quota_official", _fetch_agy_quota_official)
-
         async def _read_codex() -> dict[str, Any]:
             try:
                 payload = await self._mgr._run_codex_probe(lambda c: c.read_rate_limits())
-                return parse_codex(payload)
+                return _parse_codex_quota_payload(payload)
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
@@ -381,9 +371,9 @@ class QuotaModelsManager:
         if target_eng == "codex":
             codex_res = await _read_codex()
         elif target_eng == "agy":
-            agy_res = await fetch_agy()
+            agy_res = await _fetch_agy_quota_official()
         else:
-            tasks: list[tuple[str, Any]] = [("codex", _read_codex()), ("agy", fetch_agy())]
+            tasks: list[tuple[str, Any]] = [("codex", _read_codex()), ("agy", _fetch_agy_quota_official())]
             if need_web:
                 tasks.append(("web", self._read_gemini_web_quota(cfg, force_reload=bool(force), engine="gemini_web")))
             if need_web2:
@@ -408,15 +398,13 @@ class QuotaModelsManager:
         out: dict[str, Any] = {}
         cfg = get_multi_engine_config(self._mgr.state)
         parsed: dict[str, Any] | None = None
-        parse_codex = _mgr_attr("_parse_codex_quota_payload", _parse_codex_quota_payload)
-        fetch_agy = _mgr_attr("_fetch_agy_quota_official", _fetch_agy_quota_official)
         try:
             if engine == "codex":
                 payload = await asyncio.wait_for(
                     self._mgr._run_codex_probe(lambda c: c.read_rate_limits()),
                     timeout=10.0,
                 )
-                parsed = parse_codex(payload)
+                parsed = _parse_codex_quota_payload(payload)
                 if parsed.get("ok"):
                     for slot_key, out_key in (("gpt5h", "codex5h"), ("gpt7d", "codex7d")):
                         info = parsed.get(slot_key) or {}
@@ -426,7 +414,7 @@ class QuotaModelsManager:
                             if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
                                 self._mgr._record_cooldown("codex", float(info["resetsAt"]), f"{slot_key}_exhausted")
             elif engine == "agy":
-                parsed = await asyncio.wait_for(fetch_agy(), timeout=22.0)
+                parsed = await asyncio.wait_for(_fetch_agy_quota_official(), timeout=22.0)
                 if parsed.get("ok"):
                     for slot_key, out_key in (("agy5h", "agy5h"), ("agy7d", "agy7d")):
                         info = parsed.get(slot_key) or {}
@@ -436,7 +424,7 @@ class QuotaModelsManager:
                             if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
                                 self._mgr._record_cooldown("agy", float(info["resetsAt"]), f"{slot_key}_exhausted")
             elif engine == "gemini_web" and cfg.get("geminiWebEnabled", True):
-                base_cache = self._mgr._load_quota_disk_cache() or (
+                base_cache = self.load_quota_disk_cache() or (
                     dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
                 )
                 last_web_ts = float((base_cache or {}).get("webFetchedTs") or 0.0)
@@ -452,7 +440,7 @@ class QuotaModelsManager:
                             if isinstance(rem, int):
                                 out[out_key] = int(rem)
             elif engine == "gemini_web_2" and cfg.get("geminiWeb2Enabled", False):
-                base_cache = self._mgr._load_quota_disk_cache() or (
+                base_cache = self.load_quota_disk_cache() or (
                     dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
                 )
                 last_web2_ts = float((base_cache or {}).get("web2FetchedTs") or 0.0)
@@ -571,7 +559,7 @@ class QuotaModelsManager:
             return result
 
     def run_models_refresh(self, result: Future, cached: dict[str, Any]) -> None:
-        probe_timeout = float(_mgr_attr("_MODEL_PROBE_TIMEOUT", _MODEL_PROBE_TIMEOUT))
+        probe_timeout = float(_MODEL_PROBE_TIMEOUT)
 
         async def run():
             return await asyncio.wait_for(self._mgr._fetch_models(cached), timeout=probe_timeout)
@@ -585,8 +573,8 @@ class QuotaModelsManager:
         result.set_result(snapshot)
 
     async def list_available_models(self, *, force: bool = False) -> dict[str, Any]:
-        future = self._mgr.start_models_refresh(force=force)
-        probe_timeout = float(_mgr_attr("_MODEL_PROBE_TIMEOUT", _MODEL_PROBE_TIMEOUT))
+        future = self.start_models_refresh(force=force)
+        probe_timeout = float(_MODEL_PROBE_TIMEOUT)
         try:
             snapshot = await asyncio.wait_for(
                 asyncio.shield(asyncio.wrap_future(future)), timeout=probe_timeout + 1.0,
@@ -684,10 +672,10 @@ class QuotaModelsManager:
         if engine not in ("codex", "agy") or not isinstance(res, dict) or not res.get("ok"):
             return
         cfg = get_multi_engine_config(self._mgr.state)
-        base = self._mgr._load_quota_disk_cache() or (
+        base = self.load_quota_disk_cache() or (
             dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
         )
-        snap = self._mgr._merge_quota_snapshot(
+        snap = self.merge_quota_snapshot(
             base,
             cfg=cfg,
             codex_res=res if engine == "codex" else None,
@@ -699,18 +687,15 @@ class QuotaModelsManager:
         """Diagnostic connectivity test for Codex or AGY (works even when plugin is disabled)."""
         eng = str(engine or "").strip().lower()
         t0 = time.monotonic()
-        resolve_cli = _mgr_attr("_resolve_cli_binary", _resolve_cli_binary)
-        parse_codex = _mgr_attr("_parse_codex_quota_payload", _parse_codex_quota_payload)
-        fetch_agy = _mgr_attr("_fetch_agy_quota_official", _fetch_agy_quota_official)
         web_status = get_gemini_web_status
 
         if eng == "codex":
-            bin_path = resolve_cli("codex")
+            bin_path = _resolve_cli_binary("codex")
             if not bin_path:
                 return _engine_test_result(False, "codex", "", "未找到本机 codex CLI（请安装 Codex Desktop 或 npm i -g @openai/codex 并登录）")
             try:
                 payload = await self._mgr._run_codex_probe(lambda c: c.read_rate_limits())
-                parsed = parse_codex(payload)
+                parsed = _parse_codex_quota_payload(payload)
                 ms = int((time.monotonic() - t0) * 1000)
                 if parsed.get("ok"):
                     self._persist_test_quota("codex", parsed)
@@ -721,10 +706,10 @@ class QuotaModelsManager:
                 return _engine_test_result(False, "codex", bin_path, f"Codex 连接失败：{exc}")
 
         if eng == "agy":
-            bin_path = resolve_cli("agy")
+            bin_path = _resolve_cli_binary("agy")
             if not bin_path:
                 return _engine_test_result(False, "agy", "", "未找到本机 agy CLI（请安装官方 Antigravity CLI 并在终端执行 agy 完成登录）")
-            res = await fetch_agy()
+            res = await _fetch_agy_quota_official()
             ms = int((time.monotonic() - t0) * 1000)
             if res.get("ok"):
                 self._persist_test_quota("agy", res)
