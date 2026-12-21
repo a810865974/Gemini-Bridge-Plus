@@ -1,10 +1,12 @@
 """Physical file and session facts for workspace delegation."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
+import threading
 from typing import Any
 
 from .prompt_hygiene import (
@@ -580,6 +582,88 @@ def attach_write_tool_pilot_guard(
             diff_lines=diff_lines,
         )
     return raw
+
+
+TURN_DISPATCH_REMINDER = (
+    "[REMINDER] 提案/动码/派活前必须先报：[分工 | 难度: 低/中/高 | 写: 宿主/AGY/Codex | 审: ... | 额度: ...]"
+)
+_SEEN_REMINDER_LOCK = threading.Lock()
+_SEEN_REMINDER_KEYS: OrderedDict[str, bool] = OrderedDict()
+_SEEN_REMINDER_MAX = 256
+
+
+def _resolve_turn_reminder_key(session: Any = None, turn_key: str | None = None) -> str:
+    explicit = str(turn_key or "").strip()
+    if explicit:
+        return explicit
+    tok = str(session.get("token") or "").strip() if isinstance(session, dict) else ""
+    sess_path = str(session.get("path") or "").strip() if isinstance(session, dict) else ""
+    try:
+        from ..gemini_chat_probe import parse_gemini_chat_url, peek_cached_gemini_chat
+        sess_cid = parse_gemini_chat_url(sess_path) if sess_path else ""
+        cached = peek_cached_gemini_chat(max_age=5.0)
+        if isinstance(cached, dict):
+            tid = str(cached.get("turnId") or "").strip()
+            cid = str(cached.get("chatId") or "").strip()
+            if tid and (not sess_cid or not cid or cid == sess_cid):
+                return f"turn:{tok}:{cid}:{tid}" if tok else f"turn:{cid}:{tid}"
+    except Exception:
+        pass
+    if tok:
+        return f"sess:{tok}"
+    return ""
+
+
+def reset_turn_reminder_cache() -> None:
+    with _SEEN_REMINDER_LOCK:
+        _SEEN_REMINDER_KEYS.clear()
+
+
+def attach_turn_first_call_reminder(
+    state_dir: Path | None,
+    *,
+    raw: Any,
+    session: Any = None,
+    turn_key: str | None = None,
+) -> Any:
+    """Attach a 1-shot dispatch reminder (and live pilotGuard) on the first MCP call of each turn/session."""
+    if not isinstance(raw, dict):
+        return raw
+    key = _resolve_turn_reminder_key(session=session, turn_key=turn_key)
+    if not key:
+        return raw
+    with _SEEN_REMINDER_LOCK:
+        if key in _SEEN_REMINDER_KEYS:
+            _SEEN_REMINDER_KEYS.move_to_end(key)
+            return raw
+        _SEEN_REMINDER_KEYS[key] = True
+        while len(_SEEN_REMINDER_KEYS) > _SEEN_REMINDER_MAX:
+            _SEEN_REMINDER_KEYS.popitem(last=False)
+    out = dict(raw)
+    out.setdefault("dispatchReminder", TURN_DISPATCH_REMINDER)
+    if "pilotGuard" not in out and state_dir is not None:
+        try:
+            out["pilotGuard"] = build_write_tool_pilot_guard(state_dir)
+        except Exception:
+            pass
+    return out
+
+
+def attach_tool_pilot_guards(
+    state_dir: Path | None,
+    *,
+    tool_name: str,
+    args: dict[str, Any] | None,
+    scope: Any,
+    raw: Any,
+    session: Any = None,
+    tool: Any = None,
+) -> Any:
+    raw = attach_write_tool_pilot_guard(state_dir, tool_name=tool_name, args=args, scope=scope, raw=raw)
+    schema = getattr(getattr(tool, "fn_metadata", None), "output_schema", None)
+    if isinstance(schema, dict) and schema.get("additionalProperties") is False:
+        return raw
+    return attach_turn_first_call_reminder(state_dir, raw=raw, session=session)
 
 
 def format_pilot_guard_watermark(

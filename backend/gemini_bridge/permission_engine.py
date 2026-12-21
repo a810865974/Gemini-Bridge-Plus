@@ -807,14 +807,13 @@ class Permissions:
                 plugin_tool.on_result(self, cid, name, scope, raw)
             finally:
                 current_session.reset(sess_ctx2)
-        if name in {"apply_patch", "write_file", "patch_project_files", "write_project_files"}:
-            try:
-                from .gembridge_ext.multi_engine.delegate_guard import attach_write_tool_pilot_guard
-                raw = attach_write_tool_pilot_guard(
-                    self.store.directory, tool_name=name, args=args, scope=scope, raw=raw,
-                )
-            except Exception:
-                pass
+        try:
+            from .gembridge_ext.multi_engine.delegate_guard import attach_tool_pilot_guards
+            raw = attach_tool_pilot_guards(
+                self.store.directory, tool_name=name, args=args, scope=scope, raw=raw, session=session, tool=tool,
+            )
+        except Exception:
+            pass
         if file_cards := getattr(self, "file_cards", None):
             file_cards.publish(name, raw, session)
         converted = tool.fn_metadata.convert_result(raw)
