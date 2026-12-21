@@ -1437,8 +1437,10 @@ mark.diff-hl-add {
   gap: 5px;
   padding: 3px 10px;
   border-radius: 999px;
+  font-family: inherit;
   font-size: 11.5px;
   font-weight: 500;
+  line-height: 1.4;
   color: var(--text-2);
   background: color-mix(in srgb, var(--text) 4%, transparent);
   border: 1px solid var(--border);
@@ -1654,7 +1656,9 @@ mark.diff-hl-add {
   border: none;
   border-radius: var(--radius-sm, 6px);
   padding: 6px 10px;
+  font-family: inherit;
   font-size: 12.5px;
+  line-height: 1.4;
   color: var(--text);
   cursor: pointer;
   transition: background 0.12s ease;
