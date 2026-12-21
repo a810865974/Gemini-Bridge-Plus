@@ -78,6 +78,71 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch, t } = {}) 
     return `${mm}-${dd} ${hh}:${mi}`;
   }
 
+  function formatResetTime(raw, refTs) {
+    if (typeof raw === "number") return formatLocalMdHm(raw);
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    if (/^\d+(\.\d+)?$/.test(trimmed) || /\b\d{4}\b/.test(trimmed)) {
+      const std = formatLocalMdHm(trimmed);
+      if (std) return std;
+    }
+    const pad = (n) => String(n).padStart(2, "0");
+    const maxDays = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    const parseClockHm = (hhRaw, miRaw, ampmRaw) => {
+      let hh = Number(hhRaw);
+      const mi = Number(miRaw);
+      const ampm = (ampmRaw || "").toUpperCase();
+      if (!Number.isInteger(hh) || !Number.isInteger(mi) || mi < 0 || mi > 59) return null;
+      if (ampm) {
+        if (hh < 1 || hh > 12) return null;
+        if (ampm === "PM" && hh < 12) hh += 12;
+        else if (ampm === "AM" && hh === 12) hh = 0;
+      } else if (hh < 0 || hh > 23) {
+        return null;
+      }
+      return { hh, mi };
+    };
+    const cnMatch = trimmed.match(/^(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{2})$/);
+    if (cnMatch) {
+      const mm = Number(cnMatch[1]);
+      const dd = Number(cnMatch[2]);
+      const hm = parseClockHm(cnMatch[3], cnMatch[4], "");
+      if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= maxDays[mm] && hm) {
+        return `${pad(mm)}-${pad(dd)} ${pad(hm.hh)}:${pad(hm.mi)}`;
+      }
+    }
+    const enMonths = {
+      jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+      may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+      sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+    };
+    const enMatch = trimmed.match(/^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
+    const enMonth = enMatch ? enMonths[enMatch[1].toLowerCase()] : 0;
+    if (enMatch && enMonth) {
+      const dd = Number(enMatch[2]);
+      const hm = parseClockHm(enMatch[3], enMatch[4], enMatch[5]);
+      if (dd >= 1 && dd <= maxDays[enMonth] && hm) {
+        return `${pad(enMonth)}-${pad(dd)} ${pad(hm.hh)}:${pad(hm.mi)}`;
+      }
+    }
+    const hmMatch = trimmed.match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
+    if (hmMatch) {
+      const hm = parseClockHm(hmMatch[1], hmMatch[2], hmMatch[3]);
+      if (hm) {
+        let baseMs = Date.now();
+        if (typeof refTs === "number" && Number.isFinite(refTs) && refTs > 0) {
+          baseMs = refTs > 1e12 ? refTs : refTs * 1000;
+        }
+        const dt = new Date(baseMs);
+        dt.setHours(hm.hh, hm.mi, 0, 0);
+        if (dt.getTime() < baseMs - 60000) dt.setDate(dt.getDate() + 1);
+        return `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+      }
+    }
+    return trimmed;
+  }
+
   function renderHudNewModelBadge(newModels, seenAt) {
     const badge = document.getElementById("hud-new-model-badge");
     if (!badge) return;
@@ -191,7 +256,7 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch, t } = {}) 
       item.dataset.level = level;
       if (fillEl) fillEl.style.width = rem !== null ? `${rem}%` : "0%";
       if (pctEl) pctEl.textContent = rem !== null ? `${rem}%` : "—";
-      const resetStr = s.info ? formatLocalMdHm(s.info.resetsAt) : "";
+      const resetStr = s.info ? formatResetTime(s.info.resetsAt, s.ts) : "";
       const updatedStr = formatLocalMdHm(s.ts);
       const lines = [
         s.name,

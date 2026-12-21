@@ -1097,6 +1097,23 @@ mark.diff-hl-add {
   gap: 6px;
 }
 
+.td-ops-step > .td-ops-head > .td-ops-head-left {
+  flex-wrap: wrap;
+}
+
+.td-ops-head > .pill {
+  flex-shrink: 0;
+}
+
+.td-ops-inline-time {
+  margin-left: 6px;
+  font-weight: 400;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .td-ops-summary {
   font-size: 12.5px;
   line-height: 1.5;

@@ -262,7 +262,7 @@ test("reply strips digest wrappers and renders compact localized pills and log a
     durationMs: 116600,
     jobRef: { durationMs: 31000 },
   });
-  assert.match(html, /data-collapse-caret[\s\S]*#1[\s\S]*💬[\s\S]*多模型协作对话[\s\S]*1 轮对话[\s\S]*class="td-ops-meta"><span>23:44:01<\/span>[\s\S]*<\/summary>/);
+  assert.match(html, /data-collapse-caret[\s\S]*#1[\s\S]*💬[\s\S]*多模型协作对话[\s\S]*class="td-ops-meta td-ops-inline-time"><span>23:44:01<\/span>[\s\S]*1 轮对话[\s\S]*<\/summary>/);
   assert.match(html, /<strong>gpt 6\.2 sol 中<\/strong><span class="pill ok">completed/);
   assert.doesNotMatch(html, /<strong>Codex<\/strong>/);
   assert.match(html, /<span class="pill">233\.6k tok<\/span>/);
@@ -521,11 +521,11 @@ test("merged cards number visible entries and use compact summaries and children
   assert.match(entriesHtml, /运行本地命令 2 次/);
   const gitCard = entriesHtml.split("</details>")[1];
   const [summary, children] = gitCard.split("</summary>");
-  assert.match(summary, /data-collapse-caret[\s\S]*#3[\s\S]*执行 Git 操作[\s\S]*成功[\s\S]*03:24:22[\s\S]*执行 Git 操作 3 次/);
-  assert.doesNotMatch(summary, /file\.txt|commit|push/);
-  assert.doesNotMatch(children, /td-ops-idx|执行 Git 操作|td-chat-scroll/);
+  assert.match(summary, /data-collapse-caret[\s\S]*#3[\s\S]*执行 Git 操作[\s\S]*03:24:22[\s\S]*成功[\s\S]*执行 Git 操作 3 次/);
+  assert.doesNotMatch(summary, /file\.txt|commit|push|Gemini 客户端/);
+  assert.doesNotMatch(children, /td-ops-idx|执行 Git 操作|td-chat-scroll|Gemini 客户端|call-0/);
   assert.equal((children.match(/class="td-ops-step td-merged-step"/g) || []).length, 3);
-  assert.match(children, /✅<\/span><span>2026-12-12 03:24:20<\/span>[\s\S]*Gemini 客户端[\s\S]*call-0[\s\S]*成功[\s\S]*file\.txt/);
+  assert.match(children, /✅<\/span><span>2026-12-12 03:24:20<\/span>[\s\S]*成功[\s\S]*file\.txt/);
 });
 
 test("HUD shows newest first with the same chronological numbers as task detail", () => {

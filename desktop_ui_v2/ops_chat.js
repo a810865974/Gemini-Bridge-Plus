@@ -142,11 +142,11 @@
     return entries;
   }
 
-  function formatStepMeta(step, { esc, formatTime, omitProject = false }, extra = []) {
+  function formatStepMeta(step, { esc, formatTime, omitProject = false, includeSource = false }, extra = []) {
     const [time, ...rest] = [
       formatTime(step.createdAt || ""),
       omitProject ? "" : step.projectId,
-      step.source,
+      includeSource ? step.source : "",
       ...extra,
     ];
     return [time && `<span>${esc(time)}</span>`, ...rest.filter(Boolean).map((text) => `<span>· ${esc(text)}</span>`)]
@@ -486,10 +486,9 @@
         return `<details class="td-section-card td-step-group" data-turn-key="${esc(turnKey)}"${isGroupOpen ? " open" : ""}>
           <summary class="td-fold-summary">
             <span class="td-ops-head">
-              <span class="td-ops-head-left">${caret}<span class="td-ops-idx">#${idx + 1}</span><span>${gIcon}</span><strong>${esc(title)}</strong>${eBadge}</span>
+              <span class="td-ops-head-left">${caret}<span class="td-ops-idx">#${idx + 1}</span><span>${gIcon}</span><strong>${esc(title)}</strong><span class="td-ops-meta td-ops-inline-time">${formatStepMeta(items[items.length - 1].st, options)}</span>${eBadge}</span>
               ${gPill}
             </span>
-            <span class="td-ops-meta">${formatStepMeta(items[items.length - 1].st, options)}</span>
             <span class="td-ops-summary td-fold-description">${esc(`${title} ${count}`)}</span>
           </summary>
           <div class="td-ops-list">${items.map(({ st: x }) => {
@@ -499,7 +498,7 @@
             const cs = x.status || (x.running ? "running" : "ok");
             return `<div class="td-ops-step td-merged-step">
               <div class="td-ops-head">
-                <div class="td-ops-meta"><span>${ci}</span>${formatStepMeta(x, options, [x.callId])}</div>
+                <div class="td-ops-meta"><span>${ci}</span>${formatStepMeta(x, options)}</div>
                 <span class="pill${cp ? ` ${cp}` : ""}">${esc(formatStatus(cs))}</span>
               </div>
               <div>${stepContent(x, esc, lang)}</div>
@@ -924,11 +923,11 @@
           <span class="td-ops-head-left">${caret}<span class="td-ops-idx">#${index + 1}</span>
             <span>${icon}</span><strong>${esc(title)}</strong>
             ${model ? `<strong class="td-fold-model">${esc(model)}</strong>` : ""}
+            <span class="td-ops-meta td-ops-inline-time">${formatStepMeta(step, options)}</span>
             ${badge || ""}
           </span>
           ${pill}
         </span>
-        <span class="td-ops-meta">${formatStepMeta(step, options)}</span>
         ${description ? `<span class="td-ops-summary td-fold-description">${esc(description)}</span>` : ""}
       </summary>`;
     const successPill = `<span class="pill ok">${esc(formatStatus("ok"))}</span>`;
@@ -1133,7 +1132,7 @@
           return `
           <div class="td-ops-step td-merged-step">
             <div class="td-ops-head">
-              <div class="td-ops-meta"><span>${childIcon}</span>${formatStepMeta(st, options, [st.callId])}</div>
+              <div class="td-ops-meta"><span>${childIcon}</span>${formatStepMeta(st, options)}</div>
               <span class="pill${childPillCls ? ` ${childPillCls}` : ""}">${esc(formatStatus(childStatus))}</span>
             </div>
             <div>${stepContent(st, esc, lang)}</div>

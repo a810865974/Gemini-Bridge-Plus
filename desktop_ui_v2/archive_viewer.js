@@ -292,13 +292,9 @@
                       <span class="td-ops-idx">#${idx + 1}</span>
                       <span>${icon}</span>
                       <strong title="${esc(st.action || "")}">${esc(window.gbLabels.formatActionLabel(st.action, state.lang))}</strong>
+                      <span class="td-ops-meta td-ops-inline-time"><span>${esc(fmtFullTime(st.createdAt || ""))}</span></span>
                     </div>
                     <span class="pill ${pillCls}">${esc(window.gbLabels.formatStepStatus(st.status, state.lang))}</span>
-                  </div>
-                  <div class="td-ops-meta">
-                    <span>${esc(fmtFullTime(st.createdAt || ""))}</span>
-                    ${st.projectId ? `<span>· ${esc(st.projectId)}</span>` : ""}
-                    ${st.source ? `<span>· ${esc(st.source)}</span>` : ""}
                   </div>
                   ${st.summary ? `<div class="td-ops-summary">${esc(st.summary)}</div>` : ""}
                   ${st.log ? `<pre class="td-ops-log">${esc(st.log)}</pre>` : ""}
