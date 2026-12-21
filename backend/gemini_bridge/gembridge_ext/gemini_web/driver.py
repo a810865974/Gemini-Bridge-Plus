@@ -17,6 +17,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from . import dom_scripts as dom
+from . import edit_retry as _edit_retry
 from .cdp_client import CdpError, CdpSession, is_gemini_chat_url
 from .cdp_helpers import _safe_int, _sleep_or_cancel
 from .chat_pruner import extract_gemini_chat_id
@@ -1153,6 +1154,7 @@ async def _prepare_submission(
             pass
     await _warmup_mouse_if_fresh(cdp)
     connector_name, body = _split_connector_prefix(prompt)
+    written_text = prompt
     if connector_name:
         await _activate_connector(cdp, connector_name, result)
         if submit_state is not None:
@@ -1168,6 +1170,7 @@ async def _prepare_submission(
             text_to_write = "\n" + body
         else:
             text_to_write = (" " + body) if body and not body[0].isspace() else body
+        written_text = text_to_write
         await _insert_prompt_text(cdp, text_to_write, result, connector_name=connector_name)
     else:
         if submit_state is not None:
@@ -1176,8 +1179,21 @@ async def _prepare_submission(
         if not focused:
             raise CdpError("Cannot focus Gemini editor")
         await _insert_prompt_text(cdp, prompt, result)
-    await _human_sleep(0.50, 1.00)
+    if await _edit_retry.trim_trailing_punctuation_before_send(cdp, written_text, press_key_fn=_press_key):
+        await _human_sleep(0.15, 0.30)
+    await _human_sleep(0.45, 0.90)
     return connector_name
+
+
+async def _try_edit_prompt_retry(
+    cdp, pool, result: GeminiWebResult, *, cur_task_id: str, submit_state: dict[str, bool], retry_reason: str,
+) -> tuple[bool, str]:
+    return await _edit_retry.try_edit_prompt_retry(
+        cdp, pool, result, cur_task_id=cur_task_id, submit_state=submit_state, retry_reason=retry_reason,
+        prev_rid=result.rid or None, prev_rcid=result.rcid or None, click_fn=_click,
+        human_sleep_fn=_human_sleep, check_fn=_check, reset_retry_result_fn=_reset_retry_result,
+        clear_turn_fn=clear_net_tap_turn, begin_turn_fn=begin_net_tap_turn,
+    )
 
 
 async def _dispatch_submission(cdp, task_id, connector_name, pool, result) -> None:
@@ -1752,8 +1768,13 @@ class GeminiWebDriver:
                             first_attempt_diag = list(result.net_tap_diag or [])[-12:]
                             async with self.pool.send_lock:
                                 await self.pool.wait_pacing()
-                                baseline = int(st_after_stop.get("count", baseline) or 0)
-                                await _resubmit_turn("zero_signal_stall")
+                                edited_ok, cur_task_id = await _try_edit_prompt_retry(
+                                    cdp, self.pool, result, cur_task_id=cur_task_id,
+                                    submit_state=submit_state, retry_reason="zero_signal_stall",
+                                )
+                                if not edited_ok:
+                                    baseline = int(st_after_stop.get("count", baseline) or 0)
+                                    await _resubmit_turn("zero_signal_stall")
                                 did_retry = True
                             if did_retry:
                                 await _stream_guarded(cur_task_id, active_connector=connector_name)
@@ -1807,49 +1828,32 @@ class GeminiWebDriver:
                                     elif decision == "unknown":
                                         result.net_tap_diag.append("empty_recheck:unknown_skip_retry")
                                         skip_retry = True
-                                retry_pt = None if resumed_orig or skip_retry else await cdp.eval(dom.retry_point_js(baseline))
-                                if retry_pt:
-                                    prev_rid = result.rid or None
-                                    prev_rcid = result.rcid or None
-                                    submit_state["in_progress"] = True
-                                    await clear_net_tap_turn(cdp, cur_task_id)
-                                    cur_task_id = uuid.uuid4().hex
-                                    retry_turn = await begin_net_tap_turn(
-                                        cdp, cur_task_id, allow_rid=prev_rid, ignore_rcid=prev_rcid,
+                                edited_ok = False
+                                if not resumed_orig and not skip_retry:
+                                    try:
+                                        await _try_stop_generation(cdp, check_state=True)
+                                    except Exception:
+                                        pass
+                                    edited_ok, cur_task_id = await _try_edit_prompt_retry(
+                                        cdp, self.pool, result, cur_task_id=cur_task_id,
+                                        submit_state=submit_state, retry_reason=retry_reason,
                                     )
-                                    _check(retry_turn)
-                                    if not retry_turn.get("ok"):
-                                        raise CdpError(f"Cannot start network tap turn for {retry_reason} retry")
-                                    result.status = "ok"
-                                    result.error = ""
-                                    result.text = ""
-                                    result.thoughts = ""
-                                    result.rid = ""
-                                    result.rcid = ""
-                                    result.protocol = ""
-                                    self.pool.check_cooldown()
-                                    await _click(cdp, retry_pt, profile="button")
-                                    # Gemini Web's Redo icon opens a popup menu (详尽一点/简短一点/个性化/重试);
-                                    # click the secondary "重试" / "Try again" item when that menu appears.
-                                    await _human_sleep(0.25, 0.45)
-                                    confirm_pt = None
-                                    for _ in range(6):
-                                        confirm_pt = await cdp.eval(dom.CONFIRM_RETRY_POINT)
-                                        if confirm_pt:
-                                            break
-                                        await asyncio.sleep(0.12)
-                                    if confirm_pt:
-                                        await _click(cdp, confirm_pt, profile="menu")
-                                    submit_state["in_progress"] = False
-                                    if retry_reason == "empty_response":
-                                        result.empty_retried = True
-                                    else:
-                                        result.refusal_retried = True
-                                    self.pool.mark_sent()
+                                    if edited_ok:
+                                        did_retry = True
+                                retry_pt = None if resumed_orig or skip_retry or edited_ok else await cdp.eval(dom.retry_point_js(baseline))
+                                if retry_pt:
+                                    cur_task_id = await _edit_retry.click_redo_button_retry(
+                                        cdp, self.pool, result, retry_pt=retry_pt, cur_task_id=cur_task_id,
+                                        submit_state=submit_state, retry_reason=retry_reason, click_fn=_click,
+                                        human_sleep_fn=_human_sleep, check_fn=_check,
+                                        reset_retry_result_fn=_reset_retry_result,
+                                        clear_turn_fn=clear_net_tap_turn, begin_turn_fn=begin_net_tap_turn,
+                                    )
                                     did_retry = True
                                 elif (
                                     not resumed_orig
                                     and not skip_retry
+                                    and not edited_ok
                                     and retry_reason == "empty_response"
                                     and not files
                                     and tmp_prompt_file is None

@@ -1,0 +1,371 @@
+"""Tests for pre-send trailing punctuation trim and edit-prompt retry flow."""
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from gemini_bridge.gembridge_ext.gemini_web import dom_scripts as dom
+from gemini_bridge.gembridge_ext.gemini_web import driver as drv
+from gemini_bridge.gembridge_ext.gemini_web import edit_retry
+from gemini_bridge.gembridge_ext.gemini_web.chrome_pool import ChromePoolConfig
+
+
+class _EditRetryCdp:
+    def __init__(
+        self,
+        *,
+        edit_pt: dict | None = None,
+        focus_ok: bool = True,
+        update_pt: dict | None = None,
+        cancel_pt: dict | None = None,
+    ) -> None:
+        self.edit_pt = edit_pt
+        self.focus_ok = focus_ok
+        self.update_pt = update_pt
+        self.cancel_pt = cancel_pt
+        self.sent: list[tuple[str, dict]] = []
+        self.evals: list[str] = []
+
+    async def send(self, method: str, params: dict | None = None, **_kw):
+        self.sent.append((method, dict(params or {})))
+        return {}
+
+    async def eval(self, expr: str, **_kw):
+        self.evals.append(expr)
+        if expr == dom.EDIT_PROMPT_POINT:
+            return self.edit_pt
+        if expr == dom.FOCUS_EDIT_PROMPT_END:
+            return self.focus_ok
+        if expr == dom.UPDATE_PROMPT_POINT:
+            return self.update_pt
+        if expr == dom.CANCEL_EDIT_PROMPT_POINT:
+            return self.cancel_pt
+        return None
+
+
+class TestGeminiWebEditRetry(unittest.IsolatedAsyncioTestCase):
+    async def test_trim_trailing_punctuation_before_send(self) -> None:
+        cdp = _EditRetryCdp()
+        press = AsyncMock()
+        self.assertTrue(
+            await edit_retry.trim_trailing_punctuation_before_send(cdp, "请审查代码。", press_key_fn=press)
+        )
+        press.assert_awaited_once_with(cdp, "Backspace", 8, jitter=True)
+
+        press.reset_mock()
+        for no_trim in ("hello world", "。", " 。", "请审查代码。\n", "请审查代码。 "):
+            self.assertFalse(
+                await edit_retry.trim_trailing_punctuation_before_send(cdp, no_trim, press_key_fn=press)
+            )
+        press.assert_not_awaited()
+
+    async def test_try_edit_prompt_retry_clicks_edit_inserts_period_and_updates(self) -> None:
+        edit_pt = {"x": 100, "y": 50, "width": 36, "height": 36}
+        update_pt = {"x": 200, "y": 90, "width": 72, "height": 48}
+        cdp = _EditRetryCdp(edit_pt=edit_pt, focus_ok=True, update_pt=update_pt)
+        pool = MagicMock()
+        result = drv.GeminiWebResult(False, "", status="zero_signal_stall", rid="r1", rcid="rc1")
+        submit_state = {"in_progress": False, "submitted": True}
+        clicks: list[dict] = []
+
+        async def _fake_click(_cdp, pt, **_kw):
+            clicks.append(pt)
+
+        ok, new_tid = await edit_retry.try_edit_prompt_retry(
+            cdp,
+            pool,
+            result,
+            cur_task_id="old-tid",
+            submit_state=submit_state,
+            retry_reason="zero_signal_stall",
+            prev_rid="r1",
+            prev_rcid="rc1",
+            click_fn=_fake_click,
+            human_sleep_fn=AsyncMock(),
+            check_fn=lambda _x: None,
+            reset_retry_result_fn=drv._reset_retry_result,
+            clear_turn_fn=AsyncMock(),
+            begin_turn_fn=AsyncMock(return_value={"ok": True}),
+        )
+        self.assertTrue(ok)
+        self.assertNotEqual(new_tid, "old-tid")
+        self.assertEqual(clicks, [edit_pt, update_pt])
+        self.assertIn(("Input.insertText", {"text": "。"}), cdp.sent)
+        self.assertTrue(result.zero_signal_retried)
+        self.assertTrue(result.zero_signal_fresh)
+        self.assertEqual(result.status, "ok")
+        self.assertFalse(submit_state["in_progress"])
+        pool.check_cooldown.assert_called_once()
+        pool.mark_sent.assert_called_once()
+
+    async def test_try_edit_prompt_retry_cancels_when_update_unavailable(self) -> None:
+        edit_pt = {"x": 100, "y": 50, "width": 36, "height": 36}
+        cancel_pt = {"x": 150, "y": 90, "width": 72, "height": 48}
+        cdp = _EditRetryCdp(edit_pt=edit_pt, focus_ok=True, update_pt=None, cancel_pt=cancel_pt)
+        pool = MagicMock()
+        result = drv.GeminiWebResult(False, "", status="zero_signal_stall")
+        submit_state = {"in_progress": False, "submitted": True}
+        clicks: list[dict] = []
+
+        async def _fake_click(_cdp, pt, **_kw):
+            clicks.append(pt)
+
+        with patch.object(edit_retry.asyncio, "sleep", new=AsyncMock()):
+            ok, tid = await edit_retry.try_edit_prompt_retry(
+                cdp,
+                pool,
+                result,
+                cur_task_id="old-tid",
+                submit_state=submit_state,
+                retry_reason="zero_signal_stall",
+                click_fn=_fake_click,
+                human_sleep_fn=AsyncMock(),
+                check_fn=lambda _x: None,
+                reset_retry_result_fn=drv._reset_retry_result,
+                clear_turn_fn=AsyncMock(),
+                begin_turn_fn=AsyncMock(return_value={"ok": True}),
+            )
+        self.assertFalse(ok)
+        self.assertEqual(tid, "old-tid")
+        self.assertEqual(clicks, [edit_pt, cancel_pt])
+        pool.mark_sent.assert_not_called()
+
+    async def test_zero_signal_stall_prefers_edit_prompt_retry_and_preserves_baseline(self) -> None:
+        cdp = _EditRetryCdp(
+            edit_pt={"x": 100, "y": 50, "width": 36, "height": 36},
+            focus_ok=True,
+            update_pt={"x": 200, "y": 90, "width": 72, "height": 48},
+        )
+
+        class _Pool:
+            send_lock = drv.asyncio.Lock()
+            dirty: set[str] = set()
+
+            async def wait_pacing(self):
+                return None
+
+            def check_cooldown(self):
+                return None
+
+            def mark_sent(self):
+                return None
+
+            def is_dirty(self, _tab_id: str) -> bool:
+                return False
+
+            def mark_dirty(self, tab_id: str):
+                self.dirty.add(tab_id)
+
+            @asynccontextmanager
+            async def lease_tab(self, *a, **kw):
+                yield drv.TabLease("tab-1", "ws://1", cdp, True, 0.0, 0.0)
+
+        d = drv.GeminiWebDriver(_Pool(), ChromePoolConfig(min_send_interval_s=0.0))
+        seen_baselines: list[int] = []
+
+        async def fake_stream(self_drv, _cdp, _tid, res, *a, baseline=0, **kw):
+            seen_baselines.append(baseline)
+            if len(seen_baselines) == 1:
+                res.status = "zero_signal_stall"
+            else:
+                res.status = "ok"
+                res.text = "edited-retry-ok"
+
+        state_seq = iter([
+            {"count": 0, "ready": True, "generating": False},
+            {"count": 1, "ready": True, "generating": False},
+        ])
+        mock_prepare = AsyncMock(return_value=None)
+        mock_dispatch = AsyncMock()
+        with (
+            patch.object(drv, "_ready", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": False})),
+            patch.object(drv, "_state", new=AsyncMock(side_effect=lambda *a, **kw: next(state_seq))),
+            patch.object(drv, "_select_mode_and_level", new=AsyncMock()),
+            patch.object(drv, "_prepare_submission", new=mock_prepare),
+            patch.object(drv, "_dispatch_submission", new=mock_dispatch),
+            patch.object(drv, "_try_stop_generation", new=AsyncMock()) as mock_stop,
+            patch.object(drv, "_click", new=AsyncMock()),
+            patch.object(drv, "_human_sleep", new=AsyncMock()),
+            patch.object(drv, "clear_net_tap_turn", new=AsyncMock()),
+            patch.object(drv, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})),
+            patch.object(drv.GeminiWebDriver, "_stream", fake_stream),
+        ):
+            r = await d.ask("请检查代码。")
+
+        self.assertTrue(r.ok)
+        self.assertEqual(r.text, "edited-retry-ok")
+        self.assertTrue(r.zero_signal_retried)
+        self.assertEqual(seen_baselines, [0, 0])
+        self.assertEqual(mock_prepare.await_count, 1)
+        self.assertEqual(mock_dispatch.await_count, 1)
+        mock_stop.assert_awaited_once()
+
+    async def test_try_edit_prompt_retry_error_paths_cancel_and_clear_turn(self) -> None:
+        edit_pt = {"x": 100, "y": 50, "width": 36, "height": 36}
+        update_pt = {"x": 200, "y": 90, "width": 72, "height": 48}
+        cancel_pt = {"x": 150, "y": 90, "width": 72, "height": 48}
+        clicks: list[dict] = []
+
+        async def _fake_click(_cdp, pt, **_kw):
+            clicks.append(pt)
+
+        # 1) focus_ok=False -> cancels edit and returns False
+        cdp1 = _EditRetryCdp(edit_pt=edit_pt, focus_ok=False, cancel_pt=cancel_pt)
+        with patch.object(edit_retry.asyncio, "sleep", new=AsyncMock()):
+            ok1, tid1 = await edit_retry.try_edit_prompt_retry(
+                cdp1, MagicMock(), drv.GeminiWebResult(False, ""), cur_task_id="t1",
+                submit_state={"in_progress": False}, retry_reason="empty_response",
+                click_fn=_fake_click, human_sleep_fn=AsyncMock(), check_fn=lambda _x: None,
+                reset_retry_result_fn=drv._reset_retry_result, clear_turn_fn=AsyncMock(),
+                begin_turn_fn=AsyncMock(return_value={"ok": True}),
+            )
+        self.assertFalse(ok1)
+        self.assertEqual(tid1, "t1")
+        self.assertEqual(clicks, [edit_pt, cancel_pt])
+
+        # 2) Input.insertText raises -> cancels edit and returns False for fallback
+        clicks.clear()
+        cdp2 = _EditRetryCdp(edit_pt=edit_pt, focus_ok=True, cancel_pt=cancel_pt)
+
+        async def _fail_send(method: str, params: dict | None = None, **_kw):
+            if method == "Input.insertText":
+                raise drv.CdpError("insert failed")
+            return {}
+
+        cdp2.send = _fail_send
+        ok2, tid2 = await edit_retry.try_edit_prompt_retry(
+            cdp2, MagicMock(), drv.GeminiWebResult(False, ""), cur_task_id="t2",
+            submit_state={"in_progress": False}, retry_reason="empty_response",
+            click_fn=_fake_click, human_sleep_fn=AsyncMock(), check_fn=lambda _x: None,
+            reset_retry_result_fn=drv._reset_retry_result, clear_turn_fn=AsyncMock(),
+            begin_turn_fn=AsyncMock(return_value={"ok": True}),
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(tid2, "t2")
+        self.assertEqual(clicks, [edit_pt, cancel_pt])
+
+        # 3) Exception after begin_turn_fn -> clears new_task_id and cancels edit
+        clicks.clear()
+        cdp3 = _EditRetryCdp(edit_pt=edit_pt, focus_ok=True, update_pt=update_pt, cancel_pt=cancel_pt)
+        pool3 = MagicMock()
+        pool3.check_cooldown.side_effect = drv.CdpError("cooldown")
+        clear_mock = AsyncMock()
+        with self.assertRaises(drv.CdpError):
+            await edit_retry.try_edit_prompt_retry(
+                cdp3, pool3, drv.GeminiWebResult(False, ""), cur_task_id="t3",
+                submit_state={"in_progress": False}, retry_reason="empty_response",
+                click_fn=_fake_click, human_sleep_fn=AsyncMock(), check_fn=lambda _x: None,
+                reset_retry_result_fn=drv._reset_retry_result, clear_turn_fn=clear_mock,
+                begin_turn_fn=AsyncMock(return_value={"ok": True}),
+            )
+        self.assertEqual(clear_mock.await_count, 2)
+        self.assertEqual(clicks, [edit_pt, cancel_pt])
+
+    async def test_click_redo_button_retry_and_cleanup_on_error(self) -> None:
+        retry_pt = {"x": 10, "y": 20, "width": 30, "height": 30}
+        confirm_pt = {"x": 40, "y": 50, "width": 60, "height": 30}
+        cdp = _EditRetryCdp()
+        cdp.eval = AsyncMock(return_value=confirm_pt)
+        pool = MagicMock()
+        res = drv.GeminiWebResult(False, "", status="empty_response")
+        clicks: list[dict] = []
+
+        async def _fake_click(_cdp, pt, **_kw):
+            clicks.append(pt)
+
+        new_tid = await edit_retry.click_redo_button_retry(
+            cdp, pool, res, retry_pt=retry_pt, cur_task_id="old",
+            submit_state={"in_progress": False}, retry_reason="empty_response",
+            click_fn=_fake_click, human_sleep_fn=AsyncMock(), check_fn=lambda _x: None,
+            reset_retry_result_fn=drv._reset_retry_result, clear_turn_fn=AsyncMock(),
+            begin_turn_fn=AsyncMock(return_value={"ok": True}),
+        )
+        self.assertNotEqual(new_tid, "old")
+        self.assertEqual(clicks, [retry_pt, confirm_pt])
+        self.assertTrue(res.empty_retried)
+
+        clear_mock = AsyncMock()
+        pool_err = MagicMock()
+        pool_err.check_cooldown.side_effect = drv.CdpError("cooldown")
+        with self.assertRaises(drv.CdpError):
+            await edit_retry.click_redo_button_retry(
+                cdp, pool_err, res, retry_pt=retry_pt, cur_task_id="old",
+                submit_state={"in_progress": False}, retry_reason="empty_response",
+                click_fn=_fake_click, human_sleep_fn=AsyncMock(), check_fn=lambda _x: None,
+                reset_retry_result_fn=drv._reset_retry_result, clear_turn_fn=clear_mock,
+                begin_turn_fn=AsyncMock(return_value={"ok": True}),
+            )
+        self.assertEqual(clear_mock.await_count, 2)
+
+    async def test_empty_response_edit_prompt_retry_does_not_double_resubmit(self) -> None:
+        cdp = _EditRetryCdp(
+            edit_pt={"x": 100, "y": 50, "width": 36, "height": 36},
+            focus_ok=True,
+            update_pt={"x": 200, "y": 90, "width": 72, "height": 48},
+        )
+
+        class _Pool:
+            send_lock = drv.asyncio.Lock()
+            dirty: set[str] = set()
+
+            async def wait_pacing(self):
+                return None
+
+            def check_cooldown(self):
+                return None
+
+            def mark_sent(self):
+                return None
+
+            def is_dirty(self, _tab_id: str) -> bool:
+                return False
+
+            def mark_dirty(self, tab_id: str):
+                self.dirty.add(tab_id)
+
+            @asynccontextmanager
+            async def lease_tab(self, *a, **kw):
+                yield drv.TabLease("tab-1", "ws://1", cdp, True, 0.0, 0.0)
+
+        d = drv.GeminiWebDriver(_Pool(), ChromePoolConfig(min_send_interval_s=0.0))
+        calls = [0]
+
+        async def fake_stream(self_drv, _cdp, _tid, res, *a, **kw):
+            calls[0] += 1
+            if calls[0] == 1:
+                res.status = "empty_response"
+            else:
+                res.status = "ok"
+                res.text = "empty-edit-recovered"
+
+        mock_prepare = AsyncMock(return_value=None)
+        mock_dispatch = AsyncMock()
+        with (
+            patch.object(drv, "_ready", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": False})),
+            patch.object(drv, "_state", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": False})),
+            patch.object(drv, "_select_mode_and_level", new=AsyncMock()),
+            patch.object(drv, "_prepare_submission", new=mock_prepare),
+            patch.object(drv, "_dispatch_submission", new=mock_dispatch),
+            patch.object(drv, "_try_stop_generation", new=AsyncMock()),
+            patch.object(drv, "_poll_empty_recheck_snapshot", new=AsyncMock(return_value={})),
+            patch.object(drv, "_classify_empty_recheck", return_value="retry"),
+            patch.object(drv, "_read_turn", new=AsyncMock(return_value={})),
+            patch.object(drv, "_click", new=AsyncMock()),
+            patch.object(drv, "_human_sleep", new=AsyncMock()),
+            patch.object(drv, "_sleep_or_cancel", new=AsyncMock(return_value=False)),
+            patch.object(drv, "clear_net_tap_turn", new=AsyncMock()),
+            patch.object(drv, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})),
+            patch.object(drv.GeminiWebDriver, "_stream", fake_stream),
+        ):
+            r = await d.ask("请检查代码。")
+
+        self.assertTrue(r.ok)
+        self.assertEqual(r.text, "empty-edit-recovered")
+        self.assertTrue(r.empty_retried)
+        self.assertEqual(mock_prepare.await_count, 1)
+        self.assertEqual(mock_dispatch.await_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

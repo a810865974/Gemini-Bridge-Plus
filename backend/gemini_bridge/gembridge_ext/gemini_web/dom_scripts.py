@@ -623,6 +623,61 @@ CONFIRM_RETRY_POINT = _js("""
                                         """)
 
 
+EDIT_PROMPT_POINT = _js("""
+const uq = [...document.querySelectorAll('user-query')].at(-1);
+if (!uq) return null;
+const btn = [...uq.querySelectorAll('button')].find(e => {
+    if (!visible(e)) return false;
+    const aria = (e.getAttribute('aria-label') || '').trim();
+    if (/^(?:修改|编辑|編輯|編集|修改提示|编辑提示|edit|edit prompt)$/i.test(aria)) return true;
+    return !!e.querySelector('mat-icon[fonticon="edit"]');
+});
+return point(btn);
+""")
+
+
+FOCUS_EDIT_PROMPT_END = _js("""
+const uq = [...document.querySelectorAll('user-query')].at(-1);
+if (!uq) return false;
+const ed = [...uq.querySelectorAll('.ql-editor[contenteditable="true"], [contenteditable="true"], textarea')]
+    .find(e => visible(e) && !e.classList.contains('ql-clipboard'));
+if (!ed) return false;
+ed.focus();
+if (ed.setSelectionRange && typeof ed.value === 'string') {
+    const n = ed.value.length;
+    ed.setSelectionRange(n, n);
+} else {
+    const range = document.createRange();
+    range.selectNodeContents(ed);
+    range.collapse(false);
+    const sel = getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+}
+return document.activeElement === ed;
+""")
+
+
+UPDATE_PROMPT_POINT = _js("""
+const uq = [...document.querySelectorAll('user-query')].at(-1);
+if (!uq) return null;
+const btn = [...uq.querySelectorAll('button')].find(e =>
+    visible(e) && /^(?:更新|update|save|保存)$/i.test((e.innerText || e.getAttribute('aria-label') || '').trim())
+);
+return point(btn);
+""")
+
+
+CANCEL_EDIT_PROMPT_POINT = _js("""
+const uq = [...document.querySelectorAll('user-query')].at(-1);
+if (!uq) return null;
+const btn = [...uq.querySelectorAll('button')].find(e =>
+    visible(e) && /^(?:取消|cancel)$/i.test((e.innerText || e.getAttribute('aria-label') || '').trim())
+);
+return point(btn);
+""")
+
+
 def stream_snapshot_js(turn_expr: str, baseline: int) -> str:
     return (
         "(() => {\n"
