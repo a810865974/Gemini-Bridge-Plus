@@ -130,6 +130,22 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         if (!node) continue;
         if (node.dataset) node.dataset.opsBucketKey = item.key;
         if (existing && existing.node && existing.node.parentNode === list) {
+          const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+          const prevTops = new Map();
+          const rowOffset = (row) => {
+            const box = row.closest?.(".tl-active-steps");
+            if (!box || typeof box.getBoundingClientRect !== "function") return null;
+            return row.getBoundingClientRect().top - box.getBoundingClientRect().top;
+          };
+          if (!reduced && typeof existing.node.querySelectorAll === "function") {
+            for (const row of existing.node.querySelectorAll(".ops-step-row[data-step-key]")) {
+              const k = row.dataset?.stepKey;
+              if (k && typeof row.getBoundingClientRect === "function") {
+                const top = rowOffset(row);
+                if (top !== null) prevTops.set(k, top);
+              }
+            }
+          }
           if (activeEl && typeof existing.node.contains === "function" && existing.node.contains(activeEl)) {
             replacedFocused = true;
           }
@@ -138,6 +154,21 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
           } else {
             list.insertBefore(node, existing.node);
             list.removeChild(existing.node);
+          }
+          if (prevTops.size && typeof node.querySelectorAll === "function") {
+            for (const row of node.querySelectorAll(".ops-step-row[data-step-key]")) {
+              const k = row.dataset?.stepKey;
+              if (!k || !prevTops.has(k) || typeof row.animate !== "function" || typeof row.getBoundingClientRect !== "function") continue;
+              const nextTop = rowOffset(row);
+              if (nextTop === null) continue;
+              const delta = prevTops.get(k) - nextTop;
+              if (Math.abs(delta) >= 1 && Math.abs(delta) <= 400) {
+                row.animate(
+                  [{ transform: `translateY(${delta}px)` }, { transform: "translateY(0)" }],
+                  { duration: 220, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+                );
+              }
+            }
           }
         }
         nodeMap.set(item.key, { node, sig: item.sig });
@@ -407,8 +438,9 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               const st = step || items[items.length - 1].st;
               const firstItemSt = items?.[0]?.st;
               const entryKey = items
-                ? String(firstItemSt?.callId || firstItemSt?.jobId || firstItemSt?.id || `${st.action}|${firstItemSt?.createdAt || ""}`)
-                : String(st.callId || st.jobId || st.id || `${st.action}|${st.createdAt || ""}|${reversedEntries.length - idx}`);
+                ? String(firstItemSt?.callId || firstItemSt?.id || firstItemSt?.jobId || `${st.action}|${firstItemSt?.createdAt || ""}|${reversedEntries.length - idx}`)
+                : String(st.callId || st.id || st.jobId || `${st.action}|${st.createdAt || ""}|${reversedEntries.length - idx}`);
+              const flipKey = `${cardStepKey}:${entryKey}`;
               const isNewStep = Boolean(hadSeenCard && seenStepSet && !seenStepSet.has(entryKey));
               if (seenStepSet) seenStepSet.add(entryKey);
               const groupCount = items?.length || 1;
@@ -461,7 +493,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
                 ? items.map(({ st }) => buildStepTooltip(st)).filter(Boolean).join("\n")
                 : [modelTip, buildStepTooltip(st)].filter(Boolean).join("\n");
               return `
-              <div class="ops-step-row${isNewStep ? " is-entering" : ""}" title="${esc(stepTip)}">
+              <div class="ops-step-row${isNewStep ? " is-entering" : ""}" data-step-key="${esc(flipKey)}" title="${esc(stepTip)}">
                 <span class="ops-step-idx">${reversedEntries.length - idx}.</span>
                 <span>${icon}</span>
                 <span class="ops-step-name${hasBadge ? " has-engine" : ""}">${labelHtml}</span>

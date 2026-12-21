@@ -406,11 +406,9 @@
 @keyframes opsStepEnter {
   from {
     opacity: 0;
-    transform: translateY(-4px);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
   }
 }
 .ops-step-row {
@@ -423,7 +421,7 @@
   min-width: 0;
 }
 .ops-step-row.is-entering {
-  animation: opsStepEnter 220ms ease-out both;
+  animation: opsStepEnter 220ms ease-out 40ms both;
 }
 @media (prefers-reduced-motion: reduce) {
   .ops-step-row.is-entering {
