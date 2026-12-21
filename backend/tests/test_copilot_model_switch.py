@@ -222,6 +222,108 @@ class TestCopilotModelSwitch(unittest.TestCase):
         self.assertEqual(txt, "部分输出后中断")
         self.assertIn("重试按钮", err)
 
+    def test_wait_response_tracks_thinking_progress_under_virtual_scroll(self) -> None:
+        progress_seen: list[str] = []
+        poll_n = {"n": 0}
+
+        class _VirtualizedThinkingCdp:
+            async def eval(self, expr: str, timeout: float = 5.0):
+                poll_n["n"] += 1
+                if poll_n["n"] <= 2:
+                    return {
+                        "url": "https://copilot.cloud.microsoft/chat/conversation/1",
+                        "login": False,
+                        "ready": True,
+                        "count": 6,  # Below baseline_count=8 while thinking
+                        "reply_text": "",
+                        "reply_text_omitted": False,
+                        "reply_sig": "0:0",
+                        "activity_sig": f"10:{poll_n['n']}:abc",
+                        "activity_len": poll_n["n"] * 20,
+                        "has_blob_downloads": False,
+                        "done_toolbar": False,
+                        "has_retry": False,
+                        "generating": True,
+                        "thinking_text": f"正在思考 {poll_n['n']}秒",
+                        "model_label": "深度思考",
+                    }
+                return {
+                    "url": "https://copilot.cloud.microsoft/chat/conversation/1",
+                    "login": False,
+                    "ready": True,
+                    "count": 6,
+                    "reply_text": "思考后的完整结论",
+                    "reply_text_omitted": False,
+                    "reply_sig": "8:done",
+                    "activity_sig": "15:8:done",
+                    "activity_len": 8,
+                    "has_blob_downloads": False,
+                    "done_toolbar": True,
+                    "has_retry": False,
+                    "generating": False,
+                    "thinking_text": "已推理 5秒",
+                    "model_label": "深度思考",
+                }
+
+        drv = CopilotWebDriver(port=9222)
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver._SETTLE_GRACE_S", 0.01), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver._POLL_INTERVAL_S", 0.01):
+            st, txt, _, _, _ = asyncio.run(
+                drv._wait_response(
+                    _VirtualizedThinkingCdp(),
+                    baseline_count=8,
+                    prev_text="上一轮的回复内容",
+                    timeout_s=5.0,
+                    on_progress=progress_seen.append,
+                )
+            )
+        self.assertEqual(st, "ok")
+        self.assertEqual(txt, "思考后的完整结论")
+        self.assertTrue(any("正在思考" in p for p in progress_seen))
+
+    def test_ask_stops_generation_on_timeout_or_stalled(self) -> None:
+        stop_calls: list[bool] = []
+
+        class _TimeoutCdp:
+            def __init__(self, ws_url: str) -> None:
+                self.ws_url = ws_url
+
+            async def connect(self, timeout: float = 8.0) -> None:
+                return None
+
+            async def eval(self, expr: str, timeout: float = 5.0):
+                if ")('stop')" in expr:
+                    stop_calls.append(True)
+                    return True
+                if ")('retry')" in expr:
+                    return False
+                return {
+                    "url": "https://copilot.cloud.microsoft/chat/1",
+                    "login": False,
+                    "ready": True,
+                    "count": 1,
+                    "reply_text": "旧回复",
+                    "done_toolbar": True,
+                    "generating": False,
+                    "model_label": "深度思考",
+                }
+
+            async def close(self) -> None:
+                return None
+
+        drv = CopilotWebDriver(port=9222)
+        fake_tabs = [{"id": "t1", "wsUrl": "ws://127.0.0.1:9222/devtools/page/t1", "url": "https://copilot.cloud.microsoft/chat/1"}]
+        with patch("gemini_bridge.gembridge_ext.copilot_web.driver.list_copilot_tabs", new=AsyncMock(return_value=fake_tabs)), \
+             patch("gemini_bridge.gembridge_ext.copilot_web.driver.CdpSession", _TimeoutCdp), \
+             patch.object(CopilotWebDriver, "_submit_prompt", new=AsyncMock(return_value=True)), \
+             patch.object(
+                 CopilotWebDriver, "_wait_response",
+                 new=AsyncMock(return_value=("stalled", "", "深度思考", "https://copilot.cloud.microsoft/chat/1", "stalled")),
+             ):
+            res = asyncio.run(drv.ask("hello", timeout_s=30.0))
+        self.assertEqual(res.status, "stalled")
+        self.assertEqual(len(stop_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 import re
@@ -611,6 +612,19 @@ def _build_job_prompt(
     return full_prompt
 
 
+def _safe_resume_idle_seconds(raw_prev_ts: Any, job_created_ts: float) -> float | None:
+    if not isinstance(raw_prev_ts, (int, float)) or isinstance(raw_prev_ts, bool):
+        return None
+    try:
+        prev_ts_f = float(raw_prev_ts)
+        now_ts_f = float(job_created_ts)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if math.isfinite(prev_ts_f) and math.isfinite(now_ts_f) and now_ts_f >= prev_ts_f:
+        return round(now_ts_f - prev_ts_f, 1)
+    return None
+
+
 def _persist_session_state(
     mgr: Any,
     tid: str,
@@ -682,11 +696,7 @@ def _persist_session_state(
     else:
         lineage_retry_round = 0
         lineage_discuss_round = (2 if relay_clean else 1) if readonly else 0
-    resume_idle_seconds: float | None = None
-    if is_resumed:
-        raw_prev_ts = prev_sess.get("updatedTs")
-        if isinstance(raw_prev_ts, (int, float)) and not isinstance(raw_prev_ts, bool):
-            resume_idle_seconds = round(max(0.0, float(job_created_ts) - float(raw_prev_ts)), 1)
+    resume_idle_seconds = _safe_resume_idle_seconds(prev_sess.get("updatedTs"), job_created_ts) if is_resumed else None
 
     merged_observed: dict[str, dict[str, Any]] = {}
     if is_resumed and isinstance(prev_sess.get("observedReadFiles"), dict):
@@ -1322,6 +1332,7 @@ class _JobRunState:
         self.replay_prior_usage = _merge_replay_usage(self.replay_prior_usage, attempt_usage)
         self.usage = TurnUsage(self.eng, None)
         self.cumulative = None
+        self.effective_conv_id = ""
         self.observed_read_meta.clear()
         return await self._run("", replay_prompt), ""
 

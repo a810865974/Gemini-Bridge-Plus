@@ -43,6 +43,7 @@ _DRIVERS: dict[str, GeminiWebDriver | None] = {k: None for k in GEMINI_WEB_ENGIN
 _LAST_BROWSER_STATES: dict[str, dict[str, Any]] = {}
 _STATE_LOCK = threading.Lock()
 _FALLBACK_PROBES: dict[int, int] = {}
+_RESTARTING_ENGINES: set[str] = set()
 _FALLBACK_PROBE_COND = threading.Condition(_STATE_LOCK)
 
 
@@ -110,6 +111,17 @@ def _wait_fallback_probes_sync(port: int, timeout: float = 5.0) -> bool:
         return True
 
 
+def _wait_engine_restart_sync(eng: str, timeout: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout
+    with _FALLBACK_PROBE_COND:
+        while eng in _RESTARTING_ENGINES:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return False
+            _FALLBACK_PROBE_COND.wait(timeout=rem)
+        return True
+
+
 def build_chrome_pool_config(
     cfg: dict[str, Any] | None, *, engine: str = "gemini_web",
 ) -> ChromePoolConfig:
@@ -146,7 +158,7 @@ def _schedule_pool_close(drv: GeminiWebDriver | None, loop: asyncio.AbstractEven
     if drv is None or loop is None or loop.is_closed() or not loop.is_running():
         return
     try:
-        fut = asyncio.run_coroutine_threadsafe(drv.pool.close_all(), loop)
+        fut = asyncio.run_coroutine_threadsafe(drv.pool.drain_and_close(), loop)
         if wait_sec > 0:
             fut.result(timeout=wait_sec)
     except Exception:
@@ -211,14 +223,32 @@ async def restart_gemini_web_chrome(
     eng = _norm_web_engine(engine)
     new_cfg = build_chrome_pool_config(cfg, engine=eng)
     cur_loop = asyncio.get_running_loop()
-    with _STATE_LOCK:
-        drv, old_loop = _get_slot_unlocked(eng)
-        _set_slot_unlocked(eng, None, None)
-    if drv is not None:
-        if old_loop is cur_loop:
-            return await restart_chrome(drv.pool, new_cfg)
-        await asyncio.to_thread(_schedule_pool_close, drv, old_loop, wait_sec=3.0)
-    return await restart_chrome(ChromeTabPool(new_cfg), new_cfg)
+    while True:
+        with _FALLBACK_PROBE_COND:
+            if eng not in _RESTARTING_ENGINES:
+                _RESTARTING_ENGINES.add(eng)
+                drv, old_loop = _get_slot_unlocked(eng)
+                break
+        if not await asyncio.to_thread(_wait_engine_restart_sync, eng):
+            raise TimeoutError(f"等待 {eng} 重启完成超时")
+    try:
+        if drv is not None:
+            if old_loop is cur_loop:
+                await drv.pool.drain_and_close()
+                with _STATE_LOCK:
+                    if _get_slot_unlocked(eng)[0] is drv:
+                        _set_slot_unlocked(eng, None, None)
+                return await restart_chrome(drv.pool, new_cfg)
+            if old_loop is not None and not old_loop.is_closed() and old_loop.is_running():
+                await _wait_for_owner_drain(drv, old_loop)
+            with _STATE_LOCK:
+                if _get_slot_unlocked(eng)[0] is drv:
+                    _set_slot_unlocked(eng, None, None)
+        return await restart_chrome(ChromeTabPool(new_cfg), new_cfg)
+    finally:
+        with _FALLBACK_PROBE_COND:
+            _RESTARTING_ENGINES.discard(eng)
+            _FALLBACK_PROBE_COND.notify_all()
 
 
 async def get_gemini_web_driver(
@@ -232,6 +262,7 @@ async def get_gemini_web_driver(
     target_port = config.port if config is not None else default_cfg.port
     cur_loop = asyncio.get_running_loop()
     while True:
+        need_wait_restart = False
         need_wait_probe = False
         need_drain = False
         need_same_loop_drain = False
@@ -239,7 +270,9 @@ async def get_gemini_web_driver(
         old_loop: asyncio.AbstractEventLoop | None = None
         with _STATE_LOCK:
             cur_drv, cur_drv_loop = _get_slot_unlocked(eng)
-            if _FALLBACK_PROBES.get(target_port, 0) > 0:
+            if eng in _RESTARTING_ENGINES:
+                need_wait_restart = True
+            elif _FALLBACK_PROBES.get(target_port, 0) > 0:
                 need_wait_probe = True
             elif cur_drv_loop is cur_loop and cur_drv is not None:
                 if not (cur_drv.pool._draining or cur_drv.pool._closed):
@@ -265,6 +298,11 @@ async def get_gemini_web_driver(
                     new_drv = GeminiWebDriver(pool=ChromeTabPool(config or default_cfg))
                     _set_slot_unlocked(eng, new_drv, cur_loop)
                     return new_drv
+        if need_wait_restart:
+            restarted = await asyncio.to_thread(_wait_engine_restart_sync, eng)
+            if not restarted:
+                raise TimeoutError(f"等待 {eng} 浏览器重启完成超时")
+            continue
         if need_wait_probe:
             drained = await asyncio.to_thread(_wait_fallback_probes_sync, target_port)
             if not drained:
@@ -339,6 +377,8 @@ async def _probe_existing_tab(port, tabs, *, engine: str = "gemini_web"):
     while True:
         need_wait_probe = False
         with _STATE_LOCK:
+            if eng in _RESTARTING_ENGINES:
+                raise RuntimeError("浏览器正在重启中，跳过探测")
             drv, owner_loop = _get_slot_unlocked(eng)
             if drv is None or drv.config.port != port:
                 for slot_eng in GEMINI_WEB_ENGINES:

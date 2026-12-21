@@ -1001,6 +1001,7 @@ class CopilotWebDriver:
             return False
         if _stopped():
             return False
+        self._send_dispatched = True
         ok, err_msg = await click_send_and_verify(
             cdp, click_send_js=_CLICK_SEND_OR_RETRY_JS, cancel_event=cancel_event, deadline=deadline,
         )
@@ -1160,6 +1161,17 @@ class CopilotWebDriver:
                 st_ctx["retry_err_since"] = None
                 if not st_ctx["last_text"]:
                     st_ctx["last_sig"] = None
+                if generating:
+                    changed, _, last_thinking, last_activity_sig, last_activity_report_ts, change_ts = _emit_turn_progress(
+                        cur_text="", last_text="",
+                        thinking_text=thinking_text, last_thinking=last_thinking,
+                        activity_sig=str(st.get("activity_sig") or ""), last_activity_sig=last_activity_sig,
+                        activity_len=_safe_int(st.get("activity_len"), coerce=True),
+                        last_activity_report_ts=last_activity_report_ts,
+                        generating=generating, on_text=None, on_progress=on_progress,
+                    )
+                    if changed:
+                        st_ctx["last_change"] = change_ts if change_ts is not None else time.monotonic()
             now = time.monotonic()
             unchanged_s = max(0.0, now - st_ctx["last_change"])
             eff_stall_s = max(self.stall_timeout_s, 240.0) if generating else self.stall_timeout_s
@@ -1365,6 +1377,7 @@ class CopilotWebDriver:
         t0 = time.perf_counter()
         total_deadline = time.monotonic() + timeout_s
         tab_id = ""
+        status = ""
 
         def cancelled() -> CopilotWebResult:
             return CopilotWebResult(
@@ -1372,6 +1385,8 @@ class CopilotWebDriver:
             )
 
         def timed_out(url: str = "") -> CopilotWebResult:
+            nonlocal status
+            status = "timeout"
             return CopilotWebResult(
                 status="timeout",
                 error=f"Copilot 响应超时（>{int(timeout_s)}s）",
@@ -1407,7 +1422,7 @@ class CopilotWebDriver:
                     tab_id=tab_id, elapsed_ms=int((time.perf_counter() - t0) * 1000),
                 )
             cdp = CdpSession(ws_url)
-            prompt_submitted = False
+            self._send_dispatched = False
             response_done = False
             cancellation: asyncio.CancelledError | None = None
             try:
@@ -1419,8 +1434,9 @@ class CopilotWebDriver:
                     on_progress, total_deadline, t0, cancelled, timed_out,
                 )
                 if isinstance(prepared, CopilotWebResult):
+                    status = prepared.status
                     return prepared
-                prompt_submitted = True
+                self._send_dispatched = True
                 st0 = prepared
                 baseline_count = _safe_int(st0.get("count"), coerce=True)
                 prev_text = str(st0.get("reply_text") or "").strip()
@@ -1453,31 +1469,26 @@ class CopilotWebDriver:
                 downloaded_files: list[dict[str, Any]] = []
                 if cancel_event is not None and cancel_event.is_set():
                     status, err = "cancelled", ""
-                else:
-                    response_done = status != "cancelled"
-                    if status == "ok" and self._last_turn_has_downloads:
-                        dl_rem = max(3.0, min(15.0, total_deadline - time.monotonic()))
-                        try:
-                            downloaded_files = await extract_copilot_blob_downloads(cdp, timeout_s=dl_rem)
-                        except Exception:
-                            downloaded_files = []
+                elif status == "ok" and self._last_turn_has_downloads:
+                    dl_rem = max(3.0, min(15.0, total_deadline - time.monotonic()))
+                    try:
+                        downloaded_files = await extract_copilot_blob_downloads(cdp, timeout_s=dl_rem)
+                    except Exception:
+                        downloaded_files = []
                 return CopilotWebResult(
-                    status=status,
-                    text=text,
-                    error=err,
-                    tab_id=tab["id"],
+                    status=status, text=text, error=err, tab_id=tab["id"],
                     url=latest_url or str(st0.get("url") or tab["url"]),
-                    model_label=model_label,
-                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                    retried=retried,
-                    downloaded_files=downloaded_files,
+                    model_label=model_label, elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    retried=retried, downloaded_files=downloaded_files,
                 )
             except asyncio.CancelledError as exc:
                 cancellation = exc
                 raise
             finally:
-                stop = prompt_submitted and not response_done and (
-                    cancellation is not None or (cancel_event is not None and cancel_event.is_set())
+                stop = self._send_dispatched and not response_done and (
+                    cancellation is not None
+                    or (cancel_event is not None and cancel_event.is_set())
+                    or status in ("timeout", "stalled")
                 )
                 # Keep the port locked until Stop and close finish, even on a second cancel.
                 cleanup = asyncio.create_task(self._finish_session(cdp, stop))
