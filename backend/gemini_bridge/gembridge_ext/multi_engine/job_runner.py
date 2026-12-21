@@ -1601,6 +1601,33 @@ class _JobRunState:
             return
         self.job["quotaAfter"] = quota_after
         await asyncio.to_thread(self.mgr._update_usage_quota_after, self.job_id, quota_after)
+        tid = str(self.job.get("threadId") or "").strip()
+        after_key = "codex5h" if self.eng == "codex" else ("agy5h" if self.eng == "agy" else "")
+        after_5h = quota_after.get(after_key) if after_key else None
+        if not (
+            tid
+            and isinstance(self.quota_before_5h, (int, float))
+            and not isinstance(self.quota_before_5h, bool)
+            and isinstance(after_5h, (int, float))
+            and not isinstance(after_5h, bool)
+            and math.isfinite(float(self.quota_before_5h))
+            and math.isfinite(float(after_5h))
+        ):
+            return
+        delta_5h = round(max(0.0, float(self.quota_before_5h) - float(after_5h)), 2)
+        if delta_5h <= 0.0:
+            return
+        cur = self.mgr._get_session_entry(tid)
+        if not isinstance(cur, dict):
+            return
+        updated = dict(cur)
+        if int(cur.get("turnCount") or 0) <= self.current_turn:
+            updated["lastDelta5h"] = delta_5h
+        updated["cumDelta5h"] = round(float(cur.get("cumDelta5h") or 0.0) + delta_5h, 2)
+        try:
+            await asyncio.to_thread(self.mgr._save_session_entry, tid, updated)
+        except Exception:
+            pass
 
     def _on_worker_done(self, task: asyncio.Task[Any]) -> None:
         self.mgr._workers.discard(task)

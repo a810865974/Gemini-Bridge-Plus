@@ -444,10 +444,17 @@ export function createApprovalsPanel({
         renderApprovals();
         return;
       }
+      if (decBtn.disabled) return;
       state.armedApprovalIds.delete(aid);
-      const res = await dispatch("approvals.decide", { id: aid, decision });
-      toast(res.ok ? t("approvals.handled") : res.error?.message || t("approvals.failed"), !res.ok);
-      return refreshAll();
+      const rowBtns = [...document.querySelectorAll(`[data-decide-id="${CSS.escape(aid)}"]`)];
+      rowBtns.forEach((b) => { b.disabled = true; });
+      try {
+        const res = await dispatch("approvals.decide", { id: aid, decision });
+        toast(res.ok ? t("approvals.handled") : res.error?.message || t("approvals.failed"), !res.ok);
+        return await refreshAll();
+      } finally {
+        rowBtns.forEach((b) => { b.disabled = false; });
+      }
     }
     return next ? next(e) : undefined;
   }

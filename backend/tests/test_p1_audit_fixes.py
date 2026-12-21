@@ -125,6 +125,39 @@ class TestP1AuditFixes(unittest.TestCase):
             self.assertIsNone(_safe_resume_idle_seconds(bad_ts, 1700000000.0))
         self.assertEqual(_safe_resume_idle_seconds(1699999900.0, 1700000000.0), 100.0)
 
+    def test_backfill_post_run_quota_syncs_session_deltas(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.job_runner import _JobRunState
+
+        saved: list[tuple[str, dict]] = []
+        runner = object.__new__(_JobRunState)
+        runner.eng = "codex"
+        runner.job_id = "job_1"
+        runner.quota_before_5h = 90
+        runner.current_turn = 2
+        runner.job = {"threadId": "tid_q1"}
+        runner.mgr = MagicMock()
+
+        async def _fake_capture(_eng: str):
+            return {"codex5h": 85}
+
+        runner.mgr._capture_post_run_quota = _fake_capture
+        runner.mgr._update_usage_quota_after = lambda _jid, _q: None
+        runner.mgr._get_session_entry = lambda _tid: {"turnCount": 2, "lastDelta5h": 0.0, "cumDelta5h": 3.0}
+        runner.mgr._save_session_entry = lambda tid, rec: saved.append((tid, rec))
+
+        asyncio.run(runner._backfill_post_run_quota())
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0][0], "tid_q1")
+        self.assertEqual(saved[0][1]["lastDelta5h"], 5.0)
+        self.assertEqual(saved[0][1]["cumDelta5h"], 8.0)
+
+    def test_move_file_blocks_git_hooks_persistence_target(self) -> None:
+        from pathlib import Path
+        from gemini_bridge.files import rename_without_overwriting
+
+        with self.assertRaises(PermissionError):
+            rename_without_overwriting(Path("E:/repo/a.txt"), Path("E:/repo/.git/hooks/pre-commit"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,21 +36,24 @@ _LIBC = None if os.name == "nt" else ctypes.CDLL(None, use_errno=True)
 
 
 def rename_without_overwriting(source, target):
-    if os.name == "nt":
-        return windows_move(source, target, False)
-    if sys.platform == "darwin":
-        rename = _LIBC.renamex_np
-        rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
-        result = rename(os.fsencode(source), os.fsencode(target), 0x4)  # RENAME_EXCL
-    elif sys.platform.startswith("linux"):
-        rename = _LIBC.renameat2
-        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-        result = rename(-100, os.fsencode(source), -100, os.fsencode(target), 1)  # RENAME_NOREPLACE
-    else:
-        raise OSError("Atomic no-overwrite rename requires Linux or macOS.")
-    if result:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), str(target))
+    src_p, dst_p = Path(source), Path(target)
+    _check_persistence_write_guard(dst_p)
+    with pin_parents(src_p), pin_parents(dst_p):
+        if os.name == "nt":
+            return windows_move(source, target, False)
+        if sys.platform == "darwin":
+            rename = _LIBC.renamex_np
+            rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+            result = rename(os.fsencode(source), os.fsencode(target), 0x4)  # RENAME_EXCL
+        elif sys.platform.startswith("linux"):
+            rename = _LIBC.renameat2
+            rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+            result = rename(-100, os.fsencode(source), -100, os.fsencode(target), 1)  # RENAME_NOREPLACE
+        else:
+            raise OSError("Atomic no-overwrite rename requires Linux or macOS.")
+        if result:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), str(target))
 
 
 def _check_persistence_write_guard(p: Path) -> None:
