@@ -392,6 +392,99 @@ class TestGeminiWebEditRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_prepare.await_count, 1)
         self.assertEqual(mock_dispatch.await_count, 1)
 
+    async def test_try_edit_prompt_retry_submits_with_enter_without_clicking_update(self) -> None:
+        edit_pt = {"x": 100, "y": 50, "width": 36, "height": 36}
+        update_pt = {"x": 200, "y": 90, "width": 72, "height": 48}
+        cdp = _EditRetryCdp(edit_pt=edit_pt, focus_ok=True, update_pt=update_pt)
+        pool = MagicMock()
+        result = drv.GeminiWebResult(False, "", status="zero_signal_stall", rid="r1", rcid="rc1")
+        submit_state = {"in_progress": False, "submitted": True}
+        clicks: list[dict] = []
+        keys: list[tuple[str, int]] = []
+
+        async def _fake_click(_cdp, pt, **_kw):
+            clicks.append(pt)
+
+        async def _fake_press(_cdp, key, vk, **_kw):
+            keys.append((key, vk))
+            cdp.update_pt = None  # Simulate edit box closing on Enter
+
+        with patch.object(edit_retry.asyncio, "sleep", new=AsyncMock()):
+            ok, _tid = await edit_retry.try_edit_prompt_retry(
+                cdp, pool, result, cur_task_id="old-tid", submit_state=submit_state,
+                retry_reason="zero_signal_stall", prev_rid="r1", prev_rcid="rc1",
+                click_fn=_fake_click, press_key_fn=_fake_press, human_sleep_fn=AsyncMock(),
+                check_fn=lambda _x: None, reset_retry_result_fn=drv._reset_retry_result,
+                clear_turn_fn=AsyncMock(), begin_turn_fn=AsyncMock(return_value={"ok": True}),
+            )
+        self.assertTrue(ok)
+        self.assertEqual(keys, [("Enter", 13)])
+        self.assertEqual(clicks, [edit_pt])
+
+    async def test_try_edit_prompt_retry_falls_back_to_click_when_enter_keeps_editor_open(self) -> None:
+        edit_pt = {"x": 100, "y": 50, "width": 36, "height": 36}
+        update_pt = {"x": 200, "y": 90, "width": 72, "height": 48}
+        shifted_pt = {"x": 200, "y": 114, "width": 72, "height": 48}
+        cdp = _EditRetryCdp(edit_pt=edit_pt, focus_ok=True, update_pt=update_pt)
+        pool = MagicMock()
+        result = drv.GeminiWebResult(False, "", status="zero_signal_stall")
+        submit_state = {"in_progress": False, "submitted": True}
+        clicks: list[dict] = []
+        poll_count = [0]
+        orig_eval = cdp.eval
+
+        async def _eval_with_transient_err(expr: str, **kw):
+            if expr == dom.UPDATE_PROMPT_POINT and submit_state["in_progress"]:
+                poll_count[0] += 1
+                if poll_count[0] == 1:
+                    raise RuntimeError("transient cdp timeout")
+                return shifted_pt
+            return await orig_eval(expr, **kw)
+
+        cdp.eval = _eval_with_transient_err  # type: ignore[method-assign]
+        press = AsyncMock()
+
+        async def _fake_click(_cdp, pt, **_kw):
+            clicks.append(pt)
+
+        with patch.object(edit_retry.asyncio, "sleep", new=AsyncMock()):
+            ok, _tid = await edit_retry.try_edit_prompt_retry(
+                cdp, pool, result, cur_task_id="old-tid", submit_state=submit_state,
+                retry_reason="zero_signal_stall", click_fn=_fake_click, press_key_fn=press,
+                human_sleep_fn=AsyncMock(), check_fn=lambda _x: None,
+                reset_retry_result_fn=drv._reset_retry_result, clear_turn_fn=AsyncMock(),
+                begin_turn_fn=AsyncMock(return_value={"ok": True}),
+            )
+        self.assertTrue(ok)
+        press.assert_awaited_once_with(cdp, "Enter", 13, jitter=True)
+        self.assertEqual(clicks, [edit_pt, shifted_pt])
+
+    async def test_second_attempt_zero_signal_stops_at_same_timeout_without_retrying_again(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_web.chrome_pool import ChromeTabPool
+
+        cfg = ChromePoolConfig(stall_timeout_s=90, no_output_stall_s=180)
+        d = drv.GeminiWebDriver(ChromeTabPool(cfg), cfg)
+        res = drv.GeminiWebResult(False, "", status="ok", model_applied="Neon", zero_signal_retried=True)
+        clock = [1000.0]
+
+        async def _fake_sleep(_dt: float) -> None:
+            clock[0] += 10.0
+
+        snap = {
+            "turn": {"installed": True, "found": True, "sawRequest": True, "sawActivity": True, "chunkCount": 2},
+            "state": {"count": 0, "generating": True, "loading_ui": False, "last_text_len": 0, "status_hint": ""},
+            "mcpCard": None,
+        }
+        cdp = MagicMock()
+        cdp.eval = AsyncMock(return_value=snap)
+        with (
+            patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(drv.asyncio, "sleep", side_effect=_fake_sleep),
+        ):
+            await d._stream(cdp, "tid-2", res, baseline=0, download_media=False, cancel_event=None)
+        self.assertEqual(res.status, "stalled")
+        self.assertIn("重试后仍零输出停滞超过 32s", res.error)
+
 
 if __name__ == "__main__":
     unittest.main()

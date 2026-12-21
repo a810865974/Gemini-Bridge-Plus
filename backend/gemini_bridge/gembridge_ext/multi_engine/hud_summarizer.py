@@ -391,6 +391,9 @@ class HudSummarizer:
                 last_exc = ValueError("Missing HUD model response")
             except Exception as exc:
                 last_exc = exc
+                http_code = getattr(exc, "code", None)
+                if isinstance(http_code, int) and 400 <= http_code < 500 and http_code not in (408, 429):
+                    break
         raise last_exc if last_exc is not None else ValueError("Missing HUD model response")
 
     async def generate_reply_summary(

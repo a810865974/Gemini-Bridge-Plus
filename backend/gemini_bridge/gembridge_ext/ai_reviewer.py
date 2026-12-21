@@ -489,6 +489,52 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+class LlmHttpError(RuntimeError):
+    def __init__(self, code: int, detail: str = "") -> None:
+        self.code = int(code)
+        self.detail = str(detail or "").strip()
+        msg = f"HTTP {self.code}: {self.detail}" if self.detail else f"HTTP {self.code}"
+        super().__init__(msg)
+
+
+def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:
+    from .config import redact_secrets
+
+    raw_text = ""
+    try:
+        raw_bytes = exc.read(4096)
+        if isinstance(raw_bytes, (bytes, bytearray)):
+            raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
+    except Exception:
+        raw_text = ""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    detail = ""
+    if raw_text:
+        try:
+            parsed = json.loads(raw_text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                detail = str(err_obj["message"]).strip()
+            elif isinstance(err_obj, str) and err_obj.strip():
+                detail = err_obj.strip()
+            elif parsed.get("message"):
+                detail = str(parsed["message"]).strip()
+            elif parsed.get("detail"):
+                detail = str(parsed["detail"]).strip()
+        if not detail:
+            detail = " ".join(raw_text.split())
+    if not detail:
+        detail = str(getattr(exc, "reason", "") or "").strip()
+    return redact_secrets(detail)[:240]
+
+
 def _call_llm(
     cfg: dict[str, Any],
     system_prompt: str,
@@ -548,8 +594,11 @@ def _call_llm(
         headers=headers,
     )
     urlopen_kwargs: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
-    with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
-        payload = json.loads(resp.read(128 * 1024).decode("utf-8", errors="replace"))
+    try:
+        with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
+            payload = json.loads(resp.read(128 * 1024).decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        raise LlmHttpError(exc.code, _read_http_error_detail(exc)) from exc
 
     if provider == "gemini":
         candidates = payload.get("candidates") or []

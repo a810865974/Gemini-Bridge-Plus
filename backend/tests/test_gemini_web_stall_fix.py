@@ -57,8 +57,8 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
                 "nonempty": False,
             }
 
-        # Wait with zero_signal_retried=True so this test specifically exercises the full 150s stall path
-        result.zero_signal_retried = True
+        # Disable zero-signal fast-fail via connector_activated=False to exercise the full 150s stall path
+        result.connector_activated = False
         with (
             patch.object(drv, "monotonic", side_effect=lambda: clock[0]),
             patch.object(drv.asyncio, "sleep", side_effect=fake_sleep),

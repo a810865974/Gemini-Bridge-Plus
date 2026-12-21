@@ -1190,7 +1190,7 @@ async def _try_edit_prompt_retry(
 ) -> tuple[bool, str]:
     return await _edit_retry.try_edit_prompt_retry(
         cdp, pool, result, cur_task_id=cur_task_id, submit_state=submit_state, retry_reason=retry_reason,
-        prev_rid=result.rid or None, prev_rcid=result.rcid or None, click_fn=_click,
+        prev_rid=result.rid or None, prev_rcid=result.rcid or None, click_fn=_click, press_key_fn=_press_key,
         human_sleep_fn=_human_sleep, check_fn=_check, reset_retry_result_fn=_reset_retry_result,
         clear_turn_fn=clear_net_tap_turn, begin_turn_fn=begin_net_tap_turn,
     )
@@ -2244,15 +2244,9 @@ class GeminiWebDriver:
             is_hydrogen = "hydrogen" in (result.model_applied or "").lower()
             zero_signal_s = 22.0 if is_hydrogen else 32.0
             is_zero_signal = bool(
-                not result.zero_signal_retried
-                and result.connector_activated is not False
-                and turn.get("sawRequest")
-                and not has_real_output
-                and not meaningful_hint
-                and not mcp_card
-                and not mcp_card_clicks
-                and last_dom_text_len == 0
-                and (generating or loading_ui or chunk_count > 0)
+                result.connector_activated is not False and turn.get("sawRequest")
+                and not has_real_output and not meaningful_hint and not mcp_card and not mcp_card_clicks
+                and last_dom_text_len == 0 and (generating or loading_ui or chunk_count > 0)
             )
             if is_zero_signal:
                 if zero_signal_since is None:
@@ -2268,9 +2262,12 @@ class GeminiWebDriver:
                         f",hint={status_hint[:40]!r}"
                     )
                     result.net_tap_diag = (list(result.net_tap_diag or []) + [stall_snap])[-24:]
-                    result.zero_signal_fresh = bool(fresh)
-                    result.status = "zero_signal_stall"
-                    result.error = f"Gemini Web 零输出停滞超过 {int(zero_signal_s)}s"
+                    retried = bool(result.zero_signal_retried)
+                    if not retried:
+                        result.zero_signal_fresh = bool(fresh)
+                    result.status = "stalled" if retried else "zero_signal_stall"
+                    prefix = "Gemini Web 重试后仍零输出停滞超过" if retried else "Gemini Web 零输出停滞超过"
+                    result.error = f"{prefix} {int(zero_signal_s)}s"
                     return
             else:
                 zero_signal_since = None

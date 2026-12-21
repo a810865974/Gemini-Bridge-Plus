@@ -115,6 +115,46 @@ class BubbleRetrySummaryTests(unittest.TestCase):
         self.assertEqual(matched[id(step)]["promptUiSummaryStatus"], "ready")
         self.assertEqual(matched[id(step)]["promptUiSummary"], "已完成的提示词摘要")
 
+    def test_call_llm_extracts_http_400_json_message_and_hud_skips_retry(self):
+        import io
+        import urllib.error
+
+        err_body = json.dumps({
+            "error": {"code": "10030811", "message": "当前提问包含受限信息，无法生成回复。"}
+        }).encode("utf-8")
+        http_err = urllib.error.HTTPError(
+            "https://example.invalid/v1/chat/completions", 400, "", {}, io.BytesIO(err_body),
+        )
+        cfg = {
+            "provider": "openai",
+            "baseUrl": "https://example.invalid/v1",
+            "model": "qwen3.8-flash",
+            "apiKey": "k",
+            "timeoutSeconds": 10.0,
+        }
+        with patch("urllib.request.urlopen", side_effect=http_err):
+            with self.assertRaises(ai_reviewer.LlmHttpError) as ctx:
+                ai_reviewer._call_llm(cfg, "sys", "usr")
+        self.assertEqual(ctx.exception.code, 400)
+        self.assertIn("HTTP 400: 当前提问包含受限信息，无法生成回复。", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            store = self._seed_job(state, "me_retry_400")
+            store.update_engine_usage_prompt_summary("me_retry_400", "", "", "failed")
+            summarizer = HudSummarizer(state)
+            with (
+                patch.object(ai_reviewer, "is_flash_model_ready", return_value=(True, cfg, "")),
+                patch.object(
+                    ai_reviewer, "_call_llm",
+                    side_effect=ai_reviewer.LlmHttpError(400, "当前提问包含受限信息，无法生成回复。"),
+                ) as mock_llm,
+            ):
+                res = asyncio.run(summarizer.retry_summary("me_retry_400", "prompt", "触发审核的文本"))
+            self.assertFalse(res["ok"])
+            self.assertIn("当前提问包含受限信息", res["error"])
+            self.assertEqual(mock_llm.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

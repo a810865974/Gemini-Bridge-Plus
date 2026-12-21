@@ -55,6 +55,7 @@ async def try_edit_prompt_retry(
     prev_rcid: str | None = None,
     append_text: str = "。",
     click_fn: Any,
+    press_key_fn: Any = None,
     human_sleep_fn: Any,
     check_fn: Any,
     reset_retry_result_fn: Any,
@@ -129,7 +130,22 @@ async def try_edit_prompt_retry(
         if retry_reason == "zero_signal_stall":
             result.zero_signal_fresh = True
         pool.check_cooldown()
-        await click_fn(cdp, update_pt, profile="button")
+        submitted_by_enter = False
+        if press_key_fn is not None:
+            await press_key_fn(cdp, "Enter", 13, jitter=True)
+            for _ in range(3):
+                await asyncio.sleep(0.15)
+                try:
+                    still_open = await cdp.eval(dom.UPDATE_PROMPT_POINT)
+                except Exception:
+                    continue
+                if isinstance(still_open, dict):
+                    update_pt = still_open
+                else:
+                    submitted_by_enter = True
+                    break
+        if not submitted_by_enter:
+            await click_fn(cdp, update_pt, profile="button")
     except BaseException:
         try:
             await clear_turn_fn(cdp, new_task_id)
