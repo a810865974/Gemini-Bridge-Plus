@@ -128,14 +128,13 @@ def _windows_browser_action(cfg: Any, *, terminate: bool) -> int:
     return affected
 
 
-def _windows_find_chrome_windows(cfg: Any) -> list[dict[str, Any]]:
+def _windows_find_chrome_pids(cfg: Any) -> set[int]:
     if os.name != "nt":
-        return []
+        return set()
     import ctypes as ct
     from ctypes import wintypes as wt
 
     kernel = ct.WinDLL("kernel32", use_last_error=True)
-    user = ct.WinDLL("user32", use_last_error=True)
     kernel.OpenProcess.restype = wt.HANDLE
     split_args = ct.WinDLL("shell32").CommandLineToArgvW
     split_args.argtypes = [wt.LPCWSTR, ct.POINTER(ct.c_int)]
@@ -146,7 +145,7 @@ def _windows_find_chrome_windows(cfg: Any) -> list[dict[str, Any]]:
     size = wt.DWORD()
     while True:
         if not kernel.K32EnumProcesses(pids, ct.sizeof(pids), ct.byref(size)):
-            return []
+            return set()
         if size.value < ct.sizeof(pids):
             break
         pids = (wt.DWORD * (2 * len(pids)))()
@@ -180,9 +179,19 @@ def _windows_find_chrome_windows(cfg: Any) -> list[dict[str, Any]]:
                 kernel.LocalFree(argv)
         finally:
             kernel.CloseHandle(handle)
+    return matched_pids
 
+
+def _windows_find_chrome_windows(cfg: Any) -> list[dict[str, Any]]:
+    if os.name != "nt":
+        return []
+    matched_pids = _windows_find_chrome_pids(cfg)
     if not matched_pids:
         return []
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    user = ct.WinDLL("user32", use_last_error=True)
     raw_windows: list[tuple[int, bool]] = []
     current_pid = wt.DWORD()
 

@@ -66,7 +66,9 @@ class LaunchTests(unittest.IsolatedAsyncioTestCase):
     async def test_start_minimized_unless_foreground(self):
         for foreground in (False, True):
             with self.subTest(foreground=foreground), patch.object(
-                chrome_pool, "_cdp_available", side_effect=[False, True]
+                chrome_pool, "_cdp_available", side_effect=[False, False, True]
+            ), patch.object(
+                chrome_pool, "_windows_find_chrome_pids", return_value=set()
             ), patch.object(chrome_pool.subprocess, "Popen") as popen:
                 cfg = ChromePoolConfig(chrome_path="chrome.exe", foreground=foreground)
                 await chrome_pool.ensure_chrome_running(cfg)

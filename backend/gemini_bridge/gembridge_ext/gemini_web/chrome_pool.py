@@ -6,11 +6,12 @@ import logging
 import os
 import random
 import subprocess
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import monotonic
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -21,12 +22,19 @@ from .cdp_client import (
 from .chrome_window import (
     _matches_browser,
     _windows_browser_action,
+    _windows_find_chrome_pids,
     _windows_find_chrome_windows,
 )
 from .virtual_desktop import move_window_to_secondary_desktop
 
 APP_URL = "https://gemini.google.com/app"
 logger = logging.getLogger(__name__)
+_CDP_RETRY_DELAY_S = 0.25
+_ALIVE_RECOVERY_TIMEOUT_S = 8.0
+_ALIVE_RECOVERY_POLL_S = 0.4
+_STARTUP_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int | str], asyncio.Lock]] = (
+    WeakKeyDictionary()
+)
 
 
 class RateLimitedError(RuntimeError):
@@ -74,7 +82,37 @@ def find_chrome_executable() -> str | None:
     return None
 
 
-async def _cdp_available(port: int, *, timeout: float = 0.35) -> bool:
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _startup_lock_keys(cfg: ChromePoolConfig) -> list[tuple[str, int | str]]:
+    keys: list[tuple[str, int | str]] = [("port", int(cfg.port))]
+    profile_raw = str(getattr(cfg, "profile_dir", "") or "")
+    if profile_raw:
+        norm_profile = os.path.normcase(os.path.abspath(os.path.expanduser(profile_raw)))
+        keys.append(("profile", norm_profile))
+    return keys
+
+
+@asynccontextmanager
+async def _acquire_startup_locks(cfg: ChromePoolConfig):
+    loop = asyncio.get_running_loop()
+    per_loop = _STARTUP_LOCKS.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _STARTUP_LOCKS[loop] = per_loop
+    async with AsyncExitStack() as stack:
+        for key in _startup_lock_keys(cfg):
+            lock = per_loop.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                per_loop[key] = lock
+            await stack.enter_async_context(lock)
+        yield
+
+
+async def _cdp_available(port: int, *, timeout: float = 1.5) -> bool:
     try:
         await get_cdp_version(port, timeout=timeout)
         return True
@@ -92,49 +130,77 @@ def _effective_window_mode(cfg: ChromePoolConfig) -> str:
 
 
 async def ensure_chrome_running(cfg: ChromePoolConfig, *, skip_initial_probe: bool = False) -> bool:
-    if not skip_initial_probe and await _cdp_available(cfg.port):
-        return False
-    exe = cfg.chrome_path or find_chrome_executable()
-    if not exe:
-        raise FileNotFoundError("Set GEMINI_CHROME_PATH to a Chromium executable")
-    mode = _effective_window_mode(cfg)
-    args = [
-        exe, f"--remote-debugging-port={cfg.port}", "--remote-debugging-address=127.0.0.1",
-        f"--user-data-dir={Path(cfg.profile_dir).expanduser().absolute()}", "--window-size=1280,900",
-        "--no-first-run", "--no-default-browser-check",
-        "--disable-background-timer-throttling",
-        "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
-    ]
-    if mode == "minimized":
-        args.append("--start-minimized")
-    start_url = str(cfg.startup_url or APP_URL).strip() or APP_URL
-    args.append(start_url)
-    streams = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if os.name == "nt":
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        popen_kw: dict[str, Any] = dict(streams)
-        if mode == "secondary_desktop":
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = 4  # SW_SHOWNOACTIVATE
-            popen_kw["startupinfo"] = startupinfo
-        try:
-            subprocess.Popen(args, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **popen_kw)
-        except PermissionError:
-            subprocess.Popen(args, creationflags=flags, **popen_kw)
-    else:
-        subprocess.Popen(args, start_new_session=True, **streams)
-    logger.info("chrome_launched port=%s mode=%s startup_url=%s", cfg.port, mode, start_url)
-    async with asyncio.timeout(15):
-        while not await _cdp_available(cfg.port):
-            await asyncio.sleep(0.25)
-    if mode == "secondary_desktop" and os.name == "nt":
-        for _ in range(10):
-            res = await asyncio.to_thread(_windows_move_to_secondary_desktop, cfg)
-            if res.get("moved") or res.get("reason") in ("unsupported_platform", "unsupported_windows_build"):
-                break
-            await asyncio.sleep(0.25)
-    return True
+    async with _acquire_startup_locks(cfg):
+        if await _cdp_available(cfg.port):
+            return False
+        if not skip_initial_probe:
+            await asyncio.sleep(_CDP_RETRY_DELAY_S)
+            if await _cdp_available(cfg.port):
+                return False
+        if _is_windows():
+            alive_pids = await asyncio.to_thread(_windows_find_chrome_pids, cfg)
+            if alive_pids:
+                logger.warning(
+                    "chrome_process_alive_cdp_unresponsive port=%s pids=%s; waiting for CDP recovery",
+                    cfg.port,
+                    sorted(alive_pids),
+                )
+                deadline = monotonic() + _ALIVE_RECOVERY_TIMEOUT_S
+                while monotonic() < deadline:
+                    await asyncio.sleep(_ALIVE_RECOVERY_POLL_S)
+                    if await _cdp_available(cfg.port):
+                        return False
+                    alive_pids = await asyncio.to_thread(_windows_find_chrome_pids, cfg)
+                    if not alive_pids:
+                        logger.info("chrome_process_exited_during_recovery port=%s; proceeding to cold launch", cfg.port)
+                        break
+                else:
+                    raise CdpError(
+                        f"Chrome process (pids={sorted(alive_pids)}) is already running on port {cfg.port}, "
+                        f"but CDP did not respond within {_ALIVE_RECOVERY_TIMEOUT_S:.1f}s; "
+                        "refusing to launch a duplicate Chrome instance"
+                    )
+        exe = cfg.chrome_path or find_chrome_executable()
+        if not exe:
+            raise FileNotFoundError("Set GEMINI_CHROME_PATH to a Chromium executable")
+        mode = _effective_window_mode(cfg)
+        args = [
+            exe, f"--remote-debugging-port={cfg.port}", "--remote-debugging-address=127.0.0.1",
+            f"--user-data-dir={Path(cfg.profile_dir).expanduser().absolute()}", "--window-size=1280,900",
+            "--no-first-run", "--no-default-browser-check",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+        ]
+        if mode == "minimized":
+            args.append("--start-minimized")
+        start_url = str(cfg.startup_url or APP_URL).strip() or APP_URL
+        args.append(start_url)
+        streams = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.name == "nt":
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            popen_kw: dict[str, Any] = dict(streams)
+            if mode == "secondary_desktop":
+                startupinfo = subprocess.STARTUPINFO()
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startupinfo.wShowWindow = 4  # SW_SHOWNOACTIVATE
+                popen_kw["startupinfo"] = startupinfo
+            try:
+                subprocess.Popen(args, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **popen_kw)
+            except PermissionError:
+                subprocess.Popen(args, creationflags=flags, **popen_kw)
+        else:
+            subprocess.Popen(args, start_new_session=True, **streams)
+        logger.info("chrome_launched port=%s mode=%s startup_url=%s", cfg.port, mode, start_url)
+        async with asyncio.timeout(15):
+            while not await _cdp_available(cfg.port):
+                await asyncio.sleep(0.25)
+        if mode == "secondary_desktop" and os.name == "nt":
+            for _ in range(10):
+                res = await asyncio.to_thread(_windows_move_to_secondary_desktop, cfg)
+                if res.get("moved") or res.get("reason") in ("unsupported_platform", "unsupported_windows_build"):
+                    break
+                await asyncio.sleep(0.25)
+        return True
 
 
 def _windows_move_to_secondary_desktop(cfg: ChromePoolConfig) -> dict[str, Any]:
@@ -228,10 +294,14 @@ async def inspect_chrome_window_state(
 
 async def bring_chrome_to_front(cfg: ChromePoolConfig) -> dict[str, Any]:
     if not await _cdp_available(cfg.port):
-        await ensure_chrome_running(replace(cfg, foreground=True, window_mode="foreground"), skip_initial_probe=True)
-        return {"ok": True, "launched": True, "restored": 0, "windowState": "current_desktop"}
+        launched = await ensure_chrome_running(
+            replace(cfg, foreground=True, window_mode="foreground"),
+            skip_initial_probe=True,
+        )
+        if launched:
+            return {"ok": True, "launched": True, "restored": 0, "windowState": "current_desktop"}
     restored = 0
-    if os.name == "nt":
+    if _is_windows():
         restored = await asyncio.to_thread(_windows_browser_action, cfg, terminate=False)
     state = await inspect_chrome_window_state(cfg, cdp_running=True)
     return {"ok": bool(restored), "launched": False, "restored": restored, "windowState": state["windowState"]}
@@ -239,19 +309,20 @@ async def bring_chrome_to_front(cfg: ChromePoolConfig) -> dict[str, Any]:
 
 async def move_chrome_to_secondary_desktop(cfg: ChromePoolConfig) -> dict[str, Any]:
     if not await _cdp_available(cfg.port):
-        await ensure_chrome_running(
+        launched = await ensure_chrome_running(
             replace(cfg, foreground=False, window_mode="secondary_desktop"),
             skip_initial_probe=True,
         )
-        state = await inspect_chrome_window_state(cfg, cdp_running=True)
-        moved = state["windowState"] == "other_desktop"
-        msg = (
-            "已在独立桌面启动 Chrome"
-            if moved
-            else "已启动 Chrome，但自动移至独立桌面未生效，请按 Win+Tab 手动拖至第二桌面"
-        )
-        return {"ok": True, "launched": True, "moved": moved, "windowState": state["windowState"], "message": msg}
-    res = await asyncio.to_thread(_windows_move_to_secondary_desktop, cfg) if os.name == "nt" else {
+        if launched:
+            state = await inspect_chrome_window_state(cfg, cdp_running=True)
+            moved = state["windowState"] == "other_desktop"
+            msg = (
+                "已在独立桌面启动 Chrome"
+                if moved
+                else "已启动 Chrome，但自动移至独立桌面未生效，请按 Win+Tab 手动拖至第二桌面"
+            )
+            return {"ok": True, "launched": True, "moved": moved, "windowState": state["windowState"], "message": msg}
+    res = await asyncio.to_thread(_windows_move_to_secondary_desktop, cfg) if _is_windows() else {
         "ok": False, "moved": False, "reason": "unsupported_platform",
     }
     state = await inspect_chrome_window_state(cfg, cdp_running=True)

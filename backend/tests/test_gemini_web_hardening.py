@@ -69,13 +69,14 @@ class ChromePoolHardeningTests(unittest.TestCase):
 
             async def fake_avail(_port: int) -> bool:
                 avail_calls["n"] += 1
-                return avail_calls["n"] > 1
+                return avail_calls["n"] > 2
 
             def fake_popen(args, **_kw):
                 captured.append(list(args))
                 return object()
 
             with patch.object(chrome_pool, "_cdp_available", side_effect=fake_avail), \
+                 patch.object(chrome_pool, "_windows_find_chrome_pids", return_value=set()), \
                  patch.object(chrome_pool.subprocess, "Popen", side_effect=fake_popen):
                 launched = await chrome_pool.ensure_chrome_running(cfg)
             self.assertTrue(launched)
@@ -84,18 +85,19 @@ class ChromePoolHardeningTests(unittest.TestCase):
                 launched_again = await chrome_pool.ensure_chrome_running(cfg)
             self.assertFalse(launched_again)
 
-            # bring_chrome_to_front must not double-probe _cdp_available before Popen.
+            # bring_chrome_to_front skips retry delay but still re-probes once under startup lock before Popen.
             probe_calls = {"n": 0}
 
             async def fake_probe(_port: int) -> bool:
                 probe_calls["n"] += 1
-                return probe_calls["n"] >= 2
+                return probe_calls["n"] >= 3
 
             with patch.object(chrome_pool, "_cdp_available", side_effect=fake_probe), \
+                 patch.object(chrome_pool, "_windows_find_chrome_pids", return_value=set()), \
                  patch.object(chrome_pool.subprocess, "Popen", side_effect=fake_popen):
                 res = await chrome_pool.bring_chrome_to_front(cfg)
             self.assertTrue(res["ok"] and res["launched"])
-            self.assertEqual(probe_calls["n"], 2)  # 1 initial check + 1 post-Popen readiness check
+            self.assertEqual(probe_calls["n"], 3)  # 1 caller check + 1 locked re-probe + 1 post-Popen check
 
         asyncio.run(run())
         self.assertEqual(len(captured), 2)
