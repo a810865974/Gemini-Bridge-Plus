@@ -199,8 +199,8 @@ html, body.td-body {
 }
 
 .td-unified-stream .td-chat-bubble {
-  width: min(calc(100% - 56px), 640px);
-  max-width: min(calc(100% - 56px), 640px);
+  width: min(74%, calc(100% - 56px), 640px);
+  max-width: min(74%, calc(100% - 56px), 640px);
   min-width: 0;
   box-sizing: border-box;
 }

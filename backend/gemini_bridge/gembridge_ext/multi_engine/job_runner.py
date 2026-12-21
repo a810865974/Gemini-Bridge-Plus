@@ -536,7 +536,8 @@ def _compute_lineage_rounds(
                 prompt_notes.append(f"自动回传修复进度：{retry_round}/{limit_n}")
     elif readonly and (effective_conv_id or handoff_source_sess is not None or relay_clean):
         if retry_limit_raw == "unlimited":
-            prompt_notes.append(f"多模型讨论进度：第 {discuss_round} 轮（上限：无限）")
+            if relay_clean:
+                prompt_notes.append(f"多模型讨论进度：第 {discuss_round} 轮（上限：无限）")
         else:
             try:
                 limit_n = max(1, int(retry_limit_raw))

@@ -1286,6 +1286,11 @@
       }
     }
     const outerTop = sameCard ? mainEl.scrollTop : 0;
+    const prevOuterHeight = sameCard ? mainEl.scrollHeight : 0;
+    const outerNearBottom = sameCard && (
+      mainEl.scrollHeight <= mainEl.clientHeight
+      || (mainEl.scrollHeight - mainEl.clientHeight - mainEl.scrollTop <= 48)
+    );
     stopWheelMotion(state);
     mainEl.innerHTML = html;
     mainEl.dataset.opsChatId = taskId;
@@ -1320,7 +1325,12 @@
     for (const fold of mainEl.querySelectorAll("details.td-verify-fold[data-verify-key]")) {
       bindVerifyFold(fold, previousVerifyOpen);
     }
-    if (sameCard) mainEl.scrollTop = outerTop;
+    if (sameCard) {
+      mainEl.scrollTop = outerTop;
+      if (outerNearBottom && mainEl.scrollHeight > mainEl.clientHeight && mainEl.scrollHeight > prevOuterHeight) {
+        mainEl.scrollTo({ top: mainEl.scrollHeight, behavior: "smooth" });
+      }
+    }
     for (const button of mainEl.querySelectorAll("[data-copy-path], [data-reveal-path], [data-copy-summary]")) {
       const label = button.title;
       const copyingSummary = button.hasAttribute("data-copy-summary");

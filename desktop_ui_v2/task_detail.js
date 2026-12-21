@@ -812,8 +812,18 @@
       if (!diffs[idx]) state.selectedView = diffs.length ? "file:0" : "overview";
     }
     const prevScroll = keepSelection ? mainEl.scrollTop : undefined;
+    const prevScrollHeight = keepSelection ? mainEl.scrollHeight : 0;
+    const wasNearBottom = keepSelection && state.selectedView === "overview" && (
+      mainEl.scrollHeight <= mainEl.clientHeight
+      || (mainEl.scrollHeight - mainEl.clientHeight - mainEl.scrollTop <= 48)
+    );
     renderAll();
-    if (prevScroll !== undefined) mainEl.scrollTop = prevScroll;
+    if (prevScroll !== undefined) {
+      mainEl.scrollTop = prevScroll;
+      if (wasNearBottom && mainEl.scrollHeight > mainEl.clientHeight && mainEl.scrollHeight > prevScrollHeight) {
+        mainEl.scrollTo({ top: mainEl.scrollHeight, behavior: "smooth" });
+      }
+    }
   }
 
   const { loadTask, onStateChanged, start, reset: resetLive } = window.taskDetailLive.create({
