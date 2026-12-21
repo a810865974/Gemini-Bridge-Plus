@@ -735,7 +735,8 @@ test("Gemini request bubble folds original prompt when promptUiSummary is presen
       promptUiSummaryStatus: "ready",
     },
   });
-  assert.match(collapsedHtml, /class="td-chat-summary-block"[\s\S]*AI 总结[\s\S]*qwen3\.8 flash[\s\S]*总结：完成前端折叠改造 &lt;ok>/);
+  assert.match(collapsedHtml, /class="td-chat-summary-block"[\s\S]*AI 总结[\s\S]*总结：完成前端折叠改造 &lt;ok>/);
+  assert.doesNotMatch(collapsedHtml, /td-chat-summary-model|qwen3\.8 flash/i);
   assert.match(collapsedHtml, /<details class="td-chat-raw-fold" data-reply-raw-key="prompt:job1">/);
   assert.doesNotMatch(collapsedHtml, /data-reply-raw-key="prompt:job1" open/);
   assert.match(collapsedHtml, /class="td-chat-text td-chat-raw-body">Original long prompt &lt;details><\/div>/);
@@ -821,7 +822,7 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
   });
 
   assert.match(entriesHtml, /td-chat-reply-gemini/);
-  assert.match(entriesHtml, /<strong>4 Neon 高<\/strong><span class="pill ok">已完成<\/span>/);
+  assert.match(entriesHtml, /<strong>4 Neon 高<\/strong><span class="pill ok td-chat-ai-status"[\s\S]*td-chat-pill-icon[\s\S]*已完成<\/span><\/span>/);
   assert.match(entriesHtml, /<span class="pill">48秒<\/span>/);
   assert.match(entriesHtml, /提问 AI 摘要：修复气泡展示。/);
   assert.match(entriesHtml, /完整的分身提问正文 &lt;prompt>/);
@@ -1096,8 +1097,9 @@ test("reply bubble renders AI review verdict badge inside summary head for all e
   });
   assert.match(
     passHtml,
-    /td-chat-summary-head[\s\S]*td-chat-summary-badge">AI 总结<\/span>[\s\S]*td-chat-review-status td-chat-review-pass[\s\S]*审核通过[\s\S]*td-chat-summary-model">Qwen3\.8 Flash<\/span>/,
+    /td-chat-head[\s\S]*td-chat-review-status td-chat-review-pass[\s\S]*td-chat-pill-icon[\s\S]*审核通过/,
   );
+  assert.doesNotMatch(passHtml, /td-chat-summary-model|Qwen3\.8 Flash|td-chat-summary-head/);
   const issuesHtml = renderOne({
     action: "agent_consult",
     engine: "codex",
@@ -1111,8 +1113,9 @@ test("reply bubble renders AI review verdict badge inside summary head for all e
   });
   assert.match(
     issuesHtml,
-    /td-chat-summary-head[\s\S]*td-chat-summary-badge">AI 总结<\/span>[\s\S]*td-chat-review-status td-chat-review-issues[\s\S]*发现 3 个 P1 · 3 个 P2[\s\S]*td-chat-summary-model">Qwen3\.8 Flash<\/span>/,
+    /td-chat-head[\s\S]*td-chat-review-status td-chat-review-issues[\s\S]*td-chat-pill-icon[\s\S]*发现 3 个 P1 · 3 个 P2/,
   );
+  assert.doesNotMatch(issuesHtml, /td-chat-summary-model|Qwen3\.8 Flash/);
   const nonReviewHtml = renderOne({
     action: "agent_consult",
     engine: "agy",
@@ -1124,8 +1127,8 @@ test("reply bubble renders AI review verdict badge inside summary head for all e
     uiReview: { verdict: "none", p0: 0, p1: 0, p2: 0 },
     responsePreview: "该文件负责前端任务详情渲染与状态同步。",
   });
-  assert.doesNotMatch(nonReviewHtml, /td-chat-review-status/);
-  assert.match(nonReviewHtml, /td-chat-summary-badge">AI 总结<\/span>[\s\S]*td-chat-summary-model">Qwen3\.8 Flash<\/span>/);
+  assert.doesNotMatch(nonReviewHtml, /td-chat-review-status|td-chat-summary-model|Qwen3\.8 Flash/);
+  assert.match(nonReviewHtml, /td-chat-head[\s\S]*pill ok td-chat-ai-status[\s\S]*td-chat-pill-icon/);
 
   const shortNoteHtml = renderOne({
     action: "agent_consult",

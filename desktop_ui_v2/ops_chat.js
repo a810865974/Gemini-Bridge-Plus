@@ -35,6 +35,13 @@
     error: '<path d="M12 5v9m0 4h.01"/>',
   };
   const logIcon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${logIcons[name]}</svg>`;
+  const statusIcons = {
+    ai: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.6 1.8l1.45 4.05L13.1 7.3l-4.05 1.45L7.6 12.8l-1.45-4.05L2.1 7.3l4.05-1.45L7.6 1.8z"/><path d="M12.6 1.4l.55 1.45L14.6 3.4l-1.45.55-.55 1.45-.55-1.45L10.6 3.4l1.45-.55.55-1.45z" opacity="0.72"/></svg>',
+    pass: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5"/><path d="M5.4 8.2l1.85 1.85L10.8 6.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    aiPass: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M13.5 8.5A5.5 5.5 0 1 1 7.5 2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M5.2 8.2l1.95 1.95L10.7 6.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.3 1.2l.75 2.05L15.1 4l-2.05.75L12.3 6.8l-.75-2.05L9.5 4l2.05-.75L12.3 1.2z" fill="currentColor"/></svg>',
+    issues: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8.85 3.35Q8 2.05 7.15 3.35L2.25 12A1.2 1.2 0 0 0 3.3 13.8H12.7A1.2 1.2 0 0 0 13.75 12L8.85 3.35Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 6.4v3.0" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="8" cy="11.5" r="0.88" fill="currentColor"/></svg>',
+    aiIssues: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8.25 3.6Q7.4 2.3 6.55 3.6L1.95 11.8A1.2 1.2 0 0 0 3.0 13.6H11.8A1.2 1.2 0 0 0 12.85 11.8L11.55 9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.4 6.4v3.0" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="7.4" cy="11.45" r="0.88" fill="currentColor"/><path d="M12.3 1.2l.75 2.05L15.1 4l-2.05.75L12.3 6.8l-.75-2.05L9.5 4l2.05-.75L12.3 1.2z" fill="currentColor"/></svg>',
+  };
 
   function stripEngineBadgePrefix(text) {
     return String(text || "").replace(/\r\n/g, "\n").trim()
@@ -549,11 +556,7 @@
         ? first.subSteps
         : (Array.isArray(ref.subSteps) ? ref.subSteps : []);
       const rawExpansion = (hasUiSummary || hasPromptUiSummary || hasTakeUiSummary || subSteps.length) ? readReplyRawExpansion() : null;
-      const formatSummaryModel = (modelName) => modelName
-        ? (window.formatModelLabel ? window.formatModelLabel({ model: modelName, lang: lang === "zh" ? "zh-CN" : lang }) : modelName)
-        : "";
-      const renderSummaryFold = (summaryText, modelName, rawText, foldKey, isOpen, reviewBadgeHtml = "", pairedSubSteps = null) => {
-        const modelLabel = formatSummaryModel(modelName);
+      const renderSummaryFold = (summaryText, rawText, foldKey, isOpen, { showBadge = true, pairedSubSteps = null } = {}) => {
         const foldsHtml = pairedSubSteps
           ? `<div class="td-chat-fold-pair">
             <div class="td-chat-fold-bar">
@@ -583,12 +586,13 @@
             </summary>
             <div class="td-chat-text td-chat-raw-body">${esc(rawText)}</div>
           </details>`;
+        const headHtml = showBadge
+          ? `<div class="td-chat-summary-head">
+              <span class="td-chat-summary-badge"><span class="td-chat-pill-icon" aria-hidden="true">${statusIcons.ai}</span><span>${en ? "AI Summary" : "AI 总结"}</span></span>
+            </div>`
+          : "";
         return `<div class="td-chat-summary-block">
-            <div class="td-chat-summary-head">
-              <span class="td-chat-summary-badge">${en ? "AI Summary" : "AI 总结"}</span>
-              ${reviewBadgeHtml}
-              ${modelLabel ? `<span class="td-chat-summary-model">${esc(modelLabel)}</span>` : ""}
-            </div>
+            ${headHtml}
             <div class="td-chat-text td-chat-summary-text">${esc(summaryText)}</div>
           </div>
           ${foldsHtml}`;
@@ -614,14 +618,24 @@
       const reqBodyHtml = !prompt
         ? ""
         : hasPromptUiSummary
-          ? renderSummaryFold(promptUiSummary, promptUiSummaryModel, prompt, promptRawKey, rawExpansion.get(promptRawKey) === true)
+          ? renderSummaryFold(promptUiSummary, prompt, promptRawKey, rawExpansion.get(promptRawKey) === true)
           : `<div class="td-chat-text">${esc(prompt)}</div>`;
       const reviewBadge = formatReviewBadge({ first, steps: entries, jobRef: ref }, { en });
-      const reviewBadgeHtml = reviewBadge
-        ? `<span class="td-chat-review-status td-chat-review-${esc(reviewBadge.kind)}"><span class="td-chat-review-icon" aria-hidden="true">${reviewBadge.icon}</span><span>${esc(reviewBadge.label)}</span></span>`
-        : "";
+      const primaryStatusHtml = (!running && !error && reviewBadge)
+        ? (() => {
+            const iconSvg = hasUiSummary
+              ? (reviewBadge.kind === "pass" ? statusIcons.aiPass : statusIcons.aiIssues)
+              : (reviewBadge.kind === "pass" ? statusIcons.pass : statusIcons.issues);
+            const tip = hasUiSummary
+              ? (en ? `AI Summary · ${reviewBadge.label}` : `AI 总结 · ${reviewBadge.label}`)
+              : reviewBadge.label;
+            return `<span class="td-chat-review-status td-chat-review-${esc(reviewBadge.kind)}" title="${esc(tip)}"><span class="td-chat-pill-icon" aria-hidden="true">${iconSvg}</span><span>${esc(reviewBadge.label)}</span></span>`;
+          })()
+        : (!running && !error && hasUiSummary)
+          ? `<span class="pill ${pillClass} td-chat-ai-status" title="${esc(en ? "AI Summary" : "AI 总结")}"><span class="td-chat-pill-icon" aria-hidden="true">${statusIcons.ai}</span><span>${esc(statusText)}</span></span>`
+          : `<span class="pill ${pillClass}">${esc(statusText)}</span>`;
       const replyBodyHtml = hasUiSummary
-        ? renderSummaryFold(uiSummary, uiSummaryModel, reply, rawKey, rawExpansion.get(rawKey) === true, reviewBadgeHtml, pairedSubSteps)
+        ? renderSummaryFold(uiSummary, reply, rawKey, rawExpansion.get(rawKey) === true, { showBadge: false, pairedSubSteps })
         : `<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini") ? " data-live-reply" : ""}>${esc(reply)}</div>`;
       const progressText = cleanProgress(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
@@ -660,7 +674,7 @@
       const takeBodyHtml = !take
         ? ""
         : hasTakeUiSummary
-          ? renderSummaryFold(takeUiSummary, takeUiSummaryModel, take, takeRawKey, rawExpansion.get(takeRawKey) === true)
+          ? renderSummaryFold(takeUiSummary, take, takeRawKey, rawExpansion.get(takeRawKey) === true)
           : `<div class="td-chat-text">${esc(take)}</div>`;
       const takeHtml = (!suppressTake && take) ? `<div class="td-chat-message td-chat-request">
           <div class="td-chat-bubble td-chat-take-bubble" data-ctx-bubble="1" data-ctx-target="take" data-ctx-job-id="${esc(ctxJobId)}" data-ctx-summary-status="${esc(takeCtxStatus)}">
@@ -750,7 +764,7 @@
         <div class="td-chat-message">
           ${avatarWithTime(engineKey, engineName, replyTimeIso)}
           <div class="td-chat-bubble td-chat-reply-${engineKey}" data-ctx-bubble="1" data-ctx-target="reply" data-ctx-job-id="${esc(ctxJobId)}" data-ctx-summary-status="${esc(replyCtxStatus)}"${running ? ' data-ctx-running="1"' : ""}${fullLogPath ? ` data-ctx-log-path="${esc(fullLogPath)}"` : ""}>
-            <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
+            <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong>${primaryStatusHtml}${badges}</div>
             ${replyBodyHtml}
             ${hasUiSummary ? "" : subStepsHtml}
             ${changedFilesHtml}
