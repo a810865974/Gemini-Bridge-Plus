@@ -126,30 +126,42 @@ class TestP1AuditFixes(unittest.TestCase):
         self.assertEqual(_safe_resume_idle_seconds(1699999900.0, 1700000000.0), 100.0)
 
     def test_backfill_post_run_quota_syncs_session_deltas(self) -> None:
+        import tempfile
+        from pathlib import Path
         from gemini_bridge.gembridge_ext.multi_engine.job_runner import _JobRunState
+        from gemini_bridge.gembridge_ext.multi_engine.session_store import SessionStore
 
-        saved: list[tuple[str, dict]] = []
-        runner = object.__new__(_JobRunState)
-        runner.eng = "codex"
-        runner.job_id = "job_1"
-        runner.quota_before_5h = 90
-        runner.current_turn = 2
-        runner.job = {"threadId": "tid_q1"}
-        runner.mgr = MagicMock()
+        with tempfile.TemporaryDirectory() as td:
+            store = SessionStore(Path(td))
+            store.save_session_entry("tid_q1", {"turnCount": 2, "lastDelta5h": 0.0, "cumDelta5h": 3.0, "lastStatus": "completed"})
 
-        async def _fake_capture(_eng: str):
-            return {"codex5h": 85}
+            runner = object.__new__(_JobRunState)
+            runner.eng = "codex"
+            runner.job_id = "job_1"
+            runner.quota_before_5h = 90
+            runner.current_turn = 2
+            runner.job = {"threadId": "tid_q1"}
+            runner.mgr = MagicMock()
 
-        runner.mgr._capture_post_run_quota = _fake_capture
-        runner.mgr._update_usage_quota_after = lambda _jid, _q: None
-        runner.mgr._get_session_entry = lambda _tid: {"turnCount": 2, "lastDelta5h": 0.0, "cumDelta5h": 3.0}
-        runner.mgr._save_session_entry = lambda tid, rec: saved.append((tid, rec))
+            async def _fake_capture(_eng: str):
+                return {"codex5h": 85}
 
-        asyncio.run(runner._backfill_post_run_quota())
-        self.assertEqual(len(saved), 1)
-        self.assertEqual(saved[0][0], "tid_q1")
-        self.assertEqual(saved[0][1]["lastDelta5h"], 5.0)
-        self.assertEqual(saved[0][1]["cumDelta5h"], 8.0)
+            runner.mgr._capture_post_run_quota = _fake_capture
+            runner.mgr._update_usage_quota_after = lambda _jid, _q: None
+            runner.mgr._apply_session_quota_delta = store.apply_session_quota_delta
+
+            asyncio.run(runner._backfill_post_run_quota())
+            entry = store.get_session_entry("tid_q1") or {}
+            self.assertEqual(entry["lastDelta5h"], 5.0)
+            self.assertEqual(entry["cumDelta5h"], 8.0)
+
+            # Simulate newer turn B saving turnCount=3 before stale turn A backfills
+            store.save_session_entry("tid_q1", {"turnCount": 3, "lastDelta5h": 2.0, "cumDelta5h": 10.0, "lastStatus": "completed"})
+            self.assertTrue(store.apply_session_quota_delta("tid_q1", 4.0, turn_count=2))
+            after = store.get_session_entry("tid_q1") or {}
+            self.assertEqual(after["turnCount"], 3)
+            self.assertEqual(after["lastDelta5h"], 2.0)
+            self.assertEqual(after["cumDelta5h"], 14.0)
 
     def test_move_file_blocks_git_hooks_persistence_target(self) -> None:
         from pathlib import Path

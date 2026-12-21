@@ -93,6 +93,21 @@ class SessionStore:
             item = self.sessions_index.get(cid)
             return dict(item) if isinstance(item, dict) else None
 
+    def apply_session_quota_delta(self, conv_id: str, delta_5h: float, turn_count: int) -> bool:
+        """Atomically fold a post-run 5h quota delta into an existing session entry."""
+        cid = str(conv_id or "").strip()
+        if not cid or delta_5h <= 0.0:
+            return False
+        with self.lock:
+            cur = self.sessions_index.get(cid)
+            if not isinstance(cur, dict):
+                return False
+            if int(cur.get("turnCount") or 0) <= turn_count:
+                cur["lastDelta5h"] = delta_5h
+            cur["cumDelta5h"] = round(float(cur.get("cumDelta5h") or 0.0) + delta_5h, 2)
+            self._persist("sessions", self.sessions_path(), self.sessions_index)
+            return True
+
     def cooldown_path(self) -> Path:
         return self.state / COOLDOWN_FILENAME
 

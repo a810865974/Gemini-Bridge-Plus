@@ -1617,15 +1617,8 @@ class _JobRunState:
         delta_5h = round(max(0.0, float(self.quota_before_5h) - float(after_5h)), 2)
         if delta_5h <= 0.0:
             return
-        cur = self.mgr._get_session_entry(tid)
-        if not isinstance(cur, dict):
-            return
-        updated = dict(cur)
-        if int(cur.get("turnCount") or 0) <= self.current_turn:
-            updated["lastDelta5h"] = delta_5h
-        updated["cumDelta5h"] = round(float(cur.get("cumDelta5h") or 0.0) + delta_5h, 2)
         try:
-            await asyncio.to_thread(self.mgr._save_session_entry, tid, updated)
+            await asyncio.to_thread(self.mgr._apply_session_quota_delta, tid, delta_5h, self.current_turn)
         except Exception:
             pass
 

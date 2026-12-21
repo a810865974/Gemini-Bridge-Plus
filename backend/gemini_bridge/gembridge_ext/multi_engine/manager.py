@@ -120,6 +120,9 @@ class MultiEngineManager:
     def _get_session_entry(self, conv_id: str) -> dict[str, Any] | None:
         return self._session_store.get_session_entry(conv_id)
 
+    def _apply_session_quota_delta(self, conv_id: str, delta_5h: float, turn_count: int) -> bool:
+        return self._session_store.apply_session_quota_delta(conv_id, delta_5h, turn_count)
+
     def _record_cooldown(self, engine: str, resets_at_ts: float, reason: str) -> None:
         self._session_store.record_cooldown(engine, resets_at_ts, reason)
 
