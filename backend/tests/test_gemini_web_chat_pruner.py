@@ -102,16 +102,17 @@ class TestOwnedChatRegistry(unittest.TestCase):
             ids.append(cid)
         return ids
 
-    def test_twelve_chats_keep_ten_returns_oldest_two(self) -> None:
+    def test_seven_chats_keep_five_returns_oldest_two(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
-            self._seed(state_dir, 9222, 12)
+            self.assertEqual(DEFAULT_MAX_OWNED_CHATS, 5)
+            self._seed(state_dir, 9222, 7)
             self.assertEqual(
                 get_prune_candidates(state_dir, 9222, keep=DEFAULT_MAX_OWNED_CHATS),
                 ["chat_001", "chat_002"],
             )
             self.assertEqual(
-                get_prune_candidates(state_dir, 9222, keep=10, exclude_chat_id="chat_001"),
+                get_prune_candidates(state_dir, 9222, exclude_chat_id="chat_001"),
                 ["chat_002"],
             )
             # Unregistered manual chat ID is never returned as a candidate.
@@ -201,7 +202,7 @@ class TestPruneOldOwnedChats(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await _maybe_prune_owned_chats(drv, bad, state_dir, 9222))
             self.assertEqual(pool.leased, [])
 
-            self._seed(state_dir, 9222, 10)
+            self._seed(state_dir, 9222, 5)
             ok = SimpleNamespace(ok=True, url="https://gemini.google.com/app/owned_011", tab_id="t1")
             with patch(
                 "gemini_bridge.gembridge_ext.gemini_web.chat_pruner.time.time",

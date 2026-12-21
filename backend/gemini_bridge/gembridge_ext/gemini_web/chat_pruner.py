@@ -17,7 +17,7 @@ from .cdp_client import is_gemini_page_url
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MAX_OWNED_CHATS = 10
+DEFAULT_MAX_OWNED_CHATS = 5
 DEFAULT_MAX_DELETE_PER_TURN = 2
 MAX_REGISTRY_RECORDS = 200
 _REGISTRY_VERSION = 1

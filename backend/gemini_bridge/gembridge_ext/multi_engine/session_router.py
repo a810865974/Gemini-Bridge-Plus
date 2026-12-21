@@ -14,6 +14,7 @@ from .delegate_guard import HANDOFF_DIGEST_MAX_CHARS
 # Conservative auto-rotation thresholds (only rotate when clearly beneficial)
 AUTO_ROTATE_CONTEXT_TOKENS = 180_000
 AUTO_ROTATE_IDLE_SECONDS = 3600.0
+WEB_AUTO_ROTATE_IDLE_SECONDS = 1800.0
 AUTO_ROTATE_STALE_FILES_ANY = 3
 HANDOFF_FILES_CAP = 12
 AGY_CONTROLLED_RESUME_MAX_TOKENS = 450_000
@@ -231,6 +232,34 @@ def _format_rotation_note(action: str, reasons: list[str], stale_files: list[str
     return f"已自动轮换新会话并注入上轮交接摘要（原因：{detail}）。"
 
 
+def _session_idle_seconds(prev_sess: dict[str, Any], now_ts: float | None) -> float | None:
+    updated = prev_sess.get("updatedTs")
+    if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+        return None
+    elapsed = (time.time() if now_ts is None else float(now_ts)) - float(updated)
+    return elapsed if math.isfinite(elapsed) and elapsed >= 0 else None
+
+
+def _decide_web_auto_route(
+    cid: str, prev_sess: dict[str, Any], active_task_id: str, idle_seconds: float | None,
+) -> SessionRouteDecision:
+    reasons = []
+    previous_task = str(prev_sess.get("taskId") or "").strip()
+    current_task = str(active_task_id or "").strip()
+    if (previous_task or current_task) and previous_task != current_task:
+        reasons.append("task_changed")
+    if idle_seconds is not None and idle_seconds >= WEB_AUTO_ROTATE_IDLE_SECONDS:
+        reasons.append("idle_expired")
+    if str(prev_sess.get("lastStatus") or "").strip().lower() in ("failed", "error"):
+        reasons.append("prev_failed")
+    if not reasons:
+        return SessionRouteDecision(action="resume", effective_conv_id=cid)
+    return SessionRouteDecision(
+        action="fresh_clean", effective_conv_id="", rotated_from=cid, reasons=reasons,
+        note=f"已自动新开 Web 会话（原因：{', '.join(reasons)}）。",
+    )
+
+
 def decide_session_route(
     *,
     policy: str,
@@ -242,6 +271,7 @@ def decide_session_route(
     now_ts: float | None = None,
     context_rotate_tokens: int = AUTO_ROTATE_CONTEXT_TOKENS,
     idle_rotate_seconds: float = AUTO_ROTATE_IDLE_SECONDS,
+    active_task_id: str = "",
     effort: str = "",
     readonly: bool = False,
 ) -> SessionRouteDecision:
@@ -289,27 +319,18 @@ def decide_session_route(
         )
 
     # policy == "auto"
+    idle_seconds = _session_idle_seconds(prev_sess, now_ts)
     if eng in ("gemini_web", "gemini_web_2", "copilot_web"):
-        return SessionRouteDecision(action="resume", effective_conv_id=cid)
+        return _decide_web_auto_route(cid, prev_sess, active_task_id, idle_seconds)
 
     reasons: list[str] = []
-    # 1. High-confidence single-call context pressure
     live_ctx = _observed_context_tokens(prev_sess, eng)
     if live_ctx is not None and live_ctx >= context_rotate_tokens:
         reasons.append("context_high")
 
     # 2. Idle expiry past prompt-cache lifetime
-    ts_now = time.time() if now_ts is None else float(now_ts)
-    raw_prev_ts = prev_sess.get("updatedTs")
-    idle_seconds: float | None = None
-    if isinstance(raw_prev_ts, (int, float)) and not isinstance(raw_prev_ts, bool):
-        prev_ts_f = float(raw_prev_ts)
-        if math.isfinite(prev_ts_f) and math.isfinite(ts_now):
-            elapsed = ts_now - prev_ts_f
-            if elapsed >= 0.0:
-                idle_seconds = elapsed
-                if idle_seconds >= idle_rotate_seconds:
-                    reasons.append("idle_expired")
+    if idle_seconds is not None and idle_seconds >= idle_rotate_seconds:
+        reasons.append("idle_expired")
 
     # 3. Previous turn ended in hard failure
     last_status = str(prev_sess.get("lastStatus") or "").strip().lower()

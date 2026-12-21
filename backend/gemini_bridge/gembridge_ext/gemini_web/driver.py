@@ -315,17 +315,15 @@ async def _navigate_to_url(cdp: CdpSession, url: str) -> None:
 
 def _resolve_tab_reset_state(
     pool: ChromeTabPool, lease_tab_id: str, tab_id: str | None,
-    new_chat: bool, reuse_chat_limit: str | None, resume_by_url: bool,
+    new_chat: bool, resume_by_url: bool,
 ) -> tuple[bool, bool, str]:
     was_dirty = pool.is_dirty(lease_tab_id)
     if was_dirty:
         return True, not resume_by_url, ("dirty_tab_reload" if resume_by_url else "dirty_tab")
     if tab_id and lease_tab_id != tab_id and not resume_by_url:
         return False, True, "tab_changed"
-    if reuse_chat_limit is not None and not tab_id and not resume_by_url:
-        reset = pool.decide_new_chat(lease_tab_id, reuse_chat_limit, False)
-        return False, reset, (f"reuse_limit:{reuse_chat_limit}" if reset else "")
-    return False, new_chat, ("new_chat" if new_chat else "")
+    reset = new_chat or (not tab_id and not resume_by_url)
+    return False, reset, ("new_chat" if reset else "")
 
 
 class _LoginRequired(Exception):
@@ -1496,6 +1494,24 @@ def _classify_empty_recheck(
     return "safe_to_retry"
 
 
+def _emit(cb: Any, *args: Any) -> None:
+    if callable(cb):
+        try:
+            cb(*args)
+        except Exception:
+            return
+
+
+def _reset_retry_result(result: GeminiWebResult) -> None:
+    result.status = "ok"
+    result.error = ""
+    result.text = ""
+    result.thoughts = ""
+    result.rid = ""
+    result.rcid = ""
+    result.protocol = ""
+
+
 class GeminiWebDriver:
     def __init__(self, pool: ChromeTabPool | None = None, config: ChromePoolConfig | None = None):
         self.pool = pool or ChromeTabPool(config)
@@ -1515,18 +1531,11 @@ class GeminiWebDriver:
 
     async def ask(self, prompt, *, thinking_level="auto", model="auto", new_chat=False, tab_id=None,
                   complexity=None, skip_if_followup=None, strict_model: bool = False,
-                  files=None, download_media=False, timeout_s=0.0, reuse_chat_limit: str | None = None,
+                  files=None, download_media=False, timeout_s=0.0,
                   target_url: str = "",
                   cancel_event: asyncio.Event | None = None,
                   on_progress: Any = None, on_event: Any = None, on_text: Any = None,
                   on_model_applied: Any = None) -> GeminiWebResult:
-        def _emit(cb: Any, *args: Any) -> None:
-            if callable(cb):
-                try:
-                    cb(*args)
-                except Exception:
-                    pass
-
         start = monotonic()
         result = GeminiWebResult(False, "")
         task_id = uuid.uuid4().hex
@@ -1550,7 +1559,7 @@ class GeminiWebDriver:
                 tmp_prompt_file: Path | None = None
                 try:
                     was_dirty, reset, reason = _resolve_tab_reset_state(
-                        self.pool, lease.tab_id, tab_id, new_chat, reuse_chat_limit, resume_by_url,
+                        self.pool, lease.tab_id, tab_id, new_chat, resume_by_url,
                     )
                     if reason:
                         result.tab_reset_reason = reason
@@ -1662,13 +1671,7 @@ class GeminiWebDriver:
                         nonlocal cur_task_id
                         await clear_net_tap_turn(cdp, cur_task_id)
                         cur_task_id = uuid.uuid4().hex
-                        result.status = "ok"
-                        result.error = ""
-                        result.text = ""
-                        result.thoughts = ""
-                        result.rid = ""
-                        result.rcid = ""
-                        result.protocol = ""
+                        _reset_retry_result(result)
                         if reason == "zero_signal_stall":
                             result.zero_signal_fresh = True
                         self.pool.check_cooldown()
@@ -1963,12 +1966,6 @@ class GeminiWebDriver:
         *, connector_name: str | None = None,
         on_progress: Any = None, on_event: Any = None, on_text: Any = None,
     ):
-        def _emit(cb: Any, *args: Any) -> None:
-            if callable(cb):
-                try:
-                    cb(*args)
-                except Exception:
-                    pass
         def _apply_turn_fields(payload: dict[str, Any]) -> None:
             for key in ("text", "thoughts", "protocol", "cid", "rid", "rcid"):
                 val = payload.get(key)
@@ -2003,7 +2000,7 @@ class GeminiWebDriver:
                     await asyncio.sleep(0.15)
             raise CdpError(last_err or "Full network tap read failed")
 
-        prev = (0, 0, 0, 0, "")
+        prev = (0, 0, 0, "")
         changed = monotonic()
         fallback_at = changed + 1.5
         pending = True

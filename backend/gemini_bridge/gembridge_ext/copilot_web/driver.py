@@ -1,7 +1,6 @@
 """Lightweight DOM-driven CDP driver for Microsoft Copilot Web (copilot.cloud.microsoft).
 
-Reuses the existing local Chrome CDP instance (default port 9222) and reuses a
-single persistent Copilot conversation tab by default (temporary_chat=False).
+Reuses an existing Copilot tab or creates one in the background on cold start.
 Never calls Page.bringToFront or foreground /json/new, preserving Windows
 Virtual Desktop 2 isolation.
 """
@@ -26,12 +25,12 @@ from ..gemini_web.cdp_client import (
     list_targets,
 )
 from ..gemini_web.cdp_helpers import _safe_int, _sleep_or_cancel
+from .chat_pruner import COPILOT_HOSTS, extract_copilot_chat_id
 from .downloads import extract_copilot_blob_downloads
 from .repo_archive import _ARCHIVE_TRACKER
 from .upload_guard import COPILOT_MSG_SELECTOR, CopilotUploadMonitor, click_send_and_verify, wait_for_upload_ready
 
 COPILOT_HOME_URL = "https://copilot.cloud.microsoft/"
-_COPILOT_HOSTS = frozenset({"copilot.cloud.microsoft", "m365.cloud.microsoft", "copilot.microsoft.com"})
 _SETTLE_GRACE_S = 1.0
 _RETRY_ERROR_GRACE_S = 3.0
 _POLL_INTERVAL_S = 0.4
@@ -361,7 +360,7 @@ def is_copilot_url(url: str) -> bool:
     if (parsed.scheme or "").lower() not in ("http", "https"):
         return False
     host = (parsed.hostname or "").lower()
-    return host in _COPILOT_HOSTS
+    return host in COPILOT_HOSTS
 
 
 async def list_copilot_tabs(port: int = DEFAULT_CDP_PORT, *, timeout: float = 3.0) -> list[dict[str, Any]]:
@@ -501,6 +500,7 @@ _COPILOT_STATE_FN_JS = r"""
   const omitText = typeof prevSig === 'string' && prevSig.length > 0 && sig === prevSig && !done;
   return {
     url: location.href || '',
+    documentStart: performance.timeOrigin,
     login: /login\.microsoftonline\.com|login\.live\.com/i.test(location.hostname || ''),
     ready: document.readyState === 'complete' && !!(box && vis(box)),
     count: responses.length,
@@ -727,6 +727,46 @@ class CopilotWebDriver:
             "_created": True,
         }
 
+    async def _route_chat(self, cdp: CdpSession, tab: dict, new_chat: bool, target_url: str) -> None:
+        destination = COPILOT_HOME_URL if new_chat else target_url.strip()
+        if not destination:
+            return
+        if not new_chat and not extract_copilot_chat_id(destination):
+            raise CdpError("无效的 Copilot 续聊地址。")
+        tab["_new_chat"] = new_chat
+        tab["_target"] = destination
+        if new_chat and tab.get("_created"):
+            return
+        current = await cdp.eval("location.href", timeout=3.0)
+        tab["_prior_chat"] = extract_copilot_chat_id(current)
+        if not new_chat and (
+            current == destination
+            or (
+                isinstance(current, str)
+                and urlparse(current).hostname == urlparse(destination).hostname
+                and tab["_prior_chat"] == extract_copilot_chat_id(destination)
+            )
+        ):
+            return
+        tab["_previous_document"] = await cdp.eval("performance.timeOrigin", timeout=3.0)
+        result = await cdp.send("Page.navigate", {"url": destination}, timeout=8.0)
+        if result.get("errorText"):
+            raise CdpError(result["errorText"])
+        tab.update(url=destination, _created=new_chat)
+
+    @staticmethod
+    def _check_chat(tab: dict, state: dict) -> None:
+        if not tab.get("_target"):
+            return
+        url = str(state.get("url") or "")
+        if tab["_new_chat"]:
+            if (not is_copilot_url(url) or urlparse(url).path.rstrip("/") not in ("", "/chat", "/chats")
+                    or state.get("count") or state.get("generating")):
+                raise CdpError("未确认 Copilot 已进入空白对话，已中止发送。")
+        elif (urlparse(url).hostname != urlparse(tab["_target"]).hostname
+              or extract_copilot_chat_id(url) != extract_copilot_chat_id(tab["_target"])):
+            raise CdpError("Copilot 当前对话与续聊目标不一致。")
+
     async def _cdp_click(self, cdp: CdpSession, x: float, y: float, deadline: float | None = None) -> None:
         await cdp.send(
             "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=_model_timeout(deadline, 2.0),
@@ -792,7 +832,7 @@ class CopilotWebDriver:
         await self._cdp_click(cdp, float(btn["x"]), float(btn["y"]), deadline=deadline)
         menu_opened = True
         try:
-            if await _sleep_or_cancel(_model_timeout(deadline, 0.15), cancel_event):
+            if await _sleep_or_cancel(_model_timeout(deadline, 0.25), cancel_event):
                 return ""
             sub_js = r"""(() => {
                 const el = [...document.querySelectorAll('[role="menuitem"], .fui-MenuItem')].find(item => {
@@ -1211,17 +1251,10 @@ class CopilotWebDriver:
         finally:
             await cdp.close()
 
-    async def _prepare_and_submit(
-        self, cdp: CdpSession, tab: dict[str, Any], clean_prompt: str, model: str,
-        files: list[str | Path] | None, attach_repo_root: str | Path | None,
-        cancel_event: asyncio.Event | None, on_progress: Callable[[str], None] | None,
-        total_deadline: float, t0: float, cancelled: Callable[[], CopilotWebResult],
-        timed_out: Callable[[str], CopilotWebResult],
-    ) -> dict[str, Any] | CopilotWebResult:
-        tab_id = tab.get("id") or ""
-        # Wait for page input ready (longer for newly opened tab after cold start)
+    async def _wait_chat_ready(self, cdp, tab, cancel_event, total_deadline, t0, cancelled, timed_out):
         started = time.monotonic()
-        ready_wait_s = _COLD_OPEN_READY_TIMEOUT_S if tab.get("_created") else _EXISTING_TAB_READY_TIMEOUT_S
+        cold = tab.get("_created") or "_previous_document" in tab
+        ready_wait_s = _COLD_OPEN_READY_TIMEOUT_S if cold else _EXISTING_TAB_READY_TIMEOUT_S
         ready_deadline = min(started + ready_wait_s, total_deadline)
         stopped = False
         st0: dict[str, Any] = {}
@@ -1230,10 +1263,15 @@ class CopilotWebDriver:
                 return cancelled()
             if time.monotonic() >= total_deadline:
                 return timed_out(str(st0.get("url") or tab["url"]))
-            cand = await cdp.eval(_COPILOT_STATE_JS, timeout=4.0)
+            try:
+                cand = await cdp.eval(_COPILOT_STATE_JS, timeout=4.0)
+            except CdpError:
+                if not cold:
+                    raise
+                cand = None
             if cancel_event is not None and cancel_event.is_set():
                 return cancelled()
-            if isinstance(cand, dict):
+            if isinstance(cand, dict) and cand.get("documentStart") != tab.get("_previous_document", -1):
                 st0 = cand
                 if st0.get("login"):
                     return CopilotWebResult(
@@ -1243,8 +1281,10 @@ class CopilotWebDriver:
                         url=str(st0.get("url") or tab["url"]),
                         elapsed_ms=int((time.perf_counter() - t0) * 1000),
                     )
+                if st0.get("ready") or st0.get("generating"):
+                    self._check_chat(tab, st0)
                 if st0.get("ready") and not st0.get("generating"):
-                    break
+                    return st0
                 if st0.get("generating") and not stopped and time.monotonic() >= started + 2.0:
                     stopped = True
                     await self._stop_generation(cdp)
@@ -1261,6 +1301,17 @@ class CopilotWebDriver:
                 elapsed_ms=int((time.perf_counter() - t0) * 1000),
             )
 
+    async def _prepare_and_submit(
+        self, cdp: CdpSession, tab: dict[str, Any], clean_prompt: str, model: str,
+        files: list[str | Path] | None, attach_repo_root: str | Path | None,
+        cancel_event: asyncio.Event | None, on_progress: Callable[[str], None] | None,
+        total_deadline: float, t0: float, cancelled: Callable[[], CopilotWebResult],
+        timed_out: Callable[[str], CopilotWebResult],
+    ) -> dict[str, Any] | CopilotWebResult:
+        tab_id = tab.get("id") or ""
+        st0 = await self._wait_chat_ready(cdp, tab, cancel_event, total_deadline, t0, cancelled, timed_out)
+        if isinstance(st0, CopilotWebResult):
+            return st0
         model = str(model or "").strip() or "deep"
         try:
             await self._select_model(
@@ -1293,8 +1344,10 @@ class CopilotWebDriver:
                 if on_progress:
                     on_progress("正在打包仓库为 PDF 附件并上传至 Copilot...")
                 try:
+                    cid = extract_copilot_chat_id(st0.get("url"))
+                    archive_key = f"{tab_id}:{cid}" if cid else tab_id
                     plan = await asyncio.to_thread(
-                        _ARCHIVE_TRACKER.prepare, self.port, tab_id, attach_repo_root,
+                        _ARCHIVE_TRACKER.prepare, self.port, archive_key, attach_repo_root,
                         tab_created=bool(tab.get("_created")), full_builder=build_repo_archive_pdf,
                     )
                     if plan.pdf_path is not None:
@@ -1302,8 +1355,10 @@ class CopilotWebDriver:
                         upload_paths.append(tmp_repo_pdf)
                     if plan.prompt_prefix:
                         effective_prompt = plan.prompt_prefix + clean_prompt
-                    self._pending_archive_commit = (tab_id, Path(attach_repo_root), plan.hashes)
+                    self._pending_archive_commit = (archive_key, Path(attach_repo_root), plan.hashes)
                 except (FileNotFoundError, RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                    if tab.get("_new_chat"):
+                        raise CdpError(f"新对话全量仓库 PDF 打包失败：{exc}") from exc
                     if on_progress:
                         on_progress(f"仓库 PDF 打包跳过（{exc}），继续纯文本提问...")
                     tmp_repo_pdf = None
@@ -1337,6 +1392,9 @@ class CopilotWebDriver:
                 return cancelled()
             if time.monotonic() >= total_deadline:
                 return timed_out(str(st0.get("url") or tab["url"]))
+            if tab.get("_target"):
+                latest_state = await cdp.eval(_COPILOT_STATE_JS, timeout=4.0)
+                self._check_chat(tab, latest_state if isinstance(latest_state, dict) else {})
             submitted = await self._submit_prompt(
                 cdp, effective_prompt, cancel_event=cancel_event, deadline=total_deadline
             )
@@ -1357,10 +1415,28 @@ class CopilotWebDriver:
                     pass
         return st0
 
+    async def _close_turn(self, cdp, stop, cancellation):
+        # Keep the port locked until Stop and close finish, even on a second cancel.
+        cleanup = asyncio.create_task(self._finish_session(cdp, stop))
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as exc:
+                cancellation = cancellation or exc
+            except Exception:
+                break
+        if cancellation is not None:
+            if not cleanup.cancelled():
+                cleanup.exception()
+            raise cancellation
+        cleanup.result()
+
     async def ask(
         self,
         prompt: str,
         *,
+        new_chat: bool = False,
+        target_url: str = "",
         model: str = "deep",
         files: list[str | Path] | None = None,
         attach_repo_root: str | Path | None = None,
@@ -1428,6 +1504,7 @@ class CopilotWebDriver:
                 await cdp.connect(timeout=8.0)
                 if time.monotonic() >= total_deadline:
                     return timed_out(str(tab.get("url") or ""))
+                await self._route_chat(cdp, tab, new_chat, target_url)
                 prepared = await self._prepare_and_submit(
                     cdp, tab, clean_prompt, model, files, attach_repo_root, cancel_event,
                     on_progress, total_deadline, t0, cancelled, timed_out,
@@ -1465,7 +1542,13 @@ class CopilotWebDriver:
                                 on_progress=on_progress, on_text=on_text,
                             )
                 response_done = status == "ok"
-                _ARCHIVE_TRACKER.finalize_turn(self.port, getattr(self, "_pending_archive_commit", None), status=status, text=text)
+                pending = getattr(self, "_pending_archive_commit", None)
+                cid = extract_copilot_chat_id(latest_url)
+                if new_chat and cid and cid == tab.get("_prior_chat"):
+                    raise CdpError("Copilot 返回了原对话，已取消登记。")
+                if new_chat and pending and cid:
+                    pending = (f"{tab_id}:{cid}", *pending[1:])
+                _ARCHIVE_TRACKER.finalize_turn(self.port, pending, status=status, text=text)
                 downloaded_files: list[dict[str, Any]] = []
                 if cancel_event is not None and cancel_event.is_set():
                     status, err = "cancelled", ""
@@ -1490,19 +1573,6 @@ class CopilotWebDriver:
                     or (cancel_event is not None and cancel_event.is_set())
                     or status in ("timeout", "stalled")
                 )
-                # Keep the port locked until Stop and close finish, even on a second cancel.
-                cleanup = asyncio.create_task(self._finish_session(cdp, stop))
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError as exc:
-                        cancellation = cancellation or exc
-                    except Exception:
-                        break
-                if cancellation is not None:
-                    if not cleanup.cancelled():
-                        cleanup.exception()
-                    raise cancellation
-                cleanup.result()
+                await self._close_turn(cdp, stop, cancellation)
         finally:
             lock.release()

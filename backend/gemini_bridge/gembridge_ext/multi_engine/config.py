@@ -125,7 +125,6 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "geminiWebEffortPolicy": _web_choice("geminiWebEffortPolicy", GEMINI_WEB_EFFORT_POLICIES),
         "geminiWebWindowMode": _web_choice("geminiWebWindowMode", {"minimized", "foreground", "secondary_desktop"}),
         "geminiWebIdleReloadMin": _web_int("geminiWebIdleReloadMin", 1, 10080, allow_zero=True),
-        "geminiWebReuseChatLimit": _web_choice("geminiWebReuseChatLimit", {"1", "5", "20", "auto"}),
         "geminiWebMaxTabs": _web_int("geminiWebMaxTabs", 1, 4),
         "geminiWebClosedLoopReview": normalize_closed_loop_review_mode(
             _pick("geminiWebClosedLoopReview", DEFAULT_CONFIG["geminiWebClosedLoopReview"]),

@@ -51,11 +51,11 @@ class ChromePoolHardeningTests(unittest.TestCase):
     def test_dirty_tab_forces_new_chat_and_clears_on_consume(self) -> None:
         pool = ChromeTabPool(ChromePoolConfig())
         self.assertFalse(pool.is_dirty("t1"))
-        self.assertFalse(pool.decide_new_chat("t1", "5", has_explicit_conversation_id=True))
+        self.assertFalse(pool.decide_new_chat("t1", has_explicit_conversation_id=True))
 
         pool.mark_dirty("t1")
         self.assertTrue(pool.is_dirty("t1"))
-        self.assertTrue(pool.decide_new_chat("t1", "5", has_explicit_conversation_id=True))
+        self.assertTrue(pool.decide_new_chat("t1", has_explicit_conversation_id=True))
         self.assertTrue(pool.consume_dirty("t1"))
         self.assertFalse(pool.is_dirty("t1"))
         self.assertFalse(pool.consume_dirty("t1"))

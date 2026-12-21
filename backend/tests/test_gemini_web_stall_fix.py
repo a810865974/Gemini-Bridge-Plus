@@ -164,7 +164,7 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
             f"Must not report approved when click failed: {progress_msgs}",
         )
 
-    async def test_force_new_chat_bypasses_reuse_chat_limit(self):
+    async def test_force_new_chat_and_missing_id_ignore_old_url(self):
         from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner as gwr
 
         calls: list[dict] = []
@@ -178,12 +178,12 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
             res_force = await gwr.run_gemini_web_consult(
                 prompt="fresh review",
                 conversation_id="tab-old",
-                config={"geminiWebReuseChatLimit": "auto"},
+                target_url="https://gemini.google.com/app/old123",
                 force_new_chat=True,
             )
             res_default = await gwr.run_gemini_web_consult(
                 prompt="normal review",
-                config={"geminiWebReuseChatLimit": "auto"},
+                target_url="https://gemini.google.com/app/old123",
                 force_new_chat=False,
             )
 
@@ -194,7 +194,8 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(res_default["status"], "completed")
         self.assertTrue(calls[1].get("new_chat"))
-        self.assertEqual(calls[1].get("reuse_chat_limit"), "auto")
+        self.assertNotIn("reuse_chat_limit", calls[1])
+        self.assertEqual([c["target_url"] for c in calls], ["", ""])
 
     async def test_job_runner_propagates_force_new_chat_for_policies_and_rejected_conv(self):
         import tempfile
@@ -513,8 +514,8 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
             def is_dirty(self, tab_id: str) -> bool:
                 return False
 
-            def decide_new_chat(self, *a, **kw) -> bool:
-                return False
+            def decide_new_chat(self, tab_id, has_explicit_conversation_id) -> bool:
+                return not has_explicit_conversation_id
 
             def consume_dirty(self, tab_id: str) -> bool:
                 return False

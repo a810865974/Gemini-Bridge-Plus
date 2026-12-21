@@ -99,7 +99,7 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
     def test_web_settings_round_trip_and_pool_conversion(self) -> None:
         settings = {
             "geminiWebWindowMode": "foreground", "geminiWebIdleReloadMin": 12,
-            "geminiWebReuseChatLimit": "20", "geminiWebMaxTabs": 3,
+            "geminiWebMaxTabs": 3,
             "geminiWebMinSendIntervalSec": 7, "geminiWebCooldownSec": 80,
             "geminiWebStallTimeoutSec": 70,
             "geminiWebPort": 9333, "geminiWebProfileDir": r"C:\Web Profile",
@@ -132,23 +132,18 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
                 "geminiWebTimeoutSec": 180, "geminiWebReuseChatLimit": "invalid",
             })
             self.assertEqual(cfg["geminiWebWindowMode"], "minimized")
-            self.assertEqual(cfg["geminiWebReuseChatLimit"], "1")
+            self.assertNotIn("geminiWebReuseChatLimit", cfg)
             self.assertNotIn("geminiWebTimeoutSec", cfg)
             self.assertNotIn("defaultTimeoutSec", cfg)
             self.assertEqual(runner.build_chrome_pool_config(cfg).idle_reload_s, 0)
 
-    def test_reuse_chat_limits(self) -> None:
-        for limit, count in (("1", 1), ("5", 5), ("20", 20), ("auto", 6)):
-            with self.subTest(limit=limit):
-                cfg = save_multi_engine_config(self.state_dir, {"geminiWebReuseChatLimit": limit})
-                self.assertEqual(cfg["geminiWebReuseChatLimit"], limit)
-                pool = ChromeTabPool()
-                for _ in range(count):
-                    self.assertEqual(pool.decide_new_chat("a", limit, False), limit == "1")
-                    pool.record_turn("a", False)
-                self.assertTrue(pool.decide_new_chat("a", limit, False))
-                self.assertFalse(pool.decide_new_chat("a", limit, True))
-                self.assertEqual(pool.decide_new_chat("b", limit, False), limit == "1")
+    def test_only_explicit_clean_tab_resumes(self) -> None:
+        pool = ChromeTabPool()
+        pool.record_turn("a", False)
+        self.assertTrue(pool.decide_new_chat("a", False))
+        self.assertFalse(pool.decide_new_chat("a", True))
+        pool.mark_dirty("a")
+        self.assertTrue(pool.decide_new_chat("a", True))
 
     def test_disabled_even_with_override(self) -> None:
         save_multi_engine_config(self.state_dir, {"geminiWebEnabled": False})

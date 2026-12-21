@@ -12,22 +12,15 @@
     agy: ENGINE_META?.agy?.avatar || "icons/avatar-agy.png",
     copilot_web: ENGINE_META?.copilot_web?.avatar || "icons/avatar-copilot.png",
   };
-  const mergeActions = new Set([
-    "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
-    "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
-    "write_file", "write_project_files", "run_command", "run_task",
-    "file_access_scope", "delete_file", "move_file", "create_directory", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab",
-    "window_screenshot", "read_image", "checkpoints_list", "checkpoints_restore",
-  ]);
   const verifyActions = new Set([
-    "run_command", "window_screenshot", "git_read", "run_task", "command_status", "task_status",
+    "run_command", "run_checks", "window_screenshot", "git_read", "run_task", "command_status", "task_status",
   ]);
   const readOnlyProbeActions = new Set([
     "read_file", "read_lines", "read_project_files", "search_files",
     "list_directory", "project_inspect", "git_read", "file_access_scope",
   ]);
   const softMissRe = /not found|no such file|not exist|不存在|未找到|no matches|无匹配/i;
-  const canMerge = (st) => mergeActions.has(st.action);
+  const canMerge = (st) => Boolean(st?.action);
   const logIcons = {
     copy: '<path d="M9 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3"/><rect x="9" y="3" width="6" height="4" rx="1"/>',
     reveal: '<path d="M3 17V6a2 2 0 0 1 2-2h4l2 3h7a2 2 0 0 1 2 2v2M3 17l3-6h16l-3 8H5a2 2 0 0 1-2-2Z"/>',
@@ -284,7 +277,7 @@
       }
       return { rows: probeRows };
     }
-    if (step.action === "run_command") {
+    if (step.action === "run_command" || step.action === "run_checks") {
       const split = summary.lastIndexOf(scopeSeparator);
       if (split === -1) return { command: summary };
       const cwd = summary.slice(split + scopeSeparator.length);
@@ -1038,7 +1031,7 @@
                 ? ({ 读取: "Read", 修改: "Edit", 写入: "Write" }[verb] || formatAction(act))
                 : (verb || formatAction(act));
               addItem(`${verbLabel} ${shortNames}`);
-            } else if (act === "run_command" && struct?.command) {
+            } else if ((act === "run_command" || act === "run_checks") && struct?.command) {
               const cmd = struct.command.replace(/\s+/g, " ").trim();
               const shortCmd = cmd.length > 36 ? `${cmd.slice(0, 36)}…` : cmd;
               addItem(`${en ? "Run" : "运行"} ${shortCmd}`);

@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 import time
 from typing import Any, Callable
 
+from ...settings import state_dir
+from ..copilot_web.chat_pruner import (
+    extract_copilot_chat_id, get_prune_candidates, prune_old_owned_chats, record_owned_chat,
+)
 from ..copilot_web.downloads import format_downloaded_files_note, summarize_downloaded_files
-from ..copilot_web.driver import COPILOT_HOME_URL, CopilotWebDriver, CopilotWebResult
-from ..gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError
+from ..copilot_web.driver import COPILOT_HOME_URL, CopilotWebDriver, CopilotWebResult, list_copilot_tabs
+from ..gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError, CdpSession
 from ..gemini_web.chrome_pool import ChromePoolConfig, ensure_chrome_running
 
 
@@ -90,10 +95,47 @@ def _cancelled_result(note: str) -> dict[str, Any]:
     }
 
 
+logger = logging.getLogger(__name__)
+_PRUNE_TASKS: set[asyncio.Task] = set()
+
+
+async def _prune_in_background(driver, res, directory, port, cid):
+    try:
+        async with driver._lock(), asyncio.timeout(12):
+            tabs = await list_copilot_tabs(port)
+            tab = next((t for t in tabs if t["id"] == res.tab_id and t["url"] == res.url), None)
+            if not tab:
+                return
+            cdp = CdpSession(tab["wsUrl"])
+            try:
+                await cdp.connect(timeout=3.0)
+                if await cdp.eval("location.href", timeout=2.0) == res.url:
+                    await prune_old_owned_chats(cdp, directory, port, exclude_chat_id=cid)
+            finally:
+                await cdp.close()
+    except Exception as exc:
+        logger.debug("Copilot background cleanup failed on port %s: %s", port, exc)
+
+
+def _maintain_owned_chats(driver, res, port, *, allow_register_new: bool) -> None:
+    try:
+        directory = state_dir()
+        cid = record_owned_chat(directory, port, res.url, create_if_missing=allow_register_new)
+        if cid and get_prune_candidates(directory, port, exclude_chat_id=cid):
+            task = asyncio.create_task(_prune_in_background(driver, res, directory, port, cid))
+            _PRUNE_TASKS.add(task)
+            task.add_done_callback(_PRUNE_TASKS.discard)
+    except Exception as exc:
+        logger.debug("Copilot ownership update failed on port %s: %s", port, exc)
+
+
 async def run_copilot_web_consult(
     *,
     prompt: str,
     model: str = "deep",
+    conversation_id: str = "",
+    target_url: str = "",
+    force_new_chat: bool = False,
     project_root: Path | None = None,
     target_files: list[str] | None = None,
     timeout_sec: int = 0,
@@ -112,6 +154,7 @@ async def run_copilot_web_consult(
     attach_repo = bool(project_root is not None and "__NO_REPO_PDF__" not in raw_targets)
 
     driver = CopilotWebDriver(port=port, stall_timeout_s=stall_s)
+    new_chat = force_new_chat or not str(conversation_id or "").strip()
 
     if cancel_event is not None and cancel_event.is_set():
         return _cancelled_result("cancelled before start")
@@ -146,6 +189,7 @@ async def run_copilot_web_consult(
     ask_task = asyncio.create_task(
         driver.ask(
             prompt,
+            new_chat=new_chat, target_url="" if new_chat else target_url,
             model=str(model or "").strip() or "deep",
             attach_repo_root=project_root if attach_repo else None,
             timeout_s=eff_timeout,
@@ -213,14 +257,8 @@ async def run_copilot_web_consult(
             cancel_waiter.cancel()
 
     if res.status == "cancelled":
-        return {
-            "status": "interrupted",
-            "threadId": res.tab_id or "",
-            "assistantText": res.text or "",
-            "error": "任务已取消",
-            "errorKind": "cancelled",
-            "rawLog": "[copilot_web] cancelled by user\n",
-        }
+        return {**_cancelled_result("cancelled by user"), "threadId": res.tab_id or "",
+                "assistantText": res.text or ""}
 
     if on_model_applied and res.model_label:
         try:
@@ -233,6 +271,8 @@ async def run_copilot_web_consult(
         except Exception:
             pass
 
+    if res.ok and not (cancel_event and cancel_event.is_set()):
+        _maintain_owned_chats(driver, res, port, allow_register_new=bool(new_chat))
     return _format_result(res, port, prompt)
 
 
@@ -278,6 +318,7 @@ def _format_result(res: CopilotWebResult, port: int, prompt: str) -> dict[str, A
     return {
         "status": status,
         "threadId": res.tab_id or "",
+        "chatUrl": res.url if (res.ok and extract_copilot_chat_id(res.url)) else "",
         "assistantText": assistant_text,
         "error": res.error or ("" if res.ok else f"Copilot Web {res.status}"),
         "errorKind": error_kind,

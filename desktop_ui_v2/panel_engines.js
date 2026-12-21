@@ -5,7 +5,7 @@ const AUTO_SAVE_IDS = new Set([
   "me-mode", "me-max-retry-rounds", "me-codex-enabled", "me-codex-effort",
   "me-agy-enabled", "me-agy-effort", "me-prompt-hygiene", "me-inject-repo-map",
   "me-gw-enabled", "me-gw2-enabled", "me-cw-enabled", "me-gw-switch-threshold",
-  "me-gw-window-mode", "me-gw-idle-reload", "me-gw-reuse-limit",
+  "me-gw-window-mode", "me-gw-idle-reload",
   "me-gw-model", "me-gw-effort", "me-gw-max-tabs", "me-gw-closed-loop", "me-gw-auto-approve-mcp", "me-gw-min-interval", "me-gw-cooldown",
   "me-gw-stall-timeout", "me-gw-port", "me-gw-profile-dir",
   "me-gw2-port", "me-gw2-profile-dir",
@@ -335,7 +335,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     setControlVal("me-gw-switch-threshold", cfg.geminiWebSwitchThresholdPct, 15);
     setControlVal("me-gw-window-mode", cfg.geminiWebWindowMode, "minimized");
     setControlVal("me-gw-idle-reload", cfg.geminiWebIdleReloadMin, 60);
-    setControlVal("me-gw-reuse-limit", cfg.geminiWebReuseChatLimit, "1");
     const gwProbe = getInitialGeminiWebProbe();
     if (gwProbe && !state.meGwProbe) state.meGwProbe = gwProbe;
     renderGeminiWebModelOptions(gwProbe?.models, cfg.geminiWebModelPolicy || "auto");
@@ -458,7 +457,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       geminiWebEffortPolicy: document.getElementById("me-gw-effort")?.value || prev.geminiWebEffortPolicy || "auto",
       geminiWebWindowMode: document.getElementById("me-gw-window-mode")?.value || prev.geminiWebWindowMode || "minimized",
       geminiWebIdleReloadMin: parseIntSafe("me-gw-idle-reload", prev.geminiWebIdleReloadMin ?? 60, { min: 0, max: 10080 }),
-      geminiWebReuseChatLimit: document.getElementById("me-gw-reuse-limit")?.value || prev.geminiWebReuseChatLimit || "1",
       geminiWebMaxTabs: parseIntSafe("me-gw-max-tabs", prev.geminiWebMaxTabs ?? 2, { min: 1, max: 4 }),
       geminiWebClosedLoopReview: document.getElementById("me-gw-closed-loop")
         ? document.getElementById("me-gw-closed-loop").value
@@ -801,15 +799,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       <option value="60" selected>${esc(t("eng.gw.idle60"))}</option>
                       <option value="180">${esc(t("eng.gw.idle180"))}</option>
                       <option value="0">${esc(t("eng.gw.idle0"))}</option>
-                    </select>
-                  </label>
-                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.reuseLimitTip"))}">
-                    <span>${esc(t("eng.gw.reuseLimit"))}</span>
-                    <select class="input input-sm" id="me-gw-reuse-limit">
-                      <option value="1" selected>${esc(t("eng.gw.reuse1"))}</option>
-                      <option value="5">${esc(t("eng.gw.reuse5"))}</option>
-                      <option value="20">${esc(t("eng.gw.reuse20"))}</option>
-                      <option value="auto">${esc(t("eng.gw.reuseAuto"))}</option>
                     </select>
                   </label>
                   <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.modelTip"))}">

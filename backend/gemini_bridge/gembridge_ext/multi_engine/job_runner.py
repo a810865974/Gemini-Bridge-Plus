@@ -36,6 +36,7 @@ from .common import (
     compact_command_output,
     is_gemini_web_engine,
     is_web_engine,
+    read_json,
     spill_long_output,
 )
 from .config import get_multi_engine_config
@@ -233,6 +234,15 @@ async def run_verify_cmds(
     return 0, "\n\n".join(chunks)
 
 
+def _read_active_task_id(state_dir: Path) -> str:
+    try:
+        data = read_json(Path(state_dir) / "task_progress.json", {})
+        task_id = data.get("activeTaskId") if isinstance(data, dict) else None
+        return task_id.strip() if isinstance(task_id, str) else ""
+    except Exception:
+        return ""
+
+
 def _resolve_session_and_route(
     mgr: Any,
     *,
@@ -247,6 +257,7 @@ def _resolve_session_and_route(
     target_files: list[str] | None,
     anchors: list[dict[str, Any]] | None,
     prompt_notes: list[str],
+    active_task_id: str = "",
     effort: str = "",
     readonly: bool = False,
 ) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None, SessionRouteDecision]:
@@ -287,6 +298,7 @@ def _resolve_session_and_route(
         conv_id=effective_conv_id,
         project_root=project_root,
         tracked_files=route_tracked,
+        active_task_id=active_task_id,
         effort=effort,
         readonly=readonly,
     )
@@ -655,6 +667,7 @@ def _persist_session_state(
     changed_files: list[str] | None = None,
     last_status: str = "",
     chat_url: str = "",
+    active_task_id: str = "",
 ) -> None:
     if not tid:
         return
@@ -748,6 +761,7 @@ def _persist_session_state(
     mgr._save_session_entry(tid, {
         "engine": eng, "model": mdl, "readonly": readonly,
         "projectId": project_id, "projectRoot": project_root_key,
+        "taskId": active_task_id,
         "connectionId": norm_cid, "updatedTs": time.time(),
         "turnCount": current_turn,
         "lastTurnInputTokens": usage_fields["turnConsumedInputTokens"] or 0,
@@ -794,6 +808,7 @@ class _JobRunState:
     # Populated during preparation, before the worker is scheduled.
     project_root_key: str = field(init=False)
     norm_cid: str = field(init=False)
+    active_task_id: str = field(init=False, default="")
     effective_conv_id: str = field(init=False)
     prev_sess: dict[str, Any] | None = field(init=False)
     handoff_source_sess: dict[str, Any] | None = field(init=False)
@@ -882,11 +897,13 @@ class _JobRunState:
         # Bind session resumption strictly to (connection_id, project_root, engine) + model guard
         self.project_root_key = str(Path(self.project_root).resolve())
         self.norm_cid = str(connection_id or "").strip()
+        self.active_task_id = _read_active_task_id(self.mgr.state)
         prompt_notes: list[str] = []
         self.effective_conv_id, self.prev_sess, self.handoff_source_sess, self.session_route = _resolve_session_and_route(
             self.mgr,
             conversation_id=self.conversation_id,
             connection_id=self.norm_cid,
+            active_task_id=self.active_task_id,
             project_root=self.project_root,
             project_root_key=self.project_root_key,
             eng=self.eng,
@@ -1235,13 +1252,8 @@ class _JobRunState:
         )
         if self.eng == "codex":
             return await self.mgr.codex.run_turn(thread_id=session_id, **options)
-        if is_gemini_web_engine(self.eng):
-            return await run_gemini_web_consult(
-                prompt=request_prompt,
-                engine=self.eng,
-                routing_prompt=self.visible_prompt,
-                explicit_model=self.model,
-                explicit_effort=self.effort,
+        if is_web_engine(self.eng):
+            web_session = dict(
                 conversation_id=session_id,
                 target_url=(
                     str(self.prev_sess.get("chatUrl") or "").strip()
@@ -1252,6 +1264,15 @@ class _JobRunState:
                     self.norm_session_policy in ("fresh_clean", "fresh_with_handoff")
                     or (bool(str(self.conversation_id or "").strip()) and not session_id)
                 ),
+            )
+        if is_gemini_web_engine(self.eng):
+            return await run_gemini_web_consult(
+                prompt=request_prompt,
+                engine=self.eng,
+                routing_prompt=self.visible_prompt,
+                explicit_model=self.model,
+                explicit_effort=self.effort,
+                **web_session,
                 timeout_sec=self.timeout_sec,
                 config=self.cfg,
                 cancel_event=self.cancel_ev,
@@ -1263,6 +1284,7 @@ class _JobRunState:
         if self.eng == "copilot_web":
             return await run_copilot_web_consult(
                 prompt=request_prompt,
+                **web_session,
                 model=self.mdl,
                 project_root=self.project_root,
                 target_files=self.target_files,
@@ -1287,6 +1309,7 @@ class _JobRunState:
         _persist_session_state(
             self.mgr,
             tid,
+            active_task_id=self.active_task_id,
             usage=self.usage,
             active_watchdog=self.active_watchdog,
             eng=self.eng,

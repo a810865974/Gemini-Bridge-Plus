@@ -209,7 +209,7 @@ class TestSessionRouter(unittest.TestCase):
         self.assertIn("stale_observed_files", d_stale.reasons)
         self.assertIn("src/alpha.py", d_stale.handoff_block)
 
-        # gemini_web auto always resumes (never auto-rotates on CLI heuristics)
+        # gemini_web auto rotates to fresh_clean when idle >= 30min; explicit resume still forces reuse
         d_gw = decide_session_route(
             policy="auto",
             engine="gemini_web",
@@ -218,8 +218,20 @@ class TestSessionRouter(unittest.TestCase):
             project_root=self.repo,
             now_ts=now,
         )
-        self.assertEqual(d_gw.action, "resume")
-        self.assertEqual(d_gw.effective_conv_id, "gw_1")
+        self.assertEqual(d_gw.action, "fresh_clean")
+        self.assertEqual(d_gw.effective_conv_id, "")
+        self.assertIn("idle_expired", d_gw.reasons)
+
+        d_gw_resume = decide_session_route(
+            policy="resume",
+            engine="gemini_web",
+            prev_sess=idle_sess,
+            conv_id="gw_1",
+            project_root=self.repo,
+            now_ts=now,
+        )
+        self.assertEqual(d_gw_resume.action, "resume")
+        self.assertEqual(d_gw_resume.effective_conv_id, "gw_1")
 
     def test_delegate_guard_uses_observed_agy_context(self) -> None:
         facts_obs = collect_session_facts(

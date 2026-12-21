@@ -157,16 +157,14 @@ class ReadinessAndFocusTests(unittest.IsolatedAsyncioTestCase):
             pass
         self.assertEqual(self.pool._busy, {})
 
-    def test_resolve_tab_reset_state_respects_reuse_chat_limit_false(self):
+    def test_resolve_tab_reset_state_opens_new_chat_without_tab_id(self):
         self.assertEqual(
-            driver._resolve_tab_reset_state(self.pool, "a", None, True, "5", False),
-            (False, False, ""),
+            driver._resolve_tab_reset_state(self.pool, "a", None, True, False),
+            (False, True, "new_chat"),
         )
-        for _ in range(5):
-            self.pool.record_turn("a", False)
         self.assertEqual(
-            driver._resolve_tab_reset_state(self.pool, "a", None, True, "5", False),
-            (False, True, "reuse_limit:5"),
+            driver._resolve_tab_reset_state(self.pool, "a", "a", False, False),
+            (False, False, ""),
         )
 
 

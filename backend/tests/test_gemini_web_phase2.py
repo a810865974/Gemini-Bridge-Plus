@@ -108,6 +108,8 @@ class BrowserMock(unittest.IsolatedAsyncioTestCase):
         self.now += seconds
 
     def evaluate(self, script):
+        if script == driver.dom.NEW_CHAT:
+            return None
         if script == driver._STATE:
             return self.state.copy()
         if "return point(first(" in script:
@@ -327,7 +329,7 @@ class DriverTests(BrowserMock):
         async with self.pool.lease_tab():
             pass
         self.advance(3601)
-        result = await self.driver.ask("hello")
+        result = await self.driver.ask("hello", tab_id="a")
         self.assertTrue(result.ok, result.error)
         self.assertEqual(self.events("Page.reload"), [{"ignoreCache": False}])
         self.install.assert_awaited_once_with(self.cdp)
@@ -341,19 +343,13 @@ class DriverTests(BrowserMock):
         self.assertTrue(result.ok, result.error)
         self.assertFalse(self.events("Page.reload"))
 
-    async def test_runner_counts_only_successful_turns_on_leased_tab(self):
-        cfg = {"geminiWebReuseChatLimit": "5"}
-        with patch.object(gemini_web_runner, "get_gemini_web_driver", return_value=self.driver):
-            for _ in range(4):
-                await gemini_web_runner.run_gemini_web_consult(prompt="hello", config=cfg)
-            self.read.side_effect = TimeoutError()
-            failed = await gemini_web_runner.run_gemini_web_consult(prompt="fail", config=cfg)
-            self.assertEqual(failed["status"], "failed")
-            self.read.side_effect = None
-            await gemini_web_runner.run_gemini_web_consult(prompt="fifth", config=cfg)
-            self.assertFalse(self.events("Page.navigate"))
-            await gemini_web_runner.run_gemini_web_consult(prompt="sixth", config=cfg)
-            self.assertEqual(self.events("Page.navigate"), [{"url": chrome_pool.APP_URL}])
+    async def test_runner_requires_explicit_id_to_resume(self):
+        for cid in ("", "", "a"):
+            result = await gemini_web_runner.run_gemini_web_consult(
+                prompt="hello", conversation_id=cid, driver=self.driver,
+            )
+            self.assertEqual(result["status"], "completed")
+        self.assertEqual(self.events("Page.navigate"), [{"url": chrome_pool.APP_URL}] * 2)
 
     async def test_never_ready(self):
         self.state.update(ready=False)

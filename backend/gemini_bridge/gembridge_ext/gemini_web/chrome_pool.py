@@ -324,21 +324,8 @@ class ChromeTabPool:
             return True
         return False
 
-    def decide_new_chat(self, tab_id: str, reuse_chat_limit: str,
-                        has_explicit_conversation_id: bool) -> bool:
-        if tab_id in self._dirty_tabs:
-            return True
-        if has_explicit_conversation_id:
-            return False
-        turns = self._tab_turns.get(tab_id, 0)
-        if reuse_chat_limit == "1":
-            return True
-        if reuse_chat_limit in ("5", "20"):
-            return turns >= int(reuse_chat_limit)
-        lease = self._busy.get(tab_id)
-        now = monotonic()
-        idle = lease.idle_seconds if lease else now - self._released.get(tab_id, now)
-        return turns >= 6 or idle >= 3600
+    def decide_new_chat(self, tab_id: str, has_explicit_conversation_id: bool) -> bool:
+        return self.is_dirty(tab_id) or not has_explicit_conversation_id
 
     def cooldown_remaining_s(self) -> float:
         return max(0.0, self.cooldown_until - monotonic())
