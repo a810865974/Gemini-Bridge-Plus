@@ -485,6 +485,78 @@ class TestGeminiWebEditRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.status, "stalled")
         self.assertIn("重试后仍零输出停滞超过 32s", res.error)
 
+    def test_canned_and_tool_unavailable_refusal_detection(self) -> None:
+        self.assertTrue(drv._is_canned_refusal("我无法提供这方面的帮助，因为我只是一个语言模型。"))
+        self.assertTrue(drv._is_canned_refusal("我只是一个大语言模型，无法完成这个操作。"))
+        tool_samples = [
+            "当前会话未挂载本地仓库读取或 Git 检索工具（可用工具调用额度为 0），请直接粘贴 diff。",
+            "本轮工具调用额度已耗尽（`0 remaining`），无法调用 `git_read` 与 `project_inspect`。",
+            "当前会话环境未挂载本地仓库读取工具（无法调用 `git_read`），请贴入源码。",
+            "无法完成本次盲审：当前轮次工具调用已达上限（剩余 0 次），未能执行本地 `git_read`。",
+        ]
+        for sample in tool_samples:
+            self.assertFalse(drv._is_canned_refusal(sample))
+            self.assertFalse(drv._is_canned_refusal(sample, connector_activated=False))
+            self.assertTrue(drv._is_canned_refusal(sample, connector_activated=True))
+        for safe in (
+            "无 P0/P1/P2，通过。复核了剩余 0 次场景。",
+            "**无 P0/P1/P2，通过**，已核验 0 remaining 分支。",
+            "## 审查结论\n本次修改修复了剩余 0 次工具调用的判定。",
+            "本轮还有 10 remaining 次工具调用额度，已完成检查。",
+            "当前轮次工具调用额度已耗尽（剩余 0 次）" + ("正文分析" * 300),
+        ):
+            self.assertFalse(drv._is_canned_refusal(safe, connector_activated=True), msg=safe[:40])
+
+    async def test_zero_signal_retry_followed_by_tool_unavailable_refusal_marks_refused_and_dirty(self) -> None:
+        edit_pt = {"x": 100, "y": 50, "width": 36, "height": 36}
+        update_pt = {"x": 200, "y": 90, "width": 72, "height": 48}
+        cdp = _EditRetryCdp(edit_pt=edit_pt, focus_ok=True, update_pt=update_pt)
+        pool = MagicMock()
+        pool.send_lock = MagicMock()
+        pool.send_lock.__aenter__ = AsyncMock(return_value=None)
+        pool.send_lock.__aexit__ = AsyncMock(return_value=None)
+        pool.wait_pacing = AsyncMock()
+        lease = MagicMock(cdp=cdp, tab_id="tab-refuse-1")
+
+        @asynccontextmanager
+        async def _fake_lease(*_a, **_kw):
+            yield lease
+
+        pool.lease_tab = _fake_lease
+        d = drv.GeminiWebDriver(pool, ChromePoolConfig(min_send_interval_s=0.0))
+        calls = [0]
+
+        async def fake_stream(self_drv, _cdp, _tid, res, *a, **kw):
+            calls[0] += 1
+            res.connector_activated = True
+            if calls[0] == 1:
+                res.status = "zero_signal_stall"
+            else:
+                res.status = "ok"
+                res.text = "当前会话未挂载本地仓库读取或 Git 检索工具（可用工具调用额度为 0），无法审阅。"
+
+        with (
+            patch.object(drv, "_ready", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": False})),
+            patch.object(drv, "_state", new=AsyncMock(return_value={"count": 0, "ready": True, "generating": False})),
+            patch.object(drv, "_select_mode_and_level", new=AsyncMock()),
+            patch.object(drv, "_prepare_submission", new=AsyncMock(return_value="Gemini Bridge")),
+            patch.object(drv, "_dispatch_submission", new=AsyncMock()),
+            patch.object(drv, "_try_stop_generation", new=AsyncMock()),
+            patch.object(drv, "_click", new=AsyncMock()),
+            patch.object(drv, "_press_key", new=AsyncMock()),
+            patch.object(drv, "_human_sleep", new=AsyncMock()),
+            patch.object(drv, "_sleep_or_cancel", new=AsyncMock(return_value=False)),
+            patch.object(drv, "clear_net_tap_turn", new=AsyncMock()),
+            patch.object(drv, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})),
+            patch.object(drv.GeminiWebDriver, "_stream", fake_stream),
+        ):
+            r = await d.ask("@Gemini Bridge 请盲审代码。")
+
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(r.status, "refused")
+        self.assertIn("已安全重试 1 次仍被拒答", r.error)
+        pool.mark_dirty.assert_called_once_with("tab-refuse-1")
+
 
 if __name__ == "__main__":
     unittest.main()

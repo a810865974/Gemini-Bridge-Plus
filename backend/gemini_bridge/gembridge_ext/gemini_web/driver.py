@@ -203,8 +203,9 @@ _CONNECTOR_PREFIX_RE = re.compile(
 )
 _CANNED_REFUSAL_RE = re.compile(
     r"^(?:(?:抱歉|对不起|很抱歉)[，,：:\s]*)?(?:"
-    r"请恕我爱莫能助|我只?是一个(?:语言模型|文本\s*AI)|我只会生成文本|这超出了我的能力范围|"
-    r"由于程序代码的局限[，,]?我没法办到|作为一个语言模型[，,]?我无法"
+    r"请恕我爱莫能助|我只?是一个(?:大?语言模型|文本\s*AI)|我只会生成文本|这超出了我的能力范围|"
+    r"我无法提供这方面的帮助[，,]?因为我只?是一个(?:大?语言模型|文本\s*AI)|"
+    r"由于程序代码的局限[，,]?我没法办到|作为一个(?:大?语言模型)[，,]?我无法"
     r")|^(?:(?:sorry|apologies)[,:\s]+)?(?:"
     r"i(?:'m|\s+am)\s+(?:just\s+)?a\s+(?:language\s+model|text-based\s+ai)|"
     r"i\s+(?:can\s+)?only\s+generate\s+text|"
@@ -213,6 +214,19 @@ _CANNED_REFUSAL_RE = re.compile(
     re.I,
 )
 _REFUSAL_QUOTE_OR_ANALYSIS_RE = re.compile(r'["“”「」『』`]|日志|复审|模板|建议|引用')
+_TOOL_UNAVAILABLE_REFUSAL_RE = re.compile(
+    r"(?:可用)?工具调用(?:额度|次数).{0,10}(?:已耗尽|已用尽|已用完|已达上限|为\s*0)"
+    r"|(?:当前会话|当前轮次|当前环境).{0,12}(?:未挂载|没有挂载).{0,18}(?:本地|仓库|读取|Git|工具)",
+    re.I,
+)
+_TOOL_ZERO_QUOTA_RE = re.compile(r"(?<!\d)0\s*remaining\b|剩余\s*0\s*次", re.I)
+_TOOL_ZERO_CTX_RE = re.compile(r"工具|额度|调用|git_read|project_inspect|无法|未能|不能|exhausted|unavailable", re.I)
+_TOOL_REFUSAL_EXCLUDE_HEAD_RE = re.compile(
+    r"^(?:\*\*|__|【|\[)?(?:无\s*P0/P1/P2|P[012]\b|#{1,6}\s|[-*]\s|\d+\.\s)",
+    re.I,
+)
+_TOOL_REFUSAL_MAX_CHARS = 900
+_TOOL_REFUSAL_HEAD_CHARS = 300
 _PASTE_THRESHOLD_CHARS = 500
 _PASTE_THRESHOLD_NEWLINES = 10
 _CHUNK_MAX_CHARS = 4000
@@ -229,13 +243,25 @@ _GENERIC_STATUS_HINT_RE = re.compile(r"^(?:gemini\s*(?:说|said)|model|assistant
 _MARKDOWN_LIST_PREFIX_RE = re.compile(r"^[ \t]*(?:[-*•]|\d+[.)])[ \t]+(.*)$")
 
 
-def _is_canned_refusal(text: str) -> bool:
+def _is_tool_unavailable_refusal(text: str) -> bool:
     s = str(text or "").strip()
-    if not s or len(s) > 260:
+    if not s or len(s) > _TOOL_REFUSAL_MAX_CHARS:
         return False
-    if _REFUSAL_QUOTE_OR_ANALYSIS_RE.search(s):
+    head = s[:_TOOL_REFUSAL_HEAD_CHARS]
+    if _TOOL_REFUSAL_EXCLUDE_HEAD_RE.match(head):
         return False
-    return bool(_CANNED_REFUSAL_RE.match(s))
+    if _TOOL_UNAVAILABLE_REFUSAL_RE.search(head):
+        return True
+    return bool(_TOOL_ZERO_QUOTA_RE.search(head) and _TOOL_ZERO_CTX_RE.search(head))
+
+
+def _is_canned_refusal(text: str, *, connector_activated: bool | None = None) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if len(s) <= 260 and not _REFUSAL_QUOTE_OR_ANALYSIS_RE.search(s) and _CANNED_REFUSAL_RE.match(s):
+        return True
+    return bool(connector_activated is True and _is_tool_unavailable_refusal(s))
 
 
 def _split_connector_prefix(prompt: str) -> tuple[str | None, str]:
@@ -1715,7 +1741,7 @@ class GeminiWebDriver:
                     retry_reason = ""
                     if (
                         result.status == "ok"
-                        and _is_canned_refusal(result.text)
+                        and _is_canned_refusal(result.text, connector_activated=result.connector_activated)
                         and not result.refusal_retried
                         and result.connector_activated is not False
                     ):
@@ -1886,13 +1912,10 @@ class GeminiWebDriver:
                     if result.status == "zero_signal_stall":
                         result.status = "stalled"
                         result.error = result.error or "Gemini response stopped progressing"
-                    if result.status == "ok" and _is_canned_refusal(result.text):
+                    if result.status == "ok" and _is_canned_refusal(result.text, connector_activated=result.connector_activated):
                         result.status = "refused"
-                        result.error = (
-                            "Gemini Web 返回模型套话拒答（已安全重试 1 次仍被拒答）"
-                            if result.refusal_retried
-                            else "Gemini Web 返回模型套话拒答"
-                        )
+                        any_retried = result.refusal_retried or result.zero_signal_retried or result.empty_retried
+                        result.error = f"Gemini Web 返回模型套话或无工具拒答{'（已安全重试 1 次仍被拒答）' if any_retried else ''}"
                     elif result.status == "empty_response" and result.empty_retried:
                         result.error = "Gemini Web 返回空响应或异常中止（已自动重试 1 次仍无内容）"
                     if result.status in ("cancelled", "stalled", "refused", "empty_response"):
