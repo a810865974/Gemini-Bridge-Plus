@@ -587,7 +587,9 @@
       const tokens = first.tokenUsage || ref.tokenUsage;
       const span = Number.isFinite(firstPoll) && lastPoll >= firstPoll ? Math.round(lastPoll - firstPoll) : 0;
       const durationMs = Number(first.durationMs || ref.durationMs);
-      const duration = durationMs > 0 ? Math.round(durationMs / 1000) : span || null;
+      const liveStartMs = running ? Date.parse(ref.createdAt || first.createdAt || first.startedAt || "") : NaN;
+      const liveSec = Number.isFinite(liveStartMs) ? Math.max(1, Math.round((Date.now() - liveStartMs) / 1000)) : null;
+      const duration = liveSec !== null ? liveSec : (durationMs > 0 ? Math.round(durationMs / 1000) : (span || null));
       const fmtSpan = (sec) => {
         if (sec < 60) return en ? `${sec}s` : `${sec}秒`;
         const m = Math.floor(sec / 60);

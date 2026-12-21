@@ -199,8 +199,24 @@ html, body.td-body {
 }
 
 .td-unified-stream .td-chat-bubble {
-  min-width: min(76%, 640px);
-  max-width: min(86%, 760px);
+  width: min(74%, 640px);
+  min-width: min(74%, 640px);
+  max-width: min(74%, 640px);
+}
+
+@keyframes td-fold-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.td-unified-stream .td-chat-raw-fold[open] > :not(summary) {
+  animation: td-fold-reveal 160ms ease-out;
 }
 
 .td-chat-avatar-col {

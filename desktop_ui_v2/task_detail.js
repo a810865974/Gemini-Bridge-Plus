@@ -243,6 +243,13 @@
         track(c.createdAt);
         track(c.updatedAt);
       }
+      if (isActive && Number.isFinite(minMs)) {
+        const nowMs = Date.now();
+        if (nowMs > maxMs) {
+          maxMs = nowMs;
+          count = Math.max(count, 2);
+        }
+      }
       if (count < 2 || maxMs <= minMs) return "";
       const sec = Math.max(0, Math.round((maxMs - minMs) / 1000));
       if (sec <= 0) return "";
