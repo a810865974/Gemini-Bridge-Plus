@@ -232,8 +232,8 @@ html, body.td-body {
 }
 
 .td-avatar-time {
-  font-size: 10.5px;
-  color: var(--muted);
+  font-size: 11px;
+  color: var(--text-2);
   font-variant-numeric: tabular-nums;
   line-height: 1.1;
   white-space: nowrap;
@@ -244,13 +244,13 @@ html, body.td-body {
 }
 
 .td-host-ops-tags {
-  font-size: 11px;
-  color: var(--text-2);
+  font-size: 12px;
+  color: var(--text);
 }
 
 .td-host-ops-digest {
-  font-size: 12.5px;
-  line-height: 1.5;
+  font-size: 13.5px;
+  line-height: 1.55;
   color: inherit;
   margin: 4px 0 2px;
   word-break: break-word;
@@ -1295,15 +1295,15 @@ mark.diff-hl-add {
   border-radius: var(--chat-bubble-radius, 16px);
   background: var(--subtle-bg);
   font-family: var(--chat-bubble-font, var(--font-sans));
-  font-size: var(--chat-bubble-font-size, 13px);
-  font-weight: var(--chat-bubble-font-weight, 400);
-  line-height: var(--chat-bubble-line-height, 1.55);
-  color: color-mix(in srgb, var(--text) 90%, #000000);
+  font-size: var(--chat-bubble-font-size, 14px);
+  font-weight: var(--chat-bubble-font-weight, 500);
+  line-height: var(--chat-bubble-line-height, 1.6);
+  color: #09090b;
   overflow-wrap: anywhere;
 }
 
 [data-theme="dark"] .td-chat-bubble {
-  color: #fafafa;
+  color: #ffffff;
 }
 
 .td-chat-request .td-chat-bubble {
