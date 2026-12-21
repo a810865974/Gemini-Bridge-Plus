@@ -1,49 +1,20 @@
 from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import Future
-import hashlib  # noqa: F401
-import stat  # noqa: F401
-from .. import ai_reviewer  # noqa: F401
-from .. import config as token_config  # noqa: F401
-from ..config import is_token_saving_enabled  # noqa: F401
 from ..copilot_web.driver import copilot_model_label, normalize_copilot_model
-from ..raw_log import RawLog, current_log, read_tail  # noqa: F401
+from ..raw_log import read_tail
 from .common import *  # noqa
-from .common import (_get_write_lock, _now_iso, _utf8_env)  # noqa: F401
 from .agy_runner import (
     _AGY_EFFORT_SUFFIX_RE,
-    _fetch_agy_models_official,  # noqa: F401
     _is_orchestrator_model,
-    run_agy_headless,  # noqa: F401
 )
 from .codex_rpc import CodexRpcClient
-from .gemini_web_runner import (
-    close_gemini_web_driver,
-    get_gemini_web_status,  # noqa: F401
-    run_gemini_web_consult,  # noqa: F401
-)
-from .runtime import _terminate_subprocess_tree  # noqa: F401
-from .session_router import SessionRouteDecision, decide_session_route  # noqa: F401
-from .usage import TurnUsage, _compute_codex_usage_delta  # noqa: F401
+from .config import get_multi_engine_config
+from .gemini_web_runner import close_gemini_web_driver
+from .usage import _compute_codex_usage_delta  # noqa: F401
 
 VALID_SESSION_POLICIES = {"auto", "resume", "fresh_with_handoff", "fresh_clean"}
-from .config import get_multi_engine_config, save_multi_engine_config  # noqa: F401
-from .delegate_guard import (
-    HANDOFF_DIGEST_MAX_CHARS,  # noqa: F401
-    SESSION_READ_FILES_CAP,  # noqa: F401
-    evaluate_delegate_guard,  # noqa: F401
-    format_pilot_guard_watermark,  # noqa: F401
-    resolve_effective_files,  # noqa: F401
-)
-from .delegate_review import (
-    _EFFORT_RANK,  # noqa: F401
-    is_high_risk_task,  # noqa: F401
-    review_delegate_request,  # noqa: F401
-    verify_missing_paths,  # noqa: F401
-)
-from .progress_watchdog import ProgressLeaseWatchdog  # noqa: F401
-from .git_baseline import capture_baselines, collect_changes  # noqa: F401
-from .prompt_hygiene import (_compact_raw_log,_compute_agy_usage_delta,_distill_readonly_text,_inline_anchor_slices,_normalize_token_usage,_resolve_cli_binary,_resolve_supported_effort,build_hygiene_prefix,probe_local_env)  # noqa: F401
+from .prompt_hygiene import _resolve_cli_binary  # noqa: F401
 from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload  # noqa: F401
 from .digest import (
     _distill_diff_with_flash,  # noqa: F401
@@ -354,9 +325,6 @@ class MultiEngineManager:
     async def _run_codex_probe(self, fn: Any) -> Any:
         return await self._quota_models.run_codex_probe(fn)
 
-    def _quota_cache_path(self) -> Path:
-        return self._quota_models.quota_cache_path()
-
     def _load_quota_disk_cache(self) -> dict[str, Any] | None:
         return self._quota_models.load_quota_disk_cache()
 
@@ -392,24 +360,14 @@ class MultiEngineManager:
     def _models_cache_path(self) -> Path:
         return self._quota_models.models_cache_path()
 
-    def _load_models_disk_cache(self) -> dict[str, Any] | None:
-        return self._quota_models.load_models_disk_cache()
-
     def get_new_models_status(self) -> dict[str, Any]:
         return self._quota_models.get_new_models_status()
 
     def mark_new_models_seen(self) -> dict[str, Any]:
         return self._quota_models.mark_new_models_seen()
 
-    @staticmethod
-    def _model_fallback(error: str, cached: dict[str, Any]) -> dict[str, Any]:
-        return QuotaModelsManager.model_fallback(error, cached)
-
     def start_models_refresh(self, *, force: bool = False) -> Future:
         return self._quota_models.start_models_refresh(force=force)
-
-    def _run_models_refresh(self, result: Future, cached: dict[str, Any]) -> None:
-        self._quota_models.run_models_refresh(result, cached)
 
     async def list_available_models(self, *, force: bool = False) -> dict[str, Any]:
         return await self._quota_models.list_available_models(force=force)

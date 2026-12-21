@@ -47,13 +47,7 @@ export function createApprovalsPanel({
     if (state.view === "plugins") renderBuiltinPlugins();
   }
 
-  const normalizeAiTimeoutSeconds = (seconds) => {
-    if (typeof window !== "undefined" && window.gbLabels?.normalizeAiTimeoutSeconds) {
-      return window.gbLabels.normalizeAiTimeoutSeconds(seconds);
-    }
-    const n = Number(seconds);
-    return (!Number.isFinite(n) || n <= 0) ? 0 : Math.round(Math.max(3, Math.min(300, n)));
-  };
+  const normalizeAiTimeoutSeconds = (seconds) => window.gbLabels.normalizeAiTimeoutSeconds(seconds);
 
   async function loadAiConfig() {
     const res = await dispatch("review.config.get");

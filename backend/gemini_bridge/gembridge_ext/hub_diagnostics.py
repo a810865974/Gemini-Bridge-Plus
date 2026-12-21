@@ -530,8 +530,7 @@ def run_doctor(
         "detail": cli_detail,
     })
 
-    # Import here because hub_bridge also uses these diagnostics.
-    from .hub_bridge import BUILTIN_PLUGIN_META, HUB_PLUGIN_ID
+    from .builtin_plugins import BUILTIN_PLUGIN_META, HUB_PLUGIN_ID
 
     hub = get_hub(directory)
     hub._load_config()

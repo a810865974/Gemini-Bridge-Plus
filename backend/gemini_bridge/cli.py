@@ -439,11 +439,6 @@ def _is_managed_tunnel_pid(pid, expected_process="cloudflared", *, expected_star
     return True
 
 
-def _is_cloudflared_pid(pid):
-    """校验指定 PID 仍存活且确为 cloudflared 进程，防止 PID 复用误杀无关进程。"""
-    return _is_managed_tunnel_pid(pid, "cloudflared")
-
-
 def _terminate_pid(pid, expected_process="cloudflared", *, expected_started_at=None):
     """安全终止已确认的旧版托管隧道进程。"""
     if not _is_managed_tunnel_pid(pid, expected_process, expected_started_at=expected_started_at):

@@ -10,7 +10,7 @@ from ..settings import read_json
 from . import ai_reviewer
 from .config import redact_secrets
 from .hud_support import estimate_tokens
-from .multi_engine.manager import _clean_hud_text
+from .multi_engine.hud_summarizer import _clean_hud_text
 from .ops_groups import _extract_step_job_ids
 from .workspace_memory import WorkspaceMemoryStore
 

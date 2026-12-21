@@ -212,6 +212,10 @@
     lastHudBatchVersion: "",
   };
 
+  const { api, esc } = window.GBUiCommon;
+  const dispatch = (op, payload = {}) => window.GBUiCommon.dispatch(op, payload, t("hud.bridgeNotReady"));
+  const toast = (msg, isErr = false) => window.GBUiCommon.toast(msg, isErr, 3200);
+
   const { createQuota, createCards } = window.GeminiBridgeHud;
   const { bindQuotaEvents, loadDualQuota, refreshQuotaIfStale } = createQuota({ dispatch });
   const {
@@ -250,24 +254,6 @@
     renderApprovals(state.lastApprovals);
     renderOpsGroups();
     syncDockStatus();
-  }
-
-  function api() {
-    return window.GBUiCommon ? window.GBUiCommon.api() : (window.pywebview && window.pywebview.api ? window.pywebview.api : null);
-  }
-
-  function dispatch(op, payload = {}) {
-    return window.GBUiCommon
-      ? window.GBUiCommon.dispatch(op, payload, t("hud.bridgeNotReady"))
-      : Promise.resolve({ ok: false, error: { message: t("hud.bridgeNotReady") } });
-  }
-
-  function esc(str) {
-    return window.GBUiCommon ? window.GBUiCommon.esc(str) : String(str ?? "");
-  }
-
-  function toast(msg, isErr = false) {
-    window.GBUiCommon?.toast(msg, isErr, 3200);
   }
 
   async function openArchiveViewer() {

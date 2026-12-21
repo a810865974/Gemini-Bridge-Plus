@@ -99,22 +99,11 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
               </div>`;
   }
 
-  function _formatAiModelLabel(modelName) {
+  const _formatAiModelLabel = (modelName) => {
     const raw = String(modelName || "").trim();
-    if (!raw) return "";
-    if (typeof window !== "undefined" && typeof window.formatModelLabel === "function") {
-      return window.formatModelLabel({ model: raw });
-    }
-    return raw;
-  }
-
-  const _normalizeAiTimeout = (seconds) => {
-    if (typeof window !== "undefined" && window.gbLabels?.normalizeAiTimeoutSeconds) {
-      return window.gbLabels.normalizeAiTimeoutSeconds(seconds);
-    }
-    const n = Number(seconds);
-    return (!Number.isFinite(n) || n <= 0) ? 0 : Math.round(Math.max(3, Math.min(300, n)));
+    return raw ? window.formatModelLabel({ model: raw }) : "";
   };
+  const _normalizeAiTimeout = (seconds) => window.gbLabels.normalizeAiTimeoutSeconds(seconds);
 
   function renderAiModelDrawerHtml(policy) {
     const masterOn = Boolean(policy.enabled);

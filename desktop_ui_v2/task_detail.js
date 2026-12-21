@@ -123,16 +123,8 @@
     return str;
   }
 
-  const uiCommon = window.GBUiCommon || {};
-  const esc = uiCommon.esc || ((str) => String(str ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"));
-  const api = uiCommon.api || (() => (window.pywebview && window.pywebview.api ? window.pywebview.api : null));
-  const toast = uiCommon.toast || (() => {});
-  const formatLocalTime = uiCommon.fmtFullTime || ((iso) => (iso ? String(iso) : ""));
-  const applyTheme = uiCommon.applyTheme || (() => { document.documentElement.dataset.theme = localStorage.getItem("gb_plus_theme") || "light"; });
-  const syncSavedTheme = uiCommon.syncSavedTheme || (async () => {});
-  const dispatch = (op, payload = {}) => uiCommon.dispatch
-    ? uiCommon.dispatch(op, payload, t("td.bridgeNotReady"))
-    : Promise.resolve({ ok: false, error: { message: t("td.bridgeNotReady") } });
+  const { esc, api, toast, fmtFullTime: formatLocalTime, applyTheme, syncSavedTheme } = window.GBUiCommon;
+  const dispatch = (op, payload = {}) => window.GBUiCommon.dispatch(op, payload, t("td.bridgeNotReady"));
 
   function applyLanguage(lang, { render = true } = {}) {
     state.lang = lang === "en" ? "en" : "zh-CN";

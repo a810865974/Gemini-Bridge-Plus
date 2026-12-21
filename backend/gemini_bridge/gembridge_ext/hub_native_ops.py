@@ -7,7 +7,7 @@ import sys
 from typing import Any, Callable
 
 from ..settings import read_json
-from . import hub_diagnostics, hub_hud_ops
+from . import hub_diagnostics, hub_hud_ops, hud_ai_summary
 from .ai_reviewer import get_public_review_config, save_review_config, test_review_connection
 from .builtin_plugins import (
     get_builtin_plugin_settings,
@@ -18,6 +18,7 @@ from .checkpoints import CheckpointStore
 from .config import get_token_policy, save_token_policy
 from .hud_org import mark_hud_deleted, rename_hud_item, set_hud_archived
 from .hud_support import estimate_tokens
+from .mcp_discovery import resolve_launch_argv
 from .multi_engine import get_multi_engine_config, save_multi_engine_config
 from .task_progress import TaskProgressStore
 from .workspace_memory import WorkspaceMemoryStore
@@ -112,11 +113,11 @@ def _op_hud_batch(request: dict[str, Any], directory: Path) -> dict[str, Any]:
 
 
 def _op_hud_ai_summary(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    return _bridge()._hud_ai_summary(directory, request)
+    return hud_ai_summary._hud_ai_summary(directory, request)
 
 
 def _op_hud_ai_summary_append_memory(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    return _bridge()._append_hud_ai_summary(directory, request)
+    return hud_ai_summary._append_hud_ai_summary(directory, request)
 
 
 def _op_hud_org_rename(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -503,8 +504,11 @@ def _op_checkpoints_restore(request: dict[str, Any], directory: Path) -> dict[st
 
 
 def _op_net_doctor(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    return _bridge().run_doctor(
+    return hub_diagnostics.run_doctor(
         directory,
+        get_hub=_bridge().get_hub,
+        probe_endpoint=hub_diagnostics.probe_endpoint,
+        resolve_launch_argv=resolve_launch_argv,
         endpoint=str(request.get("endpoint") or ""),
         auth_mode=str(request.get("authMode") or "secret-url"),
         local_port=request.get("port"),

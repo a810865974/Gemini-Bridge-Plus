@@ -6,45 +6,25 @@ import math
 from typing import Any
 
 from .win32_dock import (
-    HUD_SPLIT_RATIO_MAP,
-    MIN_TARGET_HEIGHT,
-    MIN_TARGET_WIDTH,
     Win32DockFollower,
-    _BROWSER_EXES,
-    _get_process_basename,
-    _get_shadow_insets,
     _is_gemini_browser_title,
-    _win32_ready,
-    apply_3_to_1_layout,
     compute_target_rect_for_hud_sizing,
     find_gemini_target_hwnd,
-    get_monitor_work_area,
     get_pywebview_hwnd,
-    get_window_rect,
     parse_hud_split_ratio,
 )
 
 __all__ = [
     "BINARY_EXTS",
-    "HUD_SPLIT_RATIO_MAP",
     "IGNORED_DIRS",
     "LANG_BY_EXT",
-    "MIN_TARGET_HEIGHT",
-    "MIN_TARGET_WIDTH",
     "Win32DockFollower",
-    "_BROWSER_EXES",
     "_build_ascii_tree",
-    "_get_process_basename",
-    "_get_shadow_insets",
     "_is_gemini_browser_title",
-    "_win32_ready",
-    "apply_3_to_1_layout",
     "compute_target_rect_for_hud_sizing",
     "estimate_tokens",
     "find_gemini_target_hwnd",
-    "get_monitor_work_area",
     "get_pywebview_hwnd",
-    "get_window_rect",
     "parse_hud_split_ratio",
 ]
 

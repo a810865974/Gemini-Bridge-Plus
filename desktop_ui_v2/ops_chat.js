@@ -48,9 +48,6 @@
       .replace(/^([ \t]*\[note\][^\n]*)\n[ \t]*\n+/gm, "$1\n");
   }
 
-  function cleanProgress(text) {
-    return stripEngineBadgePrefix(text);
-  }
   const isGeminiWebEngine = (eng) => eng === "gemini_web" || eng === "gemini_web_2";
   const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate";
   const isPoll = (st) => st.action === "agent_job_status";
@@ -648,7 +645,7 @@
       const replyBodyHtml = hasUiSummary
         ? renderSummaryFold(uiSummary, reply, rawKey, rawExpansion.get(rawKey) === true, { showBadge: false, pairedSubSteps })
         : `<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini" || engineKey === "copilot_web") ? " data-live-reply" : ""}>${esc(reply)}</div>`;
-      const progressText = cleanProgress(first.progress || ref.progress);
+      const progressText = stripEngineBadgePrefix(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
       const tokens = first.tokenUsage || ref.tokenUsage;
       const span = Number.isFinite(firstPoll) && lastPoll >= firstPoll ? Math.round(lastPoll - firstPoll) : 0;

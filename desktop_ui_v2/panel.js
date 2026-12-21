@@ -40,13 +40,9 @@ const state = {
 
 const t = createTranslator(() => state.lang);
 
-function formatLocalTime(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso);
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
+const { api, esc, fmtFullTime: formatLocalTime } = window.GBUiCommon;
+const dispatch = (op, extra = {}) => window.GBUiCommon.dispatch(op, extra, "Desktop bridge API unavailable");
+const toast = (msg, isError = false) => window.GBUiCommon.toast(msg, isError, 3200);
 
 const GB_CHEVRON_SVG = `<svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>`;
 
@@ -86,16 +82,6 @@ const overview = createOverviewPanel({
   getViewSignal: () => _viewController.signal,
 });
 const { renderOverview, renderCliCheck, loadCliCheck } = overview;
-
-function api() {
-  return window.GBUiCommon ? window.GBUiCommon.api() : (window.pywebview && window.pywebview.api ? window.pywebview.api : null);
-}
-
-async function dispatch(op, extra = {}) {
-  const bridge = api();
-  if (!bridge) return { ok: false, error: { message: "Desktop bridge API unavailable" } };
-  return await bridge.dispatch({ v: 1, op, ...extra });
-}
 
 function afterViewPaint() {
   return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -140,14 +126,6 @@ async function dispatchBackground(op, extra = {}, { signal, onSnapshot, timeoutM
     clearTimeout(timeout);
     signal?.removeEventListener("abort", abort);
   }
-}
-
-function toast(msg, isError = false) {
-  window.GBUiCommon?.toast(msg, isError, 3200);
-}
-
-function esc(str) {
-  return window.GBUiCommon ? window.GBUiCommon.esc(str) : String(str ?? "");
 }
 
 function applyLanguage(lang) {

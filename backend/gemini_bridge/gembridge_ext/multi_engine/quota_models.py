@@ -39,7 +39,7 @@ def _mgr_attr(name: str, default: Any) -> Any:
 async def _test_copilot_web(state: Any) -> dict[str, Any]:
     cfg = get_multi_engine_config(state)
     port = int(cfg.get("geminiWebPort") or 9222)
-    probe = _mgr_attr("get_copilot_web_status", get_copilot_web_status)
+    probe = get_copilot_web_status
     return await probe(port=port)
 
 
@@ -79,7 +79,7 @@ class QuotaModelsManager:
         return self._mgr.state / QUOTA_CACHE_FILENAME
 
     def load_quota_disk_cache(self) -> dict[str, Any] | None:
-        raw = read_json(self._mgr._quota_cache_path(), None)
+        raw = read_json(self.quota_cache_path(), None)
         return dict(raw) if isinstance(raw, dict) else None
 
     def save_quota_cache(self, snap: dict[str, Any]) -> None:
@@ -95,8 +95,8 @@ class QuotaModelsManager:
                 if isinstance(rem, (int, float)) and not isinstance(rem, bool):
                     self._mgr._latest_5h_quota[eng_k] = int(rem)
             try:
-                self._mgr._quota_cache_path().parent.mkdir(parents=True, exist_ok=True)
-                write_json(self._mgr._quota_cache_path(), snap)
+                self.quota_cache_path().parent.mkdir(parents=True, exist_ok=True)
+                write_json(self.quota_cache_path(), snap)
             except Exception:
                 pass
 
@@ -140,7 +140,7 @@ class QuotaModelsManager:
     ) -> dict[str, Any]:
         """Atomically read latest disk cache, merge new results, and persist under lock."""
         with self._mgr._quota_file_lock:
-            p = self._mgr._quota_cache_path()
+            p = self.quota_cache_path()
             disk = None
             if p.is_file():
                 data = read_json(p, None)
@@ -176,7 +176,7 @@ class QuotaModelsManager:
     def sync_quota_cache_config(self, cfg: dict[str, Any]) -> bool:
         """Refresh enabled flags in existing quota cache without creating a blank cache on cold start."""
         with self._mgr._quota_file_lock:
-            p = self._mgr._quota_cache_path()
+            p = self.quota_cache_path()
             disk = read_json(p, None) if p.is_file() else None
             base = (
                 disk
@@ -504,7 +504,7 @@ class QuotaModelsManager:
 
     def get_new_models_status(self) -> dict[str, Any]:
         with self._mgr._models_guard:
-            cached = self._mgr._load_models_disk_cache() or {}
+            cached = self.load_models_disk_cache() or {}
         new_models = cached.get("newModels") if isinstance(cached.get("newModels"), list) else []
         seen_at = cached.get("newModelsSeenAt")
         fetched_ts = cached.get("fetchedTs")
@@ -517,7 +517,7 @@ class QuotaModelsManager:
 
     def mark_new_models_seen(self) -> dict[str, Any]:
         with self._mgr._models_guard:
-            cached = self._mgr._load_models_disk_cache() or {}
+            cached = self.load_models_disk_cache() or {}
             new_models = cached.get("newModels") if isinstance(cached.get("newModels"), list) else []
             if new_models and not cached.get("newModelsSeenAt"):
                 cached["newModelsSeenAt"] = time.time()
@@ -550,7 +550,7 @@ class QuotaModelsManager:
         with self._mgr._models_guard:
             if self._mgr._models_inflight is not None and not self._mgr._models_inflight.done():
                 return self._mgr._models_inflight
-            cached = self._mgr._load_models_disk_cache() or {}
+            cached = self.load_models_disk_cache() or {}
             fetched = cached.get("fetchedTs")
             result: Future = Future()
             if cached:
@@ -559,7 +559,7 @@ class QuotaModelsManager:
                 result.set_result(cached)
                 return result
             worker = threading.Thread(
-                target=self._mgr._run_models_refresh, args=(result, cached),
+                target=self.run_models_refresh, args=(result, cached),
                 name="gb-models-refresh", daemon=True,
             )
             self._mgr._models_inflight = result
@@ -579,9 +579,9 @@ class QuotaModelsManager:
         try:
             snapshot = asyncio.run(run())
         except TimeoutError:
-            snapshot = self._mgr._model_fallback("Model discovery timed out", cached)
+            snapshot = self.model_fallback("Model discovery timed out", cached)
         except Exception as exc:
-            snapshot = self._mgr._model_fallback(str(exc), cached)
+            snapshot = self.model_fallback(str(exc), cached)
         result.set_result(snapshot)
 
     async def list_available_models(self, *, force: bool = False) -> dict[str, Any]:
@@ -594,11 +594,11 @@ class QuotaModelsManager:
         except TimeoutError:
             # A deadline must not wait on the worker's cache write or retry disk I/O.
             cached = self._mgr._models_cache[1] if self._mgr._models_cache is not None else {}
-            return self._mgr._model_fallback("Model discovery timed out", cached)
+            return self.model_fallback("Model discovery timed out", cached)
         return dict(snapshot)
 
     async def fetch_models(self, prev_disk: dict[str, Any]) -> dict[str, Any]:
-        fetch_agy_models = _mgr_attr("_fetch_agy_models_official", _fetch_agy_models_official)
+        fetch_agy_models = _fetch_agy_models_official
 
         async def _read_codex_models() -> dict[str, Any]:
             try:
@@ -610,7 +610,7 @@ class QuotaModelsManager:
         codex_res, agy_res = await asyncio.gather(_read_codex_models(), fetch_agy_models())
         if not (codex_res.get("ok") or agy_res.get("ok")):
             return {
-                **self._mgr._model_fallback("Model discovery failed", prev_disk),
+                **self.model_fallback("Model discovery failed", prev_disk),
                 "codexError": str(codex_res.get("error") or ""),
                 "agyError": str(agy_res.get("error") or ""),
             }
@@ -670,7 +670,7 @@ class QuotaModelsManager:
         with self._mgr._models_guard:
             try:
                 if not added_any:
-                    latest = self._mgr._load_models_disk_cache() or prev_disk
+                    latest = self.load_models_disk_cache() or prev_disk
                     snap["newModels"] = latest.get("newModels") or []
                     snap["newModelsSeenAt"] = latest.get("newModelsSeenAt")
                 self._mgr._models_cache_path().parent.mkdir(parents=True, exist_ok=True)
@@ -702,7 +702,7 @@ class QuotaModelsManager:
         resolve_cli = _mgr_attr("_resolve_cli_binary", _resolve_cli_binary)
         parse_codex = _mgr_attr("_parse_codex_quota_payload", _parse_codex_quota_payload)
         fetch_agy = _mgr_attr("_fetch_agy_quota_official", _fetch_agy_quota_official)
-        web_status = _mgr_attr("get_gemini_web_status", get_gemini_web_status)
+        web_status = get_gemini_web_status
 
         if eng == "codex":
             bin_path = resolve_cli("codex")
