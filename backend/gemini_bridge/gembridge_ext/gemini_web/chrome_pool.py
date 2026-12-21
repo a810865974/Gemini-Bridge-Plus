@@ -20,7 +20,6 @@ from .cdp_client import (
     get_cdp_version, list_gemini_tabs,
 )
 from .chrome_window import (
-    _matches_browser,
     _windows_browser_action,
     _windows_find_chrome_pids,
     _windows_find_chrome_windows,
@@ -362,7 +361,6 @@ class ChromeTabPool:
         self._owned_tabs: set[str] = set()
         self._reaping_tabs: set[str] = set()
         self._released: dict[str, float] = {}
-        self._tab_turns: dict[str, int] = {}
         self._dirty_tabs: set[str] = set()
         self._lock = asyncio.Lock()
         self._changed = asyncio.Event()
@@ -377,11 +375,6 @@ class ChromeTabPool:
         self._drain_waiters = 0
         self._strict_waiters: dict[str, int] = {}
 
-    def record_turn(self, tab_id: str, new_chat: bool) -> None:
-        if new_chat:
-            self._dirty_tabs.discard(tab_id)
-        self._tab_turns[tab_id] = 1 if new_chat else self._tab_turns.get(tab_id, 0) + 1
-
     def mark_dirty(self, tab_id: str) -> None:
         if tab_id:
             self._dirty_tabs.add(tab_id)
@@ -394,9 +387,6 @@ class ChromeTabPool:
             self._dirty_tabs.discard(tab_id)
             return True
         return False
-
-    def decide_new_chat(self, tab_id: str, has_explicit_conversation_id: bool) -> bool:
-        return self.is_dirty(tab_id) or not has_explicit_conversation_id
 
     def cooldown_remaining_s(self) -> float:
         return max(0.0, self.cooldown_until - monotonic())
@@ -452,9 +442,8 @@ class ChromeTabPool:
                                     break
                         live_ids = {t["id"] for t in tabs}
                         for stale in (
-                            self._tab_turns.keys() | self._dirty_tabs | self._released.keys() | self._owned_tabs
+                            self._dirty_tabs | self._released.keys() | self._owned_tabs
                         ) - self._busy.keys() - self._reaping_tabs - live_ids:
-                            self._tab_turns.pop(stale, None)
                             self._released.pop(stale, None)
                             self._dirty_tabs.discard(stale)
                             self._owned_tabs.discard(stale)
@@ -577,7 +566,6 @@ class ChromeTabPool:
                 for tid in closed_ids:
                     self._owned_tabs.discard(tid)
                     self._released.pop(tid, None)
-                    self._tab_turns.pop(tid, None)
                     self._dirty_tabs.discard(tid)
                 if to_close:
                     self._changed.set()
@@ -715,7 +703,6 @@ class ChromeTabPool:
         self._owned_tabs.clear()
         self._reaping_tabs.clear()
         self._released.clear()
-        self._tab_turns.clear()
         self._dirty_tabs.clear()
         self._changed.set()
 

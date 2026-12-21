@@ -162,14 +162,6 @@ def collect_file_facts(
     }
 
 
-def extract_verified_repo_paths(prompt: str, project_root: Path | None) -> list[str]:
-    facts = collect_file_facts(prompt=prompt, project_root=project_root, target_files=None, anchors=None)
-    return [
-        item["path"] for item in facts["files"]
-        if item["status"] == "existing" or (item["status"] == "new_candidate" and "/" in item["path"])
-    ]
-
-
 def resolve_effective_files(
     *,
     prompt: str,

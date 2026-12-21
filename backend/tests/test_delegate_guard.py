@@ -22,7 +22,6 @@ from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import (
     build_auto_outline_for_large_files,
     build_write_tool_pilot_guard,
     evaluate_delegate_guard,
-    extract_verified_repo_paths,
     format_pilot_guard_watermark,
     check_hard_limits,
     collect_file_facts,
@@ -101,7 +100,6 @@ class TestDelegateGuard(unittest.TestCase):
         self.assertEqual(facts["mentioned_files"], [second, first, missing])
         self.assertEqual(facts["all_files"], [first, new, second, missing])
         self.assertEqual(resolve_effective_files(**args), facts["all_files"])
-        self.assertEqual(extract_verified_repo_paths(args["prompt"], self.repo), [second, first])
         self.assertEqual([f["status"] for f in facts["files"]],
                          ["existing", "new_candidate", "existing", "missing"])
         self.assertEqual(facts["files"][0]["lines"], 2)

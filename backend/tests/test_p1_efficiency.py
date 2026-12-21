@@ -213,9 +213,6 @@ class TestP1OversizedUploadFallbackAndCleanup(unittest.IsolatedAsyncioTestCase):
             def is_dirty(self, tab_id):
                 return False
 
-            def decide_new_chat(self, *a, **kw):
-                return False
-
             async def wait_pacing(self):
                 return None
 
@@ -223,9 +220,6 @@ class TestP1OversizedUploadFallbackAndCleanup(unittest.IsolatedAsyncioTestCase):
                 return None
 
             def mark_dirty(self, tab_id):
-                return None
-
-            def record_turn(self, tab_id, new_chat):
                 return None
 
             @asynccontextmanager
@@ -280,9 +274,6 @@ class TestP1OversizedUploadFallbackAndCleanup(unittest.IsolatedAsyncioTestCase):
                 self.send_lock = asyncio.Lock()
 
             def is_dirty(self, tab_id):
-                return False
-
-            def decide_new_chat(self, *a, **kw):
                 return False
 
             def mark_dirty(self, tab_id):

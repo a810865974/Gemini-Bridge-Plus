@@ -52,9 +52,6 @@ class _FakePool:
         self.consumed_dirty.append(tab_id)
         self.dirty = False
 
-    def decide_new_chat(self, _tab_id: str, has_explicit_conversation_id: bool) -> bool:
-        return not has_explicit_conversation_id
-
     def mark_dirty(self, _tab_id: str) -> None:
         self.dirty = True
 
@@ -62,9 +59,6 @@ class _FakePool:
         return None
 
     async def wait_pacing(self) -> None:
-        return None
-
-    def record_turn(self, _tab_id: str, _ok: bool = True) -> None:
         return None
 
     @asynccontextmanager

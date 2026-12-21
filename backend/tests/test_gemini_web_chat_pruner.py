@@ -17,7 +17,6 @@ if str(BACKEND_DIR) not in sys.path:
 from gemini_bridge.gembridge_ext.gemini_web.chat_pruner import (  # noqa: E402
     DEFAULT_MAX_OWNED_CHATS,
     MAX_REGISTRY_RECORDS,
-    OwnedChatRegistry,
     extract_gemini_chat_id,
     get_prune_candidates,
     prune_old_owned_chats,
@@ -121,10 +120,9 @@ class TestOwnedChatRegistry(unittest.TestCase):
     def test_remove_owned_chats_and_registry_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
-            reg = OwnedChatRegistry(state_dir, 9223)
             self._seed(state_dir, 9223, 12)
-            reg.remove(["chat_001", "nonexistent_chat"])
-            self.assertEqual(reg.candidates(keep=10), ["chat_002"])
+            remove_owned_chats(state_dir, 9223, ["chat_001", "nonexistent_chat"])
+            self.assertEqual(get_prune_candidates(state_dir, 9223, keep=10), ["chat_002"])
 
             self._seed(state_dir, 9224, MAX_REGISTRY_RECORDS + 15)
             data = json.loads((state_dir / "gemini_web_owned_chats_9224.json").read_text(encoding="utf-8"))

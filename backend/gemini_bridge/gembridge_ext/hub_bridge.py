@@ -11,48 +11,48 @@ from ..settings import state_dir
 from . import hub_diagnostics, hub_hud_ops
 from .ai_reviewer import get_public_review_config
 from .builtin_plugins import (
-    BUILTIN_PLUGIN_META,
+    BUILTIN_PLUGIN_META,  # noqa: F401
     BUILTIN_PLUGIN_TOOL_MAP,
-    HUB_ACTIONS,
-    HUB_PLUGIN_ID,
-    HUB_PLUGIN_KEY,
-    MULTI_ENGINE_ACTIONS,
-    get_builtin_plugin_settings,
+    HUB_ACTIONS,  # noqa: F401
+    HUB_PLUGIN_ID,  # noqa: F401
+    HUB_PLUGIN_KEY,  # noqa: F401
+    MULTI_ENGINE_ACTIONS,  # noqa: F401
+    get_builtin_plugin_settings,  # noqa: F401
     get_disabled_builtin_plugins,
-    get_hidden_legacy_tools,
-    list_builtin_plugins,
-    set_builtin_plugin_enabled,
+    get_hidden_legacy_tools,  # noqa: F401
+    list_builtin_plugins,  # noqa: F401
+    set_builtin_plugin_enabled,  # noqa: F401
 )
 from .config import get_token_policy
-from .hub_diagnostics import _SECRET_PATH_RE, _redact_endpoint, probe_endpoint
-from .hub_hud_ops import _hud_checkpoint_store, _hud_read, _load_hud_max_items, _resolve_hud_limit
+from .hub_diagnostics import _SECRET_PATH_RE, _redact_endpoint, probe_endpoint  # noqa: F401
+from .hub_hud_ops import _hud_checkpoint_store, _hud_read, _load_hud_max_items, _resolve_hud_limit  # noqa: F401
 from .hub_mcp_tools import (
-    CHECKPOINT_ACTIONS,
-    MEMORY_ACTIONS,
-    POWER_PACK_ACTIONS,
-    TASK_ACTIONS,
-    _MODEL_JOB_CORE_KEYS,
-    _MODEL_JOB_LIST_KEYS,
-    _MODEL_JOB_OPTIONAL_KEYS,
-    _project_agent_job_for_model,
-    _project_agent_job_list_item_for_model,
-    _project_inspect_summary,
-    register_extensions,
+    CHECKPOINT_ACTIONS,  # noqa: F401
+    MEMORY_ACTIONS,  # noqa: F401
+    POWER_PACK_ACTIONS,  # noqa: F401
+    TASK_ACTIONS,  # noqa: F401
+    _MODEL_JOB_CORE_KEYS,  # noqa: F401
+    _MODEL_JOB_LIST_KEYS,  # noqa: F401
+    _MODEL_JOB_OPTIONAL_KEYS,  # noqa: F401
+    _project_agent_job_for_model,  # noqa: F401
+    _project_agent_job_list_item_for_model,  # noqa: F401
+    _project_inspect_summary,  # noqa: F401
+    register_extensions,  # noqa: F401
 )
-from .hub_native_ops import NATIVE_OP_HANDLERS, NATIVE_OPS, handle_native_op
+from .hub_native_ops import NATIVE_OP_HANDLERS, NATIVE_OPS, handle_native_op  # noqa: F401
 from .hud_ai_summary import (
-    _append_hud_ai_summary,
-    _hud_ai_cards,
-    _hud_ai_summary,
-    _hud_ai_turns,
+    _append_hud_ai_summary,  # noqa: F401
+    _hud_ai_cards,  # noqa: F401
+    _hud_ai_summary,  # noqa: F401
+    _hud_ai_turns,  # noqa: F401
 )
-from .hud_org import apply_hud_org, load_hud_org, mark_hud_deleted, rename_hud_item, set_hud_archived
+from .hud_org import apply_hud_org, load_hud_org, mark_hud_deleted, rename_hud_item, set_hud_archived  # noqa: F401
 from .mcp_discovery import resolve_launch_argv
 from .mcp_hub import McpHub
 from .multi_engine import (
-    get_multi_engine_config,
+    get_multi_engine_config,  # noqa: F401
     get_multi_engine_manager,
-    save_multi_engine_config,
+    save_multi_engine_config,  # noqa: F401
 )
 from .ops_groups import build_ops_groups
 from .task_progress import build_unified_timeline

@@ -397,7 +397,6 @@
         .map((k) => (en ? `${counts[k]} ${k}` : `${counts[k]} 个 ${k}`));
       return {
         kind: "issues",
-        icon: "⚠️",
         label: parts.length
           ? (en ? `Found ${parts.join(" · ")}` : `发现 ${parts.join(" · ")}`)
           : (en ? "Issues found" : "发现问题"),
@@ -407,7 +406,6 @@
     if (verdict === "pass") {
       return {
         kind: "pass",
-        icon: "✅",
         label: en ? "Review passed" : "审核通过",
         counts: { P0: 0, P1: 0, P2: 0 },
       };

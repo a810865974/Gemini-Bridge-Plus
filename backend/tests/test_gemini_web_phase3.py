@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from gemini_bridge.gembridge_ext import hub_bridge
-from gemini_bridge.gembridge_ext.gemini_web import ChromeTabPool, GeminiWebDriver, GeminiWebResult
+from gemini_bridge.gembridge_ext.gemini_web import GeminiWebDriver, GeminiWebResult
 from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner as runner
 from gemini_bridge.gembridge_ext.multi_engine.common import VALID_ENGINES
 from gemini_bridge.gembridge_ext.multi_engine.config import (
@@ -136,14 +136,6 @@ class TestGeminiWebPhase3Integration(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("geminiWebTimeoutSec", cfg)
             self.assertNotIn("defaultTimeoutSec", cfg)
             self.assertEqual(runner.build_chrome_pool_config(cfg).idle_reload_s, 0)
-
-    def test_only_explicit_clean_tab_resumes(self) -> None:
-        pool = ChromeTabPool()
-        pool.record_turn("a", False)
-        self.assertTrue(pool.decide_new_chat("a", False))
-        self.assertFalse(pool.decide_new_chat("a", True))
-        pool.mark_dirty("a")
-        self.assertTrue(pool.decide_new_chat("a", True))
 
     def test_disabled_even_with_override(self) -> None:
         save_multi_engine_config(self.state_dir, {"geminiWebEnabled": False})

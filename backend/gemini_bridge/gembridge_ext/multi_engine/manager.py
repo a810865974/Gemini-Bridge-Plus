@@ -1,77 +1,65 @@
 from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import Future
-import hashlib
-import stat
-from .. import ai_reviewer
-from .. import config as token_config
-from ..config import is_token_saving_enabled
+import hashlib  # noqa: F401
+import stat  # noqa: F401
+from .. import ai_reviewer  # noqa: F401
+from .. import config as token_config  # noqa: F401
+from ..config import is_token_saving_enabled  # noqa: F401
 from ..copilot_web.driver import copilot_model_label, normalize_copilot_model
-from ..raw_log import RawLog, current_log, read_tail
+from ..raw_log import RawLog, current_log, read_tail  # noqa: F401
 from .common import *  # noqa
-from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
+from .common import (_get_write_lock, _now_iso, _utf8_env)  # noqa: F401
 from .agy_runner import (
     _AGY_EFFORT_SUFFIX_RE,
-    _fetch_agy_models_official,
+    _fetch_agy_models_official,  # noqa: F401
     _is_orchestrator_model,
-    run_agy_headless,
+    run_agy_headless,  # noqa: F401
 )
 from .codex_rpc import CodexRpcClient
 from .gemini_web_runner import (
     close_gemini_web_driver,
-    get_gemini_web_status,
-    run_gemini_web_consult,
+    get_gemini_web_status,  # noqa: F401
+    run_gemini_web_consult,  # noqa: F401
 )
-from .runtime import _terminate_subprocess_tree
-from .session_router import SessionRouteDecision, decide_session_route
-from .usage import TurnUsage, _compute_codex_usage_delta
+from .runtime import _terminate_subprocess_tree  # noqa: F401
+from .session_router import SessionRouteDecision, decide_session_route  # noqa: F401
+from .usage import TurnUsage, _compute_codex_usage_delta  # noqa: F401
 
 VALID_SESSION_POLICIES = {"auto", "resume", "fresh_with_handoff", "fresh_clean"}
-from .config import get_multi_engine_config,save_multi_engine_config
+from .config import get_multi_engine_config, save_multi_engine_config  # noqa: F401
 from .delegate_guard import (
-    HANDOFF_DIGEST_MAX_CHARS,
-    SESSION_READ_FILES_CAP,
-    evaluate_delegate_guard,
-    format_pilot_guard_watermark,
-    resolve_effective_files,
+    HANDOFF_DIGEST_MAX_CHARS,  # noqa: F401
+    SESSION_READ_FILES_CAP,  # noqa: F401
+    evaluate_delegate_guard,  # noqa: F401
+    format_pilot_guard_watermark,  # noqa: F401
+    resolve_effective_files,  # noqa: F401
 )
 from .delegate_review import (
-    _EFFORT_RANK,
-    is_high_risk_task,
-    review_delegate_request,
-    verify_missing_paths,
+    _EFFORT_RANK,  # noqa: F401
+    is_high_risk_task,  # noqa: F401
+    review_delegate_request,  # noqa: F401
+    verify_missing_paths,  # noqa: F401
 )
-from .progress_watchdog import (
-    ProgressLeaseWatchdog,
-    TripDecision,
-    extract_total_input_tokens,
-    format_budget_hint,
-    format_efficiency_summary_line,
-)
-from .git_baseline import MAX_FLASH_DIFF_CHARS, capture_baselines, collect_changes
-from .prompt_hygiene import (_compact_raw_log,_compute_agy_usage_delta,_distill_readonly_text,_inline_anchor_slices,_normalize_token_usage,_resolve_cli_binary,_resolve_supported_effort,build_hygiene_prefix,probe_local_env)
-from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
+from .progress_watchdog import ProgressLeaseWatchdog  # noqa: F401
+from .git_baseline import capture_baselines, collect_changes  # noqa: F401
+from .prompt_hygiene import (_compact_raw_log,_compute_agy_usage_delta,_distill_readonly_text,_inline_anchor_slices,_normalize_token_usage,_resolve_cli_binary,_resolve_supported_effort,build_hygiene_prefix,probe_local_env)  # noqa: F401
+from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload  # noqa: F401
 from .digest import (
-    _MAX_DIFF_DIGEST_CHARS,
-    _digest_header,
-    _distill_diff_with_flash,
-    _log_footer,
+    _distill_diff_with_flash,  # noqa: F401
     build_l0_digest,
-    compact_digest,
-    expand_digest,
-    preview_delta,
+    compact_digest,  # noqa: F401
+    expand_digest,  # noqa: F401
+    preview_delta,  # noqa: F401
 )
 from .hud_summarizer import (
-    _GEMINI_TAKE_BLOCK,
-    _HUD_TEXT_CACHE_SIZE,
-    _HUD_TITLE_QUOTES,
     HudSummarizer,
     _clean_hud_text,
 )
-from .quota_models import _MODEL_PROBE_TIMEOUT, QuotaModelsManager
+from .quota_models import _MODEL_PROBE_TIMEOUT, QuotaModelsManager  # noqa: F401
 from .session_store import SessionStore
 from .job_runner import (
-    _merge_replay_usage,
+    _merge_replay_usage,  # noqa: F401
     run_start_job,
     run_verify_cmd,
     run_verify_cmds,

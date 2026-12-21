@@ -1893,8 +1893,6 @@ class GeminiWebDriver:
                         result.error = "Gemini Web 返回空响应或异常中止（已自动重试 1 次仍无内容）"
                     if result.status in ("cancelled", "stalled", "refused", "empty_response"):
                         self.pool.mark_dirty(lease.tab_id)
-                    if result.status == "ok":
-                        self.pool.record_turn(lease.tab_id, reset)
                 except asyncio.CancelledError:
                     aborted_err = True
                     self.pool.mark_dirty(lease.tab_id)

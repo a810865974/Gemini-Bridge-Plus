@@ -372,9 +372,6 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
             def mark_sent(self):
                 pass
 
-            def record_turn(self, tid, reset):
-                pass
-
             @asynccontextmanager
             async def lease_tab(self, *a, **kw):
                 yield drv.TabLease("tab-1", "ws://1", self._cdp, True, 0.0, 0.0)
@@ -514,9 +511,6 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
             def is_dirty(self, tab_id: str) -> bool:
                 return False
 
-            def decide_new_chat(self, tab_id, has_explicit_conversation_id) -> bool:
-                return not has_explicit_conversation_id
-
             def consume_dirty(self, tab_id: str) -> bool:
                 return False
 
@@ -527,9 +521,6 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
                 pass
 
             def mark_sent(self) -> None:
-                pass
-
-            def record_turn(self, *a, **kw) -> None:
                 pass
 
             @asynccontextmanager

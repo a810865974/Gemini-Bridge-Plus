@@ -67,6 +67,7 @@ __all__ = [
     "NET_TAP_VERSION",
     "begin_net_tap_turn",
     "build_net_tap_install_script",
+    "build_read_net_tap_turn_expr",
     "cdp_base_url",
     "clear_net_tap_turn",
     "close_tab",

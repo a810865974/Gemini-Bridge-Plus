@@ -173,34 +173,6 @@ def remove_owned_chats(state_dir: Path, port: int, chat_ids: list[str]) -> None:
             _save_records_unlocked(path, port, kept)
 
 
-class OwnedChatRegistry:
-    """Thin object wrapper around the thread-safe owned-chat registry functions."""
-
-    def __init__(self, state_dir: Path, port: int) -> None:
-        self.state_dir = Path(state_dir)
-        self.port = int(port)
-
-    @property
-    def path(self) -> Path:
-        return _registry_path(self.state_dir, self.port)
-
-    def record(self, url: str) -> str | None:
-        return record_owned_chat(self.state_dir, self.port, url)
-
-    def candidates(
-        self,
-        *,
-        keep: int = DEFAULT_MAX_OWNED_CHATS,
-        exclude_chat_id: str = "",
-    ) -> list[str]:
-        return get_prune_candidates(
-            self.state_dir, self.port, keep=keep, exclude_chat_id=exclude_chat_id,
-        )
-
-    def remove(self, chat_ids: list[str]) -> None:
-        remove_owned_chats(self.state_dir, self.port, chat_ids)
-
-
 _ENSURE_SIDEBAR_JS = r"""
 (async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
