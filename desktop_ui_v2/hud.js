@@ -217,7 +217,7 @@
   const toast = (msg, isErr = false) => window.GBUiCommon.toast(msg, isErr, 3200);
 
   const { createQuota, createCards } = window.GeminiBridgeHud;
-  const { bindQuotaEvents, loadDualQuota, refreshQuotaIfStale } = createQuota({ dispatch });
+  const { bindQuotaEvents, loadDualQuota, refreshQuotaIfStale, refreshQuotaTooltips } = createQuota({ dispatch, t });
   const {
     renderOpsGroups, openOpsDetail, showOpsStep,
   } = createCards({ state, t, esc, dispatch, api, toast });
@@ -254,6 +254,7 @@
     renderApprovals(state.lastApprovals);
     renderOpsGroups();
     syncDockStatus();
+    refreshQuotaTooltips();
   }
 
   async function openArchiveViewer() {

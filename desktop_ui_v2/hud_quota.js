@@ -1,7 +1,7 @@
 "use strict";
 
 window.GeminiBridgeHud = window.GeminiBridgeHud || {};
-window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
+window.GeminiBridgeHud.createQuota = function createQuota({ dispatch, t } = {}) {
   let _pluginEnabled = true;
   let _hudNewModelsCache = [];
   let _hudNewModelsSeenSent = false;
@@ -72,6 +72,41 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
     const hh = String(dt.getUTCHours()).padStart(2, "0");
     const mi = String(dt.getUTCMinutes()).padStart(2, "0");
     return `${mm}-${dd} ${hh}:${mi} (UTC+8)`;
+  }
+
+  function formatUpdatedAt(raw) {
+    const num = Number(raw || 0);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    const ms = num > 1e12 ? num : num * 1000;
+    const dt = new Date(ms);
+    if (Number.isNaN(dt.getTime())) return "";
+    const now = new Date();
+    const hh = String(dt.getHours()).padStart(2, "0");
+    const mi = String(dt.getMinutes()).padStart(2, "0");
+    if (dt.getFullYear() === now.getFullYear() && dt.getMonth() === now.getMonth() && dt.getDate() === now.getDate()) {
+      return `${hh}:${mi}`;
+    }
+    const mm = String(dt.getMonth() + 1).padStart(2, "0");
+    const dd = String(dt.getDate()).padStart(2, "0");
+    return `${mm}-${dd} ${hh}:${mi}`;
+  }
+
+  function updateRefreshButtonTooltip(data) {
+    const btn = document.getElementById("btn-hud-refresh");
+    if (!btn) return;
+    const isEn = String(document.documentElement?.lang || "").toLowerCase().startsWith("en");
+    const base = (typeof t === "function" ? t("hud.refreshAllTitle") : "")
+      || (isEn ? "Refresh activity and quota" : "刷新执行动态与额度状态");
+    const safe = data && typeof data === "object" ? data : {};
+    const tsCandidates = [];
+    if (safe.codexEnabled !== false) tsCandidates.push(Number(safe.codexFetchedTs || 0));
+    if (safe.agyEnabled !== false) tsCandidates.push(Number(safe.agyFetchedTs || 0));
+    if (safe.geminiWebEnabled !== false) tsCandidates.push(Number(safe.webFetchedTs || 0));
+    if (safe.geminiWeb2Enabled === true) tsCandidates.push(Number(safe.web2FetchedTs || 0));
+    const latestTs = tsCandidates.reduce((acc, v) => (Number.isFinite(v) && v > acc ? v : acc), 0);
+    const updatedStr = formatUpdatedAt(latestTs);
+    const suffix = updatedStr ? (isEn ? ` · Updated: ${updatedStr}` : ` · 上次更新: ${updatedStr}`) : "";
+    setRoundedTip(btn, `${base}${suffix}`);
   }
 
   function renderHudNewModelBadge(newModels, seenAt) {
@@ -163,15 +198,17 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
       }
     }
 
+    updateRefreshButtonTooltip(safeData);
+
     const slots = [
-      { key: "agy5h", info: safeData.agy5h, err: safeData.agyError || fetchErr, name: "AGY (Gemini) 5小时额度" },
-      { key: "agy7d", info: safeData.agy7d, err: safeData.agyError || fetchErr, name: "AGY (Gemini) 周额度" },
-      { key: "gpt5h", info: safeData.gpt5h, err: safeData.codexError || fetchErr, name: "GPT (Codex) 5小时额度" },
-      { key: "gpt7d", info: safeData.gpt7d, err: safeData.codexError || fetchErr, name: "GPT (Codex) 周额度" },
-      { key: "web5h", info: safeData.web5h, err: safeData.webError || fetchErr, name: "Gemini Web 1 当前用量（短周期）" },
-      { key: "web7d", info: safeData.web7d, err: safeData.webError || fetchErr, name: "Gemini Web 1 每周限额" },
-      { key: "web2_5h", info: safeData.web2_5h, err: safeData.web2Error || fetchErr, name: "Gemini Web 2 当前用量（短周期）" },
-      { key: "web2_7d", info: safeData.web2_7d, err: safeData.web2Error || fetchErr, name: "Gemini Web 2 每周限额" },
+      { key: "agy5h", info: safeData.agy5h, err: safeData.agyError || fetchErr, ts: safeData.agyFetchedTs, name: "AGY (Gemini) 5小时额度" },
+      { key: "agy7d", info: safeData.agy7d, err: safeData.agyError || fetchErr, ts: safeData.agyFetchedTs, name: "AGY (Gemini) 周额度" },
+      { key: "gpt5h", info: safeData.gpt5h, err: safeData.codexError || fetchErr, ts: safeData.codexFetchedTs, name: "GPT (Codex) 5小时额度" },
+      { key: "gpt7d", info: safeData.gpt7d, err: safeData.codexError || fetchErr, ts: safeData.codexFetchedTs, name: "GPT (Codex) 周额度" },
+      { key: "web5h", info: safeData.web5h, err: safeData.webError || fetchErr, ts: safeData.webFetchedTs, name: "Gemini Web 1 当前用量（短周期）" },
+      { key: "web7d", info: safeData.web7d, err: safeData.webError || fetchErr, ts: safeData.webFetchedTs, name: "Gemini Web 1 每周限额" },
+      { key: "web2_5h", info: safeData.web2_5h, err: safeData.web2Error || fetchErr, ts: safeData.web2FetchedTs, name: "Gemini Web 2 当前用量（短周期）" },
+      { key: "web2_7d", info: safeData.web2_7d, err: safeData.web2Error || fetchErr, ts: safeData.web2FetchedTs, name: "Gemini Web 2 每周限额" },
     ];
     for (const s of slots) {
       const item = strip.querySelector(`[data-q-slot="${s.key}"]`);
@@ -187,9 +224,11 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
       if (pctEl) pctEl.textContent = rem !== null ? `${rem}%` : "—";
       const resetStr = s.info ? formatResetUtc8(s.info.resetsAt) : "";
       const resetNote = resetStr ? ` · 重置: ${resetStr}` : "";
+      const updatedStr = formatUpdatedAt(s.ts);
+      const updatedNote = updatedStr ? ` · 上次更新: ${updatedStr}` : "";
       const tip = rem !== null
-        ? `${s.name}: 剩余 ${rem}%${resetNote}（点击刷新）`
-        : `${s.name}: 查询失败${s.err ? ` (${s.err})` : ""}（点击重试）`;
+        ? `${s.name}: 剩余 ${rem}%${resetNote}${updatedNote}（点击刷新）`
+        : `${s.name}: 查询失败${s.err ? ` (${s.err})` : ""}${updatedNote}（点击重试）`;
       setRoundedTip(item, tip);
     }
   }
@@ -300,5 +339,10 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch }) {
     }
   }
 
-  return { bindQuotaEvents, loadDualQuota, refreshQuotaIfStale };
+  return {
+    bindQuotaEvents,
+    loadDualQuota,
+    refreshQuotaIfStale,
+    refreshQuotaTooltips: () => updateRefreshButtonTooltip(_lastQuotaData),
+  };
 };
