@@ -143,20 +143,7 @@
         const key = item.foldPanelKey;
         const toggleBtn = key && Array.from(mainEl.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key], button.td-chat-raw-toggle[data-verify-key]"))
           .find((el) => (el.dataset?.replyRawKey === key || el.dataset?.verifyKey === key) && el.getAttribute?.("aria-expanded") === "true");
-        if (toggleBtn) {
-          const bubble = toggleBtn.closest?.(".td-chat-bubble, .td-chat-row, .td-chat-item") || toggleBtn;
-          const scroller = bubble.closest?.(".td-chat-scroll") || mainEl;
-          const bRect = bubble.getBoundingClientRect?.();
-          const sRect = scroller?.getBoundingClientRect?.();
-          const scrolledPastTop = Boolean(bRect && sRect && bRect.top < sRect.top);
-          const targetTop = scrolledPastTop ? Math.max(0, scroller.scrollTop + (bRect.top - sRect.top) - 12) : null;
-          toggleBtn.click?.();
-          if (targetTop !== null && typeof scroller.scrollTo === "function") {
-            scroller.scrollTo({ top: targetTop, behavior: "smooth" });
-          } else if (targetTop !== null) {
-            scroller.scrollTop = targetTop;
-          }
-        }
+        toggleBtn?.click?.();
       } else if (item.id === "copy-body") {
         await copyPlainText(item.bodyText, en ? "Text copied" : "已复制正文");
       } else if (item.id === "copy-log") {

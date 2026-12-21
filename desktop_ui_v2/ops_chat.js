@@ -1198,24 +1198,48 @@
   }
 
   const foldAnimMap = new WeakMap();
+  const activeScrollAnimMap = new WeakMap();
   const prefersReducedMotion = () => Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
   const readFoldAnimParams = (el) => {
     const cs = el && window.getComputedStyle?.(el);
     const durRaw = cs?.getPropertyValue?.("--anim-drawer")?.trim() || cs?.getPropertyValue?.("--fold-anim-duration")?.trim() || "";
-    const duration = durRaw.endsWith("ms") ? parseFloat(durRaw) : durRaw.endsWith("s") ? parseFloat(durRaw) * 1000 : 200;
+    const duration = durRaw.endsWith("ms") ? parseFloat(durRaw) : durRaw.endsWith("s") ? parseFloat(durRaw) * 1000 : 320;
     const easing = cs?.getPropertyValue?.("--anim-ease")?.trim() || cs?.getPropertyValue?.("--fold-anim-ease")?.trim() || "cubic-bezier(0.22, 1, 0.36, 1)";
-    return { duration: Number.isFinite(duration) && duration > 0 ? duration : 200, easing };
+    return { duration: Number.isFinite(duration) && duration > 0 ? duration : 320, easing };
   };
   function animateFoldPanel(panel, opening, { onDone, onCancel } = {}) {
     if (!panel) { onDone?.(); return; }
     const prev = foldAnimMap.get(panel);
     if (prev) {
       foldAnimMap.delete(panel);
+      prev.abortScroll?.();
       try { prev.anim.cancel(); } catch {}
       panel.style.overflow = prev.origOverflow;
     }
-    if (prefersReducedMotion() || typeof panel.animate !== "function") { onDone?.(); return; }
+    let scroller = null;
+    let mainEl = null;
+    let startScrollTop = 0;
+    let targetScrollTop = null;
+    if (!opening) {
+      const bubble = panel.closest?.(".td-chat-bubble, .td-chat-row, .td-chat-item") || panel;
+      mainEl = panel.closest?.("#td-main, main") || null;
+      scroller = bubble.closest?.(".td-chat-scroll") || mainEl || null;
+      const bRect = bubble.getBoundingClientRect?.();
+      const sRect = scroller?.getBoundingClientRect?.();
+      if (scroller && bRect && sRect && bRect.top < sRect.top) {
+        startScrollTop = Number(scroller.scrollTop) || 0;
+        targetScrollTop = Math.max(0, startScrollTop + (bRect.top - sRect.top) - 12);
+        const wheelState = mainEl ? scrollStates.get(mainEl) : null;
+        if (wheelState) stopWheelMotion(wheelState);
+        activeScrollAnimMap.get(scroller)?.abortScroll?.();
+      }
+    }
+    if (prefersReducedMotion() || typeof panel.animate !== "function") {
+      onDone?.();
+      if (scroller && targetScrollTop !== null) scroller.scrollTop = targetScrollTop;
+      return;
+    }
     const fullH = panel.offsetHeight || panel.scrollHeight || 0;
     const origOverflow = panel.style.overflow;
     const { duration, easing } = readFoldAnimParams(panel);
@@ -1223,13 +1247,68 @@
     const expanded = { height: `${fullH}px`, opacity: 1 };
     panel.style.overflow = "hidden";
     const anim = panel.animate(opening ? [collapsed, expanded] : [expanded, collapsed], { duration, easing });
-    foldAnimMap.set(panel, { anim, origOverflow });
+    let scrollAborted = false;
+    let detachScrollInterrupt = null;
+    const stopScrollSync = (aborted = false) => {
+      if (aborted) scrollAborted = true;
+      if (entry.scrollRaf) {
+        window.cancelAnimationFrame?.(entry.scrollRaf);
+        entry.scrollRaf = 0;
+      }
+      if (detachScrollInterrupt) {
+        detachScrollInterrupt();
+        detachScrollInterrupt = null;
+      }
+      if (scroller && activeScrollAnimMap.get(scroller) === entry) {
+        activeScrollAnimMap.delete(scroller);
+      }
+    };
+    const entry = { anim, origOverflow, scrollRaf: 0, abortScroll: () => stopScrollSync(true) };
+    foldAnimMap.set(panel, entry);
+    if (scroller && targetScrollTop !== null && typeof window.requestAnimationFrame === "function") {
+      activeScrollAnimMap.set(scroller, entry);
+      const interruptTarget = mainEl || scroller;
+      if (typeof interruptTarget.addEventListener === "function") {
+        const onUserScroll = () => stopScrollSync(true);
+        interruptTarget.addEventListener("wheel", onUserScroll, { capture: true, passive: true });
+        interruptTarget.addEventListener("pointerdown", onUserScroll, { capture: true, passive: true });
+        detachScrollInterrupt = () => {
+          interruptTarget.removeEventListener("wheel", onUserScroll, { capture: true });
+          interruptTarget.removeEventListener("pointerdown", onUserScroll, { capture: true });
+        };
+      }
+      const stepScroll = () => {
+        if (foldAnimMap.get(panel) !== entry || scrollAborted) return;
+        if (panel.isConnected === false || scroller.isConnected === false || anim.playState === "finished" || anim.playState === "idle") {
+          stopScrollSync(false);
+          if (foldAnimMap.get(panel) === entry) {
+            foldAnimMap.delete(panel);
+            panel.style.overflow = origOverflow;
+          }
+          return;
+        }
+        const p = anim.effect?.getComputedTiming?.()?.progress;
+        if (typeof p === "number" && Number.isFinite(p)) {
+          scroller.scrollTop = startScrollTop + (targetScrollTop - startScrollTop) * p;
+        }
+        entry.scrollRaf = window.requestAnimationFrame(stepScroll);
+      };
+      entry.scrollRaf = window.requestAnimationFrame(stepScroll);
+    }
     const finish = (done) => {
-      if (foldAnimMap.get(panel)?.anim === anim) {
+      stopScrollSync(false);
+      if (foldAnimMap.get(panel) === entry) {
         foldAnimMap.delete(panel);
         panel.style.overflow = origOverflow;
       }
-      if (done) onDone?.(); else onCancel?.();
+      if (done) {
+        onDone?.();
+        if (!scrollAborted && scroller && targetScrollTop !== null && scroller.isConnected !== false) {
+          scroller.scrollTop = targetScrollTop;
+        }
+      } else {
+        onCancel?.();
+      }
     };
     anim.onfinish = () => finish(true);
     anim.oncancel = () => finish(false);

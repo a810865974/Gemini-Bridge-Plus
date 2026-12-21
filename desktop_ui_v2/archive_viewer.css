@@ -64,7 +64,7 @@
   justify-content: center;
   color: var(--muted);
   flex-shrink: 0;
-  transition: transform var(--anim-drawer, 200ms) var(--anim-ease, cubic-bezier(0.22, 1, 0.36, 1)), color var(--anim-fast, 140ms) ease;
+  transition: transform var(--anim-drawer, 320ms) var(--anim-ease, cubic-bezier(0.22, 1, 0.36, 1)), color var(--anim-fast, 140ms) ease;
 }
 
 .av-chat-chevron svg {

@@ -2,7 +2,7 @@
 (() => {
   "use strict";
 
-  const DEFAULT_DURATION = 200;
+  const DEFAULT_DURATION = 320;
   const DEFAULT_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
   function getTiming() {
     try {
