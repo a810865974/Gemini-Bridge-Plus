@@ -508,6 +508,21 @@
         </details>`;
       }).join("")}</div>`;
     };
+    const formatGuardNotice = (rawText, { en: isEn }) => {
+      const text = String(rawText || "").trim();
+      if (!text) return null;
+      const cleaned = text.replace(/^Error executing tool\s+(?:agent_delegate|agent_consult)\s*:\s*/i, "").trim();
+      const isGuard = /^\[Delegate Guard\]/i.test(cleaned);
+      if (!cleaned || (!isGuard && cleaned === text)) return null;
+      const body = cleaned.replace(/^\[Delegate Guard\]\s*/i, "").trim();
+      let m = body.match(/文件数\s*(\d+)\s*超过上限\s*(\d+)/);
+      if (m) return { badge: isEn ? "Dispatch Guard" : "派发保护", body: isEn ? `${m[1]} files exceed the single-dispatch limit (${m[2]}). Guard triggered to prevent overload — please split into smaller batches.` : `本次涉及 ${m[1]} 个文件，已超过单次派发上限（${m[2]} 个），触发派发保护，建议拆分为小批次执行。` };
+      m = body.match(/prompt\s*字符数\s*(\d+)\s*超过上限\s*(\d+)/i);
+      if (m) return { badge: isEn ? "Dispatch Guard" : "派发保护", body: isEn ? `Prompt length (${m[1]} chars) exceeds the limit (${m[2]}). Guard triggered — please shorten or split into batches.` : `本次指令共 ${m[1]} 字，已超过单次上限（${m[2]} 字），触发派发保护，建议精简描述或分批派发。` };
+      m = body.match(/路径越界[:：]\s*(.+)/);
+      if (m) return { badge: isEn ? "Path Guard" : "安全边界保护", body: isEn ? `Detected path outside project root (${m[1]}). Guard triggered and dispatch was blocked.` : `检测到项目目录外的路径（${m[1]}），已触发安全边界保护，本次派发未执行。` };
+      return { badge: isGuard ? (isEn ? "Dispatch Guard" : "派发保护") : (isEn ? "Not Dispatched" : "派发未执行"), body: body || cleaned };
+    };
     const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }, { suppressRequest = false, suppressTake = false } = {}) => {
       const inferEngineFromSummary = (s) => {
         const text = String(s || "").trim();
@@ -608,11 +623,14 @@
             ${subStepsBodyHtml}
           </details>`
         : "";
-      const reqBodyHtml = !prompt
-        ? ""
-        : hasPromptUiSummary
-          ? renderSummaryFold(promptUiSummary, prompt, promptRawKey, rawExpansion.get(promptRawKey) === true)
-          : `<div class="td-chat-text">${esc(prompt)}</div>`;
+      const guardNotice = error ? (formatGuardNotice(prompt || rawPrompt, { en }) || formatGuardNotice(first.log, { en })) : null;
+      const reqBodyHtml = guardNotice
+        ? `<div class="td-chat-head td-chat-meta"><strong>${en ? "Gemini · Dispatch Notice" : "Gemini · 派发提示"}</strong><span class="pill warn">${esc(guardNotice.badge)}</span></div><div class="td-chat-text">${esc(guardNotice.body)}</div>`
+        : !prompt
+          ? ""
+          : hasPromptUiSummary
+            ? renderSummaryFold(promptUiSummary, prompt, promptRawKey, rawExpansion.get(promptRawKey) === true)
+            : `<div class="td-chat-text">${esc(prompt)}</div>`;
       const reviewBadge = formatReviewBadge({ first, steps: entries, jobRef: ref }, { en });
       const primaryStatusHtml = (!running && !error && reviewBadge)
         ? (() => {
@@ -657,9 +675,11 @@
       const promptCtxStatus = hasPromptUiSummary ? "ready" : (promptUiSummaryStatus || "");
       const takeCtxStatus = hasTakeUiSummary ? "ready" : (takeUiSummaryStatus || "");
       const replyCtxStatus = hasUiSummary ? "ready" : (uiSummaryStatus || "");
-      const reqHtml = (suppressRequest || (!reqBodyHtml && renderStep)) ? "" : `<div class="td-chat-message td-chat-request">
-          <div class="td-chat-bubble" data-ctx-bubble="1" data-ctx-target="prompt" data-ctx-job-id="${esc(ctxJobId)}" data-ctx-summary-status="${esc(promptCtxStatus)}">
-            ${renderStep ? "" : `<div class="td-chat-meta">${esc(turnTitle(first))}</div>`}
+      const suppressPreDispatchReply = error && (Boolean(guardNotice) || (!engine && !ctxJobId && reply === statusText));
+      const hideRequest = suppressRequest && !guardNotice;
+      const reqHtml = (hideRequest || (!reqBodyHtml && renderStep)) ? "" : `<div class="td-chat-message td-chat-request">
+          <div class="td-chat-bubble${guardNotice ? " td-chat-guard-bubble" : ""}" data-ctx-bubble="1" data-ctx-target="prompt" data-ctx-job-id="${esc(ctxJobId)}" data-ctx-summary-status="${esc(promptCtxStatus)}">
+            ${(renderStep || guardNotice) ? "" : `<div class="td-chat-meta">${esc(turnTitle(first))}</div>`}
             ${reqBodyHtml}
           </div>
           ${avatarWithTime("gemini", "Gemini", reqTimeIso)}
@@ -754,7 +774,7 @@
       return `<div class="td-chat-turn">
         ${reqHtml}
         ${takeHtml}
-        <div class="td-chat-message">
+        ${suppressPreDispatchReply ? "" : `<div class="td-chat-message">
           ${avatarWithTime(engineKey, engineName, replyTimeIso)}
           <div class="td-chat-bubble td-chat-reply-${engineKey}" data-ctx-bubble="1" data-ctx-target="reply" data-ctx-job-id="${esc(ctxJobId)}" data-ctx-summary-status="${esc(replyCtxStatus)}"${running ? ' data-ctx-running="1"' : ""}${fullLogPath ? ` data-ctx-log-path="${esc(fullLogPath)}"` : ""}>
             <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong>${primaryStatusHtml}${badges}</div>
@@ -765,7 +785,7 @@
               ? `<div class="td-chat-text td-chat-progress">${esc(progressText)}</div>` : ""}
             ${notes.map((note) => `<div class="td-chat-text td-chat-meta">${esc(note)}</div>`).join("")}
           </div>
-        </div>
+        </div>`}
       </div>`;
     };
     const engines = Object.entries(usage?.byEngine || {}).filter(([, entry]) => entry);
@@ -1215,6 +1235,74 @@
     }
   }
 
+  const foldAnimMap = new WeakMap();
+  const prefersReducedMotion = () => Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  const findFoldScroll = (el) => {
+    const inner = el?.closest?.(".td-chat-scroll");
+    if (inner && inner.scrollHeight > inner.clientHeight + 2) return inner;
+    for (let cur = el?.parentElement; cur && cur.tagName !== "BODY" && cur.tagName !== "HTML"; cur = cur.parentElement) {
+      if (cur.dataset?.opsChatId || cur.classList?.contains("td-main") || cur.id === "td-main") return cur;
+      const ov = window.getComputedStyle?.(cur)?.overflowY;
+      if ((ov === "auto" || ov === "scroll") && cur.scrollHeight >= cur.clientHeight) return cur;
+    }
+    return el?.closest?.("[data-ops-chat-id]") || null;
+  };
+  const isBottomTurn = (el) => {
+    const turn = el?.closest?.(".td-chat-turn");
+    if (!turn) return false;
+    const turns = Array.from(turn.parentElement?.children || []).filter((n) => n.classList?.contains("td-chat-turn"));
+    return turns.length > 0 && turns[turns.length - 1] === turn;
+  };
+  const scrollFoldBottom = (scroller, immediate = false) => {
+    if (!scroller || scroller.scrollHeight <= scroller.clientHeight) return;
+    if (!immediate && typeof scroller.scrollTo === "function") scroller.scrollTo({ top: scroller.scrollHeight, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    else scroller.scrollTop = scroller.scrollHeight;
+  };
+  function animateFoldPanel(panel, opening, { scroller, followBottom, onDone, onCancel } = {}) {
+    if (!panel) { onDone?.(); return; }
+    const prev = foldAnimMap.get(panel);
+    if (prev) { try { prev.cancel(); } catch {} foldAnimMap.delete(panel); }
+    if (prefersReducedMotion() || typeof panel.animate !== "function") { onDone?.(); if (followBottom) scrollFoldBottom(scroller); return; }
+    const fullH = panel.scrollHeight || panel.offsetHeight || 0, prevOverflow = panel.style.overflow;
+    panel.style.overflow = "hidden";
+    const anim = panel.animate([{ height: `${opening ? 0 : fullH}px`, opacity: opening ? 0 : 1 }, { height: `${opening ? fullH : 0}px`, opacity: opening ? 1 : 0 }], { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
+    foldAnimMap.set(panel, anim);
+    let rafId = 0;
+    const sync = () => { if (!followBottom || !scroller) return; scroller.scrollTop = scroller.scrollHeight; if (foldAnimMap.get(panel) === anim) rafId = window.requestAnimationFrame?.(sync) || 0; };
+    if (followBottom && scroller) rafId = window.requestAnimationFrame?.(sync) || 0;
+    const finish = (done) => {
+      if (rafId) window.cancelAnimationFrame?.(rafId);
+      if (foldAnimMap.get(panel) === anim) foldAnimMap.delete(panel);
+      panel.style.overflow = prevOverflow;
+      if (done) { onDone?.(); if (followBottom) scrollFoldBottom(scroller, true); } else onCancel?.();
+    };
+    anim.onfinish = () => finish(true);
+    anim.oncancel = () => finish(false);
+  }
+  function bindAnimatedDetails(fold, onToggle) {
+    const summary = fold.querySelector?.(":scope > summary") || Array.from(fold.children || []).find((c) => c.tagName === "SUMMARY");
+    const getBody = () => fold.querySelector?.(":scope > :not(summary)") || Array.from(fold.children || []).find((c) => c.tagName !== "SUMMARY");
+    let animated = false, closing = false, seq = 0;
+    summary?.addEventListener("click", (ev) => {
+      const body = getBody();
+      if (!body || prefersReducedMotion() || typeof body.animate !== "function") return;
+      ev.preventDefault();
+      const scroller = findFoldScroll(fold), followBottom = isBottomTurn(fold), opening = closing || !isDetailsOpen(fold), mySeq = ++seq;
+      animated = true; closing = !opening;
+      if (opening) {
+        fold.open = true; onToggle(true);
+        animateFoldPanel(body, true, { scroller, followBottom, onDone: () => { if (mySeq === seq) animated = false; }, onCancel: () => { if (mySeq === seq) animated = false; } });
+      } else {
+        animateFoldPanel(body, false, { scroller, followBottom, onDone: () => { if (mySeq !== seq) return; closing = false; fold.open = false; onToggle(false); animated = false; }, onCancel: () => { if (mySeq === seq) { closing = false; animated = false; } } });
+      }
+    });
+    fold.addEventListener("toggle", () => {
+      if (!onToggle(isDetailsOpen(fold)) || animated) return;
+      const scroller = findFoldScroll(fold);
+      if (isBottomTurn(fold)) scrollFoldBottom(scroller);
+    });
+  }
+
   function bindReplyRawFold(fold, previousOpen) {
     const rawKey = fold.dataset?.replyRawKey;
     if (!rawKey) return;
@@ -1228,17 +1316,11 @@
     if (previousOpen.has(rawKey) && stored.get(rawKey) !== lastOpen) {
       writeReplyRawExpansion(rawKey, lastOpen);
     }
-    fold.addEventListener("toggle", () => {
-      const nextOpen = isDetailsOpen(fold);
-      if (nextOpen === lastOpen) return;
+    bindAnimatedDetails(fold, (nextOpen) => {
+      if (nextOpen === lastOpen) return false;
       lastOpen = nextOpen;
       writeReplyRawExpansion(rawKey, lastOpen);
-      if (lastOpen) {
-        fold.classList?.add("is-just-opened");
-        fold.addEventListener("animationend", () => fold.classList?.remove("is-just-opened"), { once: true });
-      } else {
-        fold.classList?.remove("is-just-opened");
-      }
+      return true;
     });
   }
 
@@ -1262,16 +1344,12 @@
         writeReplyRawExpansion(rawKey, lastOpen);
       }
       btn.addEventListener("click", () => {
+        const scroller = findFoldScroll(panel), followBottom = isBottomTurn(panel);
         lastOpen = !lastOpen;
         btn.setAttribute("aria-expanded", lastOpen ? "true" : "false");
-        panel.hidden = !lastOpen;
         writeReplyRawExpansion(rawKey, lastOpen);
-        if (lastOpen) {
-          panel.classList?.add("is-just-opened");
-          panel.addEventListener("animationend", () => panel.classList?.remove("is-just-opened"), { once: true });
-        } else {
-          panel.classList?.remove("is-just-opened");
-        }
+        if (lastOpen) { panel.hidden = false; animateFoldPanel(panel, true, { scroller, followBottom }); }
+        else animateFoldPanel(panel, false, { scroller, followBottom, onDone: () => { panel.hidden = true; } });
       });
     }
   }
@@ -1289,17 +1367,11 @@
     if (previousOpen.has(verifyKey) && stored.get(verifyKey) !== lastOpen) {
       writeVerifyFoldExpansion(verifyKey, lastOpen);
     }
-    fold.addEventListener("toggle", () => {
-      const nextOpen = isDetailsOpen(fold);
-      if (nextOpen === lastOpen) return;
+    bindAnimatedDetails(fold, (nextOpen) => {
+      if (nextOpen === lastOpen) return false;
       lastOpen = nextOpen;
       writeVerifyFoldExpansion(verifyKey, lastOpen);
-      if (lastOpen) {
-        fold.classList?.add("is-just-opened");
-        fold.addEventListener("animationend", () => fold.classList?.remove("is-just-opened"), { once: true });
-      } else {
-        fold.classList?.remove("is-just-opened");
-      }
+      return true;
     });
   }
 

@@ -1826,3 +1826,62 @@ test("taskDetailLive refreshes full detail for running me_* gemini_web jobs but 
   await flush();
   assert.equal(loadFullCalls, 2);
 });
+
+test("Delegate Guard pre-dispatch error renders friendly Chinese notice and hides empty engine failure bubble", () => {
+  const window = {};
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+  const { entriesHtml } = window.opsChat.render([
+    { id: "step_guard_1", action: "agent_delegate", status: "error", createdAt: "2026-12-21T14:28:00Z", summary: "Error executing tool agent_delegate: [Delegate Guard] 文件数 21 超过上限 20" },
+    { id: "step_real_fail", action: "agent_delegate", engine: "codex", jobId: "me_real_fail", status: "error", createdAt: "2026-12-21T14:29:00Z", summary: "修改配置", jobRef: { jobId: "me_real_fail", engine: "codex", status: "failed", summaryPreview: "CLI 进程异常退出" } },
+  ], {
+    lang: "zh-CN", esc: escapeHtml, formatTime: (v) => v.slice(11, 19),
+    formatAction: (a) => window.gbLabels.formatActionLabel(a, "zh-CN"), formatStatus: (s) => window.gbLabels.formatStepStatus(s, "zh-CN"), renderStep: () => "",
+  });
+  assert.match(entriesHtml, /td-chat-guard-bubble/);
+  assert.match(entriesHtml, /派发保护/);
+  assert.match(entriesHtml, /本次涉及 21 个文件，已超过单次派发上限（20 个），触发派发保护，建议拆分为小批次执行。/);
+  assert.doesNotMatch(entriesHtml, /Error executing tool agent_delegate/);
+  assert.doesNotMatch(entriesHtml, /td-chat-reply-neutral/);
+  assert.match(entriesHtml, /td-chat-reply-codex/);
+  assert.match(entriesHtml, /CLI 进程异常退出/);
+});
+
+test("Bottom-most fold auto-scrolls smoothly on expand and collapse with Web Animations", () => {
+  const rafs = [];
+  const window = { localStorage: { getItem: () => null, setItem: () => {} }, requestAnimationFrame: (fn) => { rafs.push(fn); return rafs.length; }, cancelAnimationFrame: () => {} };
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+  let scrollTop = 100;
+  const scroller = {
+    dataset: { opsChatId: "task_1" }, classList: { contains: () => false }, scrollHeight: 900, clientHeight: 400,
+    get scrollTop() { return scrollTop; }, set scrollTop(v) { scrollTop = v; },
+    scrollTo: (opts) => { scrollTop = opts.top; }, querySelectorAll: () => [], addEventListener: () => {},
+  };
+  const anims = [];
+  const body = {
+    tagName: "DIV", style: { overflow: "" }, scrollHeight: 240,
+    animate: (kf, opt) => { const a = { kf, opt, cancel() { this.oncancel?.(); } }; anims.push(a); return a; },
+  };
+  const summaryListeners = {};
+  const summary = { tagName: "SUMMARY", addEventListener: (ev, fn) => { summaryListeners[ev] = fn; } };
+  const bottomTurn = { classList: { contains: (c) => c === "td-chat-turn" }, parentElement: { children: [{ classList: { contains: (c) => c === "td-chat-turn" } }] } };
+  bottomTurn.parentElement.children.push(bottomTurn);
+  const fold = { dataset: { verifyKey: "host-ops:last" }, open: false, children: [summary, body], addEventListener: () => {}, closest: (sel) => (sel === ".td-chat-turn" ? bottomTurn : null), parentElement: scroller };
+  scroller.querySelectorAll = (sel) => (sel === "details.td-verify-fold[data-verify-key]" ? [fold] : []);
+  window.opsChat.replaceCard(scroller, "task_1", "<div></div>");
+  summaryListeners.click({ preventDefault() {} });
+  assert.equal(fold.open, true);
+  assert.equal(anims.length, 1);
+  assert.equal(anims[0].kf[0].height, "0px");
+  assert.equal(anims[0].kf[1].height, "240px");
+  anims[0].onfinish();
+  assert.equal(scrollTop, 900);
+  scroller.scrollHeight = 660;
+  summaryListeners.click({ preventDefault() {} });
+  assert.equal(anims.length, 2);
+  assert.equal(anims[1].kf[0].height, "240px");
+  assert.equal(anims[1].kf[1].height, "0px");
+  assert.equal(fold.open, true);
+  anims[1].onfinish();
+  assert.equal(fold.open, false);
+  assert.equal(scrollTop, 660);
+});

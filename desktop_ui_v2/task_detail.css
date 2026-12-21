@@ -245,13 +245,13 @@ html, body.td-body {
 
 .td-host-ops-tags {
   font-size: 11px;
-  color: var(--muted);
+  color: var(--text-2);
 }
 
 .td-host-ops-digest {
   font-size: 12.5px;
   line-height: 1.5;
-  color: var(--text-2);
+  color: inherit;
   margin: 4px 0 2px;
   word-break: break-word;
 }
@@ -1298,7 +1298,12 @@ mark.diff-hl-add {
   font-size: var(--chat-bubble-font-size, 13px);
   font-weight: var(--chat-bubble-font-weight, 400);
   line-height: var(--chat-bubble-line-height, 1.55);
+  color: color-mix(in srgb, var(--text) 90%, #000000);
   overflow-wrap: anywhere;
+}
+
+[data-theme="dark"] .td-chat-bubble {
+  color: #fafafa;
 }
 
 .td-chat-request .td-chat-bubble {
@@ -1306,8 +1311,12 @@ mark.diff-hl-add {
   background: linear-gradient(var(--td-request-tint), var(--td-request-tint)), var(--card-bg);
 }
 
+.td-chat-guard-bubble {
+  border-color: color-mix(in srgb, #f59e0b 45%, var(--border));
+}
+
 .td-chat-meta {
-  color: var(--muted);
+  color: var(--text-2);
   font-family: var(--chat-bubble-font, var(--font-sans));
   font-size: var(--chat-bubble-pill-size, 11.5px);
   font-weight: var(--chat-bubble-pill-weight, 500);
@@ -1322,7 +1331,8 @@ mark.diff-hl-add {
 }
 
 .td-chat-head strong {
-  font-weight: var(--chat-bubble-pill-weight, 500);
+  color: var(--text);
+  font-weight: 600;
 }
 
 .td-chat-bubble .pill {
@@ -1502,7 +1512,7 @@ mark.diff-hl-add {
   font-size: var(--chat-bubble-pill-size, 11.5px);
   font-weight: var(--chat-bubble-pill-weight, 500);
   line-height: var(--chat-bubble-pill-line-height, 1.4);
-  color: var(--text-2);
+  color: var(--text);
   background: color-mix(in srgb, var(--text) 4%, transparent);
   border: 1px solid color-mix(in srgb, var(--text) 18%, var(--border));
   cursor: pointer;
