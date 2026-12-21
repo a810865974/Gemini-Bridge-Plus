@@ -80,10 +80,11 @@
       const logPath = bubble.dataset.ctxLogPath || "";
       const bodyText = extractBubbleBody(bubble);
       const collapseTrigger = findExpandedFoldTrigger(e.target);
+      const collapseFoldKey = collapseTrigger ? (collapseTrigger.dataset?.replyRawKey || collapseTrigger.dataset?.verifyKey || "") : "";
       const canSummarizeTarget = (target === "reply" || target === "prompt" || target === "take") && Boolean(jid);
       const items = [];
-      if (collapseTrigger) {
-        items.push({ id: "collapse-fold", icon: ICONS.collapse, label: en ? "Collapse" : "收起", disabled: false, collapseTrigger });
+      if (collapseFoldKey) {
+        items.push({ id: "collapse-fold", icon: ICONS.collapse, label: en ? "Collapse" : "收起", disabled: false, foldPanelKey: collapseFoldKey });
       }
       if (canSummarizeTarget) {
         const key = `${jid}:${target}`;
@@ -139,7 +140,10 @@
       if (!item) return;
       const en = state.lang === "en";
       if (item.id === "collapse-fold") {
-        item.collapseTrigger?.click?.();
+        const key = item.foldPanelKey;
+        const btn = key && Array.from(mainEl.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key], button.td-chat-raw-toggle[data-verify-key]"))
+          .find((el) => (el.dataset?.replyRawKey === key || el.dataset?.verifyKey === key) && el.getAttribute?.("aria-expanded") === "true");
+        btn?.click?.();
       } else if (item.id === "copy-body") {
         await copyPlainText(item.bodyText, en ? "Text copied" : "已复制正文");
       } else if (item.id === "copy-log") {

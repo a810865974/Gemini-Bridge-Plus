@@ -1862,69 +1862,106 @@ test("Delegate Guard pre-dispatch error renders friendly Chinese notice and hide
   assert.match(entriesHtml, /CLI 进程异常退出/);
 });
 
-test("Bottom-most fold auto-scrolls smoothly on expand and collapse with Web Animations", () => {
-  const rafs = [];
-  const window = { localStorage: { getItem: () => null, setItem: () => {} }, requestAnimationFrame: (fn) => { rafs.push(fn); return rafs.length; }, cancelAnimationFrame: () => {} };
-  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
-  let scrollTop = 100;
+test("Fold toggle uses delegated pure opacity fade without auto-scrolling and suppresses replaceCard jump", () => {
+  const window = { localStorage: { getItem: () => null, setItem: () => {} }, setTimeout: () => 1, clearTimeout: () => {} };
+  let now = 1000;
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window, performance: { now: () => now } });
+  let scrollTop = 100, scrollToCalls = 0;
+  const listeners = {};
   const scroller = {
-    dataset: { opsChatId: "task_1" }, classList: { contains: () => false }, scrollHeight: 900, clientHeight: 400,
+    dataset: { opsChatId: "task_1" }, scrollHeight: 500, clientHeight: 400,
     get scrollTop() { return scrollTop; }, set scrollTop(v) { scrollTop = v; },
-    scrollTo: (opts) => { scrollTop = opts.top; }, querySelectorAll: () => [], addEventListener: () => {},
+    scrollTo: (opts) => { scrollToCalls++; scrollTop = opts.top; },
+    contains: () => true, querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
   };
   const anims = [];
-  const bottomTurn = { classList: { contains: (c) => c === "td-chat-turn" }, parentElement: { children: [{ classList: { contains: (c) => c === "td-chat-turn" } }] } };
-  bottomTurn.parentElement.children.push(bottomTurn);
   const panel = {
-    dataset: { foldPanelKey: "host-ops:last" }, hidden: true, style: { overflow: "" }, scrollHeight: 240,
-    closest: (sel) => (sel === ".td-chat-turn" ? bottomTurn : null), parentElement: scroller,
+    dataset: { foldPanelKey: "host-ops:last" }, hidden: true, style: { overflow: "" },
     animate: (kf, opt) => { const a = { kf, opt, cancel() { this.oncancel?.(); } }; anims.push(a); return a; },
   };
-  const btnListeners = {};
   let expanded = "false";
   const btn = {
     dataset: { verifyKey: "host-ops:last" },
     getAttribute: () => expanded, setAttribute: (_k, v) => { expanded = v; },
-    addEventListener: (ev, fn) => { btnListeners[ev] = fn; },
+    closest: (sel) => (sel.includes("td-chat-raw-toggle") ? btn : sel === ".td-chat-fold-pair" ? pair : null),
   };
   const pair = {
     querySelectorAll: (sel) => (sel.includes("td-chat-fold-panel") ? [panel] : sel.includes("td-chat-raw-toggle") ? [btn] : []),
   };
   scroller.querySelectorAll = (sel) => (sel === ".td-chat-fold-pair" ? [pair] : []);
   window.opsChat.replaceCard(scroller, "task_1", "<div></div>");
-  btnListeners.click();
+  listeners.click({ target: btn });
   assert.equal(expanded, "true");
   assert.equal(panel.hidden, false);
   assert.equal(anims.length, 1);
-  assert.equal(anims[0].kf[0].height, "0px");
-  assert.equal(anims[0].kf[1].height, "240px");
+  assert.deepEqual(Array.from(anims[0].kf, (k) => ({ ...k })), [{ opacity: 0 }, { opacity: 1 }]);
+  assert.equal(anims[0].kf[0].height, undefined);
+  assert.equal(anims[0].kf[0].marginTop, undefined);
   assert.equal(anims[0].kf[0].transform, undefined);
   anims[0].onfinish();
-  assert.equal(scrollTop, 900);
-  // Scrolling up slightly before collapsing should NOT force-jump scrollTop down
-  scrollTop = 200;
-  scroller.scrollHeight = 660;
-  btnListeners.click();
+  assert.equal(scrollTop, 100);
+  // replaceCard right after fold toggle must NOT auto-scroll to bottom even if scrollHeight grew
+  scroller.scrollHeight = 800;
+  now += 200;
+  window.opsChat.replaceCard(scroller, "task_1", "<div>updated</div>");
+  assert.equal(scrollToCalls, 0);
+  // Collapse uses pure opacity fade and hides on finish
+  listeners.click({ target: btn });
   assert.equal(expanded, "false");
   assert.equal(panel.hidden, false);
-  assert.equal(anims.length, 2);
-  assert.equal(anims[1].kf[0].height, "240px");
-  assert.equal(anims[1].kf[1].height, "0px");
-  assert.equal(anims[1].kf[1].marginTop, "0px");
-  assert.equal(anims[1].kf[1].transform, undefined);
+  assert.deepEqual(Array.from(anims[1].kf, (k) => ({ ...k })), [{ opacity: 1 }, { opacity: 0 }]);
   anims[1].onfinish();
   assert.equal(panel.hidden, true);
-  assert.equal(scrollTop, 200);
-  // Rapid toggle cancels in-flight expand animation cleanly without leaving overflow hidden
-  btnListeners.click();
+  // Rapid toggle cancels in-flight expand animation cleanly
+  listeners.click({ target: btn });
   let cancelled = false;
   anims[2].cancel = () => { cancelled = true; anims[2].oncancel?.(); };
-  btnListeners.click();
+  listeners.click({ target: btn });
   assert.equal(cancelled, true);
-  assert.equal(panel.style.overflow, "hidden");
   anims[3].onfinish();
   assert.equal(panel.hidden, true);
-  assert.equal(panel.style.overflow, "");
+});
+
+test("patchLiveText updates reply, duration, progress, copilot_web and ignores fold toggles without innerHTML rebuild", () => {
+  const window = { setTimeout: (fn) => { timers.push(fn); return timers.length; }, clearTimeout: () => {} };
+  const timers = [];
+  let now = 1000;
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window, performance: { now: () => now } });
+  const copilotHtml = window.opsChat.render([
+    { action: "agent_consult", jobId: "me_cp1", engine: "copilot_web", createdAt: "2026-12-21T09:00:00Z", jobStatus: "running", responsePreview: "Checking", progress: "Step 1" },
+  ], { lang: "zh-CN", esc: escapeHtml, formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "" }).entriesHtml;
+  assert.match(copilotHtml, /data-live-reply/);
+  assert.match(copilotHtml, /data-live-duration/);
+  assert.match(copilotHtml, /data-live-progress/);
+
+  const replyNode = { innerHTML: "r1", closest: () => null };
+  const durNode = { innerHTML: "1秒" };
+  const progNode = { innerHTML: "p1" };
+  let writes = 0;
+  const listeners = {};
+  const main = {
+    dataset: {}, scrollTop: 0,
+    addEventListener: (ev, fn) => { listeners[ev] = fn; },
+    set innerHTML(_v) { writes++; },
+    querySelectorAll: (s) => s === "[data-live-reply]" ? [replyNode] : s === "[data-live-duration]" ? [durNode] : s === "[data-live-progress]" ? [progNode] : [],
+  };
+  const makeHtml = (open, dur, reply, prog) =>
+    `<button class="td-chat-raw-toggle" aria-expanded="${open}" data-reply-raw-key="k"></button><div class="td-chat-fold-panel" data-fold-panel-key="k"${open ? "" : " hidden"}>raw</div>` +
+    `<span class="pill" data-live-duration>${dur}</span><div class="td-chat-text" data-live-reply>${reply}</div><div class="td-chat-text td-chat-progress" data-live-progress>${prog}</div>`;
+  window.opsChat.replaceCard(main, "t1", makeHtml(false, "1秒", "r1", "p1"), { skipUnchanged: true });
+  window.opsChat.replaceCard(main, "t1", makeHtml(true, "2秒", "r2", "p2"), { skipUnchanged: true });
+  assert.equal(writes, 1);
+  assert.equal(durNode.innerHTML, "2秒");
+  assert.equal(replyNode.innerHTML, "r2");
+  assert.equal(progNode.innerHTML, "p2");
+  // deferRefresh defers during pointerdown and flushes on pointerup
+  let flushed = 0;
+  listeners.pointerdown();
+  assert.equal(window.opsChat.deferRefresh(main, "t1", () => { flushed++; }), true);
+  listeners.pointerup();
+  timers[timers.length - 1]();
+  assert.equal(flushed, 1);
 });
 
 test("tdContextMenu.findExpandedFoldTrigger matches expanded verify folds and ignores closing panels", () => {

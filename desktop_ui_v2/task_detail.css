@@ -1497,13 +1497,8 @@ mark.diff-hl-add {
   background: color-mix(in srgb, var(--text) 4%, transparent);
   border: 1px solid color-mix(in srgb, var(--text) 18%, var(--border));
   cursor: pointer;
-  list-style: none;
   user-select: none;
   transition: background var(--anim-fast, 0.14s) ease, border-color var(--anim-fast, 0.14s) ease, color var(--anim-fast, 0.14s) ease;
-}
-
-.td-chat-raw-toggle::-webkit-details-marker {
-  display: none;
 }
 
 .td-chat-raw-toggle:hover {
@@ -1529,7 +1524,6 @@ mark.diff-hl-add {
 }
 
 .td-chat-raw-body {
-  margin-top: var(--fold-panel-gap, 8px);
   padding: 8px 10px;
   box-sizing: border-box;
   border-radius: var(--radius-sm, 8px);
@@ -1665,7 +1659,6 @@ mark.diff-hl-add {
 .td-verify-list {
   display: grid;
   gap: 6px;
-  margin-top: var(--fold-panel-gap, 8px);
   padding-top: 6px;
   box-sizing: border-box;
   border-top: 1px dashed var(--border);

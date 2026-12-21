@@ -883,7 +883,7 @@
         }
         return;
       }
-      const copyBtn = e.target.closest("[data-copy-path]");
+      const copyBtn = e.target.closest(".td-diff-copy[data-copy-path]");
       if (copyBtn) {
         const text = copyBtn.dataset.copyPath || "";
         if (!text) return;
