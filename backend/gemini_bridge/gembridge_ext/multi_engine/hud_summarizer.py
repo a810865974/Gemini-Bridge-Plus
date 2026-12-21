@@ -16,18 +16,6 @@ from .common import _ANSI_RE
 _HUD_TEXT_CACHE_SIZE = 32
 _GEMINI_TAKE_BLOCK = re.compile(r"\[\[GEMINI_TAKE\]\].*?\[\[/GEMINI_TAKE\]\]", re.DOTALL)
 _HUD_TITLE_QUOTES = str.maketrans("", "", "\"'‘’“”「」『』《》〈〉\x60")
-_SHORT_REVIEW_PASS_RE = re.compile(r"^无\s*P0\s*/\s*P1\s*/\s*P2[，,\s]*通过[。.]?$", re.IGNORECASE)
-
-
-def _detect_short_review_pass(text: str) -> dict[str, Any] | None:
-    lines = [
-        line.strip() for line in (text or "").splitlines()
-        if line.strip() and not line.strip().lower().startswith("[note]")
-    ]
-    body = "\n".join(lines)
-    if body and _SHORT_REVIEW_PASS_RE.fullmatch(body):
-        return {"verdict": "pass", "p0": 0, "p1": 0, "p2": 0}
-    return None
 
 
 def _clean_hud_text(text: str, *, is_prompt: bool = False) -> str:
@@ -127,12 +115,7 @@ class HudSummarizer:
                 return written
 
             if len(clean_text) < 50:
-                short_review = (
-                    _detect_short_review_pass(clean_text)
-                    if (not is_live and bool(job.get("readonly")))
-                    else None
-                )
-                await set_summary("skipped_short", review=short_review)
+                await set_summary("skipped_short")
                 return
             if not await set_summary("pending"):
                 return

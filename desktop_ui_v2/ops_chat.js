@@ -399,37 +399,13 @@
     return { take: m[1].trim(), prompt: m[2].trim() };
   }
 
-  const shortReviewPassRe = /^无\s*P0\s*\/\s*P1\s*\/\s*P2[，,\s]*通过[。.]?$/i;
-
-  function isShortReviewPassReply(text) {
-    const body = String(text || "")
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line && !/^\[note\]/i.test(line))
-      .join("\n");
-    return Boolean(body) && shortReviewPassRe.test(body);
-  }
-
   function formatReviewBadge(turn, { en = false } = {}) {
     const first = turn?.first || turn || {};
     const ref = turn?.jobRef || first.jobRef || {};
     const review = (first.uiReview && typeof first.uiReview === "object" && !Array.isArray(first.uiReview))
       ? first.uiReview
       : (ref.uiReview && typeof ref.uiReview === "object" && !Array.isArray(ref.uiReview) ? ref.uiReview : null);
-    if (!review) {
-      const status = turnStatus(first, ref);
-      if (isRunning(status) || isError(status) || first.action === "agent_delegate") return null;
-      const rawReply = cleanReply(first.responsePreview || ref.summaryPreview || first.log);
-      if (isShortReviewPassReply(rawReply)) {
-        return {
-          kind: "pass",
-          icon: "✅",
-          label: en ? "Review passed" : "审核通过",
-          counts: { P0: 0, P1: 0, P2: 0 },
-        };
-      }
-      return null;
-    }
+    if (!review) return null;
     const verdict = String(review.verdict || "").trim().toLowerCase();
     if (verdict !== "pass" && verdict !== "issues") return null;
     const p0 = Math.max(0, Number.parseInt(review.p0, 10) || 0);
@@ -576,8 +552,19 @@
       const formatSummaryModel = (modelName) => modelName
         ? (window.formatModelLabel ? window.formatModelLabel({ model: modelName, lang: lang === "zh" ? "zh-CN" : lang }) : modelName)
         : "";
-      const renderSummaryFold = (summaryText, modelName, rawText, foldKey, isOpen, reviewBadgeHtml = "") => {
+      const renderSummaryFold = (summaryText, modelName, rawText, foldKey, isOpen, reviewBadgeHtml = "", extraFoldHtml = "") => {
         const modelLabel = formatSummaryModel(modelName);
+        const rawFoldHtml = `<details class="td-chat-raw-fold" data-reply-raw-key="${esc(foldKey)}"${isOpen ? " open" : ""}>
+            <summary class="td-chat-raw-toggle">
+              ${caret}
+              <span class="td-chat-raw-label-closed">${en ? "Expand original" : "展开原文"}</span>
+              <span class="td-chat-raw-label-open">${en ? "Collapse original" : "收起原文"}</span>
+            </summary>
+            <div class="td-chat-text td-chat-raw-body">${esc(rawText)}</div>
+          </details>`;
+        const foldsHtml = extraFoldHtml
+          ? `<div class="td-chat-fold-pair">${rawFoldHtml}${extraFoldHtml}</div>`
+          : rawFoldHtml;
         return `<div class="td-chat-summary-block">
             <div class="td-chat-summary-head">
               <span class="td-chat-summary-badge">${en ? "AI Summary" : "AI 总结"}</span>
@@ -586,15 +573,20 @@
             </div>
             <div class="td-chat-text td-chat-summary-text">${esc(summaryText)}</div>
           </div>
-          <details class="td-chat-raw-fold" data-reply-raw-key="${esc(foldKey)}"${isOpen ? " open" : ""}>
+          ${foldsHtml}`;
+      };
+      const hasStoredSubSteps = Boolean(rawExpansion && rawExpansion.has(subStepsRawKey));
+      const subStepsOpen = hasStoredSubSteps ? rawExpansion.get(subStepsRawKey) === true : false;
+      const subStepsHtml = subSteps.length
+        ? `<details class="td-chat-raw-fold td-chat-substeps" data-reply-raw-key="${esc(subStepsRawKey)}"${running ? ' data-substeps-running="1"' : ""}${subStepsOpen ? " open" : ""}>
             <summary class="td-chat-raw-toggle">
               ${caret}
-              <span class="td-chat-raw-label-closed">${en ? "Expand original" : "展开原文"}</span>
-              <span class="td-chat-raw-label-open">${en ? "Collapse original" : "收起原文"}</span>
+              <span class="td-chat-raw-label-closed">${en ? `Expand steps (${subSteps.length})` : `展开调查过程（${subSteps.length} 步）`}</span>
+              <span class="td-chat-raw-label-open">${en ? `Collapse steps (${subSteps.length})` : `收起调查过程（${subSteps.length} 步）`}</span>
             </summary>
-            <div class="td-chat-text td-chat-raw-body">${esc(rawText)}</div>
-          </details>`;
-      };
+            ${renderStepCardsBlock(subSteps, "sub")}
+          </details>`
+        : "";
       const reqBodyHtml = !prompt
         ? ""
         : hasPromptUiSummary
@@ -605,8 +597,8 @@
         ? `<span class="td-chat-review-status td-chat-review-${esc(reviewBadge.kind)}"><span class="td-chat-review-icon" aria-hidden="true">${reviewBadge.icon}</span><span>${esc(reviewBadge.label)}</span></span>`
         : "";
       const replyBodyHtml = hasUiSummary
-        ? renderSummaryFold(uiSummary, uiSummaryModel, reply, rawKey, rawExpansion.get(rawKey) === true, reviewBadgeHtml)
-        : `${reviewBadgeHtml ? `<div class="td-chat-summary-head">${reviewBadgeHtml}</div>` : ""}<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini") ? " data-live-reply" : ""}>${esc(reply)}</div>`;
+        ? renderSummaryFold(uiSummary, uiSummaryModel, reply, rawKey, rawExpansion.get(rawKey) === true, reviewBadgeHtml, subStepsHtml)
+        : `<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini") ? " data-live-reply" : ""}>${esc(reply)}</div>`;
       const progressText = cleanProgress(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
       const tokens = first.tokenUsage || ref.tokenUsage;
@@ -652,18 +644,6 @@
           </div>
           ${avatarWithTime("gemini", "Gemini", reqTimeIso)}
         </div>` : "";
-      const hasStoredSubSteps = Boolean(rawExpansion && rawExpansion.has(subStepsRawKey));
-      const subStepsOpen = hasStoredSubSteps ? rawExpansion.get(subStepsRawKey) === true : false;
-      const subStepsHtml = subSteps.length
-        ? `<details class="td-chat-raw-fold td-chat-substeps" data-reply-raw-key="${esc(subStepsRawKey)}"${running ? ' data-substeps-running="1"' : ""}${subStepsOpen ? " open" : ""}>
-            <summary class="td-chat-raw-toggle">
-              ${caret}
-              <span class="td-chat-raw-label-closed">${en ? `Investigation steps (${subSteps.length})` : `调查过程（${subSteps.length} 步）`}</span>
-              <span class="td-chat-raw-label-open">${en ? `Collapse steps (${subSteps.length})` : `收起调查过程（${subSteps.length} 步）`}</span>
-            </summary>
-            ${renderStepCardsBlock(subSteps, "sub")}
-          </details>`
-        : "";
       const diffStatusMap = (() => {
         const map = new Map();
         for (const d of (options.diffs || [])) {
@@ -744,7 +724,7 @@
           <div class="td-chat-bubble td-chat-reply-${engineKey}">
             <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
             ${replyBodyHtml}
-            ${subStepsHtml}
+            ${hasUiSummary ? "" : subStepsHtml}
             ${changedFilesHtml}
             ${running && progressText && progressText !== reply
               ? `<div class="td-chat-text td-chat-progress">${esc(progressText)}</div>` : ""}
@@ -843,7 +823,11 @@
               <span class="td-verify-local-tag">${esc(localTag)}</span>
             </div>
             <details class="td-verify-fold" data-verify-key="${esc(verifyKey)}"${verifyOpen ? " open" : ""}>
-              <summary>${en ? "View verification steps" : "展开验证步骤详情"}</summary>
+              <summary class="td-chat-raw-toggle">
+                ${caret}
+                <span class="td-chat-raw-label-closed">${en ? "Expand verification" : "展开验证步骤"}</span>
+                <span class="td-chat-raw-label-open">${en ? "Collapse verification" : "收起验证步骤"}</span>
+              </summary>
               <div class="td-verify-list">${rowsHtml}</div>
             </details>
           </div>
@@ -1044,7 +1028,11 @@
               </div>
               ${digestText ? `<div class="td-host-ops-digest">${esc(digestText)}</div>` : ""}
               <details class="td-verify-fold" data-verify-key="${esc(foldKey)}"${foldOpen ? " open" : ""}>
-                <summary>${en ? "View operation steps" : "展开操作步骤详情"}</summary>
+                <summary class="td-chat-raw-toggle">
+                  ${caret}
+                  <span class="td-chat-raw-label-closed">${en ? "Expand steps" : "展开操作步骤"}</span>
+                  <span class="td-chat-raw-label-open">${en ? "Collapse steps" : "收起操作步骤"}</span>
+                </summary>
                 ${renderStepCardsBlock(stepList, "host")}
               </details>
             </div>
