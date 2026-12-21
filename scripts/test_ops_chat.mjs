@@ -1832,7 +1832,7 @@ test("Delegate Guard pre-dispatch error renders friendly Chinese notice and hide
   runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
   const { entriesHtml } = window.opsChat.render([
     { id: "step_guard_1", action: "agent_delegate", status: "error", createdAt: "2026-12-21T14:28:00Z", summary: "Error executing tool agent_delegate: [Delegate Guard] 文件数 21 超过上限 20" },
-    { id: "step_real_fail", action: "agent_delegate", engine: "codex", jobId: "me_real_fail", status: "error", createdAt: "2026-12-21T14:29:00Z", summary: "修改配置", jobRef: { jobId: "me_real_fail", engine: "codex", status: "failed", summaryPreview: "CLI 进程异常退出" } },
+    { id: "step_real_fail", action: "agent_delegate", engine: "codex", jobId: "me_real_fail", status: "error", createdAt: "2026-12-21T14:29:00Z", summary: "修改配置", log: "Error executing tool agent_delegate: timeout", jobRef: { jobId: "me_real_fail", engine: "codex", status: "failed", summaryPreview: "CLI 进程异常退出" } },
   ], {
     lang: "zh-CN", esc: escapeHtml, formatTime: (v) => v.slice(11, 19),
     formatAction: (a) => window.gbLabels.formatActionLabel(a, "zh-CN"), formatStatus: (s) => window.gbLabels.formatStepStatus(s, "zh-CN"), renderStep: () => "",

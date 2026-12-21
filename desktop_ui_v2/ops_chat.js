@@ -623,7 +623,7 @@
             ${subStepsBodyHtml}
           </details>`
         : "";
-      const guardNotice = error ? (formatGuardNotice(prompt || rawPrompt, { en }) || formatGuardNotice(first.log, { en })) : null;
+      const guardNotice = (error && !jobId(first)) ? (formatGuardNotice(prompt || rawPrompt, { en }) || formatGuardNotice(first.log, { en })) : null;
       const reqBodyHtml = guardNotice
         ? `<div class="td-chat-head td-chat-meta"><strong>${en ? "Gemini · Dispatch Notice" : "Gemini · 派发提示"}</strong><span class="pill warn">${esc(guardNotice.badge)}</span></div><div class="td-chat-text">${esc(guardNotice.body)}</div>`
         : !prompt
