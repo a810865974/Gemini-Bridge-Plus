@@ -646,8 +646,12 @@
         .map((st) => [formatAction(st.action), formatStatus(st.status), st.log].filter(Boolean).join(" · "));
       const reqTimeIso = first.createdAt || first.startedAt || "";
       const replyTimeIso = ref.finishedAt || first.finishedAt || (lastPoll ? new Date(lastPoll * 1000).toISOString() : reqTimeIso);
+      const ctxJobId = jobId(first) || "";
+      const promptCtxStatus = hasPromptUiSummary ? "ready" : (promptUiSummaryStatus || "");
+      const takeCtxStatus = hasTakeUiSummary ? "ready" : (takeUiSummaryStatus || "");
+      const replyCtxStatus = hasUiSummary ? "ready" : (uiSummaryStatus || "");
       const reqHtml = (suppressRequest || (!reqBodyHtml && renderStep)) ? "" : `<div class="td-chat-message td-chat-request">
-          <div class="td-chat-bubble">
+          <div class="td-chat-bubble" data-ctx-bubble="1" data-ctx-target="prompt" data-ctx-job-id="${esc(ctxJobId)}" data-ctx-summary-status="${esc(promptCtxStatus)}">
             ${renderStep ? "" : `<div class="td-chat-meta">${esc(turnTitle(first))}</div>`}
             ${reqBodyHtml}
           </div>
@@ -659,7 +663,7 @@
           ? renderSummaryFold(takeUiSummary, takeUiSummaryModel, take, takeRawKey, rawExpansion.get(takeRawKey) === true)
           : `<div class="td-chat-text">${esc(take)}</div>`;
       const takeHtml = (!suppressTake && take) ? `<div class="td-chat-message td-chat-request">
-          <div class="td-chat-bubble td-chat-take-bubble">
+          <div class="td-chat-bubble td-chat-take-bubble" data-ctx-bubble="1" data-ctx-target="take" data-ctx-job-id="${esc(ctxJobId)}" data-ctx-summary-status="${esc(takeCtxStatus)}">
             <div class="td-chat-head td-chat-meta">
               <strong>${en ? "Gemini · Independent Take" : "Gemini · 独立建议"}</strong>
               <span class="td-verify-local-tag">${en ? "Blind round · not leaked" : "盲审前判断 · 未透给子模型"}</span>
@@ -745,7 +749,7 @@
         ${takeHtml}
         <div class="td-chat-message">
           ${avatarWithTime(engineKey, engineName, replyTimeIso)}
-          <div class="td-chat-bubble td-chat-reply-${engineKey}">
+          <div class="td-chat-bubble td-chat-reply-${engineKey}" data-ctx-bubble="1" data-ctx-target="reply" data-ctx-job-id="${esc(ctxJobId)}" data-ctx-summary-status="${esc(replyCtxStatus)}"${running ? ' data-ctx-running="1"' : ""}${fullLogPath ? ` data-ctx-log-path="${esc(fullLogPath)}"` : ""}>
             <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong><span class="pill ${pillClass}">${esc(statusText)}</span>${badges}</div>
             ${replyBodyHtml}
             ${hasUiSummary ? "" : subStepsHtml}
@@ -753,7 +757,6 @@
             ${running && progressText && progressText !== reply
               ? `<div class="td-chat-text td-chat-progress">${esc(progressText)}</div>` : ""}
             ${notes.map((note) => `<div class="td-chat-text td-chat-meta">${esc(note)}</div>`).join("")}
-            ${fullLogPath ? renderLog(fullLogPath, en, esc) : ""}
           </div>
         </div>
       </div>`;
@@ -839,7 +842,7 @@
       }).join("");
       return `<div class="td-chat-turn td-chat-verify-turn">
         <div class="td-chat-message td-chat-request">
-          <div class="td-chat-bubble td-chat-verify-bubble">
+          <div class="td-chat-bubble td-chat-verify-bubble" data-ctx-bubble="1" data-ctx-target="info">
             <div class="td-chat-head td-chat-meta">
               <strong>${en ? "Gemini · Local Verification" : "Gemini · 本地验证"}</strong>
               <span class="pill ${pillClass}">${esc(statusText)}</span>
@@ -1043,7 +1046,7 @@
         const timeIso = lastSt.createdAt || firstSt.createdAt || "";
         return `<div class="td-chat-turn td-chat-host-ops-turn">
           <div class="td-chat-message td-chat-request">
-            <div class="td-chat-bubble td-chat-host-ops-bubble">
+            <div class="td-chat-bubble td-chat-host-ops-bubble" data-ctx-bubble="1" data-ctx-target="info">
               <div class="td-chat-head td-chat-meta">
                 <strong>${en ? "Gemini · Local Operations" : "Gemini · 主控操作"}</strong>
                 <span class="pill ${pillClass}">${esc(statusText)}</span>

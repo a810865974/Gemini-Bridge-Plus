@@ -1625,6 +1625,64 @@ mark.diff-hl-add {
   gap: 6px;
 }
 
+.td-ctx-menu {
+  position: fixed;
+  z-index: 1500;
+  min-width: 156px;
+  padding: 4px;
+  background: var(--card-bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md, 8px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.td-ctx-menu.hidden {
+  display: none;
+}
+
+.td-ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm, 6px);
+  padding: 6px 10px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.td-ctx-item:hover:not(:disabled) {
+  background: var(--subtle-bg);
+}
+
+.td-ctx-item:disabled {
+  color: var(--muted);
+  opacity: 0.62;
+  cursor: default;
+}
+
+.td-ctx-item svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.td-ctx-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--border);
+}
+
 .td-verify-item-summary {
   color: var(--text-2);
   font-family: var(--font-mono, monospace);

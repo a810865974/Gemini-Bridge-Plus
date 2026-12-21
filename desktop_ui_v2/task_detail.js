@@ -923,6 +923,8 @@
       }
     });
 
+    window.tdContextMenu?.bind({ api, state, esc, toast, loadTask });
+
     window.addEventListener("storage", (e) => {
       if (e.key === "gb_plus_theme") applyTheme();
       if (e.key === "gb_plus_lang") applyLanguage(e.newValue || "zh-CN");

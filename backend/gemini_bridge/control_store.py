@@ -1850,16 +1850,31 @@ class Store(NoteRouting):
             self._bump_state_meta(db)
 
     def update_engine_usage_summary(
-        self, job_id: str, summary: str, model: str, status: str, review: dict | None = None,
+        self,
+        job_id: str,
+        summary: str,
+        model: str,
+        status: str,
+        review: dict | None = None,
+        *,
+        allow_retry: bool = False,
     ) -> bool:
         review_json = json.dumps(review, ensure_ascii=False) if isinstance(review, dict) and review else ""
         with self.tx() as db:
-            updated = db.execute(
-                """UPDATE engine_usage_records
-                   SET ui_summary=?, ui_summary_model=?, ui_summary_status=?, ui_review_json=?
-                   WHERE job_id=?""",
-                (summary, model, status, review_json, job_id),
-            ).rowcount > 0
+            if allow_retry:
+                updated = db.execute(
+                    """UPDATE engine_usage_records
+                       SET ui_summary=?, ui_summary_model=?, ui_summary_status=?, ui_review_json=?
+                       WHERE job_id=? AND ui_summary_status != 'ready'""",
+                    (summary, model, status, review_json, job_id),
+                ).rowcount > 0
+            else:
+                updated = db.execute(
+                    """UPDATE engine_usage_records
+                       SET ui_summary=?, ui_summary_model=?, ui_summary_status=?, ui_review_json=?
+                       WHERE job_id=?""",
+                    (summary, model, status, review_json, job_id),
+                ).rowcount > 0
             if updated:
                 self._bump_state_meta(db)
             return updated
@@ -1874,34 +1889,58 @@ class Store(NoteRouting):
             return None
         return parsed if isinstance(parsed, dict) else None
 
-    def update_engine_usage_prompt_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
+    def update_engine_usage_prompt_summary(
+        self, job_id: str, summary: str, model: str, status: str, *, allow_retry: bool = False,
+    ) -> bool:
         with self.tx() as db:
-            return self._update_engine_usage_prompt_summary(db, job_id, summary, model, status)
+            return self._update_engine_usage_prompt_summary(db, job_id, summary, model, status, allow_retry=allow_retry)
 
     @classmethod
-    def _update_engine_usage_prompt_summary(cls, db, job_id: str, summary: str, model: str, status: str) -> bool:
-        updated = db.execute(
-            """UPDATE engine_usage_records
-               SET prompt_ui_summary=?, prompt_ui_summary_model=?, prompt_ui_summary_status=?
-               WHERE job_id=? AND (prompt_ui_summary_status IN ('', 'pending') OR ? != 'pending')""",
-            (summary, model, status, job_id, status),
-        ).rowcount > 0
+    def _update_engine_usage_prompt_summary(
+        cls, db, job_id: str, summary: str, model: str, status: str, *, allow_retry: bool = False,
+    ) -> bool:
+        if allow_retry:
+            updated = db.execute(
+                """UPDATE engine_usage_records
+                   SET prompt_ui_summary=?, prompt_ui_summary_model=?, prompt_ui_summary_status=?
+                   WHERE job_id=? AND prompt_ui_summary_status != 'ready'""",
+                (summary, model, status, job_id),
+            ).rowcount > 0
+        else:
+            updated = db.execute(
+                """UPDATE engine_usage_records
+                   SET prompt_ui_summary=?, prompt_ui_summary_model=?, prompt_ui_summary_status=?
+                   WHERE job_id=? AND (prompt_ui_summary_status IN ('', 'pending') OR ? != 'pending')""",
+                (summary, model, status, job_id, status),
+            ).rowcount > 0
         if updated:
             cls._bump_state_meta(db)
         return updated
 
-    def update_engine_usage_take_summary(self, job_id: str, summary: str, model: str, status: str) -> bool:
+    def update_engine_usage_take_summary(
+        self, job_id: str, summary: str, model: str, status: str, *, allow_retry: bool = False,
+    ) -> bool:
         with self.tx() as db:
-            return self._update_engine_usage_take_summary(db, job_id, summary, model, status)
+            return self._update_engine_usage_take_summary(db, job_id, summary, model, status, allow_retry=allow_retry)
 
     @classmethod
-    def _update_engine_usage_take_summary(cls, db, job_id: str, summary: str, model: str, status: str) -> bool:
-        updated = db.execute(
-            """UPDATE engine_usage_records
-               SET take_ui_summary=?, take_ui_summary_model=?, take_ui_summary_status=?
-               WHERE job_id=? AND (take_ui_summary_status IN ('', 'pending') OR ? != 'pending')""",
-            (summary, model, status, job_id, status),
-        ).rowcount > 0
+    def _update_engine_usage_take_summary(
+        cls, db, job_id: str, summary: str, model: str, status: str, *, allow_retry: bool = False,
+    ) -> bool:
+        if allow_retry:
+            updated = db.execute(
+                """UPDATE engine_usage_records
+                   SET take_ui_summary=?, take_ui_summary_model=?, take_ui_summary_status=?
+                   WHERE job_id=? AND take_ui_summary_status != 'ready'""",
+                (summary, model, status, job_id),
+            ).rowcount > 0
+        else:
+            updated = db.execute(
+                """UPDATE engine_usage_records
+                   SET take_ui_summary=?, take_ui_summary_model=?, take_ui_summary_status=?
+                   WHERE job_id=? AND (take_ui_summary_status IN ('', 'pending') OR ? != 'pending')""",
+                (summary, model, status, job_id, status),
+            ).rowcount > 0
         if updated:
             cls._bump_state_meta(db)
         return updated

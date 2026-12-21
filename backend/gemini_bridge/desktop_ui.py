@@ -1254,6 +1254,15 @@ class DesktopBridgeApi:
             return {"ok": False, "error": t("reveal.inaccessible", directory=self.directory)}
         return {"ok": True}
 
+    def retry_bubble_summary(self, job_id: str, target: str = "reply", text: str = "") -> dict:
+        import asyncio
+        from .gembridge_ext.multi_engine.hud_summarizer import HudSummarizer
+
+        try:
+            return asyncio.run(HudSummarizer(self.directory).retry_summary(job_id, target, text))
+        except Exception as exc:
+            return {"ok": False, "error": str(exc) or "AI 总结失败"}
+
     def get_desktop_notify(self) -> dict:
         prefs = load_desktop_prefs(self.directory)
         return {"ok": True, "enabled": bool(prefs.get("desktopNotify", True))}

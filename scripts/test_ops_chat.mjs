@@ -269,11 +269,9 @@ test("reply strips digest wrappers and renders compact localized pills and log a
   assert.ok(html.includes('<span class="pill">1分57秒</span>'));
   assert.match(html, /class="td-chat-text">Reply &lt;body><\/div>/);
   assert.doesNotMatch(html, /status=completed|Full log:|轮询|Polled|31秒|17秒/);
-  assert.ok(html.includes(`title="${logPath}"`));
-  assert.ok(html.includes(String.raw`<span class="td-chat-log-prefix">C:\Users\...\</span>`));
-  assert.match(html, /td-chat-log-filename">cmd_1797000356583_bca4ab\.log<\/span>/);
-  assert.match(html, /data-copy-path="[^"]+" title="复制路径" aria-label="复制路径"[^>]*><svg/);
-  assert.match(html, /data-reveal-path="[^"]+" title="打开文件所在位置" aria-label="打开文件所在位置"[^>]*><svg/);
+  assert.doesNotMatch(html, /td-chat-log-path|td-chat-log-button/);
+  assert.ok(html.includes(`data-ctx-log-path="${logPath}"`));
+  assert.match(html, /data-ctx-bubble="1" data-ctx-target="reply" data-ctx-job-id="job"/);
 });
 
 test("reply keeps real paragraphs and falls back to job ref duration or poll span", () => {
@@ -290,8 +288,7 @@ test("reply keeps real paragraphs and falls back to job ref duration or poll spa
   assert.doesNotMatch(agyHtml, /hydrogen-medium/);
   html = renderReply({ lang: "en", responsePreview: preview });
   assert.match(html, /<span class="pill">17s<\/span>/);
-  assert.match(html, /aria-label="Copy path"/);
-  assert.match(html, /aria-label="Open file location"/);
+  assert.ok(html.includes(`data-ctx-log-path="${logPath}"`));
 });
 
 test("log actions send the full path and copy feedback restores the icon", async () => {
@@ -1218,7 +1215,7 @@ test("multi-engine prompt deduplication survives verify nodes and matches substr
   ], {
     lang: "zh-CN", esc: escapeHtml, formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "",
   });
-  const nonVerifyRequests = entriesHtml.match(/class="td-chat-bubble">\s*(?:<div class="td-chat-meta">[^<]*<\/div>\s*)?(?:<div class="td-chat-summary-block"|<div class="td-chat-text">)/g) || [];
+  const nonVerifyRequests = entriesHtml.match(/class="td-chat-bubble"(?:\s+[^>]*)?>\s*(?:<div class="td-chat-meta">[^<]*<\/div>\s*)?(?:<div class="td-chat-summary-block"|<div class="td-chat-text">)/g) || [];
   assert.equal(nonVerifyRequests.length, 1);
   assert.match(entriesHtml, /Codex 观点[\s\S]*td-verify-fold[\s\S]*AGY 观点[\s\S]*分身观点/);
 });
