@@ -241,6 +241,7 @@ def _match_engine_usage(
         return {}
     by_id: dict[str, dict[str, Any]] = {}
     status_rank: dict[str, tuple[bool, float]] = {}
+    summary_rank = {"": 0, "pending": 1, "failed": 2, "skipped_short": 3, "ready": 4}
     for rec in records:
         jid = str(rec["jobId"])
         merged = by_id.setdefault(jid, {})
@@ -248,7 +249,9 @@ def _match_engine_usage(
         merged["finishedTs"] = max(merged.get("finishedTs", 0.0), finished_ts)
         for fields in _UI_SUMMARY_GROUPS:
             status_key = fields[-1]
-            if rec.get(status_key) and merged.get(status_key) in (None, "", "pending"):
+            inc_status = str(rec.get(status_key) or "")
+            cur_status = str(merged.get(status_key) or "")
+            if inc_status and summary_rank.get(inc_status, 0) > summary_rank.get(cur_status, 0):
                 merged.update({key: rec.get(key) or "" for key in fields})
                 if status_key == "uiSummaryStatus":
                     merged["uiReview"] = rec.get("uiReview")

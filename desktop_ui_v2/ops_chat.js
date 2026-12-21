@@ -1262,19 +1262,20 @@
     if (!panel) { onDone?.(); return; }
     const prev = foldAnimMap.get(panel);
     if (prev) { try { prev.cancel(); } catch {} foldAnimMap.delete(panel); }
-    if (prefersReducedMotion() || typeof panel.animate !== "function") { onDone?.(); if (followBottom) scrollFoldBottom(scroller); return; }
+    const trackBottom = Boolean(opening && followBottom && scroller);
+    if (prefersReducedMotion() || typeof panel.animate !== "function") { onDone?.(); if (trackBottom) scrollFoldBottom(scroller); return; }
     const fullH = panel.scrollHeight || panel.offsetHeight || 0, prevOverflow = panel.style.overflow;
     panel.style.overflow = "hidden";
     const anim = panel.animate([{ height: `${opening ? 0 : fullH}px`, opacity: opening ? 0 : 1 }, { height: `${opening ? fullH : 0}px`, opacity: opening ? 1 : 0 }], { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
     foldAnimMap.set(panel, anim);
     let rafId = 0;
-    const sync = () => { if (!followBottom || !scroller) return; scroller.scrollTop = scroller.scrollHeight; if (foldAnimMap.get(panel) === anim) rafId = window.requestAnimationFrame?.(sync) || 0; };
-    if (followBottom && scroller) rafId = window.requestAnimationFrame?.(sync) || 0;
+    const sync = () => { if (!trackBottom) return; scroller.scrollTop = scroller.scrollHeight; if (foldAnimMap.get(panel) === anim) rafId = window.requestAnimationFrame?.(sync) || 0; };
+    if (trackBottom) rafId = window.requestAnimationFrame?.(sync) || 0;
     const finish = (done) => {
       if (rafId) window.cancelAnimationFrame?.(rafId);
       if (foldAnimMap.get(panel) === anim) foldAnimMap.delete(panel);
       panel.style.overflow = prevOverflow;
-      if (done) { onDone?.(); if (followBottom) scrollFoldBottom(scroller, true); } else onCancel?.();
+      if (done) { onDone?.(); if (trackBottom) scrollFoldBottom(scroller, true); } else onCancel?.();
     };
     anim.onfinish = () => finish(true);
     anim.oncancel = () => finish(false);
@@ -1297,9 +1298,9 @@
       }
     });
     fold.addEventListener("toggle", () => {
-      if (!onToggle(isDetailsOpen(fold)) || animated) return;
-      const scroller = findFoldScroll(fold);
-      if (isBottomTurn(fold)) scrollFoldBottom(scroller);
+      const nextOpen = isDetailsOpen(fold);
+      if (!onToggle(nextOpen) || animated) return;
+      if (nextOpen && isBottomTurn(fold)) scrollFoldBottom(findFoldScroll(fold));
     });
   }
 

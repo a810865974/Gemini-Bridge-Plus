@@ -6,7 +6,26 @@
     copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3"/><rect x="9" y="3" width="6" height="4" rx="1"/></svg>',
     path: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
     folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17V6a2 2 0 0 1 2-2h4l2 3h7a2 2 0 0 1 2 2v2M3 17l3-6h16l-3 8H5a2 2 0 0 1-2-2Z"/></svg>',
+    collapse: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>',
   };
+
+  function findExpandedFoldTrigger(target) {
+    const openPanel = target?.closest?.(".td-chat-fold-panel:not([hidden])");
+    if (openPanel) {
+      const key = openPanel.dataset?.foldPanelKey;
+      const pair = openPanel.closest(".td-chat-fold-pair");
+      if (key && pair) {
+        const btn = Array.from(pair.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key]"))
+          .find((el) => el.dataset?.replyRawKey === key);
+        if (btn) return btn;
+      }
+    }
+    const openDetails = target?.closest?.("details.td-chat-raw-fold[open], details.td-verify-fold[open]");
+    if (openDetails) {
+      return openDetails.querySelector(":scope > summary") || openDetails.querySelector("summary");
+    }
+    return null;
+  }
 
   function extractBubbleBody(bubble) {
     const rawBodies = Array.from(bubble.querySelectorAll(".td-chat-raw-body"))
@@ -67,8 +86,12 @@
       const running = bubble.dataset.ctxRunning === "1";
       const logPath = bubble.dataset.ctxLogPath || "";
       const bodyText = extractBubbleBody(bubble);
+      const collapseTrigger = findExpandedFoldTrigger(e.target);
       const canSummarizeTarget = (target === "reply" || target === "prompt" || target === "take") && Boolean(jid);
       const items = [];
+      if (collapseTrigger) {
+        items.push({ id: "collapse-fold", icon: ICONS.collapse, label: en ? "Collapse" : "收起", disabled: false, collapseTrigger });
+      }
       if (canSummarizeTarget) {
         const key = `${jid}:${target}`;
         let label = en ? "AI Summary" : "AI 总结";
@@ -122,7 +145,9 @@
       hideMenu();
       if (!item) return;
       const en = state.lang === "en";
-      if (item.id === "copy-body") {
+      if (item.id === "collapse-fold") {
+        item.collapseTrigger?.click?.();
+      } else if (item.id === "copy-body") {
         await copyPlainText(item.bodyText, en ? "Text copied" : "已复制正文");
       } else if (item.id === "copy-log") {
         await copyPlainText(item.logPath, en ? "Log path copied" : "已复制日志路径");

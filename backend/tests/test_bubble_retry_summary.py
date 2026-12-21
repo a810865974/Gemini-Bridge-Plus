@@ -90,6 +90,31 @@ class BubbleRetrySummaryTests(unittest.TestCase):
                 with _MANUAL_RETRY_LOCK:
                     _MANUAL_RETRY_INFLIGHT.discard(("me_retry_busy", "reply"))
 
+    def test_ops_groups_merge_prefers_ready_summary_over_stale_live_failed(self):
+        from gemini_bridge.gembridge_ext.ops_groups import _match_engine_usage
+
+        step = {"id": "1", "action": "agent_consult", "jobId": "me_merge_1", "status": "ok", "summary": "consult"}
+        live_stale = {
+            "jobId": "me_merge_1",
+            "engine": "copilot_web",
+            "status": "completed",
+            "promptUiSummary": "",
+            "promptUiSummaryModel": "",
+            "promptUiSummaryStatus": "failed",
+        }
+        sql_ready = {
+            "jobId": "me_merge_1",
+            "engine": "copilot_web",
+            "status": "completed",
+            "promptUiSummary": "已完成的提示词摘要",
+            "promptUiSummaryModel": "qwen3.8-flash",
+            "promptUiSummaryStatus": "ready",
+        }
+        matched = _match_engine_usage([step], [live_stale, sql_ready])
+        self.assertIn(id(step), matched)
+        self.assertEqual(matched[id(step)]["promptUiSummaryStatus"], "ready")
+        self.assertEqual(matched[id(step)]["promptUiSummary"], "已完成的提示词摘要")
+
 
 if __name__ == "__main__":
     unittest.main()
