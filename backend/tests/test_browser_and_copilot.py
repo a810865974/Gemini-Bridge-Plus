@@ -941,6 +941,29 @@ class TestCopilotMultiEngineIntegration(unittest.TestCase):
             tab = asyncio.run(drv._acquire_tab())
         self.assertTrue(tab.get("_created"))
 
+    def test_check_chat_accepts_home_blank_page_and_rejects_existing_chat(self):
+        from gemini_bridge.gembridge_ext.copilot_web.driver import CopilotWebDriver
+        from gemini_bridge.gembridge_ext.gemini_web.cdp_client import CdpError
+
+        tab = {"_target": "https://copilot.cloud.microsoft/", "_new_chat": True}
+        for blank_url in (
+            "https://copilot.cloud.microsoft/",
+            "https://copilot.cloud.microsoft/home",
+            "https://copilot.cloud.microsoft/HOME/",
+            "https://copilot.cloud.microsoft/chat",
+            "https://copilot.cloud.microsoft/chats",
+        ):
+            CopilotWebDriver._check_chat(tab, {"url": blank_url, "count": 0, "generating": False})
+
+        with self.assertRaisesRegex(CdpError, r"未确认 Copilot 已进入空白对话.*chats/abc123"):
+            CopilotWebDriver._check_chat(
+                tab, {"url": "https://copilot.cloud.microsoft/chats/abc123", "count": 0, "generating": False}
+            )
+        with self.assertRaisesRegex(CdpError, r"未确认 Copilot 已进入空白对话"):
+            CopilotWebDriver._check_chat(
+                tab, {"url": "https://copilot.cloud.microsoft/home", "count": 1, "generating": False}
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

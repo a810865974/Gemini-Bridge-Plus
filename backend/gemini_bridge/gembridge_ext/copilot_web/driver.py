@@ -760,9 +760,9 @@ class CopilotWebDriver:
             return
         url = str(state.get("url") or "")
         if tab["_new_chat"]:
-            if (not is_copilot_url(url) or urlparse(url).path.rstrip("/") not in ("", "/chat", "/chats")
+            if (not is_copilot_url(url) or urlparse(url).path.rstrip("/").lower() not in ("", "/home", "/chat", "/chats")
                     or state.get("count") or state.get("generating")):
-                raise CdpError("未确认 Copilot 已进入空白对话，已中止发送。")
+                raise CdpError(f"未确认 Copilot 已进入空白对话，已中止发送（当前页：{url or 'unknown'}）。")
         elif (urlparse(url).hostname != urlparse(tab["_target"]).hostname
               or extract_copilot_chat_id(url) != extract_copilot_chat_id(tab["_target"])):
             raise CdpError("Copilot 当前对话与续聊目标不一致。")
