@@ -13,10 +13,10 @@
   --border-strong: rgba(9, 9, 11, 0.34);
   --chat-bubble-font: var(--font-sans);
   --chat-bubble-font-size: 13.5px;
-  --chat-bubble-font-weight: 600;
+  --chat-bubble-font-weight: 400;
   --chat-bubble-line-height: 1.6;
   --chat-bubble-pill-size: 12px;
-  --chat-bubble-pill-weight: 600;
+  --chat-bubble-pill-weight: 500;
   --chat-bubble-pill-line-height: 1.4;
   --chat-bubble-radius: 16px;
   --chat-bubble-padding: 9px 12px;
