@@ -25,7 +25,6 @@ from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
 
 from . import native_host
-from .control_store import Store
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .owner_auth import OwnerAuth, TICKET, ensure_secret_url_token
 from .settings import read_json, state_dir, state_lock, write_json
@@ -1655,7 +1654,6 @@ class ApprovalWatcher:
         db_path = self.directory / "control.sqlite3"
         state_sig: tuple | None = None
         usage_id: int = 0
-        usage_engine: str = ""
         changed = False
         proj_path = self.directory / "projects.json"
         try:

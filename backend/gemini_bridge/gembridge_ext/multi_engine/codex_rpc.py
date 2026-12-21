@@ -1,6 +1,6 @@
 from __future__ import annotations
 from .common import *  # noqa
-from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
+from .common import (_CODEX_DISABLE_NON_CODE_PLUGINS,_facade_attr)
 from .prompt_hygiene import _resolve_cli_binary
 from .runtime import StderrTail, TurnRuntime, _terminate_subprocess_tree, cancel_tasks, drain_stderr, kill_tree, spawn_cli
 # ---------------------------------------------------------------------------

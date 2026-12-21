@@ -3,7 +3,6 @@ import base64
 import codecs
 import contextvars
 import ctypes
-import hashlib
 import json
 import mimetypes
 import os

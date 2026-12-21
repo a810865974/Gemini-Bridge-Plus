@@ -33,7 +33,7 @@ from ..gemini_web.chat_pruner import (
     prune_old_owned_chats,
     record_owned_chat,
 )
-from .common import DEFAULT_TURN_TIMEOUT_SEC, GEMINI_WEB_ENGINES, is_gemini_web_engine
+from .common import DEFAULT_TURN_TIMEOUT_SEC, GEMINI_WEB_ENGINES
 from .config import _sanitize_config
 
 logger = logging.getLogger(__name__)

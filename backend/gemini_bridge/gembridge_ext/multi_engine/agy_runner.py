@@ -1,7 +1,7 @@
 from __future__ import annotations
 from .common import *  # noqa
-from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_get_write_lock,_now_iso,_utf8_env)
-from .runtime import TurnRuntime, _terminate_subprocess_tree, spawn_cli, tool_label
+from .common import (_facade_attr)
+from .runtime import TurnRuntime, _terminate_subprocess_tree, spawn_cli
 from .prompt_hygiene import _resolve_cli_binary
 # ---------------------------------------------------------------------------
 # Official AGY Headless Runner (`agy -p ... --output-format stream-json`)
@@ -99,12 +99,6 @@ async def _fetch_agy_models_official() -> dict[str, Any]:
     except Exception as exc:
         await _terminate_subprocess_tree(proc)
         return {"ok": False, "models": [], "error": str(exc)}
-
-
-def _summarize_agy_tool_step(nested_step: dict[str, Any], st_type: str) -> str:
-    tname = str(nested_step.get("tool_name") or nested_step.get("name") or st_type).strip() or "tool"
-    tinfo = nested_step.get("tool_info") if isinstance(nested_step.get("tool_info"), dict) else {}
-    return f"AGY: {tool_label(tname, tinfo.get('parameters'))}"
 
 
 _AGY_FILE_TOOLS = {

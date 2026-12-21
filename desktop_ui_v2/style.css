@@ -262,7 +262,6 @@ html, body {
 .btn-ghost { background: transparent; border-color: transparent; color: var(--text-2); }
 .btn-ghost:hover { background: var(--hover-bg); color: var(--text); }
 .btn-danger-soft { background: var(--danger-bg); color: var(--danger-text); border-color: var(--danger-border); }
-.btn-ok-soft { background: var(--ok-bg); color: var(--ok-text); border-color: var(--ok-border); }
 .btn-sm { padding: 5px 10px; font-size: 12px; }
 .btn-xs { padding: 4px 8px; font-size: 11.5px; }
 .btn.active-pin { background: var(--info-bg); color: var(--info-text); border-color: var(--info-border); }
@@ -380,27 +379,12 @@ html, body {
   transition: width 0.25s ease;
 }
 
-.plugin-grid, .preset-grid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px;
-}
-.preset-card {
-  border: 1px solid var(--card-border, var(--border)); border-radius: var(--radius-md);
-  background: var(--subtle-bg); padding: 12px; display: flex; flex-direction: column; gap: 6px;
-}
-.preset-desc { font-size: 12px; color: var(--muted); flex: 1; }
 .manual-add { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
 .manual-add summary { cursor: pointer; font-weight: 550; font-size: 12.5px; color: var(--text-2); }
 
 .plugin-row { transition: opacity 0.15s ease, border-color 0.15s ease; }
 .plugin-row.is-disabled { opacity: 0.62; }
 .plugin-row .row-desc { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
-.plugin-row .row-meta { font-size: 11px; color: var(--muted); margin-top: 3px; }
-.hub-paused-banner {
-  margin-bottom: 10px; padding: 8px 12px; border-radius: var(--radius-md);
-  background: var(--warn-bg, rgba(245, 158, 11, 0.12));
-  border: 1px solid var(--warn-border, rgba(245, 158, 11, 0.35));
-  color: var(--text-2); font-size: 12px;
-}
 .hub-body.is-disabled { opacity: 0.55; }
 .pill-muted {
   background: var(--subtle-bg);
@@ -497,24 +481,8 @@ html, body {
   color: #fff;
   font-weight: 600;
 }
-.hub-subpanel {
-  margin-bottom: 12px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--subtle-bg);
-}
-.hub-subpanel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 10px;
-  font-size: 13px;
-}
 .tool-count-btn,
-.tool-probe-btn,
-.tool-open-btn {
+.tool-probe-btn {
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -531,23 +499,10 @@ html, body {
 .tool-probe-btn {
   color: var(--text-2);
 }
-.tool-open-btn {
-  border-color: var(--info-border);
-  background: var(--info-bg);
-  color: var(--info-text);
-  font-weight: 550;
-}
-.tool-open-btn:disabled {
-  opacity: 0.55;
-  cursor: wait;
-}
 .tool-count-btn:hover,
 .tool-probe-btn:hover {
   border-color: var(--accent);
   color: var(--text);
-}
-.tool-open-btn:hover:not(:disabled) {
-  border-color: var(--info-text);
 }
 .hub-tools-drawer {
   border-top: 1px solid var(--border);
@@ -1073,9 +1028,6 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 .tp-gate-badge {
   font-size: 11px;
 }
-.tp-go-cfg-btn {
-  white-space: nowrap;
-}
 .tp-sub-main {
   min-width: 0;
   flex: 1;
@@ -1088,12 +1040,6 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
-}
-.tp-sub-desc {
-  margin-top: 3px;
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: var(--muted);
 }
 .me-engine-toggle {
   display: flex;

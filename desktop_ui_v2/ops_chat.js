@@ -23,7 +23,6 @@
   const canMerge = (st) => Boolean(st?.action);
   const logIcons = {
     copy: '<path d="M9 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3"/><rect x="9" y="3" width="6" height="4" rx="1"/>',
-    reveal: '<path d="M3 17V6a2 2 0 0 1 2-2h4l2 3h7a2 2 0 0 1 2 2v2M3 17l3-6h16l-3 8H5a2 2 0 0 1-2-2Z"/>',
     copied: '<path d="m5 12 4 4L19 6"/>',
     error: '<path d="M12 5v9m0 4h.01"/>',
   };
@@ -1420,35 +1419,25 @@
         mainEl.scrollTo({ top: mainEl.scrollHeight, behavior: "smooth" });
       }
     }
-    for (const button of mainEl.querySelectorAll("[data-copy-path], [data-reveal-path], [data-copy-summary]")) {
+    for (const button of mainEl.querySelectorAll("[data-copy-summary]")) {
       const label = button.title;
-      const copyingSummary = button.hasAttribute("data-copy-summary");
-      const copying = copyingSummary || button.hasAttribute("data-copy-path");
-      const en = button.closest(copyingSummary ? ".td-structured-summary" : ".td-chat-log").dataset.logLang === "en";
+      const en = button.closest(".td-structured-summary")?.dataset?.logLang === "en";
       button.addEventListener("click", async () => {
         button.disabled = true;
         const api = window.pywebview?.api;
         let feedback;
         let icon;
         try {
-          if (copying) {
-            const path = copyingSummary ? JSON.parse(button.dataset.copySummary) : button.dataset.copyPath;
-            if (api?.copy_text) {
-              if (!(await api.copy_text(path))?.ok) throw new Error();
-            } else {
-              await navigator.clipboard.writeText(path);
-            }
-            feedback = en ? "Copied" : "已复制";
-            icon = "copied";
+          const text = JSON.parse(button.dataset.copySummary);
+          if (api?.copy_text) {
+            if (!(await api.copy_text(text))?.ok) throw new Error();
           } else {
-            const result = await api?.reveal_path?.(button.dataset.revealPath);
-            if (!result?.ok) throw new Error(result?.error);
-            button.disabled = false;
-            return;
+            await navigator.clipboard.writeText(text);
           }
-        } catch (error) {
-          feedback = copying ? (en ? "Copy failed" : "复制失败")
-            : (error?.message || (en ? "Could not open file location" : "无法打开文件所在位置"));
+          feedback = en ? "Copied" : "已复制";
+          icon = "copied";
+        } catch {
+          feedback = en ? "Copy failed" : "复制失败";
           icon = "error";
         }
         button.innerHTML = logIcon(icon);
@@ -1457,7 +1446,7 @@
         button.title = feedback;
         button.setAttribute("aria-label", feedback);
         window.setTimeout(() => {
-          button.innerHTML = logIcon(copying ? "copy" : "reveal");
+          button.innerHTML = logIcon("copy");
           delete button.dataset.feedback;
           button.dataset.gbTip = label;
           button.title = label;

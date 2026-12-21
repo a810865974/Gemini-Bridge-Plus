@@ -291,31 +291,25 @@ test("reply keeps real paragraphs and falls back to job ref duration or poll spa
   assert.ok(html.includes(`data-ctx-log-path="${logPath}"`));
 });
 
-test("log actions send the full path and copy feedback restores the icon", async () => {
+test("summary copy action sends full text and copy feedback restores the icon", async () => {
   const calls = [], timers = [];
-  const makeButton = (action, title) => ({
-    title,
-    dataset: action === "copy" ? { copyPath: logPath } : { revealPath: logPath },
-    hasAttribute: (attribute) => attribute === "data-copy-path" && action === "copy",
+  const copy = {
+    title: "Copy original",
+    dataset: { copySummary: JSON.stringify(logPath) },
     closest: () => ({ dataset: { logLang: "en" } }),
     addEventListener(_event, handler) { this.click = handler; },
     setAttribute(_attribute, value) { this.label = value; },
-  });
-  const copy = makeButton("copy", "Copy path");
-  const reveal = makeButton("reveal", "Open file location");
+  };
   const window = {
     setTimeout(fn, delay) { timers.push({ fn, delay }); },
-    pywebview: { api: {
-      copy_text(path) { calls.push(["copy", path]); return { ok: true }; },
-      reveal_path(path) { calls.push(["reveal", path]); return { ok: true }; },
-    } },
+    pywebview: { api: { copy_text(text) { calls.push(["copy", text]); return { ok: true }; } } },
   };
   runInNewContext(modelSource + "\n" + source, { window });
   const scroll = { dataset: {}, addEventListener() {} };
   const card = { dataset: { turnKey: "turn" }, querySelector: () => scroll, addEventListener() {} };
   const main = {
     dataset: {},
-    querySelectorAll: (selector) => selector.startsWith("details") ? [card] : [copy, reveal],
+    querySelectorAll: (selector) => selector.startsWith("details") ? [card] : selector === "[data-copy-summary]" ? [copy] : [],
     addEventListener() {},
   };
   window.opsChat.replaceCard(main, "task", "");
@@ -325,11 +319,9 @@ test("log actions send the full path and copy feedback restores the icon", async
   assert.equal(copy.label, "Copied");
   assert.equal(timers[0].delay, 1500);
   timers[0].fn();
-  assert.equal(copy.label, "Copy path");
+  assert.equal(copy.label, "Copy original");
   assert.equal(copy.disabled, false);
-  await reveal.click();
-  assert.equal(reveal.disabled, false);
-  assert.deepEqual(calls, [["copy", logPath], ["reveal", logPath]]);
+  assert.deepEqual(calls, [["copy", logPath]]);
 });
 
 function renderPollingSteps(steps, lang = "en", usage = null) {

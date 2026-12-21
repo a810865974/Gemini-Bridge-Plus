@@ -12,7 +12,6 @@ import tempfile
 import threading
 import time
 import uuid
-import weakref
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any

@@ -1,8 +1,8 @@
 from __future__ import annotations
 import ast
-from .usage import _compute_agy_usage_delta, _normalize_token_usage
+from .usage import _compute_agy_usage_delta, _normalize_token_usage  # noqa: F401
 from .common import *  # noqa
-from .common import (_ANSI_RE,_CFG_LOCK,_CODEX_DISABLE_NON_CODE_PLUGINS,_EFFORT_SCALE,_FINDING_LINE_RE,_POWERSHELL_SYNTAX_RE,_facade_attr,_fresh_system_path,_get_write_lock,_now_iso,_utf8_env)
+from .common import (_ANSI_RE,_EFFORT_SCALE,_FINDING_LINE_RE,_fresh_system_path,_utf8_env)
 # ---------------------------------------------------------------------------
 # Local Environment Probe & Prompt Hygiene
 # ---------------------------------------------------------------------------

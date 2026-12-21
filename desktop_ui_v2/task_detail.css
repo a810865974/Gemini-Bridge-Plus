@@ -191,7 +191,6 @@ html, body.td-body {
 }
 
 .td-unified-stream .td-chat-turn + .td-chat-turn,
-.td-unified-stream .td-chat-log,
 .td-unified-stream .td-chat-changed-files,
 .td-unified-stream .td-verify-fold,
 .td-unified-stream .td-chat-fold-pair {
@@ -1362,33 +1361,6 @@ mark.diff-hl-add {
   display: block;
 }
 
-.td-chat-log {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-top: 6px;
-  padding-top: 5px;
-  border-top: 1px solid var(--border);
-}
-
-.td-chat-log-path {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-  white-space: nowrap;
-}
-
-.td-chat-log-prefix,
-.td-chat-log-filename {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.td-chat-log-prefix {
-  flex-shrink: 10;
-}
-
 .td-chat-log-button {
   display: inline-grid;
   place-items: center;
@@ -1447,11 +1419,6 @@ mark.diff-hl-add {
   color: #065f46;
   background: color-mix(in srgb, #10b981 10%, var(--card-bg, var(--bg)));
   border: 1px solid color-mix(in srgb, #10b981 45%, var(--border));
-}
-
-.td-chat-summary-model {
-  font-size: 11px;
-  color: var(--muted);
 }
 
 .td-chat-summary-text {
@@ -1586,11 +1553,6 @@ mark.diff-hl-add {
   border: 1px solid var(--border);
   background: var(--subtle-bg);
   color: var(--text-2);
-}
-
-.td-chat-review-icon {
-  font-size: 11px;
-  line-height: 1;
 }
 
 .td-chat-review-pass {

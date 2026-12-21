@@ -206,13 +206,6 @@ async def create_tab(
     raise CdpError(f"Failed to create CDP tab for {url} on port {port}")
 
 
-async def activate_tab(target_id: str, port: int = DEFAULT_CDP_PORT, *, timeout: float = 3.0) -> bool:
-    url = f"{cdp_base_url(port)}/json/activate/{quote(target_id, safe='')}"
-    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-        res = await client.get(url)
-        return res.status_code == 200
-
-
 async def close_tab(target_id: str, port: int = DEFAULT_CDP_PORT, *, timeout: float = 3.0) -> bool:
     url = f"{cdp_base_url(port)}/json/close/{quote(target_id, safe='')}"
     async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:

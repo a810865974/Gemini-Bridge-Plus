@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-import sys
 
 from ..settings import read_json, state_dir, write_json
 from . import ai_reviewer

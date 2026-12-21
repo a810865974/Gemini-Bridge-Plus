@@ -79,11 +79,6 @@ def project_hud_summary_fields(src: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def engine_display_label(engine: str | None) -> str:
-    key = str(engine or "").strip().lower()
-    return ENGINE_LABELS.get(key, str(engine or "").strip())
-
-
 def is_gemini_web_engine(engine: str | None) -> bool:
     return str(engine or "").strip().lower() in GEMINI_WEB_ENGINES
 

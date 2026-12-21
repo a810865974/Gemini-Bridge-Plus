@@ -437,12 +437,6 @@
     return prevSelected !== state.selectedProjectId;
   }
 
-  async function loadProjects() {
-    const res = await dispatch("dashboard.get");
-    const projs = (res.ok && res.data && res.data.projects) || [];
-    syncProjects(projs);
-  }
-
   function renderApprovals(approvals) {
     state.lastApprovals = approvals || [];
     const box = document.getElementById("hud-approvals");
