@@ -268,7 +268,9 @@ def _build_delete_chat_js(chat_id: str) -> str:
   if (rowIds.size !== 1 || !rowIds.has(chatId)) return {{ status: 'failed', reason: 'ambiguous_row' }};
   if (isPinned(found.row, found.link)) return {{ status: 'pinned' }};
 
+  const clickTarget = (el) => (el && el.tagName !== 'BUTTON' ? el.querySelector('button') : null) || el;
   const menuBtnSelectors = [
+    '[data-test-id="actions-menu-button"] button',
     '[data-test-id="actions-menu-button"]',
     'button[aria-label*="More" i]',
     'button[aria-label*="更多"]',
@@ -281,7 +283,7 @@ def _build_delete_chat_js(chat_id: str) -> str:
     if (menuBtn) break;
   }}
   if (!menuBtn) return {{ status: 'failed', reason: 'no_actions_menu_button' }};
-  menuBtn.click();
+  clickTarget(menuBtn).click();
 
   const matchesDelete = (el) => {{
     const txt = String(el.textContent || '').trim();
@@ -300,7 +302,7 @@ def _build_delete_chat_js(chat_id: str) -> str:
     if (deleteBtn) break;
   }}
   if (!deleteBtn) return {{ status: 'failed', reason: 'no_delete_button' }};
-  deleteBtn.click();
+  clickTarget(deleteBtn).click();
 
   let confirmBtn = null;
   for (let i = 0; i < 12; i++) {{
@@ -316,7 +318,7 @@ def _build_delete_chat_js(chat_id: str) -> str:
     if (confirmBtn) break;
   }}
   if (!confirmBtn) return {{ status: 'failed', reason: 'no_confirm_button' }};
-  confirmBtn.click();
+  clickTarget(confirmBtn).click();
 
   for (let i = 0; i < 15; i++) {{
     await sleep(100);

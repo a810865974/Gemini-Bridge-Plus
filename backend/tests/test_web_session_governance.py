@@ -164,3 +164,13 @@ class OwnershipTests(IsolatedAsyncioTestCase):
         cdp.eval.side_effect = None
         await prune.prune_old_owned_chats(cdp, self.directory, 9222)
         self.assertEqual(len(prune.get_prune_candidates(self.directory, 9222, keep=0)), 5)
+
+    async def test_already_gone_entries_do_not_block_copilot_pruning(self):
+        for n in range(8):
+            prune.record_owned_chat(self.directory, 9222, HOME + f"chats/owned{n}")
+        cdp = AsyncMock()
+        cdp.eval.side_effect = ["already_gone", True, True]
+        result = await prune.prune_old_owned_chats(cdp, self.directory, 9222)
+        self.assertEqual(result["deleted"], ["owned1", "owned2"])
+        self.assertEqual(prune.get_prune_candidates(self.directory, 9222), [])
+        self.assertIn("chatLinks().length > 0", prune._DELETE)

@@ -82,8 +82,11 @@ async (target) => {
   const matches = a => a.origin === url.origin && path(a) === path(url);
   const dialogSel = '[role=dialog],[role=alertdialog],dialog[open]';
   if (location.origin !== url.origin || matches(location) || all(document, dialogSel+', [role=menu]').length) return false;
-  const links = () => all(document,'nav a[href],aside a[href],[role=navigation] a[href],[data-testid*=sidebar] a[href]').filter(matches);
+  const navLinks = () => all(document,'nav a[href],aside a[href],[role=navigation] a[href],[data-testid*=sidebar] a[href]');
+  const chatLinks = () => navLinks().filter(a => /\/(?:chat\/conversation|chats)\/[A-Za-z0-9_-]+\/?$/.test(path(a)));
+  const links = () => navLinks().filter(matches);
   const found = links();
+  if (found.length === 0) return chatLinks().length > 0 ? 'already_gone' : false;
   if (found.length !== 1) return false;
   const a = found[0], row = a.closest('li,[role=listitem],[role=treeitem],[data-testid*=chat-item]') || a.parentElement;
   if (row.querySelectorAll('a[href]').length !== 1 || row.querySelector('[aria-current=page],[data-pinned=true]')) return false;
@@ -127,14 +130,25 @@ async def prune_old_owned_chats(cdp, state_dir: Path, port: int, *, keep: int = 
     deleted = []
     try:
         path = _path(state_dir, port)
+        limit = max(0, min(max_delete_per_turn, DEFAULT_MAX_DELETE_PER_TURN))
         candidates = get_prune_candidates(state_dir, port, keep=keep, exclude_chat_id=exclude_chat_id)
-        for cid in candidates[:max(0, min(max_delete_per_turn, DEFAULT_MAX_DELETE_PER_TURN))]:
+        for cid in candidates:
+            if len(deleted) >= limit:
+                break
             with _LOCK:
                 records = _records(path)
                 if cid not in list(records)[max(0, keep):]:
                     continue
                 target = records[cid]
-            if await cdp.eval(f"({_DELETE})({json.dumps(target)})", timeout=4.0) is not True:
+            eval_res = await cdp.eval(f"({_DELETE})({json.dumps(target)})", timeout=4.0)
+            if eval_res == "already_gone":
+                with _LOCK:
+                    records = _records(path)
+                    if records.get(cid) == target:
+                        records.pop(cid)
+                        _save(path, records)
+                continue
+            if eval_res is not True:
                 break
             with _LOCK:
                 records = _records(path)

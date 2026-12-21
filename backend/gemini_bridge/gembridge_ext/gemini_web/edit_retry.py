@@ -73,54 +73,55 @@ async def try_edit_prompt_retry(
         await cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=1.5)
     except Exception:
         pass
-    await click_fn(cdp, edit_pt, profile="button")
-    await human_sleep_fn(0.20, 0.40)
-
-    focused = False
-    for _ in range(10):
-        try:
-            focused = bool(await cdp.eval(dom.FOCUS_EDIT_PROMPT_END))
-        except Exception:
-            focused = False
-        if focused:
-            break
-        await asyncio.sleep(0.15)
-    if not focused:
-        await _cancel_edit_prompt_if_open(cdp, click_fn=click_fn)
-        return False, cur_task_id
-
-    await human_sleep_fn(0.08, 0.18)
     try:
-        await cdp.send("Input.insertText", {"text": append_text})
+        await click_fn(cdp, edit_pt, profile="button")
+        await human_sleep_fn(0.20, 0.40)
+
+        focused = False
+        for _ in range(10):
+            try:
+                focused = bool(await cdp.eval(dom.FOCUS_EDIT_PROMPT_END))
+            except Exception:
+                focused = False
+            if focused:
+                break
+            await asyncio.sleep(0.15)
+        if not focused:
+            await _cancel_edit_prompt_if_open(cdp, click_fn=click_fn)
+            return False, cur_task_id
+
+        await human_sleep_fn(0.08, 0.18)
+        try:
+            await cdp.send("Input.insertText", {"text": append_text})
+        except Exception:
+            await _cancel_edit_prompt_if_open(cdp, click_fn=click_fn)
+            return False, cur_task_id
+        await human_sleep_fn(0.15, 0.30)
+
+        update_pt = None
+        for _ in range(10):
+            try:
+                cand = await cdp.eval(dom.UPDATE_PROMPT_POINT)
+            except Exception:
+                cand = None
+            if isinstance(cand, dict):
+                update_pt = cand
+                break
+            await asyncio.sleep(0.15)
+        if not update_pt:
+            await _cancel_edit_prompt_if_open(cdp, click_fn=click_fn)
+            return False, cur_task_id
     except asyncio.CancelledError:
         await _cancel_edit_prompt_if_open(cdp, click_fn=click_fn)
         raise
-    except Exception:
-        await _cancel_edit_prompt_if_open(cdp, click_fn=click_fn)
-        return False, cur_task_id
-    await human_sleep_fn(0.15, 0.30)
-
-    update_pt = None
-    for _ in range(10):
-        try:
-            cand = await cdp.eval(dom.UPDATE_PROMPT_POINT)
-        except Exception:
-            cand = None
-        if isinstance(cand, dict):
-            update_pt = cand
-            break
-        await asyncio.sleep(0.15)
-    if not update_pt:
-        await _cancel_edit_prompt_if_open(cdp, click_fn=click_fn)
-        return False, cur_task_id
 
     submit_state["in_progress"] = True
     await clear_turn_fn(cdp, cur_task_id)
     new_task_id = uuid.uuid4().hex
-    retry_turn = await begin_turn_fn(
-        cdp, new_task_id, allow_rid=prev_rid, ignore_rcid=prev_rcid,
-    )
     try:
+        retry_turn = await begin_turn_fn(
+            cdp, new_task_id, allow_rid=prev_rid, ignore_rcid=prev_rcid,
+        )
         check_fn(retry_turn)
         if not retry_turn.get("ok"):
             raise CdpError(f"Cannot start network tap turn for {retry_reason} edit-prompt retry")
@@ -164,10 +165,10 @@ async def click_redo_button_retry(
     submit_state["in_progress"] = True
     await clear_turn_fn(cdp, cur_task_id)
     new_task_id = uuid.uuid4().hex
-    retry_turn = await begin_turn_fn(
-        cdp, new_task_id, allow_rid=prev_rid, ignore_rcid=prev_rcid,
-    )
     try:
+        retry_turn = await begin_turn_fn(
+            cdp, new_task_id, allow_rid=prev_rid, ignore_rcid=prev_rcid,
+        )
         check_fn(retry_turn)
         if not retry_turn.get("ok"):
             raise CdpError(f"Cannot start network tap turn for {retry_reason} retry")

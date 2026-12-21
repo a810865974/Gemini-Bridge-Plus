@@ -262,6 +262,32 @@ class TestGeminiWebEditRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clear_mock.await_count, 2)
         self.assertEqual(clicks, [edit_pt, cancel_pt])
 
+        # 4) begin_turn_fn itself raises -> still clears new_task_id and cancels edit
+        clicks.clear()
+        clear_mock2 = AsyncMock()
+        with self.assertRaises(drv.CdpError):
+            await edit_retry.try_edit_prompt_retry(
+                cdp3, MagicMock(), drv.GeminiWebResult(False, ""), cur_task_id="t4",
+                submit_state={"in_progress": False}, retry_reason="empty_response",
+                click_fn=_fake_click, human_sleep_fn=AsyncMock(), check_fn=lambda _x: None,
+                reset_retry_result_fn=drv._reset_retry_result, clear_turn_fn=clear_mock2,
+                begin_turn_fn=AsyncMock(side_effect=drv.CdpError("begin failed")),
+            )
+        self.assertEqual(clear_mock2.await_count, 2)
+        self.assertEqual(clicks, [edit_pt, cancel_pt])
+
+        # 5) CancelledError during edit-session sleep -> cancels edit and re-raises
+        clicks.clear()
+        with self.assertRaises(drv.asyncio.CancelledError):
+            await edit_retry.try_edit_prompt_retry(
+                cdp3, MagicMock(), drv.GeminiWebResult(False, ""), cur_task_id="t5",
+                submit_state={"in_progress": False}, retry_reason="empty_response",
+                click_fn=_fake_click, human_sleep_fn=AsyncMock(side_effect=drv.asyncio.CancelledError()),
+                check_fn=lambda _x: None, reset_retry_result_fn=drv._reset_retry_result,
+                clear_turn_fn=AsyncMock(), begin_turn_fn=AsyncMock(return_value={"ok": True}),
+            )
+        self.assertEqual(clicks, [edit_pt, cancel_pt])
+
     async def test_click_redo_button_retry_and_cleanup_on_error(self) -> None:
         retry_pt = {"x": 10, "y": 20, "width": 30, "height": 30}
         confirm_pt = {"x": 40, "y": 50, "width": 60, "height": 30}

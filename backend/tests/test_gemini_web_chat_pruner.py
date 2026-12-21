@@ -248,6 +248,15 @@ class TestPruneOldOwnedChats(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s_pin["deleted"], ["owned_002"])
             self.assertEqual(get_prune_candidates(state_dir, 9222, keep=10), [])
 
+    def test_delete_script_unwraps_angular_button_wrappers(self) -> None:
+        from gemini_bridge.gembridge_ext.gemini_web.chat_pruner import _build_delete_chat_js
+
+        js = _build_delete_chat_js("abc12345")
+        self.assertIn('[data-test-id="actions-menu-button"] button', js)
+        self.assertIn("clickTarget(menuBtn).click()", js)
+        self.assertIn("clickTarget(deleteBtn).click()", js)
+        self.assertIn("clickTarget(confirmBtn).click()", js)
+
 
 if __name__ == "__main__":
     unittest.main()
