@@ -45,7 +45,8 @@
 
   function cleanReply(text) {
     return stripEngineBadgePrefix(text)
-      .replace(/(?:^|\n)[ \t]*Full log(?: \(distilled above\))?:[^\n]*(?:\n(?![ \t]*\n)[^\n]+)*$/i, "").trimEnd();
+      .replace(/(?:^|\n)[ \t]*Full log(?: \(distilled above\))?:[^\n]*(?:\n(?![ \t]*\n)[^\n]+)*$/i, "").trimEnd()
+      .replace(/^([ \t]*\[note\][^\n]*)\n[ \t]*\n+/gm, "$1\n");
   }
 
   function cleanProgress(text) {
@@ -398,13 +399,37 @@
     return { take: m[1].trim(), prompt: m[2].trim() };
   }
 
+  const shortReviewPassRe = /^无\s*P0\s*\/\s*P1\s*\/\s*P2[，,\s]*通过[。.]?$/i;
+
+  function isShortReviewPassReply(text) {
+    const body = String(text || "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line && !/^\[note\]/i.test(line))
+      .join("\n");
+    return Boolean(body) && shortReviewPassRe.test(body);
+  }
+
   function formatReviewBadge(turn, { en = false } = {}) {
     const first = turn?.first || turn || {};
     const ref = turn?.jobRef || first.jobRef || {};
     const review = (first.uiReview && typeof first.uiReview === "object" && !Array.isArray(first.uiReview))
       ? first.uiReview
       : (ref.uiReview && typeof ref.uiReview === "object" && !Array.isArray(ref.uiReview) ? ref.uiReview : null);
-    if (!review) return null;
+    if (!review) {
+      const status = turnStatus(first, ref);
+      if (isRunning(status) || isError(status) || first.action === "agent_delegate") return null;
+      const rawReply = cleanReply(first.responsePreview || ref.summaryPreview || first.log);
+      if (isShortReviewPassReply(rawReply)) {
+        return {
+          kind: "pass",
+          icon: "✅",
+          label: en ? "Review passed" : "审核通过",
+          counts: { P0: 0, P1: 0, P2: 0 },
+        };
+      }
+      return null;
+    }
     const verdict = String(review.verdict || "").trim().toLowerCase();
     if (verdict !== "pass" && verdict !== "issues") return null;
     const p0 = Math.max(0, Number.parseInt(review.p0, 10) || 0);
@@ -581,7 +606,7 @@
         : "";
       const replyBodyHtml = hasUiSummary
         ? renderSummaryFold(uiSummary, uiSummaryModel, reply, rawKey, rawExpansion.get(rawKey) === true, reviewBadgeHtml)
-        : `<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini") ? " data-live-reply" : ""}>${esc(reply)}</div>`;
+        : `${reviewBadgeHtml ? `<div class="td-chat-summary-head">${reviewBadgeHtml}</div>` : ""}<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini") ? " data-live-reply" : ""}>${esc(reply)}</div>`;
       const progressText = cleanProgress(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
       const tokens = first.tokenUsage || ref.tokenUsage;

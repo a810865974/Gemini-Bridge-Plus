@@ -1288,9 +1288,10 @@ mark.diff-hl-add {
   max-width: 86%;
   min-height: 48px;
   padding: 9px 12px;
-  border: 1px solid var(--card-border, var(--border));
+  border: var(--chat-bubble-border-width, 1px) solid var(--chat-bubble-border-color, rgba(9, 9, 11, 0.08));
+  box-shadow: var(--chat-bubble-shadow, 0 1px 2px rgba(9, 9, 11, 0.04));
   border-radius: 16px;
-  background: var(--subtle-bg);
+  background: var(--chat-bubble-reply-bg, var(--card-bg, var(--subtle-bg)));
   overflow-wrap: anywhere;
 }
 
@@ -1475,15 +1476,16 @@ mark.diff-hl-add {
   transform: rotate(45deg);
   pointer-events: none;
   background: inherit;
-  border: solid var(--card-border, var(--border));
-  border-width: 0 0 1px 1px;
+  border-style: solid;
+  border-color: var(--chat-bubble-border-color, rgba(9, 9, 11, 0.08));
+  border-width: 0 0 var(--chat-bubble-border-width, 1px) var(--chat-bubble-border-width, 1px);
 }
 
 .td-chat-request .td-chat-bubble::before {
   left: auto;
   right: -6px;
   border-radius: 0 3px 0 0;
-  border-width: 1px 1px 0 0;
+  border-width: var(--chat-bubble-border-width, 1px) var(--chat-bubble-border-width, 1px) 0 0;
 }
 
 .td-chat-verify-bubble {
@@ -1495,42 +1497,6 @@ mark.diff-hl-add {
   border-style: dashed;
   border-color: color-mix(in srgb, var(--accent, #2563eb) 42%, var(--border));
   background: color-mix(in srgb, var(--accent, #2563eb) 7%, var(--card-bg, var(--bg)));
-}
-
-.td-chat-request .td-chat-bubble:not(.td-chat-verify-bubble):not(.td-chat-take-bubble) {
-  border-right: 3px solid color-mix(in srgb, var(--accent, #2563eb) 65%, var(--border));
-}
-
-.td-chat-request .td-chat-bubble:not(.td-chat-verify-bubble):not(.td-chat-take-bubble)::before {
-  right: -7px;
-  border-color: color-mix(in srgb, var(--accent, #2563eb) 65%, var(--border));
-}
-
-.td-chat-reply-codex {
-  border-left: 3px solid color-mix(in srgb, #10a37f 65%, var(--border));
-}
-
-.td-chat-reply-codex::before {
-  left: -7px;
-  border-color: color-mix(in srgb, #10a37f 65%, var(--border));
-}
-
-.td-chat-reply-agy {
-  border-left: 3px solid color-mix(in srgb, #7c3aed 65%, var(--border));
-}
-
-.td-chat-reply-agy::before {
-  left: -7px;
-  border-color: color-mix(in srgb, #7c3aed 65%, var(--border));
-}
-
-.td-chat-reply-gemini {
-  border-left: 3px solid color-mix(in srgb, #6366f1 65%, var(--border));
-}
-
-.td-chat-reply-gemini::before {
-  left: -7px;
-  border-color: color-mix(in srgb, #6366f1 65%, var(--border));
 }
 
 .td-chat-review-status {

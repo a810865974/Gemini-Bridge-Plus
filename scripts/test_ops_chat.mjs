@@ -862,7 +862,7 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
     formatStatus: (s) => window.gbLabels.formatStepStatus(s, "zh-CN"),
     renderStep: () => "",
   });
-  assert.match(runningHtml, /data-reply-raw-key="substeps:me_1797170400000_0002" data-substeps-running="1" open>/);
+  assert.match(runningHtml, /data-reply-raw-key="substeps:me_1797170400000_0002" data-substeps-running="1">/);
   const closedPass = window.opsChat.formatReviewBadge({
     first: {
       engine: "gemini_web",
@@ -1128,6 +1128,37 @@ test("reply bubble renders AI review verdict badge inside summary head for all e
   });
   assert.doesNotMatch(nonReviewHtml, /td-chat-review-status/);
   assert.match(nonReviewHtml, /td-chat-summary-badge">AI 总结<\/span>[\s\S]*td-chat-summary-model">Qwen3\.8 Flash<\/span>/);
+
+  const shortPassHtml = renderOne({
+    action: "agent_consult",
+    engine: "gemini_web",
+    jobStatus: "completed",
+    status: "succeeded",
+    uiSummaryStatus: "skipped_short",
+    responsePreview: "[note] 提示一\n\n[note] 提示二\n\n无 P0/P1/P2，通过",
+  });
+  assert.match(shortPassHtml, /td-chat-summary-head[\s\S]*td-chat-review-status td-chat-review-pass[\s\S]*审核通过/);
+  assert.match(shortPassHtml, /\[note\] 提示一\n\[note\] 提示二\n无 P0\/P1\/P2，通过/);
+
+  const quotedTemplateHtml = renderOne({
+    action: "agent_consult",
+    engine: "gemini_web",
+    jobStatus: "completed",
+    status: "succeeded",
+    uiSummaryStatus: "skipped_short",
+    responsePreview: "示例模板：\n无 P0/P1/P2，通过\n请按此格式回复",
+  });
+  assert.doesNotMatch(quotedTemplateHtml, /td-chat-review-status/);
+
+  const delegatePassHtml = renderOne({
+    action: "agent_delegate",
+    engine: "codex",
+    jobStatus: "completed",
+    status: "succeeded",
+    uiSummaryStatus: "skipped_short",
+    responsePreview: "无 P0/P1/P2，通过",
+  });
+  assert.doesNotMatch(delegatePassHtml, /td-chat-review-status/);
 });
 
 test("GEMINI_TAKE bubble folds with takeUiSummary and respects persisted expansion", () => {

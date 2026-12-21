@@ -11,6 +11,10 @@
   --border: rgba(9, 9, 11, 0.16);
   --card-border: rgba(9, 9, 11, 0.28);
   --border-strong: rgba(9, 9, 11, 0.34);
+  --chat-bubble-border-width: 1px;
+  --chat-bubble-border-color: rgba(9, 9, 11, 0.08);
+  --chat-bubble-shadow: 0 1px 2px rgba(9, 9, 11, 0.04);
+  --chat-bubble-reply-bg: #ffffff;
   --text: #09090b;
   --text-2: #3f3f46;
   --muted: #71717a;
@@ -62,6 +66,9 @@
   --border: rgba(28, 25, 23, 0.18);
   --card-border: rgba(28, 25, 23, 0.30);
   --border-strong: rgba(28, 25, 23, 0.36);
+  --chat-bubble-border-color: rgba(28, 25, 23, 0.08);
+  --chat-bubble-shadow: 0 1px 2px rgba(28, 25, 23, 0.04);
+  --chat-bubble-reply-bg: #fcfbf7;
   --text: #1c1917;
   --text-2: #44403c;
   --muted: #78716c;
@@ -82,6 +89,9 @@
   --border: rgba(255, 255, 255, 0.16);
   --card-border: rgba(255, 255, 255, 0.28);
   --border-strong: rgba(255, 255, 255, 0.34);
+  --chat-bubble-border-color: rgba(255, 255, 255, 0.10);
+  --chat-bubble-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --chat-bubble-reply-bg: #17191e;
   --text: #f4f4f5;
   --text-2: #a1a1aa;
   --muted: #71717a;
