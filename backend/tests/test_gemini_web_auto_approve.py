@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from gemini_bridge.gembridge_ext.gemini_web import (
+    NET_TAP_VERSION,
     ChromePoolConfig,
     GeminiWebDriver,
     GeminiWebResult,
@@ -241,6 +244,137 @@ class TestGeminiWebAutoApproveMcp(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.text, "Manual ok")
         self.assertTrue(any("手动确认" in m for m in progress_msgs))
+
+    async def test_stream_mcp_card_blocks_early_return_on_done_turn_and_resets_tap(self) -> None:
+        drv = GeminiWebDriver(config=ChromePoolConfig(auto_approve_mcp=True, stall_timeout_s=90.0))
+        result = GeminiWebResult(False, "")
+        card = {
+            "found": True,
+            "fingerprint": "Gemini Bridge project_inspect",
+            "choice": "always_allow",
+            "buttonText": "始终允许",
+        }
+        placeholder = "http://googleusercontent.com/action_card_content/7fe39d65-e21b-4e33-bf19-2f33021ac757"
+        clock = _FakeClock([0.0, 0.0, 1.5, 2.0, 2.5])
+        turns = [
+            {"chunkCount": 1, "done": True, "end": True, "text": placeholder, "textLength": len(placeholder)},
+            {"chunkCount": 1, "done": True, "end": True, "text": placeholder, "textLength": len(placeholder)},
+            {"chunkCount": 0, "done": False, "sawRequest": True},
+            {"chunkCount": 1, "done": True, "text": "无 P0/P1/P2，通过", "textLength": 13},
+        ]
+        states = [{"count": 1, "generating": False, "loading_ui": False, "last_text_len": 0, "nonempty": False}] * 4
+        detect_seq = [card, card, None, None]
+
+        order: list[str] = []
+
+        async def _fake_begin(*_args, **_kwargs):
+            order.append("begin_net_tap_turn")
+            return {"ok": True}
+
+        async def _fake_click(*_args, **_kwargs):
+            order.append("click_mcp_approval_card")
+            return {"found": True, "cdpClicked": True, "domClicked": False}
+
+        with (
+            patch.object(gw_driver, "monotonic", side_effect=clock),
+            patch.object(gw_driver.random, "uniform", return_value=1.2),
+            patch.object(gw_driver, "_poll_stream_snapshot", return_value=None),
+            patch.object(gw_driver, "_read_turn", new=AsyncMock(side_effect=turns)),
+            patch.object(gw_driver, "_state", new=AsyncMock(side_effect=states)),
+            patch.object(gw_driver, "_detect_mcp_approval_card", new=AsyncMock(side_effect=detect_seq)),
+            patch.object(gw_driver, "_click_mcp_approval_card", side_effect=_fake_click) as mock_click_card,
+            patch.object(gw_driver, "begin_net_tap_turn", side_effect=_fake_begin) as mock_begin,
+            patch.object(asyncio, "sleep", new=AsyncMock()),
+        ):
+            await drv._stream(
+                AsyncMock(),
+                "task-card-done",
+                result,
+                baseline=0,
+                download_media=False,
+                cancel_event=None,
+            )
+
+        mock_click_card.assert_awaited_once()
+        mock_begin.assert_awaited_once()
+        self.assertEqual(order, ["begin_net_tap_turn", "click_mcp_approval_card"])
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.text, "无 P0/P1/P2，通过")
+
+    async def test_stream_manual_mode_resets_done_turn_before_manual_approval(self) -> None:
+        drv = GeminiWebDriver(config=ChromePoolConfig(auto_approve_mcp=False, stall_timeout_s=90.0))
+        result = GeminiWebResult(False, "")
+        card = {
+            "found": True,
+            "fingerprint": "Gemini Bridge project_inspect",
+            "choice": "always_allow",
+            "buttonText": "始终允许",
+        }
+        clock = _FakeClock([0.0, 0.0, 1.5, 2.5, 3.5])
+        turns = [
+            {"chunkCount": 1, "done": True, "end": True, "text": "我将读取文件", "textLength": 6},
+            {"chunkCount": 0, "done": False, "sawRequest": True},
+            {"chunkCount": 0, "done": False, "sawRequest": True},
+            {"chunkCount": 1, "done": True, "text": "手动批准后的完整回复", "textLength": 10},
+        ]
+        states = [{"count": 1, "generating": False, "loading_ui": False, "last_text_len": 0, "nonempty": False}] * 4
+        detect_seq = [card, card, None, None]
+
+        with (
+            patch.object(gw_driver, "monotonic", side_effect=clock),
+            patch.object(gw_driver, "_poll_stream_snapshot", return_value=None),
+            patch.object(gw_driver, "_read_turn", new=AsyncMock(side_effect=turns)),
+            patch.object(gw_driver, "_state", new=AsyncMock(side_effect=states)),
+            patch.object(gw_driver, "_detect_mcp_approval_card", new=AsyncMock(side_effect=detect_seq)),
+            patch.object(gw_driver, "_click_mcp_approval_card", new=AsyncMock()) as mock_click_card,
+            patch.object(gw_driver, "begin_net_tap_turn", new=AsyncMock(return_value={"ok": True})) as mock_begin,
+            patch.object(asyncio, "sleep", new=AsyncMock()),
+        ):
+            await drv._stream(
+                AsyncMock(),
+                "task-manual-done",
+                result,
+                baseline=0,
+                download_media=False,
+                cancel_event=None,
+            )
+
+        mock_click_card.assert_not_awaited()
+        mock_begin.assert_awaited_once()
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.text, "手动批准后的完整回复")
+
+    def test_net_tap_clean_gemini_text_strips_action_card_placeholder(self) -> None:
+        runtime_path = (
+            Path(__file__).resolve().parents[1]
+            / "gemini_bridge"
+            / "gembridge_ext"
+            / "gemini_web"
+            / "net_tap_runtime.js"
+        )
+        script = (
+            "const fs = require('fs');"
+            "const src = fs.readFileSync(process.argv[1], 'utf8');"
+            "const factory = eval('(' + src + ')');"
+            f"const rt = factory({NET_TAP_VERSION});"
+            "const samples = {"
+            "  pure: rt.cleanGeminiText('http://googleusercontent.com/action_card_content/7fe39d65-e21b-4e33-bf19-2f33021ac757'),"
+            "  mixed: rt.cleanGeminiText('前置\\nhttps://googleusercontent.com/action_card_content/abc-123\\n结论'),"
+            "  fenced: rt.cleanGeminiText('```text\\nhttp://googleusercontent.com/action_card_content/keep-me\\n```')"
+            "};"
+            "console.log(JSON.stringify(samples));"
+        )
+        proc = subprocess.run(  # noqa: S603
+            ["node", "-e", script, str(runtime_path)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["pure"], "")
+        self.assertEqual(out["mixed"], "前置\n\n结论")
+        self.assertIn("action_card_content/keep-me", out["fenced"])
 
 
 if __name__ == "__main__":

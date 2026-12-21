@@ -16,9 +16,10 @@ function createNetTapRuntime(version = 5) {
     const codeArtifactRe = /```(?:python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+\r?\n[\s\S]*?```\r?\n?/g
     const codeMarkerRe = /```(python|javascript|text)\?code_(?:reference|stdout)&code_event_index=\d+/g
     const citeRe = /\[cite(?:_start|_end|:[^\]\n]*)\]/g
+    const actionCardRe = /https?:\/\/googleusercontent\.com\/action_card_content\/[^\s<>)"']+/gi
 
-    function stripCites(input) {
-      if (!input.includes('[cite')) return input
+    function stripMarkers(input) {
+      if (!input.includes('[cite') && !input.includes('action_card_content/')) return input
       const lines = input.split('\n')
       let inFence = false
       for (let i = 0; i < lines.length; i++) {
@@ -27,15 +28,15 @@ function createNetTapRuntime(version = 5) {
           continue
         }
         if (!inFence) {
-          lines[i] = lines[i].replace(citeRe, '')
+          lines[i] = lines[i].replace(citeRe, '').replace(actionCardRe, '')
         }
       }
       return lines.join('\n')
     }
 
-    let cleaned = stripCites(sanitized.replace(codeArtifactRe, '')).trim()
+    let cleaned = stripMarkers(sanitized.replace(codeArtifactRe, '')).trim()
     if (!cleaned && sanitized.trim()) {
-      cleaned = stripCites(sanitized.replace(codeMarkerRe, '```$1')).trim()
+      cleaned = stripMarkers(sanitized.replace(codeMarkerRe, '```$1')).trim()
     }
     return cleaned
   }

@@ -1289,6 +1289,113 @@ async def _click_mcp_approval_card(
     return {**info, "cdpClicked": cdp_clicked}
 
 
+async def _poll_mcp_approval_card(
+    cdp: CdpSession,
+    batched: dict[str, Any] | None,
+    *,
+    fresh: bool,
+) -> dict[str, Any] | None:
+    if batched is not None:
+        raw_card = batched.get("mcpCard")
+        return raw_card if isinstance(raw_card, dict) and raw_card.get("found") else None
+    try:
+        return await _detect_mcp_approval_card(cdp, include_last=fresh)
+    except Exception:
+        return None
+
+
+async def _handle_mcp_approval_tick(
+    cdp: CdpSession,
+    *,
+    task_id: str,
+    mcp_card: dict[str, Any],
+    fresh: bool,
+    now: float,
+    auto_approve: bool,
+    turn_done: bool,
+    state_maps: dict[str, dict[str, Any]],
+    progress_state: dict[str, Any],
+    emit: Any,
+    on_progress: Any,
+    on_event: Any,
+) -> tuple[bool, bool]:
+    """Advance MCP approval card state machine; returns (changed_activity, reset_turn_text)."""
+    fp = str(mcp_card.get("fingerprint") or "").strip() or "mcp-card"
+    first_seen_map: dict[str, float] = state_maps["first_seen"]
+    delay_map: dict[str, float] = state_maps["delay"]
+    last_click_map: dict[str, float] = state_maps["last_click"]
+    clicks_map: dict[str, int] = state_maps["clicks"]
+    reset_fps: set[str] = state_maps["tap_reset"]
+
+    def _publish(phase: str, msg: str) -> None:
+        progress_state["phase"] = phase
+        progress_state["msg"] = msg
+        progress_state["at"] = now
+        emit(on_progress, msg)
+
+    reset_turn_text = False
+    if turn_done and fp not in reset_fps:
+        try:
+            reset_res = await begin_net_tap_turn(cdp, task_id)
+        except Exception:
+            reset_res = None
+        if isinstance(reset_res, dict) and reset_res.get("ok"):
+            reset_fps.add(fp)
+            reset_turn_text = True
+
+    if fp not in first_seen_map:
+        first_seen_map[fp] = now
+        delay_map[fp] = random.uniform(_MCP_APPROVAL_DELAY_MIN_S, _MCP_APPROVAL_DELAY_MAX_S)
+        progress_state["last_event_at"] = now
+        emit(on_event, now)
+        wait_msg = (
+            "Gemini Web 检测到工具授权卡片，等待确认..."
+            if auto_approve
+            else "Gemini Web 检测到工具授权卡片，请在浏览器中手动确认..."
+        )
+        _publish(f"mcp_wait:{fp}", wait_msg)
+        return True, reset_turn_text
+    if not auto_approve:
+        manual_phase = f"mcp_manual:{fp}"
+        if progress_state["phase"] != manual_phase:
+            _publish(manual_phase, "Gemini Web 检测到工具授权卡片，请在浏览器中手动确认...")
+        return reset_turn_text, reset_turn_text
+
+    attempts = clicks_map.get(fp, 0)
+    first_seen = first_seen_map[fp]
+    required_delay = delay_map.get(fp, _MCP_APPROVAL_DELAY_MAX_S)
+    last_click = last_click_map.get(fp, 0.0)
+    if attempts >= _MCP_APPROVAL_MAX_ATTEMPTS:
+        cap_phase = f"mcp_cap:{fp}"
+        if progress_state["phase"] != cap_phase:
+            _publish(cap_phase, "Gemini Web 工具授权卡片自动点击已达上限，请在浏览器中手动确认...")
+        return reset_turn_text, reset_turn_text
+    if now - first_seen < required_delay or (attempts > 0 and now - last_click < _MCP_APPROVAL_COOLDOWN_S):
+        return reset_turn_text, reset_turn_text
+
+    next_attempt = attempts + 1
+    click_res: dict[str, Any] | None = None
+    try:
+        click_res = await _click_mcp_approval_card(
+            cdp,
+            include_last=fresh,
+            expected_fingerprint=fp,
+            use_dom_click=next_attempt >= 2,
+        )
+    except Exception:
+        click_res = None
+    clicked_ok = bool(isinstance(click_res, dict) and (click_res.get("cdpClicked") or click_res.get("domClicked")))
+    clicks_map[fp] = next_attempt
+    last_click_map[fp] = now
+    if not clicked_ok:
+        return reset_turn_text, reset_turn_text
+
+    progress_state["last_event_at"] = now
+    emit(on_event, now)
+    _publish(f"mcp_approved:{fp}:{next_attempt}", "Gemini Web 已自动允许 MCP 工具调用...")
+    return True, reset_turn_text
+
+
 async def _poll_stream_snapshot(
     cdp: CdpSession,
     task_id: str,
@@ -1912,6 +2019,7 @@ class GeminiWebDriver:
         mcp_card_delay: dict[str, float] = {}
         mcp_card_last_click: dict[str, float] = {}
         mcp_card_clicks: dict[str, int] = {}
+        mcp_card_tap_reset: set[str] = set()
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 result.status = "cancelled"
@@ -1996,95 +2104,54 @@ class GeminiWebDriver:
                 last_progress_msg = progress_msg
                 last_progress_at = now
                 _emit(on_progress, progress_msg)
+            mcp_card = await _poll_mcp_approval_card(cdp, batched, fresh=fresh)
             has_text = bool(result.text) or text_len > 0
             text_done = bool(turn.get("done") and (has_text or media))
             media_only_done = bool(fresh and media > 0 and not has_text and (turn.get("end") or turn.get("done")))
-            if (text_done or media_only_done) and not generating:
+            if (text_done or media_only_done) and not generating and not mcp_card:
                 await _hydrate_full_if_needed(turn, text_len, thoughts_len)
                 if download_media and fresh and state.get("downloads"):
                     # The download policy applies to the entire browser context.
                     async with self.pool.download_lock:
                         await _download(cdp, result, state["downloads"])
                 return
-            mcp_card: dict[str, Any] | None = None
-            if batched is not None:
-                raw_card = batched.get("mcpCard")
-                mcp_card = raw_card if isinstance(raw_card, dict) and raw_card.get("found") else None
-            else:
-                try:
-                    mcp_card = await _detect_mcp_approval_card(cdp, include_last=fresh)
-                except Exception:
-                    mcp_card = None
             if mcp_card:
                 empty_dead_since = None
-                fp = str(mcp_card.get("fingerprint") or "").strip() or "mcp-card"
-                auto_approve = bool(getattr(self.config, "auto_approve_mcp", True))
-                if fp not in mcp_card_first_seen:
-                    mcp_card_first_seen[fp] = now
-                    mcp_card_delay[fp] = random.uniform(_MCP_APPROVAL_DELAY_MIN_S, _MCP_APPROVAL_DELAY_MAX_S)
+                progress_state = {
+                    "phase": last_progress_phase,
+                    "msg": last_progress_msg,
+                    "at": last_progress_at,
+                    "last_event_at": last_event_at,
+                }
+                touched, reset_text = await _handle_mcp_approval_tick(
+                    cdp,
+                    task_id=task_id,
+                    mcp_card=mcp_card,
+                    fresh=fresh,
+                    now=now,
+                    auto_approve=bool(getattr(self.config, "auto_approve_mcp", True)),
+                    turn_done=bool(turn.get("done")),
+                    state_maps={
+                        "first_seen": mcp_card_first_seen,
+                        "delay": mcp_card_delay,
+                        "last_click": mcp_card_last_click,
+                        "clicks": mcp_card_clicks,
+                        "tap_reset": mcp_card_tap_reset,
+                    },
+                    progress_state=progress_state,
+                    emit=_emit,
+                    on_progress=on_progress,
+                    on_event=on_event,
+                )
+                last_progress_phase = progress_state["phase"]
+                last_progress_msg = progress_state["msg"]
+                last_progress_at = progress_state["at"]
+                last_event_at = progress_state["last_event_at"]
+                if touched:
                     changed = now
-                    last_event_at = now
-                    _emit(on_event, now)
-                    wait_msg = (
-                        "Gemini Web 检测到工具授权卡片，等待确认..."
-                        if auto_approve
-                        else "Gemini Web 检测到工具授权卡片，请在浏览器中手动确认..."
-                    )
-                    last_progress_phase = f"mcp_wait:{fp}"
-                    last_progress_msg = wait_msg
-                    last_progress_at = now
-                    _emit(on_progress, wait_msg)
-                elif not auto_approve:
-                    manual_phase = f"mcp_manual:{fp}"
-                    if last_progress_phase != manual_phase:
-                        manual_msg = "Gemini Web 检测到工具授权卡片，请在浏览器中手动确认..."
-                        last_progress_phase = manual_phase
-                        last_progress_msg = manual_msg
-                        last_progress_at = now
-                        _emit(on_progress, manual_msg)
-                else:
-                    attempts = mcp_card_clicks.get(fp, 0)
-                    first_seen = mcp_card_first_seen[fp]
-                    required_delay = mcp_card_delay.get(fp, _MCP_APPROVAL_DELAY_MAX_S)
-                    last_click = mcp_card_last_click.get(fp, 0.0)
-                    if attempts >= _MCP_APPROVAL_MAX_ATTEMPTS:
-                        cap_phase = f"mcp_cap:{fp}"
-                        if last_progress_phase != cap_phase:
-                            cap_msg = "Gemini Web 工具授权卡片自动点击已达上限，请在浏览器中手动确认..."
-                            last_progress_phase = cap_phase
-                            last_progress_msg = cap_msg
-                            last_progress_at = now
-                            _emit(on_progress, cap_msg)
-                    elif now - first_seen >= required_delay and (
-                        attempts == 0 or now - last_click >= _MCP_APPROVAL_COOLDOWN_S
-                    ):
-                        next_attempt = attempts + 1
-                        click_res: dict[str, Any] | None = None
-                        try:
-                            click_res = await _click_mcp_approval_card(
-                                cdp,
-                                include_last=fresh,
-                                expected_fingerprint=fp,
-                                use_dom_click=next_attempt >= 2,
-                            )
-                        except Exception:
-                            click_res = None
-                        clicked_ok = bool(
-                            isinstance(click_res, dict)
-                            and (click_res.get("cdpClicked") or click_res.get("domClicked"))
-                        )
-                        mcp_card_clicks[fp] = next_attempt
-                        mcp_card_last_click[fp] = now
-                        if clicked_ok:
-                            changed = now
-                            empty_dead_since = None
-                            last_event_at = now
-                            _emit(on_event, now)
-                            approved_msg = "Gemini Web 已自动允许 MCP 工具调用..."
-                            last_progress_phase = f"mcp_approved:{fp}:{next_attempt}"
-                            last_progress_msg = approved_msg
-                            last_progress_at = now
-                            _emit(on_progress, approved_msg)
+                if reset_text:
+                    result.text = ""
+                    last_emitted_text_len = 0
             last_dom_text_len = int(state.get("last_text_len") or 0) if fresh else 0
             retry_visible = bool(state.get("retry_visible"))
             dom_error_ui = bool(state.get("dom_error_ui"))
