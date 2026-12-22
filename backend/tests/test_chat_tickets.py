@@ -233,8 +233,12 @@ class ChatTicketTests(unittest.TestCase):
                     )
                     self.assertFalse(read_a["isError"], read_a)
                     result_a = json.loads(read_a["content"][0]["text"])
-                    (card_a,) = result_a["file_cards"]
-                    self.assertIn(card_a["fileRef"], result_a["file_card_reply"]["block"])
+                    self.assertNotIn("file_cards", result_a)
+                    self.assertEqual(set(result_a["file_card_reply"].keys()), {"block"})
+                    opening, version, payload, closing = result_a["file_card_reply"]["block"].splitlines()
+                    self.assertEqual((opening, version, closing), ("```text", "GB_FILES_V1", "```"))
+                    (card_a,) = json.loads(payload)["files"]
+                    self.assertEqual(card_a["label"], "readme.txt")
                     target_a = await asyncio.to_thread(
                         native, "fileCards.resolve", fileRef=card_a["fileRef"], chatPath="/app/A")
                     self.assertEqual(target_a, {"path": str(project / "readme.txt"), "kind": "file"})

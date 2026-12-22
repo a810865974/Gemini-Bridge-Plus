@@ -384,11 +384,22 @@ class Store(NoteRouting):
             (key,),
         )
 
+    _TX_BEGIN_BACKOFFS = (0.02, 0.04, 0.08, 0.16, 0.32)
+    _TX_BEGIN_MAX_ELAPSED = 4.5
+
     @contextmanager
     def tx(self):
         with self._borrow_conn(readonly=False) as db:
+            deadline = time.monotonic() + self._TX_BEGIN_MAX_ELAPSED
+            for delay in (*self._TX_BEGIN_BACKOFFS, None):
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if not _is_sqlite_busy(exc) or delay is None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(delay)
             with db:
-                db.execute("BEGIN IMMEDIATE")
                 yield db
 
     def read_tx(self):

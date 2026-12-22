@@ -179,8 +179,15 @@ class DiscoveryMetadataTests(unittest.TestCase):
             store = Store(state / "control.sqlite3")
             fc = FileCards(store, "https://example.invalid")
             fc.publish("project_inspect", insp, {"path": "/app/1234567890abcdef"})
-            self.assertIn("file_cards", insp)
-            card_paths = [Path(c["path"]).resolve() for c in insp["file_cards"]]
+            self.assertNotIn("file_cards", insp)
+            self.assertEqual(set(insp["file_card_reply"].keys()), {"block"})
+            opening, version, payload, closing = insp["file_card_reply"]["block"].splitlines()
+            self.assertEqual((opening, version, closing), ("```text", "GB_FILES_V1", "```"))
+            entries = json.loads(payload)["files"]
+            card_paths = [
+                Path(fc.path_for(entry["fileRef"], "/app/1234567890abcdef")).resolve()
+                for entry in entries
+            ]
             self.assertEqual(card_paths, [(project / "demo.py").resolve()])
 
             # 5. resolve_power_pack collects all 24 unique file targets (8 read_items + 8 read_symbols + 8 outline_files)

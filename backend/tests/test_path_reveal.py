@@ -88,11 +88,13 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
         sibling.touch()
         output = {"results": [{"ok": True, "path": str(self.file)}, {"ok": False, "path": str(sibling)}]}
         self.cards.publish("read_project_files", output, chat)
-        (card,) = output["file_cards"]
-        self.assertEqual(card["path"], str(self.file))
+        self.assertNotIn("file_cards", output)
+        self.assertEqual(set(output["file_card_reply"].keys()), {"block"})
         opening, version, payload, closing = output["file_card_reply"]["block"].splitlines()
         self.assertEqual((opening, version, closing), ("```text", "GB_FILES_V1", "```"))
-        self.assertEqual(json.loads(payload), {"files": [{"label": self.file.name, "fileRef": card["fileRef"]}]})
+        (card,) = json.loads(payload)["files"]
+        self.assertEqual(card["label"], self.file.name)
+        self.assertEqual(self.cards.path_for(card["fileRef"], chat["path"]), str(self.file))
 
         async def frame(op, ref=card["fileRef"], path=chat["path"]):
             return await self.frame(op, fileRef=ref, chatPath=path)

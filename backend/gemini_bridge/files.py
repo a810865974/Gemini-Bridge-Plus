@@ -21,6 +21,7 @@ from pydantic import Field
 from starlette.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 
+from .gembridge_ext.scope_instructions import attach_checkout_instructions
 from .platform_files import check_reparse, open_read, pin_parents, set_file_mode, validate_windows_path, windows_move
 
 
@@ -341,13 +342,10 @@ def add_file_tools(
                 " These tools access local loopback addresses."
             )
         _attach_scope_guards(result, bridge_dir)
-        try:
-            checkout_root = Path(result["filesystem_root"])
-            gemini_md = checkout_root / "GEMINI.md"
-            if gemini_md.is_file() and gemini_md.stat().st_size <= 4096:
-                result["project_instructions"] = gemini_md.read_text(encoding="utf-8").strip()
-        except OSError:
-            pass
+        permissions = getattr(mcp, "permissions", None)
+        call_info = permissions.current_call() if permissions else None
+        cid = call_info[0] if call_info else None
+        attach_checkout_instructions(result, Path(result["filesystem_root"]), cid)
         return result
 
     @mcp.tool(annotations=read_only)
