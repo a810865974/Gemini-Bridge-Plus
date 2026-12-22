@@ -197,6 +197,18 @@ class TestGeminiWebStallFix(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("reuse_chat_limit", calls[1])
         self.assertEqual([c["target_url"] for c in calls], ["", ""])
 
+    def test_should_stop_on_exit_preserves_post_retry_stall_only(self):
+        retried_stall = drv.GeminiWebResult(ok=False, text="", status="stalled", zero_signal_retried=True)
+        first_stall = drv.GeminiWebResult(ok=False, text="", status="stalled", zero_signal_retried=False)
+        timed_out = drv.GeminiWebResult(ok=False, text="", status="timeout", zero_signal_retried=True)
+        cancelled = drv.GeminiWebResult(ok=False, text="", status="cancelled", zero_signal_retried=True)
+        self.assertFalse(drv._should_stop_on_exit(False, True, retried_stall))
+        self.assertFalse(drv._should_stop_on_exit(True, False, retried_stall))
+        self.assertTrue(drv._should_stop_on_exit(True, True, retried_stall))
+        self.assertTrue(drv._should_stop_on_exit(True, False, first_stall))
+        self.assertTrue(drv._should_stop_on_exit(True, False, timed_out))
+        self.assertTrue(drv._should_stop_on_exit(True, False, cancelled))
+
     async def test_job_runner_propagates_force_new_chat_for_policies_and_rejected_conv(self):
         import tempfile
         from pathlib import Path

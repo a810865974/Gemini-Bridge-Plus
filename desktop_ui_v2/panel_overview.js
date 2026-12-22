@@ -211,6 +211,12 @@ export function createOverviewPanel({
     const head = document.getElementById("settings-cli-head");
     const btn = document.getElementById("btn-cli-expand");
     const drawer = document.getElementById("settings-cli-drawer");
+    if (card && drawer) {
+      window.collapseAnim?.cancelCollapseScroll?.(card);
+      if (!next && card.classList.contains("is-expanded")) {
+        window.collapseAnim?.syncCollapseScroll?.(card, drawer.getBoundingClientRect().height || 0);
+      }
+    }
     if (card) card.classList.toggle("is-expanded", next);
     if (head) head.setAttribute("aria-expanded", String(next));
     if (btn) btn.setAttribute("aria-expanded", String(next));
@@ -256,27 +262,24 @@ export function createOverviewPanel({
       const desc = t(`settings.cliDesc.${item.id}`, {}, "");
       const statusPill = installed
         ? `<span class="pill ok">${esc(t("settings.cliInstalled"))}</span>`
-        : `<span class="pill pill-muted">${esc(t("settings.cliMissing"))}</span>`;
+        : `<span class="pill">${esc(t("settings.cliMissing"))}</span>`;
       const restartPill = needRestart
         ? `<span class="pill model-warn">${esc(t("settings.cliNeedRestart"))}</span>`
         : "";
       const metaText = installed
         ? [item.version, item.path].filter(Boolean).join(" · ")
         : (item.installCmd || "");
+      const tipText = [desc, metaText].filter(Boolean).join("\n");
       const actionHtml = !installed && item.installCmd
-        ? `<button type="button" class="btn btn-secondary btn-xs" data-copy-cli-cmd="${esc(item.installCmd)}" data-cli-name="${esc(item.name)}">${esc(t("settings.cliCopyCmd"))}</button>`
+        ? `<button type="button" class="me-action-pill" data-copy-cli-cmd="${esc(item.installCmd)}" data-cli-name="${esc(item.name)}">${esc(t("settings.cliCopyCmd"))}</button>`
         : "";
       return `
-        <div class="setting-row">
-          <div class="setting-info">
-            <div class="cli-row-title">
-              <span class="setting-label">${esc(item.name)}</span>
-              <span class="pill pill-muted">${esc(tagText)}</span>
-              ${statusPill}
-              ${restartPill}
-            </div>
-            ${desc ? `<div class="setting-desc">${esc(desc)}</div>` : ""}
-            ${metaText ? `<div class="cli-meta" title="${esc(metaText)}">${esc(metaText)}</div>` : ""}
+        <div class="tp-sub-row cli-compact-row" title="${esc(tipText)}">
+          <div class="cli-row-title">
+            <span class="setting-label">${esc(item.name)}</span>
+            <span class="pill">${esc(tagText)}</span>
+            ${statusPill}
+            ${restartPill}
           </div>
           ${actionHtml ? `<div class="cli-actions">${actionHtml}</div>` : ""}
         </div>`;
@@ -318,6 +321,7 @@ export function createOverviewPanel({
         setCliExpanded(!state.cliExpanded);
       });
       cliHead.addEventListener("keydown", (e) => {
+        if (e.target.closest("#btn-cli-recheck")) return;
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           setCliExpanded(!state.cliExpanded);

@@ -1,0 +1,287 @@
+"""Unit tests for Plan A: Auto-Mention state machine, bottom-center pill geometry, and desktop prefs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from gemini_bridge.desktop_ui import DEFAULT_DESKTOP_PREFS, sanitize_desktop_prefs
+from gemini_bridge.gembridge_ext.auto_mention import (
+    DEFAULT_MENTION_PREFIX,
+    MAX_ACTIVATED_CHATS,
+    AutoMentionStateMachine,
+    EditorProbeSnapshot,
+    is_mention_only_text,
+    is_persistent_chat_key,
+    normalize_chat_key,
+    sanitize_mention_prefix,
+    text_has_mention,
+)
+from gemini_bridge.gembridge_ext.mention_pill import (
+    PILL_BASE_HEIGHT,
+    PILL_BASE_WIDTH,
+    compute_bottom_center_pill_rect,
+)
+from gemini_bridge.gembridge_ext.win32_dock import Win32DockFollower
+
+
+def _blank_focused_snap(
+    chat_key: str = "/app/chat1234",
+    *,
+    foreground: bool = True,
+    editor_found: bool = True,
+    editor_focused: bool = True,
+    editor_blank: bool = True,
+    editor_text: str = "",
+    has_mention: bool = False,
+    is_generating: bool = False,
+) -> EditorProbeSnapshot:
+    return EditorProbeSnapshot(
+        chat_key=chat_key,
+        editor_found=editor_found,
+        editor_focused=editor_focused,
+        editor_blank=editor_blank,
+        editor_text=editor_text,
+        has_mention=has_mention,
+        is_generating=is_generating,
+        window_foreground=foreground,
+    )
+
+
+class TestChatKeyAndPrefixHelpers(unittest.TestCase):
+    def test_normalize_chat_key(self) -> None:
+        self.assertEqual(normalize_chat_key("https://gemini.google.com/app/abc123def?hl=zh#top"), "/app/abc123def")
+        self.assertEqual(normalize_chat_key("https://gemini.google.com/u/1/app/xyz9876"), "/app/xyz9876")
+        self.assertEqual(normalize_chat_key("https://gemini.google.com/app"), "/app")
+        self.assertEqual(normalize_chat_key("https://gemini.google.com/u/0/app/"), "/app")
+        self.assertEqual(normalize_chat_key("/app/chat_0001"), "/app/chat_0001")
+        self.assertEqual(normalize_chat_key("/app"), "/app")
+        self.assertEqual(normalize_chat_key("https://example.com/other"), "")
+        self.assertEqual(normalize_chat_key(""), "")
+        self.assertEqual(normalize_chat_key(None), "")
+
+    def test_is_persistent_chat_key(self) -> None:
+        self.assertTrue(is_persistent_chat_key("/app/abcd1234"))
+        self.assertTrue(is_persistent_chat_key("https://gemini.google.com/app/abcd1234"))
+        self.assertFalse(is_persistent_chat_key("/app"))
+        self.assertFalse(is_persistent_chat_key("https://gemini.google.com/app"))
+        self.assertFalse(is_persistent_chat_key(""))
+
+    def test_prefix_and_mention_detection(self) -> None:
+        self.assertEqual(sanitize_mention_prefix("  @ArcPilot "), "ArcPilot")
+        self.assertEqual(sanitize_mention_prefix("@@@"), DEFAULT_MENTION_PREFIX)
+        self.assertEqual(len(sanitize_mention_prefix("x" * 90)), 48)
+        self.assertTrue(text_has_mention("@ArcPilot check this", "ArcPilot"))
+        self.assertTrue(text_has_mention("@arcpilot ", "ArcPilot"))
+        self.assertFalse(text_has_mention("hello world", "ArcPilot"))
+        self.assertTrue(is_mention_only_text("  @ArcPilot \u200b ", "ArcPilot"))
+        self.assertFalse(is_mention_only_text("@ArcPilot hello", "ArcPilot"))
+
+
+class TestAutoMentionStateMachine(unittest.TestCase):
+    def test_activation_and_all_chats_and_enabled_toggle(self) -> None:
+        sm = AutoMentionStateMachine(enabled=True, all_chats=False, prefix="ArcPilot")
+        snap = _blank_focused_snap("/app/chat_aaaa")
+        self.assertFalse(sm.evaluate(snap, now=10.0))
+
+        sm.activate_chat("/app/chat_aaaa")
+        self.assertTrue(sm.is_chat_active("/app/chat_aaaa"))
+        self.assertTrue(sm.evaluate(snap, now=12.0))
+
+        # Global disable blocks even active chat
+        sm.enabled = False
+        self.assertFalse(sm.is_chat_active("/app/chat_aaaa"))
+        self.assertFalse(sm.evaluate(snap, now=20.0))
+
+        # All-chats mode activates arbitrary chat when enabled
+        sm.enabled = True
+        sm.all_chats = True
+        self.assertTrue(sm.is_chat_active("/app/chat_bbbb"))
+        self.assertTrue(sm.evaluate(_blank_focused_snap("/app/chat_bbbb"), now=25.0))
+
+    def test_app_to_persistent_chat_inheritance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "auto_mention_chats.json"
+            sm = AutoMentionStateMachine(state_path=state_path, enabled=True)
+            sm.evaluate(_blank_focused_snap("/app"), now=1.0)
+            self.assertTrue(sm.toggle_chat("/app"))
+            self.assertTrue(sm.is_chat_active("/app"))
+
+            # User creates a new chat and URL transitions from /app -> /app/newchat99
+            self.assertTrue(sm.evaluate(_blank_focused_snap("/app/newchat99"), now=5.0))
+            self.assertTrue(sm.is_chat_active("/app/newchat99"))
+            self.assertFalse(sm.is_chat_active("/app"))
+
+            # Reload from disk confirms /app/newchat99 was persisted
+            reloaded = AutoMentionStateMachine(state_path=state_path, enabled=True)
+            self.assertTrue(reloaded.is_chat_active("/app/newchat99"))
+            self.assertIn("/app/newchat99", reloaded.activated_chats)
+
+    def test_auto_activate_on_active_calls(self) -> None:
+        sm = AutoMentionStateMachine(enabled=True, all_chats=False)
+        snap = _blank_focused_snap("/app/chat_tool1", editor_blank=False, editor_text="working")
+        self.assertFalse(sm.is_chat_active("/app/chat_tool1"))
+        self.assertFalse(sm.evaluate(snap, has_active_calls=True, now=10.0))
+        self.assertTrue(sm.is_chat_active("/app/chat_tool1"))
+        # Once blank & idle, auto-injects
+        self.assertTrue(sm.evaluate(_blank_focused_snap("/app/chat_tool1"), now=15.0))
+
+    def test_manual_backspace_backoff_and_recovery(self) -> None:
+        sm = AutoMentionStateMachine(enabled=True, all_chats=False, cooldown_sec=1.8)
+        chat = "/app/chat_back1"
+        sm.activate_chat(chat)
+
+        # 1. Fresh injection happens
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=10.0))
+        # 2. Editor now contains only '@ArcPilot '
+        self.assertFalse(
+            sm.evaluate(
+                _blank_focused_snap(chat, editor_blank=False, editor_text="@ArcPilot ", has_mention=True),
+                now=10.5,
+            )
+        )
+        # 3. User backspaces '@ArcPilot ' without sending -> suddenly blank -> suppressed!
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=13.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=20.0))
+
+        # 4a. Recovery via sending a message (is_generating=True clears backoff and allows immediate draft @)
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=22.0))
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="@ArcPilot ", has_mention=True), now=22.5)
+        )
+        # Trigger suppression again
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=25.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=28.0))
+
+        # 4b. Recovery via switching chat and coming back
+        sm.evaluate(_blank_focused_snap("/app/other_chat"), now=33.0)
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=36.0))
+
+        # Trigger suppression again
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=39.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=42.0))
+
+        # 4c. Recovery via manual mention button
+        sm.mark_manual_mention(chat, now=43.0)
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="@ArcPilot hi"), now=43.5)
+        )
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=46.0))
+
+    def test_gating_cooldown_generating_approvals_unfocused(self) -> None:
+        sm = AutoMentionStateMachine(enabled=True, all_chats=True, cooldown_sec=1.8)
+        chat = "/app/chat_gate1"
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, foreground=False), now=10.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, editor_focused=False), now=10.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, editor_found=False), now=10.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), has_pending_approvals=True, now=10.0))
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, editor_blank=True, has_mention=True), now=10.0)
+        )
+
+        # Valid immediate draft injection even while generating at t=10.0
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=10.0))
+        # Cooldown (< 1.8s) blocks back-to-back injection, then recovers at t=11.9
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=10.5))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=11.5))
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=11.9))
+
+    def test_persistence_round_trip_and_max_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "auto_mention_chats.json"
+            sm = AutoMentionStateMachine(state_path=state_path)
+            for idx in range(MAX_ACTIVATED_CHATS + 15):
+                sm.activate_chat(f"/app/chat_{idx:04d}")
+            self.assertEqual(len(sm.activated_chats), MAX_ACTIVATED_CHATS)
+            self.assertNotIn("/app/chat_0000", sm.activated_chats)
+            self.assertIn(f"/app/chat_{MAX_ACTIVATED_CHATS + 14:04d}", sm.activated_chats)
+
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(raw["activatedChats"]), MAX_ACTIVATED_CHATS)
+
+            sm2 = AutoMentionStateMachine(state_path=state_path)
+            self.assertEqual(sm2.activated_chats, sm.activated_chats)
+
+    def test_manual_deactivate_blocks_active_calls_reactivation(self) -> None:
+        sm = AutoMentionStateMachine()
+        chat = "/app/chat_optout"
+        sm.activate_chat(chat)
+        self.assertTrue(sm.is_chat_active(chat))
+        # User clicks Auto-@ OFF -> must stay off even when MCP tool calls run
+        self.assertFalse(sm.toggle_chat(chat))
+        self.assertFalse(sm.is_chat_active(chat))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), has_active_calls=True, now=10.0))
+        self.assertFalse(sm.is_chat_active(chat))
+        # User clicks Auto-@ ON again -> reactivates cleanly
+        self.assertTrue(sm.toggle_chat(chat))
+        self.assertTrue(sm.is_chat_active(chat))
+        self.assertEqual(sm.current_chat_key, chat)
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=12.0))
+        # Failed SendInput rollback clears manual-delete tracking while preserving cooldown
+        sm.rollback_failed_inject(chat)
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=13.0))
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=14.0))
+
+
+class TestPillGeometryAndPrefs(unittest.TestCase):
+    def test_compute_bottom_center_pill_rect_normal(self) -> None:
+        x, y, w, h = compute_bottom_center_pill_rect((100, 50, 1100, 850), PILL_BASE_WIDTH, PILL_BASE_HEIGHT, 4)
+        self.assertEqual((x, y, w, h), (510, 818, 180, 28))
+
+    def test_compute_bottom_center_pill_rect_maximized(self) -> None:
+        x, y, w, h = compute_bottom_center_pill_rect((0, 0, 1920, 1040), PILL_BASE_WIDTH, PILL_BASE_HEIGHT, 4)
+        self.assertEqual((x, y, w, h), (870, 1008, 180, 28))
+
+    def test_compute_bottom_center_pill_rect_narrow_clamped(self) -> None:
+        x, y, w, h = compute_bottom_center_pill_rect((200, 100, 280, 500), PILL_BASE_WIDTH, PILL_BASE_HEIGHT, 4)
+        self.assertEqual((x, y, w, h), (200, 468, 180, 28))
+
+    def test_compute_bottom_center_pill_rect_dpi_scaled(self) -> None:
+        x, y, w, h = compute_bottom_center_pill_rect((0, 0, 1600, 900), 222, 36, 6)
+        self.assertEqual((x, y, w, h), (689, 858, 222, 36))
+
+    def test_sanitize_desktop_prefs_auto_mention_keys(self) -> None:
+        defaults = sanitize_desktop_prefs({})
+        self.assertTrue(defaults["autoMentionPillVisible"])
+        self.assertTrue(defaults["autoMentionEnabled"])
+        self.assertFalse(defaults["autoMentionAllChats"])
+        self.assertEqual(defaults["autoMentionPrefix"], "ArcPilot")
+        self.assertEqual(DEFAULT_DESKTOP_PREFS["autoMentionPrefix"], "ArcPilot")
+
+        custom = sanitize_desktop_prefs({
+            "autoMentionPillVisible": False,
+            "autoMentionEnabled": False,
+            "autoMentionAllChats": True,
+            "autoMentionPrefix": "  @LocalPilot  ",
+        })
+        self.assertFalse(custom["autoMentionPillVisible"])
+        self.assertFalse(custom["autoMentionEnabled"])
+        self.assertTrue(custom["autoMentionAllChats"])
+        self.assertEqual(custom["autoMentionPrefix"], "LocalPilot")
+
+        fallback = sanitize_desktop_prefs({"autoMentionPrefix": "   @@@   "})
+        self.assertEqual(fallback["autoMentionPrefix"], "ArcPilot")
+
+        long_pref = sanitize_desktop_prefs({"autoMentionPrefix": "A" * 100})
+        self.assertEqual(len(long_pref["autoMentionPrefix"]), 48)
+
+    def test_dock_follower_target_bounds_callback_hook(self) -> None:
+        events: list[tuple[int, tuple[int, int, int, int] | None, bool]] = []
+        follower = Win32DockFollower(
+            get_hud_hwnd=lambda: 0,
+            get_exclude_hwnds=lambda: set(),
+            on_target_bounds=lambda h, r, v: events.append((h, r, v)),
+        )
+        follower._emit_target_bounds(12345, (10, 20, 910, 720), True)
+        follower._emit_target_bounds(0, None, False)
+        self.assertEqual(events, [(12345, (10, 20, 910, 720), True), (0, None, False)])
+
+        # Callback exceptions must never propagate
+        follower.set_on_target_bounds(lambda _h, _r, _v: (_ for _ in ()).throw(RuntimeError("boom")))
+        follower._emit_target_bounds(1, (0, 0, 100, 100), True)
+
+
+if __name__ == "__main__":
+    unittest.main()

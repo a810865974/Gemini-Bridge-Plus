@@ -317,94 +317,152 @@
         <header class="view-head">
           <div>
             <h1 data-i18n="settings.title">设置</h1>
-            <p class="muted" data-i18n="settings.sub">配置伴随侧窗显示条数与分屏排版比例</p>
+            <p class="muted" data-i18n="settings.sub">配置伴随侧窗、底栏自动 @ 与本机协作环境</p>
           </div>
         </header>
 
-        <div class="card settings-card">
+        <div class="card">
           <div class="card-head">
-            <h2 data-i18n="settings.hudTitle">伴随侧窗 (Sidecar HUD)</h2>
-          </div>
-          <div class="settings-list">
-            <div class="setting-row">
-              <div class="setting-info">
-                <label class="setting-label" for="set-hud-max-items" data-i18n="settings.hudMaxItems">侧窗每对话默认显示轮数</label>
-                <div class="setting-desc" id="set-hud-max-items-desc" data-i18n="settings.hudMaxItemsDesc">每个项目对话独立展示前 20/50/100 轮卡片，互不挤占，可按对话分别加载更多</div>
-              </div>
-              <select class="input setting-control setting-select" id="set-hud-max-items" aria-describedby="set-hud-max-items-desc">
-                <option value="20">20</option>
-                <option value="50">50</option>
-                <option value="100">100</option>
-              </select>
-            </div>
-
-            <div class="setting-row">
-              <div class="setting-info">
-                <label class="setting-label" for="set-hud-max-ratio" data-i18n="settings.hudMaxRatio">侧栏最大化时的比例</label>
-                <div class="setting-desc" id="set-hud-max-ratio-desc" data-i18n="settings.hudMaxRatioDesc">点击侧窗最大化按钮时，Gemini 主窗口与伴随侧窗的宽度比例</div>
-              </div>
-              <select class="input setting-control setting-select" id="set-hud-max-ratio" aria-describedby="set-hud-max-ratio-desc">
-                <option value="3:1">3 : 1</option>
-                <option value="3.5:1">3.5 : 1</option>
-                <option value="4:1">4 : 1</option>
-              </select>
-            </div>
-          </div>
-        </div>
-
-        <div class="card settings-card">
-          <div class="card-head">
-            <h2 data-i18n="settings.sessionTitle">会话与权限</h2>
-          </div>
-          <div class="settings-list">
-            <div class="setting-row">
-              <div class="setting-info">
-                <label class="setting-label" for="set-skip-session-ticket" data-i18n="settings.skipSessionTicket">免会话凭证（统一走本地权限）</label>
-                <div class="setting-desc" id="set-skip-session-ticket-desc" data-i18n="settings.skipSessionTicketDesc">开启后，新对话或上下文压缩未带会话编号时不再拦截，直接按本地默认权限执行（工作区白名单与弹窗审批仍照常生效）</div>
-              </div>
-              <label class="toggle-switch">
-                <input type="checkbox" id="set-skip-session-ticket" aria-describedby="set-skip-session-ticket-desc" />
-                <span class="toggle-slider"></span>
-              </label>
-            </div>
-          </div>
-        </div>
-
-        <div class="card settings-card" id="settings-guide-card">
-          <div class="card-head">
-            <h2 data-i18n="settings.guideTitle">Gemini 记忆与技能一键导入</h2>
-          </div>
-          <div class="settings-list">
-            <div class="setting-row">
-              <div class="setting-info">
-                <div class="setting-label" data-i18n="settings.guideLabel">一键同步协作约定与本地代码技能</div>
-                <div class="setting-desc" data-i18n="settings.guideDesc">复制后直接发给 Gemini，让它自动写入长期记忆并创建/更新对应技能（单引擎本机协作与多引擎均适用，无需单独开启 Codex/AGY）。</div>
-              </div>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-settings-copy-guide" data-i18n="settings.copyGuide">复制导入提示词</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="card settings-card" id="settings-cli-card">
-          <div class="card-head cli-card-head" id="settings-cli-head" role="button" tabindex="0" aria-expanded="false" aria-controls="settings-cli-drawer">
             <div>
-              <div class="cli-head-title-row">
-                <button type="button" class="me-expand-btn" id="btn-cli-expand" aria-expanded="false" aria-controls="settings-cli-drawer" tabindex="-1">
-                  <svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>
-                </button>
-                <h2 data-i18n="settings.cliTitle">常用 CLI 环境检测</h2>
-              </div>
-              <p class="muted small settings-card-sub" data-i18n="settings.cliSub">检测本机 AI 协作常用命令行工具，装全后可显著提升子模型代码检索与执行效率</p>
-            </div>
-            <div class="row-actions">
-              <span class="pill" id="set-cli-summary">-</span>
-              <button type="button" class="btn btn-secondary btn-xs" id="btn-cli-recheck" data-i18n="settings.cliRecheck">重新检测</button>
+              <h2 data-i18n="settings.generalTitle">常规与桌面伴随</h2>
+              <p class="muted small" style="margin:2px 0 0;" data-i18n="settings.generalSub">修改即自动保存，鼠标悬停各行可查看详细说明</p>
             </div>
           </div>
-          <div class="cli-drawer-slot" id="settings-cli-drawer" inert>
-            <div class="cli-drawer-clip">
-              <div class="cli-restart-note hidden" id="set-cli-restart-hint" data-i18n="settings.cliRestartNote">检测到新安装的 CLI 尚未进入当前进程 PATH，重启桌面端后即可对所有子模型生效。</div>
-              <div class="settings-list" id="set-cli-list"></div>
+
+          <div class="list settings-builtin-list">
+            <div class="me-builtin-card settings-fold-card" id="settings-hud-card">
+              <div class="row-item settings-fold-head" id="settings-hud-head" role="button" tabindex="0" aria-expanded="false" aria-controls="settings-hud-drawer">
+                <div class="row-main">
+                  <div class="row-title">
+                    <button type="button" class="me-expand-btn" aria-expanded="false" aria-controls="settings-hud-drawer" tabindex="-1">
+                      <svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>
+                    </button>
+                    <span data-i18n="settings.hudTitle">伴随侧窗 (Sidecar HUD)</span>
+                    <span class="pill" id="set-hud-summary-items">50 轮</span>
+                    <span class="pill" id="set-hud-summary-ratio">3.5 : 1</span>
+                  </div>
+                </div>
+              </div>
+              <div class="me-drawer-slot" id="settings-hud-drawer" inert>
+                <div class="me-drawer-clip">
+                  <div class="me-drawer settings-drawer">
+                    <div class="me-web-sub">
+                      <div class="me-gw-grid me-cli-grid">
+                        <label class="me-gw-field" data-i18n-title="settings.hudMaxItemsDesc">
+                          <span data-i18n="settings.hudMaxItems">显示轮数</span>
+                          <select class="input input-sm" id="set-hud-max-items">
+                            <option value="20">20</option>
+                            <option value="50">50</option>
+                            <option value="100">100</option>
+                          </select>
+                        </label>
+                        <label class="me-gw-field" data-i18n-title="settings.hudMaxRatioDesc">
+                          <span data-i18n="settings.hudMaxRatio">分屏比例</span>
+                          <select class="input input-sm" id="set-hud-max-ratio">
+                            <option value="3:1">3 : 1</option>
+                            <option value="3.5:1">3.5 : 1</option>
+                            <option value="4:1">4 : 1</option>
+                          </select>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="me-builtin-card settings-fold-card" id="settings-am-card">
+              <div class="row-item settings-fold-head" id="settings-am-head" role="button" tabindex="0" aria-expanded="false" aria-controls="settings-am-drawer" data-i18n-title="settings.autoMentionPillDesc">
+                <div class="row-main">
+                  <div class="row-title">
+                    <button type="button" class="me-expand-btn" aria-expanded="false" aria-controls="settings-am-drawer" tabindex="-1">
+                      <svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>
+                    </button>
+                    <span data-i18n="settings.autoMentionTitle">底栏自动 @ 胶囊</span>
+                    <span class="pill ok" id="set-am-status-pill">已启用</span>
+                    <span class="pill" id="set-am-prefix-pill">@ArcPilot</span>
+                    <span class="pill ok hidden" id="set-am-all-pill" data-i18n="settings.autoMentionAllBadge">所有对话</span>
+                  </div>
+                </div>
+                <div class="row-actions">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="set-auto-mention-pill" />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="me-drawer-slot" id="settings-am-drawer" inert>
+                <div class="me-drawer-clip">
+                  <div class="me-drawer settings-drawer">
+                    <div class="me-web-sub" id="settings-am-sub">
+                      <div class="me-gw-grid me-cli-grid">
+                        <label class="me-gw-field" data-i18n-title="settings.autoMentionAllDesc">
+                          <span data-i18n="settings.autoMentionScope">生效范围</span>
+                          <select class="input input-sm" id="set-auto-mention-all">
+                            <option value="current" data-i18n="settings.autoMentionScopeCurrent">仅当前对话</option>
+                            <option value="all" data-i18n="settings.autoMentionScopeAll">所有对话</option>
+                          </select>
+                        </label>
+                        <label class="me-gw-field" data-i18n-title="settings.autoMentionPrefixDesc">
+                          <span data-i18n="settings.autoMentionPrefix">触发名称</span>
+                          <input type="text" class="input input-sm" id="set-auto-mention-prefix" maxlength="48" placeholder="ArcPilot" />
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="me-builtin-card">
+              <div class="row-item" data-i18n-title="settings.skipSessionTicketDesc">
+                <div class="row-main">
+                  <div class="row-title">
+                    <label for="set-skip-session-ticket" data-i18n="settings.skipSessionTicket">免会话凭证（统一走本地权限）</label>
+                    <span class="pill" id="set-skip-ticket-pill">已关闭</span>
+                  </div>
+                </div>
+                <div class="row-actions">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="set-skip-session-ticket" />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="me-builtin-card" id="settings-guide-card">
+              <div class="row-item" data-i18n-title="settings.guideDesc">
+                <div class="row-main">
+                  <div class="row-title">
+                    <span data-i18n="settings.guideTitle">Gemini 记忆与技能一键导入</span>
+                    <button type="button" class="me-action-pill" id="btn-settings-copy-guide" data-i18n="settings.copyGuide">复制导入提示词</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="me-builtin-card settings-fold-card" id="settings-cli-card">
+              <div class="row-item settings-fold-head" id="settings-cli-head" role="button" tabindex="0" aria-expanded="false" aria-controls="settings-cli-drawer" data-i18n-title="settings.cliSub">
+                <div class="row-main">
+                  <div class="row-title">
+                    <button type="button" class="me-expand-btn" id="btn-cli-expand" aria-expanded="false" aria-controls="settings-cli-drawer" tabindex="-1">
+                      <svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>
+                    </button>
+                    <span data-i18n="settings.cliTitle">常用 CLI 环境检测</span>
+                    <span class="pill" id="set-cli-summary">-</span>
+                    <button type="button" class="me-action-pill" id="btn-cli-recheck" data-i18n="settings.cliRecheck">重新检测</button>
+                  </div>
+                </div>
+              </div>
+              <div class="me-drawer-slot" id="settings-cli-drawer" inert>
+                <div class="me-drawer-clip">
+                  <div class="me-drawer settings-drawer">
+                    <div class="cli-restart-note hidden" id="set-cli-restart-hint" data-i18n="settings.cliRestartNote">检测到新安装的 CLI 尚未进入当前进程 PATH，重启桌面端后即可对所有子模型生效。</div>
+                    <div class="settings-list" id="set-cli-list"></div>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>

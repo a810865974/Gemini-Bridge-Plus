@@ -82,8 +82,10 @@ def _truncate_display_width(text: str, max_width: int) -> str:
         used += w
     return "".join(out).rstrip("，。、 ·-:") + "…"
 
-_STOP_GENERATING_LABELS = frozenset({"停止回答", "停止生成", "stop response", "stop generating"})
 _REPLY_SETTLED_LABELS = frozenset({"答得好", "答得不好", "good response", "bad response", "thumbs up", "thumbs down"})
+_EDIT_PROMPT_LABELS = frozenset({"修改", "edit", "edit prompt"})
+_USER_QUERY_AID_RE = re.compile(r"^user-query-content-(\d+)$")
+_UIA_TAB_INSTANCE_ID = "uia-desktop"
 _AWAITING_CONSENT_RE = re.compile(r"正在等待你输入|waiting for your input", re.IGNORECASE)
 TURN_IDLE_SETTLE_SECONDS = 4.0
 _EXT_CHAT_STATE_FILE = "ext_chat_state.json"
@@ -401,6 +403,7 @@ def _resolve_turn_id_locked(
         }
         return base_tid
 
+    same_tab_same_seq = False
     if dom_turn_seq is not None:
         prev_seq = state.get("dom_turn_seq")
         prev_tab = str(state.get("tab_instance_id") or "")
@@ -415,6 +418,7 @@ def _resolve_turn_id_locked(
             if is_generating:
                 state["last_gen_true_ts"] = now
             return state["active_tid"]
+        same_tab_same_seq = bool(same_tab and prev_seq is not None and dom_turn_seq == prev_seq)
 
     if is_generating:
         state["last_gen_true_ts"] = now
@@ -428,6 +432,8 @@ def _resolve_turn_id_locked(
         state["idle_since_ts"] = 0.0
     elif reply_settled:
         state["settled"] = True
+    elif same_tab_same_seq:
+        state["idle_since_ts"] = 0.0
     else:
         if state["idle_since_ts"] <= 0.0:
             state["idle_since_ts"] = now
@@ -468,43 +474,40 @@ def _is_test_or_disabled() -> bool:
 
 
 def _uia_extract_latest_turn_info(
-    ctypes_mod: Any,
-    uia: Any,
-    doc_el: Any,
-    vt_fn: Callable[..., Any],
-    release_fn: Callable[[Any], None],
-    bstr_prop_fn: Callable[[Any, int], str],
-) -> tuple[str, bool, bool, bool]:
-    """Fast reverse tail walk from the end of Document to read latest prompt & reply state."""
+    ctypes_mod: Any, uia: Any, doc_el: Any, vt_fn: Callable[..., Any],
+    release_fn: Callable[[Any], None], bstr_prop_fn: Callable[[Any, int], str],
+) -> tuple[str, bool, bool, bool, int | None]:
+    """Fast reverse tail walk from Document end to read latest prompt, native turn seq & reply state."""
     walker = ctypes_mod.c_void_p()
     try:
-        hr_w = vt_fn(uia, 14, ctypes_mod.c_long, ctypes_mod.POINTER(ctypes_mod.c_void_p))(
-            uia, ctypes_mod.byref(walker)
-        )
-        if hr_w != 0 or not walker.value:
-            return "", False, False, False
+        if vt_fn(uia, 14, ctypes_mod.c_long, ctypes_mod.POINTER(ctypes_mod.c_void_p))(uia, ctypes_mod.byref(walker)) != 0 or not walker.value:
+            return "", False, False, False, None
         get_last = vt_fn(walker, 5, ctypes_mod.c_long, ctypes_mod.c_void_p, ctypes_mod.POINTER(ctypes_mod.c_void_p))
         get_prev = vt_fn(walker, 7, ctypes_mod.c_long, ctypes_mod.c_void_p, ctypes_mod.POINTER(ctypes_mod.c_void_p))
-
         owned: list[Any] = []
         stack: list[Any] = [doc_el]
-        visited = 0
-        found_raw = ""
-        is_generating = False
-        reply_settled = False
-        awaiting_consent = False
+        visited, found_raw, is_generating, reply_settled, awaiting_consent = 0, "", False, False, False
+        dom_turn_seq: int | None = None
         try:
             while stack and visited < 400 and not found_raw:
                 cur = stack.pop()
                 visited += 1
                 nm = bstr_prop_fn(cur, 30005).strip()
                 nm_low = nm.lower()
-                if not is_generating and visited <= 40 and nm_low in _STOP_GENERATING_LABELS:
-                    is_generating = True
-                if not reply_settled and visited <= 60 and nm_low in _REPLY_SETTLED_LABELS:
+                if not reply_settled and dom_turn_seq is None and visited <= 120 and nm_low in _REPLY_SETTLED_LABELS:
                     reply_settled = True
+                if not is_generating and not reply_settled:
+                    cls_tokens = set(bstr_prop_fn(cur, 30012).lower().split())
+                    if ("thinking-header" in cls_tokens and "done" not in cls_tokens) or (
+                        nm_low in _EDIT_PROMPT_LABELS and "mat-mdc-button-disabled" in cls_tokens
+                    ):
+                        is_generating = True
                 if not awaiting_consent and visited <= 80 and _AWAITING_CONSENT_RE.search(nm):
                     awaiting_consent = True
+                if dom_turn_seq is None:
+                    m_aid = _USER_QUERY_AID_RE.match(bstr_prop_fn(cur, 30011).strip())
+                    if m_aid:
+                        dom_turn_seq = int(m_aid.group(1))
                 if nm.startswith(("你说 ", "You said ", "你说:", "你说：")) and not permission_choice(nm):
                     found_raw = nm
                     break
@@ -517,19 +520,13 @@ def _uia_extract_latest_turn_info(
                     nxt = ctypes_mod.c_void_p()
                     get_prev(walker, ch, ctypes_mod.byref(nxt))
                     ch = nxt
-                for k in reversed(kids):
-                    stack.append(k)
+                stack.extend(reversed(kids))
         finally:
             for p in owned:
                 release_fn(p)
-        return (
-            clean_turn_prompt(found_raw),
-            is_generating,
-            bool(reply_settled and not is_generating),
-            awaiting_consent,
-        )
+        return clean_turn_prompt(found_raw), is_generating, bool(reply_settled and not is_generating), awaiting_consent, dom_turn_seq
     except Exception:
-        return "", False, False, False
+        return "", False, False, False, None
     finally:
         release_fn(walker)
 
@@ -642,7 +639,7 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, Any]:
                     if "gemini.google.com" in url.lower():
                         cid = parse_gemini_chat_url(url)
                         title = clean_gemini_chat_title(name, max_len=80)
-                        turn_prompt, is_generating, reply_settled, awaiting_consent = _uia_extract_latest_turn_info(
+                        turn_prompt, is_generating, reply_settled, awaiting_consent, dom_turn_seq = _uia_extract_latest_turn_info(
                             ctypes, uia, el, _vt, _release, _bstr_prop
                         )
                         busy = _is_turn_activity_busy(cid) if cid else False
@@ -653,6 +650,8 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, Any]:
                                 is_generating=is_generating,
                                 reply_settled=reply_settled,
                                 awaiting_consent=awaiting_consent,
+                                dom_turn_seq=dom_turn_seq,
+                                tab_instance_id=_UIA_TAB_INSTANCE_ID if dom_turn_seq is not None else "",
                                 busy=busy,
                                 now=time.monotonic(),
                             )

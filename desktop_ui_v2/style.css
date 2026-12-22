@@ -1186,61 +1186,50 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   }
 }
 
-/* Settings view */
-.settings-card {
-  padding: 18px 20px;
-}
-.settings-card + .settings-card {
-  margin-top: 16px;
-}
-.settings-card .card-head {
-  padding-bottom: 12px;
-  margin-bottom: 0;
-  border-bottom: 1px solid var(--border);
-}
-.settings-card-sub {
-  margin: 3px 0 0;
-}
-.cli-card-head {
-  cursor: pointer;
-  user-select: none;
-  border-bottom: 1px solid transparent !important;
-  padding-bottom: 0 !important;
-  transition: padding-bottom var(--anim-drawer) var(--anim-ease), border-color var(--anim-drawer) var(--anim-ease);
-}
-#settings-cli-card.is-expanded .cli-card-head {
-  padding-bottom: 12px !important;
-  border-bottom-color: var(--border) !important;
-}
-.cli-head-title-row {
+/* Settings view (aligned to Plugins card/row language) */
+.settings-builtin-list {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 8px;
 }
-#settings-cli-card .gb-chevron-svg {
+.settings-fold-head {
+  cursor: pointer;
+}
+.settings-fold-card .gb-chevron-svg {
   transition: transform var(--anim-drawer) var(--anim-ease);
 }
-#settings-cli-card.is-expanded .gb-chevron-svg {
+.settings-fold-card.is-expanded .gb-chevron-svg {
   transform: rotate(90deg);
 }
-.cli-drawer-slot {
+.settings-drawer {
+  gap: 8px;
+  padding: 10px 12px;
+}
+.settings-sub-row {
+  padding: 8px 12px;
+}
+.settings-sub-row .setting-control {
+  width: 136px;
+}
+#settings-hud-drawer .me-gw-field > span {
+  font-size: 12px;
+}
+#set-cli-list {
   display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  transition: grid-template-rows var(--anim-drawer) var(--anim-ease), opacity var(--anim-drawer) var(--anim-ease);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
 }
-#settings-cli-card.is-expanded > .cli-drawer-slot {
-  grid-template-rows: 1fr;
-  opacity: 1;
+.cli-compact-row {
+  padding: 7px 10px;
+  background: var(--subtle-bg);
 }
-.cli-drawer-clip {
-  min-height: 0;
-  overflow: hidden;
+@media (max-width: 720px) {
+  #set-cli-list {
+    grid-template-columns: 1fr;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
-  .cli-card-head,
-  .cli-drawer-slot,
-  #settings-cli-card .gb-chevron-svg {
+  .settings-fold-card .gb-chevron-svg {
     transition: none;
   }
 }
@@ -1306,8 +1295,8 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 14px 0;
+  gap: 14px;
+  padding: 8px 0;
   border-bottom: 1px solid var(--border);
 }
 .setting-row:last-child { border-bottom: 0; padding-bottom: 0; }
@@ -1316,7 +1305,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 .setting-label {
   font-size: 13px;
@@ -1330,13 +1319,16 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 }
 .setting-control {
   width: 112px;
-  height: 36px;
+  height: 30px;
   flex-shrink: 0;
   padding: 0 10px;
   border-radius: var(--radius-md);
-  font-size: 14px;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
   text-align: left;
+}
+.setting-text {
+  width: 136px;
 }
 @supports (appearance: base-select) {
   select.input,

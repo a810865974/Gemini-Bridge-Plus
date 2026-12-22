@@ -233,6 +233,27 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         finally:
             probe.unregister_turn_activity_guard(guard)
 
+    def test_same_tab_same_dom_turn_seq_does_not_idle_split(self) -> None:
+        probe.set_cached_gemini_chat(
+            "chat_seq_hold", turn_prompt="胶囊不变，算了", is_generating=True,
+            dom_turn_seq=10, tab_instance_id="uia-desktop", now=500.0,
+        )
+        tid1 = probe.get_active_gemini_chat()["turnId"]
+        # Long 25s thinking gap with is_generating=False and reply_settled=False must NOT split while dom_turn_seq stays 10
+        probe.set_cached_gemini_chat(
+            "chat_seq_hold", turn_prompt="胶囊不变，算了", is_generating=False,
+            reply_settled=False, dom_turn_seq=10, tab_instance_id="uia-desktop", now=525.0,
+        )
+        self.assertEqual(probe.notify_turn_tool_start("chat_seq_hold", "胶囊不变，算了"), tid1)
+        # Once dom_turn_seq advances to 11, it splits immediately
+        probe.set_cached_gemini_chat(
+            "chat_seq_hold", turn_prompt="胶囊不变，算了", is_generating=True,
+            dom_turn_seq=11, tab_instance_id="uia-desktop", now=530.0,
+        )
+        tid2 = probe.get_active_gemini_chat()["turnId"]
+        self.assertNotEqual(tid2, tid1)
+        self.assertTrue(tid2.startswith(f"{tid1}@"))
+
     def test_reply_settled_labels_exclude_codeblock_copy_buttons(self) -> None:
         self.assertNotIn("复制", probe._REPLY_SETTLED_LABELS)
         self.assertNotIn("copy", probe._REPLY_SETTLED_LABELS)

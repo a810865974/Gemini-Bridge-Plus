@@ -1564,6 +1564,12 @@ def _emit(cb: Any, *args: Any) -> None:
             return
 
 
+def _should_stop_on_exit(submitted: bool, aborted_err: bool, result: GeminiWebResult) -> bool:
+    if not submitted or (not aborted_err and result.status == "stalled" and result.zero_signal_retried):
+        return False
+    return aborted_err or result.status in ("cancelled", "stalled", "timeout")
+
+
 def _reset_retry_result(result: GeminiWebResult) -> None:
     result.status = "ok"
     result.error = ""
@@ -1951,9 +1957,7 @@ class GeminiWebDriver:
                     if submit_state["in_progress"]:
                         self.pool.mark_dirty(lease.tab_id)
                     try:
-                        if submit_state["submitted"] and (
-                            aborted_err or result.status in ("cancelled", "stalled", "timeout")
-                        ):
+                        if _should_stop_on_exit(submit_state["submitted"], aborted_err, result):
                             await _try_stop_generation(cdp, check_state=True)
                     finally:
                         await clear_net_tap_turn(cdp, cur_task_id)

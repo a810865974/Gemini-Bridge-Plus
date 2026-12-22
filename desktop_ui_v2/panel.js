@@ -160,6 +160,7 @@ function applyLanguage(lang) {
   renderCheckpoints();
   renderActivity();
   renderCliCheck();
+  if (lastConsoleSettings) syncSettingsPills(lastConsoleSettings);
 }
 
 function applyTheme(theme) {
@@ -225,6 +226,39 @@ function switchView(view) {
 
 let consoleSettingsWrite = Promise.resolve();
 let themeRevision = 0;
+let lastConsoleSettings = null;
+
+function syncSettingsPills(res) {
+  if (!res) return;
+  lastConsoleSettings = { ...(lastConsoleSettings || {}), ...res };
+  const setTogglePill = (id, on) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = on ? t("plugins.loaded") : t("plugins.closed");
+    el.className = `pill ${on ? "ok" : ""}`.trim();
+  };
+  const hudItemsPill = document.getElementById("set-hud-summary-items");
+  if (hudItemsPill && res.hudMaxItems !== undefined) {
+    hudItemsPill.textContent = t("settings.hudTurnsBadge", { count: res.hudMaxItems });
+  }
+  const hudRatioPill = document.getElementById("set-hud-summary-ratio");
+  if (hudRatioPill && res.hudMaxSplitRatio) {
+    hudRatioPill.textContent = String(res.hudMaxSplitRatio).replace(":", " : ");
+  }
+  if ("autoMentionPillVisible" in res) {
+    const pillOn = Boolean(res.autoMentionPillVisible);
+    setTogglePill("set-am-status-pill", pillOn);
+    document.getElementById("settings-am-sub")?.classList.toggle("me-row-disabled", !pillOn);
+  }
+  if ("autoMentionAllChats" in res) {
+    document.getElementById("set-am-all-pill")?.classList.toggle("hidden", !res.autoMentionAllChats);
+  }
+  const amPrefixPill = document.getElementById("set-am-prefix-pill");
+  if (amPrefixPill && res.autoMentionPrefix) {
+    amPrefixPill.textContent = `@${res.autoMentionPrefix}`;
+  }
+  if ("skipSessionTicket" in res) setTogglePill("set-skip-ticket-pill", Boolean(res.skipSessionTicket));
+}
 
 async function loadConsoleSettings({ applySavedTheme = false } = {}) {
   const bridge = api();
@@ -238,6 +272,9 @@ async function loadConsoleSettings({ applySavedTheme = false } = {}) {
     const maxEl = document.getElementById("set-hud-max-items");
     const ratioEl = document.getElementById("set-hud-max-ratio");
     const skipTicketEl = document.getElementById("set-skip-session-ticket");
+    const amPillEl = document.getElementById("set-auto-mention-pill");
+    const amAllEl = document.getElementById("set-auto-mention-all");
+    const amPrefixEl = document.getElementById("set-auto-mention-prefix");
     if (maxEl && document.activeElement !== maxEl) {
       maxEl.value = String(res.hudMaxItems);
     }
@@ -247,6 +284,16 @@ async function loadConsoleSettings({ applySavedTheme = false } = {}) {
     if (skipTicketEl && document.activeElement !== skipTicketEl) {
       skipTicketEl.checked = Boolean(res.skipSessionTicket);
     }
+    if (amPillEl && document.activeElement !== amPillEl && "autoMentionPillVisible" in res) {
+      amPillEl.checked = Boolean(res.autoMentionPillVisible);
+    }
+    if (amAllEl && document.activeElement !== amAllEl && "autoMentionAllChats" in res) {
+      amAllEl.value = res.autoMentionAllChats ? "all" : "current";
+    }
+    if (amPrefixEl && document.activeElement !== amPrefixEl && "autoMentionPrefix" in res) {
+      amPrefixEl.value = String(res.autoMentionPrefix || "ArcPilot");
+    }
+    syncSettingsPills(res);
   } catch (_e) {
     // ignore
   }
@@ -267,11 +314,18 @@ async function saveConsoleSettings(patch) {
     const maxEl = document.getElementById("set-hud-max-items");
     const ratioEl = document.getElementById("set-hud-max-ratio");
     const skipTicketEl = document.getElementById("set-skip-session-ticket");
+    const amPillEl = document.getElementById("set-auto-mention-pill");
+    const amAllEl = document.getElementById("set-auto-mention-all");
+    const amPrefixEl = document.getElementById("set-auto-mention-prefix");
     if (maxEl && "hudMaxItems" in patch && res.hudMaxItems !== undefined) {
       maxEl.value = String(res.hudMaxItems);
     }
     if (ratioEl && "hudMaxSplitRatio" in patch && res.hudMaxSplitRatio) ratioEl.value = String(res.hudMaxSplitRatio);
     if (skipTicketEl && "skipSessionTicket" in patch) skipTicketEl.checked = Boolean(res.skipSessionTicket);
+    if (amPillEl && "autoMentionPillVisible" in patch) amPillEl.checked = Boolean(res.autoMentionPillVisible);
+    if (amAllEl && "autoMentionAllChats" in patch) amAllEl.value = res.autoMentionAllChats ? "all" : "current";
+    if (amPrefixEl && "autoMentionPrefix" in patch && res.autoMentionPrefix) amPrefixEl.value = String(res.autoMentionPrefix);
+    syncSettingsPills(res);
     toast(t("settings.saved"));
   } catch (err) {
     toast(err?.message || t("settings.saveFailed"), true);
@@ -428,6 +482,38 @@ function bindEvents() {
     }
   });
 
+  for (const [cardId, headId, drawerId] of [
+    ["settings-hud-card", "settings-hud-head", "settings-hud-drawer"],
+    ["settings-am-card", "settings-am-head", "settings-am-drawer"],
+  ]) {
+    const cardEl = document.getElementById(cardId);
+    const headEl = document.getElementById(headId);
+    const drawerEl = document.getElementById(drawerId);
+    const toggleFold = () => {
+      if (!cardEl || !headEl || !drawerEl) return;
+      const next = !cardEl.classList.contains("is-expanded");
+      window.collapseAnim?.cancelCollapseScroll?.(cardEl);
+      if (!next) {
+        window.collapseAnim?.syncCollapseScroll?.(cardEl, drawerEl.getBoundingClientRect().height || 0);
+      }
+      cardEl.classList.toggle("is-expanded", next);
+      headEl.setAttribute("aria-expanded", String(next));
+      headEl.querySelector(".me-expand-btn")?.setAttribute("aria-expanded", String(next));
+      drawerEl.inert = !next;
+    };
+    headEl?.addEventListener("click", (e) => {
+      if (e.target.closest("label.toggle-switch, input, button:not(.me-expand-btn)")) return;
+      toggleFold();
+    });
+    headEl?.addEventListener("keydown", (e) => {
+      if (e.target.closest("label.toggle-switch, input, button:not(.me-expand-btn)")) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleFold();
+      }
+    });
+  }
+
   const maxItemsSelect = document.getElementById("set-hud-max-items");
   maxItemsSelect?.addEventListener("change", () => {
     saveConsoleSettings({ hudMaxItems: Number(maxItemsSelect.value) });
@@ -444,6 +530,30 @@ function bindEvents() {
   if (skipTicketChk) {
     skipTicketChk.addEventListener("change", () => {
       saveConsoleSettings({ skipSessionTicket: Boolean(skipTicketChk.checked) });
+    });
+  }
+
+  const amPillChk = document.getElementById("set-auto-mention-pill");
+  amPillChk?.addEventListener("change", () => {
+    saveConsoleSettings({ autoMentionPillVisible: Boolean(amPillChk.checked) });
+  });
+  const amAllSelect = document.getElementById("set-auto-mention-all");
+  amAllSelect?.addEventListener("change", () => {
+    saveConsoleSettings({ autoMentionAllChats: amAllSelect.value === "all" });
+  });
+  const amPrefixInput = document.getElementById("set-auto-mention-prefix");
+  if (amPrefixInput) {
+    const commitPrefix = () => {
+      const val = String(amPrefixInput.value || "").trim().replace(/^@+/, "").trim() || "ArcPilot";
+      amPrefixInput.value = val;
+      saveConsoleSettings({ autoMentionPrefix: val });
+    };
+    amPrefixInput.addEventListener("change", commitPrefix);
+    amPrefixInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        amPrefixInput.blur();
+      }
     });
   }
 
@@ -482,7 +592,10 @@ window.__gbOnStateChanged = () => {
   if (_panelPushTimer) return;
   _panelPushTimer = setTimeout(() => {
     _panelPushTimer = null;
-    if (!document.hidden) refreshAll();
+    if (!document.hidden) {
+      refreshAll();
+      if (state.view === "settings") loadConsoleSettings();
+    }
   }, 180);
 };
 

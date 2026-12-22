@@ -261,6 +261,9 @@ _CONSOLE_SETTING_KEYS = (
     "desktopNotify",
     "hudDockEnabled",
     "hudFollowMinimize",
+    "autoMentionPillVisible",
+    "autoMentionAllChats",
+    "autoMentionPrefix",
 )
 
 DEFAULT_DESKTOP_PREFS = {
@@ -276,6 +279,10 @@ DEFAULT_DESKTOP_PREFS = {
     "hudMaxSplitRatio": DEFAULT_HUD_SPLIT_RATIO,
     "skipSessionTicket": False,
     "theme": "light",
+    "autoMentionPillVisible": True,
+    "autoMentionEnabled": True,
+    "autoMentionAllChats": False,
+    "autoMentionPrefix": "ArcPilot",
 }
 
 RESTART_STATE_FILE = "restart_state.json"
@@ -373,6 +380,7 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
     ratio_raw = str(src.get("hudMaxSplitRatio") or "").strip()
     hud_max_split_ratio = ratio_raw if ratio_raw in HUD_SPLIT_RATIOS else DEFAULT_HUD_SPLIT_RATIO
     theme = src.get("theme")
+    mention_prefix = str(src.get("autoMentionPrefix") or "").strip().lstrip("@").strip()[:48] or "ArcPilot"
     return {
         "mode": mode,
         "authMode": auth_mode,
@@ -386,6 +394,10 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
         "hudMaxSplitRatio": hud_max_split_ratio,
         "skipSessionTicket": bool(src.get("skipSessionTicket", False)),
         "theme": theme if theme in ("light", "sage", "dark") else DEFAULT_DESKTOP_PREFS["theme"],
+        "autoMentionPillVisible": bool(src.get("autoMentionPillVisible", True)),
+        "autoMentionEnabled": bool(src.get("autoMentionEnabled", True)),
+        "autoMentionAllChats": bool(src.get("autoMentionAllChats", False)),
+        "autoMentionPrefix": mention_prefix,
     }
 
 
@@ -1320,6 +1332,9 @@ class DesktopBridgeApi:
             "hudSplitRatioOptions": list(HUD_SPLIT_RATIOS),
             "skipSessionTicket": bool(prefs.get("skipSessionTicket", False)),
             "theme": prefs["theme"],
+            "autoMentionPillVisible": bool(prefs.get("autoMentionPillVisible", True)),
+            "autoMentionAllChats": bool(prefs.get("autoMentionAllChats", False)),
+            "autoMentionPrefix": str(prefs.get("autoMentionPrefix") or "ArcPilot"),
         }
 
     def save_console_settings(self, settings: dict | None = None) -> dict:
@@ -1329,11 +1344,19 @@ class DesktopBridgeApi:
             for key in _CONSOLE_SETTING_KEYS:
                 if key in src:
                     prefs[key] = src[key]
+            if "autoMentionPillVisible" in src:
+                prefs["autoMentionEnabled"] = bool(src["autoMentionPillVisible"])
             saved = save_desktop_prefs(self.directory, prefs)
         fn = self._hud_hooks.get("set_max_split_ratio")
         if "hudMaxSplitRatio" in src and callable(fn):
             try:
                 fn(str(saved.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO))
+            except Exception:
+                pass
+        am_fn = self._hud_hooks.get("apply_auto_mention_settings")
+        if any(k in src for k in ("autoMentionPillVisible", "autoMentionAllChats", "autoMentionPrefix")) and callable(am_fn):
+            try:
+                am_fn(saved)
             except Exception:
                 pass
         return {
@@ -1343,6 +1366,9 @@ class DesktopBridgeApi:
             "hudSplitRatioOptions": list(HUD_SPLIT_RATIOS),
             "skipSessionTicket": bool(saved.get("skipSessionTicket", False)),
             "theme": saved["theme"],
+            "autoMentionPillVisible": bool(saved.get("autoMentionPillVisible", True)),
+            "autoMentionAllChats": bool(saved.get("autoMentionAllChats", False)),
+            "autoMentionPrefix": str(saved.get("autoMentionPrefix") or "ArcPilot"),
         }
 
     def set_always_on_top(self, enabled: bool) -> dict:
@@ -2029,6 +2055,19 @@ def _make_desktop_cleanup(on_shutdown, hub_prewarm_timer):
     return cleanup
 
 
+def _setup_auto_mention_and_pill(directory: Path, dock_follower, watcher_holder: dict) -> dict:
+    """Wire Win32 AutoMentionWatcher + magnetic MentionPillWindow safely alongside Win32DockFollower."""
+    try:
+        from .gembridge_ext.mention_pill import setup_auto_mention_and_pill
+        return setup_auto_mention_and_pill(
+            directory, dock_follower, watcher_holder,
+            load_prefs=load_desktop_prefs, update_pref=_update_desktop_pref,
+        )
+    except Exception:
+        logger.warning("Auto-mention pill setup failed", exc_info=True)
+        return {"get_pill_hwnd": lambda: 0, "stop": lambda: None}
+
+
 def run_desktop_companion(
     directory: Path,
     *,
@@ -2083,20 +2122,16 @@ def run_desktop_companion(
     hud_holder: dict = {"window": None, "visible": False}
     detail_holder: dict = {"window": None, "visible": False}
     archive_holder: dict = {"window": None, "visible": False}
+    watcher_holder: dict = {"watcher": None}
+    pill_hwnd_fn: list = [lambda: 0]
     hud_lock = threading.Lock()
     dock_follower = Win32DockFollower(
         get_hud_hwnd=lambda: get_pywebview_hwnd(hud_holder["window"]),
-        get_exclude_hwnds=lambda: {
-            h
-            for h in (
-                get_pywebview_hwnd(window),
-                get_pywebview_hwnd(detail_holder["window"]),
-                get_pywebview_hwnd(archive_holder["window"]),
-            )
-            if h
-        },
+        get_exclude_hwnds=lambda: {h for h in (get_pywebview_hwnd(window), get_pywebview_hwnd(detail_holder["window"]), get_pywebview_hwnd(archive_holder["window"]), pill_hwnd_fn[0]()) if h},
         get_hud_window=lambda: hud_holder["window"],
     )
+    auto_mention_rt = _setup_auto_mention_and_pill(directory, dock_follower, watcher_holder)
+    pill_hwnd_fn[0] = auto_mention_rt["get_pill_hwnd"]
 
     def _apply_saved_hud_prefs(hw=None) -> None:
         prefs = load_desktop_prefs(directory)
@@ -2344,7 +2379,10 @@ def run_desktop_companion(
         "open_task_detail": open_task_detail_window,
         "open_archive_viewer": open_archive_viewer_window,
         "notify_state_change": lambda payload: broadcast_state_change(payload),
+        "apply_auto_mention_settings": auto_mention_rt.get("apply_settings"),
     })
+    if callable(auto_mention_rt.get("set_notifier")):
+        auto_mention_rt["set_notifier"](lambda payload: broadcast_state_change(payload))
 
     def show_window(*, focus_approvals: bool = False, force_top: bool = False):
         try:
@@ -2384,6 +2422,7 @@ def run_desktop_companion(
         if exiting.is_set():
             return
         exiting.set()
+        auto_mention_rt["stop"]()
         dock_follower.stop()
         watcher.stop()
         state_broadcaster.stop()
@@ -2393,21 +2432,12 @@ def run_desktop_companion(
             except Exception:
                 pass
         cleanup_desktop()
-        if archive_holder["window"] is not None:
-            try:
-                archive_holder["window"].destroy()
-            except Exception:
-                pass
-        if detail_holder["window"] is not None:
-            try:
-                detail_holder["window"].destroy()
-            except Exception:
-                pass
-        if hud_holder["window"] is not None:
-            try:
-                hud_holder["window"].destroy()
-            except Exception:
-                pass
+        for holder in (archive_holder, detail_holder, hud_holder):
+            if holder["window"] is not None:
+                try:
+                    holder["window"].destroy()
+                except Exception:
+                    pass
         try:
             window.destroy()
         except Exception:
@@ -2536,6 +2566,7 @@ def run_desktop_companion(
         on_tick=refresh_language,
         on_state_change=broadcast_state_change,
     )
+    watcher_holder["watcher"] = watcher
 
     def start_tray():
         if not use_tray:
@@ -2652,6 +2683,7 @@ def run_desktop_companion(
     finally:
         exiting.set()
         cleanup_desktop()
+        auto_mention_rt["stop"]()
         dock_follower.stop()
         watcher.stop()
         state_broadcaster.stop()
