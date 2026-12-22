@@ -899,25 +899,16 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   line-height: var(--pill-line-height);
   border-radius: var(--pill-radius);
   border: 1px solid var(--border);
-  background: var(--subtle-bg);
+  background: var(--card-bg);
   color: var(--text-2);
   cursor: pointer;
   white-space: nowrap;
-  transition: filter var(--anim-fast) ease, border-color var(--anim-fast) ease, background var(--anim-fast) ease, color var(--anim-fast) ease;
-}
-.me-action-pill[data-me-test] {
-  color: var(--info-text);
-  border-color: var(--info-border);
-  background: var(--info-bg);
-}
-.me-action-pill[data-me-refresh-models],
-.me-action-pill#btn-me-gw-probe {
-  color: var(--warn-text);
-  border-color: var(--warn-border);
-  background: var(--warn-bg);
+  transition: border-color var(--anim-fast) ease, background var(--anim-fast) ease, color var(--anim-fast) ease;
 }
 .me-action-pill:hover:not(:disabled) {
-  filter: brightness(0.95);
+  border-color: var(--border-strong);
+  color: var(--text);
+  background: var(--hover-bg);
 }
 .me-action-pill:disabled {
   cursor: wait;
@@ -964,7 +955,8 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   background: var(--card-bg);
 }
 .me-web-sub .input-sm,
-.me-web-sub select.input-sm {
+.me-web-sub select.input-sm,
+.me-web-sub .me-action-pill:not(.is-testing):not(.is-ok):not(.is-err) {
   background: var(--subtle-bg);
 }
 .me-web-sub-head {
@@ -1004,9 +996,6 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   align-items: center;
   gap: 8px;
   min-width: 0;
-}
-.me-gw-readonly-pill {
-  border-color: color-mix(in srgb, currentColor 26%, transparent);
 }
 .me-gw-state-pill {
   gap: 5px;

@@ -777,26 +777,28 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   </label>
                 </summary>
                 <div class="me-engine-body">
-                  <div class="me-gw-grid me-cli-grid">
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.modelList", { engine: agy.shortName, cli: agy.cli + " models" }))}">
-                      <span>${esc(t("eng.modelName"))}</span>
-                      <select class="input input-sm" id="me-agy-model">
-                        <option value="">${esc(t("eng.cliDefault"))}</option>
-                      </select>
-                    </label>
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.agyEffortTip", { engine: agy.shortName }))}">
-                      <span>${esc(t("eng.effortLevel"))}</span>
-                      <select class="input input-sm" id="me-agy-effort">
-                        <option value="auto">${esc(t("eng.auto"))}</option>
-                      </select>
-                    </label>
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.autoCallTip"))}">
-                      <span>${esc(t("eng.autoCall"))}</span>
-                      <select class="input input-sm" id="me-agy-auto-call">
-                        <option value="on"${cfg.agyAutoCall !== false ? " selected" : ""}>${esc(t("eng.autoCallOn"))}</option>
-                        <option value="off"${cfg.agyAutoCall === false ? " selected" : ""}>${esc(t("eng.autoCallOff"))}</option>
-                      </select>
-                    </label>
+                  <div class="me-web-sub">
+                    <div class="me-gw-grid me-cli-grid">
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.modelList", { engine: agy.shortName, cli: agy.cli + " models" }))}">
+                        <span>${esc(t("eng.modelName"))}</span>
+                        <select class="input input-sm" id="me-agy-model">
+                          <option value="">${esc(t("eng.cliDefault"))}</option>
+                        </select>
+                      </label>
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.agyEffortTip", { engine: agy.shortName }))}">
+                        <span>${esc(t("eng.effortLevel"))}</span>
+                        <select class="input input-sm" id="me-agy-effort">
+                          <option value="auto">${esc(t("eng.auto"))}</option>
+                        </select>
+                      </label>
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.autoCallTip"))}">
+                        <span>${esc(t("eng.autoCall"))}</span>
+                        <select class="input input-sm" id="me-agy-auto-call">
+                          <option value="on"${cfg.agyAutoCall !== false ? " selected" : ""}>${esc(t("eng.autoCallOn"))}</option>
+                          <option value="off"${cfg.agyAutoCall === false ? " selected" : ""}>${esc(t("eng.autoCallOff"))}</option>
+                        </select>
+                      </label>
+                    </div>
                   </div>
                 </div>
               </details>
@@ -815,26 +817,28 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   </label>
                 </summary>
                 <div class="me-engine-body">
-                  <div class="me-gw-grid me-cli-grid">
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.modelList", { engine: codex.shortName, cli: codex.cli }))}">
-                      <span>${esc(t("eng.modelName"))}</span>
-                      <select class="input input-sm" id="me-codex-model">
-                        <option value="">${esc(t("eng.cliDefault"))}</option>
-                      </select>
-                    </label>
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.codexEffortTip", { engine: codex.shortName }))}">
-                      <span>${esc(t("eng.effortLevel"))}</span>
-                      <select class="input input-sm" id="me-codex-effort">
-                        <option value="auto">${esc(t("eng.effort.auto"))}</option>
-                      </select>
-                    </label>
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.autoCallTip"))}">
-                      <span>${esc(t("eng.autoCall"))}</span>
-                      <select class="input input-sm" id="me-codex-auto-call">
-                        <option value="on"${cfg.codexAutoCall !== false ? " selected" : ""}>${esc(t("eng.autoCallOn"))}</option>
-                        <option value="off"${cfg.codexAutoCall === false ? " selected" : ""}>${esc(t("eng.autoCallOff"))}</option>
-                      </select>
-                    </label>
+                  <div class="me-web-sub">
+                    <div class="me-gw-grid me-cli-grid">
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.modelList", { engine: codex.shortName, cli: codex.cli }))}">
+                        <span>${esc(t("eng.modelName"))}</span>
+                        <select class="input input-sm" id="me-codex-model">
+                          <option value="">${esc(t("eng.cliDefault"))}</option>
+                        </select>
+                      </label>
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.codexEffortTip", { engine: codex.shortName }))}">
+                        <span>${esc(t("eng.effortLevel"))}</span>
+                        <select class="input input-sm" id="me-codex-effort">
+                          <option value="auto">${esc(t("eng.effort.auto"))}</option>
+                        </select>
+                      </label>
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.autoCallTip"))}">
+                        <span>${esc(t("eng.autoCall"))}</span>
+                        <select class="input input-sm" id="me-codex-auto-call">
+                          <option value="on"${cfg.codexAutoCall !== false ? " selected" : ""}>${esc(t("eng.autoCallOn"))}</option>
+                          <option value="off"${cfg.codexAutoCall === false ? " selected" : ""}>${esc(t("eng.autoCallOff"))}</option>
+                        </select>
+                      </label>
+                    </div>
                   </div>
                 </div>
               </details>
@@ -863,7 +867,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       <div class="me-gw-title-group">
                         <span class="me-sub-title">${esc(geminiWeb.shortName)}</span>
                         ${statusPill("me-status-gw", cfg.geminiWebEnabled !== false)}
-                        <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.gw.readonlyTip"))}" style="color:${geminiWeb.color};background:${geminiWeb.background}">${esc(t("eng.gw.readonly"))}</span>
+                        <span class="pill pill-perm-read" data-gb-tip="${esc(t("eng.gw.readonlyTip"))}">${esc(t("eng.gw.readonly"))}</span>
                         <button type="button" class="pill me-action-pill" data-me-test="gemini_web" data-gb-tip="${esc(t("eng.gw.testTip"))}">${esc(t("common.test"))}</button>
                         <button type="button" class="pill me-action-pill" id="btn-me-gw-probe" data-gb-tip="${esc(t("eng.gw.refreshModesTip"))}">${esc(t("eng.pillRefresh"))}</button>
                       </div>
@@ -905,7 +909,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       <div class="me-gw-title-group" data-gb-tip="${esc(t("eng.cw.tip"))}">
                         <span class="me-sub-title">${esc(copilotWeb.shortName)}</span>
                         ${statusPill("me-status-cw", cfg.copilotWebEnabled !== false)}
-                        <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.cw.tip"))}" style="color:${copilotWeb.color};background:${copilotWeb.background}">${esc(t("eng.gw.readonly"))}</span>
+                        <span class="pill pill-perm-read" data-gb-tip="${esc(t("eng.cw.tip"))}">${esc(t("eng.gw.readonly"))}</span>
                         <button type="button" class="pill me-action-pill" data-me-test="copilot_web" data-gb-tip="${esc(t("eng.testTip", { engine: copilotWeb.shortName }))}">${esc(t("common.test"))}</button>
                       </div>
                       <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: copilotWeb.shortName }))}">
@@ -918,8 +922,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                         <span>${esc(t("eng.cw.mode"))}</span>
                         <select class="input input-sm" id="me-cw-mode">
                           <option value="auto" selected>${esc(t("eng.cw.modeAuto"))}</option>
-                          <option value="deep">${esc(t("eng.cw.modeDeep"))}</option>
                           <option value="fast">${esc(t("eng.cw.modeFast"))}</option>
+                          <option value="deep">${esc(t("eng.cw.modeDeep"))}</option>
                         </select>
                       </label>
                     </div>
