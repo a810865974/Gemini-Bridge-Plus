@@ -908,17 +908,20 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                         <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.cw.tip"))}" style="color:${copilotWeb.color};background:${copilotWeb.background}">${esc(t("eng.gw.readonly"))}</span>
                         <button type="button" class="pill me-action-pill" data-me-test="copilot_web" data-gb-tip="${esc(t("eng.testTip", { engine: copilotWeb.shortName }))}">${esc(t("common.test"))}</button>
                       </div>
-                      <div class="me-web-sub-controls">
-                        <select class="input input-sm me-compact-select" id="me-cw-mode" data-gb-tip="${esc(t("eng.cw.modeTip"))}" aria-label="${esc(t("eng.cw.mode"))}">
+                      <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: copilotWeb.shortName }))}">
+                        <input type="checkbox" id="me-cw-enabled" ${cfg.copilotWebEnabled !== false ? "checked" : ""} />
+                        <span class="toggle-slider"></span>
+                      </label>
+                    </div>
+                    <div class="me-gw-grid me-cli-grid">
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.cw.modeTip"))}">
+                        <span>${esc(t("eng.cw.mode"))}</span>
+                        <select class="input input-sm" id="me-cw-mode">
                           <option value="auto" selected>${esc(t("eng.cw.modeAuto"))}</option>
                           <option value="deep">${esc(t("eng.cw.modeDeep"))}</option>
                           <option value="fast">${esc(t("eng.cw.modeFast"))}</option>
                         </select>
-                        <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: copilotWeb.shortName }))}">
-                          <input type="checkbox" id="me-cw-enabled" ${cfg.copilotWebEnabled !== false ? "checked" : ""} />
-                          <span class="toggle-slider"></span>
-                        </label>
-                      </div>
+                      </label>
                     </div>
                   </div>
                   <div class="me-web-sub" id="me-sub-host-quota">
@@ -1081,7 +1084,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   }
 
   async function handleClick(e, next) {
-    const meRefreshBtn = e.target.closest("[data-me-refresh-models], #btn-me-refresh-models");
+    const meRefreshBtn = e.target.closest("[data-me-refresh-models]");
     if (meRefreshBtn) {
       e.preventDefault();
       e.stopPropagation();

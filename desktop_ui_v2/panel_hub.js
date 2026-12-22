@@ -263,12 +263,10 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
     const aiMasterOn = cfg.enabled !== false;
     const aiReady = isAiModelReady();
     const modelLabel = _formatAiModelLabel(cfg.model);
-    const pillClass = !aiMasterOn ? "" : (aiReady ? "ok" : (cfg.configured ? "warn" : ""));
-    const pillText = !aiMasterOn
-      ? t("ai.disabledPill")
-      : (aiReady
-        ? t("ai.verifiedPill", { model: modelLabel || "LLM" })
-        : (cfg.configured ? t("ai.unverifiedPill", { model: modelLabel || "LLM" }) : t("ai.localOnlyPill")));
+    const pillClass = aiReady ? "ok" : (cfg.configured ? "warn" : "");
+    const pillText = aiReady
+      ? t("ai.verifiedPill", { model: modelLabel || "LLM" })
+      : (cfg.configured ? t("ai.unverifiedPill", { model: modelLabel || "LLM" }) : t("ai.localOnlyPill"));
     return `
     <div class="me-builtin-card${exp ? " is-expanded" : ""}" id="ai-review-card">
       <div class="row-item plugin-row${aiMasterOn ? "" : " is-disabled"}" data-ai-toggle-expand="1" data-gb-tip="${esc(t("ai.titleTip"))}" style="cursor:pointer;">
