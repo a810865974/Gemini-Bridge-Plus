@@ -9,13 +9,21 @@
       "remote": "https://github.com/Sword-New-New/Gemini-Bridge.git",
       "local_path": "E:\\job\\references\\Gemini-Bridge-git",
       "default_branch": "main",
-      "synced_version": "v0.2.3",
-      "synced_commit": "89716d2",
+      "synced_version": "v0.3.0+",
+      "synced_commit": "804f33d",
       "last_audited": "2026-12-22",
       "adopted": [
         {
           "commit": "7810b18",
           "note": "单文件搜索范围与安全 Git 参数白名单（3ece29a 合入）"
+        },
+        {
+          "commit": "5f867a4",
+          "note": "Batch 1（54f812f）：file_cards 瘦身与 scope_instructions 16KB/TOCTOU/LRU 去重；Batch 2（1138423）：command_status 长轮询与增量游标、嵌套 .git 安全防护"
+        },
+        {
+          "commit": "5f7302d",
+          "note": "Batch 3（db738b8）：抽离 mention_injector/menu/draft 三模块并渐进适配 React/Lexical DOM"
         }
       ],
       "rejected": [
@@ -47,8 +55,8 @@
       "remote": "https://github.com/mingzi206-gh/GemBridge.git",
       "local_path": "E:\\job\\references\\GemBridge-git",
       "default_branch": "main",
-      "synced_version": "v0.11.3",
-      "synced_commit": "69f9eb5",
+      "synced_version": "v0.12.5",
+      "synced_commit": "4935587",
       "last_audited": "2026-12-22",
       "adopted": [
         {
@@ -62,6 +70,10 @@
         {
           "commit": "72de466",
           "note": "git/rg 参数加固（7c577a3 合入）"
+        },
+        {
+          "commit": "4935587",
+          "note": "Batch 1（54f812f）：SQLite BEGIN IMMEDIATE 瞬态锁冲突退避重试（跳过 TUN 假 IP SSRF，因 mcp_hub.py 仅 stdio）"
         }
       ],
       "rejected": [
@@ -81,8 +93,8 @@
       "remote": "https://github.com/SDAS123F/Gemini-Bridge.git",
       "local_path": "E:\\job\\references\\SDAS123F-Gemini-Bridge",
       "default_branch": "main",
-      "synced_version": "v0.1.6-plus.8",
-      "synced_commit": "680eadd",
+      "synced_version": "v0.1.6-plus.12",
+      "synced_commit": "f9e9f21",
       "last_audited": "2026-12-22",
       "adopted": [
         {

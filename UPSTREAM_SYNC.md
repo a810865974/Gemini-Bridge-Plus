@@ -2,8 +2,8 @@
 
 本仓库基于以下两个上游版本构建，采用**“核心零侵入 + 外挂独立层”**结构以便后续快速同步任意一方的上游更新：
 
-- **底座（Core）**：`Sword-New-New/Gemini-Bridge` `v0.2.3` (`89716d2`，已于 `f66cf1f` 完成核心与扩展选择性同步)
-- **扩展模块与视觉语言（Extensions & UI）**：`mingzi206-gh/GemBridge` `v0.8.0` 基底 + `v0.11.3` 精选补丁（`fc17631` 多文本块合并、`0e54410` SWR 工具缓存刷新、`15f3f29` NTFS 硬链接校验、`72de466` git 参数加固，已于 `7c577a3` 合入；另借鉴 `somebodil-local-mcp` `275495f` 补齐 `project_edit.py` 首个分叉行诊断提示）
+- **底座（Core）**：`Sword-New-New/Gemini-Bridge` `v0.3.0+` (`804f33d`，已于 `54f812f` / `1138423` / `db738b8` 完成 Batch 1–3 精选同步，详见 4.5 节与 `docs/upstream_manifest.json`)
+- **扩展模块与视觉语言（Extensions & UI）**：`mingzi206-gh/GemBridge` `v0.8.0` 基底 + `v0.12.5` (`4935587`) 精选补丁（`fc17631` 多文本块合并、`0e54410` SWR 工具缓存刷新、`15f3f29` NTFS 硬链接校验、`72de466` git 参数加固、`4935587` SQLite `BEGIN IMMEDIATE` 锁冲突重试；另借鉴 `somebodil-local-mcp` `275495f` 补齐 `project_edit.py` 首个分叉行诊断提示）
 - **安全与传输参考项目（References）**：`Tookiiiii/win-mcp-guard` `v0.6.0`（MIT，本机参考目录 `E:\job\references\win-mcp-guard`，已于 `f363651` 与 `237e820` 完成 Phase 1 & 2 精选借鉴，详见 4.4 节）
 
 ## 1. 外挂独立层（上游更新时可整体替换或独立维护）
@@ -79,3 +79,10 @@ gemini-bridge app
   2. **`command_policy.py` `$env:` 敏感路径展开拦截（原 Phase 3-1）**：当前 `windows_prefix` 允许字符集本就不含 `$` 与 `%`，携带环境变量的命令已无法走前缀自动放行、必然进入人工审批；叠加 Phase 1 全出站脱敏盾后，纯正则拦截易被 PowerShell 变形绕过且易误伤正常脚本，边际收益过低。
   3. **`windows_shell.py` 启动包装层内联进父进程（原 Phase 3-2）**：单次短命令仅省约 100–200ms，却需将低层 Win32 `CreateProcessW` / `DuplicateHandle` / `StartupInfoEx` 句柄隔离迁入常驻主服务进程，放大并发句柄泄漏与死锁风险，性价比不划算。
   4. **常驻 PowerShell 进程池（`win-mcp-guard` 原版方案）**：会引入跨命令工作目录与环境变量污染，且破坏当前每条命令独立 Windows Job Object 强隔离与整棵进程树清理保障。
+
+### 4.5 2026-12-22 上游巡检机制与 Batch 1–3 同步收口
+- **防漏更机制（`03ca469`）**：建立机读水位账本 `docs/upstream_manifest.json` 与巡检脚本 `scripts/check_upstream_sync.py`（强制比对 `synced_commit..origin/<default_branch>`，不再依赖本地旧 HEAD），同步修复分身连接器胶囊后残留 `@` 字符。
+- **Batch 1（`54f812f`）**：`file_cards.py` 移除顶层冗余字段与每轮重复说明；新增 `gembridge_ext/scope_instructions.py`（`open_read` + `(st_dev, st_ino)` TOCTOU 校验 + 16KB UTF-8 字节截断 + 512 项 LRU SHA256 去重）；`control_store.py` `Store.tx()` `BEGIN IMMEDIATE` 瞬态锁冲突退避重试（跳过 `GemBridge` TUN 假 IP SSRF，因 `mcp_hub.py` 仅支持 stdio）。
+- **Batch 2（`1138423`）**：`command_runtime.py` `command_status` `wait_seconds`（上限 35s）长轮询、单调增量游标、512B 脱敏回看窗口与首尾 UTF-8 多字节边界暂存；新增 `gembridge_ext/git_guard.py` 并全链路接入 `git_tools.py`、`permission_scope.py` 与 `hub_mcp_tools.py`（`git_ship`），拦截嵌套 `.git`、符号链接/Windows 重解析点、越界 `gitdir:`/`commondir` 及 `git init <子目录>`，放行合法外部 linked worktree。
+- **Batch 3（`db738b8`）**：从 `extension/src/bridge_overlay.js` 抽离 `mention_injector.js`、`mention_menu.js`、`mention_draft.js`（保持 Quill 基线与 `View all connectors`/`Styles` 分区零回归，完整 re-export 原 13 个公共符号并同步清单与 `build.mjs`），渐进接入上游 `5f7302d` React/Lexical DOM 适配。
+- **同日顺手体验修复**：`2f746c5`（AGY 无头写模式自动挂载 `--add-dir <agy-fast/spills>` 解决大文件搜索溢出读取被拒）、`a5ecea0`（取消 `gemini_web` / `gemini_web_2` 用量查询 120s 冷却上限，统一保留 15s 防抖并实时采样每次任务后置用量）。
