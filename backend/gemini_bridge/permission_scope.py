@@ -412,6 +412,19 @@ class Resolver:
             elif action == "delete_file":
                 rights = ("read",) if a["mode"] == "preview" else ("delete",)
                 detail = a["mode"]
+        elif action == "read_file" and isinstance(a.get("path"), str) and a["path"].lower().startswith("spill:"):
+            from .gembridge_ext.spill_store import resolve_spill_entry
+
+            entry = resolve_spill_entry(a["path"], cid)
+            if entry is None:
+                raise FileNotFoundError(f"Unknown or expired spill handle: {a['path']}")
+            if not entry.project:
+                raise PermissionError("Spill log handle is missing project ownership.")
+            project, _, _ = self.projects.select(entry.project)
+            return Scope(
+                project, ("read",), [str(entry.path)], f"{action} {a['path']}"[:1800],
+                impact_key="approval.impact.read_file",
+            )
         elif action in FILES or action == "move_file":
             values = (
                 a["paths"]

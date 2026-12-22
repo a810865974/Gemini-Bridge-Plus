@@ -257,6 +257,53 @@ def _attach_scope_guards(result: dict, bridge_dir) -> None:
     result["skillGuard"] = skill_guard
 
 
+def _resolve_read_target(path: str, get_path, mcp) -> tuple[Path, tuple[int, int] | None]:
+    from .gembridge_ext.spill_store import is_spill_handle, resolve_spill_entry
+
+    if is_spill_handle(path):
+        permissions = getattr(mcp, "permissions", None)
+        call_info = permissions.current_call() if permissions else None
+        cid = call_info[0] if call_info else None
+        entry = resolve_spill_entry(path, cid)
+        if entry is None:
+            raise FileNotFoundError(f"Unknown or expired spill handle: {path}")
+        return entry.path, (entry.dev, entry.ino)
+    return get_path(path), None
+
+
+def _read_file_chunk(
+    p: Path,
+    offset: int,
+    max_bytes: int,
+    encoding: str,
+    *,
+    expected_identity: tuple[int, int] | None = None,
+) -> dict:
+    if not stat.S_ISREG(p.stat().st_mode):
+        raise ValueError("Only regular files may be read.")
+    fd = open_read(p)
+    with os.fdopen(fd, "rb") as file:
+        st = os.fstat(file.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Only regular files may be read.")
+        if expected_identity is not None and (st.st_dev, st.st_ino) != expected_identity:
+            raise FileNotFoundError("Spill log file identity changed after registration.")
+        file.seek(offset)
+        data = file.read(max_bytes + 1)
+    more = len(data) > max_bytes
+    data = data[:max_bytes]
+    if encoding == "base64":
+        rendered = base64.b64encode(data).decode("ascii")
+    else:
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        rendered = decoder.decode(data, final=not more)
+        data = data[:len(data) - len(decoder.getstate()[0])]
+        if more and not data:
+            raise ValueError("Increase max_bytes or use base64 for this byte range.")
+    return {"path": str(p), "encoding": encoding, "content": rendered,
+            "next_offset": offset + len(data) if more else None}
+
+
 def add_file_tools(
     mcp,
     root,
@@ -331,27 +378,8 @@ def add_file_tools(
         encoding: Literal["utf8", "base64"] = "utf8",
     ) -> dict:
         """Read a local file on the user's machine by byte range (读取本机文件/非UTF-8/二进制/大文件分片，默认 64 KiB，最高 1 MiB；常规源码按行或按符号读取优先用 project_inspect). Continue at next_offset. For whole files in a sandbox, use create_download_url or create_download_urls."""
-        p = get_path(path)
-        if not stat.S_ISREG(p.stat().st_mode):
-            raise ValueError("Only regular files may be read.")
-        fd = open_read(p)
-        with os.fdopen(fd, "rb") as file:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                raise ValueError("Only regular files may be read.")
-            file.seek(offset)
-            data = file.read(max_bytes + 1)
-        more = len(data) > max_bytes
-        data = data[:max_bytes]
-        if encoding == "base64":
-            rendered = base64.b64encode(data).decode("ascii")
-        else:
-            decoder = codecs.getincrementaldecoder("utf-8")()
-            rendered = decoder.decode(data, final=not more)
-            data = data[:len(data) - len(decoder.getstate()[0])]
-            if more and not data:
-                raise ValueError("Increase max_bytes or use base64 for this byte range.")
-        return {"path": str(p), "encoding": encoding, "content": rendered,
-                "next_offset": offset + len(data) if more else None}
+        p, expected_identity = _resolve_read_target(path, get_path, mcp)
+        return _read_file_chunk(p, offset, max_bytes, encoding, expected_identity=expected_identity)
 
     @mcp.tool(annotations=read_only)
     async def read_image(

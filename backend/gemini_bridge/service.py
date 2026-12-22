@@ -15,6 +15,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import PlainTextResponse
 
 from .file_cards import FILE_CARD_INSTRUCTIONS, FileCards
+from .gembridge_ext.gzip_middleware import NonSseGZipMiddleware
 from .workspace_admin import WorkspaceAdmin
 from .settings import write_json
 from .command_runtime import register_commands
@@ -244,6 +245,7 @@ def build_app(
     app.add_middleware(_StatelessGetRejectMiddleware)
     if auth_mode == "secret-url" and active_secret and secret_cid:
         app.add_middleware(_SecretUrlAuthMiddleware, secret=active_secret, connection_id=secret_cid)
+    app.add_middleware(NonSseGZipMiddleware)
     permissions.attach(app)
     original_lifespan = app.router.lifespan_context
 

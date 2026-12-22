@@ -13,13 +13,16 @@ current_log = ContextVar("bridge_raw_log", default=None)
 
 
 class RawLog:
-    def __init__(self, directory=None):
+    def __init__(self, directory=None, cid: str | None = None, project: str | None = None):
         self.directory = directory
+        self.cid = cid
+        self.project = project
         self.streams = {}
         self.size = self.lines = 0
         self.failed = False
         self.closed = False
         self.path = None
+        self.handle: str | None = None
 
     def write(self, data, stderr=False):
         if self.closed or self.failed or not data:
@@ -63,12 +66,30 @@ class RawLog:
 
                 state_root = self.directory.parent if self.directory else None
                 overlap = max(4096, max_secret_length(state_root) + 512)
+                line_breaks = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+                written_lines = 0
+                at_line_start = True
+                prev_cr = False
+
+                def _write_text(text: str) -> None:
+                    nonlocal written_lines, at_line_start, prev_cr
+                    if not text:
+                        return
+                    out.write(text.encode("utf-8"))
+                    start = 1 if (prev_cr and text[0] == "\n") else 0
+                    prev_cr = text.endswith("\r")
+                    segment = text[start:]
+                    if not segment:
+                        return
+                    parts = segment.splitlines(keepends=True)
+                    written_lines += len(parts) if at_line_start else (len(parts) - 1)
+                    at_line_start = parts[-1][-1] in line_breaks
+
                 for err, src in sorted(self.streams.items()):
-                    header = b"=== STDERR ===\n" if err else b"=== STDOUT ===\n"
+                    header = "=== STDERR ===\n" if err else "=== STDOUT ===\n"
                     if out.tell():
-                        header = b"\n\n" + header
-                    out.write(header)
-                    self.lines += header.count(b"\n")
+                        header = "\n\n" + header
+                    _write_text(header)
                     src.seek(0)
                     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     carry = ""
@@ -88,7 +109,7 @@ class RawLog:
                                 if begin_pos > end_pos and (len(buf) - begin_pos) <= 65536:
                                     cut = begin_pos
                             if cut > 0:
-                                out.write(redact_text(buf[:cut], state_dir=state_root).encode("utf-8"))
+                                _write_text(redact_text(buf[:cut], state_dir=state_root))
                                 carry = buf[cut:]
                             else:
                                 carry = buf
@@ -96,10 +117,16 @@ class RawLog:
                             carry = buf
                     tail = carry + decoder.decode(b"", final=True)
                     if tail:
-                        out.write(redact_text(tail, state_dir=state_root).encode("utf-8"))
+                        _write_text(redact_text(tail, state_dir=state_root))
             tmp.replace(target)
             self.path = str(target)
-            self.lines += 1
+            self.lines = written_lines
+            try:
+                from .spill_store import register_spill
+
+                self.handle = register_spill(target, self.cid, project=self.project)
+            except ValueError:
+                self.handle = None
         except OSError:
             self.failed = True
             logging.exception("Unable to publish job log")

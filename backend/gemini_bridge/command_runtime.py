@@ -166,6 +166,7 @@ class CommandResult(BaseModel):
     compacted: dict | None = None
     full_log_path: str | None = None
     full_log_lines: int | None = None
+    spill_handle: str | None = None
 
 
 @dataclass
@@ -185,6 +186,12 @@ class Job:
     command: str = ""
     log: RawLog = field(default_factory=RawLog)
 
+    def __post_init__(self):
+        if self.log.cid is None and self.cid is not None:
+            self.log.cid = self.cid
+        if self.log.project is None and self.project:
+            self.log.project = self.project
+
     def result(self, tail_bytes=8000, *, compact=False):
         state = "running"
         if self.done.is_set():
@@ -198,6 +205,7 @@ class Job:
         compacted = None
         full_log_path = None
         full_log_lines = None
+        spill_handle = None
         if self.done.is_set():
             if not self.log.closed:
                 if not self.log.size:
@@ -207,6 +215,7 @@ class Job:
             if self.log.path:
                 full_log_path = self.log.path
                 full_log_lines = self.log.lines
+                spill_handle = self.log.handle
             total_bytes = len(self.stdout) + len(self.stderr)
             auto_compact = False
             if not compact:
@@ -223,6 +232,8 @@ class Job:
                 full_out = redact_text(self.stdout.decode("utf-8", "replace"), state_dir=state_dir_hint)
                 full_err = redact_text(self.stderr.decode("utf-8", "replace"), state_dir=state_dir_hint)
                 spill_info = {"log_path": full_log_path} if full_log_path else None
+                if spill_info is not None and spill_handle:
+                    spill_info["spill_handle"] = spill_handle
                 compacted = redact_json(
                     compact_command_output(
                         full_out,
@@ -250,6 +261,7 @@ class Job:
             compacted=compacted,
             full_log_path=full_log_path,
             full_log_lines=full_log_lines,
+            spill_handle=spill_handle,
         )
 
 
@@ -310,7 +322,10 @@ class CommandJobs:
                         if handle is not None:
                             handle.close()
                         raise
-                    job = Job(uuid.uuid4().hex, cid, project, cwd, proc, windows_job=handle, command=command)
+                    job = Job(
+                        uuid.uuid4().hex, cid, project, cwd, proc,
+                        windows_job=handle, command=command, log=RawLog(cid=cid, project=project),
+                    )
                     self.jobs[job.id] = job
                     watch_task = asyncio.create_task(self.watch(job, stdin_bytes=stdin_bytes))
                     self._watch_tasks.add(watch_task)
@@ -434,6 +449,27 @@ class CommandJobs:
     async def shutdown(self):
         await asyncio.gather(*(self.stop(job) for job in list(self.jobs.values())
                                if not job.done.is_set()), return_exceptions=True)
+
+
+def _format_check_item(cmd: str, res: CommandResult, *, compact: bool) -> dict:
+    ok = res.state == "succeeded" and res.exit_code == 0
+    item = {
+        "command": cmd,
+        "ok": ok,
+        "state": res.state,
+        "exit_code": res.exit_code,
+        "elapsed_seconds": res.elapsed_seconds,
+    }
+    if not ok or not compact:
+        if res.compacted:
+            item["compacted"] = res.compacted
+        item["stdout_tail"] = res.stdout_tail
+        item["stderr_tail"] = res.stderr_tail
+        if res.full_log_path:
+            item["full_log_path"] = res.full_log_path
+    if res.spill_handle:
+        item["spill_handle"] = res.spill_handle
+    return item
 
 
 def register_commands(ctx):
@@ -569,22 +605,7 @@ def register_commands(ctx):
                     "elapsed_seconds": 0.0,
                     "stderr_tail": str(exc),
                 }
-            ok = res.state == "succeeded" and res.exit_code == 0
-            item = {
-                "command": cmd,
-                "ok": ok,
-                "state": res.state,
-                "exit_code": res.exit_code,
-                "elapsed_seconds": res.elapsed_seconds,
-            }
-            if not ok or not compact:
-                if res.compacted:
-                    item["compacted"] = res.compacted
-                item["stdout_tail"] = res.stdout_tail
-                item["stderr_tail"] = res.stderr_tail
-                if res.full_log_path:
-                    item["full_log_path"] = res.full_log_path
-            return item
+            return _format_check_item(cmd, res, compact=compact)
 
         items = await asyncio.gather(*(_one(cmd) for cmd in clean_cmds))
         failed = sum(1 for item in items if not item["ok"])
