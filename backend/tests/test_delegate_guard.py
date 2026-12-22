@@ -124,8 +124,10 @@ class TestDelegateGuard(unittest.TestCase):
         )
         self.assertEqual(facts["all_files"], paths)
         self.assertEqual(len(facts["files"]), 21)
+        # Default has no hard file-count cap; explicit max_files still enforces if requested
+        check_hard_limits(facts, 0)
         with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
-            check_hard_limits(facts, 0)
+            check_hard_limits(facts, 0, max_files=20)
         at_limit = {"all_files": paths[:-1]}
         check_hard_limits(at_limit, 120_000)
         with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):

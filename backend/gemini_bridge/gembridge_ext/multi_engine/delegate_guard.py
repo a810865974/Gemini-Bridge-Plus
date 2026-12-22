@@ -288,13 +288,13 @@ def collect_session_facts(
 
 def check_hard_limits(
     file_facts: dict[str, Any], prompt_chars: int,
-    max_files: int = 20, max_prompt_chars: int = 120_000,
+    max_files: int | None = None, max_prompt_chars: int = 120_000,
 ) -> None:
     outside = file_facts.get("out_of_root")
     if outside:
         raise ValueError(f"[Delegate Guard] 路径越界: {', '.join(outside)}")
     count = len(file_facts["all_files"])
-    if count > max_files:
+    if max_files is not None and max_files > 0 and count > max_files:
         raise ValueError(f"[Delegate Guard] 文件数 {count} 超过上限 {max_files}")
     if prompt_chars > max_prompt_chars:
         raise ValueError(f"[Delegate Guard] prompt 字符数 {prompt_chars} 超过上限 {max_prompt_chars}")
