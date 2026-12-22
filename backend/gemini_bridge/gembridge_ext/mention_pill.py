@@ -23,8 +23,6 @@ _WS_EX_TOPMOST = 0x00000008
 _WS_EX_LAYERED = 0x00080000
 _WS_EX_TOOLWINDOW = 0x00000080
 _WS_EX_NOACTIVATE = 0x08000000
-_GW_HWNDPREV = 3
-_HWND_TOP = 0
 _HWND_TOPMOST = -1
 _HWND_NOTOPMOST = -2
 _SW_HIDE = 0
@@ -121,8 +119,6 @@ def _configure_win32_apis() -> None:
     user32.GetDC.restype = hobj
     user32.ReleaseDC.argtypes = [hobj, hobj]
     user32.ReleaseDC.restype = ctypes.c_int
-    user32.GetWindow.argtypes = [hobj, wintypes.UINT]
-    user32.GetWindow.restype = hobj
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = hobj
     user32.GetWindowThreadProcessId.argtypes = [hobj, ctypes.POINTER(wintypes.DWORD)]
@@ -755,7 +751,6 @@ def setup_auto_mention_and_pill(
 
     def _hide_pill() -> None:
         update_pref(directory, "autoMentionPillVisible", False)
-        update_pref(directory, "autoMentionEnabled", False)
         am_watcher.set_enabled(False)
         if pill_box[0] is not None:
             pill_box[0].set_visible_pref(False)

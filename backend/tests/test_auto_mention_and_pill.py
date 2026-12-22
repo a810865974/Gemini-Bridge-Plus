@@ -245,19 +245,16 @@ class TestPillGeometryAndPrefs(unittest.TestCase):
     def test_sanitize_desktop_prefs_auto_mention_keys(self) -> None:
         defaults = sanitize_desktop_prefs({})
         self.assertTrue(defaults["autoMentionPillVisible"])
-        self.assertTrue(defaults["autoMentionEnabled"])
         self.assertFalse(defaults["autoMentionAllChats"])
         self.assertEqual(defaults["autoMentionPrefix"], "ArcPilot")
         self.assertEqual(DEFAULT_DESKTOP_PREFS["autoMentionPrefix"], "ArcPilot")
 
         custom = sanitize_desktop_prefs({
             "autoMentionPillVisible": False,
-            "autoMentionEnabled": False,
             "autoMentionAllChats": True,
             "autoMentionPrefix": "  @LocalPilot  ",
         })
         self.assertFalse(custom["autoMentionPillVisible"])
-        self.assertFalse(custom["autoMentionEnabled"])
         self.assertTrue(custom["autoMentionAllChats"])
         self.assertEqual(custom["autoMentionPrefix"], "LocalPilot")
 

@@ -280,7 +280,6 @@ DEFAULT_DESKTOP_PREFS = {
     "skipSessionTicket": False,
     "theme": "light",
     "autoMentionPillVisible": True,
-    "autoMentionEnabled": True,
     "autoMentionAllChats": False,
     "autoMentionPrefix": "ArcPilot",
 }
@@ -395,7 +394,6 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
         "skipSessionTicket": bool(src.get("skipSessionTicket", False)),
         "theme": theme if theme in ("light", "sage", "dark") else DEFAULT_DESKTOP_PREFS["theme"],
         "autoMentionPillVisible": bool(src.get("autoMentionPillVisible", True)),
-        "autoMentionEnabled": bool(src.get("autoMentionEnabled", True)),
         "autoMentionAllChats": bool(src.get("autoMentionAllChats", False)),
         "autoMentionPrefix": mention_prefix,
     }
@@ -1344,8 +1342,6 @@ class DesktopBridgeApi:
             for key in _CONSOLE_SETTING_KEYS:
                 if key in src:
                     prefs[key] = src[key]
-            if "autoMentionPillVisible" in src:
-                prefs["autoMentionEnabled"] = bool(src["autoMentionPillVisible"])
             saved = save_desktop_prefs(self.directory, prefs)
         fn = self._hud_hooks.get("set_max_split_ratio")
         if "hudMaxSplitRatio" in src and callable(fn):

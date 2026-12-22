@@ -6,7 +6,6 @@ through ``ctypes``. Zero external packages, zero subprocesses, zero console flas
 """
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
