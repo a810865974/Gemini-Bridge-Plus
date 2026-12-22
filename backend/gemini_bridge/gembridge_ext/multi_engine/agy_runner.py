@@ -223,6 +223,12 @@ def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
                       params=event.get("input") or event.get("arguments"))
 
 
+def _agy_spill_dir() -> Path | None:
+    """Return the agy-fast search spill cache directory when present on disk."""
+    spills_dir = Path.home() / ".gemini" / "cache" / "agy-fast" / "spills"
+    return spills_dir if spills_dir.is_dir() else None
+
+
 async def run_agy_headless(
     *,
     cwd: Path,
@@ -267,6 +273,10 @@ async def run_agy_headless(
         "--settings",
         json.dumps(session_settings, separators=(",", ":")),
     ]
+    if not readonly:
+        spill_dir = _agy_spill_dir()
+        if spill_dir is not None:
+            args.extend(["--add-dir", str(spill_dir)])
     if model:
         args.extend(["--model", model])
     if (
