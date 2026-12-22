@@ -163,6 +163,14 @@ def _make_model_notifier(on_model_applied: Callable[[str, str], None] | None) ->
     return _notify
 
 
+def _resolve_copilot_model(model: str, cfg: dict[str, Any]) -> str:
+    raw = str(model or "").strip().lower()
+    if not raw or raw == "auto":
+        policy = str(cfg.get("copilotWebModelPolicy") or "auto").strip().lower()
+        return policy if policy in ("deep", "fast") else "deep"
+    return str(model).strip()
+
+
 async def run_copilot_web_consult(
     *,
     prompt: str,
@@ -189,7 +197,7 @@ async def run_copilot_web_consult(
 
     driver = CopilotWebDriver(port=port, stall_timeout_s=stall_s)
     new_chat = force_new_chat or not str(conversation_id or "").strip()
-    eff_model = str(model or "").strip() or "deep"
+    eff_model = _resolve_copilot_model(model, cfg)
 
     if cancel_event is not None and cancel_event.is_set():
         return _cancelled_result("cancelled before start")

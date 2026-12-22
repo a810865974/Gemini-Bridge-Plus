@@ -530,6 +530,10 @@ class MultiEngineManager:
                     f"{labels[raw_eng]} 引擎已在设置中关闭（未执行，避免静默替换造成重复派发）。"
                     f"当前可用：{avail}。如需按可用引擎自动路由请传 engine=\"auto\"。"
                 )
+            if raw_eng in ("codex", "agy") and not explicit_override and not bool(active_cfg.get(f"{raw_eng}AutoCall", True)):
+                raise ValueError(
+                    f"{labels[raw_eng]} 已在设置中关闭「自动调用」（未执行）。如需本次强制调用，请传 explicit_override=True。"
+                )
             return raw_eng, False, ""
 
         # Auto route (engine is "", "auto", or unrecognized fallback).
@@ -546,10 +550,13 @@ class MultiEngineManager:
                 elif prev_eng == "copilot_web":
                     if readonly:
                         return prev_eng, True, f"沿用原会话引擎 {prev_eng}"
-                else:
+                elif explicit_override or bool(active_cfg.get(f"{prev_eng}AutoCall", True)):
                     return prev_eng, True, f"沿用原会话引擎 {prev_eng}"
 
-        cli_candidates = [e for e in ("codex", "agy") if enabled[e]]
+        cli_candidates = [
+            e for e in ("codex", "agy")
+            if enabled[e] and (explicit_override or bool(active_cfg.get(f"{e}AutoCall", True)))
+        ]
         web_any_on = enabled["gemini_web"] or enabled["gemini_web_2"]
         if not cli_candidates:
             if readonly and web_any_on:
@@ -564,11 +571,11 @@ class MultiEngineManager:
                 return picked, True, note or f"CLI 引擎均已关闭，自动降级至 {picked}"
             if not readonly and web_any_on:
                 raise RuntimeError(
-                    "Codex 与 AGY 写引擎开关均已关闭，请在控制台启用至少一个写引擎，"
+                    "Codex 与 AGY 写引擎开关均已关闭或已禁用自动调用，请在控制台启用或开启自动调用（可传 explicit_override=True 强制调用），"
                     "或由主控直接使用本地文件工具修改（只读审阅仍可用 gemini_web）。"
                 )
             raise RuntimeError(
-                "所有协同引擎开关均已关闭，请在控制台启用至少一个引擎，或由主控直接处理。"
+                "所有协同引擎开关均已关闭或已禁用自动调用，请在控制台启用或开启自动调用（可传 explicit_override=True 强制调用），或由主控直接处理。"
             )
 
         if len(cli_candidates) == 1:
@@ -633,7 +640,11 @@ class MultiEngineManager:
                 eff = cfg["geminiWebEffortPolicy"]
             return eng, mdl, eff, cfg
         if eng == "copilot_web":
-            return eng, normalize_copilot_model(str(model or "").strip() or eff or "deep"), "", cfg
+            raw_mdl = str(model or "").strip()
+            if not raw_mdl:
+                cfg_pol = str(cfg.get("copilotWebModelPolicy") or "auto").strip().lower()
+                raw_mdl = eff or (cfg_pol if cfg_pol in ("deep", "fast") else "deep")
+            return eng, normalize_copilot_model(raw_mdl), "", cfg
         policy = str(cfg.get(f"{eng}EffortPolicy") or "auto").strip().lower()
         if policy != "auto" and not explicit_override:
             eff = policy

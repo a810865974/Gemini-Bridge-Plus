@@ -2,14 +2,12 @@ const { APP_NAME, APP_SHORT_NAME, ENGINE_META, COLLAB_ROUND_OPTIONS, DEFAULT_COL
 const { codex, agy, gemini_web: geminiWeb, gemini_web_2: geminiWeb2, copilot_web: copilotWeb } = ENGINE_META;
 const engineNames = [codex.shortName, agy.shortName].join(" / ");
 const AUTO_SAVE_IDS = new Set([
-  "me-mode", "me-max-retry-rounds", "me-codex-enabled", "me-codex-effort",
-  "me-agy-enabled", "me-agy-effort", "me-prompt-hygiene", "me-inject-repo-map",
-  "me-gw-enabled", "me-gw2-enabled", "me-cw-enabled", "me-gw-switch-threshold",
-  "me-gw-window-mode", "me-gw-idle-reload",
-  "me-gw-model", "me-gw-effort", "me-gw-max-tabs", "me-gw-closed-loop", "me-gw-auto-approve-mcp", "me-gw-min-interval", "me-gw-cooldown",
-  "me-gw-stall-timeout", "me-gw-port", "me-gw-profile-dir",
-  "me-gw2-port", "me-gw2-profile-dir",
-  "me-gw-chrome-path",
+  "me-codex-enabled", "me-codex-effort", "me-codex-auto-call",
+  "me-agy-enabled", "me-agy-effort", "me-agy-auto-call",
+  "me-prompt-hygiene", "me-inject-repo-map",
+  "me-gw-enabled", "me-gw2-enabled", "me-cw-enabled", "me-cw-mode",
+  "me-gw-window-mode", "me-gw-model", "me-gw-effort", "me-gw-closed-loop",
+  "me-gw-port", "me-gw2-port", "me-gw-chrome-path",
 ]);
 
 export function createEnginesPanel({ state, dispatch, dispatchBackground, getViewSignal = () => undefined, t, toast, esc, chevronSvg }) {
@@ -73,21 +71,30 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   function updateMultiEngineSummaryPill() {
     const pill = document.getElementById("me-summary-pill");
     const cfg = state.meConfig || {};
-    const mode = document.getElementById("me-mode")?.value || cfg.mode || "auto";
+    const mode = cfg.mode || "auto";
     const cEl = document.getElementById("me-codex-enabled");
     const aEl = document.getElementById("me-agy-enabled");
     const gwEl = document.getElementById("me-gw-enabled");
     const gw2El = document.getElementById("me-gw2-enabled");
     const cwEl = document.getElementById("me-cw-enabled");
+    const webEl = document.getElementById("me-web-collab-enabled");
     const cOn = cEl ? Boolean(cEl.checked) : cfg.codexEnabled !== false;
     const aOn = aEl ? Boolean(aEl.checked) : cfg.agyEnabled !== false;
     const gwOn = gwEl ? Boolean(gwEl.checked) : cfg.geminiWebEnabled !== false;
     const gw2On = gw2El ? Boolean(gw2El.checked) : cfg.geminiWeb2Enabled === true;
     const cwOn = cwEl ? Boolean(cwEl.checked) : cfg.copilotWebEnabled !== false;
+    if (webEl) webEl.checked = gwOn || cwOn;
+    document.querySelectorAll(".me-engine-summary .toggle-switch").forEach((el) => {
+      if (el.dataset.stopBound) return;
+      el.dataset.stopBound = "1";
+      el.addEventListener("click", (ev) => ev.stopPropagation());
+    });
     document.getElementById("me-row-codex")?.classList.toggle("me-row-disabled", !cOn);
     document.getElementById("me-row-agy")?.classList.toggle("me-row-disabled", !aOn);
-    document.getElementById("me-row-gemini-web")?.classList.toggle("me-row-disabled", !gwOn && !gw2On);
-    document.getElementById("me-row-copilot-web")?.classList.toggle("me-row-disabled", !cwOn);
+    document.getElementById("me-row-web-collab")?.classList.toggle("me-row-disabled", !gwOn && !cwOn);
+    document.getElementById("me-sub-gemini-web")?.classList.toggle("me-row-disabled", !gwOn);
+    document.getElementById("me-sub-copilot-web")?.classList.toggle("me-row-disabled", !cwOn);
+    document.getElementById("me-sub-host-quota")?.classList.toggle("me-row-disabled", !gw2On);
     if (!pill) return;
     if (mode === "off") {
       pill.textContent = t("eng.summaryOff");
@@ -255,8 +262,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   function populateMultiEngineModelSelects() {
     const cfg = state.meConfig || {};
     const data = state.meModels || {};
-    const modeEl = document.getElementById("me-mode");
-    if (modeEl) modeEl.value = cfg.mode || "auto";
     const cEn = document.getElementById("me-codex-enabled");
     if (cEn) cEn.checked = cfg.codexEnabled !== false;
     const aEn = document.getElementById("me-agy-enabled");
@@ -265,8 +270,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (pHyg) pHyg.checked = Boolean(cfg.promptHygiene);
     const repoMap = document.getElementById("me-inject-repo-map");
     if (repoMap) repoMap.checked = cfg.injectRepoMap !== false;
-    const retrySel = document.getElementById("me-max-retry-rounds");
-    if (retrySel) retrySel.value = String(cfg.maxAutoRetryRounds || DEFAULT_COLLAB_ROUNDS);
 
     const codexSel = document.getElementById("me-codex-model");
     const agySel = document.getElementById("me-agy-model");
@@ -332,24 +335,20 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (gw2En) gw2En.checked = cfg.geminiWeb2Enabled === true;
     const cwEn = document.getElementById("me-cw-enabled");
     if (cwEn) cwEn.checked = cfg.copilotWebEnabled !== false;
-    setControlVal("me-gw-switch-threshold", cfg.geminiWebSwitchThresholdPct, 15);
+    const webEn = document.getElementById("me-web-collab-enabled");
+    if (webEn) webEn.checked = (cfg.geminiWebEnabled !== false) || (cfg.copilotWebEnabled !== false);
+    setControlVal("me-agy-auto-call", cfg.agyAutoCall !== false ? "on" : "off", "on");
+    setControlVal("me-codex-auto-call", cfg.codexAutoCall !== false ? "on" : "off", "on");
+    setControlVal("me-cw-mode", cfg.copilotWebModelPolicy, "auto");
     setControlVal("me-gw-window-mode", cfg.geminiWebWindowMode, "minimized");
-    setControlVal("me-gw-idle-reload", cfg.geminiWebIdleReloadMin, 60);
     const gwProbe = getInitialGeminiWebProbe();
     if (gwProbe && !state.meGwProbe) state.meGwProbe = gwProbe;
     renderGeminiWebModelOptions(gwProbe?.models, cfg.geminiWebModelPolicy || "auto");
     updateGeminiWebLiveHint(gwProbe);
     setControlVal("me-gw-effort", cfg.geminiWebEffortPolicy, "auto");
-    setControlVal("me-gw-max-tabs", cfg.geminiWebMaxTabs, 2);
     setControlVal("me-gw-closed-loop", cfg.geminiWebClosedLoopReview, "smart");
-    setControlVal("me-gw-auto-approve-mcp", cfg.geminiWebAutoApproveMcp !== false ? "on" : "off", "on");
-    setControlVal("me-gw-min-interval", cfg.geminiWebMinSendIntervalSec, 4);
-    setControlVal("me-gw-cooldown", cfg.geminiWebCooldownSec, 120);
-    setControlVal("me-gw-stall-timeout", cfg.geminiWebStallTimeoutSec, 90);
     setControlVal("me-gw-port", cfg.geminiWebPort, 9222);
-    setControlVal("me-gw-profile-dir", cfg.geminiWebProfileDir, "");
     setControlVal("me-gw2-port", cfg.geminiWeb2Port, 9223);
-    setControlVal("me-gw2-profile-dir", cfg.geminiWeb2ProfileDir, "");
     setControlVal("me-gw-chrome-path", cfg.geminiWebChromePath, "");
 
     updateMultiEngineSummaryPill();
@@ -436,39 +435,45 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (gw2PortEl && String(gw2PortEl.value).trim() !== String(gw2Port)) {
       gw2PortEl.value = String(gw2Port);
     }
-    const rawSwitchThreshold = parseIntSafe("me-gw-switch-threshold", prev.geminiWebSwitchThresholdPct ?? 15, { min: 10, max: 20 });
-    const gwSwitchThreshold = [10, 15, 20].includes(rawSwitchThreshold) ? rawSwitchThreshold : (prev.geminiWebSwitchThresholdPct ?? 15);
+    const readAutoCall = (id, fallback) => {
+      const el = document.getElementById(id);
+      if (!el) return fallback;
+      return el.type === "checkbox" ? Boolean(el.checked) : el.value !== "off";
+    };
     const payload = {
-      mode: document.getElementById("me-mode")?.value || "auto",
+      mode: "auto",
       codexEnabled: Boolean(document.getElementById("me-codex-enabled")?.checked),
+      codexAutoCall: readAutoCall("me-codex-auto-call", prev.codexAutoCall !== false),
       codexModel: document.getElementById("me-codex-model")?.value || "",
       codexEffortPolicy: document.getElementById("me-codex-effort")?.value || "auto",
       agyEnabled: Boolean(document.getElementById("me-agy-enabled")?.checked),
+      agyAutoCall: readAutoCall("me-agy-auto-call", prev.agyAutoCall !== false),
       agyModel: document.getElementById("me-agy-model")?.value || "",
       agyEffortPolicy: document.getElementById("me-agy-effort")?.value || "auto",
       promptHygiene: Boolean(document.getElementById("me-prompt-hygiene")?.checked),
       injectRepoMap: document.getElementById("me-inject-repo-map") ? Boolean(document.getElementById("me-inject-repo-map").checked) : (prev.injectRepoMap !== false),
-      maxAutoRetryRounds: document.getElementById("me-max-retry-rounds")?.value || prev.maxAutoRetryRounds || DEFAULT_COLLAB_ROUNDS,
+      maxAutoRetryRounds: prev.maxAutoRetryRounds || DEFAULT_COLLAB_ROUNDS,
       geminiWebEnabled: document.getElementById("me-gw-enabled") ? Boolean(document.getElementById("me-gw-enabled").checked) : (prev.geminiWebEnabled !== false),
       geminiWeb2Enabled: document.getElementById("me-gw2-enabled") ? Boolean(document.getElementById("me-gw2-enabled").checked) : (prev.geminiWeb2Enabled === true),
       copilotWebEnabled: document.getElementById("me-cw-enabled") ? Boolean(document.getElementById("me-cw-enabled").checked) : (prev.copilotWebEnabled !== false),
-      geminiWebSwitchThresholdPct: gwSwitchThreshold,
+      copilotWebModelPolicy: document.getElementById("me-cw-mode")?.value || prev.copilotWebModelPolicy || "auto",
+      geminiWebSwitchThresholdPct: prev.geminiWebSwitchThresholdPct ?? 15,
       geminiWebModelPolicy: document.getElementById("me-gw-model")?.value || prev.geminiWebModelPolicy || "auto",
       geminiWebEffortPolicy: document.getElementById("me-gw-effort")?.value || prev.geminiWebEffortPolicy || "auto",
       geminiWebWindowMode: document.getElementById("me-gw-window-mode")?.value || prev.geminiWebWindowMode || "minimized",
-      geminiWebIdleReloadMin: parseIntSafe("me-gw-idle-reload", prev.geminiWebIdleReloadMin ?? 60, { min: 0, max: 10080 }),
-      geminiWebMaxTabs: parseIntSafe("me-gw-max-tabs", prev.geminiWebMaxTabs ?? 2, { min: 1, max: 4 }),
+      geminiWebIdleReloadMin: prev.geminiWebIdleReloadMin ?? 60,
+      geminiWebMaxTabs: prev.geminiWebMaxTabs ?? 2,
       geminiWebClosedLoopReview: document.getElementById("me-gw-closed-loop")
         ? document.getElementById("me-gw-closed-loop").value
         : (prev.geminiWebClosedLoopReview ?? "smart"),
-      geminiWebAutoApproveMcp: document.getElementById("me-gw-auto-approve-mcp") ? document.getElementById("me-gw-auto-approve-mcp").value !== "off" : (prev.geminiWebAutoApproveMcp !== false),
-      geminiWebMinSendIntervalSec: parseIntSafe("me-gw-min-interval", prev.geminiWebMinSendIntervalSec ?? 4, { min: 3, max: 60 }),
-      geminiWebCooldownSec: parseIntSafe("me-gw-cooldown", prev.geminiWebCooldownSec ?? 120, { min: 30, max: 600 }),
-      geminiWebStallTimeoutSec: parseIntSafe("me-gw-stall-timeout", prev.geminiWebStallTimeoutSec ?? 90, { min: 30, max: 600 }),
+      geminiWebAutoApproveMcp: prev.geminiWebAutoApproveMcp !== false,
+      geminiWebMinSendIntervalSec: prev.geminiWebMinSendIntervalSec ?? 4,
+      geminiWebCooldownSec: prev.geminiWebCooldownSec ?? 120,
+      geminiWebStallTimeoutSec: prev.geminiWebStallTimeoutSec ?? 90,
       geminiWebPort: gwPort,
-      geminiWebProfileDir: document.getElementById("me-gw-profile-dir") ? document.getElementById("me-gw-profile-dir").value.trim() : (prev.geminiWebProfileDir ?? ""),
+      geminiWebProfileDir: prev.geminiWebProfileDir ?? "",
       geminiWeb2Port: gw2Port,
-      geminiWeb2ProfileDir: document.getElementById("me-gw2-profile-dir") ? document.getElementById("me-gw2-profile-dir").value.trim() : (prev.geminiWeb2ProfileDir ?? ""),
+      geminiWeb2ProfileDir: prev.geminiWeb2ProfileDir ?? "",
       geminiWebChromePath: document.getElementById("me-gw-chrome-path") ? document.getElementById("me-gw-chrome-path").value.trim() : (prev.geminiWebChromePath ?? ""),
     };
     state.meConfig = { ...prev, ...payload };
@@ -485,8 +490,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   function renderGeminiWebWindowState(engine, info) {
     const is2 = engine === "gemini_web_2";
     const pill = document.getElementById(is2 ? "me-gw2-state-pill" : "me-gw-state-pill");
-    const showBtn = document.getElementById(is2 ? "btn-me-gw2-show" : "btn-me-gw-show");
-    const secBtn = document.getElementById(is2 ? "btn-me-gw2-secondary" : "btn-me-gw-secondary");
+    const toggleBtn = is2 ? null : document.getElementById("btn-me-gw-window-toggle");
+    const show2Btn = is2 ? document.getElementById("btn-me-gw2-show") : null;
     const rawState = String(info?.windowState || "closed");
     const port = info?.port || (is2 ? (state.meConfig?.geminiWeb2Port || 9223) : (state.meConfig?.geminiWebPort || 9222));
     const bs = (info && typeof info.browserState === "object" && info.browserState) ? info.browserState : {};
@@ -514,27 +519,19 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       const txt = pill.querySelector(".me-gw-state-text");
       if (txt) txt.textContent = t(meta.labelKey);
     }
-    if (showBtn && !showBtn.dataset.busy) {
-      const isClosed = rawState === "closed";
-      showBtn.textContent = t(isClosed ? "eng.gw.openWindow" : "eng.gw.showWindow");
-      showBtn.title = t(isClosed ? "eng.gw.openWindowTip" : (is2 ? "eng.gw.showWindow2Tip" : "eng.gw.showWindowTip"));
-      showBtn.setAttribute("data-gb-tip", showBtn.title);
+    if (toggleBtn && !toggleBtn.dataset.busy) {
+      const onCurrent = rawState === "current_desktop";
+      toggleBtn.dataset.gwAction = onCurrent ? "secondary" : "show";
+      toggleBtn.textContent = t(onCurrent ? "eng.gw.moveBackSecondary" : "eng.gw.showWindow");
+      const tip = t(onCurrent ? "eng.gw.moveBackSecondaryTip" : "eng.gw.showWindowTip");
+      toggleBtn.title = tip;
+      toggleBtn.setAttribute("data-gb-tip", tip);
     }
-    if (secBtn && !secBtn.dataset.busy) {
-      if (rawState === "other_desktop") {
-        secBtn.textContent = t("eng.gw.secondaryDone");
-        secBtn.disabled = true;
-        secBtn.title = t("eng.gw.secondaryDoneTip");
-      } else if (rawState === "closed") {
-        secBtn.textContent = t("eng.gw.secondaryStart");
-        secBtn.disabled = false;
-        secBtn.title = t("eng.gw.secondaryStartTip");
-      } else {
-        secBtn.textContent = t("eng.gw.secondaryMove");
-        secBtn.disabled = false;
-        secBtn.title = t("eng.gw.secondaryMoveTip");
-      }
-      secBtn.setAttribute("data-gb-tip", secBtn.title);
+    if (show2Btn && !show2Btn.dataset.busy) {
+      show2Btn.textContent = t("eng.gw.showLogin");
+      const tip = t("eng.gw.showLoginTip");
+      show2Btn.title = tip;
+      show2Btn.setAttribute("data-gb-tip", tip);
     }
   }
 
@@ -585,7 +582,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   async function probeGeminiWebModes(btnEl) {
     if (btnEl) {
       btnEl.disabled = true;
-      btnEl.textContent = t("eng.gw.refreshingModes");
+      btnEl.textContent = "…";
     }
     try {
       const gw1On = document.getElementById("me-gw-enabled")?.checked !== false;
@@ -602,7 +599,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     } finally {
       if (btnEl) {
         btnEl.disabled = false;
-        btnEl.textContent = t("eng.gw.refreshModes");
+        btnEl.textContent = "↻";
       }
     }
   }
@@ -639,7 +636,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   }
 
   function buildGeminiCollabGuidePrompt() {
-    const rawLimit = document.getElementById("me-max-retry-rounds")?.value || state.meConfig?.maxAutoRetryRounds || DEFAULT_COLLAB_ROUNDS;
+    const rawLimit = state.meConfig?.maxAutoRetryRounds || DEFAULT_COLLAB_ROUNDS;
     const round = COLLAB_ROUND_OPTIONS.find(({ value }) => value === rawLimit)
       || COLLAB_ROUND_OPTIONS.find(({ value }) => value === DEFAULT_COLLAB_ROUNDS);
     const limitLabel = state.lang === "en" ? round.promptEn : round.promptZh;
@@ -686,6 +683,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   }
 
   function renderMultiEngineDrawerHtml() {
+    const cfg = state.meConfig || {};
+    const webCollabOn = (cfg.geminiWebEnabled !== false) || (cfg.copilotWebEnabled !== false);
     return `<div class="me-drawer" id="me-drawer">
               <div class="me-drawer-head">
                 <span class="muted small">${esc(t("eng.autosaveHint"))}</span>
@@ -695,227 +694,211 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   <span class="me-new-badge hidden" id="me-new-model-badge">${esc(t("eng.newBadge"))}</span>
                 </div>
               </div>
-              <div class="me-mode-row">
-                <span class="me-row-label">${esc(t("eng.mode"))}</span>
-                <select class="input input-sm" id="me-mode">
-                  <option value="auto">${esc(t("eng.modeAuto"))}</option>
-                  <option value="off">${esc(t("eng.modeOff"))}</option>
-                </select>
-              </div>
-              <div class="me-mode-row">
-                <span class="me-row-label" data-gb-tip="${esc(t("eng.roundLimitTip"))}">${esc(t("eng.roundLimit"))}</span>
-                <select class="input input-sm" id="me-max-retry-rounds">
-                  ${COLLAB_ROUND_OPTIONS.map(({ value, zh, en }) =>
-                    `<option value="${value}"${value === DEFAULT_COLLAB_ROUNDS ? " selected" : ""}>${esc(state.lang === "en" ? en : zh)}</option>`
-                  ).join("")}
-                </select>
-              </div>
-              <div class="me-engine-grid" id="me-row-codex">
-                <label class="me-engine-toggle" title="${esc(t("eng.toggleEngine", { engine: codex.shortName }))}">
-                  <span class="toggle-switch toggle-switch-sm">
-                    <input type="checkbox" id="me-codex-enabled" checked />
-                    <span class="toggle-slider"></span>
+              <details class="me-engine-card" id="me-row-agy">
+                <summary class="me-engine-summary">
+                  <span class="me-engine-summary-left">
+                    <span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span>
+                    <span class="me-engine-name">Antigravity CLI</span>
                   </span>
-                  <span class="me-engine-name">${esc(codex.shortName)}</span>
-                </label>
-                <select class="input input-sm" id="me-codex-model" title="${esc(t("eng.modelList", { engine: codex.shortName, cli: codex.cli }))}">
-                  <option value="">${esc(t("eng.cliDefault"))}</option>
-                </select>
-                <select class="input input-sm" id="me-codex-effort" data-gb-tip="${esc(t("eng.codexEffortTip", { engine: codex.shortName }))}">
-                  <option value="auto">${esc(t("eng.effort.auto"))}</option>
-                </select>
-                <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="codex" title="${esc(t("eng.testTip", { engine: codex.shortName }))}">${esc(t("common.test"))}</button>
-              </div>
-              <div class="me-engine-grid" id="me-row-agy">
-                <label class="me-engine-toggle" title="${esc(t("eng.toggleEngine", { engine: agy.shortName }))}">
-                  <span class="toggle-switch toggle-switch-sm">
-                    <input type="checkbox" id="me-agy-enabled" checked />
+                  <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: "Antigravity CLI" }))}">
+                    <input type="checkbox" id="me-agy-enabled" ${cfg.agyEnabled !== false ? "checked" : ""} />
                     <span class="toggle-slider"></span>
-                  </span>
-                  <span class="me-engine-name">${esc(agy.shortName)}</span>
-                </label>
-                <select class="input input-sm" id="me-agy-model" title="${esc(t("eng.modelList", { engine: agy.shortName, cli: agy.cli + " models" }))}">
-                  <option value="">${esc(t("eng.cliDefault"))}</option>
-                </select>
-                <select class="input input-sm" id="me-agy-effort" data-gb-tip="${esc(t("eng.agyEffortTip", { engine: agy.shortName }))}">
-                  <option value="auto">${esc(t("eng.auto"))}</option>
-                </select>
-                <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="agy" title="${esc(t("eng.testTip", { engine: agy.shortName }))}">${esc(t("common.test"))}</button>
-              </div>
-              <div class="me-gw-card" id="me-row-gemini-web">
-                <div class="me-gw-head">
-                  <div class="me-gw-title-group">
-                    <label class="me-engine-toggle" title="${esc(t("eng.toggleEngine", { engine: geminiWeb.shortName }))}">
-                      <span class="toggle-switch toggle-switch-sm">
-                        <input type="checkbox" id="me-gw-enabled" checked />
-                        <span class="toggle-slider"></span>
-                      </span>
-                      <span class="me-engine-name">${esc(geminiWeb.shortName)}</span>
+                  </label>
+                </summary>
+                <div class="me-engine-body">
+                  <div class="me-gw-grid me-cli-grid">
+                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.modelList", { engine: agy.shortName, cli: agy.cli + " models" }))}">
+                      <span>${esc(t("eng.modelName"))}</span>
+                      <select class="input input-sm" id="me-agy-model">
+                        <option value="">${esc(t("eng.cliDefault"))}</option>
+                      </select>
                     </label>
-                    <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.gw.readonlyTip"))}" style="color:${geminiWeb.color};background:${geminiWeb.background}">${esc(t("eng.gw.readonly"))}</span>
+                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.agyEffortTip", { engine: agy.shortName }))}">
+                      <span>${esc(t("eng.effortLevel"))}</span>
+                      <select class="input input-sm" id="me-agy-effort">
+                        <option value="auto">${esc(t("eng.auto"))}</option>
+                      </select>
+                    </label>
+                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.autoCallTip"))}">
+                      <span>${esc(t("eng.autoCall"))}</span>
+                      <select class="input input-sm" id="me-agy-auto-call">
+                        <option value="on"${cfg.agyAutoCall !== false ? " selected" : ""}>${esc(t("eng.autoCallOn"))}</option>
+                        <option value="off"${cfg.agyAutoCall === false ? " selected" : ""}>${esc(t("eng.autoCallOff"))}</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="me-engine-footer">
+                    <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="agy" title="${esc(t("eng.testTip", { engine: agy.shortName }))}">${esc(t("common.test"))}</button>
+                  </div>
+                </div>
+              </details>
+              <details class="me-engine-card" id="me-row-codex">
+                <summary class="me-engine-summary">
+                  <span class="me-engine-summary-left">
+                    <span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span>
+                    <span class="me-engine-name">OpenAI Codex CLI</span>
+                  </span>
+                  <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: "OpenAI Codex CLI" }))}">
+                    <input type="checkbox" id="me-codex-enabled" ${cfg.codexEnabled !== false ? "checked" : ""} />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </summary>
+                <div class="me-engine-body">
+                  <div class="me-gw-grid me-cli-grid">
+                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.modelList", { engine: codex.shortName, cli: codex.cli }))}">
+                      <span>${esc(t("eng.modelName"))}</span>
+                      <select class="input input-sm" id="me-codex-model">
+                        <option value="">${esc(t("eng.cliDefault"))}</option>
+                      </select>
+                    </label>
+                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.codexEffortTip", { engine: codex.shortName }))}">
+                      <span>${esc(t("eng.effortLevel"))}</span>
+                      <select class="input input-sm" id="me-codex-effort">
+                        <option value="auto">${esc(t("eng.effort.auto"))}</option>
+                      </select>
+                    </label>
+                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.autoCallTip"))}">
+                      <span>${esc(t("eng.autoCall"))}</span>
+                      <select class="input input-sm" id="me-codex-auto-call">
+                        <option value="on"${cfg.codexAutoCall !== false ? " selected" : ""}>${esc(t("eng.autoCallOn"))}</option>
+                        <option value="off"${cfg.codexAutoCall === false ? " selected" : ""}>${esc(t("eng.autoCallOff"))}</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="me-engine-footer">
+                    <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="codex" title="${esc(t("eng.testTip", { engine: codex.shortName }))}">${esc(t("common.test"))}</button>
+                  </div>
+                </div>
+              </details>
+              <details class="me-engine-card" id="me-row-web-collab">
+                <summary class="me-engine-summary">
+                  <span class="me-engine-summary-left">
+                    <span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span>
+                    <span class="me-engine-name">${esc(t("eng.webCollab"))}</span>
+                  </span>
+                  <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleWebCollab"))}">
+                    <input type="checkbox" id="me-web-collab-enabled" ${webCollabOn ? "checked" : ""} />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </summary>
+                <div class="me-engine-body me-web-body">
+                  <div class="me-web-toolbar">
                     <span class="pill me-gw-state-pill state-closed" id="me-gw-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9222 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
+                    <div class="me-gw-actions">
+                      <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-window-toggle" data-gw-action="show" data-gb-tip="${esc(t("eng.gw.showWindowTip"))}" title="${esc(t("eng.gw.showWindowTip"))}">${esc(t("eng.gw.showWindow"))}</button>
+                      <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-restart" title="${esc(t("eng.gw.restartChromeTip"))}">${esc(t("eng.gw.restartChrome"))}</button>
+                    </div>
                   </div>
-                  <div class="me-gw-actions">
-                    <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="gemini_web" title="${esc(t("eng.gw.testTip"))}">${esc(t("common.test"))}</button>
-                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-probe" title="${esc(t("eng.gw.refreshModesTip"))}">${esc(t("eng.gw.refreshModes"))}</button>
-                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-show" data-gb-tip="${esc(t("eng.gw.openWindowTip"))}" title="${esc(t("eng.gw.openWindowTip"))}">${esc(t("eng.gw.openWindow"))}</button>
-                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-secondary" data-gb-tip="${esc(t("eng.gw.secondaryStartTip"))}" title="${esc(t("eng.gw.secondaryStartTip"))}">${esc(t("eng.gw.secondaryStart"))}</button>
-                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw-restart" title="${esc(t("eng.gw.restartChromeTip"))}">${esc(t("eng.gw.restartChrome"))}</button>
-                  </div>
-                </div>
-                <div class="me-gw-head" style="margin-top:6px;padding-top:6px;border-top:1px dashed var(--border);">
-                  <div class="me-gw-title-group">
-                    <label class="me-engine-toggle" title="${esc(t("eng.toggleEngine", { engine: geminiWeb2.shortName }))}">
-                      <span class="toggle-switch toggle-switch-sm">
-                        <input type="checkbox" id="me-gw2-enabled" />
+                  <div class="me-web-sub" id="me-sub-gemini-web">
+                    <div class="me-web-sub-head">
+                      <div class="me-gw-title-group">
+                        <span class="me-sub-title">${esc(geminiWeb.shortName)}</span>
+                        <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.gw.readonlyTip"))}" style="color:${geminiWeb.color};background:${geminiWeb.background}">${esc(t("eng.gw.readonly"))}</span>
+                      </div>
+                      <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: geminiWeb.shortName }))}">
+                        <input type="checkbox" id="me-gw-enabled" ${cfg.geminiWebEnabled !== false ? "checked" : ""} />
                         <span class="toggle-slider"></span>
-                      </span>
-                      <span class="me-engine-name">${esc(geminiWeb2.shortName)}</span>
-                    </label>
-                    <span class="pill pill-muted" data-gb-tip="${esc(t("eng.gw.clone2Tip"))}">${esc(t("eng.gw.clone2Badge"))}</span>
-                    <span class="pill me-gw-state-pill state-closed" id="me-gw2-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9223 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
+                      </label>
+                    </div>
+                    <div class="me-gw-live-hint hidden" id="me-gw-live-hint"></div>
+                    <div class="me-gw-grid me-cli-grid">
+                      <div class="me-gw-field" data-gb-tip="${esc(t("eng.gw.modelTip"))}">
+                        <span>${esc(t("eng.gw.model"))}</span>
+                        <div class="me-input-inline">
+                          <select class="input input-sm" id="me-gw-model">
+                            <option value="auto" selected>${esc(t("eng.gw.modelAuto"))}</option>
+                            <option value="web_auto">${esc(t("eng.gw.modelWebAuto"))}</option>
+                          </select>
+                          <button type="button" class="btn btn-ghost btn-xs me-inline-icon-btn" id="btn-me-gw-probe" data-gb-tip="${esc(t("eng.gw.refreshModesTip"))}" title="${esc(t("eng.gw.refreshModesTip"))}" aria-label="${esc(t("eng.gw.refreshModes"))}">↻</button>
+                        </div>
+                      </div>
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.effortTip"))}">
+                        <span>${esc(t("eng.effortLevel"))}</span>
+                        <select class="input input-sm" id="me-gw-effort">
+                          <option value="auto" selected>${esc(t("eng.gw.effortAuto"))}</option>
+                          <option value="low">${esc(t("eng.gw.effortLow"))}</option>
+                          <option value="medium">${esc(t("eng.gw.effortMedium"))}</option>
+                          <option value="high">${esc(t("eng.gw.effortHigh"))}</option>
+                        </select>
+                      </label>
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.closedLoopReviewTip"))}">
+                        <span>${esc(t("eng.gw.closedLoopReview"))}</span>
+                        <select class="input input-sm" id="me-gw-closed-loop">
+                          <option value="smart" selected>${esc(t("eng.gw.closedLoopSmart"))}</option>
+                          <option value="all">${esc(t("eng.gw.closedLoopAll"))}</option>
+                          <option value="off">${esc(t("eng.gw.closedLoopOff"))}</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="me-engine-footer">
+                      <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="gemini_web" title="${esc(t("eng.gw.testTip"))}">${esc(t("common.test"))}</button>
+                    </div>
                   </div>
-                  <div class="me-gw-actions">
-                    <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="gemini_web_2" title="${esc(t("eng.gw.test2Tip"))}">${esc(t("common.test"))}</button>
-                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw2-show" data-gb-tip="${esc(t("eng.gw.openWindowTip"))}" title="${esc(t("eng.gw.openWindowTip"))}">${esc(t("eng.gw.openWindow"))}</button>
-                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw2-secondary" data-gb-tip="${esc(t("eng.gw.secondaryStartTip"))}" title="${esc(t("eng.gw.secondaryStartTip"))}">${esc(t("eng.gw.secondaryStart"))}</button>
-                    <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw2-restart" title="${esc(t("eng.gw.restartChrome2Tip"))}">${esc(t("eng.gw.restartChrome"))}</button>
+                  <div class="me-web-sub" id="me-sub-copilot-web">
+                    <div class="me-web-sub-head">
+                      <div class="me-gw-title-group" data-gb-tip="${esc(t("eng.cw.tip"))}">
+                        <span class="me-sub-title">${esc(copilotWeb.shortName)}</span>
+                        <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.cw.tip"))}" style="color:${copilotWeb.color};background:${copilotWeb.background}">${esc(t("eng.gw.readonly"))}</span>
+                      </div>
+                      <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: copilotWeb.shortName }))}">
+                        <input type="checkbox" id="me-cw-enabled" ${cfg.copilotWebEnabled !== false ? "checked" : ""} />
+                        <span class="toggle-slider"></span>
+                      </label>
+                    </div>
+                    <div class="me-web-sub-inline">
+                      <label class="me-gw-field me-cw-mode-field" data-gb-tip="${esc(t("eng.cw.modeTip"))}">
+                        <span>${esc(t("eng.cw.mode"))}</span>
+                        <select class="input input-sm" id="me-cw-mode">
+                          <option value="auto" selected>${esc(t("eng.cw.modeAuto"))}</option>
+                          <option value="deep">${esc(t("eng.cw.modeDeep"))}</option>
+                          <option value="fast">${esc(t("eng.cw.modeFast"))}</option>
+                        </select>
+                      </label>
+                      <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="copilot_web" title="${esc(t("eng.testTip", { engine: copilotWeb.shortName }))}">${esc(t("common.test"))}</button>
+                    </div>
                   </div>
+                  <div class="me-web-sub" id="me-sub-host-quota">
+                    <div class="me-web-sub-head">
+                      <div class="me-gw-title-group" data-gb-tip="${esc(t("eng.gw.hostQuotaTip"))}">
+                        <span class="me-sub-title">${esc(t("eng.gw.hostQuotaTitle"))}</span>
+                        <span class="pill me-gw-state-pill state-closed" id="me-gw2-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9223 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
+                      </div>
+                      <div class="me-gw-actions">
+                        <button type="button" class="btn btn-secondary btn-xs" id="btn-me-gw2-show" data-gb-tip="${esc(t("eng.gw.showLoginTip"))}" title="${esc(t("eng.gw.showLoginTip"))}">${esc(t("eng.gw.showLogin"))}</button>
+                        <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: t("eng.gw.hostQuotaTitle") }))}">
+                          <input type="checkbox" id="me-gw2-enabled" ${cfg.geminiWeb2Enabled === true ? "checked" : ""} />
+                          <span class="toggle-slider"></span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                  <details class="me-gw-advanced">
+                    <summary><span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span><span>${esc(t("eng.gw.advancedShort"))}</span></summary>
+                    <div class="me-gw-grid me-gw-advanced-grid">
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.windowModeTip"))}">
+                        <span>${esc(t("eng.gw.windowMode"))}</span>
+                        <select class="input input-sm" id="me-gw-window-mode">
+                          <option value="minimized" selected>${esc(t("eng.gw.windowModeMinimized"))}</option>
+                          <option value="foreground">${esc(t("eng.gw.windowModeForeground"))}</option>
+                          <option value="secondary_desktop">${esc(t("eng.gw.windowModeSecondary"))}</option>
+                        </select>
+                      </label>
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.portTip"))}">
+                        <span>${esc(t("eng.gw.cdpPortMain"))}</span>
+                        <input type="number" class="input input-sm" id="me-gw-port" min="1024" max="65535" value="9222" />
+                      </label>
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.port2Tip"))}">
+                        <span>${esc(t("eng.gw.cdpPortHost"))}</span>
+                        <input type="number" class="input input-sm" id="me-gw2-port" min="1024" max="65535" value="9223" />
+                      </label>
+                      <label class="me-gw-field me-gw-field-wide" data-gb-tip="${esc(t("eng.gw.chromePathTip"))}">
+                        <span>${esc(t("eng.gw.chromePath"))}</span>
+                        <input type="text" class="input input-sm" id="me-gw-chrome-path" placeholder="${esc(t("eng.gw.chromePathPlaceholder"))}" />
+                      </label>
+                    </div>
+                  </details>
                 </div>
-                <div class="me-gw-live-hint hidden" id="me-gw-live-hint"></div>
-                <div class="me-gw-grid">
-                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.windowModeTip"))}">
-                    <span>${esc(t("eng.gw.windowMode"))}</span>
-                    <select class="input input-sm" id="me-gw-window-mode">
-                      <option value="minimized" selected>${esc(t("eng.gw.windowModeMinimized"))}</option>
-                      <option value="foreground">${esc(t("eng.gw.windowModeForeground"))}</option>
-                      <option value="secondary_desktop">${esc(t("eng.gw.windowModeSecondary"))}</option>
-                    </select>
-                  </label>
-                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.idleReloadTip"))}">
-                    <span>${esc(t("eng.gw.idleReload"))}</span>
-                    <select class="input input-sm" id="me-gw-idle-reload">
-                      <option value="20">${esc(t("eng.gw.idle20"))}</option>
-                      <option value="60" selected>${esc(t("eng.gw.idle60"))}</option>
-                      <option value="180">${esc(t("eng.gw.idle180"))}</option>
-                      <option value="0">${esc(t("eng.gw.idle0"))}</option>
-                    </select>
-                  </label>
-                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.modelTip"))}">
-                    <span>${esc(t("eng.gw.model"))}</span>
-                    <select class="input input-sm" id="me-gw-model">
-                      <option value="auto" selected>${esc(t("eng.gw.modelAuto"))}</option>
-                      <option value="web_auto">${esc(t("eng.gw.modelWebAuto"))}</option>
-                    </select>
-                  </label>
-                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.effortTip"))}">
-                    <span>${esc(t("eng.gw.effort"))}</span>
-                    <select class="input input-sm" id="me-gw-effort">
-                      <option value="auto" selected>${esc(t("eng.gw.effortAuto"))}</option>
-                      <option value="low">${esc(t("eng.gw.effortLow"))}</option>
-                      <option value="medium">${esc(t("eng.gw.effortMedium"))}</option>
-                      <option value="high">${esc(t("eng.gw.effortHigh"))}</option>
-                    </select>
-                  </label>
-                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.maxTabsTip"))}">
-                    <span>${esc(t("eng.gw.maxTabs"))}</span>
-                    <select class="input input-sm" id="me-gw-max-tabs">
-                      <option value="1">1</option>
-                      <option value="2" selected>${esc(t("eng.gw.maxTabs2"))}</option>
-                      <option value="3">3</option>
-                      <option value="4">4</option>
-                    </select>
-                  </label>
-                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.closedLoopReviewTip"))}">
-                    <span>${esc(t("eng.gw.closedLoopReview"))}</span>
-                    <select class="input input-sm" id="me-gw-closed-loop">
-                      <option value="smart" selected>${esc(t("eng.gw.closedLoopSmart"))}</option>
-                      <option value="all">${esc(t("eng.gw.closedLoopAll"))}</option>
-                      <option value="off">${esc(t("eng.gw.closedLoopOff"))}</option>
-                    </select>
-                  </label>
-                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.autoApproveMcpTip"))}">
-                    <span>${esc(t("eng.gw.autoApproveMcp"))}</span>
-                    <select class="input input-sm" id="me-gw-auto-approve-mcp">
-                      <option value="on" selected>${esc(t("eng.gw.autoApproveOn"))}</option>
-                      <option value="off">${esc(t("eng.gw.autoApproveOff"))}</option>
-                    </select>
-                  </label>
-                  <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.switchThresholdTip"))}">
-                    <span>${esc(t("eng.gw.switchThreshold"))}</span>
-                    <select class="input input-sm" id="me-gw-switch-threshold">
-                      <option value="10">10%</option>
-                      <option value="15" selected>${esc(t("eng.gw.switchThreshold15"))}</option>
-                      <option value="20">20%</option>
-                    </select>
-                  </label>
-                </div>
-                <details class="me-gw-advanced">
-                  <summary><span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span><span>${esc(t("eng.gw.advanced"))}</span></summary>
-                  <div class="me-gw-grid me-gw-advanced-grid">
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.minIntervalTip"))}">
-                      <span>${esc(t("eng.gw.minInterval"))}</span>
-                      <select class="input input-sm" id="me-gw-min-interval">
-                        <option value="3">3s</option>
-                        <option value="4" selected>${esc(t("eng.gw.interval4"))}</option>
-                        <option value="6">6s</option>
-                        <option value="10">10s</option>
-                      </select>
-                    </label>
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.cooldownTip"))}">
-                      <span>${esc(t("eng.gw.cooldown"))}</span>
-                      <select class="input input-sm" id="me-gw-cooldown">
-                        <option value="60">60s</option>
-                        <option value="120" selected>${esc(t("eng.gw.cooldown120"))}</option>
-                        <option value="300">300s</option>
-                      </select>
-                    </label>
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.stallTimeoutTip"))}">
-                      <span>${esc(t("eng.gw.stallTimeout"))}</span>
-                      <select class="input input-sm" id="me-gw-stall-timeout">
-                        <option value="60">60s</option>
-                        <option value="90" selected>${esc(t("eng.gw.stall90"))}</option>
-                        <option value="150">150s</option>
-                        <option value="300">300s</option>
-                      </select>
-                    </label>
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.portTip"))}">
-                      <span>${esc(t("eng.gw.port"))}</span>
-                      <input type="number" class="input input-sm" id="me-gw-port" min="1024" max="65535" value="9222" />
-                    </label>
-                    <label class="me-gw-field" data-gb-tip="${esc(t("eng.gw.port2Tip"))}">
-                      <span>${esc(t("eng.gw.port2"))}</span>
-                      <input type="number" class="input input-sm" id="me-gw2-port" min="1024" max="65535" value="9223" />
-                    </label>
-                    <label class="me-gw-field me-gw-field-wide" data-gb-tip="${esc(t("eng.gw.profileDirTip"))}">
-                      <span>${esc(t("eng.gw.profileDir"))}</span>
-                      <input type="text" class="input input-sm" id="me-gw-profile-dir" placeholder="${esc(t("eng.gw.profileDirPlaceholder"))}" />
-                    </label>
-                    <label class="me-gw-field me-gw-field-wide" data-gb-tip="${esc(t("eng.gw.profileDir2Tip"))}">
-                      <span>${esc(t("eng.gw.profileDir2"))}</span>
-                      <input type="text" class="input input-sm" id="me-gw2-profile-dir" placeholder="${esc(t("eng.gw.profileDir2Placeholder"))}" />
-                    </label>
-                    <label class="me-gw-field me-gw-field-wide" data-gb-tip="${esc(t("eng.gw.chromePathTip"))}">
-                      <span>${esc(t("eng.gw.chromePath"))}</span>
-                      <input type="text" class="input input-sm" id="me-gw-chrome-path" placeholder="${esc(t("eng.gw.chromePathPlaceholder"))}" />
-                    </label>
-                  </div>
-                </details>
-              </div>
-              <div class="me-engine-row" id="me-row-copilot-web">
-                <div class="me-engine-head" data-gb-tip="${esc(t("eng.cw.tip"))}">
-                  <div class="me-engine-title-group">
-                    <label class="me-engine-toggle" title="${esc(t("eng.toggleEngine", { engine: copilotWeb.shortName }))}">
-                      <input type="checkbox" id="me-cw-enabled" ${state.meConfig?.copilotWebEnabled !== false ? "checked" : ""} />
-                      <span class="me-engine-name">${esc(copilotWeb.shortName)}</span>
-                    </label>
-                    <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.cw.tip"))}" style="color:${copilotWeb.color};background:${copilotWeb.background}">${esc(t("eng.gw.readonly"))}</span>
-                  </div>
-                  <div class="me-gw-actions">
-                    <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="copilot_web" title="${esc(t("eng.testTip", { engine: copilotWeb.shortName }))}">${esc(t("common.test"))}</button>
-                  </div>
-                </div>
-              </div>
+              </details>
               <div class="tp-sub-row">
                 <div class="tp-sub-main" data-gb-tip="${esc(t("eng.hygieneTip"))}">
                   <div class="tp-sub-title">
@@ -1000,6 +983,26 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
         autoSaveMultiEngineConfig();
         return;
       }
+      if (id === "me-web-collab-enabled") {
+        const checked = Boolean(e.target.checked);
+        const gwEn = document.getElementById("me-gw-enabled");
+        const cwEn = document.getElementById("me-cw-enabled");
+        if (!checked) {
+          if (gwEn) gwEn.checked = false;
+          if (cwEn) cwEn.checked = false;
+        } else if (!(gwEn?.checked || cwEn?.checked)) {
+          if (gwEn) gwEn.checked = true;
+          if (cwEn) cwEn.checked = true;
+        }
+        autoSaveMultiEngineConfig();
+        return;
+      }
+      if (id === "me-gw-enabled" || id === "me-cw-enabled") {
+        const webEn = document.getElementById("me-web-collab-enabled");
+        if (webEn) {
+          webEn.checked = Boolean(document.getElementById("me-gw-enabled")?.checked || document.getElementById("me-cw-enabled")?.checked);
+        }
+      }
       if (AUTO_SAVE_IDS.has(id)) {
         autoSaveMultiEngineConfig();
       }
@@ -1023,29 +1026,24 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       return;
     }
 
-    const meGwShowBtn = e.target.closest("#btn-me-gw-show");
-    if (meGwShowBtn) {
+    const meGwToggleBtn = e.target.closest("#btn-me-gw-window-toggle");
+    if (meGwToggleBtn) {
       e.preventDefault();
       e.stopPropagation();
-      const closed = (state.meGwWindowStates?.gemini_web?.windowState || "closed") === "closed";
-      runGeminiWebAction("multi_engine.gemini_web.show_window", meGwShowBtn, {
-        busyKey: closed ? "eng.gw.openingWindow" : "eng.gw.showingWindow",
-        okKey: "eng.gw.showWindowOk",
-        failKey: "eng.gw.showWindowFailed",
-        labelKey: closed ? "eng.gw.openWindow" : "eng.gw.showWindow",
-      });
-      return;
-    }
-
-    const meGwSecBtn = e.target.closest("#btn-me-gw-secondary");
-    if (meGwSecBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      runGeminiWebAction("multi_engine.gemini_web.move_secondary_desktop", meGwSecBtn, {
-        busyKey: "eng.gw.secondaryBusy",
-        okKey: "eng.gw.secondaryOk",
-        failKey: "eng.gw.secondaryFailed",
-      });
+      const winState = state.meGwWindowStates?.gemini_web?.windowState || "closed";
+      if (winState === "current_desktop" || meGwToggleBtn.dataset.gwAction === "secondary") {
+        runGeminiWebAction("multi_engine.gemini_web.move_secondary_desktop", meGwToggleBtn, {
+          busyKey: "eng.gw.secondaryBusy",
+          okKey: "eng.gw.secondaryOk",
+          failKey: "eng.gw.secondaryFailed",
+        });
+      } else {
+        runGeminiWebAction("multi_engine.gemini_web.show_window", meGwToggleBtn, {
+          busyKey: winState === "closed" ? "eng.gw.openingWindow" : "eng.gw.showingWindow",
+          okKey: "eng.gw.showWindowOk",
+          failKey: "eng.gw.showWindowFailed",
+        });
+      }
       return;
     }
 
@@ -1071,32 +1069,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
         busyKey: closed ? "eng.gw.openingWindow" : "eng.gw.showingWindow",
         okKey: "eng.gw.showWindowOk",
         failKey: "eng.gw.showWindowFailed",
-        labelKey: closed ? "eng.gw.openWindow" : "eng.gw.showWindow",
-      }, { engine: "gemini_web_2" });
-      return;
-    }
-
-    const meGw2SecBtn = e.target.closest("#btn-me-gw2-secondary");
-    if (meGw2SecBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      runGeminiWebAction("multi_engine.gemini_web.move_secondary_desktop", meGw2SecBtn, {
-        busyKey: "eng.gw.secondaryBusy",
-        okKey: "eng.gw.secondaryOk",
-        failKey: "eng.gw.secondaryFailed",
-      }, { engine: "gemini_web_2" });
-      return;
-    }
-
-    const meGw2RestartBtn = e.target.closest("#btn-me-gw2-restart");
-    if (meGw2RestartBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      runGeminiWebAction("multi_engine.gemini_web.restart_chrome", meGw2RestartBtn, {
-        busyKey: "eng.gw.restartingChrome",
-        okKey: "eng.gw.restartChromeOk",
-        failKey: "eng.gw.restartChromeFailed",
-        labelKey: "eng.gw.restartChrome",
+        labelKey: "eng.gw.showLogin",
       }, { engine: "gemini_web_2" });
       return;
     }

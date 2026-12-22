@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
+import asyncio
 import math
 from pathlib import Path
 import re
@@ -591,6 +593,63 @@ TURN_DISPATCH_REMINDER = (
 _SEEN_REMINDER_LOCK = threading.Lock()
 _SEEN_REMINDER_KEYS: OrderedDict[str, bool] = OrderedDict()
 _SEEN_REMINDER_MAX = 256
+_HOST_QUOTA_REFRESH_LOCK = threading.Lock()
+_HOST_QUOTA_REFRESH_INFLIGHT: set[str] = set()
+_HOST_QUOTA_REFRESH_HOOK: Callable[[Path], Any] | None = None
+
+
+def set_host_quota_refresh_hook(hook: Callable[[Path], Any] | None) -> None:
+    """Register or clear a testable callback for async host quota refreshes."""
+    global _HOST_QUOTA_REFRESH_HOOK
+    _HOST_QUOTA_REFRESH_HOOK = hook
+
+
+def _run_host_quota_refresh(base: Path) -> None:
+    hook = _HOST_QUOTA_REFRESH_HOOK
+    if hook is not None:
+        hook(base)
+        return
+    from .manager import get_multi_engine_manager
+    mgr = get_multi_engine_manager(base)
+    asyncio.run(mgr.get_dual_quota(force=True, engine="gemini_web_2"))
+
+
+def trigger_host_quota_refresh_async(state_dir: Path | None) -> bool:
+    """Non-blocking single-flight background refresh of gemini_web_2 (/usage) quota when enabled."""
+    if state_dir is None:
+        return False
+    try:
+        from .config import get_multi_engine_config
+        cfg = get_multi_engine_config(state_dir, include_env=False)
+    except Exception:
+        return False
+    if not bool(cfg.get("geminiWeb2Enabled", False)):
+        return False
+    base = Path(state_dir).resolve()
+    dir_key = str(base)
+    with _HOST_QUOTA_REFRESH_LOCK:
+        if dir_key in _HOST_QUOTA_REFRESH_INFLIGHT:
+            return False
+        _HOST_QUOTA_REFRESH_INFLIGHT.add(dir_key)
+
+    def _worker() -> None:
+        try:
+            _run_host_quota_refresh(base)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).debug("host quota refresh failed: %s", exc)
+        finally:
+            with _HOST_QUOTA_REFRESH_LOCK:
+                _HOST_QUOTA_REFRESH_INFLIGHT.discard(dir_key)
+
+    thread = threading.Thread(target=_worker, name="host-quota-refresh", daemon=True)
+    try:
+        thread.start()
+    except Exception:
+        with _HOST_QUOTA_REFRESH_LOCK:
+            _HOST_QUOTA_REFRESH_INFLIGHT.discard(dir_key)
+        return False
+    return True
 
 
 def _resolve_turn_reminder_key(session: Any = None, turn_key: str | None = None) -> str:
@@ -645,6 +704,11 @@ def attach_turn_first_call_reminder(
     if "pilotGuard" not in out and state_dir is not None:
         try:
             out["pilotGuard"] = build_write_tool_pilot_guard(state_dir)
+        except Exception:
+            pass
+    if state_dir is not None:
+        try:
+            trigger_host_quota_refresh_async(state_dir)
         except Exception:
             pass
     return out

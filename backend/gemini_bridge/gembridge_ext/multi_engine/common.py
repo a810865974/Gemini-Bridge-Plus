@@ -89,6 +89,7 @@ def is_web_engine(engine: str | None) -> bool:
 VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max", "ultra"}
 VALID_EFFORT_POLICIES = {"auto", "low", "medium", "high", "xhigh", "max", "ultra"}
 GEMINI_WEB_EFFORT_POLICIES = {"auto", "low", "medium", "high"}
+COPILOT_WEB_MODEL_POLICIES = {"auto", "deep", "fast"}
 VALID_GW_SWITCH_THRESHOLDS = (10, 15, 20)
 VALID_AUTO_RETRY_ROUNDS = {"1", "2", "5", "unlimited"}
 AGY_EFFORT_ORDER = ("low", "medium", "high", "xhigh")
@@ -112,9 +113,11 @@ LIVE_PREVIEW_CHARS = 2400
 DEFAULT_CONFIG: dict[str, Any] = {
     "mode": "auto",
     "codexEnabled": True,
+    "codexAutoCall": True,
     "codexModel": "",
     "codexEffortPolicy": "auto",
     "agyEnabled": True,
+    "agyAutoCall": True,
     "agyModel": "",
     "agyEffortPolicy": "auto",
     "geminiWebEnabled": True,
@@ -136,6 +139,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "geminiWebSwitchThresholdPct": 15,
     "geminiWebChromePath": "",
     "copilotWebEnabled": True,
+    "copilotWebModelPolicy": "auto",
     "promptHygiene": False,
     "injectRepoMap": True,
     "maxAutoRetryRounds": "2",

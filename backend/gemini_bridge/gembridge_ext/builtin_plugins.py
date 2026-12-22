@@ -48,8 +48,8 @@ BUILTIN_PLUGIN_META: dict[str, dict[str, Any]] = {
     },
     "builtin_multi_engine": {
         "actions": MULTI_ENGINE_ACTIONS,
-        "name": "多模型协作 (Codex / AGY)",
-        "description": "通过本机官方 Codex / AGY CLI 实现只读协同、代码委派、写盘互斥、改前快照联动与摘要回传（自动 / 关闭两档）。",
+        "name": "多模型协作",
+        "description": "通过本机 Codex / AGY CLI 与网页协作引擎实现只读协同、代码委派、写盘互斥、改前快照联动与摘要回传。",
         "permissionKey": "write / command",
         "permissionLabel": "复用基础「读取 / 写入 / 命令」权限",
         "builtinCore": True,

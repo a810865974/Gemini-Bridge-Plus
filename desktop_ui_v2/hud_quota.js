@@ -198,8 +198,8 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch, t } = {}) 
     const groups = [
       { key: "agy", enabled: agyEnabled },
       { key: "codex", enabled: codexEnabled },
-      { key: "gemini_web", enabled: webEnabled },
       { key: "gemini_web_2", enabled: web2Enabled },
+      { key: "gemini_web", enabled: webEnabled },
     ];
     const visibleGroups = groups.filter((g) => g.enabled);
     if (visibleGroups.length === 0) {
@@ -232,17 +232,15 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch, t } = {}) 
       }
     }
 
-    const dualWeb = safeData.geminiWeb2Enabled === true;
-    const web1Name = dualWeb ? "Gemini 1" : "Gemini";
     const slots = [
       { key: "agy5h", info: safeData.agy5h, err: safeData.agyError || fetchErr, ts: safeData.agyFetchedTs, name: "Antigravity", period: "5小时额度" },
       { key: "agy7d", info: safeData.agy7d, err: safeData.agyError || fetchErr, ts: safeData.agyFetchedTs, name: "Antigravity", period: "每周额度" },
       { key: "gpt5h", info: safeData.gpt5h, err: safeData.codexError || fetchErr, ts: safeData.codexFetchedTs, name: "ChatGPT", period: "5小时额度" },
       { key: "gpt7d", info: safeData.gpt7d, err: safeData.codexError || fetchErr, ts: safeData.codexFetchedTs, name: "ChatGPT", period: "每周额度" },
-      { key: "web5h", info: safeData.web5h, err: safeData.webError || fetchErr, ts: safeData.webFetchedTs, name: web1Name, period: "5小时额度" },
-      { key: "web7d", info: safeData.web7d, err: safeData.webError || fetchErr, ts: safeData.webFetchedTs, name: web1Name, period: "每周额度" },
-      { key: "web2_5h", info: safeData.web2_5h, err: safeData.web2Error || fetchErr, ts: safeData.web2FetchedTs, name: "Gemini 2", period: "5小时额度" },
-      { key: "web2_7d", info: safeData.web2_7d, err: safeData.web2Error || fetchErr, ts: safeData.web2FetchedTs, name: "Gemini 2", period: "每周额度" },
+      { key: "web2_5h", info: safeData.web2_5h, err: safeData.web2Error || fetchErr, ts: safeData.web2FetchedTs, name: "主控", period: "5小时额度" },
+      { key: "web2_7d", info: safeData.web2_7d, err: safeData.web2Error || fetchErr, ts: safeData.web2FetchedTs, name: "主控", period: "每周额度" },
+      { key: "web5h", info: safeData.web5h, err: safeData.webError || fetchErr, ts: safeData.webFetchedTs, name: "分身", period: "5小时额度" },
+      { key: "web7d", info: safeData.web7d, err: safeData.webError || fetchErr, ts: safeData.webFetchedTs, name: "分身", period: "每周额度" },
     ];
     for (const s of slots) {
       const item = strip.querySelector(`[data-q-slot="${s.key}"]`);

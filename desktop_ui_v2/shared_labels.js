@@ -124,10 +124,9 @@
     Object.freeze({ value: "unlimited", zh: "无限（直至收敛/通过）", en: "Unlimited (until agreement or verification passes)", promptZh: "无限（直至收敛或验证通过）", promptEn: "Unlimited (until agreement or verification passes)" }),
   ]);
 
-  const engineNames = [ENGINE_META.codex.shortName, ENGINE_META.agy.shortName, ENGINE_META.gemini_web.shortName].join(" / ");
   const collabChatZh = "多模型协作对话";
   const PLUGIN_LABELS = Object.freeze({
-    multiEngineName: Object.freeze({ zh: `多模型协作 (${engineNames})`, en: `Multi-model collaboration (${engineNames})` }),
+    multiEngineName: Object.freeze({ zh: "多模型协作", en: "Multi-model collaboration" }),
     hubName: Object.freeze({ zh: "本地 MCP 聚合", en: "Local MCP Aggregation" }),
     collabChatTitle: Object.freeze({ zh: collabChatZh, en: "Multi-model collaboration" }),
     collabChatDialog: Object.freeze({ zh: collabChatZh, en: "Multi-model collaboration dialog" }),
