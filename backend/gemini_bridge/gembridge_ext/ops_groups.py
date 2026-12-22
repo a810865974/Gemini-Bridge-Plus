@@ -900,6 +900,9 @@ def _attach_grouped_followups(
             if step["action"] == "agent_job_cancel":
                 group["isActive"] |= step["running"]
                 group["_newestTs"] = max(group["_newestTs"], step["ts"])
+            elif step["action"] == "agent_job_status":
+                if step["running"] or (step["ts"] - group["_newestTs"]) <= 1800.0:
+                    group["_newestTs"] = max(group["_newestTs"], step["ts"])
 
 
 def build_ops_groups(
@@ -1136,13 +1139,11 @@ def build_ops_groups(
             item_cid = item["chatId"]
             cur_tid = cur["turnId"]
             item_tid = item["turnId"]
-            gap = max(0.0, item["ts"] - cur["_newestTs"])
             same_turn = bool(
                 cur_tid
                 and item_tid
                 and cur_tid == item_tid
                 and (not cur_cid or not item_cid or cur_cid == item_cid)
-                and not (cur["_softSealed"] and gap > SEALED_IDLE_GAP_SECONDS)
             )
             if same_turn and same_conn:
                 # Same conversation reply always stays in one card even if a step had no project (e.g. scope-denied)
@@ -1240,8 +1241,6 @@ def build_ops_groups(
                 if (
                     g.get("turnId") == live_tid
                     and (not live_cid or not g.get("chatId") or g.get("chatId") == live_cid)
-                    and not g.get("_softSealed")
-                    and (now_ts - float(g.get("_newestTs") or 0.0)) <= 120.0
                 ):
                     matched_live = g
                     break

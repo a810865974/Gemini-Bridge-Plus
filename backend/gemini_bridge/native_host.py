@@ -86,6 +86,36 @@ def dashboard(directory, store, instance, service, chat_path=None):
     }
 
 
+def _ingest_extension_chat_state(chat_state, *, chat_path=None, directory=None):
+    try:
+        from .gembridge_ext.gemini_chat_probe import (
+            parse_gemini_chat_url,
+            persist_extension_chat_state,
+            set_cached_gemini_chat,
+        )
+    except Exception:
+        return
+    cid = str(chat_state.get("chatId") or "").strip() or parse_gemini_chat_url(
+        chat_path or chat_state.get("url") or ""
+    )
+    if not cid:
+        return
+    persist_extension_chat_state(directory, chat_state, chat_path=chat_path)
+    raw_seq = chat_state.get("domTurnSeq")
+    dom_turn_seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else None
+    set_cached_gemini_chat(
+        cid,
+        str(chat_state.get("chatTitle") or ""),
+        str(chat_state.get("url") or ""),
+        turn_prompt=str(chat_state.get("turnPrompt") or ""),
+        is_generating=bool(chat_state.get("isGenerating", False)),
+        reply_settled=bool(chat_state.get("replySettled", False)),
+        awaiting_consent=bool(chat_state.get("awaitingConsent", False)),
+        dom_turn_seq=dom_turn_seq,
+        tab_instance_id=str(chat_state.get("tabInstanceId") or ""),
+    )
+
+
 def dispatch(request, directory=None):
     try:
         directory = directory if directory is not None else state_dir()
@@ -118,8 +148,11 @@ def dispatch(request, directory=None):
                 if op in NATIVE_OPS:
                     return {"v": 1, "ok": True, "data": handle_native_op(op, request, directory)}
             return error("unsupported", t("native.unsupported", directory=directory))
-        if op == "dashboard.get" and "chatPath" in request:
-            fields[op].add("chatPath")
+        if op == "dashboard.get":
+            if "chatPath" in request:
+                fields[op].add("chatPath")
+            if "chatState" in request:
+                fields[op].add("chatState")
         if op == "path.reveal" and "projectId" in request:
             fields[op].add("projectId")
         if op == "projects.add":
@@ -139,6 +172,11 @@ def dispatch(request, directory=None):
             chat_path = request.get("chatPath")
             if "chatPath" in request and (not isinstance(chat_path, str) or not chat_path.startswith("/")):
                 return error("invalid_request", t("native.invalid_fields", directory=directory))
+            if "chatState" in request:
+                chat_state = request.get("chatState")
+                if not isinstance(chat_state, dict):
+                    return error("invalid_request", t("native.invalid_fields", directory=directory))
+                _ingest_extension_chat_state(chat_state, chat_path=chat_path, directory=directory)
             data = dashboard(directory, store, instance, service, chat_path=chat_path)
         elif op == "prefs.setLanguage":
             try:

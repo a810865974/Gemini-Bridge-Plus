@@ -359,8 +359,10 @@ async function request(op, fields = {}) {
 }
 
 let supportsDashboardChatPath = true;
+let supportsDashboardChatState = true;
 export function resetDashboardChatPathSupport() {
   supportsDashboardChatPath = true;
+  supportsDashboardChatState = true;
 }
 export async function getDashboard(options = null) {
   const chatPath =
@@ -369,11 +371,28 @@ export async function getDashboard(options = null) {
       : typeof options?.chatPath === "string"
         ? options.chatPath
         : "";
+  const chatState =
+    options && typeof options === "object" && options.chatState && typeof options.chatState === "object"
+      ? options.chatState
+      : null;
   if (chatPath && supportsDashboardChatPath) {
+    const sendState = Boolean(chatState && supportsDashboardChatState);
     try {
-      return await request("dashboard.get", { chatPath });
+      return await request("dashboard.get", {
+        chatPath,
+        ...(sendState ? { chatState } : {}),
+      });
     } catch (error) {
       if (error?.code !== "invalid_request") throw error;
+      if (sendState) {
+        try {
+          const fallbackData = await request("dashboard.get", { chatPath });
+          supportsDashboardChatState = false;
+          return fallbackData;
+        } catch (err2) {
+          if (err2?.code !== "invalid_request") throw err2;
+        }
+      }
       supportsDashboardChatPath = false;
     }
   }

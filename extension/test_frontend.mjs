@@ -6044,4 +6044,75 @@ function makeDoc(...cards) {
   }
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + batch3a_persistent_pipe_hidden_scan_auto_mention + p0_overlay_hardening + p2_03_04_05_06 + p1_06b_p2_07)");
+// 28. Phase 2: extractGeminiChatState WeakMap domTurnSeq 唯一性与虚拟滚动免疫
+{
+  const { extractGeminiChatState, resetDomTurnSeqTracker } = await import("./src/mention_injector.js");
+  resetDomTurnSeqTracker();
+  const doc = makeDoc();
+  doc.title = "测试对话 - Google Gemini";
+  const q1 = new MockElement("user-query", { "data-gb-test-visible": "1" });
+  const inner1 = new MockElement("div", { class: "query-text", "data-gb-test-visible": "1" });
+  inner1.textContent = "好的";
+  q1.append(inner1);
+  doc.body.append(q1);
+
+  const s1 = extractGeminiChatState(doc, { pathname: "/app/chat_seq_1", awaitingConsent: false });
+  assert.equal(s1?.chatId, "chat_seq_1");
+  assert.equal(s1?.turnPrompt, "好的");
+  assert.equal(s1?.domTurnSeq, 1);
+  assert.equal(typeof s1?.tabInstanceId, "string");
+  assert.ok(s1.tabInstanceId.startsWith("tab_"));
+  assert.equal(s1?.isGenerating, false);
+  assert.equal(s1?.awaitingConsent, false);
+
+  // 内层 .query-text 重建时，外层 user-query 节点未变，domTurnSeq 与 tabInstanceId 必须保持稳定
+  inner1.remove();
+  const inner1Rebuilt = new MockElement("div", { class: "query-text", "data-gb-test-visible": "1" });
+  inner1Rebuilt.textContent = "好的";
+  q1.append(inner1Rebuilt);
+  const s1Again = extractGeminiChatState(doc, { pathname: "/app/chat_seq_1", awaitingConsent: true });
+  assert.equal(s1Again?.domTurnSeq, 1);
+  assert.equal(s1Again?.tabInstanceId, s1.tabInstanceId);
+  assert.equal(s1Again?.awaitingConsent, true);
+
+  // 追加第二条相同短句 "好的" 并卸载旧节点（模拟虚拟滚动）
+  const q2 = new MockElement("user-query", { "data-gb-test-visible": "1" });
+  q2.textContent = "好的";
+  doc.body.append(q2);
+  q1.remove();
+  const s2 = extractGeminiChatState(doc, { pathname: "/app/chat_seq_1" });
+  assert.equal(s2?.domTurnSeq, 2, "新 user-query 节点必须产出递增 domTurnSeq，即使旧节点被虚拟滚动卸载");
+  assert.equal(s2?.turnPrompt, "好的");
+  assert.equal(extractGeminiChatState(doc, { pathname: "/app" }), null);
+
+  // 28B. 老宿主拒绝 chatState 后持久化 supportsDashboardChatState = false，不再重复报错
+  const apiMod28 = await import("./src/api.js");
+  apiMod28.resetDashboardChatPathSupport();
+  const origChrome28 = globalThis.chrome;
+  const sentPayloads28 = [];
+  try {
+    globalThis.chrome = {
+      runtime: {
+        sendNativeMessage: (_host, payload, cb) => {
+          sentPayloads28.push(payload);
+          if ("chatState" in payload) {
+            cb({ v: 1, ok: false, error: { code: "invalid_request", message: "unknown field chatState" } });
+            return;
+          }
+          cb({ v: 1, ok: true, data: { chatPath: payload.chatPath ?? "", legacy: true } });
+        },
+      },
+    };
+    const r1 = await apiMod28.getDashboard({ chatPath: "/app/legacy_1", chatState: { chatId: "legacy_1", domTurnSeq: 1 } });
+    const r2 = await apiMod28.getDashboard({ chatPath: "/app/legacy_1", chatState: { chatId: "legacy_1", domTurnSeq: 2 } });
+    assert.equal(r1.legacy, true);
+    assert.equal(r2.legacy, true);
+    assert.equal(sentPayloads28.length, 3, "第二次调用应直接跳过 chatState，不再重复触发 invalid_request");
+    assert.equal("chatState" in sentPayloads28[2], false);
+  } finally {
+    globalThis.chrome = origChrome28;
+    apiMod28.resetDashboardChatPathSupport();
+  }
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + batch3a_persistent_pipe_hidden_scan_auto_mention + p0_overlay_hardening + p2_03_04_05_06 + p1_06b_p2_07 + dom_turn_seq_chat_state)");

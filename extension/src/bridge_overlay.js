@@ -6,14 +6,15 @@
 
 import {
   MENTION_CHIP_SELECTOR, TICKET_MARKER, activateGeminiConnector, deactivateGeminiConnector,
-  extractTicketTokens, fillChatTicketDraft, findComposerEditor, formatTicketMarker, getEditorPlainText,
-  hasConnectorMentionInEditor, isGeminiGeneratingInDoc, isNonConnectorMenuText, isVisibleRect,
-  matchesMentionChip, normalizeConnectorName,
+  extractGeminiChatState, extractTicketTokens, fillChatTicketDraft, findComposerEditor, formatTicketMarker,
+  getEditorPlainText, hasConnectorMentionInEditor, isGeminiGeneratingInDoc, isNonConnectorMenuText,
+  isVisibleRect, matchesMentionChip, normalizeConnectorName,
 } from "./mention_injector.js";
 export {
   BUILTIN_GEMINI_APPS, activateGeminiConnector, deactivateGeminiConnector, dismissFloatingMenus,
-  extractConnectorMenuCandidates, extractTicketTokens, fillChatTicketDraft, findComposerEditor,
-  formatTicketMarker, hasConnectorMentionInEditor, isGeminiGeneratingInDoc, moveCaretToStart, parseMentionMenuItem,
+  extractConnectorMenuCandidates, extractGeminiChatState, extractTicketTokens, fillChatTicketDraft,
+  findComposerEditor, formatTicketMarker, hasConnectorMentionInEditor, isGeminiGeneratingInDoc,
+  moveCaretToStart, parseMentionMenuItem, resetDomTurnSeqTracker,
 } from "./mention_injector.js";
 import { scanGeminiConsentCards } from "./consent_detector.js";
 import { ICON_PATHS, actionIconName, setiFileIcon, svgIcon } from "./overlay_icons.js";
@@ -5898,6 +5899,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         }
       }
     }
+    const prevGen = state.lastDomGenerating;
+    state.lastDomGenerating = generating;
+    if (prevGen !== undefined && generating !== prevGen && !isHomeUrlPath(location.pathname || "/")) {
+      refresh(true);
+    }
     if (calling !== state.domMcpCalling) {
       state.domMcpCalling = calling;
       renderBottom();
@@ -7057,7 +7063,17 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       do {
         chatPath = location.pathname || "/";
         projectWriteVersion = state.sessionProjectWriteVersion;
-        dash = await transport.getDashboard(isHomeUrlPath(chatPath) ? undefined : chatPath);
+        const chatState = isHomeUrlPath(chatPath)
+          ? null
+          : extractGeminiChatState(document, {
+              pathname: chatPath,
+              title: document.title || "",
+              awaitingConsent: state.detectedConsentCards.length > 0,
+            });
+        dash = await transport.getDashboard(
+          isHomeUrlPath(chatPath) ? undefined : chatPath,
+          chatState ? { chatState } : undefined
+        );
         if (destroyed || seq !== refreshSeq) return;
       } while (chatPath !== (location.pathname || "/") || projectWriteVersion !== state.sessionProjectWriteVersion);
       state.dashboard = dash;

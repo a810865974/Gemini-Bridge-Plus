@@ -117,9 +117,18 @@
     },
     addWorkspace: (path, name = "", makeDefault = false) => sendOp("projects.add", { path, name, makeDefault }),
     removeWorkspace: (projectId) => sendOp("projects.remove", { projectId }),
-    getDashboard: (options = null) => {
+    getDashboard: (options = null, extra = null) => {
       const chatPath = typeof options === "string" ? options : options?.chatPath;
-      return sendOp("dashboard.get", chatPath ? { chatPath } : {});
+      const rawState = extra && typeof extra === "object"
+        ? extra.chatState
+        : options && typeof options === "object"
+          ? options.chatState
+          : null;
+      const chatState = rawState && typeof rawState === "object" ? rawState : null;
+      return sendOp("dashboard.get", {
+        ...(chatPath ? { chatPath } : {}),
+        ...(chatState ? { chatState } : {}),
+      });
     },
     saveProjectPolicy: (projectId, policy, revision) =>
       sendOp("policy.save", { projectId, policy, revision }),

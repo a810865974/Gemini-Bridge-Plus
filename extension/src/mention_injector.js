@@ -174,6 +174,80 @@ export function isGeminiGeneratingInDoc(doc) {
   return false;
 }
 
+const OUTER_USER_QUERY_SELECTOR = 'user-query, [data-test-id="user-query"]';
+const FALLBACK_USER_QUERY_SELECTOR = ".query-text";
+const CHAT_PATH_ID_RE = /\/(?:u\/\d+\/)?app\/([A-Za-z0-9_-]{4,160})/i;
+let _userTurnSeqMap = new WeakMap();
+let _userTurnSeqCounter = 0;
+let _tabInstanceId = "";
+
+function getTabInstanceId() {
+  if (!_tabInstanceId) {
+    const rand =
+      typeof globalThis.crypto?.randomUUID === "function"
+        ? globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+        : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    _tabInstanceId = `tab_${rand}`;
+  }
+  return _tabInstanceId;
+}
+
+export function resetDomTurnSeqTracker() {
+  _userTurnSeqMap = new WeakMap();
+  _userTurnSeqCounter = 0;
+  _tabInstanceId = "";
+}
+
+export function extractGeminiChatState(doc, { pathname = "", title = "", awaitingConsent = false } = {}) {
+  const pathStr = String(pathname || globalThis.location?.pathname || "");
+  const m = CHAT_PATH_ID_RE.exec(pathStr);
+  const chatId = m ? m[1] : "";
+  if (!chatId) return null;
+
+  let domTurnSeq = null;
+  let turnPrompt = "";
+  if (doc && typeof doc.querySelectorAll === "function") {
+    let nodes = [...doc.querySelectorAll(OUTER_USER_QUERY_SELECTOR)];
+    if (nodes.length === 0) {
+      nodes = [...doc.querySelectorAll(FALLBACK_USER_QUERY_SELECTOR)];
+    }
+    for (let i = nodes.length - 1; i >= 0; i -= 1) {
+      const node = nodes[i];
+      if (!node || node.closest?.("[data-gemini-bridge-host]")) continue;
+      const rect = node.getBoundingClientRect?.();
+      const hidden = Boolean(doc.hidden);
+      const visible =
+        !rect ||
+        (rect.width > 0 && rect.height > 0) ||
+        node.hasAttribute?.("data-gb-test-visible") ||
+        hidden;
+      if (!visible) continue;
+      const text = String(node.textContent || "").replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      let seq = _userTurnSeqMap.get(node);
+      if (seq === undefined) {
+        _userTurnSeqCounter += 1;
+        seq = _userTurnSeqCounter;
+        _userTurnSeqMap.set(node, seq);
+      }
+      domTurnSeq = seq;
+      turnPrompt = text.slice(0, 240);
+      break;
+    }
+  }
+
+  const isGenerating = isGeminiGeneratingInDoc(doc);
+  return {
+    chatId,
+    chatTitle: String(title || doc?.title || "").trim().slice(0, 120),
+    turnPrompt,
+    isGenerating,
+    awaitingConsent: Boolean(awaitingConsent),
+    tabInstanceId: getTabInstanceId(),
+    ...(domTurnSeq !== null ? { domTurnSeq } : {}),
+  };
+}
+
 export function dismissFloatingMenus(doc) {
   if (isGeminiGeneratingInDoc(doc)) return;
   const esc = makeKeyEvent("keydown", "Escape", "Escape", false);

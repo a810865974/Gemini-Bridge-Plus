@@ -216,8 +216,15 @@ function invalidateDashboardCache() {
   dashCache.clear();
 }
 
-async function getDashboardCoalesced(chatPath) {
-  const key = typeof chatPath === "string" ? chatPath : "";
+function chatStateSignature(chatState) {
+  if (!chatState || typeof chatState !== "object") return "";
+  return `${chatState.isGenerating ? 1 : 0}:${chatState.domTurnSeq ?? ""}:${chatState.awaitingConsent ? 1 : 0}:${chatState.tabInstanceId ?? ""}:${chatState.turnPrompt ?? ""}`;
+}
+
+async function getDashboardCoalesced(chatPath, chatState = null) {
+  const pathKey = typeof chatPath === "string" ? chatPath : "";
+  const stateSig = chatStateSignature(chatState);
+  const key = stateSig ? `${pathKey}|${stateSig}` : pathKey;
   const now = Date.now();
   const cached = dashCache.get(key);
   if (cached && now - cached.at < DASHBOARD_CACHE_TTL_MS) {
@@ -226,7 +233,11 @@ async function getDashboardCoalesced(chatPath) {
   const existing = dashInFlight.get(key);
   if (existing) return existing;
   const epoch = dashCacheEpoch;
-  const req = getDashboard(key ? { chatPath: key } : {})
+  const reqOpts = {
+    ...(pathKey ? { chatPath: pathKey } : {}),
+    ...(chatState && typeof chatState === "object" ? { chatState } : {}),
+  };
+  const req = getDashboard(reqOpts)
     .then((data) => {
       if (dashCacheEpoch === epoch) {
         if (dashCache.size >= 24) dashCache.clear();
@@ -247,7 +258,7 @@ async function handleOperation(message, sender) {
   const op = message?.op;
   switch (op) {
     case "dashboard.get":
-      return getDashboardCoalesced(message.chatPath);
+      return getDashboardCoalesced(message.chatPath, message.chatState);
     case "path.reveal":
       return revealPath(message.path, message.projectId);
     case "fileCards.resolve":
