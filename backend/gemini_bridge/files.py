@@ -222,7 +222,7 @@ def _attach_scope_guards(result: dict, bridge_dir) -> None:
         "已知函数/类优先 project_inspect(read_symbols=...) 直取源码与 sha256；"
         "多任务并发等待优先 agent_job_status(job_ids=[...])；"
         "显式路径提交推送优先单次 git_ship（替代 3 步 git_exec）；"
-        "涉及改码方案或动手/派发时，在回复末尾附紧凑引用块（每项一行，空格分隔不用·，不写理由和额度）：> `任务名` 难度 写:宿主/AGY/Codex 审:gemini/gemini+copilot/无（分批写 Batch 1/2，纯问答不附）；"
+        "涉及改码方案或动手/派发时，在回复末尾附紧凑引用块（每项一行，字段间用6个全角空格分隔，不用·或冒号，不写理由和额度）：> `任务名`　　　　　　低/中/高难度　　　　　　宿主/AGY/Codex编写　　　　　　gemini/gemini+copilot审核或无审核（分批写 Batch 1/2，纯问答不附）；"
         "路由不唯文件数，按风险×特长×写审分离×额度：常规/脚本/机械批改直做，"
         "核心/并发/安全优先自写+异构盲审（架构/看图 AGY，终端/安全 Codex）；"
         "派活给 anchors、不传 timeout_sec。"
