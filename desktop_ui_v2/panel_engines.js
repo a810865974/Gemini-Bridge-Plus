@@ -726,8 +726,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                         <option value="off"${cfg.agyAutoCall === false ? " selected" : ""}>${esc(t("eng.autoCallOff"))}</option>
                       </select>
                     </label>
-                  </div>
-                  <div class="me-engine-footer">
                     <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="agy" title="${esc(t("eng.testTip", { engine: agy.shortName }))}">${esc(t("common.test"))}</button>
                   </div>
                 </div>
@@ -764,8 +762,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                         <option value="off"${cfg.codexAutoCall === false ? " selected" : ""}>${esc(t("eng.autoCallOff"))}</option>
                       </select>
                     </label>
-                  </div>
-                  <div class="me-engine-footer">
                     <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="codex" title="${esc(t("eng.testTip", { engine: codex.shortName }))}">${esc(t("common.test"))}</button>
                   </div>
                 </div>
@@ -801,7 +797,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       </label>
                     </div>
                     <div class="me-gw-live-hint hidden" id="me-gw-live-hint"></div>
-                    <div class="me-gw-grid me-cli-grid">
+                    <div class="me-gw-grid me-gw-inline-grid">
                       <div class="me-gw-field" data-gb-tip="${esc(t("eng.gw.modelTip"))}">
                         <span>${esc(t("eng.gw.model"))}</span>
                         <div class="me-input-inline">
@@ -829,8 +825,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                           <option value="off">${esc(t("eng.gw.closedLoopOff"))}</option>
                         </select>
                       </label>
-                    </div>
-                    <div class="me-engine-footer">
                       <button type="button" class="btn btn-secondary btn-xs me-test-btn" data-me-test="gemini_web" title="${esc(t("eng.gw.testTip"))}">${esc(t("common.test"))}</button>
                     </div>
                   </div>
