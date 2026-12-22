@@ -59,37 +59,52 @@ class TestGeminiWebUsageQuota(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("登录", res["error"])
 
-    def test_quota_models_120s_cooldown_throttling(self) -> None:
+    def test_quota_models_force_refresh_and_post_run_have_no_120s_cooldown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
             save_multi_engine_config(state, {"geminiWebEnabled": True})
             mgr = MultiEngineManager(state)
-            web_payload = {
-                "ok": True,
-                "web5h": {"remaining": 60, "used": 40, "resetsAt": "13:59"},
-                "web7d": {"remaining": 75, "used": 25, "resetsAt": "12月20日19:59"},
-                "error": "",
-            }
-            fake_read = AsyncMock(return_value=web_payload)
+            payloads = [
+                {
+                    "ok": True,
+                    "web5h": {"remaining": 60, "used": 40, "resetsAt": "13:59"},
+                    "web7d": {"remaining": 75, "used": 25, "resetsAt": "12月20日19:59"},
+                    "error": "",
+                },
+                {
+                    "ok": True,
+                    "web5h": {"remaining": 57, "used": 43, "resetsAt": "13:59"},
+                    "web7d": {"remaining": 74, "used": 26, "resetsAt": "12月20日19:59"},
+                    "error": "",
+                },
+                {
+                    "ok": True,
+                    "web5h": {"remaining": 55, "used": 45, "resetsAt": "13:59"},
+                    "web7d": {"remaining": 73, "used": 27, "resetsAt": "12月20日19:59"},
+                    "error": "",
+                },
+            ]
+            fake_read = AsyncMock(side_effect=payloads)
             with patch.object(mgr._quota_models, "_read_gemini_web_quota", fake_read):
                 snap1 = asyncio.run(mgr.get_dual_quota(force=True, engine="gemini_web"))
                 self.assertTrue(snap1["webOk"])
                 self.assertEqual(snap1["web5h"]["remaining"], 60)
-                self.assertEqual(snap1["web7d"]["remaining"], 75)
                 self.assertEqual(fake_read.await_count, 1)
 
-                # Within 120s cooldown, even force=True returns cached snapshot without hitting Chrome
+                # Consecutive force=True refreshes immediately with no 120s cooldown
                 snap2 = asyncio.run(mgr.get_dual_quota(force=True, engine="gemini_web"))
-                self.assertEqual(snap2["web5h"]["remaining"], 60)
-                self.assertEqual(fake_read.await_count, 1)
-
-                # Simulate 125s elapsed -> triggers refresh
-                cached = mgr._quota_models.load_quota_disk_cache()
-                cached["webFetchedTs"] = time.time() - 125.0
-                mgr._save_quota_cache(cached)
-                snap3 = asyncio.run(mgr.get_dual_quota(force=True, engine="gemini_web"))
-                self.assertEqual(snap3["web7d"]["remaining"], 75)
+                self.assertEqual(snap2["web5h"]["remaining"], 57)
                 self.assertEqual(fake_read.await_count, 2)
+
+                # Non-force query within 15s still reuses short anti-burst cache
+                snap_cached = asyncio.run(mgr.get_dual_quota(force=False, engine="gemini_web"))
+                self.assertEqual(snap_cached["web5h"]["remaining"], 57)
+                self.assertEqual(fake_read.await_count, 2)
+
+                # Post-run quota capture always fetches fresh usage without 120s cooldown
+                post = asyncio.run(mgr._capture_post_run_quota("gemini_web"))
+                self.assertEqual(post, {"web5h": 55, "web7d": 73})
+                self.assertEqual(fake_read.await_count, 3)
 
 
     def test_is_gemini_chat_url_excludes_usage_page(self) -> None:

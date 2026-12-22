@@ -314,10 +314,7 @@ class QuotaModelsManager:
         now_ts = time.time()
         web_enabled = bool(cfg.get("geminiWebEnabled", True))
         web2_enabled = bool(cfg.get("geminiWeb2Enabled", False))
-        web_last_ts = float((base or {}).get("webFetchedTs") or 0.0)
         web2_last_ts = float((base or {}).get("web2FetchedTs") or 0.0)
-        web_cooldown_ok = (now_ts - web_last_ts) >= 120.0
-        web2_cooldown_ok = (now_ts - web2_last_ts) >= 120.0
 
         if not force and base is not None:
             if not target_eng:
@@ -333,14 +330,14 @@ class QuotaModelsManager:
                 else ("agyFetchedTs" if target_eng == "agy"
                       else ("web2FetchedTs" if target_eng == "gemini_web_2" else "webFetchedTs"))
             )
-            min_ttl = 120.0 if target_eng in ("gemini_web", "gemini_web_2") else 15.0
+            min_ttl = 15.0
             if (now_ts - float(base.get(ts_key) or 0.0)) < min_ttl:
                 snap = self.merge_quota_snapshot(base, cfg=cfg)
                 self._mgr._quota_cache = (time.monotonic(), dict(snap))
                 return snap
 
         if target_eng == "gemini_web":
-            if not web_enabled or (base is not None and not web_cooldown_ok and base.get("webOk")):
+            if not web_enabled:
                 snap = self.merge_quota_snapshot(base, cfg=cfg)
                 self._mgr._quota_cache = (time.monotonic(), dict(snap))
                 return dict(snap)
@@ -348,7 +345,7 @@ class QuotaModelsManager:
             return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web_res=web_res)
 
         if target_eng == "gemini_web_2":
-            if not web2_enabled or (base is not None and not web2_cooldown_ok and base.get("web2Ok")):
+            if not web2_enabled:
                 snap = self.merge_quota_snapshot(base, cfg=cfg)
                 self._mgr._quota_cache = (time.monotonic(), dict(snap))
                 return dict(snap)
@@ -366,8 +363,8 @@ class QuotaModelsManager:
         agy_res: dict[str, Any] | None = None
         web_res: dict[str, Any] | None = None
         web2_res: dict[str, Any] | None = None
-        need_web = web_enabled and (web_cooldown_ok or not (base and base.get("webOk")))
-        need_web2 = web2_enabled and (web2_cooldown_ok or not (base and base.get("web2Ok")))
+        need_web = web_enabled
+        need_web2 = web2_enabled
         if target_eng == "codex":
             codex_res = await _read_codex()
         elif target_eng == "agy":
@@ -424,37 +421,27 @@ class QuotaModelsManager:
                             if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
                                 self._mgr._record_cooldown("agy", float(info["resetsAt"]), f"{slot_key}_exhausted")
             elif engine == "gemini_web" and cfg.get("geminiWebEnabled", True):
-                base_cache = self.load_quota_disk_cache() or (
-                    dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
+                parsed = await asyncio.wait_for(
+                    self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web"),
+                    timeout=14.0,
                 )
-                last_web_ts = float((base_cache or {}).get("webFetchedTs") or 0.0)
-                if (time.time() - last_web_ts) >= 120.0 or not (base_cache and base_cache.get("webOk")):
-                    parsed = await asyncio.wait_for(
-                        self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web"),
-                        timeout=14.0,
-                    )
-                    if parsed.get("ok"):
-                        for slot_key, out_key in (("web5h", "web5h"), ("web7d", "web7d")):
-                            info = parsed.get(slot_key) or {}
-                            rem = info.get("remaining")
-                            if isinstance(rem, int):
-                                out[out_key] = int(rem)
+                if parsed.get("ok"):
+                    for slot_key, out_key in (("web5h", "web5h"), ("web7d", "web7d")):
+                        info = parsed.get(slot_key) or {}
+                        rem = info.get("remaining")
+                        if isinstance(rem, int):
+                            out[out_key] = int(rem)
             elif engine == "gemini_web_2" and cfg.get("geminiWeb2Enabled", False):
-                base_cache = self.load_quota_disk_cache() or (
-                    dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
+                parsed = await asyncio.wait_for(
+                    self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web_2"),
+                    timeout=14.0,
                 )
-                last_web2_ts = float((base_cache or {}).get("web2FetchedTs") or 0.0)
-                if (time.time() - last_web2_ts) >= 120.0 or not (base_cache and base_cache.get("web2Ok")):
-                    parsed = await asyncio.wait_for(
-                        self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web_2"),
-                        timeout=14.0,
-                    )
-                    if parsed.get("ok"):
-                        for slot_key, out_key in (("web5h", "web2_5h"), ("web7d", "web2_7d")):
-                            info = parsed.get(slot_key) or {}
-                            rem = info.get("remaining")
-                            if isinstance(rem, int):
-                                out[out_key] = int(rem)
+                if parsed.get("ok"):
+                    for slot_key, out_key in (("web5h", "web2_5h"), ("web7d", "web2_7d")):
+                        info = parsed.get(slot_key) or {}
+                        rem = info.get("remaining")
+                        if isinstance(rem, int):
+                            out[out_key] = int(rem)
         except Exception as exc:
             parsed = {"ok": False, "error": str(exc)}
 
