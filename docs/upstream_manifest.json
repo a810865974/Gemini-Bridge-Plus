@@ -1,0 +1,209 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-22",
+  "notes": "Machine-readable upstream & reference sync watermark ledger. Always diff synced_commit..origin/<default_branch>, never local clone HEAD.",
+  "repos": [
+    {
+      "name": "Gemini-Bridge-git",
+      "role": "core_upstream",
+      "remote": "https://github.com/Sword-New-New/Gemini-Bridge.git",
+      "local_path": "E:\\job\\references\\Gemini-Bridge-git",
+      "default_branch": "main",
+      "synced_version": "v0.2.3",
+      "synced_commit": "89716d2",
+      "last_audited": "2026-12-22",
+      "adopted": [
+        {
+          "commit": "7810b18",
+          "note": "单文件搜索范围与安全 Git 参数白名单（3ece29a 合入）"
+        }
+      ],
+      "rejected": [
+        {
+          "commit": "4ba1ab1",
+          "note": "整盘访问开关（E2）：击穿项目隔离与路径守卫安全边界"
+        },
+        {
+          "commit": "96267d8",
+          "note": "后台完成弹窗通知（E3）：与 Sidecar HUD 单视图收口原则冲突"
+        },
+        {
+          "commit": "90c08ff",
+          "note": "上游 report_progress（F2）：与自研 ctl_report/ctl_todo 重叠"
+        },
+        {
+          "commit": "956c751",
+          "note": "单活跃 OAuth 重配迁移（F4）：单用户场景无收益且增断连风险"
+        },
+        {
+          "commit": "a72ac10",
+          "note": "多连接 OAuth 迁移开关（F4 配套）：单用户无需保留历史迁移"
+        }
+      ]
+    },
+    {
+      "name": "GemBridge-git",
+      "role": "ext_upstream",
+      "remote": "https://github.com/mingzi206-gh/GemBridge.git",
+      "local_path": "E:\\job\\references\\GemBridge-git",
+      "default_branch": "main",
+      "synced_version": "v0.11.3",
+      "synced_commit": "69f9eb5",
+      "last_audited": "2026-12-22",
+      "adopted": [
+        {
+          "commit": "fc17631",
+          "note": "Hub 多文本块合并（7c577a3 合入）"
+        },
+        {
+          "commit": "15f3f29",
+          "note": "Windows NTFS 硬链接校验（7c577a3 合入）"
+        },
+        {
+          "commit": "72de466",
+          "note": "git/rg 参数加固（7c577a3 合入）"
+        }
+      ],
+      "rejected": [
+        {
+          "commit": "2bf89c9",
+          "note": "RFC 7591 confidential DCR：单用户本地桥接无关"
+        },
+        {
+          "commit": "6672fd0",
+          "note": "GemBridge 自有 /ui 引导页重构：与 desktop_ui_v2 无关"
+        }
+      ]
+    },
+    {
+      "name": "SDAS123F-Gemini-Bridge",
+      "role": "reference",
+      "remote": "https://github.com/SDAS123F/Gemini-Bridge.git",
+      "local_path": "E:\\job\\references\\SDAS123F-Gemini-Bridge",
+      "default_branch": "main",
+      "synced_version": "v0.1.6-plus.8",
+      "synced_commit": "680eadd",
+      "last_audited": "2026-12-22",
+      "adopted": [
+        {
+          "commit": "680eadd",
+          "note": "后台标签页确认卡秒扫（08a3b20 合入）"
+        },
+        {
+          "commit": "3437052",
+          "note": "新版 Gemini @ 菜单 View all connectors / Styles 分区隔离（32243d1 独立实现）"
+        }
+      ],
+      "rejected": [
+        {
+          "commit": "819d15e",
+          "note": "直接粘贴 @<连接名> 激活：强绑定即将淘汰的 Quill 编辑器，切 Lexical 退化为纯文本"
+        },
+        {
+          "commit": "a1ac43e",
+          "note": "Quill 异步 paste 防双插（819d15e 配套）：同上不采纳"
+        },
+        {
+          "commit": "f9e9f21",
+          "note": "扩展侧可视化记忆库注入：与原生 workspace_memory + 云端记忆重叠"
+        },
+        {
+          "commit": "d3baa7b",
+          "note": "防失忆账本 UI：与 workspace_memory 重叠"
+        },
+        {
+          "commit": "791e421",
+          "note": "工具上限桌面弹窗：与 Sidecar HUD 收口原则冲突"
+        },
+        {
+          "commit": "50024ff",
+          "note": "内置可见浏览器与 Cookie 同步：与 ArcPilot 后台无焦点 CDP 路线冲突"
+        },
+        {
+          "commit": "42607c4",
+          "note": "内置可见浏览器：同上不采纳"
+        }
+      ]
+    },
+    {
+      "name": "win-mcp-guard",
+      "role": "reference",
+      "remote": "https://github.com/Tookiiiii/win-mcp-guard.git",
+      "local_path": "E:\\job\\references\\win-mcp-guard",
+      "default_branch": "main",
+      "synced_version": "v0.6.0",
+      "synced_commit": "ece73c1",
+      "last_audited": "2026-12-22",
+      "adopted": [
+        {
+          "commit": "ece73c1",
+          "note": "精选落地 4 项：隧道防僵死与热重连、全出站脱敏盾（f363651）、spill 短码日志闭环、非 SSE GZip（237e820）"
+        }
+      ],
+      "rejected": [
+        {
+          "commit": "ece73c1",
+          "note": "明确否决 4 项（详见 UPSTREAM_SYNC.md 4.4）：托盘一键急停、$env: 正则拦截、windows_shell 内联父进程、常驻 PowerShell 进程池"
+        }
+      ]
+    },
+    {
+      "name": "somebodil-local-mcp",
+      "role": "reference",
+      "remote": "https://github.com/somebodil/local-mcp-bridge-server.git",
+      "local_path": "E:\\job\\references\\somebodil-local-mcp",
+      "default_branch": "main",
+      "synced_version": "0.15.1",
+      "synced_commit": "f3cc371",
+      "last_audited": "2026-12-22",
+      "adopted": [
+        {
+          "commit": "275495f",
+          "note": "project_edit.py 首个分叉行诊断提示（7c577a3 合入）"
+        }
+      ],
+      "rejected": [
+        {
+          "commit": "d02e411",
+          "note": "宽松匹配 old_string：project_edit.py 已有三层缩进容错与软锚点"
+        }
+      ]
+    },
+    {
+      "name": "codeTree",
+      "role": "reference",
+      "remote": "https://github.com/ThinkyMiner/codeTree.git",
+      "local_path": "E:\\job\\references\\codeTree",
+      "default_branch": "main",
+      "synced_version": "619513c",
+      "synced_commit": "619513c",
+      "last_audited": "2026-12-22",
+      "adopted": [],
+      "rejected": []
+    },
+    {
+      "name": "gemlatch",
+      "role": "reference",
+      "remote": "https://github.com/DicSeek/gemlatch.git",
+      "local_path": "E:\\job\\references\\gemlatch",
+      "default_branch": "main",
+      "synced_version": "v0.8.0",
+      "synced_commit": "c5b9827",
+      "last_audited": "2026-12-22",
+      "adopted": [],
+      "rejected": []
+    },
+    {
+      "name": "gemini-app2api",
+      "role": "reference",
+      "remote": "https://github.com/ShawTim/gemini-app2api.git",
+      "local_path": "E:\\job\\references\\gemini-app2api",
+      "default_branch": "main",
+      "synced_version": "v1.19.1+",
+      "synced_commit": "e292b9e",
+      "last_audited": "2026-12-22",
+      "adopted": [],
+      "rejected": []
+    }
+  ]
+}

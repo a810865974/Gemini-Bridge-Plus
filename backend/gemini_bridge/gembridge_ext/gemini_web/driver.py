@@ -1030,6 +1030,15 @@ async def _focus_after_pill(cdp) -> bool:
     return bool(await cdp.eval(dom.FOCUS_AFTER_PILL))
 
 
+async def _strip_stray_at_after_pill(cdp, connector_name: str) -> tuple[bool, str]:
+    """Remove a single stray '@' left immediately after a mounted connector pill."""
+    if not await _focus_after_pill(cdp):
+        return False, "@"
+    await _press_key(cdp, "Backspace", 8, timeout=1.0)
+    await asyncio.sleep(0.06)
+    return _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
+
+
 async def _activate_connector(cdp, connector_name: str, result: GeminiWebResult) -> None:
     has_pill, body_text = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
     if has_pill and not body_text:
@@ -1061,10 +1070,14 @@ async def _activate_connector(cdp, connector_name: str, result: GeminiWebResult)
             await _click(cdp, matched_pt, profile="menu")
             mount_deadline = monotonic() + 0.45
             while monotonic() < mount_deadline:
-                mounted, _ = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
+                mounted, residual_body = _pill_state(await cdp.eval(_inspect_connector_pill_js(connector_name)))
                 if mounted:
-                    result.connector_activated = True
-                    return
+                    if residual_body.strip() == "@":
+                        mounted, residual_body = await _strip_stray_at_after_pill(cdp, connector_name)
+                    if mounted and not residual_body.strip():
+                        result.connector_activated = True
+                        return
+                    break
                 await asyncio.sleep(0.08)
         if attempt == 0:
             try:
@@ -1152,13 +1165,20 @@ async def _insert_prompt_text(
         await cdp.send("Input.insertText", {"text": chunk})
         if idx + 1 < len(chunks):
             await _human_sleep(0.20, 0.45)
+    last_body: str | None = None
     for _ in range(4):
         body_after = await _read_editor_body(cdp, connector_name)
+        last_body = body_after
         if body_after is not None and _body_matches_expected(body_after, norm):
             result.input_method = "chunked_insert_text"
             return
         await asyncio.sleep(0.05)
-    raise CdpError("Chunked prompt insertion verification failed (incomplete editor text or missing connector pill)")
+    head_preview = repr((last_body or "")[:60])
+    raise CdpError(
+        f"Chunked prompt insertion verification failed "
+        f"(hasPill={last_body is not None}, actualLen={len(last_body or '')}, "
+        f"expectedLen={len(norm)}, head={head_preview})"
+    )
 
 
 async def _prepare_submission(
