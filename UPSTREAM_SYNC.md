@@ -4,6 +4,7 @@
 
 - **底座（Core）**：`Sword-New-New/Gemini-Bridge` `v0.2.3` (`89716d2`，已于 `f66cf1f` 完成核心与扩展选择性同步)
 - **扩展模块与视觉语言（Extensions & UI）**：`mingzi206-gh/GemBridge` `v0.8.0` 基底 + `v0.11.3` 精选补丁（`fc17631` 多文本块合并、`0e54410` SWR 工具缓存刷新、`15f3f29` NTFS 硬链接校验、`72de466` git 参数加固，已于 `7c577a3` 合入；另借鉴 `somebodil-local-mcp` `275495f` 补齐 `project_edit.py` 首个分叉行诊断提示）
+- **安全与传输参考项目（References）**：`Tookiiiii/win-mcp-guard` `v0.6.0`（MIT，本机参考目录 `E:\job\references\win-mcp-guard`，已于 `f363651` 与 `237e820` 完成 Phase 1 & 2 精选借鉴，详见 4.4 节）
 
 ## 1. 外挂独立层（上游更新时可整体替换或独立维护）
 
@@ -15,6 +16,10 @@
 | `backend/gemini_bridge/gembridge_ext/compact.py` | 框架感知测试/构建日志压缩器（移植自 `GemBridge/gateway/verify_and_compact.py`） |
 | `backend/gemini_bridge/gembridge_ext/checkpoints.py` | 改前自动文件快照与原子回滚存储（`<state_dir>/checkpoints/`） |
 | `backend/gemini_bridge/gembridge_ext/hub_bridge.py` | 将 `McpHub` 与 `CheckpointStore` 接到 `Gemini-Bridge` 的 `PluginContext` 与 `native_host` |
+| `backend/gemini_bridge/gembridge_ext/tunnel_watchdog.py` | 隧道日志僵死监测与自动重连循环（借鉴 `win-mcp-guard` 思路，独立实现） |
+| `backend/gemini_bridge/gembridge_ext/redactor.py` | 全出站脱敏盾 + 动态 per-`state_dir` 精确密钥池（借鉴 `win-mcp-guard` 思路，独立实现） |
+| `backend/gemini_bridge/gembridge_ext/spill_store.py` | `spill:<6位短码>` 长日志安全句柄登记表（绑定 `cid`/`project`/`(st_dev, st_ino)`，借鉴 `win-mcp-guard` 思路，独立实现） |
+| `backend/gemini_bridge/gembridge_ext/gzip_middleware.py` | 纯 ASGI 非 SSE GZip 压缩中间件（4 MiB 有界缓冲、SSE/附件/206 透传、`>100KB` 线程卸载） |
 | `desktop_ui_v2/` | 独立宽屏桌面控制台皮肤（`GemBridge` 三主题风格 + `Gemini-Bridge` `pywebview` API）；不修改原版 `extension/src/` |
 
 ## 2. `Gemini-Bridge` 核心挂载点与本地修复
@@ -61,3 +66,16 @@ gemini-bridge app
 - **暂缓 P2 待选清单（先不改，后续更新时顺带提及评估）**：
   1. **Codex 协议减噪与临时分支盲审（`codex_rpc.py`）**：`initialize` 传 `optOutNotificationMethods` 降 IPC 噪音、`thread/fork(ephemeral=True)` 复用热缓存开一次性审查分支。**前置条件**：先实测本机 Codex CLI 版本是否支持，并确保不破坏现有看门狗的活跃时间戳刷新逻辑（防安静干重活时误判超时）。
   2. **后台增量 Tree-sitter + SQLite 符号索引（参考 `codeTree`）**：跨语言 `<20ms` 符号/调用链查询与 `git diff` 影响面分析。**前置条件**：仅当后续面对数千文件/多语言超大型仓库且现有 `project_inspect` 明显变慢时再引入，需权衡 Windows 原生依赖打包与分支切换/外部编辑的索引失效维护成本。
+
+### 4.4 2026-12-22 参考项目 `Tookiiiii/win-mcp-guard` (`v0.6.0`, MIT) 采纳与否决备忘
+- **参考仓库**：`https://github.com/Tookiiiii/win-mcp-guard`（本机克隆 `E:\job\references\win-mcp-guard`，基准版本 `v0.6.0`），后续同步参考项目时纳入检查列表。
+- **已采纳并落地**：
+  1. **隧道防僵死与一键热重连（Phase 1-1，`f363651`）**：补齐 Named Tunnel `--protocol http2`、`tunnel_watchdog.py` 日志错误率/静默僵死监测，以及 `desktop_ui.py` 托盘「重连隧道」热重建。
+  2. **全出站脱敏盾与动态精确密钥池（Phase 1-2，`f363651`；假密钥测试防误报 `bbb1203`）**：新增 `redactor.py`（按 `state_dir` 动态加载本机精确密钥 + 常见凭证模式），薄挂载到 `raw_log.py`（流式防跨块切断）、`command_runtime.py`、`workspace_memory.py` 及 `permission_engine.py` 出站口。
+  3. **`spill:<6位短码>` 长日志安全可读闭环（Phase 2-1，`237e820`）**：新增 `spill_store.py` 绑定连接 `cid`、命令所属 `project` 与文件身份 `(st_dev, st_ino)`，`CommandResult`/`run_checks` 附带 `spill_handle`（保留 `full_log_path`/`full_log_lines` 向后兼容），复用既有 `read_file` 与 `permission_scope.py` 实现零新增 MCP 工具的跨 `state_dir` 安全分页读取。
+  4. **ASGI 非 SSE GZip 响应压缩（Phase 2-2，`237e820`）**：新增 `gzip_middleware.py` 挂载于 `service.py`，`>=1KB` 文本/JSON 压缩、`>100KB` 走 `asyncio.to_thread`、`4 MiB` 有界缓冲超限零拷贝透传，严格跳过 SSE、`HEAD`、附件下载与 `206`/`Content-Range`，自动弱化强 `ETag` 并合并 `Vary: Accept-Encoding`。
+- **明确未采纳 / 搁置的功能及原因（避免后续重复评估）**：
+  1. **托盘/HUD「一键急停」+ 中文急停意图自动升 `steer`（原 Phase 2-2）**：日常使用直接停止当前任务即可覆盖需求，几乎不存在多任务同时失控需全局急停的场景；额外增加全局刹车入口与中文意图拦截属于冗余复杂度。
+  2. **`command_policy.py` `$env:` 敏感路径展开拦截（原 Phase 3-1）**：当前 `windows_prefix` 允许字符集本就不含 `$` 与 `%`，携带环境变量的命令已无法走前缀自动放行、必然进入人工审批；叠加 Phase 1 全出站脱敏盾后，纯正则拦截易被 PowerShell 变形绕过且易误伤正常脚本，边际收益过低。
+  3. **`windows_shell.py` 启动包装层内联进父进程（原 Phase 3-2）**：单次短命令仅省约 100–200ms，却需将低层 Win32 `CreateProcessW` / `DuplicateHandle` / `StartupInfoEx` 句柄隔离迁入常驻主服务进程，放大并发句柄泄漏与死锁风险，性价比不划算。
+  4. **常驻 PowerShell 进程池（`win-mcp-guard` 原版方案）**：会引入跨命令工作目录与环境变量污染，且破坏当前每条命令独立 Windows Job Object 强隔离与整棵进程树清理保障。
