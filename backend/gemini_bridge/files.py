@@ -244,9 +244,13 @@ def _attach_scope_guards(result: dict, bridge_dir) -> None:
             closed_loop_review=effective_rev,
             copilot_closed_loop_review=effective_cw_rev,
         )
-        if effective_rev == "off":
+        if effective_rev == "off" and effective_cw_rev == "off":
             skill_guard += (
-                "闭环审查已关闭(review=off)：除非用户本轮显式要求，改完代码后直接验收交付，勿自动调用 gemini_web 审查。"
+                "闭环审查已关闭(review=off, cwReview=off)：除非用户本轮显式要求，改完代码后直接验收交付，勿自动调用审查。"
+            )
+        elif effective_rev == "off":
+            skill_guard += (
+                f"Gemini Web 闭环审查已关闭(review=off)，Copilot Web 独立审查已开启(cwReview={effective_cw_rev})：按最新写盘回执 pilotGuard 与用户本轮显式指令执行。"
             )
         elif effective_rev == "all":
             skill_guard += (

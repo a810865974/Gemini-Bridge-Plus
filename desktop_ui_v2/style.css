@@ -847,8 +847,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 }
 .me-engine-card.me-row-disabled .me-engine-body,
 .me-web-sub.me-row-disabled .me-gw-grid,
-.me-web-sub.me-row-disabled .me-web-sub-inline,
-.me-web-sub.me-row-disabled .me-gw-live-hint {
+.tp-sub-row.me-row-disabled .tp-sub-main {
   opacity: 0.52;
 }
 .me-engine-summary {
@@ -1076,7 +1075,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 }
 .me-gw-advanced > summary .gb-chevron-svg {
   transform: rotate(0deg);
-  transition: transform var(--anim-fast) var(--anim-ease);
+  transition: transform var(--anim-drawer) var(--anim-ease);
 }
 .me-gw-advanced[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   transform: rotate(90deg);

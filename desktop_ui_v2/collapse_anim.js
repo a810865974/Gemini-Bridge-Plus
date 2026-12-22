@@ -48,6 +48,16 @@
     return root && (root.scrollTop || 0) > 0.5 ? root : null;
   }
 
+  function cancelCollapseScroll(ownerEl) {
+    let el = ownerEl?.parentElement || null;
+    while (el) {
+      activeScrollSync.get(el)?.stop?.(true);
+      el = el.parentElement;
+    }
+    const root = typeof document !== "undefined" ? document.scrollingElement : null;
+    if (root) activeScrollSync.get(root)?.stop?.(true);
+  }
+
   function syncCollapseScroll(ownerEl, shrinkPx) {
     if (!ownerEl || !(shrinkPx > 0.5) || !canAnimate(ownerEl)) return null;
     const scroller = findScrolledContainer(ownerEl);
@@ -65,7 +75,8 @@
       scroller.style.paddingBottom = `${basePad + extraPad}px`;
     }
     const { duration } = getTiming();
-    const startMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    let startMs = null;
+    let lastWrittenTop = startTop;
     let rafId = 0;
     let stopped = false;
     const events = ["wheel", "touchstart", "pointerdown"];
@@ -86,10 +97,16 @@
     };
     const tick = (now) => {
       if (stopped) return;
-      const elapsed = Math.max(0, (now || Date.now()) - startMs);
+      const curTop = Number(scroller.scrollTop) || 0;
+      if (Math.abs(curTop - lastWrittenTop) > 2) { stop(true); return; }
+      const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
+      if (startMs === null) startMs = ts;
+      const elapsed = Math.max(0, ts - startMs);
       const raw = duration > 0 ? Math.min(1, elapsed / duration) : 1;
       const eased = easeOutCubicBezier(raw);
-      scroller.scrollTop = startTop + (targetTop - startTop) * eased;
+      const nextTop = startTop + (targetTop - startTop) * eased;
+      scroller.scrollTop = nextTop;
+      lastWrittenTop = Number(scroller.scrollTop) || 0;
       if (raw >= 1) { stop(false); return; }
       rafId = requestAnimationFrame(tick);
     };
@@ -245,6 +262,7 @@
     rotate(findCaret(), angle);
     const newOwnerH = nextOwner?.getBoundingClientRect().height || 0;
     if (expanded) {
+      cancelCollapseScroll(nextOwner);
       const targetH = next.getBoundingClientRect().height || 0;
       const startH = Math.max(0, Math.min(targetH, targetH - (newOwnerH - oldOwnerH)));
       animate(next, measure(next, startH), measure(next, targetH));
@@ -334,7 +352,7 @@
     details.open = true;
     body.inert = !expanded;
     rotate(caret, angle);
-    const scrollSync = shrinkPx > 0 ? syncCollapseScroll(details, shrinkPx) : null;
+    const scrollSync = shrinkPx > 0 ? syncCollapseScroll(details, shrinkPx) : (cancelCollapseScroll(details), null);
     animate(body, from, expanded ? measure(body) : measure(null), () => {
       scrollSync?.stop(false);
       details.open = expanded;
@@ -344,5 +362,5 @@
     });
   });
 
-  window.collapseAnim = { redraw, show, isOpen, syncCollapseScroll };
+  window.collapseAnim = { redraw, show, isOpen, syncCollapseScroll, cancelCollapseScroll };
 })();

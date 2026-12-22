@@ -435,6 +435,7 @@ def build_review_policy(
     mode: Any, *, gemini_web_enabled: bool = True, changed_files=(),
     diff_lines: int | None = None, verify_exit_code: int | None = None, job_id: str = "",
     final_status: str = "completed",
+    copilot_mode: Any = None, copilot_web_enabled: bool | None = None,
 ) -> dict[str, str]:
     from .config import normalize_closed_loop_review_mode
 
@@ -448,10 +449,14 @@ def build_review_policy(
     elif verification == "failed":
         skip_reason = "verification_failed"
     if skip_reason:
-        return {
+        out = {
             "mode": mode, "decision": "skip", "reason": skip_reason, "verification": verification,
             "jobId": job_id, "tag": "",
         }
+        if copilot_mode is not None:
+            out["cwTag"] = ""
+            out["cwDecision"] = "skip"
+        return out
     tag, decision = classify_closed_loop_review(
         mode, gemini_web_enabled=gemini_web_enabled, changed_files=changed_files, diff_lines=diff_lines,
     )
@@ -461,10 +466,20 @@ def build_review_policy(
         reason = "review_engine_unavailable"
     else:
         reason = tag.partition("(")[2].rstrip(")") or "all"
-    return {
+    out = {
         "mode": mode, "decision": decision, "reason": reason, "verification": verification,
         "jobId": job_id, "tag": tag,
     }
+    if copilot_mode is not None:
+        cw_tag, cw_decision = classify_closed_loop_review(
+            copilot_mode,
+            gemini_web_enabled=bool(copilot_web_enabled),
+            changed_files=changed_files,
+            diff_lines=diff_lines,
+        )
+        out["cwTag"] = cw_tag
+        out["cwDecision"] = cw_decision
+    return out
 
 
 def _count_unified_diff_lines(diff_text: str) -> int:

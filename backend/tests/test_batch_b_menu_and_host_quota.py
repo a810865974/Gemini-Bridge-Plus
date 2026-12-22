@@ -223,7 +223,7 @@ class TestBatchBFrontendStaticAssertions(unittest.TestCase):
             'id="btn-me-gw-restart"',
             'id="me-gw-enabled"',
             'id="me-gw-model"',
-            'data-me-test="gemini_web"',
+            'id="me-cw-closed-loop"',
             'id="me-gw-effort"',
             'id="me-gw-closed-loop"',
             'data-me-test="gemini_web"',
@@ -302,6 +302,15 @@ class TestBatchBFrontendStaticAssertions(unittest.TestCase):
             wm_disabled = build_write_tool_pilot_guard(state_dir, changed_files=["backend/app.py"])
             self.assertIn("cw=off", wm_disabled)
             self.assertIn("cwReview=off", wm_disabled)
+
+            from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import build_review_policy
+            pol = build_review_policy(
+                "off", gemini_web_enabled=True, changed_files=["backend/app.py"],
+                verify_exit_code=0, copilot_mode="smart", copilot_web_enabled=True,
+            )
+            self.assertEqual(pol["decision"], "off")
+            self.assertEqual(pol["cwDecision"], "needed")
+            self.assertIn("smart:needed", pol["cwTag"])
 
 
 if __name__ == "__main__":

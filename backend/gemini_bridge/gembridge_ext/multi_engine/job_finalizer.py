@@ -55,12 +55,20 @@ def finalize_terminal_job(
                     changed_files=job["changedFiles"], final_status=final_status,
                     diff_lines=_count_unified_diff_lines(str(diff_info.get("diffSummary") or "")),
                     verify_exit_code=job.get("verifyExitCode"), job_id=job.get("jobId", ""),
+                    copilot_mode=cfg.get("copilotWebClosedLoopReview", "smart"),
+                    copilot_web_enabled=bool(cfg.get("copilotWebEnabled", True)),
                 )
             if policy and policy["tag"]:
                 rev_tag, rev_decision = policy["tag"], policy["decision"]
+                cw_tag, cw_decision = policy.get("cwTag", ""), policy.get("cwDecision", "")
                 if rev_decision == "needed":
+                    cw_hint = f"（并发 Copilot Web: cwReview={cw_tag}）" if cw_decision == "needed" else ""
                     job["notes"].append(
-                        f"[闭环审查 | {rev_tag}] 请用 gemini_web 盲审本次改动并在修复后同会话复审至无 P0/P1/P2（除非用户本轮显式要求跳过）。"
+                        f"[闭环审查 | {rev_tag}] 请用 gemini_web 盲审本次改动并在修复后同会话复审至无 P0/P1/P2{cw_hint}（除非用户本轮显式要求跳过）。"
+                    )
+                elif cw_decision == "needed":
+                    job["notes"].append(
+                        f"[闭环审查 | review={rev_tag} | cwReview={cw_tag}] Gemini Web 闭环审查未触发，但 Copilot Web 独立闭环审查已开启，请按规则执行 Copilot Web 审查（除非用户本轮显式要求跳过）。"
                     )
                 elif rev_decision == "skip":
                     job["notes"].append(

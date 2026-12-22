@@ -15,7 +15,9 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   let _meEnv = null;
   let _meFlashTimer = null;
   let _meModelsRequest = null;
+  let _meModelsRequestForce = false;
   let _meModelsSeenRequest = null;
+  let _meDrawerScrollSync = null;
 
   function _setRoundedTip(el, text) {
     if (!el) return;
@@ -393,9 +395,13 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   }
 
   function loadMultiEngineModels(force = false) {
-    if (_meModelsRequest) return _meModelsRequest;
+    if (_meModelsRequest) {
+      if (!force || _meModelsRequestForce) return _meModelsRequest;
+      return _meModelsRequest.catch(() => {}).then(() => loadMultiEngineModels(true));
+    }
     const envEl = document.getElementById("me-env-status");
     if (envEl && force) envEl.textContent = t("eng.fetching");
+    _meModelsRequestForce = Boolean(force);
     _meModelsRequest = (async () => {
       try {
         const res = await bgDispatch("multi_engine.models.list", { force }, { signal: getViewSignal() });
@@ -413,8 +419,11 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
           const aCnt = (res.data.agyModels || []).length;
           _meFlashStatus(t("eng.synced", { codex: codex.shortName, agy: agy.shortName, cCnt, aCnt }));
         }
+      } catch (err) {
+        if (force) toast(err?.message || t("eng.fetchFailed"), true);
       } finally {
         _meModelsRequest = null;
+        _meModelsRequestForce = false;
         const currentEnv = document.getElementById("me-env-status");
         if (currentEnv && !currentEnv.classList.contains("me-saved-flash")) {
           currentEnv.textContent = "";
@@ -544,15 +553,11 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       const onCurrent = rawState === "current_desktop";
       toggleBtn.dataset.gwAction = onCurrent ? "secondary" : "show";
       toggleBtn.textContent = t(onCurrent ? "eng.gw.moveBackSecondary" : "eng.gw.showWindow");
-      const tip = t(onCurrent ? "eng.gw.moveBackSecondaryTip" : "eng.gw.showWindowTip");
-      toggleBtn.title = tip;
-      toggleBtn.setAttribute("data-gb-tip", tip);
+      _setRoundedTip(toggleBtn, t(onCurrent ? "eng.gw.moveBackSecondaryTip" : "eng.gw.showWindowTip"));
     }
     if (show2Btn && !show2Btn.dataset.busy) {
       show2Btn.textContent = t("eng.gw.showWindow");
-      const tip = t("eng.gw.showLoginTip");
-      show2Btn.title = tip;
-      show2Btn.setAttribute("data-gb-tip", tip);
+      _setRoundedTip(show2Btn, t("eng.gw.showLoginTip"));
     }
   }
 
@@ -635,7 +640,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
         }
         liveHint = formatGeminiWebLiveHint(state.meGwProbe);
       } else if (data.ok && (engine === "agy" || engine === "codex")) {
-        loadMultiEngineModels(true);
+        loadMultiEngineModels(true).catch(() => {});
       }
       const baseDetail = `${data.message || ""}${data.binary ? ` · ${data.binary}` : ""}`.trim();
       const detail = liveHint ? `${baseDetail ? `${baseDetail} · ` : ""}${liveHint}` : baseDetail;
@@ -790,7 +795,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     <span class="me-engine-name">${esc(t("eng.webCollab"))}</span>
                     ${statusPill("me-status-web-collab", webCollabOn)}
                     <span class="pill me-gw-state-pill state-closed" id="me-gw-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9222 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
-                    <button type="button" class="pill me-action-pill" id="btn-me-gw-window-toggle" data-gw-action="show" data-gb-tip="${esc(t("eng.gw.showWindowTip"))}" title="${esc(t("eng.gw.showWindowTip"))}">${esc(t("eng.gw.showWindow"))}</button>
+                    <button type="button" class="pill me-action-pill" id="btn-me-gw-window-toggle" data-gw-action="show" data-gb-tip="${esc(t("eng.gw.showWindowTip"))}">${esc(t("eng.gw.showWindow"))}</button>
                   </span>
                   <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleWebCollab"))}">
                     <input type="checkbox" id="me-web-collab-enabled" ${webCollabOn ? "checked" : ""} />
@@ -893,7 +898,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                       </label>
                     </div>
                     <div class="me-gw-advanced-actions">
-                      <button type="button" class="pill me-action-pill" id="btn-me-gw-restart" data-gb-tip="${esc(t("eng.gw.restartChromeTip"))}" title="${esc(t("eng.gw.restartChromeTip"))}">${esc(t("eng.gw.restartChrome"))}</button>
+                      <button type="button" class="pill me-action-pill" id="btn-me-gw-restart" data-gb-tip="${esc(t("eng.gw.restartChromeTip"))}">${esc(t("eng.gw.restartChrome"))}</button>
                     </div>
                   </details>
                 </div>
@@ -904,7 +909,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     <span>${esc(t("eng.gw.hostQuotaTitle"))}</span>
                     ${statusPill("me-status-gw2", cfg.geminiWeb2Enabled === true)}
                     <span class="pill me-gw-state-pill state-closed" id="me-gw2-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9223 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
-                    <button type="button" class="pill me-action-pill" id="btn-me-gw2-show" data-gb-tip="${esc(t("eng.gw.showLoginTip"))}" title="${esc(t("eng.gw.showLoginTip"))}">${esc(t("eng.gw.showWindow"))}</button>
+                    <button type="button" class="pill me-action-pill" id="btn-me-gw2-show" data-gb-tip="${esc(t("eng.gw.showLoginTip"))}">${esc(t("eng.gw.showWindow"))}</button>
                   </div>
                 </div>
                 <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: t("eng.gw.hostQuotaTitle") }))}">
@@ -1095,8 +1100,10 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       const slot = document.getElementById("me-drawer-slot");
       const btn = meExpandTarget.querySelector(".me-expand-btn");
       const expanded = !state.meExpanded;
+      _meDrawerScrollSync?.stop?.(true);
+      _meDrawerScrollSync = null;
       if (!expanded && slot) {
-        window.collapseAnim?.syncCollapseScroll?.(card, slot.getBoundingClientRect().height || 0);
+        _meDrawerScrollSync = window.collapseAnim?.syncCollapseScroll?.(card, slot.getBoundingClientRect().height || 0) || null;
       }
       const label = expanded ? t("eng.collapse") : t("eng.expand");
       state.meExpanded = expanded;
