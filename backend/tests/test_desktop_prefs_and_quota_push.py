@@ -93,6 +93,72 @@ class DesktopPrefsAndQuotaPushTests(unittest.TestCase):
             finally:
                 watcher.stop()
 
+    def test_cross_process_inflight_marker_prevents_duplicate_gemini_web_quota_fetch(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            mgr_backend = MultiEngineManager(state_dir)
+            mgr_ui = MultiEngineManager(state_dir)
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            fetch_calls = 0
+
+            async def _slow_fetch(_cfg, *, force_reload=True, engine="gemini_web"):
+                nonlocal fetch_calls
+                fetch_calls += 1
+                entered.set()
+                await release.wait()
+                return {"ok": True, "web5h": {"remaining": 75}, "web7d": {"remaining": 10}}
+
+            async def _scenario() -> None:
+                with (
+                    patch.object(mgr_backend._quota_models, "_read_gemini_web_quota", side_effect=_slow_fetch),
+                    patch.object(mgr_ui._quota_models, "_read_gemini_web_quota", new_callable=AsyncMock) as ui_fetch,
+                ):
+                    backfill_task = asyncio.create_task(mgr_backend._capture_post_run_quota("gemini_web"))
+                    await entered.wait()
+
+                    # Desktop UI receives quota push while backend backfill is still in flight -> must NOT fetch again
+                    snap_mid = await mgr_ui.get_dual_quota(force=False, engine="gemini_web")
+                    self.assertIsInstance(snap_mid, dict)
+                    ui_fetch.assert_not_called()
+
+                    # Backend finishes and writes quota_cache.json + clears marker
+                    release.set()
+                    out = await backfill_task
+                    self.assertEqual(out, {"web5h": 75, "web7d": 10})
+                    self.assertEqual(fetch_calls, 1)
+                    self.assertFalse(mgr_ui._quota_models._is_quota_fetch_inflight("gemini_web"))
+
+                    # Subsequent UI passive poll reads fresh disk cache within 15s TTL with 0 CDP calls
+                    snap_after = await mgr_ui.get_dual_quota(force=False, engine="gemini_web")
+                    self.assertEqual((snap_after.get("web5h") or {}).get("remaining"), 75)
+                    ui_fetch.assert_not_called()
+
+                    # Exception cleanup & token protection + expired TTL fallback
+                    with patch.object(mgr_backend._quota_models, "_read_gemini_web_quota", side_effect=RuntimeError("cdp fail")):
+                        await mgr_backend._capture_post_run_quota("gemini_web")
+                    self.assertFalse(mgr_ui._quota_models._is_quota_fetch_inflight("gemini_web"))
+
+                    m1 = mgr_backend._quota_models._touch_inflight_marker("gemini_web")
+                    m2 = mgr_ui._quota_models._touch_inflight_marker("gemini_web")
+                    mgr_backend._quota_models._clear_inflight_marker(m1)
+                    self.assertTrue(mgr_ui._quota_models._is_quota_fetch_inflight("gemini_web"))
+                    mgr_ui._quota_models._clear_inflight_marker(m2)
+                    self.assertFalse(mgr_ui._quota_models._is_quota_fetch_inflight("gemini_web"))
+
+                    stale = mgr_ui._quota_models._inflight_marker_path("gemini_web")
+                    stale.write_text("stale", encoding="utf-8")
+                    import os, time
+                    old_ts = time.time() - 30.0
+                    os.utime(stale, (old_ts, old_ts))
+                    self.assertFalse(mgr_ui._quota_models._is_quota_fetch_inflight("gemini_web"))
+
+            asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

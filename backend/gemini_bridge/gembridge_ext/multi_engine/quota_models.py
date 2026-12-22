@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future
+import os
 from pathlib import Path
 import threading
 import time
 from typing import Any
+import uuid
 
 from ...settings import read_json, write_json
 from .agy_runner import _fetch_agy_models_official
@@ -273,6 +275,39 @@ class QuotaModelsManager:
             snap["web2FetchedTs"] = now_ts
         return snap
 
+    def _inflight_marker_path(self, engine: str) -> Path:
+        return self._mgr.state / f".quota_inflight_{engine}"
+
+    def _is_quota_fetch_inflight(self, engine: str, *, ttl_s: float = 20.0) -> bool:
+        try:
+            st = self._inflight_marker_path(engine).stat()
+            age = time.time() - float(st.st_mtime)
+            return -2.0 <= age < ttl_s
+        except OSError:
+            return False
+
+    def _touch_inflight_marker(self, engine: str) -> tuple[Path, str] | None:
+        try:
+            path = self._inflight_marker_path(engine)
+            token = uuid.uuid4().hex
+            tmp = path.with_name(f"{path.name}.{token[:8]}.tmp")
+            tmp.write_text(token, encoding="utf-8")
+            os.replace(tmp, path)
+            return (path, token)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _clear_inflight_marker(marker: tuple[Path, str] | None) -> None:
+        if marker is None:
+            return
+        path, token = marker
+        try:
+            if path.read_text(encoding="utf-8").strip() == token:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     async def _read_gemini_web_quota(
         self,
         cfg: dict[str, Any],
@@ -317,15 +352,28 @@ class QuotaModelsManager:
         web2_enabled = bool(cfg.get("geminiWeb2Enabled", False))
         web2_last_ts = float((base or {}).get("web2FetchedTs") or 0.0)
 
+        if not force and target_eng in ("gemini_web", "gemini_web_2") and self._is_quota_fetch_inflight(target_eng):
+            snap = self.merge_quota_snapshot(base, cfg=cfg)
+            self._mgr._quota_cache = (time.monotonic(), dict(snap))
+            return snap
+
         if not force and base is not None:
             if not target_eng:
-                missing_web2 = web2_enabled and web2_last_ts <= 0.0
+                missing_web2 = (
+                    web2_enabled
+                    and web2_last_ts <= 0.0
+                    and not self._is_quota_fetch_inflight("gemini_web_2")
+                )
                 if not missing_web2:
                     snap = self.merge_quota_snapshot(base, cfg=cfg)
                     self._mgr._quota_cache = (time.monotonic(), dict(snap))
                     return snap
-                web2_res = await self._read_gemini_web_quota(cfg, force_reload=False, engine="gemini_web_2")
-                return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web2_res=web2_res)
+                marker = self._touch_inflight_marker("gemini_web_2")
+                try:
+                    web2_res = await self._read_gemini_web_quota(cfg, force_reload=False, engine="gemini_web_2")
+                    return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web2_res=web2_res)
+                finally:
+                    self._clear_inflight_marker(marker)
             ts_key = (
                 "codexFetchedTs" if target_eng == "codex"
                 else ("agyFetchedTs" if target_eng == "agy"
@@ -342,16 +390,24 @@ class QuotaModelsManager:
                 snap = self.merge_quota_snapshot(base, cfg=cfg)
                 self._mgr._quota_cache = (time.monotonic(), dict(snap))
                 return dict(snap)
-            web_res = await self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web")
-            return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web_res=web_res)
+            marker = self._touch_inflight_marker("gemini_web")
+            try:
+                web_res = await self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web")
+                return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web_res=web_res)
+            finally:
+                self._clear_inflight_marker(marker)
 
         if target_eng == "gemini_web_2":
             if not web2_enabled:
                 snap = self.merge_quota_snapshot(base, cfg=cfg)
                 self._mgr._quota_cache = (time.monotonic(), dict(snap))
                 return dict(snap)
-            web2_res = await self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web_2")
-            return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web2_res=web2_res)
+            marker = self._touch_inflight_marker("gemini_web_2")
+            try:
+                web2_res = await self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web_2")
+                return self._update_quota_cache_atomic(cfg=cfg, fallback_base=base, web2_res=web2_res)
+            finally:
+                self._clear_inflight_marker(marker)
 
         async def _read_codex() -> dict[str, Any]:
             try:
@@ -364,98 +420,113 @@ class QuotaModelsManager:
         agy_res: dict[str, Any] | None = None
         web_res: dict[str, Any] | None = None
         web2_res: dict[str, Any] | None = None
-        need_web = web_enabled
-        need_web2 = web2_enabled
-        if target_eng == "codex":
-            codex_res = await _read_codex()
-        elif target_eng == "agy":
-            agy_res = await _fetch_agy_quota_official()
-        else:
-            tasks: list[tuple[str, Any]] = [("codex", _read_codex()), ("agy", _fetch_agy_quota_official())]
-            if need_web:
-                tasks.append(("web", self._read_gemini_web_quota(cfg, force_reload=bool(force), engine="gemini_web")))
-            if need_web2:
-                tasks.append(("web2", self._read_gemini_web_quota(cfg, force_reload=bool(force), engine="gemini_web_2")))
-            results = await asyncio.gather(*(coro for _, coro in tasks))
-            for (k, _), r in zip(tasks, results):
-                if k == "codex":
-                    codex_res = r
-                elif k == "agy":
-                    agy_res = r
-                elif k == "web":
-                    web_res = r
-                elif k == "web2":
-                    web2_res = r
+        need_web = web_enabled and (force or not self._is_quota_fetch_inflight("gemini_web"))
+        need_web2 = web2_enabled and (force or not self._is_quota_fetch_inflight("gemini_web_2"))
+        markers: list[tuple[Path, str] | None] = []
+        try:
+            if target_eng == "codex":
+                codex_res = await _read_codex()
+            elif target_eng == "agy":
+                agy_res = await _fetch_agy_quota_official()
+            else:
+                tasks: list[tuple[str, Any]] = [("codex", _read_codex()), ("agy", _fetch_agy_quota_official())]
+                if need_web:
+                    markers.append(self._touch_inflight_marker("gemini_web"))
+                    tasks.append(("web", self._read_gemini_web_quota(cfg, force_reload=bool(force), engine="gemini_web")))
+                if need_web2:
+                    markers.append(self._touch_inflight_marker("gemini_web_2"))
+                    tasks.append(("web2", self._read_gemini_web_quota(cfg, force_reload=bool(force), engine="gemini_web_2")))
+                results = await asyncio.gather(*(coro for _, coro in tasks))
+                for (k, _), r in zip(tasks, results):
+                    if k == "codex":
+                        codex_res = r
+                    elif k == "agy":
+                        agy_res = r
+                    elif k == "web":
+                        web_res = r
+                    elif k == "web2":
+                        web2_res = r
 
-        return self._update_quota_cache_atomic(
-            cfg=cfg, fallback_base=base, codex_res=codex_res, agy_res=agy_res, web_res=web_res, web2_res=web2_res,
-        )
+            return self._update_quota_cache_atomic(
+                cfg=cfg, fallback_base=base, codex_res=codex_res, agy_res=agy_res, web_res=web_res, web2_res=web2_res,
+            )
+        finally:
+            for m in markers:
+                self._clear_inflight_marker(m)
 
     async def capture_post_run_quota(self, engine: str) -> dict[str, Any] | None:
         """Best-effort post-run remaining quota snapshot for the active engine only (never blocks or fails a job)."""
         out: dict[str, Any] = {}
         cfg = get_multi_engine_config(self._mgr.state)
         parsed: dict[str, Any] | None = None
+        need_marker = (
+            (engine == "gemini_web" and cfg.get("geminiWebEnabled", True))
+            or (engine == "gemini_web_2" and cfg.get("geminiWeb2Enabled", False))
+        )
+        inflight_marker = self._touch_inflight_marker(engine) if need_marker else None
         try:
-            if engine == "codex":
-                payload = await asyncio.wait_for(
-                    self._mgr._run_codex_probe(lambda c: c.read_rate_limits()),
-                    timeout=10.0,
-                )
-                parsed = _parse_codex_quota_payload(payload)
-                if parsed.get("ok"):
-                    for slot_key, out_key in (("gpt5h", "codex5h"), ("gpt7d", "codex7d")):
-                        info = parsed.get(slot_key) or {}
-                        rem = info.get("remaining")
-                        if isinstance(rem, int):
-                            out[out_key] = int(rem)
-                            if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
-                                self._mgr._record_cooldown("codex", float(info["resetsAt"]), f"{slot_key}_exhausted")
-            elif engine == "agy":
-                parsed = await asyncio.wait_for(_fetch_agy_quota_official(), timeout=22.0)
-                if parsed.get("ok"):
-                    for slot_key, out_key in (("agy5h", "agy5h"), ("agy7d", "agy7d")):
-                        info = parsed.get(slot_key) or {}
-                        rem = info.get("remaining")
-                        if isinstance(rem, int):
-                            out[out_key] = int(rem)
-                            if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
-                                self._mgr._record_cooldown("agy", float(info["resetsAt"]), f"{slot_key}_exhausted")
-            elif engine == "gemini_web" and cfg.get("geminiWebEnabled", True):
-                parsed = await asyncio.wait_for(
-                    self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web"),
-                    timeout=14.0,
-                )
-                if parsed.get("ok"):
-                    for slot_key, out_key in (("web5h", "web5h"), ("web7d", "web7d")):
-                        info = parsed.get(slot_key) or {}
-                        rem = info.get("remaining")
-                        if isinstance(rem, int):
-                            out[out_key] = int(rem)
-            elif engine == "gemini_web_2" and cfg.get("geminiWeb2Enabled", False):
-                parsed = await asyncio.wait_for(
-                    self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web_2"),
-                    timeout=14.0,
-                )
-                if parsed.get("ok"):
-                    for slot_key, out_key in (("web5h", "web2_5h"), ("web7d", "web2_7d")):
-                        info = parsed.get(slot_key) or {}
-                        rem = info.get("remaining")
-                        if isinstance(rem, int):
-                            out[out_key] = int(rem)
-        except Exception as exc:
-            parsed = {"ok": False, "error": str(exc)}
+            try:
+                if engine == "codex":
+                    payload = await asyncio.wait_for(
+                        self._mgr._run_codex_probe(lambda c: c.read_rate_limits()),
+                        timeout=10.0,
+                    )
+                    parsed = _parse_codex_quota_payload(payload)
+                    if parsed.get("ok"):
+                        for slot_key, out_key in (("gpt5h", "codex5h"), ("gpt7d", "codex7d")):
+                            info = parsed.get(slot_key) or {}
+                            rem = info.get("remaining")
+                            if isinstance(rem, int):
+                                out[out_key] = int(rem)
+                                if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
+                                    self._mgr._record_cooldown("codex", float(info["resetsAt"]), f"{slot_key}_exhausted")
+                elif engine == "agy":
+                    parsed = await asyncio.wait_for(_fetch_agy_quota_official(), timeout=22.0)
+                    if parsed.get("ok"):
+                        for slot_key, out_key in (("agy5h", "agy5h"), ("agy7d", "agy7d")):
+                            info = parsed.get(slot_key) or {}
+                            rem = info.get("remaining")
+                            if isinstance(rem, int):
+                                out[out_key] = int(rem)
+                                if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)):
+                                    self._mgr._record_cooldown("agy", float(info["resetsAt"]), f"{slot_key}_exhausted")
+                elif engine == "gemini_web" and cfg.get("geminiWebEnabled", True):
+                    parsed = await asyncio.wait_for(
+                        self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web"),
+                        timeout=14.0,
+                    )
+                    if parsed.get("ok"):
+                        for slot_key, out_key in (("web5h", "web5h"), ("web7d", "web7d")):
+                            info = parsed.get(slot_key) or {}
+                            rem = info.get("remaining")
+                            if isinstance(rem, int):
+                                out[out_key] = int(rem)
+                elif engine == "gemini_web_2" and cfg.get("geminiWeb2Enabled", False):
+                    parsed = await asyncio.wait_for(
+                        self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web_2"),
+                        timeout=14.0,
+                    )
+                    if parsed.get("ok"):
+                        for slot_key, out_key in (("web5h", "web2_5h"), ("web7d", "web2_7d")):
+                            info = parsed.get(slot_key) or {}
+                            rem = info.get("remaining")
+                            if isinstance(rem, int):
+                                out[out_key] = int(rem)
+            except Exception as exc:
+                parsed = {"ok": False, "error": str(exc)}
 
-        if parsed is not None and engine in VALID_ENGINES:
-            fallback = dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
-            self._update_quota_cache_atomic(
-                cfg=cfg,
-                fallback_base=fallback,
-                codex_res=parsed if engine == "codex" else None,
-                agy_res=parsed if engine == "agy" else None,
-                web_res=parsed if engine == "gemini_web" else None,
-                web2_res=parsed if engine == "gemini_web_2" else None,
-            )
+            if parsed is not None and engine in VALID_ENGINES:
+                fallback = dict(self._mgr._quota_cache[1]) if self._mgr._quota_cache is not None else None
+                self._update_quota_cache_atomic(
+                    cfg=cfg,
+                    fallback_base=fallback,
+                    codex_res=parsed if engine == "codex" else None,
+                    agy_res=parsed if engine == "agy" else None,
+                    web_res=parsed if engine == "gemini_web" else None,
+                    web2_res=parsed if engine == "gemini_web_2" else None,
+                )
+        finally:
+            self._clear_inflight_marker(inflight_marker)
         return out or None
 
     def models_cache_path(self) -> Path:
