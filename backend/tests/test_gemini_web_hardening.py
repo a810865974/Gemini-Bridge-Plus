@@ -946,10 +946,12 @@ function makeStreamResp(rid, rcid, text) {{
         ready_a = threading.Event()
         release_a = threading.Event()
         closed_a = threading.Event()
-        order: list[str] = []
+        holders: list[object] = []
 
         async def hold_on_a():
+            await runner.close_gemini_web_driver()
             drv_a = await runner.get_gemini_web_driver(ChromePoolConfig(port=9555))
+            holders.append(drv_a)
             fake_cdp = SimpleNamespace(is_connected=True)
             lease = TabLease("tab_a", "ws://a", fake_cdp, True, 0.0, 0.0)
             drv_a.pool._busy["tab_a"] = lease
@@ -957,14 +959,12 @@ function makeStreamResp(rid, rcid, text) {{
 
             async def wrapped_close():
                 await orig_close()
-                order.append("closed_a")
                 closed_a.set()
 
             drv_a.pool._close_all_locked = wrapped_close
             ready_a.set()
             await asyncio.to_thread(release_a.wait, 5.0)
-            order.append("releasing_a")
-            await drv_a.pool.release_tab(lease)
+            await runner._run_on_web_loop(drv_a.pool.release_tab(lease))
 
         def run_a():
             asyncio.set_event_loop(loop_a)
@@ -976,17 +976,13 @@ function makeStreamResp(rid, rcid, text) {{
         self.assertTrue(ready_a.wait(5.0))
 
         async def run_b():
-            async def release_soon():
-                await asyncio.sleep(0.05)
-                release_a.set()
-
-            rel = asyncio.create_task(release_soon())
+            # Persistent background web loop reuses the exact same driver across caller loops without closing.
             drv_b = await runner.get_gemini_web_driver(ChromePoolConfig(port=9555))
-            order.append("acquired_b")
-            await rel
-            self.assertTrue(closed_a.is_set())
-            self.assertEqual(order, ["releasing_a", "closed_a", "acquired_b"])
+            self.assertIs(drv_b, holders[0])
+            self.assertFalse(closed_a.is_set())
+            release_a.set()
             await runner.close_gemini_web_driver()
+            self.assertTrue(closed_a.is_set())
 
             # When the primary slot is empty, _probe_existing_tab must not populate it with default config;
             # it runs the fallback probe path guarded by _FALLBACK_PROBES[port].
@@ -1088,7 +1084,7 @@ function makeStreamResp(rid, rcid, text) {{
             # Must NOT create a replacement driver while drv1 is still draining with an active lease.
             self.assertFalse(get_task.done())
 
-            await drv1.pool.release_tab(lease)
+            await runner._run_on_web_loop(drv1.pool.release_tab(lease))
             await close_task
             drv2 = await get_task
             self.assertTrue(drv1.pool._closed)

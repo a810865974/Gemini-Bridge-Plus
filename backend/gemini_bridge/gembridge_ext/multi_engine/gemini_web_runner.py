@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import logging
 import threading
 import time
@@ -38,13 +40,15 @@ from .config import _sanitize_config
 
 logger = logging.getLogger(__name__)
 
-_DRIVER_LOOPS: dict[str, asyncio.AbstractEventLoop | None] = {k: None for k in GEMINI_WEB_ENGINES}
 _DRIVERS: dict[str, GeminiWebDriver | None] = {k: None for k in GEMINI_WEB_ENGINES}
 _LAST_BROWSER_STATES: dict[str, dict[str, Any]] = {}
 _STATE_LOCK = threading.Lock()
 _FALLBACK_PROBES: dict[int, int] = {}
 _RESTARTING_ENGINES: set[str] = set()
 _FALLBACK_PROBE_COND = threading.Condition(_STATE_LOCK)
+_WEB_LOOP: asyncio.AbstractEventLoop | None = None
+_WEB_LOOP_THREAD: threading.Thread | None = None
+_WEB_LOOP_LOCK = threading.Lock()
 
 
 def _norm_web_engine(engine: str | None) -> str:
@@ -60,66 +64,91 @@ def _web_label(engine: str | None) -> str:
     return "Gemini Web 2" if _norm_web_engine(engine) == "gemini_web_2" else "Gemini Web"
 
 
-def _get_slot_unlocked(engine: str) -> tuple[GeminiWebDriver | None, asyncio.AbstractEventLoop | None]:
-    eng = _norm_web_engine(engine)
-    return _DRIVERS.get(eng), _DRIVER_LOOPS.get(eng)
+def _get_web_loop() -> asyncio.AbstractEventLoop:
+    """Return the single persistent background event loop for Gemini Web, starting it lazily."""
+    global _WEB_LOOP, _WEB_LOOP_THREAD
+    loop = _WEB_LOOP
+    if loop is not None and not loop.is_closed() and loop.is_running():
+        return loop
+    with _WEB_LOOP_LOCK:
+        loop = _WEB_LOOP
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            return loop
+        ready = threading.Event()
+        created: list[asyncio.AbstractEventLoop] = []
+
+        def _thread_main() -> None:
+            new_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(new_loop)
+            created.append(new_loop)
+            new_loop.call_soon(ready.set)
+            try:
+                new_loop.run_forever()
+            finally:
+                try:
+                    new_loop.close()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(
+            target=_thread_main,
+            name="gb-gemini-web-loop",
+            daemon=True,
+        )
+        thread.start()
+        if not ready.wait(timeout=5.0) or not created:
+            raise RuntimeError("Failed to start persistent Gemini Web event loop")
+        _WEB_LOOP = created[0]
+        _WEB_LOOP_THREAD = thread
+        return _WEB_LOOP
 
 
-def _set_slot_unlocked(
-    engine: str,
-    drv: GeminiWebDriver | None,
-    loop: asyncio.AbstractEventLoop | None,
-) -> None:
-    eng = _norm_web_engine(engine)
-    _DRIVERS[eng] = drv
-    _DRIVER_LOOPS[eng] = loop
-
-
-async def _wait_for_owner_drain(
-    old_drv: GeminiWebDriver,
-    old_loop: asyncio.AbstractEventLoop,
-    *,
-    poll_s: float = 0.2,
-) -> None:
+async def _run_on_web_loop(coro: Any) -> Any:
+    """Schedule a coroutine on the persistent Gemini Web loop with cancellation propagation."""
+    web_loop = _get_web_loop()
     try:
-        cfut = asyncio.run_coroutine_threadsafe(old_drv.pool.drain_and_close(), old_loop)
+        cur_loop = asyncio.get_running_loop()
     except RuntimeError:
-        return
+        cur_loop = None
+    if cur_loop is web_loop:
+        return await coro
+    try:
+        cfut = asyncio.run_coroutine_threadsafe(coro, web_loop)
+    except Exception:
+        coro.close()
+        raise
     afut = asyncio.wrap_future(cfut)
     try:
-        while not afut.done():
-            if old_loop.is_closed() or not old_loop.is_running():
-                cfut.cancel()
-                return
-            try:
-                await asyncio.wait_for(asyncio.shield(afut), timeout=poll_s)
-            except TimeoutError:
-                continue
+        return await afut
     except asyncio.CancelledError:
         cfut.cancel()
         raise
 
 
-def _wait_fallback_probes_sync(port: int, timeout: float = 5.0) -> bool:
+def _on_web_loop(fn: Any) -> Any:
+    @functools.wraps(fn)
+    async def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        return await _run_on_web_loop(fn(*args, **kwargs))
+    return _wrapped
+
+
+def _wait_cond_sync(predicate: Any, timeout: float) -> bool:
     deadline = time.monotonic() + timeout
     with _FALLBACK_PROBE_COND:
-        while _FALLBACK_PROBES.get(port, 0) > 0:
+        while predicate():
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return False
             _FALLBACK_PROBE_COND.wait(timeout=rem)
         return True
+
+
+def _wait_fallback_probes_sync(port: int, timeout: float = 5.0) -> bool:
+    return _wait_cond_sync(lambda: _FALLBACK_PROBES.get(port, 0) > 0, timeout)
 
 
 def _wait_engine_restart_sync(eng: str, timeout: float = 15.0) -> bool:
-    deadline = time.monotonic() + timeout
-    with _FALLBACK_PROBE_COND:
-        while eng in _RESTARTING_ENGINES:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                return False
-            _FALLBACK_PROBE_COND.wait(timeout=rem)
-        return True
+    return _wait_cond_sync(lambda: eng in _RESTARTING_ENGINES, timeout)
 
 
 def build_chrome_pool_config(
@@ -154,34 +183,57 @@ def _pool_config_from_settings(
     return config
 
 
-def _schedule_pool_close(drv: GeminiWebDriver | None, loop: asyncio.AbstractEventLoop | None, *, wait_sec: float = 0.0) -> None:
-    if drv is None or loop is None or loop.is_closed() or not loop.is_running():
+def _schedule_pool_close(eng: str, drv: GeminiWebDriver | None, *, wait_sec: float = 0.0) -> None:
+    if drv is None:
         return
+    loop = _WEB_LOOP
+    if loop is None or loop.is_closed() or not loop.is_running():
+        with _STATE_LOCK:
+            if _DRIVERS.get(eng) is drv:
+                _DRIVERS[eng] = None
+        return
+
+    async def _drain_and_clear() -> None:
+        try:
+            await drv.pool.drain_and_close()
+        finally:
+            with _STATE_LOCK:
+                if _DRIVERS.get(eng) is drv:
+                    _DRIVERS[eng] = None
+
+    coro = _drain_and_clear()
     try:
-        fut = asyncio.run_coroutine_threadsafe(drv.pool.drain_and_close(), loop)
-        if wait_sec > 0:
-            fut.result(timeout=wait_sec)
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
     except Exception:
-        pass
+        coro.close()
+        with _STATE_LOCK:
+            if _DRIVERS.get(eng) is drv:
+                _DRIVERS[eng] = None
+        return
+    if wait_sec > 0:
+        try:
+            fut.result(timeout=wait_sec)
+        except Exception:
+            pass
 
 
 def sync_gemini_web_config(cfg: dict[str, Any]) -> None:
-    to_close: list[tuple[GeminiWebDriver, asyncio.AbstractEventLoop | None]] = []
+    to_close: list[tuple[str, GeminiWebDriver]] = []
     for eng in GEMINI_WEB_ENGINES:
         new = build_chrome_pool_config(cfg, engine=eng)
         with _STATE_LOCK:
-            drv, old_loop = _get_slot_unlocked(eng)
+            drv = _DRIVERS.get(eng)
             if drv is None:
                 continue
             old = drv.config
             if (old.port, old.profile_dir, old.chrome_path) != (new.port, new.profile_dir, new.chrome_path):
-                _set_slot_unlocked(eng, None, None)
-                to_close.append((drv, old_loop))
+                drv.pool._draining = True
+                to_close.append((eng, drv))
             else:
                 vars(old).update(vars(new))
                 drv.pool.config = old
-    for drv, old_loop in to_close:
-        _schedule_pool_close(drv, old_loop)
+    for eng, drv in to_close:
+        _schedule_pool_close(eng, drv, wait_sec=0.2)
 
 
 async def show_gemini_web_window(
@@ -217,33 +269,27 @@ async def get_gemini_web_window_states(
     return {"ok": True, "states": dict(pairs)}
 
 
+@_on_web_loop
 async def restart_gemini_web_chrome(
     cfg: dict[str, Any] | None = None, *, engine: str = "gemini_web",
 ) -> dict[str, Any]:
     eng = _norm_web_engine(engine)
     new_cfg = build_chrome_pool_config(cfg, engine=eng)
-    cur_loop = asyncio.get_running_loop()
     while True:
         with _FALLBACK_PROBE_COND:
             if eng not in _RESTARTING_ENGINES:
                 _RESTARTING_ENGINES.add(eng)
-                drv, old_loop = _get_slot_unlocked(eng)
+                drv = _DRIVERS.get(eng)
                 break
         if not await asyncio.to_thread(_wait_engine_restart_sync, eng):
             raise TimeoutError(f"等待 {eng} 重启完成超时")
     try:
         if drv is not None:
-            if old_loop is cur_loop:
-                await drv.pool.drain_and_close()
-                with _STATE_LOCK:
-                    if _get_slot_unlocked(eng)[0] is drv:
-                        _set_slot_unlocked(eng, None, None)
-                return await restart_chrome(drv.pool, new_cfg)
-            if old_loop is not None and not old_loop.is_closed() and old_loop.is_running():
-                await _wait_for_owner_drain(drv, old_loop)
+            await drv.pool.drain_and_close()
             with _STATE_LOCK:
-                if _get_slot_unlocked(eng)[0] is drv:
-                    _set_slot_unlocked(eng, None, None)
+                if _DRIVERS.get(eng) is drv:
+                    _DRIVERS[eng] = None
+            return await restart_chrome(drv.pool, new_cfg)
         return await restart_chrome(ChromeTabPool(new_cfg), new_cfg)
     finally:
         with _FALLBACK_PROBE_COND:
@@ -251,6 +297,7 @@ async def restart_gemini_web_chrome(
             _FALLBACK_PROBE_COND.notify_all()
 
 
+@_on_web_loop
 async def get_gemini_web_driver(
     config: ChromePoolConfig | None = None, *, engine: str = "gemini_web",
 ) -> GeminiWebDriver:
@@ -260,108 +307,62 @@ async def get_gemini_web_driver(
         profile_dir=(Path.home() / ".gemini-web-profile-2") if eng == "gemini_web_2" else ChromePoolConfig().profile_dir,
     )
     target_port = config.port if config is not None else default_cfg.port
-    cur_loop = asyncio.get_running_loop()
     while True:
-        need_wait_restart = False
-        need_wait_probe = False
-        need_drain = False
-        need_same_loop_drain = False
-        old_drv: GeminiWebDriver | None = None
-        old_loop: asyncio.AbstractEventLoop | None = None
+        need_wait_restart = need_wait_probe = False
+        draining_drv: GeminiWebDriver | None = None
         with _STATE_LOCK:
-            cur_drv, cur_drv_loop = _get_slot_unlocked(eng)
+            cur_drv = _DRIVERS.get(eng)
             if eng in _RESTARTING_ENGINES:
                 need_wait_restart = True
             elif _FALLBACK_PROBES.get(target_port, 0) > 0:
                 need_wait_probe = True
-            elif cur_drv_loop is cur_loop and cur_drv is not None:
-                if not (cur_drv.pool._draining or cur_drv.pool._closed):
-                    return cur_drv
-                if cur_drv.pool._draining and not cur_drv.pool._closed:
-                    need_same_loop_drain = True
-                    old_drv = cur_drv
-                else:
-                    new_drv = GeminiWebDriver(pool=ChromeTabPool(config or default_cfg))
-                    _set_slot_unlocked(eng, new_drv, cur_loop)
-                    return new_drv
+            elif cur_drv is not None and not (cur_drv.pool._draining or cur_drv.pool._closed):
+                return cur_drv
+            elif cur_drv is not None and cur_drv.pool._draining and not cur_drv.pool._closed:
+                draining_drv = cur_drv
             else:
-                old_drv, old_loop = cur_drv, cur_drv_loop
-                if (
-                    old_drv is not None
-                    and old_loop is not None
-                    and old_loop is not cur_loop
-                    and not old_loop.is_closed()
-                    and old_loop.is_running()
-                ):
-                    need_drain = True
-                else:
-                    new_drv = GeminiWebDriver(pool=ChromeTabPool(config or default_cfg))
-                    _set_slot_unlocked(eng, new_drv, cur_loop)
-                    return new_drv
+                new_drv = GeminiWebDriver(pool=ChromeTabPool(config or default_cfg))
+                _DRIVERS[eng] = new_drv
+                return new_drv
         if need_wait_restart:
-            restarted = await asyncio.to_thread(_wait_engine_restart_sync, eng)
-            if not restarted:
+            if not await asyncio.to_thread(_wait_engine_restart_sync, eng):
                 raise TimeoutError(f"等待 {eng} 浏览器重启完成超时")
-            continue
-        if need_wait_probe:
-            drained = await asyncio.to_thread(_wait_fallback_probes_sync, target_port)
-            if not drained:
+        elif need_wait_probe:
+            if not await asyncio.to_thread(_wait_fallback_probes_sync, target_port):
                 raise TimeoutError(f"等待端口 {target_port} 的页面探测释放超时")
-            continue
-        if need_same_loop_drain and old_drv is not None:
-            await old_drv.pool.drain_and_close()
+        elif draining_drv is not None:
+            await draining_drv.pool.drain_and_close()
             with _STATE_LOCK:
-                cur_drv, _ = _get_slot_unlocked(eng)
-                if cur_drv is old_drv:
-                    _set_slot_unlocked(eng, None, None)
-            continue
-        if need_drain and old_drv is not None and old_loop is not None:
-            await _wait_for_owner_drain(old_drv, old_loop)
-            with _STATE_LOCK:
-                cur_drv, _ = _get_slot_unlocked(eng)
-                if cur_drv is old_drv:
-                    _set_slot_unlocked(eng, None, None)
-            continue
+                if _DRIVERS.get(eng) is draining_drv:
+                    _DRIVERS[eng] = None
 
 
 async def close_gemini_web_driver(engine: str | None = None) -> None:
     targets = (_norm_web_engine(engine),) if engine else GEMINI_WEB_ENGINES
-    loop = asyncio.get_running_loop()
-    for eng in targets:
-        with _STATE_LOCK:
-            cur_drv, cur_loop = _get_slot_unlocked(eng)
-            if cur_loop is not loop:
-                old_drv, old_loop = cur_drv, cur_loop
-                same_loop = False
-                if not (
-                    old_drv is not None
-                    and old_loop is not None
-                    and not old_loop.is_closed()
-                    and old_loop.is_running()
-                ):
-                    _set_slot_unlocked(eng, None, None)
-                    continue
-            else:
-                same_loop = True
-                old_drv = None
-                old_loop = None
-        if not same_loop:
-            if old_drv is not None and old_loop is not None:
-                await _wait_for_owner_drain(old_drv, old_loop)
-                with _STATE_LOCK:
-                    cur_drv, _ = _get_slot_unlocked(eng)
-                    if cur_drv is old_drv:
-                        _set_slot_unlocked(eng, None, None)
-            continue
-        with _STATE_LOCK:
-            cur_drv, cur_loop = _get_slot_unlocked(eng)
-            drv = cur_drv if cur_loop is loop else None
-        if drv is not None:
-            await drv.pool.drain_and_close()
+    with _STATE_LOCK:
+        if not any(_DRIVERS.get(eng) is not None for eng in targets):
+            return
+
+    async def _close_all() -> None:
+        first_err: Exception | None = None
+        for eng in targets:
             with _STATE_LOCK:
-                cur_drv, _ = _get_slot_unlocked(eng)
-                if cur_drv is drv:
-                    _set_slot_unlocked(eng, None, None)
+                drv = _DRIVERS.get(eng)
+            if drv is None:
+                continue
+            try:
+                await drv.pool.drain_and_close()
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+            finally:
+                with _STATE_LOCK:
+                    if _DRIVERS.get(eng) is drv:
+                        _DRIVERS[eng] = None
+        if first_err is not None:
+            raise first_err
+
+    await _run_on_web_loop(_close_all())
 
 
 async def _probe_via_pool(pool: ChromeTabPool, tabs: list[dict]) -> dict[str, Any]:
@@ -371,53 +372,43 @@ async def _probe_via_pool(pool: ChromeTabPool, tabs: list[dict]) -> dict[str, An
         return await probe_mode_menu(lease.cdp)
 
 
+@_on_web_loop
 async def _probe_existing_tab(port, tabs, *, engine: str = "gemini_web"):
     eng = _norm_web_engine(engine)
-    cur_loop = asyncio.get_running_loop()
     while True:
         need_wait_probe = False
         with _STATE_LOCK:
             if eng in _RESTARTING_ENGINES:
                 raise RuntimeError("浏览器正在重启中，跳过探测")
-            drv, owner_loop = _get_slot_unlocked(eng)
+            drv = _DRIVERS.get(eng)
             if drv is None or drv.config.port != port:
                 for slot_eng in GEMINI_WEB_ENGINES:
-                    cand_drv, cand_loop = _get_slot_unlocked(slot_eng)
+                    cand_drv = _DRIVERS.get(slot_eng)
                     if cand_drv is not None and cand_drv.config.port == port:
-                        drv, owner_loop = cand_drv, cand_loop
+                        drv = cand_drv
                         break
             use_fallback = False
-            if drv is None or not (
-                drv.config.port == port
-                and (
-                    owner_loop is cur_loop
-                    or (owner_loop is not None and not owner_loop.is_closed() and owner_loop.is_running())
-                )
-            ):
+            has_live_pool = (
+                drv is not None
+                and drv.config.port == port
+                and isinstance(getattr(drv, "pool", None), ChromeTabPool)
+                and not (drv.pool._draining or drv.pool._closed)
+            )
+            if not has_live_pool:
                 if _FALLBACK_PROBES.get(port, 0) > 0:
                     need_wait_probe = True
                 else:
                     _FALLBACK_PROBES[port] = 1
                     use_fallback = True
         if need_wait_probe:
-            drained = await asyncio.to_thread(_wait_fallback_probes_sync, port, 2.0)
-            if not drained:
+            if not await asyncio.to_thread(_wait_fallback_probes_sync, port, 2.0):
                 raise RuntimeError("没有空闲的 Gemini 标签页")
             continue
         break
     if not use_fallback:
-        if owner_loop is cur_loop:
-            return await _probe_via_pool(drv.pool, tabs)
-        cfut = asyncio.run_coroutine_threadsafe(_probe_via_pool(drv.pool, tabs), owner_loop)
-        try:
-            return await asyncio.wrap_future(cfut)
-        except asyncio.CancelledError:
-            cfut.cancel()
-            raise
+        return await _probe_via_pool(drv.pool, tabs)
     try:
-        busy = set()
-        if drv and drv.config.port == port:
-            busy.update(drv.pool.get_status()["tab_ids"])
+        busy = set(drv.pool.get_status()["tab_ids"]) if (drv and drv.config.port == port) else set()
         for tab in tabs:
             ws = tab.get("wsUrl") or tab.get("webSocketDebuggerUrl")
             if not ws or tab.get("id") in busy:
@@ -441,6 +432,7 @@ async def _probe_existing_tab(port, tabs, *, engine: str = "gemini_web"):
             _FALLBACK_PROBE_COND.notify_all()
 
 
+@_on_web_loop
 async def probe_gemini_web_modes(
     cfg: dict[str, Any] | None = None, *, launch_if_needed: bool = False, engine: str = "gemini_web",
 ) -> dict[str, Any]:
@@ -461,7 +453,6 @@ async def probe_gemini_web_modes(
             async with asyncio.timeout(4):
                 info = await _probe_existing_tab(config.port, tabs, engine=eng)
         else:
-            # Native operations may run on a temporary loop. Leave the consult pool intact.
             pool = ChromeTabPool(config)
             try:
                 async with asyncio.timeout(25), pool.lease_tab() as lease:
@@ -495,7 +486,7 @@ async def get_gemini_web_status(
     custom_exe = str(chrome_path or "").strip()
     exe = custom_exe if (custom_exe and Path(custom_exe).is_file()) else (find_chrome_executable() or "")
     with _STATE_LOCK:
-        drv, _ = _get_slot_unlocked(eng)
+        drv = _DRIVERS.get(eng)
     pool_status = drv.pool.get_status() if drv is not None else {
         "max_tabs": ChromePoolConfig.max_tabs,
         "busy": 0,
@@ -525,53 +516,27 @@ async def get_gemini_web_status(
         with _STATE_LOCK:
             last_bs = dict(_LAST_BROWSER_STATES.get(eng) or {})
         return {
-            "ok": True,
-            "engine": eng,
-            "binary": exe,
-            "port": port,
-            "browser": str(version.get("Browser") or ""),
-            "geminiTabs": len(tabs),
+            "ok": True, "engine": eng, "binary": exe, "port": port,
+            "browser": str(version.get("Browser") or ""), "geminiTabs": len(tabs),
             "windowState": win_info.get("windowState", "current_desktop"),
-            "browserState": last_bs,
-            **modes,
-            "pool": pool_status,
-            "latencyMs": ms,
+            "browserState": last_bs, **modes, "pool": pool_status, "latencyMs": ms,
             "message": f"{label} CDP 已就绪（{ms}ms，{len(tabs)} 个 Gemini 标签页{cd_note}）",
         }
     except Exception:
         ms = int((time.monotonic() - t0) * 1000)
-        if exe:
-            return {
-                "ok": True,
-                "engine": eng,
-                "binary": exe,
-                "port": port,
-                "geminiTabs": 0,
-                "windowState": "closed",
-                "pool": pool_status,
-                "latencyMs": ms,
-                "message": f"已检测到本机浏览器（端口 {port} 未启动，首次调用将自动冷启动）",
-            }
+        msg = (
+            f"已检测到本机浏览器（端口 {port} 未启动，首次调用将自动冷启动）"
+            if exe else "未找到本机 Chrome/Edge/Brave，请设置 GEMINI_CHROME_PATH"
+        )
         return {
-            "ok": False,
-            "engine": eng,
-            "binary": "",
-            "port": port,
-            "geminiTabs": 0,
-            "windowState": "closed",
-            "pool": pool_status,
-            "latencyMs": ms,
-            "message": "未找到本机 Chrome/Edge/Brave，请设置 GEMINI_CHROME_PATH",
+            "ok": bool(exe), "engine": eng, "binary": exe, "port": port,
+            "geminiTabs": 0, "windowState": "closed", "pool": pool_status,
+            "latencyMs": ms, "message": msg,
         }
 
 
 async def _maybe_prune_owned_chats(
-    drv: Any,
-    res: Any,
-    state_dir: Path | None,
-    port: int,
-    *,
-    allow_register_new: bool = True,
+    drv: Any, res: Any, state_dir: Path | None, port: int, *, allow_register_new: bool = True,
 ) -> dict[str, Any] | None:
     """Best-effort record and prune older clone-owned chats without failing the turn."""
     if not getattr(res, "ok", False) or not state_dir:
@@ -582,20 +547,14 @@ async def _maybe_prune_owned_chats(
         return None
     try:
         record_owned_chat(Path(state_dir), int(port), url, create_if_missing=allow_register_new)
-        if not get_prune_candidates(
-            Path(state_dir), int(port), keep=DEFAULT_MAX_OWNED_CHATS, exclude_chat_id=chat_id,
-        ):
+        if not get_prune_candidates(Path(state_dir), int(port), keep=DEFAULT_MAX_OWNED_CHATS, exclude_chat_id=chat_id):
             return None
         pool = getattr(drv, "pool", None)
         if pool is None or not hasattr(pool, "lease_tab"):
             return None
         async with pool.lease_tab(getattr(res, "tab_id", None) or None, False) as lease:
             return await prune_old_owned_chats(
-                lease.cdp,
-                Path(state_dir),
-                int(port),
-                keep=DEFAULT_MAX_OWNED_CHATS,
-                exclude_chat_id=chat_id,
+                lease.cdp, Path(state_dir), int(port), keep=DEFAULT_MAX_OWNED_CHATS, exclude_chat_id=chat_id,
             )
     except Exception as exc:
         logger.debug("gemini_web chat pruning skipped: %s", exc)
@@ -639,37 +598,20 @@ def _build_consult_output(
 
     valid_chat_url = _resolve_target_chat_url(str(getattr(res, "url", "") or ""), "", False) if res.ok else ""
     out: dict[str, Any] = {
-        "status": status,
-        "threadId": res.tab_id or "",
-        "chatUrl": valid_chat_url,
-        "assistantText": res.text or "",
-        "error": res.error or ("" if res.ok else f"{label} {res.status}"),
-        "errorKind": error_kind,
-        "rawLog": "\n".join(raw_parts) + "\n",
+        "status": status, "threadId": res.tab_id or "", "chatUrl": valid_chat_url,
+        "assistantText": res.text or "", "error": res.error or ("" if res.ok else f"{label} {res.status}"),
+        "errorKind": error_kind, "rawLog": "\n".join(raw_parts) + "\n",
         "geminiWebMeta": {
-            "url": res.url,
-            "cid": res.cid,
-            "rid": res.rid,
-            "rcid": res.rcid,
-            "protocol": res.protocol,
-            "source": res.source,
-            "complexity": route["complexity"],
-            "modelApplied": res.model_applied,
-            "modelWarning": res.model_warning,
-            "thinkingLevelApplied": res.thinking_level_applied,
-            "thinkingLevelWarning": res.thinking_level_warning,
-            "connectorActivated": res.connector_activated,
-            "connectorWarning": res.connector_warning,
-            "inputMethod": res.input_method,
-            "tabResetReason": res.tab_reset_reason,
-            "refusalRetried": res.refusal_retried,
-            "emptyRetried": res.empty_retried,
-            "zeroSignalRetried": res.zero_signal_retried,
-            "pageVisibility": res.page_visibility,
-            "viewport": res.viewport,
-            "promptChars": len(prompt),
-            "elapsedS": round(res.elapsed_s, 2),
-            "retryAfterSec": res.retry_after_sec,
+            "url": res.url, "cid": res.cid, "rid": res.rid, "rcid": res.rcid,
+            "protocol": res.protocol, "source": res.source, "complexity": route["complexity"],
+            "modelApplied": res.model_applied, "modelWarning": res.model_warning,
+            "thinkingLevelApplied": res.thinking_level_applied, "thinkingLevelWarning": res.thinking_level_warning,
+            "connectorActivated": res.connector_activated, "connectorWarning": res.connector_warning,
+            "inputMethod": res.input_method, "tabResetReason": res.tab_reset_reason,
+            "refusalRetried": res.refusal_retried, "emptyRetried": res.empty_retried,
+            "zeroSignalRetried": res.zero_signal_retried, "pageVisibility": res.page_visibility,
+            "viewport": res.viewport, "promptChars": len(prompt),
+            "elapsedS": round(res.elapsed_s, 2), "retryAfterSec": res.retry_after_sec,
         },
     }
     if res.retry_after_sec is not None:
@@ -684,6 +626,83 @@ def _resolve_target_chat_url(target_url: str, conversation_id: str, force_new_ch
         if candidate and is_gemini_chat_url(candidate) and extract_gemini_chat_id(candidate):
             return candidate
     return ""
+
+
+def _wrap_callback_for_caller_loop(
+    cb: Any, caller_loop: asyncio.AbstractEventLoop | None, web_loop: asyncio.AbstractEventLoop,
+) -> Any:
+    if not callable(cb) or caller_loop is None or caller_loop is web_loop:
+        return cb
+    ctx = contextvars.copy_context()
+
+    def _safe_invoke(*args: Any) -> None:
+        try:
+            cb(*args)
+        except Exception:
+            pass
+
+    def _wrapped(*args: Any) -> None:
+        if not caller_loop.is_closed():
+            try:
+                caller_loop.call_soon_threadsafe(ctx.run, _safe_invoke, *args)
+            except RuntimeError:
+                pass
+
+    return _wrapped
+
+
+async def _execute_driver_turn(
+    drv: Any, prompt: str, *, ask_kwargs: dict[str, Any], cancel_event: asyncio.Event | None,
+    driver_supplied: bool, resolved_target_url: str, force_new_chat: bool,
+) -> Any:
+    with _STATE_LOCK:
+        is_managed = any(slot_drv is drv for slot_drv in _DRIVERS.values())
+    use_web = (not driver_supplied and isinstance(drv, GeminiWebDriver)) or is_managed
+
+    async def _run_turn(active_cancel: asyncio.Event | None, kwargs: dict[str, Any]) -> Any:
+        res = await drv.ask(prompt, cancel_event=active_cancel, **kwargs)
+        if res.ok and not driver_supplied and not (active_cancel is not None and active_cancel.is_set()):
+            port = int(getattr(getattr(drv, "config", None), "port", DEFAULT_CDP_PORT) or DEFAULT_CDP_PORT)
+            allow_reg = bool(not resolved_target_url and (force_new_chat or getattr(res, "tab_reset_reason", "")))
+            await _maybe_prune_owned_chats(drv, res, default_state_dir(), port, allow_register_new=allow_reg)
+        return res
+
+    if not use_web:
+        return await _run_turn(cancel_event, ask_kwargs)
+    web_loop = _get_web_loop()
+    caller_loop = asyncio.get_running_loop()
+    if caller_loop is web_loop:
+        return await _run_turn(cancel_event, ask_kwargs)
+
+    bridged = {
+        k: (_wrap_callback_for_caller_loop(v, caller_loop, web_loop)
+            if k in ("on_progress", "on_event", "on_text", "on_model_applied") else v)
+        for k, v in ask_kwargs.items()
+    }
+    web_cancel: asyncio.Event | None = None
+    cancel_bridge: asyncio.Task[None] | None = None
+    if cancel_event is not None:
+        web_cancel = asyncio.Event()
+        if cancel_event.is_set():
+            web_loop.call_soon_threadsafe(web_cancel.set)
+        else:
+            async def _bridge_cancel(src: asyncio.Event, dst: asyncio.Event) -> None:
+                await src.wait()
+                if not web_loop.is_closed():
+                    try:
+                        web_loop.call_soon_threadsafe(dst.set)
+                    except RuntimeError:
+                        pass
+            cancel_bridge = asyncio.create_task(_bridge_cancel(cancel_event, web_cancel))
+    try:
+        return await _run_on_web_loop(_run_turn(web_cancel, bridged))
+    finally:
+        if cancel_bridge is not None:
+            cancel_bridge.cancel()
+            try:
+                await cancel_bridge
+            except asyncio.CancelledError:
+                pass
 
 
 async def run_gemini_web_consult(
@@ -737,23 +756,22 @@ async def run_gemini_web_consult(
     new_chat = tab_id is None
     resolved_target_url = _resolve_target_chat_url(target_url, conversation_id, new_chat)
     strict_model = explicit_model.lower() not in ("", "auto", "web_auto")
-    res = await drv.ask(
-        prompt,
-        model=route["model"],
-        thinking_level=level,
-        complexity=route["complexity"],
-        skip_if_followup=((tab_id is not None or bool(resolved_target_url)) and explicit_model.lower() in ("", "auto")
-                          and explicit_effort in ("", "auto")),
-        strict_model=strict_model,
-        new_chat=new_chat,
-        tab_id=tab_id,
-        target_url=resolved_target_url,
-        timeout_s=float(timeout_sec),
-        cancel_event=cancel_event,
-        on_progress=on_progress,
-        on_event=on_event,
-        on_text=on_text,
-        **({"on_model_applied": on_model_applied} if on_model_applied is not None else {}),
+    ask_kwargs: dict[str, Any] = {
+        "model": route["model"], "thinking_level": level, "complexity": route["complexity"],
+        "skip_if_followup": (
+            (tab_id is not None or bool(resolved_target_url))
+            and explicit_model.lower() in ("", "auto") and explicit_effort in ("", "auto")
+        ),
+        "strict_model": strict_model, "new_chat": new_chat, "tab_id": tab_id,
+        "target_url": resolved_target_url, "timeout_s": float(timeout_sec),
+        "on_progress": on_progress, "on_event": on_event, "on_text": on_text,
+    }
+    if on_model_applied is not None:
+        ask_kwargs["on_model_applied"] = on_model_applied
+
+    res = await _execute_driver_turn(
+        drv, prompt, ask_kwargs=ask_kwargs, cancel_event=cancel_event,
+        driver_supplied=driver is not None, resolved_target_url=resolved_target_url, force_new_chat=force_new_chat,
     )
 
     _emit(on_event, time.monotonic())
@@ -761,15 +779,6 @@ async def run_gemini_web_consult(
         _emit(on_text, res.text)
     if res.ok:
         status, error_kind = "completed", ""
-        if driver is None and not (cancel_event is not None and cancel_event.is_set()):
-            port = int(getattr(getattr(drv, "config", None), "port", DEFAULT_CDP_PORT) or DEFAULT_CDP_PORT)
-            allow_register_new = bool(
-                not resolved_target_url
-                and (force_new_chat or getattr(res, "tab_reset_reason", ""))
-            )
-            await _maybe_prune_owned_chats(
-                drv, res, default_state_dir(), port, allow_register_new=allow_register_new,
-            )
     elif res.status == "cancelled":
         status, error_kind = "interrupted", "cancelled"
     else:

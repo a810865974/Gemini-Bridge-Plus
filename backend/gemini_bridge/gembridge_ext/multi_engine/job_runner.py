@@ -234,6 +234,29 @@ async def run_verify_cmds(
     return 0, "\n\n".join(chunks)
 
 
+def _read_cached_codex_models(mgr: Any) -> list[dict[str, Any]]:
+    """Read cached Codex models via mgr.get_cached_codex_models / _quota_models, tolerating Mock mgr."""
+    getter = getattr(mgr, "get_cached_codex_models", None)
+    if callable(getter):
+        res = getter()
+        if isinstance(res, list):
+            return list(res)
+    qm = getattr(mgr, "_quota_models", None)
+    if qm is not None:
+        qm_getter = getattr(qm, "get_cached_codex_models", None)
+        if callable(qm_getter):
+            res = qm_getter()
+            if isinstance(res, list):
+                return list(res)
+        qm_cache = getattr(qm, "_models_cache", None)
+        if isinstance(qm_cache, tuple) and len(qm_cache) >= 2 and isinstance(qm_cache[1], dict):
+            return list(qm_cache[1].get("codexModels") or [])
+    raw_cache = getattr(mgr, "_models_cache", None)
+    if isinstance(raw_cache, tuple) and len(raw_cache) >= 2 and isinstance(raw_cache[1], dict):
+        return list(raw_cache[1].get("codexModels") or [])
+    return []
+
+
 def _read_active_task_id(state_dir: Path) -> str:
     try:
         data = read_json(Path(state_dir) / "task_progress.json", {})
@@ -872,9 +895,13 @@ class _JobRunState:
 
     def _rollback_unstarted_job(self) -> None:
         if self.registered_job_id:
-            self.mgr._jobs.pop(self.registered_job_id, None)
-            self.mgr._cancel_events.pop(self.registered_job_id, None)
-            self.mgr._done_events.pop(self.registered_job_id, None)
+            reg = getattr(self.mgr, "_job_registry", None)
+            if reg is not None and callable(getattr(reg, "unregister_job", None)):
+                reg.unregister_job(self.registered_job_id)
+            else:
+                self.mgr._jobs.pop(self.registered_job_id, None)
+                self.mgr._cancel_events.pop(self.registered_job_id, None)
+                self.mgr._done_events.pop(self.registered_job_id, None)
         self._release_reserved_slot()
 
     async def _prepare(
@@ -890,8 +917,7 @@ class _JobRunState:
 
         cached_codex_models: list[dict[str, Any]] = []
         if self.eng == "codex":
-            if self.mgr._models_cache is not None and isinstance(self.mgr._models_cache[1], dict):
-                cached_codex_models = list(self.mgr._models_cache[1].get("codexModels") or [])
+            cached_codex_models = _read_cached_codex_models(self.mgr)
             self.eff = _resolve_supported_effort(self.eff, self.mdl, cached_codex_models)
 
         # Bind session resumption strictly to (connection_id, project_root, engine) + model guard

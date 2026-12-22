@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -12,7 +13,7 @@ from gemini_bridge.gembridge_ext.multi_engine.usage import TurnUsage
 class TestP1AuditFixes(unittest.TestCase):
     def test_restart_gemini_web_chrome_drains_pool_and_blocks_concurrent_get_driver(self) -> None:
         events: list[str] = []
-        release_restart = asyncio.Event()
+        release_restart = threading.Event()
 
         class _FakePool:
             def __init__(self) -> None:
@@ -26,27 +27,26 @@ class TestP1AuditFixes(unittest.TestCase):
 
         async def _fake_restart_chrome(pool, cfg):
             events.append("restart_start")
-            await release_restart.wait()
+            await asyncio.to_thread(release_restart.wait, 5.0)
             events.append("restart_end")
             return {"ok": True}
 
         async def _run() -> None:
-            loop = asyncio.get_running_loop()
             fake_drv = MagicMock()
             fake_drv.pool = _FakePool()
             with gwr._STATE_LOCK:
-                gwr._set_slot_unlocked("gemini_web", fake_drv, loop)
+                gwr._DRIVERS["gemini_web"] = fake_drv
                 gwr._RESTARTING_ENGINES.clear()
 
             with patch.object(gwr, "restart_chrome", side_effect=_fake_restart_chrome):
                 restart_task = asyncio.create_task(gwr.restart_gemini_web_chrome(engine="gemini_web"))
-                await asyncio.sleep(0.02)
+                await asyncio.sleep(0.05)
                 self.assertIn("drain_and_close", events)
                 self.assertIn("restart_start", events)
 
                 # Concurrent get_gemini_web_driver must wait until restart finishes
                 get_task = asyncio.create_task(gwr.get_gemini_web_driver(engine="gemini_web"))
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0.05)
                 self.assertFalse(get_task.done())
 
                 release_restart.set()
@@ -56,8 +56,9 @@ class TestP1AuditFixes(unittest.TestCase):
                 self.assertIsNotNone(new_drv)
                 self.assertIsNot(new_drv, fake_drv)
 
+            await gwr.close_gemini_web_driver("gemini_web")
             with gwr._STATE_LOCK:
-                gwr._set_slot_unlocked("gemini_web", None, None)
+                gwr._DRIVERS["gemini_web"] = None
                 gwr._RESTARTING_ENGINES.clear()
 
         asyncio.run(_run())

@@ -2,7 +2,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import Future
 from ..copilot_web.driver import copilot_model_label, normalize_copilot_model
-from ..raw_log import read_tail
 from .common import *  # noqa
 from .agy_runner import (
     _AGY_EFFORT_SUFFIX_RE,
@@ -25,6 +24,7 @@ from .hud_summarizer import (
     HudSummarizer,
     _clean_hud_text,
 )
+from .job_registry import JobRegistry
 from .quota_models import QuotaModelsManager
 from .session_store import SessionStore
 from .job_runner import (
@@ -44,9 +44,6 @@ class MultiEngineManager:
     def __init__(self, state: Path) -> None:
         self.state = state.resolve()
         self.codex = CodexRpcClient()
-        self._jobs: dict[str, dict[str, Any]] = {}
-        self._slot_inflight: dict[str, int] = {"1": 0, "2": 0}
-        self._workers: set[asyncio.Task] = set()
         self._hud = HudSummarizer(self.state, self)
         self._hud_summary_workers: set[asyncio.Task] = self._hud.workers
         self._hud_summary_keys: dict[str, set[tuple[Any, str]]] = self._hud.summary_keys
@@ -54,19 +51,92 @@ class MultiEngineManager:
         self._hud_prompt_inflight: dict[tuple[str, str], asyncio.Future[str | None]] = self._hud.prompt_inflight
         self._hud_title_cache: OrderedDict[tuple[str, str], str] = self._hud.title_cache
         self._hud_title_inflight: dict[tuple[str, str], asyncio.Future[str | None]] = self._hud.title_inflight
-        self._cancel_events: dict[str, asyncio.Event] = {}
-        self._done_events: dict[str, asyncio.Event] = {}
-        self._quota_cache: tuple[float, dict[str, Any]] | None = None
-        self._latest_5h_quota: dict[str, int] = {}
-        self._quota_file_lock = threading.Lock()
-        self._models_cache: tuple[float, dict[str, Any]] | None = None
-        self._models_guard = threading.Lock()
-        self._models_inflight: Future | None = None
+        self._job_registry = JobRegistry(on_prune_job=self._hud.clear_job)
         self._quota_models = QuotaModelsManager(self)
         self._session_store = SessionStore(self.state)
         self._sessions_lock = self._session_store.lock
         self._sessions_index: dict[str, dict[str, Any]] = self._session_store.sessions_index
         self._cooldowns: dict[str, dict[str, Any]] = self._session_store.cooldowns
+
+    @property
+    def _jobs(self) -> dict[str, dict[str, Any]]:
+        return self._job_registry.jobs
+
+    @_jobs.setter
+    def _jobs(self, value: dict[str, dict[str, Any]]) -> None:
+        self._job_registry.jobs = value
+
+    @property
+    def _slot_inflight(self) -> dict[str, int]:
+        return self._job_registry.slot_inflight
+
+    @_slot_inflight.setter
+    def _slot_inflight(self, value: dict[str, int]) -> None:
+        self._job_registry.slot_inflight = value
+
+    @property
+    def _workers(self) -> set[asyncio.Task]:
+        return self._job_registry.workers
+
+    @_workers.setter
+    def _workers(self, value: set[asyncio.Task]) -> None:
+        self._job_registry.workers = value
+
+    @property
+    def _cancel_events(self) -> dict[str, asyncio.Event]:
+        return self._job_registry.cancel_events
+
+    @_cancel_events.setter
+    def _cancel_events(self, value: dict[str, asyncio.Event]) -> None:
+        self._job_registry.cancel_events = value
+
+    @property
+    def _done_events(self) -> dict[str, asyncio.Event]:
+        return self._job_registry.done_events
+
+    @_done_events.setter
+    def _done_events(self, value: dict[str, asyncio.Event]) -> None:
+        self._job_registry.done_events = value
+
+    @property
+    def _quota_cache(self) -> tuple[float, dict[str, Any]] | None:
+        return self._quota_models._quota_cache
+
+    @_quota_cache.setter
+    def _quota_cache(self, value: tuple[float, dict[str, Any]] | None) -> None:
+        self._quota_models._quota_cache = value
+
+    @property
+    def _latest_5h_quota(self) -> dict[str, int]:
+        return self._quota_models._latest_5h_quota
+
+    @_latest_5h_quota.setter
+    def _latest_5h_quota(self, value: dict[str, int]) -> None:
+        self._quota_models._latest_5h_quota = value
+
+    @property
+    def _quota_file_lock(self) -> threading.Lock:
+        return self._quota_models._quota_file_lock
+
+    @property
+    def _models_cache(self) -> tuple[float, dict[str, Any]] | None:
+        return self._quota_models._models_cache
+
+    @_models_cache.setter
+    def _models_cache(self, value: tuple[float, dict[str, Any]] | None) -> None:
+        self._quota_models._models_cache = value
+
+    @property
+    def _models_guard(self) -> threading.Lock:
+        return self._quota_models._models_guard
+
+    @property
+    def _models_inflight(self) -> Future | None:
+        return self._quota_models._models_inflight
+
+    @_models_inflight.setter
+    def _models_inflight(self, value: Future | None) -> None:
+        self._quota_models._models_inflight = value
 
     def persistence_status(self) -> dict[str, Any]:
         return self._session_store.persistence_status()
@@ -87,78 +157,22 @@ class MultiEngineManager:
         return self._session_store.check_cooldown(engine)
 
     def _prune_jobs(self) -> None:
-        if len(self._jobs) <= MAX_JOBS:
-            return
-        ordered = sorted(self._jobs.values(), key=lambda j: j.get("createdTs", 0.0))
-        for old in ordered[:-MAX_JOBS]:
-            jid = str(old.get("jobId") or "")
-            if old.get("status") != "running":
-                self._jobs.pop(jid, None)
-                self._cancel_events.pop(jid, None)
-                self._done_events.pop(jid, None)
-                self._hud_summary_keys.pop(jid, None)
+        self._job_registry.prune_jobs()
 
     def get_job_project_id(self, job_id: str) -> str | None:
-        j = self._jobs.get(str(job_id or "").strip())
-        if not j:
-            return None
-        pid = str(j.get("projectId") or "").strip()
-        return pid or None
+        return self._job_registry.get_job_project_id(job_id)
 
     def list_jobs(
         self, *, limit: int = 20, project_id: str | None = None, include_running: bool = False,
     ) -> list[dict[str, Any]]:
-        items = sorted(self._jobs.values(), key=lambda j: j.get("createdTs", 0.0), reverse=True)
-        if project_id:
-            items = [j for j in items if str(j.get("projectId") or "") == project_id]
-        visible = items[:limit]
-        if include_running:
-            visible.extend(j for j in items[limit:] if j["status"] == "running")
-        return [
-            {
-                "jobId": j["jobId"],
-                "engine": j["engine"],
-                "model": j.get("model") or "",
-                "effort": j.get("effort") or "",
-                "readonly": bool(j.get("readonly")),
-                "status": j["status"],
-                "badge": j.get("badge") or "",
-                "progress": j.get("progress") or "",
-                "projectId": j.get("projectId") or "",
-                "createdAt": j.get("createdAt") or "",
-                "finishedAt": j.get("finishedAt") or "",
-                "createdTs": j.get("createdTs") or 0.0,
-                "startedTs": j.get("createdTs") or 0.0,
-                "finishedTs": j.get("finishedTs") or 0.0,
-                "changedFiles": j.get("changedFiles") or [],
-                **({"reviewPolicy": j["reviewPolicy"]} if "reviewPolicy" in j else {}),
-                "checkpointId": j.get("checkpointId") or "",
-                "tokenUsage": j.get("tokenUsage"),
-                "quotaAfter": j.get("quotaAfter"),
-                "promptPreview": str(j.get("promptPreview") or ""),
-                "summaryPreview": (
-                    str(j.get("digest") or "")[:24000]
-                    or j.get("liveText")
-                    or (j.get("progress") if j["status"] == "running" else "")
-                    or ""
-                ),
-                "fullLogPath": str(j.get("fullLogPath") or ""),
-                **project_hud_summary_fields(j),
-            }
-            for j in visible
-        ]
+        return self._job_registry.list_jobs(
+            limit=limit, project_id=project_id, include_running=include_running,
+        )
 
     def jobs_state_signature(
         self, *, limit: int = 60, include_running: bool = True,
     ) -> tuple[tuple[str, str, str], ...]:
-        items = sorted(self._jobs.values(), key=lambda j: j.get("createdTs", 0.0), reverse=True)
-        visible = items[:limit]
-        if include_running:
-            visible.extend(j for j in items[limit:] if j["status"] == "running")
-        return tuple(
-            (str(j.get("jobId") or ""), str(j.get("status") or ""), str(j.get("progress") or ""))
-            for j in visible
-        )
+        return self._job_registry.jobs_state_signature(limit=limit, include_running=include_running)
 
     async def wait_for_job(
         self,
@@ -169,21 +183,9 @@ class MultiEngineManager:
         tail_chars: int = 4000,
         project_id: str | None = None,
     ) -> dict[str, Any] | None:
-        jid = str(job_id or "").strip()
-        j = self._jobs.get(jid)
-        if j is None:
-            return None
-        if project_id and str(j.get("projectId") or "") != project_id:
-            return None
-        w = max(0, min(40, int(wait_sec or 0)))
-        ev = self._done_events.get(jid)
-        if w > 0 and ev is not None and not ev.is_set():
-            try:
-                await asyncio.wait_for(ev.wait(), timeout=float(w))
-            except asyncio.TimeoutError:
-                pass
-        return self.get_job(
-            jid,
+        return await self._job_registry.wait_for_job(
+            job_id,
+            wait_sec=wait_sec,
             include_log_tail=include_log_tail,
             tail_chars=tail_chars,
             project_id=project_id,
@@ -199,80 +201,14 @@ class MultiEngineManager:
         tail_chars: int = 4000,
         project_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        unique_ids: list[str] = []
-        seen: set[str] = set()
-        for raw_id in (job_ids or []):
-            jid = str(raw_id or "").strip()
-            if not jid or jid in seen:
-                continue
-            seen.add(jid)
-            unique_ids.append(jid)
-            if len(unique_ids) >= 8:
-                break
-        if not unique_ids:
-            return []
-
-        mode = str(wait_mode or "all").strip().lower()
-        if mode not in ("all", "any"):
-            mode = "all"
-
-        authorized_ids: list[str] = []
-        for jid in unique_ids:
-            j = self._jobs.get(jid)
-            if j is None:
-                continue
-            if project_id and str(j.get("projectId") or "") != project_id:
-                continue
-            authorized_ids.append(jid)
-
-        w = max(0, min(40, int(wait_sec or 0)))
-        already_done = any(
-            (ev := self._done_events.get(jid)) is None or ev.is_set()
-            for jid in authorized_ids
+        return await self._job_registry.wait_for_jobs(
+            job_ids,
+            wait_sec=wait_sec,
+            wait_mode=wait_mode,
+            include_log_tail=include_log_tail,
+            tail_chars=tail_chars,
+            project_id=project_id,
         )
-        pending_evs = [
-            ev
-            for jid in authorized_ids
-            if (ev := self._done_events.get(jid)) is not None and not ev.is_set()
-        ]
-        if w > 0 and pending_evs and not (mode == "any" and already_done):
-            deadline = time.monotonic() + float(w)
-            wait_tasks = [asyncio.create_task(ev.wait()) for ev in pending_evs]
-            try:
-                remaining = max(0.0, deadline - time.monotonic())
-                return_when = asyncio.FIRST_COMPLETED if mode == "any" else asyncio.ALL_COMPLETED
-                _done, still_pending = await asyncio.wait(
-                    wait_tasks,
-                    timeout=remaining,
-                    return_when=return_when,
-                )
-                for task in still_pending:
-                    task.cancel()
-                if still_pending:
-                    await asyncio.gather(*still_pending, return_exceptions=True)
-            finally:
-                for task in wait_tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*wait_tasks, return_exceptions=True)
-
-        results: list[dict[str, Any]] = []
-        for jid in unique_ids:
-            item = self.get_job(
-                jid,
-                include_log_tail=include_log_tail,
-                tail_chars=tail_chars,
-                project_id=project_id,
-            )
-            if item is None:
-                results.append({
-                    "jobId": jid,
-                    "ok": False,
-                    "error": f"未找到任务或无权访问: {jid}",
-                })
-            else:
-                results.append(item)
-        return results
 
     def get_job(
         self,
@@ -282,43 +218,18 @@ class MultiEngineManager:
         tail_chars: int = 4000,
         project_id: str | None = None,
     ) -> dict[str, Any] | None:
-        j = self._jobs.get(str(job_id or "").strip())
-        if not j:
-            return None
-        if project_id and str(j.get("projectId") or "") != project_id:
-            return None
-        out = dict(j)
-        out.setdefault("takeUiSummary", j.get("takeUiSummary") or "")
-        out.setdefault("takeUiSummaryModel", j.get("takeUiSummaryModel") or "")
-        out.setdefault("takeUiSummaryStatus", j.get("takeUiSummaryStatus") or "")
-        last_ev = out.get("lastEventTs")
-        if isinstance(last_ev, (int, float)) and last_ev > 0:
-            out["lastEventAgeSec"] = round(max(0.0, time.time() - float(last_ev)), 1)
-        if include_log_tail:
-            lp = str(out.get("fullLogPath") or "").strip()
-            cap = max(200, min(16000, int(tail_chars or 4000)))
-            if lp and Path(lp).is_file():
-                try:
-                    out["logTail"], out["logTruncated"] = read_tail(lp, cap)
-                except Exception as exc:
-                    out["logTail"] = f"[Failed to read log: {exc}]"
-            else:
-                out["logTail"] = ""
-        return out
+        return self._job_registry.get_job(
+            job_id,
+            include_log_tail=include_log_tail,
+            tail_chars=tail_chars,
+            project_id=project_id,
+        )
 
     def cancel_job(self, job_id: str, *, project_id: str | None = None) -> dict[str, Any]:
-        jid = str(job_id or "").strip()
-        j = self._jobs.get(jid)
-        if not j:
-            return {"ok": False, "error": f"未找到任务: {jid}"}
-        if project_id and str(j.get("projectId") or "") != project_id:
-            return {"ok": False, "error": f"无权操作其他项目的任务: {jid}"}
-        ev = self._cancel_events.get(jid)
-        if ev is not None:
-            ev.set()
-        if j.get("status") == "running":
-            j["progress"] = "正在中止..."
-        return {"ok": True, "jobId": jid, "status": j.get("status")}
+        return self._job_registry.cancel_job(job_id, project_id=project_id)
+
+    def get_cached_codex_models(self) -> list[dict[str, Any]]:
+        return self._quota_models.get_cached_codex_models()
 
     async def _run_codex_probe(self, fn: Any) -> Any:
         return await self._quota_models.run_codex_probe(fn)
@@ -376,25 +287,13 @@ class MultiEngineManager:
         return ", ".join(parts) if parts else "无"
 
     def _gemini_web_slot_key(self, engine_or_slot: str) -> str | None:
-        raw = str(engine_or_slot or "").strip().lower()
-        if raw in ("gemini_web", "1"):
-            return "1"
-        if raw in ("gemini_web_2", "2"):
-            return "2"
-        return None
+        return self._job_registry.gemini_web_slot_key(engine_or_slot)
 
     def reserve_gemini_web_slot(self, engine_or_slot: str) -> str | None:
-        slot = self._gemini_web_slot_key(engine_or_slot)
-        if slot is None:
-            return None
-        self._slot_inflight[slot] = self._slot_inflight.get(slot, 0) + 1
-        return slot
+        return self._job_registry.reserve_gemini_web_slot(engine_or_slot)
 
     def release_gemini_web_slot(self, engine_or_slot: str) -> None:
-        slot = self._gemini_web_slot_key(engine_or_slot)
-        if slot is None:
-            return
-        self._slot_inflight[slot] = max(0, self._slot_inflight.get(slot, 0) - 1)
+        self._job_registry.release_gemini_web_slot(engine_or_slot)
 
     def _pick_gemini_web_slot(
         self,
@@ -465,16 +364,8 @@ class MultiEngineManager:
             if not cd2 and (not isinstance(q2, (int, float)) or q2 > q1):
                 return "gemini_web_2", True, f"Gemini Web 1 5h 额度偏低({int(q1)}% < {threshold}%)，自动切至分身 2"
 
-        running1 = sum(
-            1 for j in self._jobs.values()
-            if j.get("status") == "running" and j.get("engine") == "gemini_web"
-        )
-        running2 = sum(
-            1 for j in self._jobs.values()
-            if j.get("status") == "running" and j.get("engine") == "gemini_web_2"
-        )
-        load1 = max(int(self._slot_inflight.get("1", 0)), running1)
-        load2 = max(int(self._slot_inflight.get("2", 0)), running2)
+        load1 = self._job_registry.gemini_web_slot_load("1")
+        load2 = self._job_registry.gemini_web_slot_load("2")
         if load2 < load1 and not cd2 and (not isinstance(q2, (int, float)) or q2 >= threshold):
             note = (
                 "Gemini Web 1 执行中，自动分流至空闲分身 2"
@@ -847,13 +738,8 @@ class MultiEngineManager:
         )
 
     async def close(self) -> None:
-        for ev in list(self._cancel_events.values()):
-            ev.set()
         # Let both adapters finish interruption and checkpoint cleanup before closing shared RPC.
-        workers = [task for task in self._workers if task.get_loop() is asyncio.get_running_loop()
-                   and task is not asyncio.current_task()]
-        if workers:
-            await asyncio.gather(*workers, return_exceptions=True)
+        await self._job_registry.cancel_and_drain_workers()
         await self._hud.cancel_workers()
         await self.codex.close()
         try:
