@@ -233,13 +233,16 @@ def _attach_scope_guards(result: dict, bridge_dir) -> None:
         from .gembridge_ext.multi_engine.delegate_guard import format_pilot_guard_watermark
         me_cfg = get_multi_engine_config(bridge_dir, include_env=False)
         web_on = bool(me_cfg.get("geminiWebEnabled", True) or me_cfg.get("geminiWeb2Enabled", False))
+        cw_on = bool(me_cfg.get("copilotWebEnabled", True))
         effective_rev = normalize_closed_loop_review_mode(me_cfg.get("geminiWebClosedLoopReview", "smart")) if web_on else "off"
+        effective_cw_rev = normalize_closed_loop_review_mode(me_cfg.get("copilotWebClosedLoopReview", "smart")) if cw_on else "off"
         result["pilotGuard"] = format_pilot_guard_watermark(
             codex_enabled=bool(me_cfg.get("codexEnabled", True)),
             agy_enabled=bool(me_cfg.get("agyEnabled", True)),
             gemini_web_enabled=web_on,
-            copilot_web_enabled=bool(me_cfg.get("copilotWebEnabled", True)),
+            copilot_web_enabled=cw_on,
             closed_loop_review=effective_rev,
+            copilot_closed_loop_review=effective_cw_rev,
         )
         if effective_rev == "off":
             skill_guard += (

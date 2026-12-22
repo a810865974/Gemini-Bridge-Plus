@@ -200,6 +200,7 @@ class QuotaModelsManager:
             gemini_web_enabled=web_any_on,
             copilot_web_enabled=bool(active_cfg.get("copilotWebEnabled", True)),
             closed_loop_review=active_cfg.get("geminiWebClosedLoopReview", "smart"),
+            copilot_closed_loop_review=active_cfg.get("copilotWebClosedLoopReview", "smart"),
         )
 
     def merge_quota_snapshot(

@@ -5,7 +5,7 @@ const AUTO_SAVE_IDS = new Set([
   "me-codex-enabled", "me-codex-effort", "me-codex-auto-call",
   "me-agy-enabled", "me-agy-effort", "me-agy-auto-call",
   "me-prompt-hygiene", "me-inject-repo-map",
-  "me-gw-enabled", "me-gw2-enabled", "me-cw-enabled", "me-cw-mode",
+  "me-gw-enabled", "me-gw2-enabled", "me-cw-enabled", "me-cw-mode", "me-cw-closed-loop",
   "me-gw-window-mode", "me-gw-model", "me-gw-effort", "me-gw-closed-loop",
   "me-gw-port", "me-gw2-port", "me-gw-chrome-path",
 ]);
@@ -406,6 +406,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     setControlVal("me-agy-auto-call", cfg.agyAutoCall !== false ? "on" : "off", "on");
     setControlVal("me-codex-auto-call", cfg.codexAutoCall !== false ? "on" : "off", "on");
     setControlVal("me-cw-mode", cfg.copilotWebModelPolicy, "auto");
+    setControlVal("me-cw-closed-loop", cfg.copilotWebClosedLoopReview, "smart");
     setControlVal("me-gw-window-mode", cfg.geminiWebWindowMode, "minimized");
     const gwProbe = getInitialGeminiWebProbe();
     if (gwProbe && !state.meGwProbe) state.meGwProbe = gwProbe;
@@ -526,6 +527,9 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       geminiWeb2Enabled: document.getElementById("me-gw2-enabled") ? Boolean(document.getElementById("me-gw2-enabled").checked) : (prev.geminiWeb2Enabled === true),
       copilotWebEnabled: document.getElementById("me-cw-enabled") ? Boolean(document.getElementById("me-cw-enabled").checked) : (prev.copilotWebEnabled !== false),
       copilotWebModelPolicy: document.getElementById("me-cw-mode")?.value || prev.copilotWebModelPolicy || "auto",
+      copilotWebClosedLoopReview: document.getElementById("me-cw-closed-loop")
+        ? document.getElementById("me-cw-closed-loop").value
+        : (prev.copilotWebClosedLoopReview ?? "smart"),
       geminiWebSwitchThresholdPct: prev.geminiWebSwitchThresholdPct ?? 15,
       geminiWebModelPolicy: document.getElementById("me-gw-model")?.value || prev.geminiWebModelPolicy || "auto",
       geminiWebEffortPolicy: document.getElementById("me-gw-effort")?.value || prev.geminiWebEffortPolicy || "auto",
@@ -924,6 +928,14 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                           <option value="auto" selected>${esc(t("eng.cw.modeAuto"))}</option>
                           <option value="fast">${esc(t("eng.cw.modeFast"))}</option>
                           <option value="deep">${esc(t("eng.cw.modeDeep"))}</option>
+                        </select>
+                      </label>
+                      <label class="me-gw-field" data-gb-tip="${esc(t("eng.cw.closedLoopReviewTip"))}">
+                        <span>${esc(t("eng.gw.closedLoopReview"))}</span>
+                        <select class="input input-sm" id="me-cw-closed-loop">
+                          <option value="smart" selected>${esc(t("eng.gw.closedLoopSmart"))}</option>
+                          <option value="all">${esc(t("eng.gw.closedLoopAll"))}</option>
+                          <option value="off">${esc(t("eng.gw.closedLoopOff"))}</option>
                         </select>
                       </label>
                     </div>

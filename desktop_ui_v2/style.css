@@ -895,7 +895,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   padding: var(--pill-padding);
   font-family: var(--pill-font-family);
   font-size: var(--pill-font-size);
-  font-weight: var(--pill-font-weight);
+  font-weight: 400;
   line-height: var(--pill-line-height);
   border-radius: var(--pill-radius);
   border: 1px solid var(--border);
@@ -906,7 +906,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   transition: border-color var(--anim-fast) ease, background var(--anim-fast) ease, color var(--anim-fast) ease;
 }
 .me-action-pill:hover:not(:disabled) {
-  border-color: var(--border-strong);
+  border-color: var(--accent);
   color: var(--text);
   background: var(--hover-bg);
 }

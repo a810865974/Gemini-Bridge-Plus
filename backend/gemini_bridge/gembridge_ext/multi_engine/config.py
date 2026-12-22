@@ -124,6 +124,10 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
             bool(DEFAULT_CONFIG["copilotWebEnabled"]),
         ),
         "copilotWebModelPolicy": _web_choice("copilotWebModelPolicy", COPILOT_WEB_MODEL_POLICIES),
+        "copilotWebClosedLoopReview": normalize_closed_loop_review_mode(
+            _pick("copilotWebClosedLoopReview", DEFAULT_CONFIG["copilotWebClosedLoopReview"]),
+            str(DEFAULT_CONFIG["copilotWebClosedLoopReview"]),
+        ),
         "geminiWebModelPolicy": web_model or "auto",
         "geminiWebEffortPolicy": _web_choice("geminiWebEffortPolicy", GEMINI_WEB_EFFORT_POLICIES),
         "geminiWebWindowMode": _web_choice("geminiWebWindowMode", {"minimized", "foreground", "secondary_desktop"}),

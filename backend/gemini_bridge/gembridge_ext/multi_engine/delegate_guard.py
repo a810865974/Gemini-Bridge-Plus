@@ -488,9 +488,16 @@ def build_write_tool_pilot_guard(
 
     cfg = get_multi_engine_config(state_dir, include_env=False)
     web_on = bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled", False))
+    cw_on = bool(cfg.get("copilotWebEnabled", True))
     review_tag, _ = classify_closed_loop_review(
         cfg.get("geminiWebClosedLoopReview", "smart"),
         gemini_web_enabled=web_on,
+        changed_files=changed_files,
+        diff_lines=diff_lines,
+    )
+    cw_review_tag, _ = classify_closed_loop_review(
+        cfg.get("copilotWebClosedLoopReview", "smart"),
+        gemini_web_enabled=cw_on,
         changed_files=changed_files,
         diff_lines=diff_lines,
     )
@@ -498,8 +505,9 @@ def build_write_tool_pilot_guard(
         codex_enabled=bool(cfg.get("codexEnabled", True)),
         agy_enabled=bool(cfg.get("agyEnabled", True)),
         gemini_web_enabled=web_on,
-        copilot_web_enabled=bool(cfg.get("copilotWebEnabled", True)),
+        copilot_web_enabled=cw_on,
         closed_loop_review=review_tag,
+        copilot_closed_loop_review=cw_review_tag,
     )
 
 
@@ -740,6 +748,7 @@ def format_pilot_guard_watermark(
     gemini_web_enabled: bool = True,
     copilot_web_enabled: bool | None = None,
     closed_loop_review: str | bool | None = None,
+    copilot_closed_loop_review: str | bool | None = None,
 ) -> str:
     if not codex_enabled and not agy_enabled and not gemini_web_enabled and not copilot_web_enabled:
         return "[PILOT_GUARD | engines=off]"
@@ -763,4 +772,12 @@ def format_pilot_guard_watermark(
         else:
             rev_tag = str(closed_loop_review).strip() or "off"
         segments.append(f"review={rev_tag}")
+    if copilot_closed_loop_review is not None:
+        if not copilot_web_enabled:
+            cw_rev_tag = "off"
+        elif isinstance(copilot_closed_loop_review, bool):
+            cw_rev_tag = "smart" if copilot_closed_loop_review else "off"
+        else:
+            cw_rev_tag = str(copilot_closed_loop_review).strip() or "off"
+        segments.append(f"cwReview={cw_rev_tag}")
     return "[PILOT_GUARD | " + " | ".join(segments) + "]"

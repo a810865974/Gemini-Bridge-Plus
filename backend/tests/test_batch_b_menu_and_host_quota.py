@@ -282,6 +282,27 @@ class TestBatchBFrontendStaticAssertions(unittest.TestCase):
         self.assertIn('name: "主控"', hud_js)
         self.assertIn('name: "分身"', hud_js)
 
+    def test_copilot_closed_loop_review_config_and_watermark(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.config import get_multi_engine_config, save_multi_engine_config
+        from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import build_write_tool_pilot_guard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            self.assertEqual(get_multi_engine_config(state_dir, include_env=False)["copilotWebClosedLoopReview"], "smart")
+            save_multi_engine_config(state_dir, {"copilotWebEnabled": True, "copilotWebClosedLoopReview": "off"})
+            wm_off = build_write_tool_pilot_guard(state_dir, changed_files=["backend/app.py"])
+            self.assertIn("cw=on", wm_off)
+            self.assertIn("cwReview=off", wm_off)
+
+            save_multi_engine_config(state_dir, {"copilotWebEnabled": True, "copilotWebClosedLoopReview": "all"})
+            wm_all = build_write_tool_pilot_guard(state_dir, changed_files=["desktop_ui_v2/style.css"])
+            self.assertIn("cwReview=all:needed", wm_all)
+
+            save_multi_engine_config(state_dir, {"copilotWebEnabled": False, "copilotWebClosedLoopReview": "all"})
+            wm_disabled = build_write_tool_pilot_guard(state_dir, changed_files=["backend/app.py"])
+            self.assertIn("cw=off", wm_disabled)
+            self.assertIn("cwReview=off", wm_disabled)
+
 
 if __name__ == "__main__":
     unittest.main()

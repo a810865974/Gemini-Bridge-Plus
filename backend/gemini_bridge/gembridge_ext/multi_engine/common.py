@@ -140,6 +140,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "geminiWebChromePath": "",
     "copilotWebEnabled": True,
     "copilotWebModelPolicy": "auto",
+    "copilotWebClosedLoopReview": "smart",
     "promptHygiene": False,
     "injectRepoMap": True,
     "maxAutoRetryRounds": "2",

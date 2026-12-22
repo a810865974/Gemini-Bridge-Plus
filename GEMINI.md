@@ -7,7 +7,7 @@
 - 按耦合边界分批修改，**严禁静默裁切范围**：遇 20 文件上限或拆批时必须建子批清单（如 E-1/E-2）按序做完，不得只做一半就报结；紧耦合契约与核心调用方放同一批不硬拆，依赖上下文的续批复用同引擎 `conversation_id` 吃缓存，低难度机械接入由主控直做省子引擎额度，派发 prompt 避免写整目录路径触发误膨胀。除非用户明确要求，不主动运行 `install.ps1 -Desktop`。
 - 浏览器自动化默认在后台运行，不抢焦点，不打断用户操作。
 - 写入任务默认在修复、验证和必要审核通过后直接执行 `git_ship(push=True)`。只读任务不写入、不发布。遵守当轮用户显式指令和执行权限。
-- 审核依据当轮回执中的 `reviewPolicy` 与 `PILOT_GUARD`，不沿用历史设置；`cw=on` 时每轮初审与复审并发带上 `copilot_web` 并**等双方完成**再决定修复或发布。**选模与传参边界**：`gemini_web` 初审严格按真实难度与牵扯面显式指定 `model="fast"`/`"deep"`（不按 prompt 字符数）；初审用 `deep` 后，Round 2+ 复审按问题严重度与修复牵扯面动态决定继续 `deep` 或切 `fast`；新任务 Round 1 严禁向 `gemini_web` 或 `copilot_web` 传旧任务 `conversation_id`，同任务 Round 2+ 复审传各自首轮的 `conversation_id`。未运行验证不能视为通过；完整盲审、影响面追溯与交叉互审细则见 `user:gemini-web-code-review`。
+- 审核依据当轮回执中的 `reviewPolicy` 与 `PILOT_GUARD`，不沿用历史设置；`cw=on` 且 `cwReview` 未为 `off`/`skip` 时每轮初审与复审并发带上 `copilot_web` 并**等双方完成**再决定修复或发布。**选模与传参边界**：`gemini_web` 初审严格按真实难度与牵扯面显式指定 `model="fast"`/`"deep"`（不按 prompt 字符数）；初审用 `deep` 后，Round 2+ 复审按问题严重度与修复牵扯面动态决定继续 `deep` 或切 `fast`；新任务 Round 1 严禁向 `gemini_web` 或 `copilot_web` 传旧任务 `conversation_id`，同任务 Round 2+ 复审传各自首轮的 `conversation_id`。未运行验证不能视为通过；完整盲审、影响面追溯与交叉互审细则见 `user:gemini-web-code-review`。
 - 4+1 规则联动与进度刷新：新增或修改跨会话通用协作/分派/审核规则时，同轮自动原子同步云端记忆、对应 Skill、本文件 `GEMINI.md`、`workspace_memory` 及客户端提示词 `desktop_ui_v2/panel_i18n.js`；日常仅在大阶段收尾或切换任务时刷新 `workspace_memory`。
 
 ## 架构红线
