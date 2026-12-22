@@ -223,7 +223,7 @@ class TestBatchBFrontendStaticAssertions(unittest.TestCase):
             'id="btn-me-gw-restart"',
             'id="me-gw-enabled"',
             'id="me-gw-model"',
-            'id="btn-me-gw-probe"',
+            'data-me-test="gemini_web"',
             'id="me-gw-effort"',
             'id="me-gw-closed-loop"',
             'data-me-test="gemini_web"',

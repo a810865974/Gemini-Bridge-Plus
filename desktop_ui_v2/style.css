@@ -926,15 +926,6 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   border-color: var(--danger-border);
   background: var(--danger-bg);
 }
-.me-web-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding-bottom: 8px;
-  border-bottom: 1px dashed var(--border);
-}
 .me-web-sub {
   display: flex;
   flex-direction: column;
@@ -971,15 +962,6 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
-}
-.me-gw-live-hint {
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: var(--text-2);
-  padding: 4px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--card-bg, transparent);
 }
 .me-gw-head {
   display: flex;
@@ -1071,6 +1053,12 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
 .me-gw-advanced {
   border-top: 1px solid var(--border);
   padding-top: 8px;
+}
+.me-gw-advanced-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
 }
 .me-gw-advanced > summary {
   display: inline-flex;
