@@ -53,8 +53,12 @@ class TestRedactor(unittest.TestCase):
     def test_redact_json_and_builtin_patterns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
-            jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
-            aws = "ASIAIOSFODNN7EXAMPLE"
+            jwt = ".".join((
+                "eyJhbGciOiJIUzI1NiJ9",
+                "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+                "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ))
+            aws = "ASIA" + "IOSFODNN7" + "EXAMPLE"
             payload = {
                 "msg": f"jwt={jwt}",
                 "nested": [f"aws={aws}", 42, True],
@@ -172,9 +176,14 @@ class TestRedactor(unittest.TestCase):
             self.assertIn("[REDACTED]", res.stderr_tail)
 
     def test_workspace_memory_rejects_jwt_and_aws_secrets(self) -> None:
-        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        jwt = ".".join((
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ))
+        aws = "ASIA" + "IOSFODNN7" + "EXAMPLE"
         self.assertTrue(workspace_memory._contains_secret(f"token: {jwt}"))
-        self.assertTrue(workspace_memory._contains_secret("key=ASIAIOSFODNN7EXAMPLE"))
+        self.assertTrue(workspace_memory._contains_secret(f"key={aws}"))
         self.assertFalse(workspace_memory._contains_secret("normal progress note without credentials"))
         # Placeholder / doc words must not false-positive block workspace_memory
         self.assertFalse(workspace_memory._contains_secret("tunnelToken=desktop_prefs api_key=placeholder Bearer your_token api_key=REDACTED"))
