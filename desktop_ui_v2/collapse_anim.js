@@ -62,12 +62,29 @@
     }
   }
 
+  function isScrollableContainer(el) {
+    if (!el) return false;
+    const root = typeof document !== "undefined" ? document.scrollingElement : null;
+    if (el === root) return true;
+    try {
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+      if (style) {
+        return /(auto|scroll|overlay)/.test(style.overflowY || "") || /(auto|scroll|overlay)/.test(style.overflowX || "");
+      }
+    } catch (_e) {}
+    return (el.scrollTop || 0) > 0 || (el.scrollLeft || 0) > 0;
+  }
+
   function captureScrollAncestors(node) {
     const snapshots = [];
     const seen = new Set();
     let el = node?.parentElement || null;
     while (el) {
-      if (!seen.has(el) && ((el.scrollTop || 0) > 0 || (el.scrollLeft || 0) > 0 || (el.scrollHeight || 0) > (el.clientHeight || 0))) {
+      if (
+        !seen.has(el)
+        && isScrollableContainer(el)
+        && ((el.scrollTop || 0) > 0 || (el.scrollLeft || 0) > 0 || (el.scrollHeight || 0) > (el.clientHeight || 0))
+      ) {
         seen.add(el);
         snapshots.push({ el, top: el.scrollTop || 0, left: el.scrollLeft || 0 });
       }
@@ -89,6 +106,19 @@
     }
   }
 
+  function anchorOwnerPosition(snapshots, nextOwner, beforeTop, { restoreSnapshots = true } = {}) {
+    if (restoreSnapshots) restoreScrollAncestors(snapshots);
+    if (!nextOwner || typeof beforeTop !== "number" || !Number.isFinite(beforeTop) || !snapshots.length) return;
+    try {
+      const afterTop = nextOwner.getBoundingClientRect().top;
+      const delta = afterTop - beforeTop;
+      if (Math.abs(delta) > 0.5) {
+        const primary = snapshots[0].el;
+        primary.scrollTop = Math.max(0, (primary.scrollTop || 0) + delta);
+      }
+    } catch (_e) {}
+  }
+
   // Keep exiting children in the replacement slot only until this click's animation ends.
   // A polling render may replace the slot sooner. It never replays the effect.
   function redraw(findOwner, update, expanded) {
@@ -97,9 +127,29 @@
     const oldOwner = findOwner();
     const old = find();
     const scrollSnapshots = captureScrollAncestors(oldOwner);
+    const beforeTop = oldOwner ? oldOwner.getBoundingClientRect().top : null;
+    const scheduleAnchor = () => {
+      if (typeof requestAnimationFrame !== "function" || !scrollSnapshots.length) return;
+      const primary = scrollSnapshots[0].el;
+      let userInteracted = false;
+      const onUserInput = () => { userInteracted = true; };
+      const events = ["wheel", "touchstart", "pointerdown"];
+      for (const ev of events) {
+        try { primary.addEventListener(ev, onUserInput, { passive: true, once: true }); } catch (_e) {}
+      }
+      requestAnimationFrame(() => {
+        for (const ev of events) {
+          try { primary.removeEventListener(ev, onUserInput); } catch (_e) {}
+        }
+        if (!userInteracted) {
+          anchorOwnerPosition(scrollSnapshots, findOwner(), beforeTop, { restoreSnapshots: false });
+        }
+      });
+    };
     if (!canAnimate(old)) {
       update();
-      restoreScrollAncestors(scrollSnapshots);
+      anchorOwnerPosition(scrollSnapshots, findOwner(), beforeTop);
+      scheduleAnchor();
       return;
     }
     const oldOwnerH = oldOwner?.getBoundingClientRect().height || 0;
@@ -110,7 +160,8 @@
     const nextOwner = findOwner();
     const next = find();
     if (!next || next === old) {
-      restoreScrollAncestors(scrollSnapshots);
+      anchorOwnerPosition(scrollSnapshots, nextOwner, beforeTop);
+      scheduleAnchor();
       return;
     }
     rotate(findCaret(), angle);
@@ -119,21 +170,24 @@
       const targetH = next.getBoundingClientRect().height || 0;
       const startH = Math.max(0, Math.min(targetH, targetH - (newOwnerH - oldOwnerH)));
       animate(next, measure(next, startH), measure(next, targetH));
-      restoreScrollAncestors(scrollSnapshots);
+      anchorOwnerPosition(scrollSnapshots, nextOwner, beforeTop);
+      scheduleAnchor();
     } else if (oldSlotH > 0) {
       const finalChildren = [...next.childNodes];
       next.replaceChildren(...old.childNodes);
       next.inert = true;
-      restoreScrollAncestors(scrollSnapshots);
+      anchorOwnerPosition(scrollSnapshots, nextOwner, beforeTop);
       const withOldOwnerH = nextOwner?.getBoundingClientRect().height || 0;
       const startH = Math.max(0, Math.min(oldSlotH, oldSlotH - (withOldOwnerH - oldOwnerH)));
       animate(next, measure(next, startH), measure(null, 0), () => {
         next.replaceChildren(...finalChildren);
         next.inert = false;
       });
-      restoreScrollAncestors(scrollSnapshots);
+      anchorOwnerPosition(scrollSnapshots, nextOwner, beforeTop);
+      scheduleAnchor();
     } else {
-      restoreScrollAncestors(scrollSnapshots);
+      anchorOwnerPosition(scrollSnapshots, nextOwner, beforeTop);
+      scheduleAnchor();
     }
   }
 

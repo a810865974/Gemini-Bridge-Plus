@@ -864,7 +864,14 @@
       _suppressWaterfallScrollUntil = Date.now() + 450;
       const findOwner = () => document.querySelector(`[${attribute}="${CSS.escape(key)}"]`)?.closest(ownerSelector);
       window.collapseAnim.redraw(findOwner, render, expanded);
-      if (opsListEl) _lastOpsScrollTop = Number(opsListEl.scrollTop || 0);
+      if (opsListEl) {
+        _lastOpsScrollTop = Number(opsListEl.scrollTop || 0);
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            _lastOpsScrollTop = Number(opsListEl.scrollTop || 0);
+          });
+        }
+      }
     };
 
     document.body.addEventListener("click", async (e) => {
