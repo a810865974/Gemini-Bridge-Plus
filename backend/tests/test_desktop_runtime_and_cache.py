@@ -121,8 +121,6 @@ class DesktopRuntimeTests(unittest.TestCase):
         # HUD hwnd is intentionally excluded from get_exclude_hwnds (Win32DockFollower adds it)
         self.assertEqual(rt.get_exclude_hwnds(), {101, 303, 404, 505})
         self.assertEqual(rt.collect_broadcast_targets(), [main_w, hud_w, archive_w])
-        self.assertTrue(rt.is_hud_window(hud_w))
-        self.assertFalse(rt.is_hud_window(main_w))
         self.assertTrue(rt.is_hud_open())
         self.assertTrue(rt.is_archive_open())
         self.assertEqual(rt.secondary_windows(), (archive_w, detail_w, hud_w))

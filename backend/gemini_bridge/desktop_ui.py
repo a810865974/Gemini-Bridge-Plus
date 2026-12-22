@@ -1426,13 +1426,9 @@ class StateBroadcastCoalescer:
         collect_targets,
         *,
         exiting: threading.Event | None = None,
-        payload_enricher=None,
-        delta_target_predicate=None,
     ):
         self._collect_targets = collect_targets
         self._exiting = exiting or threading.Event()
-        self._payload_enricher = payload_enricher
-        self._delta_target_predicate = delta_target_predicate
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.Lock()
@@ -1444,12 +1440,13 @@ class StateBroadcastCoalescer:
         if prev is None:
             return dict(incoming)
         merged = dict(incoming)
-        merged.pop("delta", None)
-        if prev.get("reason") == "quota" or incoming.get("reason") == "quota":
+        prev_is_quota = prev.get("reason") == "quota"
+        in_is_quota = incoming.get("reason") == "quota"
+        if prev_is_quota or in_is_quota:
             merged["reason"] = "quota"
-            p_eng = str(prev.get("engine") or "").strip().lower() if prev.get("reason") == "quota" else ""
-            n_eng = str(incoming.get("engine") or "").strip().lower() if incoming.get("reason") == "quota" else ""
-            if p_eng and n_eng and p_eng != n_eng:
+            p_eng = str(prev.get("engine") or "").strip().lower() if prev_is_quota else ""
+            n_eng = str(incoming.get("engine") or "").strip().lower() if in_is_quota else ""
+            if (prev_is_quota and not p_eng) or (in_is_quota and not n_eng) or (p_eng and n_eng and p_eng != n_eng):
                 merged.pop("engine", None)
             elif n_eng:
                 merged["engine"] = n_eng
@@ -1480,30 +1477,11 @@ class StateBroadcastCoalescer:
                 self._wake.clear()
             if payload is None or self._stop.is_set() or self._exiting.is_set():
                 continue
-            if self._payload_enricher is not None:
-                try:
-                    enriched = self._payload_enricher(dict(payload))
-                    if isinstance(enriched, dict):
-                        payload = enriched
-                except Exception:
-                    pass
-            if self._stop.is_set() or self._exiting.is_set():
-                continue
-            has_delta = isinstance(payload, dict) and "delta" in payload
-            full_json = json.dumps(payload, ensure_ascii=False)
-            full_js = (
-                f"(window.__gbOnStateChanged ? window.__gbOnStateChanged({full_json})"
+            payload_json = json.dumps(payload, ensure_ascii=False)
+            js = (
+                f"(window.__gbOnStateChanged ? window.__gbOnStateChanged({payload_json})"
                 " : (window.__gbRefreshArchive && window.__gbRefreshArchive()))"
             )
-            if has_delta and self._delta_target_predicate is not None:
-                base_payload = {k: v for k, v in payload.items() if k != "delta"}
-                base_json = json.dumps(base_payload, ensure_ascii=False)
-                base_js = (
-                    f"(window.__gbOnStateChanged ? window.__gbOnStateChanged({base_json})"
-                    " : (window.__gbRefreshArchive && window.__gbRefreshArchive()))"
-                )
-            else:
-                base_js = full_js
             try:
                 targets = list(self._collect_targets() or ())
             except Exception:
@@ -1511,14 +1489,8 @@ class StateBroadcastCoalescer:
             for win in targets:
                 if self._stop.is_set() or self._exiting.is_set():
                     break
-                win_js = full_js
-                if has_delta and self._delta_target_predicate is not None:
-                    try:
-                        win_js = full_js if self._delta_target_predicate(win) else base_js
-                    except Exception:
-                        win_js = base_js
                 try:
-                    win.evaluate_js(win_js)
+                    win.evaluate_js(js)
                 except Exception:
                     pass
 
@@ -1644,11 +1616,14 @@ class ApprovalWatcher:
             current: set[str] = set()
         else:
             try:
+                from .gembridge_ext.hub_hud_ops import (
+                    query_sqlite_core_watermarks,
+                    read_sqlite_data_version,
+                )
                 now_ts = time.time()
                 with self._conn_lock:
                     conn = self._get_ro_conn_locked(db_path)
-                    dv_row = conn.execute("PRAGMA data_version").fetchone()
-                    data_version = int(dv_row[0] or 0) if dv_row else 0
+                    data_version = read_sqlite_data_version(conn)
                     if (
                         self._last_data_version is not None
                         and data_version == self._last_data_version
@@ -1664,31 +1639,24 @@ class ApprovalWatcher:
                     ).fetchall()
                     if self.on_state_change is not None:
                         try:
-                            max_act = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM activity").fetchone()[0]
-                            act_cnt = conn.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0]
+                            wm = query_sqlite_core_watermarks(conn)
+                            max_act = wm["maxActivitySeq"]
+                            act_cnt = wm["activeCalls"]
                             self._last_active_calls = int(act_cnt or 0)
-                            max_last = conn.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0]
+                            max_last = wm["maxLastFinished"]
+                            usage_id = wm["maxUsageRowid"]
                             usage_engines: list[str] = []
-                            try:
-                                u_row = conn.execute(
-                                    "SELECT rowid, engine FROM engine_usage_records ORDER BY rowid DESC LIMIT 1"
-                                ).fetchone()
-                                usage_id = int(u_row[0] or 0) if u_row else 0
-                                if self._last_usage_id is not None and usage_id > self._last_usage_id:
+                            if self._last_usage_id is not None and usage_id > self._last_usage_id:
+                                try:
                                     u_rows = conn.execute(
                                         "SELECT DISTINCT LOWER(TRIM(COALESCE(engine, ''))) "
                                         "FROM engine_usage_records WHERE rowid > ?",
                                         (self._last_usage_id,),
                                     ).fetchall()
                                     usage_engines = [str(r[0]) for r in u_rows if r and r[0] and str(r[0]) != "copilot_web"]
-                            except sqlite3.Error:
-                                usage_id = 0
-                            ui_meta_ver = -1
-                            try:
-                                m_row = conn.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()
-                                ui_meta_ver = int(m_row[0] or 0) if m_row else 0
-                            except sqlite3.Error:
-                                ui_meta_ver = -1
+                                except sqlite3.Error:
+                                    usage_engines = []
+                            ui_meta_ver = -1 if wm["uiMeta"] is None else int(wm["uiMeta"])
                             if ui_meta_ver < 0:
                                 try:
                                     fb = conn.execute(
@@ -1711,13 +1679,7 @@ class ApprovalWatcher:
                                     ui_meta_ver = int(fb[0] or 0) if fb else 0
                                 except sqlite3.Error:
                                     ui_meta_ver = 0
-                            try:
-                                lp_row = conn.execute(
-                                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts"
-                                ).fetchone()
-                                live_sig = (int(lp_row[0] or 0), int(lp_row[1] or 0)) if lp_row else (0, 0)
-                            except sqlite3.Error:
-                                live_sig = (0, 0)
+                            live_sig = wm["livePromptsSig"]
                             state_sig = (
                                 int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3),
                                 len(rows), usage_id, proj_mtime, ui_meta_ver, live_sig, quota_mtime,
@@ -2412,21 +2374,9 @@ def run_desktop_companion(
         except Exception:
             pass
 
-    def _enrich_broadcast_payload(payload: dict) -> dict:
-        if not runtime.is_hud_open():
-            return payload
-        from .gembridge_ext import hub_bridge
-
-        delta = hub_bridge._hud_delta(directory, lang=lang)
-        if delta:
-            payload["delta"] = delta
-        return payload
-
     state_broadcaster = StateBroadcastCoalescer(
         runtime.collect_broadcast_targets,
         exiting=exiting,
-        payload_enricher=_enrich_broadcast_payload,
-        delta_target_predicate=runtime.is_hud_window,
     )
 
     def broadcast_state_change(payload: dict) -> None:

@@ -1566,15 +1566,15 @@ test("HUD refreshSections sends ifNoneMatch and short-circuits unchanged 304 bat
   assert.equal(approvalCount, 1);
 });
 
-test("HUD Phase 2 applies dirty-card delta directly without pollLoop and uses 60s fallback interval", async () => {
+test("HUD state push uses unified 180ms debounced pollLoop with ifNoneMatch 304 and 60s fallback", async () => {
   const hud = readFileSync(new URL("../desktop_ui_v2/hud.js", import.meta.url), "utf8");
   assert.match(hud, /setInterval\(\(\) => \{\s*refreshVisible\(\);\s*\}, 60000\);/);
+  assert.doesNotMatch(hud, /function applyHudDelta\(/);
 
   const start = hud.indexOf("  let _pollInFlight = null;");
   const end = hud.indexOf("  function boot()");
   const body = hud.slice(start, end);
 
-  const unchangedCard = { id: "c2", title: "Unchanged", steps: [] };
   const state = {
     lang: "zh-CN",
     lastHudBatchVersion: "v1:base",
@@ -1583,13 +1583,12 @@ test("HUD Phase 2 applies dirty-card delta directly without pollLoop and uses 60
     opsHasMore: false,
     opsLoadingMore: false,
     activeCalls: [],
-    opsGroups: [{ id: "c1", title: "Old", steps: [] }, unchangedCard],
+    opsGroups: [{ id: "c1", title: "Old", steps: [] }],
     opsArchivedCount: 0,
   };
-  let dispatchCalls = 0;
-  let releaseInFlightBatch = null;
+  const calls = [];
+  const quotaCalls = [];
   let renderCount = 0;
-  let approvalItems = null;
   const window = {};
   const document = { hidden: false };
   const ctx = {
@@ -1599,77 +1598,28 @@ test("HUD Phase 2 applies dirty-card delta directly without pollLoop and uses 60
     setTimeout,
     clearTimeout,
     async dispatch(op, opts) {
-      dispatchCalls++;
-      if (dispatchCalls === 1) {
-        return await new Promise((resolve) => { releaseInFlightBatch = resolve; });
-      }
-      return {
-        ok: true,
-        data: {
-          stateVersion: "v1:reconciled",
-          dashboard: { activeCalls: [], projects: [] },
-          approvals: { items: [] },
-          ops: { items: state.opsGroups, archivedCount: state.opsArchivedCount },
-        },
-      };
+      calls.push([op, opts]);
+      return { ok: true, data: { unchanged: true, stateVersion: "v1:base" } };
     },
-    loadDualQuota: async () => {},
+    loadDualQuota: async (opts) => { quotaCalls.push(opts); },
     syncProjects() {},
     maybeAutoSwitchProject() {},
     renderOpsGroups() { renderCount++; },
-    renderApprovals(items) { approvalItems = items; },
+    renderApprovals() {},
     syncDockStatus: async () => {},
   };
-  runInNewContext(body + "\nwindow.__testRefresh = refreshSections;", ctx);
+  runInNewContext(body, ctx);
 
-  // 1. Start an in-flight refreshSections(); before it resolves, a newer delta arrives
-  const inFlight = window.__testRefresh();
-  assert.equal(dispatchCalls, 1);
-
-  window.__gbOnStateChanged({
-    reason: "state",
-    delta: {
-      mode: "delta",
-      lang: "zh-CN",
-      prevStateVersion: "v1:base",
-      stateVersion: "v1:next",
-      upserts: [{ id: "c1", title: "Updated", steps: [] }],
-      removedIds: [],
-      orderIds: ["c1", "c2"],
-      archivedCount: 2,
-      activeCalls: [{ id: "call-1" }],
-      approvals: { items: [{ id: "ap-1" }] },
-    },
-  });
-  assert.equal(dispatchCalls, 1);
-  assert.equal(renderCount, 1);
-  assert.equal(state.lastHudBatchVersion, "v1:next");
-  assert.equal(state.opsGroups[0].title, "Updated");
-  assert.equal(state.opsGroups[1], unchangedCard);
-  assert.equal(state.opsArchivedCount, 2);
-  assert.deepEqual(approvalItems, [{ id: "ap-1" }]);
-
-  // Resolve the stale in-flight hud.batch with old 304 version; it must NOT regress state
-  releaseInFlightBatch({ ok: true, data: { unchanged: true, stateVersion: "v1:base" } });
-  await inFlight;
-  assert.equal(state.lastHudBatchVersion, "v1:next");
-  assert.equal(state.opsGroups[0].title, "Updated");
-
-  // 2. Stale prevStateVersion falls back to debounced pollLoop
-  window.__gbOnStateChanged({
-    reason: "state",
-    delta: {
-      mode: "delta",
-      lang: "zh-CN",
-      prevStateVersion: "v1:wrong",
-      stateVersion: "v1:next2",
-      upserts: [],
-      removedIds: [],
-      orderIds: ["c1", "c2"],
-    },
-  });
+  // Coalesced pushes trigger a single debounced pollLoop with ifNoneMatch + quota refresh
+  window.__gbOnStateChanged({ reason: "state" });
+  window.__gbOnStateChanged({ reason: "quota", engine: "codex" });
+  assert.equal(calls.length, 0);
   await new Promise((r) => setTimeout(r, 230));
-  assert.equal(dispatchCalls, 2);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "hud.batch");
+  assert.equal(calls[0][1].ifNoneMatch, "v1:base");
+  assert.equal(renderCount, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(quotaCalls)), [{ force: false, engine: "codex" }]);
 });
 
 test("HUD bidirectional waterfall loads next page at bottom and collapses back to pageSize at top", async () => {

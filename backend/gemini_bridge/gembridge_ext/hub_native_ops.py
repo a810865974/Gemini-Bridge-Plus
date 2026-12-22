@@ -1,6 +1,7 @@
 """Table-driven native control-plane operation handlers for GemBridge extensions."""
 from __future__ import annotations
 
+import contextvars
 import os
 from pathlib import Path
 import sys
@@ -16,19 +17,61 @@ from .builtin_plugins import (
 )
 from .checkpoints import CheckpointStore
 from .config import get_token_policy, save_token_policy
-from .hud_org import mark_hud_deleted, rename_hud_item, set_hud_archived
+from .hub_hud_ops import _hud_checkpoint_store, _hud_read, _resolve_hud_limit
+from .hub_runtime import _run_coro_sync, _ui_mutation, _ui_status, get_hub
+from .hud_org import apply_hud_org, load_hud_org, mark_hud_deleted, rename_hud_item, set_hud_archived
 from .hud_support import estimate_tokens
 from .mcp_discovery import resolve_launch_argv
-from .multi_engine import get_multi_engine_config, save_multi_engine_config
-from .task_progress import TaskProgressStore
+from .multi_engine import get_multi_engine_config, get_multi_engine_manager, save_multi_engine_config
+from .ops_groups import build_ops_groups
+from .task_progress import TaskProgressStore, build_unified_timeline
 from .workspace_memory import WorkspaceMemoryStore
 
 NativeOpHandler = Callable[[dict[str, Any], Path], dict[str, Any]]
 
+_DEP_OVERRIDES: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_hub_native_ops_dep_overrides", default=None,
+)
 
-def _bridge():
-    from . import hub_bridge
-    return hub_bridge
+
+def _dep(name: str, default: Any) -> Any:
+    overrides = _DEP_OVERRIDES.get()
+    if overrides is not None and name in overrides:
+        return overrides[name]
+    return default
+
+
+def _default_hud_cards(page: dict[str, Any], org: dict[str, Any], limit: int, **kwargs: Any) -> dict[str, Any]:
+    return hub_hud_ops._hud_cards(
+        page, org, limit, apply_hud_org=_dep("apply_hud_org", apply_hud_org), **kwargs,
+    )
+
+
+def _default_ops_activity(
+    directory: Path, store, **kwargs: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    activity, usage = hub_hud_ops._ops_activity(
+        directory,
+        store,
+        get_multi_engine_manager=_dep("get_multi_engine_manager", get_multi_engine_manager),
+        **kwargs,
+    )
+    if store is not None:
+        usage.extend(_hud_read(lambda: store.list_live_engine_prompts()) or [])
+    return activity, usage
+
+
+def _default_hud_batch(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
+    return hub_hud_ops.hud_batch(
+        directory,
+        request,
+        _ops_activity=_dep("_ops_activity", _default_ops_activity),
+        _hud_cards=_dep("_hud_cards", _default_hud_cards),
+        load_hud_org=_dep("load_hud_org", load_hud_org),
+        build_ops_groups=_dep("build_ops_groups", build_ops_groups),
+        build_unified_timeline=_dep("build_unified_timeline", build_unified_timeline),
+        get_multi_engine_manager=_dep("get_multi_engine_manager", get_multi_engine_manager),
+    )
 
 
 def _trusted_project_roots(directory: Path, request: dict[str, Any]) -> list[Path] | None:
@@ -72,7 +115,7 @@ def _resolve_hud_project(directory: Path, request: dict[str, Any]) -> tuple[str,
 
 
 def _prepare_hub(directory: Path, request: dict[str, Any]):
-    hub = _bridge().get_hub(directory)
+    hub = _dep("get_hub", get_hub)(directory)
     hub._load_config()
     return hub, request.get("summaryOnly") is True
 
@@ -86,30 +129,29 @@ def _op_ops_live(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     return hub_hud_ops.read_ops_live(
         directory,
         request,
-        get_multi_engine_manager=_bridge().get_multi_engine_manager,
+        get_multi_engine_manager=_dep("get_multi_engine_manager", get_multi_engine_manager),
     )
 
 
 def _make_read_ops_handler(op: str) -> NativeOpHandler:
     def _handler(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-        bridge = _bridge()
         return hub_hud_ops.read_ops(
             op,
             request,
             directory,
-            _ops_activity=bridge._ops_activity,
-            _hud_cards=bridge._hud_cards,
-            load_hud_org=bridge.load_hud_org,
-            build_ops_groups=bridge.build_ops_groups,
-            build_unified_timeline=bridge.build_unified_timeline,
-            apply_hud_org=bridge.apply_hud_org,
+            _ops_activity=_dep("_ops_activity", _default_ops_activity),
+            _hud_cards=_dep("_hud_cards", _default_hud_cards),
+            load_hud_org=_dep("load_hud_org", load_hud_org),
+            build_ops_groups=_dep("build_ops_groups", build_ops_groups),
+            build_unified_timeline=_dep("build_unified_timeline", build_unified_timeline),
+            apply_hud_org=_dep("apply_hud_org", apply_hud_org),
         )
 
     return _handler
 
 
 def _op_hud_batch(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    return _bridge()._hud_batch(directory, request)
+    return _dep("_hud_batch", _default_hud_batch)(directory, request)
 
 
 def _op_hud_ai_summary(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -346,7 +388,7 @@ def _op_multi_engine_config_save(request: dict[str, Any], directory: Path) -> di
     except Exception:
         pass  # The settings were persisted even if live refresh failed.
     try:
-        _bridge().get_multi_engine_manager(directory).sync_quota_cache_config(saved)
+        _dep("get_multi_engine_manager", get_multi_engine_manager)(directory).sync_quota_cache_config(saved)
     except Exception:
         pass  # Best-effort: bump existing quota cache so HUD immediately reflects engine toggle changes.
     return saved
@@ -356,7 +398,7 @@ def _op_gemini_web_probe_modes(request: dict[str, Any], directory: Path) -> dict
     from .multi_engine.gemini_web_runner import probe_gemini_web_modes
 
     eng = str(request.get("engine") or "gemini_web").strip().lower() or "gemini_web"
-    return _bridge()._run_coro_sync(probe_gemini_web_modes(
+    return _dep("_run_coro_sync", _run_coro_sync)(probe_gemini_web_modes(
         get_multi_engine_config(directory), launch_if_needed=request.get("launch") is True, engine=eng,
     ))
 
@@ -365,14 +407,16 @@ def _op_gemini_web_show_window(request: dict[str, Any], directory: Path) -> dict
     from .multi_engine.gemini_web_runner import show_gemini_web_window
 
     eng = str(request.get("engine") or "gemini_web").strip().lower() or "gemini_web"
-    return _bridge()._run_coro_sync(show_gemini_web_window(get_multi_engine_config(directory), engine=eng))
+    return _dep("_run_coro_sync", _run_coro_sync)(show_gemini_web_window(get_multi_engine_config(directory), engine=eng))
 
 
 def _op_gemini_web_move_secondary_desktop(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     from .multi_engine.gemini_web_runner import move_gemini_web_to_secondary_desktop
 
     eng = str(request.get("engine") or "gemini_web").strip().lower() or "gemini_web"
-    res = _bridge()._run_coro_sync(move_gemini_web_to_secondary_desktop(get_multi_engine_config(directory), engine=eng))
+    res = _dep("_run_coro_sync", _run_coro_sync)(
+        move_gemini_web_to_secondary_desktop(get_multi_engine_config(directory), engine=eng)
+    )
     if isinstance(res, dict) and res.get("ok") and (res.get("moved") or res.get("windowState") == "other_desktop"):
         save_multi_engine_config(directory, {"geminiWebWindowMode": "secondary_desktop"})
         res["windowMode"] = "secondary_desktop"
@@ -382,14 +426,14 @@ def _op_gemini_web_move_secondary_desktop(request: dict[str, Any], directory: Pa
 def _op_gemini_web_window_states(_request: dict[str, Any], directory: Path) -> dict[str, Any]:
     from .multi_engine.gemini_web_runner import get_gemini_web_window_states
 
-    return _bridge()._run_coro_sync(get_gemini_web_window_states(get_multi_engine_config(directory)))
+    return _dep("_run_coro_sync", _run_coro_sync)(get_gemini_web_window_states(get_multi_engine_config(directory)))
 
 
 def _op_gemini_web_restart_chrome(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     from .multi_engine.gemini_web_runner import restart_gemini_web_chrome
 
     eng = str(request.get("engine") or "gemini_web").strip().lower() or "gemini_web"
-    return _bridge()._run_coro_sync(restart_gemini_web_chrome(get_multi_engine_config(directory), engine=eng))
+    return _dep("_run_coro_sync", _run_coro_sync)(restart_gemini_web_chrome(get_multi_engine_config(directory), engine=eng))
 
 
 def _op_multi_engine_quota_get(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -398,9 +442,8 @@ def _op_multi_engine_quota_get(request: dict[str, Any], directory: Path) -> dict
         return {"pluginEnabled": False, "newModels": []}
     force = bool(request.get("force", False))
     engine = str(request.get("engine") or "").strip().lower() or None
-    bridge = _bridge()
-    mgr = bridge.get_multi_engine_manager(directory)
-    snap = bridge._run_coro_sync(mgr.get_dual_quota(force=force, engine=engine))
+    mgr = _dep("get_multi_engine_manager", get_multi_engine_manager)(directory)
+    snap = _dep("_run_coro_sync", _run_coro_sync)(mgr.get_dual_quota(force=force, engine=engine))
     nm_status = mgr.get_new_models_status()
     if nm_status.get("stale"):
         mgr.start_models_refresh()
@@ -411,24 +454,24 @@ def _op_multi_engine_quota_get(request: dict[str, Any], directory: Path) -> dict
 
 
 def _op_multi_engine_models_list(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    bridge = _bridge()
     force = bool(request.get("force", False))
-    return bridge._run_coro_sync(bridge.get_multi_engine_manager(directory).list_available_models(force=force))
+    mgr = _dep("get_multi_engine_manager", get_multi_engine_manager)(directory)
+    return _dep("_run_coro_sync", _run_coro_sync)(mgr.list_available_models(force=force))
 
 
 def _op_multi_engine_models_seen(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    return _bridge().get_multi_engine_manager(directory).mark_new_models_seen()
+    return _dep("get_multi_engine_manager", get_multi_engine_manager)(directory).mark_new_models_seen()
 
 
 def _op_multi_engine_engine_test(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    bridge = _bridge()
     eng = str(request.get("engine") or "").strip().lower()
-    return bridge._run_coro_sync(bridge.get_multi_engine_manager(directory).test_engine(eng))
+    mgr = _dep("get_multi_engine_manager", get_multi_engine_manager)(directory)
+    return _dep("_run_coro_sync", _run_coro_sync)(mgr.test_engine(eng))
 
 
 def _op_multi_engine_jobs_cancel(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     jid = str(request.get("jobId") or request.get("job_id") or "").strip()
-    return _bridge().get_multi_engine_manager(directory).cancel_job(jid)
+    return _dep("get_multi_engine_manager", get_multi_engine_manager)(directory).cancel_job(jid)
 
 
 # ---------------------------------------------------------------------------
@@ -447,20 +490,22 @@ def _op_tasks_clear(request: dict[str, Any], directory: Path) -> dict[str, Any]:
 
 
 def _op_timeline_get(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    bridge = _bridge()
-    limit, fetch_limit = bridge._resolve_hud_limit(directory, request)
-    cp_store = bridge._hud_checkpoint_store((directory / "checkpoints").resolve())
+    limit, fetch_limit = _dep("_resolve_hud_limit", _resolve_hud_limit)(directory, request)
+    cp_store = _dep("_hud_checkpoint_store", _hud_checkpoint_store)((directory / "checkpoints").resolve())
+    timeline_fn = _dep("build_unified_timeline", build_unified_timeline)
+    org_loader = _dep("load_hud_org", load_hud_org)
     if request.get("taskId"):
         task_id = str(request["taskId"])
-        page = bridge.build_unified_timeline(directory, cp_store, limit=None)
+        page = timeline_fn(directory, cp_store, limit=None)
         selected = [c for c in page["items"] if c["id"] == task_id]
-        org = bridge.load_hud_org(directory)
-        visible, _ = bridge.apply_hud_org(selected, org, archived_only=False)
-        archived, _ = bridge.apply_hud_org(selected, org, archived_only=True)
+        org = org_loader(directory)
+        apply_org = _dep("apply_hud_org", apply_hud_org)
+        visible, _ = apply_org(selected, org, archived_only=False)
+        archived, _ = apply_org(selected, org, archived_only=True)
         return {"items": visible + archived, "count": len(visible) + len(archived)}
     tl_limit = 10000 if fetch_limit <= 0 else fetch_limit
-    raw_tl = bridge.build_unified_timeline(directory, cp_store, limit=tl_limit)
-    return bridge._hud_cards(raw_tl, bridge.load_hud_org(directory), limit)
+    raw_tl = timeline_fn(directory, cp_store, limit=tl_limit)
+    return _dep("_hud_cards", _default_hud_cards)(raw_tl, org_loader(directory), limit)
 
 
 def _op_timeline_diff(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -506,7 +551,7 @@ def _op_checkpoints_restore(request: dict[str, Any], directory: Path) -> dict[st
 def _op_net_doctor(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     return hub_diagnostics.run_doctor(
         directory,
-        get_hub=_bridge().get_hub,
+        get_hub=_dep("get_hub", get_hub),
         probe_endpoint=hub_diagnostics.probe_endpoint,
         resolve_launch_argv=resolve_launch_argv,
         endpoint=str(request.get("endpoint") or ""),
@@ -526,7 +571,7 @@ def _op_env_cli_check(request: dict[str, Any], directory: Path) -> dict[str, Any
 
 def _op_hub_status(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     hub, summary_only = _prepare_hub(directory, request)
-    return _bridge()._ui_status(hub, directory, summary_only=summary_only)
+    return _dep("_ui_status", _ui_status)(hub, directory, summary_only=summary_only)
 
 
 def _op_hub_server_tools(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -557,7 +602,7 @@ def _op_hub_import(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     if not source_path:
         raise ValueError("sourcePath is required.")
     res = hub.import_from_source(source_path, names=server_names, default_mode=mode)
-    return _bridge()._ui_mutation(res, hub, directory, summary_only=summary_only)
+    return _dep("_ui_mutation", _ui_mutation)(res, hub, directory, summary_only=summary_only)
 
 
 def _op_hub_upsert(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -594,7 +639,7 @@ def _op_hub_upsert(request: dict[str, Any], directory: Path) -> dict[str, Any]:
             mode=str(payload.get("mode") or "catalog"),
             read_only=bool(payload.get("read_only", False)),
         )
-    return _bridge()._ui_mutation(res, hub, directory, summary_only=summary_only)
+    return _dep("_ui_mutation", _ui_mutation)(res, hub, directory, summary_only=summary_only)
 
 
 def _op_hub_toggle(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -608,27 +653,25 @@ def _op_hub_toggle(request: dict[str, Any], directory: Path) -> dict[str, Any]:
         mode=request.get("mode"),
         read_only=request.get("read_only"),
     )
-    return _bridge()._ui_mutation(res, hub, directory, summary_only=summary_only)
+    return _dep("_ui_mutation", _ui_mutation)(res, hub, directory, summary_only=summary_only)
 
 
 def _op_hub_remove(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    bridge = _bridge()
     hub, summary_only = _prepare_hub(directory, request)
     name = str(request.get("name") or "").strip()
     if not name:
         raise ValueError("Server name is required.")
-    res = bridge._run_coro_sync(hub.delete_server(name), target_loop=getattr(hub, "_loop", None))
-    return bridge._ui_mutation(res, hub, directory, summary_only=summary_only)
+    res = _dep("_run_coro_sync", _run_coro_sync)(hub.delete_server(name), target_loop=getattr(hub, "_loop", None))
+    return _dep("_ui_mutation", _ui_mutation)(res, hub, directory, summary_only=summary_only)
 
 
 def _op_hub_probe(request: dict[str, Any], directory: Path) -> dict[str, Any]:
-    bridge = _bridge()
     hub, summary_only = _prepare_hub(directory, request)
     name = str(request.get("name") or "").strip()
     if not name:
         raise ValueError("Server name is required.")
-    res = bridge._run_coro_sync(hub.probe_server(name), target_loop=getattr(hub, "_loop", None))
-    return bridge._ui_mutation(res, hub, directory, summary_only=summary_only, key="probe")
+    res = _dep("_run_coro_sync", _run_coro_sync)(hub.probe_server(name), target_loop=getattr(hub, "_loop", None))
+    return _dep("_ui_mutation", _ui_mutation)(res, hub, directory, summary_only=summary_only, key="probe")
 
 
 # ---------------------------------------------------------------------------
@@ -701,9 +744,21 @@ NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
 NATIVE_OPS: frozenset[str] = frozenset(NATIVE_OP_HANDLERS)
 
 
-def handle_native_op(op: str, request: dict[str, Any], directory: Path) -> dict[str, Any]:
+def handle_native_op(
+    op: str,
+    request: dict[str, Any],
+    directory: Path,
+    *,
+    deps: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Handle local control-plane operations for MCP Hub and Checkpoints."""
     handler = NATIVE_OP_HANDLERS.get(op)
     if handler is None:
         raise ValueError(f"Unsupported extension op: {op}")
-    return handler(request, directory)
+    if deps is None:
+        return handler(request, directory)
+    token = _DEP_OVERRIDES.set(deps)
+    try:
+        return handler(request, directory)
+    finally:
+        _DEP_OVERRIDES.reset(token)

@@ -106,6 +106,18 @@ _HUD_STATE_VER_CACHE: dict[
 ] = {}
 _HUD_STATE_VER_CACHE_MAX = 64
 
+_CORE_WATERMARK_SQL = (
+    "SELECT "
+    "(SELECT COUNT(*) FROM activity), "
+    "(SELECT COALESCE(MAX(seq), 0) FROM activity), "
+    "(SELECT COUNT(*) FROM active_tool_calls), "
+    "(SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls), "
+    "(SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records), "
+    "(SELECT v FROM state_meta WHERE k='ui_meta'), "
+    "(SELECT COUNT(*) FROM engine_live_prompts), "
+    "(SELECT COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts)"
+)
+
 _HUD_DB_SIG_SQL = (
     "SELECT "
     "(SELECT COUNT(*) FROM activity), "
@@ -125,6 +137,61 @@ _HUD_DB_SIG_SQL = (
     "(SELECT COUNT(*) FROM chat_sessions), "
     "(SELECT COALESCE(SUM(revision), 0) FROM chat_sessions)"
 )
+
+
+def read_sqlite_data_version(conn) -> int:
+    """Read SQLite PRAGMA data_version as a lightweight cross-connection mutation counter."""
+    row = conn.execute("PRAGMA data_version").fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def query_sqlite_core_watermarks(conn) -> dict[str, Any]:
+    """Read shared lightweight SQLite watermarks used by ApprovalWatcher and HUD state versioning."""
+    try:
+        row = conn.execute(_CORE_WATERMARK_SQL).fetchone()
+        if row is not None and len(row) >= 8:
+            return {
+                "activityCount": int(row[0] or 0),
+                "maxActivitySeq": int(row[1] or 0),
+                "activeCalls": int(row[2] or 0),
+                "maxLastFinished": round(float(row[3] or 0.0), 3),
+                "maxUsageRowid": int(row[4] or 0),
+                "uiMeta": int(row[5] or 0) if row[5] is not None else 0,
+                "livePromptsSig": (int(row[6] or 0), int(row[7] or 0)),
+            }
+    except Exception:
+        pass
+    act_row = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM activity").fetchone()
+    act_total = int(act_row[0] or 0) if act_row else 0
+    max_act = int(act_row[1] or 0) if act_row else 0
+    act_cnt = int(conn.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0] or 0)
+    max_last = round(float(conn.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0] or 0.0), 3)
+    try:
+        u_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records").fetchone()
+        max_usage = int(u_row[0] or 0) if u_row else 0
+    except Exception:
+        max_usage = 0
+    try:
+        m_row = conn.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()
+        ui_meta: int | None = int(m_row[0] or 0) if m_row else 0
+    except Exception:
+        ui_meta = None
+    try:
+        lp_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts"
+        ).fetchone()
+        live_sig = (int(lp_row[0] or 0), int(lp_row[1] or 0)) if lp_row else (0, 0)
+    except Exception:
+        live_sig = (0, 0)
+    return {
+        "activityCount": act_total,
+        "maxActivitySeq": max_act,
+        "activeCalls": act_cnt,
+        "maxLastFinished": max_last,
+        "maxUsageRowid": max_usage,
+        "uiMeta": ui_meta,
+        "livePromptsSig": live_sig,
+    }
 
 
 def _query_hud_db_sig(db, now_ts: float) -> tuple[tuple[Any, ...], float | None]:
@@ -148,11 +215,7 @@ def _query_hud_db_sig(db, now_ts: float) -> tuple[tuple[Any, ...], float | None]
             return db_sig, next_exp
     except Exception:
         pass
-    act_row = db.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM activity").fetchone()
-    act_total = int(act_row[0] or 0) if act_row else 0
-    max_act = int(act_row[1] or 0) if act_row else 0
-    act_cnt = int(db.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0] or 0)
-    max_last = round(float(db.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0] or 0.0), 3)
+    wm = query_sqlite_core_watermarks(db)
     pending_cnt = int(
         db.execute(
             "SELECT COUNT(*) FROM approvals WHERE status='pending' AND expires>?",
@@ -160,23 +223,6 @@ def _query_hud_db_sig(db, now_ts: float) -> tuple[tuple[Any, ...], float | None]
         ).fetchone()[0]
         or 0
     )
-    try:
-        u_row = db.execute("SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records").fetchone()
-        max_usage = int(u_row[0] or 0) if u_row else 0
-    except Exception:
-        max_usage = 0
-    try:
-        m_row = db.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()
-        ui_meta = int(m_row[0] or 0) if m_row else 0
-    except Exception:
-        ui_meta = 0
-    try:
-        lp_row = db.execute(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts"
-        ).fetchone()
-        live_sig = (int(lp_row[0] or 0), int(lp_row[1] or 0)) if lp_row else (0, 0)
-    except Exception:
-        live_sig = (0, 0)
     try:
         conn_cnt = int(db.execute("SELECT COUNT(*) FROM connections").fetchone()[0] or 0)
     except Exception:
@@ -199,8 +245,9 @@ def _query_hud_db_sig(db, now_ts: float) -> tuple[tuple[Any, ...], float | None]
     except Exception:
         cs_sig = (0, 0)
     return (
-        act_total, max_act, act_cnt, max_last, pending_cnt, max_usage,
-        ui_meta, live_sig, conn_cnt, note_sig, cs_sig,
+        wm["activityCount"], wm["maxActivitySeq"], wm["activeCalls"], wm["maxLastFinished"],
+        pending_cnt, wm["maxUsageRowid"], int(wm["uiMeta"] or 0), wm["livePromptsSig"],
+        conn_cnt, note_sig, cs_sig,
     ), None
 
 
@@ -311,8 +358,7 @@ def _hud_state_version(
                         os.path.abspath(str(getattr(store, "path", directory / "control.sqlite3")))
                     )
                     cache_key = (db_path_norm, conn_token)
-                    dv_row = db.execute("PRAGMA data_version").fetchone()
-                    data_ver = int(dv_row[0] or 0) if dv_row else 0
+                    data_ver = read_sqlite_data_version(db)
                     if data_ver > 0:
                         with _HUD_STATE_VER_CACHE_LOCK:
                             cached = _HUD_STATE_VER_CACHE.get(cache_key)
@@ -613,7 +659,6 @@ def hud_batch(
     from ..control_store import get_store
     from ..native_host import dashboard, health
 
-    captured_ns = time.monotonic_ns()
     instance, service = _hud_read(health, directory) or (None, {})
     ctrl_path = directory / "control.sqlite3"
     store = _hud_read(get_store, ctrl_path, note_instance=instance or "") if _hud_read(ctrl_path.is_file) else None
@@ -685,28 +730,13 @@ def hud_batch(
         ops = _hud_read(read_ops)
         if include_timeline:
             timeline = _hud_read(read_timeline)
-    result = {
+    return {
         "dashboard": status,
         "approvals": approvals,
         "ops": ops,
         "timeline": timeline,
         "stateVersion": current_ver,
     }
-    if (
-        not request.get("_skipDeltaTracker")
-        and isinstance(ops, dict)
-        and request.get("limit") in (None, "")
-        and not chat_limits
-        and max_chats is None
-        and not request.get("includeTimeline")
-    ):
-        _HUD_DELTA_TRACKER.update(
-            directory,
-            str(request.get("lang") or "zh-CN"),
-            result,
-            captured_ns=captured_ns,
-        )
-    return result
 
 
 def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_manager) -> dict[str, Any]:
@@ -974,214 +1004,3 @@ def read_ops(
         diff_res = cp_store.diff_checkpoints_batch(card["checkpointIds"])
         diffs = (diff_res.get("diffs") or []) if isinstance(diff_res, dict) else []
     return {"card": card, "diffs": diffs}
-
-
-_HUD_DELTA_MAX_UPSERTS = 12
-_HUD_DELTA_MAX_BYTES = 65536
-_HUD_DELTA_MAX_ENTRIES = 16
-
-
-def _stable_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-class HudDeltaTracker:
-    """Thread-safe per-(directory, lang) baseline snapshot store for HUD delta pushes."""
-
-    def __init__(self, *, max_entries: int = _HUD_DELTA_MAX_ENTRIES) -> None:
-        self._lock = threading.Lock()
-        self._max_entries = max(1, int(max_entries))
-        self._snapshots: dict[tuple[str, str], dict[str, Any]] = {}
-
-    @staticmethod
-    def _key(directory: Path, lang: str) -> tuple[str, str]:
-        return (str(Path(directory).resolve()), str(lang or "zh-CN"))
-
-    @staticmethod
-    def build_snapshot(
-        batch: dict[str, Any],
-        *,
-        captured_ns: int | None = None,
-        prev_snapshot: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        if not isinstance(batch, dict):
-            return None
-        ops = batch.get("ops")
-        if not isinstance(ops, dict):
-            return None
-        items = ops.get("items") or []
-        cards_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
-        order_ids: list[str] = []
-        for card in items:
-            if not isinstance(card, dict):
-                continue
-            cid = str(card.get("id") or "").strip()
-            if not cid:
-                continue
-            order_ids.append(cid)
-            cards_by_id[cid] = (_stable_json(card), card)
-        dashboard = batch.get("dashboard")
-        if isinstance(dashboard, dict):
-            projects_json = _stable_json(dashboard.get("projects"))
-        elif prev_snapshot is not None:
-            projects_json = str(prev_snapshot.get("projectsJson") or "null")
-        else:
-            projects_json = "null"
-        approvals = batch.get("approvals")
-        if approvals is not None:
-            approvals_json = _stable_json(approvals)
-        elif prev_snapshot is not None:
-            approvals_json = str(prev_snapshot.get("approvalsJson") or "null")
-        else:
-            approvals_json = "null"
-        return {
-            "stateVersion": str(batch.get("stateVersion") or ""),
-            "capturedNs": int(captured_ns) if captured_ns is not None else time.monotonic_ns(),
-            "cardsById": cards_by_id,
-            "orderIds": order_ids,
-            "archivedCount": int(ops.get("archivedCount") or 0),
-            "hasMore": bool(ops.get("hasMore")),
-            "hasMoreChats": bool(ops.get("hasMoreChats")),
-            "perChat": bool(ops.get("perChat")),
-            "chatHasMore": dict(ops.get("chatHasMore") or {}) if isinstance(ops.get("chatHasMore"), dict) else {},
-            "pageSize": int(ops.get("pageSize") or 0),
-            "projectsJson": projects_json,
-            "approvalsJson": approvals_json,
-        }
-
-    def get(self, directory: Path, lang: str = "zh-CN") -> dict[str, Any] | None:
-        key = self._key(directory, lang)
-        with self._lock:
-            snap = self._snapshots.get(key)
-            return dict(snap) if snap is not None else None
-
-    def set_snapshot(self, directory: Path, lang: str, snapshot: dict[str, Any]) -> bool:
-        key = self._key(directory, lang)
-        incoming_ns = int(snapshot.get("capturedNs") or 0)
-        with self._lock:
-            existing = self._snapshots.get(key)
-            if existing is not None:
-                existing_ns = int(existing.get("capturedNs") or 0)
-                if incoming_ns and existing_ns and incoming_ns < existing_ns:
-                    return False
-            elif len(self._snapshots) >= self._max_entries:
-                oldest = next(iter(self._snapshots))
-                self._snapshots.pop(oldest, None)
-            self._snapshots[key] = snapshot
-            return True
-
-    def update(
-        self,
-        directory: Path,
-        lang: str,
-        batch: dict[str, Any],
-        *,
-        captured_ns: int | None = None,
-    ) -> dict[str, Any] | None:
-        snap = self.build_snapshot(batch, captured_ns=captured_ns)
-        if snap is None:
-            return None
-        if not self.set_snapshot(directory, lang, snap):
-            return None
-        return snap
-
-    def clear(self, directory: Path | None = None, lang: str | None = None) -> None:
-        with self._lock:
-            if directory is None:
-                self._snapshots.clear()
-                return
-            resolved = str(Path(directory).resolve())
-            if lang is not None:
-                self._snapshots.pop((resolved, str(lang or "zh-CN")), None)
-                return
-            for key in [k for k in self._snapshots if k[0] == resolved]:
-                self._snapshots.pop(key, None)
-
-
-_HUD_DELTA_TRACKER = HudDeltaTracker()
-
-
-def build_hud_delta(
-    directory: Path,
-    *,
-    lang: str = "zh-CN",
-    _hud_batch_fn=None,
-    tracker: HudDeltaTracker | None = None,
-) -> dict[str, Any] | None:
-    """Compute a compact dirty-card delta against the last full hud_batch baseline."""
-    norm_lang = str(lang or "zh-CN")
-    active_tracker = tracker if tracker is not None else _HUD_DELTA_TRACKER
-    prev = active_tracker.get(directory, norm_lang)
-    if prev is None:
-        return None
-
-    batch_fn = _hud_batch_fn
-    if batch_fn is None:
-        from . import hub_bridge
-        batch_fn = hub_bridge._hud_batch
-
-    prev_ver = str(prev.get("stateVersion") or "")
-    captured_ns = time.monotonic_ns()
-    batch_req: dict[str, Any] = {"lang": norm_lang, "ifNoneMatch": prev_ver, "_skipDeltaTracker": True}
-    if prev.get("perChat"):
-        batch_req["perChat"] = True
-    try:
-        batch = batch_fn(directory, batch_req)
-    except Exception:
-        return None
-    if not isinstance(batch, dict) or batch.get("unchanged"):
-        return None
-
-    new_snap = active_tracker.build_snapshot(batch, captured_ns=captured_ns, prev_snapshot=prev)
-    if new_snap is None:
-        return None
-    if not active_tracker.set_snapshot(directory, norm_lang, new_snap):
-        return None
-
-    prev_cards = prev["cardsById"]
-    new_cards = new_snap["cardsById"]
-    upserts: list[dict[str, Any]] = []
-    for cid in new_snap["orderIds"]:
-        new_json, new_card = new_cards[cid]
-        prev_entry = prev_cards.get(cid)
-        if prev_entry is None or prev_entry[0] != new_json:
-            upserts.append(new_card)
-
-    if len(upserts) > _HUD_DELTA_MAX_UPSERTS:
-        return None
-
-    if new_snap.get("pageSize") != prev.get("pageSize"):
-        return None
-
-    removed_ids = [cid for cid in prev["orderIds"] if cid not in new_cards]
-    dashboard = batch.get("dashboard")
-    approvals = batch.get("approvals")
-
-    delta: dict[str, Any] = {
-        "mode": "delta",
-        "lang": norm_lang,
-        "prevStateVersion": prev_ver,
-        "stateVersion": new_snap["stateVersion"],
-        "upserts": upserts,
-        "removedIds": removed_ids,
-        "orderIds": list(new_snap["orderIds"]),
-        "archivedCount": new_snap["archivedCount"],
-        "hasMore": bool(new_snap.get("hasMore")),
-    }
-    if new_snap.get("perChat"):
-        delta["perChat"] = True
-        delta["hasMoreChats"] = bool(new_snap.get("hasMoreChats"))
-        delta["chatHasMore"] = dict(new_snap.get("chatHasMore") or {})
-    if new_snap.get("pageSize"):
-        delta["pageSize"] = int(new_snap["pageSize"])
-    if isinstance(dashboard, dict):
-        delta["activeCalls"] = list(dashboard.get("activeCalls") or [])
-        if new_snap["projectsJson"] != prev["projectsJson"]:
-            projects = dashboard.get("projects")
-            delta["projects"] = projects if projects is not None else []
-    if approvals is not None and new_snap["approvalsJson"] != prev["approvalsJson"]:
-        delta["approvals"] = approvals
-
-    if len(json.dumps(delta, ensure_ascii=False).encode("utf-8")) > _HUD_DELTA_MAX_BYTES:
-        return None
-    return delta

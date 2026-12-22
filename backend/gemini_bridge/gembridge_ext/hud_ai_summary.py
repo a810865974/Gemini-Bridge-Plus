@@ -9,9 +9,13 @@ from typing import Any
 from ..settings import read_json
 from . import ai_reviewer
 from .config import redact_secrets
+from .hub_hud_ops import _hud_checkpoint_store
+from .hud_org import apply_hud_org, load_hud_org
 from .hud_support import estimate_tokens
+from .multi_engine import get_multi_engine_manager
 from .multi_engine.hud_summarizer import _clean_hud_text
-from .ops_groups import _extract_step_job_ids
+from .ops_groups import _extract_step_job_ids, build_ops_groups
+from .task_progress import build_unified_timeline
 from .workspace_memory import WorkspaceMemoryStore
 
 _HUD_AI_CARD_LIMIT = 36_000
@@ -23,11 +27,6 @@ _HUD_AI_GEMINI_TAKE = re.compile(r"\[\[GEMINI_TAKE\]\]\s*(.*?)\s*\[\[/GEMINI_TAK
 _HUD_AI_TRANSIENT_H2 = re.compile(
     r"(?im)^##[ \t]+(?:当前真实遗留与下一步|遗留与下一步|下一步|Next[ \t]+Steps?|Remaining(?:[ \t]+(?:&|and)[ \t]+Next[ \t]+Steps?)?)[ \t]*$"
 )
-
-
-def _bridge():
-    from . import hub_bridge
-    return hub_bridge
 
 
 def _strip_hud_ai_fence(match: re.Match[str]) -> str:
@@ -61,7 +60,6 @@ def _hud_ai_cards(
     from ..control_store import Store
     from ..native_host import health
 
-    bridge = _bridge()
     activity, active, usage = [], [], []
     ctrl_path = directory / "control.sqlite3"
     if ctrl_path.is_file():
@@ -88,18 +86,18 @@ def _hud_ai_cards(
         ))
         usage = [*store.list_live_engine_prompts(), *persisted]
 
-    live = bridge.get_multi_engine_manager(directory).list_jobs(limit=0, include_running=True)
+    live = get_multi_engine_manager(directory).list_jobs(limit=0, include_running=True)
     # Prefer persisted terminal facts when a parallel read also saw a live projection.
     by_job: dict[str, dict[str, Any]] = {}
     for row in (*live, *usage):
         by_job.setdefault(row["jobId"], {}).update(row)
-    cps = bridge._hud_checkpoint_store(directory / "checkpoints").list_checkpoints(limit=10_000)
-    ops = bridge.build_ops_groups(active, activity, checkpoints=cps, engine_usage=[*live, *usage], limit=0, lang=lang)
-    timeline = bridge.build_unified_timeline(directory, None, checkpoints=cps, limit=None)
+    cps = _hud_checkpoint_store(directory / "checkpoints").list_checkpoints(limit=10_000)
+    ops = build_ops_groups(active, activity, checkpoints=cps, engine_usage=[*live, *usage], limit=0, lang=lang)
+    timeline = build_unified_timeline(directory, None, checkpoints=cps, limit=None)
     cards = [*ops["items"], *timeline["items"]]
-    org = bridge.load_hud_org(directory)
-    visible, _ = bridge.apply_hud_org(cards, org)
-    archived, _ = bridge.apply_hud_org(cards, org, archived_only=True)
+    org = load_hud_org(directory)
+    visible, _ = apply_hud_org(cards, org)
+    archived, _ = apply_hud_org(cards, org, archived_only=True)
     links = {
         f"{prefix}{row['id']}": jids[0]
         for prefix, rows in (("", activity), ("live_", active))

@@ -1226,90 +1226,12 @@
       }
     }
   }
-  function applyHudDelta(delta) {
-    if (!delta || delta.mode !== "delta") return false;
-    if (state.opsVisibleLimit > state.hudPageSize) return false;
-    if (state.opsChatLimits && state.opsChatLimits.size > 0) return false;
-    if ((Number(state.opsMaxChats) || 30) > 30) return false;
-    const nextVer = typeof delta.stateVersion === "string" ? delta.stateVersion : "";
-    const prevVer = typeof delta.prevStateVersion === "string" ? delta.prevStateVersion : "";
-    if (!nextVer || !prevVer || prevVer !== state.lastHudBatchVersion) return false;
-    if (delta.lang && delta.lang !== state.lang) return false;
-
-    const byId = new Map();
-    for (const card of (state.opsGroups || [])) {
-      if (card && card.id) byId.set(card.id, card);
-    }
-    for (const removedId of (delta.removedIds || [])) {
-      byId.delete(removedId);
-    }
-    for (const card of (delta.upserts || [])) {
-      if (card && card.id) byId.set(card.id, card);
-    }
-    const ordered = [];
-    if (Array.isArray(delta.orderIds)) {
-      for (const cid of delta.orderIds) {
-        const card = byId.get(cid);
-        if (!card) return false;
-        ordered.push(card);
-      }
-    } else {
-      for (const card of byId.values()) ordered.push(card);
-    }
-
-    state.opsGroups = ordered;
-    if (delta.archivedCount !== undefined) {
-      state.opsArchivedCount = Number(delta.archivedCount || 0);
-    }
-    if (typeof delta.hasMore === "boolean") {
-      state.opsHasMore = delta.hasMore;
-    }
-    if (typeof delta.hasMoreChats === "boolean") {
-      state.opsHasMoreChats = delta.hasMoreChats;
-    }
-    if (delta.chatHasMore && typeof delta.chatHasMore === "object") {
-      state.opsChatHasMore = delta.chatHasMore;
-    }
-    const deltaPageSize = Number(delta.pageSize || 0);
-    if (deltaPageSize > 0 && deltaPageSize !== state.hudPageSize) {
-      state.hudPageSize = deltaPageSize;
-      state.opsVisibleLimit = deltaPageSize;
-    }
-    if (Array.isArray(delta.activeCalls)) {
-      state.activeCalls = delta.activeCalls;
-    }
-    if (Array.isArray(delta.projects)) {
-      syncProjects(delta.projects);
-    }
-    state.lastHudBatchVersion = nextVer;
-    _hudStateEpoch += 1;
-
-    maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
-    renderOpsGroups();
-    if (delta.approvals !== undefined) {
-      const items = Array.isArray(delta.approvals)
-        ? delta.approvals
-        : (Array.isArray(delta.approvals?.items) ? delta.approvals.items : []);
-      renderApprovals(items);
-    }
-    syncDockStatus().catch(() => {});
-    return true;
-  }
-
   window.__gbOnStateChanged = (payload) => {
     if (payload && payload.reason === "quota") {
       _pushNeedQuota = true;
       const eng = String(payload.engine || "").trim().toLowerCase();
       if (_QUOTA_PUSH_ENGINES.has(eng)) _pushQuotaEngines.add(eng);
       else _pushQuotaAll = true;
-    }
-    if (!document.hidden && payload && payload.delta && applyHudDelta(payload.delta)) {
-      if (_pushTimer) {
-        clearTimeout(_pushTimer);
-        _pushTimer = null;
-      }
-      if (_pushNeedQuota) flushPendingQuotaRefresh();
-      return;
     }
     if (_pushTimer) return;
     _pushTimer = setTimeout(() => {

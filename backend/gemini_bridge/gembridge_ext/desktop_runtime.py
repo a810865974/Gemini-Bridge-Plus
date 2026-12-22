@@ -93,10 +93,6 @@ class DesktopRuntime:
         with self._lock:
             return bool(self._hud_window is not None and self._hud_visible)
 
-    def is_hud_window(self, window: Any) -> bool:
-        with self._lock:
-            return window is not None and window is self._hud_window
-
     @property
     def detail_window(self) -> Any:
         with self._lock:

@@ -28,6 +28,8 @@ from ..project_registry import git as _registry_git
 from .browser_reader import list_browser_tabs_impl, read_browser_tab_impl
 from .builtin_plugins import HUB_ACTIONS, HUB_PLUGIN_KEY, MULTI_ENGINE_ACTIONS, list_builtin_plugins
 from .checkpoints import CheckpointStore
+from .hub_runtime import get_hub
+from .multi_engine import get_multi_engine_manager
 from .multi_engine.common import DEFAULT_SYNC_GRACE_SEC, ENGINE_LABELS
 from .power_pack import parse_doc_impl, project_inspect_impl
 from .task_progress import TaskProgressStore
@@ -93,11 +95,6 @@ _MODEL_JOB_LIST_KEYS = (
     "quotaAfter",
     "fullLogPath",
 )
-
-
-def _bridge():
-    from . import hub_bridge
-    return hub_bridge
 
 
 def _project_inspect_summary(arguments: dict[str, Any]) -> str:
@@ -1147,14 +1144,19 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         return me_mgr.cancel_job(job_id, project_id=scoped_pid)
 
 
-def register_extensions(ctx, state: Path) -> None:
+def register_extensions(
+    ctx,
+    state: Path,
+    *,
+    get_hub_fn=None,
+    get_multi_engine_manager_fn=None,
+) -> None:
     """Register MCP Hub and Checkpoint tools on Gemini-Bridge's PluginContext."""
-    bridge = _bridge()
-    hub = bridge.get_hub(state)
+    hub = (get_hub_fn or get_hub)(state)
     cp_store = CheckpointStore(state / "checkpoints")
     mem_store = WorkspaceMemoryStore(state / "workspace_memory")
     task_store = TaskProgressStore(state)
-    me_mgr = bridge.get_multi_engine_manager(state)
+    me_mgr = (get_multi_engine_manager_fn or get_multi_engine_manager)(state)
 
     _register_core_tools(ctx, state, hub, cp_store, mem_store, task_store)
     _register_multi_engine_tools(ctx, cp_store, me_mgr)
