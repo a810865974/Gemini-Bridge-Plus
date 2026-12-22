@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from gemini_bridge import cli, desktop_ui
-from gemini_bridge.gembridge_ext import hub_bridge
+from gemini_bridge.gembridge_ext import hub_bridge, hub_runtime
 from gemini_bridge.gembridge_ext.gemini_web.chrome_pool import (
     ChromePoolConfig,
     ChromeTabPool,
@@ -414,8 +414,8 @@ class TestP0HubShutdown(unittest.TestCase):
             return hub_bridge.get_hub(Path.cwd())
 
         with (
-            patch.object(hub_bridge, "_HUB_CACHE", {}),
-            patch.object(hub_bridge, "McpHub", side_effect=construct) as factory,
+            patch.object(hub_runtime, "_HUB_CACHE", {}),
+            patch.object(hub_runtime, "McpHub", side_effect=construct) as factory,
             ThreadPoolExecutor(max_workers=8) as pool,
         ):
             hubs = list(pool.map(lookup, range(8)))
@@ -425,10 +425,10 @@ class TestP0HubShutdown(unittest.TestCase):
     def test_close_cached_hubs_drains_once_despite_failure(self):
         failed = SimpleNamespace(close_all=AsyncMock(side_effect=RuntimeError("closed")))
         good = SimpleNamespace(close_all=AsyncMock())
-        with patch.object(hub_bridge, "_HUB_CACHE", {"a": failed, "b": good}):
-            hub_bridge.close_cached_hubs()
-            hub_bridge.close_cached_hubs()
-            self.assertEqual(hub_bridge._HUB_CACHE, {})
+        with patch.object(hub_runtime, "_HUB_CACHE", {"a": failed, "b": good}):
+            hub_runtime.close_cached_hubs()
+            hub_runtime.close_cached_hubs()
+            self.assertEqual(hub_runtime._HUB_CACHE, {})
         failed.close_all.assert_awaited_once()
         good.close_all.assert_awaited_once()
 
@@ -441,7 +441,7 @@ class TestP0HubShutdown(unittest.TestCase):
             raise RuntimeError("shutdown failed")
 
         cleanup = desktop_ui._make_desktop_cleanup(shutdown, timer)
-        with patch.object(hub_bridge, "close_cached_hubs", side_effect=lambda: calls.append("close")):
+        with patch.object(hub_runtime, "close_cached_hubs", side_effect=lambda: calls.append("close")):
             cleanup()
             cleanup()
         timer.cancel.assert_called_once_with()

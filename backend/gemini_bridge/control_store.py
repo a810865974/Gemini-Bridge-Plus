@@ -135,6 +135,21 @@ class _HybridStoreMethod:
         return functools.partial(self._fn, inst)
 
 
+_HUD_REV_TRIGGER_TABLES = (
+    "activity",
+    "approvals",
+    "active_tool_calls",
+    "engine_usage_records",
+    "engine_live_prompts",
+    "connections",
+    "current_links",
+    "chat_sessions",
+    "policies",
+    "owner_notes",
+    "last_tool_calls",
+)
+
+
 class Store(NoteRouting):
     def __init__(self, path, *, note_instance="", persistent_pool: bool | None = None):
         self.note_instance = note_instance
@@ -326,9 +341,18 @@ class Store(NoteRouting):
                 mode = db.execute("PRAGMA journal_mode").fetchone()
                 if not mode or mode[0].lower() != "wal":
                     db.execute("PRAGMA journal_mode=WAL")
-                db.executescript("""
+                hud_rev_triggers = "\n".join(
+                    f"CREATE TRIGGER IF NOT EXISTS trg_hud_rev_{tbl}_{ev} "
+                    f"AFTER {ev.upper()} ON {tbl} BEGIN "
+                    "INSERT INTO state_meta(k, v) VALUES ('hud_rev', 1) "
+                    "ON CONFLICT(k) DO UPDATE SET v = v + 1; END;"
+                    for tbl in _HUD_REV_TRIGGER_TABLES
+                    for ev in ("insert", "update", "delete")
+                )
+                db.executescript(f"""
                     BEGIN IMMEDIATE;
                     CREATE TABLE IF NOT EXISTS state_meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL DEFAULT 0);
+                    INSERT OR IGNORE INTO state_meta(k, v) VALUES ('hud_rev', 0);
                     CREATE TABLE IF NOT EXISTS connections(id TEXT PRIMARY KEY,label TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS catalogs(instance TEXT PRIMARY KEY,data TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS current_links(instance TEXT,cid TEXT,PRIMARY KEY(instance,cid));
@@ -428,6 +452,7 @@ class Store(NoteRouting):
                     CREATE TABLE IF NOT EXISTS engine_live_prompts(
                         job_id TEXT PRIMARY KEY, runtime_key TEXT NOT NULL, projection_json TEXT NOT NULL
                     );
+                    {hud_rev_triggers}
                     PRAGMA user_version = 1;
                     COMMIT;
                 """)
@@ -442,6 +467,10 @@ class Store(NoteRouting):
             "INSERT INTO state_meta(k, v) VALUES (?, 1) ON CONFLICT(k) DO UPDATE SET v = v + 1",
             (key,),
         )
+        if key == "ui_meta":
+            db.execute(
+                "INSERT INTO state_meta(k, v) VALUES ('hud_rev', 1) ON CONFLICT(k) DO UPDATE SET v = v + 1"
+            )
 
     _TX_BEGIN_BACKOFFS = (0.02, 0.04, 0.08, 0.16, 0.32)
     _TX_BEGIN_MAX_ELAPSED = 4.5

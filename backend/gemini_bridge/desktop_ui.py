@@ -1617,7 +1617,7 @@ class ApprovalWatcher:
         else:
             try:
                 from .gembridge_ext.hub_hud_ops import (
-                    query_sqlite_core_watermarks,
+                    read_hud_rev,
                     read_sqlite_data_version,
                 )
                 now_ts = time.time()
@@ -1639,12 +1639,15 @@ class ApprovalWatcher:
                     ).fetchall()
                     if self.on_state_change is not None:
                         try:
-                            wm = query_sqlite_core_watermarks(conn)
-                            max_act = wm["maxActivitySeq"]
-                            act_cnt = wm["activeCalls"]
-                            self._last_active_calls = int(act_cnt or 0)
-                            max_last = wm["maxLastFinished"]
-                            usage_id = wm["maxUsageRowid"]
+                            hud_rev = read_hud_rev(conn)
+                            rev_token = ("rev", hud_rev) if hud_rev is not None else ("dv", data_version)
+                            act_cnt = int(conn.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0] or 0)
+                            self._last_active_calls = act_cnt
+                            try:
+                                u_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records").fetchone()
+                                usage_id = int(u_row[0] or 0) if u_row else 0
+                            except sqlite3.Error:
+                                usage_id = 0
                             usage_engines: list[str] = []
                             if self._last_usage_id is not None and usage_id > self._last_usage_id:
                                 try:
@@ -1656,33 +1659,8 @@ class ApprovalWatcher:
                                     usage_engines = [str(r[0]) for r in u_rows if r and r[0] and str(r[0]) != "copilot_web"]
                                 except sqlite3.Error:
                                     usage_engines = []
-                            ui_meta_ver = -1 if wm["uiMeta"] is None else int(wm["uiMeta"])
-                            if ui_meta_ver < 0:
-                                try:
-                                    fb = conn.execute(
-                                        "SELECT COALESCE(SUM("
-                                        "LENGTH(ui_summary) * 131 + COALESCE(UNICODE(ui_summary), 0) + "
-                                        "LENGTH(ui_summary_status) * 17 + "
-                                        "LENGTH(ui_review_json) * 193 + "
-                                        "LENGTH(prompt_ui_summary) * 257 + COALESCE(UNICODE(prompt_ui_summary), 0) + "
-                                        "LENGTH(prompt_ui_summary_status) * 31 + "
-                                        "LENGTH(take_ui_summary) * 389 + COALESCE(UNICODE(take_ui_summary), 0) + "
-                                        "LENGTH(take_ui_summary_status) * 37 + "
-                                        "LENGTH(ui_title) * 521 + COALESCE(UNICODE(ui_title), 0) + "
-                                        "LENGTH(ui_title_status) * 43"
-                                        "), 0) FROM ("
-                                        "SELECT ui_summary, ui_summary_status, ui_review_json, "
-                                        "prompt_ui_summary, prompt_ui_summary_status, "
-                                        "take_ui_summary, take_ui_summary_status, ui_title, ui_title_status "
-                                        "FROM engine_usage_records ORDER BY rowid DESC LIMIT 32)"
-                                    ).fetchone()
-                                    ui_meta_ver = int(fb[0] or 0) if fb else 0
-                                except sqlite3.Error:
-                                    ui_meta_ver = 0
-                            live_sig = wm["livePromptsSig"]
                             state_sig = (
-                                int(max_act or 0), int(act_cnt or 0), round(float(max_last or 0.0), 3),
-                                len(rows), usage_id, proj_mtime, ui_meta_ver, live_sig, quota_mtime,
+                                rev_token, act_cnt, len(rows), usage_id, proj_mtime, quota_mtime,
                             )
                         except sqlite3.Error:
                             state_sig = None
@@ -1912,9 +1890,9 @@ def _make_desktop_cleanup(on_shutdown, hub_prewarm_timer):
                 logger.debug("Desktop shutdown callback failed", exc_info=True)
             finally:
                 try:
-                    from .gembridge_ext import hub_bridge
+                    from .gembridge_ext import hub_runtime
 
-                    hub_bridge.close_cached_hubs()
+                    hub_runtime.close_cached_hubs()
                 except Exception:
                     logger.debug("Hub cleanup failed", exc_info=True)
         finally:

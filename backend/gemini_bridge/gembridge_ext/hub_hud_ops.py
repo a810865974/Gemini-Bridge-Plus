@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+from . import hud_org, multi_engine, ops_groups, task_progress
 from .checkpoints import CheckpointStore
 from .desktop_prefs import load_hud_max_items
 from .multi_engine.common import LIVE_PREVIEW_CHARS, QUOTA_CACHE_FILENAME
@@ -106,149 +107,33 @@ _HUD_STATE_VER_CACHE: dict[
 ] = {}
 _HUD_STATE_VER_CACHE_MAX = 64
 
-_CORE_WATERMARK_SQL = (
-    "SELECT "
-    "(SELECT COUNT(*) FROM activity), "
-    "(SELECT COALESCE(MAX(seq), 0) FROM activity), "
-    "(SELECT COUNT(*) FROM active_tool_calls), "
-    "(SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls), "
-    "(SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records), "
-    "(SELECT v FROM state_meta WHERE k='ui_meta'), "
-    "(SELECT COUNT(*) FROM engine_live_prompts), "
-    "(SELECT COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts)"
-)
-
-_HUD_DB_SIG_SQL = (
-    "SELECT "
-    "(SELECT COUNT(*) FROM activity), "
-    "(SELECT COALESCE(MAX(seq), 0) FROM activity), "
-    "(SELECT COUNT(*) FROM active_tool_calls), "
-    "(SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls), "
-    "(SELECT COUNT(*) FROM approvals WHERE status='pending' AND expires>?), "
-    "(SELECT MIN(expires) FROM approvals WHERE status='pending' AND expires>?), "
-    "(SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records), "
-    "(SELECT v FROM state_meta WHERE k='ui_meta'), "
-    "(SELECT COUNT(*) FROM engine_live_prompts), "
-    "(SELECT COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts), "
-    "(SELECT COUNT(*) FROM connections), "
-    "(SELECT COUNT(*) FROM owner_notes), "
-    "(SELECT COALESCE(MAX(rowid), 0) FROM owner_notes), "
-    "(SELECT COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) FROM owner_notes), "
-    "(SELECT COUNT(*) FROM chat_sessions), "
-    "(SELECT COALESCE(SUM(revision), 0) FROM chat_sessions)"
-)
-
-
 def read_sqlite_data_version(conn) -> int:
     """Read SQLite PRAGMA data_version as a lightweight cross-connection mutation counter."""
     row = conn.execute("PRAGMA data_version").fetchone()
     return int(row[0] or 0) if row else 0
 
 
-def query_sqlite_core_watermarks(conn) -> dict[str, Any]:
-    """Read shared lightweight SQLite watermarks used by ApprovalWatcher and HUD state versioning."""
+def read_hud_rev(conn) -> int | None:
+    """Read the unified monotonic HUD revision counter from state_meta (None if unmigrated)."""
     try:
-        row = conn.execute(_CORE_WATERMARK_SQL).fetchone()
-        if row is not None and len(row) >= 8:
-            return {
-                "activityCount": int(row[0] or 0),
-                "maxActivitySeq": int(row[1] or 0),
-                "activeCalls": int(row[2] or 0),
-                "maxLastFinished": round(float(row[3] or 0.0), 3),
-                "maxUsageRowid": int(row[4] or 0),
-                "uiMeta": int(row[5] or 0) if row[5] is not None else 0,
-                "livePromptsSig": (int(row[6] or 0), int(row[7] or 0)),
-            }
+        row = conn.execute("SELECT v FROM state_meta WHERE k='hud_rev'").fetchone()
+        return int(row[0] or 0) if row is not None else None
     except Exception:
-        pass
-    act_row = conn.execute("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM activity").fetchone()
-    act_total = int(act_row[0] or 0) if act_row else 0
-    max_act = int(act_row[1] or 0) if act_row else 0
-    act_cnt = int(conn.execute("SELECT COUNT(*) FROM active_tool_calls").fetchone()[0] or 0)
-    max_last = round(float(conn.execute("SELECT COALESCE(MAX(finished), 0) FROM last_tool_calls").fetchone()[0] or 0.0), 3)
-    try:
-        u_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM engine_usage_records").fetchone()
-        max_usage = int(u_row[0] or 0) if u_row else 0
-    except Exception:
-        max_usage = 0
-    try:
-        m_row = conn.execute("SELECT v FROM state_meta WHERE k='ui_meta'").fetchone()
-        ui_meta: int | None = int(m_row[0] or 0) if m_row else 0
-    except Exception:
-        ui_meta = None
-    try:
-        lp_row = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(projection_json)), 0) FROM engine_live_prompts"
-        ).fetchone()
-        live_sig = (int(lp_row[0] or 0), int(lp_row[1] or 0)) if lp_row else (0, 0)
-    except Exception:
-        live_sig = (0, 0)
-    return {
-        "activityCount": act_total,
-        "maxActivitySeq": max_act,
-        "activeCalls": act_cnt,
-        "maxLastFinished": max_last,
-        "maxUsageRowid": max_usage,
-        "uiMeta": ui_meta,
-        "livePromptsSig": live_sig,
-    }
+        return None
 
 
 def _query_hud_db_sig(db, now_ts: float) -> tuple[tuple[Any, ...], float | None]:
+    hud_rev = read_hud_rev(db)
+    rev_token: Any = hud_rev if hud_rev is not None else ("dv", read_sqlite_data_version(db))
     try:
-        row = db.execute(_HUD_DB_SIG_SQL, (now_ts, now_ts)).fetchone()
-        if row is not None and len(row) >= 16:
-            db_sig = (
-                int(row[0] or 0),
-                int(row[1] or 0),
-                int(row[2] or 0),
-                round(float(row[3] or 0.0), 3),
-                int(row[4] or 0),
-                int(row[6] or 0),
-                int(row[7] or 0) if row[7] is not None else 0,
-                (int(row[8] or 0), int(row[9] or 0)),
-                int(row[10] or 0),
-                (int(row[11] or 0), int(row[12] or 0), int(row[13] or 0)),
-                (int(row[14] or 0), int(row[15] or 0)),
-            )
-            next_exp = float(row[5]) if row[5] is not None else None
-            return db_sig, next_exp
-    except Exception:
-        pass
-    wm = query_sqlite_core_watermarks(db)
-    pending_cnt = int(
-        db.execute(
-            "SELECT COUNT(*) FROM approvals WHERE status='pending' AND expires>?",
+        row = db.execute(
+            "SELECT MIN(expires) FROM approvals WHERE status='pending' AND expires>?",
             (now_ts,),
-        ).fetchone()[0]
-        or 0
-    )
-    try:
-        conn_cnt = int(db.execute("SELECT COUNT(*) FROM connections").fetchone()[0] or 0)
-    except Exception:
-        conn_cnt = 0
-    try:
-        note_row = db.execute(
-            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), "
-            "COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) "
-            "FROM owner_notes"
         ).fetchone()
-        note_sig = (
-            (int(note_row[0] or 0), int(note_row[1] or 0), int(note_row[2] or 0))
-            if note_row else (0, 0, 0)
-        )
+        next_exp = float(row[0]) if (row is not None and row[0] is not None) else None
     except Exception:
-        note_sig = (0, 0, 0)
-    try:
-        cs_row = db.execute("SELECT COUNT(*), COALESCE(SUM(revision), 0) FROM chat_sessions").fetchone()
-        cs_sig = (int(cs_row[0] or 0), int(cs_row[1] or 0)) if cs_row else (0, 0)
-    except Exception:
-        cs_sig = (0, 0)
-    return (
-        wm["activityCount"], wm["maxActivitySeq"], wm["activeCalls"], wm["maxLastFinished"],
-        pending_cnt, wm["maxUsageRowid"], int(wm["uiMeta"] or 0), wm["livePromptsSig"],
-        conn_cnt, note_sig, cs_sig,
-    ), None
+        next_exp = None
+    return (rev_token, next_exp), next_exp
 
 
 def _hash_hud_state_version(
@@ -445,14 +330,15 @@ def _hud_cards(
     org: dict[str, Any],
     limit: int,
     *,
-    apply_hud_org,
+    apply_hud_org=None,
     page_size: int | None = None,
     db_has_more: bool = False,
     per_chat: bool = False,
     chat_limits: dict[str, int] | None = None,
     chat_db_has_more: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
-    filtered, archived_count = apply_hud_org(page.get("items") or [], org, archived_only=False)
+    apply_fn = apply_hud_org or hud_org.apply_hud_org
+    filtered, archived_count = apply_fn(page.get("items") or [], org, archived_only=False)
     if per_chat:
         limits_map = chat_limits or {}
         db_more_map = chat_db_has_more or {}
@@ -505,7 +391,7 @@ def _ops_activity(
     directory: Path,
     store,
     *,
-    get_multi_engine_manager,
+    get_multi_engine_manager=None,
     include_heavy: bool = True,
     max_items: int | None = None,
     card_limit: int | None = None,
@@ -516,6 +402,7 @@ def _ops_activity(
     chat_limits: dict[str, int] | None = None,
     max_chats: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    mgr_fn = get_multi_engine_manager or multi_engine.get_multi_engine_manager
     if detail_query is not None and store is not None and hasattr(store, "activity_for_detail"):
         detail_res = _hud_read(
             lambda: store.activity_for_detail(
@@ -546,11 +433,12 @@ def _ops_activity(
             else:
                 usage = _hud_read(store.list_engine_usage, limit=200, include_previews=include_heavy) or []
             live_jobs = _hud_read(
-                lambda: get_multi_engine_manager(directory).list_jobs(limit=60, include_running=True)
+                lambda: mgr_fn(directory).list_jobs(limit=60, include_running=True)
             ) or []
+            live_prompts = _hud_read(lambda: store.list_live_engine_prompts()) or []
             if meta is not None:
                 meta["detailFastPath"] = True
-            return detail_activity, [*live_jobs, *usage]
+            return detail_activity, [*live_jobs, *usage, *live_prompts]
 
     resolved_cards = (
         card_limit
@@ -639,25 +527,34 @@ def _ops_activity(
     )
     if store is not None:
         usage = _hud_read(store.list_engine_usage, limit=usage_limit, include_previews=include_heavy) or []
+        live_prompts = _hud_read(lambda: store.list_live_engine_prompts()) or []
     else:
         usage = []
-    live_jobs = _hud_read(lambda: get_multi_engine_manager(directory).list_jobs(limit=60, include_running=True)) or []
-    return activity, [*live_jobs, *usage]
+        live_prompts = []
+    live_jobs = _hud_read(lambda: mgr_fn(directory).list_jobs(limit=60, include_running=True)) or []
+    return activity, [*live_jobs, *usage, *live_prompts]
 
 
 def hud_batch(
     directory: Path,
     request: dict[str, Any],
     *,
-    _ops_activity,
-    _hud_cards,
-    load_hud_org,
-    build_ops_groups,
-    build_unified_timeline,
-    get_multi_engine_manager=None,
+    ops_activity_fn=None,
+    hud_cards_fn=None,
+    load_hud_org_fn=None,
+    build_ops_groups_fn=None,
+    build_unified_timeline_fn=None,
+    get_multi_engine_manager_fn=None,
 ) -> dict[str, Any]:
     from ..control_store import get_store
     from ..native_host import dashboard, health
+
+    ops_act = ops_activity_fn or _ops_activity
+    cards_fn = hud_cards_fn or _hud_cards
+    org_loader = load_hud_org_fn or hud_org.load_hud_org
+    groups_fn = build_ops_groups_fn or ops_groups.build_ops_groups
+    timeline_fn = build_unified_timeline_fn or task_progress.build_unified_timeline
+    mgr_fn = get_multi_engine_manager_fn or multi_engine.get_multi_engine_manager
 
     instance, service = _hud_read(health, directory) or (None, {})
     ctrl_path = directory / "control.sqlite3"
@@ -670,7 +567,7 @@ def hud_batch(
         instance=instance,
         store=store,
         active_chat=active_chat,
-        get_multi_engine_manager=get_multi_engine_manager,
+        get_multi_engine_manager=mgr_fn,
     )
     client_ver = str(request.get("ifNoneMatch") or request.get("stateVersion") or "").strip()
     if client_ver and client_ver == current_ver:
@@ -679,7 +576,7 @@ def hud_batch(
     status = _hud_read(dashboard, directory, store if instance else None, instance, service)
     approvals = _hud_read(store.approvals) if instance and store is not None else None
 
-    org = _hud_read(load_hud_org, directory)
+    org = _hud_read(org_loader, directory)
     checkpoints = _hud_read(lambda: _hud_checkpoint_store((directory / "checkpoints").resolve()).list_checkpoints(limit=100))
     max_items = _hud_read(load_hud_max_items, directory)
     limits = _hud_read(lambda: _resolve_hud_limit(directory, request, max_items=max_items))
@@ -694,7 +591,10 @@ def hud_batch(
 
         def read_ops() -> dict[str, Any]:
             meta: dict[str, Any] = {}
-            activity, usage = _ops_activity(
+            ops_kwargs: dict[str, Any] = {}
+            if ops_activity_fn is None:
+                ops_kwargs["get_multi_engine_manager"] = mgr_fn
+            activity, usage = ops_act(
                 directory,
                 store,
                 include_heavy=False,
@@ -705,14 +605,15 @@ def hud_batch(
                 per_chat=per_chat,
                 chat_limits=chat_limits or None,
                 max_chats=max_chats,
+                **ops_kwargs,
             )
-            grouped = build_ops_groups(
+            grouped = groups_fn(
                 (status or {}).get("activeCalls") or [], activity, checkpoints=checkpoints,
                 engine_usage=usage, limit=0, lang=str(request.get("lang") or "zh-CN"),
                 include_heavy_previews=False, active_chat=active_chat,
             )
             return _build_group_cards(
-                _hud_cards,
+                cards_fn,
                 grouped,
                 org,
                 limit,
@@ -724,8 +625,8 @@ def hud_batch(
 
         def read_timeline() -> dict[str, Any]:
             tl_limit = 10000 if fetch_limit <= 0 else fetch_limit
-            page = build_unified_timeline(directory, None, limit=tl_limit, checkpoints=checkpoints)
-            return _hud_cards(page, org, limit)
+            page = timeline_fn(directory, None, limit=tl_limit, checkpoints=checkpoints)
+            return cards_fn(page, org, limit)
 
         ops = _hud_read(read_ops)
         if include_timeline:
@@ -739,11 +640,12 @@ def hud_batch(
     }
 
 
-def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_manager) -> dict[str, Any]:
+def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_manager=None) -> dict[str, Any]:
     requested = request.get("jobIds")
     if requested is not None and not isinstance(requested, list):
         raise ValueError("jobIds must be a list")
-    manager = get_multi_engine_manager(directory)
+    mgr_fn = get_multi_engine_manager or multi_engine.get_multi_engine_manager
+    manager = mgr_fn(directory)
     if requested is None:
         job_ids = [job["jobId"] for job in manager.list_jobs(limit=0, include_running=True)]
     else:
@@ -840,20 +742,90 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
     return {"groupId": request.get("groupId"), "jobs": jobs, "needsFullRefresh": needs_full_refresh}
 
 
+def _find_ops_detail_card(
+    items: list[dict[str, Any]],
+    group_id: str,
+    request: dict[str, Any],
+) -> dict[str, Any] | None:
+    found = next((x for x in items if x.get("id") == group_id), None)
+    if found is None and group_id.startswith("ops_") and group_id != "ops_":
+        step_id = group_id.removeprefix("ops_")
+        call_id = step_id.removeprefix("live_")
+        found = next((item for item in items if any(
+            step.get("id") in (step_id, call_id)
+            or step.get("callId") == call_id
+            or step_id in step.get("aliases", ())
+            or call_id in step.get("aliases", ())
+            for step in item["steps"]
+        )), None)
+        if found is None:
+            chat_id = request.get("chatId")
+            turn_id = request.get("turnId")
+            job_ids = request.get("jobIds")
+            matches = [item for item in items if not chat_id or item.get("chatId") == chat_id]
+            jobs = [item for item in matches if isinstance(job_ids, list) and any(
+                job_id in job_ids
+                for step in item["steps"]
+                if (job_id := step.get("jobId") or (step.get("jobRef") or {}).get("jobId"))
+            )]
+            turns = [item for item in matches if turn_id and item.get("turnId") == turn_id]
+            if len(jobs) == 1:
+                found = jobs[0]
+            elif len(turns) == 1:
+                found = turns[0]
+    if found is None and items and not group_id:
+        found = items[0]
+    return found
+
+
+def _build_ops_detail_query(
+    group_id: str,
+    request: dict[str, Any],
+    active_calls: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not (group_id or request.get("turnId")):
+        return None
+    seq_val: int | None = None
+    if group_id.startswith("ops_") and group_id[4:].isdigit():
+        seq_val = int(group_id[4:])
+    q_turn = str(request.get("turnId") or "").strip()
+    q_chat = str(request.get("chatId") or "").strip()
+    q_jobs = [str(j) for j in (request.get("jobIds") or []) if str(j or "").strip()]
+    if not q_turn and group_id.startswith("ops_live_"):
+        live_cid = group_id.removeprefix("ops_live_")
+        for ac in active_calls:
+            if str(ac.get("id") or "") == live_cid or str(ac.get("callId") or "") == live_cid:
+                q_turn = str(ac.get("turnId") or "").strip()
+                q_chat = q_chat or str(ac.get("chatId") or "").strip()
+                if ac.get("jobId"):
+                    q_jobs.append(str(ac.get("jobId")))
+                break
+    if seq_val is not None or q_turn:
+        return {"seq": seq_val, "turnId": q_turn or None, "chatId": q_chat or None, "jobIds": q_jobs}
+    return None
+
+
 def read_ops(
     op: str,
     request: dict[str, Any],
     directory: Path,
     *,
-    _ops_activity,
-    _hud_cards,
-    load_hud_org,
-    build_ops_groups,
-    build_unified_timeline,
-    apply_hud_org,
+    ops_activity_fn=None,
+    hud_cards_fn=None,
+    load_hud_org_fn=None,
+    build_ops_groups_fn=None,
+    build_unified_timeline_fn=None,
+    apply_hud_org_fn=None,
 ) -> dict[str, Any]:
     from ..control_store import get_store
     from ..native_host import health
+
+    ops_act = ops_activity_fn or _ops_activity
+    cards_fn = hud_cards_fn or _hud_cards
+    org_loader = load_hud_org_fn or hud_org.load_hud_org
+    groups_fn = build_ops_groups_fn or ops_groups.build_ops_groups
+    timeline_fn = build_unified_timeline_fn or task_progress.build_unified_timeline
+    apply_org = apply_hud_org_fn or hud_org.apply_hud_org
 
     active_calls: list[dict[str, Any]] = []
     store = None
@@ -868,7 +840,7 @@ def read_ops(
                 active_calls = []
     max_items = load_hud_max_items(directory)
     limit, fetch_limit = _resolve_hud_limit(directory, request, max_items=max_items)
-    org = load_hud_org(directory)
+    org = org_loader(directory)
     cp_store = _hud_checkpoint_store((directory / "checkpoints").resolve())
     cps = cp_store.list_checkpoints(limit=100, copy=False)
     lang = str(request.get("lang") or "zh-CN")
@@ -878,7 +850,7 @@ def read_ops(
         req_max_chats = request.get("maxChats")
         max_chats = max(1, min(200, int(req_max_chats))) if req_max_chats not in (None, "") else None
         meta: dict[str, Any] = {}
-        recent_activity, engine_usage = _ops_activity(
+        recent_activity, engine_usage = ops_act(
             directory,
             store,
             include_heavy=False,
@@ -890,13 +862,13 @@ def read_ops(
             chat_limits=chat_limits or None,
             max_chats=max_chats,
         )
-        grouped = build_ops_groups(
+        grouped = groups_fn(
             active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage,
             limit=0, lang=lang, include_heavy_previews=False,
             active_chat=_active_chat_for_hud(store=store),
         )
         return _build_group_cards(
-            _hud_cards,
+            cards_fn,
             grouped,
             org,
             limit,
@@ -906,7 +878,7 @@ def read_ops(
             chat_limits=chat_limits,
         )
     if op == "hud.archive.list":
-        recent_activity, engine_usage = _ops_activity(
+        recent_activity, engine_usage = ops_act(
             directory,
             store,
             include_heavy=True,
@@ -914,10 +886,10 @@ def read_ops(
             card_limit=0,
             org=None,
         )
-        grouped = build_ops_groups(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)
-        arch_ops, _ = apply_hud_org(grouped.get("items") or [], org, archived_only=True)
-        raw_tl = build_unified_timeline(directory, cp_store, limit=120)
-        arch_tl, _ = apply_hud_org(raw_tl.get("items") or [], org, archived_only=True)
+        grouped = groups_fn(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang)
+        arch_ops, _ = apply_org(grouped.get("items") or [], org, archived_only=True)
+        raw_tl = timeline_fn(directory, cp_store, limit=120)
+        arch_tl, _ = apply_org(raw_tl.get("items") or [], org, archived_only=True)
         return {
             "ops": arch_ops,
             "timeline": arch_tl,
@@ -926,73 +898,22 @@ def read_ops(
         }
 
     group_id = str(request.get("groupId") or "").strip()
-
-    def _find_detail_card(items: list[dict[str, Any]]) -> dict[str, Any] | None:
-        found = next((x for x in items if x.get("id") == group_id), None)
-        if found is None and group_id.startswith("ops_") and group_id != "ops_":
-            step_id = group_id.removeprefix("ops_")
-            call_id = step_id.removeprefix("live_")
-            found = next((item for item in items if any(
-                step.get("id") in (step_id, call_id)
-                or step.get("callId") == call_id
-                or step_id in step.get("aliases", ())
-                or call_id in step.get("aliases", ())
-                for step in item["steps"]
-            )), None)
-            if found is None:
-                chat_id = request.get("chatId")
-                turn_id = request.get("turnId")
-                job_ids = request.get("jobIds")
-                matches = [item for item in items if not chat_id or item.get("chatId") == chat_id]
-                jobs = [item for item in matches if isinstance(job_ids, list) and any(
-                    job_id in job_ids
-                    for step in item["steps"]
-                    if (job_id := step.get("jobId") or (step.get("jobRef") or {}).get("jobId"))
-                )]
-                turns = [item for item in matches if turn_id and item.get("turnId") == turn_id]
-                if len(jobs) == 1:
-                    found = jobs[0]
-                elif len(turns) == 1:
-                    found = turns[0]
-        if found is None and items and not group_id:
-            found = items[0]
-        return found
-
-    detail_query: dict[str, Any] | None = None
-    if group_id or request.get("turnId"):
-        seq_val: int | None = None
-        if group_id.startswith("ops_") and group_id[4:].isdigit():
-            seq_val = int(group_id[4:])
-        q_turn = str(request.get("turnId") or "").strip()
-        q_chat = str(request.get("chatId") or "").strip()
-        q_jobs = [str(j) for j in (request.get("jobIds") or []) if str(j or "").strip()]
-        if not q_turn and group_id.startswith("ops_live_"):
-            live_cid = group_id.removeprefix("ops_live_")
-            for ac in active_calls:
-                if str(ac.get("id") or "") == live_cid or str(ac.get("callId") or "") == live_cid:
-                    q_turn = str(ac.get("turnId") or "").strip()
-                    q_chat = q_chat or str(ac.get("chatId") or "").strip()
-                    if ac.get("jobId"):
-                        q_jobs.append(str(ac.get("jobId")))
-                    break
-        if seq_val is not None or q_turn:
-            detail_query = {"seq": seq_val, "turnId": q_turn or None, "chatId": q_chat or None, "jobIds": q_jobs}
-
+    detail_query = _build_ops_detail_query(group_id, request, active_calls)
     active_chat_cached = _active_chat_for_hud(probe=False, store=store)
 
     def _load_detail_card(query, meta=None):
-        activity, usage = _ops_activity(
+        activity, usage = ops_act(
             directory, store, include_heavy=True, max_items=max_items,
             card_limit=0, meta=meta, detail_query=query,
         )
-        grouped = build_ops_groups(
+        grouped = groups_fn(
             active_calls, activity, checkpoints=cps, engine_usage=usage,
             limit=0, lang=lang, active_chat=active_chat_cached,
         )
         items = grouped.get("items") or []
-        active, _ = apply_hud_org(items, org, archived_only=False)
-        archived, _ = apply_hud_org(items, org, archived_only=True)
-        return _find_detail_card([*active, *archived])
+        active, _ = apply_org(items, org, archived_only=False)
+        archived, _ = apply_org(items, org, archived_only=True)
+        return _find_ops_detail_card([*active, *archived], group_id, request)
 
     detail_meta: dict[str, Any] = {}
     card = _load_detail_card(detail_query, detail_meta)

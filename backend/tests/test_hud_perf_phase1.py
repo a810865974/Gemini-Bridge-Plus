@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from gemini_bridge import desktop_ui, native_host
 from gemini_bridge.control_store import Store
-from gemini_bridge.gembridge_ext import hub_bridge, hub_hud_ops
+from gemini_bridge.gembridge_ext import hub_bridge, hub_hud_ops, multi_engine, ops_groups, task_progress
 from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
 
 
@@ -148,14 +148,14 @@ class TestHudPerfPhase1(unittest.TestCase):
 
             with (
                 patch.object(native_host, "health", return_value=(instance, {"origin": instance})),
-                patch.object(hub_bridge, "get_multi_engine_manager") as manager,
+                patch.object(multi_engine, "get_multi_engine_manager") as manager,
                 patch.object(hub_hud_ops, "_active_chat_for_hud", return_value={"chatId": "chat_1", "turnId": "turn_1", "isGenerating": False}),
             ):
                 manager.return_value.list_jobs.return_value = []
 
                 # 1. Default hud_batch skips build_unified_timeline and returns stateVersion
                 with (
-                    patch.object(hub_bridge, "build_unified_timeline", wraps=hub_bridge.build_unified_timeline) as tl_mock,
+                    patch.object(task_progress, "build_unified_timeline", wraps=task_progress.build_unified_timeline) as tl_mock,
                     patch.object(hub_hud_ops, "load_hud_max_items", wraps=hub_hud_ops.load_hud_max_items) as max_mock,
                 ):
                     res_default = hub_bridge._hud_batch(state, {"limit": 10, "lang": "zh-CN"})
@@ -169,8 +169,8 @@ class TestHudPerfPhase1(unittest.TestCase):
                 # 2. ifNoneMatch matching current stateVersion short-circuits with unchanged=True
                 with (
                     patch.object(native_host, "dashboard") as dash_mock,
-                    patch.object(hub_bridge, "build_ops_groups") as ops_mock,
-                    patch.object(hub_bridge, "build_unified_timeline") as tl_mock2,
+                    patch.object(ops_groups, "build_ops_groups") as ops_mock,
+                    patch.object(task_progress, "build_unified_timeline") as tl_mock2,
                 ):
                     res_304 = hub_bridge._hud_batch(
                         state, {"limit": 10, "lang": "zh-CN", "ifNoneMatch": ver1}
@@ -181,7 +181,7 @@ class TestHudPerfPhase1(unittest.TestCase):
                     tl_mock2.assert_not_called()
 
                 # 3. includeTimeline=True computes timeline and produces a distinct stateVersion
-                with patch.object(hub_bridge, "build_unified_timeline", wraps=hub_bridge.build_unified_timeline) as tl_mock3:
+                with patch.object(task_progress, "build_unified_timeline", wraps=task_progress.build_unified_timeline) as tl_mock3:
                     res_tl = hub_bridge._hud_batch(
                         state, {"limit": 10, "lang": "zh-CN", "includeTimeline": True}
                     )
@@ -252,7 +252,7 @@ class TestHudPerfPhase1(unittest.TestCase):
                         f"Expected PRAGMA data_version check, got: {traced_sql}",
                     )
                     self.assertFalse(
-                        any("from activity" in s.lower() or "from approvals" in s.lower() for s in traced_sql),
+                        any("from state_meta" in s.lower() or "from approvals" in s.lower() for s in traced_sql),
                         f"Idle poll should short-circuit heavy queries, got: {traced_sql}",
                     )
 
@@ -286,8 +286,8 @@ class TestHudPerfPhase1(unittest.TestCase):
                     self.assertEqual(watcher._idle_rounds, 0)
                     self.assertAlmostEqual(watcher._current_interval, 0.35, places=3)
                     self.assertTrue(
-                        any("from activity" in s.lower() for s in traced_sql),
-                        f"Expected full poll after DB mutation, got: {traced_sql}",
+                        any("from state_meta" in s.lower() for s in traced_sql),
+                        f"Expected hud_rev poll after DB mutation, got: {traced_sql}",
                     )
             finally:
                 watcher.stop()

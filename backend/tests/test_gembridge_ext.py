@@ -307,11 +307,11 @@ class TestGemBridgeExt(unittest.TestCase):
 
     def test_exact_timeline_lookup_including_archive(self):
         from unittest.mock import patch
-        from gemini_bridge.gembridge_ext import hub_bridge
+        from gemini_bridge.gembridge_ext import hud_org, task_progress
         with tempfile.TemporaryDirectory() as tmp:
             items = [{"id": "other"}, {"id": "wanted"}]
-            with patch.object(hub_bridge, "build_unified_timeline", return_value={"items": items}), \
-                    patch.object(hub_bridge, "load_hud_org", return_value={"archivedCards": ["wanted"]}):
+            with patch.object(task_progress, "build_unified_timeline", return_value={"items": items}), \
+                    patch.object(hud_org, "load_hud_org", return_value={"archivedCards": ["wanted"]}):
                 page = handle_native_op("timeline.get", {"taskId": "wanted"}, Path(tmp))
                 self.assertEqual([c["id"] for c in page["items"]], ["wanted"])
                 self.assertTrue(page["items"][0]["archived"])
@@ -415,7 +415,7 @@ class TestGemBridgeExt(unittest.TestCase):
         from unittest.mock import patch
 
         from gemini_bridge.control_store import Store
-        from gemini_bridge.gembridge_ext import hub_bridge
+        from gemini_bridge.gembridge_ext import hud_org, multi_engine, task_progress
 
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -435,7 +435,7 @@ class TestGemBridgeExt(unittest.TestCase):
 
             with (
                 patch.object(native_host, "health", return_value=(instance, {"origin": instance})) as health,
-                patch.object(hub_bridge, "get_multi_engine_manager") as manager,
+                patch.object(multi_engine, "get_multi_engine_manager") as manager,
             ):
                 manager.return_value.list_jobs.return_value = []
                 expected = {}
@@ -453,7 +453,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 with (
                     patch("gemini_bridge.control_store.Store", wraps=Store) as create_store,
                     patch.object(Store, "dashboard", autospec=True, side_effect=Store.dashboard) as dashboard,
-                    patch.object(hub_bridge, "load_hud_org", wraps=hub_bridge.load_hud_org) as org,
+                    patch.object(hud_org, "load_hud_org", wraps=hud_org.load_hud_org) as org,
                     patch.object(CheckpointStore, "list_checkpoints", autospec=True,
                                  side_effect=CheckpointStore.list_checkpoints) as list_checkpoints,
                 ):
@@ -474,7 +474,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertIsNone(default_batch["timeline"])
                 self.assertEqual(default_batch["ops"], expected["ops"])
 
-                with patch.object(hub_bridge, "build_unified_timeline", side_effect=OSError("timeline unavailable")):
+                with patch.object(task_progress, "build_unified_timeline", side_effect=OSError("timeline unavailable")):
                     reply = native_host.dispatch(
                         {"v": 1, "op": "hud.batch", **options, "includeTimeline": True},
                         directory=state,
@@ -3833,7 +3833,7 @@ class TestGemBridgeExt(unittest.TestCase):
     def test_ops_activity_surfaces_live_codex_reply_and_progress(self) -> None:
         from unittest.mock import patch
 
-        from gemini_bridge.gembridge_ext import hub_bridge
+        from gemini_bridge.gembridge_ext import hub_bridge, multi_engine
         from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
 
@@ -3856,7 +3856,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 "id": "call", "action": "agent_consult", "projectId": "p", "summary": job_id,
                 "startedAt": "2023-11-14T22:13:20Z",
             }]
-            with patch.object(hub_bridge, "get_multi_engine_manager", return_value=manager):
+            with patch.object(multi_engine, "get_multi_engine_manager", return_value=manager):
                 for preview in ("", "Partial reply"):
                     job["liveText"] = preview
                     audit, records = hub_bridge._ops_activity(directory, None)
@@ -3871,7 +3871,7 @@ class TestGemBridgeExt(unittest.TestCase):
     def test_ops_live_reads_requested_jobs_without_history_or_diffs(self) -> None:
         from unittest.mock import patch
 
-        from gemini_bridge.gembridge_ext import hub_bridge, hub_hud_ops
+        from gemini_bridge.gembridge_ext import hub_hud_ops, multi_engine, ops_groups
         from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -3890,9 +3890,9 @@ class TestGemBridgeExt(unittest.TestCase):
             request = {"v": 1, "op": "ops.live", "groupId": "ops_live_call", "jobIds": [job_id]}
 
             with (
-                patch.object(hub_bridge, "get_multi_engine_manager", return_value=manager),
-                patch.object(hub_bridge, "_ops_activity") as activity,
-                patch.object(hub_bridge, "build_ops_groups") as groups,
+                patch.object(multi_engine, "get_multi_engine_manager", return_value=manager),
+                patch.object(hub_hud_ops, "_ops_activity") as activity,
+                patch.object(ops_groups, "build_ops_groups") as groups,
                 patch.object(hub_hud_ops, "_hud_checkpoint_store") as checkpoints,
                 patch.object(CheckpointStore, "diff_checkpoints_batch") as diffs,
                 patch.object(manager, "list_jobs", wraps=manager.list_jobs) as list_jobs,
@@ -3937,7 +3937,7 @@ class TestGemBridgeExt(unittest.TestCase):
         from mcp import types
 
         from gemini_bridge.control_store import Store
-        from gemini_bridge.gembridge_ext import gemini_chat_probe, hub_bridge
+        from gemini_bridge.gembridge_ext import gemini_chat_probe, multi_engine
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
         from gemini_bridge.permission_engine import Permissions
 
@@ -3973,7 +3973,7 @@ class TestGemBridgeExt(unittest.TestCase):
 
             with patch.object(native_host, "health", return_value=("fixture", {})), patch.object(
                 gemini_chat_probe, "get_active_gemini_chat", return_value=original,
-            ) as probe, patch.object(hub_bridge, "get_multi_engine_manager") as manager:
+            ) as probe, patch.object(multi_engine, "get_multi_engine_manager") as manager:
                 manager.return_value.list_jobs.return_value = [usage]
 
                 async def invoke(*_args, **_kwargs):
@@ -5387,7 +5387,8 @@ class TestGemBridgeExt(unittest.TestCase):
                     job_id = ready["jobId"]
                     self.assertEqual(mgr.get_job(job_id)["status"], "running")
                     self.assertEqual(mgr.get_job(job_id)["promptUiSummary"], "提问摘要 0")
-                    with patch.object(hub_bridge, "get_multi_engine_manager", return_value=manager.MultiEngineManager(state)):
+                    from gemini_bridge.gembridge_ext import multi_engine
+                    with patch.object(multi_engine, "get_multi_engine_manager", return_value=manager.MultiEngineManager(state)):
                         _, usage = hub_bridge._ops_activity(state, store)
                     active = [{
                         "id": "active-call", "action": "agent_consult", "jobId": job_id,

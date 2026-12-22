@@ -18,6 +18,7 @@ from gemini_bridge.gembridge_ext import (
     hub_native_ops,
     hub_runtime,
     hud_ai_summary,
+    multi_engine,
 )
 
 
@@ -26,7 +27,12 @@ class TestHudPerfPhase2(unittest.TestCase):
         self.assertFalse(hasattr(hub_hud_ops, "HudDeltaTracker"))
         self.assertFalse(hasattr(hub_hud_ops, "_HUD_DELTA_TRACKER"))
         self.assertFalse(hasattr(hub_hud_ops, "build_hud_delta"))
+        self.assertFalse(hasattr(hub_hud_ops, "query_sqlite_core_watermarks"))
+        self.assertFalse(hasattr(hub_hud_ops, "_HUD_DB_SIG_SQL"))
+        self.assertFalse(hasattr(hub_hud_ops, "_CORE_WATERMARK_SQL"))
         self.assertFalse(hasattr(hub_bridge, "_hud_delta"))
+        self.assertFalse(hasattr(hub_native_ops, "_DEP_OVERRIDES"))
+        self.assertFalse(hasattr(hub_native_ops, "_dep"))
 
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -37,7 +43,7 @@ class TestHudPerfPhase2(unittest.TestCase):
 
             with (
                 patch.object(native_host, "health", return_value=(instance, {"origin": instance})),
-                patch.object(hub_bridge, "get_multi_engine_manager") as manager,
+                patch.object(multi_engine, "get_multi_engine_manager") as manager,
                 patch.object(hub_hud_ops, "_active_chat_for_hud", return_value=None),
             ):
                 manager.return_value.list_jobs.return_value = []
@@ -50,8 +56,14 @@ class TestHudPerfPhase2(unittest.TestCase):
                 not_modified = hub_bridge._hud_batch(state, {"lang": "zh-CN", "ifNoneMatch": ver})
                 self.assertEqual(not_modified, {"unchanged": True, "stateVersion": ver})
 
-                # Mutating DB invalidates stateVersion and returns fresh full batch
+                # Dashboard-only DB mutation (sync_links without activity) MUST invalidate 304 ETag
                 store.sync_links(instance, {"cid-304": "Gemini · demo"})
+                after_links = hub_bridge._hud_batch(state, {"lang": "zh-CN", "ifNoneMatch": ver})
+                self.assertFalse(after_links.get("unchanged"))
+                ver_links = after_links["stateVersion"]
+                self.assertNotEqual(ver_links, ver)
+
+                # Mutating activity also invalidates stateVersion and returns fresh full batch
                 with store.tx() as db:
                     db.execute(
                         """INSERT INTO activity
@@ -63,19 +75,67 @@ class TestHudPerfPhase2(unittest.TestCase):
                             "turn-304-1", "check 304", "call-304-1", 1700000199.0,
                         ),
                     )
-                updated = hub_bridge._hud_batch(state, {"lang": "zh-CN", "ifNoneMatch": ver})
+                updated = hub_bridge._hud_batch(state, {"lang": "zh-CN", "ifNoneMatch": ver_links})
                 self.assertFalse(updated.get("unchanged"))
-                self.assertNotEqual(updated["stateVersion"], ver)
+                self.assertNotEqual(updated["stateVersion"], ver_links)
                 self.assertEqual(len(updated["ops"]["items"]), 1)
 
-                # Shared SQLite watermark helper reads consistent watermarks
+                # Unified hud_rev version source advances on raw SQL writes across all 5 core tables
                 with store.read_snapshot() as db:
                     dv = hub_hud_ops.read_sqlite_data_version(db)
-                    wm = hub_hud_ops.query_sqlite_core_watermarks(db)
+                    rev0 = hub_hud_ops.read_hud_rev(db)
                 self.assertGreater(dv, 0)
-                self.assertEqual(wm["activityCount"], 1)
-                self.assertGreaterEqual(wm["maxActivitySeq"], 1)
-                self.assertEqual(wm["activeCalls"], 0)
+                self.assertGreater(rev0, 0)
+
+                # Verify triggers on activity, approvals, active_tool_calls, engine_usage_records, engine_live_prompts
+                with store.tx() as db:
+                    db.execute("UPDATE activity SET summary='updated' WHERE aid='aid-304-1'")
+                with store.read_snapshot() as db:
+                    rev1 = hub_hud_ops.read_hud_rev(db)
+                self.assertGreater(rev1, rev0)
+
+                with store.tx() as db:
+                    db.execute(
+                        "INSERT INTO approvals(id, instance, status, expires) VALUES ('ap-1', ?, 'pending', 9999999999.0)",
+                        (instance,),
+                    )
+                with store.read_snapshot() as db:
+                    rev2 = hub_hud_ops.read_hud_rev(db)
+                self.assertGreater(rev2, rev1)
+
+                with store.tx() as db:
+                    db.execute(
+                        "INSERT INTO active_tool_calls(instance, id, project, action, started) "
+                        "VALUES (?, 'atc-1', 'demo', 'read_file', 1700000200.0)",
+                        (instance,),
+                    )
+                with store.read_snapshot() as db:
+                    rev3 = hub_hud_ops.read_hud_rev(db)
+                self.assertGreater(rev3, rev2)
+
+                with store.tx() as db:
+                    db.execute(
+                        "INSERT INTO engine_usage_records(job_id, started_ts, finished_ts, engine, status) "
+                        "VALUES ('j-rev-1', 100.0, 101.0, 'codex', 'completed')"
+                    )
+                with store.read_snapshot() as db:
+                    rev4 = hub_hud_ops.read_hud_rev(db)
+                self.assertGreater(rev4, rev3)
+
+                with store.tx() as db:
+                    db.execute(
+                        "INSERT INTO engine_live_prompts(job_id, runtime_key, projection_json) "
+                        "VALUES ('j-lp-1', 'rt-1', '{}')"
+                    )
+                with store.read_snapshot() as db:
+                    rev5 = hub_hud_ops.read_hud_rev(db)
+                self.assertGreater(rev5, rev4)
+
+                with store.tx() as db:
+                    db.execute("DELETE FROM engine_live_prompts WHERE job_id='j-lp-1'")
+                with store.read_snapshot() as db:
+                    rev6 = hub_hud_ops.read_hud_rev(db)
+                self.assertGreater(rev6, rev5)
 
     def test_coalescer_quota_merge_nonblocking_and_multi_window_broadcast(self) -> None:
         # 1. Quota payload merging preserves single engine and clears conflicting engines
@@ -168,6 +228,13 @@ class TestHudPerfPhase2(unittest.TestCase):
             self.assertTrue(hasattr(hub_bridge, attr), f"hub_bridge missing re-export {attr}")
         self.assertIs(hub_bridge._HUB_CACHE, hub_runtime._HUB_CACHE)
         self.assertIs(hub_bridge._HUB_CACHE_LOCK, hub_runtime._HUB_CACHE_LOCK)
+        self.assertIs(hub_bridge.get_hub, hub_runtime.get_hub)
+        self.assertIs(hub_bridge.close_cached_hubs, hub_runtime.close_cached_hubs)
+        self.assertIs(hub_bridge.register_extensions, hub_mcp_tools.register_extensions)
+        self.assertIs(hub_bridge.handle_native_op, hub_native_ops.handle_native_op)
+        self.assertIs(hub_bridge._hud_batch, hub_hud_ops.hud_batch)
+        self.assertIs(hub_bridge._ops_activity, hub_hud_ops._ops_activity)
+        self.assertIs(hub_bridge._hud_cards, hub_hud_ops._hud_cards)
 
     def test_ops_detail_fast_path_and_per_chat_pagination(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -221,7 +288,7 @@ class TestHudPerfPhase2(unittest.TestCase):
 
             with (
                 patch.object(native_host, "health", return_value=(instance, {"origin": instance})),
-                patch.object(hub_bridge, "get_multi_engine_manager") as manager,
+                patch.object(multi_engine, "get_multi_engine_manager") as manager,
                 patch.object(hub_hud_ops, "_active_chat_for_hud", return_value=None),
             ):
                 manager.return_value.list_jobs.return_value = []
