@@ -105,10 +105,6 @@ _AGY_FILE_TOOLS = {
     "write_to_file", "replace_file_content", "multi_replace_file_content",
     "write_file", "edit_file", "create_file", "write", "edit", "multi_edit",
 }
-_AGY_READ_TOOLS = {
-    "read_file", "view_file", "read_lines", "read_project_files",
-    "read_slices", "view", "open", "cat",
-}
 
 
 def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
@@ -199,12 +195,6 @@ def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
                     if isinstance(path, str) and path.strip():
                         turn.file_changed(path=path)
                         break
-            elif completed and not error and name.lower() in _AGY_READ_TOOLS:
-                for key in ("Path", "path", "file_path", "TargetFile", "FilePath", "target_file"):
-                    path = args.get(key)
-                    if isinstance(path, str) and path.strip():
-                        turn.file_read(path)
-                        break
             if completed or failed:
                 if typ not in ("", "user_input", "system_message"):
                     turn.progress("tool_done", name=name)
@@ -248,7 +238,6 @@ async def run_agy_headless(
     on_cumulative_usage: Any = None,
     on_tool_result: Any = None,
     on_file_changed: Any = None,
-    on_file_read: Any = None,
 ) -> dict[str, Any]:
     agy_bin = _facade_attr("_resolve_cli_binary", _resolve_cli_binary)("agy")
     if not agy_bin:
@@ -292,8 +281,7 @@ async def run_agy_headless(
     turn = TurnRuntime("agy", conversation_id, model, on_progress=on_progress, on_text=on_text,
                        on_token_usage=on_token_usage, on_event=on_event,
                        on_stderr=on_stderr, on_cumulative_usage=on_cumulative_usage,
-                       on_tool_result=on_tool_result, on_file_changed=on_file_changed,
-                       on_file_read=on_file_read)
+                       on_tool_result=on_tool_result, on_file_changed=on_file_changed)
 
     async def spawn():
         return await spawn_cli(agy_bin, args, cwd=cwd, env={"AGY_CLI_DISABLE_AUTO_UPDATE": "true"})

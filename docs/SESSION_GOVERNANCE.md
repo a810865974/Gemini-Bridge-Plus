@@ -82,14 +82,13 @@
     1. **`context_high`**：`contextSource == "observed"`（或旧版 Codex 记录）且 `lastCallInputTokens >= 180,000`。
     2. **`idle_expired`**：距离 `updatedTs` 空闲时长 `>= 3600s`（1 小时，prompt cache 大概率已失效）。
     3. **`prev_failed`**：上轮 `lastStatus` 为 `"failed"` 或 `"error"`。
-    4. **`stale_observed_files`**：`observedReadFiles` 中记录的文件在磁盘上发生外部修改或消失，且命中本轮 `tracked_files` 或累计漂移 `>= 3` 个文件。
+    4. ~~**`stale_observed_files`**~~（已移除）：不再维护 `observedReadFiles` 与磁盘 `mtime/size` 强拆拦截，外部改盘后是否续接交由宿主结合派发提示自主判断。
 
 #### 2. 关键工程守卫
-- **自编辑不误判为外部修改**：本轮结束后，`_persist_session_state` 对 `changed_files` 按大小写无关先清除旧键——若文件已被本轮删除则保持移除，若仍为普通文件则用规范路径刷新最新 `mtimeNs`/`size`。
 - **轮次单一数据源**：`retry_round` / `discuss_round` 在派发前基于 `pre_lineage_src` 统一计算并直接持久化，保证跨 `resume` 与 `fresh_with_handoff` 严格单调递增（如只读讨论 `1 -> 2 -> 3 -> 4`）。
 - **`gemini_web` 前缀安全**：`_build_prompt()` 先生成 `prefix` 并对 `visible_prompt` 去重 `@Gemini Bridge`，再前置 `handoff_block` 和拼接 `relay_clean`。
 - **执行前拦截不污染健康会话**：`_worker()` 通过 `engine_invoked` 守卫，仅在真正进入 `_run(...)` 后才持久化会话状态，`write_lock` 冲突或路径越界等执行前拦截不会把原健康会话覆写为 `failed`。
-- **可观测输出**：每个任务对象记录 `job["sessionRoute"] = {action, rotatedFrom, reasons, staleFiles}`；`delegate_guard.collect_session_facts` 改按 `contextSource == "observed"` 读取 AGY 的 `lastCallInputTokens`。
+- **可观测输出**：每个任务对象记录 `job["sessionRoute"] = {action, rotatedFrom, reasons, shadowCost?}`；`delegate_guard.collect_session_facts` 改按 `contextSource == "observed"` 读取 AGY 的 `lastCallInputTokens`。
 - 新增 `backend/tests/test_session_router.py`（9 个测试文件共 132/132 通过）。
 
 ---
@@ -106,15 +105,15 @@
 - **续接缓存失效即时止损（自动纠错）**：`job_runner.py` 持久化 `lastResumeCacheMiss`（续聊首步命中率 `< 50%` 置 `True`，读取严格 `is True` 判定）；下一轮命中即触发 `resume_cache_miss` 强制 `fresh_with_handoff` 止损。
 
 ### 第 2 步切换条件（后续执行指引）
-- 等本机攒出 **15–20 条** AGY 真实续聊 `firstCallUsageReliable` 样本后，复核 AGY 实际缓存命中率衰减曲线 `h(t)` 与先验 `(k, B)`，用校准后的动态损益公式正式替换硬编码 `180k`（仅保留窗口硬上限、脏文件与熔断护栏）。
+- 等本机攒出 **15–20 条** AGY 真实续聊 `firstCallUsageReliable` 样本后，复核 AGY 实际缓存命中率衰减曲线 `h(t)` 与先验 `(k, B)`，用校准后的动态损益公式正式替换硬编码 `180k`（仅保留窗口硬上限与缓存失效熔断护栏）。
 
 ---
 
 ## Phase 4：桌面 UI 透出与可观测性（按需启动）
 
 ### 建议范围（轻量、只读展示为主）
-在 Phase 1–3 实测稳定、确认阈值（`180k` / `3600s` / `stale_observed_files`）无需大改后，可将后端已落盘的遥测字段透出到桌面端 Sidecar UI（`desktop_ui_v2/`）：
-1. **路由状态徽章**：在任务卡片 / 历史记录展示 `sessionRoute.action`（续聊 / 自动 Handoff 轮换 / 全新会话）及简洁原因标签（上下文偏高、空闲过期、文件外部改动、上轮失败）。
+在 Phase 1–3 实测稳定、确认阈值（`180k` / `3600s`）无需大改后，可将后端已落盘的遥测字段透出到桌面端 Sidecar UI（`desktop_ui_v2/`）：
+1. **路由状态徽章**：在任务卡片 / 历史记录展示 `sessionRoute.action`（续聊 / 自动 Handoff 轮换 / 全新会话）及简洁原因标签（上下文偏高、空闲过期、上轮失败、缓存失效止损）。
 2. **上下文与缓存指标**：展示 `lastCallInputTokens`（高置信度时高亮，低置信度标注估算/未知）与续聊首轮 `firstCallCacheHitPct`。
 3. **谱系链追踪**：当 `rotatedFrom` 非空时，提示该会话承接自哪条原会话及当前 `lineageRetryRound` / `lineageDiscussRound`。
 4. **实测调参入口（可选）**：若实测中发现不同模型或项目需要调整 `AUTO_ROTATE_CONTEXT_TOKENS` / `AUTO_ROTATE_IDLE_SECONDS`，再决定是否将这两个阈值提升为可配置项。

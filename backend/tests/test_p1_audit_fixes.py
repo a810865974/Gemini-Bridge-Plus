@@ -74,7 +74,6 @@ class TestP1AuditFixes(unittest.TestCase):
         runner.usage = TurnUsage("codex", None)
         runner.cumulative = None
         runner.replay_prior_usage = None
-        runner.observed_read_meta = {"a.py": {"mtimeNs": 1}}
         runner.cancel_ev = asyncio.Event()
         runner.prompt = "check code"
         runner.job = {"notes": []}

@@ -1145,8 +1145,8 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
 
 
 _ENGINE_DISPATCH_GUIDANCE = (
-    "派发必带精准 anchors，按耦合度与冷启动成本智能决定单批或拆批，严禁擅改目标；"
-    "续聊期间勿外部改盘，按任务关联度、间隔与缓存收益智能决定续接或新开会话。"
+    "派发必带精准 anchors，按耦合度与冷启动成本智能决定单批或拆批；"
+    "按任务关联度、间隔与外部改动幅度智能决定续接或新开会话（刚改盘且续接时说明变更）。"
 )
 
 

@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import time
 from typing import Any
 import uuid
@@ -679,7 +678,6 @@ def _persist_session_state(
     session_route: SessionRouteDecision,
     quota_before_5h: int | None,
     tracked_files: list[str],
-    observed_read_meta: dict[str, dict[str, Any]],
     current_turn: int,
     retry_round: int,
     discuss_round: int,
@@ -735,44 +733,6 @@ def _persist_session_state(
         lineage_discuss_round = (2 if relay_clean else 1) if readonly else 0
     resume_idle_seconds = _safe_resume_idle_seconds(prev_sess.get("updatedTs"), job_created_ts) if is_resumed else None
 
-    merged_observed: dict[str, dict[str, Any]] = {}
-    if is_resumed and isinstance(prev_sess.get("observedReadFiles"), dict):
-        for k, v in prev_sess["observedReadFiles"].items():
-            nk = str(k or "").replace("\\", "/").strip()
-            if nk and isinstance(v, dict):
-                merged_observed[nk] = dict(v)
-    for k, v in observed_read_meta.items():
-        nk = str(k or "").replace("\\", "/").strip()
-        if nk and isinstance(v, dict):
-            merged_observed.pop(nk, None)
-            merged_observed[nk] = dict(v)
-    # Refresh mtimeNs/size for files modified/deleted by THIS turn so self-edits don't look externally stale next turn
-    root_p_refresh = Path(project_root_key)
-    for cf in (changed_files or []):
-        ncf = str(cf or "").replace("\\", "/").strip()
-        if not ncf:
-            continue
-        ncf_low = ncf.lower()
-        for existing_k in [k for k in merged_observed if k.lower() == ncf_low]:
-            merged_observed.pop(existing_k, None)
-        try:
-            fp_cf = (root_p_refresh / ncf).resolve()
-            if CheckpointStore._path_within_root(str(fp_cf), root_p_refresh):
-                st_cf = os.stat(fp_cf)
-                if stat.S_ISREG(st_cf.st_mode):
-                    canon_cf = fp_cf.relative_to(root_p_refresh).as_posix()
-                    for existing_k in [k for k in merged_observed if k.lower() == canon_cf.lower()]:
-                        merged_observed.pop(existing_k, None)
-                    merged_observed[canon_cf] = {
-                        "mtimeNs": str(st_cf.st_mtime_ns),
-                        "size": int(st_cf.st_size),
-                    }
-        except OSError:
-            pass
-    if len(merged_observed) > SESSION_READ_FILES_CAP:
-        keep_keys = list(merged_observed.keys())[-SESSION_READ_FILES_CAP:]
-        merged_observed = {k: merged_observed[k] for k in keep_keys}
-
     if is_resumed:
         if usage_fields.get("firstCallUsageReliable") and usage_fields.get("firstCallCacheHitPct") is not None:
             last_resume_cache_miss = float(usage_fields["firstCallCacheHitPct"]) < RESUME_CACHE_MISS_THRESHOLD_PCT
@@ -800,7 +760,6 @@ def _persist_session_state(
         "lastTurnSteps": active_watchdog.steps if active_watchdog is not None else None,
         "lastStatus": last_status,
         "declaredFiles": list(tracked_files),
-        "observedReadFiles": merged_observed,
         "lastResumeCacheMiss": last_resume_cache_miss,
         "chatUrl": (
             str(chat_url or "").strip() if last_status not in ("failed", "error", "interrupted") else ""
@@ -861,7 +820,6 @@ class _JobRunState:
     trip_decision: TripDecision | None = None
     cumulative: Any = None
     replay_prior_usage: dict[str, Any] | None = None
-    observed_read_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     baselines: dict[Path, tuple[str, set[Path] | None]] = field(default_factory=dict)
     cp_id: str | None = None
@@ -1110,7 +1068,6 @@ class _JobRunState:
                 "action": self.session_route.action,
                 "rotatedFrom": self.session_route.rotated_from,
                 "reasons": list(self.session_route.reasons),
-                "staleFiles": list(self.session_route.stale_files),
                 **(
                     {"shadowCost": self.session_route.shadow_cost}
                     if self.session_route.shadow_cost is not None
@@ -1226,31 +1183,6 @@ class _JobRunState:
         if dec.tripped:
             self._handle_watchdog_trip(dec)
 
-    def _on_file_read(self, evt: dict[str, Any]) -> None:
-        raw_path = str((evt or {}).get("path") or "").strip()
-        if not raw_path:
-            return
-        try:
-            p = Path(raw_path)
-            root_p = Path(self.project_root_key)
-            if not p.is_absolute():
-                p = root_p / p
-            resolved = p.resolve()
-            if not CheckpointStore._path_within_root(str(resolved), root_p):
-                return
-            rel_path = resolved.relative_to(root_p).as_posix()
-            if not rel_path or rel_path == ".":
-                return
-            st = os.stat(resolved)
-            if not stat.S_ISREG(st.st_mode):
-                return
-            self.observed_read_meta[rel_path] = {
-                "mtimeNs": str(st.st_mtime_ns),
-                "size": int(st.st_size),
-            }
-        except Exception:
-            pass
-
     def _on_file_changed(self, evt: dict[str, Any]) -> None:
         if self.active_watchdog is None or self.cancel_ev.is_set():
             return
@@ -1321,7 +1253,7 @@ class _JobRunState:
                 on_text=self._on_text,
                 on_model_applied=lambda m, e: self._apply_resolved_model(m, e, publish_live=True),
             )
-        return await run_agy_headless(conversation_id=session_id, on_file_read=self._on_file_read, **options)
+        return await run_agy_headless(conversation_id=session_id, **options)
 
     def _save_session(
         self,
@@ -1350,7 +1282,6 @@ class _JobRunState:
             session_route=self.session_route,
             quota_before_5h=self.quota_before_5h,
             tracked_files=self.tracked_files,
-            observed_read_meta=self.observed_read_meta,
             current_turn=self.current_turn,
             retry_round=self.retry_round,
             discuss_round=self.discuss_round,
@@ -1383,7 +1314,6 @@ class _JobRunState:
         self.usage = TurnUsage(self.eng, None)
         self.cumulative = None
         self.effective_conv_id = ""
-        self.observed_read_meta.clear()
         return await self._run("", replay_prompt), ""
 
     async def _prepare_writes(self, root: Path) -> None:

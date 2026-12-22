@@ -1,8 +1,7 @@
-"""Unit tests for Phase 3: telemetry-driven session routing, stale-file detection, and handoff rotation."""
+"""Unit tests for Phase 3: telemetry-driven session routing and handoff rotation."""
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 import tempfile
 import time
@@ -25,7 +24,6 @@ from gemini_bridge.gembridge_ext.multi_engine.session_router import (
     RESUME_CACHE_MISS_THRESHOLD_PCT,
     _format_rotation_note,
     decide_session_route,
-    detect_stale_observed_files,
     estimate_session_cost,
 )
 
@@ -48,10 +46,6 @@ class TestSessionRouter(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _stat_meta(self, fp: Path) -> dict[str, object]:
-        st = os.stat(fp)
-        return {"mtimeNs": str(st.st_mtime_ns), "size": int(st.st_size)}
-
     def test_explicit_policies_resume_fresh_clean_and_fresh_with_handoff(self) -> None:
         now = time.time()
         prev = {
@@ -66,7 +60,6 @@ class TestSessionRouter(unittest.TestCase):
             "lineageDiscussRound": 1,
             "lastDigest": "Previous summary conclusions.",
             "declaredFiles": ["src/alpha.py"],
-            "observedReadFiles": {"src/alpha.py": self._stat_meta(self.alpha)},
         }
 
         # resume always honors explicit resume even if all auto-rotate signals are firing
@@ -113,7 +106,7 @@ class TestSessionRouter(unittest.TestCase):
         self.assertIn("Previous summary conclusions.", d_ho.handoff_block)
         self.assertIn("src/alpha.py", d_ho.handoff_block)
 
-    def test_auto_policy_signals_context_idle_failed_and_stale_files(self) -> None:
+    def test_auto_policy_signals_context_idle_and_failed(self) -> None:
         now = time.time()
         healthy = {
             "engine": "agy",
@@ -122,7 +115,7 @@ class TestSessionRouter(unittest.TestCase):
             "updatedTs": now - 120,
             "lastStatus": "completed",
             "lastDigest": "All good.",
-            "observedReadFiles": {"src/alpha.py": self._stat_meta(self.alpha)},
+            "declaredFiles": ["src/alpha.py"],
         }
 
         # Healthy session -> resume
@@ -192,11 +185,9 @@ class TestSessionRouter(unittest.TestCase):
         self.assertEqual(d_fail.action, "fresh_with_handoff")
         self.assertIn("prev_failed", d_fail.reasons)
 
-        # External modification of observed target file -> stale_observed_files
+        # External file edits do NOT force auto-rotation (Host/AI decides whether to resume)
         self.alpha.write_text("print('alpha modified externally')\n", encoding="utf-8")
-        stale = detect_stale_observed_files(healthy, self.repo)
-        self.assertEqual(stale, ["src/alpha.py"])
-        d_stale = decide_session_route(
+        d_ext = decide_session_route(
             policy="auto",
             engine="agy",
             prev_sess=healthy,
@@ -205,9 +196,8 @@ class TestSessionRouter(unittest.TestCase):
             tracked_files=["src/alpha.py"],
             now_ts=now,
         )
-        self.assertEqual(d_stale.action, "fresh_with_handoff")
-        self.assertIn("stale_observed_files", d_stale.reasons)
-        self.assertIn("src/alpha.py", d_stale.handoff_block)
+        self.assertEqual(d_ext.action, "resume")
+        self.assertEqual(d_ext.effective_conv_id, "thr_1")
 
         # gemini_web auto rotates to fresh_clean when idle >= 30min; explicit resume still forces reuse
         d_gw = decide_session_route(
@@ -255,9 +245,6 @@ class TestSessionRouter(unittest.TestCase):
 
         async def fake_agy_turn1(**kwargs):
             captured_calls.append({"conversation_id": kwargs.get("conversation_id"), "prompt": kwargs.get("prompt")})
-            on_file_read = kwargs.get("on_file_read")
-            if callable(on_file_read):
-                on_file_read({"path": "src/alpha.py"})
             on_tok = kwargs.get("on_token_usage")
             if callable(on_tok):
                 on_tok({"input_tokens": 5_000, "cache_read_tokens": 0, "output_tokens": 100})
@@ -297,8 +284,11 @@ class TestSessionRouter(unittest.TestCase):
             )
         self.assertEqual(r1["status"], "completed")
 
-        # Externally modify src/alpha.py so auto policy detects stale_observed_files
-        self.alpha.write_text("print('alpha changed outside')\n", encoding="utf-8")
+        # Backdate updatedTs past AUTO_ROTATE_IDLE_SECONDS so auto policy rotates with handoff
+        origin_sess = mgr._get_session_entry("agy_thr_origin")
+        self.assertIsNotNone(origin_sess)
+        origin_sess["updatedTs"] = time.time() - AUTO_ROTATE_IDLE_SECONDS - 60
+        mgr._save_session_entry("agy_thr_origin", origin_sess)
 
         with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
@@ -328,7 +318,7 @@ class TestSessionRouter(unittest.TestCase):
         job2 = mgr._jobs[r2["jobId"]]
         self.assertEqual(job2["sessionRoute"]["action"], "fresh_with_handoff")
         self.assertEqual(job2["sessionRoute"]["rotatedFrom"], "agy_thr_origin")
-        self.assertIn("stale_observed_files", job2["sessionRoute"]["reasons"])
+        self.assertIn("idle_expired", job2["sessionRoute"]["reasons"])
 
         # Persisted rotated session preserves lineageId, increments lineageRetryRound, and records rotatedFrom
         sess2 = mgr._get_session_entry("agy_thr_rotated")
@@ -339,18 +329,13 @@ class TestSessionRouter(unittest.TestCase):
         self.assertIsNone(sess2["resumeIdleSeconds"])
         self.assertEqual(sess2["turnCount"], 1)
 
-    def test_self_edit_modify_and_delete_do_not_trigger_false_stale_rotation(self) -> None:
+    def test_file_edits_between_turns_still_resume_under_auto_policy(self) -> None:
         mgr = MultiEngineManager(self.state)
         fake_quota = AsyncMock(return_value={"agy5h": 92})
         captured_cids: list[str] = []
 
         async def fake_agy_turn1(**kwargs):
             captured_cids.append(str(kwargs.get("conversation_id") or ""))
-            on_file_read = kwargs.get("on_file_read")
-            if callable(on_file_read):
-                on_file_read({"path": "src/alpha.py"})
-                on_file_read({"path": "src/beta.py"})
-            # Simulate agent modifying alpha.py and deleting beta.py during Turn 1
             self.alpha.write_text("print('alpha self-edited')\n", encoding="utf-8")
             self.beta.unlink()
             return {
@@ -392,10 +377,10 @@ class TestSessionRouter(unittest.TestCase):
             )
         self.assertEqual(r1["status"], "completed")
         sess1 = mgr._get_session_entry("agy_self_1")
-        self.assertIn("src/alpha.py", sess1["observedReadFiles"])
-        self.assertNotIn("src/beta.py", sess1["observedReadFiles"])
+        self.assertNotIn("observedReadFiles", sess1)
 
-        # Turn 2 must resume cleanly (NOT falsely rotate on stale_observed_files)
+        # Even after an external edit to src/alpha.py, auto policy still resumes cleanly
+        self.alpha.write_text("print('alpha edited externally by host')\n", encoding="utf-8")
         with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
         ):
@@ -562,8 +547,7 @@ class TestSessionRouter(unittest.TestCase):
         decayed = estimate_session_cost("agy", base_sess, idle_seconds=1800.0)
         self.assertAlmostEqual(decayed["cacheHitEst"], 0.90 * 0.7, places=4)
 
-        # Stale, idle-expired, or prior cache miss forces cacheHitEst to 0.0
-        self.assertEqual(estimate_session_cost("agy", base_sess, stale=True)["cacheHitEst"], 0.0)
+        # Idle-expired or prior cache miss forces cacheHitEst to 0.0
         self.assertEqual(
             estimate_session_cost("agy", base_sess, idle_seconds=AUTO_ROTATE_IDLE_SECONDS)["cacheHitEst"], 0.0
         )
@@ -580,7 +564,7 @@ class TestSessionRouter(unittest.TestCase):
             "firstCallUsageReliable": False,
             "updatedTs": now - 120.0,
             "lastStatus": "completed",
-            "observedReadFiles": {"src/alpha.py": self._stat_meta(self.alpha)},
+            "declaredFiles": ["src/alpha.py"],
         }
 
         # Allowed at default 180k threshold: AGY 260k (< 450k), idle < 1200s, low difficulty recommends resume
@@ -710,7 +694,7 @@ class TestSessionRouter(unittest.TestCase):
         self.assertIn("上轮续接缓存命中率过低，自动止损轮换", d_miss.note)
         self.assertIn(
             "上轮续接缓存命中率过低，自动止损轮换",
-            _format_rotation_note("fresh_with_handoff", ["resume_cache_miss"], [], miss_sess),
+            _format_rotation_note("fresh_with_handoff", ["resume_cache_miss"], miss_sess),
         )
 
         # Non-bool persisted values must not falsely trigger resume_cache_miss

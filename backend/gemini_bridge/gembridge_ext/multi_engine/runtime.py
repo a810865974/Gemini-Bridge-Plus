@@ -218,7 +218,7 @@ def tool_label(name, params):
 class TurnRuntime:
     def __init__(self, engine, session, model, *, on_text, on_progress, on_event,
                  on_token_usage, on_stderr=None, on_cumulative_usage=None,
-                 on_tool_result=None, on_file_changed=None, on_file_read=None):
+                 on_tool_result=None, on_file_changed=None):
         self.engine = engine
         self.label = "Codex" if engine == "codex" else "AGY"
         self.session = session
@@ -232,7 +232,6 @@ class TurnRuntime:
         self.on_stderr = on_stderr
         self.on_tool_result = on_tool_result
         self.on_file_changed = on_file_changed
-        self.on_file_read = on_file_read
         self.capture = current_log.get()
         self.raw: list[str] = []
         self.stderr: list[str] = []
@@ -352,11 +351,6 @@ class TurnRuntime:
         rel = str(path or "").strip()
         if rel:
             _emit(self.on_file_changed, {"path": rel, "contentHash": content_hash})
-
-    def file_read(self, path: str) -> None:
-        rel = str(path or "").strip()
-        if rel:
-            _emit(self.on_file_read, {"path": rel})
 
     def finish(self, status, error=None, *, kind="upstream"):
         if isinstance(error, dict):

@@ -90,8 +90,7 @@ class TestSessionTelemetry(unittest.TestCase):
         self.assertIsNone(fields_summary["lastCallInputTokens"])
         self.assertEqual(fields_summary["turnConsumedInputTokens"], 20_000)
 
-        # Verify _agy_event dispatches step usage as single-step, result usage as cumulative, and read_file via on_file_read
-        read_events: list[dict] = []
+        # Verify _agy_event dispatches step usage as single-step and result usage as cumulative
         tu_wire = TurnUsage("agy", {"lastCumulativeUsage": {"inputTokens": 1_000, "cachedInputTokens": 0, "outputTokens": 50}})
         cumulative_box: list = [None]
 
@@ -110,7 +109,6 @@ class TestSessionTelemetry(unittest.TestCase):
             on_event=None,
             on_token_usage=_on_tok,
             on_cumulative_usage=_on_cum,
-            on_file_read=read_events.append,
         )
         _agy_event(turn, {
             "event": "step_update",
@@ -132,7 +130,6 @@ class TestSessionTelemetry(unittest.TestCase):
                 "usage": {"input_tokens": 9_000, "cache_read_tokens": 21_000, "output_tokens": 300},
             },
         })
-        self.assertEqual(read_events, [{"path": "src/alpha.py"}])
         turn_res = turn.result()
         self.assertIsNot(turn_res["tokenUsage"], turn_res["cumulativeTokenUsage"])
         self.assertEqual(turn_res["tokenUsage"]["input_tokens"], 3_000)
@@ -149,7 +146,7 @@ class TestSessionTelemetry(unittest.TestCase):
         self.assertEqual(wire_fields["firstCallCachedInputTokens"], 7_000)
         self.assertEqual(wire_fields["firstCallCacheHitPct"], 70.0)
 
-    def test_manager_persists_lineage_telemetry_observed_reads_and_session_policy(self) -> None:
+    def test_manager_persists_lineage_telemetry_and_session_policy(self) -> None:
         self.assertEqual(
             VALID_SESSION_POLICIES,
             {"auto", "resume", "fresh_with_handoff", "fresh_clean"},
@@ -158,11 +155,6 @@ class TestSessionTelemetry(unittest.TestCase):
         fake_quota = AsyncMock(return_value={"agy5h": 95})
 
         async def fake_agy_turn1(**kwargs):
-            on_file_read = kwargs.get("on_file_read")
-            if callable(on_file_read):
-                on_file_read({"path": "src/alpha.py"})
-                on_file_read({"path": "src"})
-                on_file_read({"path": str(self.outside_file)})
             on_tok = kwargs.get("on_token_usage")
             if callable(on_tok):
                 on_tok({"input_tokens": 4_000, "cache_read_tokens": 0, "output_tokens": 150})
@@ -175,9 +167,6 @@ class TestSessionTelemetry(unittest.TestCase):
             }
 
         async def fake_agy_turn2(**kwargs):
-            on_file_read = kwargs.get("on_file_read")
-            if callable(on_file_read):
-                on_file_read({"path": "src/beta.py"})
             on_tok = kwargs.get("on_token_usage")
             if callable(on_tok):
                 on_tok({"input_tokens": 2_000, "cache_read_tokens": 6_000, "output_tokens": 100})
@@ -218,12 +207,7 @@ class TestSessionTelemetry(unittest.TestCase):
         self.assertIsNone(sess1["resumeIdleSeconds"])
         self.assertEqual(sess1["lastStatus"], "completed")
         self.assertEqual(sess1["declaredFiles"], ["src/alpha.py"])
-        self.assertIn("src/alpha.py", sess1["observedReadFiles"])
-        self.assertNotIn("src", sess1["observedReadFiles"])
-        self.assertNotIn("outside.txt", sess1["observedReadFiles"])
-        alpha_meta = sess1["observedReadFiles"]["src/alpha.py"]
-        self.assertIsInstance(alpha_meta["mtimeNs"], str)
-        self.assertEqual(alpha_meta["size"], (self.repo / "src" / "alpha.py").stat().st_size)
+        self.assertNotIn("observedReadFiles", sess1)
 
         # Backdate updatedTs to verify resumeIdleSeconds calculation on resume
         sess1["updatedTs"] = time.time() - 45.0
@@ -260,9 +244,7 @@ class TestSessionTelemetry(unittest.TestCase):
         self.assertGreaterEqual(sess2["resumeIdleSeconds"], 40.0)
         self.assertEqual(sess2["lastStatus"], "completed")
         self.assertEqual(sess2["declaredFiles"], ["src/beta.py"])
-        self.assertIn("src/alpha.py", sess2["observedReadFiles"])
-        self.assertIn("src/beta.py", sess2["observedReadFiles"])
-        self.assertIsInstance(sess2["observedReadFiles"]["src/beta.py"]["mtimeNs"], str)
+        self.assertNotIn("observedReadFiles", sess2)
 
         # Turn 3: resumed consult on same session must preserve lineageRetryRound=1 while incrementing lineageDiscussRound=1
         with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(

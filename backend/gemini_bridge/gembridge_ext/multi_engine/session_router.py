@@ -3,9 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-import os
-from pathlib import Path
-import stat
 import time
 from typing import Any
 
@@ -15,7 +12,6 @@ from .delegate_guard import HANDOFF_DIGEST_MAX_CHARS
 AUTO_ROTATE_CONTEXT_TOKENS = 180_000
 AUTO_ROTATE_IDLE_SECONDS = 3600.0
 WEB_AUTO_ROTATE_IDLE_SECONDS = 1800.0
-AUTO_ROTATE_STALE_FILES_ANY = 3
 HANDOFF_FILES_CAP = 12
 AGY_CONTROLLED_RESUME_MAX_TOKENS = 450_000
 AGY_CONTROLLED_RESUME_MAX_IDLE_SECONDS = 1200.0
@@ -34,7 +30,6 @@ class SessionRouteDecision:
     handoff_block: str = ""
     reasons: list[str] = field(default_factory=list)
     note: str = ""
-    stale_files: list[str] = field(default_factory=list)
     shadow_cost: dict[str, Any] | None = None
 
 
@@ -46,7 +41,6 @@ def estimate_session_cost(
     readonly: bool = False,
     tracked_files: list[str] | None = None,
     idle_seconds: float = 0.0,
-    stale: bool = False,
 ) -> dict[str, Any]:
     """Estimate break-even resume vs fresh-with-handoff token cost for shadow logging."""
     eng = str(engine or "").strip().lower()
@@ -63,7 +57,7 @@ def estimate_session_cost(
 
     idle_sec = max(0.0, float(idle_seconds or 0.0))
     prev_cache_miss = sess.get("lastResumeCacheMiss") is True
-    if stale or idle_sec >= AUTO_ROTATE_IDLE_SECONDS or prev_cache_miss:
+    if idle_sec >= AUTO_ROTATE_IDLE_SECONDS or prev_cache_miss:
         cache_hit_est = 0.0
     else:
         raw_hit = sess.get("firstCallCacheHitPct")
@@ -109,54 +103,11 @@ def _observed_context_tokens(prev_sess: dict[str, Any], engine: str) -> int | No
     return _positive_int(prev_sess.get("lastCallInputTokens"))
 
 
-def detect_stale_observed_files(
-    prev_sess: dict[str, Any] | None,
-    project_root: Path | None,
-) -> list[str]:
-    """Return repo-relative files from observedReadFiles whose mtimeNs/size changed or disappeared on disk."""
-    if not isinstance(prev_sess, dict) or project_root is None:
-        return []
-    observed = prev_sess.get("observedReadFiles")
-    if not isinstance(observed, dict) or not observed:
-        return []
-    try:
-        root = Path(project_root).resolve()
-    except OSError:
-        return []
-    stale: list[str] = []
-    for rel, meta in observed.items():
-        rel_norm = str(rel or "").replace("\\", "/").strip()
-        if not rel_norm or not isinstance(meta, dict):
-            continue
-        saved_mtime = str(meta.get("mtimeNs") or "").strip()
-        saved_size = meta.get("size")
-        if not saved_mtime and not isinstance(saved_size, int):
-            continue
-        try:
-            fp = (root / rel_norm).resolve()
-            if not fp.is_relative_to(root):
-                continue
-            st = os.stat(fp)
-            if not stat.S_ISREG(st.st_mode):
-                stale.append(rel_norm)
-                continue
-            if saved_mtime and str(st.st_mtime_ns) != saved_mtime:
-                stale.append(rel_norm)
-                continue
-            if isinstance(saved_size, int) and int(st.st_size) != saved_size:
-                stale.append(rel_norm)
-                continue
-        except OSError:
-            stale.append(rel_norm)
-    return stale
-
-
 def build_handoff_block(
     *,
     prev_sess: dict[str, Any],
     rotated_from: str,
     reasons: list[str],
-    stale_files: list[str] | None = None,
 ) -> str:
     """Build a bounded structured handoff context block for fresh_with_handoff rotation."""
     short_id = rotated_from[:16] if len(rotated_from) > 16 else rotated_from
@@ -175,10 +126,8 @@ def build_handoff_block(
     # Collect compact list of relevant files from prior session
     file_candidates: list[str] = []
     seen: set[str] = set()
-    obs = prev_sess.get("observedReadFiles")
     for raw in [
         *(prev_sess.get("declaredFiles") or []),
-        *(list(obs.keys()) if isinstance(obs, dict) else []),
         *(prev_sess.get("readFiles") or []),
     ]:
         p = str(raw or "").replace("\\", "/").strip()
@@ -189,13 +138,6 @@ def build_handoff_block(
                 break
     if file_candidates:
         lines.append(f"- Relevant files from prior session: {', '.join(file_candidates)}")
-
-    if stale_files:
-        shown_stale = stale_files[:HANDOFF_FILES_CAP]
-        lines.append(
-            "- Externally modified files since prior session (re-read before assuming prior contents): "
-            + ", ".join(shown_stale)
-        )
 
     digest = str(prev_sess.get("lastDigest") or "").strip()
     if digest:
@@ -210,7 +152,7 @@ def build_handoff_block(
     return "\n".join(lines)
 
 
-def _format_rotation_note(action: str, reasons: list[str], stale_files: list[str], prev_sess: dict[str, Any]) -> str:
+def _format_rotation_note(action: str, reasons: list[str], prev_sess: dict[str, Any]) -> str:
     if action == "fresh_clean":
         return "已按 session_policy=fresh_clean 轮换为全新空会话。"
     reason_parts: list[str] = []
@@ -226,8 +168,6 @@ def _format_rotation_note(action: str, reasons: list[str], stale_files: list[str
             reason_parts.append("上一轮会话异常失败")
         elif r == "resume_cache_miss":
             reason_parts.append("上轮续接缓存命中率过低，自动止损轮换")
-        elif r == "stale_observed_files":
-            reason_parts.append(f"已读文件在外部被修改（{', '.join(stale_files[:3])}）")
     detail = "、".join(reason_parts) or "自动策略触发"
     return f"已自动轮换新会话并注入上轮交接摘要（原因：{detail}）。"
 
@@ -266,7 +206,7 @@ def decide_session_route(
     engine: str,
     prev_sess: dict[str, Any] | None,
     conv_id: str,
-    project_root: Path | None,
+    project_root: Any = None,
     tracked_files: list[str] | None = None,
     now_ts: float | None = None,
     context_rotate_tokens: int = AUTO_ROTATE_CONTEXT_TOKENS,
@@ -297,11 +237,10 @@ def decide_session_route(
             effective_conv_id="",
             rotated_from=cid,
             reasons=reasons,
-            note=_format_rotation_note("fresh_clean", reasons, [], prev_sess),
+            note=_format_rotation_note("fresh_clean", reasons, prev_sess),
         )
 
     if norm_policy == "fresh_with_handoff":
-        stale = detect_stale_observed_files(prev_sess, project_root) if eng not in ("gemini_web", "gemini_web_2", "copilot_web") else []
         reasons = ["policy_fresh_with_handoff"]
         return SessionRouteDecision(
             action="fresh_with_handoff",
@@ -311,11 +250,9 @@ def decide_session_route(
                 prev_sess=prev_sess,
                 rotated_from=cid,
                 reasons=reasons,
-                stale_files=stale,
             ),
             reasons=reasons,
-            note=_format_rotation_note("fresh_with_handoff", reasons, stale, prev_sess),
-            stale_files=stale,
+            note=_format_rotation_note("fresh_with_handoff", reasons, prev_sess),
         )
 
     # policy == "auto"
@@ -341,14 +278,6 @@ def decide_session_route(
     if prev_sess.get("lastResumeCacheMiss") is True:
         reasons.append("resume_cache_miss")
 
-    # 5. External modification of files already read into prior session context
-    stale = detect_stale_observed_files(prev_sess, project_root)
-    if stale:
-        tracked_lower = {str(p or "").replace("\\", "/").strip().lower() for p in (tracked_files or []) if p}
-        stale_hits_target = any(s.lower() in tracked_lower for s in stale) if tracked_lower else False
-        if stale_hits_target or len(stale) >= AUTO_ROTATE_STALE_FILES_ANY:
-            reasons.append("stale_observed_files")
-
     shadow_cost = estimate_session_cost(
         eng,
         prev_sess,
@@ -356,7 +285,6 @@ def decide_session_route(
         readonly=readonly,
         tracked_files=tracked_files,
         idle_seconds=idle_seconds if idle_seconds is not None else AUTO_ROTATE_IDLE_SECONDS,
-        stale="stale_observed_files" in reasons,
     )
 
     if not reasons:
@@ -386,10 +314,8 @@ def decide_session_route(
             prev_sess=prev_sess,
             rotated_from=cid,
             reasons=reasons,
-            stale_files=stale,
         ),
         reasons=reasons,
-        note=_format_rotation_note("fresh_with_handoff", reasons, stale, prev_sess),
-        stale_files=stale,
+        note=_format_rotation_note("fresh_with_handoff", reasons, prev_sess),
         shadow_cost=shadow_cost,
     )
