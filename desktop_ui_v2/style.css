@@ -1048,12 +1048,8 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   align-items: end;
 }
 .me-gw-grid.me-cli-grid > .me-gw-field {
-  flex: 0 1 124px;
-  min-width: 108px;
-}
-.me-gw-grid.me-cli-grid > .me-gw-field:first-child {
-  flex: 0 1 210px;
-  min-width: 160px;
+  flex: 0 1 136px;
+  min-width: 118px;
 }
 .me-gw-field {
   display: flex;
@@ -1195,8 +1191,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   .me-gw-grid {
     grid-template-columns: 1fr;
   }
-  .me-gw-grid.me-cli-grid > .me-gw-field,
-  .me-gw-grid.me-cli-grid > .me-gw-field:first-child {
+  .me-gw-grid.me-cli-grid > .me-gw-field {
     flex: 1 1 100%;
   }
   .me-gw-field-wide {
