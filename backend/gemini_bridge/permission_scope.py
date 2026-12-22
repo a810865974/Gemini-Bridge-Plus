@@ -442,8 +442,13 @@ class Resolver:
             project_roots = self.project_roots(checkouts)
             project = self.owner(checkout, project_roots)
             _, _, main_root = self.projects.select(project, None, checkouts=checkouts)
+            checkout_root = main_root
             if not (checkout.is_relative_to(main_root) and checkout.is_dir()):
-                self.projects.select(project, str(checkout), checkouts=checkouts)
+                _, _, checkout_root = self.projects.select(project, str(checkout), checkouts=checkouts)
+            from .gembridge_ext.git_guard import validate_git_checkout, validate_git_init
+            validate_git_checkout(checkout, main_root, checkout_root=checkout_root)
+            if action == "git_exec" and a.get("subcommand") == "init":
+                validate_git_init(checkout, main_root, args=a.get("args") or ())
             rights, paths = scoped_git(a, checkout, self.projects, directory=self.store.directory)
             detail = json.dumps([a.get("action", a.get("subcommand")), *a["args"]], ensure_ascii=False)
             impact_args = {"args": detail}

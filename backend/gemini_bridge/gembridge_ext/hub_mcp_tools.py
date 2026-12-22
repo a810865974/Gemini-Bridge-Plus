@@ -217,6 +217,160 @@ def _current_connection_id() -> str:
     return ""
 
 
+def _make_multi_engine_scope_resolver(me_mgr):
+    def resolve_multi_engine(resolver, cid, action, arguments):
+        project_id, _, root = resolver.projects.select(arguments.get("project"), None)
+        eng = str(arguments.get("engine") or "auto").strip().lower()
+        eff = str(arguments.get("effort") or "").strip().lower()
+        mdl = str(arguments.get("model") or "").strip()
+        labels = ENGINE_LABELS
+        if action == "agent_consult":
+            raw_engines = arguments.get("engines")
+            if isinstance(raw_engines, (list, tuple)) and raw_engines:
+                seen_engs: list[str] = []
+                for raw_item in raw_engines:
+                    if isinstance(raw_item, str):
+                        ek = raw_item.strip().lower()
+                        if ek and ek not in seen_engs:
+                            seen_engs.append(ek)
+                            if len(seen_engs) >= 6:
+                                break
+                if seen_engs:
+                    joined = " + ".join(labels.get(k, k) for k in seen_engs)
+                    return Scope(project_id, ("read",), [], f"[{joined}] 只读协同分析"[:240])
+        if eng in labels:
+            tag_eng = labels[eng]
+        else:
+            tag_eng = "Auto"
+            if action in ("agent_consult", "agent_delegate"):
+                try:
+                    resolved, _, _ = me_mgr.resolve_engine_route(
+                        engine=eng,
+                        readonly=(action == "agent_consult"),
+                        explicit_override=bool(arguments.get("explicit_override", False)),
+                        conversation_id=str(arguments.get("conversation_id") or ""),
+                    )
+                    tag_eng = f"Auto→{labels.get(resolved, resolved)}"
+                except Exception:
+                    tag_eng = "Auto"
+        tag_detail = mdl or eff or "auto"
+        badge = f"[{tag_eng} · {tag_detail}]"
+        if action == "agent_consult":
+            return Scope(project_id, ("read",), [], f"{badge} 只读协同分析"[:240])
+        if action == "agent_delegate":
+            tfiles: list[str] = []
+            for raw_x in (arguments.get("target_files") or []):
+                sx = str(raw_x or "").strip()
+                if not sx:
+                    continue
+                cand = _resolve_project_target(resolver.projects, root, sx)
+                tfiles.append(str(cand))
+            return Scope(project_id, ("write", "command"), tfiles[:16], f"{badge} 代码执行与验证"[:240])
+        known_projects = resolver.projects.config.get("projects") or {}
+        if action == "agent_job_status" and arguments.get("job_ids") is not None:
+            raw_ids = arguments.get("job_ids")
+            clean_ids: list[str] = []
+            seen_ids: set[str] = set()
+            if isinstance(raw_ids, (list, tuple)):
+                for raw_id in raw_ids:
+                    s = str(raw_id or "").strip()
+                    if s and s not in seen_ids:
+                        seen_ids.add(s)
+                        clean_ids.append(s)
+            explicit_proj = arguments.get("project") is not None and str(arguments.get("project") or "").strip() != ""
+            owner_pids: set[str] = set()
+            for item_id in clean_ids:
+                owner_pid = me_mgr.get_job_project_id(item_id)
+                if owner_pid:
+                    if owner_pid not in known_projects:
+                        raise PermissionError(f"任务 {item_id} 属于未登记项目或无权访问，拒绝批量查询。")
+                    owner_pids.add(owner_pid)
+            if len(owner_pids) > 1:
+                raise PermissionError(
+                    f"job_ids 跨越多个项目（{', '.join(sorted(owner_pids))}），拒绝批量查询。"
+                )
+            if len(owner_pids) == 1:
+                real_pid = next(iter(owner_pids))
+                if explicit_proj and real_pid != project_id:
+                    raise PermissionError(
+                        f"job_ids 属于项目 {real_pid}，与请求项目 {project_id} 不一致，拒绝批量查询。"
+                    )
+                project_id = real_pid
+            shown = ", ".join(clean_ids[:3])
+            extra = f" +{len(clean_ids) - 3}" if len(clean_ids) > 3 else ""
+            summary = f"批量查询协同任务 ({len(clean_ids)}) {shown}{extra}".strip() if clean_ids else "批量查询协同任务 (0)"
+            return Scope(project_id, ("read",), [], summary[:240])
+        jid = str(arguments.get("job_id") or "").strip()
+        if jid:
+            owner_pid = me_mgr.get_job_project_id(jid)
+            if owner_pid and owner_pid in known_projects:
+                project_id = owner_pid
+        if action == "agent_job_status":
+            return Scope(project_id, ("read",), [], f"查询协同任务 {jid}".strip()[:240])
+        return Scope(project_id, ("command",), [], f"中止协同任务 {jid}".strip()[:240])
+
+    return resolve_multi_engine
+
+
+def _resolve_git_ship_scope(resolver, cid, action, arguments):
+    raw_repo = str(arguments.get("repo_path") or "").strip()
+    if not raw_repo:
+        raise ValueError("repo_path is required.")
+    checkout = resolver.projects.file_path(raw_repo)
+    checkouts = resolver.projects.checkouts
+    project_roots = resolver.project_roots(checkouts)
+    project_id = resolver.owner(checkout, project_roots)
+    _, _, main_root = resolver.projects.select(project_id, None, checkouts=checkouts)
+    checkout_root = main_root
+    if not (checkout.is_relative_to(main_root) and checkout.is_dir()):
+        _, _, checkout_root = resolver.projects.select(project_id, str(checkout), checkouts=checkouts)
+    from .git_guard import validate_git_checkout
+
+    validate_git_checkout(checkout, main_root, checkout_root=checkout_root)
+
+    raw_paths = arguments.get("paths")
+    protected = tuple(getattr(resolver.projects, "protected", ()) or ())
+    clean_paths = _normalize_ship_paths(raw_paths, checkout, protected)
+    resolved_targets = [str(checkout)]
+    for rel in clean_paths:
+        target_path = resolver.projects.path(checkout, rel)
+        owner_pid = resolver.owner(target_path, project_roots)
+        if owner_pid != project_id:
+            raise PermissionError(
+                f"Path {rel!r} belongs to project {owner_pid!r}, not {project_id!r}."
+            )
+        resolved_targets.append(str(target_path))
+
+    clean_msg = str(arguments.get("message") or "").strip()
+    if not clean_msg:
+        raise ValueError("Commit message cannot be empty.")
+    if "\x00" in clean_msg:
+        raise ValueError("Commit message cannot contain NUL bytes.")
+
+    do_push = bool(arguments.get("push", False))
+    clean_remote = str(arguments.get("remote") or "origin").strip()
+    clean_branch = str(arguments.get("branch") or "").strip() or None
+    if clean_branch is not None and not _is_valid_branch_name(clean_branch):
+        raise PermissionError(f"Invalid git branch name: {clean_branch!r}")
+    if do_push:
+        if clean_branch == "HEAD":
+            raise PermissionError("Cannot push to literal branch name 'HEAD'.")
+        if not _GIT_REMOTE_RE.fullmatch(clean_remote):
+            raise PermissionError(f"Invalid git remote name: {clean_remote!r}")
+        remotes = os.fsdecode(_registry_git(checkout, "remote")).splitlines()
+        if clean_remote not in remotes:
+            raise PermissionError(f"Remote {clean_remote!r} is not configured in this repository.")
+
+    rights = ("write", "push") if do_push else ("write",)
+    mode = "commit+push" if do_push else "commit"
+    dest = ""
+    if do_push:
+        dest = f" → {clean_remote}/{clean_branch}" if clean_branch else f" → {clean_remote}"
+    msg_preview = " ".join(clean_msg.splitlines()[0].split())[:80]
+    summary = f"git_ship ({mode}) · {len(clean_paths)} 文件{dest} · {msg_preview}"
+    return Scope(project_id, rights, resolved_targets, summary[:240])
+
+
 def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
     def resolve_hub(resolver, cid, action, arguments):
         project_id, _, _ = resolver.projects.select(None, None)
@@ -311,158 +465,13 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
             mode = str(arguments.get("mode") or "text").strip().lower()
             return Scope(project_id, ("read",), [], f"browser_read_tab ({mode}) · {tid}"[:240])
 
-    def resolve_multi_engine(resolver, cid, action, arguments):
-        project_id, _, root = resolver.projects.select(arguments.get("project"), None)
-        eng = str(arguments.get("engine") or "auto").strip().lower()
-        eff = str(arguments.get("effort") or "").strip().lower()
-        mdl = str(arguments.get("model") or "").strip()
-        labels = ENGINE_LABELS
-        if action == "agent_consult":
-            raw_engines = arguments.get("engines")
-            if isinstance(raw_engines, (list, tuple)) and raw_engines:
-                seen_engs: list[str] = []
-                for raw_item in raw_engines:
-                    if isinstance(raw_item, str):
-                        ek = raw_item.strip().lower()
-                        if ek and ek not in seen_engs:
-                            seen_engs.append(ek)
-                            if len(seen_engs) >= 6:
-                                break
-                if seen_engs:
-                    joined = " + ".join(labels.get(k, k) for k in seen_engs)
-                    return Scope(project_id, ("read",), [], f"[{joined}] 只读协同分析"[:240])
-        if eng in labels:
-            tag_eng = labels[eng]
-        else:
-            tag_eng = "Auto"
-            if action in ("agent_consult", "agent_delegate"):
-                try:
-                    resolved, _, _ = me_mgr.resolve_engine_route(
-                        engine=eng,
-                        readonly=(action == "agent_consult"),
-                        explicit_override=bool(arguments.get("explicit_override", False)),
-                        conversation_id=str(arguments.get("conversation_id") or ""),
-                    )
-                    tag_eng = f"Auto→{labels.get(resolved, resolved)}"
-                except Exception:
-                    tag_eng = "Auto"
-        tag_detail = mdl or eff or "auto"
-        badge = f"[{tag_eng} · {tag_detail}]"
-        if action == "agent_consult":
-            return Scope(project_id, ("read",), [], f"{badge} 只读协同分析"[:240])
-        if action == "agent_delegate":
-            tfiles: list[str] = []
-            for raw_x in (arguments.get("target_files") or []):
-                sx = str(raw_x or "").strip()
-                if not sx:
-                    continue
-                cand = _resolve_project_target(resolver.projects, root, sx)
-                tfiles.append(str(cand))
-            return Scope(project_id, ("write", "command"), tfiles[:16], f"{badge} 代码执行与验证"[:240])
-        known_projects = resolver.projects.config.get("projects") or {}
-        if action == "agent_job_status" and arguments.get("job_ids") is not None:
-            raw_ids = arguments.get("job_ids")
-            clean_ids: list[str] = []
-            seen_ids: set[str] = set()
-            if isinstance(raw_ids, (list, tuple)):
-                for raw_id in raw_ids:
-                    s = str(raw_id or "").strip()
-                    if s and s not in seen_ids:
-                        seen_ids.add(s)
-                        clean_ids.append(s)
-            explicit_proj = arguments.get("project") is not None and str(arguments.get("project") or "").strip() != ""
-            owner_pids: set[str] = set()
-            for item_id in clean_ids:
-                owner_pid = me_mgr.get_job_project_id(item_id)
-                if owner_pid:
-                    if owner_pid not in known_projects:
-                        raise PermissionError(f"任务 {item_id} 属于未登记项目或无权访问，拒绝批量查询。")
-                    owner_pids.add(owner_pid)
-            if len(owner_pids) > 1:
-                raise PermissionError(
-                    f"job_ids 跨越多个项目（{', '.join(sorted(owner_pids))}），拒绝批量查询。"
-                )
-            if len(owner_pids) == 1:
-                real_pid = next(iter(owner_pids))
-                if explicit_proj and real_pid != project_id:
-                    raise PermissionError(
-                        f"job_ids 属于项目 {real_pid}，与请求项目 {project_id} 不一致，拒绝批量查询。"
-                    )
-                project_id = real_pid
-            shown = ", ".join(clean_ids[:3])
-            extra = f" +{len(clean_ids) - 3}" if len(clean_ids) > 3 else ""
-            summary = f"批量查询协同任务 ({len(clean_ids)}) {shown}{extra}".strip() if clean_ids else "批量查询协同任务 (0)"
-            return Scope(project_id, ("read",), [], summary[:240])
-        jid = str(arguments.get("job_id") or "").strip()
-        if jid:
-            owner_pid = me_mgr.get_job_project_id(jid)
-            if owner_pid and owner_pid in known_projects:
-                project_id = owner_pid
-        if action == "agent_job_status":
-            return Scope(project_id, ("read",), [], f"查询协同任务 {jid}".strip()[:240])
-        return Scope(project_id, ("command",), [], f"中止协同任务 {jid}".strip()[:240])
-
-    def resolve_git_ship(resolver, cid, action, arguments):
-        raw_repo = str(arguments.get("repo_path") or "").strip()
-        if not raw_repo:
-            raise ValueError("repo_path is required.")
-        checkout = resolver.projects.file_path(raw_repo)
-        checkouts = resolver.projects.checkouts
-        project_roots = resolver.project_roots(checkouts)
-        project_id = resolver.owner(checkout, project_roots)
-        _, _, main_root = resolver.projects.select(project_id, None, checkouts=checkouts)
-        if not (checkout.is_relative_to(main_root) and checkout.is_dir()):
-            resolver.projects.select(project_id, str(checkout), checkouts=checkouts)
-
-        raw_paths = arguments.get("paths")
-        protected = tuple(getattr(resolver.projects, "protected", ()) or ())
-        clean_paths = _normalize_ship_paths(raw_paths, checkout, protected)
-        resolved_targets = [str(checkout)]
-        for rel in clean_paths:
-            target_path = resolver.projects.path(checkout, rel)
-            owner_pid = resolver.owner(target_path, project_roots)
-            if owner_pid != project_id:
-                raise PermissionError(
-                    f"Path {rel!r} belongs to project {owner_pid!r}, not {project_id!r}."
-                )
-            resolved_targets.append(str(target_path))
-
-        clean_msg = str(arguments.get("message") or "").strip()
-        if not clean_msg:
-            raise ValueError("Commit message cannot be empty.")
-        if "\x00" in clean_msg:
-            raise ValueError("Commit message cannot contain NUL bytes.")
-
-        do_push = bool(arguments.get("push", False))
-        clean_remote = str(arguments.get("remote") or "origin").strip()
-        clean_branch = str(arguments.get("branch") or "").strip() or None
-        if clean_branch is not None and not _is_valid_branch_name(clean_branch):
-            raise PermissionError(f"Invalid git branch name: {clean_branch!r}")
-        if do_push:
-            if clean_branch == "HEAD":
-                raise PermissionError("Cannot push to literal branch name 'HEAD'.")
-            if not _GIT_REMOTE_RE.fullmatch(clean_remote):
-                raise PermissionError(f"Invalid git remote name: {clean_remote!r}")
-            remotes = os.fsdecode(_registry_git(checkout, "remote")).splitlines()
-            if clean_remote not in remotes:
-                raise PermissionError(f"Remote {clean_remote!r} is not configured in this repository.")
-
-        rights = ("write", "push") if do_push else ("write",)
-        mode = "commit+push" if do_push else "commit"
-        dest = ""
-        if do_push:
-            dest = f" → {clean_remote}/{clean_branch}" if clean_branch else f" → {clean_remote}"
-        msg_preview = " ".join(clean_msg.splitlines()[0].split())[:80]
-        summary = f"git_ship ({mode}) · {len(clean_paths)} 文件{dest} · {msg_preview}"
-        return Scope(project_id, rights, resolved_targets, summary[:240])
-
     ctx.register_tools(HUB_ACTIONS, resolve_hub)
     ctx.register_tools(CHECKPOINT_ACTIONS, resolve_checkpoints)
     ctx.register_tools(MEMORY_ACTIONS, resolve_memory)
     ctx.register_tools(TASK_ACTIONS, resolve_tasks)
     ctx.register_tools(POWER_PACK_ACTIONS, resolve_power_pack)
-    ctx.register_tools(MULTI_ENGINE_ACTIONS, resolve_multi_engine)
-    ctx.register_tools(GIT_SHIP_ACTIONS, resolve_git_ship)
+    ctx.register_tools(MULTI_ENGINE_ACTIONS, _make_multi_engine_scope_resolver(me_mgr))
+    ctx.register_tools(GIT_SHIP_ACTIONS, _resolve_git_ship_scope)
 
 
 _PDF_VISUAL_DOWNLOAD_TTL = 900

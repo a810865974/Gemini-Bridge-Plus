@@ -27,6 +27,7 @@ ACTIONS = {"run_command", "run_checks", "command_status", "stop_command"}
 MAX_ACTIVE = 6
 MAX_HISTORY = 48
 LOG_LIMIT = 64_000
+STATUS_WAIT_MAX = 35.0
 WINDOWS_TERMINATE_TIMEOUT = 3.0
 WINDOWS_DRAIN_TIMEOUT = 1.5
 
@@ -169,6 +170,116 @@ class CommandResult(BaseModel):
     spill_handle: str | None = None
 
 
+def _align_utf8_start(buf: bytearray, idx: int) -> int:
+    """Advance idx past UTF-8 continuation bytes (0x80..0xBF) so slices never split a character."""
+    n = len(buf)
+    if idx <= 0 or idx >= n:
+        return max(0, min(idx, n))
+    # Only skip up to 3 continuation bytes to avoid advancing past corrupt binary runs.
+    for _ in range(3):
+        if idx < n and (buf[idx] & 0xC0) == 0x80:
+            idx += 1
+        else:
+            break
+    return idx
+
+
+def _align_utf8_end(buf: bytearray, end: int) -> int:
+    """Hold back an incomplete trailing UTF-8 sequence so live incremental polls never corrupt multi-byte chars."""
+    if end <= 0 or end > len(buf):
+        return max(0, min(end, len(buf)))
+    scan_floor = max(0, end - 4)
+    lead = end - 1
+    while lead >= scan_floor and (buf[lead] & 0xC0) == 0x80:
+        lead -= 1
+    if lead < scan_floor:
+        return end
+    b = buf[lead]
+    if b < 0x80:
+        return end
+    if 0xC2 <= b <= 0xDF:
+        expected = 2
+    elif 0xE0 <= b <= 0xEF:
+        expected = 3
+    elif 0xF0 <= b <= 0xF4:
+        expected = 4
+    else:
+        return end
+    return lead if (end - lead) < expected else end
+
+
+def _slice_and_redact(
+    buf: bytearray,
+    total: int,
+    sent: int,
+    tail_bytes: int,
+    *,
+    incremental: bool,
+    state_dir,
+    final: bool = True,
+) -> tuple[str, int]:
+    from .gembridge_ext.redactor import redact_text
+
+    effective_total = max(total, len(buf))
+    raw_end = len(buf)
+    aligned_end = raw_end if final else _align_utf8_end(buf, raw_end)
+    held_back = raw_end - aligned_end
+    if not incremental:
+        effective_end = max(0, effective_total - held_back)
+        guard_bytes = tail_bytes + 512
+        start = _align_utf8_start(buf, max(0, aligned_end - guard_bytes))
+        text = redact_text(
+            bytes(buf[start:aligned_end]).decode("utf-8", "replace"),
+            state_dir=state_dir,
+        )[-tail_bytes:]
+        return text, effective_end
+
+    unread = max(0, effective_total - sent)
+    if unread == 0 or not buf:
+        return "", effective_total
+
+    effective_end = max(sent, effective_total - held_back)
+
+    take = min(max(0, effective_end - sent), aligned_end, tail_bytes)
+    if take <= 0:
+        return "", effective_end
+
+    new_start = _align_utf8_start(buf, aligned_end - take)
+    if new_start >= aligned_end:
+        return "", effective_end
+    guard_start = _align_utf8_start(buf, max(0, new_start - 512))
+    if guard_start >= new_start:
+        text = redact_text(bytes(buf[new_start:aligned_end]).decode("utf-8", "replace"), state_dir=state_dir)
+        return text, effective_end
+
+    prefix_text = bytes(buf[guard_start:new_start]).decode("utf-8", "replace")
+    new_text = bytes(buf[new_start:aligned_end]).decode("utf-8", "replace")
+    redacted_window = redact_text(prefix_text + new_text, state_dir=state_dir)
+    redacted_prefix = redact_text(prefix_text, state_dir=state_dir)
+    if redacted_window.startswith(redacted_prefix):
+        return redacted_window[len(redacted_prefix) :], effective_end
+
+    cut = 0
+    limit = min(len(redacted_window), len(redacted_prefix))
+    while cut < limit and redacted_window[cut] == redacted_prefix[cut]:
+        cut += 1
+    return redacted_window[cut:], effective_end
+
+
+async def _wait_for_job_status(job: "Job", wait_seconds: float, ctx, cid: str) -> None:
+    deadline = time.monotonic() + min(float(wait_seconds), STATUS_WAIT_MAX)
+    while not job.done.is_set():
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.wait_for(job.done.wait(), timeout=min(0.25, remaining))
+            break
+        except TimeoutError:
+            continue
+
+
 @dataclass
 class Job:
     id: str
@@ -179,6 +290,10 @@ class Job:
     started: float = field(default_factory=time.monotonic)
     stdout: bytearray = field(default_factory=bytearray)
     stderr: bytearray = field(default_factory=bytearray)
+    stdout_total: int = 0
+    stderr_total: int = 0
+    stdout_sent: int = 0
+    stderr_sent: int = 0
     done: asyncio.Event = field(default_factory=asyncio.Event)
     finished: float | None = None
     stop_reason: str | None = None
@@ -192,16 +307,25 @@ class Job:
         if self.log.project is None and self.project:
             self.log.project = self.project
 
-    def result(self, tail_bytes=8000, *, compact=False):
-        state = "running"
+    def state_label(self) -> str:
         if self.done.is_set():
-            state = self.stop_reason or ("succeeded" if self.proc.returncode == 0 else "failed")
+            return self.stop_reason or ("succeeded" if self.proc.returncode == 0 else "failed")
+        return "running"
+
+    def result(self, tail_bytes=8000, *, compact=False, incremental=False):
+        state = self.state_label()
         from .gembridge_ext.redactor import redact_json, redact_text
 
         state_dir_hint = self.log.directory.parent if self.log.directory else None
-        guard_bytes = tail_bytes + 512
-        out = redact_text(self.stdout[-guard_bytes:].decode("utf-8", "replace"), state_dir=state_dir_hint)[-tail_bytes:]
-        err = redact_text(self.stderr[-guard_bytes:].decode("utf-8", "replace"), state_dir=state_dir_hint)[-tail_bytes:]
+        is_final = self.done.is_set()
+        out, self.stdout_sent = _slice_and_redact(
+            self.stdout, self.stdout_total, self.stdout_sent, tail_bytes,
+            incremental=incremental, state_dir=state_dir_hint, final=is_final,
+        )
+        err, self.stderr_sent = _slice_and_redact(
+            self.stderr, self.stderr_total, self.stderr_sent, tail_bytes,
+            incremental=incremental, state_dir=state_dir_hint, final=is_final,
+        )
         compacted = None
         full_log_path = None
         full_log_lines = None
@@ -332,7 +456,7 @@ class CommandJobs:
                     watch_task.add_done_callback(self._watch_tasks.discard)
                     if bind_job:
                         try:
-                            bind_job(lambda: self.stop(job, "interrupted"), lambda: job.result(1).state)
+                            bind_job(lambda: self.stop(job, "interrupted"), lambda: job.state_label())
                         except Exception:
                             await self.stop(job)
                             raise
@@ -351,9 +475,14 @@ class CommandJobs:
 
     async def watch(self, job, *, stdin_bytes: bytes | None = None):
         async def capture(stream, buffer):
+            is_stderr = buffer is job.stderr
             while chunk := await stream.read(8192):
-                job.log.write(chunk, buffer is job.stderr)
+                job.log.write(chunk, is_stderr)
                 buffer.extend(chunk)
+                if is_stderr:
+                    job.stderr_total += len(chunk)
+                else:
+                    job.stdout_total += len(chunk)
                 del buffer[:-LOG_LIMIT]
 
         async def feed_stdin():
@@ -407,7 +536,9 @@ class CommandJobs:
             if job.windows_job is None:
                 raise
             job.stop_reason = "failed"
-            job.stderr.extend(str(exc).encode("utf-8", "replace"))
+            err_bytes = str(exc).encode("utf-8", "replace")
+            job.stderr.extend(err_bytes)
+            job.stderr_total += len(err_bytes)
             job.log.write(str(exc), True)
         finally:
             if not drains.done():
@@ -472,46 +603,50 @@ def _format_check_item(cmd: str, res: CommandResult, *, compact: bool) -> dict:
     return item
 
 
+def _resolve_command_scope(jobs: CommandJobs, resolver, cid, action, arguments) -> Scope:
+    if action not in ("run_command", "run_checks"):
+        job = jobs.lookup(arguments["job_id"], cid)
+        return Scope(job.project, (), [], f"{action} {job.id}")
+    if action == "run_checks":
+        commands = arguments.get("commands") or []
+        if not isinstance(commands, list) or not commands or len(commands) > 6:
+            raise ValueError("Provide 1 to 6 non-empty commands for run_checks.")
+        for cmd in commands:
+            if not str(cmd or "").strip() or "\0" in str(cmd):
+                raise ValueError("Provide non-empty shell commands without NUL characters.")
+        project, _, checkout = resolver.projects.select(arguments["project"], arguments["worktree"])
+        cwd = resolver.projects.path(checkout, arguments["cwd"])
+        if not cwd.is_dir() or resolver.owner(cwd) != project:
+            raise PermissionError("Command working directory must belong to the registered project.")
+        cmd_preview = "; ".join(str(c).strip() for c in commands)
+        return Scope(
+            project, ("command",), [str(cwd)], f"run_checks ({len(commands)}): {cmd_preview} · {cwd}"[:1800],
+            impact_key="approval.impact.run_command",
+            impact_args={"cwd": str(cwd)},
+        )
+    command = arguments["command"]
+    if not command.strip() or "\0" in command:
+        raise ValueError("Provide a non-empty shell command without NUL characters.")
+    project, _, checkout = resolver.projects.select(arguments["project"], arguments["worktree"])
+    cwd = resolver.projects.path(checkout, arguments["cwd"])
+    if not cwd.is_dir() or resolver.owner(cwd) != project:
+        raise PermissionError("Command working directory must belong to the registered project.")
+    stdin_val = arguments.get("stdin")
+    has_stdin = stdin_val is not None
+    summary_suffix = f" [stdin {len(stdin_val)}B]" if has_stdin else ""
+    return Scope(project, ("command",), [str(cwd)], f"{action} · {cwd}{summary_suffix}"[:1800],
+                 command_prefix=None if has_stdin else command_prefix(command),
+                 impact_key="approval.impact.run_command",
+                 impact_args={"cwd": str(cwd)})
+
+
 def register_commands(ctx):
     jobs = CommandJobs()
     mcp = ctx.mcp
     mcp.command_cancellation = CommandCancellation()
 
     def resolve(resolver, cid, action, arguments):
-        if action not in ("run_command", "run_checks"):
-            job = jobs.lookup(arguments["job_id"], cid)
-            return Scope(job.project, (), [], f"{action} {job.id}")
-        if action == "run_checks":
-            commands = arguments.get("commands") or []
-            if not isinstance(commands, list) or not commands or len(commands) > 6:
-                raise ValueError("Provide 1 to 6 non-empty commands for run_checks.")
-            for cmd in commands:
-                if not str(cmd or "").strip() or "\0" in str(cmd):
-                    raise ValueError("Provide non-empty shell commands without NUL characters.")
-            project, _, checkout = resolver.projects.select(arguments["project"], arguments["worktree"])
-            cwd = resolver.projects.path(checkout, arguments["cwd"])
-            if not cwd.is_dir() or resolver.owner(cwd) != project:
-                raise PermissionError("Command working directory must belong to the registered project.")
-            cmd_preview = "; ".join(str(c).strip() for c in commands)
-            return Scope(
-                project, ("command",), [str(cwd)], f"run_checks ({len(commands)}): {cmd_preview} · {cwd}"[:1800],
-                impact_key="approval.impact.run_command",
-                impact_args={"cwd": str(cwd)},
-            )
-        command = arguments["command"]
-        if not command.strip() or "\0" in command:
-            raise ValueError("Provide a non-empty shell command without NUL characters.")
-        project, _, checkout = resolver.projects.select(arguments["project"], arguments["worktree"])
-        cwd = resolver.projects.path(checkout, arguments["cwd"])
-        if not cwd.is_dir() or resolver.owner(cwd) != project:
-            raise PermissionError("Command working directory must belong to the registered project.")
-        stdin_val = arguments.get("stdin")
-        has_stdin = stdin_val is not None
-        summary_suffix = f" [stdin {len(stdin_val)}B]" if has_stdin else ""
-        return Scope(project, ("command",), [str(cwd)], f"{action} · {cwd}{summary_suffix}"[:1800],
-                     command_prefix=None if has_stdin else command_prefix(command),
-                     impact_key="approval.impact.run_command",
-                     impact_args={"cwd": str(cwd)})
+        return _resolve_command_scope(jobs, resolver, cid, action, arguments)
 
     _shell_suffix, _ = _windows_shell_hint()
     _run_cmd_desc = (
@@ -618,11 +753,18 @@ def register_commands(ctx):
         }
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    async def command_status(job_id: str, tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000,
-                             compact: bool = False) -> CommandResult:
-        """Read the last stdout and stderr, status and exit code of your command."""
+    async def command_status(
+        job_id: str,
+        tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000,
+        compact: bool = False,
+        wait_seconds: Annotated[float, Field(ge=0, le=STATUS_WAIT_MAX)] = 0,
+    ) -> CommandResult:
+        """Read incremental stdout/stderr since the last read, status and exit code of your command. Pass wait_seconds (up to 35s) to long-poll until completion or timeout."""
         cid, _, _ = ctx.current_call()
-        return jobs.lookup(job_id, cid).result(tail_bytes, compact=compact)
+        job = jobs.lookup(job_id, cid)
+        if wait_seconds > 0 and not job.done.is_set():
+            await _wait_for_job_status(job, wait_seconds, ctx, cid)
+        return job.result(tail_bytes, compact=compact, incremental=True)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def stop_command(job_id: str) -> CommandResult:

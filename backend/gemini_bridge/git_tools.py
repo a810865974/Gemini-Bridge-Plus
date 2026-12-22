@@ -10,6 +10,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from .files import build_path_guard
+from .gembridge_ext.git_guard import validate_git_checkout, validate_git_init
 from .project_registry import require_git
 
 
@@ -205,6 +206,38 @@ def _run_git_sync(
     }
 
 
+def _resolve_guard_root(projects, repo_dir: Path, fallback_root: Path | None) -> tuple[Path, Path]:
+    repo_resolved = repo_dir.resolve()
+    cfg = getattr(projects, "config", None)
+    guard_fn = getattr(projects, "guard", None)
+    if isinstance(cfg, dict) and isinstance(cfg.get("projects"), dict) and callable(guard_fn):
+        checkouts_fn = getattr(projects, "checkouts", None)
+        for spec in cfg["projects"].values():
+            raw_root = spec.get("root") if isinstance(spec, dict) else None
+            if not raw_root:
+                continue
+            try:
+                p_root = guard_fn(raw_root)
+            except Exception:
+                continue
+            p_resolved = p_root.resolve()
+            if repo_resolved.is_relative_to(p_resolved):
+                return p_resolved, p_resolved
+            if callable(checkouts_fn):
+                try:
+                    for wt in checkouts_fn(p_root):
+                        wt_resolved = wt.resolve()
+                        if repo_resolved.is_relative_to(wt_resolved):
+                            return p_resolved, wt_resolved
+                except Exception:
+                    pass
+    if fallback_root is not None:
+        fb_resolved = Path(fallback_root).resolve()
+        if repo_resolved.is_relative_to(fb_resolved):
+            return fb_resolved, fb_resolved
+    return repo_resolved, repo_resolved
+
+
 def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:
     """Register safe read-only and user-approved mutating Git tools."""
     _, blocked = build_path_guard(root, bridge_dir)
@@ -236,6 +269,8 @@ def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:
         repo_dir = projects.file_path(repo_path)
         if not repo_dir.is_dir():
             raise FileNotFoundError(f"Repository directory does not exist: {repo_dir}")
+        guard_root, checkout_root = _resolve_guard_root(projects, repo_dir, root)
+        validate_git_checkout(repo_dir, guard_root, checkout_root=checkout_root)
         _validate_args(args, blocked, subcommand=action)
         base_args = list(_READ_SUBCOMMANDS[action])
         # Keep branches/remotes/tags/stash_list strictly read-only by ignoring extra mutating flags unless simple refs/format
@@ -277,6 +312,10 @@ def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:
         repo_dir = projects.file_path(repo_path)
         if not repo_dir.is_dir():
             raise FileNotFoundError(f"Repository directory does not exist: {repo_dir}")
+        guard_root, checkout_root = _resolve_guard_root(projects, repo_dir, root)
+        validate_git_checkout(repo_dir, guard_root, checkout_root=checkout_root)
+        if subcommand == "init":
+            validate_git_init(repo_dir, guard_root, args=args)
         _validate_args(args, blocked, subcommand=subcommand)
         git_bin = require_git()
         return await asyncio.to_thread(
