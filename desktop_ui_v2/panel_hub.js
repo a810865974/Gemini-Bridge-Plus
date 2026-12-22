@@ -276,7 +276,8 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
           <div class="row-title">
             <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" title="${esc(exp ? t("ai.collapse") : t("ai.expand"))}">${chevronSvg}</button>
             <span>${esc(t("ai.title"))}</span>
-            <span class="pill ${pillClass}">${esc(pillText)}</span>
+            <span class="pill ${aiMasterOn ? "ok" : ""}">${esc(aiMasterOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
+            ${aiMasterOn ? `<span class="pill ${pillClass}">${esc(pillText)}</span>` : ""}
           </div>
         </div>
         <div class="row-actions">
@@ -329,7 +330,7 @@ export function createHubPanel({ state, dispatch, dispatchBackground, t, toast, 
           <div class="row-title">
             <button type="button" class="me-expand-btn${exp ? " is-expanded" : ""}" title="${esc(exp ? t("plugins.tokenCollapse") : t("plugins.tokenExpand"))}">${chevronSvg}</button>
             <span>${esc(t("plugins.tokenTitle"))}</span>
-            <span class="pill ${masterOn ? "ok" : ""}">${esc(masterOn ? t("plugins.tokenOn") : t("plugins.accuracyFirst"))}</span>
+            <span class="pill ${masterOn ? "ok" : ""}">${esc(masterOn ? t("plugins.loaded") : t("plugins.closed"))}</span>
           </div>
         </div>
         <div class="row-actions">

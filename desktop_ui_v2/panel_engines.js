@@ -138,12 +138,30 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
         if (ev.key === " " || ev.key === "Enter") ev.stopPropagation();
       });
     });
+    const syncStatusPill = (id, on) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.className = `pill ${on ? "ok" : ""}`;
+      el.textContent = on ? t("plugins.loaded") : t("plugins.closed");
+    };
+    const hygEl = document.getElementById("me-prompt-hygiene");
+    const mapEl = document.getElementById("me-inject-repo-map");
+    const hygOn = hygEl ? Boolean(hygEl.checked) : Boolean(cfg.promptHygiene);
+    const mapOn = mapEl ? Boolean(mapEl.checked) : cfg.injectRepoMap !== false;
     document.getElementById("me-row-codex")?.classList.toggle("me-row-disabled", !cOn);
     document.getElementById("me-row-agy")?.classList.toggle("me-row-disabled", !aOn);
     document.getElementById("me-row-web-collab")?.classList.toggle("me-row-disabled", !gwOn && !cwOn);
     document.getElementById("me-sub-gemini-web")?.classList.toggle("me-row-disabled", !gwOn);
     document.getElementById("me-sub-copilot-web")?.classList.toggle("me-row-disabled", !cwOn);
     document.getElementById("me-sub-host-quota")?.classList.toggle("me-row-disabled", !gw2On);
+    syncStatusPill("me-status-agy", aOn);
+    syncStatusPill("me-status-codex", cOn);
+    syncStatusPill("me-status-web-collab", gwOn || cwOn);
+    syncStatusPill("me-status-gw", gwOn);
+    syncStatusPill("me-status-cw", cwOn);
+    syncStatusPill("me-status-gw2", gw2On);
+    syncStatusPill("me-status-hygiene", hygOn);
+    syncStatusPill("me-status-repo-map", mapOn);
     if (!pill) return;
     if (mode === "off") {
       pill.textContent = t("eng.summaryOff");
@@ -331,8 +349,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       for (const m of list) {
         if (!m || !m.id || seen.has(m.id)) continue;
         seen.add(m.id);
-        const tag = m.isDefault ? t("eng.defaultTag") : "";
-        opts.push(`<option value="${esc(m.id)}">${esc(m.displayName || m.id)}${tag}</option>`);
+        opts.push(`<option value="${esc(m.id)}">${esc(m.displayName || m.id)}</option>`);
       }
       if (saved && !seen.has(saved)) {
         opts.push(`<option value="${esc(saved)}">${esc(window.formatModelLabel({ model: saved }))}</option>`);
@@ -736,6 +753,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
   function renderMultiEngineDrawerHtml() {
     const cfg = state.meConfig || {};
     const webCollabOn = (cfg.geminiWebEnabled !== false) || (cfg.copilotWebEnabled !== false);
+    const statusPill = (id, on) => `<span class="pill ${on ? "ok" : ""}" id="${id}">${esc(on ? t("plugins.loaded") : t("plugins.closed"))}</span>`;
     return `<div class="me-drawer" id="me-drawer">
               <div class="me-drawer-head">
                 <span class="muted small">${esc(t("eng.autosaveHint"))}</span>
@@ -749,6 +767,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   <span class="me-engine-summary-left">
                     <span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span>
                     <span class="me-engine-name">Antigravity CLI</span>
+                    ${statusPill("me-status-agy", cfg.agyEnabled !== false)}
                     <button type="button" class="pill me-action-pill" data-me-test="agy" data-gb-tip="${esc(t("eng.testTip", { engine: agy.shortName }))}">${esc(t("common.test"))}</button>
                     <button type="button" class="pill me-action-pill" data-me-refresh-models="agy" data-gb-tip="${esc(t("eng.refreshModels", { engines: agy.shortName }))}">${esc(t("eng.pillRefresh"))}</button>
                   </span>
@@ -786,6 +805,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   <span class="me-engine-summary-left">
                     <span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span>
                     <span class="me-engine-name">OpenAI Codex CLI</span>
+                    ${statusPill("me-status-codex", cfg.codexEnabled !== false)}
                     <button type="button" class="pill me-action-pill" data-me-test="codex" data-gb-tip="${esc(t("eng.testTip", { engine: codex.shortName }))}">${esc(t("common.test"))}</button>
                     <button type="button" class="pill me-action-pill" data-me-refresh-models="codex" data-gb-tip="${esc(t("eng.refreshModels", { engines: codex.shortName }))}">${esc(t("eng.pillRefresh"))}</button>
                   </span>
@@ -823,6 +843,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   <span class="me-engine-summary-left">
                     <span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span>
                     <span class="me-engine-name">${esc(t("eng.webCollab"))}</span>
+                    ${statusPill("me-status-web-collab", webCollabOn)}
                   </span>
                   <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleWebCollab"))}">
                     <input type="checkbox" id="me-web-collab-enabled" ${webCollabOn ? "checked" : ""} />
@@ -841,6 +862,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     <div class="me-web-sub-head">
                       <div class="me-gw-title-group">
                         <span class="me-sub-title">${esc(geminiWeb.shortName)}</span>
+                        ${statusPill("me-status-gw", cfg.geminiWebEnabled !== false)}
                         <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.gw.readonlyTip"))}" style="color:${geminiWeb.color};background:${geminiWeb.background}">${esc(t("eng.gw.readonly"))}</span>
                         <button type="button" class="pill me-action-pill" data-me-test="gemini_web" data-gb-tip="${esc(t("eng.gw.testTip"))}">${esc(t("common.test"))}</button>
                         <button type="button" class="pill me-action-pill" id="btn-me-gw-probe" data-gb-tip="${esc(t("eng.gw.refreshModesTip"))}">${esc(t("eng.pillRefresh"))}</button>
@@ -882,6 +904,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     <div class="me-web-sub-head">
                       <div class="me-gw-title-group" data-gb-tip="${esc(t("eng.cw.tip"))}">
                         <span class="me-sub-title">${esc(copilotWeb.shortName)}</span>
+                        ${statusPill("me-status-cw", cfg.copilotWebEnabled !== false)}
                         <span class="pill me-gw-readonly-pill" data-gb-tip="${esc(t("eng.cw.tip"))}" style="color:${copilotWeb.color};background:${copilotWeb.background}">${esc(t("eng.gw.readonly"))}</span>
                         <button type="button" class="pill me-action-pill" data-me-test="copilot_web" data-gb-tip="${esc(t("eng.testTip", { engine: copilotWeb.shortName }))}">${esc(t("common.test"))}</button>
                       </div>
@@ -902,6 +925,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                     <div class="me-web-sub-head">
                       <div class="me-gw-title-group" data-gb-tip="${esc(t("eng.gw.hostQuotaTip"))}">
                         <span class="me-sub-title">${esc(t("eng.gw.hostQuotaTitle"))}</span>
+                        ${statusPill("me-status-gw2", cfg.geminiWeb2Enabled === true)}
                         <span class="pill me-gw-state-pill state-closed" id="me-gw2-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9223 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
                       </div>
                       <div class="me-gw-actions">
@@ -944,6 +968,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                 <div class="tp-sub-main" data-gb-tip="${esc(t("eng.hygieneTip"))}">
                   <div class="tp-sub-title">
                     <span>${esc(t("eng.hygiene"))}</span>
+                    ${statusPill("me-status-hygiene", Boolean(state.meConfig?.promptHygiene))}
                     <span class="pill pill-muted">${esc(t("eng.saveEngineQuota", { engines: engineNames }))}</span>
                   </div>
                 </div>
@@ -956,6 +981,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                 <div class="tp-sub-main" data-gb-tip="${esc(t("eng.repoMapTip"))}">
                   <div class="tp-sub-title">
                     <span>${esc(t("eng.repoMap"))}</span>
+                    ${statusPill("me-status-repo-map", state.meConfig?.injectRepoMap !== false)}
                     <span class="pill pill-muted">${esc(t("eng.saveEngineQuota", { engines: engineNames }))}</span>
                   </div>
                 </div>

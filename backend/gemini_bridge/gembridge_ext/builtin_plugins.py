@@ -30,7 +30,7 @@ BUILTIN_PLUGIN_META: dict[str, dict[str, Any]] = {
     },
     "builtin_project_inspect": {
         "actions": {"project_inspect"},
-        "name": "复合项目探针 (project_inspect)",
+        "name": "复合项目探针",
         "description": "1 步同时完成目录列举、文件名搜索、正文检索（最多 6 条，优先 ripgrep）与批量按行号读代码，大幅减少多轮对话步数。",
         "permissionKey": "read",
         "permissionLabel": "复用基础「读取」权限",
@@ -39,7 +39,7 @@ BUILTIN_PLUGIN_META: dict[str, dict[str, Any]] = {
     },
     "builtin_parse_doc": {
         "actions": {"parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab"},
-        "name": "本地文档、视觉精读与网页直读 (parse_doc / inspect_visual / browser_read)",
+        "name": "本地文档、视觉精读与网页直读",
         "description": "直接抽取本地 .docx / .xlsx / .pptx / .pdf 中的文字与 Markdown 表格，支持 DirectML GPU / CPU RapidOCR、inspect_visual 轻量多模态看图（300 DPI 局部裁剪）以及 browser_list_tabs / browser_read_tab 只读本地 Chrome 任意已开网页（自动屏蔽登录/支付等敏感页）。",
         "permissionKey": "read",
         "permissionLabel": "复用基础「读取」权限",
