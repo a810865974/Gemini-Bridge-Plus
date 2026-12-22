@@ -585,8 +585,8 @@ def attach_write_tool_pilot_guard(
 
 
 TURN_DISPATCH_REMINDER = (
-    "[REMINDER] 涉及改码/派活的回复末尾附 4 列表格：| 任务 | 难度 | 编写 | 审核 |"
-    "（不写理由和额度；分批写 Batch 1/2，否则写简短任务名；审简写 gemini / gemini+copilot / 无；纯问答不附）"
+    "[REMINDER] 涉及改码/派活的回复末尾附紧凑引用块（每项一行，空格分隔不用·，不写理由和额度）："
+    "> `任务名` 难度 写:宿主/AGY/Codex 审:gemini/gemini+copilot/无（分批写 Batch 1/2，纯问答不附）"
 )
 _SEEN_REMINDER_LOCK = threading.Lock()
 _SEEN_REMINDER_KEYS: OrderedDict[str, bool] = OrderedDict()
