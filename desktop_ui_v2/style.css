@@ -505,9 +505,6 @@ button, input, select, textarea { font-family: inherit; }
   cursor: pointer;
   transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease, opacity 0.14s ease;
 }
-.tool-probe-btn {
-  color: var(--text-2);
-}
 .tool-count-btn:hover,
 .tool-probe-btn:hover {
   border-color: var(--accent);
@@ -900,7 +897,7 @@ details[open]:not([data-collapse-closing]) > summary .gb-chevron-svg {
   border-radius: var(--pill-radius);
   border: 1px solid var(--border);
   background: var(--card-bg);
-  color: var(--text-2);
+  color: var(--text);
   cursor: pointer;
   white-space: nowrap;
   transition: border-color var(--anim-fast) ease, background var(--anim-fast) ease, color var(--anim-fast) ease;
