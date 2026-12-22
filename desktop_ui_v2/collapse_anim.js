@@ -19,7 +19,85 @@
   }
   const running = new WeakMap();
   const detailTargets = new WeakMap();
+  const activeScrollSync = new WeakMap();
   const canAnimate = (element) => element?.animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  function easeOutCubicBezier(x) {
+    // Matches cubic-bezier(0.22, 1, 0.36, 1)
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    let t = x;
+    for (let i = 0; i < 6; i += 1) {
+      const inv = 1 - t;
+      const cx = 3 * inv * inv * t * 0.22 + 3 * inv * t * t * 0.36 + t * t * t;
+      const dx = 3 * inv * inv * 0.22 + 6 * inv * t * (0.36 - 0.22) + 3 * t * t * (1 - 0.36);
+      if (Math.abs(dx) < 1e-6) break;
+      t = Math.max(0, Math.min(1, t - (cx - x) / dx));
+    }
+    const inv = 1 - t;
+    return 3 * inv * inv * t * 1 + 3 * inv * t * t * 1 + t * t * t;
+  }
+
+  function findScrolledContainer(node) {
+    let el = node?.parentElement || null;
+    while (el) {
+      if (isScrollableContainer(el) && (el.scrollTop || 0) > 0.5) return el;
+      el = el.parentElement;
+    }
+    const root = typeof document !== "undefined" ? document.scrollingElement : null;
+    return root && (root.scrollTop || 0) > 0.5 ? root : null;
+  }
+
+  function syncCollapseScroll(ownerEl, shrinkPx) {
+    if (!ownerEl || !(shrinkPx > 0.5) || !canAnimate(ownerEl)) return null;
+    const scroller = findScrolledContainer(ownerEl);
+    if (!scroller || typeof requestAnimationFrame !== "function") return null;
+    activeScrollSync.get(scroller)?.stop?.(true);
+    const startTop = Number(scroller.scrollTop) || 0;
+    const maxScroll = Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0));
+    const targetTop = Math.max(0, maxScroll - shrinkPx);
+    if (startTop <= targetTop + 0.5) return null;
+
+    const extraPad = Math.max(0, shrinkPx - maxScroll);
+    const origPadBottom = scroller.style.paddingBottom;
+    if (extraPad > 0.5) {
+      const basePad = parseFloat(getComputedStyle(scroller).paddingBottom || "0") || 0;
+      scroller.style.paddingBottom = `${basePad + extraPad}px`;
+    }
+    const { duration } = getTiming();
+    const startMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    let rafId = 0;
+    let stopped = false;
+    const events = ["wheel", "touchstart", "pointerdown"];
+    const onUserInput = () => stop(true);
+    for (const ev of events) {
+      try { scroller.addEventListener(ev, onUserInput, { passive: true, once: true }); } catch (_e) {}
+    }
+    const stop = (aborted = false) => {
+      if (stopped) return;
+      stopped = true;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      for (const ev of events) {
+        try { scroller.removeEventListener(ev, onUserInput); } catch (_e) {}
+      }
+      if (!aborted) scroller.scrollTop = targetTop;
+      if (extraPad > 0.5) scroller.style.paddingBottom = origPadBottom;
+      if (activeScrollSync.get(scroller) === handle) activeScrollSync.delete(scroller);
+    };
+    const tick = (now) => {
+      if (stopped) return;
+      const elapsed = Math.max(0, (now || Date.now()) - startMs);
+      const raw = duration > 0 ? Math.min(1, elapsed / duration) : 1;
+      const eased = easeOutCubicBezier(raw);
+      scroller.scrollTop = startTop + (targetTop - startTop) * eased;
+      if (raw >= 1) { stop(false); return; }
+      rafId = requestAnimationFrame(tick);
+    };
+    const handle = { stop };
+    activeScrollSync.set(scroller, handle);
+    rafId = requestAnimationFrame(tick);
+    return handle;
+  }
   function measure(element, heightOverride = null, opacityOverride = null) {
     const style = element && getComputedStyle(element);
     const height = heightOverride !== null ? heightOverride : (element?.getBoundingClientRect().height || 0);
@@ -179,12 +257,16 @@
       anchorOwnerPosition(scrollSnapshots, nextOwner, beforeTop);
       const withOldOwnerH = nextOwner?.getBoundingClientRect().height || 0;
       const startH = Math.max(0, Math.min(oldSlotH, oldSlotH - (withOldOwnerH - oldOwnerH)));
+      const scrollSync = syncCollapseScroll(nextOwner, startH);
       animate(next, measure(next, startH), measure(null, 0), () => {
+        scrollSync?.stop(false);
         next.replaceChildren(...finalChildren);
         next.inert = false;
       });
-      anchorOwnerPosition(scrollSnapshots, nextOwner, beforeTop);
-      scheduleAnchor();
+      if (!scrollSync) {
+        anchorOwnerPosition(scrollSnapshots, nextOwner, beforeTop);
+        scheduleAnchor();
+      }
     } else {
       anchorOwnerPosition(scrollSnapshots, nextOwner, beforeTop);
       scheduleAnchor();
@@ -243,6 +325,7 @@
     }
 
     const from = details.open ? measure(body) : measure(null);
+    const shrinkPx = !expanded && details.open ? (body.getBoundingClientRect().height || 0) : 0;
     const caret = summary.querySelector("[data-collapse-caret]");
     const angle = caret && getComputedStyle(caret).transform;
     running.get(body)?.cancel();
@@ -251,7 +334,9 @@
     details.open = true;
     body.inert = !expanded;
     rotate(caret, angle);
+    const scrollSync = shrinkPx > 0 ? syncCollapseScroll(details, shrinkPx) : null;
     animate(body, from, expanded ? measure(body) : measure(null), () => {
+      scrollSync?.stop(false);
       details.open = expanded;
       delete details.dataset.collapseClosing;
       detailTargets.delete(details);
@@ -259,5 +344,5 @@
     });
   });
 
-  window.collapseAnim = { redraw, show, isOpen };
+  window.collapseAnim = { redraw, show, isOpen, syncCollapseScroll };
 })();

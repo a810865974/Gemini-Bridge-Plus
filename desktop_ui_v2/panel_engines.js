@@ -1074,7 +1074,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
         busyKey: closed ? "eng.gw.openingWindow" : "eng.gw.showingWindow",
         okKey: "eng.gw.showWindowOk",
         failKey: "eng.gw.showWindowFailed",
-        labelKey: "eng.gw.showLogin",
+        labelKey: "eng.gw.showWindow",
       }, { engine: "gemini_web_2" });
       return;
     }
@@ -1095,6 +1095,9 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       const slot = document.getElementById("me-drawer-slot");
       const btn = meExpandTarget.querySelector(".me-expand-btn");
       const expanded = !state.meExpanded;
+      if (!expanded && slot) {
+        window.collapseAnim?.syncCollapseScroll?.(card, slot.getBoundingClientRect().height || 0);
+      }
       const label = expanded ? t("eng.collapse") : t("eng.expand");
       state.meExpanded = expanded;
       card.classList.toggle("is-expanded", expanded);
