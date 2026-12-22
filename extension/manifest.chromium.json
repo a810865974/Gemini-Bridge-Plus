@@ -37,6 +37,9 @@
     {
       "resources": [
         "bridge_overlay.js",
+        "mention_injector.js",
+        "mention_menu.js",
+        "mention_draft.js",
         "overlay_styles.js",
         "overlay_icons.js",
         "consent_detector.js",

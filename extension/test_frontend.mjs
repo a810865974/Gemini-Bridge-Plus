@@ -45,6 +45,8 @@ import {
   parseMentionMenuItem,
   pickAutoWebConsentButton,
 } from "./src/bridge_overlay.js";
+import * as overlay from "./src/bridge_overlay.js";
+import * as injector from "./src/mention_injector.js";
 
 // 轻量 DOM 模拟，用于无浏览器依赖快速回归 DOM 识别器逻辑
 {
@@ -323,6 +325,81 @@ function makeDoc(...cards) {
   };
   globalThis.document = doc;
   return doc;
+}
+
+// React / Lexical 编辑器及提及模块入口
+{
+  for (const key of [
+    "BUILTIN_GEMINI_APPS", "activateGeminiConnector", "deactivateGeminiConnector", "dismissFloatingMenus",
+    "extractConnectorMenuCandidates", "extractTicketTokens", "fillChatTicketDraft", "findComposerEditor",
+    "formatTicketMarker", "hasConnectorMentionInEditor", "isGeminiGeneratingInDoc", "moveCaretToStart", "parseMentionMenuItem",
+  ]) {
+    assert.ok(injector[key] && overlay[key] === injector[key], key);
+  }
+  const reply = new MockElement("div", { "data-test-id": "model-response" });
+  const user = new MockElement("div", { "data-test-id": "user-query" });
+  const code = new MockElement("code");
+  reply.append(code, user);
+  assert.equal(isCodeInModelReply(code), true);
+  user.append(code);
+  assert.equal(isCodeInModelReply(code), false);
+  const doc = { querySelectorAll: sel => (sel.startsWith('[data-test-id="model-response"]') && reply.matches(sel.slice(31)) ? [reply] : []) };
+  reply.setAttribute("data-turn-status", "streaming");
+  assert.equal(isGeminiGeneratingInDoc(doc), true);
+  reply.setAttribute("aria-busy", "true");
+  reply.removeAttribute("data-turn-status");
+  assert.equal(isGeminiGeneratingInDoc(doc), true);
+  reply.setAttribute("data-turn-status", "settled");
+  assert.equal(isGeminiGeneratingInDoc(doc), false);
+
+  const editor = new MockElement("div", { contenteditable: "true" });
+  const p = new MockElement("p");
+  editor.append(p);
+  const prevDoc = globalThis.document;
+  const prevInput = globalThis.InputEvent;
+  try {
+    const editDoc = makeDoc(editor);
+    for (const attrs of [{ "data-at-mention-chip": "true" }, { "data-mention-tool-name": "Bridge" }]) {
+      const chip = new MockElement("div", attrs, attrs["data-mention-tool-name"] ? "" : "@Bridge");
+      p.append(chip);
+      assert.equal(hasConnectorMentionInEditor(editor, "Bridge"), true);
+      assert.equal(deactivateGeminiConnector({ doc: editDoc, targetName: "Bridge" }).removedFromEditor, true);
+      assert.equal(p.children.includes(chip), false);
+    }
+    const span = new MockElement("span", { "data-lexical-text": "true" }, "@");
+    const text = { nodeType: 3, nodeValue: "@" };
+    span.childNodes = [text];
+    p.append(span);
+    let start;
+    const mockCaretDoc = {
+      defaultView: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+      createRange: () => ({ setStart(node, offset) { start = { node, offset }; }, collapse() {} }),
+    };
+    injector.moveCaretToStart(editor, mockCaretDoc, 1);
+    assert.deepEqual(start, { node: text, offset: 1 });
+    injector.moveCaretToStart(editor, mockCaretDoc, 5);
+    assert.deepEqual(start, { node: text, offset: 1 });
+
+    let removedText = false;
+    text.remove = () => { removedText = true; span.childNodes = []; span._ownText = ""; };
+    injector.revertAtTrigger(editor, { execCommand: () => false }, "@");
+    assert.equal(removedText, true);
+    globalThis.InputEvent = class { constructor(type, init) { Object.assign(this, { type }, init); } };
+    const events = [];
+    editor.addEventListener("input", ev => events.push(ev.inputType));
+    editDoc.execCommand = (cmd, ui, value) => (cmd === "insertText" ? (editor.children.at(-1).append(value), true) : false);
+    const token = "GB-1234-ABCD-5678";
+    fillChatTicketDraft(editor, token, editDoc, { headerMode: true });
+    assert.deepEqual(events, ["insertParagraph"]);
+    assert.deepEqual(injector.extractTicketTokens(editor.textContent), [token]);
+    const plainEd = new MockElement("div", { contenteditable: "true" }).append(new MockElement("p", {}, "现有草稿"));
+    const plainEvents = [];
+    plainEd.addEventListener("input", ev => plainEvents.push(ev.inputType));
+    const plainDoc = makeDoc(plainEd);
+    plainDoc.execCommand = (cmd, ui, value) => (cmd === "insertText" ? (plainEd.children.at(-1).append(value), true) : false);
+    fillChatTicketDraft(plainEd, token, plainDoc, { headerMode: false });
+    assert.deepEqual(plainEvents, ["insertParagraph"]);
+  } finally { globalThis.document = prevDoc; globalThis.InputEvent = prevInput; }
 }
 
 // ---------- 测试 1：确认卡扁平布局与嵌套布局 ----------
