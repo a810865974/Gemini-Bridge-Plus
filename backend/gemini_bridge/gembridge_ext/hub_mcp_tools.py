@@ -1144,6 +1144,24 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         return me_mgr.cancel_job(job_id, project_id=scoped_pid)
 
 
+_ENGINE_DISPATCH_GUIDANCE = (
+    "派发必带精准 anchors，按耦合度与冷启动成本智能决定单批或拆批，严禁擅改目标；"
+    "续聊期间勿外部改盘，按任务关联度、间隔与缓存收益智能决定续接或新开会话。"
+)
+
+
+def _attach_engine_tool_guidance(mcp: Any) -> None:
+    tool_mgr = getattr(mcp, "_tool_manager", None)
+    get_tool = getattr(tool_mgr, "get_tool", None)
+    if not callable(get_tool):
+        return
+    for name in ("agent_consult", "agent_delegate"):
+        tool = get_tool(name)
+        desc = getattr(tool, "description", None)
+        if tool is not None and isinstance(desc, str) and _ENGINE_DISPATCH_GUIDANCE not in desc:
+            tool.description = f"{desc.rstrip()}\n{_ENGINE_DISPATCH_GUIDANCE}"
+
+
 def register_extensions(
     ctx,
     state: Path,
@@ -1160,6 +1178,7 @@ def register_extensions(
 
     _register_core_tools(ctx, state, hub, cp_store, mem_store, task_store)
     _register_multi_engine_tools(ctx, cp_store, me_mgr)
+    _attach_engine_tool_guidance(ctx.mcp)
     _register_scope_resolvers(ctx, cp_store, me_mgr)
 
     ctx.metadata.extend(list_builtin_plugins())
