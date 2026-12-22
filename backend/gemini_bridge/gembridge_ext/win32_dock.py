@@ -437,6 +437,33 @@ class Win32DockFollower:
     def enabled(self) -> bool:
         return self._enabled.is_set()
 
+    def is_enabled(self) -> bool:
+        return self._enabled.is_set()
+
+    @property
+    def minimized_by_target(self) -> bool:
+        return bool(self._minimized_by_target)
+
+    def get_last_target_hwnd(self) -> int:
+        with self._lock:
+            tgt = self._last_target
+        return int(tgt.get("hwnd") or 0) if isinstance(tgt, dict) else 0
+
+    def get_exclude_hwnds(self) -> set[int]:
+        out: set[int] = set()
+        try:
+            if callable(self._get_exclude_hwnds):
+                out.update(int(h) for h in self._get_exclude_hwnds() if h)
+        except Exception:
+            pass
+        try:
+            hud_hwnd = int(self._get_hud_hwnd() or 0) if callable(self._get_hud_hwnd) else 0
+            if hud_hwnd:
+                out.add(hud_hwnd)
+        except Exception:
+            pass
+        return out
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             tgt = dict(self._last_target) if self._last_target else None

@@ -686,105 +686,113 @@ class MentionPillWindow:
                 pass
 
 
-def setup_auto_mention_and_pill(
-    directory,
-    dock_follower,
-    watcher_holder: dict,
-    *,
-    load_prefs,
-    update_pref,
-) -> dict:
-    """Wire Win32 AutoMentionWatcher + magnetic MentionPillWindow alongside Win32DockFollower."""
-    noop = {"get_pill_hwnd": lambda: 0, "stop": lambda: None}
-    if sys.platform != "win32":
-        return noop
-    from .auto_mention import AutoMentionWatcher
+class AutoMentionController:
+    """Coordinates AutoMentionWatcher and MentionPillWindow with DesktopRuntime and Win32DockFollower."""
 
-    prefs = load_prefs(directory)
-    pill_box: list = [None]
-    notify_box: list = [None]
+    def __init__(self, directory, dock_follower, runtime, *, load_prefs, update_pref) -> None:
+        from .auto_mention import AutoMentionWatcher
 
-    def _notify_ui() -> None:
-        fn = notify_box[0]
-        if callable(fn):
-            try:
-                fn({"reason": "auto_mention_pref"})
-            except Exception:
-                pass
+        self._directory = directory
+        self._dock_follower = dock_follower
+        self._runtime = runtime
+        self._update_pref = update_pref
+        prefs = load_prefs(directory)
+        master_on = bool(prefs.get("autoMentionPillVisible", True))
+        self.pill = MentionPillWindow(
+            visible_pref=master_on,
+            on_toggle_auto=self._toggle_auto,
+            on_manual_mention=self._manual_mention,
+            on_toggle_all_chats=self._toggle_all,
+            on_hide_pill=self._hide_pill,
+        )
+        self.watcher = AutoMentionWatcher(
+            state_dir=directory,
+            get_target_hwnd=self._get_target_hwnd,
+            has_active_calls=runtime.has_active_calls,
+            has_pending_approvals=runtime.has_pending_approvals,
+            on_state_change=self.pill.update_state,
+            enabled=master_on,
+            all_chats=bool(prefs.get("autoMentionAllChats", False)),
+            prefix=str(prefs.get("autoMentionPrefix") or "ArcPilot"),
+        )
 
-    def _get_target_hwnd() -> int:
-        with dock_follower._lock:
-            tgt = dock_follower._last_target
-        th = int(tgt.get("hwnd") or 0) if isinstance(tgt, dict) else 0
-        if dock_follower._enabled.is_set() and th:
+    def _get_target_hwnd(self) -> int:
+        th = self._dock_follower.get_last_target_hwnd()
+        if self._dock_follower.is_enabled() and th:
             return th
         from .win32_dock import find_gemini_target_hwnd, get_window_rect
-        excludes = set(dock_follower._get_exclude_hwnds()) if callable(getattr(dock_follower, "_get_exclude_hwnds", None)) else set()
-        found = find_gemini_target_hwnd(excludes)
+
+        found = find_gemini_target_hwnd(self._dock_follower.get_exclude_hwnds())
         if not found:
-            if pill_box[0] is not None:
-                pill_box[0].update_bounds(0, None, False)
+            self.pill.update_bounds(0, None, False)
             return 0
         th = int(found["hwnd"])
         rect = None if found.get("minimized") else get_window_rect(th)
-        if pill_box[0] is not None:
-            pill_box[0].update_bounds(th, rect, bool(rect))
+        self.pill.update_bounds(th, rect, bool(rect))
         return th
 
-    master_on = bool(prefs.get("autoMentionPillVisible", True))
-    am_watcher = AutoMentionWatcher(
-        state_dir=directory,
-        get_target_hwnd=_get_target_hwnd,
-        has_active_calls=lambda: bool(getattr(watcher_holder.get("watcher"), "_last_active_calls", 0)),
-        has_pending_approvals=lambda: bool(getattr(watcher_holder.get("watcher"), "_had_pending", False)),
-        on_state_change=lambda a, ac, en: pill_box[0].update_state(a, ac, en) if pill_box[0] else None,
-        enabled=master_on,
-        all_chats=bool(prefs.get("autoMentionAllChats", False)),
-        prefix=str(prefs.get("autoMentionPrefix") or "ArcPilot"),
-    )
+    def _toggle_all(self) -> None:
+        nxt = not self.watcher.state.all_chats
+        self._update_pref(self._directory, "autoMentionAllChats", nxt)
+        self.watcher.set_all_chats(nxt)
+        self._runtime.notify_state_change({"reason": "auto_mention_pref"})
 
-    def _toggle_all() -> None:
-        nxt = not am_watcher.state.all_chats
-        update_pref(directory, "autoMentionAllChats", nxt)
-        am_watcher.set_all_chats(nxt)
-        _notify_ui()
+    def _hide_pill(self) -> None:
+        self._update_pref(self._directory, "autoMentionPillVisible", False)
+        self.watcher.set_enabled(False)
+        self.pill.set_visible_pref(False)
+        self._runtime.notify_state_change({"reason": "auto_mention_pref"})
 
-    def _hide_pill() -> None:
-        update_pref(directory, "autoMentionPillVisible", False)
-        am_watcher.set_enabled(False)
-        if pill_box[0] is not None:
-            pill_box[0].set_visible_pref(False)
-        _notify_ui()
+    def _toggle_auto(self) -> None:
+        prev_all = self.watcher.state.all_chats
+        self.watcher.toggle_current_chat()
+        if self.watcher.state.all_chats != prev_all:
+            self._update_pref(self._directory, "autoMentionAllChats", self.watcher.state.all_chats)
+            self._runtime.notify_state_change({"reason": "auto_mention_pref"})
 
-    def _toggle_auto() -> None:
-        prev_all = am_watcher.state.all_chats
-        am_watcher.toggle_current_chat()
-        if am_watcher.state.all_chats != prev_all:
-            update_pref(directory, "autoMentionAllChats", am_watcher.state.all_chats)
-            _notify_ui()
+    def _manual_mention(self) -> None:
+        self.watcher.manual_mention()
 
-    pill = MentionPillWindow(
-        visible_pref=master_on,
-        on_toggle_auto=_toggle_auto,
-        on_manual_mention=am_watcher.manual_mention,
-        on_toggle_all_chats=_toggle_all,
-        on_hide_pill=_hide_pill,
-    )
-    pill_box[0] = pill
-    dock_follower.set_on_target_bounds(pill.update_bounds)
-    pill.start()
-    am_watcher.start()
+    def start(self) -> None:
+        self._runtime.set_pill_window(self.pill)
+        self._dock_follower.set_on_target_bounds(self.pill.update_bounds)
+        self.pill.start()
+        self.watcher.start()
 
-    def _apply_settings(p: dict) -> None:
-        vis = bool(p.get("autoMentionPillVisible", True))
-        pill.set_visible_pref(vis)
-        am_watcher.set_enabled(vis)
-        am_watcher.set_all_chats(bool(p.get("autoMentionAllChats", False)))
-        am_watcher.set_prefix(str(p.get("autoMentionPrefix") or "ArcPilot"))
+    def apply_settings(self, prefs: dict) -> None:
+        vis = bool(prefs.get("autoMentionPillVisible", True))
+        self.pill.set_visible_pref(vis)
+        self.watcher.set_enabled(vis)
+        self.watcher.set_all_chats(bool(prefs.get("autoMentionAllChats", False)))
+        self.watcher.set_prefix(str(prefs.get("autoMentionPrefix") or "ArcPilot"))
 
+    def stop(self) -> None:
+        self._dock_follower.set_on_target_bounds(None)
+        self.watcher.stop()
+        self.pill.stop()
+        self._runtime.set_pill_window(None)
+
+
+def setup_auto_mention_and_pill(
+    directory,
+    dock_follower,
+    runtime,
+    *,
+    load_prefs=None,
+    update_pref=None,
+) -> dict:
+    """Wire Win32 AutoMentionWatcher + magnetic MentionPillWindow alongside Win32DockFollower."""
+    if sys.platform != "win32":
+        return {"get_pill_hwnd": lambda: 0, "stop": lambda: None}
+    if load_prefs is None or update_pref is None:
+        from .desktop_prefs import load_desktop_prefs, update_desktop_pref
+
+        load_prefs = load_prefs or load_desktop_prefs
+        update_pref = update_pref or update_desktop_pref
+    ctrl = AutoMentionController(directory, dock_follower, runtime, load_prefs=load_prefs, update_pref=update_pref)
+    ctrl.start()
     return {
-        "get_pill_hwnd": lambda: pill.hwnd,
-        "apply_settings": _apply_settings,
-        "set_notifier": lambda fn: notify_box.__setitem__(0, fn),
-        "stop": lambda: (am_watcher.stop(), pill.stop()),
+        "get_pill_hwnd": lambda: ctrl.pill.hwnd,
+        "apply_settings": ctrl.apply_settings,
+        "stop": ctrl.stop,
     }

@@ -86,7 +86,7 @@ def dashboard(directory, store, instance, service, chat_path=None):
     }
 
 
-def _ingest_extension_chat_state(chat_state, *, chat_path=None, directory=None):
+def _ingest_extension_chat_state(chat_state, *, chat_path=None, directory=None, store=None):
     try:
         from .gembridge_ext.gemini_chat_probe import (
             parse_gemini_chat_url,
@@ -103,6 +103,8 @@ def _ingest_extension_chat_state(chat_state, *, chat_path=None, directory=None):
     persist_extension_chat_state(directory, chat_state, chat_path=chat_path)
     raw_seq = chat_state.get("domTurnSeq")
     dom_turn_seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else None
+    busy_fn = getattr(store, "has_active_turn_work", None) if store is not None else None
+    busy = bool(busy_fn(cid)) if callable(busy_fn) else False
     set_cached_gemini_chat(
         cid,
         str(chat_state.get("chatTitle") or ""),
@@ -113,6 +115,7 @@ def _ingest_extension_chat_state(chat_state, *, chat_path=None, directory=None):
         awaiting_consent=bool(chat_state.get("awaitingConsent", False)),
         dom_turn_seq=dom_turn_seq,
         tab_instance_id=str(chat_state.get("tabInstanceId") or ""),
+        busy=busy,
     )
 
 
@@ -176,7 +179,7 @@ def dispatch(request, directory=None):
                 chat_state = request.get("chatState")
                 if not isinstance(chat_state, dict):
                     return error("invalid_request", t("native.invalid_fields", directory=directory))
-                _ingest_extension_chat_state(chat_state, chat_path=chat_path, directory=directory)
+                _ingest_extension_chat_state(chat_state, chat_path=chat_path, directory=directory, store=store)
             data = dashboard(directory, store, instance, service, chat_path=chat_path)
         elif op == "prefs.setLanguage":
             try:

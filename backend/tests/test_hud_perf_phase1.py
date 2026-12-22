@@ -156,7 +156,7 @@ class TestHudPerfPhase1(unittest.TestCase):
                 # 1. Default hud_batch skips build_unified_timeline and returns stateVersion
                 with (
                     patch.object(hub_bridge, "build_unified_timeline", wraps=hub_bridge.build_unified_timeline) as tl_mock,
-                    patch.object(hub_hud_ops, "_load_hud_max_items", wraps=hub_hud_ops._load_hud_max_items) as max_mock,
+                    patch.object(hub_hud_ops, "load_hud_max_items", wraps=hub_hud_ops.load_hud_max_items) as max_mock,
                 ):
                     res_default = hub_bridge._hud_batch(state, {"limit": 10, "lang": "zh-CN"})
                     tl_mock.assert_not_called()

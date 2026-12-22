@@ -16,6 +16,17 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .gemini_uia import (
+    CLSID_CUIAUTOMATION,
+    IID_IUIAUTOMATION,
+    REPLY_SETTLED_LABELS,
+    UIA_NAME_PROP,
+    UIA_VALUE_PROP,
+    uia_extract_latest_turn_info,
+    uia_find_document_array,
+    uia_make_helpers,
+)
+
 _CHAT_URL_RE = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/([A-Za-z0-9_-]{4,160})", re.IGNORECASE)
 _CHAT_PATH_RE = re.compile(r"/(?:u/\d+/)?app/([A-Za-z0-9_-]{4,160})", re.IGNORECASE)
 _SUFFIX_RE = re.compile(r"\s*[-–—]\s*Google\s+Gemini\s*$", re.IGNORECASE)
@@ -81,11 +92,8 @@ def _truncate_display_width(text: str, max_width: int) -> str:
         used += w
     return "".join(out).rstrip("，。、 ·-:") + "…"
 
-_REPLY_SETTLED_LABELS = frozenset({"答得好", "答得不好", "good response", "bad response", "thumbs up", "thumbs down"})
-_EDIT_PROMPT_LABELS = frozenset({"修改", "edit", "edit prompt"})
-_USER_QUERY_AID_RE = re.compile(r"^user-query-content-(\d+)$")
+_REPLY_SETTLED_LABELS = REPLY_SETTLED_LABELS
 _UIA_TAB_INSTANCE_ID = "uia-desktop"
-_AWAITING_CONSENT_RE = re.compile(r"正在等待你输入|waiting for your input", re.IGNORECASE)
 TURN_IDLE_SETTLE_SECONDS = 4.0
 _EXT_CHAT_STATE_FILE = "ext_chat_state.json"
 EXT_CHAT_STATE_TTL_SECONDS = 15.0
@@ -100,7 +108,6 @@ _CACHE_VERSION = 0
 _CACHE_TS: float = 0.0
 _CACHE_VALUE: dict[str, Any] = dict(_EMPTY_CHAT)
 _CHAT_TURN_STATE: dict[str, dict[str, Any]] = {}
-_TURN_ACTIVITY_GUARDS: list[Callable[[str], bool]] = []
 _LAST_EPOCH_INT = 0
 _EXT_STATE_SIG: tuple[str, int, int, int] | None = None
 
@@ -216,42 +223,19 @@ def _next_epoch_turn_id_locked(base_tid: str, prev_tid: str) -> str:
         candidate_int += 1
 
 
-def register_turn_activity_guard(fn: Callable[[str], bool]) -> None:
-    """Register a read-only callback returning True while a chat has active tools/approvals/jobs."""
-    if not callable(fn):
-        return
-    with _CACHE_LOCK:
-        if fn not in _TURN_ACTIVITY_GUARDS:
-            _TURN_ACTIVITY_GUARDS.append(fn)
-
-
-def unregister_turn_activity_guard(fn: Callable[[str], bool]) -> None:
-    with _CACHE_LOCK:
-        if fn in _TURN_ACTIVITY_GUARDS:
-            _TURN_ACTIVITY_GUARDS.remove(fn)
-
-
-def reset_turn_epoch_state(*, clear_guards: bool = False) -> None:
+def reset_turn_epoch_state() -> None:
     """Clear in-memory turn epoch state (primarily for deterministic unit tests)."""
     global _LAST_EPOCH_INT, _EXT_STATE_SIG
     with _CACHE_LOCK:
         _CHAT_TURN_STATE.clear()
         _LAST_EPOCH_INT = 0
         _EXT_STATE_SIG = None
-        if clear_guards:
-            _TURN_ACTIVITY_GUARDS.clear()
 
 
-def _is_turn_activity_busy(chat_id: str) -> bool:
+def peek_cached_chat_id() -> str:
+    """Return the currently cached chatId without disk sync or UIA probing."""
     with _CACHE_LOCK:
-        guards = list(_TURN_ACTIVITY_GUARDS)
-    for guard in guards:
-        try:
-            if guard(chat_id):
-                return True
-        except Exception:
-            return True
-    return False
+        return str(_CACHE_VALUE.get("chatId") or "").strip()
 
 
 def _ext_chat_state_path(directory: Path | None = None) -> Path | None:
@@ -304,7 +288,18 @@ def persist_extension_chat_state(
     return cid
 
 
-def _sync_extension_chat_state_from_disk(directory: Path | None = None) -> bool:
+def _resolve_busy(busy: bool | Callable[[str], bool], chat_id: str) -> bool:
+    if callable(busy):
+        try:
+            return bool(busy(chat_id))
+        except Exception:
+            return True
+    return bool(busy)
+
+
+def _sync_extension_chat_state_from_disk(
+    directory: Path | None = None, *, busy: bool | Callable[[str], bool] = False,
+) -> bool:
     global _EXT_STATE_SIG
     path = _ext_chat_state_path(directory)
     if path is None:
@@ -345,6 +340,7 @@ def _sync_extension_chat_state_from_disk(directory: Path | None = None) -> bool:
         awaiting_consent=bool(entry.get("awaitingConsent", False)),
         dom_turn_seq=raw_seq if type(raw_seq) is int and raw_seq >= 0 else None,
         tab_instance_id=str(entry.get("tabInstanceId") or ""),
+        busy=busy,
     )
     return True
 
@@ -446,6 +442,7 @@ def notify_turn_tool_start(
     turn_prompt: str | None = "",
     *,
     turn_id: str = "",
+    busy: bool = False,
 ) -> str:
     """Advance turn epoch if a new tool call arrives after the previous turn already settled."""
     cid = str(chat_id or "").strip()
@@ -454,8 +451,10 @@ def notify_turn_tool_start(
     with _CACHE_LOCK:
         state = _CHAT_TURN_STATE.get(cid) if cid else None
         if state is not None and (not base_tid or state["base_tid"] == base_tid):
-            if state["settled"]:
+            if state["settled"] and not busy:
                 state["active_tid"] = _next_epoch_turn_id_locked(state["base_tid"], state["active_tid"])
+                state["settled"] = False
+            elif busy:
                 state["settled"] = False
             state["idle_since_ts"] = 0.0
             if _CACHE_VALUE.get("chatId") == cid:
@@ -472,119 +471,7 @@ def _is_test_or_disabled() -> bool:
     return False
 
 
-def _uia_extract_latest_turn_info(
-    ctypes_mod: Any, uia: Any, doc_el: Any, vt_fn: Callable[..., Any],
-    release_fn: Callable[[Any], None], bstr_prop_fn: Callable[[Any, int], str],
-) -> tuple[str, bool, bool, bool, int | None]:
-    """Fast reverse tail walk from Document end to read latest prompt, native turn seq & reply state."""
-    walker = ctypes_mod.c_void_p()
-    try:
-        if vt_fn(uia, 14, ctypes_mod.c_long, ctypes_mod.POINTER(ctypes_mod.c_void_p))(uia, ctypes_mod.byref(walker)) != 0 or not walker.value:
-            return "", False, False, False, None
-        get_last = vt_fn(walker, 5, ctypes_mod.c_long, ctypes_mod.c_void_p, ctypes_mod.POINTER(ctypes_mod.c_void_p))
-        get_prev = vt_fn(walker, 7, ctypes_mod.c_long, ctypes_mod.c_void_p, ctypes_mod.POINTER(ctypes_mod.c_void_p))
-        owned: list[Any] = []
-        stack: list[Any] = [doc_el]
-        visited, found_raw, is_generating, reply_settled, awaiting_consent = 0, "", False, False, False
-        dom_turn_seq: int | None = None
-        try:
-            while stack and visited < 400 and not found_raw:
-                cur = stack.pop()
-                visited += 1
-                nm = bstr_prop_fn(cur, 30005).strip()
-                nm_low = nm.lower()
-                if not reply_settled and dom_turn_seq is None and visited <= 120 and nm_low in _REPLY_SETTLED_LABELS:
-                    reply_settled = True
-                if not is_generating and not reply_settled:
-                    cls_tokens = set(bstr_prop_fn(cur, 30012).lower().split())
-                    if ("thinking-header" in cls_tokens and "done" not in cls_tokens) or (
-                        nm_low in _EDIT_PROMPT_LABELS and "mat-mdc-button-disabled" in cls_tokens
-                    ):
-                        is_generating = True
-                if not awaiting_consent and visited <= 80 and _AWAITING_CONSENT_RE.search(nm):
-                    awaiting_consent = True
-                if dom_turn_seq is None:
-                    m_aid = _USER_QUERY_AID_RE.match(bstr_prop_fn(cur, 30011).strip())
-                    if m_aid:
-                        dom_turn_seq = int(m_aid.group(1))
-                if nm.startswith(("你说 ", "You said ", "你说:", "你说：")) and not permission_choice(nm):
-                    found_raw = nm
-                    break
-                ch = ctypes_mod.c_void_p()
-                get_last(walker, cur, ctypes_mod.byref(ch))
-                kids: list[Any] = []
-                while ch and ch.value and len(kids) < 32:
-                    kids.append(ch)
-                    owned.append(ch)
-                    nxt = ctypes_mod.c_void_p()
-                    get_prev(walker, ch, ctypes_mod.byref(nxt))
-                    ch = nxt
-                stack.extend(reversed(kids))
-        finally:
-            for p in owned:
-                release_fn(p)
-        return clean_turn_prompt(found_raw), is_generating, bool(reply_settled and not is_generating), awaiting_consent, dom_turn_seq
-    except Exception:
-        return "", False, False, False, None
-    finally:
-        release_fn(walker)
-
-
-def _uia_make_helpers(ctypes_mod: Any, wintypes_mod: Any, oleaut32: Any) -> tuple[Any, ...]:
-    class GUID(ctypes_mod.Structure):
-        _fields_ = [
-            ("Data1", wintypes_mod.DWORD),
-            ("Data2", wintypes_mod.WORD),
-            ("Data3", wintypes_mod.WORD),
-            ("Data4", ctypes_mod.c_ubyte * 8),
-        ]
-
-    class VARIANT(ctypes_mod.Structure):
-        _fields_ = [
-            ("vt", wintypes_mod.USHORT),
-            ("r1", wintypes_mod.WORD),
-            ("r2", wintypes_mod.WORD),
-            ("r3", wintypes_mod.WORD),
-            ("val", ctypes_mod.c_void_p),
-            ("pad", ctypes_mod.c_void_p),
-        ]
-
-    def _guid(text: str) -> GUID:
-        clean = text.strip("{}").replace("-", "")
-        return GUID(
-            int(clean[0:8], 16),
-            int(clean[8:12], 16),
-            int(clean[12:16], 16),
-            (ctypes_mod.c_ubyte * 8)(*[int(clean[16 + i * 2 : 18 + i * 2], 16) for i in range(8)]),
-        )
-
-    def _vt(ptr: Any, index: int, restype: Any, *argtypes: Any) -> Any:
-        vtable = ctypes_mod.cast(ptr, ctypes_mod.POINTER(ctypes_mod.c_void_p))[0]
-        fn = ctypes_mod.cast(vtable, ctypes_mod.POINTER(ctypes_mod.c_void_p))[index]
-        return ctypes_mod.WINFUNCTYPE(restype, ctypes_mod.c_void_p, *argtypes)(fn)
-
-    def _release(ptr: Any) -> None:
-        if ptr and ptr.value:
-            try:
-                _vt(ptr, 2, wintypes_mod.ULONG)(ptr)
-            except Exception:
-                pass
-
-    def _bstr_prop(elem: Any, prop_id: int) -> str:
-        var = VARIANT()
-        hr_p = _vt(elem, 10, ctypes_mod.c_long, ctypes_mod.c_int, ctypes_mod.POINTER(VARIANT))(
-            elem, prop_id, ctypes_mod.byref(var)
-        )
-        text = ""
-        if hr_p == 0 and var.vt == 8 and var.val:
-            text = ctypes_mod.wstring_at(var.val)
-        oleaut32.VariantClear(ctypes_mod.byref(var))
-        return text
-
-    return VARIANT, _guid, _vt, _release, _bstr_prop
-
-
-def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, Any]:
+def probe_gemini_chat_uia(hwnd: int = 0, *, busy: bool | Callable[[str], bool] = False) -> dict[str, Any]:
     """Read active Gemini conversation URL, title & latest turn prompt via Windows UIA COM (pure ctypes)."""
     empty = dict(_EMPTY_CHAT)
     if sys.platform != "win32":
@@ -603,45 +490,37 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, Any]:
             target_hwnd = int(tgt["hwnd"])
 
         ole32 = ctypes.windll.ole32
-        VARIANT, _guid, _vt, _release, _bstr_prop = _uia_make_helpers(ctypes, wintypes, ctypes.windll.oleaut32)
+        VARIANT, _guid, _vt, _release, _bstr_prop = uia_make_helpers(ctypes, wintypes, ctypes.windll.oleaut32)
 
         # COINIT_MULTITHREADED = 0x0; S_OK = 0, S_FALSE = 1, RPC_E_CHANGED_MODE = 0x80010106
         hr_init = ole32.CoInitializeEx(None, 0x0)
         need_uninit = hr_init in (0, 1)
         uia, root, cond, arr = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
         try:
-            clsid = _guid("{FF48DBA4-60EF-4201-AA87-54103EEF594E}")  # CUIAutomation
-            iid = _guid("{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}")    # IUIAutomation
+            clsid = _guid(CLSID_CUIAUTOMATION)
+            iid = _guid(IID_IUIAUTOMATION)
             if ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia)) != 0 or not uia.value:
                 return empty
-            if _vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, wintypes.HWND(target_hwnd), ctypes.byref(root)) != 0 or not root.value:
+            root, cond, arr, count_val = uia_find_document_array(ctypes, wintypes, uia, target_hwnd, VARIANT, _vt)
+            if not arr.value:
                 return empty
-
-            v_doc = VARIANT()
-            v_doc.vt, v_doc.val = 3, 50030  # VT_I4, UIA_DocumentControlTypeId
-            if _vt(uia, 23, ctypes.c_long, ctypes.c_int, VARIANT, ctypes.POINTER(ctypes.c_void_p))(uia, 30003, v_doc, ctypes.byref(cond)) != 0 or not cond.value:
-                return empty
-            if _vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(root, 4, cond, ctypes.byref(arr)) != 0 or not arr.value:
-                return empty
-
-            count = ctypes.c_int(0)
-            _vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(count))
 
             fallback = empty
-            for idx in range(min(int(count.value), 8)):
+            for idx in range(min(count_val, 8)):
                 el = ctypes.c_void_p()
                 try:
                     if _vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(arr, idx, ctypes.byref(el)) != 0 or not el.value:
                         continue
-                    url = _bstr_prop(el, 30045)   # UIA_ValueValuePropertyId
-                    name = _bstr_prop(el, 30005)  # UIA_NamePropertyId
+                    url = _bstr_prop(el, UIA_VALUE_PROP)
+                    name = _bstr_prop(el, UIA_NAME_PROP)
                     if "gemini.google.com" in url.lower():
                         cid = parse_gemini_chat_url(url)
                         title = clean_gemini_chat_title(name, max_len=80)
-                        turn_prompt, is_generating, reply_settled, awaiting_consent, dom_turn_seq = _uia_extract_latest_turn_info(
-                            ctypes, uia, el, _vt, _release, _bstr_prop
+                        raw_prompt, is_generating, reply_settled, awaiting_consent, dom_turn_seq = uia_extract_latest_turn_info(
+                            ctypes, uia, el, _vt, _release, _bstr_prop, is_permission_choice=permission_choice
                         )
-                        busy = _is_turn_activity_busy(cid) if cid else False
+                        turn_prompt = clean_turn_prompt(raw_prompt)
+                        is_busy = _resolve_busy(busy, cid)
                         with _CACHE_LOCK:
                             turn_id = _resolve_turn_id_locked(
                                 cid,
@@ -651,7 +530,7 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, Any]:
                                 awaiting_consent=awaiting_consent,
                                 dom_turn_seq=dom_turn_seq,
                                 tab_instance_id=_UIA_TAB_INSTANCE_ID if dom_turn_seq is not None else "",
-                                busy=busy,
+                                busy=is_busy,
                                 now=time.monotonic(),
                             )
                         res = {
@@ -693,6 +572,7 @@ def set_cached_gemini_chat(
     awaiting_consent: bool = False,
     dom_turn_seq: int | None = None,
     tab_instance_id: str = "",
+    busy: bool | Callable[[str], bool] = False,
     now: float | None = None,
 ) -> None:
     global _CACHE_TS, _CACHE_VALUE, _CACHE_VERSION
@@ -701,8 +581,8 @@ def set_cached_gemini_chat(
     explicit_tid = str(turn_id or "").strip()
     clean_title = clean_gemini_chat_title(chat_title, max_len=80)
     clean_url = str(url or "").strip()
-    busy = _is_turn_activity_busy(cid) if cid else False
     sample_now = time.monotonic() if now is None else float(now)
+    is_busy = _resolve_busy(busy, cid)
     with _CACHE_LOCK:
         if cid and _CACHE_VALUE.get("chatId") == cid:
             if not tp:
@@ -720,7 +600,7 @@ def set_cached_gemini_chat(
             awaiting_consent=bool(awaiting_consent),
             dom_turn_seq=dom_turn_seq,
             tab_instance_id=tab_instance_id,
-            busy=busy,
+            busy=is_busy,
             now=sample_now,
         )
         _CACHE_VERSION += 1
@@ -747,9 +627,11 @@ def clear_cached_gemini_chat() -> None:
         _EXT_STATE_SIG = None
 
 
-def peek_cached_gemini_chat(*, max_age: float = 5.0) -> dict[str, Any] | None:
+def peek_cached_gemini_chat(
+    *, max_age: float = 5.0, busy: bool | Callable[[str], bool] = False,
+) -> dict[str, Any] | None:
     """Return cached active Gemini chat without triggering a UIA probe."""
-    _sync_extension_chat_state_from_disk()
+    _sync_extension_chat_state_from_disk(busy=busy)
     now = time.monotonic()
     with _CACHE_LOCK:
         if _CACHE_TS > 0 and (now - _CACHE_TS) <= max_age:
@@ -757,11 +639,13 @@ def peek_cached_gemini_chat(*, max_age: float = 5.0) -> dict[str, Any] | None:
     return None
 
 
-def get_active_gemini_chat(*, max_age: float = 2.0, force: bool = False) -> dict[str, Any]:
+def get_active_gemini_chat(
+    *, max_age: float = 2.0, force: bool = False, busy: bool | Callable[[str], bool] = False,
+) -> dict[str, Any]:
     """Return cached active Gemini chat context, probing via UIA at most once per ``max_age``."""
     global _CACHE_TS, _CACHE_VALUE, _CACHE_VERSION
     if not force:
-        _sync_extension_chat_state_from_disk()
+        _sync_extension_chat_state_from_disk(busy=busy)
     if not force and _is_test_or_disabled():
         with _CACHE_LOCK:
             if _CACHE_TS > 0:
@@ -779,7 +663,7 @@ def get_active_gemini_chat(*, max_age: float = 2.0, force: bool = False) -> dict
         with _CACHE_LOCK:
             if version != _CACHE_VERSION:
                 return dict(_CACHE_VALUE)
-        probed = probe_gemini_chat_uia()
+        probed = probe_gemini_chat_uia(busy=busy) if (callable(busy) or busy) else probe_gemini_chat_uia()
         with _CACHE_LOCK:
             if version == _CACHE_VERSION:
                 _CACHE_TS = time.monotonic()

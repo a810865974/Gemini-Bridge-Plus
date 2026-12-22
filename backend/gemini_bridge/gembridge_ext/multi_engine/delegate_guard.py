@@ -684,7 +684,7 @@ def _resolve_turn_reminder_key(session: Any = None, turn_key: str | None = None)
     try:
         from ..gemini_chat_probe import parse_gemini_chat_url, peek_cached_gemini_chat
         sess_cid = parse_gemini_chat_url(sess_path) if sess_path else ""
-        cached = peek_cached_gemini_chat(max_age=5.0)
+        cached = peek_cached_gemini_chat(max_age=5.0, busy=True)
         if isinstance(cached, dict):
             tid = str(cached.get("turnId") or "").strip()
             cid = str(cached.get("chatId") or "").strip()

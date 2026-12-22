@@ -25,6 +25,22 @@ from types import SimpleNamespace
 from urllib.parse import quote, urlsplit
 
 from . import native_host
+from .gembridge_ext.desktop_prefs import (
+    CONSOLE_SETTING_KEYS,
+    DEFAULT_DESKTOP_PREFS as DEFAULT_DESKTOP_PREFS,
+    DEFAULT_HUD_MAX_ITEMS,
+    DEFAULT_HUD_SPLIT_RATIO,
+    HUD_PAGE_SIZES as HUD_PAGE_SIZES,
+    HUD_SPLIT_RATIOS,
+    load_desktop_prefs,
+    load_hud_max_items as load_hud_max_items,
+    normalize_hud_page_size as normalize_hud_page_size,
+    sanitize_desktop_prefs,
+    save_desktop_prefs as save_desktop_prefs,
+    update_desktop_pref,
+    update_desktop_prefs,
+)
+from .gembridge_ext.desktop_runtime import DesktopRuntime
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .owner_auth import OwnerAuth, TICKET, ensure_secret_url_token
 from .settings import read_json, state_dir, state_lock, write_json
@@ -231,59 +247,6 @@ class LocalStaticAssetServer:
         self._httpd.server_close()
 
 
-HUD_SPLIT_RATIOS = ("3:1", "3.5:1", "4:1")
-HUD_PAGE_SIZES = (20, 50, 100)
-DEFAULT_HUD_MAX_ITEMS = 20
-DEFAULT_HUD_SPLIT_RATIO = "3:1"
-
-
-def normalize_hud_page_size(value, *, default: int = DEFAULT_HUD_MAX_ITEMS) -> int:
-    try:
-        val = int(value)
-    except (TypeError, ValueError):
-        return default
-    if val <= 0:
-        return default
-    if val in HUD_PAGE_SIZES:
-        return val
-    if val <= 35:
-        return 20
-    if val <= 75:
-        return 50
-    return 100
-
-_console_settings_lock = threading.RLock()
-_CONSOLE_SETTING_KEYS = (
-    "theme",
-    "hudMaxItems",
-    "hudMaxSplitRatio",
-    "skipSessionTicket",
-    "desktopNotify",
-    "hudDockEnabled",
-    "hudFollowMinimize",
-    "autoMentionPillVisible",
-    "autoMentionAllChats",
-    "autoMentionPrefix",
-)
-
-DEFAULT_DESKTOP_PREFS = {
-    "mode": "tunnel",
-    "authMode": "secret-url",
-    "origin": "",
-    "tunnelToken": "",
-    "port": None,
-    "desktopNotify": True,
-    "hudDockEnabled": True,
-    "hudFollowMinimize": True,
-    "hudMaxItems": DEFAULT_HUD_MAX_ITEMS,
-    "hudMaxSplitRatio": DEFAULT_HUD_SPLIT_RATIO,
-    "skipSessionTicket": False,
-    "theme": "light",
-    "autoMentionPillVisible": True,
-    "autoMentionAllChats": False,
-    "autoMentionPrefix": "ArcPilot",
-}
-
 RESTART_STATE_FILE = "restart_state.json"
 
 
@@ -357,68 +320,6 @@ def spawn_restart_process() -> bool:
         return False
 
 
-def sanitize_desktop_prefs(raw: dict | None) -> dict:
-    """校验并规范化桌面伴侣服务启动配置。"""
-    src = raw if isinstance(raw, dict) else {}
-    mode = src.get("mode") if src.get("mode") in ("tunnel", "serve") else "tunnel"
-    auth_mode = src.get("authMode") if src.get("authMode") in ("oauth", "secret-url") else "oauth"
-    origin = str(src.get("origin") or "").strip()
-    tunnel_token = str(src.get("tunnelToken") or "").strip()
-    port_raw = src.get("port")
-    port = None
-    if port_raw not in (None, ""):
-        try:
-            val = int(port_raw)
-            if 1024 <= val <= 65535:
-                port = val
-        except (TypeError, ValueError):
-            port = None
-    hud_max_items = DEFAULT_HUD_MAX_ITEMS
-    if "hudMaxItems" in src and src.get("hudMaxItems") not in (None, ""):
-        hud_max_items = normalize_hud_page_size(src.get("hudMaxItems"), default=DEFAULT_HUD_MAX_ITEMS)
-    ratio_raw = str(src.get("hudMaxSplitRatio") or "").strip()
-    hud_max_split_ratio = ratio_raw if ratio_raw in HUD_SPLIT_RATIOS else DEFAULT_HUD_SPLIT_RATIO
-    theme = src.get("theme")
-    mention_prefix = str(src.get("autoMentionPrefix") or "").strip().lstrip("@").strip()[:48] or "ArcPilot"
-    return {
-        "mode": mode,
-        "authMode": auth_mode,
-        "origin": origin,
-        "tunnelToken": tunnel_token,
-        "port": port,
-        "desktopNotify": bool(src.get("desktopNotify", True)),
-        "hudDockEnabled": bool(src.get("hudDockEnabled", True)),
-        "hudFollowMinimize": bool(src.get("hudFollowMinimize", True)),
-        "hudMaxItems": hud_max_items,
-        "hudMaxSplitRatio": hud_max_split_ratio,
-        "skipSessionTicket": bool(src.get("skipSessionTicket", False)),
-        "theme": theme if theme in ("light", "sage", "dark") else DEFAULT_DESKTOP_PREFS["theme"],
-        "autoMentionPillVisible": bool(src.get("autoMentionPillVisible", True)),
-        "autoMentionAllChats": bool(src.get("autoMentionAllChats", False)),
-        "autoMentionPrefix": mention_prefix,
-    }
-
-
-def load_desktop_prefs(directory: Path) -> dict:
-    raw = read_json(directory / "desktop_prefs.json", {})
-    return sanitize_desktop_prefs(raw)
-
-
-def save_desktop_prefs(directory: Path, prefs: dict) -> dict:
-    with _console_settings_lock:
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        cleaned = sanitize_desktop_prefs(prefs)
-        write_json(directory / "desktop_prefs.json", cleaned)
-        return cleaned
-
-
-def _update_desktop_pref(directory: Path, key: str, value) -> dict:
-    with _console_settings_lock:
-        prefs = load_desktop_prefs(directory)
-        prefs[key] = value
-        return save_desktop_prefs(directory, prefs)
-
-
 LOG_LIMIT = 256 * 1024
 
 
@@ -453,9 +354,11 @@ class ServiceController:
         self.directory = directory
         self._runner = runner
         self._lock = threading.RLock()
-        base = load_desktop_prefs(directory)
+        self._startup_overrides: dict = {}
         if isinstance(initial_config, dict):
-            base = sanitize_desktop_prefs({**base, **initial_config})
+            self._startup_overrides = {
+                key: initial_config[key] for key in DEFAULT_DESKTOP_PREFS if key in initial_config
+            }
             self._no_plugins = bool(initial_config.get("noPlugins", False))
             self._plugins = list(initial_config.get("plugins") or [])
             self._enable_power = bool(initial_config.get("enablePower", False))
@@ -467,12 +370,12 @@ class ServiceController:
             self._enable_power = False
             self._approval_wait = None
             self._tunnel_provider = None
-        self._prefs = base
+        initial = self._current_prefs()
         self._lifecycle = "stopped"
         self._origin = ""
         self._mcp_path = ""
-        self._active_mode = base["mode"]
-        self._active_auth = base["authMode"]
+        self._active_mode = initial["mode"]
+        self._active_auth = initial["authMode"]
         self._error = ""
         self._stop_event: threading.Event | None = None
         self._service = None
@@ -483,6 +386,12 @@ class ServiceController:
         self._tunnel_key = None
         self._reconnect_event: threading.Event | None = None
         self._reconnect_lock = threading.Lock()
+
+    def _current_prefs(self) -> dict:
+        disk = load_desktop_prefs(self.directory)
+        if not self._startup_overrides:
+            return disk
+        return sanitize_desktop_prefs({**disk, **self._startup_overrides})
 
     def status(self) -> dict:
         with self._lock:
@@ -507,7 +416,7 @@ class ServiceController:
                 "mcpEndpoint": f"{origin}{mcp_path}" if (origin and mcp_path) else "",
                 "error": self._error,
                 "tunnelWarning": tunnel_warning,
-                "prefs": dict(self._prefs),
+                "prefs": self._current_prefs(),
             }
 
     def start(self, config: dict | None = None) -> dict:
@@ -518,11 +427,9 @@ class ServiceController:
                 refresh_process_path()
             except Exception:
                 pass
-            # The live controller can outlast edits made in the console settings.
-            with _console_settings_lock:
-                saved = read_json(self.directory / "desktop_prefs.json", {})
-                console_settings = {key: saved[key] for key in _CONSOLE_SETTING_KEYS if isinstance(saved, dict) and key in saved}
-                self._prefs = save_desktop_prefs(self.directory, {**self._prefs, **console_settings, **(config or {})})
+            overrides = {**self._startup_overrides, **(config or {})}
+            prefs = update_desktop_prefs(self.directory, overrides)
+            self._startup_overrides.clear()
             if config is not None:
                 if "approvalWait" in config:
                     self._approval_wait = config.get("approvalWait")
@@ -534,7 +441,6 @@ class ServiceController:
                     "ok": False,
                     "error": t("desktop.service_already_running", directory=self.directory),
                 }
-            prefs = dict(self._prefs)
             approval_wait = self._approval_wait
             if approval_wait is None and not os.environ.get("GEMINI_BRIDGE_APPROVAL_WAIT_SECONDS"):
                 approval_wait = 25.0
@@ -798,7 +704,7 @@ class ServiceController:
 
     def restart(self, config: dict | None = None) -> dict:
         with self._lock:
-            next_prefs = sanitize_desktop_prefs({**self._prefs, **(config or {})})
+            next_prefs = sanitize_desktop_prefs({**self._current_prefs(), **(config or {})})
             keep = next_prefs["mode"] == "tunnel" and self._tunnel_proc is not None and self._tunnel_proc.poll() is None
         stopped = self._stop_worker(keep_tunnel=keep)
         if not stopped.get("ok"):
@@ -879,6 +785,91 @@ class ServiceController:
         return {"ok": True, **self.status()}
 
 
+class BackgroundOpCache:
+    """Unified non-blocking background poll/refresh cache with per-op TTL, versioning, and invalidation."""
+
+    def __init__(self, dispatch_fn, *, ttls: dict[str, float] | None = None, error_factory=None) -> None:
+        self._dispatch = dispatch_fn
+        self._ttls: dict[str, float] = {k: max(0.0, float(v)) for k, v in (ttls or {}).items()}
+        self._error_factory = error_factory or native_host.error
+        self._lock = threading.Lock()
+        self._slots: dict[str, dict] = {}
+
+    def _slot_locked(self, op: str) -> dict:
+        return self._slots.setdefault(
+            op,
+            {"pending": False, "snapshot": None, "error": None, "updated_at": 0.0, "version": 0, "run_id": 0},
+        )
+
+    def request(
+        self,
+        op: str,
+        inner_request: dict,
+        *,
+        refresh: bool,
+        force: bool = False,
+        ttl_sec: float | None = None,
+        thread_name: str | None = None,
+    ) -> dict:
+        ttl = self._ttls.get(op, 0.0) if ttl_sec is None else max(0.0, float(ttl_sec))
+        with self._lock:
+            slot = self._slot_locked(op)
+            fresh = ttl > 0.0 and slot["snapshot"] is not None and (time.monotonic() - slot["updated_at"]) < ttl
+            if refresh and not slot["pending"] and (force or not fresh):
+                slot["pending"] = True
+                slot["error"] = None
+                slot["run_id"] += 1
+                run_id, version = slot["run_id"], slot["version"]
+                try:
+                    threading.Thread(
+                        target=self._collect,
+                        args=(op, dict(inner_request), run_id, version),
+                        name=thread_name or f"desktop-bg-{op}",
+                        daemon=True,
+                    ).start()
+                except RuntimeError:
+                    slot["pending"] = False
+                    raise
+            if not slot["pending"] and slot["error"] is not None:
+                return slot["error"]
+            snapshot = slot["snapshot"] if refresh or not slot["pending"] else None
+            return {
+                "v": 1,
+                "ok": True,
+                "data": {"pending": slot["pending"], "snapshot": snapshot, "version": slot["version"]},
+            }
+
+    def invalidate(self, op: str, *, snapshot: dict | None = None) -> int:
+        with self._lock:
+            slot = self._slot_locked(op)
+            slot["version"] += 1
+            slot["snapshot"] = snapshot
+            slot["error"] = None
+            slot["pending"] = False
+            slot["updated_at"] = time.monotonic() if snapshot is not None else 0.0
+            return slot["version"]
+
+    def _collect(self, op: str, inner_request: dict, run_id: int, version: int) -> None:
+        try:
+            reply = self._dispatch(inner_request)
+        except Exception:
+            logger.exception("Failed to collect desktop background op %s", op)
+            reply = self._error_factory("unavailable", f"{op} unavailable")
+        with self._lock:
+            slot = self._slots.get(op)
+            if slot is None:
+                return
+            if slot["run_id"] == run_id:
+                slot["pending"] = False
+            if slot["run_id"] != run_id or slot["version"] != version:
+                return
+            if reply.get("ok"):
+                slot["snapshot"] = reply.get("data")
+                slot["updated_at"] = time.monotonic()
+                slot["version"] += 1
+            slot["error"] = None if reply.get("ok") else reply
+
+
 class DesktopBridgeApi:
     """暴露给 pywebview 前端的同进程安全桥接对象。"""
 
@@ -897,14 +888,10 @@ class DesktopBridgeApi:
         self._window = None
         self._user_pinned = False
         self._hud_hooks: dict = {}
-        self._hub_status_lock = threading.Lock()
-        self._hub_status_pending = False
-        self._hub_status_snapshot: dict | None = None
-        self._hub_status_error: dict | None = None
-        self._hub_status_at = 0.0
-        self._hub_status_version = 0
-        self._bg_ops_lock = threading.Lock()
-        self._bg_ops: dict[str, dict] = {}
+        self._bg_cache = BackgroundOpCache(
+            lambda req: native_host.dispatch(req, directory=self._directory),
+            ttls={"hub.status": self._HUB_STATUS_TTL},
+        )
 
     def attach_window(self, window) -> None:
         self._window = window
@@ -986,7 +973,8 @@ class DesktopBridgeApi:
             if op == "hub.status":
                 return self._hub_status(request["background"] == "refresh", force=request.get("force") is True)
             if op in self._BACKGROUND_OPS:
-                return self._background_op(op, request)
+                inner = {k: v for k, v in request.items() if k != "background"}
+                return self._bg_cache.request(op, inner, refresh=request["background"] == "refresh")
         reply = native_host.dispatch(request, directory=self._directory)
         if isinstance(request, dict) and reply.get("ok"):
             op = request.get("op")
@@ -995,100 +983,19 @@ class DesktopBridgeApi:
                 if callable(notify):
                     notify({"reason": "state"})
             if op in ("hub.import", "hub.upsert", "hub.toggle", "hub.remove", "hub.probe"):
-                with self._hub_status_lock:
-                    self._hub_status_version += 1
-                    status = reply["data"].get("status") if request.get("summaryOnly") is True else None
-                    self._hub_status_snapshot = status
-                    self._hub_status_error = None
-                    self._hub_status_at = time.monotonic() if status is not None else 0.0
+                status = reply["data"].get("status") if request.get("summaryOnly") is True else None
+                self._bg_cache.invalidate("hub.status", snapshot=status)
         return reply
 
-    def _background_op(self, op: str, request: dict) -> dict:
-        refresh = request.get("background") == "refresh"
-        inner = {k: v for k, v in request.items() if k != "background"}
-        with self._bg_ops_lock:
-            slot = self._bg_ops.setdefault(
-                op,
-                {"pending": False, "snapshot": None, "error": None, "seq": 0},
-            )
-            should_start = refresh and not slot["pending"]
-            if should_start:
-                slot["pending"] = True
-                slot["error"] = None
-                slot["seq"] += 1
-                seq = slot["seq"]
-                try:
-                    threading.Thread(
-                        target=self._collect_background_op,
-                        args=(op, inner, seq),
-                        name=f"desktop-bg-{op}",
-                        daemon=True,
-                    ).start()
-                except RuntimeError:
-                    slot["pending"] = False
-                    raise
-            if not slot["pending"] and slot["error"] is not None:
-                return slot["error"]
-            snapshot = slot["snapshot"] if refresh or not slot["pending"] else None
-            return {
-                "v": 1,
-                "ok": True,
-                "data": {"pending": slot["pending"], "snapshot": snapshot},
-            }
-
-    def _collect_background_op(self, op: str, inner_request: dict, seq: int) -> None:
-        try:
-            reply = native_host.dispatch(inner_request, directory=self._directory)
-        except Exception:
-            logger.exception("Failed to collect desktop background op %s", op)
-            reply = native_host.error("unavailable", f"{op} unavailable")
-        with self._bg_ops_lock:
-            slot = self._bg_ops.get(op)
-            if slot is None or slot["seq"] != seq:
-                return
-            if reply.get("ok"):
-                slot["snapshot"] = reply.get("data")
-            slot["error"] = None if reply.get("ok") else reply
-            slot["pending"] = False
-
     def _hub_status(self, refresh: bool, *, force: bool = False) -> dict:
-        with self._hub_status_lock:
-            fresh = self._hub_status_snapshot is not None and time.monotonic() - self._hub_status_at < self._HUB_STATUS_TTL
-            if refresh and not self._hub_status_pending and (force or not fresh):
-                self._hub_status_pending = True
-                self._hub_status_error = None
-                try:
-                    threading.Thread(
-                        target=self._collect_hub_status, args=(self._hub_status_version,),
-                        name="desktop-hub-status", daemon=True,
-                    ).start()
-                except RuntimeError:
-                    self._hub_status_pending = False
-                    raise
-            if not self._hub_status_pending and self._hub_status_error is not None:
-                return self._hub_status_error
-            snapshot = self._hub_status_snapshot if refresh or not self._hub_status_pending else None
-            return {
-                "v": 1,
-                "ok": True,
-                "data": {"pending": self._hub_status_pending, "snapshot": snapshot, "version": self._hub_status_version},
-            }
-
-    def _collect_hub_status(self, version: int) -> None:
-        try:
-            reply = native_host.dispatch({"v": 1, "op": "hub.status", "summaryOnly": True}, directory=self._directory)
-        except Exception:
-            logger.exception("Failed to collect desktop Hub status")
-            reply = native_host.error("unavailable", "MCP Hub status unavailable")
-        with self._hub_status_lock:
-            self._hub_status_pending = False
-            if version != self._hub_status_version:
-                return
-            if reply["ok"]:
-                self._hub_status_snapshot = reply["data"]
-                self._hub_status_at = time.monotonic()
-                self._hub_status_version += 1
-            self._hub_status_error = None if reply["ok"] else reply
+        return self._bg_cache.request(
+            "hub.status",
+            {"v": 1, "op": "hub.status", "summaryOnly": True},
+            refresh=refresh,
+            force=force,
+            ttl_sec=self._HUB_STATUS_TTL,
+            thread_name="desktop-hub-status",
+        )
 
     def get_desktop_info(self) -> dict:
         directory = self.directory
@@ -1318,7 +1225,7 @@ class DesktopBridgeApi:
         return {"ok": True, "enabled": bool(prefs.get("desktopNotify", True))}
 
     def set_desktop_notify(self, enabled: bool) -> dict:
-        saved = _update_desktop_pref(self.directory, "desktopNotify", bool(enabled))
+        saved = update_desktop_pref(self.directory, "desktopNotify", bool(enabled))
         return {"ok": True, "enabled": bool(saved.get("desktopNotify", True))}
 
     def get_console_settings(self) -> dict:
@@ -1337,12 +1244,7 @@ class DesktopBridgeApi:
 
     def save_console_settings(self, settings: dict | None = None) -> dict:
         src = settings if isinstance(settings, dict) else {}
-        with _console_settings_lock:
-            prefs = load_desktop_prefs(self.directory)
-            for key in _CONSOLE_SETTING_KEYS:
-                if key in src:
-                    prefs[key] = src[key]
-            saved = save_desktop_prefs(self.directory, prefs)
+        saved = update_desktop_prefs(self.directory, src, allowed_keys=CONSOLE_SETTING_KEYS)
         fn = self._hud_hooks.get("set_max_split_ratio")
         if "hudMaxSplitRatio" in src and callable(fn):
             try:
@@ -1649,6 +1551,14 @@ class ApprovalWatcher:
         self._conn_lock = threading.Lock()
         self._last_tick_ts: float = 0.0
         self._thread: threading.Thread | None = None
+
+    @property
+    def active_calls_count(self) -> int:
+        return int(self._last_active_calls)
+
+    @property
+    def has_pending_approvals(self) -> bool:
+        return bool(self._had_pending)
 
     def start(self) -> None:
         if self._thread is None:
@@ -2051,13 +1961,13 @@ def _make_desktop_cleanup(on_shutdown, hub_prewarm_timer):
     return cleanup
 
 
-def _setup_auto_mention_and_pill(directory: Path, dock_follower, watcher_holder: dict) -> dict:
+def _setup_auto_mention_and_pill(directory: Path, dock_follower, runtime: DesktopRuntime) -> dict:
     """Wire Win32 AutoMentionWatcher + magnetic MentionPillWindow safely alongside Win32DockFollower."""
     try:
         from .gembridge_ext.mention_pill import setup_auto_mention_and_pill
         return setup_auto_mention_and_pill(
-            directory, dock_follower, watcher_holder,
-            load_prefs=load_desktop_prefs, update_pref=_update_desktop_pref,
+            directory, dock_follower, runtime,
+            load_prefs=load_desktop_prefs, update_pref=update_desktop_pref,
         )
     except Exception:
         logger.warning("Auto-mention pill setup failed", exc_info=True)
@@ -2094,8 +2004,6 @@ def run_desktop_companion(
     pending_restart = restart_state if isinstance(restart_state, dict) else load_restart_state(directory)
     if pending_restart is not None and use_tray:
         start_hidden = not bool(pending_restart.get("mainVisible", True))
-    main_visible_holder: dict = {"visible": not (start_hidden and use_tray)}
-    tray_holder: dict = {"icon": None}
     lang = resolve_lang(load_ui_lang_pref(directory))
     tray_lang = lang
 
@@ -2115,19 +2023,17 @@ def run_desktop_companion(
 
     from .gembridge_ext.hud_support import Win32DockFollower, get_pywebview_hwnd
 
-    hud_holder: dict = {"window": None, "visible": False}
-    detail_holder: dict = {"window": None, "visible": False}
-    archive_holder: dict = {"window": None, "visible": False}
-    watcher_holder: dict = {"watcher": None}
-    pill_hwnd_fn: list = [lambda: 0]
-    hud_lock = threading.Lock()
-    dock_follower = Win32DockFollower(
-        get_hud_hwnd=lambda: get_pywebview_hwnd(hud_holder["window"]),
-        get_exclude_hwnds=lambda: {h for h in (get_pywebview_hwnd(window), get_pywebview_hwnd(detail_holder["window"]), get_pywebview_hwnd(archive_holder["window"]), pill_hwnd_fn[0]()) if h},
-        get_hud_window=lambda: hud_holder["window"],
+    runtime = DesktopRuntime(
+        hwnd_resolver=get_pywebview_hwnd,
+        main_window=window,
+        main_visible=not (start_hidden and use_tray),
     )
-    auto_mention_rt = _setup_auto_mention_and_pill(directory, dock_follower, watcher_holder)
-    pill_hwnd_fn[0] = auto_mention_rt["get_pill_hwnd"]
+    dock_follower = Win32DockFollower(
+        get_hud_hwnd=runtime.get_hud_hwnd,
+        get_exclude_hwnds=runtime.get_exclude_hwnds,
+        get_hud_window=lambda: runtime.hud_window,
+    )
+    auto_mention_rt = _setup_auto_mention_and_pill(directory, dock_follower, runtime)
 
     def _apply_saved_hud_prefs(hw=None) -> None:
         prefs = load_desktop_prefs(directory)
@@ -2139,24 +2045,24 @@ def run_desktop_companion(
 
     def hud_set_dock_pref(enabled: bool) -> dict:
         val = bool(enabled)
-        _update_desktop_pref(directory, "hudDockEnabled", val)
+        update_desktop_pref(directory, "hudDockEnabled", val)
         return dock_follower.set_enabled(val)
 
     def hud_set_follow_min_pref(enabled: bool) -> dict:
         val = bool(enabled)
-        _update_desktop_pref(directory, "hudFollowMinimize", val)
+        update_desktop_pref(directory, "hudFollowMinimize", val)
         return dock_follower.set_follow_minimize(val)
 
     def get_hud_state() -> dict:
         prefs = load_desktop_prefs(directory)
-        hw = hud_holder["window"]
-        is_open = bool(hw is not None and hud_holder.get("visible"))
+        is_open = runtime.is_hud_open()
         is_min = False
         if is_open and sys.platform == "win32":
             try:
                 import ctypes
                 from ctypes import wintypes
-                hh = get_pywebview_hwnd(hw)
+
+                hh = runtime.get_hud_hwnd()
                 if hh:
                     is_min = bool(ctypes.windll.user32.IsIconic(wintypes.HWND(hh)))
             except Exception:
@@ -2164,29 +2070,32 @@ def run_desktop_companion(
         return {
             "open": is_open,
             "minimized": is_min,
-            "minimizedByTarget": bool(dock_follower._minimized_by_target),
+            "minimizedByTarget": dock_follower.minimized_by_target,
             "dockEnabled": bool(prefs.get("hudDockEnabled", True)),
             "followMinimize": bool(prefs.get("hudFollowMinimize", True)),
             "maxItems": int(prefs.get("hudMaxItems", DEFAULT_HUD_MAX_ITEMS)),
             "maxSplitRatio": str(prefs.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO),
         }
 
+    _hud_open_lock = threading.Lock()
+    _archive_open_lock = threading.Lock()
+
     def open_hud_window() -> dict:
-        with hud_lock:
-            hw = hud_holder["window"]
+        with _hud_open_lock:
+            with runtime.lock:
+                hw = runtime.hud_window
+                was_visible = runtime.hud_visible
             if hw is not None:
                 try:
-                    was_visible = bool(hud_holder.get("visible"))
                     hw.show()
                     hw.restore()
-                    hud_holder["visible"] = True
+                    runtime.set_hud_visible(True)
                     _apply_saved_hud_prefs(hw)
                     if was_visible:
                         threading.Thread(target=dock_follower.restore_target_if_minimized, daemon=True).start()
                     return {"ok": True, "created": False}
                 except Exception:
-                    hud_holder["window"] = None
-                    hud_holder["visible"] = False
+                    runtime.set_hud_window(None, visible=False)
             hw = webview.create_window(
                 title=_plus_window_title("Sidecar HUD"),
                 url=assets.hud_url,
@@ -2202,7 +2111,7 @@ def run_desktop_companion(
 
             def _on_hud_closing():
                 dock_follower.set_enabled(False)
-                hud_holder["visible"] = False
+                runtime.set_hud_visible(False)
                 if not exiting.is_set():
                     try:
                         hw.hide()
@@ -2213,14 +2122,13 @@ def run_desktop_companion(
 
             hw.events.loaded += _on_hud_loaded
             hw.events.closing += _on_hud_closing
-            hud_holder["window"] = hw
-            hud_holder["visible"] = True
+            runtime.set_hud_window(hw, visible=True)
             return {"ok": True, "created": True}
 
     def close_hud_window() -> dict:
         dock_follower.set_enabled(False)
-        hud_holder["visible"] = False
-        hw = hud_holder["window"]
+        runtime.set_hud_visible(False)
+        hw = runtime.hud_window
         if hw is not None:
             try:
                 hw.hide()
@@ -2229,7 +2137,7 @@ def run_desktop_companion(
         return {"ok": True}
 
     def resize_hud_window(width: int) -> dict:
-        hw = hud_holder["window"]
+        hw = runtime.hud_window
         if hw is None:
             return {"ok": False}
         try:
@@ -2239,14 +2147,15 @@ def run_desktop_companion(
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    _detail_open_lock = threading.Lock()
+
     def open_task_detail_window(task_id: str = "") -> dict:
         tid = str(task_id or "")
-        with hud_lock:
-            open_seq = int(detail_holder.get("hide_seq") or 0) + 1
-            detail_holder["hide_seq"] = open_seq
-            dw = detail_holder["window"]
+        with runtime.lock:
+            open_seq = runtime.bump_detail_hide_seq()
+            dw = runtime.detail_window
             if dw is not None:
-                detail_holder["visible"] = True
+                runtime.set_detail_visible(True)
         if dw is not None:
             try:
                 if tid:
@@ -2257,16 +2166,17 @@ def run_desktop_companion(
                 dw.restore()
                 return {"ok": True, "created": False}
             except Exception:
-                with hud_lock:
-                    if detail_holder.get("window") is dw:
-                        detail_holder["window"] = None
-                        detail_holder["visible"] = False
-        with hud_lock:
-            if detail_holder.get("window") is not None:
-                dw = detail_holder["window"]
-                detail_holder["visible"] = True
-                existing = True
-            else:
+                runtime.clear_detail_window_if(dw)
+        with _detail_open_lock:
+            with runtime.lock:
+                if runtime.detail_window is not None:
+                    dw = runtime.detail_window
+                    runtime.set_detail_visible(True)
+                    existing = True
+                else:
+                    dw = None
+                    existing = False
+            if not existing:
                 detail_title = _plus_window_title("Task Details" if lang == "en" else "任务详情")
                 dw = webview.create_window(
                     title=detail_title,
@@ -2279,10 +2189,9 @@ def run_desktop_companion(
                 )
 
                 def _on_detail_closing():
-                    with hud_lock:
-                        detail_holder["visible"] = False
-                        hide_seq = int(detail_holder.get("hide_seq") or 0) + 1
-                        detail_holder["hide_seq"] = hide_seq
+                    with runtime.lock:
+                        runtime.set_detail_visible(False)
+                        hide_seq = runtime.bump_detail_hide_seq()
                     if not exiting.is_set():
                         def _clear_and_hide() -> None:
                             try:
@@ -2292,12 +2201,7 @@ def run_desktop_companion(
                             except Exception:
                                 pass
                             time.sleep(0.04)
-                            with hud_lock:
-                                should_hide = (
-                                    detail_holder.get("hide_seq") == hide_seq
-                                    and not detail_holder.get("visible")
-                                )
-                            if should_hide:
+                            if runtime.should_hide_detail(hide_seq):
                                 try:
                                     dw.hide()
                                 except Exception:
@@ -2307,9 +2211,8 @@ def run_desktop_companion(
                     return True
 
                 dw.events.closing += _on_detail_closing
-                detail_holder["window"] = dw
-                detail_holder["visible"] = True
-                existing = False
+                with runtime.lock:
+                    runtime.set_detail_window(dw, visible=True)
         if existing:
             try:
                 if tid:
@@ -2324,18 +2227,18 @@ def run_desktop_companion(
         return {"ok": True, "created": True}
 
     def open_archive_viewer_window() -> dict:
-        with hud_lock:
-            aw = archive_holder["window"]
+        with _archive_open_lock:
+            with runtime.lock:
+                aw = runtime.archive_window
             if aw is not None:
                 try:
                     aw.show()
                     aw.restore()
-                    archive_holder["visible"] = True
+                    runtime.set_archive_visible(True)
                     aw.evaluate_js("window.__gbRefreshArchive && window.__gbRefreshArchive()")
                     return {"ok": True, "created": False}
                 except Exception:
-                    archive_holder["window"] = None
-                    archive_holder["visible"] = False
+                    runtime.set_archive_window(None, visible=False)
             arch_title = _plus_window_title("Archived Activity" if lang == "en" else "已归档记录")
             aw = webview.create_window(
                 title=arch_title,
@@ -2348,7 +2251,7 @@ def run_desktop_companion(
             )
 
             def _on_archive_closing():
-                archive_holder["visible"] = False
+                runtime.set_archive_visible(False)
                 if not exiting.is_set():
                     try:
                         aw.hide()
@@ -2358,8 +2261,7 @@ def run_desktop_companion(
                 return True
 
             aw.events.closing += _on_archive_closing
-            archive_holder["window"] = aw
-            archive_holder["visible"] = True
+            runtime.set_archive_window(aw, visible=True)
             return {"ok": True, "created": True}
 
     api.attach_hud_hooks({
@@ -2374,17 +2276,15 @@ def run_desktop_companion(
         "state": get_hud_state,
         "open_task_detail": open_task_detail_window,
         "open_archive_viewer": open_archive_viewer_window,
-        "notify_state_change": lambda payload: broadcast_state_change(payload),
+        "notify_state_change": runtime.notify_state_change,
         "apply_auto_mention_settings": auto_mention_rt.get("apply_settings"),
     })
-    if callable(auto_mention_rt.get("set_notifier")):
-        auto_mention_rt["set_notifier"](lambda payload: broadcast_state_change(payload))
 
     def show_window(*, focus_approvals: bool = False, force_top: bool = False):
         try:
             window.show()
             window.restore()
-            main_visible_holder["visible"] = True
+            runtime.set_main_visible(True)
             if force_top or api.user_pinned:
                 set_window_on_top(window, True)
             if focus_approvals:
@@ -2407,12 +2307,12 @@ def run_desktop_companion(
                 import ctypes
                 from ctypes import wintypes
 
-                mh = get_pywebview_hwnd(window)
+                mh = runtime.get_main_hwnd()
                 if mh:
                     return bool(ctypes.windll.user32.IsWindowVisible(wintypes.HWND(mh)))
             except Exception:
                 pass
-        return bool(main_visible_holder.get("visible"))
+        return runtime.main_visible
 
     def shutdown_all():
         if exiting.is_set():
@@ -2422,18 +2322,18 @@ def run_desktop_companion(
         dock_follower.stop()
         watcher.stop()
         state_broadcaster.stop()
-        if tray_holder["icon"] is not None:
+        icon = runtime.tray_icon
+        if icon is not None:
             try:
-                tray_holder["icon"].stop()
+                icon.stop()
             except Exception:
                 pass
         cleanup_desktop()
-        for holder in (archive_holder, detail_holder, hud_holder):
-            if holder["window"] is not None:
-                try:
-                    holder["window"].destroy()
-                except Exception:
-                    pass
+        for win in runtime.secondary_windows():
+            try:
+                win.destroy()
+            except Exception:
+                pass
         try:
             window.destroy()
         except Exception:
@@ -2453,8 +2353,8 @@ def run_desktop_companion(
                 directory,
                 {
                     "mainVisible": _is_main_window_visible(),
-                    "hudOpen": bool(hud_holder["window"] is not None and hud_holder.get("visible")),
-                    "archiveOpen": bool(archive_holder["window"] is not None and archive_holder.get("visible")),
+                    "hudOpen": runtime.is_hud_open(),
+                    "archiveOpen": runtime.is_archive_open(),
                     "userPinned": bool(api.user_pinned),
                     "serviceRunning": svc_running,
                 },
@@ -2465,10 +2365,10 @@ def run_desktop_companion(
         shutdown_all()
 
     def on_closing():
-        if use_tray and not exiting.is_set() and tray_holder["icon"] is not None:
+        if use_tray and not exiting.is_set() and runtime.tray_icon is not None:
             try:
                 window.hide()
-                main_visible_holder["visible"] = False
+                runtime.set_main_visible(False)
             except Exception:
                 pass
             return False
@@ -2484,7 +2384,7 @@ def run_desktop_companion(
         # Native Messaging and the companion run in separate processes, so
         # read their shared preference even when the companion is hidden.
         lang = resolve_lang(load_ui_lang_pref(directory))
-        icon = tray_holder["icon"]
+        icon = runtime.tray_icon
         if icon is not None and icon.visible and tray_lang != lang:
             icon.update_menu()
             tray_lang = lang
@@ -2499,7 +2399,7 @@ def run_desktop_companion(
             prefs = load_desktop_prefs(directory)
             if not prefs.get("desktopNotify", True):
                 return
-            icon = tray_holder.get("icon")
+            icon = runtime.tray_icon
             if icon is None or not getattr(icon, "visible", False):
                 return
             count = len(new_ids)
@@ -2512,26 +2412,8 @@ def run_desktop_companion(
         except Exception:
             pass
 
-    def _collect_broadcast_targets() -> list:
-        targets = []
-        if window is not None and main_visible_holder.get("visible", True):
-            targets.append(window)
-        with hud_lock:
-            hw = hud_holder.get("window")
-            if hw is not None and hud_holder.get("visible"):
-                targets.append(hw)
-            dw = detail_holder.get("window")
-            if dw is not None and detail_holder.get("visible"):
-                targets.append(dw)
-            aw = archive_holder.get("window")
-            if aw is not None and archive_holder.get("visible"):
-                targets.append(aw)
-        return targets
-
     def _enrich_broadcast_payload(payload: dict) -> dict:
-        with hud_lock:
-            hud_ready = hud_holder.get("window") is not None and bool(hud_holder.get("visible"))
-        if not hud_ready:
+        if not runtime.is_hud_open():
             return payload
         from .gembridge_ext import hub_bridge
 
@@ -2540,19 +2422,17 @@ def run_desktop_companion(
             payload["delta"] = delta
         return payload
 
-    def _is_hud_broadcast_target(win) -> bool:
-        with hud_lock:
-            return win is hud_holder.get("window")
-
     state_broadcaster = StateBroadcastCoalescer(
-        _collect_broadcast_targets,
+        runtime.collect_broadcast_targets,
         exiting=exiting,
         payload_enricher=_enrich_broadcast_payload,
-        delta_target_predicate=_is_hud_broadcast_target,
+        delta_target_predicate=runtime.is_hud_window,
     )
 
     def broadcast_state_change(payload: dict) -> None:
         state_broadcaster.submit(payload)
+
+    runtime.set_state_notifier(broadcast_state_change)
 
     watcher = ApprovalWatcher(
         directory,
@@ -2562,7 +2442,7 @@ def run_desktop_companion(
         on_tick=refresh_language,
         on_state_change=broadcast_state_change,
     )
-    watcher_holder["watcher"] = watcher
+    runtime.set_watcher(watcher)
 
     def start_tray():
         if not use_tray:
@@ -2638,7 +2518,7 @@ def run_desktop_companion(
         tray_name = "gemini-bridge-plus"
         tray_title = APP_NAME_PLUS
         icon = pystray.Icon(tray_name, _load_tray_image(ui_dir), tray_title, menu)
-        tray_holder["icon"] = icon
+        runtime.set_tray_icon(icon)
         threading.Thread(target=icon.run, daemon=True).start()
 
     def _prewarm_hub_status():
@@ -2683,9 +2563,10 @@ def run_desktop_companion(
         dock_follower.stop()
         watcher.stop()
         state_broadcaster.stop()
-        if tray_holder["icon"] is not None:
+        icon = runtime.tray_icon
+        if icon is not None:
             try:
-                tray_holder["icon"].stop()
+                icon.stop()
             except Exception:
                 pass
         assets.stop()

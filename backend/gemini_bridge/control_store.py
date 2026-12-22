@@ -1,5 +1,6 @@
 """Local owner control plane. SQLite write transactions arbitrate every approval decision."""
 
+import functools
 import hashlib
 import json
 import logging
@@ -12,7 +13,6 @@ import tempfile
 import threading
 import time
 import uuid
-import weakref
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
@@ -125,6 +125,16 @@ class _LocalConnHolder:
         self.close_all(skip_in_use=False)
 
 
+class _HybridStoreMethod:
+    """Allows a Store helper to work identically as Store.fn(db, ...) and store.fn(db, ...)."""
+
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __get__(self, inst, owner=None):
+        return functools.partial(self._fn, inst)
+
+
 class Store(NoteRouting):
     def __init__(self, path, *, note_instance="", persistent_pool: bool | None = None):
         self.note_instance = note_instance
@@ -139,50 +149,31 @@ class Store(NoteRouting):
         self._stale_reap_lock = threading.Lock()
         self._stale_reap_failures: int = 0
         self._last_stale_reap_warn_ts: float = 0.0
-        self._turn_guard_fn = None
         self._ensure_schema()
-        self._register_turn_activity_guard()
 
-    def _register_turn_activity_guard(self) -> None:
-        try:
-            from .gembridge_ext.gemini_chat_probe import register_turn_activity_guard, unregister_turn_activity_guard
-        except Exception:
-            return
-        store_ref = weakref.ref(self)
-
-        def _guard(chat_id: str) -> bool:
-            inst = store_ref()
-            if inst is None or inst._closed:
-                unregister_turn_activity_guard(_guard)
-                return False
-            return inst._has_active_turn_work(chat_id)
-
-        self._turn_guard_fn = _guard
-        register_turn_activity_guard(_guard)
-
-    def _has_active_turn_work(self, chat_id: str = "") -> bool:
+    @staticmethod
+    def _has_active_turn_work_in_db(db, chat_id: str = "") -> bool:
         cid = str(chat_id or "").strip()
-        try:
-            now, path_pat = time.time(), f"%/app/{cid}"
-            with self.read_snapshot() as db:
-                if cid:
-                    if db.execute("SELECT 1 FROM active_tool_calls WHERE observed_chat_id=? OR chat_path LIKE ? LIMIT 1", (cid, path_pat)).fetchone() is not None:
-                        return True
-                    appr_sql = (
-                        "SELECT 1 FROM approvals a WHERE a.status IN ('pending','approved','running') AND a.expires>? AND ("
-                        "(a.session_token IS NOT NULL AND EXISTS (SELECT 1 FROM chat_sessions cs WHERE cs.token=a.session_token AND cs.chat_path LIKE ?)) "
-                        "OR EXISTS (SELECT 1 FROM activity act WHERE act.aid=a.id AND act.chat_id=?) "
-                        "OR (a.session_token IS NULL AND EXISTS (SELECT 1 FROM active_tool_calls tc WHERE tc.connection_id=a.cid AND (tc.observed_chat_id=? OR tc.chat_path LIKE ?)))) LIMIT 1"
-                    )
-                    if db.execute(appr_sql, (now, path_pat, cid, cid, path_pat)).fetchone() is not None:
-                        return True
-                elif db.execute("SELECT 1 FROM approvals WHERE status IN ('pending','approved','running') AND expires>? LIMIT 1", (now,)).fetchone() is not None or db.execute("SELECT 1 FROM active_tool_calls LIMIT 1").fetchone() is not None:
-                    return True
-        except Exception as exc:
-            logger.debug("turn activity guard db check failed (fail-closed): %s", exc)
-            return True
+        now, path_pat = time.time(), f"%/app/{cid}"
+        if cid:
+            if db.execute("SELECT 1 FROM active_tool_calls WHERE observed_chat_id=? OR chat_path LIKE ? LIMIT 1", (cid, path_pat)).fetchone() is not None:
+                return True
+            appr_sql = (
+                "SELECT 1 FROM approvals a WHERE a.status IN ('pending','approved','running') AND a.expires>? AND ("
+                "(a.session_token IS NOT NULL AND EXISTS (SELECT 1 FROM chat_sessions cs WHERE cs.token=a.session_token AND cs.chat_path LIKE ?)) "
+                "OR EXISTS (SELECT 1 FROM activity act WHERE act.aid=a.id AND act.chat_id=?) "
+                "OR (a.session_token IS NULL AND EXISTS (SELECT 1 FROM active_tool_calls tc WHERE tc.connection_id=a.cid AND (tc.observed_chat_id=? OR tc.chat_path LIKE ?)))) LIMIT 1"
+            )
+            return db.execute(appr_sql, (now, path_pat, cid, cid, path_pat)).fetchone() is not None
+        return (
+            db.execute("SELECT 1 FROM approvals WHERE status IN ('pending','approved','running') AND expires>? LIMIT 1", (now,)).fetchone() is not None
+            or db.execute("SELECT 1 FROM active_tool_calls LIMIT 1").fetchone() is not None
+        )
+
+    def _has_running_multi_engine_work(self, chat_id: str = "") -> bool:
         if not self._persistent_pool:
             return False
+        cid = str(chat_id or "").strip()
         try:
             from .gembridge_ext.multi_engine import get_multi_engine_manager
             for job in get_multi_engine_manager(self.directory).list_jobs(limit=20, include_running=True):
@@ -194,6 +185,19 @@ class Store(NoteRouting):
         except Exception as exc:
             logger.debug("turn activity guard multi-engine check skipped: %s", exc)
         return False
+
+    def has_active_turn_work(self, chat_id: str = "") -> bool:
+        cid = str(chat_id or "").strip()
+        try:
+            with self.read_snapshot() as db:
+                if self._has_active_turn_work_in_db(db, cid):
+                    return True
+        except Exception as exc:
+            logger.debug("turn activity guard db check failed (fail-closed): %s", exc)
+            return True
+        return self._has_running_multi_engine_work(cid)
+
+    _has_active_turn_work = has_active_turn_work
 
     def _local_holder(self) -> _LocalConnHolder:
         holder = getattr(self._conn_local, "holder", None)
@@ -213,14 +217,6 @@ class Store(NoteRouting):
                 if not getattr(holder, f"{attr}_in_use", False):
                     holder.close_slot(attr)
                     setattr(holder, f"{attr}_epoch", cur_epoch)
-        if self._turn_guard_fn is not None:
-            try:
-                from .gembridge_ext.gemini_chat_probe import unregister_turn_activity_guard
-
-                unregister_turn_activity_guard(self._turn_guard_fn)
-            except Exception as exc:
-                logger.debug("unregister turn guard skipped: %s", exc)
-            self._turn_guard_fn = None
         cache_key = getattr(self, "_cache_key", None)
         if cache_key is not None:
             with _STORE_CACHE_LOCK:
@@ -742,8 +738,9 @@ class Store(NoteRouting):
         raw = str(self.path or "")
         if not raw or raw == ":memory:" or raw.startswith("file:"):
             return False
-        prefs = read_json(Path(raw).parent / "desktop_prefs.json", {})
-        return isinstance(prefs, dict) and bool(prefs.get("skipSessionTicket", False))
+        from .gembridge_ext.desktop_prefs import load_desktop_prefs
+
+        return bool(load_desktop_prefs(Path(raw).parent).get("skipSessionTicket", False))
 
     def check_chat_ticket(self, cid, token):
         with self.read_snapshot() as db:
@@ -992,8 +989,9 @@ class Store(NoteRouting):
         ).fetchall():
             self.finish(db, row, "stale", self._text("approval.policy_changed"))
 
-    @staticmethod
+    @_HybridStoreMethod
     def event(
+        self,
         db,
         aid,
         cid,
@@ -1016,7 +1014,10 @@ class Store(NoteRouting):
             try:
                 from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat
 
-                ctx = get_active_gemini_chat()
+                busy_fn = lambda target_cid: Store._has_active_turn_work_in_db(db, target_cid) or (
+                    self is not None and self._has_running_multi_engine_work(target_cid)
+                )
+                ctx = get_active_gemini_chat(busy=busy_fn)
                 chat_id = ctx.get("chatId") or None
                 chat_title = ctx.get("chatTitle") or None
                 turn_id = ctx.get("turnId") or None
@@ -1306,9 +1307,9 @@ class Store(NoteRouting):
             ("chatTitle", title), ("turnId", turn), ("turnPrompt", prompt),
         ) if value}
 
-    @staticmethod
+    @_HybridStoreMethod
     def start_tool_call(
-        db, instance, project, action, summary=None, *,
+        self, db, instance, project, action, summary=None, *,
         chat_path=None, chat_title=None, turn_id=None, turn_prompt=None,
         connection_id=None, job_id=None,
     ):
@@ -1322,7 +1323,10 @@ class Store(NoteRouting):
                     parse_gemini_chat_url,
                 )
 
-                ctx = get_active_gemini_chat()
+                busy_fn = lambda target_cid: Store._has_active_turn_work_in_db(db, target_cid) or (
+                    self is not None and self._has_running_multi_engine_work(target_cid)
+                )
+                ctx = get_active_gemini_chat(busy=busy_fn)
                 cid = ctx.get("chatId") or ""
                 if (not cid or (not provisional and parse_gemini_chat_url(chat_path) != cid)
                         or (turn_id and ctx.get("turnId") != turn_id)
@@ -1342,6 +1346,7 @@ class Store(NoteRouting):
                         cid,
                         turn_prompt or ctx.get("turnPrompt") or "",
                         turn_id=turn_id or ctx.get("turnId") or "",
+                        busy=busy_fn(cid),
                     )
                     if turn_id is None and resolved_tid:
                         turn_id = resolved_tid

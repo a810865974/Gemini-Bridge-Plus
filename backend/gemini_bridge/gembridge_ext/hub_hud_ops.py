@@ -10,8 +10,8 @@ import threading
 import time
 from typing import Any
 
-from ..settings import read_json
 from .checkpoints import CheckpointStore
+from .desktop_prefs import load_hud_max_items
 from .multi_engine.common import LIVE_PREVIEW_CHARS, QUOTA_CACHE_FILENAME
 
 
@@ -27,40 +27,15 @@ def _hud_read(read, *args, **kwargs):
         return None
 
 
-def _active_chat_for_hud(*, probe: bool = True) -> dict[str, Any] | None:
+def _active_chat_for_hud(*, probe: bool = True, store=None) -> dict[str, Any] | None:
     try:
         from .gemini_chat_probe import get_active_gemini_chat, peek_cached_gemini_chat
-        return get_active_gemini_chat(max_age=1.5) if probe else peek_cached_gemini_chat(max_age=5.0)
+
+        busy_fn = getattr(store, "has_active_turn_work", None) if store is not None else None
+        busy = busy_fn if callable(busy_fn) else False
+        return get_active_gemini_chat(max_age=1.5, busy=busy) if probe else peek_cached_gemini_chat(max_age=5.0, busy=busy)
     except Exception:
         return None
-
-
-_HUD_PAGE_SIZES = (20, 50, 100)
-_DEFAULT_HUD_PAGE_SIZE = 20
-
-
-def _normalize_hud_page_size(value: Any, *, default: int = _DEFAULT_HUD_PAGE_SIZE) -> int:
-    try:
-        val = int(value)
-    except (TypeError, ValueError):
-        return default
-    if val <= 0:
-        return default
-    if val in _HUD_PAGE_SIZES:
-        return val
-    if val <= 35:
-        return 20
-    if val <= 75:
-        return 50
-    return 100
-
-
-def _load_hud_max_items(directory: Path) -> int:
-    """Return configured card page size for Sidecar HUD (20 / 50 / 100, default 20)."""
-    raw = read_json(directory / "desktop_prefs.json", {})
-    if isinstance(raw, dict) and "hudMaxItems" in raw and raw.get("hudMaxItems") not in (None, ""):
-        return _normalize_hud_page_size(raw.get("hudMaxItems"), default=_DEFAULT_HUD_PAGE_SIZE)
-    return _DEFAULT_HUD_PAGE_SIZE
 
 
 def _parse_chat_limits(raw: Any) -> dict[str, int]:
@@ -385,7 +360,7 @@ def _resolve_hud_limit(
     card_lim = (
         int(req_raw)
         if req_raw not in (None, "")
-        else (_load_hud_max_items(directory) if max_items is None else max_items)
+        else (load_hud_max_items(directory) if max_items is None else max_items)
     )
     if card_lim <= 0:
         return 0, 0
@@ -534,7 +509,7 @@ def _ops_activity(
     resolved_cards = (
         card_limit
         if card_limit is not None
-        else (_load_hud_max_items(directory) if max_items is None else max_items)
+        else (load_hud_max_items(directory) if max_items is None else max_items)
     )
     activity: list[dict[str, Any]] = []
     db_has_more = False
@@ -643,7 +618,7 @@ def hud_batch(
     ctrl_path = directory / "control.sqlite3"
     store = _hud_read(get_store, ctrl_path, note_instance=instance or "") if _hud_read(ctrl_path.is_file) else None
 
-    active_chat = _active_chat_for_hud()
+    active_chat = _active_chat_for_hud(store=store)
     current_ver = _hud_state_version(
         directory,
         request,
@@ -661,7 +636,7 @@ def hud_batch(
 
     org = _hud_read(load_hud_org, directory)
     checkpoints = _hud_read(lambda: _hud_checkpoint_store((directory / "checkpoints").resolve()).list_checkpoints(limit=100))
-    max_items = _hud_read(_load_hud_max_items, directory)
+    max_items = _hud_read(load_hud_max_items, directory)
     limits = _hud_read(lambda: _resolve_hud_limit(directory, request, max_items=max_items))
     per_chat = bool(request.get("perChat"))
     chat_limits = _parse_chat_limits(request.get("chatLimits"))
@@ -861,7 +836,7 @@ def read_ops(
                 active_calls = store.active_calls(instance)
             except Exception:
                 active_calls = []
-    max_items = _load_hud_max_items(directory)
+    max_items = load_hud_max_items(directory)
     limit, fetch_limit = _resolve_hud_limit(directory, request, max_items=max_items)
     org = load_hud_org(directory)
     cp_store = _hud_checkpoint_store((directory / "checkpoints").resolve())
@@ -888,7 +863,7 @@ def read_ops(
         grouped = build_ops_groups(
             active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage,
             limit=0, lang=lang, include_heavy_previews=False,
-            active_chat=_active_chat_for_hud(),
+            active_chat=_active_chat_for_hud(store=store),
         )
         return _build_group_cards(
             _hud_cards,
@@ -971,14 +946,9 @@ def read_ops(
                         q_jobs.append(str(ac.get("jobId")))
                     break
         if seq_val is not None or q_turn:
-            detail_query = {
-                "seq": seq_val,
-                "turnId": q_turn or None,
-                "chatId": q_chat or None,
-                "jobIds": q_jobs,
-            }
+            detail_query = {"seq": seq_val, "turnId": q_turn or None, "chatId": q_chat or None, "jobIds": q_jobs}
 
-    active_chat_cached = _active_chat_for_hud(probe=False)
+    active_chat_cached = _active_chat_for_hud(probe=False, store=store)
 
     def _load_detail_card(query, meta=None):
         activity, usage = _ops_activity(

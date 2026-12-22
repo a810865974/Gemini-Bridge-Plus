@@ -41,7 +41,7 @@ class CheckpointStore:
         try:
             from .gemini_chat_probe import get_active_gemini_chat
 
-            chat = get_active_gemini_chat() or {}
+            chat = get_active_gemini_chat(busy=True) or {}
         except Exception:
             chat = {}
         return {key: str(chat.get(field) or "") for key, field in (

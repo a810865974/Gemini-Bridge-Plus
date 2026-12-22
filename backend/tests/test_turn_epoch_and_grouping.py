@@ -56,11 +56,11 @@ def _act(
 class TestTurnEpochAndGrouping(unittest.TestCase):
     def setUp(self) -> None:
         probe.clear_cached_gemini_chat()
-        probe.reset_turn_epoch_state(clear_guards=False)
+        probe.reset_turn_epoch_state()
 
     def tearDown(self) -> None:
         probe.clear_cached_gemini_chat()
-        probe.reset_turn_epoch_state(clear_guards=False)
+        probe.reset_turn_epoch_state()
 
     def test_same_turn_id_never_splits_after_soft_seal_and_long_wait(self) -> None:
         base_ts = 1_760_000_000.0
@@ -152,32 +152,25 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         )
         self.assertEqual(res["count"], 2)
 
-    def test_activity_guard_and_awaiting_consent_prevent_premature_settle(self) -> None:
-        busy_flag = {"busy": True}
-        guard = lambda _cid: busy_flag["busy"]
-        probe.register_turn_activity_guard(guard)
-        try:
-            probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=True, now=200.0)
-            tid1 = probe.get_active_gemini_chat()["turnId"]
+    def test_explicit_busy_and_awaiting_consent_prevent_premature_settle(self) -> None:
+        probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=True, busy=True, now=200.0)
+        tid1 = probe.get_active_gemini_chat()["turnId"]
 
-            # Even after 10s with isGenerating=False, active guard blocks settle
-            probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=False, now=201.0)
-            probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=False, now=211.0)
-            probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=True, now=212.0)
-            self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
+        # Even after 10s with isGenerating=False, explicit busy=True blocks settle
+        probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=False, busy=True, now=201.0)
+        probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=False, busy=True, now=211.0)
+        probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=True, busy=True, now=212.0)
+        self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
 
-            # Release active guard, but mark awaiting_consent=True -> still must not settle
-            busy_flag["busy"] = False
-            probe.set_cached_gemini_chat(
-                "chat_guard", turn_prompt="好的", is_generating=False, awaiting_consent=True, now=220.0
-            )
-            probe.set_cached_gemini_chat(
-                "chat_guard", turn_prompt="好的", is_generating=False, awaiting_consent=True, now=235.0
-            )
-            probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=True, now=236.0)
-            self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
-        finally:
-            probe.unregister_turn_activity_guard(guard)
+        # Release busy, but mark awaiting_consent=True -> still must not settle
+        probe.set_cached_gemini_chat(
+            "chat_guard", turn_prompt="好的", is_generating=False, awaiting_consent=True, busy=False, now=220.0
+        )
+        probe.set_cached_gemini_chat(
+            "chat_guard", turn_prompt="好的", is_generating=False, awaiting_consent=True, busy=False, now=235.0
+        )
+        probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=True, busy=False, now=236.0)
+        self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
 
     def test_dom_turn_seq_change_splits_immediately_with_zero_delay(self) -> None:
         probe.set_cached_gemini_chat(
@@ -194,44 +187,36 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         self.assertTrue(tid2.startswith(f"{tid1}@"))
 
     def test_dom_turn_seq_multi_tab_reload_and_busy_do_not_false_split(self) -> None:
-        busy_flag = {"busy": False}
-        guard = lambda _cid: busy_flag["busy"]
-        probe.register_turn_activity_guard(guard)
-        try:
-            probe.set_cached_gemini_chat(
-                "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=1, tab_instance_id="tab_a", now=310.0
-            )
-            tid1 = probe.get_active_gemini_chat()["turnId"]
+        probe.set_cached_gemini_chat(
+            "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=1, tab_instance_id="tab_a", busy=False, now=310.0
+        )
+        tid1 = probe.get_active_gemini_chat()["turnId"]
 
-            # Different tabInstanceId -> must only update recorded (tab, seq), never split
-            probe.set_cached_gemini_chat(
-                "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=5, tab_instance_id="tab_b", now=311.0
-            )
-            self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
+        # Different tabInstanceId -> must only update recorded (tab, seq), never split
+        probe.set_cached_gemini_chat(
+            "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=5, tab_instance_id="tab_b", busy=False, now=311.0
+        )
+        self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
 
-            # Sequence reset/decrease on same tab -> never split
-            probe.set_cached_gemini_chat(
-                "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=1, tab_instance_id="tab_b", now=312.0
-            )
-            self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
+        # Sequence reset/decrease on same tab -> never split
+        probe.set_cached_gemini_chat(
+            "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=1, tab_instance_id="tab_b", busy=False, now=312.0
+        )
+        self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
 
-            # Strictly increasing on same tab while busy=True -> never split
-            busy_flag["busy"] = True
-            probe.set_cached_gemini_chat(
-                "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=2, tab_instance_id="tab_b", now=313.0
-            )
-            self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
+        # Strictly increasing on same tab while busy=True -> never split
+        probe.set_cached_gemini_chat(
+            "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=2, tab_instance_id="tab_b", busy=True, now=313.0
+        )
+        self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
 
-            # Once busy clears and same tab strictly increases -> splits cleanly
-            busy_flag["busy"] = False
-            probe.set_cached_gemini_chat(
-                "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=3, tab_instance_id="tab_b", now=314.0
-            )
-            tid2 = probe.get_active_gemini_chat()["turnId"]
-            self.assertNotEqual(tid2, tid1)
-            self.assertTrue(tid2.startswith(f"{tid1}@"))
-        finally:
-            probe.unregister_turn_activity_guard(guard)
+        # Once busy clears and same tab strictly increases -> splits cleanly
+        probe.set_cached_gemini_chat(
+            "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=3, tab_instance_id="tab_b", busy=False, now=314.0
+        )
+        tid2 = probe.get_active_gemini_chat()["turnId"]
+        self.assertNotEqual(tid2, tid1)
+        self.assertTrue(tid2.startswith(f"{tid1}@"))
 
     def test_same_tab_same_dom_turn_seq_does_not_idle_split(self) -> None:
         probe.set_cached_gemini_chat(
@@ -290,19 +275,44 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
                 probe.set_cached_gemini_chat("chat_store", turn_prompt="好的", is_generating=True, now=400.0)
                 tid1 = probe.get_active_gemini_chat()["turnId"]
                 with store.tx() as db:
-                    call_id = Store.start_tool_call(
+                    call_id = store.start_tool_call(
                         db, "inst1", "proj_a", "read_file", chat_path="/app/chat_store"
                     )
-                # While call_id is in active_tool_calls, store guard prevents settle
-                probe.set_cached_gemini_chat("chat_store", turn_prompt="好的", is_generating=False, now=401.0)
-                probe.set_cached_gemini_chat("chat_store", turn_prompt="好的", is_generating=False, now=410.0)
-                probe.set_cached_gemini_chat("chat_store", turn_prompt="好的", is_generating=True, now=411.0)
+                # While call_id is in active_tool_calls, explicit busy from Store prevents settle
+                self.assertTrue(store._has_active_turn_work("chat_store"))
+                probe.set_cached_gemini_chat(
+                    "chat_store", turn_prompt="好的", is_generating=False,
+                    busy=store._has_active_turn_work("chat_store"), now=401.0,
+                )
+                probe.set_cached_gemini_chat(
+                    "chat_store", turn_prompt="好的", is_generating=False,
+                    busy=store._has_active_turn_work("chat_store"), now=410.0,
+                )
+                probe.set_cached_gemini_chat(
+                    "chat_store", turn_prompt="好的", is_generating=True,
+                    busy=store._has_active_turn_work("chat_store"), now=411.0,
+                )
                 self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
 
-                # Close tool call, settle via reply_settled, then next start_tool_call mints new turnId
-                store.finish_tool_call("inst1", call_id, "succeeded")
+                # Even if settled flag were set elsewhere, starting a concurrent tool call while busy=True never splits
                 probe.set_cached_gemini_chat(
-                    "chat_store", turn_prompt="好的", is_generating=False, reply_settled=True, now=415.0
+                    "chat_store", turn_prompt="好的", is_generating=False, reply_settled=True, busy=False, now=412.0,
+                )
+                with store.tx() as db:
+                    call_id_concurrent = store.start_tool_call(
+                        db, "inst1", "proj_a", "read_file", chat_path="/app/chat_store"
+                    )
+                    row_concurrent = Store.tool_call(db, "inst1", call_id_concurrent)
+                self.assertIsNotNone(row_concurrent)
+                self.assertEqual(row_concurrent["turn_id"], tid1)
+                store.finish_tool_call("inst1", call_id_concurrent, "succeeded")
+
+                # Close all active tool calls, settle via reply_settled, then next start_tool_call mints new turnId
+                store.finish_tool_call("inst1", call_id, "succeeded")
+                self.assertFalse(store._has_active_turn_work("chat_store"))
+                probe.set_cached_gemini_chat(
+                    "chat_store", turn_prompt="好的", is_generating=False, reply_settled=True,
+                    busy=store._has_active_turn_work("chat_store"), now=415.0,
                 )
                 with store.tx() as db:
                     call_id_2 = Store.start_tool_call(
@@ -448,13 +458,76 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
                 with mock.patch.object(store, "read_snapshot", side_effect=RuntimeError("sqlite locked")):
                     self.assertTrue(store._has_active_turn_work("chat_b"))
 
-                # Fail-closed when a registered guard raises
-                bad_guard = lambda _cid: (_ for _ in ()).throw(RuntimeError("boom"))
-                probe.register_turn_activity_guard(bad_guard)
-                try:
-                    self.assertTrue(probe._is_turn_activity_busy("chat_b"))
-                finally:
-                    probe.unregister_turn_activity_guard(bad_guard)
+                # Global weakref guard registry has been completely eliminated
+                self.assertFalse(hasattr(probe, "_TURN_ACTIVITY_GUARDS"))
+                self.assertFalse(hasattr(probe, "register_turn_activity_guard"))
+                self.assertFalse(hasattr(probe, "unregister_turn_activity_guard"))
+                self.assertFalse(hasattr(store, "_register_turn_activity_guard"))
+
+                # native_host extension ingestion passes store._has_active_turn_work(cid) as explicit busy
+                probe.set_cached_gemini_chat(
+                    "chat_a", turn_prompt="继续", is_generating=True, dom_turn_seq=1, tab_instance_id="tab_a", now=600.0
+                )
+                tid_a = probe.get_active_gemini_chat()["turnId"]
+                native_host._ingest_extension_chat_state(
+                    {
+                        "chatId": "chat_a",
+                        "turnPrompt": "继续",
+                        "isGenerating": True,
+                        "domTurnSeq": 2,
+                        "tabInstanceId": "tab_a",
+                    },
+                    directory=Path(td),
+                    store=store,
+                )
+                self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid_a)
+            finally:
+                store.close()
+
+    def test_store_event_hybrid_method_and_callable_busy_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "control.sqlite3"
+            store = Store(db_path, persistent_pool=False)
+            try:
+                probe.set_cached_gemini_chat(
+                    "chat_evt", turn_prompt="继续修复", is_generating=True, now=700.0
+                )
+                expected_tid = probe.get_active_gemini_chat()["turnId"]
+
+                # Both instance call (store.event) and class call (Store.event) must succeed
+                # on an idle DB without AttributeError on _has_running_multi_engine_work.
+                with store.tx() as db:
+                    store.event(db, "aid1", "conn_1", "proj_a", "read_file", "ok", "summary1")
+                    Store.event(db, "aid2", "conn_1", "proj_a", "read_file", "ok", "summary2")
+
+                with store.tx() as db:
+                    rows = db.execute(
+                        "SELECT summary, chat_id, turn_id FROM activity ORDER BY rowid ASC"
+                    ).fetchall()
+                self.assertEqual(len(rows), 2)
+                for row in rows:
+                    self.assertEqual(row["chat_id"], "chat_evt")
+                    self.assertEqual(row["turn_id"], expected_tid)
+
+                # Callable busy argument is evaluated with the resolved chatId
+                seen_cids: list[str] = []
+
+                def _busy_cb(cid: str) -> bool:
+                    seen_cids.append(cid)
+                    return True
+
+                probe.set_cached_gemini_chat(
+                    "chat_evt", turn_prompt="继续修复", is_generating=False, busy=_busy_cb, now=701.0
+                )
+                probe.set_cached_gemini_chat(
+                    "chat_evt", turn_prompt="继续修复", is_generating=False, busy=_busy_cb, now=720.0
+                )
+                probe.set_cached_gemini_chat(
+                    "chat_evt", turn_prompt="继续修复", is_generating=True, busy=_busy_cb, now=721.0
+                )
+                self.assertEqual(seen_cids, ["chat_evt", "chat_evt", "chat_evt"])
+                self.assertEqual(probe.get_active_gemini_chat(busy=_busy_cb)["turnId"], expected_tid)
+                self.assertEqual(seen_cids[-1], "chat_evt")
             finally:
                 store.close()
 

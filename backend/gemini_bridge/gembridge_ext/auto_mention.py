@@ -11,7 +11,22 @@ import re
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Callable
+
+from .gemini_uia import (
+    CLSID_CUIAUTOMATION,
+    IID_IUIAUTOMATION,
+    UIA_CONTROL_TYPE_PROP,
+    UIA_EDIT_CONTROL_TYPE,
+    UIA_NAME_PROP,
+    UIA_PROCESS_ID_PROP,
+    UIA_VALUE_PROP,
+    uia_find_document_array,
+    uia_int_prop,
+    uia_is_generating,
+    uia_make_helpers,
+    uia_read_text_pattern,
+)
 
 if sys.platform == "win32":
     from ctypes import wintypes
@@ -26,8 +41,6 @@ DEFAULT_COOLDOWN_SECONDS = 1.8
 _APP_CHAT_URL_RE = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app(?:/([A-Za-z0-9_-]{4,160}))?", re.IGNORECASE)
 _APP_CHAT_PATH_RE = re.compile(r"^/(?:u/\d+/)?app(?:/([A-Za-z0-9_-]{4,160}))?(?:[/?#].*)?$", re.IGNORECASE)
 _INVISIBLE_CHARS_RE = re.compile(r"[\s\u200b\u200c\u200d\ufeff\u00a0]+")
-_REPLY_SETTLED_LABELS = frozenset({"答得好", "答得不好", "good response", "bad response", "thumbs up", "thumbs down"})
-_EDIT_PROMPT_LABELS = frozenset({"修改", "edit", "edit prompt"})
 
 # Win32 SendInput constants
 _INPUT_KEYBOARD = 1
@@ -41,17 +54,6 @@ _VK_LWIN = 0x5B
 _VK_RWIN = 0x5C
 _GA_ROOT = 2
 _SW_RESTORE = 9
-
-# UIA constants
-_CLSID_CUIAutomation = "{FF48DBA4-60EF-4201-AA87-54103EEF594E}"
-_IID_IUIAutomation = "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}"
-_UIA_PROCESS_ID_PROP = 30002
-_UIA_CONTROL_TYPE_PROP = 30003
-_UIA_NAME_PROP = 30005
-_UIA_VALUE_PROP = 30045
-_UIA_EDIT_CONTROL_TYPE = 50004
-_UIA_DOCUMENT_CONTROL_TYPE = 50030
-_UIA_TEXT_PATTERN_ID = 10014
 
 
 def sanitize_mention_prefix(raw: str | None, default: str = DEFAULT_MENTION_PREFIX) -> str:
@@ -431,89 +433,6 @@ def send_shift_escape() -> bool:
 
 # --- Read-only Windows UI Automation probe (pure ctypes COM) ---
 
-def _uia_int_prop(elem: Any, prop_id: int, vt_fn: Any, variant_cls: Any, oleaut32: Any) -> int:
-    var = variant_cls()
-    hr = vt_fn(elem, 10, ctypes.c_long, ctypes.c_int, ctypes.POINTER(variant_cls))(elem, prop_id, ctypes.byref(var))
-    val = int(var.val or 0) if (hr == 0 and var.vt == 3) else 0
-    oleaut32.VariantClear(ctypes.byref(var))
-    return val
-
-
-def _uia_read_text_pattern(elem: Any, vt_fn: Any, release_fn: Any, oleaut32: Any) -> str:
-    pat = ctypes.c_void_p()
-    doc_range = ctypes.c_void_p()
-    bstr = ctypes.c_void_p()
-    try:
-        hr = vt_fn(elem, 16, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
-            elem, _UIA_TEXT_PATTERN_ID, ctypes.byref(pat)
-        )
-        if hr != 0 or not pat.value:
-            return ""
-        # IUIAutomationTextPattern::get_DocumentRange is vtable index 6
-        hr_r = vt_fn(pat, 6, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(pat, ctypes.byref(doc_range))
-        if hr_r != 0 or not doc_range.value:
-            return ""
-        # IUIAutomationTextRange::GetText(maxLength, &retVal) is vtable index 13
-        hr_t = vt_fn(doc_range, 13, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
-            doc_range, 512, ctypes.byref(bstr)
-        )
-        if hr_t == 0 and bstr.value:
-            return ctypes.wstring_at(bstr.value)
-        return ""
-    except Exception:
-        return ""
-    finally:
-        if bstr.value:
-            try:
-                oleaut32.SysFreeString(bstr)
-            except Exception:
-                pass
-        release_fn(doc_range)
-        release_fn(pat)
-
-
-def _uia_is_generating(uia: Any, doc_el: Any, vt_fn: Any, release_fn: Any, bstr_prop_fn: Any) -> bool:
-    walker = ctypes.c_void_p()
-    try:
-        if vt_fn(uia, 14, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(uia, ctypes.byref(walker)) != 0 or not walker.value:
-            return False
-        get_last = vt_fn(walker, 5, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
-        get_prev = vt_fn(walker, 7, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
-        owned, stack, visited = [], [doc_el], 0
-        try:
-            while stack and visited < 120:
-                cur = stack.pop()
-                visited += 1
-                nm = bstr_prop_fn(cur, _UIA_NAME_PROP).strip()
-                nm_low = nm.lower()
-                if nm_low in _REPLY_SETTLED_LABELS:
-                    return False
-                cls_tokens = set(bstr_prop_fn(cur, 30012).lower().split())
-                if ("thinking-header" in cls_tokens and "done" not in cls_tokens) or (
-                    nm_low in _EDIT_PROMPT_LABELS and "mat-mdc-button-disabled" in cls_tokens
-                ):
-                    return True
-                if nm.startswith(("你说 ", "You said ", "你说:", "你说：")):
-                    break
-                ch, kids = ctypes.c_void_p(), []
-                get_last(walker, cur, ctypes.byref(ch))
-                while ch and ch.value and len(kids) < 24:
-                    kids.append(ch)
-                    owned.append(ch)
-                    nxt = ctypes.c_void_p()
-                    get_prev(walker, ch, ctypes.byref(nxt))
-                    ch = nxt
-                stack.extend(reversed(kids))
-        finally:
-            for p in owned:
-                release_fn(p)
-        return False
-    except Exception:
-        return False
-    finally:
-        release_fn(walker)
-
-
 _EDITOR_PLACEHOLDER_TEXTS = frozenset({
     "接着提问", "继续提问", "问问 gemini", "向 gemini 提问", "在此处输入提示", "输入提示",
     "ask gemini", "enter a prompt here", "enter a prompt for gemini",
@@ -550,34 +469,24 @@ def probe_gemini_editor_uia(
         target_pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(th_w, ctypes.byref(target_pid))
 
-        from .gemini_chat_probe import _uia_make_helpers
-
-        VARIANT, _guid, _vt, _release, _bstr_prop = _uia_make_helpers(ctypes, wintypes, oleaut32)
+        VARIANT, _guid, _vt, _release, _bstr_prop = uia_make_helpers(ctypes, wintypes, oleaut32)
         hr_init = ole32.CoInitializeEx(None, 0x0)
         need_uninit = hr_init in (0, 1)
         uia, root, cond, arr, doc_el, focused = (ctypes.c_void_p() for _ in range(6))
         try:
-            clsid, iid = _guid(_CLSID_CUIAutomation), _guid(_IID_IUIAutomation)
+            clsid, iid = _guid(CLSID_CUIAUTOMATION), _guid(IID_IUIAUTOMATION)
             if ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(uia)) != 0 or not uia.value:
                 return EditorProbeSnapshot(window_foreground=win_fg)
-            if _vt(uia, 6, ctypes.c_long, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p))(uia, th_w, ctypes.byref(root)) != 0 or not root.value:
+            root, cond, arr, count_val = uia_find_document_array(ctypes, wintypes, uia, target_hwnd, VARIANT, _vt)
+            if not arr.value:
                 return EditorProbeSnapshot(window_foreground=win_fg)
 
-            v_doc = VARIANT()
-            v_doc.vt, v_doc.val = 3, _UIA_DOCUMENT_CONTROL_TYPE
-            if _vt(uia, 23, ctypes.c_long, ctypes.c_int, VARIANT, ctypes.POINTER(ctypes.c_void_p))(uia, _UIA_CONTROL_TYPE_PROP, v_doc, ctypes.byref(cond)) != 0 or not cond.value:
-                return EditorProbeSnapshot(window_foreground=win_fg)
-            if _vt(root, 6, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(root, 4, cond, ctypes.byref(arr)) != 0 or not arr.value:
-                return EditorProbeSnapshot(window_foreground=win_fg)
-
-            count = ctypes.c_int(0)
-            _vt(arr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(arr, ctypes.byref(count))
             chat_key = ""
-            for idx in range(min(int(count.value), 8)):
+            for idx in range(min(count_val, 8)):
                 el = ctypes.c_void_p()
                 if _vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(arr, idx, ctypes.byref(el)) != 0 or not el.value:
                     continue
-                url = _bstr_prop(el, _UIA_VALUE_PROP)
+                url = _bstr_prop(el, UIA_VALUE_PROP)
                 if "gemini.google.com" in url.lower():
                     chat_key = normalize_chat_key(url)
                     doc_el = el
@@ -589,15 +498,15 @@ def probe_gemini_editor_uia(
             editor_text = ""
             editor_name = ""
             if win_fg and _vt(uia, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(uia, ctypes.byref(focused)) == 0 and focused.value:
-                f_pid = _uia_int_prop(focused, _UIA_PROCESS_ID_PROP, _vt, VARIANT, oleaut32)
-                f_ctype = _uia_int_prop(focused, _UIA_CONTROL_TYPE_PROP, _vt, VARIANT, oleaut32)
-                if (not target_pid.value or f_pid == int(target_pid.value)) and f_ctype == _UIA_EDIT_CONTROL_TYPE:
+                f_pid = uia_int_prop(ctypes, focused, UIA_PROCESS_ID_PROP, _vt, VARIANT, oleaut32)
+                f_ctype = uia_int_prop(ctypes, focused, UIA_CONTROL_TYPE_PROP, _vt, VARIANT, oleaut32)
+                if (not target_pid.value or f_pid == int(target_pid.value)) and f_ctype == UIA_EDIT_CONTROL_TYPE:
                     editor_found = True
                     editor_focused = True
-                    editor_name = _clean_editor_text(_bstr_prop(focused, _UIA_NAME_PROP))
-                    editor_text = _bstr_prop(focused, _UIA_VALUE_PROP)
+                    editor_name = _clean_editor_text(_bstr_prop(focused, UIA_NAME_PROP))
+                    editor_text = _bstr_prop(focused, UIA_VALUE_PROP)
                     if not editor_text:
-                        editor_text = _uia_read_text_pattern(focused, _vt, _release, oleaut32)
+                        editor_text = uia_read_text_pattern(ctypes, focused, _vt, _release, oleaut32)
 
             cleaned = _clean_editor_text(editor_text)
             editor_blank = _is_placeholder_text(cleaned, editor_name)
@@ -606,7 +515,7 @@ def probe_gemini_editor_uia(
             has_mention = text_has_mention(editor_text, connector_name)
             is_generating = False
             if win_fg and doc_el.value and (editor_blank or not editor_focused):
-                is_generating = _uia_is_generating(uia, doc_el, _vt, _release, _bstr_prop)
+                is_generating = uia_is_generating(ctypes, uia, doc_el, _vt, _release, _bstr_prop)
 
             return EditorProbeSnapshot(
                 chat_key=chat_key,
