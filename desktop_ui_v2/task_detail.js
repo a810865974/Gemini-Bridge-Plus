@@ -53,6 +53,10 @@
       "td.restoreFail": "回滚失败",
       "td.refreshed": "任务详情已刷新",
       "td.bridgeNotReady": "桌面桥接未就绪",
+      "td.stop": "停止",
+      "td.stopping": "停止中…",
+      "td.stopRequested": "已请求停止任务",
+      "td.stopFail": "停止任务失败",
     },
     en: {
       "td.loading": "Loading task details...",
@@ -102,6 +106,10 @@
       "td.restoreFail": "Rollback failed",
       "td.refreshed": "Task details refreshed",
       "td.bridgeNotReady": "Desktop bridge unavailable",
+      "td.stop": "Stop",
+      "td.stopping": "Stopping…",
+      "td.stopRequested": "Stop requested",
+      "td.stopFail": "Failed to stop job",
     },
   };
 
@@ -861,6 +869,38 @@
     document.getElementById("btn-td-restore").addEventListener("click", handleRollback);
 
     document.body.addEventListener("click", (e) => {
+      const cancelBtn = e.target.closest("[data-cancel-job-id]");
+      if (cancelBtn) {
+        e.stopPropagation();
+        const jid = String(cancelBtn.dataset.cancelJobId || "").trim();
+        const cancellingSet = (window.__gbCancellingJobs = window.__gbCancellingJobs || new Set());
+        if (!jid || cancelBtn.disabled || cancellingSet.has(jid)) return;
+        cancellingSet.add(jid);
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = t("td.stopping");
+        const resetStopBtn = () => {
+          cancellingSet.delete(jid);
+          if (cancelBtn.isConnected) {
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = t("td.stop");
+          }
+        };
+        dispatch("multi_engine.jobs.cancel", { jobId: jid }).then((res) => {
+          if (res.ok && res.data?.ok !== false) {
+            toast(t("td.stopRequested"));
+            return Promise.resolve(loadTask(state.taskId, { keepSelection: true })).catch(() => {
+              resetStopBtn();
+            });
+          } else {
+            resetStopBtn();
+            toast(res.data?.error || res.error?.message || t("td.stopFail"), true);
+          }
+        }).catch(() => {
+          resetStopBtn();
+          toast(t("td.stopFail"), true);
+        });
+        return;
+      }
       const modeBtn = e.target.closest("[data-diff-mode]");
       if (modeBtn) {
         const nextMode = modeBtn.dataset.diffMode === "split" ? "split" : "unified";

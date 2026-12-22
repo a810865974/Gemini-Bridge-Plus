@@ -860,8 +860,11 @@
     }
 
     const redrawDisclosure = (attribute, key, ownerSelector, render, expanded) => {
+      const opsListEl = document.getElementById("hud-ops-list");
+      _suppressWaterfallScrollUntil = Date.now() + 450;
       const findOwner = () => document.querySelector(`[${attribute}="${CSS.escape(key)}"]`)?.closest(ownerSelector);
       window.collapseAnim.redraw(findOwner, render, expanded);
+      if (opsListEl) _lastOpsScrollTop = Number(opsListEl.scrollTop || 0);
     };
 
     document.body.addEventListener("click", async (e) => {
@@ -948,6 +951,7 @@
 
   let _lastOpsScrollTop = 0;
   let _collapseArmed = false;
+  let _suppressWaterfallScrollUntil = 0;
 
   function loadMoreOpsCards() {
     if (!state.opsHasMore || state.opsLoadingMore) return;
@@ -980,6 +984,10 @@
   function handleOpsWaterfallScroll(listEl) {
     if (!listEl) return;
     const scrollTop = Number(listEl.scrollTop || 0);
+    if (Date.now() < _suppressWaterfallScrollUntil) {
+      _lastOpsScrollTop = scrollTop;
+      return;
+    }
     const clientHeight = Number(listEl.clientHeight || 0);
     const scrollHeight = Number(listEl.scrollHeight || 0);
     const scrollingUp = scrollTop < _lastOpsScrollTop;

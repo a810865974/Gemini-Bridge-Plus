@@ -62,6 +62,33 @@
     }
   }
 
+  function captureScrollAncestors(node) {
+    const snapshots = [];
+    const seen = new Set();
+    let el = node?.parentElement || null;
+    while (el) {
+      if (!seen.has(el) && ((el.scrollTop || 0) > 0 || (el.scrollLeft || 0) > 0 || (el.scrollHeight || 0) > (el.clientHeight || 0))) {
+        seen.add(el);
+        snapshots.push({ el, top: el.scrollTop || 0, left: el.scrollLeft || 0 });
+      }
+      el = el.parentElement;
+    }
+    const root = typeof document !== "undefined" ? document.scrollingElement : null;
+    if (root && !seen.has(root) && ((root.scrollTop || 0) > 0 || (root.scrollLeft || 0) > 0)) {
+      snapshots.push({ el: root, top: root.scrollTop || 0, left: root.scrollLeft || 0 });
+    }
+    return snapshots;
+  }
+
+  function restoreScrollAncestors(snapshots) {
+    for (const snap of snapshots) {
+      try {
+        if (snap.el.scrollTop !== snap.top) snap.el.scrollTop = snap.top;
+        if (snap.el.scrollLeft !== snap.left) snap.el.scrollLeft = snap.left;
+      } catch (_e) {}
+    }
+  }
+
   // Keep exiting children in the replacement slot only until this click's animation ends.
   // A polling render may replace the slot sooner. It never replays the effect.
   function redraw(findOwner, update, expanded) {
@@ -69,8 +96,10 @@
     const findCaret = () => findOwner()?.querySelector("[data-collapse-caret]");
     const oldOwner = findOwner();
     const old = find();
+    const scrollSnapshots = captureScrollAncestors(oldOwner);
     if (!canAnimate(old)) {
       update();
+      restoreScrollAncestors(scrollSnapshots);
       return;
     }
     const oldOwnerH = oldOwner?.getBoundingClientRect().height || 0;
@@ -80,23 +109,31 @@
     update();
     const nextOwner = findOwner();
     const next = find();
-    if (!next || next === old) return;
+    if (!next || next === old) {
+      restoreScrollAncestors(scrollSnapshots);
+      return;
+    }
     rotate(findCaret(), angle);
     const newOwnerH = nextOwner?.getBoundingClientRect().height || 0;
     if (expanded) {
       const targetH = next.getBoundingClientRect().height || 0;
       const startH = Math.max(0, Math.min(targetH, targetH - (newOwnerH - oldOwnerH)));
       animate(next, measure(next, startH), measure(next, targetH));
+      restoreScrollAncestors(scrollSnapshots);
     } else if (oldSlotH > 0) {
       const finalChildren = [...next.childNodes];
       next.replaceChildren(...old.childNodes);
       next.inert = true;
+      restoreScrollAncestors(scrollSnapshots);
       const withOldOwnerH = nextOwner?.getBoundingClientRect().height || 0;
       const startH = Math.max(0, Math.min(oldSlotH, oldSlotH - (withOldOwnerH - oldOwnerH)));
       animate(next, measure(next, startH), measure(null, 0), () => {
         next.replaceChildren(...finalChildren);
         next.inert = false;
       });
+      restoreScrollAncestors(scrollSnapshots);
+    } else {
+      restoreScrollAncestors(scrollSnapshots);
     }
   }
 

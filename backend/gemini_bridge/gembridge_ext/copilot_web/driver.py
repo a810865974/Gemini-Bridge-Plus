@@ -1307,6 +1307,7 @@ class CopilotWebDriver:
         cancel_event: asyncio.Event | None, on_progress: Callable[[str], None] | None,
         total_deadline: float, t0: float, cancelled: Callable[[], CopilotWebResult],
         timed_out: Callable[[str], CopilotWebResult],
+        on_model_applied: Callable[[str, str], None] | None = None,
     ) -> dict[str, Any] | CopilotWebResult:
         tab_id = tab.get("id") or ""
         st0 = await self._wait_chat_ready(cdp, tab, cancel_event, total_deadline, t0, cancelled, timed_out)
@@ -1314,7 +1315,7 @@ class CopilotWebDriver:
             return st0
         model = str(model or "").strip() or "deep"
         try:
-            await self._select_model(
+            applied_label = await self._select_model(
                 cdp, model, str(st0.get("model_label") or ""),
                 cancel_event=cancel_event, deadline=total_deadline,
             )
@@ -1332,6 +1333,13 @@ class CopilotWebDriver:
             )
         if cancel_event is not None and cancel_event.is_set():
             return cancelled()
+        if on_model_applied:
+            resolved_label = str(applied_label or "").strip() or copilot_model_label(model)
+            if resolved_label:
+                try:
+                    on_model_applied(resolved_label, "")
+                except Exception:
+                    pass
 
         if time.monotonic() >= total_deadline:
             return timed_out(str(st0.get("url") or tab["url"]))
@@ -1444,6 +1452,7 @@ class CopilotWebDriver:
         cancel_event: asyncio.Event | None = None,
         on_progress: Callable[[str], None] | None = None,
         on_text: Callable[[str], None] | None = None,
+        on_model_applied: Callable[[str, str], None] | None = None,
     ) -> CopilotWebResult:
         clean_prompt = str(prompt or "").strip()
         if not clean_prompt:
@@ -1508,6 +1517,7 @@ class CopilotWebDriver:
                 prepared = await self._prepare_and_submit(
                     cdp, tab, clean_prompt, model, files, attach_repo_root, cancel_event,
                     on_progress, total_deadline, t0, cancelled, timed_out,
+                    on_model_applied=on_model_applied,
                 )
                 if isinstance(prepared, CopilotWebResult):
                     status = prepared.status

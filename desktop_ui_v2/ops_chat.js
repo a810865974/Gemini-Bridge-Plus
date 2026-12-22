@@ -522,7 +522,7 @@
       if (m) return { badge: isEn ? "Path Guard" : "安全边界保护", body: isEn ? `Detected path outside project root (${m[1]}). Guard triggered and dispatch was blocked.` : `检测到项目目录外的路径（${m[1]}），已触发安全边界保护，本次派发未执行。` };
       return { badge: isGuard ? (isEn ? "Dispatch Guard" : "派发保护") : (isEn ? "Not Dispatched" : "派发未执行"), body: body || cleaned };
     };
-    const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }, { suppressRequest = false, suppressTake = false } = {}) => {
+    const renderTurn = ({ first, steps: entries, jobRef: ref, firstPoll, lastPoll }, { suppressRequest = false, suppressTake = false, recipients = null } = {}) => {
       const inferEngineFromSummary = (s) => {
         const text = String(s || "").trim();
         if (/^\[AGY\b/i.test(text)) return "agy";
@@ -625,7 +625,7 @@
         : !prompt
           ? ""
           : hasPromptUiSummary
-            ? renderSummaryFold(promptUiSummary, prompt, promptRawKey, rawExpansion.get(promptRawKey) === true)
+            ? renderSummaryFold(promptUiSummary, prompt, promptRawKey, rawExpansion.get(promptRawKey) === true, { showBadge: false })
             : `<div class="td-chat-text">${esc(prompt)}</div>`;
       const reviewBadge = formatReviewBadge({ first, steps: entries, jobRef: ref }, { en });
       const primaryStatusHtml = (!running && !error && reviewBadge)
@@ -673,9 +673,32 @@
       const replyCtxStatus = hasUiSummary ? "ready" : (uiSummaryStatus || "");
       const suppressPreDispatchReply = error && (Boolean(guardNotice) || (!engine && !ctxJobId && reply === statusText));
       const hideRequest = suppressRequest && !guardNotice;
+      const recList = Array.isArray(recipients) && recipients.length ? recipients : [{ first, steps: entries, jobRef: ref }];
+      const recipientPillsHtml = recList.map((rt) => {
+        const rf = rt?.first || first;
+        const rr = rt?.jobRef || {};
+        const rEng = rf.engine || rr.engine || inferEngineFromSummary(rf.summary) || "";
+        const rBadgeEng = rEng === "gemini_web_2" ? "gemini_web_2" : isGeminiWebEngine(rEng) ? "gemini_web" : rEng;
+        const rMeta = ENGINE_META?.[rBadgeEng]
+          || { avatar: avatarSrc[rBadgeEng] || "icons/avatar-gemini.png", color: "#64748b", background: "rgba(100, 116, 139, 0.14)" };
+        const rLabel = turnModel(rf, rr, lang) || engineLabel(rEng) || (en ? "Engine" : "引擎");
+        const rErr = isError(turnStatus(rf, rr));
+        const errIcon = rErr ? `<span class="td-dispatch-err-icon" aria-hidden="true">${statusIcons.issues}</span>` : "";
+        return `<span class="td-dispatch-pill${rErr ? " is-error" : ""}" style="color:${rMeta.color};background:${rMeta.background}" title="${esc(rLabel)}">${errIcon}<img src="${rMeta.avatar}" alt="" /><span>${esc(rLabel)}</span></span>`;
+      }).join("");
+      const reqHeadHtml = guardNotice
+        ? ""
+        : `<div class="td-chat-head td-chat-meta td-dispatch-head"><strong>${en ? "Gemini · Dispatch" : "Gemini · 派发"}</strong>${recipientPillsHtml}${hasPromptUiSummary ? `<span class="td-chat-summary-badge"><span class="td-chat-pill-icon" aria-hidden="true">${statusIcons.ai}</span><span>${en ? "AI Summary" : "AI 总结"}</span></span>` : ""}</div>`;
+      const isSubEngine = engineKey === "codex" || engineKey === "agy" || engineKey === "gemini" || engineKey === "copilot_web";
+      const cancellingSet = window.__gbCancellingJobs;
+      if (!running && ctxJobId && cancellingSet?.has(ctxJobId)) cancellingSet.delete(ctxJobId);
+      const isStopping = Boolean(running && ctxJobId && cancellingSet?.has(ctxJobId));
+      const stopBtnHtml = (running && ctxJobId && isSubEngine)
+        ? `<button type="button" class="td-chat-stop-btn" data-cancel-job-id="${esc(ctxJobId)}"${isStopping ? " disabled" : ""} title="${esc(en ? "Stop running job" : "停止正在运行的任务")}">${esc(isStopping ? (en ? "Stopping…" : "停止中…") : (en ? "Stop" : "停止"))}</button>`
+        : "";
       const reqHtml = (hideRequest || (!reqBodyHtml && renderStep)) ? "" : `<div class="td-chat-message td-chat-request">
           <div class="td-chat-bubble${guardNotice ? " td-chat-guard-bubble" : ""}" data-ctx-bubble="1" data-ctx-target="prompt" data-ctx-job-id="${esc(ctxJobId)}" data-ctx-summary-status="${esc(promptCtxStatus)}">
-            ${(renderStep || guardNotice) ? "" : `<div class="td-chat-meta">${esc(turnTitle(first))}</div>`}
+            ${reqHeadHtml}
             ${reqBodyHtml}
           </div>
           ${avatarWithTime("gemini", "Gemini", reqTimeIso)}
@@ -757,7 +780,7 @@
         ${suppressPreDispatchReply ? "" : `<div class="td-chat-message">
           ${avatarWithTime(engineKey, engineName, replyTimeIso)}
           <div class="td-chat-bubble td-chat-reply-${engineKey}" data-ctx-bubble="1" data-ctx-target="reply" data-ctx-job-id="${esc(ctxJobId)}" data-ctx-summary-status="${esc(replyCtxStatus)}"${running ? ' data-ctx-running="1"' : ""}${fullLogPath ? ` data-ctx-log-path="${esc(fullLogPath)}"` : ""}>
-            <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong>${primaryStatusHtml}${badges}</div>
+            <div class="td-chat-head td-chat-meta"><strong>${esc(headerName)}</strong>${primaryStatusHtml}${badges}${stopBtnHtml}</div>
             ${replyBodyHtml}
             ${hasUiSummary ? "" : subStepsHtml}
             ${changedFilesHtml}
@@ -875,15 +898,12 @@
     const chatTimeline = turns.length ? buildChatTimeline() : [];
     const distinctEngines = new Set(turns.map((t) => String(t.first.engine || t.jobRef?.engine || "").toLowerCase()).filter(Boolean));
     const isGroupChat = distinctEngines.size >= 2;
-    const renderChatTimelineHtml = () => {
+    const planTurnNodes = (nodes) => {
       const recentPrompts = [];
       let lastTake = "";
       let lastTakeTs = -Infinity;
-      let verifyIndex = 0;
-      return chatTimeline.map((node) => {
-        if (node.kind === "verify") {
-          return renderVerifyBubble(node, verifyIndex++);
-        }
+      return nodes.map((node) => {
+        if (node.kind !== "turn") return { node };
         const rawPrompt = node.turn.first.promptPreview || node.turn.jobRef?.promptPreview || node.turn.first.summary;
         const { take, prompt } = splitModeratorTake(rawPrompt);
         const normPrompt = normalizeText(prompt);
@@ -893,18 +913,27 @@
         const matched = recentPrompts.find((prev) => isDuplicatePrompt(normPrompt, normSummary, node.ts, curEngine, prev));
         const suppressRequest = Boolean(matched);
         const suppressTake = Boolean(normTake && normTake === lastTake && Math.abs(node.ts - lastTakeTs) <= 180);
+        const recipients = [node.turn];
         if (matched) {
           if (normPrompt.length > matched.normPrompt.length) matched.normPrompt = normPrompt;
           if (!matched.normSummary && normSummary) matched.normSummary = normSummary;
+          matched.recipients.push(node.turn);
         } else if (normPrompt || normSummary) {
-          recentPrompts.push({ normPrompt, normSummary, ts: node.ts, engine: curEngine });
+          recentPrompts.push({ normPrompt, normSummary, ts: node.ts, engine: curEngine, recipients });
           if (recentPrompts.length > 6) recentPrompts.shift();
         }
         if (normTake) {
           lastTake = normTake;
           lastTakeTs = node.ts;
         }
-        return renderTurn(node.turn, { suppressRequest, suppressTake });
+        return { node, suppressRequest, suppressTake, recipients };
+      });
+    };
+    const renderChatTimelineHtml = () => {
+      let verifyIndex = 0;
+      return planTurnNodes(chatTimeline).map(({ node, suppressRequest, suppressTake, recipients }) => {
+        if (node.kind === "verify") return renderVerifyBubble(node, verifyIndex++);
+        return renderTurn(node.turn, { suppressRequest, suppressTake, recipients });
       }).join("");
     };
     if (!renderStep) {
@@ -1068,33 +1097,10 @@
           </div>
         </div>`;
       };
-      const recentPrompts = [];
-      let lastTake = "";
-      let lastTakeTs = -Infinity;
       let hostIdx = 0;
-      const streamHtml = streamNodes.map((node) => {
+      const streamHtml = planTurnNodes(streamNodes).map(({ node, suppressRequest, suppressTake, recipients }) => {
         if (node.kind === "host_ops") return renderHostOpsBubble(node, hostIdx++);
-        const rawPrompt = node.turn.first.promptPreview || node.turn.jobRef?.promptPreview || node.turn.first.summary;
-        const { take, prompt } = splitModeratorTake(rawPrompt);
-        const normPrompt = normalizeText(prompt);
-        const normSummary = normalizeText(node.turn.first.promptUiSummary || node.turn.jobRef?.promptUiSummary || "");
-        const normTake = normalizeText(take);
-        const curEngine = String(node.turn.first.engine || node.turn.jobRef?.engine || "").toLowerCase();
-        const matched = recentPrompts.find((prev) => isDuplicatePrompt(normPrompt, normSummary, node.ts, curEngine, prev));
-        const suppressRequest = Boolean(matched);
-        const suppressTake = Boolean(normTake && normTake === lastTake && Math.abs(node.ts - lastTakeTs) <= 180);
-        if (matched) {
-          if (normPrompt.length > matched.normPrompt.length) matched.normPrompt = normPrompt;
-          if (!matched.normSummary && normSummary) matched.normSummary = normSummary;
-        } else if (normPrompt || normSummary) {
-          recentPrompts.push({ normPrompt, normSummary, ts: node.ts, engine: curEngine });
-          if (recentPrompts.length > 6) recentPrompts.shift();
-        }
-        if (normTake) {
-          lastTake = normTake;
-          lastTakeTs = node.ts;
-        }
-        return renderTurn(node.turn, { suppressRequest, suppressTake });
+        return renderTurn(node.turn, { suppressRequest, suppressTake, recipients });
       }).join("");
       return { summaryHtml: "", entriesHtml: streamHtml, isUnifiedStream: true };
     }

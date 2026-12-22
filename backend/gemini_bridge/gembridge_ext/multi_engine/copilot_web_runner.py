@@ -12,7 +12,9 @@ from ..copilot_web.chat_pruner import (
     extract_copilot_chat_id, get_prune_candidates, prune_old_owned_chats, record_owned_chat,
 )
 from ..copilot_web.downloads import format_downloaded_files_note, summarize_downloaded_files
-from ..copilot_web.driver import COPILOT_HOME_URL, CopilotWebDriver, CopilotWebResult, list_copilot_tabs
+from ..copilot_web.driver import (
+    COPILOT_HOME_URL, CopilotWebDriver, CopilotWebResult, copilot_model_label, list_copilot_tabs,
+)
 from ..gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError, CdpSession
 from ..gemini_web.chrome_pool import ChromePoolConfig, ensure_chrome_running
 
@@ -84,6 +86,16 @@ async def _ensure_copilot_chrome(
     return False, rem
 
 
+def _emit_model_applied(cb: Callable[[str, str], None] | None, label: str, effort: str = "") -> None:
+    clean = str(label or "").strip()
+    clean_effort = str(effort or "").strip()
+    if cb and clean:
+        try:
+            cb(clean, clean_effort)
+        except Exception:
+            pass
+
+
 def _cancelled_result(note: str) -> dict[str, Any]:
     return {
         "status": "interrupted",
@@ -101,20 +113,27 @@ _PRUNE_TASKS: set[asyncio.Task] = set()
 
 async def _prune_in_background(driver, res, directory, port, cid):
     try:
-        async with driver._lock(), asyncio.timeout(12):
+        async with driver._lock(), asyncio.timeout(18):
             tabs = await list_copilot_tabs(port)
-            tab = next((t for t in tabs if t["id"] == res.tab_id and t["url"] == res.url), None)
+            tab = next(
+                (t for t in tabs if t["id"] == res.tab_id and (extract_copilot_chat_id(t["url"]) == cid or t["url"] == res.url)),
+                None,
+            )
             if not tab:
+                logger.debug("Copilot background cleanup skipped: tab %s not found on port %s", res.tab_id, port)
                 return
             cdp = CdpSession(tab["wsUrl"])
             try:
                 await cdp.connect(timeout=3.0)
-                if await cdp.eval("location.href", timeout=2.0) == res.url:
-                    await prune_old_owned_chats(cdp, directory, port, exclude_chat_id=cid)
+                cur_href = str(await cdp.eval("location.href", timeout=2.0) or "")
+                if extract_copilot_chat_id(cur_href) == cid or cur_href == res.url:
+                    summary = await prune_old_owned_chats(cdp, directory, port, exclude_chat_id=cid)
+                    if summary.get("deleted") or summary.get("failed"):
+                        logger.info("Copilot background cleanup on port %s: %s", port, summary)
             finally:
                 await cdp.close()
     except Exception as exc:
-        logger.debug("Copilot background cleanup failed on port %s: %s", port, exc)
+        logger.warning("Copilot background cleanup failed on port %s: %s", port, exc)
 
 
 def _maintain_owned_chats(driver, res, port, *, allow_register_new: bool) -> None:
@@ -127,6 +146,21 @@ def _maintain_owned_chats(driver, res, port, *, allow_register_new: bool) -> Non
             task.add_done_callback(_PRUNE_TASKS.discard)
     except Exception as exc:
         logger.debug("Copilot ownership update failed on port %s: %s", port, exc)
+
+
+def _make_model_notifier(on_model_applied: Callable[[str, str], None] | None) -> Callable[[str, str], None]:
+    last_emitted: tuple[str, str] | None = None
+
+    def _notify(label: str, effort: str = "") -> None:
+        nonlocal last_emitted
+        clean_label = str(label or "").strip()
+        clean_effort = str(effort or "").strip()
+        if not clean_label or (clean_label, clean_effort) == last_emitted:
+            return
+        last_emitted = (clean_label, clean_effort)
+        _emit_model_applied(on_model_applied, clean_label, clean_effort)
+
+    return _notify
 
 
 async def run_copilot_web_consult(
@@ -155,9 +189,13 @@ async def run_copilot_web_consult(
 
     driver = CopilotWebDriver(port=port, stall_timeout_s=stall_s)
     new_chat = force_new_chat or not str(conversation_id or "").strip()
+    eff_model = str(model or "").strip() or "deep"
 
     if cancel_event is not None and cancel_event.is_set():
         return _cancelled_result("cancelled before start")
+
+    _notify_model = _make_model_notifier(on_model_applied)
+    _notify_model(copilot_model_label(eff_model))
 
     try:
         cancelled_boot, eff_timeout = await _ensure_copilot_chrome(
@@ -190,12 +228,13 @@ async def run_copilot_web_consult(
         driver.ask(
             prompt,
             new_chat=new_chat, target_url="" if new_chat else target_url,
-            model=str(model or "").strip() or "deep",
+            model=eff_model,
             attach_repo_root=project_root if attach_repo else None,
             timeout_s=eff_timeout,
             cancel_event=cancel_event,
             on_progress=on_progress,
             on_text=_emit_stream_text if on_text else None,
+            **({"on_model_applied": _notify_model} if on_model_applied is not None else {}),
         )
     )
     cancel_waiter: asyncio.Task[bool] | None = None
@@ -260,11 +299,7 @@ async def run_copilot_web_consult(
         return {**_cancelled_result("cancelled by user"), "threadId": res.tab_id or "",
                 "assistantText": res.text or ""}
 
-    if on_model_applied and res.model_label:
-        try:
-            on_model_applied(res.model_label, "")
-        except Exception:
-            pass
+    _notify_model(res.model_label)
     if on_text and res.text and res.text != last_streamed_text:
         try:
             on_text(res.text)

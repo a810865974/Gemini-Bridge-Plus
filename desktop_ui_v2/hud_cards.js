@@ -24,6 +24,33 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     (replacement || list).focus?.({ preventScroll: true });
   }
 
+  function captureScrollPositions(list) {
+    const snapshots = [];
+    const seen = new Set();
+    let el = list;
+    while (el) {
+      if (!seen.has(el) && (el === list || (el.scrollTop || 0) > 0 || (el.scrollLeft || 0) > 0 || (el.scrollHeight || 0) > (el.clientHeight || 0))) {
+        seen.add(el);
+        snapshots.push({ el, top: el.scrollTop || 0, left: el.scrollLeft || 0 });
+      }
+      el = el.parentElement;
+    }
+    const root = typeof document !== "undefined" ? document.scrollingElement : null;
+    if (root && !seen.has(root) && ((root.scrollTop || 0) > 0 || (root.scrollLeft || 0) > 0)) {
+      snapshots.push({ el: root, top: root.scrollTop || 0, left: root.scrollLeft || 0 });
+    }
+    return snapshots;
+  }
+
+  function restoreScrollPositions(snapshots) {
+    for (const snap of snapshots) {
+      try {
+        if (snap.el.scrollTop !== snap.top) snap.el.scrollTop = snap.top;
+        if (snap.el.scrollLeft !== snap.left) snap.el.scrollLeft = snap.left;
+      } catch (_e) {}
+    }
+  }
+
   function replaceHudList(list, html, signature) {
     bucketNodeMaps.delete(list);
     footerNodeCache.delete(list);
@@ -32,14 +59,12 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       return;
     }
     const action = captureFocusAction(list);
-    const scrollTop = list.scrollTop;
-    const scrollLeft = list.scrollLeft;
+    const scrollSnapshots = captureScrollPositions(list);
     list.innerHTML = html;
     lastMarkup.set(list, html);
     hudListSignatures.set(list, signature);
     restoreFocusAction(list, action);
-    list.scrollTop = scrollTop;
-    list.scrollLeft = scrollLeft;
+    restoreScrollPositions(scrollSnapshots);
   }
 
   function canReconcileDom(list) {
@@ -88,8 +113,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
 
   function reconcileHudBuckets(list, items, listSignature, footerHtml = "") {
     const action = captureFocusAction(list);
-    const scrollTop = list.scrollTop;
-    const scrollLeft = list.scrollLeft;
+    const scrollSnapshots = captureScrollPositions(list);
     let nodeMap = bucketNodeMaps.get(list);
     if (!nodeMap) {
       nodeMap = new Map();
@@ -211,8 +235,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     if (action && (replacedFocused || !document.activeElement || (typeof list.contains === "function" && !list.contains(document.activeElement)))) {
       restoreFocusAction(list, action);
     }
-    list.scrollTop = scrollTop;
-    list.scrollLeft = scrollLeft;
+    restoreScrollPositions(scrollSnapshots);
   }
 
   const isOpsError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
