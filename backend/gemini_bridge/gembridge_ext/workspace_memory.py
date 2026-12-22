@@ -71,10 +71,9 @@ def normalize_section(name: str) -> str:
 
 
 def _contains_secret(text: str) -> bool:
-    for pat in _SECRET_REJECT_PATTERNS:
-        if pat.search(text):
-            return True
-    return False
+    from .redactor import contains_secret
+
+    return contains_secret(text)
 
 
 def _workspace_key(workspace_root: Path | str) -> str:

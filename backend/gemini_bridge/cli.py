@@ -752,7 +752,7 @@ def start_named_tunnel_process(token, origin, port, *, directory=None):
     env = os.environ.copy()
     env["TUNNEL_TOKEN"] = cleaned_token
     proc = subprocess.Popen(
-        [executable, "tunnel", "--no-autoupdate", "run"],
+        [executable, "tunnel", "--no-autoupdate", *quick_tunnel_protocol_args(), "run"],
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -763,12 +763,17 @@ def start_named_tunnel_process(token, origin, port, *, directory=None):
     _record_managed_tunnel(directory, proc, "named")
     if warning:
         proc._gb_tunnel_warning = warning
+    from .gembridge_ext.tunnel_watchdog import TunnelLogWatchdog
+
+    watchdog = TunnelLogWatchdog()
+    proc._gb_tunnel_watchdog = watchdog
     try:
         tail = bytearray()
         tail_lock = threading.Lock()
 
         def drain():
             while chunk := proc.stdout.read1(4096):
+                watchdog.feed_bytes(chunk)
                 with tail_lock:
                     tail.extend(chunk)
                     if len(tail) > 8192:
@@ -830,6 +835,7 @@ def run(
     stop_event=None,
     external_tunnel=None,
     on_tunnel_recovered=None,
+    reconnect_event=None,
 ):
     from .owner_auth import ensure_secret_url_token
     from .service import server
@@ -901,71 +907,31 @@ def run(
             active_tunnel = [tunnel_proc]
             watch_thread = None
 
+            from .gembridge_ext.tunnel_watchdog import run_tunnel_watch_loop
+
             def watch():
-                backoff = 2.0
-                tunnel_started_at = time.monotonic()
-                while not run_finished.is_set():
-                    if stop_event is not None and stop_event.is_set():
-                        service.should_exit = True
-                        if not run_finished.wait(timeout=2.0):
-                            service.force_exit = True
-                        return
-                    with tunnel_lock:
-                        cur_proc = active_tunnel[0]
-                    if cur_proc is not None and cur_proc.poll() is not None:
-                        if not can_recover_named:
-                            service.should_exit = True
-                            return
-                        # 仅在上次隧道稳定运行满 30s 后才重置退避，防止 2s-5s 握手失败风暴
-                        if time.monotonic() - tunnel_started_at >= 30.0:
-                            backoff = 2.0
-                        # 及时释放已退出的中间进程及其 Windows Job/管道句柄
-                        if cur_proc is not tunnel_proc or external_tunnel is not None:
-                            stop_tunnel_process(cur_proc)
-                        print(
-                            f"gemini-bridge: named tunnel exited (code={cur_proc.returncode}); "
-                            f"keeping local MCP alive and retrying in {backoff:.0f}s...",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        deadline = time.monotonic() + backoff
-                        while time.monotonic() < deadline and not run_finished.is_set():
-                            if stop_event is not None and stop_event.is_set():
-                                break
-                            run_finished.wait(min(0.2, max(0.0, deadline - time.monotonic())))
-                        if run_finished.is_set() or (stop_event is not None and stop_event.is_set()):
-                            continue
-                        try:
-                            _, new_proc = start_named_tunnel_process(
-                                token_arg, origin, port, directory=directory,
-                            )
-                            with tunnel_lock:
-                                if run_finished.is_set() or (stop_event is not None and stop_event.is_set()):
-                                    stop_tunnel_process(new_proc)
-                                    continue
-                                active_tunnel[0] = new_proc
-                            if on_tunnel_recovered is not None:
-                                try:
-                                    on_tunnel_recovered(new_proc)
-                                except Exception:
-                                    pass
-                            tunnel_started_at = time.monotonic()
-                            backoff = min(30.0, backoff * 2.0)
-                            print("gemini-bridge: named tunnel recovered.", file=sys.stderr, flush=True)
-                        except Exception as exc:
-                            print(
-                                f"gemini-bridge: named tunnel recovery failed: {exc}",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                            backoff = min(30.0, backoff * 2.0)
-                        continue
-                    run_finished.wait(0.2)
+                run_tunnel_watch_loop(
+                    service=service,
+                    run_finished=run_finished,
+                    tunnel_lock=tunnel_lock,
+                    active_tunnel=active_tunnel,
+                    initial_tunnel_proc=tunnel_proc,
+                    external_tunnel=external_tunnel,
+                    can_recover_named=can_recover_named,
+                    stop_event=stop_event,
+                    reconnect_event=reconnect_event,
+                    start_named_tunnel=lambda: start_named_tunnel_process(
+                        token_arg, origin, port, directory=directory,
+                    ),
+                    stop_tunnel=stop_tunnel_process,
+                    on_tunnel_recovered=on_tunnel_recovered,
+                    monotonic=time.monotonic,
+                )
 
             try:
                 if on_ready is not None:
                     on_ready(origin, service, mcp_path, auth_mode)
-                if tunnel_proc is not None or stop_event is not None:
+                if tunnel_proc is not None or stop_event is not None or reconnect_event is not None:
                     watch_thread = threading.Thread(target=watch, daemon=True)
                     watch_thread.start()
                 print(f"MCP endpoint: {origin}{mcp_path}", flush=True)

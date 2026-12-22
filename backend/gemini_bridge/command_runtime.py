@@ -189,8 +189,12 @@ class Job:
         state = "running"
         if self.done.is_set():
             state = self.stop_reason or ("succeeded" if self.proc.returncode == 0 else "failed")
-        out = self.stdout[-tail_bytes:].decode("utf-8", "replace")
-        err = self.stderr[-tail_bytes:].decode("utf-8", "replace")
+        from .gembridge_ext.redactor import redact_json, redact_text
+
+        state_dir_hint = self.log.directory.parent if self.log.directory else None
+        guard_bytes = tail_bytes + 512
+        out = redact_text(self.stdout[-guard_bytes:].decode("utf-8", "replace"), state_dir=state_dir_hint)[-tail_bytes:]
+        err = redact_text(self.stderr[-guard_bytes:].decode("utf-8", "replace"), state_dir=state_dir_hint)[-tail_bytes:]
         compacted = None
         full_log_path = None
         full_log_lines = None
@@ -204,7 +208,6 @@ class Job:
                 full_log_path = self.log.path
                 full_log_lines = self.log.lines
             total_bytes = len(self.stdout) + len(self.stderr)
-            state_dir_hint = self.log.directory.parent if self.log.directory else None
             auto_compact = False
             if not compact:
                 from .gembridge_ext.compact import should_auto_compact
@@ -217,15 +220,18 @@ class Job:
             if compact or auto_compact:
                 from .gembridge_ext.compact import compact_command_output
 
-                full_out = self.stdout.decode("utf-8", "replace")
-                full_err = self.stderr.decode("utf-8", "replace")
+                full_out = redact_text(self.stdout.decode("utf-8", "replace"), state_dir=state_dir_hint)
+                full_err = redact_text(self.stderr.decode("utf-8", "replace"), state_dir=state_dir_hint)
                 spill_info = {"log_path": full_log_path} if full_log_path else None
-                compacted = compact_command_output(
-                    full_out,
-                    full_err,
-                    exit_code=self.proc.returncode or 0,
-                    state_directory=state_dir_hint,
-                    spill_info=spill_info,
+                compacted = redact_json(
+                    compact_command_output(
+                        full_out,
+                        full_err,
+                        exit_code=self.proc.returncode or 0,
+                        state_directory=state_dir_hint,
+                        spill_info=spill_info,
+                    ),
+                    state_dir=state_dir_hint,
                 )
                 if auto_compact:
                     compacted["auto_compacted"] = True

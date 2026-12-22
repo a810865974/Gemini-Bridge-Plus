@@ -814,6 +814,19 @@ class Permissions:
             )
         except Exception:
             pass
+        _REDACT_EXEMPT_TOOLS = frozenset({
+            "read_file", "project_inspect", "list_directory", "git_read",
+            "read_image", "parse_doc", "apply_patch", "patch_project_files",
+            "write_file", "write_project_files",
+        })
+        should_redact = name not in _REDACT_EXEMPT_TOOLS
+        if should_redact and isinstance(raw, (dict, list, tuple, str)):
+            try:
+                from .gembridge_ext.redactor import redact_json
+
+                raw = redact_json(raw, state_dir=self.store.directory)
+            except Exception:
+                pass
         if file_cards := getattr(self, "file_cards", None):
             file_cards.publish(name, raw, session)
         converted = tool.fn_metadata.convert_result(raw)
@@ -822,6 +835,18 @@ class Permissions:
         else:
             blocks, data = converted if isinstance(converted, tuple) else (converted, None)
             result = types.CallToolResult(content=blocks, structuredContent=data)
+        if should_redact:
+            try:
+                from .gembridge_ext.redactor import redact_json, redact_text
+
+                if result.content:
+                    for block in result.content:
+                        if getattr(block, "type", None) == "text" and isinstance(getattr(block, "text", None), str):
+                            block.text = redact_text(block.text, state_dir=self.store.directory)
+                if result.structuredContent is not None:
+                    result.structuredContent = redact_json(result.structuredContent, state_dir=self.store.directory)
+            except Exception:
+                pass
         if executing_job.get()[1] is None:
             return self.attach_notes(
                 result,

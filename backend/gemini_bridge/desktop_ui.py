@@ -471,6 +471,8 @@ class ServiceController:
         self._tunnel_proc = None
         self._tunnel_origin = ""
         self._tunnel_key = None
+        self._reconnect_event: threading.Event | None = None
+        self._reconnect_lock = threading.Lock()
 
     def status(self) -> dict:
         with self._lock:
@@ -530,10 +532,12 @@ class ServiceController:
             self._run_seq += 1
             seq = self._run_seq
             stop_event = threading.Event()
+            reconnect_event = threading.Event()
             self._stop_event = stop_event
+            self._reconnect_event = reconnect_event
             self._service = None
             self._lifecycle = "starting"
-            self._active_mode = prefs["mode"]
+            self._active_mode, self._active_named_tunnel = prefs["mode"], bool(prefs["mode"] == "tunnel" and ((prefs.get("tunnelToken") or "").strip() or (os.environ.get("GEMINI_BRIDGE_TUNNEL_TOKEN") or "").strip()))
             self._active_auth = prefs["authMode"]
             self._origin = ""
             self._mcp_path = ""
@@ -675,18 +679,14 @@ class ServiceController:
                             else:
                                 stop_tunnel_process(new_proc)
 
-                        run_kwargs = {
-                            "mode": prefs["mode"],
-                            "on_ready": on_ready,
-                            "stop_event": stop_event,
-                            "external_tunnel": external_tunnel,
-                        }
-                        try:
-                            import inspect as _inspect
-                            if "on_tunnel_recovered" in _inspect.signature(run_fn).parameters:
-                                run_kwargs["on_tunnel_recovered"] = on_tunnel_recovered
-                        except (TypeError, ValueError):
-                            pass
+                        from .gembridge_ext.tunnel_watchdog import attach_optional_run_kwargs
+
+                        run_kwargs = attach_optional_run_kwargs(
+                            run_fn,
+                            {"mode": prefs["mode"], "on_ready": on_ready, "stop_event": stop_event, "external_tunnel": external_tunnel},
+                            on_tunnel_recovered=on_tunnel_recovered,
+                            reconnect_event=reconnect_event,
+                        )
                         run_fn(self.directory, args, **run_kwargs)
                         tunnel_proc = current_tunnel_proc[0]
                         if tunnel_proc is not None and not stop_event.is_set():
@@ -698,13 +698,14 @@ class ServiceController:
                                     "If the MCP URL changes, re-add the connector using the new URL."
                                 )
                     else:
-                        run_fn(
-                            self.directory,
-                            args,
-                            mode=prefs["mode"],
-                            on_ready=on_ready,
-                            stop_event=stop_event,
+                        from .gembridge_ext.tunnel_watchdog import attach_optional_run_kwargs
+
+                        run_kwargs = attach_optional_run_kwargs(
+                            run_fn,
+                            {"mode": prefs["mode"], "on_ready": on_ready, "stop_event": stop_event},
+                            reconnect_event=reconnect_event,
                         )
+                        run_fn(self.directory, args, **run_kwargs)
                 except BaseException as exc:
                     failed_proc = created_tunnel_proc
                     if failed_proc is None and external_tunnel is not None:
@@ -793,6 +794,41 @@ class ServiceController:
         if not stopped.get("ok"):
             return stopped
         return self.start(config)
+
+    def reconnect_tunnel(self) -> dict:
+        with self._lock:
+            running = (
+                self._worker is not None
+                and self._worker.is_alive()
+                and self._lifecycle in ("running", "starting")
+            )
+            if not running:
+                return {**self.status(), "ok": False, "error": "Service is not running."}
+            if self._active_mode != "tunnel":
+                return {**self.status(), "ok": False, "error": "Tunnel reconnect is only available in tunnel mode."}
+            is_named = bool(getattr(self, "_active_named_tunnel", False))
+            reconnect_event = self._reconnect_event
+            tunnel_proc = self._tunnel_proc
+        if is_named:
+            if reconnect_event is not None:
+                reconnect_event.set()
+            elif tunnel_proc is not None:
+                from .cli import stop_tunnel_process
+
+                stop_tunnel_process(tunnel_proc)
+            else:
+                return {**self.status(), "ok": False, "error": "No active tunnel handle to reconnect."}
+            return {**self.status(), "ok": True, "reconnecting": True, "tunnelType": "named"}
+        if not self._reconnect_lock.acquire(blocking=False):
+            return {**self.status(), "ok": False, "error": "Tunnel reconnect already in progress."}
+        try:
+            stopped = self._stop_worker(keep_tunnel=False)
+            if not stopped.get("ok"):
+                return stopped
+            res = self.start()
+            return {**res, "reconnecting": bool(res.get("ok")), "tunnelType": "quick"}
+        finally:
+            self._reconnect_lock.release()
 
     @staticmethod
     def _restore_secret_file(secret_path: Path, had_secret: bool, previous_bytes: bytes | None) -> None:
@@ -1103,6 +1139,11 @@ class DesktopBridgeApi:
         if self._controller is None:
             return {"ok": False, "error": t("desktop.standalone_mode", directory=self.directory)}
         return self._controller.restart(config)
+
+    def reconnect_tunnel(self) -> dict:
+        if self._controller is None:
+            return {"ok": False, "error": t("desktop.standalone_mode", directory=self.directory)}
+        return self._controller.reconnect_tunnel()
 
     def rotate_secret_url(self) -> dict:
         directory = self.directory
@@ -2559,17 +2600,11 @@ def run_desktop_companion(
         items.append(pystray.MenuItem(label("desktop.tray_copy_mcp_url"), copy_endpoint_action))
         if controller is not None:
             items.append(pystray.MenuItem(service_label, toggle_service_action))
+            items.append(pystray.MenuItem(lambda _i: "重连隧道" if lang == "zh-CN" else "Reconnect Tunnel", lambda _i, _m: threading.Thread(target=controller.reconnect_tunnel, daemon=True).start(), enabled=lambda _i: controller.status()["lifecycle"] in ("running", "starting") and controller.status().get("mode") == "tunnel"))
         items.extend([
-            pystray.MenuItem(
-                label("desktop.tray_pin_window"),
-                toggle_pin_action,
-                checked=lambda _item: api.user_pinned,
-            ),
+            pystray.MenuItem(label("desktop.tray_pin_window"), toggle_pin_action, checked=lambda _item: api.user_pinned),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem(
-                lambda _item: "重启应用" if lang == "zh-CN" else "Restart App",
-                lambda _i, _m: restart_all(),
-            ),
+            pystray.MenuItem(lambda _item: "重启应用" if lang == "zh-CN" else "Restart App", lambda _i, _m: restart_all()),
             pystray.MenuItem(label("desktop.tray_quit"), lambda _i, _m: shutdown_all()),
         ])
         menu = pystray.Menu(*items)

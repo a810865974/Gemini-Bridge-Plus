@@ -1,8 +1,8 @@
 """Per-job output capture. Keep stream bytes separate until atomic publication."""
+import codecs
 from contextvars import ContextVar
 import logging
 from pathlib import Path
-import shutil
 import tempfile
 import time
 import uuid
@@ -59,6 +59,10 @@ class RawLog:
             with tmp.open("xb") as out:
                 if __import__("os").name != "nt":
                     tmp.chmod(0o600)
+                from .redactor import max_secret_length, redact_text, safe_stream_cut
+
+                state_root = self.directory.parent if self.directory else None
+                overlap = max(4096, max_secret_length(state_root) + 512)
                 for err, src in sorted(self.streams.items()):
                     header = b"=== STDERR ===\n" if err else b"=== STDOUT ===\n"
                     if out.tell():
@@ -66,7 +70,33 @@ class RawLog:
                     out.write(header)
                     self.lines += header.count(b"\n")
                     src.seek(0)
-                    shutil.copyfileobj(src, out, 65536)
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    carry = ""
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        buf = carry + decoder.decode(chunk, final=False)
+                        if len(buf) > overlap:
+                            limit = len(buf) - overlap
+                            nl = buf.rfind("\n", 0, limit)
+                            cut = (nl + 1) if nl >= 0 else limit
+                            cut = safe_stream_cut(buf, cut, state_dir=state_root)
+                            if cut > 0 and "-----BEGIN" in buf[:cut]:
+                                begin_pos = buf[:cut].rfind("-----BEGIN")
+                                end_pos = buf[:cut].rfind("-----END")
+                                if begin_pos > end_pos and (len(buf) - begin_pos) <= 65536:
+                                    cut = begin_pos
+                            if cut > 0:
+                                out.write(redact_text(buf[:cut], state_dir=state_root).encode("utf-8"))
+                                carry = buf[cut:]
+                            else:
+                                carry = buf
+                        else:
+                            carry = buf
+                    tail = carry + decoder.decode(b"", final=True)
+                    if tail:
+                        out.write(redact_text(tail, state_dir=state_root).encode("utf-8"))
             tmp.replace(target)
             self.path = str(target)
             self.lines += 1

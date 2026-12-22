@@ -202,6 +202,14 @@ _ENSURE_SIDEBAR_JS = r"""
 
 _DISMISS_POPUPS_JS = r"""
 (() => {
+  const dialogs = Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]'));
+  for (const dlg of dialogs) {
+    const cancelBtn = dlg.querySelector('[data-test-id="cancel-button"]')
+      || Array.from(dlg.querySelectorAll('button')).find((b) => /取消|\bcancel\b/i.test(String(b.textContent || '').trim()) || /取消|\bcancel\b/i.test(String(b.getAttribute?.('aria-label') || '').trim()));
+    if (cancelBtn) {
+      try { cancelBtn.click(); } catch (_e) {}
+    }
+  }
   const target = document.activeElement || document.body || document.documentElement;
   if (target) {
     for (const type of ['keydown', 'keyup']) {
@@ -302,17 +310,35 @@ def _build_delete_chat_js(chat_id: str) -> str:
     if (deleteBtn) break;
   }}
   if (!deleteBtn) return {{ status: 'failed', reason: 'no_delete_button' }};
+  const deleteClickEl = clickTarget(deleteBtn);
   clickTarget(deleteBtn).click();
 
+  const isVisibleBtn = (el) => {{
+    if (!el || el === deleteBtn || el === deleteClickEl) return false;
+    if (deleteBtn.contains && deleteBtn.contains(el)) return false;
+    if (el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) return false;
+    if (typeof el.getBoundingClientRect === 'function') {{
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+    }}
+    return true;
+  }};
+
   let confirmBtn = null;
-  for (let i = 0; i < 12; i++) {{
+  for (let i = 0; i < 20; i++) {{
     await sleep(80);
-    confirmBtn = document.querySelector('[data-test-id="confirm-button"]');
-    if (!confirmBtn) {{
-      const dialog = document.querySelector('mat-dialog-container, [role="dialog"], .cdk-overlay-pane');
-      if (dialog) {{
-        const btns = Array.from(dialog.querySelectorAll('button'));
-        confirmBtn = btns.find(matchesDelete) || null;
+    const dialogs = Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]'));
+    for (const dialog of dialogs.reverse()) {{
+      const byTestId = dialog.querySelector('[data-test-id="confirm-button"]');
+      if (byTestId && isVisibleBtn(clickTarget(byTestId))) {{
+        confirmBtn = clickTarget(byTestId);
+        break;
+      }}
+      const btns = Array.from(dialog.querySelectorAll('button')).filter(isVisibleBtn);
+      const foundConfirm = btns.find(matchesDelete) || null;
+      if (foundConfirm) {{
+        confirmBtn = foundConfirm;
+        break;
       }}
     }}
     if (confirmBtn) break;
@@ -320,9 +346,11 @@ def _build_delete_chat_js(chat_id: str) -> str:
   if (!confirmBtn) return {{ status: 'failed', reason: 'no_confirm_button' }};
   clickTarget(confirmBtn).click();
 
-  for (let i = 0; i < 15; i++) {{
+  for (let i = 0; i < 20; i++) {{
     await sleep(100);
-    if (!findItem()) return {{ status: 'deleted' }};
+    if (!findItem() && !document.querySelector('mat-dialog-container, [role="dialog"], [role="alertdialog"]')) {{
+      return {{ status: 'deleted' }};
+    }}
   }}
   return {{ status: 'failed', reason: 'item_still_present' }};
 }})()
