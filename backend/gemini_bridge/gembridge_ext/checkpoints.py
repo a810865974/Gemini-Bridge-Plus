@@ -30,6 +30,8 @@ class CheckpointStore:
         self.root = (root if root is not None else state_dir() / "checkpoints").resolve()
         self._summary_lock = threading.Lock()
         self._summary_cache: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+        self._list_cache_sig: tuple[int, int] | None = None
+        self._list_cache_items: list[dict[str, Any]] | None = None
 
     def _ensure_dir(self) -> Path:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -271,6 +273,8 @@ class CheckpointStore:
     def _discard_summary(self, path: Path) -> None:
         with self._summary_lock:
             self._summary_cache.pop(path, None)
+            self._list_cache_sig = None
+            self._list_cache_items = None
 
     def _checkpoint_summary(self, path: Path) -> dict[str, Any]:
         with self._summary_lock:
@@ -309,32 +313,55 @@ class CheckpointStore:
         copy: bool = True,
     ) -> list[dict[str, Any]]:
         """List checkpoint summaries; pass copy=False only for read-only callers that do not mutate entries."""
-        with self._summary_lock:
-            if not self.root.is_dir():
-                self._summary_cache.clear()
-                return []
-            files = sorted(self.root.glob("cp_*.json"), key=lambda p: p.name, reverse=True)
-            for stale in self._summary_cache.keys() - set(files):
-                del self._summary_cache[stale]
         cap = max(1, min(limit, MAX_CHECKPOINTS))
+        try:
+            dir_mtime_ns = int(self.root.stat().st_mtime_ns)
+            cp_entries: list[tuple[str, int, int]] = []
+            for e in os.scandir(self.root):
+                if e.name.startswith("cp_") and e.name.endswith(".json"):
+                    st = e.stat(follow_symlinks=False)
+                    cp_entries.append((e.name, int(st.st_mtime_ns), int(st.st_size)))
+            cp_entries.sort(key=lambda item: item[0], reverse=True)
+        except OSError:
+            with self._summary_lock:
+                self._summary_cache.clear()
+                self._list_cache_sig = None
+                self._list_cache_items = None
+            return []
+        dir_sig = (dir_mtime_ns, tuple(cp_entries[:MAX_CHECKPOINTS]))
+        with self._summary_lock:
+            cached = self._list_cache_items if self._list_cache_sig == dir_sig else None
+        if cached is None:
+            files = [self.root / name for name, _, _ in cp_entries]
+            with self._summary_lock:
+                for stale in self._summary_cache.keys() - set(files):
+                    del self._summary_cache[stale]
+            built: list[dict[str, Any]] = []
+            for p in files[:MAX_CHECKPOINTS]:
+                try:
+                    built.append(self._checkpoint_summary(p))
+                except Exception:
+                    continue
+            with self._summary_lock:
+                self._list_cache_sig = dir_sig
+                self._list_cache_items = built
+            cached = built
+        if allowed_root is None and not project:
+            sliced = cached[:cap]
+            return [deepcopy(s) for s in sliced] if copy else list(sliced)
         out: list[dict[str, Any]] = []
-        for p in files:
+        for summary in cached:
             if len(out) >= cap:
                 break
-            try:
-                summary = self._checkpoint_summary(p)
-                if allowed_root is not None:
-                    # Resolve current filesystem paths even when the metadata is cached.
-                    rec_files = summary["files"]
-                    if not rec_files or not all(
-                        self._path_within_root(str(f.get("path") or ""), allowed_root) for f in rec_files
-                    ):
-                        continue
-                elif project and str(summary["project"] or "").strip() != project:
+            if allowed_root is not None:
+                rec_files = summary["files"]
+                if not rec_files or not all(
+                    self._path_within_root(str(f.get("path") or ""), allowed_root) for f in rec_files
+                ):
                     continue
-                out.append(deepcopy(summary) if copy else summary)
-            except Exception:
+            elif project and str(summary["project"] or "").strip() != project:
                 continue
+            out.append(deepcopy(summary) if copy else summary)
         return out
 
     def delete_checkpoints(self, cp_ids: Iterable[str]) -> int:

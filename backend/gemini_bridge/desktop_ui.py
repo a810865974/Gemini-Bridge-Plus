@@ -231,8 +231,8 @@ class LocalStaticAssetServer:
     def hud_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/hud.html?desktop=1"
 
-    def task_detail_url(self, task_id: str = "") -> str:
-        q = f"&taskId={quote(str(task_id), safe='')}" if task_id else ""
+    def task_detail_url(self, task_id: str = "", *, prewarm: bool = False) -> str:
+        q = f"&taskId={quote(str(task_id), safe='')}" if task_id else ("&prewarm=1" if prewarm else "")
         return f"http://127.0.0.1:{self.port}/task_detail.html?desktop=1{q}"
 
     @property
@@ -1860,7 +1860,7 @@ def _load_tray_image(ui_dir: Path):
     return img
 
 
-def _make_desktop_cleanup(on_shutdown, hub_prewarm_timer):
+def _make_desktop_cleanup(on_shutdown, *timers):
     lock = threading.Lock()
     done = threading.Event()
     started = False
@@ -1882,7 +1882,9 @@ def _make_desktop_cleanup(on_shutdown, hub_prewarm_timer):
             done.wait(timeout=8.0)
             return
         try:
-            hub_prewarm_timer.cancel()
+            for timer in timers:
+                if timer is not None:
+                    timer.cancel()
             try:
                 if on_shutdown is not None:
                     on_shutdown()
@@ -1912,6 +1914,65 @@ def _setup_auto_mention_and_pill(directory: Path, dock_follower, runtime: Deskto
     except Exception:
         logger.warning("Auto-mention pill setup failed", exc_info=True)
         return {"get_pill_hwnd": lambda: 0, "stop": lambda: None}
+
+
+def _create_detail_window(
+    webview, assets, api, runtime: DesktopRuntime, exiting: threading.Event,
+    *, title: str, tid: str = "", hidden: bool = False,
+):
+    dw = webview.create_window(
+        title=title,
+        url=assets.task_detail_url(tid, prewarm=hidden and not tid),
+        js_api=api,
+        width=1040,
+        height=700,
+        min_size=(760, 480),
+        resizable=True,
+        hidden=hidden,
+    )
+
+    def _on_detail_closing():
+        with runtime.lock:
+            runtime.set_detail_visible(False)
+            hide_seq = runtime.bump_detail_hide_seq()
+        if not exiting.is_set():
+            def _clear_and_hide() -> None:
+                try:
+                    dw.evaluate_js(
+                        f"window.__gbClearTaskDetail && window.__gbClearTaskDetail({hide_seq})"
+                    )
+                except Exception:
+                    pass
+                time.sleep(0.04)
+                if runtime.should_hide_detail(hide_seq):
+                    try:
+                        dw.hide()
+                    except Exception:
+                        pass
+            threading.Thread(target=_clear_and_hide, daemon=True, name="gb-detail-hide").start()
+            return False
+        return True
+
+    dw.events.closing += _on_detail_closing
+    return dw
+
+
+def _prewarm_detail_window_bg(
+    webview, assets, api, runtime: DesktopRuntime, exiting: threading.Event,
+    lock: threading.Lock, *, title: str,
+) -> None:
+    if exiting.is_set():
+        return
+    with lock:
+        with runtime.lock:
+            if runtime.detail_window is not None or exiting.is_set():
+                return
+        try:
+            dw = _create_detail_window(webview, assets, api, runtime, exiting, title=title, tid="", hidden=True)
+            with runtime.lock:
+                runtime.set_detail_window(dw, visible=False)
+        except Exception:
+            logger.debug("Detail window prewarm skipped", exc_info=True)
 
 
 def run_desktop_companion(
@@ -2099,9 +2160,11 @@ def run_desktop_companion(
         if dw is not None:
             try:
                 if tid:
-                    dw.evaluate_js(
-                        f"window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)}, {open_seq})"
+                    loaded_ok = dw.evaluate_js(
+                        f"Boolean(window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)}, {open_seq}))"
                     )
+                    if not loaded_ok:
+                        dw.load_url(assets.task_detail_url(tid))
                 dw.show()
                 dw.restore()
                 return {"ok": True, "created": False}
@@ -2118,47 +2181,19 @@ def run_desktop_companion(
                     existing = False
             if not existing:
                 detail_title = _plus_window_title("Task Details" if lang == "en" else "任务详情")
-                dw = webview.create_window(
-                    title=detail_title,
-                    url=assets.task_detail_url(tid),
-                    js_api=api,
-                    width=1040,
-                    height=700,
-                    min_size=(760, 480),
-                    resizable=True,
+                dw = _create_detail_window(
+                    webview, assets, api, runtime, exiting, title=detail_title, tid=tid, hidden=False,
                 )
-
-                def _on_detail_closing():
-                    with runtime.lock:
-                        runtime.set_detail_visible(False)
-                        hide_seq = runtime.bump_detail_hide_seq()
-                    if not exiting.is_set():
-                        def _clear_and_hide() -> None:
-                            try:
-                                dw.evaluate_js(
-                                    f"window.__gbClearTaskDetail && window.__gbClearTaskDetail({hide_seq})"
-                                )
-                            except Exception:
-                                pass
-                            time.sleep(0.04)
-                            if runtime.should_hide_detail(hide_seq):
-                                try:
-                                    dw.hide()
-                                except Exception:
-                                    pass
-                        threading.Thread(target=_clear_and_hide, daemon=True, name="gb-detail-hide").start()
-                        return False
-                    return True
-
-                dw.events.closing += _on_detail_closing
                 with runtime.lock:
                     runtime.set_detail_window(dw, visible=True)
         if existing:
             try:
                 if tid:
-                    dw.evaluate_js(
-                        f"window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)}, {open_seq})"
+                    loaded_ok = dw.evaluate_js(
+                        f"Boolean(window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)}, {open_seq}))"
                     )
+                    if not loaded_ok:
+                        dw.load_url(assets.task_detail_url(tid))
                 dw.show()
                 dw.restore()
                 return {"ok": True, "created": False}
@@ -2456,15 +2491,29 @@ def run_desktop_companion(
             api._hub_status(refresh=True)
         except Exception:
             pass
+        try:
+            from .gembridge_ext.hub_hud_ops import _hud_checkpoint_store
+
+            _hud_checkpoint_store((directory / "checkpoints").resolve()).list_checkpoints(limit=100, copy=False)
+        except Exception:
+            pass
 
     hub_prewarm_timer = threading.Timer(0.5, _prewarm_hub_status)
     hub_prewarm_timer.daemon = True
-    cleanup_desktop = _make_desktop_cleanup(on_shutdown, hub_prewarm_timer)
+    detail_prewarm_timer = threading.Timer(
+        2.5,
+        _prewarm_detail_window_bg,
+        args=(webview, assets, api, runtime, exiting, _detail_open_lock),
+        kwargs={"title": _plus_window_title("Task Details" if lang == "en" else "任务详情")},
+    )
+    detail_prewarm_timer.daemon = True
+    cleanup_desktop = _make_desktop_cleanup(on_shutdown, hub_prewarm_timer, detail_prewarm_timer)
 
     def on_loaded():
         watcher.start()
         start_tray()
         hub_prewarm_timer.start()
+        detail_prewarm_timer.start()
         hud_opened = False
         if pending_restart is not None:
             clear_restart_state(directory)

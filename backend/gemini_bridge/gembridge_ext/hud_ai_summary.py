@@ -57,20 +57,23 @@ def _extract_hud_ai_take(text: str, *, limit: int = 0) -> str:
 def _hud_ai_cards(
     directory: Path, lang: str,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, str]]:
-    from ..control_store import Store
+    from ..control_store import get_store
     from ..native_host import health
 
     activity, active, usage = [], [], []
     ctrl_path = directory / "control.sqlite3"
     if ctrl_path.is_file():
         instance, _ = health(directory)
-        store = Store(ctrl_path, note_instance=instance or "")
+        store = get_store(ctrl_path, note_instance=instance or "")
         if instance:
-            active = store.dashboard(instance).get("activeCalls") or []
+            active = store.active_calls(instance)
         with store.read_snapshot() as snapshot:
             cursor = None
-            while True:
-                page = store.activity(cursor, limit=200, snapshot=snapshot)
+            row_cap = 2000
+            while len(activity) < row_cap:
+                page = store.activity(
+                    cursor, limit=min(200, row_cap - len(activity)), snapshot=snapshot, include_log=False,
+                )
                 activity.extend(page["items"])
                 cursor = page["nextCursor"]
                 if not cursor:
@@ -80,10 +83,11 @@ def _hud_ai_cards(
             for row in (*activity, *active)
             for jid in _extract_step_job_ids(row)
         }
-        persisted = store.list_engine_usage(limit=1000, include_handoff_content=True)
-        persisted.extend(store.list_engine_usage(
-            job_ids=job_ids - {row["jobId"] for row in persisted}, include_handoff_content=True,
-        ))
+        persisted = (
+            store.list_engine_usage(job_ids=job_ids, include_handoff_content=True, include_previews=True)
+            if job_ids
+            else []
+        )
         usage = [*store.list_live_engine_prompts(), *persisted]
 
     live = get_multi_engine_manager(directory).list_jobs(limit=0, include_running=True)

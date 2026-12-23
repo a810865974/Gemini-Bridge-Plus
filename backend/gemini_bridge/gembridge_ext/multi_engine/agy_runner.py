@@ -104,7 +104,25 @@ async def _fetch_agy_models_official() -> dict[str, Any]:
 _AGY_FILE_TOOLS = {
     "write_to_file", "replace_file_content", "multi_replace_file_content",
     "write_file", "edit_file", "create_file", "write", "edit", "multi_edit",
+    "apply_edits", "fast_apply_edits", "mcp_agy-fast_fast_apply_edits",
 }
+
+
+def _extract_agy_file_paths(args: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for key in ("TargetFile", "file_path", "path", "Path", "FilePath", "filePath", "target_file"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            paths.append(val.strip())
+            break
+    edits = args.get("edits")
+    if isinstance(edits, list):
+        for item in edits:
+            if isinstance(item, dict):
+                p = item.get("path") or item.get("file_path") or item.get("TargetFile")
+                if isinstance(p, str) and p.strip() and p.strip() not in paths:
+                    paths.append(p.strip())
+    return paths
 
 
 def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
@@ -117,7 +135,14 @@ def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
             turn.session = cid.strip()
     step_usage = step.get("usage")
     if isinstance(step_usage, dict):
-        turn.tokens(step_usage, None)
+        step_key = step.get("step_id")
+        if step_key is None:
+            step_key = step.get("step_index")
+        if step_key is None:
+            step_key = event.get("step_id")
+        if step_key is None:
+            step_key = event.get("step_index")
+        turn.tokens(step_usage, None, step_key=step_key)
     for summary_data in (event, result):
         summary_usage = summary_data.get("usage")
         if isinstance(summary_usage, dict):
@@ -189,12 +214,16 @@ def _agy_event(turn: TurnRuntime, event: dict[str, Any]) -> None:
             else:
                 progress("command", command=command or name, started=not turn.commands)
         else:
-            if completed and not error and name.lower() in _AGY_FILE_TOOLS:
-                for key in ("TargetFile", "file_path", "path", "Path", "FilePath", "filePath", "target_file"):
-                    path = args.get(key)
-                    if isinstance(path, str) and path.strip():
-                        turn.file_changed(path=path)
-                        break
+            if name.lower() in _AGY_FILE_TOOLS:
+                if failed or error:
+                    for path in _extract_agy_file_paths(args):
+                        turn.file_changed(path=path, state="failed")
+                elif completed:
+                    for path in _extract_agy_file_paths(args):
+                        turn.file_changed(path=path, state="edited")
+                else:
+                    for path in _extract_agy_file_paths(args):
+                        turn.file_changed(path=path, state="editing")
             if completed or failed:
                 if typ not in ("", "user_input", "system_message"):
                     turn.progress("tool_done", name=name)

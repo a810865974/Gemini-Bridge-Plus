@@ -735,6 +735,25 @@
         }
         return out;
       })();
+      const liveChangedFiles = (() => {
+        if (!running || changedFiles.length) return [];
+        const raw = [
+          ...(Array.isArray(first.liveChangedFiles) ? first.liveChangedFiles : []),
+          ...(Array.isArray(ref.liveChangedFiles) ? ref.liveChangedFiles : []),
+        ];
+        const byPath = new Map();
+        for (const item of raw) {
+          const p = typeof item === "string" ? item.trim() : String(item?.path || "").trim();
+          if (!p) continue;
+          const st = typeof item === "object" && item?.state === "editing" ? "editing" : "edited";
+          const key = normalizedPath(p);
+          const prev = byPath.get(key);
+          if (!prev) byPath.set(key, { path: p, state: st });
+          else if (st === "editing") prev.state = "editing";
+        }
+        return [...byPath.values()];
+      })();
+      const spinIconHtml = '<svg class="td-spin-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.7h-2.7"/></svg>';
       const changedFilesHtml = changedFiles.length
         ? (() => {
           const rows = changedFiles.every(absolutePath)
@@ -773,7 +792,32 @@
             ).join("")}</ul>
           </div>`;
         })()
-        : "";
+        : liveChangedFiles.length
+          ? (() => {
+            const rows = liveChangedFiles.map((entry) => {
+              const norm = normalizedPath(entry.path);
+              const lastSlash = norm.lastIndexOf("/");
+              return { full: entry.path, directory: norm.slice(0, lastSlash + 1), name: norm.slice(lastSlash + 1), state: entry.state };
+            });
+            const title = en ? `Editing files (${rows.length})` : `正在修改（${rows.length}）`;
+            const nameCounts = new Map();
+            for (const r of rows) nameCounts.set(r.name, (nameCounts.get(r.name) || 0) + 1);
+            const pills = rows.map((row) => {
+              let label = row.name;
+              if ((nameCounts.get(row.name) || 0) > 1 && row.directory) {
+                const parent = row.directory.replace(/\/$/, "").split("/").pop();
+                if (parent) label = `${parent}/${row.name}`;
+              }
+              const isEditing = row.state === "editing";
+              const cls = isEditing ? " td-file-pill-editing" : " td-file-pill-edited";
+              return `<span class="td-file-pill${cls}" title="${esc(row.full)}">${isEditing ? spinIconHtml : ""}<span>${esc(label)}</span></span>`;
+            }).join("");
+            return `<div class="td-chat-changed-files">
+              <div class="td-chat-changed-files-head td-chat-meta">${esc(title)}</div>
+              <div class="td-file-pill-row">${pills}</div>
+            </div>`;
+          })()
+          : "";
       return `<div class="td-chat-turn">
         ${reqHtml}
         ${takeHtml}
@@ -1688,5 +1732,5 @@
     return true;
   }
 
-  window.opsChat = { displayEntries, classifyStepOutcome, formatReviewBadge, formatStepMeta, stepContent, displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
+  window.opsChat = { displayEntries, classifyStepOutcome, isError, isHiddenControl, formatReviewBadge, formatStepMeta, stepContent, displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
 })();

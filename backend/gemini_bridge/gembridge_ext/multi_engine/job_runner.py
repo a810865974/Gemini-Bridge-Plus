@@ -825,6 +825,7 @@ class _JobRunState:
             "finishedTs": 0.0,
             "threadId": self.effective_conv_id,
             "changedFiles": [],
+            "liveChangedFiles": [],
             "checkpointId": "",
             "promptPreview": (
                 f"[[GEMINI_TAKE]]\n{take_clean[:4000]}\n[[/GEMINI_TAKE]]\n{self.visible_prompt}"[:16000]
@@ -947,8 +948,42 @@ class _JobRunState:
         if dec.tripped:
             self._handle_watchdog_trip(dec)
 
+    def _record_live_changed_file(self, raw_path: Any, state: str) -> None:
+        if self.readonly:
+            return
+        raw = str(raw_path or "").strip()
+        if not raw:
+            return
+        try:
+            root = Path(self.project_root).resolve()
+            cand = Path(raw)
+            resolved = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
+            rel = resolved.relative_to(root).as_posix()
+        except Exception:
+            return
+        if not rel or rel == ".":
+            return
+        raw_state = str(state or "").strip().lower()
+        files = self.job.setdefault("liveChangedFiles", [])
+        if raw_state == "failed":
+            self.job["liveChangedFiles"] = [
+                entry for entry in files
+                if not (isinstance(entry, dict) and entry.get("path") == rel and entry.get("state") == "editing")
+            ]
+            return
+        norm_state = "editing" if raw_state == "editing" else "edited"
+        for entry in files:
+            if isinstance(entry, dict) and entry.get("path") == rel:
+                entry["state"] = norm_state
+                return
+        if len(files) >= 50:
+            files.pop(0)
+        files.append({"path": rel, "state": norm_state})
+
     def _on_file_changed(self, evt: dict[str, Any]) -> None:
-        if self.active_watchdog is None or self.cancel_ev.is_set():
+        state = str(evt.get("state") or "edited").strip().lower()
+        self._record_live_changed_file(evt.get("path"), state)
+        if state in ("editing", "failed") or self.active_watchdog is None or self.cancel_ev.is_set():
             return
         dec = self.active_watchdog.record_file_change(evt["path"], content_hash=evt.get("contentHash"))
         if dec.tripped:

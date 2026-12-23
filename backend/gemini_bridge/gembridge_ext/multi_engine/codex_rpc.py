@@ -29,10 +29,11 @@ def _codex_item(turn, item, method, item_id):
                     exit_code=item.get("exitCode"),
                     output=item.get("aggregatedOutput") or item.get("output") or item.get("error") or "",
                 )
-            elif kind == "fileChange" and item.get("status", "completed") == "completed":
+            elif kind == "fileChange":
+                fc_state = "edited" if item.get("status", "completed") == "completed" else "failed"
                 for change in item.get("changes") or ():
                     if isinstance(change, dict) and change.get("path"):
-                        turn.file_changed(path=change["path"])
+                        turn.file_changed(path=change["path"], state=fc_state)
             error = item.get("error")
             if error:
                 turn.tool_error = str(error.get("message") if isinstance(error, dict) else error)[:180]
@@ -40,6 +41,9 @@ def _codex_item(turn, item, method, item_id):
         progress("command", command=item.get("command"), started=method == "item/started")
     elif kind == "fileChange":
         turn.progress("edit")
+        for change in item.get("changes") or ():
+            if isinstance(change, dict) and change.get("path"):
+                turn.file_changed(path=change["path"], state="editing")
     elif kind == "reasoning":
         turn.progress("reasoning")
     elif kind in ("mcpToolCall", "dynamicToolCall", "webSearch"):

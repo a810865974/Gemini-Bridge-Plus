@@ -492,6 +492,39 @@ def _resolve_card_error_state(group: dict[str, Any]) -> None:
     group["status"] = "in_progress" if group["isActive"] else ("failed" if group["hasError"] else "completed")
 
 
+def _build_followup_job_ref(
+    rec: dict[str, Any],
+    summary_fields: dict[str, str],
+    *,
+    include_heavy_previews: bool,
+) -> dict[str, Any]:
+    job_ref: dict[str, Any] = {
+        "jobId": rec["jobId"],
+        "engine": rec.get("engine") or "",
+        "model": rec.get("model") or "",
+        "effort": rec.get("effort") or "",
+        "status": rec.get("status") or "",
+        "tokenUsage": rec.get("tokenUsage"),
+        "quotaAfter": rec.get("quotaAfter"),
+        "progress": rec.get("progress") if rec.get("status") == "running" else "",
+        "fullLogPath": rec.get("fullLogPath") or "",
+        "durationMs": int(rec.get("durationMs") or 0),
+        **summary_fields,
+    }
+    if rec.get("uiReview"):
+        job_ref["uiReview"] = rec["uiReview"]
+    if rec.get("subSteps"):
+        job_ref["subSteps"] = rec["subSteps"]
+    if rec.get("changedFiles"):
+        job_ref["changedFiles"] = list(rec["changedFiles"])
+    if rec.get("liveChangedFiles"):
+        job_ref["liveChangedFiles"] = list(rec["liveChangedFiles"])
+    if include_heavy_previews:
+        job_ref["promptPreview"] = rec.get("promptPreview") or ""
+        job_ref["summaryPreview"] = rec.get("summaryPreview") or ""
+    return job_ref
+
+
 def _attach_engine_usage(
     groups: list[dict[str, Any]],
     matches: dict[int, dict[str, Any]],
@@ -533,6 +566,8 @@ def _attach_engine_usage(
                         st["subSteps"] = rec["subSteps"]
                     if rec.get("changedFiles"):
                         st["changedFiles"] = list(rec["changedFiles"])
+                    if rec.get("liveChangedFiles"):
+                        st["liveChangedFiles"] = list(rec["liveChangedFiles"])
                     turn_recs[str(rec["jobId"])] = rec
             elif _is_engine_followup(st):
                 rec = matches.get(id(st))
@@ -541,29 +576,9 @@ def _attach_engine_usage(
                     st.update(summary_fields)
                     if rec.get("uiReview"):
                         st["uiReview"] = rec["uiReview"]
-                    job_ref = {
-                        "jobId": rec["jobId"],
-                        "engine": rec.get("engine") or "",
-                        "model": rec.get("model") or "",
-                        "effort": rec.get("effort") or "",
-                        "status": rec.get("status") or "",
-                        "tokenUsage": rec.get("tokenUsage"),
-                        "quotaAfter": rec.get("quotaAfter"),
-                        "progress": rec.get("progress") if rec.get("status") == "running" else "",
-                        "fullLogPath": rec.get("fullLogPath") or "",
-                        "durationMs": int(rec.get("durationMs") or 0),
-                        **summary_fields,
-                    }
-                    if rec.get("uiReview"):
-                        job_ref["uiReview"] = rec["uiReview"]
-                    if rec.get("subSteps"):
-                        job_ref["subSteps"] = rec["subSteps"]
-                    if rec.get("changedFiles"):
-                        job_ref["changedFiles"] = list(rec["changedFiles"])
-                    if include_heavy_previews:
-                        job_ref["promptPreview"] = rec.get("promptPreview") or ""
-                        job_ref["summaryPreview"] = rec.get("summaryPreview") or ""
-                    st["jobRef"] = job_ref
+                    st["jobRef"] = _build_followup_job_ref(
+                        rec, summary_fields, include_heavy_previews=include_heavy_previews,
+                    )
                     turn_recs[str(rec["jobId"])] = rec
 
         if not turn_recs:
@@ -863,7 +878,6 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
                 folded
                 and st_is_poll
                 and prev_is_poll
-                and st.get("action") == folded[-1].get("action")
                 and not st.get("running")
                 and not folded[-1].get("running")
             ):
@@ -887,7 +901,7 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
                         merged["pollSpanSec"] = int(round(last_ts - first_ts))
                     if prev_ref := prev.get("jobRef"):
                         job_ref = dict(merged.get("jobRef") or prev_ref)
-                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter", "subSteps", "changedFiles", "uiReview", *_UI_SUMMARY_FIELDS):
+                        for key in ("promptPreview", "summaryPreview", "fullLogPath", "tokenUsage", "quotaAfter", "subSteps", "changedFiles", "liveChangedFiles", "uiReview", *_UI_SUMMARY_FIELDS):
                             if not job_ref.get(key) and prev_ref.get(key):
                                 job_ref[key] = prev_ref[key]
                         merged["jobRef"] = job_ref

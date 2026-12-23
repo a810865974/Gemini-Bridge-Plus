@@ -28,9 +28,14 @@ class TestHudPerfPhase1(unittest.TestCase):
                 }
                 expected = {
                     "idx_approvals_status_expires",
-                    "idx_activity_chat_id",
+                    "idx_approvals_created",
+                    "idx_activity_chat_seq",
                     "idx_activity_turn_id",
+                    "idx_activity_aid",
+                    "idx_activity_call_id",
                     "idx_engine_usage_project_ts",
+                    "idx_engine_usage_started_ts",
+                    "idx_engine_usage_running",
                 }
                 self.assertTrue(expected.issubset(indexes), f"Missing indexes: {expected - indexes}")
 

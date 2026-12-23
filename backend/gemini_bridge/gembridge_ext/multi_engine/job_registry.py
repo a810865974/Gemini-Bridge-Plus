@@ -94,6 +94,7 @@ class JobRegistry:
                 "startedTs": j.get("createdTs") or 0.0,
                 "finishedTs": j.get("finishedTs") or 0.0,
                 "changedFiles": j.get("changedFiles") or [],
+                "liveChangedFiles": list(j.get("liveChangedFiles") or []),
                 **({"reviewPolicy": j["reviewPolicy"]} if "reviewPolicy" in j else {}),
                 "checkpointId": j.get("checkpointId") or "",
                 "tokenUsage": j.get("tokenUsage"),

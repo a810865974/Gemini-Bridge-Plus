@@ -263,7 +263,7 @@ class TurnRuntime:
         self.stderr = lines
         _emit(self.on_stderr, list(lines))
 
-    def tokens(self, last, total=None):
+    def tokens(self, last, total=None, *, step_key=None):
         has_last = bool(_normalize_token_usage(last))
         has_total = bool(_normalize_token_usage(total))
         if has_total:
@@ -275,7 +275,8 @@ class TurnRuntime:
         sample = last if has_last else (total if has_total else None)
         if isinstance(sample, dict):
             _emit(self.on_cumulative_usage, self.total)
-            _emit(self.on_token_usage, sample)
+            emitted = {**sample, "_stepKey": str(step_key)} if (has_last and step_key is not None) else sample
+            _emit(self.on_token_usage, emitted)
 
     def text(self, piece, item_id="", *, complete=False, final=False):
         if not isinstance(piece, str) or not piece:
@@ -347,10 +348,10 @@ class TurnRuntime:
             result["commandSig"] = build_operation_signature("command", command=command)[0]
         _emit(self.on_tool_result, result)
 
-    def file_changed(self, path: str, *, content_hash: str | None = None) -> None:
+    def file_changed(self, path: str, *, content_hash: str | None = None, state: str = "edited") -> None:
         rel = str(path or "").strip()
         if rel:
-            _emit(self.on_file_changed, {"path": rel, "contentHash": content_hash})
+            _emit(self.on_file_changed, {"path": rel, "contentHash": content_hash, "state": state or "edited"})
 
     def finish(self, status, error=None, *, kind="upstream"):
         if isinstance(error, dict):

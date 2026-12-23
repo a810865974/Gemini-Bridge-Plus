@@ -238,8 +238,12 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     restoreScrollPositions(scrollSnapshots);
   }
 
-  const isOpsError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
-  const isHiddenControl = (step) => (step.action === "ctl_report" || step.action === "ctl_todo") && !isOpsError(step.status);
+  const isOpsError = (status) => (window.opsChat?.isError
+    ? window.opsChat.isError(status)
+    : /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || ""));
+  const isHiddenControl = (step) => (window.opsChat?.isHiddenControl
+    ? window.opsChat.isHiddenControl(step)
+    : (step.action === "ctl_report" || step.action === "ctl_todo") && !isOpsError(step.status));
   const showOpsStep = (step) => step.action === "agent_job_status"
     ? isOpsError(step.status)
     : (!step.hiddenInSteps && !isHiddenControl(step));
@@ -427,11 +431,11 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const defaultOpen = active || Boolean(isLatestTurn);
       const expanded = state.opsCardExpansion.get(g.id) ?? defaultOpen;
       const entries = window.opsChat.displayEntries(g.steps || []);
+      const WEB_ENGINES = new Set(["gemini_web", "gemini_web_2", "copilot_web"]);
       const hasEngine = ["codex", "agy", "gemini_web", "gemini_web_2", "copilot_web"].some((engine) => g.usageSummary?.byEngine?.[engine])
-        || (g.steps || []).some((step) => (["agent_consult", "agent_delegate"].includes(step.action)
-          && ["codex", "agy", "copilot_web"].includes(step.engine || step.jobRef?.engine))
-          || step.engine === "gemini_web" || step.engine === "gemini_web_2" || step.engine === "copilot_web"
-          || step.jobRef?.engine === "gemini_web" || step.jobRef?.engine === "gemini_web_2" || step.jobRef?.engine === "copilot_web");
+        || (g.steps || []).some((step) => WEB_ENGINES.has(step.engine) || WEB_ENGINES.has(step.jobRef?.engine)
+          || (["agent_consult", "agent_delegate"].includes(step.action)
+            && ["codex", "agy"].includes(step.engine || step.jobRef?.engine)));
       const statusPill = active
         ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
         : g.hasError
@@ -442,12 +446,6 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         ? `<span class="pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
         : "";
 
-      const refsByJob = new Map();
-      for (const step of g.steps || []) {
-        const ref = step.jobRef;
-        const id = ref?.jobId || step.jobId;
-        if (id && ref) refsByJob.set(id, { ...refsByJob.get(id), ...ref });
-      }
       const cardStepKey = g.id || g.turnId || g.orgKey || "";
       const hadSeenCard = Boolean(expanded && cardStepKey && seenOpsStepsByCard.has(cardStepKey));
       let seenStepSet = (expanded && cardStepKey) ? seenOpsStepsByCard.get(cardStepKey) : null;
@@ -484,7 +482,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               const actionLabel = window.gbLabels.formatActionLabel(st.action, state.lang);
               let labelHtml = "";
               const id = st.jobId || st.jobRef?.jobId;
-              const ref = { ...refsByJob.get(id), ...st.jobRef };
+              const ref = st.jobRef || {};
               const engine = String(st.engine || ref.engine || "").toLowerCase();
               const isGeminiWebStep = engine === "gemini_web" || engine === "gemini_web_2";
               const isCopilotWebStep = engine === "copilot_web";

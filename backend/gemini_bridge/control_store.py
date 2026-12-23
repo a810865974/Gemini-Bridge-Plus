@@ -302,6 +302,9 @@ class Store(NoteRouting):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA busy_timeout=5000")
         db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA cache_size=-16384")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("PRAGMA mmap_size=67108864")
         if readonly:
             db.execute("PRAGMA query_only=ON")
         return db
@@ -341,6 +344,8 @@ class Store(NoteRouting):
                 mode = db.execute("PRAGMA journal_mode").fetchone()
                 if not mode or mode[0].lower() != "wal":
                     db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA journal_size_limit=67108864")
+                cur_user_ver = int(db.execute("PRAGMA user_version").fetchone()[0] or 0)
                 hud_rev_triggers = "\n".join(
                     f"CREATE TRIGGER IF NOT EXISTS trg_hud_rev_{tbl}_{ev} "
                     f"AFTER {ev.upper()} ON {tbl} BEGIN "
@@ -369,6 +374,7 @@ class Store(NoteRouting):
                         compact_result INTEGER NOT NULL DEFAULT 0, omit_diff INTEGER NOT NULL DEFAULT 0);
                     CREATE INDEX IF NOT EXISTS approvals_state ON approvals(instance,status);
                     CREATE INDEX IF NOT EXISTS idx_approvals_status_expires ON approvals(status, expires);
+                    CREATE INDEX IF NOT EXISTS idx_approvals_created ON approvals(created DESC);
                     CREATE TABLE IF NOT EXISTS owner_notes(
                         id TEXT PRIMARY KEY, cid TEXT NOT NULL, text TEXT NOT NULL, mode TEXT NOT NULL,
                         status TEXT NOT NULL, created_at REAL NOT NULL, delivered_at REAL, delivered_tool TEXT,
@@ -389,9 +395,10 @@ class Store(NoteRouting):
                         action TEXT, status TEXT, created REAL, summary TEXT, log TEXT,
                         job_id TEXT, chat_id TEXT, chat_title TEXT, turn_id TEXT,
                         turn_prompt TEXT, call_id TEXT, started REAL);
-                    CREATE INDEX IF NOT EXISTS idx_activity_chat_id ON activity(chat_id);
                     CREATE INDEX IF NOT EXISTS idx_activity_chat_seq ON activity(chat_id, seq DESC);
                     CREATE INDEX IF NOT EXISTS idx_activity_turn_id ON activity(turn_id);
+                    CREATE INDEX IF NOT EXISTS idx_activity_aid ON activity(aid) WHERE aid IS NOT NULL;
+                    CREATE INDEX IF NOT EXISTS idx_activity_call_id ON activity(call_id) WHERE call_id IS NOT NULL;
                     CREATE TABLE IF NOT EXISTS active_tool_calls(
                         instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
                         action TEXT NOT NULL, started REAL NOT NULL, summary TEXT, chat_path TEXT,
@@ -449,13 +456,18 @@ class Store(NoteRouting):
                     );
                     CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
                     CREATE INDEX IF NOT EXISTS idx_engine_usage_project_ts ON engine_usage_records(project_id, finished_ts DESC);
+                    CREATE INDEX IF NOT EXISTS idx_engine_usage_started_ts ON engine_usage_records(started_ts DESC);
+                    CREATE INDEX IF NOT EXISTS idx_engine_usage_running ON engine_usage_records(finished_ts) WHERE status='running';
                     CREATE TABLE IF NOT EXISTS engine_live_prompts(
                         job_id TEXT PRIMARY KEY, runtime_key TEXT NOT NULL, projection_json TEXT NOT NULL
                     );
                     {hud_rev_triggers}
-                    PRAGMA user_version = 1;
+                    DROP INDEX IF EXISTS idx_activity_chat_id;
+                    PRAGMA user_version = 2;
                     COMMIT;
                 """)
+                if cur_user_ver < 2:
+                    db.execute("PRAGMA optimize")
                 schema_ver = int(db.execute("PRAGMA schema_version").fetchone()[0] or 0)
             new_key = _sqlite_file_key(self.path)
             if new_key is not None and schema_ver > 0:
@@ -1527,27 +1539,29 @@ class Store(NoteRouting):
             ).fetchone()[0],
         }
 
-    def active_calls(self, instance) -> list[dict]:
+    def active_calls(self, instance, *, snapshot=None) -> list[dict]:
         """Lightweight read-only fetch of active_tool_calls without dashboard's 5-table scan or expiry tx."""
-        with self.read_snapshot() as db:
-            return [
-                {
-                    "id": row["id"], "action": row["action"], "projectId": row["project"],
-                    "startedAt": stamp(row["started"]),
-                    **({"connectionId": row["connection_id"]} if row["connection_id"] else {}),
-                    **({"jobId": row["job_id"]} if row["job_id"] else {}),
-                    **({"summary": row["summary"]} if row["summary"] else {}),
-                    **({"sessionPath": row["chat_path"]} if row["chat_path"] else {}),
-                    **self._active_context(row),
-                    **({"stoppable": True} if row["stoppable"] else {}),
-                    **({"approvalId": row["approval_id"]} if row["approval_id"] else {}),
-                }
-                for row in db.execute(
-                    "SELECT a.*, j.id IS NOT NULL AS stoppable, j.approval_id FROM active_tool_calls a "
-                    "LEFT JOIN local_job_controls j USING(instance,id) WHERE a.instance=? ORDER BY a.started DESC,a.id",
-                    (instance,),
-                )
-            ]
+        if snapshot is None:
+            with self.read_snapshot() as db:
+                return self.active_calls(instance, snapshot=db)
+        return [
+            {
+                "id": row["id"], "action": row["action"], "projectId": row["project"],
+                "startedAt": stamp(row["started"]),
+                **({"connectionId": row["connection_id"]} if row["connection_id"] else {}),
+                **({"jobId": row["job_id"]} if row["job_id"] else {}),
+                **({"summary": row["summary"]} if row["summary"] else {}),
+                **({"sessionPath": row["chat_path"]} if row["chat_path"] else {}),
+                **self._active_context(row),
+                **({"stoppable": True} if row["stoppable"] else {}),
+                **({"approvalId": row["approval_id"]} if row["approval_id"] else {}),
+            }
+            for row in snapshot.execute(
+                "SELECT a.*, j.id IS NOT NULL AS stoppable, j.approval_id FROM active_tool_calls a "
+                "LEFT JOIN local_job_controls j USING(instance,id) WHERE a.instance=? ORDER BY a.started DESC,a.id",
+                (instance,),
+            )
+        ]
 
     def dashboard(self, instance):
         now = time.time()
@@ -1561,20 +1575,22 @@ class Store(NoteRouting):
 
     def _read_approvals(self, db, bound: int):
         items, size, last = [], 0, None
-        rows = db.execute(
-            """WITH recent AS (
-            SELECT rowid AS seq,id,cid,project,action,targets,diff,impact,created,expires,status,
-                   json_extract(snapshot,'$.replyNotice') AS reply_notice,
-                   json_extract(snapshot,'$.displayImpact') AS display_impact,
-                   json_extract(snapshot,'$.allowOptions') AS allow_options,
-                   json_extract(snapshot,'$.aiReview') AS ai_review,
-                   CASE WHEN action IN ('run_command','run_checks') THEN args END AS args FROM approvals
-            ORDER BY (status IN ('pending','approved','running')) DESC,created DESC LIMIT 80)
-            SELECT r.*,c.label FROM recent r JOIN connections c ON c.id=r.cid
-            WHERE r.seq<? ORDER BY r.seq DESC""",
-            (bound,),
+        sel = (
+            "SELECT a.rowid AS seq,a.id,a.cid,a.project,a.action,a.targets,a.diff,a.impact,a.created,a.expires,a.status,"
+            "json_extract(a.snapshot,'$.replyNotice') AS reply_notice,json_extract(a.snapshot,'$.displayImpact') AS display_impact,"
+            "json_extract(a.snapshot,'$.allowOptions') AS allow_options,json_extract(a.snapshot,'$.aiReview') AS ai_review,"
+            "CASE WHEN a.action IN ('run_command','run_checks') THEN a.args END AS args,c.label "
+            "FROM approvals a JOIN connections c ON c.id=a.cid"
         )
-        for row in rows:
+        merged = {
+            int(r["seq"]): r
+            for r in (
+                *db.execute(f"{sel} WHERE a.status IN ('pending','approved','running') ORDER BY a.created DESC LIMIT 80").fetchall(),
+                *db.execute(f"{sel} ORDER BY a.created DESC LIMIT 80").fetchall(),
+            )
+        }
+        top = sorted(merged.values(), key=lambda r: (r["status"] in ("pending", "approved", "running"), float(r["created"] or 0.0)), reverse=True)[:80]
+        for row in sorted((r for r in top if int(r["seq"]) < bound), key=lambda r: int(r["seq"]), reverse=True):
             item = self.item(row)
             size += len(json.dumps(item))
             if size > 800_000 and items:
@@ -1672,6 +1688,7 @@ class Store(NoteRouting):
         seq: int | None = None,
         turn_id: str | None = None,
         chat_id: str | None = None,
+        call_id: str | None = None,
         snapshot=None,
         include_log: bool = True,
     ) -> tuple[list[dict], tuple[float, float] | None]:
@@ -1679,10 +1696,20 @@ class Store(NoteRouting):
         if snapshot is None:
             with self.read_snapshot() as db:
                 return self.activity_for_detail(
-                    seq=seq, turn_id=turn_id, chat_id=chat_id, snapshot=db, include_log=include_log,
+                    seq=seq, turn_id=turn_id, chat_id=chat_id, call_id=call_id, snapshot=db, include_log=include_log,
                 )
         cols = self._activity_select_cols(include_log)
         resolved_turn = str(turn_id or "").strip()
+        resolved_call = str(call_id or "").strip()
+        if seq is None and resolved_call:
+            anchor = snapshot.execute(
+                "SELECT seq, turn_id, chat_id FROM activity WHERE call_id=? ORDER BY seq DESC LIMIT 1",
+                (resolved_call,),
+            ).fetchone()
+            if anchor is not None:
+                seq = int(anchor["seq"])
+                if not resolved_turn and anchor["turn_id"]:
+                    resolved_turn = str(anchor["turn_id"]).strip()
         if seq is not None and not resolved_turn:
             anchor = snapshot.execute(
                 "SELECT seq, turn_id, chat_id, created, started FROM activity WHERE seq=?",
@@ -1820,18 +1847,20 @@ class Store(NoteRouting):
                             (cid_key, cursor_seq, page_sz + 1),
                         ).fetchall()
                 else:
-                    if cursor_seq is None:
-                        rows = snapshot.execute(
-                            f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
-                            "WHERE (a.chat_id IS NULL OR a.chat_id='') ORDER BY a.seq DESC LIMIT ?",
-                            (page_sz + 1,),
-                        ).fetchall()
-                    else:
-                        rows = snapshot.execute(
-                            f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
-                            "WHERE (a.chat_id IS NULL OR a.chat_id='') AND a.seq<? ORDER BY a.seq DESC LIMIT ?",
-                            (cursor_seq, page_sz + 1),
-                        ).fetchall()
+                    lim = page_sz + 1
+                    seq_cond = " AND a.seq<?" if cursor_seq is not None else ""
+                    null_params = (cursor_seq, lim) if cursor_seq is not None else (lim,)
+                    null_rows = snapshot.execute(
+                        f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                        f"WHERE a.chat_id IS NULL{seq_cond} ORDER BY a.seq DESC LIMIT ?",
+                        null_params,
+                    ).fetchall()
+                    empty_rows = snapshot.execute(
+                        f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                        f"WHERE a.chat_id=''{seq_cond} ORDER BY a.seq DESC LIMIT ?",
+                        null_params,
+                    ).fetchall()
+                    rows = sorted((*null_rows, *empty_rows), key=lambda r: int(r["seq"]), reverse=True)[:lim]
                 has_next_page = len(rows) > page_sz
                 batch = rows[:page_sz]
                 if not batch:
@@ -1861,6 +1890,41 @@ class Store(NoteRouting):
 
         items = [combined_by_seq[k] for k in sorted(combined_by_seq, reverse=True)]
         return items, chat_has_more, has_more_chats
+
+    def activity_for_archive(
+        self,
+        *,
+        archived_chats: set[str] | None = None,
+        archived_cards: set[str] | None = None,
+        include_log: bool = False,
+        limit: int = 5000,
+        snapshot=None,
+    ) -> list[dict]:
+        """Indexed fetch of activity rows belonging to archived chats or archived turn IDs."""
+        chats = sorted({str(c).strip() for c in (archived_chats or set()) if str(c or "").strip()})
+        cards = sorted({str(t).strip() for t in (archived_cards or set()) if str(t or "").strip()})
+        if not chats and not cards:
+            return []
+        if snapshot is None:
+            with self.read_snapshot() as db:
+                return self.activity_for_archive(
+                    archived_chats=archived_chats, archived_cards=archived_cards,
+                    include_log=include_log, limit=limit, snapshot=db,
+                )
+        cols = self._activity_select_cols(include_log)
+        cap = max(1, min(10000, int(limit or 5000)))
+        by_seq: dict[int, Any] = {}
+        for col, vals in (("chat_id", chats), ("turn_id", cards)):
+            for i in range(0, len(vals), 400):
+                chunk = vals[i:i + 400]
+                marks = ",".join("?" for _ in chunk)
+                for r in snapshot.execute(
+                    f"SELECT {cols} FROM activity a JOIN connections c ON c.id=a.cid "
+                    f"WHERE a.{col} IN ({marks}) ORDER BY a.seq DESC LIMIT ?",
+                    (*chunk, cap),
+                ).fetchall():
+                    by_seq[int(r["seq"])] = r
+        return [self._activity_row_to_dict(by_seq[k]) for k in sorted(by_seq, reverse=True)[:cap]]
 
     def delete_activity(
         self,
@@ -2154,9 +2218,10 @@ class Store(NoteRouting):
                         db.execute("UPDATE active_tool_calls SET job_id=? WHERE id=?", (new_val, call_id))
             self._bump_state_meta(db)
 
-    def list_live_engine_prompts(self) -> list[dict]:
+    def list_live_engine_prompts(self, *, snapshot=None) -> list[dict]:
+        from contextlib import nullcontext
         runtime_key = self.engine_live_runtime_key()
-        with self.read_snapshot() as db:
+        with (nullcontext(snapshot) if snapshot is not None else self.read_snapshot()) as db:
             rows = db.execute("SELECT projection_json FROM engine_live_prompts WHERE runtime_key=?", (runtime_key,))
             return [json.loads(row["projection_json"]) for row in rows]
 
@@ -2197,7 +2262,7 @@ class Store(NoteRouting):
     def list_engine_usage(
         self, *, limit: int = 200, project_id: str | None = None, job_ids: set[str] | None = None,
         include_handoff_content: bool = False, include_previews: bool = True,
-        time_window: tuple[float, float] | None = None,
+        time_window: tuple[float, float] | None = None, snapshot=None,
     ) -> list[dict]:
         """List persisted multi-engine token usage & post-run remaining quota records (newest first)."""
         raw_limit = 200 if limit is None or isinstance(limit, bool) else limit
@@ -2232,19 +2297,21 @@ class Store(NoteRouting):
                 "CASE WHEN trim(coalesce(summary_preview, '')) != '' THEN 1 ELSE 0 END AS _has_summary"
             )
         )
-        with self.read_snapshot() as db:
+        from contextlib import nullcontext
+        ctx = nullcontext(snapshot) if snapshot is not None else self.read_snapshot()
+        with ctx as db:
             if valid_window is not None:
                 by_jid: dict[str, Any] = {}
                 t_start, t_end = valid_window
                 project_clause = " AND project_id = ?" if project_id else ""
-                params = (t_start, t_end, t_start, t_end)
-                if project_id:
-                    params += (str(project_id),)
+                p_args = (str(project_id),) if project_id else ()
                 win_rows = db.execute(
-                    f"SELECT {select_cols} FROM engine_usage_records "
-                    "WHERE (finished_ts BETWEEN ? AND ? OR started_ts BETWEEN ? AND ?) "
-                    f"{project_clause} ORDER BY finished_ts DESC LIMIT ?",
-                    (*params, cap),
+                    f"SELECT {select_cols} FROM engine_usage_records WHERE job_id IN ("
+                    f"SELECT job_id FROM engine_usage_records WHERE finished_ts BETWEEN ? AND ?{project_clause} "
+                    "UNION "
+                    f"SELECT job_id FROM engine_usage_records WHERE started_ts BETWEEN ? AND ?{project_clause}"
+                    ") ORDER BY finished_ts DESC LIMIT ?",
+                    (t_start, t_end, *p_args, t_start, t_end, *p_args, cap),
                 ).fetchall()
                 for row in win_rows:
                     by_jid[str(row["job_id"])] = row

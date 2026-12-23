@@ -41,6 +41,8 @@
       "td.statusModified": "已修改",
       "td.statusNew": "新增",
       "td.statusDeleted": "已删除",
+      "td.fileEditing": "编辑中",
+      "td.fileEdited": "已修改",
       "td.confirmTitle": "确认回滚任务",
       "td.confirmRestore": "确认将「{title}」涉及的 {count} 个文件回滚到任务开始前的状态？\n\n回滚前会自动生成一份防悔撤销快照。",
       "td.conflictTitle": "检测到外部修改冲突",
@@ -94,6 +96,8 @@
       "td.statusModified": "Modified",
       "td.statusNew": "Created",
       "td.statusDeleted": "Deleted",
+      "td.fileEditing": "Editing",
+      "td.fileEdited": "Edited",
       "td.confirmTitle": "Confirm Task Rollback",
       "td.confirmRestore": "Roll back {count} file(s) from \"{title}\" to their pre-task state?\n\nAn undo snapshot will be saved automatically.",
       "td.conflictTitle": "External Modification Detected",
@@ -355,6 +359,29 @@
     return [entry.path, entry.name, entry.status, diff.length, hash];
   }
 
+  function collectLiveChangedFiles(card) {
+    const byPath = new Map();
+    for (const step of card?.steps || []) {
+      const status = step.jobStatus || step.jobRef?.status || "";
+      const active = status === "running" || state.diffsLoading;
+      if (!active) continue;
+      const lists = [step.jobRef?.liveChangedFiles, step.liveChangedFiles];
+      for (const list of lists) {
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+          const path = typeof item === "string" ? item.trim() : String(item?.path || "").trim();
+          if (!path) continue;
+          const st = typeof item === "object" && item?.state === "editing" ? "editing" : "edited";
+          const prev = byPath.get(path);
+          if (!prev || st === "editing" || prev.state !== "editing") {
+            byPath.set(path, { path, state: st });
+          }
+        }
+      }
+    }
+    return [...byPath.values()];
+  }
+
   function renderSidebar() {
     const ovBtn = document.getElementById("nav-overview");
     const ovSub = document.getElementById("nav-overview-sub");
@@ -382,17 +409,40 @@
       ovTime.classList.toggle("hidden", !ts);
     }
 
+    const liveFiles = state.diffs.length ? [] : collectLiveChangedFiles(state.card);
     const sig = JSON.stringify([
       state.lang, state.diffsLoading, state.selectedView, state.card?.fileCount,
-      state.diffs.map(fileSignature),
+      state.diffs.map(fileSignature), liveFiles,
     ]);
     if (sidebarFilesSig === sig) return;
     sidebarFilesSig = sig;
-    countEl.textContent = String(state.diffs.length || (state.diffsLoading ? (state.card?.fileCount || 0) : 0));
+    countEl.textContent = String(state.diffs.length || liveFiles.length || (state.diffsLoading ? (state.card?.fileCount || 0) : 0));
     if (!state.diffs.length) {
       if (totalDiffEl) {
         totalDiffEl.innerHTML = "";
         totalDiffEl.classList.add("hidden");
+      }
+      if (liveFiles.length) {
+        const spinSvg = '<svg class="td-spin-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.7h-2.7"/></svg>';
+        listEl.innerHTML = liveFiles
+          .map((entry) => {
+            const name = shortFileName(entry.path);
+            const dir = parentDir(entry.path);
+            const isEditing = entry.state === "editing";
+            return `
+              <div class="td-nav-item td-file-live" title="${esc(entry.path)}">
+                <div class="td-nav-main">
+                  <span class="td-nav-name">${esc(name)}</span>
+                  ${dir ? `<span class="td-nav-sub">${esc(dir)}</span>` : ""}
+                </div>
+                <span class="td-live-badge ${isEditing ? "is-editing" : "is-edited"}" title="${esc(t(isEditing ? "td.fileEditing" : "td.fileEdited"))}">
+                  ${isEditing ? spinSvg : '<span class="td-live-dot" aria-hidden="true"></span>'}
+                </span>
+              </div>
+            `;
+          })
+          .join("");
+        return;
       }
       listEl.innerHTML = `<div class="td-side-empty">${esc(state.diffsLoading ? t("td.loading") : t("td.noFiles"))}</div>`;
       return;
@@ -682,6 +732,7 @@
     }
     if (!changed) return;
     renderHeader();
+    renderSidebar();
     if (state.selectedView === "overview") renderMain();
   }
 
@@ -778,7 +829,11 @@
           state.diffsLoading = false;
           state.diffs = (diffRes.ok && diffRes.data && diffRes.data.diffs) || [];
           renderSidebar();
-          if (state.selectedView.startsWith("file:")) renderMain();
+          if (state.selectedView.startsWith("file:") || state.selectedView === "overview") {
+            const prevTop = mainEl.scrollTop;
+            renderMain();
+            if (state.selectedView === "overview") mainEl.scrollTop = prevTop;
+          }
         }).catch(() => {
           if (myDiffSeq !== diffReqSeq || !isCurrent() || state.taskId !== targetCardId) return;
           state.diffsLoading = false;
@@ -980,6 +1035,7 @@
       if (seq < windowActionSeq) return false;
       windowActionSeq = seq;
     }
+    start();
     prepareTaskSwitch(taskId);
     loadTask(taskId, { keepSelection: false });
     return true;
@@ -990,6 +1046,11 @@
     syncSavedTheme();
     bindEvents();
     applyLanguage(state.lang, { render: false });
+    const isPrewarm = new URLSearchParams(window.location.search).get("prewarm") === "1";
+    if (isPrewarm || !state.taskId) {
+      renderLoadingSkeleton();
+      return;
+    }
     renderLoadingSkeleton();
     await loadTask(state.taskId, { keepSelection: false });
     start();

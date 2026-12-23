@@ -93,7 +93,28 @@ class TurnUsage:
         self._reliable_last = None
         self._first_call_usage: dict[str, Any] | None = None
         self._first_call_reliable: bool = False
+        self._live_steps: dict[str, dict[str, Any]] = {}
+        self._live_step_seq: int = 0
         self.turn_usage = None
+
+    def _accumulate_live_steps(self) -> dict[str, Any] | None:
+        if not self._live_steps:
+            return None
+        inp = sum(int(s.get("inputTokens") or 0) for s in self._live_steps.values())
+        cached = sum(int(s.get("cachedInputTokens") or 0) for s in self._live_steps.values())
+        out = sum(int(s.get("outputTokens") or 0) for s in self._live_steps.values())
+        reasoning = sum(int(s.get("reasoningTokens") or 0) for s in self._live_steps.values())
+        total = sum(int(s.get("totalTokens") or 0) for s in self._live_steps.values())
+        denom = (inp + cached) if self.disjoint else inp
+        hit_pct = min(100.0, round((cached / denom) * 100.0, 1)) if denom > 0 else None
+        return {
+            "inputTokens": inp,
+            "cachedInputTokens": cached,
+            "outputTokens": out,
+            "reasoningTokens": reasoning,
+            "totalTokens": total,
+            "cacheHitPct": hit_pct,
+        }
 
     def update(self, raw, cumulative=None):
         norm_last = _normalize_token_usage(raw)
@@ -102,6 +123,14 @@ class TurnUsage:
             if raw is not cumulative:
                 self.last = norm_last
                 self._reliable_last = norm_last
+                if self.disjoint:
+                    raw_key = raw.get("_stepKey") if isinstance(raw, dict) else None
+                    if raw_key is not None and str(raw_key).strip():
+                        skey = f"step:{str(raw_key).strip()}"
+                    else:
+                        self._live_step_seq += 1
+                        skey = f"anon:{self._live_step_seq}"
+                    self._live_steps[skey] = norm_last
                 if not self.new and self._first_call_usage is None:
                     self._first_call_usage = dict(norm_last)
                     self._first_call_reliable = True
@@ -109,8 +138,11 @@ class TurnUsage:
                 self.last = norm_last
         if norm_total is not None:
             self.total = norm_total
-        usage = _usage_delta(self.total, self.previous, disjoint_cache=self.disjoint,
-                             is_new_thread=self.new) or self.last
+        usage = (
+            _usage_delta(self.total, self.previous, disjoint_cache=self.disjoint, is_new_thread=self.new)
+            or (self._accumulate_live_steps() if self.disjoint else None)
+            or self.last
+        )
         self.turn_usage = usage
         if self.gap and usage and self.total:
             return {**usage, "includesPriorMissingTurn": True}

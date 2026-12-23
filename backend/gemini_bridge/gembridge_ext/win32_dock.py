@@ -28,11 +28,19 @@ MIN_TARGET_HEIGHT = 360
 # Win32 constants
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
+_DWMWA_CLOAKED = 14
 _MONITOR_DEFAULTTONEAREST = 2
 _GWL_STYLE = -16
+_GWL_EXSTYLE = -20
 _WS_MINIMIZEBOX = 0x00020000
+_WS_THICKFRAME = 0x00040000
+_WS_POPUP = 0x80000000
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_NOACTIVATE = 0x08000000
 _GW_HWNDPREV = 3
+_GW_OWNER = 4
 _HWND_TOP = 0
+_EXCLUDED_WINDOW_CLASSES = frozenset({"#32770", "#32768", "tooltips_class32", "notifyiconoverflowwindow"})
 
 _SW_SHOWNOACTIVATE = 4
 _SW_MINIMIZE = 6
@@ -192,16 +200,58 @@ def _is_gemini_browser_title(title_low: str) -> bool:
     )
 
 
+def _is_dockable_main_window(
+    user32: Any,
+    hwnd: int,
+    *,
+    is_gemini_app: bool,
+    title_low: str,
+    is_minimized: bool,
+    rect: tuple[int, int, int, int] | None,
+) -> bool:
+    hw = ctypes.c_void_p(hwnd)
+    cls_buf = ctypes.create_unicode_buffer(128)
+    if user32.GetClassNameW(hw, cls_buf, 128) > 0:
+        if cls_buf.value.strip().lower() in _EXCLUDED_WINDOW_CLASSES:
+            return False
+    if int(user32.GetWindow(hw, _GW_OWNER) or 0) != 0:
+        return False
+    style = int(user32.GetWindowLongW(hw, _GWL_STYLE) or 0)
+    ex_style = int(user32.GetWindowLongW(hw, _GWL_EXSTYLE) or 0)
+    if ex_style & (_WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE):
+        return False
+    if (style & _WS_POPUP) and not (style & _WS_THICKFRAME):
+        return False
+    try:
+        cloaked = wintypes.DWORD(0)
+        hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            hw, wintypes.DWORD(_DWMWA_CLOAKED), ctypes.byref(cloaked), ctypes.sizeof(cloaked),
+        )
+        if hr == 0 and int(cloaked.value) != 0:
+            return False
+    except Exception:
+        pass
+    if is_gemini_app and title_low.startswith("devtools"):
+        return False
+    if not is_minimized:
+        if not rect or (rect[2] - rect[0]) < MIN_TARGET_WIDTH or (rect[3] - rect[1]) < MIN_TARGET_HEIGHT:
+            return False
+    return True
+
+
 def find_gemini_target_hwnd(exclude_hwnds: set[int] | None = None) -> dict[str, Any] | None:
     """Locate the official Gemini desktop client or a browser window running Gemini."""
     if not _win32_ready():
         return None
     excluded = {int(h) for h in (exclude_hwnds or set()) if h}
     user32 = ctypes.windll.user32
-    matches: list[tuple[int, dict[str, Any]]] = []
+    fg_hwnd = int(user32.GetForegroundWindow() or 0)
+    matches: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
+    z_seq = 0
     EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, wintypes.LPARAM)
 
     def _cb(hwnd, _lparam):
+        nonlocal z_seq
         ih = int(hwnd or 0)
         if not ih or ih in excluded or not user32.IsWindowVisible(ctypes.c_void_p(ih)):
             return True
@@ -221,7 +271,8 @@ def find_gemini_target_hwnd(exclude_hwnds: set[int] | None = None) -> dict[str, 
         proc_low = proc.lower()
         title_low = title.lower()
 
-        if proc_low == "gemini.exe" or ("gemini" in proc_low and "bridge" not in proc_low):
+        is_gemini_app = proc_low == "gemini.exe" or ("gemini" in proc_low and "bridge" not in proc_low)
+        if is_gemini_app:
             priority = 0
         elif proc_low in _BROWSER_EXES and _is_gemini_browser_title(title_low):
             priority = 1
@@ -230,11 +281,14 @@ def find_gemini_target_hwnd(exclude_hwnds: set[int] | None = None) -> dict[str, 
 
         is_minimized = bool(user32.IsIconic(hwnd))
         rect = get_window_rect(ih)
-        if not is_minimized:
-            if not rect or (rect[2] - rect[0]) < 240 or (rect[3] - rect[1]) < 200:
-                return True
+        if not _is_dockable_main_window(
+            user32, ih, is_gemini_app=is_gemini_app, title_low=title_low, is_minimized=is_minimized, rect=rect,
+        ):
+            return True
+        z_idx = z_seq
+        z_seq += 1
         matches.append((
-            priority,
+            (priority, 1 if is_minimized else 0, 0 if ih == fg_hwnd else 1, z_idx),
             {
                 "hwnd": ih,
                 "pid": int(pid.value),

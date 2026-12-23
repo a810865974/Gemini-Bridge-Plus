@@ -269,6 +269,66 @@ class TestSessionTelemetry(unittest.TestCase):
         self.assertEqual(sess3["lineageRetryRound"], 0)
         self.assertEqual(sess3["lineageDiscussRound"], 1)
 
+    def test_agy_live_step_usage_accumulates_with_step_dedup(self) -> None:
+        tu = TurnUsage("agy", None)
+        cum_box: list = [None]
+        live_samples: list[dict] = []
+
+        def _on_cum(raw):
+            cum_box[0] = raw
+
+        def _on_tok(raw):
+            res = tu.update(raw, cum_box[0])
+            if isinstance(res, dict):
+                live_samples.append(res)
+
+        turn = TurnRuntime(
+            "agy", "agy_live", "gemini-4-neon-medium",
+            on_text=None, on_progress=None, on_event=None,
+            on_token_usage=_on_tok, on_cumulative_usage=_on_cum,
+        )
+        # Step 1 reported twice with same step_index -> deduplicated, not doubled
+        _agy_event(turn, {
+            "event": "step_update",
+            "step_update": {"step_index": 1, "usage": {"input_tokens": 2_000, "cache_read_tokens": 8_000, "output_tokens": 100}},
+        })
+        _agy_event(turn, {
+            "event": "step_update",
+            "step_update": {"step_index": 1, "usage": {"input_tokens": 2_500, "cache_read_tokens": 8_000, "output_tokens": 150}},
+        })
+        self.assertEqual(live_samples[-1]["inputTokens"], 2_500)
+        self.assertEqual(live_samples[-1]["cachedInputTokens"], 8_000)
+        self.assertEqual(live_samples[-1]["outputTokens"], 150)
+
+        # Step 2 accumulates on top of step 1 while preserving single-step lastCallInputTokens
+        _agy_event(turn, {
+            "event": "step_update",
+            "step_update": {"step_index": 2, "usage": {"input_tokens": 1_500, "cache_read_tokens": 10_000, "output_tokens": 200}},
+        })
+        self.assertEqual(live_samples[-1]["inputTokens"], 4_000)
+        self.assertEqual(live_samples[-1]["cachedInputTokens"], 18_000)
+        self.assertEqual(live_samples[-1]["outputTokens"], 350)
+        self.assertIsNone(tu.total)
+        self.assertEqual(tu.session_fields()["lastCallInputTokens"], 11_500)
+
+        # Final official result.usage calibrates total cleanly
+        _agy_event(turn, {
+            "event": "result",
+            "result": {"response": "ok", "usage": {"input_tokens": 4_200, "cache_read_tokens": 18_000, "output_tokens": 380}},
+        })
+        self.assertEqual(live_samples[-1]["inputTokens"], 4_200)
+        self.assertEqual(tu.total["inputTokens"], 4_200)
+
+    def test_followup_verify_cmds_forbids_subengine_self_tests(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.prompt_hygiene import build_hygiene_prefix
+        prefix = build_hygiene_prefix(
+            readonly=False,
+            is_followup=True,
+            verify_cmds=["python -m unittest"],
+            engine="agy",
+        )
+        self.assertIn("Do NOT run `unittest`, `pytest`", prefix)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1051,6 +1051,36 @@ def _build_gemini_web_prefix(
     return "\n".join(gw_lines) + "\n\n"
 
 
+def _build_followup_prefix(
+    *,
+    readonly: bool,
+    has_verify_cmd: bool,
+    verify_cmds: list[str] | None,
+    target_files: list[str] | None,
+    anchors: list[dict[str, Any]] | None,
+) -> str:
+    lines: list[str] = []
+    if not readonly:
+        if has_verify_cmd or verify_cmds:
+            lines.append(
+                "- Verification reminder: Host will re-run `verify_cmds` automatically at zero token cost after this turn. Do NOT run `unittest`, `pytest`, full test/build suites, or disk-writing typecheckers yourself; keep fixes minimal on failing anchors, prefer no-disk-write syntax checks and targeted `git diff --check`, and report any sandbox `EPERM`/missing-venv blocker under `Unverified Gaps`."
+            )
+        else:
+            lines.append(
+                "- Verification reminder: Host verification is not configured. Run targeted syntax checks, relevant tests, and `git diff --check` as needed, and report any sandbox `EPERM`/missing-venv blocker under `Unverified Gaps`."
+            )
+    scoped = _format_focus_files(target_files)
+    if scoped:
+        lines.append(f"- Focus files: {scoped}")
+    anchor_lines = _format_anchor_lines(anchors)
+    if anchor_lines:
+        lines.append("- Target anchors (read these directly instead of rescanning):")
+        lines.extend(anchor_lines)
+    if not lines:
+        return ""
+    return "[Bridge Follow-Up Scope]\n" + "\n".join(lines) + "\n\n"
+
+
 def build_hygiene_prefix(
     *,
     readonly: bool,
@@ -1079,26 +1109,13 @@ def build_hygiene_prefix(
         )
 
     if is_followup:
-        lines: list[str] = []
-        if not readonly:
-            if has_verify_cmd or verify_cmds:
-                lines.append(
-                    "- Verification reminder: Host will re-run `verify_cmds` automatically after this turn. Keep fixes minimal on failing anchors, prefer no-disk-write syntax checks and targeted `git diff --check`, and report any sandbox `EPERM`/missing-venv blocker under `Unverified Gaps`."
-                )
-            else:
-                lines.append(
-                    "- Verification reminder: Host verification is not configured. Run targeted syntax checks, relevant tests, and `git diff --check` as needed, and report any sandbox `EPERM`/missing-venv blocker under `Unverified Gaps`."
-                )
-        scoped = _format_focus_files(target_files)
-        if scoped:
-            lines.append(f"- Focus files: {scoped}")
-        anchor_lines = _format_anchor_lines(anchors)
-        if anchor_lines:
-            lines.append("- Target anchors (read these directly instead of rescanning):")
-            lines.extend(anchor_lines)
-        if not lines:
-            return ""
-        return "[Bridge Follow-Up Scope]\n" + "\n".join(lines) + "\n\n"
+        return _build_followup_prefix(
+            readonly=readonly,
+            has_verify_cmd=has_verify_cmd,
+            verify_cmds=verify_cmds,
+            target_files=target_files,
+            anchors=anchors,
+        )
 
     env_info = probe_local_env()
     lines = ["[Bridge Execution Constraints]"]
