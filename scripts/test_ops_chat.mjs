@@ -12,7 +12,9 @@ const panelSource = readFileSync(new URL("../desktop_ui_v2/panel.js", import.met
 const hubPanelSource = readFileSync(new URL("../desktop_ui_v2/panel_hub.js", import.meta.url), "utf8");
 
 function makeBackgroundDispatch(dispatch) {
-  const body = panelSource.slice(panelSource.indexOf("async function dispatchBackground("), panelSource.indexOf("function toast("));
+  const start = panelSource.indexOf("async function dispatchBackground(");
+  const end = panelSource.indexOf("function applyLanguage(", start);
+  const body = panelSource.slice(start, end);
   return runInNewContext(body + "\ndispatchBackground", { dispatch, setTimeout, clearTimeout });
 }
 
@@ -45,8 +47,12 @@ test("plugin view paints the warm snapshot while the refresh is pending and stop
 test("built-in plugin directory renders without dashboard or Hub status", async () => {
   const state = { view: "plugins", dashboard: null, hub: null };
   const elements = { "builtin-plugins-list": {}, "builtin-plugin-count": {} };
+  const win = {};
+  runInNewContext([labelsSource, modelSource].join("\n"), { window: win });
   const createHubPanel = runInNewContext(hubPanelSource.replace("export function", "function") + "\ncreateHubPanel", {
     document: { getElementById: (id) => elements[id] },
+    window: win,
+    console,
   });
   const panel = createHubPanel({
     state, t: (key) => key, esc: (value) => value, populateMultiEngineModelSelects() {},
@@ -291,37 +297,13 @@ test("reply keeps real paragraphs and falls back to job ref duration or poll spa
   assert.ok(html.includes(`data-ctx-log-path="${logPath}"`));
 });
 
-test("summary copy action sends full text and copy feedback restores the icon", async () => {
-  const calls = [], timers = [];
-  const copy = {
-    title: "Copy original",
-    dataset: { copySummary: JSON.stringify(logPath) },
-    closest: () => ({ dataset: { logLang: "en" } }),
-    addEventListener(_event, handler) { this.click = handler; },
-    setAttribute(_attribute, value) { this.label = value; },
-  };
-  const window = {
-    setTimeout(fn, delay) { timers.push({ fn, delay }); },
-    pywebview: { api: { copy_text(text) { calls.push(["copy", text]); return { ok: true }; } } },
-  };
+test("stepRawAttrs attaches data-raw-summary and data-raw-action for right-click raw modal", () => {
+  const window = {};
   runInNewContext(modelSource + "\n" + source, { window });
-  const scroll = { dataset: {}, addEventListener() {} };
-  const card = { dataset: { turnKey: "turn" }, querySelector: () => scroll, addEventListener() {} };
-  const main = {
-    dataset: {},
-    querySelectorAll: (selector) => selector.startsWith("details") ? [card] : selector === "[data-copy-summary]" ? [copy] : [],
-    addEventListener() {},
-  };
-  window.opsChat.replaceCard(main, "task", "");
-  await copy.click();
-  assert.equal(copy.dataset.feedback, "copied");
-  assert.match(copy.innerHTML, /m5 12 4 4L19 6/);
-  assert.equal(copy.label, "Copied");
-  assert.equal(timers[0].delay, 1500);
-  timers[0].fn();
-  assert.equal(copy.label, "Copy original");
-  assert.equal(copy.disabled, false);
-  assert.deepEqual(calls, [["copy", logPath]]);
+  const attrs = window.opsChat.stepRawAttrs({ action: "git_ship", summary: logPath }, escapeHtml);
+  assert.ok(attrs.includes(`data-raw-summary="${escapeHtml(logPath)}"`));
+  assert.ok(attrs.includes('data-raw-action="git_ship"'));
+  assert.equal(window.opsChat.stepRawAttrs({ action: "git_ship", summary: "" }, escapeHtml), "");
 });
 
 function renderPollingSteps(steps, lang = "en", usage = null) {
@@ -563,9 +545,9 @@ test("step summaries render structured Git commands and preserve the original", 
   const html = render("git_exec", sourceSummary, "original log");
   assert.match(html, /git add · 1 个文件/);
   assert.equal((html.match(/<li /g) || []).length, 1);
-  assert.ok(html.includes(`<li title="${path}"><span class="td-summary-path-prefix">docs/</span><strong>a.md</strong>`));
-  assert.ok(html.includes(`data-copy-summary="${escapeHtml(JSON.stringify(sourceSummary))}"`));
-  assert.match(html, /复制原文/);
+  assert.ok(html.includes(`<li title="${path}"><strong>a.md</strong>`));
+  assert.ok(html.includes(`data-raw-summary="${escapeHtml(sourceSummary)}"`));
+  assert.ok(!html.includes("td-chat-log-button"));
   assert.match(html, /td-ops-log">original log/);
 
   const message = 'Keep "] · marker" and <text>';
@@ -574,7 +556,7 @@ test("step summaries render structured Git commands and preserve the original", 
   assert.ok(commit.includes(`class="td-ops-summary">${escapeHtml(message)}</div>`));
   assert.match(render("git_exec", `Run a Git operation: ["push","origin","main"] · ${repo}`), /<strong>git push origin main<\/strong>/);
   const malformed = '执行 Git 操作: ["add", broken] · E:\\job\\repo';
-  assert.equal(render("git_exec", malformed), `<div class="td-ops-summary">${escapeHtml(malformed)}</div>`);
+  assert.equal(render("git_exec", malformed), `<div class="td-ops-summary" data-raw-summary="${escapeHtml(malformed)}" data-raw-action="git_exec">${escapeHtml(malformed)}</div>`);
 });
 
 test("file paths are deduplicated by full path and probe and command sections stay readable", () => {
@@ -583,7 +565,7 @@ test("file paths are deduplicated by full path and probe and command sections st
   const render = (action, summary) => window.opsChat.stepContent({ action, summary }, escapeHtml);
   const files = render("read_project_files", "读取项目文件。 · E:\\repo\\src\\a.js, E:/repo/src/a.js, E:\\repo\\test\\a.js");
   assert.match(files, /读取 2 个文件/);
-  assert.match(files, /src\/<\/span><strong>a\.js<\/strong>[\s\S]*test\/<\/span><strong>a\.js/);
+  assert.match(files, /title="E:\/repo\/src\/a\.js"><strong>a\.js<\/strong>[\s\S]*title="E:\\repo\\test\\a\.js"><strong>a\.js<\/strong>/);
   const probe = render("project_inspect", '读 file.js；搜 "term"；列 src、tests');
   assert.ok(probe.includes("读：file.js"));
   assert.ok(probe.includes("搜：&quot;term&quot;"));
@@ -595,9 +577,9 @@ test("file paths are deduplicated by full path and probe and command sections st
   );
   assert.ok(probeWithPaths.includes("搜：&quot;list_local_skills&quot; +3</li>"));
   assert.ok(!probeWithPaths.includes("读：desktop_ui.py"));
-  assert.match(probeWithPaths, /src\/<\/span><strong>a\.py<\/strong>[\s\S]*tests\/<\/span><strong>b\.py<\/strong>/);
+  assert.match(probeWithPaths, /title="E:\\repo\\src\\a\.py"><strong>a\.py<\/strong>[\s\S]*title="E:\\repo\\tests\\b\.py"><strong>b\.py<\/strong>/);
   assert.ok(probeWithPaths.includes('title="E:\\repo\\src\\a.py"'));
-  assert.ok(probeWithPaths.includes("data-copy-summary="));
+  assert.ok(probeWithPaths.includes("data-raw-summary="));
   const probeReadOnly = render(
     "project_inspect",
     "读 a.py、b.py · E:\\repo\\src\\a.py, E:\\repo\\src\\b.py",
@@ -619,38 +601,20 @@ test("file paths are deduplicated by full path and probe and command sections st
   assert.ok(html.includes(`<pre class="td-summary-command"><code>${escapeHtml(command)}</code></pre>`));
   assert.ok(html.includes('class="td-summary-cwd" title="E:\\repo"'));
   assert.ok(html.indexOf("td-summary-cwd") < html.indexOf("td-summary-command"));
-  assert.ok(html.includes(`title="复制原文\n${escapeHtml(command + " · E:\\repo")}"`));
+  assert.ok(html.includes(`data-raw-summary="${escapeHtml(command + " · E:\\repo")}"`));
   const ambiguous = "读取项目文件。 · E:\\repo\\file, unknown.txt";
-  assert.equal(render("read_project_files", ambiguous), `<div class="td-ops-summary">${ambiguous}</div>`);
+  assert.equal(render("read_project_files", ambiguous), `<div class="td-ops-summary" data-raw-summary="${escapeHtml(ambiguous)}" data-raw-action="read_project_files">${ambiguous}</div>`);
 });
 
-test("long summary lists render flat without secondary folding and copy sends the exact unmodified summary", async () => {
-  const pane = { dataset: { logLang: "zh" } };
-  const summary = '  echo "x"\r\n  echo "y"\n';
-  const copy = {
-    closest: () => pane, title: `复制原文\n${summary}`,
-    dataset: { copySummary: JSON.stringify(summary) }, hasAttribute: (attr) => attr === "data-copy-summary",
-    addEventListener(_event, callback) { this.click = callback; },
-    setAttribute() {},
-  };
-  const copied = [];
-  const window = { pywebview: { api: { copy_text(value) { copied.push(value); return { ok: true }; } } }, setTimeout() {} };
+test("long summary lists render flat without secondary folding and expose data-raw-summary", () => {
+  const window = {};
   runInNewContext(source, { window });
-  const list = window.opsChat.stepContent({
-    action: "read_project_files",
-    summary: "读取项目文件。 · " + Array.from({ length: 6 }, (_, i) => `E:\\repo\\${i}.js`).join(", "),
-  }, escapeHtml);
+  const raw = "读取项目文件。 · " + Array.from({ length: 6 }, (_, i) => `E:\\repo\\${i}.js`).join(", ");
+  const list = window.opsChat.stepContent({ action: "read_project_files", summary: raw }, escapeHtml);
   assert.equal((list.match(/<li /g) || []).length, 6);
   assert.ok(!list.includes("td-summary-more"));
-  const main = {
-    dataset: {}, addEventListener() {},
-    querySelectorAll(selector) {
-      return selector.includes("[data-copy-summary]") ? [copy] : [];
-    },
-  };
-  window.opsChat.replaceCard(main, "task", list);
-  await copy.click();
-  assert.deepEqual(copied, [summary]);
+  assert.ok(list.includes(`data-raw-summary="${escapeHtml(raw)}"`));
+  assert.ok(!list.includes("data-copy-summary"));
 });
 
 test("HUD status pill distinguishes normal and model-assisted completed/error tasks", () => {
@@ -727,7 +691,7 @@ test("Gemini request bubble folds original prompt when promptUiSummary is presen
       promptUiSummaryStatus: "ready",
     },
   });
-  assert.match(collapsedHtml, /class="td-chat-summary-block"[\s\S]*AI 总结[\s\S]*总结：完成前端折叠改造 &lt;ok>/);
+  assert.match(collapsedHtml, /AI 总结[\s\S]*class="td-chat-summary-block"[\s\S]*总结：完成前端折叠改造 &lt;ok>/);
   assert.doesNotMatch(collapsedHtml, /td-chat-summary-model|qwen3\.8 flash/i);
   assert.match(collapsedHtml, /<button[^>]*class="td-chat-raw-toggle" aria-expanded="false" data-reply-raw-key="prompt:job1">/);
   assert.match(collapsedHtml, /data-fold-panel-key="prompt:job1" hidden>/);
@@ -894,8 +858,8 @@ test("gemini_web chat bubble renders model badge, AI summaries, folded subSteps,
   assert.match(entriesHtml, /按行读取代码 · E:\\proj\\ops_groups\.py/);
   assert.match(entriesHtml, /class="td-chat-changed-files"/);
   assert.match(entriesHtml, /改动文件（2）/);
-  assert.match(entriesHtml, /title="E:\\proj\\backend\\ops_groups\.py"><span class="td-summary-path-prefix">backend\/<\/span><strong>ops_groups\.py<\/strong>/);
-  assert.match(entriesHtml, /title="E:\\proj\\desktop_ui_v2\\ops_chat\.js"><span class="td-summary-path-prefix">desktop_ui_v2\/<\/span><strong>ops_chat\.js<\/strong>/);
+  assert.match(entriesHtml, /title="E:\\proj\\backend\\ops_groups\.py"><strong>ops_groups\.py<\/strong>/);
+  assert.match(entriesHtml, /title="E:\\proj\\desktop_ui_v2\\ops_chat\.js"><strong>ops_chat\.js<\/strong>/);
 });
 
 test("Codex/AGY bubbles also render relative changedFiles and HUD highlights gemini_web cards", () => {
@@ -929,7 +893,7 @@ test("Codex/AGY bubbles also render relative changedFiles and HUD highlights gem
     renderStep: () => "",
   }).entriesHtml;
   assert.match(codexHtml, /Changed files \(1\)/);
-  assert.match(codexHtml, /title="backend\/ops_groups\.py"><span class="td-summary-path-prefix">backend\/<\/span><strong>ops_groups\.py<\/strong>/);
+  assert.match(codexHtml, /title="backend\/ops_groups\.py"><strong>ops_groups\.py<\/strong>/);
 
   window.GeminiBridgeHud.createCards({
     state: {
@@ -993,6 +957,7 @@ test("applyLive merges promptUiSummary non-destructively during running jobs", (
   const applyLive = runInNewContext(body + "\napplyLive", {
     state,
     renderHeader() {},
+    renderSidebar() {},
     renderMain() { rendered++; },
   });
 
@@ -1210,7 +1175,7 @@ test("multi-engine prompt deduplication survives verify nodes and matches substr
   ], {
     lang: "zh-CN", esc: escapeHtml, formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "",
   });
-  const nonVerifyRequests = entriesHtml.match(/class="td-chat-bubble"(?:\s+[^>]*)?>\s*(?:<div class="td-chat-meta">[^<]*<\/div>\s*)?(?:<div class="td-chat-summary-block"|<div class="td-chat-text">)/g) || [];
+  const nonVerifyRequests = entriesHtml.match(/data-ctx-target="prompt"/g) || [];
   assert.equal(nonVerifyRequests.length, 1);
   assert.match(entriesHtml, /Codex 观点[\s\S]*td-verify-fold[\s\S]*AGY 观点[\s\S]*分身观点/);
 });
@@ -1931,4 +1896,51 @@ test("tdContextMenu.findExpandedFoldTrigger matches expanded verify folds and ig
   assert.equal(window.tdContextMenu.findExpandedFoldTrigger(panel), btn);
   expanded = "false"; // during close animation, hidden is still false
   assert.equal(window.tdContextMenu.findExpandedFoldTrigger(panel), null);
+});
+
+test("git_ship renders compact Chinese title + file pills (excluding repo root) and compacts long errors/commands", () => {
+  const window = {};
+  runInNewContext(source, { window });
+  const render = (step) => window.opsChat.stepContent(step, escapeHtml, "zh-CN");
+  const repo = "E:\\job\\repo";
+  const shipSummary = `git_ship (commit+push) · 2 文件 → origin/main · perf/fix: SQLite indexing & live detail · ${repo}, ${repo}\\src\\a.js, ${repo}\\src\\b.js`;
+  const shipHtml = render({ action: "git_ship", summary: shipSummary, projectRoot: repo });
+  assert.match(shipHtml, /<strong>提交并推送 2 个文件 → origin\/main（性能与修复）<\/strong>/);
+  assert.equal((shipHtml.match(/<li /g) || []).length, 2);
+  assert.ok(shipHtml.includes("<strong>a.js</strong>"));
+  assert.ok(!shipHtml.includes("<strong>repo</strong>"));
+  assert.ok(shipHtml.includes(`data-raw-summary="${escapeHtml(shipSummary)}"`));
+  assert.ok(!shipHtml.includes("td-chat-log-button"));
+
+  const zhShipSummary = `git_ship (commit) · 1 文件 · 修复胶囊垂直居中并统一去掉路径前缀样式 · ${repo}, ${repo}\\src\\a.js`;
+  const zhShipHtml = render({ action: "git_ship", summary: zhShipSummary, projectRoot: repo });
+  assert.match(zhShipHtml, /<strong>提交 1 个文件（修复胶囊垂直居中并统一去掉路径前缀样式）<\/strong>/);
+
+  const patchErr = "Batch patch validation failed; nothing was written:\ngemini_chat_probe.py:463: context mismatch in hunk";
+  const errHtml = render({ action: "patch_project_files", status: "failed", summary: patchErr });
+  assert.match(errHtml, /补丁校验未通过（gemini_chat_probe\.py:463 上下文不匹配，未写入）/);
+  assert.ok(!errHtml.includes("td-chat-fold-panel"));
+  assert.ok(errHtml.includes(`data-raw-summary="${escapeHtml(patchErr)}"`));
+
+  const longCmd = "$env:PYTHONPATH='backend'; backend\\.venv\\Scripts\\python.exe -m unittest backend/tests/test_hud_perf_live_dock.py · E:\\job\\repo";
+  const cmdHtml = render({ action: "run_command", summary: longCmd });
+  assert.match(cmdHtml, /<strong>执行验证命令<\/strong>/);
+  assert.ok(!cmdHtml.includes("<pre class=\"td-summary-command\">"));
+  assert.ok(cmdHtml.includes(`data-raw-summary="${escapeHtml(longCmd)}"`));
+});
+
+test("tdContextMenu.findRawCard resolves raw summary and title from standalone or merged step cards", () => {
+  const ctxSource = readFileSync(new URL("../desktop_ui_v2/task_detail_ctx.js", import.meta.url), "utf8");
+  const window = {};
+  runInNewContext(ctxSource, { window });
+  const group = { querySelector: (sel) => (sel.includes("summary") ? { textContent: "复合项目探针" } : null) };
+  const step = { querySelector: () => null };
+  const el = {
+    dataset: { rawSummary: "读 a.py · E:\\repo\\a.py", rawAction: "project_inspect" },
+    closest: (sel) => (sel === "[data-raw-summary]" ? el : sel === ".td-ops-step" ? step : sel === "details.td-step-group" ? group : null),
+  };
+  const got = window.tdContextMenu.findRawCard(el);
+  assert.equal(got?.title, "复合项目探针");
+  assert.equal(got?.action, "project_inspect");
+  assert.equal(got?.rawText, "读 a.py · E:\\repo\\a.py");
 });

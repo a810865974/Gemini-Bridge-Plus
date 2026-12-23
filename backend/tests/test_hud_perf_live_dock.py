@@ -17,7 +17,7 @@ from gemini_bridge.gembridge_ext.multi_engine.agy_runner import _agy_event
 from gemini_bridge.gembridge_ext.multi_engine.codex_rpc import _codex_item
 from gemini_bridge.gembridge_ext.multi_engine.job_registry import JobRegistry
 from gemini_bridge.gembridge_ext.multi_engine.job_runner import _JobRunState
-from gemini_bridge.gembridge_ext.multi_engine.runtime import TurnRuntime
+from gemini_bridge.gembridge_ext.multi_engine.runtime import TurnRuntime, _friendly_tool_name, tool_label
 
 
 class TestControlStoreIndexesAndQueries(unittest.TestCase):
@@ -213,6 +213,134 @@ class TestLiveChangedFilesPipeline(unittest.TestCase):
 
             live_res = hub_hud_ops.read_ops_live(root, {"jobIds": ["me_live"]}, get_multi_engine_manager=lambda _d: reg)
             self.assertEqual(live_res["jobs"][0]["liveChangedFiles"], [{"path": "backend/x.py", "state": "edited"}])
+
+    def test_friendly_tool_name_and_progress_chinese(self) -> None:
+        self.assertEqual(_friendly_tool_name("mcp_agy-fast_fast_batch_search"), "批量搜索代码")
+        self.assertEqual(_friendly_tool_name("mcp_agy-fast_fast_quick_outline"), "读取符号大纲")
+        self.assertEqual(_friendly_tool_name("mcp_agy-fast_fast_apply_edits"), "批量修改文件")
+        self.assertEqual(_friendly_tool_name("replace_file_content"), "修改文件")
+        self.assertEqual(_friendly_tool_name("run_command"), "执行命令")
+        self.assertEqual(_friendly_tool_name("mcp_custom_my_tool"), "my_tool")
+        self.assertEqual(tool_label("read_file", {"Path": "src/demo.py"}), "读取文件 demo.py")
+
+        seen: list[str] = []
+        rt = TurnRuntime("agy", "", "m", on_text=None, on_progress=seen.append, on_event=None, on_token_usage=None)
+        rt.progress("tool", name="mcp_agy-fast_fast_batch_search", params={"Query": "foo"})
+        rt.progress("tool_done", name="mcp_agy-fast_fast_batch_search")
+        self.assertEqual(seen[0], "AGY: 批量搜索代码 foo")
+        self.assertEqual(seen[1], "已完成批量搜索代码，模型思考中...")
+
+    def test_live_file_stats_and_ops_live_file_diff_security(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "src" / "hello.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("line1\nline2\nline3\n", encoding="utf-8")
+
+            state = object.__new__(_JobRunState)
+            state.readonly = False
+            state.project_root = root
+            state.active_watchdog = None
+            state.cancel_ev = asyncio.Event()
+            state.live_baseline_cache = {"src/hello.py": ("line1\nold2\n", True)}
+            state.job = {
+                "jobId": "me_diff",
+                "engine": "agy",
+                "status": "running",
+                "projectRoot": str(root),
+                "_liveBaselineCache": state.live_baseline_cache,
+                "changedFiles": [],
+                "liveChangedFiles": [],
+            }
+
+            state._on_file_changed({"path": "src/hello.py", "state": "edited"})
+            self.assertEqual(
+                state.job["liveChangedFiles"],
+                [{"path": "src/hello.py", "state": "edited", "added": 2, "removed": 1}],
+            )
+
+            reg = JobRegistry()
+            reg.register_job("me_diff", state.job, asyncio.Event(), asyncio.Event())
+
+            diff_res = hub_hud_ops.read_ops_live_file_diff(
+                root, {"jobId": "me_diff", "path": "src/hello.py"}, get_multi_engine_manager=lambda _d: reg,
+            )
+            self.assertEqual(diff_res["status"], "modified")
+            self.assertEqual(diff_res["added"], 2)
+            self.assertEqual(diff_res["removed"], 1)
+            self.assertIn("-old2", diff_res["diff"])
+            self.assertIn("+line2", diff_res["diff"])
+
+            # New file (confirmed missing from baseline) produces all-green unified diff.
+            new_file = root / "src" / "fresh.py"
+            new_file.write_text("a = 1\nb = 2\n", encoding="utf-8")
+            state.live_baseline_cache["src/fresh.py"] = ("", "missing", False)
+            state._on_file_changed({"path": "src/fresh.py", "state": "edited"})
+            new_res = hub_hud_ops.read_ops_live_file_diff(
+                root, {"jobId": "me_diff", "path": "src/fresh.py"}, get_multi_engine_manager=lambda _d: reg,
+            )
+            self.assertEqual(new_res["status"], "created")
+            self.assertEqual(new_res["added"], 2)
+            self.assertEqual(new_res["removed"], 0)
+            self.assertIn("+++ b/src/fresh.py", new_res["diff"])
+
+            # Non-Git unknown baseline does not fabricate all-added line stats.
+            existing = root / "src" / "unknown.txt"
+            existing.write_text("lineA\nlineB\n", encoding="utf-8")
+            from gemini_bridge.gembridge_ext.multi_engine.live_file_diff import (
+                MAX_LIVE_DIFF_BYTES,
+                build_live_file_diff,
+                compute_live_file_stats,
+            )
+            self.assertEqual(compute_live_file_stats(root, "src/unknown.txt"), (0, 0, False))
+
+            # Binary and >512KiB files are skipped safely without reading unbounded memory.
+            bin_file = root / "src" / "blob.bin"
+            bin_file.write_bytes(b"abc\x00def")
+            self.assertEqual(
+                compute_live_file_stats(root, "src/blob.bin", baseline_cache={"src/blob.bin": ("", "missing", False)}),
+                (0, 0, False),
+            )
+            big_file = root / "src" / "big.txt"
+            big_file.write_bytes(b"a" * (MAX_LIVE_DIFF_BYTES + 16))
+            self.assertEqual(
+                compute_live_file_stats(root, "src/big.txt", baseline_cache={"src/big.txt": ("", "missing", False)}),
+                (0, 0, False),
+            )
+
+            # Deleted file reports status="deleted".
+            del_res = build_live_file_diff(
+                root, "src/gone.py", baseline_cache={"src/gone.py": ("x = 1\ny = 2\n", "present", False)},
+            )
+            self.assertEqual(del_res["status"], "deleted")
+            self.assertEqual((del_res["added"], del_res["removed"]), (0, 2))
+
+            # Unlisted sensitive file and readonly job are rejected.
+            (root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                hub_hud_ops.read_ops_live_file_diff(
+                    root, {"jobId": "me_diff", "path": ".env"}, get_multi_engine_manager=lambda _d: reg,
+                )
+            ro_job = dict(state.job, jobId="me_ro", readonly=True)
+            reg.register_job("me_ro", ro_job, asyncio.Event(), asyncio.Event())
+            with self.assertRaises(PermissionError):
+                hub_hud_ops.read_ops_live_file_diff(
+                    root, {"jobId": "me_ro", "path": "src/hello.py"}, get_multi_engine_manager=lambda _d: reg,
+                )
+
+            # Terminal job is rejected so stale requests cannot fall back to current HEAD.
+            done_job = dict(state.job, jobId="me_done", status="completed")
+            reg.register_job("me_done", done_job, asyncio.Event(), asyncio.Event())
+            with self.assertRaises(ValueError):
+                hub_hud_ops.read_ops_live_file_diff(
+                    root, {"jobId": "me_done", "path": "src/hello.py"}, get_multi_engine_manager=lambda _d: reg,
+                )
+
+            # Path traversal outside project_root is rejected.
+            with self.assertRaises(PermissionError):
+                hub_hud_ops.read_ops_live_file_diff(
+                    root, {"jobId": "me_diff", "path": "../escape.py"}, get_multi_engine_manager=lambda _d: reg,
+                )
 
 
 class TestWin32DockMainWindowFilter(unittest.TestCase):

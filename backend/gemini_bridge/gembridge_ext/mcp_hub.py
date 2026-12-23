@@ -681,10 +681,10 @@ class McpHub:
     def _rebuild_exposed_index_locked(self) -> None:
         index: dict[str, tuple[str, str]] = {}
         reverse: dict[tuple[str, str], str] = {}
-        for name, cfg in self._servers.items():
-            if not cfg.get("enabled", False) or cfg.get("mode") != "direct":
+        for name, srv_cfg in self._servers.items():
+            if not srv_cfg.get("enabled", False) or srv_cfg.get("mode") != "direct":
                 continue
-            for tool in cfg.get("cached_tools", []):
+            for tool in srv_cfg.get("cached_tools", []):
                 raw_tname = str(tool.get("name") or "").strip()
                 if not raw_tname:
                     continue
@@ -1650,19 +1650,19 @@ class McpHub:
         has_catalog = False
 
         with self._config_lock:
-            snapshot = [(n, dict(cfg)) for n, cfg in self._servers.items()]
+            snapshot = [(n, dict(srv_cfg)) for n, srv_cfg in self._servers.items()]
             rev_index = dict(self._reverse_exposed_index)
 
-        for server_name, cfg in snapshot:
-            if not cfg.get("enabled", False):
+        for server_name, srv_cfg in snapshot:
+            if not srv_cfg.get("enabled", False):
                 continue
-            if cfg.get("mode") == "catalog":
+            if srv_cfg.get("mode") == "catalog":
                 has_catalog = True
                 continue
-            if cfg.get("mode") != "direct":
+            if srv_cfg.get("mode") != "direct":
                 continue
 
-            for tdef in cfg.get("cached_tools", []):
+            for tdef in srv_cfg.get("cached_tools", []):
                 raw_tname = str(tdef.get("name") or "").strip()
                 if not raw_tname:
                     continue
@@ -1676,7 +1676,7 @@ class McpHub:
                         exposed = f"{exposed[: 64 - 1 - len(h)]}_{h}"
                 used_names.add(exposed)
 
-                is_ro = _is_bridged_tool_readonly(cfg, tdef)
+                is_ro = _is_bridged_tool_readonly(srv_cfg, tdef)
                 if read_only and not is_ro:
                     continue
 
@@ -1687,7 +1687,7 @@ class McpHub:
                     schema = {"type": "object", "properties": {}}
 
                 ann = dict(tdef.get("annotations")) if isinstance(tdef.get("annotations"), dict) else {}
-                if cfg.get("read_only", False):
+                if srv_cfg.get("read_only", False):
                     ann["readOnlyHint"] = True
                     ann["destructiveHint"] = False
                 elif ann.get("readOnlyHint") is True:
@@ -1846,16 +1846,16 @@ class McpHub:
             rev_index = dict(self._reverse_exposed_index)
 
         all_matches: list[tuple[dict[str, Any], dict[str, Any], str]] = []
-        for srv_name, cfg in snapshot:
-            if not cfg.get("enabled", False):
+        for srv_name, srv_cfg in snapshot:
+            if not srv_cfg.get("enabled", False):
                 continue
             if server_filter and srv_name != server_filter:
                 continue
-            for tdef in cfg.get("cached_tools", []):
+            for tdef in srv_cfg.get("cached_tools", []):
                 raw_tname = str(tdef.get("name") or "").strip()
                 if not raw_tname:
                     continue
-                is_ro = _is_bridged_tool_readonly(cfg, tdef)
+                is_ro = _is_bridged_tool_readonly(srv_cfg, tdef)
                 if read_only and not is_ro:
                     continue
                 desc = str(tdef.get("description") or "")
@@ -1875,12 +1875,12 @@ class McpHub:
                     "name": raw_tname,
                     "tool": raw_tname,
                     "server": srv_name,
-                    "mode": cfg.get("mode", "direct"),
+                    "mode": srv_cfg.get("mode", "direct"),
                     "read_only": is_ro,
                     "description": desc,
                     "required_args": required_args,
                 }
-                if cfg.get("mode") == "direct":
+                if srv_cfg.get("mode") == "direct":
                     entry["exposed_name"] = rev_index.get((srv_name, raw_tname)) or make_exposed_tool_name(
                         srv_name, raw_tname
                     )

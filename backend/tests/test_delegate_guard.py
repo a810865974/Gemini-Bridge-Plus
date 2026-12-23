@@ -271,9 +271,9 @@ class TestDelegateGuard(unittest.TestCase):
             sess = mgr._get_session_entry("thr_e2e_1")
             self.assertIsNotNone(sess)
             self.assertEqual(sess["lastTurnInputTokens"], 24_000)
-            # Backfill must not rewrite the session saved at completion.
-            self.assertEqual(sess["lastDelta5h"], 0.0)
-            self.assertEqual(sess["cumDelta5h"], 0.0)
+            # Backfill atomically folds the post-run 5h delta (80 -> 76) without clobbering fields saved at completion.
+            self.assertEqual(sess["lastDelta5h"], 4.0)
+            self.assertEqual(sess["cumDelta5h"], 4.0)
             self.assertIn("backend/app/mod_1.py", sess["readFiles"])
             self.assertTrue(bool(sess["lastDigest"]))
 

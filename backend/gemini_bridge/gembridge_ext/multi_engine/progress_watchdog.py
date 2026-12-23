@@ -384,8 +384,10 @@ class ProgressLeaseWatchdog:
         """Compatibility shim for TurnRuntime `on_progress` strings (no disk polling)."""
         if self.tripped_decision is not None:
             return self.tripped_decision
+        if getattr(msg, "kind", "") in ("tool_done", "command_done", "reasoning", "edit"):
+            return TripDecision(False)
         text = str(msg or "").strip()
-        if not text or "正在深度推理" in text or "命令已完成" in text or "工具已完成" in text or "正在编辑工作区文件" in text:
+        if not text or "正在深度推理" in text or "命令已完成" in text or "工具已完成" in text or "模型思考中" in text or "正在编辑工作区文件" in text:
             return TripDecision(False)
         return self.record_operation(text, kind="progress")
 

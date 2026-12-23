@@ -16,6 +16,7 @@ from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import (
 )
 from gemini_bridge.gembridge_ext.multi_engine.delegate_review import is_high_risk_task
 from gemini_bridge.gembridge_ext.multi_engine.job_finalizer import finalize_terminal_job
+from gemini_bridge.gembridge_ext.multi_engine.job_registry import JobRegistry
 from gemini_bridge.gembridge_ext.multi_engine.job_runner import _JobRunState, _build_job_prompt
 from gemini_bridge.gembridge_ext.multi_engine.manager import MultiEngineManager
 from gemini_bridge.gembridge_ext.multi_engine.project_instructions import load_project_instructions
@@ -111,7 +112,9 @@ class GovernanceTests(unittest.TestCase):
                     save_session_fn=Mock(), now_iso_fn=lambda: "", format_efficiency_fn=Mock(),
                     get_config_fn=Mock(return_value={"geminiWebClosedLoopReview": "all"}),
                 )
-                listed = MultiEngineManager.list_jobs(SimpleNamespace(_jobs={"j": result}))[0]
+                reg = JobRegistry()
+                reg.jobs["j"] = result
+                listed = MultiEngineManager.list_jobs(SimpleNamespace(_job_registry=reg))[0]
                 self.assertEqual(any("[闭环审查" in note for note in result["notes"]), reason == "all")
                 if readonly:
                     self.assertNotIn("reviewPolicy", result)
@@ -136,9 +139,10 @@ class GovernanceTests(unittest.TestCase):
         self.assertIn("important", decision.auto_outline_block)
         self.assertEqual(len(decision.file_facts["all_files"]), 25)
         small = evaluate_delegate_guard(**args, target_files=targets[:5], readonly=True)
-        self.assertIn("5–8", " ".join(small.notes))
+        self.assertNotIn("5–8", " ".join(small.notes))
+        self.assertEqual(len(evaluate_delegate_guard(**args, target_files=targets).file_facts["all_files"]), 25)
         with self.assertRaises(ValueError):
-            evaluate_delegate_guard(**args, target_files=targets)
+            evaluate_delegate_guard(**{**args, "prompt": "x" * 120_001}, target_files=targets)
 
 
 class TerminalWatermarkTests(unittest.IsolatedAsyncioTestCase):

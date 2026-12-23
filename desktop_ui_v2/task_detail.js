@@ -123,7 +123,10 @@
     taskId: new URLSearchParams(window.location.search).get("taskId") || "",
     card: null,
     diffs: [],
-    selectedView: "overview", // "overview" or "file:<idx>"
+    liveDiffs: new Map(),
+    liveDiffLoadingKey: "",
+    selectedLivePath: "",
+    selectedView: "overview", // "overview", "file:<idx>", or "livefile:<idx>"
   };
 
   function t(key, vars = {}) {
@@ -152,12 +155,6 @@
     const s = String(p || "");
     const parts = s.split(/[\\/]/);
     return parts[parts.length - 1] || s;
-  }
-
-  function parentDir(p) {
-    const s = String(p || "");
-    const idx = Math.max(s.lastIndexOf("\\"), s.lastIndexOf("/"));
-    return idx > 0 ? s.slice(0, idx) : "";
   }
 
   function showConfirmModal({ title, body, okLabel, cancelLabel }) {
@@ -365,6 +362,7 @@
       const status = step.jobStatus || step.jobRef?.status || "";
       const active = status === "running" || state.diffsLoading;
       if (!active) continue;
+      const jid = step.jobId || step.jobRef?.jobId || "";
       const lists = [step.jobRef?.liveChangedFiles, step.liveChangedFiles];
       for (const list of lists) {
         if (!Array.isArray(list)) continue;
@@ -372,14 +370,29 @@
           const path = typeof item === "string" ? item.trim() : String(item?.path || "").trim();
           if (!path) continue;
           const st = typeof item === "object" && item?.state === "editing" ? "editing" : "edited";
+          const added = typeof item === "object" && Number.isFinite(item?.added) ? item.added : undefined;
+          const removed = typeof item === "object" && Number.isFinite(item?.removed) ? item.removed : undefined;
           const prev = byPath.get(path);
-          if (!prev || st === "editing" || prev.state !== "editing") {
-            byPath.set(path, { path, state: st });
-          }
+          const next = {
+            path, state: st, jobId: jid || prev?.jobId || "",
+            added: added !== undefined ? added : prev?.added,
+            removed: removed !== undefined ? removed : prev?.removed,
+          };
+          byPath.set(path, !prev || st === "editing" || prev.state !== "editing"
+            ? next
+            : { ...prev, jobId: next.jobId, added: next.added, removed: next.removed });
         }
       }
     }
     return [...byPath.values()];
+  }
+
+  function updateTotalDiffEl(el, added, removed) {
+    if (!el) return;
+    el.innerHTML = added || removed
+      ? `${added ? `<span class="td-stat-add">+${added}</span>` : ""}${removed ? `<span class="td-stat-del">-${removed}</span>` : ""}`
+      : "";
+    el.classList.toggle("hidden", !(added || removed));
   }
 
   function renderSidebar() {
@@ -418,32 +431,40 @@
     sidebarFilesSig = sig;
     countEl.textContent = String(state.diffs.length || liveFiles.length || (state.diffsLoading ? (state.card?.fileCount || 0) : 0));
     if (!state.diffs.length) {
-      if (totalDiffEl) {
-        totalDiffEl.innerHTML = "";
-        totalDiffEl.classList.add("hidden");
-      }
       if (liveFiles.length) {
         const spinSvg = '<svg class="td-spin-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.7h-2.7"/></svg>';
+        const pencilSvg = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.6 2.4a1.6 1.6 0 0 1 2.2 2.2L5.5 12.9l-3 .8.8-3 8.3-8.3Z"/></svg>';
+        let liveAdded = 0;
+        let liveRemoved = 0;
+        for (const entry of liveFiles) {
+          liveAdded += Number(entry.added) || 0;
+          liveRemoved += Number(entry.removed) || 0;
+        }
+        updateTotalDiffEl(totalDiffEl, liveAdded, liveRemoved);
         listEl.innerHTML = liveFiles
-          .map((entry) => {
+          .map((entry, idx) => {
+            const key = `livefile:${idx}`;
+            const active = state.selectedView === key;
             const name = shortFileName(entry.path);
-            const dir = parentDir(entry.path);
             const isEditing = entry.state === "editing";
+            const added = Number(entry.added) || 0;
+            const removed = Number(entry.removed) || 0;
             return `
-              <div class="td-nav-item td-file-live" title="${esc(entry.path)}">
+              <button type="button" class="td-nav-item td-file-live${active ? " active" : ""}" data-view="${key}" title="${esc(entry.path)}">
                 <div class="td-nav-main">
-                  <span class="td-nav-name">${esc(name)}</span>
-                  ${dir ? `<span class="td-nav-sub">${esc(dir)}</span>` : ""}
+                  <span class="td-nav-name td-nav-name-with-icon">
+                    <span class="td-file-prefix-icon ${isEditing ? "is-editing" : "is-edited"}" title="${esc(t(isEditing ? "td.fileEditing" : "td.fileEdited"))}">${isEditing ? spinSvg : pencilSvg}</span>
+                    <span class="td-nav-name-text">${esc(name)}</span>
+                  </span>
                 </div>
-                <span class="td-live-badge ${isEditing ? "is-editing" : "is-edited"}" title="${esc(t(isEditing ? "td.fileEditing" : "td.fileEdited"))}">
-                  ${isEditing ? spinSvg : '<span class="td-live-dot" aria-hidden="true"></span>'}
-                </span>
-              </div>
+                ${added || removed ? `<span class="td-diff-stats">${added ? `<span class="td-stat-add">+${added}</span>` : ""}${removed ? `<span class="td-stat-del">-${removed}</span>` : ""}</span>` : ""}
+              </button>
             `;
           })
           .join("");
         return;
       }
+      updateTotalDiffEl(totalDiffEl, 0, 0);
       listEl.innerHTML = `<div class="td-side-empty">${esc(state.diffsLoading ? t("td.loading") : t("td.noFiles"))}</div>`;
       return;
     }
@@ -456,15 +477,7 @@
       totalRemoved += counts.removed;
       return counts;
     });
-    if (totalDiffEl) {
-      if (totalAdded || totalRemoved) {
-        totalDiffEl.innerHTML = `${totalAdded ? `<span class="td-stat-add">+${totalAdded}</span>` : ""}${totalRemoved ? `<span class="td-stat-del">-${totalRemoved}</span>` : ""}`;
-        totalDiffEl.classList.remove("hidden");
-      } else {
-        totalDiffEl.innerHTML = "";
-        totalDiffEl.classList.add("hidden");
-      }
-    }
+    updateTotalDiffEl(totalDiffEl, totalAdded, totalRemoved);
 
     listEl.innerHTML = state.diffs
       .map((entry, idx) => {
@@ -472,7 +485,6 @@
         const active = state.selectedView === key;
         const { added, removed } = diffCounts[idx];
         const name = entry.name || shortFileName(entry.path);
-        const dir = parentDir(entry.path);
         const stNorm = String(entry.status || "").toLowerCase();
         const isAdded = stNorm === "created" || stNorm === "new" || stNorm === "added";
         const isDeleted = stNorm === "deleted" || stNorm === "removed";
@@ -482,7 +494,6 @@
           <button type="button" class="td-nav-item${active ? " active" : ""}${statusCls}" data-view="${key}" title="${esc(entry.path || name)}">
             <div class="td-nav-main">
               <span class="td-nav-name">${esc(prefix + name)}</span>
-              ${dir ? `<span class="td-nav-sub">${esc(dir)}</span>` : ""}
             </div>
             <span class="td-diff-stats">
               ${added ? `<span class="td-stat-add">+${added}</span>` : ""}
@@ -494,57 +505,101 @@
       .join("");
   }
 
+  let liveDiffReqSeq = 0;
+
+  const liveItemSig = (item) => `${item?.state || ""}:${Number(item?.added) || 0}:${Number(item?.removed) || 0}`;
+
+  async function fetchLiveFileDiff(liveItem, { force = false } = {}) {
+    if (!liveItem?.jobId || !liveItem?.path) return;
+    const key = `${liveItem.jobId}:${liveItem.path}`, sig = liveItemSig(liveItem);
+    const prev = state.liveDiffs.get(key);
+    if (!force && ((prev && prev._liveSig === sig) || state.liveDiffLoadingKey === key)) return;
+    state.liveDiffLoadingKey = key;
+    const seq = ++liveDiffReqSeq;
+    const fallback = { path: liveItem.path, status: "modified", diff: "", truncated: false, _liveSig: sig };
+    try {
+      const res = await dispatch("ops.live.file_diff", { jobId: liveItem.jobId, path: liveItem.path });
+      if (seq !== liveDiffReqSeq) return;
+      state.liveDiffs.set(key, res.ok && res.data ? { ...res.data, _liveSig: sig } : fallback);
+    } catch {
+      if (seq !== liveDiffReqSeq) return;
+      state.liveDiffs.set(key, fallback);
+    }
+    state.liveDiffLoadingKey = "";
+    if (state.selectedView.startsWith("livefile:")) renderMain();
+  }
+
+  function renderDiffView(mainEl, entry) {
+    const sig = [
+      state.lang, state.diffMode, state.selectedView, entry.path, entry.name, entry.status, entry.diff,
+      Boolean(entry.truncated),
+    ];
+    if (diffViewSig && sig.every((value, i) => value === diffViewSig[i])) return;
+    const { added, removed } = countDiffLines(entry.diff);
+    const filePath = entry.path || entry.name || "";
+    const isSplit = state.diffMode === "split";
+    const copySvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"></path><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"></path></svg>';
+    mainEl.innerHTML = `<div class="td-diff-head">
+      <div class="td-diff-head-left">
+        <div class="td-diff-path">${esc(filePath)}</div>
+        ${filePath ? `<button class="td-diff-copy" type="button" data-copy-path="${esc(filePath)}" title="${esc(t("td.copyPath"))}" aria-label="${esc(t("td.copyPath"))}">${copySvg}</button>` : ""}
+      </div>
+      <div class="td-diff-head-right">
+        <span class="pill">${esc(statusLabel(entry.status, t))}</span>
+        <span class="td-diff-stats"><span class="td-stat-add">+${added}</span><span class="td-stat-del">-${removed}</span>${renderDiffStatBar(added, removed)}</span>
+        <div class="td-diff-mode-group" role="group">
+          <button class="td-diff-mode-btn${!isSplit ? " is-active" : ""}" type="button" data-diff-mode="unified">${esc(t("td.diffUnified"))}</button>
+          <button class="td-diff-mode-btn${isSplit ? " is-active" : ""}" type="button" data-diff-mode="split">${esc(t("td.diffSplit"))}</button>
+        </div>
+      </div>
+    </div><div class="td-diff-wrap">${renderDiffTable(entry, { t, esc, mode: state.diffMode })}</div>`;
+    diffViewSig = sig;
+  }
+
+  function mapLiveSelectionToDiffs() {
+    if (!state.selectedView.startsWith("livefile:") || !state.diffs.length) return;
+    const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+    const target = norm(state.selectedLivePath);
+    const idx = target ? state.diffs.findIndex((d) => {
+      const ep = norm(d.path || d.name);
+      return ep === target || ep.endsWith("/" + target) || target.endsWith("/" + ep);
+    }) : -1;
+    state.selectedView = idx >= 0 ? `file:${idx}` : "overview";
+    state.selectedLivePath = "";
+  }
+
   function renderMain() {
     const mainEl = document.getElementById("td-main");
     const fileIndex = state.selectedView.startsWith("file:") ? parseInt(state.selectedView.slice(5), 10) : -1;
-    const chatTaskId = state.card?.kind === "ops" && !state.diffs[fileIndex] ? state.taskId : null;
+    const isDiffView = Boolean(state.diffs[fileIndex]) || state.selectedView.startsWith("livefile:");
+    const chatTaskId = state.card?.kind === "ops" && !isDiffView ? state.taskId : null;
     if (window.opsChat.deferRefresh(mainEl, chatTaskId, renderMain)) return;
     if (!state.card) {
       diffViewSig = null;
       mainEl.innerHTML = `<div class="td-empty">${esc(t("td.notFound"))}</div>`;
       return;
     }
-
-    if (state.selectedView.startsWith("file:")) {
-      const idx = parseInt(state.selectedView.slice(5), 10);
-      const entry = state.diffs[idx];
-      if (!entry) {
+    if (state.selectedView.startsWith("livefile:")) {
+      const liveItem = (state.diffs.length ? [] : collectLiveChangedFiles(state.card))[parseInt(state.selectedView.slice(9), 10)];
+      if (!liveItem) {
         state.selectedView = "overview";
       } else {
-        const sig = [
-          state.lang, state.diffMode, state.selectedView, entry.path, entry.name, entry.status, entry.diff,
-          Boolean(entry.truncated),
-        ];
-        if (diffViewSig && sig.every((value, i) => value === diffViewSig[i])) return;
-        const { added, removed } = countDiffLines(entry.diff);
-        const filePath = entry.path || entry.name || "";
-        const isSplit = state.diffMode === "split";
-        mainEl.innerHTML = `
-          <div class="td-diff-head">
-            <div class="td-diff-head-left">
-              <div class="td-diff-path">${esc(filePath)}</div>
-              ${filePath ? `<button class="td-diff-copy" type="button" data-copy-path="${esc(filePath)}" title="${esc(t("td.copyPath"))}" aria-label="${esc(t("td.copyPath"))}"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"></path><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"></path></svg></button>` : ""}
-            </div>
-            <div class="td-diff-head-right">
-              <span class="pill">${esc(statusLabel(entry.status, t))}</span>
-              <span class="td-diff-stats">
-                <span class="td-stat-add">+${added}</span>
-                <span class="td-stat-del">-${removed}</span>
-                ${renderDiffStatBar(added, removed)}
-              </span>
-              <div class="td-diff-mode-group" role="group">
-                <button class="td-diff-mode-btn${!isSplit ? " is-active" : ""}" type="button" data-diff-mode="unified">${esc(t("td.diffUnified"))}</button>
-                <button class="td-diff-mode-btn${isSplit ? " is-active" : ""}" type="button" data-diff-mode="split">${esc(t("td.diffSplit"))}</button>
-              </div>
-            </div>
-          </div>
-          <div class="td-diff-wrap">
-            ${renderDiffTable(entry, { t, esc, mode: state.diffMode })}
-          </div>
-        `;
-        diffViewSig = sig;
+        const key = `${liveItem.jobId}:${liveItem.path}`, cached = state.liveDiffs.get(key);
+        if (cached) {
+          renderDiffView(mainEl, cached);
+          if (cached._liveSig !== liveItemSig(liveItem) && state.liveDiffLoadingKey !== key) fetchLiveFileDiff(liveItem, { force: true });
+          return;
+        }
+        diffViewSig = null;
+        mainEl.innerHTML = `<div class="td-empty">${esc(t("td.loading"))}</div>`;
+        fetchLiveFileDiff(liveItem);
         return;
       }
+    }
+    if (state.selectedView.startsWith("file:")) {
+      const entry = state.diffs[parseInt(state.selectedView.slice(5), 10)];
+      if (!entry) state.selectedView = "overview";
+      else { renderDiffView(mainEl, entry); return; }
     }
 
     // Overview: ops execution steps OR timeline steps + reports
@@ -569,7 +624,7 @@
           const tokStr = st.tokenUsage ? fmtTokDetail(st.tokenUsage) : "";
           const qStr = st.quotaAfter ? fmtQuota(st.quotaAfter) : "";
           return `
-            <div class="td-ops-step">
+            <div class="td-ops-step"${window.opsChat?.stepRawAttrs ? window.opsChat.stepRawAttrs(st, esc) : ""}>
               <div class="td-ops-head">
                 <div class="td-ops-head-left">
                   <span class="td-ops-idx">#${idx + 1}</span>
@@ -773,9 +828,13 @@
   function prepareTaskSwitch(taskId) {
     resetRenderSignatures();
     diffReqSeq++;
+    liveDiffReqSeq++;
     state.taskId = taskId || "";
     state.card = null;
     state.diffs = [];
+    state.liveDiffs.clear();
+    state.liveDiffLoadingKey = "";
+    state.selectedLivePath = "";
     state.diffsLoading = false;
     state.selectedView = "overview";
     renderLoadingSkeleton();
@@ -814,6 +873,8 @@
       }
       if (!keepSelection) {
         state.selectedView = "overview";
+      } else if (state.selectedView.startsWith("livefile:")) {
+        mapLiveSelectionToDiffs();
       } else if (state.selectedView.startsWith("file:")) {
         const idx = selectedDiff ? state.diffs.findIndex((entry) =>
           (entry.path || entry.name) === (selectedDiff.path || selectedDiff.name)) : -1;
@@ -828,6 +889,7 @@
           if (myDiffSeq !== diffReqSeq || !isCurrent() || state.taskId !== targetCardId) return;
           state.diffsLoading = false;
           state.diffs = (diffRes.ok && diffRes.data && diffRes.data.diffs) || [];
+          mapLiveSelectionToDiffs();
           renderSidebar();
           if (state.selectedView.startsWith("file:") || state.selectedView === "overview") {
             const prevTop = mainEl.scrollTop;
@@ -918,6 +980,10 @@
   function bindEvents() {
     document.getElementById("btn-td-refresh").addEventListener("click", async () => {
       await loadTask(state.taskId, { keepSelection: true });
+      if (state.selectedView.startsWith("livefile:")) {
+        const liveItem = collectLiveChangedFiles(state.card)[parseInt(state.selectedView.slice(9), 10)];
+        if (liveItem) await fetchLiveFileDiff(liveItem, { force: true });
+      }
       toast(t("td.refreshed"));
     });
 
@@ -1001,6 +1067,13 @@
       const nav = e.target.closest("[data-view]");
       if (nav) {
         state.selectedView = nav.dataset.view;
+        if (state.selectedView.startsWith("livefile:")) {
+          const liveItem = collectLiveChangedFiles(state.card)[parseInt(state.selectedView.slice(9), 10)];
+          state.selectedLivePath = liveItem?.path || "";
+          if (liveItem) fetchLiveFileDiff(liveItem, { force: true });
+        } else {
+          state.selectedLivePath = "";
+        }
         renderSidebar();
         renderMain();
       }
@@ -1013,7 +1086,7 @@
       if (e.key === "gb_plus_lang") applyLanguage(e.newValue || "zh-CN");
       if (e.key === "gb_plus_diff_mode") {
         state.diffMode = e.newValue === "split" ? "split" : "unified";
-        if (state.selectedView.startsWith("file:")) renderMain();
+        if (state.selectedView.startsWith("file:") || state.selectedView.startsWith("livefile:")) renderMain();
       }
     });
   }
@@ -1025,6 +1098,7 @@
       if (seq < windowActionSeq) return false;
       windowActionSeq = seq;
     }
+    window.tdContextMenu?.closeOverlays?.();
     resetLive();
     prepareTaskSwitch("");
     return true;
@@ -1034,6 +1108,10 @@
     if (typeof seq === "number") {
       if (seq < windowActionSeq) return false;
       windowActionSeq = seq;
+    }
+    window.tdContextMenu?.closeOverlays?.();
+    if (document.activeElement && typeof document.activeElement.blur === "function") {
+      document.activeElement.blur();
     }
     start();
     prepareTaskSwitch(taskId);

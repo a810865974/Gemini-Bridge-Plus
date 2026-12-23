@@ -199,9 +199,67 @@ class ProgressMessage(str):
         raise AttributeError("immutable progress metadata")
 
 
+_TOOL_NAME_ZH: dict[str, str] = {
+    "batch_search": "批量搜索代码",
+    "quick_outline": "读取符号大纲",
+    "read_slices": "读取代码片段",
+    "apply_edits": "批量修改文件",
+    "run_checks": "运行检查",
+    "read_file": "读取文件",
+    "view_file": "读取文件",
+    "read_lines": "读取文件",
+    "read_project_files": "读取文件",
+    "view_file_outline": "读取符号大纲",
+    "view_code_item": "读取代码符号",
+    "edit_file": "修改文件",
+    "replace_file_content": "修改文件",
+    "multi_replace_file_content": "修改文件",
+    "write_to_file": "修改文件",
+    "write_file": "修改文件",
+    "apply_patch": "修改文件",
+    "patch_project_files": "修改文件",
+    "write_project_files": "修改文件",
+    "grep_search": "搜索代码",
+    "find_by_name": "搜索代码",
+    "search_files": "搜索代码",
+    "list_dir": "查看目录",
+    "list_directory": "查看目录",
+    "run_command": "执行命令",
+    "command_execution": "执行命令",
+    "run_task": "执行命令",
+    "search_web": "检索网页",
+    "read_url_content": "读取网页",
+    "project_inspect": "探测项目",
+    "git_read": "查询 Git",
+    "git_exec": "执行 Git",
+    "git_ship": "提交代码",
+    "update_steps": "更新步骤",
+    "invoke_subagent": "调用子代理",
+}
+
+
+def _friendly_tool_name(name: str) -> str:
+    raw = str(name or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low in _TOOL_NAME_ZH:
+        return _TOOL_NAME_ZH[low]
+    stripped = re.sub(r"^mcp_[^_]+_", "", raw, flags=re.IGNORECASE)
+    low_stripped = stripped.lower()
+    if low_stripped in _TOOL_NAME_ZH:
+        return _TOOL_NAME_ZH[low_stripped]
+    if low_stripped.startswith("fast_"):
+        no_fast = low_stripped[5:]
+        if no_fast in _TOOL_NAME_ZH:
+            return _TOOL_NAME_ZH[no_fast]
+    return stripped
+
+
 def tool_label(name, params):
+    label = _friendly_tool_name(name) or str(name or "tool").strip()
     if not isinstance(params, dict):
-        return name[:80]
+        return label[:80]
     for key in ("Path", "path", "file_path", "TargetFile", "DirectoryPath",
                 "Query", "query", "Pattern", "CommandLine", "command"):
         value = params.get(key)
@@ -211,8 +269,8 @@ def tool_label(name, params):
                 target = _summarize_command(target)
             elif key in ("Path", "path", "file_path", "TargetFile", "DirectoryPath"):
                 target = target.replace("\\", "/").rsplit("/", 1)[-1] or target
-            return f"{name} {target[:50]}"[:80]
-    return name[:80]
+            return f"{label} {target[:50]}"[:80]
+    return label[:80]
 
 
 class TurnRuntime:
@@ -313,8 +371,8 @@ class TurnRuntime:
                 return
             message = "命令已完成，等待模型响应..."
         elif kind == "tool_done":
-            short = str(name or "").strip()
-            message = f"工具已完成（{short}），模型深度思考/生成中..." if short else "工具已完成，模型深度思考/生成中..."
+            short = _friendly_tool_name(name)
+            message = f"已完成{short}，模型思考中..." if short else "工具已完成，模型思考中..."
         elif kind == "reasoning":
             message = "正在深度推理"
         elif kind == "edit":

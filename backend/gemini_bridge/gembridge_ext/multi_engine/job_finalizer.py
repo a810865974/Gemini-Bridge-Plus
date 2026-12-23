@@ -93,6 +93,8 @@ def finalize_terminal_job(
             except Exception as exc:
                 job["notes"].append(f"构建摘要失败: {exc}")
                 final_digest = final_digest or job["error"] or str(exc)
+        job.pop("_liveBaselineCache", None)
+        job.pop("_liveBaselines", None)
         terminal = dict(job, status=final_status, digest=final_digest,
                         finishedAt=now_iso_fn(), finishedTs=time.time())
         if final_status != "failed":
@@ -118,6 +120,8 @@ def finalize_terminal_job(
         return terminal
     except Exception as exc:
         job["notes"].append(f"终态整理异常: {exc}")
+        job.pop("_liveBaselineCache", None)
+        job.pop("_liveBaselines", None)
         return dict(
             job,
             status=final_status,

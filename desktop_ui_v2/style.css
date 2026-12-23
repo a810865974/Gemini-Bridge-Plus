@@ -63,7 +63,7 @@
   --anim-drawer: 320ms;
   --anim-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --z-modal: 1200;
-  --font-sans: "PingFang SC", "Microsoft YaHei UI", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-sans: "PingFang SC", "Microsoft YaHei", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, Consolas, monospace;
   --radius-sm: 6px;
   --radius-md: 8px;

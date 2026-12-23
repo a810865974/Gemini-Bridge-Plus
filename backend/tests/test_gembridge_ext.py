@@ -4191,8 +4191,8 @@ class TestGemBridgeExt(unittest.TestCase):
             },
         )
         self.assertEqual(len(seen), 2)
-        self.assertIn("mcp_agy-fast_fast_batch_search", seen[0])
-        self.assertIn("工具已完成", seen[1])
+        self.assertIn("批量搜索代码", seen[0])
+        self.assertIn("已完成批量搜索代码", seen[1])
         wd = ProgressLeaseWatchdog(declared_targets=[])
         wd.observe_progress_message(seen[0])
         wd.observe_progress_message(seen[1])

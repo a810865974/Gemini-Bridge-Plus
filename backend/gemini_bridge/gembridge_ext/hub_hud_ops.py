@@ -14,6 +14,7 @@ from . import hud_org, multi_engine, ops_groups, task_progress
 from .checkpoints import CheckpointStore
 from .desktop_prefs import load_hud_max_items
 from .multi_engine.common import LIVE_PREVIEW_CHARS, QUOTA_CACHE_FILENAME
+from .multi_engine.live_file_diff import build_live_file_diff, resolve_safe_live_path
 
 
 @lru_cache(maxsize=8)
@@ -515,8 +516,8 @@ def _ops_activity(
             with snap_ctx as act_snap:
                 while len(activity) < row_cap:
                     page_sz = min(200, row_cap - len(activity))
-                    page = _hud_read(lambda: store.activity(
-                        cursor, limit=page_sz, snapshot=act_snap, include_log=include_heavy,
+                    page = _hud_read(lambda cur=cursor, lim=page_sz: store.activity(
+                        cur, limit=lim, snapshot=act_snap, include_log=include_heavy,
                     ))
                     if not isinstance(page, dict) or not page.get("items"):
                         cursor = None
@@ -768,6 +769,53 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
             "liveChangedFiles": list(src.get("liveChangedFiles") or []),
         })
     return {"groupId": request.get("groupId"), "jobs": jobs, "needsFullRefresh": needs_full_refresh}
+
+
+def read_ops_live_file_diff(
+    directory: Path,
+    request: dict[str, Any],
+    *,
+    get_multi_engine_manager=None,
+) -> dict[str, Any]:
+    job_id = str(request.get("jobId") or "").strip()
+    rel_path = str(request.get("path") or "").strip()
+    if not job_id or not rel_path:
+        raise ValueError("jobId and path are required")
+    mgr_fn = get_multi_engine_manager or multi_engine.get_multi_engine_manager
+    manager = mgr_fn(directory)
+    job = manager.get_job(job_id)
+    if not job:
+        raise ValueError(f"Job not found: {job_id}")
+    if job.get("readonly"):
+        raise PermissionError("Readonly job has no live file diff")
+    if str(job.get("status") or "").strip().lower() != "running":
+        raise ValueError("Live file diff is only available for running jobs")
+    raw_root = str(job.get("projectRoot") or "").strip()
+    if not raw_root:
+        raise ValueError("Job has no projectRoot")
+    project_root = Path(raw_root)
+    resolved_pair = resolve_safe_live_path(project_root, rel_path)
+    if resolved_pair is None:
+        raise PermissionError(f"Path outside project root: {rel_path!r}")
+    _, target_rel = resolved_pair
+    allowed: set[str] = set()
+    for item in job.get("liveChangedFiles") or []:
+        p = item.get("path") if isinstance(item, dict) else item
+        pair = resolve_safe_live_path(project_root, str(p or "")) if p else None
+        if pair is not None:
+            allowed.add(pair[1])
+    for p in job.get("changedFiles") or []:
+        pair = resolve_safe_live_path(project_root, str(p or "")) if p else None
+        if pair is not None:
+            allowed.add(pair[1])
+    if target_rel not in allowed:
+        raise PermissionError(f"Path not in job changed files: {target_rel!r}")
+    return build_live_file_diff(
+        project_root,
+        target_rel,
+        baseline_cache=job.get("_liveBaselineCache"),
+        baselines=job.get("_liveBaselines"),
+    )
 
 
 def _find_ops_detail_card(

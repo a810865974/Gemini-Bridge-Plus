@@ -447,7 +447,7 @@ class TestProgressWatchdog(unittest.TestCase):
         self.assertEqual(len(tool_events), 1)
         self.assertEqual(tool_events[0]["exitCode"], 1)
         self.assertEqual(tool_events[0]["command"], "pytest -q")
-        self.assertEqual(file_events, [{"path": "backend/app/mod_1.py", "contentHash": "abc123"}])
+        self.assertEqual(file_events, [{"path": "backend/app/mod_1.py", "contentHash": "abc123", "state": "edited"}])
         self.assertEqual(progress_msgs, [])
 
 

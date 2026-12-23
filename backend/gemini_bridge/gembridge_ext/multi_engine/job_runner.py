@@ -46,6 +46,7 @@ from .delegate_guard import (
 from .copilot_web_runner import run_copilot_web_consult
 from .gemini_web_runner import run_gemini_web_consult
 from .git_baseline import capture_baselines, collect_changes
+from .live_file_diff import compute_live_file_stats, resolve_safe_live_path
 from .job_finalizer import finalize_terminal_job
 from .progress_watchdog import (
     ProgressLeaseWatchdog,
@@ -635,6 +636,7 @@ class _JobRunState:
     replay_prior_usage: dict[str, Any] | None = None
 
     baselines: dict[Path, tuple[str, set[Path] | None]] = field(default_factory=dict)
+    live_baseline_cache: dict[str, tuple[str, bool]] = field(default_factory=dict)
     cp_id: str | None = None
     checkpoint_context: dict[str, Any] = field(default_factory=dict)
     result: dict[str, Any] = field(default_factory=dict)
@@ -817,6 +819,8 @@ class _JobRunState:
             "readonly": self.readonly,
             "badge": self.badge,
             "projectId": self.project_id,
+            "projectRoot": str(self.project_root),
+            "_liveBaselineCache": self.live_baseline_cache,
             "status": "running",
             "progress": f"[{self.badge}] 启动中...",
             "createdAt": _now_iso(),
@@ -951,18 +955,10 @@ class _JobRunState:
     def _record_live_changed_file(self, raw_path: Any, state: str) -> None:
         if self.readonly:
             return
-        raw = str(raw_path or "").strip()
-        if not raw:
+        resolved_pair = resolve_safe_live_path(self.project_root, str(raw_path or ""))
+        if resolved_pair is None:
             return
-        try:
-            root = Path(self.project_root).resolve()
-            cand = Path(raw)
-            resolved = cand.resolve() if cand.is_absolute() else (root / cand).resolve()
-            rel = resolved.relative_to(root).as_posix()
-        except Exception:
-            return
-        if not rel or rel == ".":
-            return
+        _, rel = resolved_pair
         raw_state = str(state or "").strip().lower()
         files = self.job.setdefault("liveChangedFiles", [])
         if raw_state == "failed":
@@ -972,13 +968,63 @@ class _JobRunState:
             ]
             return
         norm_state = "editing" if raw_state == "editing" else "edited"
+        target_entry: dict[str, Any] | None = None
         for entry in files:
             if isinstance(entry, dict) and entry.get("path") == rel:
                 entry["state"] = norm_state
-                return
-        if len(files) >= 50:
-            files.pop(0)
-        files.append({"path": rel, "state": norm_state})
+                target_entry = entry
+                break
+        if target_entry is None:
+            if len(files) >= 50:
+                files.pop(0)
+            target_entry = {"path": rel, "state": norm_state}
+            files.append(target_entry)
+        if norm_state == "edited":
+            cache = getattr(self, "live_baseline_cache", None)
+            if cache is None:
+                cache = self.job.setdefault("_liveBaselineCache", {})
+            baselines = getattr(self, "baselines", None) or self.job.get("_liveBaselines")
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                seq_map = getattr(self, "_live_stats_seq", None)
+                if seq_map is None:
+                    seq_map = {}
+                    self._live_stats_seq = seq_map
+                req_seq = int(seq_map.get(rel, 0)) + 1
+                seq_map[rel] = req_seq
+
+                async def _bg_stats(
+                    entry: dict[str, Any] = target_entry,
+                    rel_path: str = rel,
+                    my_seq: int = req_seq,
+                ) -> None:
+                    try:
+                        added, removed, has_content = await asyncio.to_thread(
+                            compute_live_file_stats,
+                            self.project_root,
+                            rel_path,
+                            baseline_cache=cache,
+                            baselines=baselines,
+                        )
+                        if has_content and seq_map.get(rel_path) == my_seq:
+                            entry["added"] = added
+                            entry["removed"] = removed
+                    except Exception:
+                        pass
+                loop.create_task(_bg_stats())
+            else:
+                added, removed, has_content = compute_live_file_stats(
+                    self.project_root,
+                    rel,
+                    baseline_cache=cache,
+                    baselines=baselines,
+                )
+                if has_content:
+                    target_entry["added"] = added
+                    target_entry["removed"] = removed
 
     def _on_file_changed(self, evt: dict[str, Any]) -> None:
         state = str(evt.get("state") or "edited").strip().lower()
@@ -1132,6 +1178,7 @@ class _JobRunState:
         self.baselines = await asyncio.to_thread(
             capture_baselines, root, targets, self.job["notes"], self.cp_store.root if self.cp_store else None,
         )
+        self.job["_liveBaselines"] = self.baselines
         if self.cp_store is not None and targets:
             self.cp_id = await asyncio.to_thread(
                 self.cp_store.capture, [p for p in targets if self.cp_store.can_snapshot(p, root)],

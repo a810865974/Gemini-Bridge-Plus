@@ -81,6 +81,10 @@ def _op_ops_live(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     return hub_hud_ops.read_ops_live(directory, request)
 
 
+def _op_ops_live_file_diff(request: dict[str, Any], directory: Path) -> dict[str, Any]:
+    return hub_hud_ops.read_ops_live_file_diff(directory, request)
+
+
 def _make_read_ops_handler(op: str) -> NativeOpHandler:
     def _handler(request: dict[str, Any], directory: Path) -> dict[str, Any]:
         return hub_hud_ops.read_ops(op, request, directory)
@@ -650,6 +654,7 @@ NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
     "ops.groups": _make_read_ops_handler("ops.groups"),
     "ops.detail": _make_read_ops_handler("ops.detail"),
     "ops.live": _op_ops_live,
+    "ops.live.file_diff": _op_ops_live_file_diff,
     "hud.batch": _op_hud_batch,
     "hud.org.rename": _op_hud_org_rename,
     "hud.org.archive": _op_hud_org_archive,

@@ -21,12 +21,6 @@
   ]);
   const softMissRe = /not found|no such file|not exist|不存在|未找到|no matches|无匹配/i;
   const canMerge = (st) => Boolean(st?.action);
-  const logIcons = {
-    copy: '<path d="M9 5H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-3"/><rect x="9" y="3" width="6" height="4" rx="1"/>',
-    copied: '<path d="m5 12 4 4L19 6"/>',
-    error: '<path d="M12 5v9m0 4h.01"/>',
-  };
-  const logIcon = (name) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${logIcons[name]}</svg>`;
   const statusIcons = {
     ai: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.6 1.8l1.45 4.05L13.1 7.3l-4.05 1.45L7.6 12.8l-1.45-4.05L2.1 7.3l4.05-1.45L7.6 1.8z"/><path d="M12.6 1.4l.55 1.45L14.6 3.4l-1.45.55-.55 1.45-.55-1.45L10.6 3.4l1.45-.55.55-1.45z" opacity="0.72"/></svg>',
     pass: '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5"/><path d="M5.4 8.2l1.85 1.85L10.8 6.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -226,10 +220,99 @@
     return { title: ["git", ...args.map((arg) => /^[\w./:@+-]+$/.test(arg) ? arg : JSON.stringify(arg))].join(" "), cwd };
   }
 
+  const GIT_COMMIT_TYPE_ZH = { feat: "新功能", fix: "修复", perf: "性能", refactor: "重构", docs: "文档", style: "样式", test: "测试", chore: "杂项", build: "构建", ci: "集成", revert: "回退" };
+  function gitShipCommitTag(msg, en) {
+    const clean = String(msg || "").trim();
+    if (!clean) return "";
+    if (en) return ` (${clean.length > 28 ? `${clean.slice(0, 28)}…` : clean})`;
+    const zh = (s) => (s.length > 20 ? `${s.slice(0, 20)}…` : s);
+    const conv = /^([a-z]+(?:\/[a-z]+)*)(?:\([^)]*\))?!?\s*[:：]\s*(.*)$/i.exec(clean);
+    if (!conv) return /[\u4e00-\u9fff]/.test(clean) ? `（${zh(clean)}）` : "";
+    const sub = (conv[2] || "").trim();
+    if (/[\u4e00-\u9fff]/.test(sub)) return `（${zh(sub)}）`;
+    const ts = conv[1].toLowerCase().split("/").map((t) => GIT_COMMIT_TYPE_ZH[t]).filter((v, i, a) => v && a.indexOf(v) === i);
+    return ts.length ? `（${ts.length === 2 ? ts.join("与") : ts.join("/")}）` : "";
+  }
+
+  function gitShipSummary(summary, projectRoot, en) {
+    const split = summary.lastIndexOf(scopeSeparator);
+    const maybePaths = split > 0 ? scopePaths(summary.slice(split + scopeSeparator.length)) : null;
+    const body = maybePaths ? summary.slice(0, split).trim() : summary.trim();
+    const rawPaths = maybePaths || [];
+    const rootNorm = projectRoot ? normalizedPath(projectRoot) : "";
+    let cwd = "";
+    let files = rawPaths;
+    if (rawPaths.length >= 2) {
+      const firstNorm = normalizedPath(rawPaths[0]);
+      if (rawPaths.slice(1).every((p) => normalizedPath(p).startsWith(firstNorm + "/"))) {
+        cwd = rawPaths[0];
+        files = rawPaths.slice(1);
+      }
+    } else if (rawPaths.length === 1 && rootNorm && normalizedPath(rawPaths[0]) === rootNorm) {
+      cwd = rawPaths[0];
+      files = [];
+    }
+    const excludeNorm = normalizedPath(cwd || projectRoot || "");
+    if (excludeNorm) files = files.filter((p) => normalizedPath(p) !== excludeNorm);
+    const rows = files.length ? fileRows(files, cwd || projectRoot) : [];
+    const m = /^git_ship\s*\((commit\+push|commit)\)\s*·\s*(\d+)\s*(?:个)?文件(?:\s*(?:→|->)\s*([^·]+?))?(?:\s*·\s*(.+))?$/i.exec(body);
+    if (m) {
+      const isPush = m[1].toLowerCase().includes("push");
+      const count = rows.length || Number(m[2]) || 0;
+      const dest = (m[3] || "").trim();
+      const msgTag = gitShipCommitTag(m[4], en);
+      const title = en
+        ? `${isPush ? "Commit & push" : "Commit"} ${count} ${count === 1 ? "file" : "files"}${dest ? ` → ${dest}` : ""}${msgTag}`
+        : `${isPush ? "提交并推送" : "提交"} ${count} 个文件${dest ? ` → ${dest}` : ""}${msgTag}`;
+      return { title, rows };
+    }
+    return rows.length ? { title: body, rows } : null;
+  }
+
+  function compactErrorSummary(step, en) {
+    const summary = step.summary;
+    if (/batch patch validation failed|patch validation failed/i.test(summary)) {
+      const nl = summary.indexOf("\n");
+      const detail = nl >= 0 ? summary.slice(nl + 1) : summary;
+      const locMatch = /(?:^|[\s"'/\\(\[])([A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}(?::\d+)?)/m.exec(detail);
+      const loc = locMatch ? locMatch[1] : "";
+      const reason = /not found|no match|mismatch|context|hunk|does not match/i.test(summary)
+        ? (en ? "context mismatch" : "上下文不匹配")
+        : /ambiguous|multiple/i.test(summary)
+          ? (en ? "ambiguous match" : "匹配不唯一")
+          : (en ? "validation failed" : "校验失败");
+      const unwritten = /nothing was written/i.test(summary) ? (en ? ", nothing written" : "，未写入") : "";
+      const inner = `${loc ? `${loc} ` : ""}${reason}${unwritten}`;
+      return { title: en ? `Patch validation failed (${inner})` : `补丁校验未通过（${inner}）` };
+    }
+    if (isError(step.status) && summary.length > 100 && /\b(?:Error|Exception|Failed|Traceback|PermissionError|ValueError)\b/i.test(summary)) {
+      const firstLine = summary.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || "";
+      const clipped = firstLine.length > 72 ? `${firstLine.slice(0, 72)}…` : firstLine;
+      return { title: en ? `Failed: ${clipped}` : `执行失败：${clipped}` };
+    }
+    return null;
+  }
+
+  function compactCommandSummary(command, cwd, en) {
+    const isLong = command.length > 100 || (/\$env:/i.test(command) && command.length > 60) || command.split(/\r?\n/).length > 3;
+    if (!isLong) return cwd ? { command, cwd } : { command };
+    const title = /\b(?:unittest|pytest|node\s+--test|ruff|check_arch_guard|npm\s+test|vitest|jest)\b/i.test(command)
+      ? (en ? "Run verification command" : "执行验证命令")
+      : /\bgit\b/i.test(command)
+        ? (en ? "Run Git command" : "执行 Git 命令")
+        : /\$env:|pwsh|powershell/i.test(command)
+          ? (en ? "Run PowerShell command" : "执行 PowerShell 命令")
+          : (en ? "Run command" : "执行命令");
+    return cwd ? { title, cwd } : { title };
+  }
+
   function structuredSummary(step, en) {
     const summary = step.summary;
     if (typeof summary !== "string" || !summary.trim()) return null;
     if (step.action === "git_exec") return gitSummary(summary, en);
+    if (step.action === "git_ship") return gitShipSummary(summary, step.projectRoot, en);
+    const errCompact = compactErrorSummary(step, en);
+    if (errCompact) return errCompact;
     if (step.action === "project_inspect") {
       const split = summary.lastIndexOf(scopeSeparator);
       const paths = split > 0 ? scopePaths(summary.slice(split + scopeSeparator.length)) : null;
@@ -254,9 +337,9 @@
     }
     if (step.action === "run_command" || step.action === "run_checks") {
       const split = summary.lastIndexOf(scopeSeparator);
-      if (split === -1) return { command: summary };
+      if (split === -1) return compactCommandSummary(summary, "", en);
       const cwd = summary.slice(split + scopeSeparator.length);
-      return split > 0 && absolutePath(cwd) ? { command: summary.slice(0, split), cwd } : null;
+      return split > 0 && absolutePath(cwd) ? compactCommandSummary(summary.slice(0, split), cwd, en) : null;
     }
     if (!pathActions.has(step.action)) return null;
     const split = summary.indexOf(scopeSeparator);
@@ -269,34 +352,29 @@
       : `${verb} ${rows.length} 个文件`, rows };
   }
 
+  function stepRawAttrs(step, esc) {
+    if (!step?.summary) return "";
+    return ` data-raw-summary="${esc(step.summary)}"${step.action ? ` data-raw-action="${esc(step.action)}"` : ""}`;
+  }
+
   function renderSummary(step, esc, en) {
     const view = structuredSummary(step, en);
-    if (!view) return step.summary ? `<div class="td-ops-summary">${esc(step.summary)}</div>` : "";
-    const copyLabel = en ? "Copy original" : "复制原文";
-    const copyTip = `${copyLabel}\n${step.summary}`;
-    const copyButton = `<button type="button" class="btn btn-secondary td-chat-log-button" data-copy-summary="${esc(JSON.stringify(step.summary))}" title="${esc(copyTip)}" aria-label="${copyLabel}" aria-live="polite">${logIcon("copy")}</button>`;
+    if (!view) return step.summary ? `<div class="td-ops-summary"${stepRawAttrs(step, esc)}>${esc(step.summary)}</div>` : "";
     const rows = view.rows || [];
     const sep = en ? ", " : "、";
     const colon = en ? ": " : "：";
     const renderRows = (entries) => entries.map((row) => row.full
-      ? `<li title="${esc(row.full)}"><span class="td-summary-path-prefix">${esc(row.directory)}</span><strong>${esc(row.name)}</strong></li>`
+      ? `<li title="${esc(row.full)}"><strong>${esc(row.name)}</strong></li>`
       : `<li class="td-summary-probe-row">${esc(row.label + colon + row.items.join(sep))}</li>`).join("");
     const probeRows = view.probeRows || [];
     const hasHeading = Boolean(view.title || view.command || view.cwd);
+    const rawAttr = stepRawAttrs(step, esc);
     if (!hasHeading && !probeRows.length) {
-      return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}">
-        <div class="td-summary-header">
-          ${rows.length ? `<ul class="td-summary-rows td-summary-heading">${renderRows(rows)}</ul>` : `<div class="td-summary-heading"></div>`}
-          ${copyButton}
-        </div>
-      </div>`;
+      return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}"${rawAttr}>${rows.length ? `<ul class="td-summary-rows td-summary-heading">${renderRows(rows)}</ul>` : ""}</div>`;
     }
     if (!hasHeading && probeRows.length) {
-      return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}">
-        <div class="td-summary-header">
-          <ul class="td-summary-rows td-summary-heading">${renderRows(probeRows)}</ul>
-          ${copyButton}
-        </div>
+      return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}"${rawAttr}>
+        <ul class="td-summary-rows td-summary-heading">${renderRows(probeRows)}</ul>
         ${rows.length ? `<ul class="td-summary-rows">${renderRows(rows)}</ul>` : ""}
       </div>`;
     }
@@ -305,11 +383,8 @@
         <pre class="td-summary-command"><code>${esc(view.command)}</code></pre>`
       : `${view.title ? `<strong>${esc(view.title)}</strong>` : ""}
         ${view.cwd ? `<span class="td-summary-cwd" title="${esc(view.cwd)}">${esc(view.cwd)}</span>` : ""}`;
-    return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}">
-      <div class="td-summary-header"><div class="td-summary-heading">
-        ${headingInner}
-      </div>
-      ${copyButton}</div>
+    return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}"${rawAttr}>
+      <div class="td-summary-heading">${headingInner}</div>
       ${view.message !== undefined ? `<div class="td-ops-summary">${esc(view.message)}</div>` : ""}
       ${rows.length ? `<ul class="td-summary-rows">${renderRows(rows)}</ul>` : ""}
     </div>`;
@@ -496,7 +571,7 @@
             const ci = oc === "running" ? "🔄" : oc === "real_error" ? "⚠️" : oc === "soft_miss" ? "ℹ️" : "✅";
             const cp = oc === "running" ? "info" : oc === "real_error" ? "warn" : oc === "soft_miss" ? "" : "ok";
             const cs = x.status || (x.running ? "running" : "ok");
-            return `<div class="td-ops-step td-merged-step">
+            return `<div class="td-ops-step td-merged-step"${stepRawAttrs(x, esc)}>
               <div class="td-ops-head">
                 <div class="td-ops-meta"><span>${ci}</span>${formatStepMeta(x, options)}</div>
                 <span class="pill${cp ? ` ${cp}` : ""}">${esc(formatStatus(cs))}</span>
@@ -765,20 +840,13 @@
             });
           const title = en ? `Changed files (${rows.length})` : `改动文件（${rows.length}）`;
           if (options.compactFilePills) {
-            const nameCounts = new Map();
-            for (const r of rows) nameCounts.set(r.name, (nameCounts.get(r.name) || 0) + 1);
             const pills = rows.map((row) => {
               const st = lookupFileStatus(row.full);
               const isAdd = st === "created" || st === "new" || st === "added";
               const isDel = st === "deleted" || st === "removed";
               const cls = isAdd ? " td-file-pill-added" : isDel ? " td-file-pill-deleted" : "";
               const prefix = isAdd ? "+ " : isDel ? "- " : "";
-              let label = row.name;
-              if ((nameCounts.get(row.name) || 0) > 1 && row.directory) {
-                const parent = row.directory.replace(/\/$/, "").split("/").pop();
-                if (parent) label = `${parent}/${row.name}`;
-              }
-              return `<button type="button" class="td-file-pill${cls}" data-jump-file="${esc(row.full)}" title="${esc(row.full)}">${esc(prefix + label)}</button>`;
+              return `<button type="button" class="td-file-pill${cls}" data-jump-file="${esc(row.full)}" title="${esc(row.full)}">${esc(prefix + row.name)}</button>`;
             }).join("");
             return `<div class="td-chat-changed-files">
               <div class="td-chat-changed-files-head td-chat-meta">${esc(title)}</div>
@@ -788,7 +856,7 @@
           return `<div class="td-chat-changed-files">
             <div class="td-chat-changed-files-head td-chat-meta">${esc(title)}</div>
             <ul class="td-summary-rows td-chat-changed-files-list">${rows.map((row) =>
-              `<li title="${esc(row.full)}">${row.directory ? `<span class="td-summary-path-prefix">${esc(row.directory)}</span>` : ""}<strong>${esc(row.name)}</strong></li>`
+              `<li title="${esc(row.full)}"><strong>${esc(row.name)}</strong></li>`
             ).join("")}</ul>
           </div>`;
         })()
@@ -800,17 +868,10 @@
               return { full: entry.path, directory: norm.slice(0, lastSlash + 1), name: norm.slice(lastSlash + 1), state: entry.state };
             });
             const title = en ? `Editing files (${rows.length})` : `正在修改（${rows.length}）`;
-            const nameCounts = new Map();
-            for (const r of rows) nameCounts.set(r.name, (nameCounts.get(r.name) || 0) + 1);
             const pills = rows.map((row) => {
-              let label = row.name;
-              if ((nameCounts.get(row.name) || 0) > 1 && row.directory) {
-                const parent = row.directory.replace(/\/$/, "").split("/").pop();
-                if (parent) label = `${parent}/${row.name}`;
-              }
               const isEditing = row.state === "editing";
               const cls = isEditing ? " td-file-pill-editing" : " td-file-pill-edited";
-              return `<span class="td-file-pill${cls}" title="${esc(row.full)}">${isEditing ? spinIconHtml : ""}<span>${esc(label)}</span></span>`;
+              return `<span class="td-file-pill${cls}" title="${esc(row.full)}">${isEditing ? spinIconHtml : ""}<span>${esc(row.name)}</span></span>`;
             }).join("");
             return `<div class="td-chat-changed-files">
               <div class="td-chat-changed-files-head td-chat-meta">${esc(title)}</div>
@@ -1098,6 +1159,8 @@
               const cmd = struct.command.replace(/\s+/g, " ").trim();
               const shortCmd = cmd.length > 36 ? `${cmd.slice(0, 36)}…` : cmd;
               addItem(`${en ? "Run" : "运行"} ${shortCmd}`);
+            } else if (act === "git_ship" && struct?.title) {
+              addItem(struct.title);
             } else if (act === "git_ship" || act === "git_exec") {
               const shortG = rawSum.length > 40 ? `${rawSum.slice(0, 40)}…` : rawSum;
               addItem(shortG || formatAction(act));
@@ -1180,7 +1243,7 @@
           const childPillCls = outcome === "running" ? "info" : outcome === "real_error" ? "warn" : outcome === "soft_miss" ? "" : "ok";
           const childStatus = st.status || (st.running ? "running" : "ok");
           return `
-          <div class="td-ops-step td-merged-step">
+          <div class="td-ops-step td-merged-step"${stepRawAttrs(st, esc)}>
             <div class="td-ops-head">
               <div class="td-ops-meta"><span>${childIcon}</span>${formatStepMeta(st, options)}</div>
               <span class="pill${childPillCls ? ` ${childPillCls}` : ""}">${esc(formatStatus(childStatus))}</span>
@@ -1542,42 +1605,6 @@
         mainEl.scrollTo({ top: mainEl.scrollHeight, behavior: "smooth" });
       }
     }
-    for (const button of mainEl.querySelectorAll("[data-copy-summary]")) {
-      const label = button.title;
-      const en = button.closest(".td-structured-summary")?.dataset?.logLang === "en";
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        const api = window.pywebview?.api;
-        let feedback;
-        let icon;
-        try {
-          const text = JSON.parse(button.dataset.copySummary);
-          if (api?.copy_text) {
-            if (!(await api.copy_text(text))?.ok) throw new Error();
-          } else {
-            await navigator.clipboard.writeText(text);
-          }
-          feedback = en ? "Copied" : "已复制";
-          icon = "copied";
-        } catch {
-          feedback = en ? "Copy failed" : "复制失败";
-          icon = "error";
-        }
-        button.innerHTML = logIcon(icon);
-        button.dataset.feedback = icon;
-        button.dataset.gbTip = feedback;
-        button.title = feedback;
-        button.setAttribute("aria-label", feedback);
-        window.setTimeout(() => {
-          button.innerHTML = logIcon("copy");
-          delete button.dataset.feedback;
-          button.dataset.gbTip = label;
-          button.title = label;
-          button.setAttribute("aria-label", label);
-          button.disabled = false;
-        }, 1500);
-      });
-    }
   }
 
   const scrollStates = new WeakMap();
@@ -1732,5 +1759,5 @@
     return true;
   }
 
-  window.opsChat = { displayEntries, classifyStepOutcome, isError, isHiddenControl, formatReviewBadge, formatStepMeta, stepContent, displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
+  window.opsChat = { displayEntries, classifyStepOutcome, isError, isHiddenControl, formatReviewBadge, formatStepMeta, stepContent, stepRawAttrs, displayStepCount: (steps) => displayEntries(steps).length, restoreExpansion, render, replaceCard, deferRefresh, fmtTokDetail, fmtQuota };
 })();

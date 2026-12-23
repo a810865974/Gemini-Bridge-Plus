@@ -252,8 +252,11 @@ class TestJobRunnerLifecycle(unittest.TestCase):
         job = self._run()
         self.assertEqual(job["status"], "completed")
         self.assertIn(f"fault-{fault}", str(job["notes"]))
-        for step in steps.values():
-            step.assert_called_once()
+        for name, step in steps.items():
+            if name == "review":
+                self.assertEqual(step.call_count, 1 if fault == "review" else 2)
+            else:
+                step.assert_called_once()
         saved = mgr._save_session_entry.call_args.args[1]
         self.assertEqual(saved["lastStatus"], "completed")
         self.assertEqual(saved["lastDigest"], job["digest"])

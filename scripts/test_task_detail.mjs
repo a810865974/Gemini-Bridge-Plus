@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
+const uiCommonSource = readFileSync(new URL("../desktop_ui_v2/ui_common.js", import.meta.url), "utf8");
 const detailSource = readFileSync(new URL("../desktop_ui_v2/task_detail.js", import.meta.url), "utf8");
 const liveSource = readFileSync(new URL("../desktop_ui_v2/task_detail_live.js", import.meta.url), "utf8");
 const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", import.meta.url), "utf8");
@@ -33,8 +34,9 @@ function fixture() {
   let mainCalls = 0;
   const context = {
     URLSearchParams,
-    localStorage: { getItem: () => null },
-    document: { getElementById },
+    setTimeout,
+    localStorage: { getItem: () => null, setItem() {} },
+    document: { getElementById, documentElement: { dataset: {} } },
     window: {
       location: { search: "?taskId=ops_a" },
       addEventListener() {},
@@ -47,8 +49,9 @@ function fixture() {
       },
     },
   };
-  runInNewContext(liveSource, context);
+  runInNewContext(uiCommonSource, context);
   runInNewContext(diffSource, context);
+  runInNewContext(liveSource, context);
   const detail = runInNewContext(exposedDetail, context);
   const entry = { path: "src/a.js", name: "a.js", status: "modified", diff: "@@ -1 +1 @@\n-old\n+new", truncated: false };
   Object.assign(detail.state, {
@@ -262,3 +265,23 @@ for (const action of ["stop", "dispose"]) {
     assert.deepEqual(sizes(), [0, 0, 0]);
   });
 }
+
+test("live changed files render clickable prefix icons, per-file +/- stats, and sidebar total", () => {
+  const { state, list, renderSidebar } = fixture();
+  state.diffs = [];
+  state.card.steps = [{
+    jobId: "me_1",
+    jobStatus: "running",
+    liveChangedFiles: [
+      { path: "src/a.js", state: "editing", added: 3, removed: 1 },
+      { path: "src/b.js", state: "edited", added: 5, removed: 2 },
+    ],
+  }];
+  renderSidebar();
+  assert.match(list.innerHTML, /<button[^>]+data-view="livefile:0"/);
+  assert.match(list.innerHTML, /td-file-prefix-icon is-editing/);
+  assert.match(list.innerHTML, /td-file-prefix-icon is-edited/);
+  assert.ok(!list.innerHTML.includes("td-live-badge"));
+  assert.match(list.innerHTML, /\+3/);
+  assert.match(list.innerHTML, /-2/);
+});
