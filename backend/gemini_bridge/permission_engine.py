@@ -740,8 +740,17 @@ class Permissions:
             call = self.store.tool_call(db, self.instance, call_id) if call_id else None
             if call is not None and name in ("agent_consult", "agent_delegate"):
                 data = getattr(result, "structuredContent", None) or {}
-                if isinstance(data, dict) and data.get("jobId"):
-                    call = {**dict(call), "job_id": data["jobId"]}
+                if isinstance(data, dict):
+                    if data.get("jobId"):
+                        call = {**dict(call), "job_id": data["jobId"]}
+                    elif isinstance(data.get("jobs"), list):
+                        fanout_ids: list[str] = []
+                        for item in data["jobs"]:
+                            jid = str((item or {}).get("jobId") or "").strip() if isinstance(item, dict) else ""
+                            if jid and jid not in fanout_ids:
+                                fanout_ids.append(jid)
+                        if fanout_ids:
+                            call = {**dict(call), "job_id": ",".join(fanout_ids)}
             # Background receipts acknowledge launch. The terminal event carries the call ID.
             context = {"call": call, "call_id": call_id if not background else None}
             if approval_id is None:

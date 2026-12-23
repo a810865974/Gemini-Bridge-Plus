@@ -2145,7 +2145,13 @@ class Store(NoteRouting):
                 (job_id, runtime_key, json.dumps(merged, ensure_ascii=False)),
             )
             if call_id:
-                db.execute("UPDATE active_tool_calls SET job_id=? WHERE id=? AND job_id IS NULL", (job_id, call_id))
+                cur_row = db.execute("SELECT job_id FROM active_tool_calls WHERE id=?", (call_id,)).fetchone()
+                if cur_row is not None:
+                    existing_raw = str(cur_row["job_id"] or "").strip()
+                    existing_ids = [s.strip() for s in existing_raw.split(",") if s.strip()]
+                    if job_id not in existing_ids:
+                        new_val = ",".join([*existing_ids, job_id]) if existing_ids else job_id
+                        db.execute("UPDATE active_tool_calls SET job_id=? WHERE id=?", (new_val, call_id))
             self._bump_state_meta(db)
 
     def list_live_engine_prompts(self) -> list[dict]:

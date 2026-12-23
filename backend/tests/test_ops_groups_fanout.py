@@ -33,6 +33,58 @@ class OpsGroupsFanoutTests(unittest.TestCase):
     def test_extract_step_job_ids_empty(self) -> None:
         self.assertEqual(_extract_step_job_ids({"summary": "no job id here"}), [])
         self.assertEqual(_extract_step_job_id({"summary": "no job id here"}), "")
+        self.assertEqual(
+            _extract_step_job_ids({"jobId": "me_100_aaaa,me_100_bbbb,me_100_cccc"}),
+            ["me_100_aaaa", "me_100_bbbb", "me_100_cccc"],
+        )
+
+    def test_fanout_recovers_missing_sibling_jobs_from_batch_poll(self) -> None:
+        jids = ["me_500_1111", "me_500_2222", "me_500_3333"]
+        engines = ["agy", "gemini_web", "copilot_web"]
+        activity = [
+            {
+                "id": "act_root",
+                "callId": "call_root",
+                "action": "agent_consult",
+                "projectId": "proj_1",
+                "chatId": "chat_1",
+                "turnId": "turn_1",
+                "status": "succeeded",
+                "createdAt": "2026-12-23T05:53:53Z",
+                "jobId": jids[1],
+                "summary": "[AGY + Gemini Web + Copilot Web] 只读协同分析",
+                "log": "",
+            },
+            {
+                "id": "act_poll",
+                "callId": "call_poll",
+                "action": "agent_job_status",
+                "projectId": "proj_1",
+                "chatId": "chat_1",
+                "turnId": "turn_1",
+                "status": "succeeded",
+                "createdAt": "2026-12-23T05:54:30Z",
+                "summary": f"批量查询协同任务 (3) {', '.join(jids)}",
+            },
+        ]
+        engine_usage = [
+            {
+                "jobId": jid,
+                "engine": eng,
+                "status": "failed" if eng == "gemini_web" else "completed",
+                "readonly": True,
+                "projectId": "proj_1",
+                "startedTs": 1798005232.0 + i,
+                "finishedTs": 1798005380.0 + i,
+            }
+            for i, (eng, jid) in enumerate(zip(engines, jids, strict=True))
+        ]
+        res = build_ops_groups([], activity, engine_usage=engine_usage, limit=0)
+        group = res["items"][0]
+        root_steps = [s for s in group["steps"] if s["action"] == "agent_consult"]
+        self.assertEqual(len(root_steps), 3)
+        self.assertEqual([s["jobId"] for s in root_steps], jids)
+        self.assertEqual([s["engine"] for s in root_steps], engines)
 
     def test_fanout_consult_expands_all_four_engines_and_folds_poll(self) -> None:
         jids = ["me_200_1111", "me_200_2222", "me_200_3333", "me_200_4444"]

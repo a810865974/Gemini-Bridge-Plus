@@ -662,7 +662,15 @@ def _extract_step_job_ids(step: dict[str, Any]) -> list[str]:
     if step.get("_fanoutJobId"):
         return [str(step["_fanoutJobId"])]
     ref = step.get("jobRef")
-    raw = [step.get("jobId"), ref.get("jobId") if isinstance(ref, dict) else ""]
+    raw: list[Any] = []
+    raw_jid = str(step.get("jobId") or "").strip()
+    if raw_jid:
+        if "," in raw_jid:
+            raw.extend(part.strip() for part in raw_jid.split(",") if part.strip())
+        else:
+            raw.append(raw_jid)
+    if isinstance(ref, dict) and ref.get("jobId"):
+        raw.append(ref.get("jobId"))
     raw.extend(m.lower() for m in _JOB_ID_RE.findall(f"{step.get('summary') or ''} {step.get('log') or ''}"))
     seen: dict[str, str] = {}
     for val in raw:
@@ -677,11 +685,54 @@ def _extract_step_job_id(step: dict[str, Any]) -> str:
     return ids[0] if ids else ""
 
 
+def _recover_fanout_job_ids_from_polls(
+    step: dict[str, Any],
+    jids: list[str],
+    steps: list[dict[str, Any]],
+    all_root_jids: set[str],
+) -> list[str]:
+    if len(jids) != 1:
+        return jids
+    seed = jids[0].lower()
+    chat_id = str(step.get("chatId") or "").strip()
+    turn_id = str(step.get("turnId") or "").strip()
+    proj_id = str(step.get("projectId") or "").strip()
+    step_ts = float(step.get("ts") or 0.0)
+    for other in steps:
+        if not _is_engine_followup(other):
+            continue
+        if chat_id and str(other.get("chatId") or "").strip() not in ("", chat_id):
+            continue
+        if turn_id and str(other.get("turnId") or "").strip() not in ("", turn_id):
+            continue
+        if proj_id and str(other.get("projectId") or "").strip() not in ("", proj_id):
+            continue
+        if float(other.get("ts") or 0.0) < step_ts - 1.0:
+            continue
+        poll_jids = _extract_step_job_ids(other)
+        if len(poll_jids) < 2 or seed not in {p.lower() for p in poll_jids}:
+            continue
+        recovered = [p for p in poll_jids if p.lower() == seed or p.lower() not in all_root_jids]
+        if len(recovered) >= 2:
+            for p in recovered:
+                all_root_jids.add(p.lower())
+            return recovered
+    return jids
+
+
 def _expand_fanout_engine_steps(steps: list[dict[str, Any]], source: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
     """Split a single agent_consult activity with multiple jobIds into one step per engine."""
+    all_root_jids: set[str] = {
+        jid.lower()
+        for s in steps
+        if _is_engine_root(s)
+        for jid in _extract_step_job_ids(s)
+    }
     expanded: list[dict[str, Any]] = []
     for step in steps:
         jids = _extract_step_job_ids(step) if _is_engine_root(step) else []
+        if len(jids) == 1:
+            jids = _recover_fanout_job_ids_from_polls(step, jids, steps, all_root_jids)
         if len(jids) < 2:
             expanded.append(step)
             continue
