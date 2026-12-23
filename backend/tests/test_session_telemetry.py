@@ -237,7 +237,7 @@ class TestSessionTelemetry(unittest.TestCase):
         sess2 = mgr._get_session_entry("agy_thr_1")
         self.assertIsNotNone(sess2)
         self.assertEqual(sess2["lineageId"], "agy_thr_1")
-        self.assertEqual(sess2["lineageRetryRound"], 1)
+        self.assertEqual(sess2["lineageRetryRound"], 0)
         self.assertEqual(sess2["lineageDiscussRound"], 0)
         self.assertEqual(sess2["rotatedFrom"], "")
         self.assertIsInstance(sess2["resumeIdleSeconds"], float)
@@ -246,7 +246,7 @@ class TestSessionTelemetry(unittest.TestCase):
         self.assertEqual(sess2["declaredFiles"], ["src/beta.py"])
         self.assertNotIn("observedReadFiles", sess2)
 
-        # Turn 3: resumed consult on same session must preserve lineageRetryRound=1 while incrementing lineageDiscussRound=1
+        # Turn 3: resumed consult on same session must preserve lineageRetryRound=0 while incrementing lineageDiscussRound=1
         with patch.object(job_runner, "run_agy_headless", side_effect=fake_agy_turn2), patch.object(
             mgr, "_capture_post_run_quota", fake_quota
         ):
@@ -266,7 +266,7 @@ class TestSessionTelemetry(unittest.TestCase):
         self.assertEqual(res3["status"], "completed")
         sess3 = mgr._get_session_entry("agy_thr_1")
         self.assertIsNotNone(sess3)
-        self.assertEqual(sess3["lineageRetryRound"], 1)
+        self.assertEqual(sess3["lineageRetryRound"], 0)
         self.assertEqual(sess3["lineageDiscussRound"], 1)
 
 

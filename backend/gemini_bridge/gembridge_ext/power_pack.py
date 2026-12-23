@@ -1224,6 +1224,94 @@ def _expand_inspect_hits(
     return expanded
 
 
+_INSPECT_BATCH_LIMIT = 24
+_INSPECT_GREP_BATCH_LIMIT = 12
+
+
+def _cap_inspect_batch(items: list[Any], limit: int, *, field: str, result: dict[str, Any]) -> list[Any]:
+    if len(items) > limit:
+        omitted = len(items) - limit
+        result["truncated"] = True
+        result[f"{field}_truncated"] = True
+        result[f"omitted_{field}"] = omitted
+        result.setdefault("omitted_items", {})[field] = omitted
+    return items[:limit]
+
+
+def _inspect_outline_files(
+    outline_files: list[str],
+    *,
+    base: Path,
+    path_guard: Any,
+    blocked_roots: tuple[Path, ...],
+    cached_read: Any,
+    cached_outline: Any,
+    outline_limit: int,
+    result: dict[str, Any],
+) -> list[dict[str, Any]]:
+    outlines: list[dict[str, Any]] = []
+    for raw in _cap_inspect_batch(outline_files, _INSPECT_BATCH_LIMIT, field="outline_files", result=result):
+        rel = str(raw or "").strip()
+        if not rel:
+            continue
+        try:
+            path = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
+            if not path.is_file():
+                raise ValueError("not_found")
+            content, digest, lines = cached_read(path, 2 * 1024 * 1024)
+            symbols, truncated, status = cached_outline(path, content, path.suffix, outline_limit)
+            entry = {
+                "path": path.relative_to(base).as_posix(), "sha256": digest,
+                "total_lines": len(lines), "symbols": symbols,
+            }
+            if truncated:
+                entry["truncated"] = True
+            if status:
+                entry[status] = True
+            outlines.append(entry)
+        except Exception as exc:
+            outlines.append({"path": rel, "error": str(exc)})
+    return outlines
+
+
+def _inspect_read_items(
+    read_items: list[Any],
+    *,
+    base: Path,
+    path_guard: Any,
+    blocked_roots: tuple[Path, ...],
+    cached_read: Any,
+    default_lines: int,
+    max_lines_cap: int,
+    max_read_chars: int,
+    result: dict[str, Any],
+) -> list[dict[str, Any]]:
+    reads: list[dict[str, Any]] = []
+    for item in _cap_inspect_batch(read_items, _INSPECT_BATCH_LIMIT, field="read_items", result=result):
+        rel = ""
+        try:
+            if not isinstance(item, dict):
+                raise ValueError("read item must be an object")
+            rel = str(item.get("path") or "").strip()
+            start = max(1, int(item.get("start_line") or 1))
+            count = max(1, min(max_lines_cap, int(item.get("max_lines") or default_lines)))
+            path = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
+            if not path.is_file():
+                raise ValueError("not_found")
+            _, digest, lines = cached_read(path, 4 * 1024 * 1024)
+            numbered, end, truncated = _numbered_slice(lines, start, count, max_read_chars)
+            entry = {
+                "path": path.relative_to(base).as_posix(), "sha256": digest,
+                "total_lines": len(lines), "start_line": start, "end_line": end, "content": numbered,
+            }
+            if truncated:
+                entry["truncated"] = True
+            reads.append(entry)
+        except Exception as exc:
+            reads.append({"path": rel, "error": str(exc)})
+    return reads
+
+
 def project_inspect_impl(
     root: Path,
     *,
@@ -1277,7 +1365,7 @@ def project_inspect_impl(
     if list_dirs:
         dirs_out: dict[str, Any] = {}
         truncated_dirs: list[str] = []
-        for raw in list_dirs[:8]:
+        for raw in _cap_inspect_batch(list_dirs, _INSPECT_BATCH_LIMIT, field="list_dirs", result=result):
             rel_key = str(raw or ".").strip() or "."
             try:
                 directory = _safe_resolve_in_root(base, rel_key, path_guard=path_guard, blocked_roots=blocked_roots)
@@ -1380,7 +1468,10 @@ def project_inspect_impl(
         return _outline_file_symbols(text, ext, max_syms=max_syms)
 
     if grep_queries:
-        clean_queries = list(dict.fromkeys(q for raw in grep_queries[:6] if (q := str(raw or "").strip())))
+        all_clean_queries = list(dict.fromkeys(q for raw in grep_queries if (q := str(raw or "").strip())))
+        clean_queries = _cap_inspect_batch(
+            all_clean_queries, _INSPECT_GREP_BATCH_LIMIT, field="grep_queries", result=result
+        )
         auto_context = grep_context is None and not grep_files_only
         ctx_lines = 0 if auto_context else max(0, min(5, int(grep_context or 0)))
         glob_error = None
@@ -1491,59 +1582,21 @@ def project_inspect_impl(
             result["grep_errors"] = errors
 
     if outline_files:
-        outlines = []
-        for raw in outline_files[:8]:
-            rel = str(raw or "").strip()
-            if not rel:
-                continue
-            try:
-                path = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
-                if not path.is_file():
-                    raise ValueError("not_found")
-                content, digest, lines = _cached_read(path, 2 * 1024 * 1024)
-                symbols, truncated, status = _cached_outline(path, content, path.suffix, outline_limit)
-                entry = {
-                    "path": path.relative_to(base).as_posix(), "sha256": digest,
-                    "total_lines": len(lines), "symbols": symbols,
-                }
-                if truncated:
-                    entry["truncated"] = True
-                if status:
-                    entry[status] = True
-                outlines.append(entry)
-            except Exception as exc:
-                outlines.append({"path": rel, "error": str(exc)})
-        result["outlines"] = outlines
+        result["outlines"] = _inspect_outline_files(
+            outline_files, base=base, path_guard=path_guard, blocked_roots=blocked_roots,
+            cached_read=_cached_read, cached_outline=_cached_outline, outline_limit=outline_limit, result=result,
+        )
 
     if read_items:
-        reads = []
-        for item in read_items[:8]:
-            rel = ""
-            try:
-                if not isinstance(item, dict):
-                    raise ValueError("read item must be an object")
-                rel = str(item.get("path") or "").strip()
-                start = max(1, int(item.get("start_line") or 1))
-                count = max(1, min(max_lines_cap, int(item.get("max_lines") or default_lines)))
-                path = _safe_resolve_in_root(base, rel, path_guard=path_guard, blocked_roots=blocked_roots)
-                if not path.is_file():
-                    raise ValueError("not_found")
-                _, digest, lines = _cached_read(path, 4 * 1024 * 1024)
-                numbered, end, truncated = _numbered_slice(lines, start, count, max_read_chars)
-                entry = {
-                    "path": path.relative_to(base).as_posix(), "sha256": digest,
-                    "total_lines": len(lines), "start_line": start, "end_line": end, "content": numbered,
-                }
-                if truncated:
-                    entry["truncated"] = True
-                reads.append(entry)
-            except Exception as exc:
-                reads.append({"path": rel, "error": str(exc)})
-        result["reads"] = reads
+        result["reads"] = _inspect_read_items(
+            read_items, base=base, path_guard=path_guard, blocked_roots=blocked_roots,
+            cached_read=_cached_read, default_lines=default_lines, max_lines_cap=max_lines_cap,
+            max_read_chars=max_read_chars, result=result,
+        )
 
     if read_symbols:
         sym_reads = []
-        for item in read_symbols[:8]:
+        for item in _cap_inspect_batch(read_symbols, _INSPECT_BATCH_LIMIT, field="read_symbols", result=result):
             rel = ""
             sym = ""
             try:

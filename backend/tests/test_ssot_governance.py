@@ -37,10 +37,11 @@ class GovernanceTests(unittest.TestCase):
         self.assertIn("系统安全边界", block)
         with patch.object(Path, "read_bytes", side_effect=AssertionError("cache miss")):
             self.assertEqual(load_project_instructions(self.root), block)
-        self.file.write_text("新" * 5000, encoding="utf-8")
+        self.file.write_text("新" * 6000, encoding="utf-8")
         changed = load_project_instructions(self.root)
         self.assertIn("新", changed)
-        self.assertLessEqual(len(changed), 4000)
+        self.assertLessEqual(len(changed.encode("utf-8")), 16384)
+        self.assertIn("[truncated: exceeded 16384 bytes]", changed)
         self.assertEqual(load_project_instructions(self.root / "child" / ".."), "")
         with patch.object(Path, "is_symlink", return_value=True):
             self.assertEqual(load_project_instructions(self.root), "")

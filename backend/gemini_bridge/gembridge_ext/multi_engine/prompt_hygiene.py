@@ -316,14 +316,16 @@ def _inline_anchor_slices(
     max_total_lines: int = INLINE_ANCHOR_MAX_LINES,
     max_chars: int = PROMPT_MAX_CHARS,
 ) -> str:
-    """For small read-only anchors (<= 100 total lines), inline UTF-8 numbered excerpts directly into the prompt."""
+    """Inline UTF-8 numbered excerpts for anchors within the total line budget (skipping oversized items)."""
     if not anchors or cwd is None:
         return prompt
     root = cwd.resolve()
     parsed = []
-    covered = {}
-    total_lines = 0
-    for a in anchors[:16]:
+    covered: dict[Path, set[int]] = {}
+    remaining = max(0, int(max_total_lines))
+    for a in anchors[:32]:
+        if remaining <= 0:
+            break
         if not isinstance(a, dict):
             continue
         ap = str(a.get("path") or "").strip()
@@ -342,11 +344,13 @@ def _inline_anchor_slices(
                 continue
         except (OSError, RuntimeError, ValueError):
             continue
-        if end - start + 1 > max_total_lines:
-            return prompt
         seen = covered.setdefault(target, set())
+        if end - start + 1 > remaining + len(seen):
+            continue
         pending = sorted(set(range(start, end + 1)) - seen)
-        total_lines += len(pending)
+        if not pending or len(pending) > remaining:
+            continue
+        remaining -= len(pending)
         seen.update(pending)
         # Emit each source line once, in first-anchor order. The scope keeps all notes.
         for n in pending:
@@ -354,7 +358,7 @@ def _inline_anchor_slices(
                 parsed[-1] = (target, ap, parsed[-1][2], n)
             else:
                 parsed.append((target, ap, n, n))
-    if not parsed or total_lines > max_total_lines:
+    if not parsed:
         return prompt
 
     result = prompt
@@ -904,11 +908,25 @@ def _build_repo_symbol_map(
     return "\n".join(out_lines)
 
 
-def _format_anchor_lines(anchors: list[dict[str, Any]] | None) -> list[str]:
+_MAX_PROMPT_FOCUS_FILES = 24
+_MAX_PROMPT_ANCHORS = 32
+_GW_READ_ITEMS_LIMIT = 24
+
+
+def _format_focus_files(target_files: list[str] | None, *, limit: int = _MAX_PROMPT_FOCUS_FILES) -> str:
+    cleaned = [s for f in (target_files or []) if (s := str(f or "").strip())]
+    if not cleaned:
+        return ""
+    if len(cleaned) > limit:
+        return ", ".join(cleaned[:limit]) + f" (+{len(cleaned) - limit} more)"
+    return ", ".join(cleaned)
+
+
+def _format_anchor_lines(anchors: list[dict[str, Any]] | None, *, limit: int = _MAX_PROMPT_ANCHORS) -> list[str]:
     if not anchors:
         return []
     out: list[str] = []
-    for a in anchors[:16]:
+    for a in anchors:
         if not isinstance(a, dict):
             continue
         ap = str(a.get("path") or "").strip()
@@ -923,17 +941,24 @@ def _format_anchor_lines(anchors: list[dict[str, Any]] | None) -> list[str]:
                 al = f"{sl}-{el}" if valid_el else str(sl)
         an = str(a.get("note") or "").strip()
         out.append(f"  - {ap}{('#L' + al) if al else ''}{(': ' + an) if an else ''}")
+    if len(out) > limit:
+        omitted = len(out) - limit
+        return out[:limit] + [f"  - ... (+{omitted} more anchors)"]
     return out
 
 
 def _build_gw_read_items(
     anchors: list[dict[str, Any]] | None,
     target_files: list[str] | None,
+    *,
+    limit: int = _GW_READ_ITEMS_LIMIT,
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     seen: set[tuple[str, int, int]] = set()
     anchor_paths: set[str] = set()
-    for a in (anchors or [])[:12]:
+    for a in (anchors or []):
+        if len(items) >= limit:
+            break
         if not isinstance(a, dict):
             continue
         ap = str(a.get("path") or "").strip()
@@ -963,8 +988,8 @@ def _build_gw_read_items(
         if key not in seen:
             seen.add(key)
             items.append({"path": ap, "start_line": start_line, "max_lines": max_lines})
-    for raw in (target_files or [])[:8]:
-        if len(items) >= 12:
+    for raw in (target_files or []):
+        if len(items) >= limit:
             break
         ap = str(raw or "").strip()
         if not ap or ap.lower() in anchor_paths:
@@ -974,6 +999,56 @@ def _build_gw_read_items(
             seen.add(key)
             items.append({"path": ap, "start_line": 1, "max_lines": 120})
     return items
+
+
+def _build_gemini_web_prefix(
+    *,
+    target_files: list[str] | None,
+    anchors: list[dict[str, Any]] | None,
+    is_followup: bool,
+    project_root: Path | None,
+    project_name: str,
+) -> str:
+    scoped = _format_focus_files(target_files)
+    anchor_lines = _format_anchor_lines(anchors)
+    proj_label = str(project_name or (project_root.name if project_root is not None else "")).strip()
+    if not scoped and not anchor_lines and not proj_label:
+        return ""
+    gw_lines = ["@Gemini Bridge"]
+    if proj_label:
+        gw_lines.append(f"项目：{proj_label}")
+    if scoped:
+        gw_lines.append(f"关注文件：{scoped}")
+    if anchor_lines:
+        gw_lines.append("目标文件与行号：")
+        gw_lines.extend(anchor_lines)
+    read_items = _build_gw_read_items(anchors, target_files)
+    read_items_json = json.dumps(read_items, ensure_ascii=False, separators=(",", ":")) if read_items else ""
+    proj_arg = f"project={json.dumps(proj_label, ensure_ascii=False)}, " if proj_label else ""
+    if not is_followup and (scoped or anchor_lines):
+        repo_hint = str(project_root) if project_root is not None else "."
+        inspect_call = (
+            f"project_inspect({proj_arg}read_items={read_items_json})"
+            if read_items_json
+            else f"project_inspect({proj_arg}read_items=... / read_symbols=...)"
+        )
+        gw_lines.append(
+            f'工具快路径（一次探完，禁止先调 file_access_scope）：首轮同一轮并行调用 '
+            f'git_read(action="diff", repo_path="{repo_hint}") 与 {inspect_call} '
+            "一次性拿齐改动与全部锚点代码，禁止按文件拆分多次零散读取；仅当发现锚点外缺少关键调用方时再补 1 次 project_inspect。"
+        )
+    elif is_followup:
+        repo_hint = str(project_root) if project_root is not None else "."
+        inspect_call = (
+            f"project_inspect({proj_arg}read_items={read_items_json})"
+            if read_items_json
+            else (f"project_inspect({proj_arg.rstrip(', ')})" if proj_arg else "project_inspect")
+        )
+        gw_lines.append(
+            f'续聊复核（禁止调 file_access_scope）：请同一轮并行调用 '
+            f'git_read(action="diff", repo_path="{repo_hint}") 与 {inspect_call} 查看最新代码，勿凭记忆拒答。'
+        )
+    return "\n".join(gw_lines) + "\n\n"
 
 
 def build_hygiene_prefix(
@@ -995,62 +1070,28 @@ def build_hygiene_prefix(
     if eng_norm == "copilot_web":
         return ""
     if eng_norm in ("gemini_web", "gemini_web_2"):
-        scoped = ", ".join(str(f or "").strip() for f in (target_files or [])[:12] if str(f or "").strip())
-        anchor_lines = _format_anchor_lines(anchors)
-        proj_label = str(project_name or (project_root.name if project_root is not None else "")).strip()
-        if not scoped and not anchor_lines and not proj_label:
-            return ""
-        gw_lines = ["@Gemini Bridge"]
-        if proj_label:
-            gw_lines.append(f"项目：{proj_label}")
-        if scoped:
-            gw_lines.append(f"关注文件：{scoped}")
-        if anchor_lines:
-            gw_lines.append("目标文件与行号：")
-            gw_lines.extend(anchor_lines)
-        read_items = _build_gw_read_items(anchors, target_files)
-        read_items_json = json.dumps(read_items, ensure_ascii=False, separators=(",", ":")) if read_items else ""
-        proj_arg = f"project={json.dumps(proj_label, ensure_ascii=False)}, " if proj_label else ""
-        if not is_followup and (scoped or anchor_lines):
-            repo_hint = str(project_root) if project_root is not None else "."
-            inspect_call = (
-                f"project_inspect({proj_arg}read_items={read_items_json})"
-                if read_items_json
-                else f"project_inspect({proj_arg}read_items=... / read_symbols=...)"
-            )
-            gw_lines.append(
-                f'工具快路径（一次探完，禁止先调 file_access_scope）：首轮同一轮并行调用 '
-                f'git_read(action="diff", repo_path="{repo_hint}") 与 {inspect_call} '
-                "一次性拿齐改动与全部锚点代码，禁止按文件拆分多次零散读取；仅当发现锚点外缺少关键调用方时再补 1 次 project_inspect。"
-            )
-        elif is_followup:
-            repo_hint = str(project_root) if project_root is not None else "."
-            inspect_call = (
-                f"project_inspect({proj_arg}read_items={read_items_json})"
-                if read_items_json
-                else (f"project_inspect({proj_arg.rstrip(', ')})" if proj_arg else "project_inspect")
-            )
-            gw_lines.append(
-                f'续聊复核（禁止调 file_access_scope）：请同一轮并行调用 '
-                f'git_read(action="diff", repo_path="{repo_hint}") 与 {inspect_call} 查看最新代码，勿凭记忆拒答。'
-            )
-        return "\n".join(gw_lines) + "\n\n"
+        return _build_gemini_web_prefix(
+            target_files=target_files,
+            anchors=anchors,
+            is_followup=is_followup,
+            project_root=project_root,
+            project_name=project_name,
+        )
 
     if is_followup:
         lines: list[str] = []
         if not readonly:
             if has_verify_cmd or verify_cmds:
                 lines.append(
-                    "- Verification reminder: Host will re-run `verify_cmds` automatically after this turn. Keep fixes minimal on failing anchors, run at most 1 combined no-disk-write syntax + targeted `git diff --check` command, and report any sandbox `EPERM`/missing-venv blocker under `Unverified Gaps`."
+                    "- Verification reminder: Host will re-run `verify_cmds` automatically after this turn. Keep fixes minimal on failing anchors, prefer no-disk-write syntax checks and targeted `git diff --check`, and report any sandbox `EPERM`/missing-venv blocker under `Unverified Gaps`."
                 )
             else:
                 lines.append(
-                    "- Verification reminder: Host verification is not configured. Run at most 1 combined syntax + targeted single-file check + `git diff --check` command, and report any sandbox `EPERM`/missing-venv blocker under `Unverified Gaps`."
+                    "- Verification reminder: Host verification is not configured. Run targeted syntax checks, relevant tests, and `git diff --check` as needed, and report any sandbox `EPERM`/missing-venv blocker under `Unverified Gaps`."
                 )
-        if target_files:
-            scoped = ", ".join(str(f).strip() for f in target_files[:12] if str(f).strip())
-            if scoped:
-                lines.append(f"- Focus files: {scoped}")
+        scoped = _format_focus_files(target_files)
+        if scoped:
+            lines.append(f"- Focus files: {scoped}")
         anchor_lines = _format_anchor_lines(anchors)
         if anchor_lines:
             lines.append("- Target anchors (read these directly instead of rescanning):")
@@ -1087,7 +1128,7 @@ def build_hygiene_prefix(
             lines.append(
                 "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files and do NOT run disk-writing build, typecheck, or test commands (avoids EPERM). Output thorough, well-grounded structured findings with exact `file:line` references, root causes, and concrete fixes."
             )
-        if str(engine or "").strip().lower() == "agy":
+        if eng_norm == "agy":
             agy_rule = (
                 "- AGY Headless Read-Only Rule: External MCP tools and Bash/PowerShell shell commands are auto-denied in headless read-only mode. "
                 "Do NOT invoke any MCP tool or shell command, do NOT read any path outside the workspace root, and ignore any user-level plugin rule recommending external MCP tools; "
@@ -1096,14 +1137,14 @@ def build_hygiene_prefix(
             if compact_prompt:
                 agy_rule += " Batch parallel targeted slices (<= 200 lines for pinpoint slices or 400-800 lines for contiguous sections) instead of dumping 1000+ line files whole."
             lines.append(agy_rule)
-        elif str(engine or "").strip().lower() == "codex" and compact_prompt:
+        elif eng_norm == "codex" and compact_prompt:
             lines.append(
                 "- Codex Read-Only Batching Rule: Avoid issuing dozens of tiny sequential shell calls. Start with `git diff` / `git grep` to locate symbols, then batch 2-4 targeted file slices (<= 120 lines per slice) into a single shell/Python command per turn to keep tool-call count low and cache reuse high."
             )
         if compact_prompt:
             if has_scope:
                 lines.append(
-                    "- Scoped read budget: Focus directly on the provided anchors/files; read only matched slices (<= 200 lines each) and keep total read-only tool calls within 8-10."
+                    "- Scoped read budget: Focus directly on the provided anchors/files and read matched slices (<= 200 lines each) before widening scope."
                 )
             else:
                 lines.append(
@@ -1113,7 +1154,6 @@ def build_hygiene_prefix(
         lines.append(
             "- Mode: Workspace edit. Read enough context before editing, keep changes minimal and strictly within scope, and report changed files plus any unverified gaps."
         )
-        eng_low = str(engine or "").strip().lower()
         if has_verify_cmd or verify_cmds:
             cmd_preview = "; ".join(str(c).strip()[:100] for c in (verify_cmds or [])[:3] if str(c).strip())
             plan_hint = f" ({cmd_preview})" if cmd_preview else ""
@@ -1121,22 +1161,22 @@ def build_hygiene_prefix(
                 f"- Host verification plan: Bridge will run `verify_cmds` locally at zero token cost with the host venv right after your turn{plan_hint}. Do NOT run `unittest`, `pytest`, full test/build suites, or disk-writing typecheckers yourself."
             )
             lines.append(
-                "- Optional self-check cap (<= 1 command): After edits, you may run at most ONE combined shell command for no-disk-write syntax validation (e.g. Python in-memory `ast.parse`/`compile` instead of `py_compile` to avoid `.pyc` EPERM, or `node --check`) AND targeted `git diff --check -- <files>`, reporting both outcomes separately and combining exit status without short-circuiting. Never split into multiple fragmented self-check turns."
+                "- Optional self-check: After edits, prefer no-disk-write syntax validation (e.g. Python in-memory `ast.parse`/`compile` instead of `py_compile` to avoid `.pyc` EPERM, or `node --check`) and targeted `git diff --check -- <files>`."
             )
         else:
             lines.append(
-                "- Host verification plan: Not configured for this turn. Run at most ONE combined shell command covering no-disk-write syntax validation, targeted `git diff --check -- <files>`, and at most 1 targeted single-file test (no unbounded full-repo suites), and note 'host verification not configured' in your summary."
+                "- Host verification plan: Not configured for this turn. Run no-disk-write syntax validation, targeted `git diff --check -- <files>`, and targeted relevant tests (avoid unbounded full-repo suites), and note 'host verification not configured' in your summary."
             )
         lines.append(
             "- Sandbox blocker circuit-breaker: If any edit or self-check hits `EPERM`, `Access Denied`, missing venv/interpreter, or tool restriction, do NOT run `pip`/`npm install`, retry alternative paths, or mutate upstream contracts to work around it; stop immediately and report the exact blocker under `Unverified Gaps`."
         )
-        if eng_low == "codex":
+        if eng_norm == "codex":
             lines.append(
-                "- Codex edit discipline: Stay within the 1-command self-check cap; verify exit-code propagation, Windows quoting/paths, and avoid implicit disk writes."
+                "- Codex edit discipline: Verify exit-code propagation, Windows quoting/paths, and avoid implicit disk writes."
             )
-        elif eng_low == "agy":
+        elif eng_norm == "agy":
             lines.append(
-                "- AGY edit discipline: Double-check cross-file imports and symbol definitions before finishing, and keep any shell self-check within the 1-command cap."
+                "- AGY edit discipline: Double-check cross-file imports and symbol definitions before finishing."
             )
     if project_root is not None:
         injected_map = False
@@ -1157,10 +1197,9 @@ def build_hygiene_prefix(
             snap_line = _build_workspace_snapshot(project_root)
             if snap_line:
                 lines.append(snap_line)
-    if target_files:
-        scoped = ", ".join(str(f).strip() for f in target_files[:12] if str(f).strip())
-        if scoped:
-            lines.append(f"- Focus files: {scoped}")
+    scoped = _format_focus_files(target_files)
+    if scoped:
+        lines.append(f"- Focus files: {scoped}")
     anchor_lines = _format_anchor_lines(anchors)
     if anchor_lines:
         lines.append("- Target anchors (read these directly instead of rescanning):")

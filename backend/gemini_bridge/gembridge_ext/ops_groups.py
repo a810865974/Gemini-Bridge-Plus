@@ -730,7 +730,8 @@ def _expand_fanout_engine_steps(steps: list[dict[str, Any]], source: dict[int, d
     }
     expanded: list[dict[str, Any]] = []
     for step in steps:
-        jids = _extract_step_job_ids(step) if _is_engine_root(step) else []
+        is_consult = str(step.get("action") or "") == "agent_consult"
+        jids = _extract_step_job_ids(step) if is_consult else []
         if len(jids) == 1:
             jids = _recover_fanout_job_ids_from_polls(step, jids, steps, all_root_jids)
         if len(jids) < 2:
@@ -741,7 +742,7 @@ def _expand_fanout_engine_steps(steps: list[dict[str, Any]], source: dict[int, d
         orig_ref_jid = str((orig_ref or {}).get("jobId") or "").strip().lower()
         for idx, jid in enumerate(jids):
             clone = dict(step, jobId=jid, _fanoutJobId=jid)
-            if orig_ref is not None and orig_ref_jid != jid:
+            if orig_ref is not None and orig_ref_jid != jid.lower():
                 clone.pop("jobRef", None)
             if idx > 0:
                 clone.pop("engine", None)

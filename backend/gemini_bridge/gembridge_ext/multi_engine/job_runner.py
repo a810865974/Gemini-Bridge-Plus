@@ -12,10 +12,9 @@ import time
 from typing import Any
 import uuid
 
-from .. import ai_reviewer
 from ..config import is_token_saving_enabled
 from ..raw_log import RawLog, current_log
-from .agy_runner import _AGY_EFFORT_SUFFIX_RE, run_agy_headless
+from .agy_runner import run_agy_headless
 from .common import (
     CREATE_NEW_PROCESS_GROUP,
     CREATE_NO_WINDOW,
@@ -25,8 +24,6 @@ from .common import (
     DEFAULT_TURN_TIMEOUT_SEC,
     DELEGATE_GUARDRAILS,
     LIVE_PREVIEW_CHARS,
-    PROMPT_MAX_CHARS,
-    PROMPT_WARN_CHARS,
     CheckpointStore,
     _POWERSHELL_SYNTAX_RE,
     _get_write_lock,
@@ -45,12 +42,6 @@ from .delegate_guard import (
     SESSION_READ_FILES_CAP,
     evaluate_delegate_guard,
     resolve_effective_files,
-)
-from .delegate_review import (
-    _EFFORT_RANK,
-    is_high_risk_task,
-    review_delegate_request,
-    verify_missing_paths,
 )
 from .copilot_web_runner import run_copilot_web_consult
 from .gemini_web_runner import run_gemini_web_consult
@@ -77,6 +68,11 @@ from .session_router import (
 from .usage import TurnUsage
 
 VALID_SESSION_POLICIES = {"auto", "resume", "fresh_with_handoff", "fresh_clean"}
+_MODEL_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh)$", re.IGNORECASE)
+
+
+def _base_model_name(model: Any) -> str:
+    return _MODEL_EFFORT_SUFFIX_RE.sub("", str(model or "").strip()).lower()
 
 
 def _record_progress(watchdog: ProgressLeaseWatchdog, msg: str) -> TripDecision:
@@ -193,7 +189,7 @@ async def run_verify_cmd(
             cancel_task = asyncio.create_task(cancel_event.wait())
             wait_tasks.append(cancel_task)
         try:
-            done, _ = await asyncio.wait(wait_tasks, timeout=60.0, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(wait_tasks, timeout=180.0, return_when=asyncio.FIRST_COMPLETED)
             if comm_task in done:
                 out_b, _ = comm_task.result()
                 return int(proc.returncode or 0), out_b.decode("utf-8", errors="replace")
@@ -206,7 +202,7 @@ async def run_verify_cmd(
                     pass
             if cancel_task is not None and cancel_task in done:
                 return 130, "verify_cmd cancelled by user"
-            return 124, "verify_cmd timed out after 60s"
+            return 124, "verify_cmd timed out after 180s"
         finally:
             if cancel_task is not None and not cancel_task.done():
                 cancel_task.cancel()
@@ -225,12 +221,15 @@ async def run_verify_cmds(
     if len(cmds) == 1:
         return await mgr._run_verify_cmd(cwd, cmds[0], cancel_event=cancel_event)
     chunks: list[str] = []
+    final_rc = 0
     for idx, c in enumerate(cmds, 1):
         rc, out = await mgr._run_verify_cmd(cwd, c, cancel_event=cancel_event)
         chunks.append(f"[{idx}/{len(cmds)}] $ {c}\n{out.strip()}")
-        if rc != 0:
-            return rc, "\n\n".join(chunks)
-    return 0, "\n\n".join(chunks)
+        if rc != 0 and final_rc == 0:
+            final_rc = rc
+        if cancel_event is not None and cancel_event.is_set():
+            break
+    return final_rc, "\n\n".join(chunks)
 
 
 def _read_cached_codex_models(mgr: Any) -> list[dict[str, Any]]:
@@ -299,27 +298,21 @@ def _resolve_session_and_route(
             if prev_eng != eng or not prev_root or prev_root != project_root_key or cid_mismatch:
                 effective_conv_id = ""
                 prompt_notes.append("传入的会话 ID 与当前连接/项目/引擎归属不匹配，已自动新开会话。")
-            elif not is_web_engine(eng) and mdl and prev_sess.get("model") and prev_sess["model"] != mdl:
+            elif (
+                not is_web_engine(eng)
+                and mdl
+                and prev_sess.get("model")
+                and _base_model_name(prev_sess["model"]) != _base_model_name(mdl)
+            ):
                 effective_conv_id = ""
                 prompt_notes.append(f"模型已从 {prev_sess['model']} 切换为 {mdl}，已自动新开会话。")
 
-    route_tracked = (
-        resolve_effective_files(
-            prompt=str(prompt or ""),
-            project_root=project_root,
-            target_files=target_files,
-            anchors=anchors,
-        )
-        if (effective_conv_id and norm_session_policy == "auto" and not is_web_engine(eng))
-        else []
-    )
     session_route: SessionRouteDecision = decide_session_route(
         policy=norm_session_policy,
         engine=eng,
         prev_sess=prev_sess if effective_conv_id else None,
         conv_id=effective_conv_id,
         project_root=project_root,
-        tracked_files=route_tracked,
         active_task_id=active_task_id,
         effort=effort,
         readonly=readonly,
@@ -333,190 +326,6 @@ def _resolve_session_and_route(
     if session_route.note:
         prompt_notes.append(session_route.note)
     return effective_conv_id, prev_sess, handoff_source_sess, session_route
-
-
-async def _run_preflight_review(
-    mgr: Any,
-    *,
-    eng: str,
-    mdl: str,
-    eff: str,
-    readonly: bool,
-    guard_enabled: bool,
-    explicit_override: bool,
-    effort_policy: str,
-    prompt: str,
-    project_root: Path,
-    conversation_id: str,
-    effective_conv_id: str,
-    prev_sess: dict[str, Any] | None,
-    guard_decision: Any,
-    tracked_files: list[str],
-    anchors: list[dict[str, Any]] | None,
-    quota_before_5h: int | None,
-    quota_facts: dict[str, int | None],
-    cached_codex_models: list[dict[str, Any]],
-    prompt_notes: list[str],
-    enabled_engines: dict[str, bool] | None = None,
-) -> tuple[str, str]:
-    low_quota = isinstance(quota_before_5h, (int, float)) and quota_before_5h < 15
-    reusing_session = bool(effective_conv_id)
-    file_facts_for_check = getattr(guard_decision, "file_facts", {
-        "effective_files": tracked_files, "anchor_count": len(anchors or []),
-    })
-    high_risk = is_high_risk_task(str(prompt or ""), file_facts_for_check)
-    eff_rank_pre = _EFFORT_RANK.get(str(eff or "medium").strip().lower(), 2)
-    consult_needs_precheck = bool(
-        readonly
-        and not is_web_engine(eng)
-        and guard_enabled
-        and not explicit_override
-        and (eff_rank_pre >= 3 or low_quota or reusing_session or (eff == "medium" and high_risk))
-    )
-    delegate_needs_precheck = bool(
-        not readonly
-        and guard_enabled
-        and not explicit_override
-        and guard_decision is not None
-        and (
-            not guard_decision.fast_path
-            or eff_rank_pre >= 3
-            or low_quota
-            or reusing_session
-            or high_risk
-        )
-    )
-    if not (delegate_needs_precheck or consult_needs_precheck):
-        return eff, mdl
-
-    session_facts_for_check = dict(
-        getattr(guard_decision, "session_facts", None)
-        or {"requested": bool(conversation_id), "reusing": reusing_session}
-    )
-    session_facts_for_check.setdefault("requested", bool(conversation_id))
-    session_facts_for_check["reusing"] = reusing_session
-    if reusing_session and isinstance(prev_sess, dict):
-        if "knownFiles" not in session_facts_for_check:
-            session_facts_for_check["knownFiles"] = list(prev_sess.get("readFiles") or [])
-        turns_val = prev_sess.get("turnCount")
-        if isinstance(turns_val, int) and turns_val >= 0:
-            session_facts_for_check["turns"] = turns_val
-        last_usage = prev_sess.get("lastUsage") if isinstance(prev_sess.get("lastUsage"), dict) else {}
-        cum_usage = (
-            prev_sess.get("lastCumulativeUsage")
-            if isinstance(prev_sess.get("lastCumulativeUsage"), dict)
-            else {}
-        )
-        cum_total_in = extract_total_input_tokens(cum_usage) if cum_usage else 0
-        total_inp = (
-            cum_total_in
-            if cum_total_in > 0
-            else prev_sess.get("turnConsumedInputTokens")
-        )
-        if isinstance(total_inp, int) and total_inp >= 0:
-            session_facts_for_check["totalInputTokens"] = total_inp
-        cache_pct = last_usage.get("cacheHitPct")
-        if not isinstance(cache_pct, (int, float)):
-            cache_pct = cum_usage.get("cacheHitPct")
-        if isinstance(cache_pct, (int, float)):
-            session_facts_for_check["cacheHitPct"] = round(float(cache_pct), 1)
-
-    root_path = Path(project_root) if project_root else None
-    try:
-        review_cfg = ai_reviewer.load_review_config(mgr.state)
-        shared_timeout = ai_reviewer.resolve_llm_timeout(review_cfg)
-        review_coro = asyncio.to_thread(
-            review_delegate_request,
-            state_dir=mgr.state, engine=eng, prompt=str(prompt or ""),
-            effort=eff, effort_policy=effort_policy, explicit_override=explicit_override,
-            file_facts=file_facts_for_check,
-            session_facts=session_facts_for_check,
-            fast_path=bool(guard_decision.fast_path) if guard_decision is not None else False,
-            readonly=readonly, guard_enabled=guard_enabled,
-            quota_facts=quota_facts,
-            project_root=root_path,
-            enabled_engines=enabled_engines,
-        )
-        review = (
-            await review_coro
-            if shared_timeout is None
-            else await asyncio.wait_for(review_coro, timeout=shared_timeout + 1.0)
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        review = None
-
-    if not (review and review.get("used")):
-        return eff, mdl
-
-    decision = review["decision"]
-    reason = review["reason"]
-    rec_eng = review.get("recommendedEngine")
-    if isinstance(enabled_engines, dict) and rec_eng in ("codex", "agy", "gemini_web"):
-        if not bool(enabled_engines.get(rec_eng, True)):
-            rec_eng = None
-    should_fresh = bool(review.get("shouldFreshSession"))
-    split_advice = str(review.get("splitAdvice") or "").strip()
-    suggestion = review["effortSuggestion"]
-    confidence = str(review.get("confidence") or "medium").strip().lower()
-    risk_note = str(review.get("riskNote") or "").strip()
-    rework_warn = bool(review.get("reworkUpgradeWarn"))
-    elapsed_ms = int(review.get("elapsedMs") or 0)
-
-    if decision == "block":
-        verified_missing = verify_missing_paths(review.get("missingPaths") or [], root_path)
-        if verified_missing:
-            raise ValueError(f"[Delegate Precheck] {reason or '目标文件不存在'}")
-        decision = "warn"
-
-    eff_norm = str(eff or "medium").strip().lower()
-    eff_rank = _EFFORT_RANK.get(eff_norm, 2)
-    sugg_rank = _EFFORT_RANK.get(suggestion, 99) if suggestion else 99
-    is_downgrade = bool(suggestion and sugg_rank < eff_rank)
-
-    # Condition-based advisory pause (max 1 pause before launching Codex/AGY):
-    # 1) Concrete high-confidence cost-saving opportunity or overwrite mismatch
-    # 2) Narrow rework warning on readonly=False & effort=="low"
-    # Note: should_fresh is non-blocking advisory (handled as note, not hard pause).
-    should_pause = (
-        (rec_eng in ("agy", "codex") and rec_eng != eng and low_quota)
-        or (confidence == "high" and rec_eng in ("gemini_web", "gemini_direct"))
-        or (confidence == "high" and is_downgrade)
-        or (not readonly and eff_norm == "low" and rework_warn)
-        or bool(review.get("newVsExistingMismatch"))
-    )
-    if should_pause and not explicit_override:
-        parts = [
-            f"[Pre-flight Cost Audit | {elapsed_ms}ms] "
-            f"{reason or '检测到可省额度优化或低档返工风险，已暂缓启动子模型（未消耗额度）。'}"
-        ]
-        if rec_eng and rec_eng != eng:
-            parts.append(f"建议引擎={rec_eng}")
-        if suggestion:
-            parts.append(f"建议档位={suggestion}")
-        if should_fresh and reusing_session:
-            parts.append("建议新开会话（勿复用旧 conversation_id）")
-        if split_advice:
-            parts.append(f"拆批/写审建议={split_advice}")
-        if risk_note:
-            parts.append(f"风险提示={risk_note}")
-        parts.append(f"置信度={confidence}")
-        parts.append("如确认按原参数执行，请传 explicit_override=true 直接放行。")
-        raise ValueError(" | ".join(parts))
-
-    if decision == "warn" and reason:
-        prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] {reason}")
-    elif not (should_fresh and reusing_session):
-        prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] 审计通过")
-    if should_fresh and reusing_session:
-        prompt_notes.append(f"[Delegate Precheck | {elapsed_ms}ms] 建议后续新开会话以节省额度（本次继续放行）")
-    # Iron Law: strictly downward-only clamping (high confidence pauses above; medium clamps silently; low never clamps).
-    if effort_policy == "auto" and not explicit_override and is_downgrade and confidence == "medium":
-        eff = _resolve_supported_effort(suggestion, mdl, cached_codex_models) if eng == "codex" else suggestion
-        if eng == "agy" and mdl and _AGY_EFFORT_SUFFIX_RE.search(mdl):
-            mdl = _AGY_EFFORT_SUFFIX_RE.sub(f"-{eff}", mdl)
-    return eff, mdl
 
 
 def _compute_lineage_rounds(
@@ -544,8 +353,12 @@ def _compute_lineage_rounds(
         prev_retry_base = 0
         prev_discuss_base = 0
 
+    prev_failed = (
+        isinstance(pre_lineage_src, dict)
+        and str(pre_lineage_src.get("lastStatus") or "").strip().lower() in ("failed", "error")
+    )
     if not readonly:
-        retry_round = (prev_retry_base + 1) if isinstance(pre_lineage_src, dict) else 0
+        retry_round = (prev_retry_base + 1) if prev_failed else prev_retry_base
         discuss_round = prev_discuss_base
     else:
         retry_round = prev_retry_base
@@ -554,7 +367,7 @@ def _compute_lineage_rounds(
         else:
             discuss_round = 2 if relay_clean else 1
 
-    if not readonly and retry_round > 0:
+    if not readonly and prev_failed and retry_round > 0:
         if retry_limit_raw == "unlimited":
             prompt_notes.append(f"自动回传修复进度：第 {retry_round} 轮（上限：无限）")
         else:
@@ -642,7 +455,7 @@ def _build_job_prompt(
         prefix = prefix.rstrip() + "\n" + format_budget_hint(tracked_files) + "\n\n"
     instructions = "" if effective_conv_id else load_project_instructions(project_root, engine=eng, readonly=readonly)
     full_prompt = prefix + instructions + body
-    if not is_gemini_web_engine(eng) and readonly and anchors and len(full_prompt) < prompt_max_chars:
+    if not is_gemini_web_engine(eng) and anchors and len(full_prompt) < prompt_max_chars:
         full_prompt = _inline_anchor_slices(full_prompt, anchors, project_root, max_chars=prompt_max_chars)
     return full_prompt
 
@@ -904,14 +717,9 @@ class _JobRunState:
 
         quotas_5h = self.mgr._get_latest_5h_quotas()
         self.quota_before_5h = quotas_5h.get(self.eng)
-        quota_facts = {"codex5h": quotas_5h.get("codex"), "agy5h": quotas_5h.get("agy")}
         auto_outline_block = ""
         self.tracked_files = []
         self.guard_enabled = DELEGATE_GUARDRAILS
-        effort_policy = str(
-            self.cfg.get("geminiWebEffortPolicy" if is_gemini_web_engine(self.eng) else f"{self.eng}EffortPolicy") or "auto"
-        ).strip().lower()
-        guard_decision = None
         if self.guard_enabled:
             guard_decision = evaluate_delegate_guard(
                 readonly=self.readonly,
@@ -936,36 +744,6 @@ class _JobRunState:
                 target_files=self.target_files,
                 anchors=anchors,
             )
-
-        enabled_engines = {
-            "codex": bool(self.cfg.get("codexEnabled", True)),
-            "agy": bool(self.cfg.get("agyEnabled", True)),
-            "gemini_web": bool(self.cfg.get("geminiWebEnabled", True) or self.cfg.get("geminiWeb2Enabled", False)),
-            "copilot_web": bool(self.cfg.get("copilotWebEnabled", True)),
-        }
-        self.eff, self.mdl = await _run_preflight_review(
-            self.mgr,
-            eng=self.eng,
-            mdl=self.mdl,
-            eff=self.eff,
-            readonly=self.readonly,
-            guard_enabled=self.guard_enabled,
-            explicit_override=explicit_override,
-            effort_policy=effort_policy,
-            prompt=prompt,
-            project_root=self.project_root,
-            conversation_id=self.conversation_id,
-            effective_conv_id=self.effective_conv_id,
-            prev_sess=self.prev_sess,
-            guard_decision=guard_decision,
-            tracked_files=self.tracked_files,
-            anchors=anchors,
-            quota_before_5h=self.quota_before_5h,
-            quota_facts=quota_facts,
-            cached_codex_models=cached_codex_models,
-            prompt_notes=prompt_notes,
-            enabled_engines=enabled_engines,
-        )
 
         self.norm_verify_cmds = [str(c).strip() for c in (verify_cmds or []) if str(c).strip()]
 
@@ -999,8 +777,8 @@ class _JobRunState:
             prompt_notes=prompt_notes,
         )
 
-        prompt_max_chars = PROMPT_MAX_CHARS if compact_prompt else 120_000
-        prompt_warn_chars = PROMPT_WARN_CHARS if compact_prompt else 80_000
+        prompt_max_chars = 120_000
+        prompt_warn_chars = 80_000
         self.visible_prompt = str(prompt or "").strip()
 
         self.full_prompt = await asyncio.to_thread(
@@ -1068,11 +846,6 @@ class _JobRunState:
                 "action": self.session_route.action,
                 "rotatedFrom": self.session_route.rotated_from,
                 "reasons": list(self.session_route.reasons),
-                **(
-                    {"shadowCost": self.session_route.shadow_cost}
-                    if self.session_route.shadow_cost is not None
-                    else {}
-                ),
             },
         }
         self.mgr._jobs[self.job_id] = self.job
@@ -1161,17 +934,8 @@ class _JobRunState:
         self.job["tokenUsage"] = merged_usage
         self.job["lastEventTs"] = time.time()
         if self.active_watchdog is not None and not self.cancel_ev.is_set() and isinstance(merged_usage, dict):
-            raw_cached = int(merged_usage.get("cachedInputTokens") or 0)
             total_in = extract_total_input_tokens(merged_usage)
-            dec, warn_note = self.active_watchdog.record_token_usage(
-                total_in,
-                cached_input_tokens=raw_cached,
-                readonly=self.readonly,
-            )
-            if warn_note:
-                self.job["notes"].append(warn_note)
-            if dec.tripped:
-                self._handle_watchdog_trip(dec)
+            self.active_watchdog.record_token_usage(total_in)
 
     def _on_stderr(self, lines):
         self.job["stderrTail"] = lines

@@ -43,7 +43,6 @@ class TestJobRunnerLifecycle(unittest.TestCase):
         self._patch(job_runner, "capture_baselines", Mock(return_value={}))
         self._patch(job_runner, "get_multi_engine_config", Mock(return_value={}))
         self._patch(job_runner, "_build_job_prompt", Mock(return_value="prompt"))
-        self._patch(job_runner, "_run_preflight_review", AsyncMock(return_value=("low", "model")))
 
     def _run(self, *, engine="codex", readonly=False, **kwargs):
         mgr = self.mgr
@@ -116,15 +115,37 @@ class TestJobRunnerLifecycle(unittest.TestCase):
     def test_timeout_without_verify(self):
         self._interruption_without_verify("timeout")
 
-    def test_missing_lineage_rounds_ignore_turn_count(self):
-        for readonly, expected in ((False, (8, 1, 0)), (True, (8, 0, 1))):
-            with self.subTest(readonly=readonly):
+    def test_missing_lineage_rounds_ignore_turn_count_and_only_increment_retry_on_failure(self):
+        for readonly, last_status, expected in (
+            (False, "completed", (8, 0, 0)),
+            (False, "failed", (8, 1, 0)),
+            (False, "error", (8, 1, 0)),
+            (True, "completed", (8, 0, 1)),
+        ):
+            with self.subTest(readonly=readonly, last_status=last_status):
+                notes = []
                 rounds = job_runner._compute_lineage_rounds(
                     cfg={}, readonly=readonly, effective_conv_id="thread",
-                    prev_sess={"turnCount": 7, "readonly": readonly},
-                    handoff_source_sess=None, relay_clean="", prompt_notes=[],
+                    prev_sess={"turnCount": 7, "readonly": readonly, "lastStatus": last_status},
+                    handoff_source_sess=None, relay_clean="", prompt_notes=notes,
                 )
                 self.assertEqual(rounds, expected)
+                if not readonly and last_status == "completed":
+                    self.assertEqual(notes, [])
+
+    def test_run_verify_cmds_runs_all_commands_even_after_failure(self):
+        calls = []
+
+        async def fake_cmd(_cwd, cmd, cancel_event=None):
+            calls.append(cmd)
+            return (1, "first failed") if cmd == "cmd1" else (0, "second ok")
+
+        self.mgr._run_verify_cmd = fake_cmd
+        rc, out = asyncio.run(job_runner.run_verify_cmds(self.mgr, self.mgr.state, ["cmd1", "cmd2"]))
+        self.assertEqual(calls, ["cmd1", "cmd2"])
+        self.assertEqual(rc, 1)
+        self.assertIn("first failed", out)
+        self.assertIn("second ok", out)
 
     def test_watchdog_without_verify(self):
         self._interruption_without_verify("watchdog")
@@ -399,9 +420,10 @@ class TestJobRunnerLifecycle(unittest.TestCase):
             release_second = asyncio.Event()
             picked_engines: list[str] = []
 
-            async def fake_preflight(_mgr, **kwargs):
-                eng = kwargs["eng"]
-                picked_engines.append(eng)
+            orig_prepare_prompt = job_runner._JobRunState._prepare_prompt
+
+            async def fake_prepare_prompt(state, *args, **kwargs):
+                picked_engines.append(state.eng)
                 if len(picked_engines) == 1:
                     self.assertEqual(real_mgr._slot_inflight, {"1": 1, "2": 0})
                     self.assertEqual(len(real_mgr._jobs), 0)
@@ -411,9 +433,9 @@ class TestJobRunnerLifecycle(unittest.TestCase):
                 self.assertEqual(real_mgr._slot_inflight, {"1": 1, "2": 1})
                 second_in_preflight.set()
                 await release_second.wait()
-                return kwargs["eff"], kwargs["mdl"]
+                return await orig_prepare_prompt(state, *args, **kwargs)
 
-            with patch.object(job_runner, "_run_preflight_review", side_effect=fake_preflight):
+            with patch.object(job_runner._JobRunState, "_prepare_prompt", new=fake_prepare_prompt):
                 t1 = asyncio.create_task(real_mgr.start_job(
                     project_id="demo", project_root=real_mgr.state,
                     prompt="slot task 1", engine="gemini_web", readonly=True,

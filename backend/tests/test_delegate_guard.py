@@ -26,7 +26,6 @@ from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import (
     check_hard_limits,
     collect_file_facts,
     collect_session_facts,
-    is_fast_path,
     resolve_effective_files,
 )
 from gemini_bridge.gembridge_ext.multi_engine.manager import (
@@ -83,7 +82,6 @@ class TestDelegateGuard(unittest.TestCase):
                 self.assertEqual(decision.effective_files, files + ["backend/app/mod_14.py"])
                 self.assertEqual(decision.file_facts["all_files"], decision.effective_files)
                 self.assertEqual(decision.session_facts["knownFiles"], ["other.js"])
-                self.assertFalse(decision.fast_path)
                 self.assertEqual(decision.notes, [])
 
     def test_file_sources_are_additive_and_keep_missing_paths(self) -> None:
@@ -124,16 +122,14 @@ class TestDelegateGuard(unittest.TestCase):
         )
         self.assertEqual(facts["all_files"], paths)
         self.assertEqual(len(facts["files"]), 21)
-        # Default has no hard file-count cap; explicit max_files still enforces if requested
+        # Default has no hard file-count cap; prompt limit still enforces 120_000 chars
         check_hard_limits(facts, 0)
-        with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
-            check_hard_limits(facts, 0, max_files=20)
         at_limit = {"all_files": paths[:-1]}
         check_hard_limits(at_limit, 120_000)
         with self.assertRaisesRegex(ValueError, r"\[Delegate Guard\]"):
             check_hard_limits(at_limit, 120_001)
 
-    def test_live_input_tokens_above_160k_warns_without_hard_blocking(self) -> None:
+    def test_live_input_tokens_above_160k_collected_without_blocking_or_noise(self) -> None:
         session = {"lastTurnInputTokens": 300_000, "lastUsage": {"inputTokens": 400_000}}
         legacy = collect_session_facts(session, "id", "codex")
         self.assertIsNone(legacy["lastCallInputTokens"])
@@ -146,29 +142,9 @@ class TestDelegateGuard(unittest.TestCase):
             target_files=["backend/app/mod_1.py"], anchors=None, effort="medium",
             prev_sess=session, effective_conv_id="id",
         )
-        self.assertTrue(any("160,001" in n for n in decision.notes))
+        self.assertEqual(decision.notes, [])
         agy = collect_session_facts(session, "id", "agy")
         self.assertIsNone(agy["lastCallInputTokens"])
-
-    def test_fast_path_boundaries(self) -> None:
-        def fast(paths: list[str], effort: str = "medium", live: int | None = None) -> bool:
-            facts = collect_file_facts(prompt="", project_root=self.repo, target_files=paths, anchors=None)
-            return is_fast_path(facts, effort, {"lastCallInputTokens": live})
-
-        pair = ["backend/app/mod_1.py", "backend/app/mod_2.py"]
-        path = self.repo / pair[0]
-        path.write_text("# line\n" * 1198, encoding="utf-8")
-        self.assertTrue(fast(pair))
-        self.assertTrue(fast(pair, live=80_000))
-        self.assertFalse(fast(pair, live=80_001))
-        for effort in ("high", "xhigh", "max", "ultra"):
-            self.assertFalse(fast(pair, effort))
-        self.assertFalse(fast([]))
-        self.assertFalse(fast(["backend/app/new.py"]))
-        self.assertFalse(fast(["absent/missing.py"]))
-        self.assertFalse(fast([f"backend/app/mod_{i}.py" for i in range(2, 5)]))
-        path.write_text("# line\n" * 1199, encoding="utf-8")
-        self.assertFalse(fast(pair))
 
     def test_auto_outline_injection_for_large_files_capped_at_2500_chars(self) -> None:
         # Create 4 large Python files (>300 lines each) with many functions
@@ -454,7 +430,7 @@ class TestDelegateGuard(unittest.TestCase):
             )
             self.assertEqual(res["status"], "completed")
             self.assertEqual(res["errorKind"], "")
-            self.assertIn("[Token 观察]", res["digest"])
+            self.assertNotIn("[Token 观察]", res["digest"])
             self.assertIn("[效率体检]", res["digest"])
 
 

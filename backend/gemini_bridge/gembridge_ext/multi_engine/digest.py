@@ -124,6 +124,16 @@ def _log_footer(job: dict[str, Any], distilled: bool) -> str:
     return f"Full log: {job['fullLogPath']}"
 
 
+_MAX_CHANGED_FILES_DISPLAY = 100
+
+
+def _format_changed_files(changed: list[str]) -> str:
+    if len(changed) > _MAX_CHANGED_FILES_DISPLAY:
+        omitted = len(changed) - _MAX_CHANGED_FILES_DISPLAY
+        return "Changed files: " + ", ".join(changed[:_MAX_CHANGED_FILES_DISPLAY]) + f" (+{omitted} more)"
+    return "Changed files: " + ", ".join(changed)
+
+
 def compact_digest(job: dict[str, Any]) -> dict[str, Any]:
     text = job["digest"]
     header = _digest_header(job)
@@ -139,7 +149,7 @@ def compact_digest(job: dict[str, Any]) -> dict[str, Any]:
                 layout["log"] = "distilled" if distilled else "full"
                 break
     if job.get("changedFiles"):
-        marker = "\n\nChanged files: " + ", ".join(job["changedFiles"][:20])
+        marker = "\n\n" + _format_changed_files(job["changedFiles"])
         if body.count(marker) == 1:
             layout["changedAt"] = body.index(marker)
             body = body.replace(marker, "", 1)
@@ -153,7 +163,7 @@ def expand_digest(job: dict[str, Any]) -> str:
     body = job["digest"]
     if "changedAt" in layout:
         i = layout["changedAt"]
-        body = body[:i] + "\n\nChanged files: " + ", ".join(job["changedFiles"][:20]) + body[i:]
+        body = body[:i] + "\n\n" + _format_changed_files(job["changedFiles"]) + body[i:]
     if layout.get("log"):
         body += "\n\n" + _log_footer(job, layout["log"] == "distilled")
     return _digest_header(job) + body
@@ -184,7 +194,7 @@ def build_l0_digest(
             distilled, was_distilled = _distill_readonly_text(assistant_text, max_chars=MAX_READONLY_SUMMARY_CHARS)
             sections.append(distilled)
         else:
-            write_cap = 500 if (job.get("status") == "completed" and job.get("verifyExitCode") == 0) else 1600
+            write_cap = 2400
             sections.append(assistant_text[:write_cap])
     changed = diff_info.get("changedFiles") or []
     insert_at = len("\n\n".join(sections))
@@ -212,7 +222,7 @@ def build_l0_digest(
     if changed:
         joined = "\n\n".join(filter(None, (
             joined[:insert_at],
-            "Changed files: " + ", ".join(changed[:20]),
+            _format_changed_files(changed),
             joined[insert_at:].removeprefix("\n\n"),
         )))
     if suffix:

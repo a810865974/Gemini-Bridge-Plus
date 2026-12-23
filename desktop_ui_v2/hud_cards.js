@@ -466,8 +466,8 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
               const st = step || items[items.length - 1].st;
               const firstItemSt = items?.[0]?.st;
               const entryKey = items
-                ? String(firstItemSt?.callId || firstItemSt?.id || firstItemSt?.jobId || `${st.action}|${firstItemSt?.createdAt || ""}|${reversedEntries.length - idx}`)
-                : String(st.callId || st.id || st.jobId || `${st.action}|${st.createdAt || ""}|${reversedEntries.length - idx}`);
+                ? String(firstItemSt?.id || firstItemSt?.jobId || firstItemSt?.callId || `${st.action}|${firstItemSt?.createdAt || ""}|${reversedEntries.length - idx}`)
+                : String(st.id || st.jobId || st.callId || `${st.action}|${st.createdAt || ""}|${reversedEntries.length - idx}`);
               const flipKey = `${cardStepKey}:${entryKey}`;
               const isNewStep = Boolean(hadSeenCard && seenStepSet && !seenStepSet.has(entryKey));
               if (seenStepSet) seenStepSet.add(entryKey);

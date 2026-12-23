@@ -16,15 +16,15 @@ OTHER = HOME + "chats/another_234"
 class WebRoutingTests(TestCase):
     def test_auto_and_overrides(self):
         for engine in ("gemini_web", "gemini_web_2", "copilot_web"):
-            for policy, changes, reason in (
-                ("auto", {}, ""),
-                ("auto", {"taskId": ""}, "task_changed"),
-                ("auto", {"taskId": "other"}, "task_changed"),
-                ("auto", {"updatedTs": 199}, "idle_expired"),
-                ("auto", {"lastStatus": "failed"}, "prev_failed"),
-                ("auto", {"lastStatus": "error"}, "prev_failed"),
-                ("resume", {"lastStatus": "failed", "updatedTs": 1, "taskId": "other"}, ""),
-                ("fresh_clean", {}, "policy_fresh_clean"),
+            for policy, changes, expected_action, reason in (
+                ("auto", {}, "resume", ""),
+                ("auto", {"taskId": ""}, "resume", ""),
+                ("auto", {"taskId": "other"}, "resume", ""),
+                ("auto", {"updatedTs": 199}, "resume", ""),
+                ("auto", {"lastStatus": "failed"}, "resume", ""),
+                ("auto", {"lastStatus": "error"}, "resume", ""),
+                ("resume", {"lastStatus": "failed", "updatedTs": 1, "taskId": "other"}, "resume", ""),
+                ("fresh_clean", {}, "fresh_clean", "policy_fresh_clean"),
             ):
                 with self.subTest(engine=engine, policy=policy, changes=changes):
                     route = decide_session_route(
@@ -32,8 +32,8 @@ class WebRoutingTests(TestCase):
                         prev_sess={"taskId": "task", "updatedTs": 201, **changes},
                         now_ts=2000, project_root=None,
                     )
-                    self.assertEqual(route.action, "fresh_clean" if reason else "resume")
-                    self.assertEqual(route.effective_conv_id, "" if reason else "cid")
+                    self.assertEqual(route.action, expected_action)
+                    self.assertEqual(route.effective_conv_id, "" if expected_action == "fresh_clean" else "cid")
                     if reason:
                         self.assertEqual(route.reasons, [reason])
                         self.assertEqual(route.handoff_block, "")

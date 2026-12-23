@@ -197,7 +197,6 @@ class TestStructuredProgress(unittest.TestCase):
                 dec = self.record(self.wd, msg)
                 self.assertEqual(dec.tripped, i == 5 and params is not None)
             self.assertEqual(self.wd.steps, i + 1)
-            self.assertEqual(self.wd.steps_since_change, i + 1)
             self.assertEqual(self.wd.read_ops_total, i + 1)
         self.assertEqual(dec.reason, "repeat_loop")
         self.assertEqual(len(self.wd.read_ops_unique), 1)
@@ -296,7 +295,7 @@ class TestProgressWatchdog(unittest.TestCase):
 
     def test_searching_20_different_files_does_not_false_trip(self) -> None:
         wd = ProgressLeaseWatchdog(["a.py"])
-        self.assertEqual(wd.hard_step_fuse, 40)
+        self.assertEqual(wd.hard_step_fuse, 120)
         for i in range(1, 21):
             dec = wd.record_operation(f"read_file backend/app/mod_{i}.py", kind="tool")
             self.assertFalse(dec.tripped)
@@ -307,18 +306,18 @@ class TestProgressWatchdog(unittest.TestCase):
 
     def test_loose_disaster_hard_fuse(self) -> None:
         wd_small = ProgressLeaseWatchdog(["a.py"])
-        self.assertEqual(wd_small.hard_step_fuse, 40)
-        wd_large = ProgressLeaseWatchdog([f"f{i}.py" for i in range(10)])
-        self.assertEqual(wd_large.hard_step_fuse, 50)  # max(40, 10 + 4*10)
+        self.assertEqual(wd_small.hard_step_fuse, 120)
+        wd_large = ProgressLeaseWatchdog([f"f{i}.py" for i in range(20)])
+        self.assertEqual(wd_large.hard_step_fuse, 140)  # max(120, 20 + 6*20)
         wd_readonly = ProgressLeaseWatchdog([], readonly=True)
         self.assertEqual(wd_readonly.hard_step_fuse, 0)
         for i in range(300):
             self.assertFalse(wd_readonly.record_operation(f"read_{i}", is_read=True).tripped)
         self.assertEqual((wd_readonly.steps, wd_readonly.read_ops_total), (300, 300))
 
-        for i in range(39):
+        for i in range(119):
             self.assertFalse(wd_small.record_operation(f"op_{i}", kind="tool").tripped)
-        dec = wd_small.record_operation("op_39", kind="tool")
+        dec = wd_small.record_operation("op_119", kind="tool")
         self.assertTrue(dec.tripped)
         self.assertEqual(dec.reason, "hard_fuse")
 
@@ -355,7 +354,7 @@ class TestProgressWatchdog(unittest.TestCase):
         self.assertEqual(decision.reason, "repeat_loop")
 
     def test_readonly_histories_are_bounded(self):
-        wd = ProgressLeaseWatchdog(readonly=True, churn_limit=100)
+        wd = ProgressLeaseWatchdog(readonly=True)
         wd._HISTORY_LIMIT = 16
         for i in range(100):
             wd.record_operation(str(i), kind="command", operation_id=str(i), opaque=i % 2 == 0, is_read=True)
@@ -369,16 +368,14 @@ class TestProgressWatchdog(unittest.TestCase):
         self.assertEqual(len(wd.file_hash_history["same.py"]), wd._HASH_LIMIT)
         self.assertNotIn("重复读取率", wd.format_efficiency_summary(duration_s=1, token_usage=None))
 
-    def test_explicit_edit_aba_oscillation_and_relaxed_churn_limit(self) -> None:
-        # Churn limit is relaxed to 6
+    def test_explicit_edit_aba_oscillation_without_count_churn_limit(self) -> None:
+        # Distinct incremental edits to the same file must NOT trip a pure count limit
         wd_cnt = ProgressLeaseWatchdog(["a.py"])
-        for i in range(1, 6):
+        for i in range(1, 12):
             self.assertFalse(wd_cnt.record_file_change("a.py", content_hash=f"h{i}").tripped)
-        dec = wd_cnt.record_file_change("a.py", content_hash="h6")
-        self.assertTrue(dec.tripped)
-        self.assertEqual(dec.reason, "churn")
+        self.assertFalse(wd_cnt.tripped)
 
-        # A -> B -> A oscillation trips on explicit file change
+        # A -> B -> A oscillation still trips on explicit file change
         wd_osc = ProgressLeaseWatchdog(["a.py"])
         self.assertFalse(wd_osc.record_file_change("a.py", content_hash="hash_A").tripped)
         self.assertFalse(wd_osc.record_file_change("a.py", content_hash="hash_B").tripped)
@@ -391,8 +388,18 @@ class TestProgressWatchdog(unittest.TestCase):
         hint = format_budget_hint(["a.py", "b.py"])
         self.assertIn("2 declared target file(s)", hint)
         wd = ProgressLeaseWatchdog(["a.py"])
-        self.assertFalse(hasattr(wd, "observe_stderr_lines"))
-        self.assertFalse(hasattr(wd, "read_grace_steps"))
+        for attr in (
+            "observe_stderr_lines",
+            "read_grace_steps",
+            "churn_limit",
+            "soft_trip_input_tokens",
+            "hard_trip_input_tokens",
+            "stall_steps_limit",
+            "edit_grace_sec",
+            "steps_since_change",
+            "last_change_mono",
+        ):
+            self.assertFalse(hasattr(wd, attr), f"unexpected zombie attr: {attr}")
 
     def test_turn_usage_separates_last_call_and_turn_consumed_input_tokens(self) -> None:
         prev = {"lastCumulativeUsage": {"inputTokens": 20_000, "cachedInputTokens": 5_000, "outputTokens": 500, "totalTokens": 20_500}}
@@ -464,40 +471,15 @@ class TestProgressWatchdog(unittest.TestCase):
             self.assertFalse(wd.observe_progress_message(same_msg).tripped)
         self.assertEqual(wd.observe_progress_message(same_msg).reason, "repeat_loop")
 
-    def test_token_warning_once_without_tripping(self) -> None:
-        wd = ProgressLeaseWatchdog(["a.py"])
-        dec1, warn1 = wd.record_token_usage(119_999)
-        self.assertFalse(dec1.tripped)
-        self.assertEqual(warn1, "")
-        self.assertFalse(wd.token_warned)
-
-        dec2, warn2 = wd.record_token_usage(120_000)
-        self.assertFalse(dec2.tripped)
-        self.assertIn("[Token 观察]", warn2)
-        self.assertIn("120,000", warn2)
-        self.assertNotIn("预警", warn2)
-        self.assertNotIn("阈值", warn2)
-        self.assertTrue(wd.token_warned)
-
-        # Second call above 120K must NOT emit duplicate warning
-        dec3, warn3 = wd.record_token_usage(150_000)
-        self.assertFalse(dec3.tripped)
-        self.assertEqual(warn3, "")
-        self.assertEqual(wd.last_input_tokens, 150_000)
-
-    def test_high_token_usage_never_trips_watchdog_mid_task(self) -> None:
+    def test_high_token_usage_tracks_stats_without_tripping(self) -> None:
         wd = ProgressLeaseWatchdog(["a.py"])
         for i in range(5):
             self.assertFalse(wd.record_operation(f"read_file mod_{i}.py", kind="tool").tripped)
-        self.assertEqual(wd.steps_since_change, 5)
 
-        dec_200k, warn_200k = wd.record_token_usage(210_000, now=105.0)
-        self.assertFalse(dec_200k.tripped)
-        self.assertIn("[Token 观察]", warn_200k)
+        self.assertIsNone(wd.record_token_usage(120_000))
+        self.assertEqual(wd.last_input_tokens, 120_000)
 
-        dec_300k, warn_300k = wd.record_token_usage(350_000, now=200.0)
-        self.assertFalse(dec_300k.tripped)
-        self.assertEqual(warn_300k, "")
+        self.assertIsNone(wd.record_token_usage(350_000, now=200.0))
         self.assertEqual(wd.last_input_tokens, 350_000)
         self.assertFalse(wd.tripped)
 

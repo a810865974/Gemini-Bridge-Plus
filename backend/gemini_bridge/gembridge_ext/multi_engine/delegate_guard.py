@@ -26,7 +26,6 @@ AUTO_OUTLINE_MAX_CHARS = 2500
 AUTO_OUTLINE_MAX_FILE_BYTES = 512_000
 HANDOFF_DIGEST_MAX_CHARS = 1500
 SESSION_READ_FILES_CAP = 50
-HIGH_EFFORTS = frozenset({"high", "xhigh", "max", "ultra"})
 
 _KNOWN_PATH_EXTS = frozenset({
     ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
@@ -53,7 +52,6 @@ class DelegateGuardDecision:
     auto_outline_block: str = ""
     file_facts: dict[str, Any] = field(default_factory=dict)
     session_facts: dict[str, Any] = field(default_factory=dict)
-    fast_path: bool = False
 
 
 def _normalize_repo_rel_path(
@@ -288,29 +286,13 @@ def collect_session_facts(
 
 def check_hard_limits(
     file_facts: dict[str, Any], prompt_chars: int,
-    max_files: int | None = None, max_prompt_chars: int = 120_000,
+    max_prompt_chars: int = 120_000,
 ) -> None:
     outside = file_facts.get("out_of_root")
     if outside:
         raise ValueError(f"[Delegate Guard] 路径越界: {', '.join(outside)}")
-    count = len(file_facts["all_files"])
-    if max_files is not None and max_files > 0 and count > max_files:
-        raise ValueError(f"[Delegate Guard] 文件数 {count} 超过上限 {max_files}")
     if prompt_chars > max_prompt_chars:
         raise ValueError(f"[Delegate Guard] prompt 字符数 {prompt_chars} 超过上限 {max_prompt_chars}")
-
-
-def is_fast_path(file_facts: dict[str, Any], effort: str, session_facts: dict[str, Any]) -> bool:
-    files = file_facts["files"]
-    live = session_facts.get("lastCallInputTokens")
-    return (
-        0 < len(file_facts["all_files"]) <= 2
-        and len(files) == len(file_facts["all_files"])
-        and all(item["status"] == "existing" for item in files)
-        and sum(item["lines"] for item in files) <= 1200
-        and effort.strip().lower() not in HIGH_EFFORTS
-        and (live is None or live <= 80_000)
-    )
 
 
 def evaluate_delegate_guard(
@@ -332,20 +314,12 @@ def evaluate_delegate_guard(
     if not readonly:
         check_hard_limits(facts, len(prompt or ""))
     eff = str(effort or "medium").strip().lower()
-    fast_path = is_fast_path(facts, eff, session)
     block, outlined = build_auto_outline_for_large_files(
         effective_files=facts["all_files"], anchors=anchors, project_root=project_root,
     )
     notes: list[str] = []
-    if 5 <= len(facts["all_files"]) <= 8:
-        notes.append("[Delegate Guard 提示] 涉及 5–8 个文件，建议用 anchors 标明重点范围。")
     if outlined:
         notes.append(f"已自动为 {len(outlined)} 个未锚定大文件注入符号大纲。")
-    live = session.get("lastCallInputTokens")
-    if live is not None and live > 160_000:
-        notes.append(
-            f"[Delegate Guard 提示] 复用会话上次上下文已达 {live:,} tokens，建议后续任务考虑新开会话以节省额度。"
-        )
     return DelegateGuardDecision(
         effort=eff,
         effective_files=facts["all_files"],
@@ -353,7 +327,6 @@ def evaluate_delegate_guard(
         auto_outline_block=block,
         file_facts=facts,
         session_facts=session,
-        fast_path=fast_path,
     )
 
 

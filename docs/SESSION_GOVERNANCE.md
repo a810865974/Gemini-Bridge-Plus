@@ -1,8 +1,8 @@
 # 多引擎会话治理四阶段说明（Phase 1 – Phase 4）
 
 > 适用仓库：`Gemini-Bridge-Plus`（LocalPilot）
-> 更新日期：2026-12-20
-> 当前状态：Phase 1–3 及 **Phase 3.5（影子成本估算 + AGY 受控续聊采样 + 缓存失效熔断，`3503c6b`）** 均已落地并推送至 `origin/main`；进入 AGY 续聊采样观察期（攒够 15–20 条 AGY 真实续聊首轮缓存样本后，再切换动态公式路由并按需启动 Phase 4 UI）。
+> 更新日期：2026-12-23
+> 当前状态：已完成治理去重与减负重构——**移除发车前 Flash 预审、会话路由零自动强拆（仅留 `resume_cache_miss` 软提示）、看门狗精简为纯物理熔断**，并放宽上下文/锚点/摘要截断上限与清理微操提示。
 
 ---
 
@@ -13,9 +13,10 @@
 | **Phase 1：止血** | 已完成并推送 | `3fb318d` | 移除任务中按 token 硬杀以及 `160k`/`should_fresh` 硬拦截，停止误杀长任务与健康续聊 |
 | **插曲修复：`gemini_web` 稳定性** | 已完成并推送 | `d1ac763` | 三引擎统一 `defaultTimeoutSec = 0`；退出/复用/刷新前先停止生成；保留只读 `net_tap` 诊断缓冲 |
 | **Phase 2：状态拆分与干净遥测** | 已完成并推送 | `47011d0` | 拆分单步上下文与累计消耗、首轮缓存命中、真实读文件快照与谱系计数（零路由变更） |
-| **Phase 3：遥测驱动路由与自动 Handoff** | 已完成并推送 | `4d2791f` | 落地 `session_policy` 四策略与保守自动轮换规则，注入结构化交接摘要并保持谱系连贯 |
-| **Phase 3.5：影子成本模型与 AGY 受控采样** | 已完成并推送 | `3503c6b` | 落地损益平衡影子估算、AGY <450k 短空闲受控续聊破冰采样与 `<50%` 缓存失效即时止损熔断 |
-| **Phase 4：动态成本切换与按需 UI 透出** | 待样本就绪 | — | 攒够 15–20 条 AGY 真实续聊首轮缓存样本后，用校准后的动态公式替换固定 `180k`，并按需透出桌面 UI |
+| **Phase 3：遥测驱动路由与自动 Handoff** | 已完成并推送 | `4d2791f` | 落地 `session_policy` 四策略与结构化交接摘要，保持谱系连贯 |
+| **Phase 3.5：影子成本与受控采样（历史过渡）** | 已演进 | `3503c6b` | 曾引入影子估算与 `180k`/空闲/失败自动轮换；现已简化为零自动强拆，交由主控与显式 `session_policy` 决定 |
+| **Phase 3.6：减负重构（零自动强拆 + 去预审 + 放宽截断）** | 当前实现 | 工作区 | 移除发车前 Flash 预审；`auto` 路由永不自动强拆（仅保留 `resume_cache_miss` 软提示）；看门狗精简为 3 条物理熔断 + 显式编辑 `A->B->A` 震荡检测；放宽锚点内联/`project_inspect`/`GEMINI.md`/L0 摘要截断并清理微操硬约束 |
+| **Phase 4：桌面 UI 透出与可观测性** | 按需启动 | — | 按需将遥测字段与谱系状态透出至桌面端 Sidecar UI |
 
 ---
 
@@ -76,36 +77,34 @@
 - **`resume`**：强制续聊（保留原 `conversation_id`，不触发自动轮换）。
 - **`fresh_clean`**：强制开启全新空会话（清空 `effective_conv_id`，不注入交接摘要，开启新 `lineageId`）。
 - **`fresh_with_handoff`**：强制开启新会话，注入结构化 `[Session Handoff ...]` 交接摘要，继承原 `lineageId` 与轮次计数，写入 `rotatedFrom`。
-- **`auto`（默认）**：
-  - `gemini_web` 保持默认续聊，不套用 CLI token/文件启发式规则。
-  - `codex` / `agy` 仅在命中以下任一高置信度信号时自动轮换为 `fresh_with_handoff`：
-    1. **`context_high`**：`contextSource == "observed"`（或旧版 Codex 记录）且 `lastCallInputTokens >= 180,000`。
-    2. **`idle_expired`**：距离 `updatedTs` 空闲时长 `>= 3600s`（1 小时，prompt cache 大概率已失效）。
-    3. **`prev_failed`**：上轮 `lastStatus` 为 `"failed"` 或 `"error"`。
-    4. ~~**`stale_observed_files`**~~（已移除）：不再维护 `observedReadFiles` 与磁盘 `mtime/size` 强拆拦截，外部改盘后是否续接交由宿主结合派发提示自主判断。
+- **`auto`（默认，现已简化为零自动强拆）**：
+  - 传入已有 `conversation_id` 时，默认始终 `resume` 续聊，不再因 `context_high`、`idle_expired`、`prev_failed` 或外部改盘自动强拆会话（是否开启新会话完全交由主控通过 `session_policy=fresh_with_handoff` / `fresh_clean` 显式决定，或底座模型变化时由 `job_runner` 断开）。
+  - 唯一保留的缓存信号为 **`resume_cache_miss` 软提示**：当上一轮续聊首步缓存命中率 `< 50%`（`lastResumeCacheMiss is True`）时，仅附加非阻塞 `note` 提醒主控下轮可按需手动轮换，不再强制切换会话。
 
 #### 2. 关键工程守卫
-- **轮次单一数据源**：`retry_round` / `discuss_round` 在派发前基于 `pre_lineage_src` 统一计算并直接持久化，保证跨 `resume` 与 `fresh_with_handoff` 严格单调递增（如只读讨论 `1 -> 2 -> 3 -> 4`）。
+- **轮次单一数据源**：`retry_round` 仅在上一轮 `lastStatus in ("failed", "error")` 时递增（成功续接不递增）；`discuss_round` 在只读讨论续聊时单调递增。
 - **`gemini_web` 前缀安全**：`_build_prompt()` 先生成 `prefix` 并对 `visible_prompt` 去重 `@Gemini Bridge`，再前置 `handoff_block` 和拼接 `relay_clean`。
 - **执行前拦截不污染健康会话**：`_worker()` 通过 `engine_invoked` 守卫，仅在真正进入 `_run(...)` 后才持久化会话状态，`write_lock` 冲突或路径越界等执行前拦截不会把原健康会话覆写为 `failed`。
-- **可观测输出**：每个任务对象记录 `job["sessionRoute"] = {action, rotatedFrom, reasons, shadowCost?}`；`delegate_guard.collect_session_facts` 改按 `contextSource == "observed"` 读取 AGY 的 `lastCallInputTokens`。
-- 新增 `backend/tests/test_session_router.py`（9 个测试文件共 132/132 通过）。
+- **可观测输出**：每个任务对象记录 `job["sessionRoute"] = {action, rotatedFrom, reasons}`；`delegate_guard.collect_session_facts` 按 `contextSource == "observed"` 读取 AGY 的 `lastCallInputTokens`。
+- 新增 `backend/tests/test_session_router.py`。
 
 ---
 
-## Phase 3.5：影子成本估算、AGY 受控续聊采样与即时止损（`3503c6b`）
+## Phase 3.6：减负重构（去预审、零自动强拆、看门狗放宽与截断对齐）
 
-### 2026-12-20 阶段实测结论（491 条任务 / 40 条会话）
-- **已有效测稳的数据**：Codex 80 次完成（整轮平均缓存 91.8%，最大单步上下文 93.6k，5 条原地续聊首轮缓存 91.4%–99.5%）；AGY 91 次完成（整轮平均缓存 73.7%，新开重建基线 ~120k）。
-- **暴露的冷启动死锁**：AGY 21 条会话全部 `turnCount=1`（6 条单步上下文在 315k–479k），因固定 `180k` 阈值一刀切轮换导致 AGY 原地续聊首轮缓存样本（`firstCallUsageReliable`）长期为 **0**，被动继续等无法产出校准样本。
-
-### 关键改动（第 1 步已落地）
-- **损益平衡影子估算（`session_router.py: estimate_session_cost`）**：按难度（`effort`/`readonly`/文件数）映射预计步数 `k`（低=2、中=6、高=11），按引擎区分缓存权重（`codex=0.20`、`agy=0.10`）与重建基线（`codex=40k`、`agy=120k`），计算 `resumeCostEst = C * ((1 - h) * (1 - α) + k * α)` 与 `freshCostEst = B * (1 + (k - 1) * α)`，通过 `job["sessionRoute"]["shadowCost"]` 留痕。
-- **AGY 受控续聊采样（破 0 样本死锁）**：仅当 `engine == "agy"`、唯一触发原因为 `context_high`、`live_ctx < 450,000`、严格校验后的 `updatedTs` 空闲 `< 1200s`（20 分钟，缺失/NaN/未来时间一律禁放行）且 `shadowCost` 推荐 `resume` 时，放行原地续聊（`reasons=["agy_controlled_resume_sample"]`）；Codex 维持原 `180k` 行为不变。
-- **续接缓存失效即时止损（自动纠错）**：`job_runner.py` 持久化 `lastResumeCacheMiss`（续聊首步命中率 `< 50%` 置 `True`，读取严格 `is True` 判定）；下一轮命中即触发 `resume_cache_miss` 强制 `fresh_with_handoff` 止损。
-
-### 第 2 步切换条件（后续执行指引）
-- 等本机攒出 **15–20 条** AGY 真实续聊 `firstCallUsageReliable` 样本后，复核 AGY 实际缓存命中率衰减曲线 `h(t)` 与先验 `(k, B)`，用校准后的动态损益公式正式替换硬编码 `180k`（仅保留窗口硬上限与缓存失效熔断护栏）。
+### 核心变更
+1. **移除发车前 Flash 预审（`job_runner.py`）**：
+   - 删除 `_run_preflight_review` 及其发车前 LLM 审核调用，减少冷启动延迟与误报拦截；`verify_cmds` 改为完整跑完所有验证命令再汇总首个非零退出码（单命令默认超时放宽至 `180s`），提示词上限统一放宽至 `120,000` 字符（警告阈值 `80,000`）。
+2. **会话路由零自动强拆（`session_router.py`、`job_runner.py`）**：
+   - 移除 `estimate_session_cost` 影子成本估算及 `context_high` / `idle_expired` / `prev_failed` 自动轮换，`auto` 策略下始终保留续聊，仅在 `lastResumeCacheMiss is True` 时附加 `resume_cache_miss` 软提示。
+   - 切换同底座模型的不同 effort 档位（如 `-low` / `-medium` / `-high` / `-xhigh`）不再断开会话，仅双端底座模型不同时断开。
+3. **看门狗去误杀清僵尸（`progress_watchdog.py`）**：
+   - 精简为 3 条纯物理熔断 + 显式编辑 `A->B->A` 震荡检测：`error_loop`（同命令同错误指纹连续 3 次失败且 0 改动）、`repeat_loop`（零改动下的重复操作/短周期循环）、`hard_fuse`（仅写盘任务的宽松兜底步数保险丝 `max(120, 20 + 6 * max(1, len(declared_targets)))`，非推理步骤计数）。
+4. **修复静默截断与清理微操紧箍咒（`power_pack.py`、`prompt_hygiene.py`、`digest.py`、`project_instructions.py`、`common.py`）**：
+   - `project_inspect` 批量上限（`read_items` / `outline_files` / `read_symbols` / `list_dirs`）统一放宽至 `24`（`grep_queries` 放宽至 `12`），超限时返回显式 `truncated` / `omitted_items` / `omitted_<field>` 标记。
+   - `prompt_hygiene` 的 Gemini Web `read_items` 与 `24` 对齐，`target_files` / `anchors` 放宽至 `24`/`32` 并附 `(+N more)` 标记；移除 `within 8-10`、`at most ONE combined shell command` 等微操硬约束。
+   - `INLINE_ANCHOR_MAX_LINES` 放宽至 `300`，`_inline_anchor_slices` 改为按预算逐个内联（单个超限跳过不牵连其他锚点），并对写盘任务开放自动内联。
+   - `GEMINI.md` 注入上限对齐至 `16384` 字节（附截断标记）；L0 摘要 `Changed files` 不再静默截断于 `20`，`engineL0Distill` 写盘正文上限放宽至 `2400` 字符；移除僵尸常量 `IDLE_REAP_SEC`。
 
 ---
 

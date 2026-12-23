@@ -3,7 +3,7 @@
 3 physical circuit breakers (+ explicit-edit A->B->A churn check):
 1. error_loop: same command + same normalized error fingerprint fails 3x in a row with 0 file changes.
 2. repeat_loop: identical operations or short cycles repeat with 0 file changes.
-3. hard_fuse: write-only loose disaster step fuse max(40, 10 + 4 * max(1, len(declared_targets))) (non-reasoning only).
+3. hard_fuse: write-only loose disaster step fuse max(120, 20 + 6 * max(1, len(declared_targets))) (non-reasoning only).
 """
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from collections import Counter, deque
 from dataclasses import dataclass
 import hashlib
 import re
-import time
 from typing import Any
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -161,12 +160,6 @@ class ProgressLeaseWatchdog:
         *,
         error_loop_limit: int = 3,
         repeat_loop_limit: int = 6,
-        churn_limit: int = 6,
-        warn_input_tokens: int = 120_000,
-        soft_trip_input_tokens: int = 200_000,
-        hard_trip_input_tokens: int = 300_000,
-        stall_steps_limit: int = 5,
-        edit_grace_sec: float = 30.0,
         readonly: bool = False,
     ) -> None:
         norm_targets: list[str] = []
@@ -179,20 +172,11 @@ class ProgressLeaseWatchdog:
         self.declared_targets: list[str] = norm_targets
         self.error_loop_limit: int = max(2, int(error_loop_limit))
         self.repeat_loop_limit: int = max(2, int(repeat_loop_limit))
-        self.churn_limit: int = max(2, int(churn_limit))
-        self.warn_input_tokens: int = max(1, int(warn_input_tokens))
-        self.soft_trip_input_tokens: int = max(1, int(soft_trip_input_tokens))
-        self.hard_trip_input_tokens: int = max(1, int(hard_trip_input_tokens))
-        self.stall_steps_limit: int = max(1, int(stall_steps_limit))
-        self.edit_grace_sec: float = max(0.0, float(edit_grace_sec))
         self.readonly: bool = bool(readonly)
         # Only write tasks enforce a cumulative step hard_fuse; readonly tasks rely on loop/error detection.
-        self.hard_step_fuse: int = 0 if self.readonly else max(40, 10 + 4 * max(1, len(self.declared_targets)))
+        self.hard_step_fuse: int = 0 if self.readonly else max(120, 20 + 6 * max(1, len(self.declared_targets)))
 
         self.steps: int = 0
-        self.steps_since_change: int = 0
-        self.last_change_mono: float = 0.0
-        self.token_warned: bool = False
         self.last_input_tokens: int = 0
         self.read_ops_total: int = 0
         self.read_ops_unique: set[str] = set()
@@ -242,14 +226,13 @@ class ProgressLeaseWatchdog:
         content_hash: str | None = None,
         now: float | None = None,
     ) -> TripDecision:
+        del now
         if self.tripped_decision is not None:
             return self.tripped_decision
         rel = _norm_rel(path)
         if not rel:
             return TripDecision(False)
         self.steps += 1
-        self.steps_since_change = 0
-        self.last_change_mono = time.monotonic() if now is None else float(now)
         self.change_revision += 1
         self._recent_ops.clear()
         self._before_opaque = None
@@ -270,8 +253,6 @@ class ProgressLeaseWatchdog:
                     return self._trip("churn", f"文件 {rel} 出现内容哈希回摆（A -> B -> A 摇摆修改）。")
                 hist.append(content_hash)
                 del hist[:-self._HASH_LIMIT]
-        if self.file_edit_counts[key] >= self.churn_limit:
-            return self._trip("churn", f"文件 {rel} 在单次任务内被累计改写 {self.file_edit_counts[key]} 次（阈值 {self.churn_limit}）。")
         return self._check_hard_fuse()
 
     def begin_turn(self) -> None:
@@ -297,7 +278,6 @@ class ProgressLeaseWatchdog:
             return self.tripped_decision
         if count_step:
             self.steps += 1
-            self.steps_since_change += 1
         rc = int(exit_code)
         if rc == 0:
             self._last_error_key = None
@@ -357,7 +337,6 @@ class ProgressLeaseWatchdog:
                 _, self._last_op_sig, self._last_op_rev, self.consecutive_same_op = self._before_opaque
         else:
             self.steps += 1
-            self.steps_since_change += 1
         self._before_opaque = None
         if kind == "command" and signature:
             self._make_room(self._pending_commands, signature)
@@ -417,22 +396,12 @@ class ProgressLeaseWatchdog:
         cached_input_tokens: int = 0,
         readonly: bool = False,
         now: float | None = None,
-    ) -> tuple[TripDecision, str]:
-        """Telemetry-only token usage tracker (never trips mid-task; emits one-time warning)."""
+    ) -> None:
+        """Telemetry-only token usage tracker (never trips mid-task)."""
         del cached_input_tokens, readonly, now
         inp = int(input_tokens or 0)
-        if inp <= 0:
-            return (self.tripped_decision or TripDecision(False), "")
-        self.last_input_tokens = max(self.last_input_tokens, inp)
-        if self.tripped_decision is not None:
-            return (self.tripped_decision, "")
-
-        warning_note = ""
-        if inp >= self.warn_input_tokens and not self.token_warned:
-            self.token_warned = True
-            warning_note = f"[Token 观察] 本次任务累计输入已达 {inp:,} tokens"
-
-        return (TripDecision(False), warning_note)
+        if inp > 0:
+            self.last_input_tokens = max(self.last_input_tokens, inp)
 
     def format_efficiency_summary(
         self,
