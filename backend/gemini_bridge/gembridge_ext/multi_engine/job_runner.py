@@ -462,7 +462,7 @@ def _build_job_prompt(
         and not effective_conv_id
         and not relay_clean
         and not is_roundtable
-        and "简单需求复杂实现" not in visible_prompt
+        and "过度实现" not in visible_prompt
     ):
         body = f"{body}\n\n{EXTERNAL_REVIEW_CHECKLIST_HINT}"
     if auto_outline_block and (readonly or not is_web_engine(eng)):

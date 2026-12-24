@@ -63,23 +63,23 @@ def finalize_terminal_job(
                 rev_tag, rev_decision = policy["tag"], policy["decision"]
                 cw_tag, cw_decision = policy.get("cwTag", ""), policy.get("cwDecision", "")
                 if rev_decision == "needed":
-                    cw_hint = f"（并发 Copilot Web: cwReview={cw_tag}）" if cw_decision == "needed" else ""
+                    cw_hint = f"（并发 copilot_web: cwReview={cw_tag}）" if cw_decision == "needed" else ""
                     job["notes"].append(
-                        f"[闭环审查 | {rev_tag}] 请用 gemini_web 盲审本次改动（调 agent_consult 传 review=True）并在修复后同会话复审至无 P0/P1/P2{cw_hint}（除非用户本轮显式要求跳过）。"
+                        f"[闭环审查 | {rev_tag}] 调 agent_consult(engine=gemini_web,review=True) 盲审，修后同会话复审至无 P0-P2{cw_hint}（用户要求跳过除外）。"
                     )
                 elif cw_decision == "needed":
                     job["notes"].append(
-                        f"[闭环审查 | review={rev_tag} | cwReview={cw_tag}] Gemini Web 闭环审查未触发，但 Copilot Web 独立闭环审查已开启，请按规则执行 Copilot Web 审查（调 agent_consult 传 review=True，除非用户本轮显式要求跳过）。"
+                        f"[闭环审查 | review={rev_tag} | cwReview={cw_tag}] 仅触发 Copilot Web 审查：调 agent_consult(engine=copilot_web,review=True)（用户要求跳过除外）。"
                     )
                 elif rev_decision == "skip":
                     job["notes"].append(
-                        f"[闭环审查 | {rev_tag}] 本次改动命中免审边界，默认跳过自动盲审（除非用户本轮显式要求审查）。"
+                        f"[闭环审查 | {rev_tag}] 命中免审边界，跳过盲审（用户要求除外）。"
                     )
                 elif policy["reason"] == "review_engine_unavailable":
                     job["notes"].append("[闭环审查 | off] Gemini Web 未启用，当前无法自动审查。")
                 else:
                     job["notes"].append(
-                        "[闭环审查 | off] 控制台已关闭自动闭环审查，请直接验收交付，勿自动调用 gemini_web 审查（除非用户本轮显式要求）。"
+                        "[闭环审查 | off] 已关自动审查，直接交付，勿调 gemini_web 审查（用户要求除外）。"
                     )
                 if not job.get("readonly") and final_status == "completed" and job.get("changedFiles"):
                     from .delegate_guard import HOST_SELF_AUDIT_HINT, classify_closed_loop_review

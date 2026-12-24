@@ -513,7 +513,6 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         ctx.generated_downloads("parse_doc", pdf_visual_dir, core_permission="read")
     if isinstance(getattr(ctx, "cleanup", None), list):
         ctx.cleanup.append(lambda: _cleanup_pdf_visual_cache(pdf_visual_dir))
-
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
     async def git_ship(
         repo_path: str,
@@ -527,7 +526,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         timeout_seconds: Annotated[float, Field(ge=1.0, le=180.0)] = 60.0,
         max_output_chars: Annotated[int, Field(ge=500, le=MAX_GIT_OUTPUT_CHARS)] = 16000,
     ) -> dict[str, Any]:
-        """Controlled Git release pipeline: stage explicit file paths, commit, and optionally push in one call (受控 Git 发布：单次调用完成显式路径暂存、提交与可选推送). Non-atomic across remote push: if local commit succeeds and push fails/times out, returns status='partial' with commitId and resumeFrom='push'."""
+        """Stage explicit paths, commit, and optionally push in one call. Non-atomic on push: local commit + push failure returns status='partial' with commitId and resumeFrom='push'."""
         repo_dir = ctx.projects.file_path(repo_path)
         if not repo_dir.is_dir():
             raise FileNotFoundError(f"Repository directory does not exist: {repo_dir}")
@@ -645,7 +644,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         project: str | None = None,
         worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Primary 1-step compound read-only project probe (本机项目代码探查首选入口): list directories, search filenames (rg/fd accelerated), grep content concurrently (up to 6 queries; supports grep_case_sensitive; when grep_context is omitted and grep_files_only is false, sparse 1-3 hits auto-expand ±5 lines and 4-10 hits ±2 lines; pass 0 to disable), extract file symbol outlines with line ranges (outline_files), read exact symbol bodies with whole-file sha256 (read_symbols: [{path, symbol}]), batch-read numbered file slices with sha256 (read_items: [{path, start_line, max_lines}]), and optionally auto-expand top search/grep hit files in the same call via expand_hits ({limit: 1..6, outline: bool, symbols: [...], fallback_lines: 0..200, max_total_chars: 1000..32000}). Example: read_symbols=[{"path":"a.py","symbol":"Foo.bar"}], read_items=[{"path":"a.py","start_line":1,"max_lines":60}]."""
+        """Primary 1-step read-only project probe: list_dirs, search_query (filenames), grep_queries (<=6 concurrent; sparse hits auto-expand context unless grep_context=0), outline_files (symbols+ranges), read_symbols ([{path,symbol}], +sha256), read_items ([{path,start_line,max_lines}], +sha256), expand_hits ({limit:1..6,outline,symbols,fallback_lines:0..200,max_total_chars:1000..32000} auto-expands top hits). Ex: read_symbols=[{"path":"a.py","symbol":"Foo.bar"}], read_items=[{"path":"a.py","start_line":1,"max_lines":60}]."""
         _, _, root = ctx.projects.select(project, worktree)
         return await asyncio.to_thread(
             project_inspect_impl,
@@ -679,7 +678,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         visual_pages: list[int] | None = None,
         project: str | None = None,
     ) -> list:
-        """Extract structured text, Markdown tables, and local OCR from local Office/PDF documents (.pdf, .docx, .xlsx, .pptx). Supports 1-based start_page/end_page ranges (capped by max_pages; for heavy scanned PDFs, use 5-10 pages per call and resume from ocr_next_page if ocr_truncated=true). For PDFs, pages that look image-heavy, diagram-dense, or low-OCR-confidence are attached inline as JPEG images AND exposed via one-time HTTPS visual_pages_downloads URLs (for MCP clients that strip inline ImageContent); pass visual_pages=[] for text-only or visual_pages=[79, 80] to view specific pages."""
+        """Extract text, Markdown tables, and OCR from .pdf/.docx/.xlsx/.pptx. 1-based start_page/end_page (<=max_pages; scanned PDFs: 5-10 pages/call, resume via ocr_next_page if ocr_truncated). Image/diagram/low-OCR PDF pages return inline JPEG + visual_pages_downloads URLs; set visual_pages=[] for text-only or visual_pages=[79,80] for specific pages."""
         _, _, root = ctx.projects.select(project, None)
         collected_images: list[dict[str, Any]] = []
         result = await asyncio.to_thread(
@@ -760,7 +759,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         grid_overlay: bool = False,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Inspect a local image or PDF page using the configured Flash multimodal model (e.g. Qwen3.8-Flash) and return structured text directly—bypassing MCP clients that strip inline ImageContent. Supports normalized crop_box=[x0,y0,x1,y1] (300 DPI vector re-render on PDFs) and optional 0..1 grid_overlay for two-stage zoom, plus a 3-use preview download_url."""
+        """Inspect a local image or PDF page via the configured VLM and return text directly (works even if client strips images). Supports normalized crop_box=[x0,y0,x1,y1] (300 DPI PDF re-render), 0..1 grid_overlay (two-stage zoom), and a 3-use preview download_url."""
         _, _, root = ctx.projects.select(project, None)
         auth = getattr(ctx, "auth", None)
         return await asyncio.to_thread(
@@ -787,7 +786,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         port: int | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """List all open page tabs in the local Chrome CDP instance (default port 9222, e.g. Gemini, Copilot, docs, internal web apps) with tab_id, title, URL, and privacy readability status. Never activates or switches desktops."""
+        """List open local Chrome CDP tabs (default port 9222) with tab_id, title, URL, and readability status. Never steals focus or switches desktops."""
         ctx.projects.select(project, None)
         return await list_browser_tabs_impl(port=port, state_dir=state)
 
@@ -801,7 +800,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         port: int | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Read any open readable tab from the local Chrome CDP instance without stealing focus or switching desktops. mode='text' extracts visible page text (penetrating Shadow DOM, skipping password fields and sensitive auth/banking hosts); mode='visual' captures a silent screenshot and asks the configured Flash VLM (Qwen3.8-Flash) using `question`."""
+        """Read an open local Chrome CDP tab without stealing focus or switching desktops. mode='text' extracts visible text (Shadow DOM, skips passwords/sensitive hosts); mode='visual' takes a silent screenshot and queries the VLM with `question`."""
         ctx.projects.select(project, None)
         auth = getattr(ctx, "auth", None)
         return await read_browser_tab_impl(
@@ -983,7 +982,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         engines: list[str] | None = None,
         wait_mode: str = "all",
     ) -> dict[str, Any]:
-        """Run a read-only consultation, codebase exploration, brainstorming, or independent code review via enabled local engines (Codex / AGY / Gemini Web / Copilot Web, no workspace edits). Pass `review=True` for code reviews to auto-append the review checklist on Round 1. Use engine="auto" (default) for single-call dynamic routing among enabled engines, or pass `engines=["codex", "agy", ...]` (up to 6 explicit engine names, never "auto") to fan out concurrently in one call with a shared `wait_sec`/`wait_mode` ("all"|"any") deadline returning `{"ok": True, "allDone": ..., "jobs": [...]}`. Prefer passing precise `anchors` for known locations (auto-inlined locally; e.g. [{"path":"a.py","lines":"10-45"}]); decide single-batch vs. split by coupling, and reuse `conversation_id` on follow-ups (note external file edits when resuming) to preserve prompt cache. For 3-model roundtable discussions: pass `moderator_take` on Round 1 (recorded for group chat UI only, NOT leaked to peers so Round 1 stays blind) and pass packed peer replies via `relay_context` on Round 2+ (sent to peers, hidden from chat bubbles)."""
+        """Read-only consult/explore/brainstorm/review via enabled engines (Codex/AGY/Gemini Web/Copilot Web; no edits). Set review=True for code reviews (appends checklist on R1). Single engine="auto" (dynamic) or fan-out engines=["codex","agy",...] (<=6 explicit names, never "auto") with shared wait_sec/wait_mode ("all"|"any"). Pass precise anchors ([{"path":"a.py","lines":"10-45"}], auto-inlined); batch or split by coupling, and reuse conversation_id on related follow-ups (note external edits) for cache, else start fresh. Roundtable: R1 moderator_take (UI-only, blind to peers); R2+ relay_context (peer-only, hidden from UI)."""
         if engines is None or (isinstance(engines, (list, tuple)) and len(engines) == 0):
             project_id, _, root = ctx.projects.select(project, None)
             return await _start_agent_job(
@@ -1041,10 +1040,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         session_policy: str = "auto",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Delegate one workspace edit to an enabled local CLI engine (Codex or AGY) with a write lock, Checkpoint, Git diff and L0 digest. Use engine="auto" (default) to pick dynamically among enabled write engines, or pass "codex"/"agy" explicitly.
-
-        Always scope reads with precise `target_files` and `anchors`; decide single-batch vs. split by coupling and cold-start cost, and reuse `conversation_id` on related follow-ups (note external file edits when resuming). Put all tests and static checks in `verify_cmds` for zero-token host execution; never instruct the sub-engine to run tests in the prompt.
-        """
+        """Delegate one workspace edit to Codex/AGY (write lock, checkpoint, git diff, L0 digest). engine="auto" (default) or "codex"/"agy". Scope with target_files/anchors; batch or split by coupling/cold-start, and reuse conversation_id on related follow-ups (note external edits), else start fresh. Put all tests/checks in verify_cmds (zero-token host run); never ask the sub-engine to run tests in prompt."""
         project_id, _, root = ctx.projects.select(project, None)
         return await _start_agent_job(
             project_id=project_id,
@@ -1078,7 +1074,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         preview_version: str | None = None,
         preview_versions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Check status and retrieve L0 digest of one or more Codex/AGY collaboration jobs (pass job_ids to wait concurrently on up to 8 same-project jobs with a shared wait_sec deadline and wait_mode="all"|"any"; pass wait_sec up to 40s to wait server-side instead of polling; set include_log_tail=true to read full log tail), or list recent jobs if both job_id and job_ids are omitted."""
+        """Get status/L0 digest of job_id or job_ids (<=8 same-project, shared wait_sec<=40s, wait_mode="all"|"any"; prefer server-side wait over polling; include_log_tail=true for log tail). Omit both to list recent jobs."""
         if job_ids is not None:
             clean_ids: list[str] = []
             seen_ids: set[str] = set()

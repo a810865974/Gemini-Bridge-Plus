@@ -565,7 +565,7 @@ class TestBuildJobPromptReviewFlag(unittest.TestCase):
                 ("followup", dict(readonly=True, review=True, effective_conv_id="conv-1", relay_clean="", is_roundtable=False, visible_prompt="复审")),
                 ("relay_roundtable", dict(readonly=True, review=True, effective_conv_id="", relay_clean="peer reply", is_roundtable=False, visible_prompt="讨论")),
                 ("take_roundtable", dict(readonly=True, review=True, effective_conv_id="", relay_clean="", is_roundtable=True, visible_prompt="讨论")),
-                ("dedup", dict(readonly=True, review=True, effective_conv_id="", relay_clean="", is_roundtable=False, visible_prompt="检查简单需求复杂实现")),
+                ("dedup", dict(readonly=True, review=True, effective_conv_id="", relay_clean="", is_roundtable=False, visible_prompt="检查多余过程/过度实现")),
             ]:
                 out = job_runner._build_job_prompt(**base, **overrides)
                 self.assertNotIn(EXTERNAL_REVIEW_CHECKLIST_HINT, out, msg=f"unexpected hint for {label}")

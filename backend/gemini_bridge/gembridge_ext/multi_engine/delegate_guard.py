@@ -500,14 +500,10 @@ def build_write_tool_pilot_guard(
 
 
 def attach_write_tool_pilot_guard(
-    state_dir: Path,
-    *,
-    tool_name: str,
-    args: dict[str, Any] | None,
-    scope: Any,
-    raw: Any,
+    state_dir: Path, *, tool_name: str, args: dict[str, Any] | None,
+    scope: Any, raw: Any, session: Any = None, turn_key: str | None = None,
 ) -> Any:
-    """Attach live PILOT_GUARD watermark to direct file-write tool outputs."""
+    """Attach live PILOT_GUARD watermark to direct file-write tool outputs (deduped per turn)."""
     if tool_name not in {"apply_patch", "write_file", "patch_project_files", "write_project_files"}:
         return raw
     req_args = args if isinstance(args, dict) else {}
@@ -525,9 +521,12 @@ def attach_write_tool_pilot_guard(
         _, audit_decision = classify_closed_loop_review(
             "smart", changed_files=[path_str], diff_lines=line_count, gemini_web_enabled=True,
         )
-        if audit_decision == "needed":
-            return f"{raw}\n{wm}\n{HOST_SELF_AUDIT_HINT}"
-        return f"{raw}\n{wm}"
+        parts = [raw]
+        if _claim_turn_slot(_SEEN_PILOT_GUARD_VALUES, wm, session=session, turn_key=turn_key):
+            parts.append(wm)
+        if audit_decision == "needed" and _claim_turn_slot(_SEEN_SELF_AUDIT_KEYS, True, session=session, turn_key=turn_key):
+            parts.append(HOST_SELF_AUDIT_HINT)
+        return "\n".join(parts)
 
     if not isinstance(raw, dict):
         return raw
@@ -579,33 +578,30 @@ def attach_write_tool_pilot_guard(
         diff_lines = total_lines if total_lines > 0 else None
 
     if changed_paths:
-        raw["pilotGuard"] = build_write_tool_pilot_guard(
-            state_dir,
-            changed_files=changed_paths,
-            diff_lines=diff_lines,
-        )
+        wm = build_write_tool_pilot_guard(state_dir, changed_files=changed_paths, diff_lines=diff_lines)
+        if _claim_turn_slot(_SEEN_PILOT_GUARD_VALUES, wm, session=session, turn_key=turn_key):
+            raw["pilotGuard"] = wm
         _, audit_decision = classify_closed_loop_review(
-            "smart",
-            changed_files=changed_paths,
-            diff_lines=diff_lines,
-            gemini_web_enabled=True,
+            "smart", changed_files=changed_paths, diff_lines=diff_lines, gemini_web_enabled=True,
         )
-        if audit_decision == "needed":
+        if audit_decision == "needed" and _claim_turn_slot(_SEEN_SELF_AUDIT_KEYS, True, session=session, turn_key=turn_key):
             raw["selfAuditHint"] = HOST_SELF_AUDIT_HINT
     return raw
 
 
-REVIEW_CHECKLIST_ITEMS = "多余过程、死代码、重复/多次引用、负限制、简单需求复杂实现"
+REVIEW_CHECKLIST_ITEMS = "死代码、重复逻辑/调用、负限制、多余过程/过度实现"
 HOST_SELF_AUDIT_HINT = (
-    f"[自审] 交稿前确认自检全绿，并主控快审 diff：查调用链上下游、高频短路、{REVIEW_CHECKLIST_ITEMS}"
+    f"[自审] 交稿前确认自检全绿并快审diff：调用链上下游、高频短路、{REVIEW_CHECKLIST_ITEMS}"
 )
 EXTERNAL_REVIEW_CHECKLIST_HINT = f"[代码审查附加核查] {REVIEW_CHECKLIST_ITEMS}"
 TURN_DISPATCH_REMINDER = (
-    "[REMINDER] 凡动码、派子引擎（含只读分析）或提改码规划/阶段路线（含分析/选项确认），回复末尾必附紧凑引用块（每任务/阶段一行，6个全角空格分隔，不用·或冒号，不写理由和额度）："
-    "> `任务名`　　　　　　低/中/高难度　　　　　　<实际或拟派编写方>编写　　　　　　<实际或拟派审核模型与档位>审核或无审核（规划期也须写明具体拟派模型与档位，严禁写待定；执行后对齐实测不写死；仅无动码无派活无规划的纯问答省略）"
+    "[REMINDER] 动码/派子引擎(含只读)/改码规划(含选项确认)时，文末必附引用块（每项一行，6全角空格分隔，无·/冒号/理由/额度；纯问答省略）："
+    "> `任务名`　　　　　　低/中/高难度　　　　　　<编写方>编写　　　　　　<审核模型+档位>审核或无审核（规划期写拟派具体项，禁写待定，执行后对齐实测）"
 )
 _SEEN_REMINDER_LOCK = threading.Lock()
 _SEEN_REMINDER_KEYS: OrderedDict[str, bool] = OrderedDict()
+_SEEN_SELF_AUDIT_KEYS: OrderedDict[str, bool] = OrderedDict()
+_SEEN_PILOT_GUARD_VALUES: OrderedDict[str, str] = OrderedDict()
 _SEEN_REMINDER_MAX = 256
 _HOST_QUOTA_REFRESH_LOCK = threading.Lock()
 _HOST_QUOTA_REFRESH_INFLIGHT: set[str] = set()
@@ -688,17 +684,32 @@ def _resolve_turn_reminder_key(session: Any = None, turn_key: str | None = None)
     return ""
 
 
+def _claim_turn_slot(
+    cache: OrderedDict[str, Any], value: Any, *, session: Any = None, turn_key: str | None = None,
+) -> bool:
+    key = _resolve_turn_reminder_key(session=session, turn_key=turn_key)
+    if not key:
+        return True
+    with _SEEN_REMINDER_LOCK:
+        if key in cache and cache[key] == value:
+            cache.move_to_end(key)
+            return False
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _SEEN_REMINDER_MAX:
+            cache.popitem(last=False)
+    return True
+
+
 def reset_turn_reminder_cache() -> None:
     with _SEEN_REMINDER_LOCK:
         _SEEN_REMINDER_KEYS.clear()
+        _SEEN_SELF_AUDIT_KEYS.clear()
+        _SEEN_PILOT_GUARD_VALUES.clear()
 
 
 def attach_turn_first_call_reminder(
-    state_dir: Path | None,
-    *,
-    raw: Any,
-    session: Any = None,
-    turn_key: str | None = None,
+    state_dir: Path | None, *, raw: Any, session: Any = None, turn_key: str | None = None,
 ) -> Any:
     """Attach a 1-shot dispatch reminder (and live pilotGuard) on the first MCP call of each turn/session."""
     if not isinstance(raw, (dict, str)):
@@ -706,13 +717,8 @@ def attach_turn_first_call_reminder(
     key = _resolve_turn_reminder_key(session=session, turn_key=turn_key)
     if not key:
         return raw
-    with _SEEN_REMINDER_LOCK:
-        if key in _SEEN_REMINDER_KEYS:
-            _SEEN_REMINDER_KEYS.move_to_end(key)
-            return raw
-        _SEEN_REMINDER_KEYS[key] = True
-        while len(_SEEN_REMINDER_KEYS) > _SEEN_REMINDER_MAX:
-            _SEEN_REMINDER_KEYS.popitem(last=False)
+    if not _claim_turn_slot(_SEEN_REMINDER_KEYS, True, turn_key=key):
+        return raw
     if state_dir is not None:
         try:
             trigger_host_quota_refresh_async(state_dir)
@@ -724,23 +730,21 @@ def attach_turn_first_call_reminder(
     out.setdefault("dispatchReminder", TURN_DISPATCH_REMINDER)
     if "pilotGuard" not in out and state_dir is not None:
         try:
-            out["pilotGuard"] = build_write_tool_pilot_guard(state_dir)
+            wm = build_write_tool_pilot_guard(state_dir)
+            if _claim_turn_slot(_SEEN_PILOT_GUARD_VALUES, wm, turn_key=key):
+                out["pilotGuard"] = wm
         except Exception:
             pass
     return out
 
 
 def attach_tool_pilot_guards(
-    state_dir: Path | None,
-    *,
-    tool_name: str,
-    args: dict[str, Any] | None,
-    scope: Any,
-    raw: Any,
-    session: Any = None,
-    tool: Any = None,
+    state_dir: Path | None, *, tool_name: str, args: dict[str, Any] | None,
+    scope: Any, raw: Any, session: Any = None, tool: Any = None,
 ) -> Any:
-    raw = attach_write_tool_pilot_guard(state_dir, tool_name=tool_name, args=args, scope=scope, raw=raw)
+    raw = attach_write_tool_pilot_guard(
+        state_dir, tool_name=tool_name, args=args, scope=scope, raw=raw, session=session,
+    )
     schema = getattr(getattr(tool, "fn_metadata", None), "output_schema", None)
     if isinstance(schema, dict) and schema.get("additionalProperties") is False:
         return raw
