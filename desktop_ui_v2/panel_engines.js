@@ -659,7 +659,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     return [
       t("eng.guideIntro", { shortName: APP_SHORT_NAME, appName: APP_NAME }),
       t("eng.guideCore"),
-      t("eng.guideEfficiency", { engines: engineNames }),
+      t("eng.guideEfficiency", { engines: engineNames, codex: codex.shortName, agy: agy.shortName }),
       t("eng.guideReview"),
       t("eng.guideVerification"),
       t("eng.guideRoundLimit", { limit: limitLabel }),

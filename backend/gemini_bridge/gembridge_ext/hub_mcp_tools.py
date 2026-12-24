@@ -982,7 +982,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         engines: list[str] | None = None,
         wait_mode: str = "all",
     ) -> dict[str, Any]:
-        """Read-only consult/explore/brainstorm/review via enabled engines (Codex/AGY/Gemini Web/Copilot Web; no edits). Set review=True for code reviews (appends checklist on R1). Single engine="auto" (dynamic) or fan-out engines=["codex","agy",...] (<=6 explicit names, never "auto") with shared wait_sec/wait_mode ("all"|"any"). Pass precise anchors ([{"path":"a.py","lines":"10-45"}], auto-inlined); batch or split by coupling, and reuse conversation_id on related follow-ups (note external edits) for cache, else start fresh. Roundtable: R1 moderator_take (UI-only, blind to peers); R2+ relay_context (peer-only, hidden from UI)."""
+        """Read-only consult/explore/brainstorm/review via enabled engines (Codex/AGY/Gemini Web/Copilot Web; no edits). Set review=True for code reviews (appends checklist on R1). Single engine="auto" (dynamic) or fan-out engines=["codex","agy",...] (<=6 explicit names, never "auto") with shared wait_sec/wait_mode ("all"|"any"). Pass precise anchors ([{"path":"a.py","lines":"10-45"}], auto-inlined); batch or split by coupling, and reuse conversation_id on related follow-ups (note external edits; keep same effort on AGY) for cache, else start fresh. Roundtable: R1 moderator_take (UI-only, blind to peers); R2+ relay_context (peer-only, hidden from UI)."""
         if engines is None or (isinstance(engines, (list, tuple)) and len(engines) == 0):
             project_id, _, root = ctx.projects.select(project, None)
             return await _start_agent_job(
@@ -1021,8 +1021,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
             explicit_override=explicit_override,
             session_policy=session_policy,
             review=review,
-            project=project,
-            wait_mode=wait_mode,
+            project=project, wait_mode=wait_mode,
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
@@ -1040,7 +1039,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         session_policy: str = "auto",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Delegate one workspace edit to Codex/AGY (write lock, checkpoint, git diff, L0 digest). engine="auto" (default) or "codex"/"agy". Scope with target_files/anchors; batch or split by coupling/cold-start, and reuse conversation_id on related follow-ups (note external edits), else start fresh. Put all tests/checks in verify_cmds (zero-token host run); never ask the sub-engine to run tests in prompt."""
+        """Delegate one workspace edit to Codex/AGY (write lock, checkpoint, git diff, L0 digest). engine="auto" (default) or "codex"/"agy". Scope with target_files/anchors; batch or split by coupling/cold-start, and reuse conversation_id on related follow-ups (note external edits; keep same effort on AGY), else start fresh. Put all tests/checks in verify_cmds (zero-token host run); never ask the sub-engine to run tests in prompt."""
         project_id, _, root = ctx.projects.select(project, None)
         return await _start_agent_job(
             project_id=project_id,
@@ -1074,7 +1073,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         preview_version: str | None = None,
         preview_versions: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Get status/L0 digest of job_id or job_ids (<=8 same-project, shared wait_sec<=40s, wait_mode="all"|"any"; prefer server-side wait over polling; include_log_tail=true for log tail). Omit both to list recent jobs."""
+        """Get status/L0 digest of job_id or job_ids (<=8 same-project, shared wait_sec<=40s, wait_mode="all"|"any"; prefer server-side wait over polling; include_log_tail=true for log tail; pass preview_version="" first, then reuse returned value to skip unchanged previews). Omit both to list recent jobs."""
         if job_ids is not None:
             clean_ids: list[str] = []
             seen_ids: set[str] = set()

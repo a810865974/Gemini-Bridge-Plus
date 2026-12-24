@@ -132,6 +132,8 @@ class GeminiWebResult:
     thinking_level_warning: str = ""
     media_paths: list[str] = field(default_factory=list)
     elapsed_s: float = 0.0
+    first_signal_s: float | None = None
+    first_text_s: float | None = None
     model_applied: str = ""
     model_warning: str = ""
     retry_after_sec: float | None = None
@@ -815,9 +817,16 @@ async def _press_key(
     cdp, key: str, vk: int, *, timeout: float | None = None, jitter: bool = False,
 ) -> None:
     kwargs = {"timeout": timeout} if timeout is not None else {}
-    await cdp.send("Input.dispatchKeyEvent", {
-        "type": "keyDown", "key": key, "code": key, "windowsVirtualKeyCode": vk,
-    }, **kwargs)
+    down_params: dict[str, Any] = {
+        "type": "rawKeyDown" if key == "Backspace" else "keyDown",
+        "key": key,
+        "code": key,
+        "windowsVirtualKeyCode": vk,
+    }
+    if key == "Backspace":
+        down_params["nativeVirtualKeyCode"] = vk
+        down_params["commands"] = ["deleteBackward"]
+    await cdp.send("Input.dispatchKeyEvent", down_params, **kwargs)
     if jitter:
         await _human_sleep(0.035, 0.115)
     await cdp.send("Input.dispatchKeyEvent", {
@@ -1225,7 +1234,13 @@ async def _prepare_submission(
         if not focused:
             raise CdpError("Cannot focus Gemini editor")
         await _insert_prompt_text(cdp, prompt, result)
-    if await _edit_retry.trim_trailing_punctuation_before_send(cdp, written_text, press_key_fn=_press_key):
+    if await _edit_retry.trim_trailing_punctuation_before_send(
+        cdp,
+        written_text,
+        press_key_fn=_press_key,
+        focus_end_fn=_focus_after_pill,
+        read_body_fn=lambda: _read_editor_body(cdp, connector_name),
+    ):
         await _human_sleep(0.15, 0.30)
     await _human_sleep(0.45, 0.90)
     return connector_name
@@ -1578,6 +1593,22 @@ def _reset_retry_result(result: GeminiWebResult) -> None:
     result.rid = ""
     result.rcid = ""
     result.protocol = ""
+    result.first_signal_s = None
+    result.first_text_s = None
+
+
+def _record_first_response_times(
+    result: GeminiWebResult,
+    stream_start: float,
+    now: float,
+    *,
+    has_signal: bool,
+    has_text: bool,
+) -> None:
+    if result.first_signal_s is None and has_signal:
+        result.first_signal_s = max(0.0, now - stream_start)
+    if result.first_text_s is None and has_text:
+        result.first_text_s = max(0.0, now - stream_start)
 
 
 class GeminiWebDriver:
@@ -1704,15 +1735,16 @@ class GeminiWebDriver:
                         )
                         submit_state["in_progress"] = False
                         self.pool.mark_sent()
+                    attempt_stream_start = monotonic()
                     _emit(on_progress, "已发送至 Gemini Web，等待响应...")
-                    _emit(on_event, monotonic())
+                    _emit(on_event, attempt_stream_start)
                     connector_name, _ = _split_connector_prefix(prompt)
 
-                    async def _stream_guarded(tid: str, *, active_connector: str | None = None) -> None:
+                    async def _stream_guarded(tid: str, *, active_connector: str | None = None, stream_start_ts: float | None = None) -> None:
                         try:
                             await self._stream(
                                 cdp, tid, result, baseline, download_media, cancel_event,
-                                connector_name=active_connector,
+                                connector_name=active_connector, stream_start_ts=stream_start_ts,
                                 on_progress=on_progress, on_event=on_event, on_text=on_text,
                             )
                         except asyncio.CancelledError:
@@ -1874,9 +1906,7 @@ class GeminiWebDriver:
                                     )
                                     decision = _classify_empty_recheck(snapshot, baseline, prior_thoughts_len)
                                     if decision == "recovered":
-                                        result.status = "ok"
-                                        result.error = ""
-                                        resumed_orig = True
+                                        result.status, result.error, resumed_orig = "ok", "", True
                                     elif decision == "unknown":
                                         result.net_tap_diag.append("empty_recheck:unknown_skip_retry")
                                         skip_retry = True
@@ -1923,7 +1953,7 @@ class GeminiWebDriver:
                                     did_retry = True
                             if resumed_orig:
                                 _emit(on_progress, "原请求已恢复输出，继续等待完成...")
-                                await _stream_guarded(cur_task_id, active_connector=connector_name)
+                                await _stream_guarded(cur_task_id, active_connector=connector_name, stream_start_ts=attempt_stream_start)
                             elif did_retry:
                                 await _stream_guarded(cur_task_id, active_connector=connector_name)
                                 if first_attempt_diag:
@@ -2012,7 +2042,7 @@ class GeminiWebDriver:
 
     async def _stream(
         self, cdp: CdpSession, task_id, result, baseline, download_media, cancel_event,
-        *, connector_name: str | None = None,
+        *, connector_name: str | None = None, stream_start_ts: float | None = None,
         on_progress: Any = None, on_event: Any = None, on_text: Any = None,
     ):
         def _apply_turn_fields(payload: dict[str, Any]) -> None:
@@ -2049,15 +2079,11 @@ class GeminiWebDriver:
                     await asyncio.sleep(0.15)
             raise CdpError(last_err or "Full network tap read failed")
 
-        prev = (0, 0, 0, "")
-        changed = monotonic()
-        fallback_at = changed + 1.5
-        pending = True
-        empty_dead_since: float | None = None
-        dom_settled_since: float | None = None
-        zero_signal_since: float | None = None
-        last_progress_phase = ""
-        last_progress_msg = ""
+        now_init = monotonic()
+        prev, stream_start = (0, 0, 0, ""), (now_init if stream_start_ts is None else stream_start_ts)
+        changed, fallback_at, pending = now_init, now_init + 1.5, True
+        empty_dead_since = dom_settled_since = zero_signal_since = None
+        last_progress_phase = last_progress_msg = ""
         last_progress_at = 0.0
         last_event_at = 0.0
         last_emitted_text_len = 0
@@ -2152,6 +2178,7 @@ class GeminiWebDriver:
                 _emit(on_progress, progress_msg)
             mcp_card = await _poll_mcp_approval_card(cdp, batched, fresh=fresh)
             has_text = bool(result.text) or text_len > 0
+            _record_first_response_times(result, stream_start, now, has_signal=bool(has_real_output or meaningful_hint or mcp_card), has_text=has_text)
             text_done = bool(turn.get("done") and (has_text or media))
             media_only_done = bool(fresh and media > 0 and not has_text and (turn.get("end") or turn.get("done")))
             if (text_done or media_only_done) and not generating and not mcp_card:
@@ -2237,6 +2264,7 @@ class GeminiWebDriver:
                             result.error = f"Gemini Web 异常中止（{snippet}）"
                             return
                     if result.text:
+                        _record_first_response_times(result, stream_start, dom_settled_since or now, has_signal=True, has_text=True)
                         if len(result.text) > last_emitted_text_len:
                             last_emitted_text_len = len(result.text)
                             _emit(on_text, result.text)

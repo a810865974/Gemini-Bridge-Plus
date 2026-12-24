@@ -517,6 +517,28 @@ FOCUS_AFTER_PILL = _js("""
     """)
 
 
+DELETE_BACKWARD_IN_EDITOR = _js("""
+        if (!box || location.hostname !== 'gemini.google.com') return false;
+        box.focus();
+        if (typeof box.value === 'string' && 'selectionStart' in box) {
+            const v = box.value;
+            if (!v) return false;
+            box.value = v.slice(0, -1);
+            box.selectionStart = box.selectionEnd = box.value.length;
+            box.dispatchEvent(new Event('input', {bubbles: true}));
+            return true;
+        }
+        const range = document.createRange();
+        const lastNode = box.lastElementChild || box;
+        range.selectNodeContents(lastNode);
+        range.collapse(false);
+        const sel = getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return Boolean(document.execCommand && document.execCommand('delete', false));
+    """)
+
+
 HAS_MENU = _js("return !!first('[role=\"menu\"]');")
 
 

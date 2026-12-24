@@ -53,12 +53,132 @@ class TestGeminiWebEditRetry(unittest.IsolatedAsyncioTestCase):
         )
         press.assert_awaited_once_with(cdp, "Backspace", 8, jitter=True)
 
+        # Trailing whitespace/newline after punctuation is also trimmed.
         press.reset_mock()
-        for no_trim in ("hello world", "。", " 。", "请审查代码。\n", "请审查代码。 "):
+        self.assertTrue(
+            await edit_retry.trim_trailing_punctuation_before_send(cdp, "请审查代码。\n", press_key_fn=press)
+        )
+        self.assertEqual(press.await_count, 2)
+
+        press.reset_mock()
+        for no_trim in ("hello world", "。", " 。", " 。\n", "   "):
             self.assertFalse(
                 await edit_retry.trim_trailing_punctuation_before_send(cdp, no_trim, press_key_fn=press)
             )
         press.assert_not_awaited()
+
+    async def test_trim_trailing_punctuation_focuses_verifies_and_falls_back_to_dom_delete(self) -> None:
+        bodies = iter(["请审查代码。", "请审查代码。", "请审查代码"])
+
+        class _FallbackCdp(_EditRetryCdp):
+            async def eval(self, expr: str, **_kw):
+                self.evals.append(expr)
+                if expr == dom.DELETE_BACKWARD_IN_EDITOR:
+                    return True
+                return await super().eval(expr, **_kw)
+
+        cdp = _FallbackCdp()
+        press = AsyncMock()
+        focus = AsyncMock(return_value=True)
+        read_body = AsyncMock(side_effect=lambda: next(bodies))
+
+        self.assertTrue(
+            await edit_retry.trim_trailing_punctuation_before_send(
+                cdp,
+                "请审查代码。",
+                press_key_fn=press,
+                focus_end_fn=focus,
+                read_body_fn=read_body,
+            )
+        )
+        focus.assert_awaited_once_with(cdp)
+        press.assert_awaited_once_with(cdp, "Backspace", 8, jitter=True)
+        self.assertIn(dom.DELETE_BACKWARD_IN_EDITOR, cdp.evals)
+
+    async def test_trim_trailing_punctuation_fails_closed_on_readback_none_or_focus_loss(self) -> None:
+        cdp = _EditRetryCdp()
+        press = AsyncMock()
+        focus = AsyncMock(return_value=True)
+        # 1) read_body_fn returns None before Backspace -> abort without pressing Backspace
+        self.assertFalse(
+            await edit_retry.trim_trailing_punctuation_before_send(
+                cdp, "请审查代码。", press_key_fn=press, focus_end_fn=focus, read_body_fn=AsyncMock(return_value=None),
+            )
+        )
+        press.assert_not_awaited()
+        focus.assert_not_awaited()
+
+        # 2) focus_end_fn returns False -> abort without pressing Backspace
+        self.assertFalse(
+            await edit_retry.trim_trailing_punctuation_before_send(
+                cdp, "请审查代码。", press_key_fn=press, focus_end_fn=AsyncMock(return_value=False),
+                read_body_fn=AsyncMock(return_value="请审查代码。"),
+            )
+        )
+        press.assert_not_awaited()
+
+        # 3) body_after turns None mid-loop -> stop immediately without DOM fallback
+        mid_bodies = iter(["请审查代码。", None])
+        self.assertFalse(
+            await edit_retry.trim_trailing_punctuation_before_send(
+                cdp, "请审查代码。", press_key_fn=press, focus_end_fn=AsyncMock(return_value=True),
+                read_body_fn=AsyncMock(side_effect=lambda: next(mid_bodies)),
+            )
+        )
+        press.assert_awaited_once()
+        self.assertNotIn(dom.DELETE_BACKWARD_IN_EDITOR, cdp.evals)
+
+        # 4) Editor body has extra trailing newline beyond written_text -> handled by CDP Backspace without DOM fallback
+        press.reset_mock()
+        nl_bodies = iter(["请审查代码。\n", "请审查代码。", "请审查代码"])
+        self.assertTrue(
+            await edit_retry.trim_trailing_punctuation_before_send(
+                cdp, "请审查代码。", press_key_fn=press, focus_end_fn=AsyncMock(return_value=True),
+                read_body_fn=AsyncMock(side_effect=lambda: next(nl_bodies)),
+            )
+        )
+        self.assertEqual(press.await_count, 2)
+        self.assertNotIn(dom.DELETE_BACKWARD_IN_EDITOR, cdp.evals)
+
+    async def test_press_key_backspace_uses_raw_key_down_and_delete_backward_command(self) -> None:
+        cdp = _EditRetryCdp()
+        await drv._press_key(cdp, "Backspace", 8)
+        self.assertEqual(len(cdp.sent), 2)
+        down_method, down_params = cdp.sent[0]
+        up_method, up_params = cdp.sent[1]
+        self.assertEqual(down_method, "Input.dispatchKeyEvent")
+        self.assertEqual(down_params["type"], "rawKeyDown")
+        self.assertEqual(down_params["nativeVirtualKeyCode"], 8)
+        self.assertEqual(down_params["commands"], ["deleteBackward"])
+        self.assertEqual(up_method, "Input.dispatchKeyEvent")
+        self.assertEqual(up_params["type"], "keyUp")
+
+    def test_first_response_times_record_once_reset_and_format(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine import gemini_web_runner as gwr
+
+        res = drv.GeminiWebResult(ok=True, text="测试通过", elapsed_s=23.4, model_applied="Neon")
+        drv._record_first_response_times(res, 100.0, 102.6, has_signal=True, has_text=False)
+        drv._record_first_response_times(res, 100.0, 114.2, has_signal=True, has_text=True)
+        drv._record_first_response_times(res, 100.0, 120.0, has_signal=True, has_text=True)
+        self.assertAlmostEqual(res.first_signal_s or 0.0, 2.6, places=2)
+        self.assertAlmostEqual(res.first_text_s or 0.0, 14.2, places=2)
+
+        out = gwr._build_consult_output(
+            "gemini_web",
+            "Gemini Web",
+            {"model": "neon", "effort": "low", "complexity": "light"},
+            "hello",
+            res,
+            status="completed",
+            error_kind="",
+        )
+        self.assertIn("firstSig=2.6s firstText=14.2s elapsed=23.4s", out["rawLog"])
+        self.assertEqual(out["geminiWebMeta"]["firstSignalS"], 2.6)
+        self.assertEqual(out["geminiWebMeta"]["firstTextS"], 14.2)
+
+        drv._reset_retry_result(res)
+        self.assertIsNone(res.first_signal_s)
+        self.assertIsNone(res.first_text_s)
 
     async def test_try_edit_prompt_retry_clicks_edit_inserts_period_and_updates(self) -> None:
         edit_pt = {"x": 100, "y": 50, "width": 36, "height": 36}

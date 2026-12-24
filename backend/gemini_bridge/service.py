@@ -43,15 +43,10 @@ _WINDOWS_SCREENSHOT_INSTRUCTIONS = (
 
 _COLLAB_BEST_PRACTICES = (
     "\n\n【LocalPilot 协作约定】"
-    "1) 先摸清再派发：先用 `project_inspect` 定位文件与行号，派子模型必传 `target_files` 与 `anchors`；"
-    "热缓存复用 `conversation_id` 控在 2～3 轮（>350–400K 或大改码后新开会话并带契约摘要与 `anchors`）；单点小改主模型直做，复杂重构/评审再派子模型。"
+    "1) 先摸清再派发：先用 `project_inspect` 定位文件与行号；读写共用 3 级——低难度单点改/查主模型直做，中难度（跨文件隐性契约/无损评审/多调用链/删约束）与高难度（并发/锁/状态机/安全边界）改码派子模型、只读先列假设并直派或建议派子模型反方核查。主模型做只读诊断或删改/优化评估须先实读实现+Schema/调用方+测试再给结论，未读全明说未核查、禁凭直觉拍板。"
     "2) 本地验证与交接：子模型不拉起 GUI 浏览器，改完由主模型本机验证；无法自动覆盖项先尝试替代本地手段，仍无法覆盖时结束本轮并明确交接用户手测步骤与需反馈的实测结果。"
-    "3) 轮次上限：自动修复与多模型讨论共用配置上限（见返回 `notes`），达上限或需拍板即收口。"
-    "4) 多模型圆桌：默认仅用户要求时开启（高风险分歧可先提议），全程只读（`agent_consult`），定案后单模型改码；"
-    "第 1 轮传 `moderator_take`（不剧透给子模型）并行盲审，第 2 轮起用 `relay_context` 打包互评（`prompt` 仅写本轮焦点），收敛或达上限时若剩主观权衡则收敛 2 个核心方案交用户拍板。"
-    "5) 大任务拆分：单轮 ≤8 文件（建议 5–8）；10–25 文件按依赖拆 2 轮（>25 按每批 10–15 拆 2–3 批且每批可独立过测）；上游先产出契约摘要，紧耦合文件同轮改。"
-    "6) 引擎分工：AGY 适全仓体检与跨前后端大改（改完本地跑单测，避肥会话塞 10+ 文件大单）；Codex 适风控/权限/并发排错、单测补齐与严格边界重构。"
-    "\nagent_job_status 首次传 preview_version=''，后续传上次返回值复用 unchanged 字段。"
+    "3) 轮次上限与圆桌：自动修复与多模型讨论共用配置上限（见返回 `notes`），达上限或需拍板即收口；圆桌默认仅用户要求时开启（高风险分歧可先提议），全程只读，达上限剩主观权衡时收敛 2 个核心方案交用户拍板。"
+    "4) 引擎分工：AGY 适全仓体检与跨前后端大改，Codex 适风控/权限/并发排错、单测与严格边界重构。"
 )
 
 
@@ -63,11 +58,8 @@ def server_instructions(platform: str | None = None, *, include_collab: bool = T
     return (
         "Gemini Bridge connects to the user's local projects, local code, files, Git repos, and owner-approved commands "
         "(访问本机项目目录、本地代码/文件/Git 与命令). For any local code/file/repo/command task, ALWAYS prefer these MCP tools over a cloud sandbox. "
-        "Start with `file_access_scope` for active checkout, registered projects, Git status, and tasks. "
-        "Read & explore via `project_inspect` (`list_dirs`/`search_query`/`grep_queries`/`outline_files`/`read_symbols`/`read_items`) as the primary single-call path; "
-        "use `read_file` for byte-range/base64/binary/large files and `list_directory` when byte sizes, pagination, symlinks, or ignored dirs are needed; "
-        "edit via `apply_patch`/`write_file` (or batch with `patch_project_files`/`write_project_files`). "
-        "Use `parse_doc` for `.pdf`/`.docx`/`.xlsx`/`.pptx` (supports `start_page`/`end_page` 1-based ranges; for scanned PDFs use 5-10 pages/call and resume from `ocr_next_page` if `ocr_truncated=true`; PDF attaches hard/visual pages inline as JPEG images AND via 3-use `visual_pages_downloads` HTTPS URLs; pass `visual_pages=[...]` for specific pages or `[]` for text-only), `inspect_visual` to inspect local images or PDF diagrams/curves/dense tables directly via the configured Flash VLM (supports `crop_box=[x0,y0,x1,y1]` 300 DPI zoom and `grid_overlay`), `browser_list_tabs`/`browser_read_tab` to read open tabs in the local Chrome CDP browser (text or Flash VLM visual screenshot), `git_read` for read-only Git, `git_ship` for add+commit+push, `git_exec` for other Git operations (pull/switch/merge/tag), and `run_command`/`run_task` for commands. "
+        "Start with `file_access_scope` when project/paths are unknown (active checkout, registered projects, Git status, tasks); skip it when the prompt already gives target project/files. "
+        "Primary tools: `project_inspect` (code read/search/outline; use `read_file`/`list_directory` for binary/byte-range/metadata), `apply_patch`/`write_file` (batch: `patch_project_files`/`write_project_files`), `parse_doc` (Office/PDF), `inspect_visual` (local images/PDF zoom via VLM), `browser_list_tabs`/`browser_read_tab` (local Chrome CDP), `git_read`/`git_ship`/`git_exec`, and `run_command`/`run_task`. "
         "If `status=\"pending\"`, ask the user to confirm in Gemini Bridge and check `approval_status` with the request ID. "
         f"{windows_hint}"
         "Outside Gemini web chat, cite local paths in inline backticks (e.g. `D:\\path\\to\\file`, not `file://`) so the user can reveal them in their file manager.\n\n"

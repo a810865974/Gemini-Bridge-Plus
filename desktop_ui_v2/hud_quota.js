@@ -359,8 +359,12 @@ window.GeminiBridgeHud.createQuota = function createQuota({ dispatch, t } = {}) 
   function bindQuotaEvents() {
     const quotaStrip = document.getElementById("hud-quota-strip");
     if (quotaStrip) {
-      quotaStrip.addEventListener("click", () => {
-        loadDualQuota(true);
+      quotaStrip.addEventListener("click", (e) => {
+        const grp = e.target?.closest?.("[data-q-engine]");
+        const engine = grp?.getAttribute?.("data-q-engine") || "";
+        if (engine) {
+          loadDualQuota({ force: true, engine });
+        }
       });
     }
     const newBadge = document.getElementById("hud-new-model-badge");

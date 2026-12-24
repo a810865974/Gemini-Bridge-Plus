@@ -16,13 +16,64 @@ async def trim_trailing_punctuation_before_send(
     written_text: str,
     *,
     press_key_fn: Any,
+    focus_end_fn: Any = None,
+    read_body_fn: Any = None,
 ) -> bool:
-    """Press Backspace once when the actual last char is punctuation and non-empty body remains."""
-    text = written_text or ""
-    if not text or text[-1] not in _TRAILING_PUNCT_CHARS or not text[:-1].strip():
+    """Press Backspace to drop trailing punctuation (after any trailing whitespace) and verify."""
+    raw = written_text or ""
+    stripped = raw.rstrip()
+    if not stripped or stripped[-1] not in _TRAILING_PUNCT_CHARS or not stripped[:-1].strip():
         return False
-    await press_key_fn(cdp, "Backspace", 8, jitter=True)
-    return True
+    trailing_ws = len(raw) - len(stripped)
+    max_steps = 1 + min(trailing_ws, 3)
+
+    before_norm: str | None = None
+    if read_body_fn is not None:
+        body_before = await read_body_fn()
+        if not isinstance(body_before, str):
+            return False
+        before_norm = body_before.rstrip()
+        if not before_norm or before_norm[-1] not in _TRAILING_PUNCT_CHARS or not before_norm[:-1].strip():
+            return False
+        trailing_ws = max(trailing_ws, len(body_before) - len(before_norm))
+        max_steps = 1 + min(trailing_ws, 3)
+
+    if focus_end_fn is not None and not await focus_end_fn(cdp):
+        return False
+
+    if before_norm is None:
+        for _ in range(max_steps):
+            await press_key_fn(cdp, "Backspace", 8, jitter=True)
+        return True
+
+    expected_norm = before_norm[:-1].rstrip()
+    for _ in range(max_steps):
+        await press_key_fn(cdp, "Backspace", 8, jitter=True)
+        await asyncio.sleep(0.05)
+        body_after = await read_body_fn()
+        if not isinstance(body_after, str):
+            return False
+        after_norm = body_after.rstrip()
+        if after_norm == expected_norm:
+            return True
+        if after_norm != before_norm:
+            return False
+
+    # Fallback when background-tab CDP Backspace is swallowed by Quill/contenteditable.
+    for _ in range(max_steps):
+        deleted = bool(await cdp.eval(dom.DELETE_BACKWARD_IN_EDITOR))
+        if not deleted:
+            return False
+        await asyncio.sleep(0.05)
+        body_after = await read_body_fn()
+        if not isinstance(body_after, str):
+            return False
+        after_norm = body_after.rstrip()
+        if after_norm == expected_norm:
+            return True
+        if after_norm != before_norm:
+            return False
+    return False
 
 
 async def _cancel_edit_prompt_if_open(cdp: Any, *, click_fn: Any) -> None:

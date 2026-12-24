@@ -152,6 +152,28 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         )
         self.assertEqual(res["count"], 2)
 
+    def test_non_consecutive_repeated_short_prompt_mints_new_turn_id(self) -> None:
+        probe.set_cached_gemini_chat("chat_gap", turn_prompt="好的", is_generating=True, now=100.0)
+        tid1 = probe.get_active_gemini_chat()["turnId"]
+        probe.set_cached_gemini_chat("chat_gap", turn_prompt="好的", is_generating=False, reply_settled=True, now=105.0)
+        # Intermediate Q&A turn overwrites current base_tid in _CHAT_TURN_STATE
+        probe.set_cached_gemini_chat("chat_gap", turn_prompt="刚刚缓存有接上么", is_generating=False, reply_settled=True, now=120.0)
+        # Later turn repeats "好的" -> must mint a new epoch turnId instead of reusing tid1
+        probe.set_cached_gemini_chat("chat_gap", turn_prompt="好的", is_generating=True, now=140.0)
+        tid2 = probe.get_active_gemini_chat()["turnId"]
+        self.assertNotEqual(tid2, tid1)
+        self.assertTrue(tid2.startswith(f"{tid1}@"))
+
+        base_ts = 1_760_000_000.0
+        res = build_ops_groups(
+            [],
+            [
+                _act(1, "read_file", base_ts, chat_id="chat_gap", turn_id=tid1, turn_prompt="好的"),
+                _act(2, "read_file", base_ts + 40, chat_id="chat_gap", turn_id=tid2, turn_prompt="好的"),
+            ],
+        )
+        self.assertEqual(res["count"], 2)
+
     def test_explicit_busy_and_awaiting_consent_prevent_premature_settle(self) -> None:
         probe.set_cached_gemini_chat("chat_guard", turn_prompt="好的", is_generating=True, busy=True, now=200.0)
         tid1 = probe.get_active_gemini_chat()["turnId"]

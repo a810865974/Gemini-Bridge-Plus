@@ -67,18 +67,18 @@ class DiscoveryMetadataTests(unittest.TestCase):
             self.assertEqual("window_screenshot" in tools, sys.platform == "win32")
             self.assertEqual("list_windows" in tools, sys.platform == "win32")
             expected_keywords = {
-                "file_access_scope": ("本地代码", "本机项目目录", "云端工作区"),
-                "project_inspect": ("本机项目代码探查首选入口", "read_symbols"),
-                "list_directory": ("列出本机目录", "local directory"),
-                "read_file": ("读取本机文件", "local file"),
-                "read_image": ("图片", "local project"),
-                "write_file": ("本机", "local file"),
-                "apply_patch": ("精准修改本机代码", "local project file"),
-                "git_read": ("查看本机 Git 仓库", "local repository"),
-                "git_exec": ("对本机 Git 仓库执行", "local repository"),
-                "git_ship": ("受控 Git 发布", "Controlled Git release"),
-                "run_command": ("在本机项目目录运行终端命令", "local project directory"),
-                "run_task": ("运行本机项目预设任务", "local project task"),
+                "file_access_scope": ("local code", "prefer over cloud workspace"),
+                "project_inspect": ("read_symbols", "grep_queries"),
+                "list_directory": ("local directory", "project_inspect"),
+                "read_file": ("local file", "project_inspect"),
+                "read_image": ("local project image", "window_screenshot"),
+                "write_file": ("local file", "overwrite=true"),
+                "apply_patch": ("local project file", "Diff approval"),
+                "git_read": ("local repository", "status, log, diff"),
+                "git_exec": ("local repository", "git_ship"),
+                "git_ship": ("Stage explicit paths", "commit"),
+                "run_command": ("local project directory", "local approval"),
+                "run_task": ("local project task", "job_id"),
             }
             for name, phrases in expected_keywords.items():
                 self.assertIn(name, tools, f"Missing tool {name}")

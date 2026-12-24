@@ -193,7 +193,7 @@ def add_task_tools(mcp, projects, bridge):
 
     @mcp.tool(annotations=change)
     async def run_task(task: str, project: str | None = None, worktree: str | None = None) -> dict:
-        """Start an owner-registered local project task in the selected checkout (运行本机项目预设任务，如测试或构建), e.g. menu/quick. No shell or extra arguments. Returns immediately with a job_id; call task_status."""
+        """Start an owner-registered local project task in the selected checkout, e.g. menu/quick. No shell or extra arguments. Returns immediately with a job_id; call task_status."""
         meta = await asyncio.to_thread(runs.start, task, project, worktree)
         tag = meta["job_id"]
         with runs.lock:

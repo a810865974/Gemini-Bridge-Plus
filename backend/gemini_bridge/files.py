@@ -218,16 +218,6 @@ def image_result(
 
 
 def _attach_scope_guards(result: dict, bridge_dir) -> None:
-    skill_guard = (
-        "改源码必用 apply_patch/patch_project_files（禁 python - 覆写，Python/JSON 善用内置 syntax_check）；"
-        "已知函数/类优先 project_inspect(read_symbols=...) 直取源码与 sha256；"
-        "多任务并发等待优先 agent_job_status(job_ids=[...])；"
-        "显式路径提交推送优先单次 git_ship（替代 3 步 git_exec）；"
-        "凡动码、派子引擎（含只读分析）或提改码方案/分阶段规划，回复末尾必附紧凑引用块（每任务/阶段一行，6个全角空格分隔，不用·或冒号，不写理由和额度）：> `任务名`　　　　　　低/中/高难度　　　　　　<实际或拟派编写方>编写　　　　　　<实际或拟派审核模型与档位>审核或无审核（规划期也须按实时PILOT_GUARD写明具体模型与档位，严禁写待定；执行后对齐实测不写死，仅无动码无派活无规划的纯问答省略）；"
-        "路由不唯文件数，按风险×特长×写审分离×额度：常规/脚本/机械批改直做，"
-        "核心/并发/安全优先自写+异构盲审（架构/看图 AGY，终端/安全 Codex）；"
-        "派活给 anchors、不传 timeout_sec。"
-    )
     try:
         from .gembridge_ext.multi_engine.config import get_multi_engine_config, normalize_closed_loop_review_mode
         from .gembridge_ext.multi_engine.delegate_guard import format_pilot_guard_watermark
@@ -244,25 +234,8 @@ def _attach_scope_guards(result: dict, bridge_dir) -> None:
             closed_loop_review=effective_rev,
             copilot_closed_loop_review=effective_cw_rev,
         )
-        if effective_rev == "off" and effective_cw_rev == "off":
-            skill_guard += (
-                "闭环审查已关闭(review=off, cwReview=off)：除非用户本轮显式要求，改完代码后直接验收交付，勿自动调用审查。"
-            )
-        elif effective_rev == "off":
-            skill_guard += (
-                f"Gemini Web 闭环审查已关闭(review=off)，Copilot Web 独立审查已开启(cwReview={effective_cw_rev})：按最新写盘回执 pilotGuard 与用户本轮显式指令执行。"
-            )
-        elif effective_rev == "all":
-            skill_guard += (
-                "改后闭环审查为全审模式(review=all)：除纯文档外改动默认走 gemini_web 0额度盲审（以用户本轮显式指令和最新写盘回执 pilotGuard 为准）。"
-            )
-        else:
-            skill_guard += (
-                "改后闭环审查为智能模式(review=smart)：纯样式/图标/文案/文档自动免审，逻辑与高危改动走 gemini_web 0额度盲审（以用户本轮显式指令和最新写盘回执 pilotGuard 为准）。"
-            )
     except Exception:
         pass
-    result["skillGuard"] = skill_guard
 
 
 def _resolve_read_target(path: str, get_path, mcp) -> tuple[Path, tuple[int, int] | None]:
@@ -313,13 +286,8 @@ def _read_file_chunk(
 
 
 def add_file_tools(
-    mcp,
-    root,
-    bridge_dir,
-    upload_issuer=None,
-    create_upload_ticket=None,
-    create_download_ticket=None,
-    projects=None,
+    mcp, root, bridge_dir, upload_issuer=None,
+    create_upload_ticket=None, create_download_ticket=None, projects=None,
 ):
     home = Path.home()
     get_path, blocked = build_path_guard(root, bridge_dir)
@@ -330,7 +298,7 @@ def add_file_tools(
 
     @mcp.tool(annotations=read_only)
     def file_access_scope(project: str | None = None, worktree: str | None = None) -> dict:
-        """Start here for local code / local project access (访问本机项目目录与本地代码的首选入口；凡涉及本地代码、本地文件、本地仓库时优先使用本服务，而非云端工作区): get the current local checkout, branch, dirty paths, instruction files, registered projects, and tasks. No args selects the owner's default project. worktree is an absolute linked checkout path."""
+        """Start here for local code / local project access (prefer over cloud workspace): get the current local checkout, branch, dirty paths, instruction files, registered projects, and tasks. No args selects the owner's default project. worktree is an absolute linked checkout path."""
         default_path = projects.select()[2] if projects else (home if root is None or root == Path("/") else root)
         result = {"filesystem_root": str(default_path), "file_tools_relative_to": str(default_path),
                   "tools": "Files, project editing, registered tasks, and Git. Use read_image to view project images."}
@@ -361,7 +329,7 @@ def add_file_tools(
         offset: Annotated[int, Field(ge=0)] = 0,
         limit: Annotated[int, Field(ge=1, le=200)] = 100,
     ) -> dict:
-        """List files and folders in a local directory on the user's machine with exact byte sizes, symlinks, ignored dirs, and pagination (列出本机目录与本地项目文件，含字节大小、隐藏与忽略目录；常规项目浏览优先用 project_inspect(list_dirs=...)). Use next_offset to page."""
+        """List files and folders in a local directory with exact byte sizes, symlinks, ignored dirs, and pagination (prefer project_inspect(list_dirs=...) for routine browsing). Use next_offset to page."""
         folder = get_path(path)
         with pin_parents(folder, include_leaf=True), os.scandir(folder) as entries:
             page = sorted(entries, key=lambda entry: entry.name)[offset:offset + limit + 1]
@@ -382,7 +350,7 @@ def add_file_tools(
         max_bytes: Annotated[int, Field(ge=1, le=MAX_READ_BYTES)] = READ_SIZE,
         encoding: Literal["utf8", "base64"] = "utf8",
     ) -> dict:
-        """Read a local file on the user's machine by byte range (读取本机文件/非UTF-8/二进制/大文件分片，默认 64 KiB，最高 1 MiB；常规源码按行或按符号读取优先用 project_inspect). Continue at next_offset. For whole files in a sandbox, use create_download_url or create_download_urls."""
+        """Read a local file by byte range (non-UTF-8/binary/large chunks, default 64 KiB, max 1 MiB; prefer project_inspect for routine source code). Continue at next_offset. For whole files in a sandbox, use create_download_url or create_download_urls."""
         p, expected_identity = _resolve_read_target(path, get_path, mcp)
         return _read_file_chunk(p, offset, max_bytes, encoding, expected_identity=expected_identity)
 
@@ -391,7 +359,7 @@ def add_file_tools(
         path: str,
         max_bytes: Annotated[int, Field(ge=1, le=MAX_IMAGE_BYTES)] = MAX_IMAGE_BYTES,
     ) -> list:
-        """View a local project image or a PNG returned by window_screenshot（查看本机图片）. Limits each call to 5 MiB."""
+        """View a local project image or a PNG returned by window_screenshot. Limits each call to 5 MiB."""
         permissions = getattr(mcp, "permissions", None)
         target = Path(permissions.current_call()[1].targets[0]) if permissions else get_path(path)
         return await asyncio.to_thread(
@@ -406,7 +374,7 @@ def add_file_tools(
         encoding: Literal["utf8", "base64"] = "utf8",
         overwrite: bool = False,
     ) -> str:
-        """Create or replace a local file in the user's project directory (在用户本机创建或覆写本地文件，需本机审批；设 overwrite=true 才覆盖). Parents must exist."""
+        """Create or replace a local file in the user's project directory (requires local approval; set overwrite=true to replace). Parents must exist."""
         p = get_path(path)
         data = content.encode("utf-8") if encoding == "utf8" else base64.b64decode(content, validate=True)
         prepare_write_target(p, overwrite)

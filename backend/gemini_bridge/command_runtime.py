@@ -650,7 +650,7 @@ def register_commands(ctx):
 
     _shell_suffix, _ = _windows_shell_hint()
     _run_cmd_desc = (
-        "Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). "
+        "Run an owner-approved local shell command in a local project directory (tests/build scripts; requires local approval). "
         "The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. "
         "Supply background=true for a local dev server. Set compact=true to distill verbose test/build logs. "
         "If it outlives the foreground wait, use command_status or stop_command with job_id."
@@ -704,7 +704,7 @@ def register_commands(ctx):
         project: str | None = None,
         worktree: str | None = None,
     ) -> dict:
-        """Run 1–6 verification/test commands concurrently in a local project directory and return a compact pass/fail summary (并发批检：同时运行多条单测/语法检查并压缩输出)."""
+        """Run 1–6 verification/test commands concurrently in a local project directory and return a compact pass/fail summary."""
         clean_cmds = [str(c or "").strip() for c in commands if str(c or "").strip()]
         if not clean_cmds:
             raise ValueError("Provide at least one non-empty command.")

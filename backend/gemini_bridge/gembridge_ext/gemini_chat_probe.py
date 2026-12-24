@@ -108,6 +108,7 @@ _CACHE_VERSION = 0
 _CACHE_TS: float = 0.0
 _CACHE_VALUE: dict[str, Any] = dict(_EMPTY_CHAT)
 _CHAT_TURN_STATE: dict[str, dict[str, Any]] = {}
+_CHAT_SEEN_BASE_TIDS: dict[str, dict[str, str]] = {}
 _LAST_EPOCH_INT = 0
 _EXT_STATE_SIG: tuple[str, int, int, int] | None = None
 
@@ -212,6 +213,17 @@ def _encode_base36(value: int) -> str:
     return "".join(reversed(chars))
 
 
+def _record_seen_base_tid_locked(cid: str, base_tid: str, active_tid: str) -> None:
+    if not cid or not base_tid or not active_tid:
+        return
+    bucket = _CHAT_SEEN_BASE_TIDS.setdefault(cid, {})
+    bucket[base_tid] = active_tid
+    if len(bucket) > 128:
+        bucket.pop(next(iter(bucket)))
+    if len(_CHAT_SEEN_BASE_TIDS) > 64:
+        _CHAT_SEEN_BASE_TIDS.pop(next(iter(_CHAT_SEEN_BASE_TIDS)))
+
+
 def _next_epoch_turn_id_locked(base_tid: str, prev_tid: str) -> str:
     global _LAST_EPOCH_INT
     candidate_int = max(int(time.time()), _LAST_EPOCH_INT + 1)
@@ -228,6 +240,7 @@ def reset_turn_epoch_state() -> None:
     global _LAST_EPOCH_INT, _EXT_STATE_SIG
     with _CACHE_LOCK:
         _CHAT_TURN_STATE.clear()
+        _CHAT_SEEN_BASE_TIDS.clear()
         _LAST_EPOCH_INT = 0
         _EXT_STATE_SIG = None
 
@@ -364,6 +377,7 @@ def _resolve_turn_id_locked(
     tab_id = str(tab_instance_id or "").strip()
     if explicit_turn_id:
         if cid and base_tid:
+            _record_seen_base_tid_locked(cid, base_tid, explicit_turn_id)
             _CHAT_TURN_STATE[cid] = {
                 "base_tid": base_tid,
                 "active_tid": explicit_turn_id,
@@ -381,6 +395,9 @@ def _resolve_turn_id_locked(
 
     state = _CHAT_TURN_STATE.get(cid)
     if state is None or state["base_tid"] != base_tid:
+        prev_seen_tid = _CHAT_SEEN_BASE_TIDS.get(cid, {}).get(base_tid)
+        active_tid = _next_epoch_turn_id_locked(base_tid, prev_seen_tid) if prev_seen_tid else base_tid
+        _record_seen_base_tid_locked(cid, base_tid, active_tid)
         settled = bool((not is_generating) and reply_settled and (not busy) and (not awaiting_consent))
         idle_since = (
             now
@@ -389,14 +406,14 @@ def _resolve_turn_id_locked(
         )
         _CHAT_TURN_STATE[cid] = {
             "base_tid": base_tid,
-            "active_tid": base_tid,
+            "active_tid": active_tid,
             "settled": settled,
             "last_gen_true_ts": now if is_generating else 0.0,
             "idle_since_ts": idle_since,
             "dom_turn_seq": dom_turn_seq,
             "tab_instance_id": tab_id,
         }
-        return base_tid
+        return active_tid
 
     same_tab_same_seq = False
     if dom_turn_seq is not None:
@@ -408,6 +425,7 @@ def _resolve_turn_id_locked(
             state["tab_instance_id"] = tab_id
         if same_tab and prev_seq is not None and dom_turn_seq > prev_seq and not busy:
             state["active_tid"] = _next_epoch_turn_id_locked(base_tid, state["active_tid"])
+            _record_seen_base_tid_locked(cid, base_tid, state["active_tid"])
             state["settled"] = False
             state["idle_since_ts"] = 0.0
             if is_generating:
@@ -421,6 +439,7 @@ def _resolve_turn_id_locked(
         if state["settled"]:
             if not same_tab_same_seq:
                 state["active_tid"] = _next_epoch_turn_id_locked(base_tid, state["active_tid"])
+                _record_seen_base_tid_locked(cid, base_tid, state["active_tid"])
             state["settled"] = False
         return state["active_tid"]
 
@@ -454,6 +473,7 @@ def notify_turn_tool_start(
         if state is not None and (not base_tid or state["base_tid"] == base_tid):
             if state["settled"] and not busy:
                 state["active_tid"] = _next_epoch_turn_id_locked(state["base_tid"], state["active_tid"])
+                _record_seen_base_tid_locked(cid, state["base_tid"], state["active_tid"])
                 state["settled"] = False
             elif busy:
                 state["settled"] = False
@@ -624,6 +644,7 @@ def clear_cached_gemini_chat() -> None:
         _CACHE_TS = 0.0
         _CACHE_VALUE = dict(_EMPTY_CHAT)
         _CHAT_TURN_STATE.clear()
+        _CHAT_SEEN_BASE_TIDS.clear()
         _LAST_EPOCH_INT = 0
         _EXT_STATE_SIG = None
 

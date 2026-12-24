@@ -860,7 +860,7 @@ def add_edit_tools(mcp, projects):
                     expected_sha256: Annotated[str | None, AfterValidator(normalize_expected_sha256)] = None,
                     dry_run: bool = False, syntax_check: Literal["off", "warn", "strict"] = "warn",
                     project: str | None = None, worktree: str | None = None) -> dict:
-        """Edit an existing local project file by replacing exact old_text with new_text (精准修改本机代码/项目文件，优先使用，会弹出本机 Diff 审批); all edits refer to the original. Both expected_sha256 (optional; accepts 12–64 hex prefix when provided) and start_line (optional soft anchor for disambiguation) may be omitted when old_text is unambiguous. Rejects stale hashes, ambiguous or overlapping matches; runs zero-subprocess in-memory syntax pre-check for Python/JSON (syntax_check=off|warn|strict, default warn); dry_run previews the unified diff."""
+        """Edit an existing local project file by replacing exact old_text with new_text (preferred for single-file edits; prompts local Diff approval); all edits refer to the original. Both expected_sha256 (optional; accepts 12–64 hex prefix when provided) and start_line (optional soft anchor for disambiguation) may be omitted when old_text is unambiguous. Rejects stale hashes, ambiguous or overlapping matches; runs zero-subprocess in-memory syntax pre-check for Python/JSON (syntax_check=off|warn|strict, default warn); dry_run previews the unified diff."""
         project_id, _, checkout = projects.select(project, worktree)
         dest = projects.path(checkout, path)
         return patch_at(dest, str(dest.relative_to(checkout)), expected_sha256, edits, dry_run,
@@ -873,7 +873,7 @@ def add_edit_tools(mcp, projects):
         dry_run: bool = False, syntax_check: Literal["off", "warn", "strict"] = "warn",
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Patch 1–8 local UTF-8 files (批量精准修改本机多文件; 8 MiB/file, 1–12 edits/file, 36 total; prefer 1–3 related files per call).
+        """Patch 1–8 local UTF-8 files (8 MiB/file, 1–12 edits/file, 36 total; prefer 1–3 related files per call).
         Match exact old_text; optional start_line disambiguates matches and 12–64 hex expected_sha256 verifies file version. dry_run previews only.
         Runs zero-subprocess in-memory Python/JSON syntax pre-check (syntax_check=off|warn|strict, default warn).
         Example files: [{"path":"a.py","expected_sha256":"<sha>","edits":[{"old_text":"x","new_text":"y","start_line":10}]}].
@@ -887,7 +887,7 @@ def add_edit_tools(mcp, projects):
         files: Annotated[list[WriteFile], Field(min_length=1, max_length=6), AfterValidator(_limit_batch_bytes)],
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Write 1–6 local UTF-8 files (批量写入本机多文件; 96 KiB/file, 256 KiB total).
+        """Write 1–6 local UTF-8 files (96 KiB/file, 256 KiB total).
         Batch validation failure writes nothing; existing files require overwrite=true.
         Per-file failure does not roll back other successful writes."""
         return await asyncio.to_thread(_write_batch, projects, files, project, worktree)

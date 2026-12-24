@@ -562,20 +562,17 @@ async def _maybe_prune_owned_chats(
 
 
 def _build_consult_output(
-    eng: str,
-    label: str,
-    route: dict[str, Any],
-    prompt: str,
-    res: Any,
-    *,
-    status: str,
-    error_kind: str,
+    eng: str, label: str, route: dict[str, Any], prompt: str, res: Any, *, status: str, error_kind: str,
 ) -> dict[str, Any]:
+    raw_first_sig = getattr(res, "first_signal_s", None)
+    raw_first_txt = getattr(res, "first_text_s", None)
+    first_sig = f"{raw_first_sig:.1f}s" if isinstance(raw_first_sig, (int, float)) else "-"
+    first_txt = f"{raw_first_txt:.1f}s" if isinstance(raw_first_txt, (int, float)) else "-"
     raw_parts = [
         f"[{eng}] status={res.status} level={res.thinking_level_applied or '-'} "
         f"targetModel={route['model']} targetLevel={route['effort']} "
         f"complexity={route['complexity']} modelApplied={res.model_applied or '-'} "
-        f"protocol={res.protocol or '-'} elapsed={res.elapsed_s:.1f}s tab={res.tab_id or '-'} "
+        f"protocol={res.protocol or '-'} firstSig={first_sig} firstText={first_txt} elapsed={res.elapsed_s:.1f}s tab={res.tab_id or '-'} "
         f"connector={res.connector_activated} input={res.input_method or '-'} "
         f"reset={res.tab_reset_reason or '-'} refusalRetried={res.refusal_retried} "
         f"emptyRetried={res.empty_retried} zeroSigRetried={res.zero_signal_retried} "
@@ -612,6 +609,8 @@ def _build_consult_output(
             "zeroSignalRetried": res.zero_signal_retried, "pageVisibility": res.page_visibility,
             "viewport": res.viewport, "promptChars": len(prompt),
             "elapsedS": round(res.elapsed_s, 2), "retryAfterSec": res.retry_after_sec,
+            "firstSignalS": round(raw_first_sig, 2) if isinstance(raw_first_sig, (int, float)) else None,
+            "firstTextS": round(raw_first_txt, 2) if isinstance(raw_first_txt, (int, float)) else None,
         },
     }
     if res.retry_after_sec is not None:
