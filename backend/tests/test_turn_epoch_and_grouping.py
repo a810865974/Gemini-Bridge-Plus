@@ -239,6 +239,24 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         self.assertNotEqual(tid2, tid1)
         self.assertTrue(tid2.startswith(f"{tid1}@"))
 
+    def test_same_tab_same_dom_turn_seq_does_not_split_on_subagent_reply_settled_flicker(self) -> None:
+        probe.set_cached_gemini_chat(
+            "chat_subagent", turn_prompt="重新扫描调查所有文件", is_generating=True,
+            dom_turn_seq=12, tab_instance_id="uia-desktop", now=600.0,
+        )
+        tid1 = probe.get_active_gemini_chat()["turnId"]
+        # Subagent callback pause: reply_settled briefly flickers True while dom_turn_seq stays 12.
+        probe.set_cached_gemini_chat(
+            "chat_subagent", turn_prompt="重新扫描调查所有文件", is_generating=False,
+            reply_settled=True, dom_turn_seq=12, tab_instance_id="uia-desktop", now=620.0,
+        )
+        # Main chat resumes generating on the exact same dom_turn_seq -> must keep tid1.
+        probe.set_cached_gemini_chat(
+            "chat_subagent", turn_prompt="重新扫描调查所有文件", is_generating=True,
+            reply_settled=False, dom_turn_seq=12, tab_instance_id="uia-desktop", now=635.0,
+        )
+        self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
+
     def test_reply_settled_labels_exclude_codeblock_copy_buttons(self) -> None:
         self.assertNotIn("复制", probe._REPLY_SETTLED_LABELS)
         self.assertNotIn("copy", probe._REPLY_SETTLED_LABELS)

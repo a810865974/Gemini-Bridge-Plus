@@ -14,7 +14,10 @@ import uuid
 
 from ..config import is_token_saving_enabled
 from ..raw_log import RawLog, current_log
+from .agy_acp import _should_use_agy_acp
 from .agy_runner import run_agy_headless
+
+_DEFAULT_RUN_AGY_HEADLESS = run_agy_headless
 from .common import (
     CREATE_NEW_PROCESS_GROUP,
     CREATE_NO_WINDOW,
@@ -38,6 +41,7 @@ from .common import (
 from .config import get_multi_engine_config
 from .project_instructions import load_project_instructions
 from .delegate_guard import (
+    EXTERNAL_REVIEW_CHECKLIST_HINT,
     HANDOFF_DIGEST_MAX_CHARS,
     SESSION_READ_FILES_CAP,
     evaluate_delegate_guard,
@@ -419,6 +423,8 @@ def _build_job_prompt(
     guard_enabled: bool,
     tracked_files: list[str],
     prompt_max_chars: int,
+    review: bool = False,
+    is_roundtable: bool = False,
 ) -> str:
     prefix = build_hygiene_prefix(
         readonly=readonly,
@@ -450,6 +456,15 @@ def _build_job_prompt(
             "[三方讨论互评上下文（仅供你参考并回应分歧点，回复时无需复述原文）]\n"
             f"{relay_clean}"
         )
+    if (
+        readonly
+        and review
+        and not effective_conv_id
+        and not relay_clean
+        and not is_roundtable
+        and "简单需求复杂实现" not in visible_prompt
+    ):
+        body = f"{body}\n\n{EXTERNAL_REVIEW_CHECKLIST_HINT}"
     if auto_outline_block and (readonly or not is_web_engine(eng)):
         prefix = prefix.rstrip() + "\n" + auto_outline_block + "\n\n"
     if guard_enabled and not is_web_engine(eng):
@@ -600,6 +615,7 @@ class _JobRunState:
     mdl: str
     eff: str
     cfg: dict[str, Any]
+    review: bool = False
 
     # Populated during preparation, before the worker is scheduled.
     project_root_key: str = field(init=False)
@@ -759,12 +775,16 @@ class _JobRunState:
         self.cancel_ev = asyncio.Event()
         self.done_ev = asyncio.Event()
 
-        await self._prepare_prompt(prompt, anchors, relay_context, prompt_notes, auto_outline_block)
-        self._register_job(prompt_notes, str(moderator_take or "").strip())
+        take_clean = str(moderator_take or "").strip()
+        await self._prepare_prompt(
+            prompt, anchors, relay_context, prompt_notes, auto_outline_block,
+            is_roundtable=bool(take_clean),
+        )
+        self._register_job(prompt_notes, take_clean)
 
     async def _prepare_prompt(
         self, prompt: str, anchors: list[dict[str, Any]] | None, relay_context: str,
-        prompt_notes: list[str], auto_outline_block: str,
+        prompt_notes: list[str], auto_outline_block: str, *, is_roundtable: bool = False,
     ) -> None:
         compact_prompt = bool(self.cfg.get("promptHygiene", False))
         inject_repo_map = bool(self.cfg.get("injectRepoMap", True))
@@ -802,6 +822,8 @@ class _JobRunState:
             guard_enabled=self.guard_enabled,
             tracked_files=self.tracked_files,
             prompt_max_chars=prompt_max_chars,
+            review=self.review,
+            is_roundtable=is_roundtable,
         )
         if len(self.full_prompt) > prompt_max_chars:
             raise ValueError(
@@ -1012,6 +1034,8 @@ class _JobRunState:
                         if has_content and seq_map.get(rel_path) == my_seq:
                             entry["added"] = added
                             entry["removed"] = removed
+                            entry["rev"] = my_seq
+                            self.job["lastEventTs"] = time.time()
                     except Exception:
                         pass
                 loop.create_task(_bg_stats())
@@ -1025,6 +1049,7 @@ class _JobRunState:
                 if has_content:
                     target_entry["added"] = added
                     target_entry["removed"] = removed
+                    target_entry["rev"] = int(target_entry.get("rev") or 0) + 1
 
     def _on_file_changed(self, evt: dict[str, Any]) -> None:
         state = str(evt.get("state") or "edited").strip().lower()
@@ -1098,6 +1123,21 @@ class _JobRunState:
                 on_text=self._on_text,
                 on_model_applied=lambda m, e: self._apply_resolved_model(m, e, publish_live=True),
             )
+        agy = getattr(self.mgr, "agy", None)
+        if _should_use_agy_acp(
+            agy,
+            method_name="run_turn",
+            fallback_fn=run_agy_headless,
+            default_fallback=_DEFAULT_RUN_AGY_HEADLESS,
+        ):
+            try:
+                return await agy.run_turn(conversation_id=session_id, **options)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if self.cancel_ev.is_set() or bool(self.job.get("liveText")):
+                    raise
+                self.job.setdefault("notes", []).append(f"AGY ACP 异常已自动回退 headless：{str(exc)[:160]}")
         return await run_agy_headless(conversation_id=session_id, **options)
 
     def _save_session(
@@ -1527,6 +1567,7 @@ async def run_start_job(
     wait_sec: int | None = None,
     explicit_override: bool = False,
     session_policy: str = "auto",
+    review: bool = False,
     cp_store: CheckpointStore | None = None,
     connection_id: str = "",
     _resolved_params: tuple[str, str, str, dict[str, Any]] | None = None,
@@ -1557,6 +1598,7 @@ async def run_start_job(
         mdl=mdl,
         eff=eff,
         cfg=cfg,
+        review=bool(review and readonly),
     )
     state._reserve_slot()
     try:

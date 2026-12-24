@@ -256,7 +256,7 @@ class TestLiveChangedFilesPipeline(unittest.TestCase):
             state._on_file_changed({"path": "src/hello.py", "state": "edited"})
             self.assertEqual(
                 state.job["liveChangedFiles"],
-                [{"path": "src/hello.py", "state": "edited", "added": 2, "removed": 1}],
+                [{"path": "src/hello.py", "state": "edited", "added": 2, "removed": 1, "rev": 1}],
             )
 
             reg = JobRegistry()

@@ -451,6 +451,114 @@ def _cache_ocr_visual_jpeg(
         pass
 
 
+def _ocr_pdf_scan_page(
+    fitz: Any, page: Any, *, page_num: int, base_scale: float, file_sig: tuple[str, int, int],
+    engine: Any, budget: OcrBudget, collect_images: list[dict[str, Any]] | None,
+    pre_jpegs: dict[int, tuple[bytes, int, int]], visual_pages: list[int] | None,
+) -> tuple[bool, bool, float, str, float | None]:
+    t_page = time.perf_counter()
+    use_cache = engine is _RAPIDOCR_ENGINE
+    cache_key = ("scan", file_sig, page_num, _PDF_OCR_SCAN_DPI, _PDF_OCR_SCAN_MAX_DIM, _RAPIDOCR_PROVIDER or "cpu")
+    hit, cached_val = _ocr_cache_get(cache_key) if use_cache else (False, ("", None))
+    completed, (scan_txt, scan_score) = hit, (cached_val if hit else ("", None))
+    if not hit and budget.ok():
+        pix = None
+        try:
+            rect = page.rect
+            max_side = max(float(rect.width or 0.0), float(rect.height or 0.0), 1.0)
+            scale = min(base_scale, _PDF_OCR_SCAN_MAX_DIM / max_side)
+            pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
+            if collect_images is not None:
+                _cache_ocr_visual_jpeg(pix, page_num, pre_jpegs, visual_pages)
+            scan_txt, scan_score, completed = budget.run_with_cls_retry(
+                engine, _pixmap_to_ocr_input(pix), run_fn=_run_rapidocr
+            )
+            if completed and use_cache:
+                _ocr_cache_put(cache_key, (scan_txt, scan_score))
+        except Exception:
+            pass
+        finally:
+            pix = None
+    return completed, bool(hit), (time.perf_counter() - t_page) * 1000.0, scan_txt, scan_score
+
+
+def _ocr_pdf_embedded_images(
+    fitz: Any, doc: Any, page_imgs: list[Any], *, page_num: int,
+    engine: Any, budget: OcrBudget, seen_xrefs: set[int],
+) -> tuple[int, int, float, list[float], int, list[str], bool]:
+    t_page = time.perf_counter()
+    use_cache = engine is _RAPIDOCR_ENGINE
+    done = cached = ocr_chars = img_idx = 0
+    scores: list[float] = []
+    sections: list[str] = []
+    truncated_here = False
+    for img_info in page_imgs:
+        xref = int(img_info[0]) if img_info else 0
+        if xref <= 0 or xref in seen_xrefs:
+            continue
+        seen_xrefs.add(xref)
+        img_bytes = _extract_embedded_image_bytes(fitz, doc, xref)
+        if not img_bytes:
+            continue
+        img_cache_key = ("img", hashlib.blake2b(img_bytes, digest_size=16).hexdigest(), _RAPIDOCR_PROVIDER or "cpu")
+        hit, cached_val = _ocr_cache_get(img_cache_key) if use_cache else (False, ("", None))
+        if hit:
+            img_txt, img_score = cached_val
+            cached += 1
+        else:
+            img_txt, img_score, completed = budget.run_with_cls_retry(engine, img_bytes, run_fn=_run_rapidocr)
+            if not completed:
+                if budget.truncated:
+                    truncated_here = True
+                    break
+                continue
+            if use_cache:
+                _ocr_cache_put(img_cache_key, (img_txt, img_score))
+        done += 1
+        if img_score is not None:
+            scores.append(img_score)
+        if img_txt:
+            ocr_chars += len(img_txt)
+            img_idx += 1
+            sections.append(f"[OCR · Page {page_num} · Image {img_idx}]\n{img_txt}")
+    return done, cached, (time.perf_counter() - t_page) * 1000.0, scores, ocr_chars, sections, truncated_here
+
+
+def _resolve_pdf_visual_pages(
+    fitz: Any, doc: Any, *, total: int, visual_candidates: list[tuple[int, int, str]],
+    visual_pages: list[int] | None, collect_images: list[dict[str, Any]] | None,
+    pre_jpegs: dict[int, tuple[bytes, int, int]],
+) -> tuple[list[int], list[int], list[int], list[dict[str, Any]]]:
+    visual_candidates.sort(key=lambda item: (-item[0], item[1]))
+    suggested_pages = [p for _, p, _ in visual_candidates]
+    if collect_images is None:
+        return suggested_pages, [], suggested_pages, []
+    if visual_pages is None:
+        selected = [(p, reason) for _, p, reason in visual_candidates]
+        attached, remaining, skipped = _collect_visual_pdf_pages(
+            fitz, doc, selected, max_pages=_PDF_VISUAL_AUTO_MAX_PAGES,
+            max_total_bytes=_PDF_VISUAL_AUTO_MAX_BYTES, collect_images=collect_images, pre_rendered=pre_jpegs,
+        )
+        return suggested_pages, attached, remaining, skipped
+    if len(visual_pages) > 0:
+        seen_vp: set[int] = set()
+        explicit_selected: list[tuple[int, str]] = []
+        for raw_p in visual_pages:
+            try:
+                p = int(raw_p)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= p <= total and p not in seen_vp:
+                seen_vp.add(p)
+                explicit_selected.append((p, "explicit_request"))
+        attached, remaining, skipped = _collect_visual_pdf_pages(
+            fitz, doc, explicit_selected, max_pages=_PDF_VISUAL_EXPLICIT_MAX_PAGES,
+            max_total_bytes=_PDF_VISUAL_EXPLICIT_MAX_BYTES, collect_images=collect_images, pre_rendered=pre_jpegs,
+        )
+        return suggested_pages, attached, remaining, skipped
+    return suggested_pages, [], suggested_pages, []
+
+
 def _extract_pdf(
     path: Path,
     max_pages: int,
@@ -480,14 +588,21 @@ def _extract_pdf(
     ocr_available = False
     ocr_err: str | None = None
     ocr_checked = False
+    ocr_init_ms = 0
+    ocr_elapsed_ms_total = 0.0
+    ocr_page_ms: list[dict[str, Any]] = []
 
     def _ensure_ocr() -> Any:
-        nonlocal ocr_engine, ocr_available, ocr_err, ocr_checked
+        nonlocal ocr_engine, ocr_available, ocr_err, ocr_checked, ocr_init_ms, ocr_elapsed_ms_total
         if not ocr:
             return None
         if not ocr_checked:
             ocr_checked = True
+            t0 = time.perf_counter()
             ocr_engine, ocr_err = _get_rapidocr()
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            ocr_init_ms = int(round(dt_ms))
+            ocr_elapsed_ms_total += dt_ms
             ocr_available = ocr_engine is not None
         return ocr_engine
 
@@ -550,38 +665,16 @@ def _extract_pdf(
                 elif candidate == "scan":
                     engine = _ensure_ocr()
                     if engine is not None:
-                        use_cache = engine is _RAPIDOCR_ENGINE
-                        cache_key = (
-                            "scan",
-                            file_sig,
-                            page_num,
-                            _PDF_OCR_SCAN_DPI,
-                            _PDF_OCR_SCAN_MAX_DIM,
-                            _RAPIDOCR_PROVIDER or "cpu",
+                        completed, hit, page_dt_ms, scan_txt, scan_score = _ocr_pdf_scan_page(
+                            fitz, page, page_num=page_num, base_scale=base_scale, file_sig=file_sig,
+                            engine=engine, budget=budget, collect_images=collect_images,
+                            pre_jpegs=pre_jpegs, visual_pages=visual_pages,
                         )
-                        hit, cached_val = _ocr_cache_get(cache_key) if use_cache else (False, ("", None))
-                        completed = hit
-                        if hit:
-                            scan_txt, scan_score = cached_val
-                            ocr_cache_hits += 1
-                        elif budget.ok():
-                            pix = None
-                            try:
-                                rect = page.rect
-                                max_side = max(float(rect.width or 0.0), float(rect.height or 0.0), 1.0)
-                                scale = min(base_scale, _PDF_OCR_SCAN_MAX_DIM / max_side)
-                                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
-                                if collect_images is not None:
-                                    _cache_ocr_visual_jpeg(pix, page_num, pre_jpegs, visual_pages)
-                                ocr_input = _pixmap_to_ocr_input(pix)
-                                scan_txt, scan_score, completed = budget.run_with_cls_retry(engine, ocr_input, run_fn=_run_rapidocr)
-                                if completed and use_cache:
-                                    _ocr_cache_put(cache_key, (scan_txt, scan_score))
-                            except Exception:
-                                pass
-                            finally:
-                                pix = None
                         if completed:
+                            if hit:
+                                ocr_cache_hits += 1
+                            ocr_elapsed_ms_total += page_dt_ms
+                            ocr_page_ms.append({"page": page_num, "ms": int(round(page_dt_ms)), "cached": hit})
                             ocr_pages += 1
                             if scan_score is not None:
                                 page_ocr_scores.append(scan_score)
@@ -593,44 +686,26 @@ def _extract_pdf(
                 elif candidate == "images":
                     engine = _ensure_ocr()
                     if engine is not None:
-                        use_cache = engine is _RAPIDOCR_ENGINE
-                        img_idx = 0
-                        for img_info in page_imgs:
-                            xref = int(img_info[0]) if img_info else 0
-                            if xref <= 0 or xref in seen_xrefs:
-                                continue
-                            seen_xrefs.add(xref)
-                            img_bytes = _extract_embedded_image_bytes(fitz, doc, xref)
-                            if not img_bytes:
-                                continue
-                            img_cache_key = (
-                                "img",
-                                hashlib.blake2b(img_bytes, digest_size=16).hexdigest(),
-                                _RAPIDOCR_PROVIDER or "cpu",
+                        done, cached, page_dt_ms, img_scores, img_chars, img_sections, truncated_here = (
+                            _ocr_pdf_embedded_images(
+                                fitz, doc, page_imgs, page_num=page_num,
+                                engine=engine, budget=budget, seen_xrefs=seen_xrefs,
                             )
-                            hit, cached_val = _ocr_cache_get(img_cache_key) if use_cache else (False, ("", None))
-                            if hit:
-                                img_txt, img_score = cached_val
-                                ocr_cache_hits += 1
-                            else:
-                                img_txt, img_score, completed = budget.run_with_cls_retry(
-                                    engine, img_bytes, run_fn=_run_rapidocr
-                                )
-                                if not completed:
-                                    if budget.truncated:
-                                        if ocr_next_page is None:
-                                            ocr_next_page = page_num
-                                        break
-                                    continue
-                                if use_cache:
-                                    _ocr_cache_put(img_cache_key, (img_txt, img_score))
-                            ocr_images += 1
-                            if img_score is not None:
-                                page_ocr_scores.append(img_score)
-                            if img_txt:
-                                page_ocr_chars += len(img_txt)
-                                img_idx += 1
-                                page_sections.append(f"[OCR · Page {i + 1} · Image {img_idx}]\n{img_txt}")
+                        )
+                        if truncated_here and ocr_next_page is None:
+                            ocr_next_page = page_num
+                        ocr_images += done
+                        ocr_cache_hits += cached
+                        page_ocr_scores.extend(img_scores)
+                        page_ocr_chars += img_chars
+                        page_sections.extend(img_sections)
+                        if done > 0:
+                            ocr_elapsed_ms_total += page_dt_ms
+                            ocr_page_ms.append({
+                                "page": page_num,
+                                "ms": int(round(page_dt_ms)),
+                                "cached": cached == done,
+                            })
 
             # Score whether this page likely needs direct multimodal vision inspection
             total_page_chars = len(native_txt) + page_ocr_chars
@@ -645,41 +720,10 @@ def _extract_pdf(
             if page_sections:
                 parts.append(f"--- Page {i + 1}/{total} ---\n" + "\n\n".join(page_sections))
 
-        visual_candidates.sort(key=lambda item: (-item[0], item[1]))
-        suggested_pages = [p for _, p, _ in visual_candidates]
-        visual_attached: list[int] = []
-        visual_remaining: list[int] = []
-        visual_skipped: list[dict[str, Any]] = []
-
-        if collect_images is not None:
-            if visual_pages is None:
-                # Auto mode: attach top hard/visual pages directly in memory
-                selected = [(p, reason) for _, p, reason in visual_candidates]
-                visual_attached, visual_remaining, visual_skipped = _collect_visual_pdf_pages(
-                    fitz, doc, selected, max_pages=_PDF_VISUAL_AUTO_MAX_PAGES,
-                    max_total_bytes=_PDF_VISUAL_AUTO_MAX_BYTES, collect_images=collect_images, pre_rendered=pre_jpegs,
-                )
-            elif len(visual_pages) > 0:
-                # Explicit mode: render caller-specified pages
-                seen_vp: set[int] = set()
-                explicit_selected: list[tuple[int, str]] = []
-                for raw_p in visual_pages:
-                    try:
-                        p = int(raw_p)
-                    except (TypeError, ValueError):
-                        continue
-                    if 1 <= p <= total and p not in seen_vp:
-                        seen_vp.add(p)
-                        explicit_selected.append((p, "explicit_request"))
-                visual_attached, visual_remaining, visual_skipped = _collect_visual_pdf_pages(
-                    fitz, doc, explicit_selected, max_pages=_PDF_VISUAL_EXPLICIT_MAX_PAGES,
-                    max_total_bytes=_PDF_VISUAL_EXPLICIT_MAX_BYTES, collect_images=collect_images, pre_rendered=pre_jpegs,
-                )
-            else:
-                # visual_pages=[] -> text-only mode, report suggested pages as remaining
-                visual_remaining = suggested_pages
-        else:
-            visual_remaining = suggested_pages
+        suggested_pages, visual_attached, visual_remaining, visual_skipped = _resolve_pdf_visual_pages(
+            fitz, doc, total=total, visual_candidates=visual_candidates,
+            visual_pages=visual_pages, collect_images=collect_images, pre_jpegs=pre_jpegs,
+        )
 
     meta: dict[str, Any] = {
         "doc_type": "pdf",
@@ -692,11 +736,15 @@ def _extract_pdf(
         "ocr_pages": ocr_pages,
         "ocr_images": ocr_images,
         "ocr_cache_hits": ocr_cache_hits,
+        "ocr_elapsed_ms": int(round(ocr_elapsed_ms_total)),
+        "ocr_init_ms": ocr_init_ms,
         **_ocr_budget_status(budget, ocr_next_page),
         "visual_pages_suggested": suggested_pages,
         "visual_pages_attached": visual_attached,
         "visual_pages_remaining": visual_remaining,
     }
+    if ocr_page_ms:
+        meta["ocr_page_ms"] = ocr_page_ms
     if visual_skipped:
         meta["visual_pages_skipped"] = visual_skipped
     if ocr_err:

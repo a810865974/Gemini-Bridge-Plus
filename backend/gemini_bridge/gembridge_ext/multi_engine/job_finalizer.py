@@ -47,13 +47,14 @@ def finalize_terminal_job(
         try:
             job.pop("reviewPolicy", None)
             policy = None
+            diff_lines = _count_unified_diff_lines(str(diff_info.get("diffSummary") or ""))
             if not job["readonly"]:
                 cfg = get_config_fn(mgr.state, include_env=False)
                 policy = job["reviewPolicy"] = build_review_policy(
                     cfg.get("geminiWebClosedLoopReview", "smart"),
                     gemini_web_enabled=bool(cfg.get("geminiWebEnabled", True) or cfg.get("geminiWeb2Enabled")),
                     changed_files=job["changedFiles"], final_status=final_status,
-                    diff_lines=_count_unified_diff_lines(str(diff_info.get("diffSummary") or "")),
+                    diff_lines=diff_lines,
                     verify_exit_code=job.get("verifyExitCode"), job_id=job.get("jobId", ""),
                     copilot_mode=cfg.get("copilotWebClosedLoopReview", "smart"),
                     copilot_web_enabled=bool(cfg.get("copilotWebEnabled", True)),
@@ -64,11 +65,11 @@ def finalize_terminal_job(
                 if rev_decision == "needed":
                     cw_hint = f"（并发 Copilot Web: cwReview={cw_tag}）" if cw_decision == "needed" else ""
                     job["notes"].append(
-                        f"[闭环审查 | {rev_tag}] 请用 gemini_web 盲审本次改动并在修复后同会话复审至无 P0/P1/P2{cw_hint}（除非用户本轮显式要求跳过）。"
+                        f"[闭环审查 | {rev_tag}] 请用 gemini_web 盲审本次改动（调 agent_consult 传 review=True）并在修复后同会话复审至无 P0/P1/P2{cw_hint}（除非用户本轮显式要求跳过）。"
                     )
                 elif cw_decision == "needed":
                     job["notes"].append(
-                        f"[闭环审查 | review={rev_tag} | cwReview={cw_tag}] Gemini Web 闭环审查未触发，但 Copilot Web 独立闭环审查已开启，请按规则执行 Copilot Web 审查（除非用户本轮显式要求跳过）。"
+                        f"[闭环审查 | review={rev_tag} | cwReview={cw_tag}] Gemini Web 闭环审查未触发，但 Copilot Web 独立闭环审查已开启，请按规则执行 Copilot Web 审查（调 agent_consult 传 review=True，除非用户本轮显式要求跳过）。"
                     )
                 elif rev_decision == "skip":
                     job["notes"].append(
@@ -80,6 +81,16 @@ def finalize_terminal_job(
                     job["notes"].append(
                         "[闭环审查 | off] 控制台已关闭自动闭环审查，请直接验收交付，勿自动调用 gemini_web 审查（除非用户本轮显式要求）。"
                     )
+                if not job.get("readonly") and final_status == "completed" and job.get("changedFiles"):
+                    from .delegate_guard import HOST_SELF_AUDIT_HINT, classify_closed_loop_review
+                    if rev_decision == "needed" or str(rev_tag).startswith("smart"):
+                        audit_dec = rev_decision
+                    else:
+                        _, audit_dec = classify_closed_loop_review(
+                            "smart", changed_files=job["changedFiles"], diff_lines=diff_lines, gemini_web_enabled=True,
+                        )
+                    if audit_dec == "needed" and HOST_SELF_AUDIT_HINT not in job["notes"]:
+                        job["notes"].append(HOST_SELF_AUDIT_HINT)
         except Exception as exc:
             job["notes"].append(f"闭环审查分类失败: {exc}")
 

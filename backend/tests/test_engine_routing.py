@@ -361,6 +361,7 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
             raw={"path": "desktop_ui_v2/hud.css", "written": True, "changed": True, "diff": "+a:1;\n"},
         )
         self.assertIn("review=smart:skip(style)", real_patch["pilotGuard"])
+        self.assertNotIn("selfAuditHint", real_patch)
 
         # 3) patch_project_files -> ignores unchanged files & reads top-level diff for small HTML+CSS
         batch_patch = attach_write_tool_pilot_guard(
@@ -388,6 +389,7 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
             raw={"results": [{"path": "E:\\repo\\desktop_ui_v2\\page.html", "ok": True}]},
         )
         self.assertIn("review=smart:needed(logic)", wpf["pilotGuard"])
+        self.assertIn("[自审]", wpf.get("selfAuditHint", ""))
 
         # 5) write_file (returns str) -> appends watermark & counts lines
         wf = attach_write_tool_pilot_guard(

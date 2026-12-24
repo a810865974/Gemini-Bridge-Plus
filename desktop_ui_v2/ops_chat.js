@@ -1311,6 +1311,7 @@
 
   const foldAnimMap = new WeakMap();
   const activeScrollAnimMap = new WeakMap();
+  const activeSummaryMorphs = new Map();
   const prefersReducedMotion = () => Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
   const readFoldAnimParams = (el) => {
@@ -1352,32 +1353,42 @@
       if (scroller && targetScrollTop !== null) scroller.scrollTop = targetScrollTop;
       return;
     }
-    const fullH = panel.offsetHeight || panel.scrollHeight || 0;
+    const cs = window.getComputedStyle?.(panel);
+    const fullH = panel.getBoundingClientRect?.().height || panel.offsetHeight || panel.scrollHeight || 0;
     const origOverflow = panel.style.overflow;
     const { duration, easing } = readFoldAnimParams(panel);
-    const collapsed = { height: "0px", opacity: 0 };
-    const expanded = { height: `${fullH}px`, opacity: 1 };
+    const collapsed = { height: "0px", opacity: 0, paddingTop: "0px", paddingBottom: "0px", borderTopWidth: "0px", borderBottomWidth: "0px", boxSizing: "border-box" };
+    const expanded = { height: `${fullH}px`, opacity: 1, paddingTop: cs?.paddingTop || "0px", paddingBottom: cs?.paddingBottom || "0px", borderTopWidth: cs?.borderTopWidth || "0px", borderBottomWidth: cs?.borderBottomWidth || "0px", boxSizing: "border-box" };
     panel.style.overflow = "hidden";
+    const shrinkPx = !opening ? fullH : 0;
+    let sharedScrollSync = null;
+    if (shrinkPx > 0.5 && targetScrollTop === null && window.collapseAnim?.syncCollapseScroll) {
+      sharedScrollSync = window.collapseAnim.syncCollapseScroll(panel, shrinkPx);
+    } else {
+      window.collapseAnim?.cancelCollapseScroll?.(panel);
+    }
     const anim = panel.animate(opening ? [collapsed, expanded] : [expanded, collapsed], { duration, easing });
-    let scrollAborted = false;
-    let detachScrollInterrupt = null;
+    let scrollAborted = false, detachScrollInterrupt = null, restorePadBottom = null;
     const stopScrollSync = (aborted = false) => {
       if (aborted) scrollAborted = true;
-      if (entry.scrollRaf) {
-        window.cancelAnimationFrame?.(entry.scrollRaf);
-        entry.scrollRaf = 0;
-      }
-      if (detachScrollInterrupt) {
-        detachScrollInterrupt();
-        detachScrollInterrupt = null;
-      }
-      if (scroller && activeScrollAnimMap.get(scroller) === entry) {
-        activeScrollAnimMap.delete(scroller);
-      }
+      sharedScrollSync?.stop?.(aborted); sharedScrollSync = null;
+      restorePadBottom?.(); restorePadBottom = null;
+      if (entry.scrollRaf) { window.cancelAnimationFrame?.(entry.scrollRaf); entry.scrollRaf = 0; }
+      detachScrollInterrupt?.(); detachScrollInterrupt = null;
+      if (scroller && activeScrollAnimMap.get(scroller) === entry) activeScrollAnimMap.delete(scroller);
     };
     const entry = { anim, origOverflow, scrollRaf: 0, abortScroll: () => stopScrollSync(true) };
     foldAnimMap.set(panel, entry);
     if (scroller && targetScrollTop !== null && typeof window.requestAnimationFrame === "function") {
+      const maxScroll = Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0));
+      targetScrollTop = Math.min(targetScrollTop, Math.max(0, maxScroll - shrinkPx));
+      const extraPad = Math.max(0, shrinkPx - maxScroll);
+      if (extraPad > 0.5 && scroller.style) {
+        const origPad = scroller.style.paddingBottom;
+        const basePad = parseFloat(window.getComputedStyle?.(scroller)?.paddingBottom || "0") || 0;
+        scroller.style.paddingBottom = `${basePad + extraPad}px`;
+        restorePadBottom = () => { scroller.style.paddingBottom = origPad; };
+      }
       activeScrollAnimMap.set(scroller, entry);
       const interruptTarget = mainEl || scroller;
       if (typeof interruptTarget.addEventListener === "function") {
@@ -1527,8 +1538,18 @@
     const previousGroupOpen = new Map();
     const previousRawOpen = new Map();
     const previousVerifyOpen = new Map();
+    const previousBubbles = new Map();
     let prevOpenFolds = 0;
     if (sameCard) {
+      for (const b of mainEl.querySelectorAll?.("[data-ctx-bubble][data-ctx-job-id]") || []) {
+        const jid = b.dataset?.ctxJobId;
+        if (!jid) continue;
+        const h = typeof b.getBoundingClientRect === "function" ? b.getBoundingClientRect().height : 0;
+        previousBubbles.set(`${jid}:${b.dataset?.ctxTarget || ""}`, {
+          status: b.dataset?.ctxSummaryStatus || "",
+          height: h,
+        });
+      }
       for (const card of mainEl.querySelectorAll(selector)) {
         const scroll = card.querySelector(".td-chat-scroll");
         const openNow = isDetailsOpen(card);
@@ -1598,9 +1619,56 @@
     for (const pair of mainEl.querySelectorAll(".td-chat-fold-pair")) {
       nextOpenFolds += bindFoldPair(pair, previousRawOpen, previousVerifyOpen, storedRaw, storedVerify);
     }
+    if (!sameCard) activeSummaryMorphs.clear();
+    if (sameCard && !prefersReducedMotion() && (previousBubbles.size || activeSummaryMorphs.size)) {
+      const now = nowMs();
+      for (const [k, rec] of activeSummaryMorphs.entries()) {
+        if ((now - rec.startMs) >= rec.duration + 120) activeSummaryMorphs.delete(k);
+      }
+      for (const b of mainEl.querySelectorAll?.("[data-ctx-bubble][data-ctx-job-id]") || []) {
+        const key = `${b.dataset?.ctxJobId || ""}:${b.dataset?.ctxTarget || ""}`;
+        const prev = previousBubbles.get(key);
+        const inflight = activeSummaryMorphs.get(key);
+        const justReady = Boolean(prev && prev.status !== "ready" && b.dataset?.ctxSummaryStatus === "ready");
+        const resumeInflight = Boolean(inflight && b.dataset?.ctxSummaryStatus === "ready" && (now - inflight.startMs) < (inflight.duration - 16));
+        if (!justReady && !resumeInflight) continue;
+        const nextH = typeof b.getBoundingClientRect === "function" ? b.getBoundingClientRect().height : 0;
+        const resuming = resumeInflight && !justReady;
+        const startH = resuming ? inflight.startH : (prev?.height || 0);
+        const startMs = resuming ? inflight.startMs : now;
+        const duration = resuming ? inflight.duration : 380;
+        const elapsed = resuming ? Math.max(0, now - startMs) : 0;
+        if (startH > 0 && nextH > 0 && Math.abs(startH - nextH) > 2 && typeof b.animate === "function") {
+          const morphRec = { startH, targetH: nextH, startMs, duration };
+          activeSummaryMorphs.set(key, morphRec);
+          b.style.overflow = "hidden";
+          const anim = b.animate(
+            [{ height: `${startH}px` }, { height: `${nextH}px` }],
+            { duration, delay: -elapsed, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          );
+          let done = false, timer = 0;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (timer) window.clearTimeout?.(timer);
+            if (activeSummaryMorphs.get(key) === morphRec) activeSummaryMorphs.delete(key);
+            if (b.isConnected !== false) b.style.overflow = "";
+          };
+          if (anim) anim.onfinish = anim.oncancel = finish;
+          timer = window.setTimeout(finish, Math.max(40, duration - elapsed) + 80);
+        }
+        if (justReady) {
+          b.querySelector?.(".td-chat-text")?.classList?.add("td-summary-enter");
+          b.querySelector?.(".td-chat-fold-pair")?.classList?.add("td-summary-enter");
+          for (const p of b.querySelectorAll?.(".td-chat-head .pill") || []) {
+            p.classList?.add("td-pill-morph");
+          }
+        }
+      }
+    }
     if (sameCard) {
       mainEl.scrollTop = outerTop;
-      const suppressAutoScroll = (nowMs() - state.lastFoldToggleAt < 800) || nextOpenFolds > prevOpenFolds;
+      const suppressAutoScroll = (nowMs() - state.lastFoldToggleAt < 800) || nextOpenFolds > prevOpenFolds || activeSummaryMorphs.size > 0;
       if (!suppressAutoScroll && outerNearBottom && mainEl.scrollHeight > mainEl.clientHeight && mainEl.scrollHeight > prevOuterHeight) {
         mainEl.scrollTo({ top: mainEl.scrollHeight, behavior: "smooth" });
       }

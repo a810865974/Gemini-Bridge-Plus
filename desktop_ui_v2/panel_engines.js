@@ -664,7 +664,6 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       t("eng.guideVerification"),
       t("eng.guideRoundLimit", { limit: limitLabel }),
       t("eng.guideRoundtable", { codex: codex.shortName, agy: agy.shortName }),
-      t("eng.guideSplitting"),
       t("eng.guideEngineDivision", { codex: codex.shortName, agy: agy.shortName }),
     ].join("\n");
   }

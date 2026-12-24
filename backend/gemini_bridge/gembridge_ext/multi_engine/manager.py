@@ -7,6 +7,7 @@ from .agy_runner import (
     _AGY_EFFORT_SUFFIX_RE,
     _is_orchestrator_model,
 )
+from .agy_acp import AgyAcpClient
 from .codex_rpc import CodexRpcClient
 from .config import get_multi_engine_config
 from .gemini_web_runner import close_gemini_web_driver
@@ -44,6 +45,7 @@ class MultiEngineManager:
     def __init__(self, state: Path) -> None:
         self.state = state.resolve()
         self.codex = CodexRpcClient()
+        self.agy = AgyAcpClient()
         self._hud = HudSummarizer(self.state, self)
         self._hud_summary_workers: set[asyncio.Task] = self._hud.workers
         self._hud_summary_keys: dict[str, set[tuple[Any, str]]] = self._hud.summary_keys
@@ -592,6 +594,7 @@ class MultiEngineManager:
         wait_sec: int | None = None,
         explicit_override: bool = False,
         session_policy: str = "auto",
+        review: bool = False,
         cp_store: CheckpointStore | None = None,
         connection_id: str = "",
         _resolved_params: tuple[str, str, str, dict[str, Any]] | None = None,
@@ -617,6 +620,7 @@ class MultiEngineManager:
             wait_sec=wait_sec,
             explicit_override=explicit_override,
             session_policy=session_policy,
+            review=review,
             cp_store=cp_store,
             connection_id=connection_id,
             _resolved_params=_resolved_params,
@@ -742,6 +746,7 @@ class MultiEngineManager:
         await self._job_registry.cancel_and_drain_workers()
         await self._hud.cancel_workers()
         await self.codex.close()
+        await self.agy.close()
         try:
             await close_gemini_web_driver()
         except Exception:

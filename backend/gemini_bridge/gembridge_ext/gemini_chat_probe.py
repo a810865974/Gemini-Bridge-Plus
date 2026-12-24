@@ -419,7 +419,8 @@ def _resolve_turn_id_locked(
         state["last_gen_true_ts"] = now
         state["idle_since_ts"] = 0.0
         if state["settled"]:
-            state["active_tid"] = _next_epoch_turn_id_locked(base_tid, state["active_tid"])
+            if not same_tab_same_seq:
+                state["active_tid"] = _next_epoch_turn_id_locked(base_tid, state["active_tid"])
             state["settled"] = False
         return state["active_tid"]
 

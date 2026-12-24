@@ -285,3 +285,43 @@ test("live changed files render clickable prefix icons, per-file +/- stats, and 
   assert.match(list.innerHTML, /\+3/);
   assert.match(list.innerHTML, /-2/);
 });
+
+test("live changed files merge with existing checkpoint diffs without dropping new files", () => {
+  const { state, list, renderSidebar } = fixture();
+  // state.diffs already contains src/a.js (+1 -1) from pre-mutation checkpoint
+  state.card.steps = [{
+    jobId: "me_2",
+    jobStatus: "running",
+    liveChangedFiles: [
+      { path: "src/a.js", state: "edited", added: 10, removed: 2, rev: 2 },
+      { path: "src/new_file.py", state: "editing", rev: 1 },
+    ],
+  }];
+  renderSidebar();
+  assert.match(list.innerHTML, /data-view="livefile:0"/);
+  assert.match(list.innerHTML, /data-view="livefile:1"/);
+  assert.match(list.innerHTML, /new_file\.py/);
+  assert.match(list.innerHTML, /\+10/);
+  assert.ok(!list.innerHTML.includes('data-view="file:0"'), "matched diff should yield to live entry");
+});
+
+test("applyLive refreshes main diff view when viewing a livefile whose rev changes", () => {
+  const { state, main, applyLive } = fixture();
+  state.selectedView = "livefile:0";
+  state.card.steps = [{
+    jobId: "me_rev",
+    jobStatus: "running",
+    liveChangedFiles: [{ path: "src/a.js", state: "edited", added: 2, removed: 1, rev: 1 }],
+  }];
+  state.liveDiffs.set("me_rev:src/a.js", {
+    path: "src/a.js", status: "modified", diff: "@@ -1 +1 @@\n-old\n+new", truncated: false,
+    _liveSig: "edited:2:1:1",
+  });
+  const writesBefore = main.writes;
+  applyLive([{
+    jobId: "me_rev",
+    status: "running",
+    liveChangedFiles: [{ path: "src/a.js", state: "edited", added: 2, removed: 1, rev: 2 }],
+  }]);
+  assert.ok(main.writes > writesBefore, "applyLive should invoke renderMain for active livefile view");
+});

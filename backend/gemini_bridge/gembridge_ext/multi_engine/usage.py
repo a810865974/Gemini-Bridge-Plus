@@ -17,16 +17,25 @@ def _normalize_token_usage(raw: Any) -> dict[str, Any] | None:
         return 0
 
     inp = _int_of("inputTokens", "input_tokens", "promptTokens", "prompt_tokens")
-    cached = _int_of("cachedInputTokens", "cached_input_tokens", "cache_read_tokens", "cacheReadTokens")
+    cached = _int_of(
+        "cachedInputTokens", "cached_input_tokens",
+        "cache_read_tokens", "cacheReadTokens",
+        "cachedReadTokens", "cached_read_tokens",
+    )
     out = _int_of("outputTokens", "output_tokens", "completionTokens", "completion_tokens")
-    reasoning = _int_of("reasoningOutputTokens", "reasoningTokens", "reasoning_tokens", "thinking_tokens", "thinkingTokens")
+    reasoning = _int_of(
+        "reasoningOutputTokens", "reasoningTokens", "reasoning_tokens",
+        "thinking_tokens", "thinkingTokens", "thoughtTokens", "thought_tokens",
+    )
     total = _int_of("totalTokens", "total_tokens")
     if total == 0 and (inp or out or reasoning):
         total = inp + out + reasoning
     if not any((inp, cached, out, reasoning, total)):
         return None
-    # AGY/Anthropic reports `cache_read_tokens` disjoint from `input_tokens`; Codex includes cached inside `inputTokens`.
-    disjoint_cache = ("cache_read_tokens" in raw or "cacheReadTokens" in raw) or (cached > inp)
+    # AGY/Anthropic reports `cache_read_tokens`/`cachedReadTokens` disjoint from `input_tokens`; Codex includes cached inside `inputTokens`.
+    disjoint_cache = any(
+        k in raw for k in ("cache_read_tokens", "cacheReadTokens", "cachedReadTokens", "cached_read_tokens")
+    ) or (cached > inp)
     denom = (inp + cached) if disjoint_cache else inp
     cache_hit_pct = min(100.0, round((cached / denom) * 100.0, 1)) if denom > 0 else None
     return {

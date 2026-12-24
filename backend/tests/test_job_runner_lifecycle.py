@@ -532,5 +532,44 @@ class TestJobRunnerLifecycle(unittest.TestCase):
         self.assertEqual(set(real_mgr._done_events.keys()), {job_id})
 
 
+class TestBuildJobPromptReviewFlag(unittest.TestCase):
+    def test_build_job_prompt_review_flag_guards(self) -> None:
+        import tempfile
+        from types import SimpleNamespace
+        from gemini_bridge.gembridge_ext.multi_engine.delegate_guard import EXTERNAL_REVIEW_CHECKLIST_HINT
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = dict(
+                norm_verify_cmds=[],
+                target_files=None,
+                anchors=None,
+                eng="gemini_web",
+                project_root=Path(tmp),
+                compact_prompt=False,
+                inject_repo_map=False,
+                project_id="demo",
+                session_route=SimpleNamespace(handoff_block=""),
+                auto_outline_block="",
+                guard_enabled=False,
+                tracked_files=[],
+                prompt_max_chars=120_000,
+            )
+            p_hit = job_runner._build_job_prompt(
+                **base, readonly=True, review=True, effective_conv_id="", relay_clean="", is_roundtable=False, visible_prompt="请审查 diff",
+            )
+            self.assertIn(EXTERNAL_REVIEW_CHECKLIST_HINT, p_hit)
+
+            for label, overrides in [
+                ("review_false", dict(readonly=True, review=False, effective_conv_id="", relay_clean="", is_roundtable=False, visible_prompt="普通咨询")),
+                ("write_job", dict(readonly=False, review=True, effective_conv_id="", relay_clean="", is_roundtable=False, visible_prompt="改代码")),
+                ("followup", dict(readonly=True, review=True, effective_conv_id="conv-1", relay_clean="", is_roundtable=False, visible_prompt="复审")),
+                ("relay_roundtable", dict(readonly=True, review=True, effective_conv_id="", relay_clean="peer reply", is_roundtable=False, visible_prompt="讨论")),
+                ("take_roundtable", dict(readonly=True, review=True, effective_conv_id="", relay_clean="", is_roundtable=True, visible_prompt="讨论")),
+                ("dedup", dict(readonly=True, review=True, effective_conv_id="", relay_clean="", is_roundtable=False, visible_prompt="检查简单需求复杂实现")),
+            ]:
+                out = job_runner._build_job_prompt(**base, **overrides)
+                self.assertNotIn(EXTERNAL_REVIEW_CHECKLIST_HINT, out, msg=f"unexpected hint for {label}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ from typing import Any
 import uuid
 
 from ...settings import read_json, write_json
+from .agy_acp import _should_use_agy_acp, run_agy_acp_probe
 from .agy_runner import _fetch_agy_models_official
 from .codex_rpc import CodexRpcClient
 from .common import (
@@ -27,6 +28,9 @@ from ..copilot_web.driver import get_copilot_web_status
 from .gemini_web_runner import get_gemini_web_status
 from .prompt_hygiene import _resolve_cli_binary
 from .quota import _fetch_agy_quota_official, _parse_codex_quota_payload
+
+_DEFAULT_AGY_QUOTA_FN = _fetch_agy_quota_official
+_DEFAULT_AGY_MODELS_FN = _fetch_agy_models_official
 
 _MODEL_PROBE_TIMEOUT = 25.0
 _QUOTA_5H_SLOTS = (
@@ -108,6 +112,28 @@ class QuotaModelsManager:
             return await fn(probe)
         finally:
             await probe.close()
+
+    async def _fetch_agy_quota(self, *, timeout: float = 15.0) -> dict[str, Any]:
+        agy = getattr(self._mgr, "agy", None) if self._mgr is not None else None
+        if _should_use_agy_acp(agy, method_name="get_usage", fallback_fn=_fetch_agy_quota_official, default_fallback=_DEFAULT_AGY_QUOTA_FN):
+            try:
+                res = await asyncio.wait_for(run_agy_acp_probe(self._mgr, lambda c: c.get_usage(timeout=timeout), method_name="get_usage"), timeout=timeout)
+                if isinstance(res, dict) and res.get("ok"):
+                    return res
+            except Exception:
+                pass
+        return await _fetch_agy_quota_official()
+
+    async def _fetch_agy_models(self, *, timeout: float = 15.0) -> dict[str, Any]:
+        agy = getattr(self._mgr, "agy", None) if self._mgr is not None else None
+        if _should_use_agy_acp(agy, method_name="list_models", fallback_fn=_fetch_agy_models_official, default_fallback=_DEFAULT_AGY_MODELS_FN):
+            try:
+                items = await asyncio.wait_for(run_agy_acp_probe(self._mgr, lambda c: c.list_models(), method_name="list_models"), timeout=timeout)
+                if isinstance(items, list) and items:
+                    return {"ok": True, "models": items, "error": ""}
+            except Exception:
+                pass
+        return await _fetch_agy_models_official()
 
     def quota_cache_path(self) -> Path:
         return self._state / QUOTA_CACHE_FILENAME
@@ -413,9 +439,9 @@ class QuotaModelsManager:
             if target_eng == "codex":
                 codex_res = await _read_codex()
             elif target_eng == "agy":
-                agy_res = await _fetch_agy_quota_official()
+                agy_res = await self._fetch_agy_quota()
             else:
-                tasks: list[tuple[str, Any]] = [("codex", _read_codex()), ("agy", _fetch_agy_quota_official())]
+                tasks: list[tuple[str, Any]] = [("codex", _read_codex()), ("agy", self._fetch_agy_quota())]
                 if need_web:
                     markers.append(self._touch_inflight_marker("gemini_web"))
                     tasks.append(("web", self._read_gemini_web_quota(cfg, force_reload=bool(force), engine="gemini_web")))
@@ -462,7 +488,7 @@ class QuotaModelsManager:
                                 if rem <= 0 and isinstance(info.get("resetsAt"), (int, float)) and self._mgr is not None:
                                     self._mgr._record_cooldown("codex", float(info["resetsAt"]), f"{slot_key}_exhausted")
                 elif engine == "agy":
-                    parsed = await asyncio.wait_for(_fetch_agy_quota_official(), timeout=22.0)
+                    parsed = await asyncio.wait_for(self._fetch_agy_quota(timeout=12.0), timeout=22.0)
                     if parsed.get("ok"):
                         for slot_key, out_key in (("agy5h", "agy5h"), ("agy7d", "agy7d")):
                             info = parsed.get(slot_key) or {}
@@ -627,7 +653,7 @@ class QuotaModelsManager:
         return dict(snapshot)
 
     async def fetch_models(self, prev_disk: dict[str, Any]) -> dict[str, Any]:
-        fetch_agy_models = _fetch_agy_models_official
+        fetch_agy_models = self._fetch_agy_models
 
         async def _read_codex_models() -> dict[str, Any]:
             try:
@@ -750,7 +776,7 @@ class QuotaModelsManager:
             bin_path = _resolve_cli_binary("agy")
             if not bin_path:
                 return _engine_test_result(False, "agy", "", "未找到本机 agy CLI（请安装官方 Antigravity CLI 并在终端执行 agy 完成登录）")
-            res = await _fetch_agy_quota_official()
+            res = await self._fetch_agy_quota()
             ms = int((time.monotonic() - t0) * 1000)
             if res.get("ok"):
                 self._persist_test_quota("agy", res)

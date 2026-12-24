@@ -522,6 +522,11 @@ def attach_write_tool_pilot_guard(
         content = str(req_args.get("content") or "")
         line_count = len(content.splitlines()) if content else 0
         wm = build_write_tool_pilot_guard(state_dir, changed_files=[path_str], diff_lines=line_count)
+        _, audit_decision = classify_closed_loop_review(
+            "smart", changed_files=[path_str], diff_lines=line_count, gemini_web_enabled=True,
+        )
+        if audit_decision == "needed":
+            return f"{raw}\n{wm}\n{HOST_SELF_AUDIT_HINT}"
         return f"{raw}\n{wm}"
 
     if not isinstance(raw, dict):
@@ -579,9 +584,22 @@ def attach_write_tool_pilot_guard(
             changed_files=changed_paths,
             diff_lines=diff_lines,
         )
+        _, audit_decision = classify_closed_loop_review(
+            "smart",
+            changed_files=changed_paths,
+            diff_lines=diff_lines,
+            gemini_web_enabled=True,
+        )
+        if audit_decision == "needed":
+            raw["selfAuditHint"] = HOST_SELF_AUDIT_HINT
     return raw
 
 
+REVIEW_CHECKLIST_ITEMS = "多余过程、死代码、重复/多次引用、负限制、简单需求复杂实现"
+HOST_SELF_AUDIT_HINT = (
+    f"[自审] 交稿前确认自检全绿，并主控快审 diff：查调用链上下游、高频短路、{REVIEW_CHECKLIST_ITEMS}"
+)
+EXTERNAL_REVIEW_CHECKLIST_HINT = f"[代码审查附加核查] {REVIEW_CHECKLIST_ITEMS}"
 TURN_DISPATCH_REMINDER = (
     "[REMINDER] 凡动码、派子引擎（含只读分析）或提改码规划/阶段路线（含分析/选项确认），回复末尾必附紧凑引用块（每任务/阶段一行，6个全角空格分隔，不用·或冒号，不写理由和额度）："
     "> `任务名`　　　　　　低/中/高难度　　　　　　<实际或拟派编写方>编写　　　　　　<实际或拟派审核模型与档位>审核或无审核（规划期也须写明具体拟派模型与档位，严禁写待定；执行后对齐实测不写死；仅无动码无派活无规划的纯问答省略）"
@@ -683,7 +701,7 @@ def attach_turn_first_call_reminder(
     turn_key: str | None = None,
 ) -> Any:
     """Attach a 1-shot dispatch reminder (and live pilotGuard) on the first MCP call of each turn/session."""
-    if not isinstance(raw, dict):
+    if not isinstance(raw, (dict, str)):
         return raw
     key = _resolve_turn_reminder_key(session=session, turn_key=turn_key)
     if not key:
@@ -695,16 +713,18 @@ def attach_turn_first_call_reminder(
         _SEEN_REMINDER_KEYS[key] = True
         while len(_SEEN_REMINDER_KEYS) > _SEEN_REMINDER_MAX:
             _SEEN_REMINDER_KEYS.popitem(last=False)
+    if state_dir is not None:
+        try:
+            trigger_host_quota_refresh_async(state_dir)
+        except Exception:
+            pass
+    if isinstance(raw, str):
+        return f"{raw}\n{TURN_DISPATCH_REMINDER}"
     out = dict(raw)
     out.setdefault("dispatchReminder", TURN_DISPATCH_REMINDER)
     if "pilotGuard" not in out and state_dir is not None:
         try:
             out["pilotGuard"] = build_write_tool_pilot_guard(state_dir)
-        except Exception:
-            pass
-    if state_dir is not None:
-        try:
-            trigger_host_quota_refresh_async(state_dir)
         except Exception:
             pass
     return out
