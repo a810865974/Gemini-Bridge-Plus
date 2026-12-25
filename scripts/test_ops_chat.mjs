@@ -2020,3 +2020,46 @@ test("replaceCard reconciles keyed turns incrementally: preserves untouched node
   assert.strictEqual(stream.children[0], node1);
   assert.notStrictEqual(stream.children[1], node2);
 });
+
+test("git_read multi-file diff renders filename pills with full-path titles", () => {
+  const window = {};
+  runInNewContext(source, { window });
+  const repo = "E:\\job\\repo";
+  const summary = `检查 Git 仓库: ${JSON.stringify(["diff", "--", "desktop_ui_v2/ops_chat.js", "desktop_ui_v2/task_detail.js"])} · ${repo}, ${repo}\\desktop_ui_v2\\ops_chat.js, ${repo}\\desktop_ui_v2\\task_detail.js`;
+  const html = window.opsChat.stepContent({ action: "git_read", summary }, escapeHtml, "zh-CN");
+  assert.match(html, /<strong>查看差异 · 2 个文件<\/strong>/);
+  assert.match(html, /class="td-file-pill-row"/);
+  assert.ok(html.includes(`title="${repo}\\desktop_ui_v2\\ops_chat.js"><span>ops_chat.js</span>`));
+  assert.ok(html.includes(`title="${repo}\\desktop_ui_v2\\task_detail.js"><span>task_detail.js</span>`));
+});
+
+test("AGY structured subSteps expand while running and fold on completion with pills and exitCode", () => {
+  const window = { localStorage: { getItem: () => null, setItem() {} } };
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+  const subSteps = [
+    { id: "c1", callId: "c1", action: "edit_file", summary: "ops_chat.js", status: "ok", running: false, createdAt: "2026-12-25T10:00:01Z", paths: ["desktop_ui_v2/ops_chat.js"], exitCode: null },
+    { id: "c2", callId: "c2", action: "run_command", summary: "node --test", status: "error", running: false, createdAt: "2026-12-25T10:00:02Z", paths: [], exitCode: 1 },
+  ];
+  const opts = {
+    unifiedStream: true, lang: "zh-CN", esc: escapeHtml, formatTime: () => "",
+    formatAction: (a) => window.gbLabels.formatActionLabel(a, "zh-CN"),
+    formatStatus: (s) => window.gbLabels.formatStepStatus(s, "zh-CN"),
+    renderStep: (st) => `<div class="step">${window.opsChat.stepContent(st, escapeHtml, "zh-CN")}</div>`,
+  };
+  const runningHtml = window.opsChat.render([{
+    id: "st_agy_run", action: "agent_delegate", engine: "agy", jobId: "me_agy_1", status: "running",
+    jobRef: { jobId: "me_agy_1", engine: "agy", status: "running", subSteps },
+  }], opts).entriesHtml;
+  assert.match(runningHtml, /aria-expanded="true" data-reply-raw-key="substeps:me_agy_1" data-substeps-running="1"/);
+  assert.doesNotMatch(runningHtml, /data-fold-panel-key="substeps:me_agy_1" hidden/);
+  assert.match(runningHtml, /class="td-file-pill-row"[\s\S]*ops_chat\.js/);
+  assert.match(runningHtml, /退出码 1/);
+
+  const doneHtml = window.opsChat.render([{
+    id: "st_agy_done", action: "agent_delegate", engine: "agy", jobId: "me_agy_2", status: "completed",
+    jobRef: { jobId: "me_agy_2", engine: "agy", status: "completed", subSteps },
+  }], opts).entriesHtml;
+  assert.match(doneHtml, /展开执行过程（2 步）/);
+  assert.match(doneHtml, /aria-expanded="false" data-reply-raw-key="substeps:me_agy_2"/);
+  assert.match(doneHtml, /data-fold-panel-key="substeps:me_agy_2" hidden/);
+});

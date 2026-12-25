@@ -656,6 +656,7 @@ class MultiEngineManager:
                     "fullLogPath": str(job.get("fullLogPath") or "")[:500],
                     "assistantPreview": _clean_hud_text(assistant_text),
                     "changedFiles": job.get("changedFiles") or [],
+                    "subSteps": job.get("subSteps") or [],
                     "promptUiSummary": job.get("promptUiSummary") or "",
                     "promptUiSummaryModel": job.get("promptUiSummaryModel") or "",
                     "promptUiSummaryStatus": job.get("promptUiSummaryStatus") or "",

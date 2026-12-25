@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from .command_policy import command_allow_options, command_prefix, valid_prefixes
-from .control_store_usage import fetch_rows_by_job_ids, is_stale_gemini_web_row, usage_row_to_dict
+from .control_store_usage import (
+    compact_sub_steps_json, fetch_rows_by_job_ids, is_stale_gemini_web_row, usage_row_to_dict,
+)
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .note_routing import NoteRouting, Problem, stamp
 from .settings import read_json
@@ -452,7 +454,8 @@ class Store(NoteRouting):
                         ui_title_model TEXT DEFAULT '',
                         ui_title_status TEXT DEFAULT '',
                         assistant_preview TEXT DEFAULT '',
-                        changed_files_json TEXT DEFAULT ''
+                        changed_files_json TEXT DEFAULT '',
+                        sub_steps_json TEXT DEFAULT ''
                     );
                     CREATE INDEX IF NOT EXISTS engine_usage_ts ON engine_usage_records(finished_ts DESC);
                     CREATE INDEX IF NOT EXISTS idx_engine_usage_project_ts ON engine_usage_records(project_id, finished_ts DESC);
@@ -466,6 +469,11 @@ class Store(NoteRouting):
                     PRAGMA user_version = 2;
                     COMMIT;
                 """)
+                usage_cols = {
+                    row[1] for row in db.execute("PRAGMA table_info(engine_usage_records)").fetchall()
+                }
+                if "sub_steps_json" not in usage_cols:
+                    db.execute("ALTER TABLE engine_usage_records ADD COLUMN sub_steps_json TEXT DEFAULT ''")
                 if cur_user_ver < 2:
                     db.execute("PRAGMA optimize")
                 schema_ver = int(db.execute("PRAGMA schema_version").fetchone()[0] or 0)
@@ -2000,8 +2008,8 @@ class Store(NoteRouting):
                     ui_summary, ui_summary_model, ui_summary_status, ui_review_json,
                     prompt_ui_summary, prompt_ui_summary_model, prompt_ui_summary_status,
                     take_ui_summary, take_ui_summary_model, take_ui_summary_status,
-                    ui_title, ui_title_model, ui_title_status, assistant_preview, changed_files_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ui_title, ui_title_model, ui_title_status, assistant_preview, changed_files_json, sub_steps_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     job_id,
                     started_ts,
@@ -2027,6 +2035,7 @@ class Store(NoteRouting):
                     *summary_fields,
                     str(record.get("assistantPreview") or "")[:24000],
                     json.dumps(record.get("changedFiles") or [], ensure_ascii=False),
+                    compact_sub_steps_json(record.get("subSteps")),
                 ),
             )
             db.execute("DELETE FROM engine_live_prompts WHERE job_id=?", (job_id,))

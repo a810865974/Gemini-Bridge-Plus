@@ -35,6 +35,63 @@ def parse_changed_files_json(raw) -> list[str]:
     return [str(item) for item in parsed if item is not None and str(item).strip()]
 
 
+def parse_sub_steps_json(raw) -> list[dict[str, Any]]:
+    try:
+        parsed = json.loads(raw or "[]")
+    except (TypeError, ValueError, RecursionError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, dict)]
+
+
+def compact_sub_steps(
+    raw, *, max_items: int = 80, max_summary_chars: int = 240, max_total_chars: int = 48000,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw, list) or not raw:
+        return []
+    out: list[dict[str, Any]] = []
+    total_chars = 2
+    for item in raw[:max_items]:
+        if not isinstance(item, dict):
+            continue
+        paths = [
+            str(p).strip()[:240]
+            for p in (item.get("paths") or ())
+            if p is not None and str(p).strip()
+        ][:12]
+        exit_code = item.get("exitCode")
+        if not (isinstance(exit_code, int) and not isinstance(exit_code, bool)):
+            exit_code = None
+        clean: dict[str, Any] = {
+            "id": str(item.get("id") or item.get("callId") or "")[:120],
+            "callId": str(item.get("callId") or item.get("id") or "")[:120],
+            "action": str(item.get("action") or "tool")[:64],
+            "summary": str(item.get("summary") or "")[:max_summary_chars],
+            "status": str(item.get("status") or "ok")[:32],
+            "running": bool(item.get("running", False)),
+            "createdAt": str(item.get("createdAt") or "")[:40],
+            "durationMs": max(0, int(item.get("durationMs") or 0)),
+            "paths": paths,
+            "exitCode": exit_code,
+        }
+        est = len(json.dumps(clean, ensure_ascii=False, separators=(",", ":"))) + 1
+        if out and total_chars + est > max_total_chars:
+            break
+        out.append(clean)
+        total_chars += est
+    return out
+
+
+def compact_sub_steps_json(
+    raw, *, max_items: int = 80, max_summary_chars: int = 240, max_total_chars: int = 48000,
+) -> str:
+    items = compact_sub_steps(
+        raw, max_items=max_items, max_summary_chars=max_summary_chars, max_total_chars=max_total_chars,
+    )
+    return json.dumps(items, ensure_ascii=False, separators=(",", ":")) if items else ""
+
+
 def usage_row_to_dict(
     row, *, row_status, include_previews, include_handoff_content, parse_review_json, stamp_fn,
 ) -> dict[str, Any]:
@@ -79,6 +136,11 @@ def usage_row_to_dict(
         "threadId": r["thread_id"] or "",
         "summaryPreview": (r["summary_preview"] or "") if include_previews else "",
         "changedFiles": parse_changed_files_json(r["changed_files_json"]),
+        "subSteps": (
+            parse_sub_steps_json(r["sub_steps_json"])
+            if include_previews and "sub_steps_json" in r.keys()
+            else []
+        ),
         **({
             "assistantPreview": (r["assistant_preview"] or "") if include_previews else "",
         } if include_handoff_content else {}),

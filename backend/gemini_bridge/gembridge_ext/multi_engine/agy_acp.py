@@ -297,24 +297,33 @@ def _handle_acp_tool_call(turn: TurnRuntime, update: dict[str, Any], kind: str, 
 
     if is_cmd:
         if completed or failed:
-            turn.progress("command_done")
             code = next((src[k] for src in (out_dict, update) for k in ("exit_code", "exitCode", "ExitCode") if src.get(k) is not None), None)
             try:
                 exit_code = int(code)
             except (TypeError, ValueError):
                 exit_code = 1 if failed or error_val else 0
             output = next((src[k] for src in (out_dict, update) for k in ("output", "stdout", "stderr") if isinstance(src.get(k), str) and src[k]), None)
-            turn.tool_result(kind="command", name=name, command=str(cmd or name), exit_code=exit_code, output=str(output or content_text or error_val or raw_out or ""))
+            cmd_failed = bool(failed or error_val or (exit_code is not None and exit_code != 0))
+            progress("command_done", command=cmd or name, name=name, failed=cmd_failed)
+            turn.tool_result(
+                kind="command", name=name, command=str(cmd or name), exit_code=exit_code,
+                output=str(output or content_text or error_val or raw_out or ""),
+                operation_id=tc_id, failed=cmd_failed,
+            )
         else:
             started, state["started"] = not state["started"], True
-            progress("command", command=cmd or name, started=started)
+            progress("command", command=cmd or name, name=name, started=started)
         return True
 
+    tool_paths = _collect_acp_file_paths(args, state["locations"], update.get("content"))
     if is_file_tool:
         fstate = "failed" if (failed or error_val) else ("edited" if completed else "editing")
-        for path in _collect_acp_file_paths(args, state["locations"], update.get("content")):
+        for path in tool_paths:
             turn.file_changed(path=path, state=fstate)
-    turn.progress("tool_done", name=name) if (completed or failed) else progress("tool", name=name, params=args or None)
+    if completed or failed:
+        progress("tool_done", name=name, params=args or None, paths=tool_paths, failed=bool(failed or error_val))
+    else:
+        progress("tool", name=name, params=args or None, paths=tool_paths)
     return True
 
 

@@ -8,45 +8,18 @@ from .runtime import StderrTail, TurnRuntime, _terminate_subprocess_tree, cancel
 # ---------------------------------------------------------------------------
 
 def _codex_item(turn, item, method, item_id):
-    op_id = item.get("id")
+    op_id = item.get("id") or item_id
+    op_id_str = str(op_id) if op_id is not None else ""
 
     def progress(operation, **kwargs):
-        if op_id is not None and isinstance(turn, TurnRuntime):
-            return turn.progress_for_step(str(op_id), operation, **kwargs)
-        return turn.progress(operation, **kwargs)
+        if isinstance(turn, TurnRuntime):
+            if op_id_str:
+                return turn.progress_for_step(op_id_str, operation, **kwargs)
+            return turn.progress(operation, **kwargs)
+        filtered = {k: v for k, v in kwargs.items() if k in ("command", "name", "params", "started")}
+        return turn.progress(operation, **filtered)
 
-    kind = item.get("type")
-    if method == "item/completed":
-        if kind == "agentMessage" and isinstance(item.get("text"), str):
-            turn.text(item["text"], str(item.get("id") or item_id or ""), complete=True)
-            turn.record(f"[assistant] {item['text']}")
-        else:
-            turn.record(f"[item:{kind or 'unknown'}]")
-            if kind == "commandExecution":
-                turn.progress("command_done")
-                turn.tool_result(
-                    kind="command", name="commandExecution", command=item.get("command") or "",
-                    exit_code=item.get("exitCode"),
-                    output=item.get("aggregatedOutput") or item.get("output") or item.get("error") or "",
-                )
-            elif kind == "fileChange":
-                fc_state = "edited" if item.get("status", "completed") == "completed" else "failed"
-                for change in item.get("changes") or ():
-                    if isinstance(change, dict) and change.get("path"):
-                        turn.file_changed(path=change["path"], state=fc_state)
-            error = item.get("error")
-            if error:
-                turn.tool_error = str(error.get("message") if isinstance(error, dict) else error)[:180]
-    elif kind == "commandExecution":
-        progress("command", command=item.get("command"), started=method == "item/started")
-    elif kind == "fileChange":
-        turn.progress("edit")
-        for change in item.get("changes") or ():
-            if isinstance(change, dict) and change.get("path"):
-                turn.file_changed(path=change["path"], state="editing")
-    elif kind == "reasoning":
-        turn.progress("reasoning")
-    elif kind in ("mcpToolCall", "dynamicToolCall", "webSearch"):
+    def _extract_tool_params():
         params = item.get("arguments")
         if not isinstance(params, dict):
             action = item.get("action") if isinstance(item.get("action"), dict) else {}
@@ -63,7 +36,60 @@ def _codex_item(turn, item, method, item_id):
                     candidates.append(joined)
             ws_target = next((v.strip() for v in candidates if isinstance(v, str) and v.strip()), None)
             params = {"query": ws_target} if ws_target else None
-        progress("tool", name=str(item.get("tool") or kind), params=params)
+        return params
+
+    kind = item.get("type")
+    if method == "item/completed":
+        if kind == "agentMessage" and isinstance(item.get("text"), str):
+            turn.text(item["text"], str(item.get("id") or item_id or ""), complete=True)
+            turn.record(f"[assistant] {item['text']}")
+        else:
+            turn.record(f"[item:{kind or 'unknown'}]")
+            error = item.get("error")
+            item_status = str(item.get("status") or "").strip().lower()
+            is_failed = bool(error) or item_status in ("failed", "error", "cancelled", "canceled")
+            if kind == "commandExecution":
+                exit_code = item.get("exitCode")
+                cmd_failed = is_failed or (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0)
+                progress("command_done", command=item.get("command") or "", name="commandExecution", failed=cmd_failed)
+                turn.tool_result(
+                    kind="command", name="commandExecution", command=item.get("command") or "",
+                    exit_code=exit_code,
+                    output=item.get("aggregatedOutput") or item.get("output") or error or "",
+                    operation_id=op_id_str, failed=cmd_failed,
+                )
+            elif kind == "fileChange":
+                fc_paths = [
+                    str(change["path"])
+                    for change in (item.get("changes") or ())
+                    if isinstance(change, dict) and change.get("path")
+                ]
+                fc_failed = bool(error) or item.get("status", "completed") != "completed"
+                fc_state = "failed" if fc_failed else "edited"
+                for path in fc_paths:
+                    turn.file_changed(path=path, state=fc_state)
+                progress("edit_done", name="edit_file", paths=fc_paths, failed=fc_failed)
+            elif kind in ("mcpToolCall", "dynamicToolCall", "webSearch"):
+                tool_name = str(item.get("tool") or kind)
+                params = _extract_tool_params()
+                progress("tool_done", name=tool_name, params=params, failed=is_failed)
+            if error:
+                turn.tool_error = str(error.get("message") if isinstance(error, dict) else error)[:180]
+    elif kind == "commandExecution":
+        progress("command", command=item.get("command"), started=method == "item/started")
+    elif kind == "fileChange":
+        fc_paths = [
+            str(change["path"])
+            for change in (item.get("changes") or ())
+            if isinstance(change, dict) and change.get("path")
+        ]
+        progress("edit", name="edit_file", paths=fc_paths)
+        for path in fc_paths:
+            turn.file_changed(path=path, state="editing")
+    elif kind == "reasoning":
+        turn.progress("reasoning")
+    elif kind in ("mcpToolCall", "dynamicToolCall", "webSearch"):
+        progress("tool", name=str(item.get("tool") or kind), params=_extract_tool_params())
 
 
 class CodexRpcClient:

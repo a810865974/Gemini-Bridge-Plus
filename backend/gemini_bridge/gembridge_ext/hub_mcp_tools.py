@@ -982,7 +982,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         engines: list[str] | None = None,
         wait_mode: str = "all",
     ) -> dict[str, Any]:
-        """Read-only consult/explore/brainstorm/review via enabled engines (Codex/AGY/Gemini Web/Copilot Web; no edits). Set review=True for code reviews (appends checklist on R1). Single engine="auto" (dynamic) or fan-out engines=["codex","agy",...] (<=6 explicit names, never "auto") with shared wait_sec/wait_mode ("all"|"any"). Pass precise anchors ([{"path":"a.py","lines":"10-45"}], auto-inlined); batch or split by coupling, and reuse conversation_id on related follow-ups (note external edits; keep same effort on AGY) for cache, else start fresh. Roundtable: R1 moderator_take (UI-only, blind to peers); R2+ relay_context (peer-only, hidden from UI)."""
+        """Read-only consult/explore/brainstorm/review via enabled engines (Codex/AGY/Gemini Web/Copilot Web; no edits). Set review=True for code reviews (appends checklist on R1). Single engine="auto" (dynamic) or fan-out engines=["codex","agy",...] (<=6 explicit names, never "auto") with shared wait_sec/wait_mode ("all"|"any"). Pass precise anchors ([{"path":"a.py","lines":"10-45"}], auto-inlined); batch or split by coupling, and reuse conversation_id only on same-scope follow-ups (note external edits; keep same effort on AGY); start fresh on scope/file-set switch or after heavy turns (except closed-loop reviews governed by the review Skill). Roundtable: R1 moderator_take (UI-only, blind to peers); R2+ relay_context (peer-only, hidden from UI)."""
         if engines is None or (isinstance(engines, (list, tuple)) and len(engines) == 0):
             project_id, _, root = ctx.projects.select(project, None)
             return await _start_agent_job(
@@ -1039,7 +1039,7 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
         session_policy: str = "auto",
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Delegate one workspace edit to Codex/AGY (write lock, checkpoint, git diff, L0 digest). engine="auto" (default) or "codex"/"agy". Scope with target_files/anchors; batch or split by coupling/cold-start, and reuse conversation_id on related follow-ups (note external edits; keep same effort on AGY), else start fresh. Put all tests/checks in verify_cmds (zero-token host run); never ask the sub-engine to run tests in prompt."""
+        """Delegate one workspace edit to Codex/AGY (write lock, checkpoint, git diff, L0 digest). engine="auto" (default) or "codex"/"agy". Scope with target_files/anchors; batch or split by coupling/cold-start, and reuse conversation_id only on same/overlapping-file follow-ups (note external edits; keep same effort on AGY); start fresh on new file sets or after heavy turns. Put all tests/checks in verify_cmds (zero-token host run); never ask the sub-engine to run tests in prompt."""
         project_id, _, root = ctx.projects.select(project, None)
         return await _start_agent_job(
             project_id=project_id,
@@ -1059,6 +1059,12 @@ def _register_multi_engine_tools(ctx, cp_store: CheckpointStore, me_mgr) -> None
             cp_store=cp_store,
             connection_id=_current_connection_id(),
         )
+
+    _register_agent_job_tools(ctx, me_mgr)
+
+
+def _register_agent_job_tools(ctx, me_mgr) -> None:
+    mcp = ctx.mcp
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def agent_job_status(

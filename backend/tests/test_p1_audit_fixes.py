@@ -170,6 +170,144 @@ class TestP1AuditFixes(unittest.TestCase):
         with self.assertRaises(PermissionError):
             rename_without_overwriting(Path("E:/repo/a.txt"), Path("E:/repo/.git/hooks/pre-commit"))
 
+    def test_substeps_in_memory_o1_update_and_terminal_close(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from gemini_bridge.gembridge_ext.multi_engine.job_runner import _JobRunState
+        from gemini_bridge.gembridge_ext.multi_engine.runtime import TurnRuntime
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = object.__new__(_JobRunState)
+            state.project_root = root
+            state.badge = "AGY"
+            state.active_watchdog = None
+            state.cancel_ev = asyncio.Event()
+            state.final_status = "failed"
+            state.job = {"jobId": "me_sub_1", "status": "running", "subSteps": []}
+
+            rt = TurnRuntime(
+                "agy", "", "m", on_text=None, on_progress=state._on_progress,
+                on_event=None, on_token_usage=None, on_tool_result=state._on_tool_result,
+            )
+            rt.progress("reasoning")
+            rt.progress_for_step("tc_1", "command", command="pytest -q", name="run_command", started=True)
+            rt.progress_for_step("tc_2", "tool", name="edit_file", params={"path": str(root / "a.py")}, paths=[str(root / "a.py")])
+            self.assertEqual(len(state.job["subSteps"]), 2)
+            self.assertEqual(state._substep_index, {"tc_1": 0, "tc_2": 1})
+            self.assertTrue(state.job["subSteps"][0]["running"])
+
+            rt.progress_for_step("tc_1", "command_done", command="pytest -q", name="run_command", failed=True)
+            rt.tool_result(kind="command", name="run_command", command="pytest -q", exit_code=2, operation_id="tc_1")
+            self.assertEqual(len(state.job["subSteps"]), 2)
+            self.assertEqual(state.job["subSteps"][0]["status"], "error")
+            self.assertEqual(state.job["subSteps"][0]["exitCode"], 2)
+            self.assertFalse(state.job["subSteps"][0]["running"])
+
+            state._close_running_substeps()
+            self.assertFalse(state.job["subSteps"][1]["running"])
+            self.assertEqual(state.job["subSteps"][1]["status"], "error")
+            self.assertEqual(state.job["subSteps"][1]["paths"], ["a.py"])
+
+    def test_ops_live_and_control_store_substeps_roundtrip(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.gembridge_ext.hub_hud_ops import read_ops_live
+
+        sample_steps = [
+            {"id": "c1", "callId": "c1", "action": "read_file", "summary": "demo.py", "status": "ok",
+             "running": False, "createdAt": "2026-12-25T10:00:00Z", "durationMs": 12, "paths": ["demo.py"], "exitCode": None},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            fake_mgr = MagicMock()
+            fake_mgr.get_job.return_value = {
+                "jobId": "me_live_sub", "engine": "codex", "status": "running",
+                "createdTs": 100.0, "finishedTs": 0.0, "subSteps": sample_steps,
+            }
+            live = read_ops_live(d, {"jobIds": ["me_live_sub"]}, get_multi_engine_manager=lambda _p: fake_mgr)
+            self.assertEqual(len(live["jobs"]), 1)
+            self.assertEqual(live["jobs"][0]["subSteps"], sample_steps)
+
+            store = Store(d / "control.sqlite3")
+            store.record_engine_usage({
+                "jobId": "me_live_sub", "engine": "codex", "status": "completed",
+                "startedTs": 100.0, "finishedTs": 102.0, "subSteps": sample_steps,
+            })
+            with_prev = store.list_engine_usage(job_ids={"me_live_sub"}, include_previews=True)
+            self.assertEqual(with_prev[0]["subSteps"], sample_steps)
+            no_prev = store.list_engine_usage(job_ids={"me_live_sub"}, include_previews=False)
+            self.assertEqual(no_prev[0]["subSteps"], [])
+
+    def test_agy_acp_terminal_usage_does_not_double_count(self) -> None:
+        tu = TurnUsage("agy", None)
+        live_sample = {
+            "inputTokens": 308663,
+            "cachedReadTokens": 1533886,
+            "outputTokens": 21987,
+            "totalTokens": 1864536,
+            "_stepKey": "acp_turn",
+        }
+        tu.update(live_sample, None)
+        terminal_sample = {
+            "inputTokens": 308663,
+            "cachedReadTokens": 1533886,
+            "outputTokens": 21987,
+            "totalTokens": 1864536,
+        }
+        final_usage = tu.update(terminal_sample, None)
+        self.assertEqual(final_usage["inputTokens"], 308663)
+        self.assertEqual(final_usage["cachedInputTokens"], 1533886)
+        self.assertEqual(final_usage["outputTokens"], 21987)
+        self.assertEqual(final_usage["totalTokens"], 1864536)
+
+    def test_substep_edge_cases_paths_no_op_id_and_failed_preservation(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.runtime import (
+            TurnRuntime,
+            _normalize_substep_paths,
+            record_substep_progress,
+            record_substep_result,
+        )
+
+        norm = _normalize_substep_paths(
+            ["../../outside.txt", "./.github/workflows/ci.yml", ".gitignore", "/etc/passwd"],
+            None, None,
+        )
+        self.assertEqual(norm, [".github/workflows/ci.yml", ".gitignore"])
+
+        job: dict = {"subSteps": []}
+        idx_map: dict[str, int] = {}
+        started_map: dict[str, float] = {}
+        seq_box = [0]
+        rt = TurnRuntime(
+            "agy", "", "m", on_text=None,
+            on_progress=lambda m: record_substep_progress(
+                job, m, idx_map, started_map, seq_box,
+                project_root=None, resolve_path_fn=None, now_iso_fn=lambda: "2026-12-25T10:00:00Z",
+            ),
+            on_event=None, on_token_usage=None,
+            on_tool_result=lambda e: record_substep_result(job, e, idx_map, started_map),
+        )
+        # No operationId: command_done before tool_result still records exitCode=2 & error
+        rt.progress("command", command="pytest", name="run_command", started=True)
+        rt.progress("command_done", command="pytest", name="run_command", failed=False)
+        rt.tool_result(kind="command", name="run_command", command="pytest", exit_code=2)
+        self.assertEqual(job["subSteps"][0]["exitCode"], 2)
+        self.assertEqual(job["subSteps"][0]["status"], "error")
+
+        # Explicit failed=True not downgraded by exit_code=0
+        rt.progress_for_step("c_err", "command", command="cmd2", name="run_command", started=True)
+        rt.progress_for_step("c_err", "command_done", command="cmd2", name="run_command", failed=True)
+        rt.tool_result(kind="command", name="run_command", command="cmd2", exit_code=0, operation_id="c_err", failed=True)
+        self.assertEqual(job["subSteps"][1]["status"], "error")
+
+        # Unknown non-empty operationId must NOT misattribute to another running command
+        rt.progress_for_step("c_run", "command", command="cmd3", name="run_command", started=True)
+        rt.tool_result(kind="command", name="run_command", command="other", exit_code=7, operation_id="c_unknown")
+        self.assertTrue(job["subSteps"][2]["running"])
+        self.assertIsNone(job["subSteps"][2]["exitCode"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -808,6 +808,7 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
             "takeUiSummaryModel": t_model,
             "takeUiSummaryStatus": t_status,
             "liveChangedFiles": list(src.get("liveChangedFiles") or []),
+            "subSteps": list(src.get("subSteps") or []),
         })
     return {"groupId": request.get("groupId"), "jobs": jobs, "needsFullRefresh": needs_full_refresh}
 

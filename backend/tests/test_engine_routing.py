@@ -329,7 +329,7 @@ class TestEngineRoutingAndSwitches(unittest.TestCase):
         )
         self.assertEqual(
             classify_closed_loop_review("all", gemini_web_enabled=False, changed_files=["app.py"]),
-            ("off", "off"),
+            ("off(unavailable)", "off"),
         )
 
         # Live config persistence + write-tool piggyback watermark

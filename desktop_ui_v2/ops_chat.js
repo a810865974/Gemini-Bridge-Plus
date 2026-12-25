@@ -188,8 +188,11 @@
     });
   }
 
-  function gitSummary(summary, en) {
-    const start = /^(?:执行 Git 操作|(?:Execute|Run) (?:a )?Git (?:operation|command))\s*[:：]\s*/i.exec(summary);
+  const GIT_SUBCMD_ZH = { diff: "查看差异", status: "查看状态", log: "查看日志", show: "查看提交", blame: "查看追溯" };
+  const GIT_SUBCMD_EN = { diff: "View diff", status: "View status", log: "View log", show: "View commit", blame: "View blame" };
+
+  function gitSummary(summary, en, projectRoot) {
+    const start = /^(?:(?:执行 Git 操作|检查 Git 仓库)|(?:Execute|Run) (?:a )?Git (?:operation|command)|Inspect Git repository)\s*[:：]\s*/i.exec(summary);
     if (!start) return null;
     // JSON strings may contain brackets, quotes and even the scope separator.
     const array = /^\[(?:[^"[\]]|"(?:[^"\\]|\\[\s\S])*")*\]/.exec(summary.slice(start[0].length));
@@ -201,24 +204,42 @@
     const scopes = suffix.startsWith(scopeSeparator) ? scopePaths(suffix.slice(scopeSeparator.length)) : [];
     if (!scopes || (suffix && !scopes.length)) return null;
     const [command, ...operands] = args;
-    const cwd = scopes[0];
+    const cwd = scopes[0] || "";
+    const baseRoot = cwd || projectRoot || "";
+    const joinRoot = (p) => (absolutePath(p) || !baseRoot ? p
+      : baseRoot.replace(/[\\/]$/, "") + (baseRoot.includes("\\") ? "\\" : "/") + p.replace(/^\.[\\/]/, ""));
     if (command === "add") {
       const paths = operands[0] === "--" ? operands.slice(1) : operands;
       if (!cwd || !paths.length || paths.some((path) => !path || path.startsWith("-")
           || /[\r\n*?[\]…]/.test(path) || /(^|[\\/])\.\.?([\\/]|$)/.test(path.replace(/^\.[\\/]/, "")))) return null;
-      const fullPaths = paths.map((path) => absolutePath(path) ? path
-        : cwd.replace(/[\\/]$/, "") + (cwd.includes("\\") ? "\\" : "/") + path.replace(/^\.[\\/]/, ""));
+      const fullPaths = paths.map(joinRoot);
       const scopedFiles = new Map(scopes.slice(1).map((path) => [normalizedPath(path), path]));
       const represented = new Set(fullPaths.map(normalizedPath));
       if ([...scopedFiles.keys()].some((path) => !represented.has(path))) return null;
       const rows = fileRows(fullPaths.map((path) => scopedFiles.get(normalizedPath(path)) || path), cwd);
       return { title: `git add · ${en ? rows.length + (rows.length === 1 ? " file" : " files") : rows.length + " 个文件"}`, cwd, rows };
     }
-    if (scopes.length > 1) return null;
-    if (command === "commit" && operands.length === 2 && operands[0] === "-m") {
+    if (command === "commit" && operands.length === 2 && operands[0] === "-m" && scopes.length <= 1) {
       return { title: "git commit", cwd, message: operands[1] };
     }
-    return { title: ["git", ...args.map((arg) => /^[\w./:@+-]+$/.test(arg) ? arg : JSON.stringify(arg))].join(" "), cwd };
+    const dashIdx = operands.indexOf("--");
+    const argPaths = dashIdx >= 0
+      ? operands.slice(dashIdx + 1).filter((p) => p && !p.startsWith("-"))
+      : (command === "blame" ? operands.filter((p) => p && !p.startsWith("-") && /[\\/.]/.test(p)) : []);
+    const seenFiles = new Set();
+    const rawFiles = [];
+    for (const p of [...scopes.slice(1), ...argPaths.map(joinRoot)]) {
+      const key = normalizedPath(p);
+      if (!key || seenFiles.has(key)) continue;
+      seenFiles.add(key);
+      rawFiles.push(p);
+    }
+    const rows = rawFiles.length ? fileRows(rawFiles, baseRoot) : [];
+    const subLabel = en ? GIT_SUBCMD_EN[command] : GIT_SUBCMD_ZH[command];
+    const title = subLabel
+      ? `${subLabel}${rows.length ? ` · ${en ? rows.length + (rows.length === 1 ? " file" : " files") : rows.length + " 个文件"}` : ""}`
+      : ["git", ...args.map((arg) => /^[\w./:@+-]+$/.test(arg) ? arg : JSON.stringify(arg))].join(" ");
+    return rows.length ? { title, cwd, rows, pills: true } : { title, cwd };
   }
 
   const GIT_COMMIT_TYPE_ZH = { feat: "新功能", fix: "修复", perf: "性能", refactor: "重构", docs: "文档", style: "样式", test: "测试", chore: "杂项", build: "构建", ci: "集成", revert: "回退" };
@@ -310,7 +331,7 @@
   function structuredSummary(step, en) {
     const summary = step.summary;
     if (typeof summary !== "string" || !summary.trim()) return null;
-    if (step.action === "git_exec") return gitSummary(summary, en);
+    if (step.action === "git_exec" || step.action === "git_read") return gitSummary(summary, en, step.projectRoot);
     if (step.action === "git_ship") return gitShipSummary(summary, step.projectRoot, en);
     const errCompact = compactErrorSummary(step, en);
     if (errCompact) return errCompact;
@@ -384,16 +405,32 @@
         <pre class="td-summary-command"><code>${esc(view.command)}</code></pre>`
       : `${view.title ? `<strong>${esc(view.title)}</strong>` : ""}
         ${view.cwd ? `<span class="td-summary-cwd" title="${esc(view.cwd)}">${esc(view.cwd)}</span>` : ""}`;
+    const rowsHtml = rows.length
+      ? (view.pills
+        ? `<div class="td-file-pill-row">${rows.map((row) =>
+          `<span class="td-file-pill" title="${esc(row.full)}"><span>${esc(row.name)}</span></span>`
+        ).join("")}</div>`
+        : `<ul class="td-summary-rows">${renderRows(rows)}</ul>`)
+      : "";
     return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}"${rawAttr}>
       <div class="td-summary-heading">${headingInner}</div>
       ${view.message !== undefined ? `<div class="td-ops-summary">${esc(view.message)}</div>` : ""}
-      ${rows.length ? `<ul class="td-summary-rows">${renderRows(rows)}</ul>` : ""}
+      ${rowsHtml}
     </div>`;
   }
 
   function stepContent(step, esc, lang) {
-    const summary = renderSummary(step, esc, lang === "en");
-    return summary + (step.log ? `<pre class="td-ops-log">${esc(step.log)}</pre>` : "");
+    const en = lang === "en";
+    const summary = renderSummary(step, esc, en);
+    const pills = Array.isArray(step?.paths) && step.paths.length
+      ? `<div class="td-file-pill-row">${fileRows(step.paths, step.projectRoot).map((row) =>
+        `<span class="td-file-pill" title="${esc(row.full)}"><span>${esc(row.name)}</span></span>`
+      ).join("")}</div>`
+      : "";
+    const exitBadge = Number.isInteger(step?.exitCode)
+      ? `<div class="td-ops-meta"><span class="pill${step.exitCode === 0 ? " ok" : " warn"}">${esc(en ? `exit ${step.exitCode}` : `退出码 ${step.exitCode}`)}</span></div>`
+      : "";
+    return summary + pills + exitBadge + (step?.log ? `<pre class="td-ops-log">${esc(step.log)}</pre>` : "");
   }
 
   function turnStatus(first, ref) {
@@ -459,10 +496,27 @@
     return null;
   }
 
+  const SUBSTEP_ACTION_LABELS = {
+    read_file: { zh: "读取文件", en: "Read file" },
+    search_files: { zh: "搜索文件", en: "Search files" },
+    edit_file: { zh: "修改文件", en: "Edit file" },
+    run_command: { zh: "运行命令", en: "Run command" },
+    list_directory: { zh: "列出目录", en: "List directory" },
+    search_web: { zh: "检索网页", en: "Web search" },
+    tool: { zh: "调用工具", en: "Tool" },
+  };
+
   function render(steps, options) {
     const { ordinarySteps, turns } = groupSteps(steps);
-    const { lang, esc, formatTime, formatAction, formatStatus, usage, renderStep } = options;
+    const { lang, esc, formatTime, formatAction: rawFormatAction, formatStatus, usage, renderStep } = options;
     const en = lang === "en";
+    const formatAction = (act) => {
+      const k = String(act || "").trim();
+      const mapped = SUBSTEP_ACTION_LABELS[k];
+      const base = rawFormatAction ? rawFormatAction(act) : "";
+      if (mapped && (!base || base === k || base === "本地操作")) return en ? mapped.en : mapped.zh;
+      return base || (mapped ? (en ? mapped.en : mapped.zh) : k || (en ? "tool" : "本地操作"));
+    };
     const labelLang = en ? "en" : "zh";
     const avatar = (kind, label) => {
       const src = avatarSrc[kind];
@@ -647,9 +701,14 @@
           ${foldsHtml}`;
       };
       const hasStoredSubSteps = Boolean(rawExpansion && rawExpansion.has(subStepsRawKey));
-      const subStepsOpen = hasStoredSubSteps ? rawExpansion.get(subStepsRawKey) === true : false;
-      const subStepsClosedLabel = en ? `Expand steps (${subSteps.length})` : `展开调查过程（${subSteps.length} 步）`;
-      const subStepsOpenLabel = en ? `Collapse steps (${subSteps.length})` : `收起调查过程（${subSteps.length} 步）`;
+      const subStepsOpen = hasStoredSubSteps ? rawExpansion.get(subStepsRawKey) === true : Boolean(running);
+      const isExecEngine = engineKey === "agy" || engineKey === "codex";
+      const subStepsClosedLabel = en
+        ? `Expand steps (${subSteps.length})`
+        : `${isExecEngine ? "展开执行过程" : "展开调查过程"}（${subSteps.length} 步）`;
+      const subStepsOpenLabel = en
+        ? `Collapse steps (${subSteps.length})`
+        : `${isExecEngine ? "收起执行过程" : "收起调查过程"}（${subSteps.length} 步）`;
       const subStepsBodyHtml = subSteps.length ? renderStepCardsBlock(subSteps, "sub") : "";
       const pairedSubSteps = subSteps.length
         ? { key: subStepsRawKey, isOpen: subStepsOpen, running, closedLabel: subStepsClosedLabel, openLabel: subStepsOpenLabel, bodyHtml: subStepsBodyHtml }

@@ -136,6 +136,9 @@ class TurnUsage:
                     raw_key = raw.get("_stepKey") if isinstance(raw, dict) else None
                     if raw_key is not None and str(raw_key).strip():
                         skey = f"step:{str(raw_key).strip()}"
+                    elif "step:acp_turn" in self._live_steps:
+                        # Terminal settlement re-passes turn.usage without _stepKey after ACP already streamed step:acp_turn.
+                        skey = "step:acp_turn"
                     else:
                         self._live_step_seq += 1
                         skey = f"anon:{self._live_step_seq}"

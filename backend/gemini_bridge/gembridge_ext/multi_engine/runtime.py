@@ -180,16 +180,28 @@ def build_operation_signature(kind, *, command="", name="", params=None) -> tupl
 
 
 class ProgressMessage(str):
-    """HUD-compatible text with immutable, parameter-free operation metadata."""
-    __slots__ = ("kind", "signature", "is_read", "opaque", "operation_id")
+    """HUD-compatible text with immutable operation metadata."""
+    __slots__ = (
+        "kind", "signature", "is_read", "opaque", "operation_id",
+        "name", "command", "params", "paths", "status", "failed",
+    )
 
-    def __new__(cls, display, *, kind, signature="", is_read=False, opaque=False, operation_id=""):
+    def __new__(
+        cls, display, *, kind, signature="", is_read=False, opaque=False,
+        operation_id="", name="", command="", params=None, paths=(), status="", failed=False,
+    ):
         obj = super().__new__(cls, display)
         object.__setattr__(obj, "kind", kind)
         object.__setattr__(obj, "signature", signature)
         object.__setattr__(obj, "is_read", is_read)
         object.__setattr__(obj, "opaque", opaque)
-        object.__setattr__(obj, "operation_id", operation_id)
+        object.__setattr__(obj, "operation_id", str(operation_id or ""))
+        object.__setattr__(obj, "name", str(name or ""))
+        object.__setattr__(obj, "command", str(command or ""))
+        object.__setattr__(obj, "params", params)
+        object.__setattr__(obj, "paths", tuple(str(p) for p in (paths or ()) if p))
+        object.__setattr__(obj, "status", str(status or ""))
+        object.__setattr__(obj, "failed", bool(failed))
         return obj
 
     def __setattr__(self, key, value):
@@ -256,8 +268,8 @@ def _friendly_tool_name(name: str) -> str:
     return stripped
 
 
-def tool_label(name, params):
-    label = _friendly_tool_name(name) or str(name or "tool").strip()
+def _raw_tool_label(name, params):
+    label = str(name or "tool").strip()
     if not isinstance(params, dict):
         return label[:80]
     for key in ("Path", "path", "file_path", "TargetFile", "DirectoryPath",
@@ -271,6 +283,214 @@ def tool_label(name, params):
                 target = target.replace("\\", "/").rsplit("/", 1)[-1] or target
             return f"{label} {target[:50]}"[:80]
     return label[:80]
+
+
+def tool_label(name, params):
+    label = _friendly_tool_name(name) or str(name or "tool").strip()
+    return _raw_tool_label(label, params)
+
+
+_SUBSTEP_ACTION_MAP: dict[str, str] = {
+    "read_file": "read_file", "view_file": "read_file", "read_lines": "read_file",
+    "read_project_files": "read_file", "read_slices": "read_file", "view_code_item": "read_file",
+    "read": "read_file", "quick_outline": "read_file", "view_file_outline": "read_file",
+    "outline": "read_file",
+    "batch_search": "search_files", "grep_search": "search_files", "find_by_name": "search_files",
+    "search_files": "search_files", "grep": "search_files", "rg": "search_files",
+    "glob": "search_files", "find": "search_files",
+    "list_dir": "list_directory", "list_directory": "list_directory",
+    "apply_edits": "edit_file", "edit_file": "edit_file", "replace_file_content": "edit_file",
+    "multi_replace_file_content": "edit_file", "write_to_file": "edit_file",
+    "write_file": "edit_file", "apply_patch": "edit_file", "patch_project_files": "edit_file",
+    "write_project_files": "edit_file",
+    "run_command": "run_command", "command_execution": "run_command",
+    "run_shell_command": "run_command", "commandexecution": "run_command",
+    "bash": "run_command", "powershell": "run_command", "terminal": "run_command",
+    "execute_command": "run_command", "run_task": "run_command",
+    "run_checks": "run_checks",
+    "search_web": "search_web", "web_search": "search_web", "websearch": "search_web",
+    "google_search": "search_web", "googlesearch": "search_web", "read_url_content": "search_web",
+    "git_read": "git_read", "git_exec": "git_exec", "git_ship": "git_ship",
+    "project_inspect": "project_inspect", "parse_doc": "parse_doc", "inspect_visual": "inspect_visual",
+}
+
+
+def normalize_substep_action(kind: str, name: str = "") -> str:
+    if kind in ("command", "command_done"):
+        return "run_command"
+    if kind in ("edit", "edit_done"):
+        return "edit_file"
+    raw = str(name or "").strip()
+    if not raw:
+        return "tool"
+    low = raw.lower()
+    if low in _SUBSTEP_ACTION_MAP:
+        return _SUBSTEP_ACTION_MAP[low]
+    stripped = re.sub(r"^mcp_[^_]+_", "", raw, flags=re.IGNORECASE).lower()
+    if stripped in _SUBSTEP_ACTION_MAP:
+        return _SUBSTEP_ACTION_MAP[stripped]
+    if stripped.startswith("fast_") and stripped[5:] in _SUBSTEP_ACTION_MAP:
+        return _SUBSTEP_ACTION_MAP[stripped[5:]]
+    return "tool"
+
+
+def extract_substep_paths(paths: Any = None, params: Any = None) -> list[str]:
+    out: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s not in out:
+                out.append(s)
+
+    for p in (paths or ()):
+        _add(p)
+    if isinstance(params, dict):
+        for k in ("Path", "path", "file_path", "TargetFile", "DirectoryPath", "file", "target_file"):
+            _add(params.get(k))
+        for k in ("paths", "files", "outlines"):
+            seq = params.get(k)
+            if isinstance(seq, (list, tuple)):
+                for item in seq:
+                    _add(item)
+        for k in ("edits", "slices", "queries"):
+            seq = params.get(k)
+            if isinstance(seq, (list, tuple)):
+                for item in seq:
+                    if isinstance(item, dict):
+                        _add(item.get("path") or item.get("Path"))
+    return out[:12]
+
+
+def _normalize_substep_paths(raw_paths: list[str], project_root: Any, resolve_path_fn: Any) -> list[str]:
+    out: list[str] = []
+    for raw in raw_paths:
+        rel = ""
+        if project_root is not None and callable(resolve_path_fn):
+            resolved = resolve_path_fn(project_root, raw)
+            if resolved is not None:
+                rel = resolved[1]
+        if not rel:
+            cleaned = re.sub(r"^(?:\./)+", "", raw.replace("\\", "/"))
+            parts = cleaned.split("/")
+            if cleaned and not cleaned.startswith("/") and ".." not in parts and ":" not in cleaned[:3]:
+                rel = cleaned
+        if rel and rel not in out:
+            out.append(rel)
+    return out[:12]
+
+
+def record_substep_progress(
+    job: dict[str, Any], msg: Any, idx_map: dict[str, int], started_map: dict[str, float],
+    seq_box: list[int], *, project_root: Any, resolve_path_fn: Any, now_iso_fn: Any,
+) -> None:
+    if not isinstance(msg, ProgressMessage):
+        return
+    if msg.kind not in ("command", "command_done", "tool", "tool_done", "edit", "edit_done"):
+        return
+    steps = job.setdefault("subSteps", [])
+    action = normalize_substep_action(msg.kind, msg.name)
+    is_done = msg.kind.endswith("_done")
+    call_id = msg.operation_id.strip()
+    if not call_id:
+        if is_done:
+            for i in range(len(steps) - 1, -1, -1):
+                if steps[i].get("running") and steps[i].get("action") == action:
+                    call_id = str(steps[i].get("callId") or steps[i].get("id") or "")
+                    break
+            if not call_id:
+                return
+        else:
+            seq_box[0] += 1
+            call_id = f"step_{seq_box[0]}"
+    norm_paths = _normalize_substep_paths(extract_substep_paths(msg.paths, msg.params), project_root, resolve_path_fn)
+    if msg.kind in ("command", "command_done"):
+        summary = _summarize_command(msg.command) if msg.command else ""
+    elif msg.kind in ("edit", "edit_done"):
+        names = [p.rsplit("/", 1)[-1] for p in norm_paths[:3]]
+        summary = (", ".join(names) + (f" (+{len(norm_paths) - 3})" if len(norm_paths) > 3 else "")) if names else "编辑工作区文件"
+    else:
+        summary = tool_label(msg.name or "tool", msg.params) if not is_done else ""
+    status = ("error" if msg.failed else "ok") if is_done else "running"
+    idx = idx_map.get(call_id)
+    if idx is not None and 0 <= idx < len(steps):
+        entry = steps[idx]
+        if norm_paths:
+            merged = list(entry.get("paths") or [])
+            for p in norm_paths:
+                if p not in merged and len(merged) < 12:
+                    merged.append(p)
+            entry["paths"] = merged
+        if summary and (not is_done or not entry.get("summary")):
+            entry["summary"] = summary[:240]
+        if is_done:
+            entry["status"] = status
+            entry["running"] = False
+            if call_id in started_map:
+                entry["durationMs"] = max(0, int(round((time.monotonic() - started_map[call_id]) * 1000)))
+        return
+    if len(steps) >= 80:
+        return
+    idx_map[call_id] = len(steps)
+    started_map[call_id] = time.monotonic()
+    steps.append({
+        "id": call_id, "callId": call_id, "action": action,
+        "summary": (summary or str(msg))[:240], "status": status, "running": not is_done,
+        "createdAt": now_iso_fn(), "durationMs": 0, "paths": norm_paths, "exitCode": None,
+    })
+
+
+def record_substep_result(
+    job: dict[str, Any], evt: dict[str, Any], idx_map: dict[str, int], started_map: dict[str, float],
+) -> None:
+    steps = job.get("subSteps")
+    if not isinstance(steps, list) or not steps:
+        return
+    call_id = str(evt.get("operationId") or "").strip()
+    idx = idx_map.get(call_id) if call_id else None
+    if idx is None and not call_id and evt.get("kind") == "command":
+        for i in range(len(steps) - 1, -1, -1):
+            if steps[i].get("running") and steps[i].get("action") == "run_command":
+                idx, call_id = i, str(steps[i].get("callId") or "")
+                break
+        if idx is None:
+            for i in range(len(steps) - 1, -1, -1):
+                if steps[i].get("action") == "run_command" and steps[i].get("exitCode") is None:
+                    idx, call_id = i, str(steps[i].get("callId") or "")
+                    break
+    if idx is None or not (0 <= idx < len(steps)):
+        return
+    entry = steps[idx]
+    exit_code = evt.get("exitCode")
+    failed = bool(evt.get("failed"))
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+        entry["exitCode"] = exit_code
+        if exit_code != 0 or failed:
+            entry["status"] = "error"
+        elif entry.get("status") != "error":
+            entry["status"] = "ok"
+    elif failed:
+        entry["status"] = "error"
+    elif entry.get("running") and entry.get("status") != "error":
+        entry["status"] = "ok"
+    entry["running"] = False
+    if call_id in started_map:
+        entry["durationMs"] = max(0, int(round((time.monotonic() - started_map[call_id]) * 1000)))
+
+
+def close_running_substeps(job: dict[str, Any], final_status: str, started_map: dict[str, float]) -> None:
+    steps = job.get("subSteps")
+    if not isinstance(steps, list) or not steps:
+        return
+    terminal_status = "ok" if final_status == "completed" else "error"
+    now_mono = time.monotonic()
+    for entry in steps:
+        if isinstance(entry, dict) and entry.get("running"):
+            entry["running"] = False
+            entry["status"] = terminal_status
+            cid = str(entry.get("callId") or entry.get("id") or "")
+            if cid in started_map and not entry.get("durationMs"):
+                entry["durationMs"] = max(0, int(round((now_mono - started_map[cid]) * 1000)))
 
 
 class TurnRuntime:
@@ -352,19 +572,21 @@ class TurnRuntime:
             del self.preview[next(iter(self.preview))]
         _emit(self.on_text, "\n\n".join(self.preview.values())[-LIVE_PREVIEW_CHARS:])
 
-    def progress(self, kind, *, command="", name="", params=None, started=False):
-        return self.progress_for_step("", kind, command=command, name=name, params=params, started=started)
+    def progress(self, kind, *, command="", name="", params=None, started=False,
+                 status="", paths=None, failed=False):
+        return self.progress_for_step(
+            "", kind, command=command, name=name, params=params, started=started,
+            status=status, paths=paths, failed=failed,
+        )
 
-    def progress_for_step(self, operation_id, kind, *, command="", name="", params=None, started=False):
+    def progress_for_step(self, operation_id, kind, *, command="", name="", params=None,
+                          started=False, status="", paths=None, failed=False):
         signature, is_read, opaque = build_operation_signature(kind, command=command, name=name, params=params)
+        cmd_str = " ".join(map(str, command)) if isinstance(command, (list, tuple)) else str(command or "")
         if kind == "command":
             if started:
                 self.commands += 1
-            if isinstance(command, (list, tuple)):
-                command = " ".join(map(str, command))
-            elif command is None:
-                command = ""
-            message = f"运行命令: {_summarize_command(command)}"
+            message = f"运行命令: {_summarize_command(cmd_str)}"
         elif kind == "command_done":
             self.commands = max(0, self.commands - 1)
             if self.commands:
@@ -377,10 +599,19 @@ class TurnRuntime:
             message = "正在深度推理"
         elif kind == "edit":
             message = "正在编辑工作区文件"
+        elif kind == "edit_done":
+            message = "已完成文件编辑，模型思考中..."
         else:
-            message = f"{self.label}: {tool_label(name or 'tool', params)}"
-        msg = ProgressMessage(message, kind=kind, signature=signature, is_read=is_read,
-                              opaque=opaque, operation_id=operation_id)
+            raw_name = str(name or "tool").strip()
+            disp = tool_label(raw_name, params) if raw_name.lower().startswith("mcp_") else _raw_tool_label(raw_name, params)
+            message = f"{self.label}: {disp}"
+        norm_paths = tuple(str(p).strip() for p in (paths or ()) if str(p or "").strip())
+        msg = ProgressMessage(
+            message, kind=kind, signature=signature, is_read=is_read,
+            opaque=opaque, operation_id=str(operation_id or ""),
+            name=str(name or ""), command=cmd_str, params=params,
+            paths=norm_paths, status=str(status or ""), failed=bool(failed),
+        )
         _emit(self.on_progress, msg)
         return msg
 
@@ -393,6 +624,8 @@ class TurnRuntime:
         exit_code: int | None = None,
         output: str = "",
         params: Any = None,
+        operation_id: str = "",
+        failed: bool = False,
     ) -> None:
         result = {
             "kind": str(kind or "tool"),
@@ -401,6 +634,8 @@ class TurnRuntime:
             "exitCode": exit_code,
             "output": str(output or ""),
             "params": params,
+            "operationId": str(operation_id or ""),
+            "failed": bool(failed),
         }
         if kind == "command":
             result["commandSig"] = build_operation_signature("command", command=command)[0]

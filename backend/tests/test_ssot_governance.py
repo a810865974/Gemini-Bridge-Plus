@@ -74,8 +74,11 @@ class GovernanceTests(unittest.TestCase):
                     self.assertNotIn("[Bridge Execution Constraints]", prompt)
 
     def test_policy_watermark_compatibility(self):
-        for mode, reason in (("off", "disabled_by_config"), ("smart", "review_engine_unavailable")):
-            self.assertEqual(classify_closed_loop_review(mode, gemini_web_enabled=False), ("off", "off"))
+        for mode, reason, expected_tag in (
+            ("off", "disabled_by_config", "off"),
+            ("smart", "review_engine_unavailable", "off(unavailable)"),
+        ):
+            self.assertEqual(classify_closed_loop_review(mode, gemini_web_enabled=False), (expected_tag, "off"))
             policy = build_review_policy(mode, gemini_web_enabled=False, changed_files=["a.py"])
             self.assertEqual(policy["mode"], mode)
             self.assertEqual(policy["decision"], "off")

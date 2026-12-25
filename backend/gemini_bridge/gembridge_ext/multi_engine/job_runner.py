@@ -64,7 +64,14 @@ from .prompt_hygiene import (
     _resolve_supported_effort,
     build_hygiene_prefix,
 )
-from .runtime import ProgressMessage, _terminate_subprocess_tree, build_operation_signature
+from .runtime import (
+    ProgressMessage,
+    _terminate_subprocess_tree,
+    build_operation_signature,
+    close_running_substeps,
+    record_substep_progress,
+    record_substep_result,
+)
 from .session_router import (
     RESUME_CACHE_MISS_THRESHOLD_PCT,
     SessionRouteDecision,
@@ -653,6 +660,9 @@ class _JobRunState:
 
     baselines: dict[Path, tuple[str, set[Path] | None]] = field(default_factory=dict)
     live_baseline_cache: dict[str, tuple[str, bool]] = field(default_factory=dict)
+    _substep_index: dict[str, int] = field(default_factory=dict)
+    _substep_started: dict[str, float] = field(default_factory=dict)
+    _substep_seq: list[int] = field(default_factory=lambda: [0])
     cp_id: str | None = None
     checkpoint_context: dict[str, Any] = field(default_factory=dict)
     result: dict[str, Any] = field(default_factory=dict)
@@ -852,6 +862,7 @@ class _JobRunState:
             "threadId": self.effective_conv_id,
             "changedFiles": [],
             "liveChangedFiles": [],
+            "subSteps": [],
             "checkpointId": "",
             "promptPreview": (
                 f"[[GEMINI_TAKE]]\n{take_clean[:4000]}\n[[/GEMINI_TAKE]]\n{self.visible_prompt}"[:16000]
@@ -949,8 +960,34 @@ class _JobRunState:
         self.job["progress"] = f"[{self.badge}] {msg}"
         self.job["lastEventTs"] = time.time()
 
+    def _substep_state(self) -> tuple[dict[str, int], dict[str, float], list[int]]:
+        if (idx := getattr(self, "_substep_index", None)) is None:
+            idx = self._substep_index = {}
+        if (started := getattr(self, "_substep_started", None)) is None:
+            started = self._substep_started = {}
+        if (seq := getattr(self, "_substep_seq", None)) is None:
+            seq = self._substep_seq = [0]
+        return idx, started, seq
+
+    def _record_substep_progress(self, msg: Any) -> None:
+        idx, started, seq = self._substep_state()
+        record_substep_progress(
+            self.job, msg, idx, started, seq,
+            project_root=getattr(self, "project_root", None),
+            resolve_path_fn=resolve_safe_live_path, now_iso_fn=_now_iso,
+        )
+
+    def _record_substep_result(self, evt: dict[str, Any]) -> None:
+        idx, started, _ = self._substep_state()
+        record_substep_result(self.job, evt, idx, started)
+
+    def _close_running_substeps(self) -> None:
+        _, started, _ = self._substep_state()
+        close_running_substeps(self.job, self.final_status, started)
+
     def _on_progress(self, msg: str) -> None:
         self._set_hud_progress(msg)
+        self._record_substep_progress(msg)
         if self.active_watchdog is not None and not self.cancel_ev.is_set():
             dec = _record_progress(self.active_watchdog, msg)
             if dec.tripped:
@@ -972,6 +1009,7 @@ class _JobRunState:
         self.job["stderrTail"] = lines
 
     def _on_tool_result(self, evt: dict[str, Any]) -> None:
+        self._record_substep_result(evt)
         if self.active_watchdog is None or self.cancel_ev.is_set() or evt.get("kind") != "command":
             return
         dec = _record_command_result(self.active_watchdog, evt)
@@ -1427,6 +1465,7 @@ class _JobRunState:
                 except Exception as exc:
                     self.job["notes"].append(f"释放写锁失败: {exc}")
             assistant_text = str(self.result.get("assistantText") or "") if isinstance(self.result, dict) else ""
+            self._close_running_substeps()
             terminal = finalize_terminal_job(
                 self.mgr, self.job,
                 final_status=self.final_status,

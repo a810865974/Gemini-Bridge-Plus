@@ -196,8 +196,8 @@
     statusEl.style.display = "inline-flex";
     statusEl.className = "pill " + (isActive ? "warn td-status-running" : isFailed ? "danger" : "ok");
     if (isActive) {
-      const spinSvg = '<svg class="td-status-spin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.55"/><path d="M13.5 2.5v2.7h-2.7"/></svg>';
-      statusEl.innerHTML = `${spinSvg}<span>${esc(t("td.statusRunning"))}</span>`;
+      const syncSvg = '<svg class="td-status-spin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 7.5A5 5 0 0 0 4.4 4.1"/><path d="M4.2 1.8v2.6h2.6"/><path d="M3 8.5a5 5 0 0 0 8.6 3.4"/><path d="M11.8 14.2v-2.6H9.2"/></svg>';
+      statusEl.innerHTML = `${syncSvg}<span>${esc(t("td.statusRunning"))}</span>`;
     } else {
       statusEl.textContent = isUndo
         ? t("td.undoBadge")
@@ -769,10 +769,22 @@
     }
   }
 
+  function subStepsSig(list) {
+    if (!Array.isArray(list) || !list.length) return "";
+    return list.map((s, i) => `${s?.callId || s?.id || i}:${s?.status || ""}:${s?.running ? 1 : 0}:${s?.exitCode ?? ""}:${s?.durationMs ?? ""}:${s?.summary || ""}:${Array.isArray(s?.paths) ? s.paths.join(",") : ""}`).join("|");
+  }
+
   function mergeLiveFields(target, fields, job) {
     const next = { ...target, ...fields };
+    delete next.subSteps;
     mergeSummaryFields(next, job);
     let changed = false;
+    if (Array.isArray(job?.subSteps) && job.subSteps.length) {
+      if (subStepsSig(target.subSteps) !== subStepsSig(job.subSteps)) {
+        target.subSteps = job.subSteps;
+        changed = true;
+      }
+    }
     for (const key of Object.keys(next)) {
       const value = next[key];
       if (target[key] === value) continue;

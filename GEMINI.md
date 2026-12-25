@@ -14,7 +14,7 @@
 
 ## 验证
 
-在仓库根目录使用 UTF-8 和后端虚拟环境。PowerShell 5.1 分步执行并检查 `$LASTEXITCODE`。按改动范围选择定向或全量测试（若派发已配置宿主机 `verify_cmds`，由宿主机零 Token 自动执行，子引擎无需重复自跑单测套件）。
+在仓库根目录使用 UTF-8 和后端虚拟环境。PowerShell 5.1 分步执行并检查 `$LASTEXITCODE`。按改动范围选择定向或全量测试（若派发已配置宿主机 `verify_cmds`，由宿主机零 Token 自动执行，子引擎无需重复自跑验证命令，含单测、架构、语法/Ruff 检查）。
 
 ```powershell
 $env:PYTHONPATH = 'backend'

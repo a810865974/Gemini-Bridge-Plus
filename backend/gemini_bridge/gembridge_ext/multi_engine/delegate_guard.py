@@ -354,8 +354,10 @@ def classify_closed_loop_review(
     from .config import normalize_closed_loop_review_mode
 
     norm_mode = normalize_closed_loop_review_mode(mode, "smart")
-    if not gemini_web_enabled or norm_mode == "off":
+    if norm_mode == "off":
         return "off", "off"
+    if not gemini_web_enabled:
+        return "off(unavailable)", "off"
 
     norm_paths = [str(p or "").strip().replace("\\", "/") for p in (changed_files or ()) if str(p or "").strip()]
     if not norm_paths:
@@ -589,9 +591,9 @@ def attach_write_tool_pilot_guard(
     return raw
 
 
-REVIEW_CHECKLIST_ITEMS = "死代码、重复逻辑/调用、负限制、多余过程/过度实现"
+REVIEW_CHECKLIST_ITEMS = "死代码、重复逻辑/调用、不合理限制、多余过程/过度实现"
 HOST_SELF_AUDIT_HINT = (
-    f"[自审] 交稿前确认自检全绿并快审diff：调用链上下游、高频短路、{REVIEW_CHECKLIST_ITEMS}"
+    f"[自审] 交稿前确认自检全绿并逐文件通读所有改动diff与新建文件源码（禁跳大文件）：调用链上下游、高频短路、{REVIEW_CHECKLIST_ITEMS}"
 )
 EXTERNAL_REVIEW_CHECKLIST_HINT = f"[代码审查附加核查] {REVIEW_CHECKLIST_ITEMS}"
 TURN_DISPATCH_REMINDER = (

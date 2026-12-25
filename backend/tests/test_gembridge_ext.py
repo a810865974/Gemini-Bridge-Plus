@@ -5692,7 +5692,7 @@ class TestGemBridgeExt(unittest.TestCase):
             engine="codex",
         )
         self.assertIn("Host verification plan:", p_codex)
-        self.assertIn("ast.parse", p_codex)
+        self.assertIn("finish edits and return directly", p_codex)
         self.assertIn("Unverified Gaps", p_codex)
         self.assertIn("Codex edit discipline:", p_codex)
 
