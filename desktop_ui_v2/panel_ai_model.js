@@ -8,8 +8,6 @@ export function createAiModelPanel({
   esc,
   chevronSvg,
   getTokenPolicy,
-  switchView,
-  loadBuiltinPlugins,
   onCardUpdated,
 }) {
   const formatAiModelLabel = (modelName) => {
@@ -365,25 +363,6 @@ export function createAiModelPanel({
     syncAiModelState(cfg);
   }
 
-  async function openAiConfigCard() {
-    state.aiModelExpanded = true;
-    state.aiConnExpanded = true;
-    switchView("plugins");
-    await Promise.all([
-      loadAiConfig(),
-      typeof loadBuiltinPlugins === "function" ? loadBuiltinPlugins() : Promise.resolve(),
-    ]);
-    updateAiModelCardInPlace();
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const aiCard = document.getElementById("ai-review-card");
-        if (aiCard) {
-          aiCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
-      });
-    });
-  }
-
   function readAiForm() {
     const saved = state.aiConfig || {};
     const timeoutEl = document.getElementById("ai-timeout-seconds");
@@ -417,8 +396,6 @@ export function createAiModelPanel({
   }
 
   function bindEvents() {
-    document.getElementById("btn-ai-cfg-toggle")?.addEventListener("click", openAiConfigCard);
-
     document.addEventListener("input", (e) => {
       const id = e.target?.id;
       if (id === "ai-base-url" || id === "ai-model" || id === "ai-api-key") {
@@ -579,14 +556,6 @@ export function createAiModelPanel({
   }
 
   async function handleClick(e, next) {
-    const goAiBtn = e.target.closest("[data-go-ai-config]");
-    if (goAiBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      openAiConfigCard();
-      return;
-    }
-
     const aiExpand = e.target.closest("[data-ai-toggle-expand]");
     if (aiExpand) {
       if (e.target.closest(".row-actions, .toggle-switch, input, label")) return;
@@ -660,7 +629,6 @@ export function createAiModelPanel({
     updateAiModelCardChrome,
     captureDraft,
     restoreDraft,
-    openAiConfigCard,
     loadAiConfig,
     renderAiConfigStatus,
     bindEvents,

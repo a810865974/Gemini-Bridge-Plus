@@ -67,8 +67,6 @@ const {
 const aiModel = createAiModelPanel({
   state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
   getTokenPolicy: () => hub.getTokenPolicy(),
-  switchView,
-  loadBuiltinPlugins: () => hub.loadBuiltinPlugins(),
   onCardUpdated: () => hub.updateBuiltinPluginCount(),
 });
 const {
