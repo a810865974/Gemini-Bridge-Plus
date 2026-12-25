@@ -1029,7 +1029,9 @@
   }
 
   function bindEvents() {
-    document.getElementById("btn-td-refresh").addEventListener("click", async () => {
+    const refreshBtn = document.getElementById("btn-td-refresh");
+    refreshBtn.addEventListener("click", async () => {
+      refreshBtn.blur();
       await loadTask(state.taskId, { keepSelection: true });
       if (state.selectedView.startsWith("livefile:")) {
         const liveItem = collectLiveChangedFiles(state.card)[parseInt(state.selectedView.slice(9), 10)];
