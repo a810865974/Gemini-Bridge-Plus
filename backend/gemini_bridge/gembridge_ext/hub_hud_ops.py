@@ -563,6 +563,67 @@ def _ops_activity(
     return activity, [*live_jobs, *usage, *live_prompts]
 
 
+def _query_ops_group_cards(
+    directory: Path,
+    store,
+    request: dict[str, Any],
+    *,
+    active_calls: list[dict[str, Any]],
+    checkpoints: list[dict[str, Any]],
+    org: dict[str, Any],
+    limit: int,
+    max_items: int,
+    active_chat: dict[str, Any] | None,
+    ops_act,
+    groups_fn,
+    cards_fn,
+    ops_kwargs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    per_chat = bool(request.get("perChat"))
+    chat_limits = _parse_chat_limits(request.get("chatLimits"))
+    req_max_chats = request.get("maxChats")
+    max_chats: int | None = None
+    if req_max_chats not in (None, "") and not isinstance(req_max_chats, bool):
+        try:
+            max_chats = max(1, min(200, int(req_max_chats)))
+        except (TypeError, ValueError):
+            max_chats = None
+    meta: dict[str, Any] = {}
+    activity, usage = ops_act(
+        directory,
+        store,
+        include_heavy=False,
+        max_items=max_items,
+        card_limit=limit,
+        meta=meta,
+        org=org,
+        per_chat=per_chat,
+        chat_limits=chat_limits or None,
+        max_chats=max_chats,
+        **(ops_kwargs or {}),
+    )
+    grouped = groups_fn(
+        active_calls,
+        activity,
+        checkpoints=checkpoints,
+        engine_usage=usage,
+        limit=0,
+        lang=str(request.get("lang") or "zh-CN"),
+        include_heavy_previews=False,
+        active_chat=active_chat,
+    )
+    return _build_group_cards(
+        cards_fn,
+        grouped,
+        org,
+        limit,
+        max_items=max_items,
+        meta=meta,
+        per_chat=per_chat,
+        chat_limits=chat_limits,
+    )
+
+
 def hud_batch(
     directory: Path,
     request: dict[str, Any],
@@ -608,47 +669,27 @@ def hud_batch(
     checkpoints = _hud_read(lambda: _hud_checkpoint_store((directory / "checkpoints").resolve()).list_checkpoints(limit=100, copy=False))
     max_items = _hud_read(load_hud_max_items, directory)
     limits = _hud_read(lambda: _resolve_hud_limit(directory, request, max_items=max_items))
-    per_chat = bool(request.get("perChat"))
-    chat_limits = _parse_chat_limits(request.get("chatLimits"))
-    req_max_chats = request.get("maxChats")
-    max_chats = max(1, min(200, int(req_max_chats))) if req_max_chats not in (None, "") else None
     include_timeline = bool(request.get("includeTimeline"))
     ops = timeline = None
     if org is not None and checkpoints is not None and limits is not None:
         limit, fetch_limit = limits
+        ops_kwargs = {"get_multi_engine_manager": mgr_fn} if ops_activity_fn is None else None
 
-        def read_ops() -> dict[str, Any]:
-            meta: dict[str, Any] = {}
-            ops_kwargs: dict[str, Any] = {}
-            if ops_activity_fn is None:
-                ops_kwargs["get_multi_engine_manager"] = mgr_fn
-            activity, usage = ops_act(
+        def read_batch_ops() -> dict[str, Any]:
+            return _query_ops_group_cards(
                 directory,
                 store,
-                include_heavy=False,
-                max_items=max_items,
-                card_limit=limit,
-                meta=meta,
+                request,
+                active_calls=(status or {}).get("activeCalls") or [],
+                checkpoints=checkpoints,
                 org=org,
-                per_chat=per_chat,
-                chat_limits=chat_limits or None,
-                max_chats=max_chats,
-                **ops_kwargs,
-            )
-            grouped = groups_fn(
-                (status or {}).get("activeCalls") or [], activity, checkpoints=checkpoints,
-                engine_usage=usage, limit=0, lang=str(request.get("lang") or "zh-CN"),
-                include_heavy_previews=False, active_chat=active_chat,
-            )
-            return _build_group_cards(
-                cards_fn,
-                grouped,
-                org,
-                limit,
+                limit=limit,
                 max_items=max_items,
-                meta=meta,
-                per_chat=per_chat,
-                chat_limits=chat_limits,
+                active_chat=active_chat,
+                ops_act=ops_act,
+                groups_fn=groups_fn,
+                cards_fn=cards_fn,
+                ops_kwargs=ops_kwargs,
             )
 
         def read_timeline() -> dict[str, Any]:
@@ -656,7 +697,7 @@ def hud_batch(
             page = timeline_fn(directory, None, limit=tl_limit, checkpoints=checkpoints)
             return cards_fn(page, org, limit)
 
-        ops = _hud_read(read_ops)
+        ops = _hud_read(read_batch_ops)
         if include_timeline:
             timeline = _hud_read(read_timeline)
     return {
@@ -933,37 +974,10 @@ def read_ops(
     cps = cp_store.list_checkpoints(limit=100, copy=False)
     lang = str(request.get("lang") or "zh-CN")
     if op == "ops.groups":
-        per_chat = bool(request.get("perChat"))
-        chat_limits = _parse_chat_limits(request.get("chatLimits"))
-        req_max_chats = request.get("maxChats")
-        max_chats = max(1, min(200, int(req_max_chats))) if req_max_chats not in (None, "") else None
-        meta: dict[str, Any] = {}
-        recent_activity, engine_usage = ops_act(
-            directory,
-            store,
-            include_heavy=False,
-            max_items=max_items,
-            card_limit=limit,
-            meta=meta,
-            org=org,
-            per_chat=per_chat,
-            chat_limits=chat_limits or None,
-            max_chats=max_chats,
-        )
-        grouped = groups_fn(
-            active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage,
-            limit=0, lang=lang, include_heavy_previews=False,
-            active_chat=_active_chat_for_hud(store=store),
-        )
-        return _build_group_cards(
-            cards_fn,
-            grouped,
-            org,
-            limit,
-            max_items=max_items,
-            meta=meta,
-            per_chat=per_chat,
-            chat_limits=chat_limits,
+        return _query_ops_group_cards(
+            directory, store, request,
+            active_calls=active_calls, checkpoints=cps, org=org, limit=limit, max_items=max_items,
+            active_chat=_active_chat_for_hud(store=store), ops_act=ops_act, groups_fn=groups_fn, cards_fn=cards_fn,
         )
     if op == "hud.archive.list":
         arch_chats = {str(k).strip() for k in (org.get("archivedChats") or []) if str(k or "").strip()}

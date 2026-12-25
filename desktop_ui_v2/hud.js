@@ -71,9 +71,6 @@
       "hud.detailShort": "详情",
       "hud.cancel": "取消",
       "hud.confirm": "确认",
-      "hud.loadMoreCards": "下滑或点击加载下 {count} 张卡片",
-      "hud.loadingMoreCards": "正在加载下 {count} 张卡片...",
-      "hud.waterfallAllLoaded": "已显示全部 · 回到顶部自动折叠",
       "hud.loadMoreChatCards": "加载此对话下 {count} 轮",
       "hud.loadingMoreChatCards": "正在加载此对话下 {count} 轮...",
       "hud.collapseChatCards": "已显示此对话全部 · 收起回前 {count} 轮",
@@ -161,9 +158,6 @@
       "hud.detailShort": "Details",
       "hud.cancel": "Cancel",
       "hud.confirm": "Confirm",
-      "hud.loadMoreCards": "Scroll or click to load next {count} cards",
-      "hud.loadingMoreCards": "Loading next {count} cards...",
-      "hud.waterfallAllLoaded": "All cards shown · scroll to top to collapse",
       "hud.loadMoreChatCards": "Load next {count} turns in this chat",
       "hud.loadingMoreChatCards": "Loading next {count} turns...",
       "hud.collapseChatCards": "All turns shown · collapse to {count}",
@@ -196,9 +190,6 @@
     opsGroups: [],
     opsArchivedCount: 0,
     hudPageSize: 20,
-    opsVisibleLimit: 20,
-    opsHasMore: false,
-    opsLoadingMore: false,
     opsMaxChats: 30,
     opsHasMoreChats: false,
     opsLoadingMoreChats: false,
@@ -234,8 +225,9 @@
   function applyHudLanguage(lang) {
     state.lang = lang === "en" ? "en" : "zh-CN";
     state.lastHudBatchVersion = "";
-    const wasLoadingMore = state.opsLoadingMore;
-    state.opsLoadingMore = false;
+    const wasLoadingMore = state.opsLoadingMoreChats || Boolean(state.opsChatLoadingMore?.size);
+    state.opsLoadingMoreChats = false;
+    state.opsChatLoadingMore?.clear();
     _hudStateEpoch += 1;
     document.documentElement.lang = state.lang;
     document.querySelectorAll("[data-i18n]").forEach((el) => {
@@ -822,18 +814,9 @@
     }
 
     const redrawDisclosure = (attribute, key, ownerSelector, render, expanded) => {
-      const opsListEl = document.getElementById("hud-ops-list");
       _suppressWaterfallScrollUntil = Date.now() + 450;
       const findOwner = () => document.querySelector(`[${attribute}="${CSS.escape(key)}"]`)?.closest(ownerSelector);
       window.collapseAnim.redraw(findOwner, render, expanded);
-      if (opsListEl) {
-        _lastOpsScrollTop = Number(opsListEl.scrollTop || 0);
-        if (typeof requestAnimationFrame === "function") {
-          requestAnimationFrame(() => {
-            _lastOpsScrollTop = Number(opsListEl.scrollTop || 0);
-          });
-        }
-      }
     };
 
     document.body.addEventListener("click", async (e) => {
@@ -841,12 +824,6 @@
       const openArchBtn = e.target.closest("[data-open-archive]");
       if (openArchBtn) {
         await openArchiveViewer();
-        return;
-      }
-
-      const loadMoreBtn = e.target.closest("[data-ops-load-more]");
-      if (loadMoreBtn) {
-        loadMoreOpsCards();
         return;
       }
 
@@ -918,69 +895,20 @@
     }
   }
 
-  let _lastOpsScrollTop = 0;
-  let _collapseArmed = false;
   let _suppressWaterfallScrollUntil = 0;
 
-  function loadMoreOpsCards() {
-    if (!state.opsHasMore || state.opsLoadingMore) return;
-    const step = Math.max(20, Number(state.hudPageSize) || 20);
-    state.opsLoadingMore = true;
-    state.opsVisibleLimit = Math.max(step, Number(state.opsVisibleLimit) || step) + step;
-    state.lastHudBatchVersion = "";
-    _hudStateEpoch += 1;
-    renderOpsGroups();
-    pollLoop().catch(() => {
-      state.opsLoadingMore = false;
-      renderOpsGroups();
-    });
-  }
-
-  function collapseExtraOpsCards() {
-    const pageSize = Math.max(20, Number(state.hudPageSize) || 20);
-    if (state.opsLoadingMore || state.opsVisibleLimit <= pageSize) return;
-    _collapseArmed = false;
-    state.opsVisibleLimit = pageSize;
-    if (Array.isArray(state.opsGroups) && state.opsGroups.length > pageSize) {
-      state.opsGroups = state.opsGroups.slice(0, pageSize);
-      state.opsHasMore = true;
-    }
-    state.lastHudBatchVersion = "";
-    _hudStateEpoch += 1;
-    renderOpsGroups();
-  }
-
   function handleOpsWaterfallScroll(listEl) {
-    if (!listEl) return;
+    if (!listEl || Date.now() < _suppressWaterfallScrollUntil) return;
     const scrollTop = Number(listEl.scrollTop || 0);
-    if (Date.now() < _suppressWaterfallScrollUntil) {
-      _lastOpsScrollTop = scrollTop;
-      return;
-    }
     const clientHeight = Number(listEl.clientHeight || 0);
     const scrollHeight = Number(listEl.scrollHeight || 0);
-    const scrollingUp = scrollTop < _lastOpsScrollTop;
-    _lastOpsScrollTop = scrollTop;
-    if (scrollTop > 120) {
-      _collapseArmed = true;
-    }
-    if (
-      _collapseArmed
-      && scrollingUp
-      && scrollTop <= 24
-      && state.opsVisibleLimit > state.hudPageSize
-      && !state.opsLoadingMore
-    ) {
-      collapseExtraOpsCards();
-      return;
-    }
     if (
       scrollHeight > clientHeight + 8
       && scrollHeight - scrollTop - clientHeight <= 48
-      && state.opsHasMore
-      && !state.opsLoadingMore
+      && state.opsHasMoreChats
+      && !state.opsLoadingMoreChats
     ) {
-      loadMoreOpsCards();
+      loadMoreChats();
     }
   }
 
@@ -1082,11 +1010,7 @@
 
   async function refreshSections() {
       const reqEpoch = _hudStateEpoch;
-      const isExpandedPage = state.opsVisibleLimit > state.hudPageSize;
       const baseOptions = { lang: state.lang, perChat: true };
-      if (isExpandedPage) {
-        baseOptions.limit = state.opsVisibleLimit;
-      }
       if (state.opsChatLimits && state.opsChatLimits.size > 0) {
         baseOptions.chatLimits = Object.fromEntries(state.opsChatLimits);
       }
@@ -1103,8 +1027,7 @@
         if (typeof sections.stateVersion === "string" && sections.stateVersion) {
           state.lastHudBatchVersion = sections.stateVersion;
         }
-        const wasLoadingMore = state.opsLoadingMore || state.opsLoadingMoreChats || Boolean(state.opsChatLoadingMore?.size);
-        state.opsLoadingMore = false;
+        const wasLoadingMore = state.opsLoadingMoreChats || Boolean(state.opsChatLoadingMore?.size);
         state.opsLoadingMoreChats = false;
         state.opsChatLoadingMore?.clear();
         if (wasLoadingMore) renderOpsGroups();
@@ -1136,13 +1059,9 @@
         if (nextPageSize > 0 && nextPageSize !== state.hudPageSize) {
           state.hudPageSize = nextPageSize;
           state.opsChatLimits?.clear();
-          if (!isExpandedPage || state.opsVisibleLimit < nextPageSize) {
-            state.opsVisibleLimit = nextPageSize;
-          }
         }
         state.opsGroups = ops.items || [];
         state.opsArchivedCount = Number(ops.archivedCount || 0);
-        state.opsHasMore = Boolean(ops.hasMore);
         state.opsHasMoreChats = Boolean(ops.hasMoreChats);
         state.opsChatHasMore = (ops.chatHasMore && typeof ops.chatHasMore === "object") ? ops.chatHasMore : {};
         if (state.opsChatLimits && state.opsChatLimits.size > 0) {
@@ -1158,7 +1077,6 @@
           }
         }
       }
-      state.opsLoadingMore = false;
       state.opsLoadingMoreChats = false;
       state.opsChatLoadingMore?.clear();
 

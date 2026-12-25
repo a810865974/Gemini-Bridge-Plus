@@ -1545,9 +1545,11 @@ test("HUD state push uses unified 180ms debounced pollLoop with ifNoneMatch 304 
     lang: "zh-CN",
     lastHudBatchVersion: "v1:base",
     hudPageSize: 20,
-    opsVisibleLimit: 20,
-    opsHasMore: false,
-    opsLoadingMore: false,
+    opsMaxChats: 30,
+    opsHasMoreChats: false,
+    opsLoadingMoreChats: false,
+    opsChatLimits: new Map(),
+    opsChatLoadingMore: new Set(),
     activeCalls: [],
     opsGroups: [{ id: "c1", title: "Old", steps: [] }],
     opsArchivedCount: 0,
@@ -1588,20 +1590,20 @@ test("HUD state push uses unified 180ms debounced pollLoop with ifNoneMatch 304 
   assert.deepEqual(JSON.parse(JSON.stringify(quotaCalls)), [{ force: false, engine: "codex" }]);
 });
 
-test("HUD bidirectional waterfall loads next page at bottom and collapses back to pageSize at top", async () => {
+test("HUD per-chat pagination loads more chats on button/bottom-scroll without dead global waterfall branches", async () => {
   const hud = readFileSync(new URL("../desktop_ui_v2/hud.js", import.meta.url), "utf8");
-  const start = hud.indexOf("  let _lastOpsScrollTop = 0;");
+  assert.doesNotMatch(hud, /\b(opsVisibleLimit|opsHasMore|opsLoadingMore|_collapseArmed|collapseExtraOpsCards|loadMoreOpsCards)\b/);
+  const start = hud.indexOf("  let _suppressWaterfallScrollUntil = 0;");
   const end = hud.indexOf("  function maybeAutoSwitchProject(");
   const body = hud.slice(start, end);
 
-  const cards = Array.from({ length: 40 }, (_, i) => ({ id: `c_${i}` }));
   const state = {
     hudPageSize: 20,
-    opsVisibleLimit: 20,
-    opsHasMore: true,
-    opsLoadingMore: false,
+    opsMaxChats: 30,
+    opsHasMoreChats: true,
+    opsLoadingMoreChats: false,
     lastHudBatchVersion: "v1:p1",
-    opsGroups: cards.slice(0, 20),
+    opsGroups: [],
   };
   let pollCalls = 0;
   let renderCalls = 0;
@@ -1611,48 +1613,49 @@ test("HUD bidirectional waterfall loads next page at bottom and collapses back t
     renderOpsGroups() { renderCalls++; },
     pollLoop: async () => {
       pollCalls++;
-      state.opsGroups = cards.slice(0, state.opsVisibleLimit);
-      state.opsLoadingMore = false;
-      state.opsHasMore = state.opsVisibleLimit < cards.length;
+      state.opsLoadingMoreChats = false;
+      state.opsHasMoreChats = state.opsMaxChats < 90;
     },
   };
-  runInNewContext(body + "\nthis.__scroll = handleOpsWaterfallScroll;\nthis.__loadMore = loadMoreOpsCards;", ctx);
+  runInNewContext(
+    body + "\nthis.__scroll = handleOpsWaterfallScroll;\nthis.__loadMoreChats = loadMoreChats;\nthis.__suppress = (ms) => { _suppressWaterfallScrollUntil = Date.now() + ms; };",
+    ctx,
+  );
 
-  // Clicking load-more at scrollTop=0 then scrolling DOWN slightly must NOT falsely collapse
-  ctx.__loadMore();
-  assert.equal(state.opsVisibleLimit, 40);
-  assert.equal(pollCalls, 1);
-  ctx.__scroll({ scrollTop: 15, clientHeight: 200, scrollHeight: 2000 });
-  assert.equal(state.opsVisibleLimit, 40);
-
-  // Scroll down past 120px (arms collapse), then scroll UP to <= 24px -> collapses back to 20
-  ctx.__scroll({ scrollTop: 400, clientHeight: 200, scrollHeight: 2000 });
-  assert.equal(state.opsVisibleLimit, 40);
-  ctx.__scroll({ scrollTop: 16, clientHeight: 200, scrollHeight: 2000 });
-  assert.equal(state.opsVisibleLimit, 20);
-  assert.equal(state.opsGroups.length, 20);
-  assert.equal(state.opsHasMore, true);
-  assert.equal(pollCalls, 1);
-
-  // Scroll to bottom -> loads next 20 cards (20 -> 40)
+  // Suppressed scroll during disclosure animation must not trigger loadMoreChats
+  ctx.__suppress(500);
   ctx.__scroll({ scrollTop: 770, clientHeight: 200, scrollHeight: 1000 });
-  assert.equal(state.opsVisibleLimit, 40);
+  assert.equal(state.opsMaxChats, 30);
+  assert.equal(pollCalls, 0);
+
+  // Unsuppressed scroll to bottom loads next page of chats (30 -> 60)
+  ctx.__suppress(-10);
+  ctx.__scroll({ scrollTop: 770, clientHeight: 200, scrollHeight: 1000 });
+  assert.equal(state.opsMaxChats, 60);
+  assert.equal(state.lastHudBatchVersion, "");
+  assert.equal(pollCalls, 1);
+
+  // Explicit loadMoreChats button loads next batch (60 -> 90), then stops once opsHasMoreChats is false
+  ctx.__loadMoreChats();
+  assert.equal(state.opsMaxChats, 90);
   assert.equal(pollCalls, 2);
-  assert.equal(state.opsGroups.length, 40);
-  assert.ok(renderCalls >= 3);
+  ctx.__loadMoreChats();
+  assert.equal(state.opsMaxChats, 90);
+  assert.equal(pollCalls, 2);
+  assert.ok(renderCalls >= 2);
 });
 
 test("HUD per-chat pagination loads more and collapses one chat independently", async () => {
   const hud = readFileSync(new URL("../desktop_ui_v2/hud.js", import.meta.url), "utf8");
-  const start = hud.indexOf("  let _lastOpsScrollTop = 0;");
+  const start = hud.indexOf("  let _suppressWaterfallScrollUntil = 0;");
   const end = hud.indexOf("  function maybeAutoSwitchProject(");
   const body = hud.slice(start, end);
 
   const state = {
     hudPageSize: 50,
-    opsVisibleLimit: 50,
-    opsHasMore: false,
-    opsLoadingMore: false,
+    opsMaxChats: 30,
+    opsHasMoreChats: false,
+    opsLoadingMoreChats: false,
     opsChatLimits: new Map(),
     opsChatHasMore: { "chat-big": true },
     opsChatLoadingMore: new Set(),
@@ -1944,4 +1947,76 @@ test("tdContextMenu.findRawCard resolves raw summary and title from standalone o
   assert.equal(got?.title, "复合项目探针");
   assert.equal(got?.action, "project_inspect");
   assert.equal(got?.rawText, "读 a.py · E:\\repo\\a.py");
+});
+
+test("replaceCard reconciles keyed turns incrementally: preserves untouched nodes, patches running reply in-place, and appends new turns", () => {
+  const mkTurnEl = (key, rawHtml) => {
+    const replyM = rawHtml.match(/<div class="td-chat-text" data-live-reply(?:="")?>([^<]*)<\/div>/);
+    const liveReply = replyM ? { innerHTML: replyM[1], closest: () => null } : null;
+    const btnM = rawHtml.match(/aria-expanded="(true|false)"[^>]*data-reply-raw-key="([^"]+)"/);
+    let exp = btnM ? btnM[1] : "false";
+    const foldBtn = btnM ? { dataset: { replyRawKey: btnM[2] }, getAttribute: () => exp, setAttribute: (_k, v) => { exp = v; } } : null;
+    const foldPanel = btnM ? { dataset: { foldPanelKey: btnM[2] }, hidden: exp !== "true" } : null;
+    const pair = foldBtn ? { querySelectorAll: (s) => s.includes("fold-panel") ? [foldPanel] : s.includes("raw-toggle") ? [foldBtn] : [] } : null;
+    return {
+      tagName: "DIV", className: "td-chat-turn", dataset: { nodeKey: key }, outerHTML: rawHtml, children: [],
+      foldBtn, foldPanel, liveReply, classList: { contains: () => false }, matches: () => false,
+      querySelectorAll: (s) => s === "[data-live-reply]" ? (liveReply ? [liveReply] : [])
+        : s === ".td-chat-fold-pair" ? (pair ? [pair] : [])
+        : s.includes("td-chat-raw-toggle") ? (foldBtn ? [foldBtn] : []) : [],
+    };
+  };
+  const parseTurns = (html) => {
+    const hits = [...html.matchAll(/<div class="td-chat-turn[^"]*" data-node-key="([^"]+)">/g)];
+    return hits.map((h, i) => mkTurnEl(h[1], html.slice(h.index, i + 1 < hits.length ? hits[i + 1].index : html.lastIndexOf("</div>")).trim()));
+  };
+  const mkBox = (className = "") => ({
+    tagName: "DIV", className, dataset: {}, children: [], scrollTop: 0, scrollHeight: 400, clientHeight: 400, writes: 0,
+    classList: { contains: (c) => className.split(" ").includes(c) }, matches: () => false, addEventListener() {},
+    set innerHTML(html) {
+      this.writes++;
+      const s = mkBox("td-unified-stream");
+      s.children = parseTurns(html);
+      this.children = html.includes("td-unified-stream") ? [s] : s.children;
+    },
+    insertBefore(n, ref) {
+      const i = this.children.indexOf(n); if (i >= 0) this.children.splice(i, 1);
+      const r = ref ? this.children.indexOf(ref) : -1;
+      if (r >= 0) this.children.splice(r, 0, n); else this.children.push(n);
+      return n;
+    },
+    replaceChild(next, prev) { const i = this.children.indexOf(prev); if (i >= 0) this.children[i] = next; return prev; },
+    removeChild(n) { const i = this.children.indexOf(n); if (i >= 0) this.children.splice(i, 1); return n; },
+    querySelectorAll(sel) { return this.children.flatMap((c) => c.children?.length ? c.children : [c]).flatMap((n) => n.querySelectorAll?.(sel) || []); },
+  });
+  const window = { localStorage: { getItem: () => null, setItem() {} }, matchMedia: () => ({ matches: true }) };
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window, document: { createElement: () => mkBox(), querySelector: () => null, querySelectorAll: () => [] }, performance: { now: () => 0 } });
+  const renderStream = (steps) => `<div class="td-unified-stream">${window.opsChat.render(steps, {
+    unifiedStream: true, lang: "zh-CN", esc: escapeHtml, formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: (s) => `<div>${s.action}</div>`,
+  }).entriesHtml}</div>`;
+  const s1 = { action: "agent_consult", jobId: "me_t1", engine: "codex", ts: 1, jobStatus: "completed", responsePreview: "Raw 1", uiSummary: "Sum 1", uiSummaryStatus: "ready" };
+  const s2a = { action: "agent_consult", jobId: "me_t2", engine: "agy", ts: 2, jobStatus: "running", responsePreview: "stream 1" };
+  const main = mkBox();
+  window.opsChat.replaceCard(main, "ops_inc", renderStream([s1, s2a]), { skipUnchanged: true });
+  const stream = main.children[0], [node1, node2] = stream.children;
+  assert.deepEqual([node1.dataset.nodeKey, node2.dataset.nodeKey], ["turn:me_t1", "turn:me_t2"]);
+  node1.foldBtn.setAttribute("aria-expanded", "true"); node1.foldPanel.hidden = false;
+  // Unchanged Turn 1 kept with fold state; running Turn 2 patched in-place; Turn 3 appended
+  const s2b = { ...s2a, responsePreview: "stream 2" };
+  const s3 = { action: "agent_consult", jobId: "me_t3", engine: "codex", ts: 3, jobStatus: "completed", responsePreview: "Done 3" };
+  window.opsChat.replaceCard(main, "ops_inc", renderStream([s1, s2b, s3]), { skipUnchanged: true });
+  assert.equal(main.writes, 1);
+  assert.equal(stream.children.length, 3);
+  assert.strictEqual(stream.children[0], node1);
+  assert.equal(node1.foldBtn.getAttribute("aria-expanded"), "true");
+  assert.equal(node1.foldPanel.hidden, false);
+  assert.strictEqual(stream.children[1], node2);
+  assert.equal(node2.liveReply.innerHTML, "stream 2");
+  assert.equal(stream.children[2].dataset.nodeKey, "turn:me_t3");
+  // Structural update on Turn 2 + removal of Turn 3 keeps Turn 1 untouched
+  window.opsChat.replaceCard(main, "ops_inc", renderStream([s1, { ...s2b, jobStatus: "completed", responsePreview: "final 2" }]), { skipUnchanged: true });
+  assert.equal(main.writes, 1);
+  assert.equal(stream.children.length, 2);
+  assert.strictEqual(stream.children[0], node1);
+  assert.notStrictEqual(stream.children[1], node2);
 });

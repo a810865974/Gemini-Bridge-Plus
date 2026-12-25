@@ -853,7 +853,7 @@
             </div>`;
           })()
           : "";
-      return `<div class="td-chat-turn">
+      return `<div class="td-chat-turn" data-node-key="${esc(`turn:${rawKey}`)}">
         ${reqHtml}
         ${takeHtml}
         ${suppressPreDispatchReply ? "" : `<div class="td-chat-message">
@@ -948,7 +948,7 @@
           ${brief ? `<div class="td-verify-item-summary">${esc(brief)}</div>` : ""}
         </div>`;
       }).join("");
-      return `<div class="td-chat-turn td-chat-verify-turn">
+      return `<div class="td-chat-turn td-chat-verify-turn" data-node-key="${esc(`verify:${verifyKey}`)}">
         <div class="td-chat-message td-chat-request">
           <div class="td-chat-bubble td-chat-verify-bubble" data-ctx-bubble="1" data-ctx-target="info">
             <div class="td-chat-head td-chat-meta">
@@ -1019,7 +1019,7 @@
       const title = hasUsage ? usageTitle : PLUGIN_LABELS?.collabChatTitle?.[labelLang]
         || (en ? "Multi-model collaboration" : "多模型协作对话");
       const count = en ? `${turns.length} ${turns.length === 1 ? "turn" : "turns"}` : `${turns.length} 轮`;
-      const chatHtml = turns.length ? `<details class="td-section-card td-usage-chat-card td-usage-chat-group" open>
+      const chatHtml = turns.length ? `<details class="td-section-card td-usage-chat-card td-usage-chat-group" data-turn-key="chat:unified" open>
         <summary>${heading(title, caret)}<span class="pill td-usage-chat-toggle">${count}</span></summary>
         <div class="td-chat-scroll" tabindex="0">${renderChatTimelineHtml()}</div>
       </details>` : summaryHtml;
@@ -1151,7 +1151,7 @@
         const foldKey = `host-ops:${firstSt.callId || firstSt.id || firstSt.createdAt || batchIdx}`;
         const foldOpen = verifyExpansion.get(foldKey) === true;
         const timeIso = lastSt.createdAt || firstSt.createdAt || "";
-        return `<div class="td-chat-turn td-chat-host-ops-turn">
+        return `<div class="td-chat-turn td-chat-host-ops-turn" data-node-key="${esc(`host:${foldKey}`)}">
           <div class="td-chat-message td-chat-request">
             <div class="td-chat-bubble td-chat-host-ops-bubble" data-ctx-bubble="1" data-ctx-target="info">
               <div class="td-chat-head td-chat-meta">
@@ -1460,17 +1460,85 @@
 
   // Streaming updates often change only escaped text or live pills. Compare the
   // template around them before touching the DOM, so controls and selection survive.
-  const liveReplyRe = /(<div class="td-chat-text" data-live-reply>)([^<]*)(<\/div>)/g;
-  const liveDurRe = /(<span class="pill" data-live-duration>)([^<]*)(<\/span>)/g;
-  const liveProgRe = /(<div class="td-chat-text td-chat-progress" data-live-progress>)([^<]*)(<\/div>)/g;
+  const liveReplyRe = /(<div class="td-chat-text" data-live-reply(?:="")?>)([^<]*)(<\/div>)/g;
+  const liveDurRe = /(<span class="pill" data-live-duration(?:="")?>)([^<]*)(<\/span>)/g;
+  const liveProgRe = /(<div class="td-chat-text td-chat-progress" data-live-progress(?:="")?>)([^<]*)(<\/div>)/g;
   const foldBtnStateRe = /(<button\b[^>]*class="td-chat-raw-toggle"[^>]*\baria-expanded=")(?:true|false)(")/g;
-  const foldPanelHiddenRe = /(<div\b[^>]*class="td-chat-fold-panel[^"]*"[^>]*?) hidden(?=>)/g;
-  const normalizeLiveTemplate = (s) => s
+  const foldPanelHiddenRe = /(<div\b[^>]*class="td-chat-fold-panel[^"]*"[^>]*?) hidden(?:="")?(?=>)/g;
+  const normalizeFoldState = (s) => String(s || "").replace(foldBtnStateRe, "$1_$2").replace(foldPanelHiddenRe, "$1");
+  const normalizeLiveTemplate = (s) => normalizeFoldState(s)
     .replace(liveReplyRe, "$1$3")
     .replace(liveDurRe, "$1$3")
-    .replace(liveProgRe, "$1$3")
-    .replace(foldBtnStateRe, "$1_$2")
-    .replace(foldPanelHiddenRe, "$1");
+    .replace(liveProgRe, "$1$3");
+
+  const nodeHtmlCache = new WeakMap();
+  const boundCards = new WeakSet();
+  const getNodeKey = (el) => el?.dataset?.nodeKey || el?.dataset?.turnKey
+    || el?.getAttribute?.("data-node-key") || el?.getAttribute?.("data-turn-key") || "";
+  const canPatchDom = (el) => Boolean(
+    typeof document !== "undefined" && typeof document.createElement === "function"
+    && el?.children && typeof el.insertBefore === "function" && typeof el.removeChild === "function",
+  );
+
+  function seedNodeCache(root) {
+    if (!root?.children) return;
+    for (const child of Array.from(root.children)) {
+      if (getNodeKey(child) && typeof child.outerHTML === "string") nodeHtmlCache.set(child, child.outerHTML);
+      if (child.classList?.contains?.("td-unified-stream") || child.classList?.contains?.("td-ops-list") || child.classList?.contains?.("td-chat-scroll")) seedNodeCache(child);
+      else if (child.matches?.("details.td-usage-chat-card")) seedNodeCache(child.querySelector?.(".td-chat-scroll"));
+    }
+  }
+
+  function reconcileContainer(liveParent, nextParent, touched) {
+    const liveKids = Array.from(liveParent.children || []), nextKids = Array.from(nextParent.children || []);
+    if (!liveKids.length || !nextKids.length) return false;
+    if (liveKids.length === 1 && nextKids.length === 1 && !getNodeKey(liveKids[0]) && !getNodeKey(nextKids[0])
+        && liveKids[0].tagName === nextKids[0].tagName && (liveKids[0].className || "") === (nextKids[0].className || "")) {
+      return reconcileContainer(liveKids[0], nextKids[0], touched);
+    }
+    const nextKeys = nextKids.map(getNodeKey), nextKeySet = new Set(nextKeys);
+    if (nextKeys.some((k) => !k) || nextKeySet.size !== nextKids.length) return false;
+    const liveByKey = new Map();
+    for (const child of liveKids) {
+      const k = getNodeKey(child);
+      if (k && !liveByKey.has(k)) liveByKey.set(k, child);
+      else liveParent.removeChild(child);
+    }
+    for (const [k, node] of liveByKey.entries()) {
+      if (!nextKeySet.has(k)) { liveParent.removeChild(node); liveByKey.delete(k); }
+    }
+    const markTouched = (node, html) => { if (html) nodeHtmlCache.set(node, html); seedNodeCache(node); touched.push(node); };
+    for (let i = 0; i < nextKids.length; i++) {
+      const nextNode = nextKids[i], prevNode = liveByKey.get(nextKeys[i]);
+      const nextHtml = typeof nextNode.outerHTML === "string" ? nextNode.outerHTML : "";
+      let targetNode = nextNode;
+      if (prevNode) {
+        const prevHtml = nodeHtmlCache.get(prevNode) ?? (typeof prevNode.outerHTML === "string" ? prevNode.outerHTML : "");
+        const prevScroll = prevNode.matches?.("details.td-usage-chat-card") ? prevNode.querySelector?.(".td-chat-scroll") : null;
+        const nextScroll = prevScroll ? nextNode.querySelector?.(".td-chat-scroll") : null;
+        if (prevScroll && nextScroll && reconcileContainer(prevScroll, nextScroll, touched)) {
+          const prevSum = prevNode.querySelector?.("summary"), nextSum = nextNode.querySelector?.("summary");
+          if (prevSum && nextSum && prevSum.innerHTML !== nextSum.innerHTML) prevSum.innerHTML = nextSum.innerHTML;
+          nodeHtmlCache.set(prevNode, nextHtml);
+          targetNode = prevNode;
+        } else if (prevHtml && nextHtml && normalizeFoldState(prevHtml) === normalizeFoldState(nextHtml)) {
+          targetNode = prevNode;
+        } else if (prevHtml && nextHtml && patchLiveText(prevNode, prevHtml, nextHtml)) {
+          nodeHtmlCache.set(prevNode, nextHtml);
+          targetNode = prevNode;
+        } else {
+          if (typeof liveParent.replaceChild === "function") liveParent.replaceChild(nextNode, prevNode);
+          else { liveParent.insertBefore(nextNode, prevNode); liveParent.removeChild(prevNode); }
+          markTouched(nextNode, nextHtml);
+        }
+      } else {
+        markTouched(nextNode, nextHtml);
+      }
+      const refNode = liveParent.children[i] || null;
+      if (refNode !== targetNode) liveParent.insertBefore(targetNode, refNode);
+    }
+    return true;
+  }
 
   function patchLiveText(mainEl, previous, html) {
     if (!previous || normalizeLiveTemplate(previous) !== normalizeLiveTemplate(html)) return false;
@@ -1508,29 +1576,20 @@
       return;
     }
     state.lastHtml = skipUnchanged ? html : null;
-    const previous = new Map();
-    const previousGroupOpen = new Map();
-    const previousRawOpen = new Map();
-    const previousVerifyOpen = new Map();
-    const previousBubbles = new Map();
+    const previous = new Map(), previousGroupOpen = new Map(), previousRawOpen = new Map(), previousVerifyOpen = new Map(), previousBubbles = new Map();
     let prevOpenFolds = 0;
     if (sameCard) {
       for (const b of mainEl.querySelectorAll?.("[data-ctx-bubble][data-ctx-job-id]") || []) {
         const jid = b.dataset?.ctxJobId;
         if (!jid) continue;
         const h = typeof b.getBoundingClientRect === "function" ? b.getBoundingClientRect().height : 0;
-        previousBubbles.set(`${jid}:${b.dataset?.ctxTarget || ""}`, {
-          status: b.dataset?.ctxSummaryStatus || "",
-          height: h,
-        });
+        previousBubbles.set(`${jid}:${b.dataset?.ctxTarget || ""}`, { status: b.dataset?.ctxSummaryStatus || "", height: h });
       }
       for (const card of mainEl.querySelectorAll(selector)) {
         const scroll = card.querySelector(".td-chat-scroll");
-        const openNow = isDetailsOpen(card);
         const scrollTop = card.open ? scroll.scrollTop : Number(scroll.dataset.savedScrollTop) || 0;
         previous.set(card.dataset.turnKey, {
-          open: openNow,
-          scrollTop,
+          open: isDetailsOpen(card), scrollTop,
           nearBottom: card.open && scroll.scrollHeight - scroll.clientHeight - scrollTop <= 32,
           live: !!card.querySelector("[data-live-reply]"),
         });
@@ -1553,18 +1612,31 @@
         }
       }
     }
-    const outerTop = sameCard ? mainEl.scrollTop : 0;
-    const prevOuterHeight = sameCard ? mainEl.scrollHeight : 0;
-    const outerNearBottom = sameCard && (
-      mainEl.scrollHeight <= mainEl.clientHeight
-      || (mainEl.scrollHeight - mainEl.clientHeight - mainEl.scrollTop <= 48)
-    );
+    const outerTop = sameCard ? mainEl.scrollTop : 0, prevOuterHeight = sameCard ? mainEl.scrollHeight : 0;
+    const outerNearBottom = sameCard && (mainEl.scrollHeight <= mainEl.clientHeight || (mainEl.scrollHeight - mainEl.clientHeight - mainEl.scrollTop <= 48));
     stopWheelMotion(state);
-    mainEl.innerHTML = html;
+    let patched = false;
+    const touched = [];
+    if (sameCard && canPatchDom(mainEl)) {
+      const tmp = document.createElement("div");
+      tmp.innerHTML = html;
+      patched = reconcileContainer(mainEl, tmp, touched);
+    }
+    if (!patched) {
+      mainEl.innerHTML = html;
+      if (canPatchDom(mainEl)) seedNodeCache(mainEl);
+    }
     mainEl.dataset.opsChatId = taskId;
     state.chats = Array.from(mainEl.querySelectorAll(selector), (card) => {
       const scroll = card.querySelector(".td-chat-scroll");
       const saved = previous.get(card.dataset.turnKey);
+      if (patched && boundCards.has(card)) {
+        if (saved && card.open && saved.nearBottom && (saved.live || card.querySelector("[data-live-reply]"))) {
+          scroll.scrollTop = scroll.scrollHeight;
+          scroll.dataset.savedScrollTop = scroll.scrollTop;
+        }
+        return scroll;
+      }
       scroll.dataset.savedScrollTop = saved?.scrollTop || 0;
       restoreExpansion(card, taskId);
       if (saved) card.open = saved.open;
@@ -1573,25 +1645,33 @@
         scroll.scrollTop = followLive ? scroll.scrollHeight : Number(scroll.dataset.savedScrollTop);
         scroll.dataset.savedScrollTop = scroll.scrollTop;
       }
-      scroll.addEventListener("scroll", () => {
-        if (card.open) scroll.dataset.savedScrollTop = scroll.scrollTop;
-      });
-      card.addEventListener("toggle", () => {
-        if (card.open) scroll.scrollTop = Number(scroll.dataset.savedScrollTop);
-      });
+      scroll.addEventListener("scroll", () => { if (card.open) scroll.dataset.savedScrollTop = scroll.scrollTop; });
+      card.addEventListener("toggle", () => { if (card.open) scroll.scrollTop = Number(scroll.dataset.savedScrollTop); });
+      boundCards.add(card);
       return scroll;
     });
     for (const card of mainEl.querySelectorAll(".td-step-group[data-turn-key]")) {
+      if (patched && boundCards.has(card)) continue;
       restoreExpansion(card, taskId);
-      if (previousGroupOpen.has(card.dataset.turnKey)) {
-        card.open = previousGroupOpen.get(card.dataset.turnKey);
-      }
+      if (previousGroupOpen.has(card.dataset.turnKey)) card.open = previousGroupOpen.get(card.dataset.turnKey);
+      boundCards.add(card);
     }
     const storedRaw = readReplyRawExpansion();
     const storedVerify = readVerifyFoldExpansion();
     let nextOpenFolds = 0;
-    for (const pair of mainEl.querySelectorAll(".td-chat-fold-pair")) {
-      nextOpenFolds += bindFoldPair(pair, previousRawOpen, previousVerifyOpen, storedRaw, storedVerify);
+    if (patched) {
+      for (const node of touched) {
+        for (const pair of node.querySelectorAll?.(".td-chat-fold-pair") || []) {
+          bindFoldPair(pair, previousRawOpen, previousVerifyOpen, storedRaw, storedVerify);
+        }
+      }
+      for (const btn of mainEl.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key], button.td-chat-raw-toggle[data-verify-key]")) {
+        if (btn.getAttribute("aria-expanded") === "true" && !btn.dataset?.substepsRunning) nextOpenFolds++;
+      }
+    } else {
+      for (const pair of mainEl.querySelectorAll(".td-chat-fold-pair")) {
+        nextOpenFolds += bindFoldPair(pair, previousRawOpen, previousVerifyOpen, storedRaw, storedVerify);
+      }
     }
     if (!sameCard) activeSummaryMorphs.clear();
     if (sameCard && !prefersReducedMotion() && (previousBubbles.size || activeSummaryMorphs.size)) {
@@ -1599,27 +1679,24 @@
       for (const [k, rec] of activeSummaryMorphs.entries()) {
         if ((now - rec.startMs) >= rec.duration + 120) activeSummaryMorphs.delete(k);
       }
-      for (const b of mainEl.querySelectorAll?.("[data-ctx-bubble][data-ctx-job-id]") || []) {
+      const morphBubbles = patched
+        ? touched.flatMap((n) => Array.from(n.querySelectorAll?.("[data-ctx-bubble][data-ctx-job-id]") || []))
+        : Array.from(mainEl.querySelectorAll?.("[data-ctx-bubble][data-ctx-job-id]") || []);
+      for (const b of morphBubbles) {
         const key = `${b.dataset?.ctxJobId || ""}:${b.dataset?.ctxTarget || ""}`;
-        const prev = previousBubbles.get(key);
-        const inflight = activeSummaryMorphs.get(key);
+        const prev = previousBubbles.get(key), inflight = activeSummaryMorphs.get(key);
         const justReady = Boolean(prev && prev.status !== "ready" && b.dataset?.ctxSummaryStatus === "ready");
         const resumeInflight = Boolean(inflight && b.dataset?.ctxSummaryStatus === "ready" && (now - inflight.startMs) < (inflight.duration - 16));
         if (!justReady && !resumeInflight) continue;
         const nextH = typeof b.getBoundingClientRect === "function" ? b.getBoundingClientRect().height : 0;
         const resuming = resumeInflight && !justReady;
-        const startH = resuming ? inflight.startH : (prev?.height || 0);
-        const startMs = resuming ? inflight.startMs : now;
-        const duration = resuming ? inflight.duration : 380;
-        const elapsed = resuming ? Math.max(0, now - startMs) : 0;
+        const startH = resuming ? inflight.startH : (prev?.height || 0), startMs = resuming ? inflight.startMs : now;
+        const duration = resuming ? inflight.duration : 380, elapsed = resuming ? Math.max(0, now - startMs) : 0;
         if (startH > 0 && nextH > 0 && Math.abs(startH - nextH) > 2 && typeof b.animate === "function") {
           const morphRec = { startH, targetH: nextH, startMs, duration };
           activeSummaryMorphs.set(key, morphRec);
           b.style.overflow = "hidden";
-          const anim = b.animate(
-            [{ height: `${startH}px` }, { height: `${nextH}px` }],
-            { duration, delay: -elapsed, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
-          );
+          const anim = b.animate([{ height: `${startH}px` }, { height: `${nextH}px` }], { duration, delay: -elapsed, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
           let done = false, timer = 0;
           const finish = () => {
             if (done) return;
@@ -1634,14 +1711,12 @@
         if (justReady) {
           b.querySelector?.(".td-chat-text")?.classList?.add("td-summary-enter");
           b.querySelector?.(".td-chat-fold-pair")?.classList?.add("td-summary-enter");
-          for (const p of b.querySelectorAll?.(".td-chat-head .pill") || []) {
-            p.classList?.add("td-pill-morph");
-          }
+          for (const p of b.querySelectorAll?.(".td-chat-head .pill") || []) p.classList?.add("td-pill-morph");
         }
       }
     }
     if (sameCard) {
-      mainEl.scrollTop = outerTop;
+      if (!patched) mainEl.scrollTop = outerTop;
       const suppressAutoScroll = (nowMs() - state.lastFoldToggleAt < 800) || nextOpenFolds > prevOpenFolds || activeSummaryMorphs.size > 0;
       if (!suppressAutoScroll && outerNearBottom && mainEl.scrollHeight > mainEl.clientHeight && mainEl.scrollHeight > prevOuterHeight) {
         mainEl.scrollTo({ top: mainEl.scrollHeight, behavior: "smooth" });

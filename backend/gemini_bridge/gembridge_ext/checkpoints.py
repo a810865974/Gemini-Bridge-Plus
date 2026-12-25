@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import suppress
 from copy import deepcopy
 import difflib
 import hashlib
@@ -21,6 +22,60 @@ from . import config
 MAX_CHECKPOINTS = 80
 MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB per file snapshot
 _LOCK = threading.Lock()
+
+
+def _atomic_write_bytes(target: Path, data: bytes, tag: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{tag}_{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    except Exception:
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _execute_restore_plan(
+    restore_plan: Iterable[tuple[str, bool, bytes]],
+    *,
+    preserve_raw_path: bool = False,
+) -> tuple[list[str], list[str], list[dict[str, str]], list[str]]:
+    """Execute a prepared restore plan atomically under _LOCK with reverse rollback."""
+    restored: list[str] = []
+    removed: list[str] = []
+    errors: list[dict[str, str]] = []
+    residual_files: list[str] = []
+    rollback_journal: list[tuple[Path, bool, bytes]] = []
+    with _LOCK:
+        for path_str, existed, data in restore_plan:
+            p = Path(path_str)
+            reported_path = path_str if preserve_raw_path else str(p)
+            try:
+                prev_existed = p.is_file()
+                prev_bytes = p.read_bytes() if prev_existed else b""
+                if existed:
+                    _atomic_write_bytes(p, data, "gb_restore")
+                    rollback_journal.append((p, prev_existed, prev_bytes))
+                    restored.append(reported_path)
+                elif prev_existed:
+                    p.unlink()
+                    rollback_journal.append((p, True, prev_bytes))
+                    removed.append(reported_path)
+            except Exception as exc:
+                errors.append({"path": reported_path, "error": str(exc)})
+                for rb_path, rb_existed, rb_bytes in reversed(rollback_journal):
+                    try:
+                        if rb_existed:
+                            _atomic_write_bytes(rb_path, rb_bytes, "gb_rb")
+                        elif rb_path.is_file():
+                            rb_path.unlink()
+                    except OSError as rb_exc:
+                        residual_files.append(f"{rb_path}: {rb_exc}")
+                restored.clear()
+                removed.clear()
+                break
+    return restored, removed, errors, residual_files
 
 
 class CheckpointStore:
@@ -585,45 +640,7 @@ class CheckpointStore:
                     "errors": [],
                 }
 
-        restored: list[str] = []
-        removed: list[str] = []
-        errors: list[dict[str, str]] = []
-        residual_files: list[str] = []
-        rollback_journal: list[tuple[Path, bool, bytes]] = []
-        with _LOCK:
-            for path_str, existed, data in restore_plan:
-                p = Path(path_str)
-                try:
-                    prev_existed = p.is_file()
-                    prev_bytes = p.read_bytes() if prev_existed else b""
-                    if existed:
-                        p.parent.mkdir(parents=True, exist_ok=True)
-                        tmp = p.parent / f".{p.name}.gb_restore_{uuid.uuid4().hex[:6]}.tmp"
-                        tmp.write_bytes(data)
-                        os.replace(tmp, p)
-                        rollback_journal.append((p, prev_existed, prev_bytes))
-                        restored.append(str(p))
-                    else:
-                        if prev_existed:
-                            p.unlink()
-                            rollback_journal.append((p, True, prev_bytes))
-                            removed.append(str(p))
-                except Exception as exc:
-                    errors.append({"path": str(p), "error": str(exc)})
-                    for rb_path, rb_existed, rb_bytes in reversed(rollback_journal):
-                        try:
-                            if rb_existed:
-                                rb_path.parent.mkdir(parents=True, exist_ok=True)
-                                rb_tmp = rb_path.parent / f".{rb_path.name}.gb_rb_{uuid.uuid4().hex[:6]}.tmp"
-                                rb_tmp.write_bytes(rb_bytes)
-                                os.replace(rb_tmp, rb_path)
-                            elif rb_path.is_file():
-                                rb_path.unlink()
-                        except OSError as rb_exc:
-                            residual_files.append(f"{rb_path}: {rb_exc}")
-                    restored.clear()
-                    removed.clear()
-                    break
+        restored, removed, errors, residual_files = _execute_restore_plan(restore_plan)
         out: dict[str, Any] = {
             "id": rec["id"],
             "ok": not errors,
@@ -792,46 +809,10 @@ class CheckpointStore:
                     "errors": [],
                 }
 
-        restored: list[str] = []
-        removed: list[str] = []
-        errors: list[dict[str, str]] = []
-        residual_files: list[str] = []
-        rollback_journal: list[tuple[Path, bool, bytes]] = []
-        with _LOCK:
-            for path_str, existed, data in restore_plan:
-                p = Path(path_str)
-                try:
-                    prev_existed = p.is_file()
-                    prev_bytes = p.read_bytes() if prev_existed else b""
-                    if existed:
-                        p.parent.mkdir(parents=True, exist_ok=True)
-                        tmp = p.parent / f".{p.name}.gb_restore_{uuid.uuid4().hex[:6]}.tmp"
-                        tmp.write_bytes(data)
-                        os.replace(tmp, p)
-                        rollback_journal.append((p, prev_existed, prev_bytes))
-                        restored.append(path_str)
-                    else:
-                        if prev_existed:
-                            p.unlink()
-                            rollback_journal.append((p, True, prev_bytes))
-                            removed.append(path_str)
-                except Exception as exc:
-                    errors.append({"path": path_str, "error": str(exc)})
-                    # Roll back previously mutated files in this batch to preserve atomicity
-                    for rb_path, rb_existed, rb_bytes in reversed(rollback_journal):
-                        try:
-                            if rb_existed:
-                                rb_path.parent.mkdir(parents=True, exist_ok=True)
-                                rb_tmp = rb_path.parent / f".{rb_path.name}.gb_rb_{uuid.uuid4().hex[:6]}.tmp"
-                                rb_tmp.write_bytes(rb_bytes)
-                                os.replace(rb_tmp, rb_path)
-                            elif rb_path.is_file():
-                                rb_path.unlink()
-                        except OSError as rb_exc:
-                            residual_files.append(f"{rb_path}: {rb_exc}")
-                    restored.clear()
-                    removed.clear()
-                    break
+        restored, removed, errors, residual_files = _execute_restore_plan(
+            restore_plan,
+            preserve_raw_path=True,
+        )
         out_batch: dict[str, Any] = {
             "ok": not errors,
             "undo_checkpoint_id": undo_cp_id,

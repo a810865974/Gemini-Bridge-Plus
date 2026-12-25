@@ -217,6 +217,18 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
     }
     if raw.get("jobId"):
         step["jobId"] = str(raw["jobId"])
+    if raw.get("jobIds"):
+        raw_jids = raw["jobIds"]
+        jids_list = (
+            [str(x).strip() for x in raw_jids if str(x or "").strip()]
+            if isinstance(raw_jids, (list, tuple))
+            else [part.strip() for part in str(raw_jids).split(",") if part.strip()]
+        )
+        if jids_list:
+            step["jobIds"] = jids_list
+    parent_jid = str(raw.get("parentJobId") or raw.get("parent_job_id") or "").strip()
+    if parent_jid:
+        step["parentJobId"] = parent_jid
     if isinstance(raw.get("jobRef"), dict):
         step["jobRef"] = raw["jobRef"]
     if step["action"] in _ENGINE_ROOT_ACTIONS and not step.get("engine"):
@@ -677,6 +689,15 @@ def _attach_engine_usage(
 def _extract_step_job_ids(step: dict[str, Any]) -> list[str]:
     if step.get("_fanoutJobId"):
         return [str(step["_fanoutJobId"])]
+    raw_jids = step.get("jobIds")
+    if isinstance(raw_jids, (list, tuple)) and raw_jids:
+        seen_struct: dict[str, str] = {}
+        for val in raw_jids:
+            text = str(val or "").strip()
+            if text:
+                seen_struct.setdefault(text.lower(), text)
+        if seen_struct:
+            return list(seen_struct.values())
     ref = step.get("jobRef")
     raw: list[Any] = []
     raw_jid = str(step.get("jobId") or "").strip()
@@ -972,21 +993,28 @@ def _attach_grouped_followups(
                     group["_newestTs"] = max(group["_newestTs"], step["ts"])
 
 
-def build_ops_groups(
+_CLONE_SUBSTEP_ACTIONS = frozenset({
+    "read_lines", "read_file", "read_project_files", "project_inspect",
+    "search_files", "list_directory", "git_read", "parse_doc",
+    "inspect_visual", "browser_list_tabs", "browser_read_tab", "file_access_scope",
+})
+_NON_SUBSTEP_ACTIONS = frozenset({
+    "mcp_hub_call", "agent_consult", "agent_delegate", "agent_job_status", "agent_job_cancel",
+})
+
+
+def _step_sort_key(step: dict[str, Any]) -> tuple[float, bool, str]:
+    return step["ts"], step["running"], step["id"]
+
+
+def _prepare_ops_steps(
     active_calls: list[dict[str, Any]] | None,
     recent_activity: list[dict[str, Any]] | None,
-    *,
-    checkpoints: list[dict[str, Any]] | None = None,
-    engine_usage: list[dict[str, Any]] | None = None,
-    limit: int = 40,
-    lang: str = "zh-CN",
-    include_heavy_previews: bool = True,
-    active_chat: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Group active calls & completed activity into task cards (Scheme A)."""
+) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+    """Stage 1: Normalize, deduplicate, chronologically sort, and expand fanout engine steps."""
     steps: list[dict[str, Any]] = []
     completed_call_ids: set[str] = set()
-    source = {}
+    source: dict[int, dict[str, Any]] = {}
     for a in recent_activity or []:
         if isinstance(a, dict):
             act = str(a.get("action") or a.get("type") or "").strip()
@@ -1010,13 +1038,61 @@ def build_ops_groups(
                 source[id(step)] = c
             if step["callId"] not in completed_call_ids:
                 steps.append(step)
-
-    # Chronological oldest -> newest for forward state-machine grouping
-    def sort_key(step: dict[str, Any]) -> tuple[float, bool, str]:
-        return step["ts"], step["running"], step["id"]
-
-    steps.sort(key=sort_key)
+    steps.sort(key=_step_sort_key)
     steps = _expand_fanout_engine_steps(steps, source)
+    return steps, source
+
+
+def _pick_alt_rec(recs: list[dict[str, Any]], step_ts: float) -> dict[str, Any]:
+    if len(recs) == 1:
+        return recs[0]
+    best_win: tuple[float, dict[str, Any]] | None = None
+    for r in recs:
+        s_ts = float(r.get("startedTs") or r.get("createdTs") or 0.0)
+        f_ts = float(r.get("finishedTs") or 0.0)
+        in_win = (s_ts <= 0.0 or step_ts >= s_ts - 5.0) and (f_ts <= 0.0 or step_ts <= f_ts + 15.0)
+        if in_win:
+            dist = abs(step_ts - s_ts) if s_ts > 0.0 else 0.0
+            if best_win is None or dist < best_win[0]:
+                best_win = (dist, r)
+    if best_win is not None:
+        return best_win[1]
+    prior = [r for r in recs if float(r.get("startedTs") or r.get("createdTs") or 0.0) <= step_ts]
+    return prior[-1] if prior else recs[0]
+
+
+def _pick_active_gw_rec(
+    gw_recs: list[dict[str, Any]], step_ts: float, step_proj: str,
+) -> dict[str, Any] | None:
+    if step_ts <= 0.0 or not gw_recs:
+        return None
+    best: tuple[float, dict[str, Any]] | None = None
+    for r in gw_recs:
+        r_proj = str(r.get("projectId") or "").strip()
+        if step_proj and r_proj and step_proj != r_proj:
+            continue
+        s_ts = float(r.get("startedTs") or r.get("createdTs") or 0.0)
+        if s_ts <= 0.0 or step_ts < s_ts + 1.2:
+            continue
+        f_ts = float(r.get("finishedTs") or 0.0)
+        is_running_rec = str(r.get("status") or "").lower() in ("running", "queued", "pending")
+        in_window = (
+            (is_running_rec and step_ts <= s_ts + 900.0)
+            or (f_ts > 0.0 and step_ts <= f_ts + 1.0)
+        )
+        if in_window:
+            dist = step_ts - s_ts
+            if best is None or dist < best[0]:
+                best = (dist, r)
+    return best[1] if best is not None else None
+
+
+def _match_and_attribute_engine_steps(
+    steps: list[dict[str, Any]],
+    source: dict[int, dict[str, Any]],
+    engine_usage: list[dict[str, Any]] | None,
+) -> tuple[dict[int, dict[str, Any]], dict[int, list[dict[str, Any]]], set[int]]:
+    """Stage 2: Match engine_usage, index followups, and attribute gemini_web substeps."""
     engine_matches = _match_engine_usage(steps, engine_usage)
     followups_by_root = _index_engine_followups(steps, engine_matches)
     if followups_by_root and _restore_root_context(steps, followups_by_root, source):
@@ -1024,13 +1100,20 @@ def build_ops_groups(
     for step in steps:
         step.pop("_ambiguousJob", None)
     attached_ids = {id(step) for entries in followups_by_root.values() for step in entries}
+
+    recs_by_job_id: dict[str, dict[str, Any]] = {}
+    gw_by_job_id: dict[str, dict[str, Any]] = {}
     alt_chat_recs: dict[str, list[dict[str, Any]]] = {}
     gw_recs: list[dict[str, Any]] = []
     seen_alt_jobs: set[tuple[str, str]] = set()
     for rec in engine_matches.values():
+        jid = str(rec.get("jobId") or "").strip()
+        if jid:
+            recs_by_job_id.setdefault(jid.lower(), rec)
         if _is_gemini_web_engine(rec.get("engine")):
             tid = str(rec.get("threadId") or "")
-            jid = str(rec.get("jobId") or "")
+            if jid:
+                gw_by_job_id.setdefault(jid.lower(), rec)
             if (tid, jid) not in seen_alt_jobs:
                 seen_alt_jobs.add((tid, jid))
                 gw_recs.append(rec)
@@ -1040,92 +1123,40 @@ def build_ops_groups(
         recs.sort(key=lambda r: float(r.get("startedTs") or r.get("createdTs") or 0.0))
     gw_recs.sort(key=lambda r: float(r.get("startedTs") or r.get("createdTs") or 0.0))
 
-    _CLONE_SUBSTEP_ACTIONS = frozenset({
-        "read_lines",
-        "read_file",
-        "read_project_files",
-        "project_inspect",
-        "search_files",
-        "list_directory",
-        "git_read",
-        "parse_doc",
-        "inspect_visual",
-        "browser_list_tabs",
-        "browser_read_tab",
-        "file_access_scope",
-    })
-
-    def _pick_alt_rec(recs: list[dict[str, Any]], step_ts: float) -> dict[str, Any]:
-        if len(recs) == 1:
-            return recs[0]
-        best_win: tuple[float, dict[str, Any]] | None = None
-        for r in recs:
-            s_ts = float(r.get("startedTs") or r.get("createdTs") or 0.0)
-            f_ts = float(r.get("finishedTs") or 0.0)
-            in_win = (s_ts <= 0.0 or step_ts >= s_ts - 5.0) and (f_ts <= 0.0 or step_ts <= f_ts + 15.0)
-            if in_win:
-                dist = abs(step_ts - s_ts) if s_ts > 0.0 else 0.0
-                if best_win is None or dist < best_win[0]:
-                    best_win = (dist, r)
-        if best_win is not None:
-            return best_win[1]
-        prior = [r for r in recs if float(r.get("startedTs") or r.get("createdTs") or 0.0) <= step_ts]
-        return prior[-1] if prior else recs[0]
-
-    def _pick_active_gw_rec(step_ts: float, step_proj: str) -> dict[str, Any] | None:
-        if step_ts <= 0.0 or not gw_recs:
-            return None
-        best: tuple[float, dict[str, Any]] | None = None
-        for r in gw_recs:
-            r_proj = str(r.get("projectId") or "").strip()
-            if step_proj and r_proj and step_proj != r_proj:
-                continue
-            s_ts = float(r.get("startedTs") or r.get("createdTs") or 0.0)
-            if s_ts <= 0.0 or step_ts < s_ts + 1.2:
-                continue
-            f_ts = float(r.get("finishedTs") or 0.0)
-            is_running_rec = str(r.get("status") or "").lower() in ("running", "queued", "pending")
-            in_window = (
-                (is_running_rec and step_ts <= s_ts + 900.0)
-                or (f_ts > 0.0 and step_ts <= f_ts + 1.0)
-            )
-            if in_window:
-                dist = step_ts - s_ts
-                if best is None or dist < best[0]:
-                    best = (dist, r)
-        return best[1] if best is not None else None
-
-    if alt_chat_recs or gw_recs:
+    if recs_by_job_id or alt_chat_recs or gw_recs:
         changed_seen_by_rec: dict[int, set[str]] = {}
         for step in steps:
-            if id(step) in attached_ids or step.get("action") in ("mcp_hub_call", "agent_consult", "agent_delegate", "agent_job_status", "agent_job_cancel"):
+            if id(step) in attached_ids or step.get("action") in _NON_SUBSTEP_ACTIONS:
                 continue
-            cid = str(step.get("chatId") or "").strip()
-            step_ts = float(step.get("ts") or 0.0)
-            step_proj = str(step.get("projectId") or "").strip()
             rec = None
-            if cid and cid in alt_chat_recs:
-                rec = _pick_alt_rec(alt_chat_recs[cid], step_ts)
-            elif step.get("action") in _CLONE_SUBSTEP_ACTIONS:
-                rec = _pick_active_gw_rec(step_ts, step_proj)
+            parent_jid = str(step.get("parentJobId") or "").strip().lower()
+            if parent_jid:
+                rec = recs_by_job_id.get(parent_jid)
+            else:
+                if gw_by_job_id:
+                    raw_jids = step.get("jobIds")
+                    if isinstance(raw_jids, (list, tuple)):
+                        for val in raw_jids:
+                            if (hit := gw_by_job_id.get(str(val or "").strip().lower())) is not None:
+                                rec = hit
+                                break
+                    elif step.get("jobId"):
+                        rec = gw_by_job_id.get(str(step["jobId"]).strip().lower())
+                if rec is None:
+                    cid = str(step.get("chatId") or "").strip()
+                    step_ts = float(step.get("ts") or 0.0)
+                    step_proj = str(step.get("projectId") or "").strip()
+                    if cid and cid in alt_chat_recs:
+                        rec = _pick_alt_rec(alt_chat_recs[cid], step_ts)
+                    elif step.get("action") in _CLONE_SUBSTEP_ACTIONS:
+                        rec = _pick_active_gw_rec(gw_recs, step_ts, step_proj)
             if rec is not None:
                 if not step.get("hiddenInSteps"):
-                    rec.setdefault("subSteps", []).append(
-                        {
-                            "id": step.get("id") or "",
-                            "callId": step.get("callId") or "",
-                            "action": step.get("action") or "",
-                            "summary": step.get("summary") or "",
-                            "log": step.get("log") or "",
-                            "status": step.get("status") or "ok",
-                            "running": bool(step.get("running")),
-                            "createdAt": step.get("createdAt") or "",
-                            "projectId": step.get("projectId") or "",
-                            "source": step.get("source") or "",
-                            "clientName": step.get("clientName") or "",
-                            "connectionId": step.get("connectionId") or "",
-                        }
-                    )
+                    rec.setdefault("subSteps", []).append({
+                        **{k: step.get(k) or "" for k in ("id", "callId", "action", "summary", "log", "createdAt", "projectId", "source", "clientName", "connectionId")},
+                        "status": step.get("status") or "ok",
+                        "running": bool(step.get("running")),
+                    })
                 step_changed = _extract_step_changed_files(step)
                 if step_changed:
                     changed = rec.setdefault("changedFiles", [])
@@ -1140,12 +1171,85 @@ def build_ops_groups(
                             seen_norm.add(norm_fp)
                             changed.append(fp)
                 attached_ids.add(id(step))
-    grouped_followups = []
+    return engine_matches, followups_by_root, attached_ids
 
+
+def _can_join_turn_group(cur: dict[str, Any], item: dict[str, Any]) -> bool:
+    same_proj = not cur["projectId"] or not item["projectId"] or cur["projectId"] == item["projectId"]
+    same_conn = not cur["connectionId"] or not item["connectionId"] or cur["connectionId"] == item["connectionId"]
+    cur_cid, item_cid = cur["chatId"], item["chatId"]
+    cur_tid, item_tid = cur["turnId"], item["turnId"]
+    same_turn = bool(cur_tid and item_tid and cur_tid == item_tid and (not cur_cid or not item_cid or cur_cid == item_cid))
+    if same_turn and same_conn:
+        # Same conversation reply always stays in one card even if a step had no project (e.g. scope-denied)
+        return True
+    if not (same_proj and same_conn):
+        return False
+    if cur_cid and item_cid and cur_cid != item_cid:
+        # Hard boundary 1: different Gemini conversations never merge
+        return False
+    if cur_tid and item_tid:
+        # Hard boundary 2: different turns (replies) never merge; same turn handled above
+        return False
+    gap = max(0.0, item["ts"] - cur["_newestTs"])
+    partial = bool(cur_cid) != bool(item_cid) or bool(cur_tid) != bool(item_tid)
+    unknown_root = (not cur_tid and cur["_hasRoot"]) or (not item_tid and _is_engine_root(item))
+    if partial and (gap > CHAT_PROPAGATE_BURST_SECONDS or unknown_root):
+        return False
+    if cur["isActive"]:
+        return True
+    if cur["_softSealed"]:
+        if item["action"] in RESTART_ACTIONS and cur["_hasSubstantive"]:
+            return False
+        return gap <= SEALED_IDLE_GAP_SECONDS
+    return gap <= OPS_IDLE_GAP_SECONDS
+
+
+def _apply_active_chat_generating(
+    groups: list[dict[str, Any]], active_chat: dict[str, Any] | None,
+) -> None:
+    """Keep the current conversation turn active while Gemini is generating between tool calls."""
+    if not (isinstance(active_chat, dict) and active_chat.get("isGenerating") and groups):
+        return
+    live_tid = str(active_chat.get("turnId") or "").strip()
+    live_cid = str(active_chat.get("chatId") or "").strip()
+    now_ts = time.time()
+    matched_live: dict[str, Any] | None = None
+    if live_tid:
+        for g in reversed(groups):
+            if (
+                g.get("turnId") == live_tid
+                and (not live_cid or not g.get("chatId") or g.get("chatId") == live_cid)
+            ):
+                matched_live = g
+                break
+    elif live_cid:
+        for g in reversed(groups):
+            if (
+                g.get("chatId") == live_cid
+                and not g.get("turnId")
+                and not g.get("_softSealed")
+                and (now_ts - float(g.get("_newestTs") or 0.0)) <= 180.0
+            ):
+                matched_live = g
+                break
+    if matched_live is not None:
+        matched_live["isActive"] = True
+
+
+def _group_steps_into_turns(
+    steps: list[dict[str, Any]],
+    followups_by_root: dict[int, list[dict[str, Any]]],
+    attached_ids: set[int],
+    *,
+    lang: str,
+    active_chat: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Stage 3: State-machine turn grouping with soft-seal and active-turn anti-flicker."""
+    grouped_followups: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     groups: list[dict[str, Any]] = []
-    latest_chat_group = {}
-    last_choice = {}
-    confirmed_groups = set()
+    latest_chat_group: dict[tuple[str, str], dict[str, Any]] = {}
+    last_choice: dict[tuple[str, str], str] = {}
     for item in steps:
         if id(item) in attached_ids:
             continue
@@ -1157,21 +1261,13 @@ def build_ops_groups(
             last_choice.pop(chat_key, None)
         if target is not None:
             cur = target
-            confirmed_groups.add(cur["id"])
             item["turnId"] = cur["turnId"]
             item["turnPrompt"] = cur["turnPrompt"]
             if last_choice.get(chat_key) != choice.casefold():
                 marker = {
-                    **item,
-                    "id": f'permission_{item["id"]}',
-                    "callId": "",
-                    "action": "permission_confirm",
-                    "summary": choice,
-                    "log": "",
-                    "status": "ok",
-                    "running": False,
-                    "stoppable": False,
-                    "hiddenInSteps": False,
+                    **item, "id": f'permission_{item["id"]}', "callId": "",
+                    "action": "permission_confirm", "summary": choice, "log": "",
+                    "status": "ok", "running": False, "stoppable": False, "hiddenInSteps": False,
                 }
                 if item["action"] != "permission_confirm":
                     cur["steps"].append(marker)
@@ -1190,58 +1286,7 @@ def build_ops_groups(
             if previous and item["turnId"] and previous["turnId"] == item["turnId"]:
                 cur = previous
 
-        can_join = target is not None
-        if cur is not None and not can_join:
-            same_proj = (
-                not cur["projectId"]
-                or not item["projectId"]
-                or cur["projectId"] == item["projectId"]
-            )
-            same_conn = (
-                not cur["connectionId"]
-                or not item["connectionId"]
-                or cur["connectionId"] == item["connectionId"]
-            )
-            cur_cid = cur["chatId"]
-            item_cid = item["chatId"]
-            cur_tid = cur["turnId"]
-            item_tid = item["turnId"]
-            same_turn = bool(
-                cur_tid
-                and item_tid
-                and cur_tid == item_tid
-                and (not cur_cid or not item_cid or cur_cid == item_cid)
-            )
-            if same_turn and same_conn:
-                # Same conversation reply always stays in one card even if a step had no project (e.g. scope-denied)
-                can_join = True
-            elif same_proj and same_conn:
-                if cur_cid and item_cid and cur_cid != item_cid:
-                    # Hard boundary 1: different Gemini conversations never merge
-                    can_join = False
-                elif cur_tid and item_tid:
-                    # Hard boundary 2: different turns (replies) never merge; same turn handled above
-                    can_join = False
-                else:
-                    gap = max(0.0, item["ts"] - cur["_newestTs"])
-                    partial = bool(cur_cid) != bool(item_cid) or bool(cur_tid) != bool(item_tid)
-                    outside_burst = gap > CHAT_PROPAGATE_BURST_SECONDS
-                    unknown_root = (not cur_tid and cur["_hasRoot"]) or (
-                        not item_tid and _is_engine_root(item))
-                    if partial and (outside_burst or unknown_root):
-                        can_join = False
-                    elif cur["isActive"]:
-                        can_join = True
-                    elif cur["_softSealed"]:
-                        if item["action"] in RESTART_ACTIONS and cur["_hasSubstantive"]:
-                            can_join = False
-                        elif gap <= SEALED_IDLE_GAP_SECONDS:
-                            can_join = True
-                        else:
-                            can_join = False
-                    else:
-                        can_join = gap <= OPS_IDLE_GAP_SECONDS
-
+        can_join = target is not None or (cur is not None and _can_join_turn_group(cur, item))
         if can_join and cur is not None:
             cur["steps"].append(item)
             cur["_hasRoot"] |= _is_engine_root(item)
@@ -1284,8 +1329,7 @@ def build_ops_groups(
             grouped_followups.append((cur, followups))
 
     # Follow-ups belong to the job and can arrive in later Gemini turns.
-    _attach_grouped_followups(grouped_followups, sort_key)
-    # Finalize presentation fields before engine usage & checkpoint attachment
+    _attach_grouped_followups(grouped_followups, _step_sort_key)
     for g in groups:
         visible_steps = [step for step in g["steps"] if not step.get("hiddenInSteps")] or g["steps"]
         g["createdAt"] = visible_steps[0]["createdAt"]
@@ -1295,35 +1339,19 @@ def build_ops_groups(
         g["title"] = turn_title or derive_ops_title(visible_steps, lang=lang)
         g["softSealed"] = bool(g["_softSealed"])
         g["stoppableCall"] = next((s for s in visible_steps if s["running"] and s["stoppable"]), None)
+    _apply_active_chat_generating(groups, active_chat)
+    return groups
 
-    # Keep the current conversation turn marked active while Gemini is still generating
-    # between individual tool calls (prevents flickering to "completed" mid-turn).
-    if isinstance(active_chat, dict) and active_chat.get("isGenerating") and groups:
-        live_tid = str(active_chat.get("turnId") or "").strip()
-        live_cid = str(active_chat.get("chatId") or "").strip()
-        now_ts = time.time()
-        matched_live: dict[str, Any] | None = None
-        if live_tid:
-            for g in reversed(groups):
-                if (
-                    g.get("turnId") == live_tid
-                    and (not live_cid or not g.get("chatId") or g.get("chatId") == live_cid)
-                ):
-                    matched_live = g
-                    break
-        elif live_cid:
-            for g in reversed(groups):
-                if (
-                    g.get("chatId") == live_cid
-                    and not g.get("turnId")
-                    and not g.get("_softSealed")
-                    and (now_ts - float(g.get("_newestTs") or 0.0)) <= 180.0
-                ):
-                    matched_live = g
-                    break
-        if matched_live is not None:
-            matched_live["isActive"] = True
 
+def _finalize_ops_groups(
+    groups: list[dict[str, Any]],
+    engine_matches: dict[int, dict[str, Any]],
+    checkpoints: list[dict[str, Any]] | None,
+    *,
+    limit: int,
+    include_heavy_previews: bool,
+) -> dict[str, Any]:
+    """Stage 4: Attach usage & checkpoints, fold polls, sort, and finalize cards."""
     _attach_engine_usage(groups, engine_matches, include_heavy_previews=include_heavy_previews)
     for g in groups:
         _resolve_card_error_state(g)
@@ -1337,10 +1365,7 @@ def build_ops_groups(
         for g in reversed(groups):
             if cp_proj and g["projectId"] and cp_proj != g["projectId"]:
                 continue
-            has_long_write = any(
-                s.get("action") == "agent_delegate"
-                for s in g["steps"]
-            )
+            has_long_write = any(s.get("action") == "agent_delegate" for s in g["steps"])
             start_bound = g["_oldestTs"] - (60.0 if has_long_write else 5.0)
             eng_start = g.get("_earliestEngineStartTs")
             if isinstance(eng_start, (int, float)) and eng_start > 0.0:
@@ -1371,17 +1396,29 @@ def build_ops_groups(
     # Active groups pinned on top, then newest first
     groups.sort(key=lambda g: (1 if g["isActive"] else 0, g["_newestTs"]), reverse=True)
     for g in groups:
-        g.pop("_oldestTs", None)
-        g.pop("_newestTs", None)
-        g.pop("_earliestEngineStartTs", None)
-        g.pop("_hasSubstantive", None)
-        g.pop("_hasRoot", None)
-        g.pop("_softSealed", None)
+        for key in ("_oldestTs", "_newestTs", "_earliestEngineStartTs", "_hasSubstantive", "_hasRoot", "_softSealed"):
+            g.pop(key, None)
 
     lim = 40 if limit is None else int(limit)
     capped = groups if lim <= 0 else groups[: max(1, lim)]
-    return {
-        "items": capped,
-        "count": len(capped),
-        "activeCount": sum(1 for g in capped if g["isActive"]),
-    }
+    return {"items": capped, "count": len(capped), "activeCount": sum(1 for g in capped if g["isActive"])}
+
+
+def build_ops_groups(
+    active_calls: list[dict[str, Any]] | None,
+    recent_activity: list[dict[str, Any]] | None,
+    *,
+    checkpoints: list[dict[str, Any]] | None = None,
+    engine_usage: list[dict[str, Any]] | None = None,
+    limit: int = 40,
+    lang: str = "zh-CN",
+    include_heavy_previews: bool = True,
+    active_chat: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Group active calls & completed activity into task cards (Scheme A)."""
+    steps, source = _prepare_ops_steps(active_calls, recent_activity)
+    engine_matches, followups_by_root, attached_ids = _match_and_attribute_engine_steps(steps, source, engine_usage)
+    groups = _group_steps_into_turns(steps, followups_by_root, attached_ids, lang=lang, active_chat=active_chat)
+    return _finalize_ops_groups(
+        groups, engine_matches, checkpoints, limit=limit, include_heavy_previews=include_heavy_previews,
+    )
