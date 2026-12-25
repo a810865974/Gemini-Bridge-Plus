@@ -23,10 +23,10 @@ _PLACEHOLDER = re.compile(
 )
 _MASK = "[REDACTED]"
 _EXTRA_ANCHORS = (
-    "asia", "eyj", "cfat_", "cfut_", "v1.0-", "token", "secret", "key", "bearer",
+    "asia", "aiza", "eyj", "cfat_", "cfut_", "v1.0-", "token", "secret", "key", "bearer",
 )
 _EXTRA = re.compile(
-    r"(?<![A-Za-z0-9])(?:ASIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+|"
+    r"(?<![A-Za-z0-9])(?:ASIA[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{35}|eyJ[\w-]+\.[\w-]+\.[\w-]+|"
     r"(?:cfat_|cfut_|v1\.0-)[A-Za-z0-9_-]{16,}|eyJhIjoi[A-Za-z0-9+/=_-]{32,})"
     r"|(?P<label>(?i:\b(?:(?:cf|cloudflare)[_-]?(?:api|tunnel)?[_-]?token|"
     r"tunnelToken|client_secret|refresh_token|api[_-]?key)['\"]?\s*[:=]\s*['\"]?|"

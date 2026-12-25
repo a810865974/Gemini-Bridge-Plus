@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-22",
+  "updated_at": "2026-12-26",
   "notes": "Machine-readable upstream & reference sync watermark ledger. Always diff synced_commit..origin/<default_branch>, never local clone HEAD.",
   "repos": [
     {
@@ -10,8 +10,8 @@
       "local_path": "E:\\job\\references\\Gemini-Bridge-git",
       "default_branch": "main",
       "synced_version": "v0.3.0+",
-      "synced_commit": "804f33d",
-      "last_audited": "2026-12-22",
+      "synced_commit": "a4f7e43",
+      "last_audited": "2026-12-26",
       "adopted": [
         {
           "commit": "7810b18",
@@ -24,6 +24,14 @@
         {
           "commit": "5f7302d",
           "note": "Batch 3（db738b8）：抽离 mention_injector/menu/draft 三模块并渐进适配 React/Lexical DOM"
+        },
+        {
+          "commit": "001cca5",
+          "note": "仅采纳 desktop_ui.py 唤醒信号读取容错与 60s 节流告警（跳过 taskbar.py，本仓无透明任务栏模块）"
+        },
+        {
+          "commit": "f53ecdb",
+          "note": "files.py create_upload_url 补充流式 POST example_curl_post 示例与回归单测"
         }
       ],
       "rejected": [
@@ -46,6 +54,26 @@
         {
           "commit": "a72ac10",
           "note": "多连接 OAuth 迁移开关（F4 配套）：单用户无需保留历史迁移"
+        },
+        {
+          "commit": "f20cfbf",
+          "note": "DWM Mica 暗色修复：本仓无 desktop_toolbar.py，走 desktop_ui_v2 + Sidecar HUD"
+        },
+        {
+          "commit": "d99a3c6",
+          "note": "上游 _health_ready/_monitor_tunnel 探测调整：本仓已自研 tunnel_watchdog.py 日志僵死监测"
+        },
+        {
+          "commit": "8d3cb63",
+          "note": "同会话并发写/执行升审批（Batch 3 暂不采纳）：经双盲评确认对本仓高频并行工具与权限引擎影响面较大，暂缓"
+        },
+        {
+          "commit": "10ed062",
+          "note": "plugins/godot 与 plugins/web 依赖版本 pin：不影响本仓本地运行"
+        },
+        {
+          "commit": "a4f7e43",
+          "note": "跨平台连接设置与 CLI Relay（+1097 行）：单用户本机桌面桥接无远程中继需求"
         }
       ]
     },
@@ -55,9 +83,9 @@
       "remote": "https://github.com/mingzi206-gh/GemBridge.git",
       "local_path": "E:\\job\\references\\GemBridge-git",
       "default_branch": "main",
-      "synced_version": "v0.12.5",
-      "synced_commit": "4935587",
-      "last_audited": "2026-12-22",
+      "synced_version": "v0.13.1+",
+      "synced_commit": "795a5b1",
+      "last_audited": "2026-12-26",
       "adopted": [
         {
           "commit": "fc17631",
@@ -74,6 +102,10 @@
         {
           "commit": "4935587",
           "note": "Batch 1（54f812f）：SQLite BEGIN IMMEDIATE 瞬态锁冲突退避重试（跳过 TUN 假 IP SSRF，因 mcp_hub.py 仅 stdio）"
+        },
+        {
+          "commit": "e4b2ff9",
+          "note": "仅同步 mcp_discovery.py 回退版本号 0.13.1（跳过 Collab Cockpit/RTK/UI 改造）"
         }
       ],
       "rejected": [
@@ -84,6 +116,14 @@
         {
           "commit": "6672fd0",
           "note": "GemBridge 自有 /ui 引导页重构：与 desktop_ui_v2 无关"
+        },
+        {
+          "commit": "0a038f9",
+          "note": "v0.13.0 Collab Cockpit/Worktree DAG/Cross-Review Judge：与自研 desktop_ui_v2 及 ArcPilot 多引擎闭环重叠"
+        },
+        {
+          "commit": "795a5b1",
+          "note": "xAI Grok MCP 文档：纯文档与本仓无关"
         }
       ]
     },
@@ -93,9 +133,9 @@
       "remote": "https://github.com/SDAS123F/Gemini-Bridge.git",
       "local_path": "E:\\job\\references\\SDAS123F-Gemini-Bridge",
       "default_branch": "main",
-      "synced_version": "v0.1.6-plus.12",
-      "synced_commit": "f9e9f21",
-      "last_audited": "2026-12-22",
+      "synced_version": "v0.1.6-plus.12+",
+      "synced_commit": "664a931",
+      "last_audited": "2026-12-26",
       "adopted": [
         {
           "commit": "680eadd",
@@ -134,6 +174,10 @@
         {
           "commit": "42607c4",
           "note": "内置可见浏览器：同上不采纳"
+        },
+        {
+          "commit": "664a931",
+          "note": "免会话编号模式切换工作区同步默认工作区：多标签页并开易串项目，本仓已有明确会话隔离"
         }
       ]
     },
@@ -143,19 +187,27 @@
       "remote": "https://github.com/Tookiiiii/win-mcp-guard.git",
       "local_path": "E:\\job\\references\\win-mcp-guard",
       "default_branch": "main",
-      "synced_version": "v0.6.0",
-      "synced_commit": "ece73c1",
-      "last_audited": "2026-12-22",
+      "synced_version": "v0.9.4",
+      "synced_commit": "881368f",
+      "last_audited": "2026-12-26",
       "adopted": [
         {
           "commit": "ece73c1",
           "note": "精选落地 4 项：隧道防僵死与热重连、全出站脱敏盾（f363651）、spill 短码日志闭环、非 SSE GZip（237e820）"
+        },
+        {
+          "commit": "881368f",
+          "note": "Batch 2 精选借鉴（含 v0.7.1–v0.9.4）：doc_parser.py OOXML ZIP 单成员/总量上限、docx 行单元格上限、xlsx 跳过 <rPh> 注音与稀疏列对齐、pptx presentation.xml 顺序；redactor.py 补齐 AIza Google API Key 脱敏"
         }
       ],
       "rejected": [
         {
           "commit": "ece73c1",
           "note": "明确否决 4 项（详见 UPSTREAM_SYNC.md 4.4）：托盘一键急停、$env: 正则拦截、windows_shell 内联父进程、常驻 PowerShell 进程池"
+        },
+        {
+          "commit": "881368f",
+          "note": "v0.6.1–v0.9.4 其余项（常驻 Shell 池/Python Kernel/独立 OAuth/Proxy/热更新/GUI SendKeys）：与本仓架构路线不同或已否决"
         }
       ]
     },
@@ -165,9 +217,9 @@
       "remote": "https://github.com/somebodil/local-mcp-bridge-server.git",
       "local_path": "E:\\job\\references\\somebodil-local-mcp",
       "default_branch": "main",
-      "synced_version": "0.15.1",
-      "synced_commit": "f3cc371",
-      "last_audited": "2026-12-22",
+      "synced_version": "0.16.0",
+      "synced_commit": "1c56af6",
+      "last_audited": "2026-12-26",
       "adopted": [
         {
           "commit": "275495f",
@@ -178,6 +230,10 @@
         {
           "commit": "d02e411",
           "note": "宽松匹配 old_string：project_edit.py 已有三层缩进容错与软锚点"
+        },
+        {
+          "commit": "1c56af6",
+          "note": "edit_file 列出全部分叉行并限制 old_string<=10 行：project_edit.py 已有三层容错与首行诊断，边际收益低"
         }
       ]
     },
@@ -199,11 +255,21 @@
       "remote": "https://github.com/DicSeek/gemlatch.git",
       "local_path": "E:\\job\\references\\gemlatch",
       "default_branch": "main",
-      "synced_version": "v0.8.0",
-      "synced_commit": "c5b9827",
-      "last_audited": "2026-12-22",
-      "adopted": [],
-      "rejected": []
+      "synced_version": "v0.8.1",
+      "synced_commit": "7a05394",
+      "last_audited": "2026-12-26",
+      "adopted": [
+        {
+          "commit": "a7f1895",
+          "note": "借鉴冷启动无弹窗自动转胶囊检测思路，补齐 extension/src/mention_injector.js autoChipped 兜底"
+        }
+      ],
+      "rejected": [
+        {
+          "commit": "7a05394",
+          "note": "v0.8.1 其余 Rust 仓自有模型路由与启停脚本：不适用于本仓"
+        }
+      ]
     },
     {
       "name": "gemini-app2api",
@@ -211,11 +277,16 @@
       "remote": "https://github.com/ShawTim/gemini-app2api.git",
       "local_path": "E:\\job\\references\\gemini-app2api",
       "default_branch": "main",
-      "synced_version": "v1.19.1+",
-      "synced_commit": "e292b9e",
-      "last_audited": "2026-12-22",
+      "synced_version": "v1.21.0+",
+      "synced_commit": "37a5739",
+      "last_audited": "2026-12-26",
       "adopted": [],
-      "rejected": []
+      "rejected": [
+        {
+          "commit": "37a5739",
+          "note": "v1.19.1+..v1.21.0+（51 提交）均为 opencode/pi-gemini-app 与 /v1beta HTTP/2 网关，与本仓本地 Chrome CDP + MCP 桥接路线无关"
+        }
+      ]
     }
   ]
 }

@@ -2,9 +2,9 @@
 
 本仓库基于以下两个上游版本构建，采用**“核心零侵入 + 外挂独立层”**结构以便后续快速同步任意一方的上游更新：
 
-- **底座（Core）**：`Sword-New-New/Gemini-Bridge` `v0.3.0+` (`804f33d`，已于 `54f812f` / `1138423` / `db738b8` 完成 Batch 1–3 精选同步，详见 4.5 节与 `docs/upstream_manifest.json`)
-- **扩展模块与视觉语言（Extensions & UI）**：`mingzi206-gh/GemBridge` `v0.8.0` 基底 + `v0.12.5` (`4935587`) 精选补丁（`fc17631` 多文本块合并、`0e54410` SWR 工具缓存刷新、`15f3f29` NTFS 硬链接校验、`72de466` git 参数加固、`4935587` SQLite `BEGIN IMMEDIATE` 锁冲突重试；另借鉴 `somebodil-local-mcp` `275495f` 补齐 `project_edit.py` 首个分叉行诊断提示）
-- **安全与传输参考项目（References）**：`Tookiiiii/win-mcp-guard` `v0.6.0`（MIT，本机参考目录 `E:\job\references\win-mcp-guard`，已于 `f363651` 与 `237e820` 完成 Phase 1 & 2 精选借鉴，详见 4.4 节）
+- **底座（Core）**：`Sword-New-New/Gemini-Bridge` `v0.3.0+`（当前水位 `a4f7e43`，详见 4.5–4.6 节与 `docs/upstream_manifest.json`）
+- **扩展模块与视觉语言（Extensions & UI）**：`mingzi206-gh/GemBridge` `v0.8.0` 基底 + `v0.13.1+`（`795a5b1`）精选补丁（详见 4.5–4.6 节与 `docs/upstream_manifest.json`）
+- **安全与传输参考项目（References）**：`Tookiiiii/win-mcp-guard` `v0.9.4`（`881368f`，MIT，本机参考目录 `E:\job\references\win-mcp-guard`，详见 4.4、4.6 节与 `docs/upstream_manifest.json`）
 
 ## 1. 外挂独立层（上游更新时可整体替换或独立维护）
 
@@ -86,3 +86,8 @@ gemini-bridge app
 - **Batch 2（`1138423`）**：`command_runtime.py` `command_status` `wait_seconds`（上限 35s）长轮询、单调增量游标、512B 脱敏回看窗口与首尾 UTF-8 多字节边界暂存；新增 `gembridge_ext/git_guard.py` 并全链路接入 `git_tools.py`、`permission_scope.py` 与 `hub_mcp_tools.py`（`git_ship`），拦截嵌套 `.git`、符号链接/Windows 重解析点、越界 `gitdir:`/`commondir` 及 `git init <子目录>`，放行合法外部 linked worktree。
 - **Batch 3（`db738b8`）**：从 `extension/src/bridge_overlay.js` 抽离 `mention_injector.js`、`mention_menu.js`、`mention_draft.js`（保持 Quill 基线与 `View all connectors`/`Styles` 分区零回归，完整 re-export 原 13 个公共符号并同步清单与 `build.mjs`），渐进接入上游 `5f7302d` React/Lexical DOM 适配。
 - **同日顺手体验修复**：`2f746c5`（AGY 无头写模式自动挂载 `--add-dir <agy-fast/spills>` 解决大文件搜索溢出读取被拒）、`a5ecea0`（取消 `gemini_web` / `gemini_web_2` 用量查询 120s 冷却上限，统一保留 15s 防抖并实时采样每次任务后置用量）。
+
+### 4.6 2026-12-26 上游 8 仓巡检与 Batch 1–2 精选合入
+- **Batch 1（轻量稳健性补丁）**：`desktop_ui.py` `_check_wakeup` 补齐 `FileNotFoundError` 静默与 `OSError` 60s 节流告警（采纳 `Gemini-Bridge` `001cca5` 唤醒容错，跳过 `taskbar.py`）；`files.py` `create_upload_url` 补 `example_curl_post` 流式示例（`f53ecdb`）；`mcp_discovery.py` 同步回退版本 `0.13.1`（`GemBridge` `e4b2ff9`）；`extension/src/mention_injector.js` 补齐冷启动无弹窗 `autoChipped` 胶囊识别兜底（借鉴 `gemlatch` `a7f1895`）。
+- **Batch 2（文档解析与脱敏盾加固，借鉴 `win-mcp-guard` v0.7.1–v0.9.4）**：`doc_parser.py` 增加 OOXML ZIP 单成员 16 MiB / 累计 64 MiB 解压上限防 ZIP 炸弹、`.docx` 单行单元格上限（64）、`.xlsx` 跳过 `<rPh>` CJK 注音节点并修复无 `r` 属性稀疏列对齐、`.pptx` 按 `presentation.xml` `<p:sldIdLst>` 视觉顺序读取幻灯片；`redactor.py` 补齐 `AIza` Google API Key 脱敏。
+- **本轮明确不采纳（已记入 `docs/upstream_manifest.json`）**：`Gemini-Bridge` `8d3cb63`（同会话并发写/执行升审批，双盲评确认需重改权限豁免与 `ai_auto` 回放，暂缓）、`a4f7e43`（CLI Relay）、`f20cfbf`（DWM Mica，无 `desktop_toolbar.py`）、`d99a3c6`（已有 `tunnel_watchdog.py`）；`GemBridge` v0.13.0/v0.13.1 Collab Cockpit/RTK；`SDAS123F` `664a931`；`win-mcp-guard` 其余项；`somebodil` `1c56af6`；`gemini-app2api` 51 提交。

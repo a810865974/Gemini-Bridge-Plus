@@ -490,6 +490,15 @@ export async function activateGeminiConnector({
     if (inserted.insertedText) revertAtTrigger(editor, doc, inserted.insertedText);
   };
 
+  const finishAutoChipped = () => {
+    if (stashedDraft) {
+      restoreEditorDraftText(editor, doc, stashedDraft, { afterChip: true });
+      stashedDraft = "";
+    }
+    dismissFloatingMenus(doc);
+    return { status: "activated", connector: wanted, autoChipped: true };
+  };
+
   try {
     if (isOpAborted()) {
       return { status: "aborted" };
@@ -561,6 +570,9 @@ export async function activateGeminiConnector({
           dismissFloatingMenus(doc);
           return { status: "aborted" };
         }
+        if (wanted && hasConnectorMentionInEditor(editor, wanted)) {
+          return finishAutoChipped();
+        }
         if (silent && inserted.insertedText) {
           const curPlain = getEditorPlainText(editor).replace(/[\u200b-\u200d\ufeff]/g, "");
           if (curPlain !== inserted.insertedText) {
@@ -589,6 +601,9 @@ export async function activateGeminiConnector({
     }
 
     if (menu.all.length === 0) {
+      if (wanted && hasConnectorMentionInEditor(editor, wanted)) {
+        return finishAutoChipped();
+      }
       rollbackStashedOrAt();
       dismissFloatingMenus(doc);
       return { status: "menu_timeout" };

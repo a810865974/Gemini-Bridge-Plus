@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import hashlib
 import io
 from pathlib import Path
+import posixpath
 import re
 import threading
 import time
@@ -752,15 +753,91 @@ def _extract_pdf(
     return "\n\n".join(parts), meta
 
 
+_MAX_OOXML_MEMBER_BYTES = 16 * 1024 * 1024  # 16 MiB per XML entry
+_MAX_OOXML_TOTAL_BYTES = 64 * 1024 * 1024   # 64 MiB cumulative per OOXML archive
+_MAX_DOCX_ROW_CELLS = 64
+
+
+def _read_zip_member(zf: zipfile.ZipFile, name: str, budget: list[int]) -> bytes:
+    """Read one ZIP member with per-member and cumulative uncompressed byte caps."""
+    info = zf.getinfo(name)
+    limit = min(_MAX_OOXML_MEMBER_BYTES, budget[0])
+    if limit <= 0 or info.file_size > limit:
+        raise ValueError(f"OOXML archive member exceeds safe size limit: {name}")
+    with zf.open(info, "r") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"OOXML archive member exceeds safe uncompressed limit: {name}")
+    budget[0] -= len(data)
+    return data
+
+
+def _xlsx_text_without_rph(elem: ET.Element, s_ns: str) -> str:
+    """Extract SpreadsheetML <t> text while skipping <rPh> CJK phonetic/ruby runs."""
+    rph_tag, t_tag = f"{s_ns}rPh", f"{s_ns}t"
+    parts, stack = [], [elem]
+    while stack:
+        node = stack.pop()
+        if node.tag == rph_tag:
+            continue
+        if node.tag == t_tag and node.text:
+            parts.append(node.text)
+        if len(node):
+            stack.extend(reversed(list(node)))
+    return "".join(parts)
+
+
+def _resolve_ooxml_target(base_dir: str, target: str, target_mode: str = "") -> str:
+    if (target_mode or "").strip().lower() == "external":
+        return ""
+    raw = (target or "").strip().replace("\\", "/")
+    if not raw or "://" in raw:
+        return ""
+    joined = raw.lstrip("/") if raw.startswith("/") else f"{base_dir}/{raw}"
+    norm = posixpath.normpath(joined).lstrip("/")
+    return "" if norm.startswith("..") or norm == "." else norm
+
+
+def _pptx_ordered_slides(zf: zipfile.ZipFile, budget: list[int]) -> list[tuple[int, str]]:
+    """Return slides in presentation.xml sldIdLst visual order, falling back to slideN.xml order."""
+    names = set(zf.namelist())
+    p_ns = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+    r_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
+        try:
+            rel_map = {
+                rid: tgt
+                for rel in ET.fromstring(_read_zip_member(zf, "ppt/_rels/presentation.xml.rels", budget))
+                if (rid := rel.attrib.get("Id", ""))
+                and (tgt := _resolve_ooxml_target("ppt", rel.attrib.get("Target", ""), rel.attrib.get("TargetMode", "")))
+            }
+            ordered, seen, unresolved = [], set(), False
+            for sld_id in ET.fromstring(_read_zip_member(zf, "ppt/presentation.xml", budget)).iter(f"{p_ns}sldId"):
+                target = rel_map.get(sld_id.attrib.get(f"{r_ns}id", ""), "")
+                if target in names and target not in seen:
+                    seen.add(target)
+                    ordered.append((len(ordered) + 1, target))
+                elif target not in seen:
+                    unresolved = True
+            if ordered and not unresolved:
+                return ordered
+        except ET.ParseError:
+            pass
+    slides = [(int(m.group(1)), nm) for nm in names if (m := re.match(r"^ppt/slides/slide(\d+)\.xml$", nm))]
+    slides.sort(key=lambda x: x[0])
+    return slides
+
+
 def _extract_docx(path: Path) -> tuple[str, dict[str, Any]]:
     w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     blocks: list[str] = []
     para_count = 0
     table_count = 0
+    budget = [_MAX_OOXML_TOTAL_BYTES]
     with zipfile.ZipFile(path, "r") as zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("Invalid .docx archive: missing word/document.xml")
-        root = ET.fromstring(zf.read("word/document.xml"))
+        root = ET.fromstring(_read_zip_member(zf, "word/document.xml", budget))
     body = root.find(f"{w_ns}body")
     if body is None:
         return "", {"doc_type": "docx", "paragraphs": 0, "tables": 0}
@@ -786,7 +863,7 @@ def _extract_docx(path: Path) -> tuple[str, dict[str, Any]]:
             table_count += 1
             rows_md: list[str] = []
             for r_idx, tr in enumerate(child.findall(f"{w_ns}tr")):
-                cells = [" ".join(_collect(tc).split()).replace("|", "\\|") for tc in tr.findall(f"{w_ns}tc")]
+                cells = [" ".join(_collect(tc).split()).replace("|", "\\|") for tc in tr.findall(f"{w_ns}tc")[:_MAX_DOCX_ROW_CELLS]]
                 if cells:
                     rows_md.append("| " + " | ".join(cells) + " |")
                     if r_idx == 0:
@@ -796,10 +873,10 @@ def _extract_docx(path: Path) -> tuple[str, dict[str, Any]]:
     return "\n\n".join(blocks), {"doc_type": "docx", "paragraphs": para_count, "tables": table_count}
 
 
-def _col_letters_to_idx(ref: str) -> int:
+def _col_letters_to_idx(ref: str) -> int | None:
     m = re.match(r"^([A-Za-z]+)", ref or "")
     if not m:
-        return 0
+        return None
     idx = 0
     for ch in m.group(1).upper():
         idx = idx * 26 + (ord(ch) - ord("A") + 1)
@@ -809,23 +886,24 @@ def _col_letters_to_idx(ref: str) -> int:
 def _extract_xlsx(path: Path, max_sheets: int = 12, max_rows: int = 300) -> tuple[str, dict[str, Any]]:
     s_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     r_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    budget = [_MAX_OOXML_TOTAL_BYTES]
     with zipfile.ZipFile(path, "r") as zf:
         names = set(zf.namelist())
         shared: list[str] = []
         if "xl/sharedStrings.xml" in names:
-            sst = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            sst = ET.fromstring(_read_zip_member(zf, "xl/sharedStrings.xml", budget))
             for si in sst.findall(f"{s_ns}si"):
-                shared.append("".join(t.text or "" for t in si.iter(f"{s_ns}t")))
+                shared.append(_xlsx_text_without_rph(si, s_ns))
         rel_map: dict[str, str] = {}
         if "xl/_rels/workbook.xml.rels" in names:
-            for rel in ET.fromstring(zf.read("xl/_rels/workbook.xml.rels")):
+            for rel in ET.fromstring(_read_zip_member(zf, "xl/_rels/workbook.xml.rels", budget)):
                 rid = rel.attrib.get("Id", "")
-                tgt = rel.attrib.get("Target", "").lstrip("/")
+                tgt = _resolve_ooxml_target("xl", rel.attrib.get("Target", ""), rel.attrib.get("TargetMode", ""))
                 if rid and tgt:
-                    rel_map[rid] = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+                    rel_map[rid] = tgt
         sheets: list[tuple[str, str]] = []
         if "xl/workbook.xml" in names:
-            for sh in ET.fromstring(zf.read("xl/workbook.xml")).iter(f"{s_ns}sheet"):
+            for sh in ET.fromstring(_read_zip_member(zf, "xl/workbook.xml", budget)).iter(f"{s_ns}sheet"):
                 title = sh.attrib.get("name", "Sheet")
                 target = rel_map.get(sh.attrib.get(f"{r_ns}id", ""), "")
                 if target in names:
@@ -836,7 +914,7 @@ def _extract_xlsx(path: Path, max_sheets: int = 12, max_rows: int = 300) -> tupl
                     sheets.append((Path(nm).stem, nm))
         sections: list[str] = []
         for title, target in sheets[:max_sheets]:
-            root = ET.fromstring(zf.read(target))
+            root = ET.fromstring(_read_zip_member(zf, target, budget))
             rows_lines: list[str] = []
             for r_num, row in enumerate(root.iter(f"{s_ns}row"), 1):
                 if r_num > max_rows:
@@ -844,8 +922,11 @@ def _extract_xlsx(path: Path, max_sheets: int = 12, max_rows: int = 300) -> tupl
                     break
                 cells: dict[int, str] = {}
                 max_col = -1
+                next_col = 0
                 for c in row.findall(f"{s_ns}c"):
-                    col_i = _col_letters_to_idx(c.attrib.get("r", ""))
+                    parsed_col = _col_letters_to_idx(c.attrib.get("r", ""))
+                    col_i = next_col if parsed_col is None else parsed_col
+                    next_col = col_i + 1
                     ctype = c.attrib.get("t", "")
                     val = ""
                     if ctype == "s":
@@ -856,7 +937,7 @@ def _extract_xlsx(path: Path, max_sheets: int = 12, max_rows: int = 300) -> tupl
                             except (ValueError, IndexError):
                                 val = v.text
                     elif ctype == "inlineStr":
-                        val = "".join(t.text or "" for t in c.iter(f"{s_ns}t"))
+                        val = _xlsx_text_without_rph(c, s_ns)
                     else:
                         v = c.find(f"{s_ns}v")
                         if v is not None and v.text is not None:
@@ -888,19 +969,15 @@ def _extract_pptx(
     end_page: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+    budget = [_MAX_OOXML_TOTAL_BYTES]
     with zipfile.ZipFile(path, "r") as zf:
-        slides = []
-        for nm in zf.namelist():
-            m = re.match(r"^ppt/slides/slide(\d+)\.xml$", nm)
-            if m:
-                slides.append((int(m.group(1)), nm))
-        slides.sort(key=lambda x: x[0])
+        slides = _pptx_ordered_slides(zf, budget)
         total = len(slides)
         first_slide, last_slide = _resolve_page_range(total, start_page, end_page, max_slides)
         parsed_count = max(0, last_slide - first_slide + 1)
         parts: list[str] = []
         for idx, nm in slides[first_slide - 1 : last_slide] if parsed_count > 0 else []:
-            root = ET.fromstring(zf.read(nm))
+            root = ET.fromstring(_read_zip_member(zf, nm, budget))
             paras = [
                 "".join(t.text or "" for t in p.iter(f"{a_ns}t")).strip()
                 for p in root.iter(f"{a_ns}p")

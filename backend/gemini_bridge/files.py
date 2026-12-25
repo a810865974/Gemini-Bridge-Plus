@@ -285,6 +285,19 @@ def _read_file_chunk(
             "next_offset": offset + len(data) if more else None}
 
 
+def _upload_url_payload(url: str, path: Path, overwrite: bool, ttl_seconds: int) -> dict:
+    return {
+        "upload_url": url,
+        "method": "PUT",
+        "also_accepts": ["POST (raw body or multipart/form-data)"],
+        "path": str(path),
+        "overwrite": overwrite,
+        "expires_in_seconds": ttl_seconds,
+        "example_curl": f'curl -fsS -T "/path/in/sandbox" "{url}"',
+        "example_curl_post": f'curl -fsS -X POST -H "Content-Type: application/octet-stream" -T "/path/in/sandbox" "{url}"',
+    }
+
+
 def add_file_tools(
     mcp, root, bridge_dir, upload_issuer=None,
     create_upload_ticket=None, create_download_ticket=None, projects=None,
@@ -418,15 +431,7 @@ def add_file_tools(
             prepare_write_target(p, overwrite)
             ticket = create_upload_ticket(str(p), overwrite, ttl_seconds)
             url = f"{upload_issuer}/upload/{ticket}"
-            return {
-                "upload_url": url,
-                "method": "PUT",
-                "also_accepts": ["POST (raw body or multipart/form-data)"],
-                "path": str(p),
-                "overwrite": overwrite,
-                "expires_in_seconds": ttl_seconds,
-                "example_curl": f'curl -fsS -T "/path/in/sandbox" "{url}"',
-            }
+            return _upload_url_payload(url, p, overwrite, ttl_seconds)
 
     if upload_issuer and create_download_ticket:
         def download_link(path: str, ttl_seconds: int) -> dict:

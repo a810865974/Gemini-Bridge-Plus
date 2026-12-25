@@ -1522,6 +1522,7 @@ class ApprovalWatcher:
         self._ro_conn_key: tuple[int, int] | None = None
         self._conn_lock = threading.Lock()
         self._last_tick_ts: float = 0.0
+        self._wakeup_warn_until: float = 0.0
         self._thread: threading.Thread | None = None
 
     @property
@@ -1715,9 +1716,16 @@ class ApprovalWatcher:
         wake = self.directory / "desktop_wakeup"
         if wake.is_file():
             try:
-                wake.unlink(missing_ok=True)
-            except OSError:
-                pass
+                wake.unlink()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                now = time.monotonic()
+                if now >= self._wakeup_warn_until:
+                    self._wakeup_warn_until = now + 60.0
+                    logger.warning("Could not consume desktop wakeup signal %s: %s", wake, exc)
+                return
+            self._wakeup_warn_until = 0.0
             self._idle_rounds = 0
             self._current_interval = self.interval
             self.on_wakeup()
