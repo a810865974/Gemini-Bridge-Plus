@@ -1030,8 +1030,8 @@
 
   function bindEvents() {
     const refreshBtn = document.getElementById("btn-td-refresh");
-    refreshBtn.addEventListener("click", async () => {
-      refreshBtn.blur();
+    refreshBtn.addEventListener("click", async (e) => {
+      if (e.detail > 0) refreshBtn.blur();
       await loadTask(state.taskId, { keepSelection: true });
       if (state.selectedView.startsWith("livefile:")) {
         const liveItem = collectLiveChangedFiles(state.card)[parseInt(state.selectedView.slice(9), 10)];
@@ -1184,6 +1184,7 @@
       return;
     }
     renderLoadingSkeleton();
+    if (document.activeElement?.id === "btn-td-refresh") document.activeElement.blur();
     await loadTask(state.taskId, { keepSelection: false });
     start();
   }

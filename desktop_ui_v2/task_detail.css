@@ -1957,8 +1957,11 @@ mark.diff-hl-add {
   line-height: 1.5;
 }
 
-.td-head-actions .btn:focus,
-.td-head-actions .btn:focus-visible {
+.td-head-actions .btn:focus:not(:focus-visible) {
   outline: none;
   box-shadow: none;
+}
+.td-head-actions .btn:focus-visible {
+  outline: 1.5px solid rgba(37, 99, 235, 0.55);
+  outline-offset: 1px;
 }
