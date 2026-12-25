@@ -125,6 +125,8 @@ def _log_footer(job: dict[str, Any], distilled: bool) -> str:
 
 
 _MAX_CHANGED_FILES_DISPLAY = 100
+_MAX_DIFF_STAT_FILES = 20
+_MAX_DIFF_STAT_CHARS = 400
 
 
 def _format_changed_files(changed: list[str]) -> str:
@@ -132,6 +134,39 @@ def _format_changed_files(changed: list[str]) -> str:
         omitted = len(changed) - _MAX_CHANGED_FILES_DISPLAY
         return "Changed files: " + ", ".join(changed[:_MAX_CHANGED_FILES_DISPLAY]) + f" (+{omitted} more)"
     return "Changed files: " + ", ".join(changed)
+
+
+def _format_diff_stat(file_stats: Any, changed: list[str] | None = None) -> str:
+    if not isinstance(file_stats, dict) or not file_stats:
+        return ""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for p in (changed or []):
+        if p in file_stats and p not in seen:
+            ordered.append(p)
+            seen.add(p)
+    for p in file_stats:
+        if p not in seen:
+            ordered.append(p)
+            seen.add(p)
+    items: list[str] = []
+    used = len("Diff stat: ")
+    for idx, path in enumerate(ordered):
+        info = file_stats.get(path)
+        if not isinstance(info, dict):
+            continue
+        added, deleted = info.get("added"), info.get("deleted")
+        counts = f"+{added or 0}/-{deleted or 0}" if isinstance(added, int) or isinstance(deleted, int) else "binary"
+        status = str(info.get("status") or "").strip().upper()
+        entry = f"{path} [{status} {counts}]" if status in ("A", "D", "R") else f"{path} ({counts})"
+        sep = 2 if items else 0
+        if len(items) >= _MAX_DIFF_STAT_FILES or (items and used + sep + len(entry) > _MAX_DIFF_STAT_CHARS):
+            omitted = len(ordered) - idx
+            items.append(f"(+{omitted} more)")
+            break
+        items.append(entry)
+        used += sep + len(entry)
+    return ("Diff stat: " + ", ".join(items)) if items else ""
 
 
 def compact_digest(job: dict[str, Any]) -> dict[str, Any]:
@@ -198,7 +233,6 @@ def build_l0_digest(
             sections.append(assistant_text[:write_cap])
     changed = diff_info.get("changedFiles") or []
     insert_at = len("\n\n".join(sections))
-    diff_cap = 900 if distill_on else 12_000
     verify_cap = 600 if distill_on else 8_000
     total_cap = MAX_L0_CHARS if distill_on else 64_000
     semantic = diff_info.get("diffSemanticDigest") if distill_on else None
@@ -207,8 +241,10 @@ def build_l0_digest(
     tail = []
     if semantic:
         tail.append("Diff:\n" + semantic)
-    elif diff_info.get("diffSummary"):
-        sections.append("Diff:\n" + diff_info["diffSummary"][:diff_cap])
+    else:
+        diff_stat = _format_diff_stat(diff_info.get("fileStats"), changed)
+        if diff_stat:
+            sections.append(diff_stat)
     if verify_summary:
         (tail if semantic else sections).append(
             f"Verify (exit={job.get('verifyExitCode')}):\n{verify_summary[:verify_cap]}"

@@ -27,7 +27,7 @@ from ..gemini_web.cdp_client import (
 from ..gemini_web.cdp_helpers import _safe_int, _sleep_or_cancel
 from .chat_pruner import COPILOT_HOSTS, extract_copilot_chat_id
 from .downloads import extract_copilot_blob_downloads
-from .repo_archive import _ARCHIVE_TRACKER
+from .repo_archive import _ARCHIVE_TRACKER, CHANGES_DIFF_ARCNAME, embed_changes_diff_in_zip
 from .upload_guard import COPILOT_MSG_SELECTOR, CopilotUploadMonitor, click_send_and_verify, wait_for_upload_ready
 
 COPILOT_HOME_URL = "https://copilot.cloud.microsoft/"
@@ -286,7 +286,12 @@ def _resolve_archive_tree(root: Path) -> str:
                 pass
 
 
-def build_repo_archive_pdf(repo_root: str | Path, *, output_path: str | Path | None = None) -> Path:
+def build_repo_archive_pdf(
+    repo_root: str | Path,
+    *,
+    output_path: str | Path | None = None,
+    diff_text: str = "",
+) -> Path:
     """Pack a git repository working tree (or HEAD when clean) into a ZIP embedded inside a 1-page PDF."""
     root = Path(repo_root).resolve()
     if not root.is_dir():
@@ -303,7 +308,7 @@ def build_repo_archive_pdf(repo_root: str | Path, *, output_path: str | Path | N
     if proc.returncode != 0 or not proc.stdout:
         err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"git archive failed for {root}: {err or f'exit={proc.returncode}'}")
-    zip_bytes = proc.stdout
+    zip_bytes = embed_changes_diff_in_zip(proc.stdout, diff_text) if diff_text else proc.stdout
     if len(zip_bytes) > _MAX_REPO_ZIP_BYTES:
         raise ValueError(f"Repository archive too large ({len(zip_bytes)} bytes > {_MAX_REPO_ZIP_BYTES} limit)")
 
@@ -325,11 +330,12 @@ def build_repo_archive_pdf(repo_root: str | Path, *, output_path: str | Path | N
     doc = pymupdf.open()
     try:
         page = doc.new_page()
+        diff_hint = f"\nIncludes '{CHANGES_DIFF_ARCNAME}' (working-tree unified diff vs HEAD) at archive root." if diff_text else ""
         page.insert_text(
             (72, 72),
             f"{root.name} Repository Archive Container\n\n"
             f"Embedded ZIP attachment: '{zip_name}' (PDF /EmbeddedFiles).\n"
-            "Extract with Python PyMuPDF (fitz) or pypdf, then unpack with zipfile.",
+            f"Extract with Python PyMuPDF (fitz) or pypdf, then unpack with zipfile.{diff_hint}",
             fontsize=11,
         )
         doc.embfile_add(
@@ -1308,6 +1314,7 @@ class CopilotWebDriver:
         total_deadline: float, t0: float, cancelled: Callable[[], CopilotWebResult],
         timed_out: Callable[[str], CopilotWebResult],
         on_model_applied: Callable[[str, str], None] | None = None,
+        attach_target_files: list[str] | None = None,
     ) -> dict[str, Any] | CopilotWebResult:
         tab_id = tab.get("id") or ""
         st0 = await self._wait_chat_ready(cdp, tab, cancel_event, total_deadline, t0, cancelled, timed_out)
@@ -1357,6 +1364,7 @@ class CopilotWebDriver:
                     plan = await asyncio.to_thread(
                         _ARCHIVE_TRACKER.prepare, self.port, archive_key, attach_repo_root,
                         tab_created=bool(tab.get("_created")), full_builder=build_repo_archive_pdf,
+                        target_files=attach_target_files,
                     )
                     if plan.pdf_path is not None:
                         tmp_repo_pdf = plan.pdf_path
@@ -1448,6 +1456,7 @@ class CopilotWebDriver:
         model: str = "deep",
         files: list[str | Path] | None = None,
         attach_repo_root: str | Path | None = None,
+        attach_target_files: list[str] | None = None,
         timeout_s: float = 600.0,
         cancel_event: asyncio.Event | None = None,
         on_progress: Callable[[str], None] | None = None,
@@ -1518,6 +1527,7 @@ class CopilotWebDriver:
                     cdp, tab, clean_prompt, model, files, attach_repo_root, cancel_event,
                     on_progress, total_deadline, t0, cancelled, timed_out,
                     on_model_applied=on_model_applied,
+                    attach_target_files=attach_target_files,
                 )
                 if isinstance(prepared, CopilotWebResult):
                     status = prepared.status

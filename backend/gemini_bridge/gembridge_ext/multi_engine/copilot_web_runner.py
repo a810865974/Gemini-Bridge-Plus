@@ -238,6 +238,7 @@ async def run_copilot_web_consult(
             new_chat=new_chat, target_url="" if new_chat else target_url,
             model=eff_model,
             attach_repo_root=project_root if attach_repo else None,
+            attach_target_files=target_files if attach_repo else None,
             timeout_s=eff_timeout,
             cancel_event=cancel_event,
             on_progress=on_progress,

@@ -598,7 +598,7 @@ HOST_SELF_AUDIT_HINT = (
 EXTERNAL_REVIEW_CHECKLIST_HINT = f"[代码审查附加核查] {REVIEW_CHECKLIST_ITEMS}"
 TURN_DISPATCH_REMINDER = (
     "[REMINDER] 识别到任务(含宿主只读/方案确认)文末必附引用块，仅纯聊天问答省略（每项一行，6全角空格分隔，无·/冒号/理由/额度）："
-    "> `任务名`　　　　　　低/中/高难度　　　　　　<执行方>编写/只读　　　　　　<审核模型+档位>审核或无审核（规划期写拟派具体项，禁写待定，执行后对齐实测）"
+    "> `任务名`　　　　　　低/中/高难度　　　　　　<执行方>编写/只读　　　　　　<审核模型+档位>审核或无审核（去_web、Copilot省deep；规划期写拟派具体项，禁写待定，执行后对齐实测）"
 )
 _SEEN_REMINDER_LOCK = threading.Lock()
 _SEEN_REMINDER_KEYS: OrderedDict[str, bool] = OrderedDict()

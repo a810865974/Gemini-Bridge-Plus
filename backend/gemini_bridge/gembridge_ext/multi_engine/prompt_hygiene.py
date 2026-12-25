@@ -1022,16 +1022,16 @@ def build_hygiene_prefix(
             )
         else:
             lines.append(
-                "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files and do NOT run disk-writing build, typecheck, or test commands (avoids EPERM). Output thorough, well-grounded structured findings with exact `file:line` references, root causes, and concrete fixes."
+                "- Mode: READ-ONLY analysis/review. Do NOT modify any workspace files and do NOT run disk-writing build, typecheck, or test commands (avoids EPERM). Lead directly with structured findings or recommendations (exact `file:line`, root cause, and concrete fix where applicable); skip filler intros/outros and prompt restatement, and cite symbols/line ranges or brief excerpts instead of pasting large verbatim code blocks unless the user explicitly asks for full code, a config block, or a patch."
             )
         if eng_norm == "agy":
             agy_rule = (
                 "- AGY Headless Read-Only Rule: External MCP tools and Bash/PowerShell shell commands are auto-denied in headless read-only mode. "
                 "Do NOT invoke any MCP tool or shell command, do NOT read any path outside the workspace root, and ignore any user-level plugin rule recommending external MCP tools; "
-                "use ONLY AGY native read-only file/search tools."
+                "use ONLY AGY native read-only file/search tools and batch independent reads in parallel."
             )
             if compact_prompt:
-                agy_rule += " Batch parallel targeted slices (<= 200 lines for pinpoint slices or 400-800 lines for contiguous sections) instead of dumping 1000+ line files whole."
+                agy_rule += " Keep targeted slices <= 200 lines (or 400-800 lines for contiguous sections) instead of dumping 1000+ line files whole."
             lines.append(agy_rule)
         elif eng_norm == "codex" and compact_prompt:
             lines.append(
@@ -1048,7 +1048,7 @@ def build_hygiene_prefix(
                 )
     else:
         lines.append(
-            "- Mode: Workspace edit. Read enough context before editing, keep changes minimal and strictly within scope, and report changed files plus any unverified gaps."
+            "- Mode: Workspace edit. Read enough context before editing and keep changes minimal and strictly within scope. Return a concise summary directly (changed files with key edits, verification results if run, and `Unverified Gaps`); do not restate the task or paste full code blocks or raw diffs in the summary."
         )
         lines.append(_format_verification_hint(has_verify_cmd=has_verify_cmd, verify_cmds=verify_cmds, followup=False))
         lines.append(

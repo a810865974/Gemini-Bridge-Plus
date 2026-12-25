@@ -193,6 +193,7 @@
     const isActive = Boolean(c.isActive) || c.status === "in_progress" || runningJobIds(c).length > 0;
     const isFailed = c.status === "failed" || Boolean(c.hasError);
     const isUndo = c.kind === "undo";
+    const nextStatusKey = isActive ? "running" : isUndo ? "undo" : isFailed ? "failed" : "done";
     statusEl.style.display = "inline-flex";
     statusEl.className = "pill " + (isActive ? "warn td-status-running" : isFailed ? "danger" : "ok");
     if (isActive) {
@@ -205,6 +206,10 @@
           ? t("td.statusFailed")
           : t("td.statusDone");
     }
+    if (animBaseline.statusKey !== null && animBaseline.statusKey !== nextStatusKey) {
+      pulseAnim(statusEl, "td-pill-morph");
+    }
+    animBaseline.statusKey = nextStatusKey;
 
     const metaParts = [];
     if (c.chatTitle) metaParts.push(`<span title="${esc(c.chatId ? `Chat ${c.chatId}` : c.chatTitle)}">💬 ${esc(c.chatTitle)}</span>`);
@@ -311,19 +316,33 @@
       }
     }
 
-    if (c.canRollback && c.checkpointIds && c.checkpointIds.length) {
+    const showRollback = Boolean(c.canRollback && c.checkpointIds && c.checkpointIds.length);
+    if (showRollback) {
+      const wasHidden = restoreBtn.classList.contains("hidden");
       restoreBtn.classList.remove("hidden");
+      if (wasHidden && animBaseline.rollbackSeen !== null) pulseAnim(restoreBtn, "td-pill-morph");
     } else {
       restoreBtn.classList.add("hidden");
     }
+    animBaseline.rollbackSeen = showRollback;
   }
 
   let sidebarFilesSig = null;
   let diffViewSig = null;
+  const animBaseline = { statusKey: null, rollbackSeen: null, stepCount: null, fileCount: null, diffTotal: null, seenFiles: null, lastView: null };
+
+  function pulseAnim(el, cls) {
+    if (!el?.classList || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
+    el.classList.remove(cls);
+    void el.offsetWidth;
+    if (window.opsChatAnim?.playClass) window.opsChatAnim.playClass(el, cls, 0);
+    else { el.classList.add(cls); el.addEventListener?.("animationend", () => el.classList.remove(cls), { once: true }); }
+  }
 
   function resetRenderSignatures() {
     sidebarFilesSig = null;
     diffViewSig = null;
+    for (const k of Object.keys(animBaseline)) animBaseline[k] = null;
   }
 
   function fileSignature(entry) {
@@ -435,12 +454,18 @@
     const ovName = ovBtn.querySelector(".td-nav-name");
     if (state.card && state.card.kind === "ops") {
       if (ovName) ovName.textContent = t("td.opsStepsNav");
-      ovSub.textContent = t("td.opsStepCount", { count: window.opsChat.displayStepCount(state.card.steps || []) });
+      const nextStepText = t("td.opsStepCount", { count: window.opsChat.displayStepCount(state.card.steps || []) });
+      ovSub.textContent = nextStepText;
+      if (animBaseline.stepCount !== null && animBaseline.stepCount !== nextStepText) pulseAnim(ovSub, "td-pill-morph");
+      animBaseline.stepCount = nextStepText;
     } else if (state.card) {
       if (ovName) ovName.textContent = t("td.stepsAndReports");
       const st = state.card.stats || { completed: 0, total: 0 };
       const rCount = (state.card.reports || []).length;
-      ovSub.textContent = `${st.completed}/${st.total} · ${rCount}`;
+      const nextStepText = `${st.completed}/${st.total} · ${rCount}`;
+      ovSub.textContent = nextStepText;
+      if (animBaseline.stepCount !== null && animBaseline.stepCount !== nextStepText) pulseAnim(ovSub, "td-pill-morph");
+      animBaseline.stepCount = nextStepText;
     } else {
       ovSub.textContent = "";
     }
@@ -459,10 +484,15 @@
     if (sidebarFilesSig === sig) return;
     sidebarFilesSig = sig;
     const entries = buildSidebarFiles({ computeCounts: true, liveFiles });
-    countEl.textContent = String(entries.length || (state.diffsLoading ? (state.card?.fileCount || 0) : 0));
+    const nextFileCount = String(entries.length || (state.diffsLoading ? (state.card?.fileCount || 0) : 0));
+    countEl.textContent = nextFileCount;
+    if (animBaseline.fileCount !== null && animBaseline.fileCount !== nextFileCount) pulseAnim(countEl, "td-pill-morph");
+    animBaseline.fileCount = nextFileCount;
     if (!entries.length) {
       updateTotalDiffEl(totalDiffEl, 0, 0);
-      listEl.innerHTML = `<div class="td-side-empty">${esc(state.diffsLoading ? t("td.loading") : t("td.noFiles"))}</div>`;
+      animBaseline.diffTotal = "0:0";
+      if (!state.diffsLoading && !animBaseline.seenFiles) animBaseline.seenFiles = new Set();
+      listEl.innerHTML = state.diffsLoading ? "" : `<div class="td-side-empty">${esc(t("td.noFiles"))}</div>`;
       return;
     }
 
@@ -475,17 +505,25 @@
       totalRemoved += entry.removed;
     }
     updateTotalDiffEl(totalDiffEl, totalAdded, totalRemoved);
+    const nextDiffTotal = `${totalAdded}:${totalRemoved}`;
+    if (animBaseline.diffTotal !== null && animBaseline.diffTotal !== nextDiffTotal && (totalAdded || totalRemoved)) {
+      pulseAnim(totalDiffEl, "td-summary-enter");
+    }
+    animBaseline.diffTotal = nextDiffTotal;
 
+    const prevSeenFiles = animBaseline.seenFiles;
+    const nextSeenFiles = new Set(prevSeenFiles || []);
     listEl.innerHTML = entries
       .map((entry) => {
         const active = state.selectedView === entry.key;
+        const fKey = normFilePath(entry.path || entry.name);
         const statsHtml = entry.added || entry.removed
           ? `<span class="td-diff-stats">${entry.added ? `<span class="td-stat-add">+${entry.added}</span>` : ""}${entry.removed ? `<span class="td-stat-del">-${entry.removed}</span>` : ""}</span>`
           : "";
         if (entry.kind === "live") {
           const isEditing = entry.liveItem.state === "editing";
           return `
-            <button type="button" class="td-nav-item td-file-live${active ? " active" : ""}" data-view="${entry.key}" title="${esc(entry.path)}">
+            <button type="button" class="td-nav-item td-file-live${active ? " active" : ""}" data-view="${entry.key}" data-file-path="${esc(fKey)}" title="${esc(entry.path)}">
               <div class="td-nav-main">
                 <span class="td-nav-name td-nav-name-with-icon">
                   <span class="td-file-prefix-icon ${isEditing ? "is-editing" : "is-edited"}" title="${esc(t(isEditing ? "td.fileEditing" : "td.fileEdited"))}">${isEditing ? spinSvg : pencilSvg}</span>
@@ -502,7 +540,7 @@
         const statusCls = isAdded ? " td-file-added" : isDeleted ? " td-file-deleted" : "";
         const prefix = isAdded ? "+ " : isDeleted ? "- " : "";
         return `
-          <button type="button" class="td-nav-item${active ? " active" : ""}${statusCls}" data-view="${entry.key}" title="${esc(entry.path || entry.name)}">
+          <button type="button" class="td-nav-item${active ? " active" : ""}${statusCls}" data-view="${entry.key}" data-file-path="${esc(fKey)}" title="${esc(entry.path || entry.name)}">
             <div class="td-nav-main">
               <span class="td-nav-name">${esc(prefix + entry.name)}</span>
             </div>
@@ -514,6 +552,14 @@
         `;
       })
       .join("");
+    for (const btn of listEl.querySelectorAll?.(".td-nav-item[data-file-path]") || []) {
+      const fKey = btn.dataset?.filePath;
+      if (fKey) {
+        if (prevSeenFiles && !prevSeenFiles.has(fKey)) pulseAnim(btn, "td-card-enter");
+        nextSeenFiles.add(fKey);
+      }
+    }
+    animBaseline.seenFiles = nextSeenFiles;
   }
 
   let liveDiffReqSeq = 0;
@@ -568,6 +614,10 @@
         </div>
       </div>
     </div><div class="td-diff-wrap">${renderDiffTable(entry, { t, esc, mode: state.diffMode })}</div>`;
+    if (animBaseline.lastView !== null && animBaseline.lastView !== state.selectedView) {
+      pulseAnim(mainEl.querySelector(".td-diff-wrap"), "td-view-enter");
+    }
+    animBaseline.lastView = state.selectedView;
     diffViewSig = sig;
   }
 
@@ -653,8 +703,9 @@
           const pillCls = st.running ? "info" : isErr ? "warn" : "ok";
           const tokStr = st.tokenUsage ? fmtTokDetail(st.tokenUsage) : "";
           const qStr = st.quotaAfter ? fmtQuota(st.quotaAfter) : "";
+          const stepNodeKey = `step:${st.callId || st.id || `${st.createdAt || ""}:${idx}`}`;
           return `
-            <div class="td-ops-step"${window.opsChat?.stepRawAttrs ? window.opsChat.stepRawAttrs(st, esc) : ""}>
+            <div class="td-ops-step" data-node-key="${esc(stepNodeKey)}"${window.opsChat?.stepRawAttrs ? window.opsChat.stepRawAttrs(st, esc) : ""}>
               <div class="td-ops-head">
                 <div class="td-ops-head-left">
                   <span class="td-ops-idx">#${idx + 1}</span>
@@ -677,6 +728,10 @@
         : `<div class="muted" style="font-size:12.5px;">${esc(t("td.opsNoSteps"))}</div>`;
 
       replaceCard(mainEl, state.taskId, bodyHtml, { skipUnchanged: true });
+      if (animBaseline.lastView !== null && animBaseline.lastView !== "overview") {
+        pulseAnim(mainEl.firstElementChild, "td-view-enter");
+      }
+      animBaseline.lastView = "overview";
       return;
     }
     mainEl.classList.remove("td-main-stream");
@@ -1028,10 +1083,33 @@
     }
   }
 
+  function focusMainAnchor(fallbackEl) {
+    const main = document.getElementById("td-main");
+    if (main && typeof main.focus === "function") main.focus({ preventScroll: true });
+    else fallbackEl?.blur?.();
+  }
+
   function bindEvents() {
+    let lastTabNavAt = -Infinity;
+    const now = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Tab" && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        lastTabNavAt = now();
+        document.documentElement.classList.add("td-kbd-nav");
+      }
+    }, true);
+    const clearKbdNav = () => document.documentElement.classList.remove("td-kbd-nav");
+    document.addEventListener("pointerdown", clearKbdNav, true);
+    window.addEventListener("blur", clearKbdNav);
+    for (const btn of document.querySelectorAll(".td-head-actions .btn")) {
+      btn.addEventListener("mousedown", (e) => e.preventDefault());
+      btn.addEventListener("focus", () => {
+        if (now() - lastTabNavAt > 120) focusMainAnchor(btn);
+      });
+    }
+
     const refreshBtn = document.getElementById("btn-td-refresh");
-    refreshBtn.addEventListener("click", async (e) => {
-      if (e.detail > 0) refreshBtn.blur();
+    refreshBtn.addEventListener("click", async () => {
       await loadTask(state.taskId, { keepSelection: true });
       if (state.selectedView.startsWith("livefile:")) {
         const liveItem = collectLiveChangedFiles(state.card)[parseInt(state.selectedView.slice(9), 10)];
@@ -1164,9 +1242,7 @@
       windowActionSeq = seq;
     }
     window.tdContextMenu?.closeOverlays?.();
-    if (document.activeElement && typeof document.activeElement.blur === "function") {
-      document.activeElement.blur();
-    }
+    focusMainAnchor(document.activeElement);
     start();
     prepareTaskSwitch(taskId);
     loadTask(taskId, { keepSelection: false });
@@ -1184,7 +1260,7 @@
       return;
     }
     renderLoadingSkeleton();
-    if (document.activeElement?.id === "btn-td-refresh") document.activeElement.blur();
+    focusMainAnchor(document.activeElement);
     await loadTask(state.taskId, { keepSelection: false });
     start();
   }

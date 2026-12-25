@@ -5087,10 +5087,16 @@ class TestGemBridgeExt(unittest.TestCase):
                     fallback = manager._distill_diff_with_flash(changed, diff, state)
                     self.assertIsNone(fallback)
                     digest = mgr._build_l0_digest(
-                        job={**job, "notes": []}, assistant_text="", diff_info={**diff, "diffSemanticDigest": fallback},
+                        job={**job, "notes": []}, assistant_text="",
+                        diff_info={
+                            **diff,
+                            "diffSemanticDigest": fallback,
+                            "fileStats": {"a.py": {"status": "M", "added": 12, "deleted": 3}},
+                        },
                         verify_summary="OK",
                     )
-                    self.assertIn("Diff:\n" + diff["diffSummary"][:900] + "\n\nVerify", digest)
+                    self.assertNotIn("Diff:\n" + diff["diffSummary"][:80], digest)
+                    self.assertIn("Diff stat: a.py (+12/-3)\n\nVerify", digest)
                     self.assertNotIn("Flash语义索引", digest)
 
     def test_token_policy_and_compact_enforce_verified_model_gate(self):

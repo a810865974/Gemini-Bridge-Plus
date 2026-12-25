@@ -56,21 +56,40 @@ html, body.td-body {
 }
 
 .td-summary-enter {
-  animation: td-summary-fade-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: td-fade-only var(--anim-view, 260ms) ease-out both;
 }
 
 .td-pill-morph {
-  animation: td-pill-pop 320ms cubic-bezier(0.34, 1.36, 0.64, 1) both;
+  animation: td-fade-only var(--anim-view, 260ms) ease-out both;
 }
 
-@keyframes td-summary-fade-in {
-  from { opacity: 0; transform: translateY(5px); }
-  to { opacity: 1; transform: translateY(0); }
+.td-view-enter {
+  animation: td-fade-only var(--anim-view, 260ms) ease-out both;
 }
 
-@keyframes td-pill-pop {
-  from { opacity: 0; transform: scale(0.84); }
-  to { opacity: 1; transform: scale(1); }
+.td-card-enter,
+.td-bubble-enter {
+  animation: td-fade-only var(--anim-enter, 320ms) ease-out both;
+}
+
+.td-empty {
+  animation: td-fade-only var(--anim-view, 260ms) ease-out var(--anim-load-delay, 150ms) both;
+}
+
+@keyframes td-fade-only {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .td-card-enter,
+  .td-bubble-enter,
+  .td-summary-enter,
+  .td-pill-morph,
+  .td-view-enter,
+  .td-empty {
+    animation: none !important;
+  }
 }
 
 .td-title {
@@ -1957,11 +1976,14 @@ mark.diff-hl-add {
   line-height: 1.5;
 }
 
-.td-head-actions .btn:focus:not(:focus-visible) {
+.td-head-actions .btn:focus {
   outline: none;
   box-shadow: none;
 }
-.td-head-actions .btn:focus-visible {
+html.td-kbd-nav .td-head-actions .btn:focus-visible {
   outline: 1.5px solid rgba(37, 99, 235, 0.55);
   outline-offset: 1px;
+}
+#td-main:focus {
+  outline: none;
 }

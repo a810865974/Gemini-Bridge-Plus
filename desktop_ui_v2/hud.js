@@ -1031,6 +1031,7 @@
         state.opsLoadingMoreChats = false;
         state.opsChatLoadingMore?.clear();
         if (wasLoadingMore) renderOpsGroups();
+        syncActivePollTimer();
         syncDockStatus().catch(() => {});
         return;
       }
@@ -1082,8 +1083,30 @@
 
       maybeAutoSwitchProject(state.activeCalls, state.opsGroups);
       renderOpsGroups();
+      syncActivePollTimer();
       if (approvals) renderApprovals(approvals.items || []);
     syncDockStatus().catch(() => {});
+  }
+
+  const ACTIVE_POLL_MS = 2000;
+  let _activePollTimer = null;
+  function syncActivePollTimer() {
+    const isHidden = typeof document !== "undefined" && Boolean(document.hidden);
+    const hasActive = !isHidden && (state.opsGroups || []).some((g) => Boolean(g?.isActive));
+    if (hasActive) {
+      if (!_activePollTimer && typeof setInterval === "function") {
+        _activePollTimer = setInterval(() => {
+          if (typeof document !== "undefined" && document.hidden) {
+            syncActivePollTimer();
+            return;
+          }
+          pollLoop();
+        }, ACTIVE_POLL_MS);
+      }
+    } else if (_activePollTimer) {
+      clearInterval(_activePollTimer);
+      _activePollTimer = null;
+    }
   }
 
   let _pushTimer = null;
@@ -1149,8 +1172,11 @@
     requestAnimationFrame(() => setTimeout(refreshVisible, 750));
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
+        syncActivePollTimer();
         refreshVisible();
         flushPendingQuotaRefresh();
+      } else {
+        syncActivePollTimer();
       }
     });
     setInterval(() => {

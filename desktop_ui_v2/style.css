@@ -60,7 +60,12 @@
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.14);
   --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.22);
   --anim-fast: 140ms;
+  --anim-view: 260ms;
+  --anim-enter: 320ms;
   --anim-drawer: 320ms;
+  --anim-morph: 420ms;
+  --anim-stagger: 70ms;
+  --anim-load-delay: 150ms;
   --anim-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --z-modal: 1200;
   --font-sans: "PingFang SC", "Microsoft YaHei", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;

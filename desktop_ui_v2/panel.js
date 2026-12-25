@@ -489,6 +489,7 @@ function bindEvents() {
 
   for (const [cardId, headId, drawerId] of [
     ["settings-hud-card", "settings-hud-head", "settings-hud-drawer"],
+    ["settings-anim-card", "settings-anim-head", "settings-anim-drawer"],
     ["settings-am-card", "settings-am-head", "settings-am-drawer"],
   ]) {
     const cardEl = document.getElementById(cardId);
@@ -537,6 +538,38 @@ function bindEvents() {
       saveConsoleSettings({ skipSessionTicket: Boolean(skipTicketChk.checked) });
     });
   }
+
+  const animFieldMap = [
+    ["set-anim-enter", "enterMs"],
+    ["set-anim-drawer", "drawerMs"],
+    ["set-anim-view", "viewMs"],
+    ["set-anim-morph", "morphMs"],
+    ["set-anim-stagger", "staggerMs"],
+    ["set-anim-load-delay", "loadDelayMs"],
+  ];
+  const syncAnimSettingsUi = (prefs) => {
+    const p = prefs || window.GBUiCommon?.readAnimPrefs?.();
+    if (!p) return;
+    for (const [id, key] of animFieldMap) {
+      const el = document.getElementById(id);
+      if (el) el.value = String(p[key]);
+    }
+  };
+  syncAnimSettingsUi();
+  for (const [id, key] of animFieldMap) {
+    const el = document.getElementById(id);
+    el?.addEventListener("change", () => {
+      const raw = String(el.value ?? "").trim();
+      const nextVal = raw === "" ? window.GBUiCommon?.ANIM_DEFAULTS?.[key] : Number(raw);
+      const saved = window.GBUiCommon?.saveAnimPrefs?.({ [key]: nextVal });
+      syncAnimSettingsUi(saved);
+    });
+  }
+  document.getElementById("btn-anim-reset")?.addEventListener("click", () => {
+    const saved = window.GBUiCommon?.resetAnimPrefs?.();
+    syncAnimSettingsUi(saved);
+    toast(t("settings.animResetDone"));
+  });
 
   const amPillChk = document.getElementById("set-auto-mention-pill");
   amPillChk?.addEventListener("change", () => {

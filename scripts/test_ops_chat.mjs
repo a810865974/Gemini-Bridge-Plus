@@ -2028,12 +2028,12 @@ test("git_read multi-file diff renders filename pills with full-path titles", ()
   const summary = `检查 Git 仓库: ${JSON.stringify(["diff", "--", "desktop_ui_v2/ops_chat.js", "desktop_ui_v2/task_detail.js"])} · ${repo}, ${repo}\\desktop_ui_v2\\ops_chat.js, ${repo}\\desktop_ui_v2\\task_detail.js`;
   const html = window.opsChat.stepContent({ action: "git_read", summary }, escapeHtml, "zh-CN");
   assert.match(html, /<strong>查看差异 · 2 个文件<\/strong>/);
-  assert.match(html, /class="td-file-pill-row"/);
-  assert.ok(html.includes(`title="${repo}\\desktop_ui_v2\\ops_chat.js"><span>ops_chat.js</span>`));
-  assert.ok(html.includes(`title="${repo}\\desktop_ui_v2\\task_detail.js"><span>task_detail.js</span>`));
+  assert.match(html, /class="td-summary-rows"/);
+  assert.ok(html.includes(`title="${repo}\\desktop_ui_v2\\ops_chat.js"><strong>ops_chat.js</strong>`));
+  assert.ok(html.includes(`title="${repo}\\desktop_ui_v2\\task_detail.js"><strong>task_detail.js</strong>`));
 });
 
-test("AGY structured subSteps expand while running and fold on completion with pills and exitCode", () => {
+test("AGY/Codex structured subSteps stay folded by default while running and on completion with pills and exitCode", () => {
   const window = { localStorage: { getItem: () => null, setItem() {} } };
   runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
   const subSteps = [
@@ -2050,16 +2050,52 @@ test("AGY structured subSteps expand while running and fold on completion with p
     id: "st_agy_run", action: "agent_delegate", engine: "agy", jobId: "me_agy_1", status: "running",
     jobRef: { jobId: "me_agy_1", engine: "agy", status: "running", subSteps },
   }], opts).entriesHtml;
-  assert.match(runningHtml, /aria-expanded="true" data-reply-raw-key="substeps:me_agy_1" data-substeps-running="1"/);
-  assert.doesNotMatch(runningHtml, /data-fold-panel-key="substeps:me_agy_1" hidden/);
+  assert.match(runningHtml, /aria-expanded="false" data-reply-raw-key="substeps:me_agy_1" data-substeps-running="1"/);
+  assert.match(runningHtml, /data-fold-panel-key="substeps:me_agy_1" hidden/);
   assert.match(runningHtml, /class="td-file-pill-row"[\s\S]*ops_chat\.js/);
   assert.match(runningHtml, /退出码 1/);
 
   const doneHtml = window.opsChat.render([{
-    id: "st_agy_done", action: "agent_delegate", engine: "agy", jobId: "me_agy_2", status: "completed",
-    jobRef: { jobId: "me_agy_2", engine: "agy", status: "completed", subSteps },
+    id: "st_codex_done", action: "agent_delegate", engine: "codex", jobId: "me_codex_2", status: "completed",
+    jobRef: { jobId: "me_codex_2", engine: "codex", status: "completed", subSteps },
   }], opts).entriesHtml;
   assert.match(doneHtml, /展开执行过程（2 步）/);
-  assert.match(doneHtml, /aria-expanded="false" data-reply-raw-key="substeps:me_agy_2"/);
-  assert.match(doneHtml, /data-fold-panel-key="substeps:me_agy_2" hidden/);
+  assert.match(doneHtml, /aria-expanded="false" data-reply-raw-key="substeps:me_codex_2"/);
+  assert.match(doneHtml, /data-fold-panel-key="substeps:me_codex_2" hidden/);
+});
+
+test("opsChat folds historical embedded raw git diff while preserving Verify and prose Diff headings", () => {
+  const window = { localStorage: { getItem: () => null, setItem() {} } };
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+  const opts = {
+    unifiedStream: true, lang: "zh-CN", esc: escapeHtml, formatTime: () => "",
+    formatAction: (a) => window.gbLabels.formatActionLabel(a, "zh-CN"),
+    formatStatus: (s) => window.gbLabels.formatStepStatus(s, "zh-CN"),
+    renderStep: (st) => `<div class="step">${window.opsChat.stepContent(st, escapeHtml, "zh-CN")}</div>`,
+  };
+  const legacySummary = "已完成修改。\n\nChanged files: a.py\n\nDiff:\ndiff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n\nVerify (exit=0):\nRan 1 test OK";
+  const html = window.opsChat.render([{
+    id: "st_legacy_diff", action: "agent_delegate", engine: "agy", jobId: "me_legacy_1", status: "completed",
+    jobRef: { jobId: "me_legacy_1", engine: "agy", status: "completed", summaryPreview: legacySummary },
+  }], opts).entriesHtml;
+  assert.match(html, /已完成修改。[\s\S]*Changed files: a\.py[\s\S]*Verify \(exit=0\):/);
+  assert.match(html, /aria-expanded="false" data-reply-raw-key="rawdiff:me_legacy_1"/);
+  assert.match(html, /展开历史 Diff/);
+  assert.match(html, /data-fold-panel-key="rawdiff:me_legacy_1" hidden/);
+  assert.match(html, /diff --git a\/a\.py b\/a\.py/);
+
+  const proseSummary = "审查结论：\n\nDiff:\n这里讨论的是普通正文，不是 git patch。";
+  const proseHtml = window.opsChat.render([{
+    id: "st_prose_diff", action: "agent_consult", engine: "agy", jobId: "me_prose_1", status: "completed",
+    jobRef: { jobId: "me_prose_1", engine: "agy", status: "completed", summaryPreview: proseSummary },
+  }], opts).entriesHtml;
+  assert.doesNotMatch(proseHtml, /rawdiff:me_prose_1/);
+  assert.match(proseHtml, /这里讨论的是普通正文/);
+
+  const cappedSummary = "已完成。\n\nDiff:\ndiff --git a/a.py b/a.py\n+new\n... [L0 digest capped]";
+  const cappedHtml = window.opsChat.render([{
+    id: "st_capped_diff", action: "agent_delegate", engine: "agy", jobId: "me_cap_1", status: "completed",
+    jobRef: { jobId: "me_cap_1", engine: "agy", status: "completed", summaryPreview: cappedSummary },
+  }], opts).entriesHtml;
+  assert.match(cappedHtml, /已完成。[\s\S]*\.\.\. \[L0 digest capped\][\s\S]*rawdiff:me_cap_1/);
 });

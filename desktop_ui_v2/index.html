@@ -370,6 +370,54 @@
               </div>
             </div>
 
+            <div class="me-builtin-card settings-fold-card" id="settings-anim-card">
+              <div class="row-item settings-fold-head" id="settings-anim-head" role="button" tabindex="0" aria-expanded="false" aria-controls="settings-anim-drawer">
+                <div class="row-main">
+                  <div class="row-title">
+                    <button type="button" class="me-expand-btn" aria-expanded="false" aria-controls="settings-anim-drawer" tabindex="-1">
+                      <svg class="gb-chevron-svg" data-collapse-caret viewBox="0 0 12 12" aria-hidden="true"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg>
+                    </button>
+                    <span data-i18n="settings.animTitle">界面动效与加载</span>
+                    <button type="button" class="me-action-pill" id="btn-anim-reset" data-i18n="settings.animReset">恢复默认</button>
+                  </div>
+                </div>
+              </div>
+              <div class="me-drawer-slot" id="settings-anim-drawer" inert>
+                <div class="me-drawer-clip">
+                  <div class="me-drawer settings-drawer">
+                    <div class="me-web-sub">
+                      <div class="me-gw-grid me-cli-grid">
+                        <label class="me-gw-field" data-i18n-title="settings.animEnterDesc">
+                          <span data-i18n="settings.animEnter">新卡片 / 新气泡 (ms)</span>
+                          <input type="number" class="input input-sm" id="set-anim-enter" min="0" max="1000" step="20" value="320" />
+                        </label>
+                        <label class="me-gw-field" data-i18n-title="settings.animDrawerDesc">
+                          <span data-i18n="settings.animDrawer">折叠展开 / 单转复合 (ms)</span>
+                          <input type="number" class="input input-sm" id="set-anim-drawer" min="0" max="1000" step="20" value="320" />
+                        </label>
+                        <label class="me-gw-field" data-i18n-title="settings.animViewDesc">
+                          <span data-i18n="settings.animView">界面与视图渐显 (ms)</span>
+                          <input type="number" class="input input-sm" id="set-anim-view" min="0" max="1000" step="20" value="260" />
+                        </label>
+                        <label class="me-gw-field" data-i18n-title="settings.animMorphDesc">
+                          <span data-i18n="settings.animMorph">卡片转气泡形变 (ms)</span>
+                          <input type="number" class="input input-sm" id="set-anim-morph" min="0" max="1000" step="20" value="420" />
+                        </label>
+                        <label class="me-gw-field" data-i18n-title="settings.animStaggerDesc">
+                          <span data-i18n="settings.animStagger">多气泡错峰间隔 (ms)</span>
+                          <input type="number" class="input input-sm" id="set-anim-stagger" min="0" max="1000" step="10" value="70" />
+                        </label>
+                        <label class="me-gw-field" data-i18n-title="settings.animLoadDelayDesc">
+                          <span data-i18n="settings.animLoadDelay">加载提示延迟 (ms)</span>
+                          <input type="number" class="input input-sm" id="set-anim-load-delay" min="0" max="1000" step="10" value="150" />
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <div class="me-builtin-card settings-fold-card" id="settings-am-card">
               <div class="row-item settings-fold-head" id="settings-am-head" role="button" tabindex="0" aria-expanded="false" aria-controls="settings-am-drawer" data-i18n-title="settings.autoMentionPillDesc">
                 <div class="row-main">

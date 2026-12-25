@@ -42,6 +42,15 @@
       .replace(/^([ \t]*\[note\][^\n]*)\n[ \t]*\n+/gm, "$1\n");
   }
 
+  function splitEmbeddedRawDiff(text) {
+    const src = String(text || "");
+    const m = /(?:^|\n\n)(Diff:\ndiff --git [^\n]+[\s\S]*?)(?=\n\nVerify \(exit=[^)\n]*\):|\n+\.\.\. \[L0 digest capped\]|$)/.exec(src);
+    if (!m) return { body: src, rawDiff: "" };
+    const before = src.slice(0, m.index).trimEnd();
+    const after = src.slice(m.index + m[0].length).replace(/^\n+/, "");
+    return { body: [before, after].filter(Boolean).join("\n\n"), rawDiff: m[1].trim() };
+  }
+
   const isGeminiWebEngine = (eng) => eng === "gemini_web" || eng === "gemini_web_2";
   const isRoot = (st) => st.action === "agent_consult" || st.action === "agent_delegate";
   const isPoll = (st) => st.action === "agent_job_status";
@@ -239,7 +248,7 @@
     const title = subLabel
       ? `${subLabel}${rows.length ? ` · ${en ? rows.length + (rows.length === 1 ? " file" : " files") : rows.length + " 个文件"}` : ""}`
       : ["git", ...args.map((arg) => /^[\w./:@+-]+$/.test(arg) ? arg : JSON.stringify(arg))].join(" ");
-    return rows.length ? { title, cwd, rows, pills: true } : { title, cwd };
+    return rows.length ? { title, cwd, rows } : { title, cwd };
   }
 
   const GIT_COMMIT_TYPE_ZH = { feat: "新功能", fix: "修复", perf: "性能", refactor: "重构", docs: "文档", style: "样式", test: "测试", chore: "杂项", build: "构建", ci: "集成", revert: "回退" };
@@ -405,13 +414,7 @@
         <pre class="td-summary-command"><code>${esc(view.command)}</code></pre>`
       : `${view.title ? `<strong>${esc(view.title)}</strong>` : ""}
         ${view.cwd ? `<span class="td-summary-cwd" title="${esc(view.cwd)}">${esc(view.cwd)}</span>` : ""}`;
-    const rowsHtml = rows.length
-      ? (view.pills
-        ? `<div class="td-file-pill-row">${rows.map((row) =>
-          `<span class="td-file-pill" title="${esc(row.full)}"><span>${esc(row.name)}</span></span>`
-        ).join("")}</div>`
-        : `<ul class="td-summary-rows">${renderRows(rows)}</ul>`)
-      : "";
+    const rowsHtml = rows.length ? `<ul class="td-summary-rows">${renderRows(rows)}</ul>` : "";
     return `<div class="td-structured-summary" data-log-lang="${en ? "en" : "zh"}"${rawAttr}>
       <div class="td-summary-heading">${headingInner}</div>
       ${view.message !== undefined ? `<div class="td-ops-summary">${esc(view.message)}</div>` : ""}
@@ -662,7 +665,7 @@
       const subSteps = Array.isArray(first.subSteps) && first.subSteps.length
         ? first.subSteps
         : (Array.isArray(ref.subSteps) ? ref.subSteps : []);
-      const renderSummaryFold = (summaryText, rawText, foldKey, isOpen, { showBadge = true, pairedSubSteps = null } = {}) => {
+      const renderSummaryFold = (summaryText, rawText, foldKey, isOpen, { showBadge = true, pairedSubSteps = null, rawExtraHtml = "" } = {}) => {
         const subBtnHtml = pairedSubSteps
           ? `<button type="button" class="td-chat-raw-toggle" aria-expanded="${pairedSubSteps.isOpen ? "true" : "false"}" data-reply-raw-key="${esc(pairedSubSteps.key)}"${pairedSubSteps.running ? ' data-substeps-running="1"' : ""}>
                 ${caret}
@@ -685,7 +688,7 @@
               ${subBtnHtml}
             </div>
             <div class="td-chat-fold-panel" data-fold-panel-key="${esc(foldKey)}"${isOpen ? "" : " hidden"}>
-              <div class="td-chat-text td-chat-raw-body">${esc(rawText)}</div>
+              <div class="td-chat-text td-chat-raw-body">${esc(rawText)}</div>${rawExtraHtml}
             </div>
             ${subPanelHtml}
           </div>`;
@@ -701,7 +704,7 @@
           ${foldsHtml}`;
       };
       const hasStoredSubSteps = Boolean(rawExpansion && rawExpansion.has(subStepsRawKey));
-      const subStepsOpen = hasStoredSubSteps ? rawExpansion.get(subStepsRawKey) === true : Boolean(running);
+      const subStepsOpen = hasStoredSubSteps ? rawExpansion.get(subStepsRawKey) === true : false;
       const isExecEngine = engineKey === "agy" || engineKey === "codex";
       const subStepsClosedLabel = en
         ? `Expand steps (${subSteps.length})`
@@ -749,9 +752,15 @@
         : (!running && !error && hasUiSummary)
           ? `<span class="pill ${pillClass} td-chat-ai-status" title="${esc(en ? "AI Summary" : "AI 总结")}"><span class="td-chat-pill-icon" aria-hidden="true">${statusIcons.ai}</span><span>${esc(statusText)}</span></span>`
           : `<span class="pill ${pillClass}">${esc(statusText)}</span>`;
+      const { body: replyDisplay, rawDiff: embeddedRawDiff } = running ? { body: reply, rawDiff: "" } : splitEmbeddedRawDiff(reply);
+      const rawDiffKey = `rawdiff:${rawKey}`;
+      const rawDiffOpen = Boolean(rawExpansion && rawExpansion.get(rawDiffKey) === true);
+      const rawDiffHtml = embeddedRawDiff
+        ? `<div class="td-chat-fold-pair"><div class="td-chat-fold-bar"><button type="button" class="td-chat-raw-toggle" aria-expanded="${rawDiffOpen ? "true" : "false"}" data-reply-raw-key="${esc(rawDiffKey)}">${caret}<span class="td-chat-raw-label-closed">${en ? "Expand raw diff" : "展开历史 Diff"}</span><span class="td-chat-raw-label-open">${en ? "Collapse raw diff" : "收起历史 Diff"}</span></button></div><div class="td-chat-fold-panel" data-fold-panel-key="${esc(rawDiffKey)}"${rawDiffOpen ? "" : " hidden"}><div class="td-chat-text td-chat-raw-body">${esc(embeddedRawDiff)}</div></div></div>`
+        : "";
       const replyBodyHtml = hasUiSummary
-        ? renderSummaryFold(uiSummary, reply, rawKey, rawExpansion.get(rawKey) === true, { showBadge: false, pairedSubSteps })
-        : `<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini" || engineKey === "copilot_web") ? " data-live-reply" : ""}>${esc(reply)}</div>`;
+        ? renderSummaryFold(uiSummary, replyDisplay, rawKey, rawExpansion.get(rawKey) === true, { showBadge: false, pairedSubSteps, rawExtraHtml: rawDiffHtml })
+        : `<div class="td-chat-text"${running && (engineKey === "codex" || engineKey === "agy" || engineKey === "gemini" || engineKey === "copilot_web") ? " data-live-reply" : ""}>${esc(replyDisplay)}</div>${rawDiffHtml}`;
       const progressText = stripEngineBadgePrefix(first.progress || ref.progress);
       const fullLogPath = first.fullLogPath || ref.fullLogPath;
       const tokens = first.tokenUsage || ref.tokenUsage;
@@ -1352,7 +1361,7 @@
     const durRaw = cs?.getPropertyValue?.("--anim-drawer")?.trim() || "";
     const duration = durRaw.endsWith("ms") ? parseFloat(durRaw) : durRaw.endsWith("s") ? parseFloat(durRaw) * 1000 : 320;
     const easing = cs?.getPropertyValue?.("--anim-ease")?.trim() || "cubic-bezier(0.22, 1, 0.36, 1)";
-    return { duration: Number.isFinite(duration) && duration > 0 ? duration : 320, easing };
+    return { duration: Number.isFinite(duration) && duration >= 0 ? duration : 320, easing };
   };
   function animateFoldPanel(panel, opening, { onDone, onCancel } = {}) {
     if (!panel) { onDone?.(); return; }
@@ -1390,6 +1399,11 @@
     const fullH = panel.getBoundingClientRect?.().height || panel.offsetHeight || panel.scrollHeight || 0;
     const origOverflow = panel.style.overflow;
     const { duration, easing } = readFoldAnimParams(panel);
+    if (duration <= 0) {
+      onDone?.();
+      if (scroller && targetScrollTop !== null) scroller.scrollTop = targetScrollTop;
+      return;
+    }
     const collapsed = { height: "0px", opacity: 0, paddingTop: "0px", paddingBottom: "0px", borderTopWidth: "0px", borderBottomWidth: "0px", boxSizing: "border-box" };
     const expanded = { height: `${fullH}px`, opacity: 1, paddingTop: cs?.paddingTop || "0px", paddingBottom: cs?.paddingBottom || "0px", borderTopWidth: cs?.borderTopWidth || "0px", borderBottomWidth: cs?.borderBottomWidth || "0px", boxSizing: "border-box" };
     panel.style.overflow = "hidden";
@@ -1472,11 +1486,13 @@
 
   function bindFoldPair(pair, previousRawOpen, previousVerifyOpen, storedRaw, storedVerify) {
     if (!pair?.querySelectorAll) return 0;
-    const panels = Array.from(pair.querySelectorAll(".td-chat-fold-panel[data-fold-panel-key]"));
+    const panels = Array.from(pair.querySelectorAll(".td-chat-fold-panel[data-fold-panel-key]"))
+      .filter((el) => !el.closest || el.closest(".td-chat-fold-pair") === pair);
     const rawMap = storedRaw || readReplyRawExpansion();
     const verifyMap = storedVerify || readVerifyFoldExpansion();
     let openCount = 0;
     for (const btn of pair.querySelectorAll("button.td-chat-raw-toggle[data-reply-raw-key], button.td-chat-raw-toggle[data-verify-key]")) {
+      if (btn.closest && btn.closest(".td-chat-fold-pair") !== pair) continue;
       const isVerify = Boolean(btn.dataset?.verifyKey);
       const key = isVerify ? btn.dataset.verifyKey : btn.dataset?.replyRawKey;
       if (!key) continue;
@@ -1548,12 +1564,13 @@
     }
   }
 
-  function reconcileContainer(liveParent, nextParent, touched) {
+  function reconcileContainer(liveParent, nextParent, touched, animCtx = null) {
     const liveKids = Array.from(liveParent.children || []), nextKids = Array.from(nextParent.children || []);
     if (!liveKids.length || !nextKids.length) return false;
+    const baseCls = (el) => String(el?.className || "").replace(/\btd-view-enter\b/g, "").trim();
     if (liveKids.length === 1 && nextKids.length === 1 && !getNodeKey(liveKids[0]) && !getNodeKey(nextKids[0])
-        && liveKids[0].tagName === nextKids[0].tagName && (liveKids[0].className || "") === (nextKids[0].className || "")) {
-      return reconcileContainer(liveKids[0], nextKids[0], touched);
+        && liveKids[0].tagName === nextKids[0].tagName && baseCls(liveKids[0]) === baseCls(nextKids[0])) {
+      return reconcileContainer(liveKids[0], nextKids[0], touched, animCtx);
     }
     const nextKeys = nextKids.map(getNodeKey), nextKeySet = new Set(nextKeys);
     if (nextKeys.some((k) => !k) || nextKeySet.size !== nextKids.length) return false;
@@ -1563,8 +1580,16 @@
       if (k && !liveByKey.has(k)) liveByKey.set(k, child);
       else liveParent.removeChild(child);
     }
+    const removedStepH = animCtx ? new Map() : null;
     for (const [k, node] of liveByKey.entries()) {
-      if (!nextKeySet.has(k)) { liveParent.removeChild(node); liveByKey.delete(k); }
+      if (!nextKeySet.has(k)) {
+        if (removedStepH && k.startsWith("step:") && nextKeySet.has(`group:${k.slice(5)}`)) {
+          const h = node.getBoundingClientRect?.()?.height || 0;
+          if (h > 0) removedStepH.set(k.slice(5), h);
+        }
+        liveParent.removeChild(node);
+        liveByKey.delete(k);
+      }
     }
     const markTouched = (node, html) => { if (html) nodeHtmlCache.set(node, html); seedNodeCache(node); touched.push(node); };
     for (let i = 0; i < nextKids.length; i++) {
@@ -1575,7 +1600,7 @@
         const prevHtml = nodeHtmlCache.get(prevNode) ?? (typeof prevNode.outerHTML === "string" ? prevNode.outerHTML : "");
         const prevScroll = prevNode.matches?.("details.td-usage-chat-card") ? prevNode.querySelector?.(".td-chat-scroll") : null;
         const nextScroll = prevScroll ? nextNode.querySelector?.(".td-chat-scroll") : null;
-        if (prevScroll && nextScroll && reconcileContainer(prevScroll, nextScroll, touched)) {
+        if (prevScroll && nextScroll && reconcileContainer(prevScroll, nextScroll, touched, animCtx)) {
           const prevSum = prevNode.querySelector?.("summary"), nextSum = nextNode.querySelector?.("summary");
           if (prevSum && nextSum && prevSum.innerHTML !== nextSum.innerHTML) prevSum.innerHTML = nextSum.innerHTML;
           nodeHtmlCache.set(prevNode, nextHtml);
@@ -1586,11 +1611,15 @@
           nodeHtmlCache.set(prevNode, nextHtml);
           targetNode = prevNode;
         } else {
+          if (animCtx) window.opsChatAnim?.collectReplacedUpdates?.(prevNode, nextNode, animCtx);
           if (typeof liveParent.replaceChild === "function") liveParent.replaceChild(nextNode, prevNode);
           else { liveParent.insertBefore(nextNode, prevNode); liveParent.removeChild(prevNode); }
           markTouched(nextNode, nextHtml);
         }
       } else {
+        const gk = nextKeys[i].startsWith("group:") ? nextKeys[i].slice(6) : "";
+        if (gk && removedStepH?.has(gk)) animCtx.merged.set(nextNode, removedStepH.get(gk));
+        else if (animCtx) animCtx.inserted.push(nextNode);
         markTouched(nextNode, nextHtml);
       }
       const refNode = liveParent.children[i] || null;
@@ -1673,18 +1702,25 @@
     }
     const outerTop = sameCard ? mainEl.scrollTop : 0, prevOuterHeight = sameCard ? mainEl.scrollHeight : 0;
     const outerNearBottom = sameCard && (mainEl.scrollHeight <= mainEl.clientHeight || (mainEl.scrollHeight - mainEl.clientHeight - mainEl.scrollTop <= 48));
+    const prevFirst = sameCard && !prefersReducedMotion() ? mainEl.firstElementChild : null;
+    const prevWasEmpty = Boolean(prevFirst && (prevFirst.classList?.contains?.("muted") || prevFirst.classList?.contains?.("td-empty")));
+    const prevOpsList = prevFirst?.classList?.contains?.("td-ops-list") ? prevFirst : null;
+    const prevOpsRect = prevOpsList?.getBoundingClientRect?.() || null;
     stopWheelMotion(state);
     let patched = false;
     const touched = [];
+    const animCtx = { inserted: [], merged: new Map(), resumed: [], grownGroups: [] };
     if (sameCard && canPatchDom(mainEl)) {
       const tmp = document.createElement("div");
       tmp.innerHTML = html;
-      patched = reconcileContainer(mainEl, tmp, touched);
+      patched = reconcileContainer(mainEl, tmp, touched, animCtx);
     }
     if (!patched) {
       mainEl.innerHTML = html;
       if (canPatchDom(mainEl)) seedNodeCache(mainEl);
+      if (sameCard) mainEl.scrollTop = outerTop;
     }
+    window.opsChatAnim?.applyPostRender?.(mainEl, { sameCard, patched, prevOpsRect, prevWasEmpty, ctx: animCtx });
     mainEl.dataset.opsChatId = taskId;
     state.chats = Array.from(mainEl.querySelectorAll(selector), (card) => {
       const scroll = card.querySelector(".td-chat-scroll");
@@ -1750,8 +1786,8 @@
         const nextH = typeof b.getBoundingClientRect === "function" ? b.getBoundingClientRect().height : 0;
         const resuming = resumeInflight && !justReady;
         const startH = resuming ? inflight.startH : (prev?.height || 0), startMs = resuming ? inflight.startMs : now;
-        const duration = resuming ? inflight.duration : 380, elapsed = resuming ? Math.max(0, now - startMs) : 0;
-        if (startH > 0 && nextH > 0 && Math.abs(startH - nextH) > 2 && typeof b.animate === "function") {
+        const duration = resuming ? inflight.duration : readFoldAnimParams(b).duration, elapsed = resuming ? Math.max(0, now - startMs) : 0;
+        if (duration > 0 && startH > 0 && nextH > 0 && Math.abs(startH - nextH) > 2 && typeof b.animate === "function") {
           const morphRec = { startH, targetH: nextH, startMs, duration };
           activeSummaryMorphs.set(key, morphRec);
           b.style.overflow = "hidden";

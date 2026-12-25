@@ -138,6 +138,57 @@
     } catch (_) {}
   }
 
+  const ANIM_STORAGE_KEY = "gb_plus_anim_prefs";
+  const ANIM_DEFAULTS = { enterMs: 320, drawerMs: 320, viewMs: 260, morphMs: 420, staggerMs: 70, loadDelayMs: 150 };
+  const ANIM_MAX_MS = 1000;
+
+  function clampAnimPrefs(raw) {
+    const out = { ...ANIM_DEFAULTS };
+    if (!raw || typeof raw !== "object") return out;
+    for (const [k, defVal] of Object.entries(ANIM_DEFAULTS)) {
+      const n = Number(raw[k]);
+      if (Number.isFinite(n)) out[k] = Math.max(0, Math.min(ANIM_MAX_MS, Math.round(n)));
+      else out[k] = defVal;
+    }
+    return out;
+  }
+
+  function readAnimPrefs() {
+    try {
+      return clampAnimPrefs(JSON.parse(localStorage.getItem(ANIM_STORAGE_KEY) || "{}"));
+    } catch (_) {
+      return { ...ANIM_DEFAULTS };
+    }
+  }
+
+  function applyAnimPrefs(prefs) {
+    const p = clampAnimPrefs(prefs || readAnimPrefs());
+    try {
+      const st = document.documentElement?.style;
+      if (st) {
+        st.setProperty("--anim-enter", `${p.enterMs}ms`);
+        st.setProperty("--anim-drawer", `${p.drawerMs}ms`);
+        st.setProperty("--anim-view", `${p.viewMs}ms`);
+        st.setProperty("--anim-morph", `${p.morphMs}ms`);
+        st.setProperty("--anim-stagger", `${p.staggerMs}ms`);
+        st.setProperty("--anim-load-delay", `${p.loadDelayMs}ms`);
+      }
+    } catch (_) {}
+    return p;
+  }
+
+  function saveAnimPrefs(patch) {
+    const next = clampAnimPrefs({ ...readAnimPrefs(), ...(patch || {}) });
+    try {
+      localStorage.setItem(ANIM_STORAGE_KEY, JSON.stringify(next));
+    } catch (_) {}
+    return applyAnimPrefs(next);
+  }
+
+  function resetAnimPrefs() {
+    return saveAnimPrefs(ANIM_DEFAULTS);
+  }
+
   const GBUiCommon = {
     api,
     dispatch,
@@ -151,10 +202,19 @@
     showConfirm,
     applyTheme,
     syncSavedTheme,
+    ANIM_DEFAULTS,
+    readAnimPrefs,
+    applyAnimPrefs,
+    saveAnimPrefs,
+    resetAnimPrefs,
   };
 
   if (typeof window !== "undefined") {
     window.GBUiCommon = GBUiCommon;
+    applyAnimPrefs();
+    window.addEventListener?.("storage", (e) => {
+      if (e?.key === ANIM_STORAGE_KEY) applyAnimPrefs();
+    });
   }
   if (typeof module !== "undefined" && module.exports) {
     module.exports = GBUiCommon;

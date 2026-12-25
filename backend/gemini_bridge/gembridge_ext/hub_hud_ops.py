@@ -1011,7 +1011,7 @@ def read_ops(
         }
 
     group_id = str(request.get("groupId") or "").strip()
-    active_chat_cached = _active_chat_for_hud(probe=True, store=store)
+    active_chat_cached = _active_chat_for_hud(probe=False, store=store)
     from contextlib import nullcontext
     snap_ctx = store.read_snapshot() if (store is not None and hasattr(store, "read_snapshot")) else nullcontext(None)
     with snap_ctx as detail_snap:

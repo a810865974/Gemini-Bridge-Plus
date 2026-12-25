@@ -10,8 +10,13 @@
       const rawDur = cs.getPropertyValue("--anim-drawer").trim();
       const rawEase = cs.getPropertyValue("--anim-ease").trim();
       let duration = DEFAULT_DURATION;
-      if (rawDur.endsWith("ms")) duration = parseFloat(rawDur) || DEFAULT_DURATION;
-      else if (rawDur.endsWith("s")) duration = (parseFloat(rawDur) * 1000) || DEFAULT_DURATION;
+      if (rawDur.endsWith("ms")) {
+        const parsed = parseFloat(rawDur);
+        if (Number.isFinite(parsed) && parsed >= 0) duration = parsed;
+      } else if (rawDur.endsWith("s")) {
+        const parsed = parseFloat(rawDur) * 1000;
+        if (Number.isFinite(parsed) && parsed >= 0) duration = parsed;
+      }
       return { duration, easing: rawEase || DEFAULT_EASE, fill: "forwards" };
     } catch (_e) {
       return { duration: DEFAULT_DURATION, easing: DEFAULT_EASE, fill: "forwards" };
@@ -20,7 +25,7 @@
   const running = new WeakMap();
   const detailTargets = new WeakMap();
   const activeScrollSync = new WeakMap();
-  const canAnimate = (element) => element?.animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const canAnimate = (element) => element?.animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches && getTiming().duration > 0;
 
   function easeOutCubicBezier(x) {
     // Matches cubic-bezier(0.22, 1, 0.36, 1)
