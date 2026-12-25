@@ -1,22 +1,33 @@
 """Best-effort cleanup of bridge-created Copilot conversations."""
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from pathlib import Path
 import re
 import threading
-import time
 from typing import Any
 from urllib.parse import urlsplit
 
 from ...settings import read_json, write_json
+from ..web_chat_pruner import (
+    DEFAULT_MAX_DELETE_PER_TURN,
+    DEFAULT_MAX_OWNED_CHATS,
+    MAX_REGISTRY_RECORDS,
+    dismiss_popups as _dismiss_popups_base,
+    get_prune_candidates_locked,
+    load_url_records,
+    parse_delete_eval as _parse_delete_eval,
+    prune_old_owned_chats_base,
+    record_owned_chat_url,
+    registry_path,
+    remove_owned_chats_locked,
+    save_url_records,
+)
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MAX_OWNED_CHATS = 5
-DEFAULT_MAX_DELETE_PER_TURN = 2
+_REGISTRY_PREFIX = "copilot_web_owned_chats"
 COPILOT_HOSTS = frozenset({"copilot.cloud.microsoft", "m365.cloud.microsoft", "copilot.microsoft.com"})
 _PATH = re.compile(r"/(?:chat/conversation|chats)/([A-Za-z0-9_-]{1,256})/?")
 _LOCK = threading.Lock()
@@ -36,54 +47,57 @@ def extract_copilot_chat_id(url: str) -> str | None:
 
 
 def _path(state_dir: Path, port: int) -> Path:
-    return Path(state_dir) / f"copilot_web_owned_chats_{int(port)}.json"
+    return registry_path(state_dir, port, _REGISTRY_PREFIX)
 
 
 def _records(path: Path) -> dict[str, str]:
-    raw = read_json(path, {})
-    if not isinstance(raw, dict) or not isinstance(raw.get("chats"), list):
-        return {}
-    return {cid: url for url in raw["chats"] if (cid := extract_copilot_chat_id(url))}
+    return load_url_records(
+        path, extract_id=extract_copilot_chat_id, read_json_fn=lambda p, d: read_json(p, d),
+    )
 
 
 def _save(path: Path, records: dict[str, str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_json(path, {"chats": list(records.values())[:200]})
+    save_url_records(
+        path, records, write_json_fn=lambda p, data: write_json(p, data), max_records=MAX_REGISTRY_RECORDS,
+    )
 
 
 def record_owned_chat(state_dir: Path, port: int, url: str, *, create_if_missing: bool = True) -> str | None:
-    cid = extract_copilot_chat_id(url)
-    if not cid:
-        return None
-    path = _path(state_dir, port)
-    with _LOCK:
-        records = _records(path)
-        if cid not in records and not create_if_missing:
-            return None
-        if cid in records and urlsplit(records[cid]).hostname != urlsplit(url).hostname:
-            return None
-        records.pop(cid, None)
-        _save(path, {cid: urlsplit(url)._replace(query="", fragment="").geturl(), **records})
-    return cid
+    return record_owned_chat_url(
+        state_dir,
+        port,
+        url,
+        file_prefix=_REGISTRY_PREFIX,
+        extract_id=extract_copilot_chat_id,
+        lock=_LOCK,
+        create_if_missing=create_if_missing,
+        read_json_fn=lambda p, d: read_json(p, d),
+        write_json_fn=lambda p, data: write_json(p, data),
+        max_records=MAX_REGISTRY_RECORDS,
+    )
 
 
 def get_prune_candidates(state_dir: Path, port: int, *, keep: int = DEFAULT_MAX_OWNED_CHATS,
                          exclude_chat_id: str = "") -> list[str]:
-    with _LOCK:
-        ids = list(_records(_path(state_dir, port)))
-    return [cid for cid in reversed(ids[max(0, keep):]) if cid != exclude_chat_id]
+    path = _path(state_dir, port)
+    return get_prune_candidates_locked(
+        _LOCK,
+        lambda: list(_records(path)),
+        keep=keep,
+        exclude_chat_id=exclude_chat_id,
+    )
 
 
 def remove_owned_chats(state_dir: Path, port: int, chat_ids: list[str]) -> None:
-    drop = {str(cid or "").strip() for cid in chat_ids if str(cid or "").strip()}
-    if not drop:
-        return
     path = _path(state_dir, port)
-    with _LOCK:
+
+    def _remove(drop: set[str]) -> None:
         records = _records(path)
         kept = {cid: url for cid, url in records.items() if cid not in drop}
         if len(kept) != len(records):
             _save(path, kept)
+
+    remove_owned_chats_locked(_LOCK, chat_ids, _remove)
 
 
 _ENSURE_SIDEBAR_JS = r"""
@@ -276,43 +290,9 @@ async (target) => {
 
 
 async def _dismiss_popups(cdp: Any, timeout: float = 1.0) -> None:
-    if hasattr(cdp, "send"):
-        for event_type in ("keyDown", "keyUp"):
-            try:
-                await asyncio.wait_for(
-                    cdp.send(
-                        "Input.dispatchKeyEvent",
-                        {
-                            "type": event_type,
-                            "key": "Escape",
-                            "code": "Escape",
-                            "windowsVirtualKeyCode": 27,
-                            "nativeVirtualKeyCode": 27,
-                        },
-                    ),
-                    timeout=timeout,
-                )
-            except Exception as exc:
-                logger.debug("Copilot chat_pruner escape send failed: %s", exc)
-    try:
-        await asyncio.wait_for(cdp.eval(_DISMISS_POPUPS_JS, timeout=timeout), timeout=timeout)
-    except Exception as exc:
-        logger.debug("Copilot chat_pruner escape eval failed: %s", exc)
-
-
-async def _eval_with_budget(cdp: Any, expr: str, remaining_s: float) -> Any:
-    budget = max(0.3, float(remaining_s))
-    return await asyncio.wait_for(cdp.eval(expr, timeout=budget), timeout=budget)
-
-
-def _parse_delete_eval(eval_res: Any) -> tuple[str, str]:
-    if eval_res is True:
-        return "deleted", ""
-    if eval_res == "already_gone":
-        return "already_gone", ""
-    if isinstance(eval_res, dict):
-        return str(eval_res.get("status") or "failed"), str(eval_res.get("reason") or "")
-    return "failed", "unexpected_eval_result"
+    await _dismiss_popups_base(
+        cdp, _DISMISS_POPUPS_JS, timeout=timeout, log=logger, log_prefix="Copilot chat_pruner",
+    )
 
 
 async def prune_old_owned_chats(
@@ -325,73 +305,41 @@ async def prune_old_owned_chats(
     exclude_chat_id: str = "",
     timeout_s: float = 12.0,
 ) -> dict[str, Any]:
-    summary: dict[str, Any] = {
-        "candidates": [],
-        "deleted": [],
-        "already_gone": [],
-        "skipped_pinned": [],
-        "failed": [],
-    }
-    try:
-        path = _path(state_dir, port)
-        limit = max(0, min(int(max_delete_per_turn), DEFAULT_MAX_DELETE_PER_TURN))
-        if limit == 0 or cdp is None:
-            return summary
-        candidates = get_prune_candidates(state_dir, port, keep=keep, exclude_chat_id=exclude_chat_id)
-        if not candidates:
-            return summary
+    path = _path(state_dir, port)
 
-        deadline = time.monotonic() + max(1.0, float(timeout_s))
-        try:
-            sb = await _eval_with_budget(cdp, _ENSURE_SIDEBAR_JS, min(4.0, deadline - time.monotonic()))
-        except Exception as exc:
-            logger.warning("Copilot chat_pruner ensure sidebar failed on port %s: %s", port, exc)
-            return summary
-        if not isinstance(sb, dict) or not sb.get("ok"):
-            logger.info("Copilot chat_pruner sidebar not ready on port %s: %s", port, sb)
-            if isinstance(sb, dict) and sb.get("opened"):
-                await _dismiss_popups(cdp, timeout=min(1.0, max(0.2, deadline - time.monotonic())))
-            return summary
+    def _build_expr(cid: str) -> str | None:
+        with _LOCK:
+            records = _records(path)
+            if cid not in list(records)[max(0, keep):]:
+                return None
+            target = records[cid]
+        return f"({_DELETE})({json.dumps(target)})"
 
-        to_remove: list[str] = []
-        actions_taken = 0
-        try:
-            for cid in candidates:
-                if actions_taken >= limit:
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.3:
-                    summary["failed"].append(cid)
-                    break
-                with _LOCK:
-                    records = _records(path)
-                    if cid not in list(records)[max(0, keep):]:
-                        continue
-                    target = records[cid]
-                summary["candidates"].append(cid)
-                try:
-                    eval_res = await _eval_with_budget(cdp, f"({_DELETE})({json.dumps(target)})", min(6.0, remaining))
-                    status, reason = _parse_delete_eval(eval_res)
-                except Exception as exc:
-                    status, reason = "failed", str(exc)
-                if status == "deleted":
-                    summary["deleted"].append(cid)
-                    to_remove.append(cid)
-                    actions_taken += 1
-                elif status == "already_gone":
-                    summary["already_gone"].append(cid)
-                    to_remove.append(cid)
-                elif status == "pinned":
-                    summary["skipped_pinned"].append(cid)
-                    to_remove.append(cid)
-                else:
-                    logger.warning("Copilot chat_pruner failed to delete %s on port %s: %s", cid, port, reason)
-                    summary["failed"].append(cid)
-                    actions_taken += 1
-                    await _dismiss_popups(cdp, timeout=min(1.0, max(0.2, deadline - time.monotonic())))
-        finally:
-            if to_remove:
-                remove_owned_chats(state_dir, port, to_remove)
-    except Exception as exc:
-        logger.warning("Copilot chat cleanup failed on port %s: %s", port, exc)
-    return summary
+    return await prune_old_owned_chats_base(
+        cdp,
+        state_dir,
+        port,
+        keep=keep,
+        max_delete_per_turn=max_delete_per_turn,
+        exclude_chat_id=exclude_chat_id,
+        timeout_s=timeout_s,
+        min_timeout_s=1.0,
+        cap_limit_to_default=True,
+        include_recorded_key=False,
+        candidates_fn=get_prune_candidates,
+        remove_fn=remove_owned_chats,
+        ensure_sidebar_js=_ENSURE_SIDEBAR_JS,
+        dismiss_popups_fn=_dismiss_popups,
+        build_delete_expr_fn=_build_expr,
+        sidebar_budget_cap=4.0,
+        delete_budget_cap=6.0,
+        min_eval_budget=0.3,
+        min_remaining_s=0.3,
+        reject_sidebar_empty=False,
+        dismiss_on_sidebar_opened_fail=True,
+        already_gone_counts_as_action=False,
+        parse_eval_fn=_parse_delete_eval,
+        log=logger,
+        log_prefix="Copilot chat_pruner",
+        warn_on_errors=True,
+    )

@@ -328,6 +328,32 @@ def _format_synthetic_title(files: list[str], action: str) -> str:
     return f"修改 {names[0]} 等 {len(names)} 个文件"
 
 
+def _attach_checkpoints_to_tasks(
+    checkpoints: list[dict[str, Any]],
+    task_cards: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    unmatched: list[dict[str, Any]] = []
+    for cp in checkpoints:
+        cp_ts = _parse_iso_ts(cp.get("createdAt"))
+        cp_proj = str(cp.get("project") or "").strip()
+        action = str(cp.get("action") or "edit")
+        if action == "pre-restore":
+            unmatched.append(cp)
+            continue
+        attached = False
+        for card in task_cards:
+            card_proj = str(card.get("project") or "").strip()
+            if card_proj and cp_proj != card_proj:
+                continue
+            if card["_startTs"] - 5.0 <= cp_ts <= card["_endTs"] + 15.0:
+                card["checkpoints"].append(cp)
+                attached = True
+                break
+        if not attached:
+            unmatched.append(cp)
+    return unmatched
+
+
 def build_unified_timeline(
     directory: Path,
     cp_store: Any,
@@ -370,21 +396,7 @@ def build_unified_timeline(
         })
 
     # Attach checkpoints to matching tasks; keep unmatched checkpoints for auto-grouping
-    unmatched: list[dict[str, Any]] = []
-    for cp in checkpoints:
-        cp_ts = _parse_iso_ts(cp.get("createdAt"))
-        action = str(cp.get("action") or "edit")
-        if action == "pre-restore":
-            unmatched.append(cp)
-            continue
-        attached = False
-        for card in task_cards:
-            if card["_startTs"] - 5.0 <= cp_ts <= card["_endTs"] + 15.0:
-                card["checkpoints"].append(cp)
-                attached = True
-                break
-        if not attached:
-            unmatched.append(cp)
+    unmatched = _attach_checkpoints_to_tasks(checkpoints, task_cards)
 
     # Auto-group consecutive unmatched checkpoints into per-reply / time-window synthetic cards
     # checkpoints are newest-first; iterate newest-first and fold adjacent non-undo checkpoints

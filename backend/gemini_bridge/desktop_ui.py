@@ -1975,6 +1975,20 @@ def _prewarm_detail_window_bg(
             logger.debug("Detail window prewarm skipped", exc_info=True)
 
 
+def _reuse_task_detail_window(dw, assets, tid: str, open_seq: int) -> dict:
+    if tid:
+        status = dw.evaluate_js(
+            f"(typeof window.__gbLoadTaskDetail === 'function' ? window.__gbLoadTaskDetail({json.dumps(tid)}, {open_seq}) : 'unavailable')"
+        )
+        if status == "stale":
+            return {"ok": True, "created": False, "stale": True}
+        if status != "loaded" and status is not True:
+            dw.load_url(assets.task_detail_url(tid))
+    dw.show()
+    dw.restore()
+    return {"ok": True, "created": False}
+
+
 def run_desktop_companion(
     directory: Path,
     *,
@@ -2155,26 +2169,20 @@ def run_desktop_companion(
         with runtime.lock:
             open_seq = runtime.bump_detail_hide_seq()
             dw = runtime.detail_window
-            if dw is not None:
-                runtime.set_detail_visible(True)
         if dw is not None:
             try:
-                if tid:
-                    loaded_ok = dw.evaluate_js(
-                        f"Boolean(window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)}, {open_seq}))"
-                    )
-                    if not loaded_ok:
-                        dw.load_url(assets.task_detail_url(tid))
-                dw.show()
-                dw.restore()
-                return {"ok": True, "created": False}
+                res = _reuse_task_detail_window(dw, assets, tid, open_seq)
+                if not res.get("stale"):
+                    with runtime.lock:
+                        if runtime.detail_window is dw:
+                            runtime.set_detail_visible(True)
+                return res
             except Exception:
                 runtime.clear_detail_window_if(dw)
         with _detail_open_lock:
             with runtime.lock:
                 if runtime.detail_window is not None:
                     dw = runtime.detail_window
-                    runtime.set_detail_visible(True)
                     existing = True
                 else:
                     dw = None
@@ -2188,15 +2196,12 @@ def run_desktop_companion(
                     runtime.set_detail_window(dw, visible=True)
         if existing:
             try:
-                if tid:
-                    loaded_ok = dw.evaluate_js(
-                        f"Boolean(window.__gbLoadTaskDetail && window.__gbLoadTaskDetail({json.dumps(tid)}, {open_seq}))"
-                    )
-                    if not loaded_ok:
-                        dw.load_url(assets.task_detail_url(tid))
-                dw.show()
-                dw.restore()
-                return {"ok": True, "created": False}
+                res = _reuse_task_detail_window(dw, assets, tid, open_seq)
+                if not res.get("stale"):
+                    with runtime.lock:
+                        if runtime.detail_window is dw:
+                            runtime.set_detail_visible(True)
+                return res
             except Exception:
                 return {"ok": False, "error": "任务详情窗口打开失败"}
         return {"ok": True, "created": True}

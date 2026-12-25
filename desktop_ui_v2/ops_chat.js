@@ -52,9 +52,10 @@
   const isError = (status) => /err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout/i.test(status || "");
   const hardErrStatusRe = /deny|denied|cancel|expired|interrupted|timed_out|timeout/i;
   const hardErrTextRe = /timed?\s*out|timeout|permission\s+denied|access\s+denied|forbidden|unauthorized|cancelled|canceled|interrupted|已取消|超时|拒绝|无权限/i;
+  const VALID_OUTCOMES = new Set(["ok", "soft_miss", "real_error", "running"]);
   function classifyStepOutcome(st) {
     if (!st) return "ok";
-    if (st.outcome) return st.outcome;
+    if (VALID_OUTCOMES.has(st.outcome)) return st.outcome;
     if (st.running || isRunning(st.status)) return "running";
     if (!isError(st.status)) return "ok";
     if (readOnlyProbeActions.has(st.action) && !hardErrStatusRe.test(st.status || "")) {
@@ -410,37 +411,10 @@
     });
   }
 
-  const fmtTok = (n) => {
-    const v = Number(n || 0);
-    if (!Number.isFinite(v) || v <= 0) return "0";
-    if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
-    if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
-    return String(Math.round(v));
-  };
-  const fmtTokDetail = (tu, { includeTotal = true } = {}) => {
-    if (!tu || !tu.totalTokens) return "";
-    const parts = [];
-    if (tu.inputTokens) parts.push(`输入 ${fmtTok(tu.inputTokens)}`);
-    if (typeof tu.cacheHitPct === "number") parts.push(`缓存命中 ${tu.cacheHitPct}%`);
-    else if (tu.cachedInputTokens) parts.push(`缓存 ${fmtTok(tu.cachedInputTokens)}`);
-    if (tu.outputTokens) parts.push(`输出 ${fmtTok(tu.outputTokens)}`);
-    if (tu.reasoningTokens) parts.push(`思考 ${fmtTok(tu.reasoningTokens)}`);
-    if (!includeTotal) return parts.join(" · ");
-    return `${fmtTok(tu.totalTokens)} tok${parts.length ? `（${parts.join(" · ")}）` : ""}`;
-  };
-  const fmtQuota = (qa) => {
-    if (!qa || typeof qa !== "object") return "";
-    const segs = [];
-    const cp = [];
-    if (typeof qa.codex5h === "number") cp.push(`5h ${qa.codex5h}%`);
-    if (typeof qa.codex7d === "number") cp.push(`7d ${qa.codex7d}%`);
-    if (cp.length) segs.push(`${engineLabel("codex")} 剩余 ${cp.join(" / ")}`);
-    const ap = [];
-    if (typeof qa.agy5h === "number") ap.push(`5h ${qa.agy5h}%`);
-    if (typeof qa.agy7d === "number") ap.push(`7d ${qa.agy7d}%`);
-    if (ap.length) segs.push(`${engineLabel("agy")} 剩余 ${ap.join(" / ")}`);
-    return segs.join(" | ");
-  };
+  const uiCommon = (typeof window !== "undefined" && window.GBUiCommon) || {};
+  const fmtTok = uiCommon.fmtTok || ((n) => String(Math.round(Number(n) || 0)));
+  const fmtTokDetail = uiCommon.fmtTokDetail || (() => "");
+  const fmtQuota = uiCommon.fmtQuota || (() => "");
 
   function splitModeratorTake(raw) {
     const text = String(raw || "");

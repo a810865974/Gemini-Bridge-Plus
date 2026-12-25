@@ -986,7 +986,7 @@ def read_ops(
             )
         grouped = groups_fn(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang, include_heavy_previews=False)
         arch_ops, _ = apply_org(grouped.get("items") or [], org, archived_only=True)
-        raw_tl = timeline_fn(directory, cp_store, limit=120)
+        raw_tl = timeline_fn(directory, None, limit=120, checkpoints=cps)
         arch_tl, _ = apply_org(raw_tl.get("items") or [], org, archived_only=True)
         return {
             "ops": arch_ops,

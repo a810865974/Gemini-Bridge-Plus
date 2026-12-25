@@ -2,6 +2,10 @@
 
 window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispatch, api, toast }) {
   const { ENGINE_META } = window.gbLabels;
+  const uiCommon = (typeof window !== "undefined" && window.GBUiCommon) || {};
+  const fmtTokDetail = uiCommon.fmtTokDetail || (() => "");
+  const fmtQuota = uiCommon.fmtQuota || (() => "");
+  const formatLocalTime = uiCommon.fmtTime || ((iso) => String(iso || ""));
 
   const hudListSignatures = new WeakMap();
   const lastMarkup = new WeakMap();
@@ -336,39 +340,6 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       b.turns.push(g);
     }
 
-    const formatTok = (n) => {
-      const v = Number(n || 0);
-      if (!Number.isFinite(v) || v <= 0) return "0";
-      if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
-      if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
-      return String(Math.round(v));
-    };
-
-    const formatTokenLine = (tu) => {
-      if (!tu || !tu.totalTokens) return "";
-      const parts = [];
-      if (tu.inputTokens) parts.push(`输入 ${formatTok(tu.inputTokens)}`);
-      if (typeof tu.cacheHitPct === "number") parts.push(`缓存命中 ${tu.cacheHitPct}%`);
-      else if (tu.cachedInputTokens) parts.push(`缓存 ${formatTok(tu.cachedInputTokens)}`);
-      if (tu.outputTokens) parts.push(`输出 ${formatTok(tu.outputTokens)}`);
-      if (tu.reasoningTokens) parts.push(`思考 ${formatTok(tu.reasoningTokens)}`);
-      return `${formatTok(tu.totalTokens)} tok${parts.length ? `（${parts.join(" · ")}）` : ""}`;
-    };
-
-    const formatQuotaLine = (qa) => {
-      if (!qa || typeof qa !== "object") return "";
-      const segs = [];
-      const codexParts = [];
-      if (typeof qa.codex5h === "number") codexParts.push(`5h ${qa.codex5h}%`);
-      if (typeof qa.codex7d === "number") codexParts.push(`7d ${qa.codex7d}%`);
-      if (codexParts.length) segs.push(`${ENGINE_META.codex.shortName} ${codexParts.join(" / ")}`);
-      const agyParts = [];
-      if (typeof qa.agy5h === "number") agyParts.push(`5h ${qa.agy5h}%`);
-      if (typeof qa.agy7d === "number") agyParts.push(`7d ${qa.agy7d}%`);
-      if (agyParts.length) segs.push(`${ENGINE_META.agy.shortName} ${agyParts.join(" / ")}`);
-      return segs.length ? `剩余余量：${segs.join(" | ")}` : "";
-    };
-
     const buildTurnUsageTooltip = (u) => {
       if (!u || typeof u !== "object") return "";
       const lines = [];
@@ -382,14 +353,14 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         const efforts = eb.efforts?.map((effort) => window.formatModelLabel({ effort, lang: state.lang })).filter(Boolean);
         const config = [models?.join("/"), efforts?.join("/")].filter(Boolean).join(" ");
         const label = config ? `${engine} (${config})` : engine;
-        const tLine = formatTokenLine(eb);
+        const tLine = fmtTokDetail(eb);
         lines.push(tLine ? `${label}：${tLine}` : label);
       }
       if (!lines.length) {
-        const tLine = formatTokenLine(u);
+        const tLine = fmtTokDetail(u);
         if (tLine) lines.push(`Token：${tLine}`);
       }
-      const qLine = formatQuotaLine(u.quotaAfter);
+      const qLine = fmtQuota(u.quotaAfter);
       if (qLine) lines.push(qLine);
       return lines.join("\n");
     };
@@ -403,10 +374,10 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         lines.push(window.formatModelLabel({ ...st, engine, lang: state.lang }));
       }
       if (st.tokenUsage && st.tokenUsage.totalTokens) {
-        lines.push(`Token：${formatTokenLine(st.tokenUsage)}`);
+        lines.push(`Token：${fmtTokDetail(st.tokenUsage)}`);
       }
       if (st.quotaAfter) {
-        const qLine = formatQuotaLine(st.quotaAfter);
+        const qLine = fmtQuota(st.quotaAfter);
         if (qLine) lines.push(qLine);
       }
       if (st.action === "agent_job_status" && st.jobRef) {
@@ -415,10 +386,10 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         const head = [window.formatModelLabel({ ...ref, engine: engLabel, lang: state.lang }), ref.status].filter(Boolean).join(" · ");
         if (head) lines.push(`关联任务：${head}`);
         if (ref.tokenUsage && ref.tokenUsage.totalTokens) {
-          lines.push(`任务累计：${formatTokenLine(ref.tokenUsage)}`);
+          lines.push(`任务累计：${fmtTokDetail(ref.tokenUsage)}`);
         }
         if (ref.quotaAfter) {
-          const qLine = formatQuotaLine(ref.quotaAfter);
+          const qLine = fmtQuota(ref.quotaAfter);
           if (qLine) lines.push(qLine);
         }
         lines.push("本步为本机状态查询（0 额外模型 Token）");
@@ -679,14 +650,6 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         toast(String(err), true);
       }
     }
-  }
-
-  function formatLocalTime(iso) {
-    if (!iso) return "";
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return String(iso);
-    const pad = (n) => String(n).padStart(2, "0");
-    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   return { renderOpsGroups, openOpsDetail, showOpsStep, hasGroupChanges };

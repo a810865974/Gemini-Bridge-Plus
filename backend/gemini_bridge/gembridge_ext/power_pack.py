@@ -675,7 +675,7 @@ def _build_python_symbol_index(text: str) -> _PythonSymbolIndex:
 
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
-            from .multi_engine.prompt_hygiene import _format_py_class_bases
+            from .symbol_outline import _format_py_class_bases
 
             outline.append(f"class {node.name}{_format_py_class_bases(node)}:{_outline_span(node)}")
             s, e = _node_span(node)
@@ -751,7 +751,7 @@ def _outline_file_symbols(
                     break
         return headings[:max_syms], len(headings) > max_syms, None
 
-    from .multi_engine.prompt_hygiene import _REPO_MAP_CODE_EXTS, _extract_regex_symbols
+    from .symbol_outline import _REPO_MAP_CODE_EXTS, _extract_regex_symbols
 
     if ext not in _REPO_MAP_CODE_EXTS:
         return [], False, "unsupported_ext"

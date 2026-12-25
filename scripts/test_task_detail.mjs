@@ -34,9 +34,18 @@ function fixture() {
   let mainCalls = 0;
   const context = {
     URLSearchParams,
+    performance: { now: () => 0 },
     setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval() {},
     localStorage: { getItem: () => null, setItem() {} },
-    document: { getElementById, documentElement: { dataset: {} } },
+    document: {
+      getElementById,
+      documentElement: { dataset: {} },
+      addEventListener() {},
+      removeEventListener() {},
+    },
     window: {
       location: { search: "?taskId=ops_a" },
       addEventListener() {},
@@ -61,7 +70,7 @@ function fixture() {
   const main = getElementById("td-main");
   const header = getElementById("td-header-usage");
   return {
-    ...detail, entry, main, list: getElementById("td-file-list"),
+    ...detail, window: context.window, entry, main, list: getElementById("td-file-list"),
     counts: () => [header.writes, main.writes, mainCalls],
   };
 }
@@ -324,4 +333,14 @@ test("applyLive refreshes main diff view when viewing a livefile whose rev chang
     liveChangedFiles: [{ path: "src/a.js", state: "edited", added: 2, removed: 1, rev: 2 }],
   }]);
   assert.ok(main.writes > writesBefore, "applyLive should invoke renderMain for active livefile view");
+});
+
+test("__gbLoadTaskDetail returns 'loaded' for fresh seq and 'stale' without overwriting on outdated seq", () => {
+  const { state, window } = fixture();
+  assert.equal(window.__gbLoadTaskDetail("ops_new", 5), "loaded");
+  assert.equal(state.taskId, "ops_new");
+  assert.equal(window.__gbLoadTaskDetail("ops_old", 4), "stale");
+  assert.equal(state.taskId, "ops_new");
+  assert.equal(window.__gbLoadTaskDetail("ops_next", 6), "loaded");
+  assert.equal(state.taskId, "ops_next");
 });

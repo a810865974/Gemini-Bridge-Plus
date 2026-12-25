@@ -83,6 +83,7 @@ ACTION_ZH: dict[str, str] = {
     "git_exec": "执行 Git 操作",
     "git_ship": "发布 Git 提交",
     "run_command": "运行本地命令",
+    "run_checks": "并发验证",
     "run_task": "运行项目任务",
     "project_inspect": "复合项目探针",
     "permission_confirm": "权限确认",

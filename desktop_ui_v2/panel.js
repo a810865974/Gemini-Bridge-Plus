@@ -1,5 +1,6 @@
 // Gemini-Bridge-Plus Widescreen Desktop Console (zero-dependency ES Module)
 
+import { createAiModelPanel } from "./panel_ai_model.js";
 import { createApprovalsPanel } from "./panel_approvals.js";
 import { createEnginesPanel } from "./panel_engines.js";
 import { createHubPanel } from "./panel_hub.js";
@@ -54,25 +55,31 @@ const engines = createEnginesPanel({
   getViewSignal: () => _viewController.signal,
 });
 const approvals = createApprovalsPanel({
-  state, api, dispatch, t, toast, esc, formatLocalTime, refreshAll, switchView,
-  renderBuiltinPlugins: () => hub.renderBuiltinPlugins(),
-  loadBuiltinPlugins: () => hub.loadBuiltinPlugins(),
+  state, api, dispatch, t, toast, esc, formatLocalTime, refreshAll,
 });
 const {
-  openAiConfigCard,
-  loadAiConfig,
-  renderAiConfigStatus,
   renderNotifyButton,
   renderApprovals,
   refreshCheckpointsAndActivity,
   renderCheckpoints,
   renderActivity,
 } = approvals;
+const aiModel = createAiModelPanel({
+  state, dispatch, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
+  getTokenPolicy: () => hub.getTokenPolicy(),
+  switchView,
+  loadBuiltinPlugins: () => hub.loadBuiltinPlugins(),
+  onCardUpdated: () => hub.updateBuiltinPluginCount(),
+});
+const {
+  loadAiConfig,
+  renderAiConfigStatus,
+} = aiModel;
 const hub = createHubPanel({
   state, dispatch, dispatchBackground, t, toast, esc, chevronSvg: GB_CHEVRON_SVG,
   renderMultiEngineCard: engines.renderMultiEngineCard,
   populateMultiEngineModelSelects: engines.populateMultiEngineModelSelects,
-  openAiConfig: openAiConfigCard,
+  aiModel,
 });
 const { refreshHub, renderBuiltinPlugins, renderHub } = hub;
 const projects = createProjectsPanel({ state, api, dispatch, t, toast, esc, refreshAll });
@@ -568,23 +575,34 @@ function bindEvents() {
 
   projects.bindEvents();
   approvals.bindEvents();
+  aiModel.bindEvents();
   engines.bindEvents();
 
   document.body.addEventListener("change", (e) => hub.handleChange(e, projects.handleChange));
   hub.bindEvents();
 
   // Keep the delegated click handlers in their original priority order.
-  document.body.addEventListener("click", (e) =>
-    engines.handleClick(e, (ev) =>
-      overview.handleClick(ev, (ev2) =>
-        approvals.handleApprovalClick(ev2, (ev3) =>
-          projects.handleClick(ev3, (ev4) =>
-            hub.handleClick(ev4, approvals.handleCheckpointClick)
-          )
-        )
-      )
-    )
-  );
+  const clickHandlers = [
+    engines.handleClick,
+    overview.handleClick,
+    approvals.handleApprovalClick,
+    projects.handleClick,
+    aiModel.handleClick,
+    hub.handleClick,
+    approvals.handleCheckpointClick,
+  ];
+  document.body.addEventListener("click", (e) => {
+    const dispatchClick = (idx) => {
+      if (idx >= clickHandlers.length) return;
+      let advanced = false;
+      const ret = clickHandlers[idx](e, () => {
+        advanced = true;
+        dispatchClick(idx + 1);
+      });
+      if (!advanced && ret === false) dispatchClick(idx + 1);
+    };
+    dispatchClick(0);
+  });
 }
 
 let _panelPushTimer = null;

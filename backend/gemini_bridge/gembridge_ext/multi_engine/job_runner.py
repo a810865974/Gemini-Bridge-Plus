@@ -875,11 +875,15 @@ class _JobRunState:
                 "reasons": list(self.session_route.reasons),
             },
         }
-        self.mgr._jobs[self.job_id] = self.job
-        self.mgr._cancel_events[self.job_id] = self.cancel_ev
-        self.mgr._done_events[self.job_id] = self.done_ev
         self.registered_job_id = self.job_id
-        self.mgr._prune_jobs()
+        reg = getattr(self.mgr, "_job_registry", None)
+        if reg is not None and callable(getattr(reg, "register_job", None)):
+            reg.register_job(self.job_id, self.job, self.cancel_ev, self.done_ev)
+        else:
+            self.mgr._jobs[self.job_id] = self.job
+            self.mgr._cancel_events[self.job_id] = self.cancel_ev
+            self.mgr._done_events[self.job_id] = self.done_ev
+            self.mgr._prune_jobs()
         self.mgr._start_hud_worker(self.mgr._summarize_hud_text(self.job, self.visible_prompt, is_prompt=True))
         if self.readonly and take_clean:
             self.mgr._start_hud_worker(self.mgr._summarize_hud_text(self.job, take_clean, is_take=True))

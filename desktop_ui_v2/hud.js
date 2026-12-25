@@ -212,7 +212,7 @@
     lastHudBatchVersion: "",
   };
 
-  const { api, esc } = window.GBUiCommon;
+  const { api, esc, fmtTok, applyTheme, syncSavedTheme, showConfirm } = window.GBUiCommon;
   const dispatch = (op, payload = {}) => window.GBUiCommon.dispatch(op, payload, t("hud.bridgeNotReady"));
   const toast = (msg, isErr = false) => window.GBUiCommon.toast(msg, isErr, 3200);
 
@@ -270,41 +270,27 @@
   }
 
   function showConfirmModal({ title, body, okLabel, cancelLabel }) {
-    return new Promise((resolve) => {
-      const backdrop = document.getElementById("hud-modal");
-      const titleEl = document.getElementById("hud-modal-title");
-      const bodyEl = document.getElementById("hud-modal-body");
-      const inputEl = document.getElementById("hud-modal-input");
-      const okBtn = document.getElementById("hud-modal-ok");
-      const cancelBtn = document.getElementById("hud-modal-cancel");
-      if (!backdrop || !titleEl || !bodyEl || !okBtn || !cancelBtn) {
-        resolve(false);
-        return;
-      }
-      if (inputEl) inputEl.classList.add("hidden");
+    const backdrop = document.getElementById("hud-modal");
+    const titleEl = document.getElementById("hud-modal-title");
+    const bodyEl = document.getElementById("hud-modal-body");
+    const inputEl = document.getElementById("hud-modal-input");
+    const okBtn = document.getElementById("hud-modal-ok");
+    const cancelBtn = document.getElementById("hud-modal-cancel");
+    if (inputEl) inputEl.classList.add("hidden");
+    if (okBtn) {
       okBtn.classList.remove("btn-primary");
       okBtn.classList.add("btn-danger-soft");
-      titleEl.textContent = title || "";
-      bodyEl.textContent = body || "";
-      okBtn.textContent = okLabel || t("hud.confirm");
-      cancelBtn.textContent = cancelLabel || t("hud.cancel");
-      backdrop.classList.remove("hidden");
-
-      const cleanup = (result) => {
-        backdrop.classList.add("hidden");
-        okBtn.removeEventListener("click", onOk);
-        cancelBtn.removeEventListener("click", onCancel);
-        backdrop.removeEventListener("click", onBackdrop);
-        resolve(result);
-      };
-      const onOk = () => cleanup(true);
-      const onCancel = () => cleanup(false);
-      const onBackdrop = (ev) => {
-        if (ev.target === backdrop) cleanup(false);
-      };
-      okBtn.addEventListener("click", onOk);
-      cancelBtn.addEventListener("click", onCancel);
-      backdrop.addEventListener("click", onBackdrop);
+    }
+    return showConfirm({
+      backdrop,
+      titleEl,
+      bodyEl,
+      okBtn,
+      cancelBtn,
+      title,
+      body,
+      okLabel: okLabel || t("hud.confirm"),
+      cancelLabel: cancelLabel || t("hud.cancel"),
     });
   }
 
@@ -363,30 +349,6 @@
       backdrop.addEventListener("click", onBackdrop);
       inputEl.addEventListener("keydown", onKey);
     });
-  }
-
-  function fmtTok(n) {
-    if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-    return String(n);
-  }
-
-  function applyThemeFromStorage() {
-    try {
-      const saved = localStorage.getItem("gb_plus_theme") || "light";
-      if (saved === "light") document.documentElement.removeAttribute("data-theme");
-      else document.documentElement.dataset.theme = saved;
-    } catch (_) {}
-  }
-
-  async function syncSavedTheme() {
-    try {
-      const current = localStorage.getItem("gb_plus_theme");
-      const settings = await api()?.get_console_settings?.();
-      if (settings?.ok && settings.theme && current === localStorage.getItem("gb_plus_theme")) {
-        localStorage.setItem("gb_plus_theme", settings.theme);
-        applyThemeFromStorage();
-      }
-    } catch (_) {}
   }
 
   let _lastProjectsSig = "";
@@ -1244,14 +1206,14 @@
   };
 
   function boot() {
-    applyThemeFromStorage();
+    applyTheme();
     syncSavedTheme();
     bindEvents();
     bindQuotaEvents();
     applyHudLanguage(state.lang);
     window.addEventListener("storage", (e) => {
       if (e.key === "gb_plus_lang") applyHudLanguage(e.newValue || "zh-CN");
-      if (e.key === "gb_plus_theme") applyThemeFromStorage();
+      if (e.key === "gb_plus_theme") applyTheme();
     });
     const QUOTA_AUTO_REFRESH_MS = 60 * 60 * 1000;
     let initialQuota = true;

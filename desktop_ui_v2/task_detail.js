@@ -138,7 +138,7 @@
     return str;
   }
 
-  const { esc, api, toast, fmtFullTime: formatLocalTime, applyTheme, syncSavedTheme } = window.GBUiCommon;
+  const { esc, api, toast, fmtFullTime: formatLocalTime, fmtTok, applyTheme, syncSavedTheme, showConfirm } = window.GBUiCommon;
   const dispatch = (op, payload = {}) => window.GBUiCommon.dispatch(op, payload, t("td.bridgeNotReady"));
 
   function applyLanguage(lang, { render = true } = {}) {
@@ -158,33 +158,16 @@
   }
 
   function showConfirmModal({ title, body, okLabel, cancelLabel }) {
-    return new Promise((resolve) => {
-      const backdrop = document.getElementById("td-modal");
-      const titleEl = document.getElementById("td-modal-title");
-      const bodyEl = document.getElementById("td-modal-body");
-      const okBtn = document.getElementById("td-modal-ok");
-      const cancelBtn = document.getElementById("td-modal-cancel");
-      titleEl.textContent = title || "";
-      bodyEl.textContent = body || "";
-      okBtn.textContent = okLabel || t("td.confirm");
-      cancelBtn.textContent = cancelLabel || t("td.cancel");
-      backdrop.classList.remove("hidden");
-
-      const cleanup = (val) => {
-        backdrop.classList.add("hidden");
-        okBtn.removeEventListener("click", onOk);
-        cancelBtn.removeEventListener("click", onCancel);
-        backdrop.removeEventListener("click", onBackdrop);
-        resolve(val);
-      };
-      const onOk = () => cleanup(true);
-      const onCancel = () => cleanup(false);
-      const onBackdrop = (ev) => {
-        if (ev.target === backdrop) cleanup(false);
-      };
-      okBtn.addEventListener("click", onOk);
-      cancelBtn.addEventListener("click", onCancel);
-      backdrop.addEventListener("click", onBackdrop);
+    return showConfirm({
+      backdrop: document.getElementById("td-modal"),
+      titleEl: document.getElementById("td-modal-title"),
+      bodyEl: document.getElementById("td-modal-body"),
+      okBtn: document.getElementById("td-modal-ok"),
+      cancelBtn: document.getElementById("td-modal-cancel"),
+      title,
+      body,
+      okLabel: okLabel || t("td.confirm"),
+      cancelLabel: cancelLabel || t("td.cancel"),
     });
   }
 
@@ -287,13 +270,6 @@
           if (key === "copilot_web") return `<span class="td-hu-icon-wrap"><img class="td-hu-icon" src="icons/avatar-copilot.png" alt="Copilot Web" /></span>`;
           return `<span class="td-hu-val">${esc(key.toUpperCase())}</span>`;
         };
-        const fmtTokShort = (n) => {
-          const num = Number(n || 0);
-          if (!num) return "";
-          if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
-          if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
-          return String(num);
-        };
         const webPills = [];
         const mainPills = [];
         for (const [key, entry] of entries) {
@@ -308,7 +284,7 @@
             const runs = Number(entry.runs || 0);
             if (runs > 0) parts.push(`<span class="td-hu-val">${esc(en ? `${runs} ${runs === 1 ? "run" : "runs"}` : `${runs} 轮`)}</span>`);
           } else {
-            if (entry.totalTokens) parts.push(`<span class="td-hu-val">${esc(fmtTokShort(entry.totalTokens))} tok</span>`);
+            if (entry.totalTokens) parts.push(`<span class="td-hu-val">${esc(fmtTok(entry.totalTokens))} tok</span>`);
             if (typeof entry.cacheHitPct === "number") parts.push(`<span class="td-hu-muted">${esc(en ? `Hit ${entry.cacheHitPct}%` : `命中 ${entry.cacheHitPct}%`)}</span>`);
           }
           if (quotaStr) parts.push(`<span class="td-hu-quota">${esc(quotaStr)}</span>`);
@@ -1170,7 +1146,7 @@
 
   window.__gbLoadTaskDetail = (taskId, seq) => {
     if (typeof seq === "number") {
-      if (seq < windowActionSeq) return false;
+      if (seq < windowActionSeq) return "stale";
       windowActionSeq = seq;
     }
     window.tdContextMenu?.closeOverlays?.();
@@ -1180,7 +1156,7 @@
     start();
     prepareTaskSwitch(taskId);
     loadTask(taskId, { keepSelection: false });
-    return true;
+    return "loaded";
   };
 
   async function boot() {

@@ -36,7 +36,10 @@ class GovernanceTests(unittest.TestCase):
         self.assertIn(sha256(self.file.read_bytes()).hexdigest(), block)
         self.assertIn("约定", block)
         self.assertIn("系统安全边界", block)
-        with patch.object(Path, "read_bytes", side_effect=AssertionError("cache miss")):
+        with patch(
+            "gemini_bridge.gembridge_ext.multi_engine.project_instructions.read_safe_instructions_bytes",
+            side_effect=AssertionError("cache miss"),
+        ):
             self.assertEqual(load_project_instructions(self.root), block)
         self.file.write_text("新" * 6000, encoding="utf-8")
         changed = load_project_instructions(self.root)
@@ -143,6 +146,70 @@ class GovernanceTests(unittest.TestCase):
         self.assertEqual(len(evaluate_delegate_guard(**args, target_files=targets).file_facts["all_files"]), 25)
         with self.assertRaises(ValueError):
             evaluate_delegate_guard(**{**args, "prompt": "x" * 120_001}, target_files=targets)
+
+    def test_action_zh_aligned_with_shared_labels(self):
+        import re
+        from gemini_bridge.gembridge_ext.ops_groups import ACTION_ZH
+
+        labels_js = (Path(__file__).resolve().parents[2] / "desktop_ui_v2" / "shared_labels.js").read_text(encoding="utf-8")
+        match = re.search(r"const ACTION_ZH = Object\.freeze\(\{(.*?)\}\);", labels_js, re.S)
+        self.assertIsNotNone(match)
+        js_map = dict(re.findall(r'([a-z0-9_]+)\s*:\s*"([^"]+)"', match.group(1)))
+        self.assertEqual(ACTION_ZH.get("run_checks"), "并发验证")
+        self.assertEqual(ACTION_ZH, js_map)
+
+    def test_reuse_task_detail_window_stale_and_fallback(self):
+        from gemini_bridge.desktop_ui import _reuse_task_detail_window
+
+        assets = Mock()
+        assets.task_detail_url.return_value = "http://local/task_detail.html?taskId=t1"
+
+        dw_stale = Mock()
+        dw_stale.evaluate_js.return_value = "stale"
+        res_stale = _reuse_task_detail_window(dw_stale, assets, "t1", 5)
+        self.assertEqual(res_stale, {"ok": True, "created": False, "stale": True})
+        dw_stale.load_url.assert_not_called()
+        dw_stale.show.assert_not_called()
+        dw_stale.restore.assert_not_called()
+
+        dw_loaded = Mock()
+        dw_loaded.evaluate_js.return_value = "loaded"
+        res_loaded = _reuse_task_detail_window(dw_loaded, assets, "t1", 6)
+        self.assertEqual(res_loaded, {"ok": True, "created": False})
+        dw_loaded.load_url.assert_not_called()
+        dw_loaded.show.assert_called_once_with()
+        dw_loaded.restore.assert_called_once_with()
+
+        dw_unavail = Mock()
+        dw_unavail.evaluate_js.return_value = "unavailable"
+        res_unavail = _reuse_task_detail_window(dw_unavail, assets, "t1", 7)
+        self.assertEqual(res_unavail, {"ok": True, "created": False})
+        dw_unavail.load_url.assert_called_once_with("http://local/task_detail.html?taskId=t1")
+        dw_unavail.show.assert_called_once_with()
+        dw_unavail.restore.assert_called_once_with()
+
+    def test_timeline_checkpoints_respect_project_boundary(self):
+        from gemini_bridge.gembridge_ext.task_progress import TaskProgressStore, build_unified_timeline
+
+        store = TaskProgressStore(self.root)
+        store.update_todos(
+            [{"content": "Alpha work", "status": "completed"}],
+            project="proj_a",
+            title="Task A",
+        )
+        ts = store.get_state()["tasks"][0]["createdAt"]
+        cps = [
+            {"id": "cp_b", "createdAt": ts, "project": "proj_b", "action": "edit", "files": [{"path": "b.py"}]},
+            {"id": "cp_empty", "createdAt": ts, "project": "", "action": "edit", "files": [{"path": "c.py"}]},
+            {"id": "cp_a", "createdAt": ts, "project": "proj_a", "action": "edit", "files": [{"path": "a.py"}]},
+        ]
+        timeline = build_unified_timeline(self.root, None, limit=20, checkpoints=cps)["items"]
+        task_a = next(item for item in timeline if item["kind"] == "task" and item["project"] == "proj_a")
+        self.assertEqual(task_a["checkpointIds"], ["cp_a"])
+        synth_b = next(item for item in timeline if item["kind"] == "edit_group" and item["project"] == "proj_b")
+        self.assertEqual(synth_b["checkpointIds"], ["cp_b"])
+        synth_empty = next(item for item in timeline if item["kind"] == "edit_group" and item["project"] == "")
+        self.assertEqual(synth_empty["checkpointIds"], ["cp_empty"])
 
 
 class TerminalWatermarkTests(unittest.IsolatedAsyncioTestCase):

@@ -28,7 +28,22 @@ def clear_instruction_cache() -> None:
         _INSTRUCTION_CACHE.clear()
 
 
-def _read_safe_instructions(checkout_root: Path) -> str | None:
+def truncate_utf8_instructions(
+    text: str,
+    max_bytes: int = MAX_INSTRUCTION_BYTES,
+    *,
+    force_truncate: bool = False,
+) -> tuple[str, bool]:
+    encoded = text.encode("utf-8")
+    if not force_truncate and len(encoded) <= max_bytes:
+        return text, False
+    body_limit = max(0, max_bytes - _TRUNCATION_NOTICE_BYTES)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
+    body = decoder.decode(encoded[:body_limit], final=False).strip()
+    return (f"{body}{_TRUNCATION_NOTICE}" if body else _TRUNCATION_NOTICE.lstrip()), True
+
+
+def validate_safe_instructions_path(checkout_root: Path) -> Path | None:
     gemini_md = checkout_root / "GEMINI.md"
     try:
         if gemini_md.is_symlink():
@@ -40,6 +55,21 @@ def _read_safe_instructions(checkout_root: Path) -> str | None:
             return None
         if not stat.S_ISREG(st.st_mode):
             return None
+    except OSError:
+        return None
+    return gemini_md
+
+
+def read_safe_instructions_bytes(
+    checkout_root: Path,
+    *,
+    max_bytes: int | None = None,
+) -> bytes | None:
+    gemini_md = validate_safe_instructions_path(checkout_root)
+    if gemini_md is None:
+        return None
+    try:
+        st = gemini_md.lstat()
         fd = open_read(gemini_md)
         with os.fdopen(fd, "rb") as fh:
             fst = os.fstat(fh.fileno())
@@ -47,22 +77,23 @@ def _read_safe_instructions(checkout_root: Path) -> str | None:
                 return None
             if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
                 return None
-            raw = fh.read(MAX_INSTRUCTION_BYTES + 1)
+            return fh.read(max_bytes + 1) if max_bytes is not None else fh.read()
     except OSError:
         return None
 
+
+def _read_safe_instructions(checkout_root: Path) -> str | None:
+    raw = read_safe_instructions_bytes(checkout_root, max_bytes=MAX_INSTRUCTION_BYTES)
+    if raw is None:
+        return None
     decoded = raw.decode("utf-8", errors="replace").strip()
     if not decoded:
         return None
-    if len(raw) > MAX_INSTRUCTION_BYTES or len(decoded.encode("utf-8")) > MAX_INSTRUCTION_BYTES:
-        body_limit = max(0, MAX_INSTRUCTION_BYTES - _TRUNCATION_NOTICE_BYTES)
-        encoded = decoded.encode("utf-8")[:body_limit]
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
-        body = decoder.decode(encoded, final=False).strip()
-        text = f"{body}{_TRUNCATION_NOTICE}" if body else _TRUNCATION_NOTICE.lstrip()
-    else:
-        text = decoded
-
+    text, _ = truncate_utf8_instructions(
+        decoded,
+        MAX_INSTRUCTION_BYTES,
+        force_truncate=len(raw) > MAX_INSTRUCTION_BYTES,
+    )
     return text or None
 
 

@@ -1,29 +1,23 @@
 """Load only the authorized project's root instructions."""
-import codecs
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 import re
 
-MAX_INSTRUCTION_BYTES = 16384
-_TRUNCATION_NOTICE = "\n...[truncated: exceeded 16384 bytes]"
-_TRUNCATION_NOTICE_BYTES = len(_TRUNCATION_NOTICE.encode("utf-8"))
+from ..scope_instructions import (
+    MAX_INSTRUCTION_BYTES,
+    read_safe_instructions_bytes,
+    truncate_utf8_instructions as _truncate_utf8,
+    validate_safe_instructions_path,
+)
 
 
 @lru_cache(maxsize=64)
-def _read(path: Path, mtime_ns: int, size: int) -> tuple[str, str]:
-    data = path.read_bytes()
+def _read(root: Path, mtime_ns: int, size: int) -> tuple[str, str]:
+    data = read_safe_instructions_bytes(root)
+    if data is None:
+        return "", ""
     return sha256(data).hexdigest(), data.decode("utf-8-sig", errors="replace").strip()
-
-
-def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text, False
-    body_limit = max(0, max_bytes - _TRUNCATION_NOTICE_BYTES)
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
-    body = decoder.decode(encoded[:body_limit], final=False).strip()
-    return (f"{body}{_TRUNCATION_NOTICE}" if body else _TRUNCATION_NOTICE.lstrip()), True
 
 
 def load_project_instructions(project_root: Path | str | None, *, engine="", readonly=True) -> str:
@@ -33,11 +27,12 @@ def load_project_instructions(project_root: Path | str | None, *, engine="", rea
         root = Path(project_root)
         if not root.is_absolute() or ".." in root.parts:
             return ""
-        path = root.resolve(strict=True) / "GEMINI.md"
-        if path.is_symlink() or path.resolve(strict=True) != path or not path.is_file():
+        resolved_root = root.resolve(strict=True)
+        path = validate_safe_instructions_path(resolved_root)
+        if path is None or path.resolve(strict=True) != path:
             return ""
         stat = path.stat()
-        digest, body = _read(path, stat.st_mtime_ns, stat.st_size)
+        digest, body = _read(resolved_root, stat.st_mtime_ns, stat.st_size)
     except (OSError, RuntimeError, ValueError):
         return ""
     if not body:
