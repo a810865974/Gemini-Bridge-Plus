@@ -298,6 +298,103 @@ def _upload_url_payload(url: str, path: Path, overwrite: bool, ttl_seconds: int)
     }
 
 
+def _write_file_checked(p: Path, raw_path: str, data: bytes, overwrite: bool, projects) -> int:
+    prepare_write_target(p, overwrite)
+    cid = None
+    if projects is not None and (state_dir := getattr(projects, "state_dir", None)) is not None:
+        from .gembridge_ext.checkpoints import record_before_edit
+
+        proj_id = ""
+        try:
+            p_resolved = p.resolve()
+            best_len = -1
+            for pid, spec in (projects.config.get("projects") or {}).items():
+                root_str = spec.get("root") if isinstance(spec, dict) else ""
+                if not root_str:
+                    continue
+                root_p = Path(root_str).resolve()
+                if p_resolved.is_relative_to(root_p) and len(root_p.parts) > best_len:
+                    proj_id = pid
+                    best_len = len(root_p.parts)
+            if not proj_id and not Path(raw_path).expanduser().is_absolute():
+                proj_id = projects.select()[0]
+        except Exception:
+            proj_id = ""
+        cid = record_before_edit([p], action="write_file", project=proj_id, directory=state_dir)
+    from .gembridge_ext.live_file_index import host_finish
+
+    try:
+        written = write_bytes_atomic(p, data, overwrite=overwrite)
+    except Exception:
+        host_finish(cid, state="failed")
+        raise
+    host_finish(cid)
+    return written
+
+
+def _register_transfer_tools(
+    mcp, get_path, read_only, mutating, upload_issuer, create_upload_ticket, create_download_ticket,
+) -> None:
+    if upload_issuer and create_upload_ticket:
+        @mcp.tool(annotations=mutating)
+        def create_upload_url(
+            path: str,
+            overwrite: bool = False,
+            ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
+        ) -> dict:
+            """Create a one-time HTTPS upload URL so a remote sandbox/script can stream a binary or large file directly to a local path without base64-encoding it into tool arguments. Parents must exist."""
+            p = get_path(path)
+            prepare_write_target(p, overwrite)
+            ticket = create_upload_ticket(str(p), overwrite, ttl_seconds)
+            url = f"{upload_issuer}/upload/{ticket}"
+            return _upload_url_payload(url, p, overwrite, ttl_seconds)
+
+    if upload_issuer and create_download_ticket:
+        def download_link(path: str, ttl_seconds: int) -> dict:
+            p = get_path(path)
+            info = p.stat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Only regular files may be downloaded.")
+            if not os.access(p, os.R_OK):
+                raise PermissionError("The local account cannot read this file.")
+            ticket = create_download_ticket(str(p), ttl_seconds)
+            url = f"{upload_issuer}/download/{ticket}"
+            return {
+                "download_url": url,
+                "method": "GET",
+                "path": str(p),
+                "filename": p.name,
+                "bytes": info.st_size,
+                "expires_in_seconds": ttl_seconds,
+            }
+
+        @mcp.tool(annotations=read_only)
+        def create_download_url(
+            path: str,
+            ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
+        ) -> dict:
+            """Create a one-time HTTPS download URL for a remote sandbox to fetch one local file."""
+            link = download_link(path, ttl_seconds)
+            link["example_curl"] = f"curl -fsSL -o {shlex.quote(link['filename'])} {shlex.quote(link['download_url'])}"
+            return link
+
+        @mcp.tool(annotations=read_only)
+        async def create_download_urls(
+            paths: Annotated[list[str], Field(min_length=1, max_length=12)],
+            ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
+        ) -> dict:
+            """Get one-time HTTPS download links for 1–12 local files in one call. Results follow input order with a link or an error for each path."""
+            results = []
+            for path in paths:
+                try:
+                    link = await asyncio.to_thread(download_link, path, ttl_seconds)
+                except (OSError, ValueError, RuntimeError, sqlite3.OperationalError) as exc:
+                    results.append({"requested_path": path, "ok": False, "error": str(exc)})
+                else:
+                    results.append({"requested_path": path, "ok": True, **link})
+            return {"results": results}
+
+
 def add_file_tools(
     mcp, root, bridge_dir, upload_issuer=None,
     create_upload_ticket=None, create_download_ticket=None, projects=None,
@@ -390,93 +487,12 @@ def add_file_tools(
         """Create or replace a local file in the user's project directory (requires local approval; set overwrite=true to replace). Parents must exist."""
         p = get_path(path)
         data = content.encode("utf-8") if encoding == "utf8" else base64.b64decode(content, validate=True)
-        prepare_write_target(p, overwrite)
-        if projects is not None and (state_dir := getattr(projects, "state_dir", None)) is not None:
-            from .gembridge_ext.checkpoints import record_before_edit
-
-            proj_id = ""
-            try:
-                p_resolved = p.resolve()
-                best_len = -1
-                for pid, spec in (projects.config.get("projects") or {}).items():
-                    root_str = spec.get("root") if isinstance(spec, dict) else ""
-                    if not root_str:
-                        continue
-                    root_p = Path(root_str).resolve()
-                    if p_resolved.is_relative_to(root_p) and len(root_p.parts) > best_len:
-                        proj_id = pid
-                        best_len = len(root_p.parts)
-                if not proj_id and not Path(path).expanduser().is_absolute():
-                    proj_id = projects.select()[0]
-            except Exception:
-                proj_id = ""
-            record_before_edit(
-                [p],
-                action="write_file",
-                project=proj_id,
-                directory=state_dir,
-            )
-        written = write_bytes_atomic(p, data, overwrite=overwrite)
+        written = _write_file_checked(p, path, data, overwrite, projects)
         return f"Wrote {written} bytes to {p}"
 
-    if upload_issuer and create_upload_ticket:
-        @mcp.tool(annotations=mutating)
-        def create_upload_url(
-            path: str,
-            overwrite: bool = False,
-            ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
-        ) -> dict:
-            """Create a one-time HTTPS upload URL so a remote sandbox/script can stream a binary or large file directly to a local path without base64-encoding it into tool arguments. Parents must exist."""
-            p = get_path(path)
-            prepare_write_target(p, overwrite)
-            ticket = create_upload_ticket(str(p), overwrite, ttl_seconds)
-            url = f"{upload_issuer}/upload/{ticket}"
-            return _upload_url_payload(url, p, overwrite, ttl_seconds)
-
-    if upload_issuer and create_download_ticket:
-        def download_link(path: str, ttl_seconds: int) -> dict:
-            p = get_path(path)
-            info = p.stat()
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("Only regular files may be downloaded.")
-            if not os.access(p, os.R_OK):
-                raise PermissionError("The local account cannot read this file.")
-            ticket = create_download_ticket(str(p), ttl_seconds)
-            url = f"{upload_issuer}/download/{ticket}"
-            return {
-                "download_url": url,
-                "method": "GET",
-                "path": str(p),
-                "filename": p.name,
-                "bytes": info.st_size,
-                "expires_in_seconds": ttl_seconds,
-            }
-
-        @mcp.tool(annotations=read_only)
-        def create_download_url(
-            path: str,
-            ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
-        ) -> dict:
-            """Create a one-time HTTPS download URL for a remote sandbox to fetch one local file."""
-            link = download_link(path, ttl_seconds)
-            link["example_curl"] = f"curl -fsSL -o {shlex.quote(link['filename'])} {shlex.quote(link['download_url'])}"
-            return link
-
-        @mcp.tool(annotations=read_only)
-        async def create_download_urls(
-            paths: Annotated[list[str], Field(min_length=1, max_length=12)],
-            ttl_seconds: Annotated[int, Field(ge=30, le=3600)] = 600,
-        ) -> dict:
-            """Get one-time HTTPS download links for 1–12 local files in one call. Results follow input order with a link or an error for each path."""
-            results = []
-            for path in paths:
-                try:
-                    link = await asyncio.to_thread(download_link, path, ttl_seconds)
-                except (OSError, ValueError, RuntimeError, sqlite3.OperationalError) as exc:
-                    results.append({"requested_path": path, "ok": False, "error": str(exc)})
-                else:
-                    results.append({"requested_path": path, "ok": True, **link})
-            return {"results": results}
+    _register_transfer_tools(
+        mcp, get_path, read_only, mutating, upload_issuer, create_upload_ticket, create_download_ticket,
+    )
 
     @mcp.tool(annotations=mutating)
     def create_directory(path: str) -> str:

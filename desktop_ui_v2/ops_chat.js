@@ -1806,7 +1806,7 @@
         if (justReady) {
           b.querySelector?.(".td-chat-text")?.classList?.add("td-summary-enter");
           b.querySelector?.(".td-chat-fold-pair")?.classList?.add("td-summary-enter");
-          for (const p of b.querySelectorAll?.(".td-chat-head .pill") || []) p.classList?.add("td-pill-morph");
+          for (const p of b.querySelectorAll?.(".td-chat-head .pill, .td-chat-head .td-chat-summary-badge") || []) p.classList?.add("td-pill-morph");
         }
       }
     }

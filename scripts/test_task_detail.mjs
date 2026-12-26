@@ -5,12 +5,13 @@ import { runInNewContext } from "node:vm";
 
 const uiCommonSource = readFileSync(new URL("../desktop_ui_v2/ui_common.js", import.meta.url), "utf8");
 const detailSource = readFileSync(new URL("../desktop_ui_v2/task_detail.js", import.meta.url), "utf8");
+const chatSource = readFileSync(new URL("../desktop_ui_v2/task_detail_chat.js", import.meta.url), "utf8");
 const liveSource = readFileSync(new URL("../desktop_ui_v2/task_detail_live.js", import.meta.url), "utf8");
 const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", import.meta.url), "utf8");
 
 // Expose the closure only in the VM, leaving the WebView boot handler idle.
 const exposedDetail = detailSource.replace(/\}\)\(\);\s*$/, `
-  return { state, renderSidebar, renderMain, renderLoadingSkeleton, prepareTaskSwitch, applyLive };
+  return { state, renderSidebar, renderMain, renderLoadingSkeleton, prepareTaskSwitch, applyLive, fetchLiveFileDiff };
 })();`);
 
 function makeNode() {
@@ -25,7 +26,7 @@ function makeNode() {
   };
 }
 
-function fixture() {
+function fixture(clock = null) {
   const nodes = new Map();
   function getElementById(id) {
     if (!nodes.has(id)) nodes.set(id, makeNode());
@@ -34,8 +35,8 @@ function fixture() {
   let mainCalls = 0;
   const context = {
     URLSearchParams,
-    performance: { now: () => 0 },
-    setTimeout,
+    performance: clock || { now: () => 0 },
+    setTimeout: clock?.schedule || setTimeout,
     clearTimeout,
     setInterval: () => 1,
     clearInterval() {},
@@ -61,6 +62,7 @@ function fixture() {
   runInNewContext(uiCommonSource, context);
   runInNewContext(diffSource, context);
   runInNewContext(liveSource, context);
+  runInNewContext(chatSource, context);
   const detail = runInNewContext(exposedDetail, context);
   const entry = { path: "src/a.js", name: "a.js", status: "modified", diff: "@@ -1 +1 @@\n-old\n+new", truncated: false };
   Object.assign(detail.state, {
@@ -71,6 +73,8 @@ function fixture() {
   const header = getElementById("td-header-usage");
   return {
     ...detail, window: context.window, entry, main, list: getElementById("td-file-list"),
+    ovSub: getElementById("nav-overview-sub"),
+    chatBtn: getElementById("nav-chat"), chatSub: getElementById("nav-chat-sub"),
     counts: () => [header.writes, main.writes, mainCalls],
   };
 }
@@ -238,6 +242,11 @@ function pollingFixture() {
   return {
     live, requests, applied,
     tick: () => intervals.values().next().value(),
+    firePush: () => {
+      const [key, callback] = timeouts.entries().next().value;
+      timeouts.delete(key);
+      callback();
+    },
     sizes: () => [intervals.size, timeouts.size, listeners.length],
   };
 }
@@ -343,4 +352,246 @@ test("__gbLoadTaskDetail returns 'loaded' for fresh seq and 'stale' without over
   assert.equal(state.taskId, "ops_new");
   assert.equal(window.__gbLoadTaskDetail("ops_next", 6), "loaded");
   assert.equal(state.taskId, "ops_next");
+});
+
+test("task_detail_chat renders empty state, multi-turn bubbles, and AI summary fold", () => {
+  const { window, state, main, chatSub, renderSidebar, renderMain } = fixture();
+  const { renderChatView } = window.taskDetailChat;
+
+  const emptyZh = renderChatView([], { lang: "zh-CN" });
+  assert.match(emptyZh, /td-host-chat-empty/);
+  assert.match(emptyZh, /对话原文自动收集/);
+  const emptyEn = renderChatView([], { lang: "en" });
+  assert.match(emptyEn, /Host Browser Channel/);
+
+  const turns = [
+    {
+      id: 1,
+      chat_title: "架构讨论",
+      user_text: "请帮我检查任务详情页布局",
+      assistant_text: "这是一段很长的 Gemini 原始回复内容，包含完整细节。",
+      ai_summary: "核心结论：已调整布局并新增对话气泡流。",
+      created_ts: 1735000000,
+    },
+    {
+      id: 2,
+      chat_title: "架构讨论",
+      user_text: "下一步做什么？",
+      assistant_text: "运行测试验证。",
+      ai_summary: "",
+      created_ts: 1735000060,
+    },
+  ];
+  const html = renderChatView(turns, { lang: "zh-CN", formatTime: () => "2024-12-24 10:00" });
+  assert.match(html, /td-chat-turn is-right td-host-chat-user/);
+  assert.match(html, /td-chat-turn is-left td-host-chat-assistant/);
+  assert.match(html, /icons\/avatar-gemini\.png/);
+  assert.match(html, /#1/);
+  assert.match(html, /#2/);
+  assert.ok(!html.includes("<details"));
+  assert.match(html, /class="td-chat-bubble" data-ctx-bubble="1" data-ctx-target="prompt"/);
+  assert.match(html, /data-ctx-bubble="1" data-ctx-target="reply" data-ctx-job-id="chat_turn:1" data-ctx-summary-status="ready"/);
+  assert.match(html, /data-ctx-bubble="1" data-ctx-target="reply" data-ctx-job-id="chat_turn:2" data-ctx-summary-status=""/);
+  assert.match(html, /td-chat-summary-badge"><span class="td-chat-pill-icon" aria-hidden="true"><svg[\s\S]*?<\/svg><\/span><span>AI 总结<\/span>/);
+  assert.match(html, /class="td-chat-fold-pair"/);
+  assert.match(html, /<button type="button" class="td-chat-raw-toggle" aria-expanded="false" data-reply-raw-key="chat_turn:1">/);
+  assert.match(html, /class="td-usage-chat-caret" aria-hidden="true"><svg/);
+  assert.match(html, /class="td-chat-raw-label-closed">展开原文<\/span>/);
+  assert.match(html, /class="td-chat-raw-label-open">收起原文<\/span>/);
+  assert.match(html, /class="td-chat-fold-panel" data-fold-panel-key="chat_turn:1" hidden>/);
+  assert.match(html, /class="td-chat-text td-chat-raw-body">这是一段很长的 Gemini 原始回复内容，包含完整细节。<\/div>/);
+  assert.match(html, /核心结论：已调整布局并新增对话气泡流。/);
+  assert.match(html, /运行测试验证。/);
+
+  const calls = [];
+  window.opsChat.deferRefresh = (_, id) => { calls.push(id); return false; };
+  window.opsChat.replaceCard = (el, id, rendered, opts) => {
+    calls.push(id);
+    assert.equal(opts.skipUnchanged, true);
+    el.innerHTML = rendered;
+  };
+  assert.match(html, /data-node-key="chat_turn:1:u"/);
+  assert.match(html, /data-node-key="chat_turn:1:a"/);
+  state.chatTurns = turns;
+  state.selectedView = "chat";
+  renderSidebar();
+  renderMain();
+  assert.equal(chatSub.textContent, "已收录2轮");
+  assert.ok(!chatSub.textContent.includes("·"));
+  assert.match(main.innerHTML, /td-host-chat-stream/);
+  state.chatTurns[1].ai_summary = "new summary";
+  renderMain();
+  assert.match(main.innerHTML, /new summary/);
+  assert.deepEqual(calls, Array(4).fill("chat:ops_a"));
+});
+
+test("renderSidebar renders all 5 #nav-chat-sub sync status pills and unifies #nav-overview-sub class", () => {
+  const { window, state, ovSub, chatSub, renderSidebar } = fixture();
+  const pulses = [];
+  window.opsChatAnim = { playClass(el, cls) { if (el === chatSub) pulses.push(cls); } };
+  const sampleTurns = [
+    { id: 1, user_text: "u1", assistant_text: "a1" },
+    { id: 2, user_text: "u2", assistant_text: "a2" },
+  ];
+
+  // 1. Saved turns
+  state.chatTurns = sampleTurns;
+  state.chatSyncState = { enabled: true, status: "done", reason: "" };
+  renderSidebar();
+  assert.equal(ovSub.className, "pill td-nav-pill");
+  assert.equal(chatSub.className, "pill ok td-nav-pill");
+  assert.equal(chatSub.textContent, "已收录2轮");
+  assert.ok(!chatSub.textContent.includes("·"));
+
+  // 2. Syncing (takes precedence even when turns exist)
+  state.chatSyncState = { enabled: true, status: "syncing", reason: "" };
+  renderSidebar();
+  assert.equal(chatSub.className, "pill warn td-nav-pill td-status-running");
+  assert.match(chatSub.innerHTML, /td-status-spin/);
+  renderSidebar();
+  assert.deepEqual(pulses, ["td-pill-morph"]);
+  assert.match(chatSub.innerHTML, /收录中/);
+
+  // 3. Error (0 turns)
+  state.chatTurns = [];
+  state.chatSyncState = { enabled: true, status: "error", reason: "no_sidebar_chat" };
+  renderSidebar();
+  assert.equal(chatSub.className, "pill danger td-nav-pill");
+  assert.equal(chatSub.textContent, "异常");
+  assert.equal(chatSub.title, "no_sidebar_chat");
+
+  // 4. Off (0 turns, disabled)
+  state.chatSyncState = { enabled: false, status: "idle", reason: "" };
+  renderSidebar();
+  assert.equal(chatSub.className, "pill td-nav-pill is-muted");
+  assert.equal(chatSub.textContent, "未开启");
+
+  // 5. Pending (0 turns, enabled idle)
+  state.chatSyncState = { enabled: true, status: "idle", reason: "" };
+  renderSidebar();
+  assert.equal(chatSub.className, "pill td-nav-pill");
+  assert.equal(chatSub.textContent, "待收录");
+});
+
+test("task_detail_chat renders valid user/assistant media thumbs and filters invalid paths", () => {
+  const { window } = fixture();
+  const { renderChatView } = window.taskDetailChat;
+  const userImg = "chat_media/0123456789abcdef0123456789abcdef.webp";
+  const modelImg = "chat_media/fedcba9876543210fedcba9876543210.png";
+  const html = renderChatView([
+    {
+      id: 1,
+      user_text: "请看这张截图",
+      assistant_text: "这是生成的结果图",
+      media: [
+        { role: "user", path: userImg, alt: "用户截图" },
+        { role: "assistant", path: modelImg, alt: "模型配图" },
+        { role: "user", path: "../secret.png", alt: "非法穿越" },
+        { role: "assistant", path: "https://evil.example/a.png", alt: "外链" },
+        { role: "assistant", path: "chat_media/short.webp", alt: "非法长度" },
+      ],
+    },
+  ], { lang: "zh-CN" });
+  assert.match(html, new RegExp(`data-chat-media-src="/${userImg}"`));
+  assert.match(html, new RegExp(`<img src="/${userImg}" alt="用户截图" loading="lazy" />`));
+  assert.match(html, new RegExp(`data-chat-media-src="/${modelImg}"`));
+  assert.match(html, new RegExp(`<img src="/${modelImg}" alt="模型配图" loading="lazy" />`));
+  assert.match(
+    html,
+    new RegExp(`<div class="td-host-chat-col"><div class="td-host-chat-media">[^]*?data-chat-media-src="/${userImg}"[^]*?</div><div class="td-chat-bubble" data-ctx-bubble="1" data-ctx-target="prompt">`)
+  );
+  assert.match(
+    html,
+    new RegExp(`<div class="td-host-chat-col"><div class="td-host-chat-media">[^]*?data-chat-media-src="/${modelImg}"[^]*?</div><div class="td-chat-bubble" data-ctx-bubble="1" data-ctx-target="reply"`)
+  );
+  assert.ok(!html.includes("../secret.png"));
+  assert.ok(!html.includes("evil.example"));
+  assert.ok(!html.includes("short.webp"));
+
+  // Image-only message renders media strip inside .td-host-chat-col without an empty bubble.
+  const imgOnlyHtml = renderChatView([
+    { id: 2, user_text: "", assistant_text: "收到", media: [{ role: "user", path: userImg, alt: "仅图" }] },
+  ], { lang: "zh-CN" });
+  assert.match(imgOnlyHtml, new RegExp(`<div class="td-host-chat-col"><div class="td-host-chat-media">[^]*?data-chat-media-src="/${userImg}"[^]*?</div></div>`));
+  assert.ok(!imgOnlyHtml.includes('data-ctx-target="prompt"'));
+});
+
+test("chat poll serializes refreshes and ignores a late response after switching tasks", async () => {
+  const window = {}, timers = new Map();
+  let id = 0, resolve, renders = 0;
+  runInNewContext(chatSource, {
+    window, setTimeout: fn => { timers.set(++id, fn); return id; }, clearTimeout: key => timers.delete(key),
+  });
+  const state = { taskId: "ops_5", card: { chatId: "a" }, chatSyncState: { status: "syncing" } };
+  const poller = window.taskDetailChat.createChatPoller(state, (op, args) => {
+    assert.equal(op, "ops.detail");
+    assert.equal(args.chatOnly, true);
+    assert.equal(args.chatId, "a");
+    return new Promise(done => { resolve = done; });
+  }, () => renders++);
+  poller.start();
+  poller.start();
+  assert.equal(timers.size, 1);
+  const tick = () => { const fn = timers.get(id); timers.delete(id); return fn(); };
+  const first = tick();
+  assert.equal(timers.size, 0);
+  resolve({ ok: true, data: { chatTurns: [{ id: 5 }], chatSyncState: { status: "syncing" } } });
+  await first;
+  assert.equal(renders, 1);
+  const second = tick();
+  poller.stop();
+  state.taskId = "ops_6";
+  resolve({ ok: true, data: { chatTurns: [], chatSyncState: { status: "done" } } });
+  await second;
+  assert.equal(state.chatTurns[0].id, 5);
+  assert.equal(timers.size, 0);
+});
+
+test("state changes during a live request coalesce into one trailing request", async () => {
+  const { live, requests, tick, firePush } = pollingFixture();
+  live.start();
+  const first = tick();
+  await Promise.resolve();
+  live.onStateChanged();
+  live.onStateChanged();
+  firePush();
+  requests[0]("first");
+  await first;
+  await Promise.resolve();
+  assert.equal(requests.length, 2);
+  requests[1]("second");
+  live.dispose();
+});
+
+test("group-scoped host files survive the terminal handoff", () => {
+  const { state, list, applyLive } = fixture();
+  state.diffs = [];
+  applyLive([], { liveChangedFiles: [{ path: "host.py", state: "edited", rev: 1 }] });
+  assert.match(list.innerHTML, /host\.py/);
+  applyLive([], { liveChangedFiles: [] }, true);
+  assert.equal(state.card.pendingFiles[0].path, "host.py");
+  assert.match(list.innerHTML, /host\.py/);
+});
+
+test("a failed group diff retries without another revision", async () => {
+  let now = 0;
+  let retry;
+  const { state, window, fetchLiveFileDiff } = fixture({
+    now: () => now, schedule(fn) { retry = fn; },
+  });
+  const item = { groupId: "ops_a", path: "src/a.js", state: "edited", rev: 3 };
+  state.card.liveChangedFiles = [item];
+  state.selectedView = "livefile:0";
+  let calls = 0;
+  window.GBUiCommon = { ...window.GBUiCommon, dispatch: async () => {
+    calls++;
+    return calls === 1 ? { ok: false } : { ok: true, data: { ...item, diff: "+retried" } };
+  } };
+  await fetchLiveFileDiff(item);
+  assert.equal(calls, 1);
+  now = 1500;
+  retry();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.equal(state.liveDiffs.get("ops_a:src/a.js").diff, "+retried");
 });

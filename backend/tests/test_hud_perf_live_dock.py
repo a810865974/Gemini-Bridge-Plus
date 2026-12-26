@@ -5,6 +5,7 @@ import asyncio
 import ctypes
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -191,28 +192,44 @@ class TestLiveChangedFilesPipeline(unittest.TestCase):
     def test_job_runner_records_live_files_without_watchdog_and_passthrough(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            target = root / "backend" / "x.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("new = 1\n", encoding="utf-8")
             state = object.__new__(_JobRunState)
             state.readonly = False
             state.project_root = root
             state.active_watchdog = None
             state.cancel_ev = asyncio.Event()
-            state.job = {"jobId": "me_live", "engine": "codex", "status": "running", "changedFiles": [], "liveChangedFiles": []}
+            state.job = {
+                "jobId": "me_live",
+                "engine": "codex",
+                "status": "running",
+                "_liveBaselineCache": {"backend/x.py": ("old = 0\n", "present", False)},
+                "changedFiles": [],
+                "liveChangedFiles": [],
+            }
 
-            state._on_file_changed({"path": str(root / "backend" / "x.py"), "state": "editing"})
+            state._on_file_changed({"path": str(target), "state": "editing"})
             state._on_file_changed({"path": "../outside.py", "state": "editing"})
-            self.assertEqual(state.job["liveChangedFiles"], [{"path": "backend/x.py", "state": "editing"}])
+            self.assertEqual(len(state.job["liveChangedFiles"]), 1)
+            self.assertEqual(state.job["liveChangedFiles"][0]["path"], "backend/x.py")
+            self.assertEqual(state.job["liveChangedFiles"][0]["state"], "editing")
+            self.assertGreater(state.job["liveChangedFiles"][0]["rev"], 0)
             self.assertEqual(state.job["changedFiles"], [])
 
             state._on_file_changed({"path": "backend/x.py", "state": "edited"})
-            self.assertEqual(state.job["liveChangedFiles"], [{"path": "backend/x.py", "state": "edited"}])
+            self.assertEqual(state.job["liveChangedFiles"][0]["path"], "backend/x.py")
+            self.assertEqual(state.job["liveChangedFiles"][0]["state"], "edited")
 
             reg = JobRegistry()
             reg.register_job("me_live", state.job, asyncio.Event(), asyncio.Event())
             listed = reg.list_jobs(limit=10, include_running=True)
-            self.assertEqual(listed[0]["liveChangedFiles"], [{"path": "backend/x.py", "state": "edited"}])
+            self.assertEqual(listed[0]["liveChangedFiles"][0]["path"], "backend/x.py")
+            self.assertEqual(listed[0]["liveChangedFiles"][0]["state"], "edited")
 
             live_res = hub_hud_ops.read_ops_live(root, {"jobIds": ["me_live"]}, get_multi_engine_manager=lambda _d: reg)
-            self.assertEqual(live_res["jobs"][0]["liveChangedFiles"], [{"path": "backend/x.py", "state": "edited"}])
+            self.assertEqual(live_res["jobs"][0]["liveChangedFiles"][0]["path"], "backend/x.py")
+            self.assertEqual(live_res["jobs"][0]["liveChangedFiles"][0]["state"], "edited")
 
     def test_friendly_tool_name_and_progress_chinese(self) -> None:
         self.assertEqual(_friendly_tool_name("mcp_agy-fast_fast_batch_search"), "批量搜索代码")
@@ -254,10 +271,15 @@ class TestLiveChangedFilesPipeline(unittest.TestCase):
             }
 
             state._on_file_changed({"path": "src/hello.py", "state": "edited"})
-            self.assertEqual(
-                state.job["liveChangedFiles"],
-                [{"path": "src/hello.py", "state": "edited", "added": 2, "removed": 1, "rev": 1}],
-            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and "added" not in (state.job["liveChangedFiles"][0] if state.job["liveChangedFiles"] else {}):
+                time.sleep(0.01)
+            entry = state.job["liveChangedFiles"][0]
+            self.assertEqual(entry["path"], "src/hello.py")
+            self.assertEqual(entry["state"], "edited")
+            self.assertEqual(entry["added"], 2)
+            self.assertEqual(entry["removed"], 1)
+            self.assertGreater(entry["rev"], 0)
 
             reg = JobRegistry()
             reg.register_job("me_diff", state.job, asyncio.Event(), asyncio.Event())

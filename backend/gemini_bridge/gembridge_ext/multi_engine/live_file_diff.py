@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import difflib
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -41,14 +43,12 @@ def _decode_text_bytes(raw: bytes) -> str | None:
 def _read_disk_text(path: Path) -> tuple[str, bool, bool]:
     """Return (text, exists, is_binary_or_large)."""
     try:
-        if not path.is_file():
-            return "", False, False
-        st_size = path.stat().st_size
-        if st_size > MAX_LIVE_DIFF_BYTES:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_LIVE_DIFF_BYTES:
             return "", True, True
         with path.open("rb") as fh:
             raw = fh.read(MAX_LIVE_DIFF_BYTES + 1)
-    except OSError:
+    except FileNotFoundError:
         return "", False, False
     decoded = _decode_text_bytes(raw)
     if decoded is None:
@@ -56,9 +56,11 @@ def _read_disk_text(path: Path) -> tuple[str, bool, bool]:
     return decoded, True, False
 
 
-def _is_git_repo(root: Path) -> bool:
-    rc, out, _ = _git_bytes(root, ["rev-parse", "--is-inside-work-tree"], timeout=2.0)
-    return rc == 0 and out.strip().lower() == b"true"
+def checkpoint_baseline(raw: bytes | None) -> tuple[str, str, bool]:
+    if raw is None:
+        return "", "missing", False
+    decoded = _decode_text_bytes(raw)
+    return decoded or "", "present", decoded is None
 
 
 def read_baseline_text(
@@ -76,30 +78,26 @@ def read_baseline_text(
     """
     root = Path(project_root).resolve()
     target = (root / rel_posix).resolve()
-    if isinstance(baselines, dict) and baselines:
-        for repo_root, info in baselines.items():
-            try:
-                repo_rel = target.relative_to(Path(repo_root).resolve()).as_posix()
-            except ValueError:
-                continue
-            tree_sha = info[0] if isinstance(info, (tuple, list)) and info else ""
-            if not tree_sha:
-                continue
-            rc, out, _ = _git_bytes(Path(repo_root), ["show", f"{tree_sha}:{repo_rel}"], timeout=5.0)
-            if rc == 0:
-                decoded = _decode_text_bytes(out)
-                if decoded is None:
-                    return "", "present", True
-                return decoded, "present", False
-            return "", "missing", False
-    rc, out, _ = _git_bytes(root, ["show", f"HEAD:{rel_posix}"], timeout=5.0)
-    if rc == 0:
-        decoded = _decode_text_bytes(out)
-        if decoded is None:
-            return "", "present", True
-        return decoded, "present", False
-    if _is_git_repo(root):
-        return "", "missing", False
+    if not target.is_relative_to(root):
+        return "", "unknown", False
+    # A failed Git lookup cannot distinguish an absent path from an unreadable tree.
+    for repo in sorted(baselines or {}, key=lambda p: len(Path(p).parts), reverse=True):
+        repo_root = Path(repo).resolve()
+        if not target.is_relative_to(repo_root):
+            continue
+        rel = target.relative_to(repo_root)
+        tree, ignored = baselines[repo]
+        if not tree:
+            break
+        rc, data, _ = _git_bytes(repo_root, ["cat-file", "blob", f"{tree}:./{rel.as_posix()}"], timeout=5.0)
+        if rc == 0:
+            return checkpoint_baseline(data)
+        if ignored is not None and rel not in ignored:
+            rc, paths, _ = _git_bytes(repo_root, ["--literal-pathspecs", "ls-tree", "-z", tree,
+                                                "--", os.fspath(rel)], timeout=5.0)
+            if rc == 0 and not paths:
+                return checkpoint_baseline(None)
+        break
     return "", "unknown", False
 
 
@@ -123,7 +121,7 @@ def _get_cached_baseline(
     if baseline_cache is not None and rel_posix in baseline_cache:
         return _normalize_baseline_entry(baseline_cache[rel_posix])
     triple = read_baseline_text(project_root, rel_posix, baselines=baselines)
-    if baseline_cache is not None:
+    if baseline_cache is not None and triple[1] != "unknown":
         baseline_cache[rel_posix] = triple
     return triple
 

@@ -3,6 +3,7 @@
 
   const { countDiffLines, statusLabel, renderDiffStatBar, renderDiffTable } = window.taskDetailDiff;
   const { runningJobIds } = window.taskDetailLive;
+  const SYNC_SPIN_SVG = '<svg class="td-status-spin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 7.5A5 5 0 0 0 4.4 4.1"/><path d="M4.2 1.8v2.6h2.6"/><path d="M3 8.5a5 5 0 0 0 8.6 3.4"/><path d="M11.8 14.2v-2.6H9.2"/></svg>';
 
   const TD_I18N = {
     "zh-CN": {
@@ -27,6 +28,14 @@
       "td.opsStepsNav": "执行步骤与日志",
       "td.opsStepCount": "{count} 步",
       "td.opsNoSteps": "暂无执行步骤记录。",
+      "td.chatNav": "对话记录",
+      "td.chatTurnCount": "已收录{count}轮",
+      "td.chatSyncSyncing": "收录中",
+      "td.chatSyncPending": "待收录",
+      "td.chatSyncOff": "未开启",
+      "td.chatSyncError": "异常",
+      "td.chatSyncSavedTip": "已收录 {count} 轮对话记录",
+      "td.chatEmpty": "暂无本轮对话记录。可在「插件设置 → 主控浏览器通道」中开启「对话原文自动收集」。",
       "td.diffOld": "旧",
       "td.diffBefore": "任务开始前",
       "td.diffNew": "新",
@@ -82,6 +91,14 @@
       "td.opsStepsNav": "Steps & Logs",
       "td.opsStepCount": "{count} steps",
       "td.opsNoSteps": "No execution steps recorded.",
+      "td.chatNav": "Conversation",
+      "td.chatTurnCount": "Saved {count}",
+      "td.chatSyncSyncing": "Syncing",
+      "td.chatSyncPending": "Pending",
+      "td.chatSyncOff": "Off",
+      "td.chatSyncError": "Error",
+      "td.chatSyncSavedTip": "Saved {count} conversation turn(s)",
+      "td.chatEmpty": 'No conversation transcript recorded for this task yet. Enable "Auto-collect host chat transcripts" under Extension Settings → Host Browser Channel.',
       "td.diffOld": "Old",
       "td.diffBefore": "Before Task",
       "td.diffNew": "New",
@@ -123,6 +140,8 @@
     taskId: new URLSearchParams(window.location.search).get("taskId") || "",
     card: null,
     diffs: [],
+    chatTurns: [],
+    chatSyncState: null,
     liveDiffs: new Map(),
     liveDiffLoadingKey: "",
     selectedLivePath: "",
@@ -197,8 +216,7 @@
     statusEl.style.display = "inline-flex";
     statusEl.className = "pill " + (isActive ? "warn td-status-running" : isFailed ? "danger" : "ok");
     if (isActive) {
-      const syncSvg = '<svg class="td-status-spin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 7.5A5 5 0 0 0 4.4 4.1"/><path d="M4.2 1.8v2.6h2.6"/><path d="M3 8.5a5 5 0 0 0 8.6 3.4"/><path d="M11.8 14.2v-2.6H9.2"/></svg>';
-      statusEl.innerHTML = `${syncSvg}<span>${esc(t("td.statusRunning"))}</span>`;
+      statusEl.innerHTML = `${SYNC_SPIN_SVG}<span>${esc(t("td.statusRunning"))}</span>`;
     } else {
       statusEl.textContent = isUndo
         ? t("td.undoBadge")
@@ -329,7 +347,7 @@
 
   let sidebarFilesSig = null;
   let diffViewSig = null;
-  const animBaseline = { statusKey: null, rollbackSeen: null, stepCount: null, fileCount: null, diffTotal: null, seenFiles: null, lastView: null };
+  const animBaseline = { chatPill: null, statusKey: null, rollbackSeen: null, stepCount: null, fileCount: null, diffTotal: null, seenFiles: null, lastView: null };
 
   function pulseAnim(el, cls) {
     if (!el?.classList || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return;
@@ -362,6 +380,10 @@
   };
 
   function collectLiveChangedFiles(card) {
+    if (card?.pendingFiles?.length) return card.pendingFiles;
+    if (Array.isArray(card?.liveChangedFiles) && (card.liveChangedFiles.length || !state.diffsLoading)) {
+      return card.liveChangedFiles.map(item => ({ ...item, groupId: card.id, running: true }));
+    }
     const byPath = new Map();
     for (const step of card?.steps || []) {
       const status = step.jobStatus || step.jobRef?.status || "";
@@ -451,6 +473,7 @@
     const listEl = document.getElementById("td-file-list");
 
     ovBtn.classList.toggle("active", state.selectedView === "overview");
+    ovSub.className = "pill td-nav-pill";
     const ovName = ovBtn.querySelector(".td-nav-name");
     if (state.card && state.card.kind === "ops") {
       if (ovName) ovName.textContent = t("td.opsStepsNav");
@@ -474,6 +497,7 @@
       ovTime.textContent = ts;
       ovTime.classList.toggle("hidden", !ts);
     }
+    window.taskDetailChat?.syncChatNav?.(state, animBaseline, { t, esc, spinSvg: SYNC_SPIN_SVG, pulseAnim });
 
     const liveFiles = collectLiveChangedFiles(state.card);
     const sig = JSON.stringify([
@@ -567,10 +591,10 @@
   const liveItemSig = (item) => `${item?.state || ""}:${Number(item?.added) || 0}:${Number(item?.removed) || 0}:${Number(item?.rev) || 0}`;
 
   async function fetchLiveFileDiff(liveItem, { force = false } = {}) {
-    if (!liveItem?.jobId || !liveItem?.path) return;
-    const key = `${liveItem.jobId}:${liveItem.path}`, sig = liveItemSig(liveItem);
+    if (!(liveItem?.groupId || liveItem?.jobId) || !liveItem?.path) return;
+    const key = `${liveItem.groupId || liveItem.jobId}:${liveItem.path}`, sig = liveItemSig(liveItem);
     const prev = state.liveDiffs.get(key);
-    if (!force && ((prev && prev._liveSig === sig) || state.liveDiffLoadingKey === key)) return;
+    if (!force && ((prev && prev._liveSig === sig && !(prev._retryAt <= performance.now())) || state.liveDiffLoadingKey === key)) return;
     state.liveDiffLoadingKey = key;
     const seq = ++liveDiffReqSeq;
     const matchedDiff = state.diffs.find((d) => sameFilePath(d.path || d.name, liveItem.path));
@@ -578,13 +602,18 @@
       ? { ...matchedDiff, _liveSig: sig }
       : { path: liveItem.path, status: "modified", diff: "", truncated: false, _liveSig: sig };
     try {
-      const res = await dispatch("ops.live.file_diff", { jobId: liveItem.jobId, path: liveItem.path });
+      const scope = liveItem.groupId ? { groupId: liveItem.groupId } : { jobId: liveItem.jobId };
+      const res = await dispatch("ops.live.file_diff", { ...scope, path: liveItem.path });
       if (seq !== liveDiffReqSeq) return;
-      const hasLiveDiff = Boolean(res.ok && res.data && (res.data.diff || !matchedDiff));
-      state.liveDiffs.set(key, hasLiveDiff ? { ...res.data, _liveSig: sig } : fallback);
+      if (!res.ok || !res.data) throw new Error("Live diff unavailable");
+      state.liveDiffs.set(key, { ...res.data, _liveSig: sig });
     } catch {
       if (seq !== liveDiffReqSeq) return;
-      state.liveDiffs.set(key, fallback);
+      const backoff = Math.min(10000, (prev?._backoff || 600) * 2);
+      state.liveDiffs.set(key, { ...fallback, _retryAt: performance.now() + backoff, _backoff: backoff });
+      setTimeout(() => {
+        if (seq === liveDiffReqSeq && !document.hidden && state.selectedView.startsWith("livefile:")) renderMain();
+      }, backoff + 100);
     }
     state.liveDiffLoadingKey = "";
     if (state.selectedView.startsWith("livefile:")) renderMain();
@@ -652,11 +681,26 @@
     const mainEl = document.getElementById("td-main");
     const fileIndex = state.selectedView.startsWith("file:") ? parseInt(state.selectedView.slice(5), 10) : -1;
     const isDiffView = Boolean(state.diffs[fileIndex]) || state.selectedView.startsWith("livefile:");
-    const chatTaskId = state.card?.kind === "ops" && !isDiffView ? state.taskId : null;
+    const isChatView = state.selectedView === "chat";
+    const chatTaskId = state.card?.kind === "ops" && !isDiffView ? (isChatView ? `chat:${state.taskId}` : state.taskId) : null;
     if (window.opsChat.deferRefresh(mainEl, chatTaskId, renderMain)) return;
     if (!state.card) {
       diffViewSig = null;
       mainEl.innerHTML = `<div class="td-empty">${esc(t("td.notFound"))}</div>`;
+      return;
+    }
+    if (isChatView) {
+      diffViewSig = null;
+      mainEl.classList.toggle("td-main-stream", state.chatTurns.length > 0);
+      const html = window.taskDetailChat
+        ? window.taskDetailChat.renderChatView(state.chatTurns, {
+          lang: state.lang, t, esc, formatTime: formatLocalTime,
+          chatTitle: state.card.chatTitleFull || state.card.chatTitle || "",
+        })
+        : `<div class="td-empty">${esc(t("td.chatEmpty"))}</div>`;
+      window.opsChat.replaceCard(mainEl, chatTaskId, html, { skipUnchanged: true });
+      if (animBaseline.lastView !== null && animBaseline.lastView !== "chat") pulseAnim(mainEl.firstElementChild, "td-view-enter");
+      animBaseline.lastView = "chat";
       return;
     }
     if (state.selectedView.startsWith("livefile:")) {
@@ -664,10 +708,10 @@
       if (!liveItem) {
         state.selectedView = "overview";
       } else {
-        const key = `${liveItem.jobId}:${liveItem.path}`, cached = state.liveDiffs.get(key);
+        const key = `${liveItem.groupId || liveItem.jobId}:${liveItem.path}`, cached = state.liveDiffs.get(key);
         if (cached) {
           renderDiffView(mainEl, cached);
-          if (cached._liveSig !== liveItemSig(liveItem) && state.liveDiffLoadingKey !== key) fetchLiveFileDiff(liveItem, { force: true });
+          if ((cached._liveSig !== liveItemSig(liveItem) || cached._retryAt <= performance.now()) && state.liveDiffLoadingKey !== key) fetchLiveFileDiff(liveItem, { force: true });
           return;
         }
         diffViewSig = null;
@@ -850,9 +894,11 @@
     return changed;
   }
 
-  function applyLive(jobs) {
-    if (!jobs.length) return;
-    let changed = false;
+  function applyLive(jobs, payload = {}, handoff = false) {
+    if (!state.card) return;
+    let changed = Boolean(typeof window !== "undefined" && window.taskDetailLive?.applyLiveFilesPayload?.(
+      state, payload, handoff, { collectLiveChangedFiles, sameFilePath, mapLiveSelectionToDiffs },
+    ));
     const byId = new Map(jobs.map((job) => [job.jobId, job]));
     for (const step of state.card?.steps || []) {
       const job = byId.get(step.jobId || step.jobRef?.jobId);
@@ -908,6 +954,10 @@
     if (restoreBtn) restoreBtn.classList.add("hidden");
     if (ovSub) ovSub.textContent = "";
     if (ovTime) { ovTime.textContent = ""; ovTime.classList.add("hidden"); }
+    const chatBtn = document.getElementById("nav-chat");
+    const chatSub = document.getElementById("nav-chat-sub");
+    if (chatBtn) chatBtn.classList.add("hidden");
+    if (chatSub) { chatSub.textContent = ""; chatSub.classList.add("hidden"); }
     if (countEl) countEl.textContent = "0";
     if (totalDiffEl) { totalDiffEl.innerHTML = ""; totalDiffEl.classList.add("hidden"); }
     if (listEl) listEl.innerHTML = "";
@@ -922,13 +972,23 @@
   let diffReqSeq = 0;
   let windowActionSeq = 0;
 
+  const chatPoll = (typeof window !== "undefined" ? window.taskDetailChat : null)?.createChatPoller(state, dispatch, () => {
+    renderSidebar();
+    if (state.selectedView === "chat") renderMain();
+  });
+  if (typeof window !== "undefined") window.addEventListener?.("pagehide", () => chatPoll?.stop());
+
   function prepareTaskSwitch(taskId) {
+    window.taskDetailChat?.closeMediaLightbox?.();
+    chatPoll?.stop();
     resetRenderSignatures();
     diffReqSeq++;
     liveDiffReqSeq++;
     state.taskId = taskId || "";
     state.card = null;
     state.diffs = [];
+    state.chatTurns = [];
+    state.chatSyncState = null;
     state.liveDiffs.clear();
     state.liveDiffLoadingKey = "";
     state.selectedLivePath = "";
@@ -937,7 +997,7 @@
     renderLoadingSkeleton();
   }
 
-  async function loadFull(taskId, { keepSelection, isCurrent }) {
+  async function loadFull(taskId, { keepSelection, isCurrent, finalizing = false }) {
     if (!isCurrent()) return;
     if (taskId && taskId !== state.taskId) {
       prepareTaskSwitch(taskId);
@@ -954,10 +1014,16 @@
       });
       if (!isCurrent()) return;
 
+      if (previous && (!opsRes.ok || !opsRes.data?.card)) return;
       const selectedDiff = keepSelection && state.selectedView.startsWith("file:")
         ? state.diffs[parseInt(state.selectedView.slice(5), 10)]
         : null;
       state.card = (opsRes.ok && opsRes.data && opsRes.data.card) || null;
+      if (finalizing && previous?.pendingFiles?.length && state.card) {
+        state.card.pendingFiles = previous.pendingFiles;
+      }
+      state.chatTurns = (opsRes.ok && opsRes.data && Array.isArray(opsRes.data.chatTurns)) ? opsRes.data.chatTurns : [];
+      state.chatSyncState = (opsRes.ok && opsRes.data && opsRes.data.chatSyncState) || null;
       const cpIds = state.card?.checkpointIds || [];
       const needAsyncDiffs = deferDiffs && cpIds.length > 0;
       diffReqSeq++;
@@ -965,6 +1031,7 @@
       state.diffs = needAsyncDiffs ? [] : ((opsRes.ok && opsRes.data && opsRes.data.diffs) || []);
       state.diffsLoading = needAsyncDiffs;
       state.taskId = state.card?.id || taskId;
+      chatPoll?.start();
       if (state.taskId !== taskId && mainEl.dataset.opsChatId === taskId) {
         mainEl.dataset.opsChatId = state.taskId;
       }
@@ -1024,6 +1091,8 @@
     state.taskId = found?.id || taskId;
     state.card = found;
     state.diffs = diffs;
+    state.chatTurns = [];
+    state.chatSyncState = null;
     if (!keepSelection) {
       state.selectedView = diffs.length ? "file:0" : "overview";
     } else if (state.selectedView.startsWith("file:")) {
@@ -1048,6 +1117,7 @@
   const { loadTask, onStateChanged, start, reset: resetLive } = window.taskDetailLive.create({
     getTaskId: () => state.taskId,
     getRunningJobIds: () => runningJobIds(state.card),
+    hasLiveFiles: () => Boolean(state.card?.filesActive || state.card?.isActive || state.card?.pendingFiles?.length),
     loadFull,
     dispatch,
     applyLive,
@@ -1093,6 +1163,7 @@
     let lastTabNavAt = -Infinity;
     const now = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") window.taskDetailChat?.closeMediaLightbox?.();
       if (e.key === "Tab" && !e.altKey && !e.ctrlKey && !e.metaKey) {
         lastTabNavAt = now();
         document.documentElement.classList.add("td-kbd-nav");
@@ -1121,6 +1192,11 @@
     document.getElementById("btn-td-restore").addEventListener("click", handleRollback);
 
     document.body.addEventListener("click", (e) => {
+      const mediaBtn = e.target.closest(".td-chat-media-thumb[data-chat-media-src]");
+      if (mediaBtn) {
+        window.taskDetailChat?.openMediaLightbox?.(mediaBtn.dataset.chatMediaSrc, mediaBtn.dataset.chatMediaAlt, esc);
+        return;
+      }
       const cancelBtn = e.target.closest("[data-cancel-job-id]");
       if (cancelBtn) {
         e.stopPropagation();
@@ -1199,6 +1275,7 @@
       const nav = e.target.closest("[data-view]");
       if (nav) {
         state.selectedView = nav.dataset.view;
+        chatPoll?.start();
         if (state.selectedView.startsWith("livefile:")) {
           const liveItem = collectLiveChangedFiles(state.card)[parseInt(state.selectedView.slice(9), 10)];
           state.selectedLivePath = liveItem?.path || "";

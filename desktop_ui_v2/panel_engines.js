@@ -5,7 +5,8 @@ const AUTO_SAVE_IDS = new Set([
   "me-codex-enabled", "me-codex-effort", "me-codex-auto-call",
   "me-agy-enabled", "me-agy-effort", "me-agy-auto-call",
   "me-prompt-hygiene", "me-inject-repo-map",
-  "me-gw-enabled", "me-gw2-enabled", "me-cw-enabled", "me-cw-mode", "me-cw-closed-loop",
+  "me-gw-enabled", "me-gw2-enabled", "me-host-quota-enabled", "me-host-chat-sync-enabled",
+  "me-cw-enabled", "me-cw-mode", "me-cw-closed-loop",
   "me-gw-window-mode", "me-gw-model", "me-gw-effort", "me-gw-closed-loop",
   "me-gw-port", "me-gw2-port", "me-gw-chrome-path",
 ]);
@@ -119,6 +120,10 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     document.getElementById("me-sub-gemini-web")?.classList.toggle("me-row-disabled", !gwOn);
     document.getElementById("me-sub-copilot-web")?.classList.toggle("me-row-disabled", !cwOn);
     document.getElementById("me-sub-host-quota")?.classList.toggle("me-row-disabled", !gw2On);
+    const hqEl = document.getElementById("me-host-quota-enabled");
+    const hcEl = document.getElementById("me-host-chat-sync-enabled");
+    if (hqEl) hqEl.disabled = !gw2On;
+    if (hcEl) hcEl.disabled = !gw2On;
     syncStatusPill("me-status-agy", aOn);
     syncStatusPill("me-status-codex", cOn);
     syncStatusPill("me-status-web-collab", gwOn || cwOn);
@@ -357,6 +362,10 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (gwEn) gwEn.checked = cfg.geminiWebEnabled !== false;
     const gw2En = document.getElementById("me-gw2-enabled");
     if (gw2En) gw2En.checked = cfg.geminiWeb2Enabled === true;
+    const hqEn = document.getElementById("me-host-quota-enabled");
+    if (hqEn) hqEn.checked = cfg.hostQuotaEnabled !== false;
+    const hcEn = document.getElementById("me-host-chat-sync-enabled");
+    if (hcEn) hcEn.checked = cfg.hostChatSyncEnabled === true;
     const cwEn = document.getElementById("me-cw-enabled");
     if (cwEn) cwEn.checked = cfg.copilotWebEnabled !== false;
     const webEn = document.getElementById("me-web-collab-enabled");
@@ -482,6 +491,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       maxAutoRetryRounds: prev.maxAutoRetryRounds || DEFAULT_COLLAB_ROUNDS,
       geminiWebEnabled: document.getElementById("me-gw-enabled") ? Boolean(document.getElementById("me-gw-enabled").checked) : (prev.geminiWebEnabled !== false),
       geminiWeb2Enabled: document.getElementById("me-gw2-enabled") ? Boolean(document.getElementById("me-gw2-enabled").checked) : (prev.geminiWeb2Enabled === true),
+      hostQuotaEnabled: document.getElementById("me-host-quota-enabled") ? Boolean(document.getElementById("me-host-quota-enabled").checked) : (prev.hostQuotaEnabled !== false),
+      hostChatSyncEnabled: document.getElementById("me-host-chat-sync-enabled") ? Boolean(document.getElementById("me-host-chat-sync-enabled").checked) : (prev.hostChatSyncEnabled === true),
       copilotWebEnabled: document.getElementById("me-cw-enabled") ? Boolean(document.getElementById("me-cw-enabled").checked) : (prev.copilotWebEnabled !== false),
       copilotWebModelPolicy: document.getElementById("me-cw-mode")?.value || prev.copilotWebModelPolicy || "auto",
       copilotWebClosedLoopReview: document.getElementById("me-cw-closed-loop")
@@ -902,20 +913,41 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   </details>
                 </div>
               </details>
-              <div class="tp-sub-row" id="me-sub-host-quota">
-                <div class="tp-sub-main" data-gb-tip="${esc(t("eng.gw.hostQuotaTip"))}">
-                  <div class="tp-sub-title">
-                    <span>${esc(t("eng.gw.hostQuotaTitle"))}</span>
+              <details class="me-engine-card tp-sub-card${cfg.geminiWeb2Enabled === true ? "" : " me-row-disabled"}" id="me-sub-host-quota">
+                <summary class="me-engine-summary">
+                  <span class="me-engine-summary-left">
+                    <span class="gb-chevron-wrap" aria-hidden="true">${chevronSvg}</span>
+                    <span class="me-engine-name" data-gb-tip="${esc(t("eng.gw.hostChannelTip"))}">${esc(t("eng.gw.hostChannelTitle"))}</span>
                     ${statusPill("me-status-gw2", cfg.geminiWeb2Enabled === true)}
                     <span class="pill me-gw-state-pill state-closed" id="me-gw2-state-pill" data-gb-tip="${esc(t("eng.gw.stateClosedTip", { port: 9223 }))}"><span class="me-gw-state-dot"></span><span class="me-gw-state-text">${esc(t("eng.gw.stateClosed"))}</span></span>
                     <button type="button" class="pill me-action-pill" id="btn-me-gw2-show" data-gb-tip="${esc(t("eng.gw.showLoginTip"))}">${esc(t("eng.gw.showWindow"))}</button>
+                  </span>
+                  <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: t("eng.gw.hostChannelTitle") }))}">
+                    <input type="checkbox" id="me-gw2-enabled" ${cfg.geminiWeb2Enabled === true ? "checked" : ""} />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </summary>
+                <div class="me-engine-body">
+                  <div class="tp-sub-row">
+                    <div class="tp-sub-main" data-gb-tip="${esc(t("eng.gw.hostQuotaTip"))}">
+                      <div class="tp-sub-title"><span>${esc(t("eng.gw.hostQuotaTitle"))}</span></div>
+                    </div>
+                    <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.gw.hostQuotaTitle"))}">
+                      <input type="checkbox" id="me-host-quota-enabled" ${cfg.hostQuotaEnabled !== false ? "checked" : ""} ${cfg.geminiWeb2Enabled === true ? "" : "disabled"} />
+                      <span class="toggle-slider"></span>
+                    </label>
+                  </div>
+                  <div class="tp-sub-row">
+                    <div class="tp-sub-main" data-gb-tip="${esc(t("eng.gw.hostChatSyncTip"))}">
+                      <div class="tp-sub-title"><span>${esc(t("eng.gw.hostChatSyncTitle"))}</span></div>
+                    </div>
+                    <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.gw.hostChatSyncTitle"))}">
+                      <input type="checkbox" id="me-host-chat-sync-enabled" ${cfg.hostChatSyncEnabled === true ? "checked" : ""} ${cfg.geminiWeb2Enabled === true ? "" : "disabled"} />
+                      <span class="toggle-slider"></span>
+                    </label>
                   </div>
                 </div>
-                <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleEngine", { engine: t("eng.gw.hostQuotaTitle") }))}">
-                  <input type="checkbox" id="me-gw2-enabled" ${cfg.geminiWeb2Enabled === true ? "checked" : ""} />
-                  <span class="toggle-slider"></span>
-                </label>
-              </div>
+              </details>
               <div class="tp-sub-row">
                 <div class="tp-sub-main" data-gb-tip="${esc(t("eng.hygieneTip"))}">
                   <div class="tp-sub-title">

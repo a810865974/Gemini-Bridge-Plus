@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-from . import hud_org, multi_engine, ops_groups, task_progress
+from . import hud_org, live_file_index, multi_engine, ops_groups, task_progress
 from .checkpoints import CheckpointStore
 from .desktop_prefs import load_hud_max_items
 from .multi_engine.common import LIVE_PREVIEW_CHARS, QUOTA_CACHE_FILENAME
@@ -744,6 +744,7 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
         return live_prompts_by_id
 
     for job_id in job_ids:
+        live_file_index.refresh_job(job_id)
         job = manager.get_job(job_id)
         running = bool(job and job.get("status") == "running" and not job.get("finishedTs"))
         if not running:
@@ -810,7 +811,15 @@ def read_ops_live(directory: Path, request: dict[str, Any], *, get_multi_engine_
             "liveChangedFiles": list(src.get("liveChangedFiles") or []),
             "subSteps": list(src.get("subSteps") or []),
         })
-    return {"groupId": request.get("groupId"), "jobs": jobs, "needsFullRefresh": needs_full_refresh}
+    group_id = str(request.get("groupId") or "")
+    group = live_file_index.get_group(directory, group_id)
+    payload = group.payload(jobs) if group else {
+        "filesRev": live_file_index.files_rev(), "filesNeedDetail": bool(group_id),
+        "liveChangedFiles": [dict(item, jobId=job["jobId"]) for job in jobs if job["status"] == "running"
+                             for item in job["liveChangedFiles"] if isinstance(item, dict)],
+    }
+    return {"groupId": request.get("groupId"), "jobs": jobs, "needsFullRefresh": needs_full_refresh,
+            **payload}
 
 
 def read_ops_live_file_diff(
@@ -821,6 +830,11 @@ def read_ops_live_file_diff(
 ) -> dict[str, Any]:
     job_id = str(request.get("jobId") or "").strip()
     rel_path = str(request.get("path") or "").strip()
+    if not job_id and request.get("groupId") and rel_path:
+        group = live_file_index.get_group(directory, str(request["groupId"]))
+        if not group:
+            raise PermissionError("No active file index for group")
+        return group.file_diff(rel_path)
     if not job_id or not rel_path:
         raise ValueError("jobId and path are required")
     mgr_fn = get_multi_engine_manager or multi_engine.get_multi_engine_manager
@@ -934,6 +948,26 @@ def _build_ops_detail_query(
     return None
 
 
+def _detail_chat_payload(directory: Path, card: dict[str, Any] | None) -> dict[str, Any]:
+    from .chat_transcripts import get_sync_status, list_turns_for_card
+    from .multi_engine.config import get_multi_engine_config
+
+    group = str((card or {}).get("id") or "").strip()
+    chat = str((card or {}).get("chatId") or "").strip()
+    enabled = False
+    turns = []
+    try:
+        cfg = get_multi_engine_config(directory, include_env=False)
+        enabled = bool(cfg.get("geminiWeb2Enabled") and cfg.get("hostChatSyncEnabled"))
+        turns = list_turns_for_card(directory, task_group_id=group, chat_id=chat)
+        st = get_sync_status(directory, task_group_id=group, chat_id=chat)
+    except Exception as exc:
+        st = {"status": "error", "reason": type(exc).__name__}
+    return {"chatTurns": turns, "chatSyncState": {
+        "enabled": enabled, "status": st["status"], "reason": st["reason"],
+    }}
+
+
 def read_ops(
     op: str,
     request: dict[str, Any],
@@ -948,6 +982,12 @@ def read_ops(
 ) -> dict[str, Any]:
     from ..control_store import get_store
     from ..native_host import health
+
+    if op == "ops.detail" and request.get("chatOnly") is True:
+        card = {"id": str(request.get("groupId") or "").strip(), "chatId": str(request.get("chatId") or "").strip()}
+        if not card["id"] or not card["chatId"]:
+            raise ValueError("missing chat scope")
+        return _detail_chat_payload(directory, card)
 
     ops_act = ops_activity_fn or _ops_activity
     cards_fn = hud_cards_fn or _hud_cards
@@ -1041,9 +1081,11 @@ def read_ops(
         card = _load_detail_card(detail_query, detail_meta)
         if card is None and detail_meta.get("detailFastPath"):
             card = _load_detail_card(None, fallback_limit=80)
+    if card and card.get("id"):
+        live_file_index.register_group(cp_store, card)
     diffs: list[dict[str, Any]] = []
     include_diffs = request.get("includeDiffs") is not False
     if include_diffs and card and card.get("checkpointIds"):
         diff_res = cp_store.diff_checkpoints_batch(card["checkpointIds"])
         diffs = (diff_res.get("diffs") or []) if isinstance(diff_res, dict) else []
-    return {"card": card, "diffs": diffs}
+    return {"card": card, "diffs": diffs, **_detail_chat_payload(directory, card)}

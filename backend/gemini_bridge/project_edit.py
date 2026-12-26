@@ -648,19 +648,25 @@ def patch_at(
                     )
         if changed and not dry_run:
             from .gembridge_ext.checkpoints import record_before_edit
+            from .gembridge_ext.live_file_index import host_finish
 
-            record_before_edit([path], action="apply_patch", project=project, directory=directory)
-            _, mode = prepare_write_target(path, overwrite=True)
-            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".bridge-edit-")
+            cid = record_before_edit([path], action="apply_patch", project=project, directory=directory)
             try:
-                with os.fdopen(fd, "wb") as f:
-                    f.write(data)
-                    set_file_mode(f.fileno(), mode)
-                if read_text(path)[0] != sha:
-                    raise ValueError("File changed while staging this edit; nothing was written.")
-                commit_temp_file(tmp, path, exists=True, overwrite=True)
-            finally:
-                Path(tmp).unlink(missing_ok=True)
+                _, mode = prepare_write_target(path, overwrite=True)
+                fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".bridge-edit-")
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(data)
+                        set_file_mode(f.fileno(), mode)
+                    if read_text(path)[0] != sha:
+                        raise ValueError("File changed while staging this edit; nothing was written.")
+                    commit_temp_file(tmp, path, exists=True, overwrite=True)
+                finally:
+                    Path(tmp).unlink(missing_ok=True)
+            except Exception:
+                host_finish(cid, state="failed")
+                raise
+            host_finish(cid)
     result = {"path": str(path), "before_sha256": sha, "after_sha256": hashlib.sha256(data).hexdigest(),
               "changed": changed, "written": changed and not dry_run,
               "diff": diff[:RESPONSE_LIMIT], "diff_truncated": len(diff) > RESPONSE_LIMIT}
@@ -747,7 +753,9 @@ def _restore_patch(plan, written_file):
         before_publish.reset(token)
 
 
-def _publish_patches(plans):
+def _publish_patches(plans, cid=None):
+    from .gembridge_ext.live_file_index import host_finish
+
     with ExitStack() as stack:
         staged = [(plan, _stage_text(stack, plan.path, plan.after.encode("utf-8"), plan.mode))
                   for plan in plans if plan.mode is not None]
@@ -759,6 +767,7 @@ def _publish_patches(plans):
                 written_file = Path(tmp).stat()
                 commit_temp_file(tmp, plan.path, exists=True, overwrite=True)
                 published.append((plan, written_file))
+                host_finish(cid, plan.path)
         except Exception as exc:
             unrestored = []
             for done, written_file in reversed(published):
@@ -777,12 +786,18 @@ def _patch_batch(projects, files, dry_run, project, worktree, *, syntax_check: s
         paths = batch_paths(projects, checkout, (item.path for item in files))
         plans = plan_patches(paths, files, dry_run, syntax_check=syntax_check)
         diff = "".join(unified(plan.before, plan.after, plan.path.relative_to(checkout)) for plan in plans)
+        cid = None
         if not dry_run and any(plan.mode is not None for plan in plans):
             from .gembridge_ext.checkpoints import record_before_edit
 
-            record_before_edit([plan.path for plan in plans if plan.mode is not None], action="patch_project_files",
+            cid = record_before_edit([plan.path for plan in plans if plan.mode is not None], action="patch_project_files",
                                project=project_id, directory=getattr(projects, "state_dir", None))
-        written = not dry_run and _publish_patches(plans)
+        try:
+            written = not dry_run and _publish_patches(plans, cid)
+        except Exception:
+            from .gembridge_ext.live_file_index import host_finish
+            host_finish(cid, state="failed")
+            raise
     return {"checkout": str(checkout), "written": written,
             "files": [{"path": str(plan.path), "before_sha256": plan.before_sha256,
                        "after_sha256": plan.after_sha256, "changed": plan.before != plan.after,
@@ -806,8 +821,9 @@ def _write_batch(projects, files, project, worktree):
     with _writers:
         paths = batch_paths(projects, checkout, (item.path for item in files))
         from .gembridge_ext.checkpoints import record_before_edit
+        from .gembridge_ext.live_file_index import host_finish
 
-        record_before_edit(paths, action="write_project_files", project=project_id,
+        cid = record_before_edit(paths, action="write_project_files", project=project_id,
                            directory=getattr(projects, "state_dir", None))
         for path, item in zip(paths, files):
             info = {"requested_path": item.path, "path": str(path)}
@@ -820,9 +836,14 @@ def _write_batch(projects, files, project, worktree):
                     if exists and read_text(path)[0] != sha:
                         raise ValueError("File changed while staging this write.")
                     commit_temp_file(tmp, path, exists=exists, overwrite=exists)
+                host_finish(cid, path)
                 results.append({**info, "ok": True, "bytes": len(data), "created": not exists, "overwritten": exists})
             except (OSError, ValueError) as exc:
+                host_finish(cid, path, "failed")
                 results.append({**info, "ok": False, "error": str(exc)})
+            except Exception:
+                host_finish(cid, state="failed")
+                raise
     return {"checkout": str(checkout), "results": results}
 
 

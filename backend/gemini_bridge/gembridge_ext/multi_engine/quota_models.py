@@ -9,7 +9,6 @@ import threading
 import time
 from typing import Any
 import uuid
-
 from ...settings import read_json, write_json
 from .agy_acp import _should_use_agy_acp, run_agy_acp_probe
 from .agy_runner import _fetch_agy_models_official
@@ -21,6 +20,7 @@ from .common import (
     QUOTA_CACHE_FILENAME,
     VALID_ENGINES,
     _now_iso,
+    is_host_quota_enabled,
 )
 from .config import get_multi_engine_config
 from .delegate_guard import format_pilot_guard_watermark
@@ -271,7 +271,7 @@ class QuotaModelsManager:
             codexEnabled=bool(cfg.get("codexEnabled", True)),
             agyEnabled=bool(cfg.get("agyEnabled", True)),
             geminiWebEnabled=bool(cfg.get("geminiWebEnabled", True)),
-            geminiWeb2Enabled=bool(cfg.get("geminiWeb2Enabled", False)),
+            geminiWeb2Enabled=is_host_quota_enabled(cfg),
         )
         if codex_res is not None:
             snap.update(gpt7d=codex_res.get("gpt7d"), gpt5h=codex_res.get("gpt5h"),
@@ -371,7 +371,7 @@ class QuotaModelsManager:
 
         now_ts = time.time()
         web_enabled = bool(cfg.get("geminiWebEnabled", True))
-        web2_enabled = bool(cfg.get("geminiWeb2Enabled", False))
+        web2_enabled = is_host_quota_enabled(cfg)
         web2_last_ts = float((base or {}).get("web2FetchedTs") or 0.0)
 
         if not force and target_eng in ("gemini_web", "gemini_web_2") and self._is_quota_fetch_inflight(target_eng):
@@ -468,7 +468,7 @@ class QuotaModelsManager:
         parsed: dict[str, Any] | None = None
         need_marker = (
             (engine == "gemini_web" and cfg.get("geminiWebEnabled", True))
-            or (engine == "gemini_web_2" and cfg.get("geminiWeb2Enabled", False))
+            or (engine == "gemini_web_2" and is_host_quota_enabled(cfg))
         )
         inflight_marker = self._touch_inflight_marker(engine) if need_marker else None
         try:
@@ -508,7 +508,7 @@ class QuotaModelsManager:
                             rem = info.get("remaining")
                             if isinstance(rem, int):
                                 out[out_key] = int(rem)
-                elif engine == "gemini_web_2" and cfg.get("geminiWeb2Enabled", False):
+                elif engine == "gemini_web_2" and is_host_quota_enabled(cfg):
                     parsed = await asyncio.wait_for(
                         self._read_gemini_web_quota(cfg, force_reload=True, engine="gemini_web_2"),
                         timeout=14.0,

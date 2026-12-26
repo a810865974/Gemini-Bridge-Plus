@@ -370,7 +370,7 @@ def _resolve_turn_id_locked(
     tab_instance_id: str = "",
     busy: bool = False,
     now: float,
-) -> str:
+) -> tuple[str, bool]:
     cid = str(chat_id or "").strip()
     tp = clean_turn_prompt(turn_prompt)
     base_tid = compute_turn_id(cid, tp)
@@ -387,11 +387,11 @@ def _resolve_turn_id_locked(
                 "dom_turn_seq": dom_turn_seq,
                 "tab_instance_id": tab_id,
             }
-        return explicit_turn_id
+        return explicit_turn_id, False
     if not base_tid:
-        return ""
+        return "", False
     if not cid:
-        return base_tid
+        return base_tid, False
 
     state = _CHAT_TURN_STATE.get(cid)
     if state is None or state["base_tid"] != base_tid:
@@ -413,7 +413,7 @@ def _resolve_turn_id_locked(
             "dom_turn_seq": dom_turn_seq,
             "tab_instance_id": tab_id,
         }
-        return active_tid
+        return active_tid, False
 
     same_tab_same_seq = False
     if dom_turn_seq is not None:
@@ -428,9 +428,8 @@ def _resolve_turn_id_locked(
             _record_seen_base_tid_locked(cid, base_tid, state["active_tid"])
             state["settled"] = False
             state["idle_since_ts"] = 0.0
-            if is_generating:
-                state["last_gen_true_ts"] = now
-            return state["active_tid"]
+            state["last_gen_true_ts"] = now if is_generating else 0.0
+            return state["active_tid"], False
         same_tab_same_seq = bool(same_tab and prev_seq is not None and dom_turn_seq == prev_seq)
 
     if is_generating:
@@ -441,8 +440,9 @@ def _resolve_turn_id_locked(
                 state["active_tid"] = _next_epoch_turn_id_locked(base_tid, state["active_tid"])
                 _record_seen_base_tid_locked(cid, base_tid, state["active_tid"])
             state["settled"] = False
-        return state["active_tid"]
+        return state["active_tid"], False
 
+    was_settled = bool(state["settled"])
     if busy or awaiting_consent:
         state["idle_since_ts"] = 0.0
     elif reply_settled:
@@ -454,7 +454,8 @@ def _resolve_turn_id_locked(
             state["idle_since_ts"] = now
         elif (now - state["idle_since_ts"]) >= TURN_IDLE_SETTLE_SECONDS:
             state["settled"] = True
-    return state["active_tid"]
+    newly_settled = (not was_settled) and bool(state["settled"]) and (float(state.get("last_gen_true_ts") or 0.0) > 0.0)
+    return state["active_tid"], newly_settled
 
 
 def notify_turn_tool_start(
@@ -490,6 +491,25 @@ def _is_test_or_disabled() -> bool:
     if "unittest" in sys.modules or "pytest" in sys.modules:
         return True
     return False
+
+
+def _notify_turn_settled(chat_id: str, chat_title: str = "") -> None:
+    """Trigger delayed background host chat sync when a generating turn settles."""
+    cid = str(chat_id or "").strip()
+    if not cid or _is_test_or_disabled():
+        return
+    try:
+        from ..settings import state_dir
+        from .host_chat_sync import trigger_host_chat_sync_async
+
+        trigger_host_chat_sync_async(
+            state_dir(),
+            chat_id=cid,
+            chat_title=str(chat_title or "").strip(),
+            delay_sec=1.5,
+        )
+    except Exception:
+        return
 
 
 def probe_gemini_chat_uia(hwnd: int = 0, *, busy: bool | Callable[[str], bool] = False) -> dict[str, Any]:
@@ -542,8 +562,9 @@ def probe_gemini_chat_uia(hwnd: int = 0, *, busy: bool | Callable[[str], bool] =
                         )
                         turn_prompt = clean_turn_prompt(raw_prompt)
                         is_busy = _resolve_busy(busy, cid)
+                        settled_notify: tuple[str, str] | None = None
                         with _CACHE_LOCK:
-                            turn_id = _resolve_turn_id_locked(
+                            turn_id, newly_settled = _resolve_turn_id_locked(
                                 cid,
                                 turn_prompt,
                                 is_generating=is_generating,
@@ -554,6 +575,10 @@ def probe_gemini_chat_uia(hwnd: int = 0, *, busy: bool | Callable[[str], bool] =
                                 busy=is_busy,
                                 now=time.monotonic(),
                             )
+                            if newly_settled and cid:
+                                settled_notify = (cid, title)
+                        if settled_notify is not None:
+                            _notify_turn_settled(settled_notify[0], settled_notify[1])
                         res = {
                             "chatId": cid,
                             "chatTitle": title,
@@ -604,6 +629,7 @@ def set_cached_gemini_chat(
     clean_url = str(url or "").strip()
     sample_now = time.monotonic() if now is None else float(now)
     is_busy = _resolve_busy(busy, cid)
+    settled_notify: tuple[str, str] | None = None
     with _CACHE_LOCK:
         if cid and _CACHE_VALUE.get("chatId") == cid:
             if not tp:
@@ -612,7 +638,7 @@ def set_cached_gemini_chat(
                 clean_title = str(_CACHE_VALUE.get("chatTitle") or "")
             if not clean_url:
                 clean_url = str(_CACHE_VALUE.get("url") or "")
-        tid = _resolve_turn_id_locked(
+        tid, newly_settled = _resolve_turn_id_locked(
             cid,
             tp,
             explicit_turn_id=explicit_tid,
@@ -624,6 +650,8 @@ def set_cached_gemini_chat(
             busy=is_busy,
             now=sample_now,
         )
+        if newly_settled and cid:
+            settled_notify = (cid, clean_title)
         _CACHE_VERSION += 1
         _CACHE_TS = time.monotonic()
         _CACHE_VALUE = {
@@ -635,6 +663,8 @@ def set_cached_gemini_chat(
             "url": clean_url,
             "isGenerating": bool(is_generating),
         }
+    if settled_notify is not None:
+        _notify_turn_settled(settled_notify[0], settled_notify[1])
 
 
 def clear_cached_gemini_chat() -> None:

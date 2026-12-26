@@ -26,12 +26,18 @@
   <main class="td-workspace">
     <aside class="td-sidebar">
       <div class="td-side-group">
-        <div class="td-side-label" data-i18n="td.navOverview">任务概览</div>
+        <div class="td-side-label td-side-overview-head">
+          <span data-i18n="td.navOverview">任务概览</span>
+          <span class="td-nav-time" id="nav-overview-time"></span>
+        </div>
         <button type="button" class="td-nav-item" id="nav-overview" data-view="overview">
           <span class="td-nav-name" data-i18n="td.stepsAndReports">步骤与进度播报</span>
           <span class="pill" id="nav-overview-sub"></span>
         </button>
-        <div class="td-nav-time" id="nav-overview-time"></div>
+        <button type="button" class="td-nav-item hidden" id="nav-chat" data-view="chat">
+          <span class="td-nav-name" data-i18n="td.chatNav">对话记录</span>
+          <span class="pill" id="nav-chat-sub"></span>
+        </button>
       </div>
 
       <div class="td-side-group td-side-files-group">
@@ -93,6 +99,7 @@
   <script src="task_detail_diff.js"></script>
   <script src="task_detail_live.js"></script>
   <script src="task_detail_ctx.js"></script>
+  <script src="task_detail_chat.js"></script>
   <script src="task_detail.js"></script>
 </body>
 </html>

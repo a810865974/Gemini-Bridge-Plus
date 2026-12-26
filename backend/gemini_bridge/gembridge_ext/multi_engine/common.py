@@ -79,6 +79,10 @@ def project_hud_summary_fields(src: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def is_host_quota_enabled(cfg: dict[str, Any]) -> bool:
+    return bool(cfg.get("geminiWeb2Enabled") and cfg.get("hostQuotaEnabled", True))
+
+
 def is_gemini_web_engine(engine: str | None) -> bool:
     return str(engine or "").strip().lower() in GEMINI_WEB_ENGINES
 
@@ -134,6 +138,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "geminiWebPort": 9222,
     "geminiWebProfileDir": "",
     "geminiWeb2Enabled": False,
+    "hostQuotaEnabled": True,
+    "hostChatSyncEnabled": False,
     "geminiWeb2Port": 9223,
     "geminiWeb2ProfileDir": "",
     "geminiWebSwitchThresholdPct": 15,

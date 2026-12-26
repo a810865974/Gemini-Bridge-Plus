@@ -51,6 +51,7 @@ APP_NAME_PLUS = "Gemini Bridge Plus"
 APP_NAME_BASE = "Gemini Bridge"
 
 ALLOWED_STATIC_EXTS = {".html", ".js", ".css", ".svg", ".png", ".ico"}
+CHAT_MEDIA_FILENAME_RE = re.compile(r"^[0-9a-f]{32}\.(?:webp|png|jpe?g)$")
 OWNER_URL_TICKET_RE = re.compile(r"/owner/([A-Za-z0-9_-]{32}|[0-9a-f]{48})(?:[/?#]|$)")
 APPROVE_CMD_TICKET_RE = re.compile(r"\bapprove\s+(?:--\s+)?([A-Za-z0-9_-]{32}|[0-9a-f]{48})\b")
 
@@ -202,6 +203,29 @@ class _ReadOnlyStaticHandler(http.server.SimpleHTTPRequestHandler):
             return None
         parsed = urlsplit(self.path)
         rel = parsed.path.lstrip("/") or "index.html"
+        if rel.startswith("chat_media/"):
+            media_root = getattr(self.server, "media_dir", None)
+            fname = rel[len("chat_media/"):]
+            if media_root is None or not CHAT_MEDIA_FILENAME_RE.fullmatch(fname):
+                self.send_error(404, "Not found")
+                return None
+            target = (Path(media_root).resolve() / fname).resolve()
+            if not target.is_relative_to(Path(media_root).resolve()) or not target.is_file():
+                self.send_error(404, "Not found")
+                return None
+            ctype = "image/webp" if target.suffix.lower() == ".webp" else self.guess_type(str(target))
+            st_size = target.stat().st_size
+            f = target.open("rb")
+            try:
+                self.send_response(200)
+                self.send_header("Content-type", ctype)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(st_size))
+                self.end_headers()
+                return f
+            except Exception:
+                f.close()
+                raise
         target = Path(self.translate_path(rel)).resolve()
         root = Path(self.directory).resolve()
         if not target.is_relative_to(root) or not target.is_file():
@@ -216,10 +240,18 @@ class _ReadOnlyStaticHandler(http.server.SimpleHTTPRequestHandler):
 class LocalStaticAssetServer:
     """仅绑定 127.0.0.1 随机空闲端口的只读静态资源服务（用于 WebView2 加载 ES Module）。"""
 
-    def __init__(self, ui_dir: Path):
+    def __init__(self, ui_dir: Path, *, media_dir: Path | None = None):
+        from .settings import state_dir as _default_state_dir
+
         self.ui_dir = ui_dir.resolve()
+        self.media_dir = (
+            Path(media_dir).resolve()
+            if media_dir is not None
+            else (_default_state_dir() / "chat_media").resolve()
+        )
         handler = functools.partial(_ReadOnlyStaticHandler, directory=str(self.ui_dir))
         self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self._httpd.media_dir = self.media_dir  # type: ignore[attr-defined]
         self.port = self._httpd.server_address[1]
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
@@ -1621,6 +1653,8 @@ class ApprovalWatcher:
                     read_hud_rev,
                     read_sqlite_data_version,
                 )
+                from .gembridge_ext.live_file_index import files_rev
+                file_revision = files_rev()
                 now_ts = time.time()
                 with self._conn_lock:
                     conn = self._get_ro_conn_locked(db_path)
@@ -1630,6 +1664,7 @@ class ApprovalWatcher:
                         and data_version == self._last_data_version
                         and proj_mtime == self._last_proj_mtime
                         and quota_mtime == self._last_quota_mtime
+                        and file_revision == getattr(self, "_last_file_revision", -1)
                         and not self._seen_pending
                     ):
                         self._update_backoff(changed=False, active=bool(self._last_active_calls))
@@ -1661,11 +1696,12 @@ class ApprovalWatcher:
                                 except sqlite3.Error:
                                     usage_engines = []
                             state_sig = (
-                                rev_token, act_cnt, len(rows), usage_id, proj_mtime, quota_mtime,
+                                rev_token, act_cnt, len(rows), usage_id, proj_mtime, quota_mtime, file_revision,
                             )
                         except sqlite3.Error:
                             state_sig = None
                     if self.on_state_change is None or state_sig is not None:
+                        self._last_file_revision = file_revision
                         self._last_data_version = data_version
                         self._last_proj_mtime = proj_mtime
                     if self.on_state_change is None:

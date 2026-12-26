@@ -635,7 +635,8 @@ def trigger_host_quota_refresh_async(state_dir: Path | None) -> bool:
         cfg = get_multi_engine_config(state_dir, include_env=False)
     except Exception:
         return False
-    if not bool(cfg.get("geminiWeb2Enabled", False)):
+    from .common import is_host_quota_enabled
+    if not is_host_quota_enabled(cfg):
         return False
     base = Path(state_dir).resolve()
     dir_key = str(base)
@@ -723,9 +724,11 @@ def attach_turn_first_call_reminder(
         return raw
     if state_dir is not None:
         try:
-            trigger_host_quota_refresh_async(state_dir)
+            from ..host_chat_sync import trigger_host_chat_sync_async
+            trigger_host_chat_sync_async(state_dir)
         except Exception:
             pass
+        trigger_host_quota_refresh_async(state_dir)
     if isinstance(raw, str):
         return f"{raw}\n{TURN_DISPATCH_REMINDER}"
     out = dict(raw)

@@ -277,11 +277,57 @@ class HudSummarizer:
             verdict = "issues"
         return {"verdict": verdict, "p0": p0, "p1": p1, "p2": p2}
 
+    async def summarize_chat_turn(self, turn_id: int, *, automatic: bool = False, min_chars: int = 0) -> dict[str, Any]:
+        """Use the stored, redacted reply for both automatic and manual summaries."""
+        from .. import chat_transcripts
+
+        if turn_id <= 0:
+            return {"ok": False, "error": "无效的对话记录 ID"}
+        inflight_key = (f"chat_turn:{self.state.resolve()}:{turn_id}", "reply")
+        with _MANUAL_RETRY_LOCK:
+            if inflight_key in _MANUAL_RETRY_INFLIGHT:
+                return {"ok": False, "error": "该气泡正在总结中，请稍候"}
+            _MANUAL_RETRY_INFLIGHT.add(inflight_key)
+        try:
+            row = await asyncio.to_thread(chat_transcripts.get_turn, self.state, turn_id)
+            if not row:
+                return {"ok": False, "error": "未找到对应的对话记录"}
+            clean_text = _clean_hud_text(row["assistant_text"])
+            if len(clean_text) <= min_chars or (automatic and row["ai_summary"]):
+                return {"ok": False, "error": "无待总结的正文"}
+            if not automatic and not ai_reviewer.is_flash_model_ready(self.state)[0]:
+                return {"ok": False, "error": "请先配置并测通轻量 AI 模型"}
+            summary, model = await self.generate_text(
+                clean_text,
+                "概括 Gemini 回复的核心结论与关键要点，省略客套，仅使用原文内容。",
+                feature="hudChatSummary",
+                force=not automatic,
+            )
+            written = await asyncio.to_thread(
+                chat_transcripts.update_turn_summary, self.state, turn_id, summary, only_empty=automatic,
+            )
+            if not written:
+                return {"ok": False, "error": "未找到对应的对话记录"}
+            return {"ok": True, "summary": summary, "model": model}
+        except Exception:
+            return {"ok": False, "error": "AI 总结失败", "attempted": True}
+        finally:
+            with _MANUAL_RETRY_LOCK:
+                _MANUAL_RETRY_INFLIGHT.discard(inflight_key)
+
     async def retry_summary(self, job_id: str, target: str, text: str) -> dict[str, Any]:
         """Manually trigger AI summary for a single bubble (bypasses 50-char threshold)."""
         from ...control_store import Store
 
         jid = str(job_id or "").strip()
+        if jid.startswith("chat_turn:"):
+            try:
+                turn_id = int(jid.split(":", 1)[1])
+            except ValueError:
+                return {"ok": False, "error": "无效的对话记录 ID"}
+            if str(target).strip().lower() != "reply":
+                return {"ok": False, "error": "仅支持总结回复"}
+            return await self.summarize_chat_turn(turn_id)
         mode = str(target or "").strip().lower()
         if not jid or mode not in ("reply", "prompt", "take"):
             return {"ok": False, "error": "无效的气泡摘要目标"}

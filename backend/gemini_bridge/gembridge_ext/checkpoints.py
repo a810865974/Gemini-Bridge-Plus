@@ -661,7 +661,7 @@ class CheckpointStore:
                 records.append(self._load(cid))
             except Exception:
                 continue
-        records.sort(key=lambda r: str(r.get("createdAt") or ""))
+        records.sort(key=lambda r: (str(r.get("createdAt") or ""), r.get("ts") or 0))
         earliest_by_path: dict[str, dict[str, Any]] = {}
         for rec in records:
             for f in rec.get("files", []):
@@ -836,6 +836,14 @@ def record_before_edit(
     """Best-effort pre-mutation hook safe to call from project_edit.py."""
     try:
         root = (directory / "checkpoints") if directory is not None else None
-        return CheckpointStore(root).capture(paths, action=action, project=project)
+        store = CheckpointStore(root)
+        cid = store.capture(paths, action=action, project=project)
+        if cid:
+            try:
+                from .live_file_index import host_begin
+                host_begin(store, cid)
+            except Exception:
+                pass
+        return cid
     except Exception:
         return None

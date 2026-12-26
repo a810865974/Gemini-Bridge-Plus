@@ -1362,7 +1362,17 @@ def _finalize_ops_groups(
     for cp in cp_list:
         cp_ts = _parse_iso_ts(cp.get("createdAt"))
         cp_proj = str(cp.get("project") or "")
+        if cp.get("chatId") and cp.get("turnId"):
+            exact = next((g for g in reversed(groups)
+                          if g.get("chatId") == cp["chatId"] and g.get("turnId") == cp["turnId"]
+                          and (not cp_proj or not g["projectId"] or cp_proj == g["projectId"])), None)
+            if exact is not None:
+                exact["checkpoints"].append(cp)
+                continue
         for g in reversed(groups):
+            if (cp.get("chatId") and g.get("chatId") and cp["chatId"] != g["chatId"]
+                    or cp.get("turnId") and g.get("turnId") and cp["turnId"] != g["turnId"]):
+                continue
             if cp_proj and g["projectId"] and cp_proj != g["projectId"]:
                 continue
             has_long_write = any(s.get("action") == "agent_delegate" for s in g["steps"])

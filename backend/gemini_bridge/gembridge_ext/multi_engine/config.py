@@ -104,6 +104,9 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
     if web_profile_dir and web2_profile_dir and web_profile_dir.lower() == web2_profile_dir.lower():
         web2_profile_dir = ""
 
+    def _bool(key: str) -> bool:
+        return _parse_bool(_pick(key, DEFAULT_CONFIG[key]), bool(DEFAULT_CONFIG[key]))
+
     return {
         "mode": mode,
         "codexEnabled": codex_enabled,
@@ -115,14 +118,10 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "agyModel": _clean_model(_pick("agyModel", ""), ""),
         "agyEffortPolicy": agy_effort_policy,
         "geminiWebEnabled": gemini_web_enabled,
-        "geminiWeb2Enabled": _parse_bool(
-            _pick("geminiWeb2Enabled", DEFAULT_CONFIG["geminiWeb2Enabled"]),
-            bool(DEFAULT_CONFIG["geminiWeb2Enabled"]),
-        ),
-        "copilotWebEnabled": _parse_bool(
-            _pick("copilotWebEnabled", DEFAULT_CONFIG["copilotWebEnabled"]),
-            bool(DEFAULT_CONFIG["copilotWebEnabled"]),
-        ),
+        "geminiWeb2Enabled": _bool("geminiWeb2Enabled"),
+        "hostQuotaEnabled": _bool("hostQuotaEnabled"),
+        "hostChatSyncEnabled": _bool("hostChatSyncEnabled"),
+        "copilotWebEnabled": _bool("copilotWebEnabled"),
         "copilotWebModelPolicy": _web_choice("copilotWebModelPolicy", COPILOT_WEB_MODEL_POLICIES),
         "copilotWebClosedLoopReview": normalize_closed_loop_review_mode(
             _pick("copilotWebClosedLoopReview", DEFAULT_CONFIG["copilotWebClosedLoopReview"]),
@@ -137,10 +136,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
             _pick("geminiWebClosedLoopReview", DEFAULT_CONFIG["geminiWebClosedLoopReview"]),
             str(DEFAULT_CONFIG["geminiWebClosedLoopReview"]),
         ),
-        "geminiWebAutoApproveMcp": _parse_bool(
-            _pick("geminiWebAutoApproveMcp", DEFAULT_CONFIG["geminiWebAutoApproveMcp"]),
-            bool(DEFAULT_CONFIG["geminiWebAutoApproveMcp"]),
-        ),
+        "geminiWebAutoApproveMcp": _bool("geminiWebAutoApproveMcp"),
         "geminiWebMinSendIntervalSec": _web_int("geminiWebMinSendIntervalSec", 3, 60),
         "geminiWebCooldownSec": _web_int("geminiWebCooldownSec", 30, 600),
         "geminiWebStallTimeoutSec": _web_int("geminiWebStallTimeoutSec", 30, 600),
@@ -150,14 +146,8 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "geminiWeb2ProfileDir": web2_profile_dir,
         "geminiWebSwitchThresholdPct": switch_threshold_pct,
         "geminiWebChromePath": _web_path("geminiWebChromePath"),
-        "promptHygiene": _parse_bool(
-            _pick("promptHygiene", DEFAULT_CONFIG["promptHygiene"]),
-            bool(DEFAULT_CONFIG["promptHygiene"]),
-        ),
-        "injectRepoMap": _parse_bool(
-            _pick("injectRepoMap", DEFAULT_CONFIG["injectRepoMap"]),
-            bool(DEFAULT_CONFIG["injectRepoMap"]),
-        ),
+        "promptHygiene": _bool("promptHygiene"),
+        "injectRepoMap": _bool("injectRepoMap"),
         "maxAutoRetryRounds": max_auto_retry,
     }
 

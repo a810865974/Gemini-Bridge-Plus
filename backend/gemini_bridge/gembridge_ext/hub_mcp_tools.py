@@ -27,6 +27,7 @@ from ..permission_scope import Scope
 from ..project_registry import git as _registry_git
 from .browser_reader import list_browser_tabs_impl, read_browser_tab_impl
 from .builtin_plugins import HUB_ACTIONS, HUB_PLUGIN_KEY, MULTI_ENGINE_ACTIONS, list_builtin_plugins
+from .chat_transcripts import search_chat_log
 from .checkpoints import CheckpointStore
 from .hub_runtime import get_hub
 from .multi_engine import get_multi_engine_manager
@@ -39,7 +40,7 @@ from .workspace_memory import WorkspaceMemoryStore
 CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
 MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
-POWER_PACK_ACTIONS = {"project_inspect", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab"}
+POWER_PACK_ACTIONS = {"project_inspect", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab", "chat_log_search"}
 GIT_SHIP_ACTIONS = {"git_ship"}
 
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
@@ -461,6 +462,10 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
             tid = str(arguments.get("tab_id") or "").strip()[:24]
             mode = str(arguments.get("mode") or "text").strip().lower()
             return Scope(project_id, ("read",), [], f"browser_read_tab ({mode}) · {tid}"[:240])
+        if action == "chat_log_search":
+            size = len(str(arguments.get("query") or ""))
+            scope = "specified" if str(arguments.get("chat_id") or "").strip() else "active"
+            return Scope(project_id, ("read",), [], f"chat_log_search · {scope} chat · {size} chars")
 
     ctx.register_tools(HUB_ACTIONS, resolve_hub)
     ctx.register_tools(CHECKPOINT_ACTIONS, resolve_checkpoints)
@@ -817,6 +822,19 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             issuer=getattr(auth, "issuer", None),
             create_download_ticket=getattr(auth, "create_download_ticket", None),
         )
+
+
+def _register_chat_log_tools(ctx, state: Path) -> None:
+    mcp = ctx.mcp
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    def chat_log_search(
+        query: str = "",
+        chat_id: str = "",
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        """Search the active chat, or a specific chat when chat_id is supplied."""
+        return search_chat_log(state, query, chat_id, limit)
 
 
 async def _fanout_agent_consult(
@@ -1187,6 +1205,7 @@ def register_extensions(
     me_mgr = (get_multi_engine_manager_fn or get_multi_engine_manager)(state)
 
     _register_core_tools(ctx, state, hub, cp_store, mem_store, task_store)
+    _register_chat_log_tools(ctx, state)
     _register_multi_engine_tools(ctx, cp_store, me_mgr)
     _register_scope_resolvers(ctx, cp_store, me_mgr)
 
