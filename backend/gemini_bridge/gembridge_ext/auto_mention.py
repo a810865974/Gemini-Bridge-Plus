@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Callable
 
+from . import gemini_client_state
 from .gemini_uia import (
     CLSID_CUIAUTOMATION,
     IID_IUIAUTOMATION,
@@ -343,7 +344,7 @@ class AutoMentionStateMachine:
                 self.enabled and bool(chat_key) and self.is_chat_active(chat_key)
                 and chat_key not in self._suppressed_chats and snapshot.window_foreground
                 and snapshot.editor_found and snapshot.editor_focused and snapshot.editor_blank
-                and not snapshot.has_mention and not has_pending_approvals
+                and not snapshot.is_generating and not snapshot.has_mention and not has_pending_approvals
                 and (ts - self._last_inject_ts) >= self.cooldown_sec
             )
             if should_inject:
@@ -446,6 +447,14 @@ def _is_placeholder_text(cleaned: str, editor_name: str = "") -> bool:
     return low in _EDITOR_PLACEHOLDER_TEXTS or (bool(editor_name) and low == editor_name.casefold())
 
 
+def _editor_is_generating(chat_key: str, *uia_args) -> bool:
+    if chat_key.startswith("/app/"):
+        snapshot = gemini_client_state.get_chat_snapshot(chat_key[5:])
+        if snapshot and 0 <= time.time() - snapshot["observedAt"] <= 2.5:
+            return snapshot["isGenerating"]
+    return uia_is_generating(*uia_args)
+
+
 def probe_gemini_editor_uia(
     target_hwnd: int,
     *,
@@ -515,7 +524,7 @@ def probe_gemini_editor_uia(
             has_mention = text_has_mention(editor_text, connector_name)
             is_generating = False
             if win_fg and doc_el.value and (editor_blank or not editor_focused):
-                is_generating = uia_is_generating(ctypes, uia, doc_el, _vt, _release, _bstr_prop)
+                is_generating = _editor_is_generating(chat_key, ctypes, uia, doc_el, _vt, _release, _bstr_prop)
 
             return EditorProbeSnapshot(
                 chat_key=chat_key,

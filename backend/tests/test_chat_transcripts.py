@@ -24,7 +24,7 @@ from gemini_bridge.gembridge_ext.chat_transcripts import (
     update_turn_summary,
     upsert_turns,
 )
-from gemini_bridge.gembridge_ext import gemini_chat_probe, host_chat_sync, hub_hud_ops
+from gemini_bridge.gembridge_ext import chat_sync_scheduler, gemini_chat_probe, host_chat_sync, hub_hud_ops
 from gemini_bridge.gembridge_ext.host_chat_sync import (
     _assign_turn_groups,
     _slice_new_turns,
@@ -115,6 +115,9 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
             base = Path(tmp)
             sess = AsyncMock()
             target = ("chat123", "https://gemini.google.com/app/chat123", "title")
+            save_multi_engine_config(base, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
+            with patch.object(chat_sync_scheduler, "_wake"):
+                chat_sync_scheduler.enqueue_card_sync(base, chat_id="chat123", card_id="ops_3")
             with (
                 patch.object(host_chat_sync, "_resolve_target_chat", AsyncMock(return_value=target)),
                 patch.object(host_chat_sync, "_try_collect_live_tab", AsyncMock(return_value=None)),
@@ -122,13 +125,10 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
                 patch.object(host_chat_sync, "CdpSession", return_value=sess),
                 patch.object(host_chat_sync, "close_tab", AsyncMock()) as close,
                 patch.object(host_chat_sync, "_collect_turns_from_tab", AsyncMock(return_value=(
-                    [{"user_text": "q", "assistant_text": "a"}], "title", False))),
+                    [{"user_text": "q", "assistant_text": "a", "task_group_id": "ops_3"}], "title", False))),
                 patch.object(host_chat_sync, "_summarize_inserted_turns", AsyncMock(side_effect=TimeoutError)),
             ):
-                result = asyncio.run(host_chat_sync._sync_host_chat_impl(
-                    base, port=9223, chat_id="chat123", task_group_id="ops_3", timeout_s=5,
-                ))
-            self.assertTrue(result["ok"])
+                self.assertEqual(chat_sync_scheduler.run_due_once(base), 1)
             self.assertEqual(get_sync_status(base, chat_id="chat123")["status"], "done")
             self.assertEqual(list_turns_for_group(base, "ops_3")[0]["assistant_text"], "a")
             sess.close.assert_awaited_once()
@@ -399,38 +399,19 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
             self.assertEqual(detail["card"]["id"], "ops_10")
             self.assertEqual(len(detail["chatTurns"]), 1)
             self.assertEqual(detail["chatTurns"][0]["user_text"], "帮我看下日志")
-            self.assertEqual(detail["chatSyncState"], {"enabled": False, "status": "idle", "reason": "", "canCatchUp": False})
+            self.assertEqual(detail["chatSyncState"], {"enabled": False, "status": "missing", "reason": "", "canCatchUp": False, "revision": 0})
 
-    def test_sync_status_memory_ttl_and_ops_detail_chat_sync_state(self) -> None:
+    def test_persistent_sync_status_and_ops_detail_chat_sync_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
             self.assertEqual(get_sync_status(state_dir)["status"], "idle")
-
-            with patch("gemini_bridge.gembridge_ext.chat_transcripts.time.time", return_value=1000.0):
+            with patch("gemini_bridge.gembridge_ext.chat_sync_store.time.time", return_value=1000.0):
                 record_sync_status(state_dir, status="syncing", task_group_id="ops_1", chat_id="chat_1")
-            with patch("gemini_bridge.gembridge_ext.chat_transcripts.time.time", return_value=1010.0):
-                st = get_sync_status(state_dir, task_group_id="ops_2", chat_id="chat_2")
-                self.assertEqual(st["status"], "idle")
-            with patch("gemini_bridge.gembridge_ext.chat_transcripts.time.time", return_value=1025.0):
-                st_expired = get_sync_status(state_dir, task_group_id="ops_1", chat_id="chat_1")
-                self.assertEqual(st_expired["status"], "idle")
-
-            with patch("gemini_bridge.gembridge_ext.chat_transcripts.time.time", return_value=2000.0):
-                record_sync_status(state_dir, status="done", task_group_id="ops_1", chat_id="chat_1")
-                self.assertEqual(get_sync_status(state_dir, task_group_id="ops_1", chat_id="chat_1")["status"], "done")
-                self.assertEqual(get_sync_status(state_dir, task_group_id="ops_2", chat_id="chat_2")["status"], "idle")
-
-            with patch("gemini_bridge.gembridge_ext.chat_transcripts.time.time", return_value=3000.0):
-                record_sync_status(
-                    state_dir, status="error", task_group_id="ops_1", chat_id="chat_1", reason="no_sidebar_chat"
-                )
-            with patch("gemini_bridge.gembridge_ext.chat_transcripts.time.time", return_value=3060.0):
-                err_other = get_sync_status(state_dir, task_group_id="ops_2", chat_id="chat_2")
-                self.assertEqual(err_other["status"], "idle")
-                self.assertEqual(err_other["reason"], "")
-            with patch("gemini_bridge.gembridge_ext.chat_transcripts.time.time", return_value=3130.0):
-                err_stale = get_sync_status(state_dir, task_group_id="ops_1", chat_id="chat_1")
-                self.assertEqual(err_stale["status"], "idle")
+                record_sync_status(state_dir, status="error", task_group_id="ops_2", chat_id="chat_1",
+                                   reason="no_sidebar_chat")
+            self.assertEqual(get_sync_status(state_dir, task_group_id="ops_1", chat_id="chat_1")["status"], "syncing")
+            self.assertEqual(get_sync_status(state_dir, task_group_id="ops_2", chat_id="chat_1")["reason"], "no_sidebar_chat")
+            self.assertEqual(get_sync_status(state_dir, task_group_id="ops_2", chat_id="chat_2")["status"], "idle")
 
             save_multi_engine_config(state_dir, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
             record_sync_status(state_dir, status="error", task_group_id="ops_10", chat_id="chat_10", reason="cdp_down")
@@ -444,7 +425,8 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
                 build_ops_groups_fn=lambda *_a, **_kw: {"items": [card_stub]},
                 apply_hud_org_fn=lambda items, _org, archived_only=False: ([], {}) if archived_only else (items, {}),
             )
-            self.assertEqual(detail["chatSyncState"], {"enabled": True, "status": "error", "reason": "cdp_down", "canCatchUp": False})
+            self.assertEqual({k: v for k, v in detail["chatSyncState"].items() if k != "revision"}, {"enabled": True, "status": "error", "reason": "cdp_down", "canCatchUp": False})
+            self.assertGreater(detail["chatSyncState"]["revision"], 0)
 
 
 class HostChannelConfigAndGatingTests(unittest.TestCase):
@@ -509,9 +491,13 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
             release = threading.Event()
             rerun = threading.Event()
             calls: list[tuple[Path, str]] = []
+            workers = []
 
             def _hook(base: Path, group_id: str) -> None:
+                workers.append(threading.current_thread())
                 calls.append((base, group_id))
+                upsert_turns(base, chat_id="c2" if group_id == "g2" else "c1",
+                             task_group_id=group_id, turns=[{"user_text": group_id}])
                 if group_id == "g2":
                     rerun.set()
                 else:
@@ -533,12 +519,14 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
             save_multi_engine_config(
                 state_dir, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True}
             )
-            self.assertTrue(trigger_host_chat_sync_async(state_dir, task_group_id="g1"))
+            self.assertTrue(trigger_host_chat_sync_async(state_dir, chat_id="c1", task_group_id="g1"))
             self.assertTrue(started.wait(timeout=2.0))
             for _ in range(3):
                 self.assertFalse(trigger_host_chat_sync_async(state_dir, chat_id="c2", task_group_id="g2"))
             release.set()
             self.assertTrue(rerun.wait(2))
+            workers[-1].join(timeout=2)
+            self.assertFalse(workers[-1].is_alive())
             self.assertEqual([group for _, group in calls], ["g1", "g2"])
 
     def test_host_quota_subswitch_disables_web2_snapshot_and_fetch(self) -> None:
@@ -634,7 +622,12 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
     def test_probe_settled_edge_triggers_notify_once_and_ignores_cold_start(self) -> None:
         gemini_chat_probe.clear_cached_gemini_chat()
         try:
-            with patch.object(gemini_chat_probe, "_notify_turn_settled") as mock_notify:
+            directory = Path("fixture")
+            with (
+                patch.object(gemini_chat_probe, "_is_test_or_disabled", return_value=False),
+                patch("gemini_bridge.settings.state_dir", return_value=directory),
+                patch.object(chat_sync_scheduler, "enqueue_card_sync") as mock_notify,
+            ):
                 # Cold start without ever observing is_generating=True must not trigger.
                 gemini_chat_probe.set_cached_gemini_chat(
                     "chat_cold", "冷启动会话", turn_prompt="冷启动问题",
@@ -660,7 +653,10 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
                     "chat_edge", "边沿测试", turn_prompt="帮我写代码",
                     is_generating=False, reply_settled=True, now=22.0,
                 )
-                mock_notify.assert_called_once_with("chat_edge", "边沿测试")
+                mock_notify.assert_called_once_with(
+                    directory, chat_id="chat_edge", chat_title="边沿测试", settled=True,
+                    target_turn_id=gemini_chat_probe.compute_turn_id("chat_edge", "帮我写代码"),
+                )
 
                 # Repeated reply_settled=True does not re-trigger.
                 gemini_chat_probe.set_cached_gemini_chat(
@@ -684,7 +680,10 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
                     is_generating=False, reply_settled=False, now=36.0,
                 )
                 self.assertEqual(mock_notify.call_count, 2)
-                self.assertEqual(mock_notify.call_args_list[1].args, ("chat_edge", "边沿测试"))
+                mock_notify.assert_called_with(
+                    directory, chat_id="chat_edge", chat_title="边沿测试", settled=True,
+                    target_turn_id=gemini_chat_probe.compute_turn_id("chat_edge", "第二轮问题"),
+                )
                 gemini_chat_probe.set_cached_gemini_chat(
                     "chat_edge", "边沿测试", turn_prompt="第二轮问题",
                     is_generating=False, reply_settled=False, now=37.0,

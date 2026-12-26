@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from . import gemini_client_state as client_state
 from .gemini_uia import (
     CLSID_CUIAUTOMATION,
     IID_IUIAUTOMATION,
@@ -94,22 +95,17 @@ def _truncate_display_width(text: str, max_width: int) -> str:
 
 _REPLY_SETTLED_LABELS = REPLY_SETTLED_LABELS
 _UIA_TAB_INSTANCE_ID = "uia-desktop"
-TURN_IDLE_SETTLE_SECONDS = 4.0
+TURN_IDLE_SETTLE_SECONDS = client_state.TURN_IDLE_SETTLE_SECONDS
 _EXT_CHAT_STATE_FILE = "ext_chat_state.json"
 EXT_CHAT_STATE_TTL_SECONDS = 15.0
 
 _EMPTY_CHAT: dict[str, Any] = {
     "chatId": "", "chatTitle": "", "turnId": "", "turnPrompt": "",
     "turnTitle": "", "url": "", "isGenerating": False,
+    "replySettled": False, "awaitingConsent": False, "domTurnSeq": None, "tabInstanceId": "",
 }
-_CACHE_LOCK = threading.Lock()
-_PROBE_LOCK = threading.Lock()
-_CACHE_VERSION = 0
-_CACHE_TS: float = 0.0
-_CACHE_VALUE: dict[str, Any] = dict(_EMPTY_CHAT)
-_CHAT_TURN_STATE: dict[str, dict[str, Any]] = {}
-_CHAT_SEEN_BASE_TIDS: dict[str, dict[str, str]] = {}
-_LAST_EPOCH_INT = 0
+_PROBE_LOCK = threading.RLock()
+_CACHE_TS = 0.0  # Monotonic retry throttle for empty UIA results only.
 _EXT_STATE_SIG: tuple[str, int, int, int] | None = None
 
 
@@ -203,52 +199,15 @@ def compute_turn_id(chat_id: str | None, raw_prompt: str | None) -> str:
     return hashlib.sha1(f"{c}\n{p}".encode("utf-8")).hexdigest()[:12]
 
 
-def _encode_base36(value: int) -> str:
-    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
-    n = max(1, int(value))
-    chars: list[str] = []
-    while n:
-        n, rem = divmod(n, 36)
-        chars.append(alphabet[rem])
-    return "".join(reversed(chars))
-
-
-def _record_seen_base_tid_locked(cid: str, base_tid: str, active_tid: str) -> None:
-    if not cid or not base_tid or not active_tid:
-        return
-    bucket = _CHAT_SEEN_BASE_TIDS.setdefault(cid, {})
-    bucket[base_tid] = active_tid
-    if len(bucket) > 128:
-        bucket.pop(next(iter(bucket)))
-    if len(_CHAT_SEEN_BASE_TIDS) > 64:
-        _CHAT_SEEN_BASE_TIDS.pop(next(iter(_CHAT_SEEN_BASE_TIDS)))
-
-
-def _next_epoch_turn_id_locked(base_tid: str, prev_tid: str) -> str:
-    global _LAST_EPOCH_INT
-    candidate_int = max(int(time.time()), _LAST_EPOCH_INT + 1)
-    while True:
-        _LAST_EPOCH_INT = candidate_int
-        nxt = f"{base_tid}@{_encode_base36(candidate_int)}"
-        if nxt != prev_tid:
-            return nxt
-        candidate_int += 1
-
-
 def reset_turn_epoch_state() -> None:
-    """Clear in-memory turn epoch state (primarily for deterministic unit tests)."""
-    global _LAST_EPOCH_INT, _EXT_STATE_SIG
-    with _CACHE_LOCK:
-        _CHAT_TURN_STATE.clear()
-        _CHAT_SEEN_BASE_TIDS.clear()
-        _LAST_EPOCH_INT = 0
-        _EXT_STATE_SIG = None
+    global _EXT_STATE_SIG
+    client_state.reset_turn_epoch_state()
+    _EXT_STATE_SIG = None
 
 
 def peek_cached_chat_id() -> str:
     """Return the currently cached chatId without disk sync or UIA probing."""
-    with _CACHE_LOCK:
-        return str(_CACHE_VALUE.get("chatId") or "").strip()
+    return (client_state.peek_active_snapshot(None) or {}).get("chatId", "")
 
 
 def _ext_chat_state_path(directory: Path | None = None) -> Path | None:
@@ -325,137 +284,47 @@ def _sync_extension_chat_state_from_disk(
     if (wall_now - st.st_mtime) > EXT_CHAT_STATE_TTL_SECONDS:
         return False
     sig = (str(path), int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
-    with _CACHE_LOCK:
-        if _EXT_STATE_SIG == sig:
-            return False
+    if _EXT_STATE_SIG == sig:
+        return False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return False
     chats = data.get("chats") if isinstance(data, dict) else None
     latest_cid = str(data.get("latestChatId") or "").strip() if isinstance(data, dict) else ""
-    entry = chats.get(latest_cid) if isinstance(chats, dict) and latest_cid else None
-    if not isinstance(entry, dict):
+    if not isinstance(chats, dict):
         return False
-    updated_at = float(entry.get("updatedAt") or 0.0)
-    if updated_at <= 0.0 or (wall_now - updated_at) > EXT_CHAT_STATE_TTL_SECONDS:
-        return False
-    with _CACHE_LOCK:
-        _EXT_STATE_SIG = sig
-    raw_seq = entry.get("domTurnSeq")
-    set_cached_gemini_chat(
-        str(entry.get("chatId") or latest_cid),
-        str(entry.get("chatTitle") or ""),
-        str(entry.get("url") or ""),
-        turn_prompt=str(entry.get("turnPrompt") or ""),
-        is_generating=bool(entry.get("isGenerating", False)),
-        reply_settled=bool(entry.get("replySettled", False)),
-        awaiting_consent=bool(entry.get("awaitingConsent", False)),
-        dom_turn_seq=raw_seq if type(raw_seq) is int and raw_seq >= 0 else None,
-        tab_instance_id=str(entry.get("tabInstanceId") or ""),
-        busy=busy,
-    )
-    return True
-
-
-def _resolve_turn_id_locked(
-    chat_id: str,
-    turn_prompt: str,
-    *,
-    explicit_turn_id: str = "",
-    is_generating: bool = False,
-    reply_settled: bool = False,
-    awaiting_consent: bool = False,
-    dom_turn_seq: int | None = None,
-    tab_instance_id: str = "",
-    busy: bool = False,
-    now: float,
-) -> tuple[str, bool]:
-    cid = str(chat_id or "").strip()
-    tp = clean_turn_prompt(turn_prompt)
-    base_tid = compute_turn_id(cid, tp)
-    tab_id = str(tab_instance_id or "").strip()
-    if explicit_turn_id:
-        if cid and base_tid:
-            _record_seen_base_tid_locked(cid, base_tid, explicit_turn_id)
-            _CHAT_TURN_STATE[cid] = {
-                "base_tid": base_tid,
-                "active_tid": explicit_turn_id,
-                "settled": False,
-                "last_gen_true_ts": now if is_generating else 0.0,
-                "idle_since_ts": 0.0,
-                "dom_turn_seq": dom_turn_seq,
-                "tab_instance_id": tab_id,
-            }
-        return explicit_turn_id, False
-    if not base_tid:
-        return "", False
-    if not cid:
-        return base_tid, False
-
-    state = _CHAT_TURN_STATE.get(cid)
-    if state is None or state["base_tid"] != base_tid:
-        prev_seen_tid = _CHAT_SEEN_BASE_TIDS.get(cid, {}).get(base_tid)
-        active_tid = _next_epoch_turn_id_locked(base_tid, prev_seen_tid) if prev_seen_tid else base_tid
-        _record_seen_base_tid_locked(cid, base_tid, active_tid)
-        settled = bool((not is_generating) and reply_settled and (not busy) and (not awaiting_consent))
-        idle_since = (
-            now
-            if (not is_generating) and (not settled) and (not busy) and (not awaiting_consent)
-            else 0.0
+    changed = False
+    for cid, entry in chats.items():
+        if not cid or not isinstance(entry, dict):
+            continue
+        try:
+            stamp = float(entry.get("updatedAt") or 0)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if not 0 <= wall_now - stamp <= EXT_CHAT_STATE_TTL_SECONDS:
+            continue
+        old = client_state.get_chat_snapshot(cid)
+        if old and old["observedAt"] >= stamp:
+            continue
+        result = _publish_sample(
+            {**entry, "chatId": cid}, busy=busy, source="extension",
+            observed_at=stamp, activate=cid == latest_cid,
         )
-        _CHAT_TURN_STATE[cid] = {
-            "base_tid": base_tid,
-            "active_tid": active_tid,
-            "settled": settled,
-            "last_gen_true_ts": now if is_generating else 0.0,
-            "idle_since_ts": idle_since,
-            "dom_turn_seq": dom_turn_seq,
-            "tab_instance_id": tab_id,
-        }
-        return active_tid, False
+        changed |= result is not None
+    _EXT_STATE_SIG = sig
+    return changed
 
-    same_tab_same_seq = False
-    if dom_turn_seq is not None:
-        prev_seq = state.get("dom_turn_seq")
-        prev_tab = str(state.get("tab_instance_id") or "")
-        same_tab = bool(tab_id and prev_tab and tab_id == prev_tab)
-        state["dom_turn_seq"] = dom_turn_seq
-        if tab_id:
-            state["tab_instance_id"] = tab_id
-        if same_tab and prev_seq is not None and dom_turn_seq > prev_seq and not busy:
-            state["active_tid"] = _next_epoch_turn_id_locked(base_tid, state["active_tid"])
-            _record_seen_base_tid_locked(cid, base_tid, state["active_tid"])
-            state["settled"] = False
-            state["idle_since_ts"] = 0.0
-            state["last_gen_true_ts"] = now if is_generating else 0.0
-            return state["active_tid"], False
-        same_tab_same_seq = bool(same_tab and prev_seq is not None and dom_turn_seq == prev_seq)
 
-    if is_generating:
-        state["last_gen_true_ts"] = now
-        state["idle_since_ts"] = 0.0
-        if state["settled"]:
-            if not same_tab_same_seq:
-                state["active_tid"] = _next_epoch_turn_id_locked(base_tid, state["active_tid"])
-                _record_seen_base_tid_locked(cid, base_tid, state["active_tid"])
-            state["settled"] = False
-        return state["active_tid"], False
-
-    was_settled = bool(state["settled"])
-    if busy or awaiting_consent:
-        state["idle_since_ts"] = 0.0
-    elif reply_settled:
-        state["settled"] = True
-    elif same_tab_same_seq:
-        state["idle_since_ts"] = 0.0
-    else:
-        if state["idle_since_ts"] <= 0.0:
-            state["idle_since_ts"] = now
-        elif (now - state["idle_since_ts"]) >= TURN_IDLE_SETTLE_SECONDS:
-            state["settled"] = True
-    newly_settled = (not was_settled) and bool(state["settled"]) and (float(state.get("last_gen_true_ts") or 0.0) > 0.0)
-    return state["active_tid"], newly_settled
+def _publish_sample(sample: dict[str, Any], *, busy: bool | Callable[[str], bool], **options):
+    cid = str(sample.get("chatId") or "").strip()
+    return client_state.publish_observation(
+        cid, sample.get("chatTitle", ""), sample.get("url", ""),
+        turn_prompt=sample.get("turnPrompt", ""), is_generating=sample.get("isGenerating", False),
+        reply_settled=sample.get("replySettled", False), awaiting_consent=sample.get("awaitingConsent", False),
+        dom_turn_seq=sample.get("domTurnSeq"), tab_instance_id=sample.get("tabInstanceId", ""),
+        busy=_resolve_busy(busy, cid), **options,
+    )
 
 
 def notify_turn_tool_start(
@@ -465,24 +334,7 @@ def notify_turn_tool_start(
     turn_id: str = "",
     busy: bool = False,
 ) -> str:
-    """Advance turn epoch if a new tool call arrives after the previous turn already settled."""
-    cid = str(chat_id or "").strip()
-    tp = clean_turn_prompt(turn_prompt)
-    base_tid = compute_turn_id(cid, tp) if tp else ""
-    with _CACHE_LOCK:
-        state = _CHAT_TURN_STATE.get(cid) if cid else None
-        if state is not None and (not base_tid or state["base_tid"] == base_tid):
-            if state["settled"] and not busy:
-                state["active_tid"] = _next_epoch_turn_id_locked(state["base_tid"], state["active_tid"])
-                _record_seen_base_tid_locked(cid, state["base_tid"], state["active_tid"])
-                state["settled"] = False
-            elif busy:
-                state["settled"] = False
-            state["idle_since_ts"] = 0.0
-            if _CACHE_VALUE.get("chatId") == cid:
-                _CACHE_VALUE["turnId"] = state["active_tid"]
-            return state["active_tid"]
-    return str(turn_id or "").strip() or base_tid
+    return client_state.notify_turn_tool_start(chat_id, turn_prompt, turn_id=turn_id, busy=busy)
 
 
 def _is_test_or_disabled() -> bool:
@@ -493,23 +345,16 @@ def _is_test_or_disabled() -> bool:
     return False
 
 
-def _notify_turn_settled(chat_id: str, chat_title: str = "") -> None:
-    """Trigger delayed background host chat sync when a generating turn settles."""
-    cid = str(chat_id or "").strip()
-    if not cid or _is_test_or_disabled():
+def _on_state_event(event: dict[str, Any]) -> None:
+    if event["type"] != "turn_settled" or _is_test_or_disabled():
         return
-    try:
-        from ..settings import state_dir
-        from .host_chat_sync import trigger_host_chat_sync_async
+    from ..settings import state_dir
+    from .host_chat_sync import notify_turn_settled
 
-        trigger_host_chat_sync_async(
-            state_dir(),
-            chat_id=cid,
-            chat_title=str(chat_title or "").strip(),
-            delay_sec=1.5,
-        )
-    except Exception:
-        return
+    notify_turn_settled(state_dir(), chat_id=event["chatId"], chat_title=event["chatTitle"])
+
+
+client_state.subscribe_state_events(_on_state_event)
 
 
 def probe_gemini_chat_uia(hwnd: int = 0, *, busy: bool | Callable[[str], bool] = False) -> dict[str, Any]:
@@ -561,32 +406,18 @@ def probe_gemini_chat_uia(hwnd: int = 0, *, busy: bool | Callable[[str], bool] =
                             ctypes, uia, el, _vt, _release, _bstr_prop, is_permission_choice=permission_choice
                         )
                         turn_prompt = clean_turn_prompt(raw_prompt)
-                        is_busy = _resolve_busy(busy, cid)
-                        settled_notify: tuple[str, str] | None = None
-                        with _CACHE_LOCK:
-                            turn_id, newly_settled = _resolve_turn_id_locked(
-                                cid,
-                                turn_prompt,
-                                is_generating=is_generating,
-                                reply_settled=reply_settled,
-                                awaiting_consent=awaiting_consent,
-                                dom_turn_seq=dom_turn_seq,
-                                tab_instance_id=_UIA_TAB_INSTANCE_ID if dom_turn_seq is not None else "",
-                                busy=is_busy,
-                                now=time.monotonic(),
-                            )
-                            if newly_settled and cid:
-                                settled_notify = (cid, title)
-                        if settled_notify is not None:
-                            _notify_turn_settled(settled_notify[0], settled_notify[1])
                         res = {
                             "chatId": cid,
                             "chatTitle": title,
-                            "turnId": turn_id,
+                            "turnId": compute_turn_id(cid, turn_prompt),
                             "turnPrompt": turn_prompt,
                             "turnTitle": summarize_turn_prompt(turn_prompt),
                             "url": url,
                             "isGenerating": bool(is_generating),
+                            "replySettled": bool(reply_settled),
+                            "awaitingConsent": bool(awaiting_consent),
+                            "domTurnSeq": dom_turn_seq,
+                            "tabInstanceId": _UIA_TAB_INSTANCE_ID if dom_turn_seq is not None else "",
                         }
                         if cid:
                             return res
@@ -621,104 +452,50 @@ def set_cached_gemini_chat(
     busy: bool | Callable[[str], bool] = False,
     now: float | None = None,
 ) -> None:
-    global _CACHE_TS, _CACHE_VALUE, _CACHE_VERSION
+    global _CACHE_TS
     cid = str(chat_id or "").strip()
-    tp = clean_turn_prompt(turn_prompt)
-    explicit_tid = str(turn_id or "").strip()
-    clean_title = clean_gemini_chat_title(chat_title, max_len=80)
-    clean_url = str(url or "").strip()
-    sample_now = time.monotonic() if now is None else float(now)
-    is_busy = _resolve_busy(busy, cid)
-    settled_notify: tuple[str, str] | None = None
-    with _CACHE_LOCK:
-        if cid and _CACHE_VALUE.get("chatId") == cid:
-            if not tp:
-                tp = str(_CACHE_VALUE.get("turnPrompt") or "")
-            if not clean_title:
-                clean_title = str(_CACHE_VALUE.get("chatTitle") or "")
-            if not clean_url:
-                clean_url = str(_CACHE_VALUE.get("url") or "")
-        tid, newly_settled = _resolve_turn_id_locked(
-            cid,
-            tp,
-            explicit_turn_id=explicit_tid,
-            is_generating=bool(is_generating),
-            reply_settled=bool(reply_settled),
-            awaiting_consent=bool(awaiting_consent),
-            dom_turn_seq=dom_turn_seq,
-            tab_instance_id=tab_instance_id,
-            busy=is_busy,
-            now=sample_now,
-        )
-        if newly_settled and cid:
-            settled_notify = (cid, clean_title)
-        _CACHE_VERSION += 1
+    client_state.publish_observation(
+        cid, chat_title, url, turn_id=turn_id, turn_prompt=turn_prompt,
+        is_generating=is_generating, reply_settled=reply_settled, awaiting_consent=awaiting_consent,
+        dom_turn_seq=dom_turn_seq, tab_instance_id=tab_instance_id, busy=_resolve_busy(busy, cid), now=now,
+    )
+    if not cid:
         _CACHE_TS = time.monotonic()
-        _CACHE_VALUE = {
-            "chatId": cid,
-            "chatTitle": clean_title,
-            "turnId": tid,
-            "turnPrompt": tp,
-            "turnTitle": summarize_turn_prompt(tp),
-            "url": clean_url,
-            "isGenerating": bool(is_generating),
-        }
-    if settled_notify is not None:
-        _notify_turn_settled(settled_notify[0], settled_notify[1])
 
 
 def clear_cached_gemini_chat() -> None:
-    global _CACHE_TS, _CACHE_VALUE, _CACHE_VERSION, _LAST_EPOCH_INT, _EXT_STATE_SIG
-    with _CACHE_LOCK:
-        _CACHE_VERSION += 1
-        _CACHE_TS = 0.0
-        _CACHE_VALUE = dict(_EMPTY_CHAT)
-        _CHAT_TURN_STATE.clear()
-        _CHAT_SEEN_BASE_TIDS.clear()
-        _LAST_EPOCH_INT = 0
-        _EXT_STATE_SIG = None
+    global _CACHE_TS, _EXT_STATE_SIG
+    client_state.reset_turn_epoch_state(clear_snapshots=True)
+    _CACHE_TS = 0.0
+    _EXT_STATE_SIG = None
 
 
 def peek_cached_gemini_chat(
     *, max_age: float = 5.0, busy: bool | Callable[[str], bool] = False,
 ) -> dict[str, Any] | None:
-    """Return cached active Gemini chat without triggering a UIA probe."""
-    _sync_extension_chat_state_from_disk(busy=busy)
-    now = time.monotonic()
-    with _CACHE_LOCK:
-        if _CACHE_TS > 0 and (now - _CACHE_TS) <= max_age:
-            return dict(_CACHE_VALUE)
-    return None
+    """Read only the in-memory observation, without disk access or UIA."""
+    return client_state.peek_active_snapshot(max_age)
 
 
 def get_active_gemini_chat(
     *, max_age: float = 2.0, force: bool = False, busy: bool | Callable[[str], bool] = False,
 ) -> dict[str, Any]:
     """Return cached active Gemini chat context, probing via UIA at most once per ``max_age``."""
-    global _CACHE_TS, _CACHE_VALUE, _CACHE_VERSION
+    global _CACHE_TS
     if not force:
         _sync_extension_chat_state_from_disk(busy=busy)
-    if not force and _is_test_or_disabled():
-        with _CACHE_LOCK:
-            if _CACHE_TS > 0:
-                return dict(_CACHE_VALUE)
-        return dict(_EMPTY_CHAT)
-
-    now = time.monotonic()
-    with _CACHE_LOCK:
-        version = _CACHE_VERSION
-        ttl = max_age if _CACHE_VALUE.get("chatId") else min(max_age, .15)
-        if not force and _CACHE_TS > 0 and (now - _CACHE_TS) <= ttl:
-            return dict(_CACHE_VALUE)
+    version = client_state.get_snapshot_revision()
+    if not force:
+        if _is_test_or_disabled():
+            return client_state.get_active_snapshot(None) or dict(_EMPTY_CHAT)
+        cached = client_state.get_active_snapshot(max_age)
+        if cached and (cached["chatId"] or time.monotonic() - _CACHE_TS <= .15):
+            return cached
 
     with _PROBE_LOCK:
-        with _CACHE_LOCK:
-            if version != _CACHE_VERSION:
-                return dict(_CACHE_VALUE)
-        probed = probe_gemini_chat_uia(busy=busy) if (callable(busy) or busy) else probe_gemini_chat_uia()
-        with _CACHE_LOCK:
-            if version == _CACHE_VERSION:
+        if version == client_state.get_snapshot_revision():
+            probed = probe_gemini_chat_uia(busy=busy) if (callable(busy) or busy) else probe_gemini_chat_uia()
+            result = _publish_sample(probed, busy=busy, source="uia", expected_revision=version)
+            if result and not result["chatId"]:
                 _CACHE_TS = time.monotonic()
-                _CACHE_VALUE = dict(probed)
-                _CACHE_VERSION += 1
-            return dict(_CACHE_VALUE)
+        return client_state.get_active_snapshot(None) or dict(_EMPTY_CHAT)

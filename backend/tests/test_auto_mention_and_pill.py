@@ -146,8 +146,9 @@ class TestAutoMentionStateMachine(unittest.TestCase):
         self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=13.0))
         self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=20.0))
 
-        # 4a. Recovery via sending a message (is_generating=True clears backoff and allows immediate draft @)
-        self.assertTrue(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=22.0))
+        # 4a. Sending clears backoff but injection waits for generation to stop.
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=22.0))
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=22.2))
         self.assertFalse(
             sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="@ArcPilot ", has_mention=True), now=22.5)
         )
@@ -181,12 +182,11 @@ class TestAutoMentionStateMachine(unittest.TestCase):
             sm.evaluate(_blank_focused_snap(chat, editor_blank=True, has_mention=True), now=10.0)
         )
 
-        # Valid immediate draft injection even while generating at t=10.0
-        self.assertTrue(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=10.0))
-        # Cooldown (< 1.8s) blocks back-to-back injection, then recovers at t=11.9
-        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=10.5))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=10.0))
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=10.5))
+        sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="draft"), now=11.0)
         self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=11.5))
-        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=11.9))
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=12.4))
 
     def test_persistence_round_trip_and_max_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

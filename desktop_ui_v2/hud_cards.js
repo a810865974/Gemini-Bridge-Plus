@@ -558,6 +558,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         if (!tr) { out += "\n"; continue; }
         const steps = Array.isArray(tr.steps) ? tr.steps : [];
         const cpLen = Array.isArray(tr.checkpointIds) ? tr.checkpointIds.length : 0;
+        out += `\x1f${tr.chatSyncState?.status || ""}\x1f${tr.chatSyncState?.revision ?? 0}`;
         const u = tr.usageSummary;
         const uSig = u && typeof u === "object"
           ? `${u.totalTokens ?? ""}/${u.inputTokens ?? ""}/${u.outputTokens ?? ""}/${u.cachedTokens ?? ""}/${u.engine ?? ""}/${_quotaSig(u.quotaAfter)}`

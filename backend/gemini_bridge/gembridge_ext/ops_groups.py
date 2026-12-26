@@ -1205,11 +1205,27 @@ def _can_join_turn_group(cur: dict[str, Any], item: dict[str, Any]) -> bool:
     return gap <= OPS_IDLE_GAP_SECONDS
 
 
-def _apply_active_chat_generating(
-    groups: list[dict[str, Any]], active_chat: dict[str, Any] | None,
-) -> None:
-    """Keep the current conversation turn active while Gemini is generating between tool calls."""
-    if not (isinstance(active_chat, dict) and active_chat.get("isGenerating") and groups):
+ChatSnapshots = dict[str, Any] | list[dict[str, Any]] | tuple[dict[str, Any], ...] | None
+
+
+def _apply_active_chat_generating(groups: list[dict[str, Any]], active_chat: ChatSnapshots) -> None:
+    """Keep generating turns active between tool calls, independently of focus."""
+    if not groups or not active_chat:
+        return
+    if isinstance(active_chat, dict):
+        if "isGenerating" in active_chat:
+            _mark_generating_turn(groups, active_chat)
+            return
+        snapshots = active_chat.values()
+    else:
+        snapshots = active_chat
+    for snap in snapshots:
+        if isinstance(snap, dict) and snap.get("chatId"):
+            _mark_generating_turn(groups, snap, strict=True)
+
+
+def _mark_generating_turn(groups: list[dict[str, Any]], active_chat: dict[str, Any], *, strict: bool = False) -> None:
+    if not active_chat.get("isGenerating"):
         return
     live_tid = str(active_chat.get("turnId") or "").strip()
     live_cid = str(active_chat.get("chatId") or "").strip()
@@ -1219,7 +1235,7 @@ def _apply_active_chat_generating(
         for g in reversed(groups):
             if (
                 g.get("turnId") == live_tid
-                and (not live_cid or not g.get("chatId") or g.get("chatId") == live_cid)
+                and (g.get("chatId") == live_cid or (not strict and (not live_cid or not g.get("chatId"))))
             ):
                 matched_live = g
                 break
@@ -1243,7 +1259,7 @@ def _group_steps_into_turns(
     attached_ids: set[int],
     *,
     lang: str,
-    active_chat: dict[str, Any] | None,
+    active_chat: ChatSnapshots,
 ) -> list[dict[str, Any]]:
     """Stage 3: State-machine turn grouping with soft-seal and active-turn anti-flicker."""
     grouped_followups: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
@@ -1423,7 +1439,7 @@ def build_ops_groups(
     limit: int = 40,
     lang: str = "zh-CN",
     include_heavy_previews: bool = True,
-    active_chat: dict[str, Any] | None = None,
+    active_chat: ChatSnapshots = None,
 ) -> dict[str, Any]:
     """Group active calls & completed activity into task cards (Scheme A)."""
     steps, source = _prepare_ops_steps(active_calls, recent_activity)

@@ -13,6 +13,12 @@ import threading
 import time
 from typing import Any
 
+from .chat_sync_store import (
+    SCHEMA_SQL as _SYNC_SCHEMA_SQL, bump_revision,
+    get_card_sync_state as get_card_sync_state, get_chat_revision as get_chat_revision,
+    get_sync_status as get_sync_status, list_card_sync_states as list_card_sync_states,
+    record_sync_status as record_sync_status,
+)
 from .redactor import redact_text
 
 _DB_FILENAME = "chat_transcripts.sqlite3"
@@ -27,11 +33,7 @@ _ALLOWED_MEDIA_EXTS = frozenset({"webp", "png", "jpg", "jpeg"})
 _MEDIA_REL_RE = re.compile(r"^chat_media/[0-9a-f]{32}\.(?:webp|png|jpe?g)$")
 _LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.Lock] = {}
-_SYNC_STATUS_GUARD = threading.Lock()
-_SYNC_STATUS_BY_DIR: dict[str, dict[str, Any]] = {}
-_SYNC_ACTIVE_TTL_SEC = 20.0
-_SYNC_ERROR_TTL_SEC = 120.0
-_VALID_SYNC_STATUSES = frozenset({"syncing", "done", "error", "idle"})
+
 _NEWLINE_RE = re.compile(r"\r\n?")
 _HASH_MENTION_RE = re.compile(
     r"^(?:\s*@?(?:ArcPilot|LocalPilot|Gemini\s+Bridge(?:\s+Plus)?)(?=$|[\s,，:：、\u4e00-\u9fff])[\s,，:：、]*)+",
@@ -44,6 +46,7 @@ CREATE TABLE IF NOT EXISTS chat_turns (
     chat_id TEXT NOT NULL,
     chat_title TEXT NOT NULL DEFAULT '',
     task_group_id TEXT NOT NULL DEFAULT '',
+    turn_id TEXT NOT NULL DEFAULT '',
     turn_hash TEXT NOT NULL,
     user_text TEXT NOT NULL,
     assistant_text TEXT NOT NULL,
@@ -84,9 +87,12 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=2.0)
     try:
         conn.row_factory = sqlite3.Row
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='chat_turns'").fetchone():
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='card_sync'").fetchone():
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(_SCHEMA_SQL)
+            conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_SQL + _SYNC_SCHEMA_SQL)
+            if "turn_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(chat_turns)")}:
+                conn.execute("ALTER TABLE chat_turns ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''")
+            conn.commit()
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
     except Exception:
@@ -115,6 +121,13 @@ def compute_turn_hash(
     a_norm = " ".join(a_raw.split())
     payload = f"{u_norm}\0{a_norm}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:32]
+
+
+def storage_turn_hash(turn_hash: str, turn_id: str = "") -> str:
+    tid = str(turn_id or "").strip()
+    if "@" in tid:
+        return compute_turn_hash(f"{turn_hash}\x00{tid}", "", already_redacted=True)
+    return turn_hash
 
 
 def _escape_like(text: str) -> str:
@@ -289,11 +302,13 @@ def bind_late_groups(state_dir: Path, chat_id: str, pending: list[dict[str, Any]
         for row in matches:
             group = row["task_group_id"]
             updated = conn.execute(
-                "UPDATE chat_turns SET task_group_id=? WHERE id=? AND chat_id=? AND task_group_id=''",
-                (group, row["id"], chat_id),
+                "UPDATE chat_turns SET task_group_id=?,turn_id=? WHERE id=? AND chat_id=? AND task_group_id=''",
+                (group, row["turn_id"], row["id"], chat_id),
             )
             if updated.rowcount:
                 _bind_pending(conn, chat_id, group, row["id"])
+        if conn.total_changes:
+            bump_revision(conn)
         conn.commit()
 
 
@@ -318,6 +333,8 @@ def upsert_turns(
     task_group_id: str = "",
 ) -> dict[str, Any]:
     """Redact and idempotently persist chat turns into <state_dir>/chat_transcripts.sqlite3."""
+    from .gemini_chat_probe import compute_turn_id
+
     clean_chat_id = str(chat_id or "").strip()
     total = len(turns) if isinstance(turns, list) else 0
     if not clean_chat_id or total == 0:
@@ -352,12 +369,14 @@ def upsert_turns(
             raw_summary = str(item.get("ai_summary") or "")
             safe_summary = _normalize_text(redact_text(raw_summary, state_dir=base)) if raw_summary else ""
             group = str(item.get("task_group_id", clean_group_id) or "").strip()
+            turn_id = str(item.get("turn_id") or compute_turn_id(clean_chat_id, raw_user))
             if not redacted_assistant and item.get("image_key"):
                 turn_hash = str(item["image_key"])
             elif not redacted_user and not redacted_assistant:
                 turn_hash = compute_turn_hash("", " ".join(m["path"] for m in safe_media), already_redacted=True)
-            else:
+            elif "@" not in turn_id:
                 turn_hash = known.get(turn_hash, turn_hash)
+            turn_hash = storage_turn_hash(turn_hash, turn_id)
             raw_ts = item.get("created_ts")
             try:
                 turn_ts = float(raw_ts) if raw_ts is not None and float(raw_ts) > 0 else time.time()
@@ -367,14 +386,15 @@ def upsert_turns(
             cur = conn.execute(
                 """
                 INSERT INTO chat_turns (
-                    chat_id, chat_title, task_group_id, turn_hash,
+                    chat_id, chat_title, task_group_id, turn_id, turn_hash,
                     user_text, assistant_text, ai_summary, media_json, created_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(chat_id,turn_hash) DO NOTHING
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(chat_id,turn_hash) DO NOTHING
                 """,
                 (
                     clean_chat_id,
                     safe_title,
                     group,
+                    turn_id,
                     turn_hash,
                     redacted_user,
                     redacted_assistant,
@@ -402,12 +422,15 @@ def upsert_turns(
                     media_json = json.dumps(existing, ensure_ascii=False, separators=(",", ":"))
                 conn.execute("""
                     UPDATE chat_turns SET task_group_id=COALESCE(NULLIF(task_group_id,''),?),
+                        turn_id=CASE WHEN task_group_id='' OR (task_group_id=? AND turn_id='')
+                                     THEN COALESCE(NULLIF(?,''),turn_id) ELSE turn_id END,
                         media_json=? WHERE id=?
-                """, (group, media_json, own_id))
+                """, (group, group, turn_id, media_json, own_id))
                 if row["task_group_id"]:
                     continue
             if group and item.get("bind_pending"):
                 _bind_pending(conn, clean_chat_id, group, own_id)
+        bump_revision(conn)
         conn.commit()
 
     return {"inserted": inserted, "skipped": skipped, "total": total, "inserted_ids": inserted_ids}
@@ -431,6 +454,8 @@ def update_turn_summary(state_dir: Path, turn_id: int, ai_summary: str, *, only_
             "UPDATE chat_turns SET ai_summary = ? WHERE id = ? AND (?=0 OR ai_summary='')",
             (safe_summary, clean_id, only_empty),
         )
+        if cur.rowcount:
+            bump_revision(conn)
         conn.commit()
         return cur.rowcount > 0
 
@@ -542,55 +567,3 @@ def list_turns_for_card(state_dir: Path, *, task_group_id: str, chat_id: str = "
             (group, cid, cid),
         ).fetchall()
     return [_row_to_dict(row) for row in rows]
-
-
-def record_sync_status(
-    state_dir: Path,
-    *,
-    status: str,
-    task_group_id: str = "",
-    chat_id: str = "",
-    reason: str = "",
-) -> None:
-    """Record the latest in-memory host chat sync status for state_dir."""
-    clean_status = str(status or "").strip().lower()
-    if clean_status not in _VALID_SYNC_STATUSES:
-        clean_status = "idle"
-    key = str(Path(state_dir).resolve())
-    entry = {
-        "status": clean_status,
-        "reason": redact_text(str(reason or ""), state_dir=state_dir)[:160],
-        "taskGroupId": str(task_group_id or "").strip(),
-        "chatId": str(chat_id or "").strip(),
-        "ts": time.time(),
-    }
-    with _SYNC_STATUS_GUARD:
-        _SYNC_STATUS_BY_DIR[key] = entry
-
-
-def get_sync_status(
-    state_dir: Path,
-    *,
-    task_group_id: str = "",
-    chat_id: str = "",
-) -> dict[str, Any]:
-    """Return the latest in-memory host chat sync status for state_dir/card."""
-    key = str(Path(state_dir).resolve())
-    with _SYNC_STATUS_GUARD:
-        entry = dict(_SYNC_STATUS_BY_DIR.get(key) or {})
-    q_group = str(task_group_id or "").strip()
-    q_chat = str(chat_id or "").strip()
-    if not entry:
-        return {"status": "idle", "reason": "", "taskGroupId": "", "chatId": "", "ts": 0.0}
-    age = max(0.0, time.time() - float(entry.get("ts") or 0.0))
-    status = str(entry.get("status") or "idle")
-    if age > (_SYNC_ACTIVE_TTL_SEC if status == "syncing" else _SYNC_ERROR_TTL_SEC):
-        return {"status": "idle", "reason": "", "taskGroupId": "", "chatId": "", "ts": 0.0}
-
-    rec_group = str(entry.get("taskGroupId") or "").strip()
-    rec_chat = str(entry.get("chatId") or "").strip()
-    if ((q_group and rec_group and q_group != rec_group) or
-            (q_chat and rec_chat and q_chat != rec_chat) or
-            ((q_group or q_chat) and not (rec_group or rec_chat))):
-        return {"status": "idle", "reason": "", "taskGroupId": "", "chatId": "", "ts": 0.0}
-    return entry

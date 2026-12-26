@@ -234,7 +234,8 @@ async def materialize_turn_media(
         raw_media = turn.pop("raw_media", None)
         if not isinstance(raw_media, list) or not raw_media:
             continue
-        saved_items: list[dict[str, Any]] = []
+        # Retain completed items if another image consumes the remaining budget.
+        saved_items = turn.setdefault("media", [])
         for item in raw_media:
             if not isinstance(item, dict):
                 continue
@@ -272,8 +273,6 @@ async def materialize_turn_media(
                     "height": item.get("height"),
                 }
             )
-        if saved_items:
-            turn["media"] = saved_items
 
 
 _CANVAS_EXPORT_JS = r"""

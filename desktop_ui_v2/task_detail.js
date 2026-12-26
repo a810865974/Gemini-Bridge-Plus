@@ -33,7 +33,10 @@
       "td.chatSyncSyncing": "收录中",
       "td.chatSyncPending": "待收录",
       "td.chatSyncOff": "未开启",
-      "td.chatSyncError": "异常",
+      "td.chatSyncError": "收录异常",
+      "td.chatSyncWaiting": "等待回复",
+      "td.chatSyncRetrying": "重试中",
+      "td.chatSyncPartial": "部分附件未保存，可补抓附件",
       "td.chatSyncSavedTip": "已收录 {count} 轮对话记录",
       "td.chatEmpty": "暂无本轮对话记录。可在「插件设置 → 主控浏览器通道」中开启「对话原文自动收集」。",
       "td.diffOld": "旧",
@@ -97,6 +100,9 @@
       "td.chatSyncPending": "Pending",
       "td.chatSyncOff": "Off",
       "td.chatSyncError": "Error",
+      "td.chatSyncWaiting": "Waiting for reply",
+      "td.chatSyncRetrying": "Retrying",
+      "td.chatSyncPartial": "Some attachments are missing. Retry attachment capture.",
       "td.chatSyncSavedTip": "Saved {count} conversation turn(s)",
       "td.chatEmpty": 'No conversation transcript recorded for this task yet. Enable "Auto-collect host chat transcripts" under Extension Settings → Host Browser Channel.',
       "td.diffOld": "Old",
@@ -696,7 +702,8 @@
         ? window.taskDetailChat.renderChatView(state.chatTurns, {
           lang: state.lang, t, esc, formatTime: formatLocalTime,
           chatTitle: state.card.chatTitleFull || state.card.chatTitle || "",
-          canCatchUp: Boolean(!state.card?.isActive && state.chatSyncState?.canCatchUp && state.chatSyncState?.status !== "syncing"),
+          canCatchUp: Boolean(!state.card?.isActive && state.chatSyncState?.canCatchUp),
+          partial: state.chatSyncState?.status === "partial",
         })
         : `<div class="td-empty">${esc(t("td.chatEmpty"))}</div>`;
       window.opsChat.replaceCard(mainEl, chatTaskId, html, { skipUnchanged: true });
@@ -972,6 +979,7 @@
 
   let diffReqSeq = 0;
   let windowActionSeq = 0;
+  let catchUpRequest = null;
 
   const chatPoll = (typeof window !== "undefined" ? window.taskDetailChat : null)?.createChatPoller(state, dispatch, () => {
     renderSidebar();
@@ -980,6 +988,7 @@
   if (typeof window !== "undefined") window.addEventListener?.("pagehide", () => chatPoll?.stop());
 
   function prepareTaskSwitch(taskId) {
+    catchUpRequest = null;
     window.taskDetailChat?.closeMediaLightbox?.();
     chatPoll?.stop();
     resetRenderSignatures();
@@ -1023,8 +1032,7 @@
       if (finalizing && previous?.pendingFiles?.length && state.card) {
         state.card.pendingFiles = previous.pendingFiles;
       }
-      state.chatTurns = (opsRes.ok && opsRes.data && Array.isArray(opsRes.data.chatTurns)) ? opsRes.data.chatTurns : [];
-      state.chatSyncState = (opsRes.ok && opsRes.data && opsRes.data.chatSyncState) || null;
+      if (opsRes.ok && opsRes.data) window.taskDetailChat?.mergeChatPayload(state, opsRes.data);
       const cpIds = state.card?.checkpointIds || [];
       const needAsyncDiffs = deferDiffs && cpIds.length > 0;
       diffReqSeq++;
@@ -1162,23 +1170,17 @@
 
   async function catchUpChat() {
     const cid = state.card?.chatId;
-    const previous = state.chatSyncState;
-    if (!state.taskId || !cid || state.card?.isActive || !previous?.canCatchUp || previous.status === "syncing") return;
-    chatPoll?.stop();
-    const pending = { ...previous, status: "syncing", canCatchUp: false };
-    state.chatSyncState = pending;
-    renderSidebar();
-    renderMain();
+    const id = state.taskId;
+    if (!id || !cid || state.card?.isActive || !state.chatSyncState?.canCatchUp) return;
+    if (catchUpRequest?.id === id && catchUpRequest.cid === cid) return;
+    const request = catchUpRequest = { id, cid };
     const res = await dispatch("ops.detail", {
-      groupId: state.taskId, chatId: cid, chatOnly: true, catchUp: true, includeDiffs: false,
+      groupId: id, chatId: cid, chatOnly: true, catchUp: true, includeDiffs: false,
     }).catch(() => null);
-    if (state.chatSyncState !== pending) return;
-    if (res?.ok && res.data?.chatSyncState) {
-      if (Array.isArray(res.data.chatTurns)) state.chatTurns = res.data.chatTurns;
-      state.chatSyncState = res.data.chatSyncState;
-    } else {
-      state.chatSyncState = previous;
-    }
+    if (catchUpRequest !== request) return;
+    catchUpRequest = null;
+    if (id !== state.taskId || cid !== state.card?.chatId || !res?.ok || !res.data?.chatSyncState) return;
+    if (!window.taskDetailChat.mergeChatPayload(state, res.data)) return;
     renderSidebar();
     if (state.selectedView === "chat") renderMain();
     chatPoll?.start();

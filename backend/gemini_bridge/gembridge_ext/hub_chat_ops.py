@@ -10,7 +10,13 @@ import sys
 from typing import Any
 import webbrowser
 
-from .chat_transcripts import _ATTACHMENT_REL_RE, get_sync_status, list_turns_for_card
+from .chat_transcripts import (
+    _ATTACHMENT_REL_RE, get_card_sync_state, list_card_sync_states, list_turns_for_card,
+)
+
+
+def _can_catch_up(status, recorded):
+    return status in {"partial", "error"} or (not recorded and status == "missing")
 
 
 def open_chat_file(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -63,11 +69,12 @@ def _read_chat_db(path: Path):
 def _annotate_chat_catch_up(directory: Path, cards: list[dict[str, Any]]) -> None:
     for card in cards:
         card.pop("chatCanCatchUp", None)
+        card.pop("chatSyncState", None)
     ctrl, db = directory / "control.sqlite3", directory / "chat_transcripts.sqlite3"
     try:
         if not cards or not ctrl.is_file() or not _chat_sync_enabled(directory):
             return
-        by_chat: dict[str, set[str]] = {}
+        by_chat = {}
         with ExitStack() as stack:
             control = stack.enter_context(_read_chat_db(ctrl))
             transcript = stack.enter_context(_read_chat_db(db)) if db.is_file() else None
@@ -76,18 +83,25 @@ def _annotate_chat_catch_up(directory: Path, cards: list[dict[str, Any]]) -> Non
                 if not chat or card.get("isActive"):
                     continue
                 if chat not in by_chat:
-                    st = get_sync_status(directory, chat_id=chat)
-                    recent = set() if st["status"] == "syncing" else _recent_chat_groups(control, chat)
+                    recent = _recent_chat_groups(control, chat)
+                    states = {s["card_id"]: s for s in list_card_sync_states(directory, chat, recent)}
+                    recorded = set()
                     if recent and transcript:
                         params = ",".join("?" for _ in recent)
                         rows = transcript.execute(
                             f"SELECT DISTINCT task_group_id FROM chat_turns WHERE chat_id=? AND task_group_id IN ({params})",
                             (chat, *recent),
                         )
-                        recent.difference_update(row[0] for row in rows)
-                    by_chat[chat] = recent
-                if card.get("id") in by_chat[chat]:
-                    card["chatCanCatchUp"] = True
+                        recorded.update(row[0] for row in rows)
+                    by_chat[chat] = recent, states, recorded
+                recent, states, recorded = by_chat[chat]
+                group = card.get("id")
+                if group in recent:
+                    st = states.get(group, {})
+                    status = st.get("status", "missing")
+                    card["chatSyncState"] = {"status": status, "revision": st.get("revision", 0)}
+                    if _can_catch_up(status, group in recorded):
+                        card["chatCanCatchUp"] = True
     except (OSError, sqlite3.Error, ValueError):
         return
 
@@ -99,11 +113,9 @@ def _detail_chat_payload(directory: Path, card: dict[str, Any] | None) -> dict[s
     turns = []
     try:
         enabled = _chat_sync_enabled(directory)
+        st = get_card_sync_state(directory, chat, group)
         turns = list_turns_for_card(directory, task_group_id=group, chat_id=chat)
-        st = get_sync_status(directory, chat_id=chat)
-        if st["status"] != "syncing" and st.get("taskGroupId") not in ("", group, None):
-            st.update(status="idle", reason="")
-        if enabled and chat and group and st["status"] != "syncing" and not turns:
+        if enabled and chat and group and _can_catch_up(st["status"], bool(turns)):
             ctrl = directory / "control.sqlite3"
             if ctrl.is_file() and not card.get("isActive"):
                 with _read_chat_db(ctrl) as conn:
@@ -113,6 +125,7 @@ def _detail_chat_payload(directory: Path, card: dict[str, Any] | None) -> dict[s
     return {"chatTurns": turns, "chatSyncState": {
         "enabled": enabled,
         "status": st["status"],
+        "revision": st.get("revision", 0),
         "reason": st["reason"],
         "canCatchUp": can_catch_up,
     }}

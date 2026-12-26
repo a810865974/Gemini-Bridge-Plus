@@ -11,7 +11,8 @@ import time
 from typing import Any
 
 from . import hud_org, live_file_index, multi_engine, ops_groups, task_progress
-from .chat_transcripts import get_sync_status
+from .chat_sync_scheduler import enqueue_card_sync, resume_pending
+from .chat_transcripts import get_chat_revision
 from .hub_chat_ops import _annotate_chat_catch_up, _chat_sync_enabled, _detail_chat_payload
 from .checkpoints import CheckpointStore
 from .desktop_prefs import load_hud_max_items
@@ -31,13 +32,21 @@ def _hud_read(read, *args, **kwargs):
         return None
 
 
-def _active_chat_for_hud(*, probe: bool = True, store=None) -> dict[str, Any] | None:
+def _active_chat_for_hud(*, probe: bool = True, store=None) -> ops_groups.ChatSnapshots:
     try:
         from .gemini_chat_probe import get_active_gemini_chat, peek_cached_gemini_chat
+        from .gemini_client_state import list_chat_snapshots
 
-        busy_fn = getattr(store, "has_active_turn_work", None) if store is not None else None
+        busy_fn = getattr(store, "has_active_turn_work", None)
         busy = busy_fn if callable(busy_fn) else False
-        return get_active_gemini_chat(max_age=1.5, busy=busy) if probe else peek_cached_gemini_chat(max_age=5.0, busy=busy)
+        active = get_active_gemini_chat(max_age=1.5, busy=busy) if probe else peek_cached_gemini_chat(max_age=5.0)
+        # Bound stale Stop indicators when a background tab disappears without a final observation.
+        cutoff = time.time() - 180.0
+        background = [
+            snap for snap in list_chat_snapshots()
+            if snap["isGenerating"] and snap["observedAt"] >= cutoff and snap["chatId"] != (active or {}).get("chatId")
+        ]
+        return [*background, active] if active else background
     except Exception:
         return None
 
@@ -188,7 +197,7 @@ def _hud_state_version(
     *,
     instance: str | None,
     store,
-    active_chat: dict[str, Any] | None,
+    active_chat: ops_groups.ChatSnapshots,
     get_multi_engine_manager=None,
 ) -> str:
     """Compute a lightweight ETag/version signature for hud.batch 304 short-circuiting."""
@@ -201,23 +210,16 @@ def _hud_state_version(
     max_chats_norm = "" if max_chats_raw in (None, "") else str(max_chats_raw)
     include_timeline = bool(request.get("includeTimeline"))
     instance_str = str(instance or "")
-    chat_sig = (
-        (
-            str(active_chat.get("chatId") or ""),
-            str(active_chat.get("turnId") or ""),
-            bool(active_chat.get("isGenerating")),
-        )
-        if isinstance(active_chat, dict)
-        else None
+    snapshots = [active_chat] if isinstance(active_chat, dict) else active_chat or []
+    chat_sig = tuple(
+        (str(snap.get("chatId") or ""), str(snap.get("turnId") or ""), bool(snap.get("isGenerating")))
+        for snap in snapshots
     )
 
     live_jobs_sig = _live_jobs_state_sig(directory, get_multi_engine_manager)
 
-    sync = get_sync_status(directory)
     file_sigs = [
-        _stat_sig(directory / "chat_transcripts.sqlite3"),
-        _stat_sig(directory / "chat_transcripts.sqlite3-wal"),
-        (sync.get("chatId"), sync["status"]),
+        ("chat_revision", _hud_read(get_chat_revision, directory) or 0),
         _stat_sig(directory / "projects.json"),
         _stat_sig(directory / "desktop_prefs.json"),
         _stat_sig(directory / "hud_org.json"),
@@ -579,7 +581,7 @@ def _query_ops_group_cards(
     org: dict[str, Any],
     limit: int,
     max_items: int,
-    active_chat: dict[str, Any] | None,
+    active_chat: ops_groups.ChatSnapshots,
     ops_act,
     groups_fn,
     cards_fn,
@@ -657,6 +659,7 @@ def hud_batch(
     ctrl_path = directory / "control.sqlite3"
     store = _hud_read(get_store, ctrl_path, note_instance=instance or "") if _hud_read(ctrl_path.is_file) else None
 
+    _hud_read(resume_pending, directory)
     active_chat = _active_chat_for_hud(store=store)
     current_ver = _hud_state_version(
         directory,
@@ -976,11 +979,7 @@ def read_ops(
         if not card["id"] or not card["chatId"]:
             raise ValueError("missing chat scope")
         if request.get("catchUp") is True and _chat_sync_enabled(directory):
-            from .chat_transcripts import record_sync_status
-            from .host_chat_sync import trigger_host_chat_sync_async
-
-            record_sync_status(directory, status="syncing", task_group_id=card["id"], chat_id=card["chatId"])
-            trigger_host_chat_sync_async(directory, task_group_id=card["id"], chat_id=card["chatId"], skip_if_recorded=False)
+            enqueue_card_sync(directory, chat_id=card["chatId"], card_id=card["id"], manual=True)
         return _detail_chat_payload(directory, card)
 
     ops_act = ops_activity_fn or _ops_activity

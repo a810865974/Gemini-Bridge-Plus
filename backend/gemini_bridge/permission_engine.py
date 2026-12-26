@@ -178,7 +178,7 @@ class Permissions:
         auth.ticket_binding = self.ticket_binding
         mcp.permissions = self
         self.local_jobs = {}
-        self.background_jobs = set()
+        self.background_jobs = {}
         self.links = None
         self.sync_links()
         self.store.register_catalog(self.instance, dict(projects.config, plugins=plugins.metadata, capabilities=plugins.capabilities), self.links)
@@ -607,8 +607,9 @@ class Permissions:
                         status = state()
                         if status != "running" and call_id in self.background_jobs:
                             self.store.finish_tool_call(self.instance, call_id, status, background=True)
-                            self.background_jobs.remove(call_id)
+                            context = self.background_jobs.pop(call_id)
                             self.local_jobs.pop(call_id)
+                            self._notify_tool_finished(context)
                 except Exception:
                     logger.exception("Could not update local job state")
             await asyncio.sleep(.12)
@@ -699,9 +700,7 @@ class Permissions:
                 background = status == "running" and call_id in self.local_jobs
                 self._record_execution(cid, name, args, scope, approval_id, call_id, state, status,
                                        log, result, failure, background=background)
-                if background:
-                    self.background_jobs.add(call_id)
-                else:
+                if not background:
                     self.local_jobs.pop(call_id, None)
 
     def _prepare_execution(self, cid, name, args, scope, revision, approval_id, session):
@@ -765,17 +764,21 @@ class Permissions:
                 self.store.finish(db, approval, approval_status, summary, receipt, log, **context)
             if call is not None and not background:
                 self.store.close_tool_call(db, call, status)
-        if call is not None and not background:
-            try:
-                from .gembridge_ext.host_chat_sync import trigger_host_chat_sync_async
-                trigger_host_chat_sync_async(
-                    self.store.path.parent,
-                    chat_id=str(call["chat_id"] or ""),
-                    delay_sec=3.5,
-                    skip_if_recorded=True,
-                )
-            except Exception:
-                pass
+        # Keep the original identity across tab changes and deletion of the active call row.
+        identity = (str(call["chat_id"] or ""), str(call["turn_id"] or "")) if call is not None else ("", "")
+        if background:
+            self.background_jobs[call_id] = identity
+        elif call is not None:
+            self._notify_tool_finished(identity)
+
+    def _notify_tool_finished(self, identity):
+        try:
+            from .gembridge_ext.host_chat_sync import notify_tool_finished
+
+            chat_id, turn_id = identity
+            notify_tool_finished(self.store.path.parent, chat_id=chat_id, turn_id=turn_id)
+        except Exception:
+            logger.debug("Could not notify host chat sync", exc_info=True)
 
     async def _invoke_tool(self, tool, cid, name, args, scope, revision, signature, session=None):
         stamps = {path: stamp for path, stamp, *_ in signature} if scope.window_identity is None else {}

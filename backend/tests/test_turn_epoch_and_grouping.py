@@ -449,7 +449,8 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
 
                 # Simulate separate MCP/HUD process with empty in-memory cache
                 probe.clear_cached_gemini_chat()
-                snap1 = probe.peek_cached_gemini_chat()
+                self.assertIsNone(probe.peek_cached_gemini_chat())
+                snap1 = probe.get_active_gemini_chat()
                 self.assertIsNotNone(snap1)
                 self.assertEqual(snap1["chatId"], "chat_xproc")
                 self.assertTrue(snap1["isGenerating"])

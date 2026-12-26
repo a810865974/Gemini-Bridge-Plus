@@ -73,8 +73,9 @@
     const en = options.lang === "en";
     const list = Array.isArray(turns) ? turns : [];
 
-    const catchUp = options.canCatchUp && !options.syncing
-      ? `<button type="button" class="td-chat-load-more-btn" data-chat-catch-up="1">${en ? "Catch up chat" : "补录对话"}</button>`
+    const action = options.partial ? (en ? "Retry attachments" : "补抓附件") : (en ? "Catch up chat" : "补录对话");
+    const catchUp = options.canCatchUp
+      ? `<button type="button" class="td-chat-load-more-btn" data-chat-catch-up="1">${action}</button>`
       : "";
     const empty = () => {
       if (catchUp) return `<div class="td-empty td-host-chat-empty">${catchUp}</div>`;
@@ -175,23 +176,39 @@
     return `<div class="td-unified-stream td-host-chat-stream">${loadMoreHtml}${parts.join("")}</div>`;
   }
 
-  function renderChatNavPill(chatSub, { turns, syncState, t, esc, spinSvg }) {
-    if (!chatSub) return;
+  function chatPill(turns, syncState, t) {
     const n = Array.isArray(turns) ? turns.length : 0;
-    if (syncState?.status === "syncing") {
-      chatSub.className = "pill warn td-nav-pill td-status-running";
-      chatSub.innerHTML = `${spinSvg}<span>${esc(t("td.chatSyncSyncing"))}</span>`;
-      chatSub.title = t("td.chatSyncSyncing");
-    } else if (n > 0) {
-      chatSub.className = "pill ok td-nav-pill";
-      chatSub.textContent = t("td.chatTurnCount", { count: n });
-      chatSub.title = t("td.chatSyncSavedTip", { count: n });
-    } else {
-      const isErr = syncState?.status === "error", isOff = syncState?.enabled === false;
-      chatSub.className = isErr ? "pill danger td-nav-pill" : isOff ? "pill td-nav-pill is-muted" : "pill td-nav-pill";
-      chatSub.textContent = t(isErr ? "td.chatSyncError" : isOff ? "td.chatSyncOff" : "td.chatSyncPending");
-      chatSub.title = (isErr && syncState.reason) || chatSub.textContent;
+    const status = syncState?.enabled === false ? "off" : syncState?.status;
+    if (n) return {
+      key: `saved:${n}`, className: "pill ok td-nav-pill", text: t("td.chatTurnCount", { count: n }),
+      title: status === "partial" ? t("td.chatSyncPartial") : t("td.chatSyncSavedTip", { count: n }),
+    };
+    const key = ({ queued: "Syncing", syncing: "Syncing", waiting: "Waiting", retrying: "Retrying",
+      error: "Error", off: "Off" })[status] || "Pending";
+    const running = key === "Syncing" || key === "Retrying";
+    const className = running ? "pill warn td-nav-pill td-status-running"
+      : key === "Error" ? "pill danger td-nav-pill" : key === "Off" ? "pill td-nav-pill is-muted" : "pill td-nav-pill";
+    const text = t("td.chatSync" + key);
+    return { key, className, text, running, title: (key === "Error" && syncState.reason) || text };
+  }
+
+  function renderChatNavPill(chatSub, { turns, syncState, t, esc, spinSvg, pill = chatPill(turns, syncState, t) }) {
+    if (!chatSub) return;
+    chatSub.className = pill.className;
+    if (pill.running) chatSub.innerHTML = `${spinSvg}<span>${esc(pill.text)}</span>`;
+    else chatSub.textContent = pill.text;
+    chatSub.title = pill.title;
+  }
+
+  function mergeChatPayload(state, data) {
+    const revision = state.chatSyncState?.revision ?? 0;
+    const incoming = data.chatSyncState?.revision ?? 0;
+    if (incoming < revision) return false;
+    if (Array.isArray(data.chatTurns) && (incoming > revision || data.chatTurns.length >= (state.chatTurns?.length || 0))) {
+      state.chatTurns = data.chatTurns;
     }
+    if (data.chatSyncState) state.chatSyncState = data.chatSyncState;
+    return true;
   }
 
   function closeMediaLightbox() {
@@ -219,13 +236,15 @@
     function start() {
       const id = state.taskId, chatId = state.card?.chatId;
       const waiting = () => state.chatSyncState?.enabled && !state.chatTurns?.length &&
-        state.chatSyncState?.status === "idle" && state.selectedView === "chat";
-      if (!id || !chatId || !(waiting() || state.chatSyncState?.status === "syncing")) return stop();
+        state.chatSyncState?.status === "missing" && state.selectedView === "chat";
+      const busy = () => state.chatSyncState?.enabled !== false &&
+        ["waiting", "queued", "syncing", "retrying"].includes(state.chatSyncState?.status);
+      if (!id || !chatId || !(waiting() || busy())) return stop();
       const key = `${id}:${chatId}`;
       if (active === key) return;
       stop();
       active = key;
-      remaining = 48;
+      remaining = 180;
       let grace = 8;
       const token = generation;
       const current = () => token === generation && id === state.taskId && chatId === state.card?.chatId;
@@ -235,14 +254,12 @@
         try {
           const res = await dispatch("ops.detail", { groupId: id, chatId, chatOnly: true, includeDiffs: false });
           if (current() && card === state.card && res?.ok && Array.isArray(res.data?.chatTurns)) {
-            state.chatTurns = res.data.chatTurns;
-            state.chatSyncState = res.data.chatSyncState;
-            refresh();
+            if (mergeChatPayload(state, res.data)) refresh();
           }
         } catch { /* A transient bridge failure consumes one attempt. */ }
         if (!current()) return;
-        if (--remaining > 0 && (state.chatSyncState?.status === "syncing" || (waiting() && --grace > 0))) {
-          timer = setTimeout(poll, 500);
+        if (--remaining > 0 && (busy() || (waiting() && --grace > 0))) {
+          timer = setTimeout(poll, state.chatSyncState?.status === "waiting" ? 2000 : 500);
         }
         else stop();
       }
@@ -258,20 +275,17 @@
     const isOps = Boolean(state.card && state.card.kind === "ops");
     chatBtn.classList.toggle("hidden", !isOps);
     chatBtn.classList.toggle("active", isOps && state.selectedView === "chat");
-    const pillKey = state.chatSyncState?.status === "syncing"
-      ? "syncing"
-      : (state.chatTurns.length
-        ? state.chatTurns.length
-        : (state.chatSyncState?.status === "error" ? "error" : state.chatSyncState?.enabled ? "pending" : "off"));
-    if (animBaseline.chatPill !== pillKey || chatSub?.lang !== state.lang) {
+    const pill = chatPill(state.chatTurns, state.chatSyncState, t);
+    const pillKey = pill.key;
+    if (animBaseline.chatPill !== pillKey || chatSub?.lang !== state.lang || chatSub?.title !== pill.title) {
       if (chatSub) chatSub.lang = state.lang;
-      renderChatNavPill(chatSub, { turns: state.chatTurns, syncState: state.chatSyncState, t, esc, spinSvg });
+      renderChatNavPill(chatSub, { pill, esc, spinSvg });
     }
     if (isOps && animBaseline.chatPill !== null && animBaseline.chatPill !== pillKey) pulseAnim(chatSub, "td-pill-morph");
     animBaseline.chatPill = pillKey;
   }
 
-  const api = { createChatPoller, renderChatView, renderChatNavPill, syncChatNav, openMediaLightbox, closeMediaLightbox };
+  const api = { createChatPoller, mergeChatPayload, renderChatView, renderChatNavPill, syncChatNav, openMediaLightbox, closeMediaLightbox };
   if (typeof window !== "undefined") window.taskDetailChat = api;
   if (typeof globalThis !== "undefined") globalThis.taskDetailChat = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

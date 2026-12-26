@@ -425,7 +425,7 @@ test("task_detail_chat renders empty state, multi-turn bubbles, and AI summary f
   assert.deepEqual(calls, Array(4).fill("chat:ops_a"));
 });
 
-test("renderSidebar renders all 5 #nav-chat-sub sync status pills and unifies #nav-overview-sub class", () => {
+test("renderSidebar projects per-card status and keeps recorded turns green", () => {
   const { window, state, ovSub, chatSub, renderSidebar } = fixture();
   const pulses = [];
   window.opsChatAnim = { playClass(el, cls) { if (el === chatSub) pulses.push(cls); } };
@@ -443,31 +443,47 @@ test("renderSidebar renders all 5 #nav-chat-sub sync status pills and unifies #n
   assert.equal(chatSub.textContent, "已收录2轮");
   assert.ok(!chatSub.textContent.includes("·"));
 
-  // 2. Syncing (takes precedence even when turns exist)
+  // Background work must not displace a recorded count.
   state.chatSyncState = { enabled: true, status: "syncing", reason: "" };
+  renderSidebar();
+  assert.equal(chatSub.className, "pill ok td-nav-pill");
+  assert.equal(chatSub.textContent, "已收录2轮");
+  state.chatSyncState.status = "partial";
+  renderSidebar();
+  assert.match(chatSub.title, /补抓附件/);
+  assert.deepEqual(pulses, []);
+  state.chatTurns = [];
+  state.chatSyncState.status = "queued";
   renderSidebar();
   assert.equal(chatSub.className, "pill warn td-nav-pill td-status-running");
   assert.match(chatSub.innerHTML, /td-status-spin/);
+  state.chatSyncState.status = "syncing";
   renderSidebar();
   assert.deepEqual(pulses, ["td-pill-morph"]);
   assert.match(chatSub.innerHTML, /收录中/);
+  state.chatSyncState.status = "waiting";
+  renderSidebar();
+  assert.equal(chatSub.textContent, "等待回复");
+  state.chatSyncState.status = "retrying";
+  renderSidebar();
+  assert.match(chatSub.innerHTML, /重试中/);
 
   // 3. Error (0 turns)
   state.chatTurns = [];
   state.chatSyncState = { enabled: true, status: "error", reason: "no_sidebar_chat" };
   renderSidebar();
   assert.equal(chatSub.className, "pill danger td-nav-pill");
-  assert.equal(chatSub.textContent, "异常");
+  assert.equal(chatSub.textContent, "收录异常");
   assert.equal(chatSub.title, "no_sidebar_chat");
 
   // 4. Off (0 turns, disabled)
-  state.chatSyncState = { enabled: false, status: "idle", reason: "" };
+  state.chatSyncState = { enabled: false, status: "missing", reason: "" };
   renderSidebar();
   assert.equal(chatSub.className, "pill td-nav-pill is-muted");
   assert.equal(chatSub.textContent, "未开启");
 
-  // 5. Pending (0 turns, enabled idle)
-  state.chatSyncState = { enabled: true, status: "idle", reason: "" };
+  // 5. Pending (0 turns, enabled missing)
+  state.chatSyncState = { enabled: true, status: "missing", reason: "" };
   renderSidebar();
   assert.equal(chatSub.className, "pill td-nav-pill");
   assert.equal(chatSub.textContent, "待收录");
@@ -543,8 +559,13 @@ test("chat poll serializes refreshes and ignores a late response after switching
   const tick = () => { const fn = timers.get(id); timers.delete(id); return fn(); };
   const first = tick();
   assert.equal(timers.size, 0);
-  resolve({ ok: true, data: { chatTurns: [{ id: 5 }], chatSyncState: { status: "syncing" } } });
+  resolve({ ok: true, data: { chatTurns: [{ id: 5 }], chatSyncState: { status: "syncing", revision: 7 } } });
   await first;
+  assert.equal(renders, 1);
+  const stale = tick();
+  resolve({ ok: true, data: { chatTurns: [], chatSyncState: { status: "queued", revision: 6 } } });
+  await stale;
+  assert.equal(state.chatSyncState.revision, 7);
   assert.equal(renders, 1);
   const second = tick();
   poller.stop();
@@ -613,19 +634,23 @@ test("catch-up dispatch hides the button until the poll returns", async () => {
   state.taskId = "ops_a";
   state.card.chatId = "a";
   state.selectedView = "chat";
-  state.chatSyncState = { enabled: true, canCatchUp: true, status: "idle" };
+  state.chatSyncState = { enabled: true, canCatchUp: true, status: "missing" };
   window.GBUiCommon = { ...window.GBUiCommon, dispatch: async (op, payload) => {
     assert.equal(op, "ops.detail");
     assert.deepEqual({ ...payload }, { groupId: "ops_a", chatId: "a", chatOnly: true, includeDiffs: false,
       ...(payload.catchUp ? { catchUp: true } : {}) });
     return { ok: true, data: {
       chatTurns: payload.catchUp ? [] : [{ user_text: "recorded" }],
-      chatSyncState: { enabled: true, status: payload.catchUp ? "syncing" : "done", canCatchUp: false },
+      chatSyncState: { enabled: true, status: payload.catchUp ? "queued" : "done", canCatchUp: false,
+        revision: payload.catchUp ? 8 : 10 },
     } };
   } };
   renderMain();
   assert.match(main.innerHTML, /td-host-chat-empty.*data-chat-catch-up/);
-  await catchUpChat();
+  const enqueuing = catchUpChat();
+  assert.equal(state.chatSyncState.status, "missing");
+  await enqueuing;
+  assert.equal(state.chatSyncState.status, "queued");
   assert.doesNotMatch(main.innerHTML, /data-chat-catch-up/);
   assert.equal(timers.length, 1);
   await timers[0]();
@@ -641,10 +666,10 @@ test("chat catch-up requires eligibility and saved turns show a normal count", (
   assert.match(html, /class="td-chat-load-more"/);
   assert.equal(html.match(/data-chat-catch-up="1"/g).length, 1);
   assert.match(html, /补录对话/);
+  assert.match(renderChatView(turns, { canCatchUp: true, partial: true }), /补抓附件/);
   assert.match(renderChatView([], { lang: "en", canCatchUp: true }), /Catch up chat/);
   for (const list of [[], turns]) {
     assert.doesNotMatch(renderChatView(list, { canCatchUp: false }), /data-chat-catch-up/);
-    assert.doesNotMatch(renderChatView(list, { canCatchUp: true, syncing: true }), /data-chat-catch-up/);
   }
 
   state.chatTurns = turns;

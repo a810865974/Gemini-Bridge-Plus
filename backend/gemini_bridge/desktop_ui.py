@@ -1639,26 +1639,16 @@ class ApprovalWatcher:
         except OSError:
             proj_mtime = 0
         from .gembridge_ext.multi_engine.common import QUOTA_CACHE_FILENAME
-        from .gembridge_ext.chat_transcripts import get_sync_status
+        from .gembridge_ext.chat_transcripts import get_chat_revision
         quota_path = self.directory / QUOTA_CACHE_FILENAME
         try:
             quota_mtime = quota_path.stat().st_mtime_ns if quota_path.is_file() else 0
         except OSError:
             quota_mtime = 0
-        chat_db = self.directory / "chat_transcripts.sqlite3"
-        chat_wal = self.directory / "chat_transcripts.sqlite3-wal"
         try:
-            st_db = chat_db.stat() if chat_db.is_file() else None
-            st_wal = chat_wal.stat() if chat_wal.is_file() else None
-            chat_sync = get_sync_status(self.directory)
-            chat_sig = (
-                (st_db.st_mtime_ns, st_db.st_size) if st_db else (0, 0),
-                (st_wal.st_mtime_ns, st_wal.st_size) if st_wal else (0, 0),
-                chat_sync.get("status", ""),
-                chat_sync.get("chatId", ""),
-            )
+            chat_sig = get_chat_revision(self.directory)
         except Exception:
-            chat_sig = ((0, 0), (0, 0), "", "")
+            chat_sig = 0
         if not db_path.is_file():
             self._close_ro_conn()
             current: set[str] = set()

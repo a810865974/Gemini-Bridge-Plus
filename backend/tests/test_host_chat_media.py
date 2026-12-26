@@ -13,11 +13,10 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from gemini_bridge.desktop_ui import LocalStaticAssetServer
-from gemini_bridge.gembridge_ext import host_chat_media, host_chat_sync, hub_chat_ops, hub_hud_ops
+from gemini_bridge.gembridge_ext import chat_sync_scheduler, host_chat_media, host_chat_sync, hub_chat_ops, hub_hud_ops
 from gemini_bridge.gembridge_ext.chat_transcripts import (
     _sanitize_media_items,
     list_turns_for_card,
-    record_sync_status,
     save_chat_file_bytes,
     save_chat_media_bytes,
     upsert_turns,
@@ -101,22 +100,21 @@ class HostChatMediaTests(unittest.TestCase):
                 return [card["id"] for card in cards if card.get("chatCanCatchUp")]
 
             self.assertEqual(eligible(), ["ops_2", "ops_13"])
-            with patch.object(host_chat_sync, "trigger_host_chat_sync_async") as trigger:
+            with patch.object(chat_sync_scheduler, "_wake") as trigger:
                 req = {"groupId": "ops_2", "chatId": "a", "chatOnly": True}
                 hub_hud_ops.read_ops("ops.detail", dict(req, loadOlder=True), base)
                 trigger.assert_not_called()
                 result = hub_hud_ops.read_ops("ops.detail", dict(req, catchUp=True), base)
-                trigger.assert_called_once_with(base, task_group_id="ops_2", chat_id="a", skip_if_recorded=False)
-                self.assertEqual(result["chatSyncState"]["status"], "syncing")
+                trigger.assert_called_once_with(base.resolve())
+                self.assertEqual(result["chatSyncState"]["status"], "queued")
                 self.assertEqual(eligible(), ["ops_13"])
-                record_sync_status(base, status="done", chat_id="a")
             save_multi_engine_config(base, {"hostChatSyncEnabled": False})
             self.assertEqual(eligible(), [])
 
     def test_initial_batch_without_scrolling(self):
         with tempfile.TemporaryDirectory() as tmp:
             sess = AsyncMock()
-            turns = [{"user_text": str(i), "assistant_text": "answer"} for i in range(9)]
+            turns = [{"user_text": str(i), "assistant_text": "answer", "has_feedback": True} for i in range(9)]
             sess.eval.return_value = {"url": "https://gemini.google.com/app/livechat123", "turns": turns}
 
             async def collect():
@@ -429,7 +427,10 @@ class HostChatMediaTests(unittest.TestCase):
             patch.object(host_chat_sync, "create_tab", return_value={"id": "1", "webSocketDebuggerUrl": "ws"}),
             patch.object(host_chat_sync, "CdpSession", return_value=AsyncMock()),
             patch.object(host_chat_sync, "close_tab", new_callable=AsyncMock),
-            patch.object(host_chat_sync, "_collect_turns_from_tab", return_value=([{"user_text": "q"}], "", False)),
+            patch.object(host_chat_sync, "_collect_turns_from_tab",
+                         return_value=([{"user_text": "q", "has_canvas": True, "raw_media": [
+                             {"role": "assistant", "src": "blob:picture"},
+                         ]}], "", False)),
             patch.object(host_chat_sync, "_trigger_chat_summary_async"),
             patch.object(host_chat_sync, "materialize_turn_media", new_callable=AsyncMock) as images,
             patch.object(host_chat_sync, "materialize_canvas_files", new_callable=AsyncMock) as canvas,
