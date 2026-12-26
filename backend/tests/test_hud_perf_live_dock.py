@@ -136,7 +136,9 @@ class TestControlStoreIndexesAndQueries(unittest.TestCase):
         cp_store = CheckpointStore(self.root / "checkpoints")
         f1 = self.root / "a.txt"
         f1.write_text("v1", encoding="utf-8")
-        cid = cp_store.capture([f1], action="edit", project="p1")
+        with mock.patch("gemini_bridge.gembridge_ext.gemini_chat_probe.get_active_gemini_chat", return_value={}) as probe:
+            cid = cp_store.capture([f1], action="edit", project="p1")
+            probe.assert_called_once_with()
         self.assertIsNotNone(cid)
         first = cp_store.list_checkpoints(limit=10, copy=False)
         self.assertEqual(len(first), 1)

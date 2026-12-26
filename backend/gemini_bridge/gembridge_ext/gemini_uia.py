@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Callable
 
 # COM CLSID / IID and UIA property / control-type constants
@@ -20,18 +21,10 @@ UIA_DOCUMENT_CONTROL_TYPE = 50030
 UIA_TEXT_PATTERN_ID = 10014
 
 # Shared Gemini DOM/UIA semantic labels and regexes
-REPLY_SETTLED_LABELS = frozenset(
-    {"答得好", "答得不好", "good response", "bad response", "thumbs up", "thumbs down"}
-)
 EDIT_PROMPT_LABELS = frozenset({"修改", "edit", "edit prompt"})
 USER_QUERY_AID_RE = re.compile(r"^user-query-content-(\d+)$")
 USER_PROMPT_PREFIXES = ("你说 ", "You said ", "你说:", "你说：")
 AWAITING_CONSENT_RE = re.compile(r"正在等待你输入|waiting for your input", re.IGNORECASE)
-
-
-def is_reply_settled_label(name: str) -> bool:
-    """Return True if a UIA node name matches a settled Gemini reply feedback button."""
-    return name.strip().lower() in REPLY_SETTLED_LABELS
 
 
 def is_generating_node(name: str, class_name: str) -> bool:
@@ -173,8 +166,8 @@ def uia_reverse_walk(
     release_fn: Callable[[Any], None],
     visitor: Callable[[Any, int], bool],
     *,
-    max_visited: int = 400,
-    max_children: int = 32,
+    max_visited: int = 4096,
+    timeout: float = 1.0,
 ) -> None:
     """Reverse DFS tail-walk using ControlViewWalker; stops early when visitor(elem, visited) returns True."""
     walker = ctypes_mod.c_void_p()
@@ -189,29 +182,32 @@ def uia_reverse_walk(
             return
         get_last = vt_fn(walker, 5, ctypes_mod.c_long, ctypes_mod.c_void_p, ctypes_mod.POINTER(ctypes_mod.c_void_p))
         get_prev = vt_fn(walker, 7, ctypes_mod.c_long, ctypes_mod.c_void_p, ctypes_mod.POINTER(ctypes_mod.c_void_p))
-        owned: list[Any] = []
-        stack: list[Any] = [root_el]
+        # Fetch one sibling at a time so wide replies cannot hide the prompt.
+        deadline = time.monotonic() + timeout
+        stack = [root_el]
         visited = 0
         try:
-            while stack and visited < max_visited:
-                cur = stack.pop()
+            while stack and visited < max_visited and time.monotonic() < deadline:
+                cur = stack[-1]
                 visited += 1
                 if visitor(cur, visited):
                     break
-                ch = ctypes_mod.c_void_p()
-                get_last(walker, cur, ctypes_mod.byref(ch))
-                kids: list[Any] = []
-                while ch and ch.value:
-                    kids.append(ch)
-                    owned.append(ch)
-                    if len(kids) >= max_children:
+                child = ctypes_mod.c_void_p()
+                get_last(walker, cur, ctypes_mod.byref(child))
+                if child.value:
+                    stack.append(child)
+                    continue
+                while len(stack) > 1:
+                    sibling = ctypes_mod.c_void_p()
+                    get_prev(walker, stack[-1], ctypes_mod.byref(sibling))
+                    release_fn(stack.pop())
+                    if sibling.value:
+                        stack.append(sibling)
                         break
-                    nxt = ctypes_mod.c_void_p()
-                    get_prev(walker, ch, ctypes_mod.byref(nxt))
-                    ch = nxt
-                stack.extend(reversed(kids))
+                else:
+                    break
         finally:
-            for ptr in owned:
+            for ptr in stack[1:]:
                 release_fn(ptr)
     except Exception:
         return
@@ -233,14 +229,12 @@ def uia_is_generating(
     def _visit(cur: Any, _visited: int) -> bool:
         nonlocal generating
         nm = bstr_prop_fn(cur, UIA_NAME_PROP).strip()
-        if is_reply_settled_label(nm):
-            return True
         if is_generating_node(nm, bstr_prop_fn(cur, UIA_CLASS_NAME_PROP)):
             generating = True
             return True
         return is_user_prompt_name(nm)
 
-    uia_reverse_walk(ctypes_mod, uia, doc_el, vt_fn, release_fn, _visit, max_visited=120, max_children=24)
+    uia_reverse_walk(ctypes_mod, uia, doc_el, vt_fn, release_fn, _visit, timeout=0.35)
     return generating
 
 
@@ -253,35 +247,33 @@ def uia_extract_latest_turn_info(
     bstr_prop_fn: Callable[[Any, int], str],
     *,
     is_permission_choice: Callable[[str], Any] | None = None,
-) -> tuple[str, bool, bool, bool, int | None]:
-    """Reverse tail walk from Document end to read raw prompt, generation/settled/consent flags & turn seq."""
+) -> tuple[str, bool, bool, int | None]:
+    """Read the latest user prompt, generation and consent flags, and DOM sequence."""
     found_raw = ""
-    is_generating = False
-    reply_settled = False
-    awaiting_consent = False
+    is_generating = awaiting_consent = False
     dom_turn_seq: int | None = None
 
-    def _visit(cur: Any, visited: int) -> bool:
-        nonlocal found_raw, is_generating, reply_settled, awaiting_consent, dom_turn_seq
+    def _visit(cur: Any, _visited: int) -> bool:
+        nonlocal found_raw, is_generating, awaiting_consent, dom_turn_seq
         nm = bstr_prop_fn(cur, UIA_NAME_PROP).strip()
-        if not reply_settled and dom_turn_seq is None and visited <= 120 and is_reply_settled_label(nm):
-            reply_settled = True
-        if not is_generating and not reply_settled:
-            if is_generating_node(nm, bstr_prop_fn(cur, UIA_CLASS_NAME_PROP)):
-                is_generating = True
-        if not awaiting_consent and visited <= 80 and is_awaiting_consent_name(nm):
-            awaiting_consent = True
-        if dom_turn_seq is None:
-            parsed_seq = parse_user_query_turn_seq(bstr_prop_fn(cur, UIA_AUTOMATION_ID_PROP))
-            if parsed_seq is not None:
-                dom_turn_seq = parsed_seq
-        if is_user_prompt_name(nm) and not (is_permission_choice and is_permission_choice(nm)):
+        seq = parse_user_query_turn_seq(bstr_prop_fn(cur, UIA_AUTOMATION_ID_PROP))
+        if is_user_prompt_name(nm):
+            if found_raw:
+                return True
+            if is_permission_choice and is_permission_choice(nm):
+                dom_turn_seq = None
+                return False
             found_raw = nm
-            return True
-        return False
+        if seq is not None:
+            dom_turn_seq = seq
+        if not found_raw:
+            if not is_generating:
+                is_generating = is_generating_node(nm, bstr_prop_fn(cur, UIA_CLASS_NAME_PROP))
+            awaiting_consent |= is_awaiting_consent_name(nm)
+        return bool(found_raw and dom_turn_seq is not None)
 
-    uia_reverse_walk(ctypes_mod, uia, doc_el, vt_fn, release_fn, _visit, max_visited=400, max_children=32)
-    return found_raw, is_generating, bool(reply_settled and not is_generating), awaiting_consent, dom_turn_seq
+    uia_reverse_walk(ctypes_mod, uia, doc_el, vt_fn, release_fn, _visit)
+    return found_raw, is_generating, awaiting_consent, dom_turn_seq
 
 
 def uia_find_document_array(

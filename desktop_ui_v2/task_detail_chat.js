@@ -73,6 +73,13 @@
     const en = options.lang === "en";
     const list = Array.isArray(turns) ? turns : [];
 
+    const syncing = Boolean(options.syncing);
+    const showLoadOlder = Boolean(options.hasMoreHistory && !syncing);
+    const loadOlderTip = en ? "Earlier turns not yet recorded" : "前方还有更早的对话记录尚未收录";
+    const loadOlderBtn = en ? "Continue recording" : "继续收录";
+    const loadOlderHtml = showLoadOlder
+      ? `<div class="td-chat-load-more td-chat-load-older" data-chat-load-older-bar="1"><span class="td-chat-load-more-tip">${esc(loadOlderTip)}</span><button type="button" class="td-chat-load-more-btn" data-chat-load-older="1">${esc(loadOlderBtn)}</button></div>`
+      : "";
     const action = options.partial ? (en ? "Retry attachments" : "补抓附件") : (en ? "Catch up chat" : "补录对话");
     const catchUp = options.canCatchUp
       ? `<button type="button" class="td-chat-load-more-btn" data-chat-catch-up="1">${action}</button>`
@@ -171,9 +178,9 @@
       }
     }
 
-    if (!parts.length) return empty();
+    if (!parts.length) return loadOlderHtml ? `<div class="td-unified-stream td-host-chat-stream">${loadOlderHtml}${empty()}</div>` : empty();
     const loadMoreHtml = catchUp ? `<div class="td-chat-load-more">${catchUp}</div>` : "";
-    return `<div class="td-unified-stream td-host-chat-stream">${loadMoreHtml}${parts.join("")}</div>`;
+    return `<div class="td-unified-stream td-host-chat-stream">${loadOlderHtml}${loadMoreHtml}${parts.join("")}</div>`;
   }
 
   function chatPill(turns, syncState, t) {
@@ -226,8 +233,14 @@
     document.body.appendChild(box);
   }
 
-  function createChatPoller(state, dispatch, refresh) {
-    let timer, generation = 0, active = "", remaining = 0;
+  const CHAT_POLL_MAX_MS = 285000;
+  const CHAT_POLL_FAST_MS = 30000;
+
+  function createChatPoller(state, dispatch, refresh, options = {}) {
+    const readNow = typeof options.now === "function"
+      ? options.now
+      : () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+    let timer, generation = 0, active = "";
     function stop() {
       clearTimeout(timer);
       generation++;
@@ -244,12 +257,15 @@
       if (active === key) return;
       stop();
       active = key;
-      remaining = 180;
+      const startedAt = Number(readNow()) || 0;
+      let virtualElapsed = 0;
+      let lastDelay = 350;
       let grace = 8;
       const token = generation;
       const current = () => token === generation && id === state.taskId && chatId === state.card?.chatId;
       async function poll() {
         if (!current()) return;
+        virtualElapsed += lastDelay;
         const card = state.card;
         try {
           const res = await dispatch("ops.detail", { groupId: id, chatId, chatOnly: true, includeDiffs: false });
@@ -258,12 +274,18 @@
           }
         } catch { /* A transient bridge failure consumes one attempt. */ }
         if (!current()) return;
-        if (--remaining > 0 && (busy() || (waiting() && --grace > 0))) {
-          timer = setTimeout(poll, state.chatSyncState?.status === "waiting" ? 2000 : 500);
+        const wallElapsed = Math.max(0, (Number(readNow()) || 0) - startedAt);
+        const elapsed = Math.max(wallElapsed, virtualElapsed);
+        if (elapsed <= CHAT_POLL_MAX_MS && (busy() || (waiting() && --grace > 0))) {
+          const nextDelay = state.chatSyncState?.status === "waiting"
+            ? 2000
+            : (elapsed < CHAT_POLL_FAST_MS ? 500 : 1500);
+          lastDelay = nextDelay;
+          timer = setTimeout(poll, nextDelay);
         }
         else stop();
       }
-      timer = setTimeout(poll, 350);
+      timer = setTimeout(poll, lastDelay);
     }
     return { start, stop };
   }

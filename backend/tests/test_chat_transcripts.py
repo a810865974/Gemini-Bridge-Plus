@@ -13,24 +13,28 @@ from unittest.mock import AsyncMock, patch
 
 from gemini_bridge.gembridge_ext.chat_transcripts import (
     compute_turn_hash,
+    get_card_sync_state,
     get_latest_hash,
     recent_turn_hashes,
     search_chat_log,
-    get_sync_status,
     list_turns_for_card,
     list_turns_for_group,
-    record_sync_status,
     search_turns,
     update_turn_summary,
     upsert_turns,
 )
-from gemini_bridge.gembridge_ext import chat_sync_scheduler, gemini_chat_probe, host_chat_sync, hub_hud_ops
+from gemini_bridge.gembridge_ext import (
+    chat_sync_scheduler,
+    chat_sync_store,
+    gemini_chat_probe,
+    host_chat_sync,
+    hub_hud_ops,
+)
 from gemini_bridge.gembridge_ext.host_chat_sync import (
     _assign_turn_groups,
     _slice_new_turns,
     _resolve_target_chat,
     _set_host_chat_sync_hook,
-    trigger_host_chat_sync_async,
 )
 from gemini_bridge.gembridge_ext.multi_engine.config import (
     get_multi_engine_config,
@@ -129,7 +133,7 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
                 patch.object(host_chat_sync, "_summarize_inserted_turns", AsyncMock(side_effect=TimeoutError)),
             ):
                 self.assertEqual(chat_sync_scheduler.run_due_once(base), 1)
-            self.assertEqual(get_sync_status(base, chat_id="chat123")["status"], "done")
+            self.assertEqual(get_card_sync_state(base, "chat123", "ops_3")["status"], "done")
             self.assertEqual(list_turns_for_group(base, "ops_3")[0]["assistant_text"], "a")
             sess.close.assert_awaited_once()
             self.assertTrue(create.await_args.kwargs["background"])
@@ -362,7 +366,7 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
             upsert_turns(state_dir, chat_id="chat_prev", turns=turns)
             first = list_turns_for_group(state_dir, "ops_10")
             second = list_turns_for_group(state_dir, "ops_106")
-            self.assertEqual([t["user_text"] for t in first], ["2", "3", "4", "5", "6", "repeat"])
+            self.assertEqual([t["user_text"] for t in first], ["0", "1", "2", "3", "4", "5", "6", "repeat"])
             self.assertEqual([t["user_text"] for t in second], ["between", "repeat"])
             self.assertEqual(search_turns(state_dir, chat_id="chat_prev")[0]["task_group_id"], "")
             upsert_turns(state_dir, chat_id="chat_prev", turns=[
@@ -399,22 +403,28 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
             self.assertEqual(detail["card"]["id"], "ops_10")
             self.assertEqual(len(detail["chatTurns"]), 1)
             self.assertEqual(detail["chatTurns"][0]["user_text"], "帮我看下日志")
-            self.assertEqual(detail["chatSyncState"], {"enabled": False, "status": "missing", "reason": "", "canCatchUp": False, "revision": 0})
+            self.assertEqual(detail["chatSyncState"], {
+                "enabled": False, "status": "missing", "reason": "", "canCatchUp": False,
+                "hasMoreHistory": False, "revision": 0,
+            })
 
     def test_persistent_sync_status_and_ops_detail_chat_sync_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
-            self.assertEqual(get_sync_status(state_dir)["status"], "idle")
-            with patch("gemini_bridge.gembridge_ext.chat_sync_store.time.time", return_value=1000.0):
-                record_sync_status(state_dir, status="syncing", task_group_id="ops_1", chat_id="chat_1")
-                record_sync_status(state_dir, status="error", task_group_id="ops_2", chat_id="chat_1",
-                                   reason="no_sidebar_chat")
-            self.assertEqual(get_sync_status(state_dir, task_group_id="ops_1", chat_id="chat_1")["status"], "syncing")
-            self.assertEqual(get_sync_status(state_dir, task_group_id="ops_2", chat_id="chat_1")["reason"], "no_sidebar_chat")
-            self.assertEqual(get_sync_status(state_dir, task_group_id="ops_2", chat_id="chat_2")["status"], "idle")
+            self.assertEqual(get_card_sync_state(state_dir, "chat_1", "ops_1")["status"], "missing")
+            chat_sync_store.queue_card(state_dir, "chat_1", "ops_1", "t1")
+            chat_sync_store.queue_card(state_dir, "chat_1", "ops_2", "t2")
+            jobs = chat_sync_store.claim_batch(state_dir, 9e12, lambda *_: "")
+            self.assertEqual(get_card_sync_state(state_dir, "chat_1", "ops_1")["status"], "syncing")
+            chat_sync_store.finish_attempt(state_dir, jobs[1], reason="no_sidebar_chat", retry_delays=())
+            self.assertEqual(get_card_sync_state(state_dir, "chat_1", "ops_2")["status"], "error")
+            self.assertEqual(get_card_sync_state(state_dir, "chat_1", "ops_2")["reason"], "retry_exhausted:no_sidebar_chat")
+            self.assertEqual(get_card_sync_state(state_dir, "chat_2", "ops_2")["status"], "missing")
 
             save_multi_engine_config(state_dir, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
-            record_sync_status(state_dir, status="error", task_group_id="ops_10", chat_id="chat_10", reason="cdp_down")
+            chat_sync_store.queue_card(state_dir, "chat_10", "ops_10", "t10")
+            job10, = chat_sync_store.claim_batch(state_dir, 9e12, lambda *_: "")
+            chat_sync_store.finish_attempt(state_dir, job10, reason="cdp_down", retry_delays=())
             card_stub = {"id": "ops_10", "kind": "ops", "chatId": "chat_10", "steps": []}
             detail = hub_hud_ops.read_ops(
                 "ops.detail",
@@ -425,8 +435,53 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
                 build_ops_groups_fn=lambda *_a, **_kw: {"items": [card_stub]},
                 apply_hud_org_fn=lambda items, _org, archived_only=False: ([], {}) if archived_only else (items, {}),
             )
-            self.assertEqual({k: v for k, v in detail["chatSyncState"].items() if k != "revision"}, {"enabled": True, "status": "error", "reason": "cdp_down", "canCatchUp": False})
+            self.assertEqual(
+                {k: v for k, v in detail["chatSyncState"].items() if k != "revision"},
+                {"enabled": True, "status": "error", "reason": "retry_exhausted:cdp_down", "canCatchUp": False, "hasMoreHistory": False},
+            )
             self.assertGreater(detail["chatSyncState"]["revision"], 0)
+
+    def test_manual_and_auto_fold_seven_pure_chat_turns_without_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cid = "chat_nolimit"
+            t_prev = gemini_chat_probe.compute_turn_id(cid, "tool_prev")
+            t_next = gemini_chat_probe.compute_turn_id(cid, "tool_next")
+            with closing(sqlite3.connect(root / "control.sqlite3")) as conn:
+                conn.executescript("""
+                    CREATE TABLE activity(seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT, action TEXT);
+                    CREATE TABLE active_tool_calls(turn_id TEXT);
+                """)
+                conn.executemany(
+                    "INSERT INTO activity VALUES (?,?,?,?,?)",
+                    [(10, cid, t_prev, "tool_prev", "read_file"), (20, cid, t_next, "tool_next", "read_file")],
+                )
+                conn.commit()
+            dom_turns = (
+                [{"user_text": "tool_prev", "assistant_text": "prev_ans"}]
+                + [{"user_text": f"pure_{i}", "assistant_text": f"ans_{i}"} for i in range(7)]
+                + [{"user_text": "tool_next", "assistant_text": "next_ans"}]
+            )
+            # Targeted/manual path folds all 7 pure-chat turns between ops_10 and ops_20 into ops_20.
+            manual_turns = [dict(t) for t in dom_turns]
+            _assign_turn_groups(root, cid, manual_turns, targeted=True)
+            selected = [t for t in manual_turns if t.get("task_group_id") == "ops_20"]
+            upsert_turns(root, chat_id=cid, turns=selected)
+            expected = [f"pure_{i}" for i in range(7)] + ["tool_next"]
+            self.assertEqual([t["user_text"] for t in list_turns_for_card(root, task_group_id="ops_20", chat_id=cid)], expected)
+            self.assertEqual(list_turns_for_card(root, task_group_id="ops_10", chat_id=cid), [])
+
+            # Auto path produces the exact same 8 turns for ops_20.
+            auto_root = root / "auto"
+            auto_root.mkdir()
+            (auto_root / "control.sqlite3").write_bytes((root / "control.sqlite3").read_bytes())
+            auto_turns = [dict(t) for t in dom_turns]
+            _assign_turn_groups(auto_root, cid, auto_turns, targeted=False)
+            upsert_turns(auto_root, chat_id=cid, turns=auto_turns)
+            self.assertEqual(
+                [t["user_text"] for t in list_turns_for_card(auto_root, task_group_id="ops_20", chat_id=cid)],
+                expected,
+            )
 
 
 class HostChannelConfigAndGatingTests(unittest.TestCase):
@@ -509,20 +564,20 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
             save_multi_engine_config(
                 state_dir, {"geminiWeb2Enabled": False, "hostChatSyncEnabled": True}
             )
-            self.assertFalse(trigger_host_chat_sync_async(state_dir, task_group_id="g1"))
+            self.assertFalse(chat_sync_scheduler.enqueue_card_sync(state_dir, chat_id="c1", card_id="g1", manual=True))
 
             save_multi_engine_config(
                 state_dir, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": False}
             )
-            self.assertFalse(trigger_host_chat_sync_async(state_dir, task_group_id="g1"))
+            self.assertFalse(chat_sync_scheduler.enqueue_card_sync(state_dir, chat_id="c1", card_id="g1", manual=True))
 
             save_multi_engine_config(
                 state_dir, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True}
             )
-            self.assertTrue(trigger_host_chat_sync_async(state_dir, chat_id="c1", task_group_id="g1"))
+            self.assertTrue(chat_sync_scheduler.enqueue_card_sync(state_dir, chat_id="c1", card_id="g1", manual=True))
             self.assertTrue(started.wait(timeout=2.0))
             for _ in range(3):
-                self.assertFalse(trigger_host_chat_sync_async(state_dir, chat_id="c2", task_group_id="g2"))
+                self.assertFalse(chat_sync_scheduler.enqueue_card_sync(state_dir, chat_id="c2", card_id="g2", manual=True))
             release.set()
             self.assertTrue(rerun.wait(2))
             workers[-1].join(timeout=2)
@@ -628,122 +683,148 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
                 patch("gemini_bridge.settings.state_dir", return_value=directory),
                 patch.object(chat_sync_scheduler, "enqueue_card_sync") as mock_notify,
             ):
-                # Cold start without ever observing is_generating=True must not trigger.
-                gemini_chat_probe.set_cached_gemini_chat(
-                    "chat_cold", "冷启动会话", turn_prompt="冷启动问题",
-                    is_generating=False, reply_settled=True, now=10.0,
-                )
-                gemini_chat_probe.set_cached_gemini_chat(
-                    "chat_cold2", "冷启动二", turn_prompt="未生成问题",
-                    is_generating=False, reply_settled=False, now=11.0,
-                )
-                gemini_chat_probe.set_cached_gemini_chat(
-                    "chat_cold2", "冷启动二", turn_prompt="未生成问题",
-                    is_generating=False, reply_settled=True, now=12.0,
-                )
-                mock_notify.assert_not_called()
+                def observe(seq, now, generating=False):
+                    gemini_chat_probe.set_cached_gemini_chat(
+                        "chat_edge", "边沿测试", turn_prompt="继续", is_generating=generating,
+                        dom_turn_seq=seq, tab_instance_id="tab", now=now,
+                    )
+                    return gemini_chat_probe.peek_cached_gemini_chat()["turnId"]
 
-                # Active generating -> reply_settled=True edge fires exactly once.
-                gemini_chat_probe.set_cached_gemini_chat(
-                    "chat_edge", "边沿测试", turn_prompt="帮我写代码",
-                    is_generating=True, reply_settled=False, now=20.0,
-                )
+                first = observe(1, 10)
+                observe(1, 15)
                 mock_notify.assert_not_called()
-                gemini_chat_probe.set_cached_gemini_chat(
-                    "chat_edge", "边沿测试", turn_prompt="帮我写代码",
-                    is_generating=False, reply_settled=True, now=22.0,
-                )
-                first_tid = gemini_chat_probe.peek_cached_gemini_chat()["turnId"]
-                self.assertTrue(first_tid.startswith(f"{gemini_chat_probe.compute_turn_id('chat_edge', '帮我写代码')}@"))
+                second = observe(2, 20, True)
+                self.assertNotEqual(first, second)
                 mock_notify.assert_called_once_with(
-                    directory, chat_id="chat_edge", chat_title="边沿测试", settled=True,
-                    target_turn_id=first_tid,
+                    directory, chat_id="chat_edge", chat_title="边沿测试", settled=True, target_turn_id=first,
                 )
-
-                # Repeated reply_settled=True does not re-trigger.
-                gemini_chat_probe.set_cached_gemini_chat(
-                    "chat_edge", "边沿测试", turn_prompt="帮我写代码",
-                    is_generating=False, reply_settled=True, now=23.0,
-                )
+                observe(2, 21)
+                observe(2, 22)
                 self.assertEqual(mock_notify.call_count, 1)
-
-                # Idle-timeout settled edge also triggers once after TURN_IDLE_SETTLE_SECONDS.
-                gemini_chat_probe.set_cached_gemini_chat(
-                    "chat_edge", "边沿测试", turn_prompt="第二轮问题",
-                    is_generating=True, reply_settled=False, now=30.0,
-                )
-                gemini_chat_probe.set_cached_gemini_chat(
-                    "chat_edge", "边沿测试", turn_prompt="第二轮问题",
-                    is_generating=False, reply_settled=False, now=31.0,
-                )
-                self.assertEqual(mock_notify.call_count, 1)
-                gemini_chat_probe.set_cached_gemini_chat(
-                    "chat_edge", "边沿测试", turn_prompt="第二轮问题",
-                    is_generating=False, reply_settled=False, now=36.0,
-                )
+                self.assertEqual(observe(2, 22.5), second)
+                observe(2, 26)
                 self.assertEqual(mock_notify.call_count, 2)
-                second_tid = gemini_chat_probe.peek_cached_gemini_chat()["turnId"]
-                self.assertTrue(second_tid.startswith(f"{gemini_chat_probe.compute_turn_id('chat_edge', '第二轮问题')}@"))
                 mock_notify.assert_called_with(
-                    directory, chat_id="chat_edge", chat_title="边沿测试", settled=True,
-                    target_turn_id=second_tid,
+                    directory, chat_id="chat_edge", chat_title="边沿测试", settled=True, target_turn_id=second,
                 )
-                gemini_chat_probe.set_cached_gemini_chat(
-                    "chat_edge", "边沿测试", turn_prompt="第二轮问题",
-                    is_generating=False, reply_settled=False, now=37.0,
-                )
-                self.assertEqual(mock_notify.call_count, 2)
         finally:
             gemini_chat_probe.clear_cached_gemini_chat()
 
-    def test_sync_host_chat_once_skip_if_recorded_short_circuits_browser(self):
-        from contextlib import closing
-        import sqlite3
-        from gemini_bridge.gembridge_ext import host_chat_sync
-        from gemini_bridge.gembridge_ext.multi_engine.config import save_multi_engine_config
-
+    def test_initial_batch_sets_has_more_history_and_load_older_clears_it_in_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
-            chat_id = "skip1234567890"
+            cid = "older12345678"
+            url = f"https://gemini.google.com/u/0/app/{cid}"
             save_multi_engine_config(
-                state_dir,
-                {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True, "geminiWeb2Port": 9223},
+                state_dir, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True, "geminiWeb2Port": 9223},
             )
+            t1 = gemini_chat_probe.compute_turn_id(cid, "tool_1")
+            t2 = gemini_chat_probe.compute_turn_id(cid, "tool_2")
             with closing(sqlite3.connect(state_dir / "control.sqlite3")) as conn:
-                conn.execute("CREATE TABLE activity (seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT)")
-                conn.execute("CREATE TABLE active_tool_calls (turn_id TEXT)")
-                conn.execute("INSERT INTO activity VALUES (10, ?, 't1', 'q1')", (chat_id,))
-                conn.execute("INSERT INTO activity VALUES (20, ?, 't2', 'q2')", (chat_id,))
-                conn.execute("INSERT INTO active_tool_calls VALUES ('t2')")
-                conn.commit()
-            upsert_turns(
-                state_dir,
-                chat_id=chat_id,
-                chat_title="Skip Chat",
-                turns=[{"user_text": "q1", "assistant_text": "a1", "task_group_id": "ops_10"}],
-            )
-            cdp_touched: list[str] = []
-
-            async def _boom(*args, **kwargs):
-                cdp_touched.append("touched")
-                raise AssertionError("browser should not be touched when all prior cards are recorded")
-
-            with (
-                patch.object(host_chat_sync, "list_targets", side_effect=_boom),
-                patch.object(host_chat_sync, "create_tab", side_effect=_boom),
-            ):
-                res = asyncio.run(
-                    host_chat_sync.sync_host_chat_once(state_dir, chat_id=chat_id, skip_if_recorded=True)
+                conn.executescript("""
+                    CREATE TABLE activity(seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT, action TEXT);
+                    CREATE TABLE active_tool_calls(turn_id TEXT);
+                """)
+                conn.executemany(
+                    "INSERT INTO activity VALUES (?,?,?,?,?)",
+                    [(10, cid, t1, "tool_1", "read_file"), (20, cid, t2, "tool_2", "read_file")],
                 )
-            self.assertTrue(res["ok"])
-            self.assertEqual(res.get("skipped"), "already_recorded")
-            self.assertEqual(cdp_touched, [])
-
-            # Once t2 finishes (removed from active_tool_calls), ops_20 is missing -> _has_unrecorded_task_groups is True.
-            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as conn:
-                conn.execute("DELETE FROM active_tool_calls")
                 conn.commit()
-            self.assertTrue(host_chat_sync._has_unrecorded_task_groups(state_dir, chat_id))
+            # Seed ops_10 locally so it is the anchor we have not reached on the first screen.
+            upsert_turns(state_dir, chat_id=cid, turns=[
+                {"user_text": "tool_1", "assistant_text": "ans_t1", "task_group_id": "ops_10", "turn_id": t1},
+            ])
+            first_screen = [
+                {"user_text": f"mid_{i}", "assistant_text": f"a_{i}", "has_feedback": True, "responseIndex": idx}
+                for idx, i in enumerate(range(4, 10))
+            ] + [{"user_text": "tool_2", "assistant_text": "ans_t2", "has_feedback": True, "responseIndex": 6}]
+            older_loaded = (
+                [{"user_text": "tool_1", "assistant_text": "ans_t1", "has_feedback": True, "responseIndex": 0}]
+                + [{"user_text": f"mid_{i}", "assistant_text": f"a_{i}", "has_feedback": True, "responseIndex": idx + 1}
+                   for idx, i in enumerate(range(1, 10))]
+                + [{"user_text": "tool_2", "assistant_text": "ans_t2", "has_feedback": True, "responseIndex": 10}]
+            )
+
+            # 1. Auto sync: background=True, zero scroll, no anchor hit & at_top=False -> has_more_history=True.
+            auto_sess = AsyncMock()
+            auto_sess.eval.return_value = {"url": url, "title": "Long Chat", "turns": first_screen, "at_top": False}
+            with (
+                patch.object(chat_sync_scheduler, "_wake"),
+                patch.object(host_chat_sync, "_try_collect_live_tab", AsyncMock(return_value=None)),
+                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "t1", "webSocketDebuggerUrl": "ws1"})) as create_auto,
+                patch.object(host_chat_sync, "close_tab", AsyncMock()),
+                patch.object(host_chat_sync, "CdpSession", return_value=auto_sess),
+                patch.object(host_chat_sync, "_trigger_chat_summary_async"),
+            ):
+                chat_sync_scheduler.enqueue_card_sync(state_dir, chat_id=cid, card_id="ops_20")
+                self.assertEqual(chat_sync_scheduler.run_due_once(state_dir), 1)
+            self.assertTrue(create_auto.await_args.kwargs["background"])
+            st = get_card_sync_state(state_dir, cid, "ops_20")
+            self.assertEqual((st["status"], st["has_more_history"]), ("done", 1))
+            self.assertEqual(
+                [t["user_text"] for t in list_turns_for_card(state_dir, task_group_id="ops_20", chat_id=cid)],
+                [f"mid_{i}" for i in range(4, 10)] + ["tool_2"],
+            )
+
+            # 2. Manual loadOlder: visible tab (background=False), scrolls up, merges earlier turns in forward order & clears flag.
+            older_sess = AsyncMock()
+            older_sess.eval.side_effect = [
+                {"url": url, "title": "Long Chat", "turns": first_screen, "at_top": False},
+                {"scrolled": True, "atTop": False, "beforeTop": 800, "scrollTop": 0, "scrollHeight": 2400},
+                {"url": url, "title": "Long Chat", "turns": older_loaded, "at_top": False},
+            ]
+            with (
+                patch.object(chat_sync_scheduler, "_wake"),
+                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "t2", "webSocketDebuggerUrl": "ws2"})) as create_older,
+                patch.object(host_chat_sync, "close_tab", AsyncMock()),
+                patch.object(host_chat_sync, "CdpSession", return_value=older_sess),
+                patch.object(host_chat_sync, "_trigger_chat_summary_async"),
+            ):
+                res = hub_hud_ops.read_ops(
+                    "ops.detail",
+                    {"groupId": "ops_20", "chatId": cid, "chatOnly": True, "loadOlder": True},
+                    state_dir,
+                )
+                self.assertEqual(res["chatSyncState"]["status"], "queued")
+                self.assertTrue(res["chatSyncState"]["hasMoreHistory"])
+                self.assertEqual(chat_sync_scheduler.run_due_once(state_dir), 1)
+            self.assertFalse(create_older.await_args.kwargs["background"])
+            st_after = get_card_sync_state(state_dir, cid, "ops_20")
+            self.assertEqual((st_after["status"], st_after["has_more_history"], st_after["load_older"]), ("done", 0, 0))
+            self.assertEqual(
+                [t["user_text"] for t in list_turns_for_card(state_dir, task_group_id="ops_20", chat_id=cid)],
+                [f"mid_{i}" for i in range(1, 10)] + ["tool_2"],
+            )
+
+    def test_legacy_card_sync_table_auto_migrates_new_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db_path = base / "chat_transcripts.sqlite3"
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript("""
+                    CREATE TABLE chat_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    INSERT INTO chat_meta VALUES ('chat_revision', '1');
+                    CREATE TABLE chat_turns (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL,
+                        chat_title TEXT NOT NULL DEFAULT '', task_group_id TEXT NOT NULL DEFAULT '',
+                        turn_id TEXT NOT NULL DEFAULT '', turn_hash TEXT NOT NULL,
+                        user_text TEXT NOT NULL, assistant_text TEXT NOT NULL,
+                        ai_summary TEXT NOT NULL DEFAULT '', media_json TEXT NOT NULL DEFAULT '[]',
+                        created_ts REAL NOT NULL, UNIQUE(chat_id, turn_hash)
+                    );
+                    CREATE TABLE card_sync (
+                        chat_id TEXT NOT NULL, chat_title TEXT NOT NULL DEFAULT '', card_id TEXT NOT NULL,
+                        target_turn_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+                        reason TEXT NOT NULL DEFAULT '', attempt_count INTEGER NOT NULL DEFAULT 0,
+                        next_attempt_at REAL NOT NULL DEFAULT 0, lease_until REAL NOT NULL DEFAULT 0,
+                        attempt_id TEXT NOT NULL DEFAULT '', revision INTEGER NOT NULL,
+                        updated_ts REAL NOT NULL, manual INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY(chat_id, card_id)
+                    );
+                """)
+            chat_sync_store.set_card_has_more_history(base, "c1", "ops_1", True)
+            st = get_card_sync_state(base, "c1", "ops_1")
+            self.assertEqual((st["has_more_history"], st["load_older"]), (1, 0))
 
 
 if __name__ == "__main__":

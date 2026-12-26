@@ -702,8 +702,9 @@
         ? window.taskDetailChat.renderChatView(state.chatTurns, {
           lang: state.lang, t, esc, formatTime: formatLocalTime,
           chatTitle: state.card.chatTitleFull || state.card.chatTitle || "",
-          canCatchUp: Boolean(!state.card?.isActive && state.chatSyncState?.canCatchUp),
-          partial: state.chatSyncState?.status === "partial",
+          canCatchUp: Boolean(!state.card?.isActive && state.chatSyncState?.enabled !== false && state.chatSyncState?.canCatchUp),
+          hasMoreHistory: Boolean(!state.card?.isActive && state.chatSyncState?.enabled !== false && state.chatSyncState?.hasMoreHistory),
+          syncing: ["waiting", "queued", "syncing", "retrying"].includes(state.chatSyncState?.status), partial: state.chatSyncState?.status === "partial",
         })
         : `<div class="td-empty">${esc(t("td.chatEmpty"))}</div>`;
       window.opsChat.replaceCard(mainEl, chatTaskId, html, { skipUnchanged: true });
@@ -1168,15 +1169,15 @@
     else fallbackEl?.blur?.();
   }
 
-  async function catchUpChat() {
-    const cid = state.card?.chatId;
-    const id = state.taskId;
-    if (!id || !cid || state.card?.isActive || !state.chatSyncState?.canCatchUp) return;
+  async function requestChatAction(action) {
+    const cid = state.card?.chatId, id = state.taskId, st = state.chatSyncState;
+    const enabled = st?.enabled !== false;
+    const busy = ["waiting", "queued", "syncing", "retrying"].includes(st?.status);
+    const ok = enabled && !busy && (action === "loadOlder" ? Boolean(st?.hasMoreHistory) : Boolean(st?.canCatchUp));
+    if (!id || !cid || state.card?.isActive || !ok) return;
     if (catchUpRequest?.id === id && catchUpRequest.cid === cid) return;
-    const request = catchUpRequest = { id, cid };
-    const res = await dispatch("ops.detail", {
-      groupId: id, chatId: cid, chatOnly: true, catchUp: true, includeDiffs: false,
-    }).catch(() => null);
+    const request = catchUpRequest = { id, cid, action };
+    const res = await dispatch("ops.detail", { groupId: id, chatId: cid, chatOnly: true, [action]: true, includeDiffs: false }).catch(() => null);
     if (catchUpRequest !== request) return;
     catchUpRequest = null;
     if (id !== state.taskId || cid !== state.card?.chatId || !res?.ok || !res.data?.chatSyncState) return;
@@ -1185,6 +1186,8 @@
     if (state.selectedView === "chat") renderMain();
     chatPoll?.start();
   }
+  const catchUpChat = () => requestChatAction("catchUp");
+  const loadOlderChat = () => requestChatAction("loadOlder");
 
   function bindEvents() {
     let lastTabNavAt = -Infinity;
@@ -1265,10 +1268,8 @@
         });
         return;
       }
-      if (e.target.closest("[data-chat-catch-up]")) {
-        void catchUpChat();
-        return;
-      }
+      if (e.target.closest("[data-chat-load-older]")) { void loadOlderChat(); return; }
+      if (e.target.closest("[data-chat-catch-up]")) { void catchUpChat(); return; }
       const modeBtn = e.target.closest("[data-diff-mode]");
       if (modeBtn) {
         const nextMode = modeBtn.dataset.diffMode === "split" ? "split" : "unified";

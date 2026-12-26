@@ -410,7 +410,9 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const filesPill = g.fileCount
         ? `<span class="pill hud-files-pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
         : "";
-      const missing = g.chatCanCatchUp ? esc(t("hud.chatMissingBadge")) : "";
+      const chatSyncing = ["queued", "syncing", "waiting", "retrying"].includes(g.chatSyncState?.status);
+      const chatNeedsCatchUp = Boolean(g.chatCanCatchUp || (!g.isActive && !chatSyncing && g.chatSyncState?.hasMoreHistory));
+      const missing = chatNeedsCatchUp ? esc(t("hud.chatMissingBadge")) : "";
       const chatPill = missing ? `<span class="pill warn hud-chat-missing-pill" title="${missing}">${missing}</span>` : "";
 
       const cardStepKey = g.id || g.turnId || g.orgKey || "";
@@ -558,7 +560,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         if (!tr) { out += "\n"; continue; }
         const steps = Array.isArray(tr.steps) ? tr.steps : [];
         const cpLen = Array.isArray(tr.checkpointIds) ? tr.checkpointIds.length : 0;
-        out += `\x1f${tr.chatSyncState?.status || ""}\x1f${tr.chatSyncState?.revision ?? 0}`;
+        out += `\x1f${tr.chatSyncState?.status || ""}\x1f${tr.chatSyncState?.revision ?? 0}\x1f${tr.chatSyncState?.hasMoreHistory ? 1 : 0}`;
         const u = tr.usageSummary;
         const uSig = u && typeof u === "object"
           ? `${u.totalTokens ?? ""}/${u.inputTokens ?? ""}/${u.outputTokens ?? ""}/${u.cachedTokens ?? ""}/${u.engine ?? ""}/${_quotaSig(u.quotaAfter)}`

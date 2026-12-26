@@ -4,12 +4,10 @@ Combines:
 1. Hard conversation isolation via ``chatId`` (auto-captured from Gemini.exe UIA
    or browser ``sessionPath``) and ``projectId`` / ``connectionId``.
 2. Within-chat single-task segmentation:
-   - 10-minute (600s) chained idle gap between adjacent steps;
-   - Soft-seal closure signals (``git_exec`` commit/push/merge/rebase,
-     ``workspace_memory_update``, or 100% ``ctl_report``) that shorten the
-     post-seal idle threshold to 90s and split immediately when a fresh
-     entry-point probe (``file_access_scope`` / ``workspace_memory_read``)
-     starts after substantive work.
+   - Primary grouping by ``turnId`` (separating steps with and without a
+     ``turnId`` inside the same ``chatId``);
+   - Fallback 10-minute (600s) chained idle gap (``OPS_IDLE_GAP_SECONDS``)
+     when ``turnId`` is absent.
 3. Checkpoint association so the standalone Task Detail window can render both
    chronological execution steps/logs and side-by-side file diffs + rollback.
 """
@@ -24,35 +22,17 @@ from typing import Any
 from .gemini_chat_probe import (
     clean_gemini_chat_title,
     clean_turn_prompt,
-    compute_turn_id,
     parse_gemini_chat_url,
     permission_choice,
     summarize_turn_prompt,
 )
 
-OPS_IDLE_GAP_SECONDS = 600.0
-SEALED_IDLE_GAP_SECONDS = 90.0
-CHAT_PROPAGATE_BURST_SECONDS = 60.0
 from .multi_engine.common import HUD_SUMMARY_FIELDS as _UI_SUMMARY_FIELDS
 from .multi_engine.common import HUD_SUMMARY_GROUPS as _UI_SUMMARY_GROUPS
 from .multi_engine.common import is_gemini_web_engine as _is_gemini_web_engine
 
-CLOSURE_KEYWORDS = ("commit", "push", "merge", "rebase", "提交", "推送")
+OPS_IDLE_GAP_SECONDS = 600.0
 HIDDEN_OPS_ACTIONS = {"policy.save", "policy.update", "policy.reset"}
-RESTART_ACTIONS = {"file_access_scope", "workspace_memory_read"}
-MUTATING_OR_EXEC_ACTIONS = {
-    "apply_patch",
-    "patch_project_files",
-    "write_file",
-    "write_project_files",
-    "delete_file",
-    "move_file",
-    "git_exec",
-    "git_ship",
-    "run_command",
-    "run_task",
-    "agent_delegate",
-}
 _ERR_RE = re.compile(r"err|fail|deny|denied|cancel|expired|interrupted|timed_out|timeout", re.IGNORECASE)
 _JOB_ID_RE = re.compile(r"\b(me_\d+_[0-9a-f]{4,12})\b", re.IGNORECASE)
 _ENGINE_ROOT_ACTIONS = {"agent_consult", "agent_delegate"}
@@ -154,24 +134,6 @@ def derive_ops_title(steps: list[dict[str, Any]], *, lang: str = "zh-CN") -> str
     return f"{uniq[0]} · {uniq[1]}{suffix}"
 
 
-def _is_soft_seal_step(step: dict[str, Any]) -> bool:
-    action = str(step.get("action") or "").strip()
-    status = str(step.get("status") or "").strip().lower()
-    if _ERR_RE.search(status):
-        return False
-    if action == "workspace_memory_update":
-        return True
-    if action in ("git_exec", "git_ship"):
-        if action == "git_ship":
-            return True
-        blob = f"{step.get('summary') or ''} {step.get('log') or ''}".lower()
-        return any(kw in blob for kw in CLOSURE_KEYWORDS)
-    if action == "ctl_report":
-        blob = f"{step.get('summary') or ''} {step.get('log') or ''}"
-        return "100%" in blob
-    return False
-
-
 @lru_cache(maxsize=2048)
 def _normalized_history(fields):
     # Only immutable, scalar activity rows are cached. Every grouping owns its steps.
@@ -193,7 +155,7 @@ def _normalize_step(raw: dict[str, Any], *, running: bool) -> dict[str, Any]:
     chat_title = clean_gemini_chat_title(raw.get("chatTitle"), max_len=16)
     chat_title_full = clean_gemini_chat_title(raw.get("chatTitle"), max_len=80)
     turn_prompt = clean_turn_prompt(raw.get("turnPrompt"))
-    turn_id = str(raw.get("turnId") or "").strip() or compute_turn_id(chat_id, turn_prompt)
+    turn_id = str(raw.get("turnId") or "").strip()
     raw_id = str(raw.get("id") or "")
     step = {
         "id": f"live_{raw_id}" if running else raw_id,
@@ -433,8 +395,6 @@ def _step_file_targets(step: dict[str, Any]) -> set[str]:
 
 
 def _step_recovers_failure(failed_step: dict[str, Any], later_step: dict[str, Any]) -> bool:
-    if _is_soft_seal_step(later_step):
-        return True
     f_act = str(failed_step.get("action") or "")
     l_act = str(later_step.get("action") or "")
     if f_act in ("agent_job_status", "agent_job_cancel"):
@@ -822,17 +782,19 @@ def _index_engine_followups(
 
 
 def _merge_step_context(cur, item):
-    """Called only after identity/burst checks. Never borrow a label without its owner."""
-    if not item["chatId"] or cur["chatId"] not in ("", item["chatId"]):
+    """Called only after identity checks. Never borrow a label without its owner."""
+    if cur["chatId"] and item["chatId"] and cur["chatId"] != item["chatId"]:
+        return
+    if item["turnId"] and cur["turnId"] in ("", item["turnId"]):
+        cur["turnId"] = item["turnId"]
+        cur["turnPrompt"] = cur["turnPrompt"] or item["turnPrompt"]
+    if not item["chatId"]:
         return
     if not cur["chatId"]:
         cur["chatId"] = item["chatId"]
         cur["chatTitle"] = cur["chatTitleFull"] = ""
     if not cur["chatTitle"] or len(item["chatTitleFull"]) > len(cur["chatTitleFull"]):
         cur["chatTitle"], cur["chatTitleFull"] = item["chatTitle"], item["chatTitleFull"]
-    if item["turnId"] and cur["turnId"] in ("", item["turnId"]):
-        cur["turnId"] = item["turnId"]
-        cur["turnPrompt"] = cur["turnPrompt"] or item["turnPrompt"]
 
 
 def _restore_root_context(steps, followups, source) -> bool:
@@ -852,14 +814,16 @@ def _restore_root_context(steps, followups, source) -> bool:
         # The index follows start-time order. A later turn may query this job
         # without changing the origin established by its first polling burst.
         for poll in related:
-            if poll["ts"] > end + CHAT_PROPAGATE_BURST_SECONDS:
+            if poll["ts"] > end + OPS_IDLE_GAP_SECONDS:
                 break
             if (poll["ts"] < root["ts"] or poll["action"] != "agent_job_status"
                     or not poll["chatId"] or _ERR_RE.search(poll["status"])
                     or permission_choice(poll["turnPrompt"])):
                 continue
-            if not early and not root["chatId"] and not raw.get("turnId") and root["turnPrompt"]:
-                expected = compute_turn_id(poll["chatId"], root["turnPrompt"])
+            if root["chatId"] and root["chatId"] != poll["chatId"]:
+                continue
+            if not expected and root["turnPrompt"] and poll["turnPrompt"] != root["turnPrompt"]:
+                continue
             if expected and poll["turnId"] and expected != poll["turnId"]:
                 break
             if early and early[0]["chatId"] != poll["chatId"]:
@@ -1175,34 +1139,16 @@ def _match_and_attribute_engine_steps(
 
 
 def _can_join_turn_group(cur: dict[str, Any], item: dict[str, Any]) -> bool:
-    same_proj = not cur["projectId"] or not item["projectId"] or cur["projectId"] == item["projectId"]
-    same_conn = not cur["connectionId"] or not item["connectionId"] or cur["connectionId"] == item["connectionId"]
-    cur_cid, item_cid = cur["chatId"], item["chatId"]
-    cur_tid, item_tid = cur["turnId"], item["turnId"]
-    same_turn = bool(cur_tid and item_tid and cur_tid == item_tid and (not cur_cid or not item_cid or cur_cid == item_cid))
-    if same_turn and same_conn:
-        # Same conversation reply always stays in one card even if a step had no project (e.g. scope-denied)
-        return True
-    if not (same_proj and same_conn):
+    if cur["chatId"] != item["chatId"]:
         return False
-    if cur_cid and item_cid and cur_cid != item_cid:
-        # Hard boundary 1: different Gemini conversations never merge
+    if cur["chatId"] and bool(cur["turnId"]) != bool(item["turnId"]):
         return False
-    if cur_tid and item_tid:
-        # Hard boundary 2: different turns (replies) never merge; same turn handled above
-        return False
-    gap = max(0.0, item["ts"] - cur["_newestTs"])
-    partial = bool(cur_cid) != bool(item_cid) or bool(cur_tid) != bool(item_tid)
-    unknown_root = (not cur_tid and cur["_hasRoot"]) or (not item_tid and _is_engine_root(item))
-    if partial and (gap > CHAT_PROPAGATE_BURST_SECONDS or unknown_root):
-        return False
-    if cur["isActive"]:
-        return True
-    if cur["_softSealed"]:
-        if item["action"] in RESTART_ACTIONS and cur["_hasSubstantive"]:
+    if cur["turnId"] and item["turnId"]:
+        return cur["turnId"] == item["turnId"]
+    for key in ("projectId", "connectionId"):
+        if cur[key] and item[key] and cur[key] != item[key]:
             return False
-        return gap <= SEALED_IDLE_GAP_SECONDS
-    return gap <= OPS_IDLE_GAP_SECONDS
+    return item["ts"] - cur["_newestTs"] <= OPS_IDLE_GAP_SECONDS
 
 
 ChatSnapshots = dict[str, Any] | list[dict[str, Any]] | tuple[dict[str, Any], ...] | None
@@ -1229,28 +1175,14 @@ def _mark_generating_turn(groups: list[dict[str, Any]], active_chat: dict[str, A
         return
     live_tid = str(active_chat.get("turnId") or "").strip()
     live_cid = str(active_chat.get("chatId") or "").strip()
-    now_ts = time.time()
-    matched_live: dict[str, Any] | None = None
-    if live_tid:
-        for g in reversed(groups):
-            if (
-                g.get("turnId") == live_tid
-                and (g.get("chatId") == live_cid or (not strict and (not live_cid or not g.get("chatId"))))
-            ):
-                matched_live = g
-                break
-    elif live_cid:
-        for g in reversed(groups):
-            if (
-                g.get("chatId") == live_cid
-                and not g.get("turnId")
-                and not g.get("_softSealed")
-                and (now_ts - float(g.get("_newestTs") or 0.0)) <= 180.0
-            ):
-                matched_live = g
-                break
-    if matched_live is not None:
-        matched_live["isActive"] = True
+    if not live_tid:
+        return
+    for group in reversed(groups):
+        if group.get("turnId") != live_tid:
+            continue
+        if group.get("chatId") == live_cid or (not strict and (not live_cid or not group.get("chatId"))):
+            group["isActive"] = True
+            return
 
 
 def _group_steps_into_turns(
@@ -1261,9 +1193,10 @@ def _group_steps_into_turns(
     lang: str,
     active_chat: ChatSnapshots,
 ) -> list[dict[str, Any]]:
-    """Stage 3: State-machine turn grouping with soft-seal and active-turn anti-flicker."""
+    """Stage 3: Group by observed turn, with an idle gap for legacy steps."""
     grouped_followups: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     groups: list[dict[str, Any]] = []
+    by_turn: dict[tuple[str, str], dict[str, Any]] = {}
     latest_chat_group: dict[tuple[str, str], dict[str, Any]] = {}
     last_choice: dict[tuple[str, str], str] = {}
     for item in steps:
@@ -1297,26 +1230,18 @@ def _group_steps_into_turns(
             item["turnPrompt"] = ""
             if item["action"] == "permission_confirm":
                 item["summary"] = choice
-        elif item["chatId"] and cur is not latest_chat_group.get(chat_key):
-            previous = latest_chat_group.get(chat_key)
-            if previous and item["turnId"] and previous["turnId"] == item["turnId"]:
-                cur = previous
+        elif item["turnId"]:
+            cur = by_turn.get((item["chatId"], item["turnId"]), None if item["chatId"] else cur)
 
         can_join = target is not None or (cur is not None and _can_join_turn_group(cur, item))
         if can_join and cur is not None:
             cur["steps"].append(item)
-            cur["_hasRoot"] |= _is_engine_root(item)
             cur["_newestTs"] = max(cur["_newestTs"], item["ts"])
             if item["projectId"] and not cur["projectId"]:
                 cur["projectId"] = item["projectId"]
             if item["running"]:
                 cur["isActive"] = True
             _merge_step_context(cur, item)
-            if item["action"] in MUTATING_OR_EXEC_ACTIONS:
-                cur["_hasSubstantive"] = True
-                cur["_softSealed"] = False
-            if _is_soft_seal_step(item):
-                cur["_softSealed"] = True
         else:
             first_key = item["id"] or str(int(item["ts"] * 1000))
             cur = {
@@ -1333,12 +1258,11 @@ def _group_steps_into_turns(
                 "steps": [item],
                 "checkpoints": [],
                 "_oldestTs": item["ts"],
-                "_hasRoot": _is_engine_root(item),
                 "_newestTs": item["ts"],
-                "_hasSubstantive": item["action"] in MUTATING_OR_EXEC_ACTIONS,
-                "_softSealed": _is_soft_seal_step(item),
             }
             groups.append(cur)
+        if cur["turnId"]:
+            by_turn[(cur["chatId"], cur["turnId"])] = cur
         if cur["chatId"]:
             latest_chat_group[(cur["connectionId"], cur["chatId"])] = cur
         if followups := followups_by_root.get(id(item)):
@@ -1353,7 +1277,6 @@ def _group_steps_into_turns(
         g["stepCount"] = len(g["steps"])
         turn_title = summarize_turn_prompt(g.get("turnPrompt") or "", max_len=80, max_width=80)
         g["title"] = turn_title or derive_ops_title(visible_steps, lang=lang)
-        g["softSealed"] = bool(g["_softSealed"])
         g["stoppableCall"] = next((s for s in visible_steps if s["running"] and s["stoppable"]), None)
     _apply_active_chat_generating(groups, active_chat)
     return groups
@@ -1422,7 +1345,7 @@ def _finalize_ops_groups(
     # Active groups pinned on top, then newest first
     groups.sort(key=lambda g: (1 if g["isActive"] else 0, g["_newestTs"]), reverse=True)
     for g in groups:
-        for key in ("_oldestTs", "_newestTs", "_earliestEngineStartTs", "_hasSubstantive", "_hasRoot", "_softSealed"):
+        for key in ("_oldestTs", "_newestTs", "_earliestEngineStartTs"):
             g.pop(key, None)
 
     lim = 40 if limit is None else int(limit)

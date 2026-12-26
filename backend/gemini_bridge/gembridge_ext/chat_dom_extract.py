@@ -2,17 +2,48 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from typing import Any
 
 from . import gemini_chat_probe
 from .chat_transcripts import compute_turn_hash
 from .gemini_web.cdp_client import is_gemini_page_url
 
-_EXTRACT_TURNS_JS = r"""
-(() => {
+_DOM_SHARED_JS = r"""
     const visible = el => !!(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
-    const isThought = el => !!(el && el.closest && el.closest('model-thoughts, .thoughts-container, [data-test-id*="thought"]'));
     const SPIN_SEL = 'mat-spinner, mat-progress-bar, [role="progressbar"]';
+    const findScroller = anchorNode => {
+        const modern = [...document.querySelectorAll('div.base-ui-disable-scrollbar')]
+            .filter(el => el.getBoundingClientRect().width > 400);
+        if (modern.length) {
+            return modern.find(el => el.scrollHeight > el.clientHeight + 4) || modern[0];
+        }
+        const legacy = document.querySelector(
+            'infinite-scroller.chat-history, [data-test-id="chat-history-container"], .chat-history-scroll-container'
+        );
+        if (legacy) return legacy;
+        const msg = anchorNode || document.querySelector(
+            'user-query, model-response, [data-message-author-role="user"], [data-test-id*="user-query"]'
+        );
+        let cur = msg?.parentElement;
+        while (cur && cur !== document.body && cur !== document.documentElement) {
+            const st = getComputedStyle(cur);
+            if (/(auto|scroll|overlay)/.test(st.overflowY) && cur.getBoundingClientRect().width > 400
+                && cur.scrollHeight > cur.clientHeight + 4) return cur;
+            cur = cur.parentElement;
+        }
+        return document.scrollingElement || document.documentElement;
+    };
+    const hasTopLoader = scroller => !!(scroller && (
+        scroller.querySelector('[data-test-id*="load-more"], [data-test-id*="history-loading"], .loading-history-spinner')
+        || [...scroller.querySelectorAll(SPIN_SEL)].some(
+            el => visible(el) && !el.closest('model-response, [data-message-author-role="model"], [data-test-id*="model-response"]')
+        )
+    ));
+"""
+
+_EXTRACT_TURNS_JS = "(() => {\n" + _DOM_SHARED_JS + r"""
+    const isThought = el => !!(el && el.closest && el.closest('model-thoughts, .thoughts-container, [data-test-id*="thought"]'));
 
     const SKIP_SEL = 'button, mat-icon, [aria-hidden="true"], model-thoughts, .thoughts-container, [data-test-id*="thought"], style, script, svg';
     const extractFormattedText = (root, preserveNewlines = false) => {
@@ -207,8 +238,30 @@ _EXTRACT_TURNS_JS = r"""
             query = null;
         }
     }
+    const scroller = findScroller(nodes[0]);
+    const canScrollUp = !!(scroller && scroller.scrollHeight > scroller.clientHeight + 4 && scroller.scrollTop > 2);
     const title = (document.title || '').replace(/\s*-\s*Google Gemini\s*$/i, '').trim();
-    return {url: location.href, title, turns: pairs};
+    return {url: location.href, title, turns: pairs, at_top: !canScrollUp && !hasTopLoader(scroller)};
+})()
+"""
+
+_SCROLL_OLDER_JS = "(() => {\n" + _DOM_SHARED_JS + r"""
+    const scroller = findScroller();
+    if (!scroller) return {scrolled: false, atTop: true};
+    const topLoader = hasTopLoader(scroller);
+    const beforeTop = scroller.scrollTop || 0;
+    const beforeHeight = scroller.scrollHeight || 0;
+    if (beforeHeight <= scroller.clientHeight + 4 && beforeTop <= 2) {
+        if (topLoader) {
+            scroller.scrollTop = 0;
+            scroller.dispatchEvent(new Event('scroll', {bubbles: true}));
+            return {scrolled: false, atTop: false, hasTopLoader: true, scrollTop: beforeTop, scrollHeight: beforeHeight};
+        }
+        return {scrolled: false, atTop: true, scrollTop: beforeTop, scrollHeight: beforeHeight};
+    }
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event('scroll', {bubbles: true}));
+    return {scrolled: true, atTop: false, beforeTop, scrollTop: scroller.scrollTop, scrollHeight: scroller.scrollHeight};
 })()
 """
 
@@ -233,18 +286,20 @@ def _fingerprint(turn, index):
     )
 
 
-async def wait_for_turns(sess, chat_id, deadline, *, target_ids=(), canvas_only=False):
+async def wait_for_turns(sess, chat_id, deadline, *, target_ids=(), canvas_only=False, meta=None):
     """Confirm each response independently, even during a later generation."""
     loop = asyncio.get_running_loop()
     previous = {}
     title = ""
     wanted = {tid.partition("@")[0] for tid in target_ids if tid}
     settled = []
+    at_top = True
     while (remaining := deadline - loop.time()) > 0:
         snap = await sess.eval(_EXTRACT_TURNS_JS, timeout=min(2.0, remaining))
         current = {}
         settled = []
         if isinstance(snap, dict) and snap.get("turns"):
+            at_top = bool(snap.get("at_top", True))
             turns = _snapshot_turns(snap, chat_id)
             title = str(snap.get("title") or "").strip() or title
             matched = {}
@@ -272,4 +327,166 @@ async def wait_for_turns(sess, chat_id, deadline, *, target_ids=(), canvas_only=
         await asyncio.sleep(max(0, min(0.25, deadline - loop.time())))
     if not settled:
         raise TimeoutError("no_settled_reply")
+    if isinstance(meta, dict):
+        meta["at_top"] = at_top
     return settled, title
+
+
+def _turn_merge_key(turn: dict[str, Any]) -> str:
+    return str(turn.get("image_key") or compute_turn_hash(
+        turn.get("user_text", ""), turn.get("assistant_text", ""), already_redacted=True,
+    ))
+
+
+_OLDER_BATCH_WAIT_SEC = 4.0
+
+
+def _valid_resp_index(turn: dict[str, Any]) -> int | None:
+    idx = turn.get("responseIndex")
+    return idx if isinstance(idx, int) and not isinstance(idx, bool) else None
+
+
+def _overlap_delta(older_turn: dict[str, Any], exist_turn: dict[str, Any], fallback: int) -> int:
+    o_idx = _valid_resp_index(older_turn)
+    e_idx = _valid_resp_index(exist_turn)
+    return (o_idx - e_idx) if (o_idx is not None and e_idx is not None) else fallback
+
+
+def _shift_response_indices(turns: list[dict[str, Any]], delta: int) -> list[dict[str, Any]]:
+    if delta == 0:
+        return list(turns)
+    out: list[dict[str, Any]] = []
+    for turn in turns:
+        idx = _valid_resp_index(turn)
+        if idx is not None and idx + delta >= 0:
+            out.append({**turn, "responseIndex": idx + delta})
+        else:
+            out.append(turn)
+    return out
+
+
+def merge_turn_batches(older_batch: list[dict[str, Any]], existing: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """Merge an earlier DOM batch before existing turns, keeping fresher DOM indices."""
+    if not older_batch:
+        return list(existing), False
+    if not existing:
+        return list(older_batch), True
+    older_keys = [_turn_merge_key(t) for t in older_batch]
+    exist_keys = [_turn_merge_key(t) for t in existing]
+    max_k = min(len(older_keys), len(exist_keys))
+    for k in range(max_k, 0, -1):
+        if older_keys[-k:] == exist_keys[:k]:
+            added_len = len(older_batch) - k
+            delta = _overlap_delta(older_batch[-1], existing[k - 1], added_len)
+            tail = _shift_response_indices(existing[k:], delta)
+            return list(older_batch) + tail, added_len > 0
+    prefix = list(older_batch)
+    prefix_indices = [idx for t in prefix if (idx := _valid_resp_index(t)) is not None]
+    exist_indices = [idx for t in existing if (idx := _valid_resp_index(t)) is not None]
+    delta = len(prefix)
+    if prefix_indices and exist_indices:
+        delta = max(delta, max(prefix_indices) + 1 - min(exist_indices))
+    return prefix + _shift_response_indices(existing, delta), True
+
+
+def _check_unrecorded(callback, added: list[dict[str, Any]], merged: list[dict[str, Any]]) -> bool:
+    if callback is None:
+        return True
+    params = inspect.signature(callback).parameters.values()
+    accepts_two = sum(
+        p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        for p in params
+    ) >= 2 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    return bool(callback(added, merged) if accepts_two else callback(added))
+
+
+def compute_load_older_budgets(recorded_count: int, *, base_timeout_s: float = 65.0) -> tuple[float, float]:
+    """Return (total_timeout_s, locate_budget_s) scaled for deep history, capped at 240s."""
+    base = max(1.0, float(base_timeout_s))
+    count = max(0, int(recorded_count))
+    locate_budget = min(175.0, max(20.0, count * 1.5)) if count >= 12 else 20.0
+    total_timeout = min(240.0, base + max(0.0, locate_budget - 20.0))
+    return total_timeout, locate_budget
+
+
+async def load_older_batches(
+    sess, chat_id: str, initial_turns: list[dict[str, Any]], deadline: float,
+    *, max_batches: int = 3, max_total_scrolls: int = 24,
+    locate_deadline: float | None = None,
+    stop_check=None, has_unrecorded=None, meta=None,
+) -> list[dict[str, Any]]:
+    """Scroll up until max_batches new unrecorded batches load, boundary hits, or real top."""
+    loop = asyncio.get_running_loop()
+    merged = list(initial_turns)
+    at_top = False
+    hit_boundary = bool(stop_check is not None and stop_check(merged))
+    timed_out = False
+    timeout_phase = ""
+    batches_scrolled = 0
+    new_batches = 0
+    made_scroll_progress = False
+    min_collect_sec = 20.0
+    target_new = max(1, int(max_batches))
+    scroll_cap = max(target_new, int(max_total_scrolls))
+    while not hit_boundary and new_batches < target_new and batches_scrolled < scroll_cap:
+        if locate_deadline is not None and new_batches == 0:
+            eff_locate = (
+                min(deadline, max(locate_deadline, deadline - min_collect_sec))
+                if made_scroll_progress
+                else min(deadline, locate_deadline)
+            )
+            phase_deadline = eff_locate
+        else:
+            phase_deadline = deadline
+        remaining = phase_deadline - loop.time()
+        if remaining <= 0.5:
+            timed_out = True
+            timeout_phase = "locate" if new_batches == 0 else "collect"
+            break
+        scroll_info = await sess.eval(_SCROLL_OLDER_JS, timeout=min(2.0, remaining))
+        batches_scrolled += 1
+        if isinstance(scroll_info, dict) and scroll_info.get("atTop"):
+            at_top = True
+            break
+        wait_start = loop.time()
+        ideal_until = wait_start + _OLDER_BATCH_WAIT_SEC
+        poll_until = min(phase_deadline - 0.1, ideal_until)
+        truncated_by_deadline = poll_until < ideal_until - 0.05
+        batch_grew = False
+        last_snap_at_top: bool | None = None
+        while (rem := poll_until - loop.time()) > 0:
+            snap = await sess.eval(_EXTRACT_TURNS_JS, timeout=min(2.0, rem))
+            if isinstance(snap, dict) and snap.get("turns"):
+                if "at_top" in snap:
+                    last_snap_at_top = bool(snap["at_top"])
+                turns = [t for t in _snapshot_turns(snap, chat_id) if not t.get("pending")]
+                candidate, grew = merge_turn_batches(turns, merged)
+                if grew:
+                    added = candidate[: len(candidate) - len(merged)]
+                    merged = candidate
+                    batch_grew = True
+                    made_scroll_progress = True
+                    if _check_unrecorded(has_unrecorded, added, merged):
+                        new_batches += 1
+                    break
+            await asyncio.sleep(max(0.0, min(0.25, poll_until - loop.time())))
+        if not batch_grew:
+            if not truncated_by_deadline and last_snap_at_top is True:
+                at_top = True
+            else:
+                timed_out = True
+                timeout_phase = "locate" if new_batches == 0 else "collect"
+            break
+        if stop_check is not None and stop_check(merged):
+            hit_boundary = True
+            break
+    no_progress = new_batches == 0 and not at_top and not hit_boundary
+    if isinstance(meta, dict):
+        meta["at_top"] = at_top
+        meta["hit_boundary"] = hit_boundary
+        meta["timed_out"] = timed_out
+        meta["timeout_phase"] = timeout_phase
+        meta["no_progress"] = no_progress
+        meta["batches_scrolled"] = batches_scrolled
+        meta["new_batches"] = new_batches
+    return merged

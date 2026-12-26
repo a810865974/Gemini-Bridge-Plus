@@ -10,6 +10,7 @@ import sys
 from typing import Any
 import webbrowser
 
+from .chat_sync_store import hidden_ops_actions_sql
 from .chat_transcripts import (
     _ATTACHMENT_REL_RE, get_card_sync_state, list_card_sync_states, list_turns_for_card,
 )
@@ -53,12 +54,13 @@ def _chat_sync_enabled(directory: Path) -> bool:
 
 
 def _recent_chat_groups(conn: sqlite3.Connection, chat: str) -> set[str]:
-    rows = conn.execute("""
+    hide_sql, hide_params = hidden_ops_actions_sql(conn)
+    rows = conn.execute(f"""
         SELECT MIN(seq) AS first_seq FROM activity
         WHERE chat_id = ? AND turn_id != ''
-          AND turn_id NOT IN (SELECT turn_id FROM active_tool_calls WHERE turn_id IS NOT NULL)
+          AND turn_id NOT IN (SELECT turn_id FROM active_tool_calls WHERE turn_id IS NOT NULL){hide_sql}
         GROUP BY turn_id ORDER BY first_seq DESC LIMIT 10
-    """, (chat,))
+    """, (chat, *hide_params))  # noqa: S608
     return {f"ops_{seq}" for (seq,) in rows}
 
 
@@ -74,6 +76,12 @@ def _annotate_chat_catch_up(directory: Path, cards: list[dict[str, Any]]) -> Non
     try:
         if not cards or not ctrl.is_file() or not _chat_sync_enabled(directory):
             return
+        card_ids_by_chat: dict[str, set[str]] = {}
+        for card in cards:
+            chat = card.get("chatId")
+            gid = card.get("id")
+            if chat and gid and not card.get("isActive"):
+                card_ids_by_chat.setdefault(chat, set()).add(gid)
         by_chat = {}
         with ExitStack() as stack:
             control = stack.enter_context(_read_chat_db(ctrl))
@@ -84,26 +92,49 @@ def _annotate_chat_catch_up(directory: Path, cards: list[dict[str, Any]]) -> Non
                     continue
                 if chat not in by_chat:
                     recent = _recent_chat_groups(control, chat)
-                    states = {s["card_id"]: s for s in list_card_sync_states(directory, chat, recent)}
+                    query_ids = recent | card_ids_by_chat.get(chat, set())
+                    states = {s["card_id"]: s for s in list_card_sync_states(directory, chat, query_ids)}
                     recorded = set()
                     if recent and transcript:
                         params = ",".join("?" for _ in recent)
                         rows = transcript.execute(
-                            f"SELECT DISTINCT task_group_id FROM chat_turns WHERE chat_id=? AND task_group_id IN ({params})",
+                            f"SELECT DISTINCT task_group_id FROM chat_turns WHERE chat_id=? AND task_group_id IN ({params})",  # noqa: S608
                             (chat, *recent),
                         )
                         recorded.update(row[0] for row in rows)
                     by_chat[chat] = recent, states, recorded
                 recent, states, recorded = by_chat[chat]
                 group = card.get("id")
+                st = states.get(group, {})
+                has_more = bool(st.get("has_more_history"))
                 if group in recent:
-                    st = states.get(group, {})
                     status = st.get("status", "missing")
-                    card["chatSyncState"] = {"status": status, "revision": st.get("revision", 0)}
+                    card["chatSyncState"] = {
+                        "status": status, "revision": st.get("revision", 0), "hasMoreHistory": has_more,
+                    }
                     if _can_catch_up(status, group in recorded):
                         card["chatCanCatchUp"] = True
+                elif has_more:
+                    card["chatSyncState"] = {
+                        "status": st.get("status", "missing"), "revision": st.get("revision", 0),
+                        "hasMoreHistory": True,
+                    }
     except (OSError, sqlite3.Error, ValueError):
         return
+
+
+def _handle_detail_chat_action(directory: Path, card: dict[str, Any], request: dict[str, Any]) -> None:
+    if not _chat_sync_enabled(directory):
+        return
+    from .chat_sync_scheduler import enqueue_card_sync
+
+    st = get_card_sync_state(directory, card["chatId"], card["id"])
+    busy = st.get("status") in {"waiting", "queued", "syncing", "retrying"}
+    if request.get("loadOlder") is True:
+        if st.get("has_more_history") and not busy:
+            enqueue_card_sync(directory, chat_id=card["chatId"], card_id=card["id"], manual=True, load_older=True)
+    elif request.get("catchUp") is True and not busy:
+        enqueue_card_sync(directory, chat_id=card["chatId"], card_id=card["id"], manual=True)
 
 
 def _detail_chat_payload(directory: Path, card: dict[str, Any] | None) -> dict[str, Any]:
@@ -121,11 +152,12 @@ def _detail_chat_payload(directory: Path, card: dict[str, Any] | None) -> dict[s
                 with _read_chat_db(ctrl) as conn:
                     can_catch_up = group in _recent_chat_groups(conn, chat)
     except Exception as exc:
-        st = {"status": "error", "reason": type(exc).__name__}
+        st = {"status": "error", "reason": type(exc).__name__, "has_more_history": 0}
     return {"chatTurns": turns, "chatSyncState": {
         "enabled": enabled,
         "status": st["status"],
         "revision": st.get("revision", 0),
         "reason": st["reason"],
         "canCatchUp": can_catch_up,
+        "hasMoreHistory": bool(enabled and st.get("has_more_history")),
     }}

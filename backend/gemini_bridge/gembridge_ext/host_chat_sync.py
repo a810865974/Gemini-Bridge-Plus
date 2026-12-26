@@ -11,12 +11,12 @@ import threading
 from typing import Any, Callable
 from urllib.parse import urljoin
 
-from .chat_dom_extract import wait_for_turns
+from .chat_dom_extract import compute_load_older_budgets, load_older_batches, wait_for_turns
 from .chat_transcripts import (
-    bind_late_groups, compute_turn_hash, pending_turns, recent_turn_hashes,
-    storage_turn_hash, upsert_turns,
+    bind_late_groups, compute_turn_hash, earliest_card_turn_ts, neighbor_card_ts_bounds,
+    pending_turns, prev_card_latest_ts, recent_turn_hashes, recorded_card_turns, storage_turn_hash, upsert_turns,
 )
-from . import chat_sync_scheduler, chat_sync_store, gemini_chat_probe, gemini_client_state
+from . import chat_sync_scheduler, chat_sync_store, gemini_chat_probe
 from .gemini_web.cdp_client import CdpSession, close_tab, create_tab, is_gemini_page_url, list_targets
 from .host_chat_media import materialize_canvas_files, materialize_turn_media
 
@@ -135,13 +135,6 @@ def _turn_card(chat_id, turn):
     return turn.get("task_group_id") or (f"turn:{tid}" if tid else "")
 
 
-def _epoch_num(tid: str) -> int:
-    try:
-        return int(tid.partition("@")[2], 36)
-    except ValueError:
-        return 0
-
-
 def _apply_epoch_targets(chat_id: str, turns: list[dict[str, Any]], target_ids) -> None:
     buckets: dict[str, list[str]] = {}
     for tid in target_ids:
@@ -154,7 +147,7 @@ def _apply_epoch_targets(chat_id: str, turns: list[dict[str, Any]], target_ids) 
     if not buckets:
         return
     for bucket in buckets.values():
-        bucket.sort(key=_epoch_num)
+        bucket.sort(key=chat_sync_scheduler._epoch_num)
     for turn in reversed(turns):
         if turn.get("turn_id") or turn.get("task_group_id"):
             continue
@@ -164,67 +157,265 @@ def _apply_epoch_targets(chat_id: str, turns: list[dict[str, Any]], target_ids) 
             turn["turn_id"] = bucket.pop()
 
 
+def _make_load_older_probes(
+    state_dir: Path, chat_id: str, target_set: set[str], recorded_keys: set[str],
+    target_recorded_keys: set[str], preloaded_activity, preloaded_records,
+):
+    cache: dict[int, list[dict[str, Any]]] = {}
+
+    def classify(merged: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if (hit := cache.get(len(merged))) is not None:
+            return hit
+        probe = [dict(t) for t in merged]
+        _assign_turn_groups(
+            state_dir, chat_id, probe, targeted=True,
+            preloaded_activity=preloaded_activity, preloaded_records=preloaded_records,
+        )
+        cache.clear()
+        cache[len(merged)] = probe
+        return probe
+
+    def stop_check(merged: list[dict[str, Any]]) -> bool:
+        if not merged or not target_set:
+            return False
+        assigned = classify(merged)
+        for card in target_set:
+            indices = [i for i, t in enumerate(assigned) if _turn_card(chat_id, t) == card]
+            if not indices or not any(
+                t.get("task_group_id") and t.get("task_group_id") != card for t in assigned[:indices[0]]
+            ):
+                return False
+        return True
+
+    def has_unrecorded(added: list[dict[str, Any]], merged: list[dict[str, Any]]) -> bool:
+        if not target_set:
+            return any(_turn_key(state_dir, t) not in recorded_keys for t in added)
+        return any(
+            _turn_card(chat_id, t) in target_set and not t.get("_recorded_hash")
+            and _turn_key(state_dir, t) not in target_recorded_keys
+            for t in classify(merged)[: len(added)]
+        )
+
+    return stop_check, has_unrecorded
+
+
+def _compute_targeted_has_more(
+    chat_id: str, turns: list[dict[str, Any]], cards: tuple[str, ...], at_top: bool,
+) -> dict[str, bool]:
+    targets = list(cards) if cards else list(dict.fromkeys(
+        str(t.get("task_group_id") or "") for t in turns if t.get("task_group_id")
+    ))
+    result: dict[str, bool] = {}
+    for card in targets:
+        if not card or card.startswith("turn:"):
+            continue
+        indices = [i for i, t in enumerate(turns) if _turn_card(chat_id, t) == card]
+        if not indices:
+            continue
+        hit_prior = any(t.get("task_group_id") and t.get("task_group_id") != card for t in turns[:indices[0]])
+        result[card] = not hit_prior and not at_top
+    return result
+
+
 async def _collect_turns_from_tab(
     sess: CdpSession, state_dir: Path, anchors: set[str], chat_id: str, deadline: float,
-    *, targeted=False, cards=(), target_ids=(),
+    *, targeted=False, cards=(), target_ids=(), load_older=False, locate_budget_s=None, meta=None,
 ) -> tuple[list[dict[str, Any]], str, bool]:
-    until = min(deadline - 0.1, asyncio.get_running_loop().time() + _FIRST_RENDER_TIMEOUT_SEC)
-    turns, title = await wait_for_turns(sess, chat_id, until, target_ids=target_ids)
-    if targeted:
+    loop = asyncio.get_running_loop()
+    until = min(deadline - 0.1, loop.time() + _FIRST_RENDER_TIMEOUT_SEC)
+    dom_meta: dict[str, Any] = {}
+    turns, title = await wait_for_turns(sess, chat_id, until, target_ids=target_ids, meta=dom_meta)
+    preloaded_activity = None
+    preloaded_records = None
+    if targeted or load_older:
+        preloaded_activity = await asyncio.to_thread(_load_control_activities, state_dir, chat_id, 0)
+        preloaded_records = await asyncio.to_thread(recorded_card_turns, state_dir, chat_id)
+    target_recorded_keys: set[str] = set()
+    if load_older:
+        target_set = {c for c in cards if c and not c.startswith("turn:")}
+        recorded_keys = {k for rec in preloaded_records for k in (rec["turn_hash"], rec["content_hash"]) if k}
+        target_recorded_keys = (
+            {k for rec in preloaded_records if rec["task_group_id"] in target_set
+             for k in (rec["turn_hash"], rec["content_hash"]) if k}
+            if target_set else recorded_keys
+        )
+        scroll_cap = max(24, len(preloaded_records) + 12)
+        loc_dl = (
+            min(loop.time() + float(locate_budget_s), max(loop.time() + 1.0, deadline - 20.0))
+            if locate_budget_s is not None else None
+        )
+        stop_check, has_unrecorded = _make_load_older_probes(
+            state_dir, chat_id, target_set, recorded_keys, target_recorded_keys,
+            preloaded_activity, preloaded_records,
+        )
+        turns = await load_older_batches(
+            sess, chat_id, turns, deadline, max_batches=3, max_total_scrolls=scroll_cap, locate_deadline=loc_dl,
+            stop_check=stop_check, has_unrecorded=has_unrecorded, meta=dom_meta,
+        )
+    if targeted or load_older:
         # Match against the whole window before filtering repeated prompts by occurrence.
-        await asyncio.to_thread(_assign_turn_groups, state_dir, chat_id, turns, targeted=True)
+        await asyncio.to_thread(
+            _assign_turn_groups, state_dir, chat_id, turns, targeted=True,
+            preloaded_activity=preloaded_activity, preloaded_records=preloaded_records,
+        )
         epoch_ids = [c[5:] for c in cards if c.startswith("turn:")] if cards else target_ids
         _apply_epoch_targets(chat_id, turns, epoch_ids)
+        at_top = bool(dom_meta.get("at_top", True))
+        hit_boundary = bool(dom_meta.get("hit_boundary", False))
+        has_more_map = _compute_targeted_has_more(chat_id, turns, tuple(cards), at_top)
         if cards:
             turns = [t for t in turns if _turn_card(chat_id, t) in cards]
+        no_progress = bool(dom_meta.get("no_progress")) or (
+            load_older and not at_top and not hit_boundary and not any(
+                not t.get("_recorded_hash") and _turn_key(state_dir, t) not in target_recorded_keys
+                for t in turns
+            )
+        )
+        if isinstance(meta, dict):
+            meta.update(
+                at_top=at_top, hit_boundary=hit_boundary, timed_out=bool(dom_meta.get("timed_out")),
+                timeout_phase=str(dom_meta.get("timeout_phase") or ""), no_progress=no_progress,
+                has_more_history=has_more_map,
+            )
         return turns, title, False
     new_turns, found_anchor = _slice_new_turns(state_dir, turns, anchors)
+    if isinstance(meta, dict):
+        meta["at_top"] = bool(dom_meta.get("at_top", True))
+        meta["found_anchor"] = found_anchor
     return new_turns, title, found_anchor
 
 
-def _assign_turn_groups(state_dir: Path, chat_id: str, turns: list[dict[str, Any]], *, targeted=False) -> None:
-    """Match newest occurrences first. Pending chat is folded transactionally on insert."""
+def _card_seq_num(gid: str) -> int | None:
+    if gid.startswith("ops_") and gid[4:].isdecimal():
+        return int(gid[4:])
+    return None
+
+
+def _load_control_activities(state_dir: Path, chat_id: str, floor: int):
     ctrl = state_dir / "control.sqlite3"
     if not ctrl.is_file():
-        return
-    floor, pending = (0, []) if targeted else pending_turns(state_dir, chat_id)
-    batch = pending + turns
-    bases = [gemini_chat_probe.compute_turn_id(chat_id, t.get("user_text")) for t in batch]
-    wanted = set(bases) - {""}
-    if not wanted:
-        return
+        return None
+    turn_ids: dict[int, str] = {}
     candidates: dict[str, list[int]] = {}
-    turn_ids = {}
-    prefixes = []
+    prefixes: list[tuple[int, str]] = []
     with closing(sqlite3.connect(f"{ctrl.as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
-        rows = conn.execute("""
+        hide_sql, hide_params = chat_sync_store.hidden_ops_actions_sql(conn)
+        rows = conn.execute(f"""
             SELECT turn_id, MIN(seq) AS first_seq, MAX(NULLIF(turn_prompt, '')) FROM activity
             WHERE chat_id=? AND turn_id!='' AND turn_id NOT IN
-                (SELECT turn_id FROM active_tool_calls WHERE turn_id IS NOT NULL)
+                (SELECT turn_id FROM active_tool_calls WHERE turn_id IS NOT NULL){hide_sql}
             GROUP BY turn_id HAVING MIN(seq)>? ORDER BY first_seq
-        """, (chat_id, floor))
+        """, (chat_id, *hide_params, floor))  # noqa: S608
         for tid, seq, prompt in rows:
             turn_ids[seq] = tid
-            base = tid.partition("@")[0]
-            if base in wanted:
-                candidates.setdefault(base, []).append(seq)
+            candidates.setdefault(tid.partition("@")[0], []).append(seq)
             cleaned = gemini_chat_probe.clean_turn_prompt(prompt) or ""
             if cleaned.endswith("…") and len(prefix := cleaned[:-1].strip()) >= 20:
                 prefixes.append((seq, prefix))
-    boundary = None
-    for turn, base in reversed(list(zip(batch, bases))):
-        matches = candidates.get(base, [])
-        while matches and boundary is not None and matches[-1] >= boundary:
-            matches.pop()
-        if matches:
-            seq = matches.pop()
-        else:
-            text = gemini_chat_probe.clean_turn_prompt(turn.get("user_text")) or ""
-            seq = next((n for n, prefix in reversed(prefixes)
-                        if (boundary is None or n < boundary) and text.startswith(prefix)), None)
+    return turn_ids, candidates, prefixes
+
+
+def _restore_recorded_turns(
+    state_dir: Path, chat_id: str, turns: list[dict[str, Any]], *, records: list[dict[str, str]] | None = None,
+) -> None:
+    recs = recorded_card_turns(state_dir, chat_id) if records is None else records
+    if not recs:
+        return
+    by_key: dict[str, list[tuple[int, dict[str, str]]]] = {}
+    last_idx_by_card: dict[str, int] = {}
+    for ridx, rec in enumerate(recs):
+        if rec["task_group_id"]:
+            last_idx_by_card[rec["task_group_id"]] = ridx
+        for key in dict.fromkeys(k for k in (rec["turn_hash"], rec["content_hash"]) if k):
+            by_key.setdefault(key, []).append((ridx, rec))
+    lower_seqs: list[int | None] = []
+    cur_lower: int | None = None
+    for turn in turns:
+        lower_seqs.append(cur_lower)
+        seq = _card_seq_num(str(turn.get("task_group_id") or "").strip())
         if seq is not None:
-            boundary = seq
-            turn.update(task_group_id=f"ops_{boundary}", turn_id=turn_ids[seq], bind_pending=not targeted)
+            cur_lower = seq if cur_lower is None else max(cur_lower, seq)
+    used: set[int] = set()
+    upper_seq: int | None = None
+    for idx in range(len(turns) - 1, -1, -1):
+        turn = turns[idx]
+        cur_gid = str(turn.get("task_group_id") or "").strip()
+        if cur_gid:
+            if (cur_seq := _card_seq_num(cur_gid)) is not None:
+                upper_seq = cur_seq if upper_seq is None else min(upper_seq, cur_seq)
+            continue
+        pool = by_key.get(_turn_key(state_dir, turn))
+        if not pool:
+            continue
+        low = lower_seqs[idx]
+        picked: tuple[int, dict[str, str]] | None = None
+        for ridx, rec in reversed(pool):
+            if ridx in used:
+                continue
+            rgid = rec["task_group_id"]
+            rseq = _card_seq_num(rgid)
+            if not rgid and upper_seq is not None:
+                continue
+            if rseq is not None and (
+                (upper_seq is not None and rseq > upper_seq)
+                or (low is not None and rseq <= low)
+                or (upper_seq is not None and rseq < upper_seq and ridx != last_idx_by_card.get(rgid))
+            ):
+                continue
+            picked = (ridx, rec)
+            break
+        if picked is None:
+            continue
+        ridx, rec = picked
+        used.add(ridx)
+        if rec["task_group_id"]:
+            turn["task_group_id"] = rec["task_group_id"]
+            if (rseq := _card_seq_num(rec["task_group_id"])) is not None:
+                upper_seq = rseq if upper_seq is None else min(upper_seq, rseq)
+        if rec["turn_id"] and not turn.get("turn_id"):
+            turn["turn_id"] = rec["turn_id"]
+        if rec["turn_hash"]:
+            turn["_recorded_hash"] = rec["turn_hash"]
+
+
+def _assign_turn_groups(
+    state_dir: Path, chat_id: str, turns: list[dict[str, Any]], *,
+    targeted=False, preloaded_activity=None, preloaded_records=None,
+) -> None:
+    """Match newest occurrences first. Pending chat is folded transactionally on insert."""
+    floor, pending = (0, []) if targeted else pending_turns(state_dir, chat_id)
+    batch = pending + turns
+    bases = [gemini_chat_probe.compute_turn_id(chat_id, t.get("user_text")) for t in batch]
+    if set(bases) - {""}:
+        act = preloaded_activity if preloaded_activity is not None else _load_control_activities(state_dir, chat_id, floor)
+        if act is not None:
+            turn_ids, raw_candidates, prefixes = act
+            candidates = {base: list(seqs) for base, seqs in raw_candidates.items()}
+            boundary = None
+            for turn, base in reversed(list(zip(batch, bases))):
+                matches = candidates.get(base, [])
+                while matches and boundary is not None and matches[-1] >= boundary:
+                    matches.pop()
+                if matches:
+                    seq = matches.pop()
+                else:
+                    text = gemini_chat_probe.clean_turn_prompt(turn.get("user_text")) or ""
+                    seq = next((n for n, prefix in reversed(prefixes)
+                                if (boundary is None or n < boundary) and text.startswith(prefix)), None)
+                if seq is not None:
+                    boundary = seq
+                    turn.update(task_group_id=f"ops_{boundary}", turn_id=turn_ids[seq], bind_pending=not targeted)
+    if targeted and turns:
+        _restore_recorded_turns(state_dir, chat_id, turns, records=preloaded_records)
+        buf: list[dict[str, Any]] = []
+        for turn in turns:
+            gid = str(turn.get("task_group_id") or "").strip()
+            if gid:
+                for prev in buf:
+                    prev["task_group_id"] = gid
+                buf.clear()
+            else:
+                buf.append(turn)
     if pending:
         bind_late_groups(state_dir, chat_id, pending)
 
@@ -261,12 +452,7 @@ async def _find_live_chat_ws(port: int, chat_id: str, timeout_s: float) -> str:
 
 
 async def _try_collect_live_tab(
-    port: int,
-    state_dir: Path,
-    anchors: set[str],
-    chat_id: str,
-    deadline: float,
-    **scope,
+    port: int, state_dir: Path, anchors: set[str], chat_id: str, deadline: float, **scope,
 ) -> tuple[CdpSession, list[dict[str, Any]], str] | None:
     loop = asyncio.get_running_loop()
     ws_url = await _find_live_chat_ws(port, chat_id, max(0.2, deadline - loop.time()))
@@ -321,60 +507,12 @@ def _trigger_chat_summary_async(state_dir: Path, inserted_ids: list[int]) -> Non
                     logger.debug("chat summary thread start failed: %s", type(exc).__name__)
 
 
-def _has_unrecorded_task_groups(state_dir: Path, chat_id: str, *, lookback: int = 20) -> bool:
-    """Return True if any recent completed task card (ops_<first_seq>) for chat_id is missing from chat_turns."""
-    cid = str(chat_id or "").strip()
-    if not cid:
-        return True
-    ctrl = state_dir / "control.sqlite3"
-    if not ctrl.is_file():
-        return True
-    try:
-        with closing(sqlite3.connect(f"{ctrl.as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
-            has_active = conn.execute(
-                """
-                SELECT 1 FROM active_tool_calls WHERE turn_id IS NOT NULL
-                AND turn_id IN (SELECT DISTINCT turn_id FROM activity WHERE chat_id = ? AND turn_id != '') LIMIT 1
-                """,
-                (cid,),
-            ).fetchone()
-            if has_active is not None:
-                return False
-            rows = conn.execute(
-                """
-                SELECT MIN(seq) AS first_seq FROM activity WHERE chat_id = ? AND turn_id != ''
-                  AND turn_id NOT IN (SELECT turn_id FROM active_tool_calls WHERE turn_id IS NOT NULL)
-                GROUP BY turn_id ORDER BY first_seq DESC LIMIT ?
-                """,
-                (cid, max(1, int(lookback))),
-            ).fetchall()
-    except Exception:
-        return True
-    expected = {f"ops_{int(r[0])}" for r in rows if r and r[0] is not None}
-    if not expected:
-        return False
-    transcript_db = state_dir / "chat_transcripts.sqlite3"
-    if not transcript_db.is_file():
-        return True
-    try:
-        with closing(sqlite3.connect(f"{transcript_db.as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
-            have = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT DISTINCT task_group_id FROM chat_turns WHERE chat_id = ? AND task_group_id != ''",
-                    (cid,),
-                ).fetchall()
-                if r and r[0]
-            }
-    except Exception:
-        return True
-    return not expected.issubset(have)
-
-
 @asynccontextmanager
-async def _background_tab(port, url, deadline):
+async def _background_tab(port, url, deadline, *, background: bool = True):
     loop = asyncio.get_running_loop()
-    created = await create_tab(url, port=port, background=True, timeout=min(3.5, max(0.1, deadline - loop.time())))
+    created = await create_tab(
+        url, port=port, background=background, timeout=min(3.5, max(0.1, deadline - loop.time())),
+    )
     tab_id = str(created.get("id") or "")
     try:
         ws = str(created.get("webSocketDebuggerUrl") or "")
@@ -426,20 +564,21 @@ async def _export_isolated(port, url, cid, base, turns, deadline):
 async def _save_attachments(base, cid, title, turns, sess, live, port, url, deadline, needs):
     loop = asyncio.get_running_loop()
     expected = []
-    incomplete = {}
+    incomplete: dict[str, set[str]] = {}
+    card_keys: dict[str, list[str]] = {}
     for t in turns:
         card = _turn_card(cid, t)
         incomplete.setdefault(card, set())
-        previous = needs.get(card, "").split(",")
         images = len(t.get("raw_media") or [])
-        for part in previous:
-            if part.startswith("images=") and part[7:].isdecimal():
-                images = max(images, int(part[7:]))
-        canvas = t.get("has_canvas") or "canvas" in previous
+        canvas = bool(t.get("has_canvas"))
+        store_key = str(
+            t.get("_storage_hash") or t.get("_recorded_hash")
+            or storage_turn_hash(_turn_key(base, t), str(t.get("turn_id") or ""))
+        )
+        card_keys.setdefault(card, []).append(store_key)
         if images or canvas or t.get("media"):
-            store_key = storage_turn_hash(_turn_key(base, t), str(t.get("turn_id") or ""))
             expected.append((t, card, store_key, images, canvas))
-    keys = [key for _, _, key, _, _ in expected]
+    keys = list(dict.fromkeys(k for ks in card_keys.values() for k in ks))
     try:
         saved = await asyncio.to_thread(chat_sync_store.saved_media, base, cid, keys) if keys else {}
     except sqlite3.Error:
@@ -483,25 +622,64 @@ async def _save_attachments(base, cid, title, turns, sess, live, port, url, dead
     for _, card, key, images, canvas in expected:
         items = saved.get(key, [])
         missing = incomplete[card]
+        tag = key[:12]
         if images > sum(m.get("kind") != "file" for m in items):
-            missing.add(f"images={images}")
+            missing.add(f"images={images}:{tag}")
         if canvas and not any(m.get("kind") == "file" for m in items):
-            missing.add("canvas")
+            missing.add(f"canvas:{tag}")
+    for card, missing in incomplete.items():
+        previous = [p for p in needs.get(card, "").split(",") if p]
+        if previous:
+            card_saved = {k: saved.get(k, []) for k in card_keys.get(card, ())}
+            await asyncio.to_thread(
+                chat_sync_store.merge_previous_media_needs, base, cid, card, previous, card_saved, missing,
+            )
     return {card: ",".join(sorted(kinds)) for card, kinds in incomplete.items() if card}
 
 
+def _stamp_older_timestamps(state_dir: Path, chat_id: str, turns: list[dict[str, Any]]) -> None:
+    """Place newly fetched earlier or missing historical card turns into their logical window."""
+    by_card: dict[str, list[dict[str, Any]]] = {}
+    for turn in turns:
+        if gid := str(turn.get("task_group_id") or "").strip():
+            by_card.setdefault(gid, []).append(turn)
+    if not by_card:
+        return
+    recorded_by_card: dict[str, set[str]] = {}
+    for rec in recorded_card_turns(state_dir, chat_id):
+        if rgid := rec["task_group_id"]:
+            recorded_by_card.setdefault(rgid, set()).update(k for k in (rec["turn_hash"], rec["content_hash"]) if k)
+    for gid, group_turns in by_card.items():
+        min_ts = earliest_card_turn_ts(state_dir, chat_id, gid)
+        if min_ts is not None:
+            prev_ts = prev_card_latest_ts(state_dir, chat_id, gid, min_ts)
+            upper_ts = min_ts
+        else:
+            prev_ts, upper_ts = neighbor_card_ts_bounds(state_dir, chat_id, gid)
+            if upper_ts is None:
+                continue
+        card_recorded = recorded_by_card.get(gid, set())
+        earlier = [t for t in group_turns if not t.get("_recorded_hash") and _turn_key(state_dir, t) not in card_recorded]
+        if not earlier:
+            continue
+        total = len(earlier)
+        step = max(1e-6, min(0.001, (upper_ts - prev_ts) / (total + 1))) if (prev_ts is not None and upper_ts > prev_ts) else 0.001
+        for idx, turn in enumerate(earlier):
+            ts = upper_ts - (total - idx) * step
+            turn["created_ts"] = max(prev_ts + 1e-6, ts) if prev_ts is not None else max(1.0, ts)
+
+
+def _compute_auto_has_more(turns: list[dict[str, Any]], collect_meta: dict[str, Any]) -> dict[str, bool]:
+    ordered = list(dict.fromkeys(str(t.get("task_group_id") or "") for t in turns if t.get("task_group_id")))
+    found_anchor = bool(collect_meta.get("found_anchor"))
+    at_top = bool(collect_meta.get("at_top", True))
+    return {gid: (idx == 0 and not found_anchor and not at_top) for idx, gid in enumerate(ordered)}
+
+
 async def _sync_host_chat_impl(
-    state_dir: Path,
-    *,
-    port: int,
-    task_group_id: str,
-    timeout_s: float,
-    chat_id: str = "",
-    chat_title: str = "",
-    skip_if_recorded: bool = False,
-    targeted: bool = False,
-    manual: bool = False,
-    jobs=(),
+    state_dir: Path, *, port: int, task_group_id: str, timeout_s: float,
+    chat_id: str = "", chat_title: str = "", targeted: bool = False,
+    manual: bool = False, load_older: bool = False, jobs=(),
 ) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
@@ -513,22 +691,31 @@ async def _sync_host_chat_impl(
     if target is None:
         return {"ok": False, "reason": "no_active_chat"}
     chat_id, chat_url, target_title = target
-    targeted = targeted or manual
-    if skip_if_recorded and not targeted and not await asyncio.to_thread(_has_unrecorded_task_groups, state_dir, chat_id):
-        return {"ok": True, "skipped": "already_recorded", "chat_id": chat_id, "chat_title": target_title,
-                "task_group_id": task_group_id, "inserted": 0, "updated": 0}
+    locate_budget_s = None
+    if load_older:
+        rec_count = len(await asyncio.to_thread(recorded_card_turns, state_dir, chat_id))
+        dyn_total, locate_budget_s = compute_load_older_budgets(rec_count, base_timeout_s=_HARD_TIMEOUT_SEC)
+        if timeout_s == _HARD_TIMEOUT_SEC and dyn_total > timeout_s:
+            deadline = loop.time() + dyn_total
+    targeted = targeted or manual or load_older
     cards = tuple(j["card_id"] for j in jobs) or ((task_group_id,) if task_group_id else ())
-    scope = dict(targeted=targeted, cards=cards, target_ids=[j["target_turn_id"] for j in jobs])
-    needs = {j["card_id"]: j["reason"] for j in jobs}
+    collect_meta: dict[str, Any] = {}
+    scope = dict(
+        targeted=targeted, cards=cards, target_ids=[j["target_turn_id"] for j in jobs],
+        load_older=load_older, locate_budget_s=locate_budget_s, meta=collect_meta,
+    )
+    needs = {j["card_id"]: (j.get("pending_attachments") or j.get("reason") or "") for j in jobs}
     try:
         anchors = set() if targeted else await asyncio.to_thread(recent_turn_hashes, state_dir, chat_id)
         async with AsyncExitStack() as stack:
-            live = await _try_collect_live_tab(port, state_dir, anchors, chat_id, deadline, **scope)
+            live = None if load_older else await _try_collect_live_tab(port, state_dir, anchors, chat_id, deadline, **scope)
             if live is not None:
                 sess, turns, title = live
                 stack.push_async_callback(_close_session, sess)
             else:
-                sess = await stack.enter_async_context(_background_tab(port, chat_url, deadline))
+                sess = await stack.enter_async_context(
+                    _background_tab(port, chat_url, deadline, background=not load_older),
+                )
                 turns, title, _ = await _collect_turns_from_tab(
                     sess, state_dir, anchors, chat_id, deadline, **scope,
                 )
@@ -539,6 +726,17 @@ async def _sync_host_chat_impl(
                     chat_id, turns,
                     [j["target_turn_id"] for j in jobs if j["card_id"].startswith("turn:")],
                 )
+                has_more_map = _compute_auto_has_more(turns, collect_meta)
+            else:
+                has_more_map = dict(collect_meta.get("has_more_history") or {})
+            if load_older and collect_meta.get("no_progress"):
+                phase = collect_meta.get("timeout_phase")
+                err = "load_older_locate_timeout" if phase == "locate" else (
+                    "load_older_timeout" if collect_meta.get("timed_out") else "load_older_no_progress"
+                )
+                return {"ok": False, "reason": err, "chat_id": chat_id, "has_more_history": has_more_map}
+            if (targeted or load_older) and turns:
+                await asyncio.to_thread(_stamp_older_timestamps, state_dir, chat_id, turns)
             effective_group_id = turns[-1].get("task_group_id", "") if turns else ""
             stats = await asyncio.to_thread(upsert_turns, state_dir, chat_id=chat_id, chat_title=final_title, turns=turns)
             attachments = await _save_attachments(
@@ -547,6 +745,9 @@ async def _sync_host_chat_impl(
             for card, missing in attachments.items():
                 if card not in needs and missing:
                     await asyncio.to_thread(chat_sync_store.mark_card_partial, state_dir, chat_id, card, missing)
+            for card, has_more in has_more_map.items():
+                if card not in needs:
+                    await asyncio.to_thread(chat_sync_store.set_card_has_more_history, state_dir, chat_id, card, has_more)
     except Exception as exc:
         return {"ok": False, "reason": type(exc).__name__, "chat_id": chat_id}
 
@@ -558,39 +759,27 @@ async def _sync_host_chat_impl(
         "chat_title": final_title,
         "task_group_id": effective_group_id,
         "attachments": attachments,
+        "has_more_history": has_more_map,
         **stats,
     }
 
 
 async def sync_host_chat_once(
-    state_dir: Path,
-    *,
-    task_group_id: str = "",
-    chat_id: str = "",
-    chat_title: str = "",
-    timeout_s: float = _HARD_TIMEOUT_SEC,
-    skip_if_recorded: bool = False,
-    targeted: bool = False,
-    manual: bool = False,
-    jobs=(),
+    state_dir: Path, *, task_group_id: str = "", chat_id: str = "", chat_title: str = "",
+    timeout_s: float = _HARD_TIMEOUT_SEC, targeted: bool = False,
+    manual: bool = False, load_older: bool = False, jobs=(),
 ) -> dict[str, Any]:
     """Run a single background, focus-free sync of the active host chat."""
     base = Path(state_dir).resolve()
     enabled, port = _is_host_chat_sync_enabled(base)
     if not enabled:
         return {"ok": False, "reason": "disabled"}
-    hard_timeout = max(1.0, min(_HARD_TIMEOUT_SEC, float(timeout_s)))
+    cap = 240.0 if load_older else _HARD_TIMEOUT_SEC
+    hard_timeout = max(1.0, min(cap, float(timeout_s)))
     return await _sync_host_chat_impl(
         base, port=port, task_group_id=task_group_id, timeout_s=hard_timeout,
-        chat_id=chat_id, chat_title=chat_title, skip_if_recorded=skip_if_recorded,
-        targeted=targeted, manual=manual, jobs=jobs,
-    )
-
-
-def notify_turn_settled(state_dir: Path, *, chat_id: str, chat_title: str = "") -> bool:
-    snap = gemini_client_state.get_chat_snapshot(chat_id) or {}
-    return chat_sync_scheduler.enqueue_card_sync(
-        state_dir, chat_id=chat_id, chat_title=chat_title, target_turn_id=snap.get("turnId", ""), settled=True,
+        chat_id=chat_id, chat_title=chat_title, targeted=targeted,
+        manual=manual, load_older=load_older, jobs=jobs,
     )
 
 
@@ -598,26 +787,3 @@ def notify_tool_finished(state_dir: Path, *, chat_id: str, turn_id: str) -> bool
     return bool(chat_id) and chat_sync_scheduler.enqueue_card_sync(
         state_dir, chat_id=chat_id, target_turn_id=turn_id,
     )
-
-
-def trigger_host_chat_sync_async(
-    state_dir: Path | None,
-    *,
-    task_group_id: str = "",
-    chat_id: str = "",
-    chat_title: str = "",
-    delay_sec: float = 0.0,
-    skip_if_recorded: bool = False,
-) -> bool:
-    """Preserve the legacy single-flight return value while persisting every card."""
-    if state_dir is None:
-        return False
-    cid = chat_id.strip() or gemini_chat_probe.peek_cached_chat_id()
-    try:
-        return chat_sync_scheduler.enqueue_card_sync(
-            state_dir, chat_id=cid, chat_title=chat_title, card_id=task_group_id, delay_sec=delay_sec,
-            manual=bool(task_group_id and not skip_if_recorded),
-        )
-    except Exception as exc:
-        logger.debug("host chat enqueue failed: %s", type(exc).__name__)
-        return False

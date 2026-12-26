@@ -361,9 +361,7 @@ class TestGitShipScopeAndIntegration(unittest.TestCase):
                 )
 
     def test_ops_groups_and_ai_reviewer_wiring(self):
-        self.assertIn("git_ship", ops_groups.MUTATING_OR_EXEC_ACTIONS)
-        self.assertTrue(ops_groups._is_soft_seal_step({"action": "git_ship", "status": "succeeded"}))
-        self.assertFalse(ops_groups._is_soft_seal_step({"action": "git_ship", "status": "failed"}))
+        self.assertIn("git_ship", ops_groups.ACTION_ZH)
         rev_push = ai_reviewer.rule_review_action(
             action="git_ship",
             project="proj-1",

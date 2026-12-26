@@ -7,20 +7,17 @@ through ``ctypes``. Zero external packages, zero subprocesses, zero console flas
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import sys
 import threading
 import time
-from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from . import gemini_client_state as client_state
 from .gemini_uia import (
     CLSID_CUIAUTOMATION,
     IID_IUIAUTOMATION,
-    REPLY_SETTLED_LABELS,
     UIA_NAME_PROP,
     UIA_VALUE_PROP,
     uia_extract_latest_turn_info,
@@ -93,20 +90,15 @@ def _truncate_display_width(text: str, max_width: int) -> str:
         used += w
     return "".join(out).rstrip("，。、 ·-:") + "…"
 
-_REPLY_SETTLED_LABELS = REPLY_SETTLED_LABELS
 _UIA_TAB_INSTANCE_ID = "uia-desktop"
-TURN_IDLE_SETTLE_SECONDS = client_state.TURN_IDLE_SETTLE_SECONDS
-_EXT_CHAT_STATE_FILE = "ext_chat_state.json"
-EXT_CHAT_STATE_TTL_SECONDS = 15.0
 
 _EMPTY_CHAT: dict[str, Any] = {
     "chatId": "", "chatTitle": "", "turnId": "", "turnPrompt": "",
     "turnTitle": "", "url": "", "isGenerating": False,
-    "replySettled": False, "awaitingConsent": False, "domTurnSeq": None, "tabInstanceId": "",
+    "awaitingConsent": False, "domTurnSeq": None, "tabInstanceId": "",
 }
 _PROBE_LOCK = threading.RLock()
 _CACHE_TS = 0.0  # Monotonic retry throttle for empty UIA results only.
-_EXT_STATE_SIG: tuple[str, int, int, int] | None = None
 
 
 def parse_gemini_chat_url(url_or_path: str | None) -> str:
@@ -200,9 +192,7 @@ def compute_turn_id(chat_id: str | None, raw_prompt: str | None) -> str:
 
 
 def reset_turn_epoch_state() -> None:
-    global _EXT_STATE_SIG
     client_state.reset_turn_epoch_state()
-    _EXT_STATE_SIG = None
 
 
 def peek_cached_chat_id() -> str:
@@ -210,120 +200,14 @@ def peek_cached_chat_id() -> str:
     return (client_state.peek_active_snapshot(None) or {}).get("chatId", "")
 
 
-def _ext_chat_state_path(directory: Path | None = None) -> Path | None:
-    if directory is not None:
-        return Path(directory) / _EXT_CHAT_STATE_FILE
-    if _is_test_or_disabled() and not os.environ.get("GEMINI_BRIDGE_STATE_DIR"):
-        return None
-    try:
-        from ..settings import state_dir
-
-        return state_dir() / _EXT_CHAT_STATE_FILE
-    except Exception:
-        return None
-
-
-def persist_extension_chat_state(
-    directory: Path | None, chat_state: dict[str, Any], *, chat_path: str | None = None, now: float | None = None
-) -> str:
-    """Atomically persist extension-reported chatState for cross-process readers (MCP/HUD)."""
-    cid = str(chat_state.get("chatId") or "").strip() or parse_gemini_chat_url(chat_path or chat_state.get("url") or "")
-    path = _ext_chat_state_path(directory) if cid else None
-    if not cid or path is None:
-        return cid
-    ts = time.time() if now is None else float(now)
-    raw_seq = chat_state.get("domTurnSeq")
-    entry: dict[str, Any] = {
-        "chatId": cid,
-        "chatTitle": str(chat_state.get("chatTitle") or "")[:120],
-        "url": str(chat_state.get("url") or "")[:512],
-        "turnPrompt": str(chat_state.get("turnPrompt") or "")[:240],
-        "isGenerating": bool(chat_state.get("isGenerating", False)),
-        "replySettled": bool(chat_state.get("replySettled", False)),
-        "awaitingConsent": bool(chat_state.get("awaitingConsent", False)),
-        "domTurnSeq": raw_seq if type(raw_seq) is int and raw_seq >= 0 else None,
-        "tabInstanceId": str(chat_state.get("tabInstanceId") or "").strip()[:64],
-        "updatedAt": ts,
-    }
-    try:
-        from ..settings import read_json, write_json
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        existing = read_json(path, {})
-        chats = dict(existing.get("chats")) if isinstance(existing, dict) and isinstance(existing.get("chats"), dict) else {}
-        chats[cid] = entry
-        if len(chats) > 16:
-            chats = dict(sorted(chats.items(), key=lambda kv: float(kv[1].get("updatedAt") or 0.0) if isinstance(kv[1], dict) else 0.0, reverse=True)[:16])
-        write_json(path, {"latestChatId": cid, "updatedAt": ts, "chats": chats})
-    except Exception:
-        pass
-    return cid
-
-
-def _resolve_busy(busy: bool | Callable[[str], bool], chat_id: str) -> bool:
-    if callable(busy):
-        try:
-            return bool(busy(chat_id))
-        except Exception:
-            return True
-    return bool(busy)
-
-
-def _sync_extension_chat_state_from_disk(
-    directory: Path | None = None, *, busy: bool | Callable[[str], bool] = False,
-) -> bool:
-    global _EXT_STATE_SIG
-    path = _ext_chat_state_path(directory)
-    if path is None:
-        return False
-    try:
-        st = path.stat()
-    except OSError:
-        return False
-    wall_now = time.time()
-    if (wall_now - st.st_mtime) > EXT_CHAT_STATE_TTL_SECONDS:
-        return False
-    sig = (str(path), int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
-    if _EXT_STATE_SIG == sig:
-        return False
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    chats = data.get("chats") if isinstance(data, dict) else None
-    latest_cid = str(data.get("latestChatId") or "").strip() if isinstance(data, dict) else ""
-    if not isinstance(chats, dict):
-        return False
-    changed = False
-    for cid, entry in chats.items():
-        if not cid or not isinstance(entry, dict):
-            continue
-        try:
-            stamp = float(entry.get("updatedAt") or 0)
-        except (ValueError, TypeError, OverflowError):
-            continue
-        if not 0 <= wall_now - stamp <= EXT_CHAT_STATE_TTL_SECONDS:
-            continue
-        old = client_state.get_chat_snapshot(cid)
-        if old and old["observedAt"] >= stamp:
-            continue
-        result = _publish_sample(
-            {**entry, "chatId": cid}, busy=busy, source="extension",
-            observed_at=stamp, activate=cid == latest_cid,
-        )
-        changed |= result is not None
-    _EXT_STATE_SIG = sig
-    return changed
-
-
-def _publish_sample(sample: dict[str, Any], *, busy: bool | Callable[[str], bool], **options):
+def _publish_sample(sample: dict[str, Any], **options):
     cid = str(sample.get("chatId") or "").strip()
     return client_state.publish_observation(
         cid, sample.get("chatTitle", ""), sample.get("url", ""),
         turn_prompt=sample.get("turnPrompt", ""), is_generating=sample.get("isGenerating", False),
-        reply_settled=sample.get("replySettled", False), awaiting_consent=sample.get("awaitingConsent", False),
+        awaiting_consent=sample.get("awaitingConsent", False),
         dom_turn_seq=sample.get("domTurnSeq"), tab_instance_id=sample.get("tabInstanceId", ""),
-        busy=_resolve_busy(busy, cid), **options,
+        **options,
     )
 
 
@@ -332,9 +216,8 @@ def notify_turn_tool_start(
     turn_prompt: str | None = "",
     *,
     turn_id: str = "",
-    busy: bool = False,
 ) -> str:
-    return client_state.notify_turn_tool_start(chat_id, turn_prompt, turn_id=turn_id, busy=busy)
+    return client_state.notify_turn_tool_start(chat_id, turn_prompt, turn_id=turn_id)
 
 
 def _is_test_or_disabled() -> bool:
@@ -349,15 +232,19 @@ def _on_state_event(event: dict[str, Any]) -> None:
     if event["type"] != "turn_settled" or _is_test_or_disabled():
         return
     from ..settings import state_dir
-    from .host_chat_sync import notify_turn_settled
+    from .chat_sync_scheduler import enqueue_card_sync
 
-    notify_turn_settled(state_dir(), chat_id=event["chatId"], chat_title=event["chatTitle"])
+    # A sequence edge refers to the previous snapshot even after the new one commits.
+    enqueue_card_sync(
+        state_dir(), chat_id=event["chatId"], chat_title=event["chatTitle"],
+        target_turn_id=event["turnId"], settled=True,
+    )
 
 
 client_state.subscribe_state_events(_on_state_event)
 
 
-def probe_gemini_chat_uia(hwnd: int = 0, *, busy: bool | Callable[[str], bool] = False) -> dict[str, Any]:
+def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, Any]:
     """Read active Gemini conversation URL, title & latest turn prompt via Windows UIA COM (pure ctypes)."""
     empty = dict(_EMPTY_CHAT)
     if sys.platform != "win32":
@@ -392,7 +279,7 @@ def probe_gemini_chat_uia(hwnd: int = 0, *, busy: bool | Callable[[str], bool] =
                 return empty
 
             fallback = empty
-            for idx in range(min(count_val, 8)):
+            for idx in range(min(count_val, 32)):
                 el = ctypes.c_void_p()
                 try:
                     if _vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(arr, idx, ctypes.byref(el)) != 0 or not el.value:
@@ -402,7 +289,7 @@ def probe_gemini_chat_uia(hwnd: int = 0, *, busy: bool | Callable[[str], bool] =
                     if "gemini.google.com" in url.lower():
                         cid = parse_gemini_chat_url(url)
                         title = clean_gemini_chat_title(name, max_len=80)
-                        raw_prompt, is_generating, reply_settled, awaiting_consent, dom_turn_seq = uia_extract_latest_turn_info(
+                        raw_prompt, is_generating, awaiting_consent, dom_turn_seq = uia_extract_latest_turn_info(
                             ctypes, uia, el, _vt, _release, _bstr_prop, is_permission_choice=permission_choice
                         )
                         turn_prompt = clean_turn_prompt(raw_prompt)
@@ -414,7 +301,6 @@ def probe_gemini_chat_uia(hwnd: int = 0, *, busy: bool | Callable[[str], bool] =
                             "turnTitle": summarize_turn_prompt(turn_prompt),
                             "url": url,
                             "isGenerating": bool(is_generating),
-                            "replySettled": bool(reply_settled),
                             "awaitingConsent": bool(awaiting_consent),
                             "domTurnSeq": dom_turn_seq,
                             "tabInstanceId": _UIA_TAB_INSTANCE_ID if dom_turn_seq is not None else "",
@@ -445,45 +331,40 @@ def set_cached_gemini_chat(
     turn_id: str = "",
     turn_prompt: str = "",
     is_generating: bool = False,
-    reply_settled: bool = False,
     awaiting_consent: bool = False,
     dom_turn_seq: int | None = None,
     tab_instance_id: str = "",
-    busy: bool | Callable[[str], bool] = False,
     now: float | None = None,
 ) -> None:
     global _CACHE_TS
     cid = str(chat_id or "").strip()
     client_state.publish_observation(
         cid, chat_title, url, turn_id=turn_id, turn_prompt=turn_prompt,
-        is_generating=is_generating, reply_settled=reply_settled, awaiting_consent=awaiting_consent,
-        dom_turn_seq=dom_turn_seq, tab_instance_id=tab_instance_id, busy=_resolve_busy(busy, cid), now=now,
+        is_generating=is_generating, awaiting_consent=awaiting_consent,
+        dom_turn_seq=dom_turn_seq, tab_instance_id=tab_instance_id, now=now,
     )
     if not cid:
         _CACHE_TS = time.monotonic()
 
 
 def clear_cached_gemini_chat() -> None:
-    global _CACHE_TS, _EXT_STATE_SIG
+    global _CACHE_TS
     client_state.reset_turn_epoch_state(clear_snapshots=True)
     _CACHE_TS = 0.0
-    _EXT_STATE_SIG = None
 
 
 def peek_cached_gemini_chat(
-    *, max_age: float = 5.0, busy: bool | Callable[[str], bool] = False,
+    *, max_age: float = 5.0,
 ) -> dict[str, Any] | None:
     """Read only the in-memory observation, without disk access or UIA."""
     return client_state.peek_active_snapshot(max_age)
 
 
 def get_active_gemini_chat(
-    *, max_age: float = 2.0, force: bool = False, busy: bool | Callable[[str], bool] = False,
+    *, max_age: float = 2.0, force: bool = False,
 ) -> dict[str, Any]:
     """Return cached active Gemini chat context, probing via UIA at most once per ``max_age``."""
     global _CACHE_TS
-    if not force:
-        _sync_extension_chat_state_from_disk(busy=busy)
     version = client_state.get_snapshot_revision()
     if not force:
         if _is_test_or_disabled():
@@ -494,8 +375,8 @@ def get_active_gemini_chat(
 
     with _PROBE_LOCK:
         if version == client_state.get_snapshot_revision():
-            probed = probe_gemini_chat_uia(busy=busy) if (callable(busy) or busy) else probe_gemini_chat_uia()
-            result = _publish_sample(probed, busy=busy, source="uia", expected_revision=version)
+            probed = probe_gemini_chat_uia()
+            result = _publish_sample(probed, source="uia", expected_revision=version)
             if result and not result["chatId"]:
                 _CACHE_TS = time.monotonic()
         return client_state.get_active_snapshot(None) or dict(_EMPTY_CHAT)

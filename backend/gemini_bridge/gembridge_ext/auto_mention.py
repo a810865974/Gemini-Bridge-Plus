@@ -491,7 +491,7 @@ def probe_gemini_editor_uia(
                 return EditorProbeSnapshot(window_foreground=win_fg)
 
             chat_key = ""
-            for idx in range(min(count_val, 8)):
+            for idx in range(min(count_val, 32)):
                 el = ctypes.c_void_p()
                 if _vt(arr, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(arr, idx, ctypes.byref(el)) != 0 or not el.value:
                     continue

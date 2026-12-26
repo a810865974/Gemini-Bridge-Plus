@@ -26,11 +26,9 @@ from gemini_bridge.gembridge_ext.desktop_prefs import (
 )
 from gemini_bridge.gembridge_ext.gemini_uia import (
     EDIT_PROMPT_LABELS,
-    REPLY_SETTLED_LABELS,
     USER_QUERY_AID_RE,
     is_awaiting_consent_name,
     is_generating_node,
-    is_reply_settled_label,
     is_user_prompt_name,
     parse_user_query_turn_seq,
 )
@@ -257,10 +255,7 @@ class BackgroundOpCacheTests(unittest.TestCase):
 
 class SharedGeminiUiaPrimitivesTests(unittest.TestCase):
     def test_predicates_and_constants(self) -> None:
-        self.assertIn("答得好", REPLY_SETTLED_LABELS)
         self.assertIn("edit prompt", EDIT_PROMPT_LABELS)
-        self.assertTrue(is_reply_settled_label("  Good Response "))
-        self.assertFalse(is_reply_settled_label("copy"))
 
         self.assertTrue(is_generating_node("", "foo thinking-header bar"))
         self.assertFalse(is_generating_node("", "thinking-header done"))

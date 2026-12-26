@@ -651,25 +651,21 @@ test("HUD status pill distinguishes normal and model-assisted completed/error ta
   assert.doesNotMatch(renderPill({ chatCanCatchUp: false }), /hud-chat-missing-pill/);
   assert.match(renderPill({ fileCount: 2, chatCanCatchUp: true }),
     /class="pill hud-files-pill">2文件<\/span>\s*<span class="pill warn hud-chat-missing-pill" title="待补录">待补录<\/span>/);
+  assert.match(renderPill({ chatSyncState: { status: "done", hasMoreHistory: true } }), /hud-chat-missing-pill/);
+  assert.doesNotMatch(renderPill({ chatSyncState: { status: "syncing", hasMoreHistory: true } }), /hud-chat-missing-pill/);
 });
 
 test("HUD refreshes the same card when only its chat sync revision or eligibility changes", () => {
   const hudSource = readFileSync(new URL("../desktop_ui_v2/hud_cards.js", import.meta.url), "utf8");
-  const window = { GeminiBridgeHud: {} };
+  const window = { GeminiBridgeHud: {} }, list = { innerHTML: "" };
   let renders = 0;
-  const list = { innerHTML: "" };
-  const document = { querySelector: () => null, querySelectorAll: () => [],
-    getElementById: id => id === "hud-ops-list" ? list : null };
+  const document = { querySelector: () => null, querySelectorAll: () => [], getElementById: id => id === "hud-ops-list" ? list : null };
   runInNewContext([labelsSource, modelSource, source, hudSource].join("\n"), { window, document });
   const card = { id: "ops_2", title: "Task", chatId: "chat", steps: [{ action: "read_file", status: "ok", summary: "Read" }],
     chatSyncState: { status: "partial", revision: 7 }, chatCanCatchUp: true };
   const hud = window.GeminiBridgeHud.createCards({
     state: { lang: "zh-CN", opsChatExpansion: new Map(), opsCardExpansion: new Map(), opsGroups: [card] },
-    esc: escapeHtml, t: key => {
-      if (key !== "hud.chatMissingBadge") return key;
-      renders++;
-      return "待补录";
-    },
+    esc: escapeHtml, t: key => (key === "hud.chatMissingBadge" ? (renders++, "待补录") : key),
   });
   hud.renderOpsGroups();
   assert.match(list.innerHTML, /待补录/);
@@ -677,10 +673,14 @@ test("HUD refreshes the same card when only its chat sync revision or eligibilit
   card.chatSyncState.revision++;
   hud.renderOpsGroups();
   assert.ok(renders > initial);
-  card.chatSyncState = { status: "queued", revision: 9 };
+  card.chatSyncState = { status: "queued", revision: 9, hasMoreHistory: true };
   card.chatCanCatchUp = false;
   hud.renderOpsGroups();
   assert.doesNotMatch(list.innerHTML, /待补录/);
+  card.chatSyncState = { status: "done", revision: 10, hasMoreHistory: true };
+  hud.renderOpsGroups(); assert.match(list.innerHTML, /待补录/);
+  card.chatSyncState = { status: "done", revision: 11, hasMoreHistory: false };
+  hud.renderOpsGroups(); assert.doesNotMatch(list.innerHTML, /待补录/);
 });
 
 test("Gemini request bubble folds original prompt when promptUiSummary is present and respects localStorage", () => {

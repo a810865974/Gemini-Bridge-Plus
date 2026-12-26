@@ -168,54 +168,6 @@ class Store(NoteRouting):
         self._last_stale_reap_warn_ts: float = 0.0
         self._ensure_schema()
 
-    @staticmethod
-    def _has_active_turn_work_in_db(db, chat_id: str = "") -> bool:
-        cid = str(chat_id or "").strip()
-        now, path_pat = time.time(), f"%/app/{cid}"
-        if cid:
-            if db.execute("SELECT 1 FROM active_tool_calls WHERE observed_chat_id=? OR chat_path LIKE ? LIMIT 1", (cid, path_pat)).fetchone() is not None:
-                return True
-            appr_sql = (
-                "SELECT 1 FROM approvals a WHERE a.status IN ('pending','approved','running') AND a.expires>? AND ("
-                "(a.session_token IS NOT NULL AND EXISTS (SELECT 1 FROM chat_sessions cs WHERE cs.token=a.session_token AND cs.chat_path LIKE ?)) "
-                "OR EXISTS (SELECT 1 FROM activity act WHERE act.aid=a.id AND act.chat_id=?) "
-                "OR (a.session_token IS NULL AND EXISTS (SELECT 1 FROM active_tool_calls tc WHERE tc.connection_id=a.cid AND (tc.observed_chat_id=? OR tc.chat_path LIKE ?)))) LIMIT 1"
-            )
-            return db.execute(appr_sql, (now, path_pat, cid, cid, path_pat)).fetchone() is not None
-        return (
-            db.execute("SELECT 1 FROM approvals WHERE status IN ('pending','approved','running') AND expires>? LIMIT 1", (now,)).fetchone() is not None
-            or db.execute("SELECT 1 FROM active_tool_calls LIMIT 1").fetchone() is not None
-        )
-
-    def _has_running_multi_engine_work(self, chat_id: str = "") -> bool:
-        if not self._persistent_pool:
-            return False
-        cid = str(chat_id or "").strip()
-        try:
-            from .gembridge_ext.multi_engine import get_multi_engine_manager
-            for job in get_multi_engine_manager(self.directory).list_jobs(limit=20, include_running=True):
-                if not isinstance(job, dict) or str(job.get("status") or "").lower() not in ("running", "queued", "pending") or job.get("finishedTs"):
-                    continue
-                job_cid = str(job.get("chatId") or job.get("chat_id") or "").strip()
-                if not (cid and job_cid and job_cid != cid):
-                    return True
-        except Exception as exc:
-            logger.debug("turn activity guard multi-engine check skipped: %s", exc)
-        return False
-
-    def has_active_turn_work(self, chat_id: str = "") -> bool:
-        cid = str(chat_id or "").strip()
-        try:
-            with self.read_snapshot() as db:
-                if self._has_active_turn_work_in_db(db, cid):
-                    return True
-        except Exception as exc:
-            logger.debug("turn activity guard db check failed (fail-closed): %s", exc)
-            return True
-        return self._has_running_multi_engine_work(cid)
-
-    _has_active_turn_work = has_active_turn_work
-
     def _local_holder(self) -> _LocalConnHolder:
         holder = getattr(self._conn_local, "holder", None)
         if holder is None:
@@ -1059,23 +1011,6 @@ class Store(NoteRouting):
     ):
         if call is not None:
             chat_id, chat_title, turn_id, turn_prompt = Store._call_context(call)
-        elif call_id is None and chat_id is None and chat_title is None and turn_id is None and turn_prompt is None:
-            try:
-                from .gembridge_ext.gemini_chat_probe import get_active_gemini_chat
-
-                busy_fn = lambda target_cid: Store._has_active_turn_work_in_db(db, target_cid) or (
-                    self is not None and self._has_running_multi_engine_work(target_cid)
-                )
-                ctx = get_active_gemini_chat(busy=busy_fn)
-                chat_id = ctx.get("chatId") or None
-                chat_title = ctx.get("chatTitle") or None
-                turn_id = ctx.get("turnId") or None
-                turn_prompt = ctx.get("turnPrompt") or None
-            except Exception:
-                chat_id = None
-                chat_title = None
-                turn_id = None
-                turn_prompt = None
         db.execute(
             """INSERT INTO activity(aid,cid,project,action,status,created,summary,log,
                chat_id,chat_title,turn_id,turn_prompt,call_id,started,job_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -1084,6 +1019,25 @@ class Store(NoteRouting):
              call["job_id"] if call is not None and "job_id" in call.keys() else None),
         )
 
+    @staticmethod
+    def _approval_chat_id(db, *, session_token=None, snapshot=None) -> str | None:
+        from .gembridge_ext.gemini_chat_probe import parse_gemini_chat_url
+
+        snap = snapshot
+        if isinstance(snap, str) and snap:
+            try:
+                snap = json.loads(snap)
+            except ValueError:
+                snap = None
+        if isinstance(snap, dict) and isinstance(snap.get("session"), dict):
+            if cid := parse_gemini_chat_url(snap["session"].get("path")):
+                return cid
+        if isinstance(session_token, str) and session_token:
+            row = db.execute("SELECT chat_path FROM chat_sessions WHERE token=? LIMIT 1", (session_token,)).fetchone()
+            if row is not None and (cid := parse_gemini_chat_url(row["chat_path"])):
+                return cid
+        return None
+
     def finish(self, db, row, status, summary, result=None, log=None, **call_context):
         db.execute(
             """UPDATE approvals SET status=?,result=?,
@@ -1091,6 +1045,13 @@ class Store(NoteRouting):
                args=NULL,snapshot=NULL WHERE id=?""",
             (status, result, row["id"]),
         )
+        if call_context.get("call") is None and not call_context.get("chat_id"):
+            keys = row.keys()
+            call_context["chat_id"] = self._approval_chat_id(
+                db,
+                session_token=row["session_token"] if "session_token" in keys else None,
+                snapshot=row["snapshot"] if "snapshot" in keys else None,
+            )
         self.event(db, row["id"], row["cid"], row["project"], row["action"], status, summary, log, **call_context)
 
     def expire(self, db):
@@ -1168,7 +1129,11 @@ class Store(NoteRouting):
                 sess_token,
             ),
         )
-        self.event(db, aid, cid, project, action, "pending", display_impact if display_impact is not None else impact)
+        self.event(
+            db, aid, cid, project, action, "pending",
+            display_impact if display_impact is not None else impact,
+            chat_id=self._approval_chat_id(db, session_token=sess_token, snapshot=signature),
+        )
         return aid
 
     @staticmethod
@@ -1241,6 +1206,7 @@ class Store(NoteRouting):
                 self.event(
                     db, aid, row["cid"], row["project"], row["action"], "approved",
                     self._text("activity.allow_once"),
+                    chat_id=self._approval_chat_id(db, session_token=row["session_token"], snapshot=row["snapshot"]),
                 )
             else:
                 key = "activity.denied" if state == "denied" else "activity.cancelled"
@@ -1330,6 +1296,7 @@ class Store(NoteRouting):
         self.event(
             db, aid, cid, project, row["action"], "approved",
             self._text("activity.allow_all") if decision == "allow_all" else self._text("activity.allow_similar"),
+            chat_id=self._approval_chat_id(db, session_token=row["session_token"], snapshot=snapshot),
         )
         self.stale_approvals(db, cid, project, keep=aid)
 
@@ -1372,10 +1339,7 @@ class Store(NoteRouting):
                     parse_gemini_chat_url,
                 )
 
-                busy_fn = lambda target_cid: Store._has_active_turn_work_in_db(db, target_cid) or (
-                    self is not None and self._has_running_multi_engine_work(target_cid)
-                )
-                ctx = get_active_gemini_chat(busy=busy_fn)
+                ctx = get_active_gemini_chat(max_age=0.25)
                 cid = ctx.get("chatId") or ""
                 if (not cid or (not provisional and parse_gemini_chat_url(chat_path) != cid)
                         or (turn_id and ctx.get("turnId") != turn_id)
@@ -1395,7 +1359,6 @@ class Store(NoteRouting):
                         cid,
                         turn_prompt or ctx.get("turnPrompt") or "",
                         turn_id=turn_id or ctx.get("turnId") or "",
-                        busy=busy_fn(cid),
                     )
                     if turn_id is None and resolved_tid:
                         turn_id = resolved_tid

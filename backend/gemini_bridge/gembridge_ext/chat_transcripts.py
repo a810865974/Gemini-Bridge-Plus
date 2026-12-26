@@ -16,8 +16,7 @@ from typing import Any
 from .chat_sync_store import (
     SCHEMA_SQL as _SYNC_SCHEMA_SQL, bump_revision,
     get_card_sync_state as get_card_sync_state, get_chat_revision as get_chat_revision,
-    get_sync_status as get_sync_status, list_card_sync_states as list_card_sync_states,
-    record_sync_status as record_sync_status,
+    list_card_sync_states as list_card_sync_states,
 )
 from .redactor import redact_text
 
@@ -59,6 +58,8 @@ CREATE INDEX IF NOT EXISTS idx_chat_turns_chat_id_desc
     ON chat_turns(chat_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_chat_turns_group_id_asc
     ON chat_turns(task_group_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_chat_turns_chat_ts_id
+    ON chat_turns(chat_id, created_ts DESC, id DESC);
 """
 
 
@@ -93,6 +94,27 @@ def _connect(db_path: Path) -> sqlite3.Connection:
             if "turn_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(chat_turns)")}:
                 conn.execute("ALTER TABLE chat_turns ADD COLUMN turn_id TEXT NOT NULL DEFAULT ''")
             conn.commit()
+        else:
+            sync_cols = {r["name"] for r in conn.execute("PRAGMA table_info(card_sync)")}
+            migrations = [
+                f"ALTER TABLE card_sync ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
+                for col in ("has_more_history", "load_older")
+                if col not in sync_cols
+            ]
+            if "pending_attachments" not in sync_cols:
+                migrations.append("ALTER TABLE card_sync ADD COLUMN pending_attachments TEXT NOT NULL DEFAULT ''")
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_chat_turns_chat_ts_id'"
+            ).fetchone():
+                migrations.append(
+                    "CREATE INDEX IF NOT EXISTS idx_chat_turns_chat_ts_id "
+                    "ON chat_turns(chat_id, created_ts DESC, id DESC)"
+                )
+            if migrations:
+                conn.execute("BEGIN IMMEDIATE")
+                for stmt in migrations:
+                    conn.execute(stmt)
+                conn.commit()
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
     except Exception:
@@ -253,18 +275,25 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _recent_hashes(conn, chat_id: str) -> dict[str, str]:
+def _recent_hash_entries(conn, chat_id: str) -> dict[str, tuple[str, str, float]]:
     rows = conn.execute(
-        "SELECT turn_hash,user_text,assistant_text FROM chat_turns WHERE chat_id=? ORDER BY id DESC LIMIT 10",
+        "SELECT turn_hash,task_group_id,created_ts,user_text,assistant_text FROM chat_turns "
+        "WHERE chat_id=? ORDER BY created_ts DESC, id DESC LIMIT 10",
         (chat_id,),
     )
-    result = {}
+    result: dict[str, tuple[str, str, float]] = {}
     for row in rows:
+        gid = str(row["task_group_id"] or "")
+        ts = float(row["created_ts"])
         key = compute_turn_hash(row["user_text"], row["assistant_text"], already_redacted=True)
         if not row["assistant_text"]:
-            result.setdefault(row["turn_hash"], row["turn_hash"])
-        result.setdefault(key, row["turn_hash"])
+            result.setdefault(row["turn_hash"], (row["turn_hash"], gid, ts))
+        result.setdefault(key, (row["turn_hash"], gid, ts))
     return result
+
+
+def _recent_hashes(conn, chat_id: str) -> dict[str, str]:
+    return {key: entry[0] for key, entry in _recent_hash_entries(conn, chat_id).items()}
 
 
 def recent_turn_hashes(state_dir: Path, chat_id: str) -> set[str]:
@@ -275,6 +304,85 @@ def recent_turn_hashes(state_dir: Path, chat_id: str) -> set[str]:
         return set(_recent_hashes(conn, chat_id))
 
 
+def recorded_card_turns(state_dir: Path, chat_id: str) -> list[dict[str, str]]:
+    """Return chronologically ordered persisted turns for chat_id."""
+    db = _db_path(state_dir)
+    cid = str(chat_id or "").strip()
+    if not cid or not db.exists():
+        return []
+    with closing(_reader(db)) as conn:
+        rows = conn.execute(
+            "SELECT task_group_id,turn_id,turn_hash,user_text,assistant_text "
+            "FROM chat_turns WHERE chat_id=? ORDER BY created_ts ASC, id ASC",
+            (cid,),
+        )
+        items: list[dict[str, str]] = []
+        for row in rows:
+            norm = compute_turn_hash(row["user_text"], row["assistant_text"], already_redacted=True)
+            items.append({
+                "task_group_id": str(row["task_group_id"] or ""),
+                "turn_id": str(row["turn_id"] or ""),
+                "turn_hash": str(row["turn_hash"] or ""),
+                "content_hash": norm,
+            })
+        return items
+
+
+def earliest_card_turn_ts(state_dir: Path, chat_id: str, task_group_id: str) -> float | None:
+    """Return the earliest created_ts stored for a card, or None if empty."""
+    db = _db_path(state_dir)
+    cid = str(chat_id or "").strip()
+    gid = str(task_group_id or "").strip()
+    if not cid or not gid or not db.exists():
+        return None
+    with closing(_reader(db)) as conn:
+        row = conn.execute(
+            "SELECT MIN(created_ts) AS ts FROM chat_turns WHERE chat_id=? AND task_group_id=?",
+            (cid, gid),
+        ).fetchone()
+    return float(row["ts"]) if row is not None and row["ts"] is not None else None
+
+
+def prev_card_latest_ts(state_dir: Path, chat_id: str, task_group_id: str, before_ts: float) -> float | None:
+    """Return the latest created_ts of any other card strictly before before_ts."""
+    db = _db_path(state_dir)
+    cid = str(chat_id or "").strip()
+    gid = str(task_group_id or "").strip()
+    if not cid or not gid or not db.exists():
+        return None
+    with closing(_reader(db)) as conn:
+        row = conn.execute(
+            "SELECT MAX(created_ts) AS ts FROM chat_turns "
+            "WHERE chat_id=? AND task_group_id!='' AND task_group_id!=? AND created_ts<?",
+            (cid, gid, float(before_ts)),
+        ).fetchone()
+    return float(row["ts"]) if row is not None and row["ts"] is not None else None
+
+
+def neighbor_card_ts_bounds(state_dir: Path, chat_id: str, task_group_id: str) -> tuple[float | None, float | None]:
+    """Return (prev_max_ts, next_min_ts) for an ops_<seq> card not yet stored in chat_turns."""
+    db = _db_path(state_dir)
+    cid = str(chat_id or "").strip()
+    gid = str(task_group_id or "").strip()
+    if not cid or not gid.startswith("ops_") or not gid[4:].isdecimal() or not db.exists():
+        return None, None
+    seq = int(gid[4:])
+    with closing(_reader(db)) as conn:
+        prev_row = conn.execute(
+            "SELECT MAX(created_ts) AS ts FROM chat_turns "
+            "WHERE chat_id=? AND task_group_id GLOB 'ops_[0-9]*' AND CAST(substr(task_group_id,5) AS INTEGER)<?",
+            (cid, seq),
+        ).fetchone()
+        next_row = conn.execute(
+            "SELECT MIN(created_ts) AS ts FROM chat_turns "
+            "WHERE chat_id=? AND task_group_id GLOB 'ops_[0-9]*' AND CAST(substr(task_group_id,5) AS INTEGER)>?",
+            (cid, seq),
+        ).fetchone()
+    prev_ts = float(prev_row["ts"]) if prev_row is not None and prev_row["ts"] is not None else None
+    next_ts = float(next_row["ts"]) if next_row is not None and next_row["ts"] is not None else None
+    return prev_ts, next_ts
+
+
 def pending_turns(state_dir: Path, chat_id: str) -> tuple[int, list[dict[str, Any]]]:
     """Only the unbound suffix may carry forward. Older overflow stays searchable."""
     db = _db_path(state_dir)
@@ -282,14 +390,23 @@ def pending_turns(state_dir: Path, chat_id: str) -> tuple[int, list[dict[str, An
         return 0, []
     with closing(_reader(db)) as conn:
         last = conn.execute(
-            "SELECT id,task_group_id FROM chat_turns WHERE chat_id=? AND task_group_id!='' ORDER BY id DESC LIMIT 1",
+            "SELECT id,created_ts,task_group_id FROM chat_turns "
+            "WHERE chat_id=? AND task_group_id!='' ORDER BY created_ts DESC, id DESC LIMIT 1",
             (chat_id,),
         ).fetchone()
         group = last["task_group_id"].removeprefix("ops_") if last else ""
-        rows = conn.execute(
-            "SELECT id,user_text FROM chat_turns WHERE chat_id=? AND task_group_id='' AND id>? ORDER BY id",
-            (chat_id, last["id"] if last else 0),
-        )
+        if last:
+            rows = conn.execute(
+                "SELECT id,user_text FROM chat_turns WHERE chat_id=? AND task_group_id='' "
+                "AND (created_ts>? OR (created_ts=? AND id>?)) ORDER BY created_ts ASC, id ASC",
+                (chat_id, last["created_ts"], last["created_ts"], last["id"]),
+            )
+        else:
+            rows = conn.execute(
+                "SELECT id,user_text FROM chat_turns WHERE chat_id=? AND task_group_id='' "
+                "ORDER BY created_ts ASC, id ASC",
+                (chat_id,),
+            )
         return int(group) if group.isdecimal() else 0, [dict(row) for row in rows]
 
 
@@ -313,15 +430,90 @@ def bind_late_groups(state_dir: Path, chat_id: str, pending: list[dict[str, Any]
 
 
 def _bind_pending(conn, chat_id: str, group_id: str, own_id: int) -> None:
-    # Never reach across a prior card, including when more than five turns were pending.
-    conn.execute("""
-        UPDATE chat_turns SET task_group_id=? WHERE id IN (
-            SELECT id FROM chat_turns WHERE chat_id=? AND task_group_id='' AND id<?
-            AND id>COALESCE((SELECT MAX(id) FROM chat_turns
-                WHERE chat_id=? AND task_group_id!='' AND id<?),0)
-            ORDER BY id DESC LIMIT 5
-        )
-    """, (group_id, chat_id, own_id, chat_id, own_id))
+    # Bind all unbound pure-chat turns after the previous card into this card.
+    own = conn.execute("SELECT created_ts FROM chat_turns WHERE id=?", (own_id,)).fetchone()
+    if own is None:
+        return
+    own_ts = own["created_ts"]
+    prev = conn.execute("""
+        SELECT id, created_ts FROM chat_turns
+        WHERE chat_id=? AND task_group_id!='' AND task_group_id!=?
+          AND (created_ts<? OR (created_ts=? AND id<?))
+        ORDER BY created_ts DESC, id DESC LIMIT 1
+    """, (chat_id, group_id, own_ts, own_ts, own_id)).fetchone()
+    if prev is None:
+        conn.execute("""
+            UPDATE chat_turns SET task_group_id=?
+            WHERE chat_id=? AND task_group_id=''
+              AND (created_ts<? OR (created_ts=? AND id<?))
+        """, (group_id, chat_id, own_ts, own_ts, own_id))
+    else:
+        prev_ts, prev_id = prev["created_ts"], prev["id"]
+        conn.execute("""
+            UPDATE chat_turns SET task_group_id=?
+            WHERE chat_id=? AND task_group_id=''
+              AND (created_ts<? OR (created_ts=? AND id<?))
+              AND (created_ts>? OR (created_ts=? AND id>?))
+        """, (group_id, chat_id, own_ts, own_ts, own_id, prev_ts, prev_ts, prev_id))
+
+
+def _group_conflicts_with_owner(
+    conn: sqlite3.Connection, chat_id: str, group: str, turn_ts: float, owner_gid: str, owner_ts: float,
+) -> bool:
+    if not group:
+        return False
+    if owner_gid:
+        return owner_gid != group
+    if turn_ts < owner_ts:
+        return True
+    if group.startswith("ops_") and group[4:].isdecimal():
+        later = conn.execute(
+            "SELECT 1 FROM chat_turns WHERE chat_id=? AND task_group_id GLOB 'ops_[0-9]*' "
+            "AND CAST(substr(task_group_id,5) AS INTEGER)>? LIMIT 1",
+            (chat_id, int(group[4:])),
+        ).fetchone()
+        if later is not None:
+            return True
+    return False
+
+
+def _resolve_storage_hash(
+    conn: sqlite3.Connection,
+    chat_id: str,
+    item: dict[str, Any],
+    redacted_user: str,
+    redacted_assistant: str,
+    safe_media: list[dict[str, Any]],
+    turn_id: str,
+    group: str,
+    turn_ts: float,
+    known_entries: dict[str, tuple[str, str, float]],
+) -> str:
+    recorded_hash = str(item.get("_storage_hash") or item.get("_recorded_hash") or "").strip()
+    if recorded_hash:
+        return recorded_hash
+    base_hash = compute_turn_hash(redacted_user, redacted_assistant, already_redacted=True)
+    if not redacted_assistant and item.get("image_key"):
+        base_hash = str(item["image_key"])
+    elif not redacted_user and not redacted_assistant:
+        base_hash = compute_turn_hash("", " ".join(m["path"] for m in safe_media), already_redacted=True)
+    if "@" not in turn_id:
+        entry = known_entries.get(base_hash)
+        if entry is not None:
+            stored_hash, owner_gid, owner_ts = entry
+            if not _group_conflicts_with_owner(conn, chat_id, group, turn_ts, owner_gid, owner_ts):
+                return stored_hash
+            return storage_turn_hash(base_hash, f"{turn_id or 'turn'}@{group}")
+        if group:
+            row = conn.execute(
+                "SELECT task_group_id, created_ts FROM chat_turns WHERE chat_id=? AND turn_hash=? LIMIT 1",
+                (chat_id, base_hash),
+            ).fetchone()
+            if row is not None and _group_conflicts_with_owner(
+                conn, chat_id, group, turn_ts, str(row["task_group_id"] or ""), float(row["created_ts"]),
+            ):
+                return storage_turn_hash(base_hash, f"{turn_id or 'turn'}@{group}")
+    return storage_turn_hash(base_hash, turn_id)
 
 
 def upsert_turns(
@@ -350,7 +542,7 @@ def upsert_turns(
 
     with _get_lock(db), closing(_connect(db)) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        known = _recent_hashes(conn, clean_chat_id)
+        known_entries = _recent_hash_entries(conn, clean_chat_id)
         for item in turns:
             if not isinstance(item, dict):
                 skipped += 1
@@ -365,23 +557,20 @@ def upsert_turns(
             if not redacted_user and not redacted_assistant and not (safe_media or item.get("raw_media")):
                 skipped += 1
                 continue
-            turn_hash = compute_turn_hash(redacted_user, redacted_assistant, already_redacted=True)
             raw_summary = str(item.get("ai_summary") or "")
             safe_summary = _normalize_text(redact_text(raw_summary, state_dir=base)) if raw_summary else ""
             group = str(item.get("task_group_id", clean_group_id) or "").strip()
             turn_id = str(item.get("turn_id") or compute_turn_id(clean_chat_id, raw_user))
-            if not redacted_assistant and item.get("image_key"):
-                turn_hash = str(item["image_key"])
-            elif not redacted_user and not redacted_assistant:
-                turn_hash = compute_turn_hash("", " ".join(m["path"] for m in safe_media), already_redacted=True)
-            elif "@" not in turn_id:
-                turn_hash = known.get(turn_hash, turn_hash)
-            turn_hash = storage_turn_hash(turn_hash, turn_id)
             raw_ts = item.get("created_ts")
             try:
                 turn_ts = float(raw_ts) if raw_ts is not None and float(raw_ts) > 0 else time.time()
             except (TypeError, ValueError):
                 turn_ts = time.time()
+            turn_hash = _resolve_storage_hash(
+                conn, clean_chat_id, item, redacted_user, redacted_assistant, safe_media,
+                turn_id, group, turn_ts, known_entries,
+            )
+            item["_storage_hash"] = turn_hash
             media_json = json.dumps(safe_media, ensure_ascii=False, separators=(",", ":"))
             cur = conn.execute(
                 """
@@ -470,7 +659,7 @@ def get_latest_hash(state_dir: Path, chat_id: str) -> str | None:
         return None
     with closing(_reader(db)) as conn:
         row = conn.execute(
-            "SELECT turn_hash FROM chat_turns WHERE chat_id = ? ORDER BY id DESC LIMIT 1",
+            "SELECT turn_hash FROM chat_turns WHERE chat_id = ? ORDER BY created_ts DESC, id DESC LIMIT 1",
             (clean_chat_id,),
         ).fetchone()
     return str(row["turn_hash"]) if row is not None else None
@@ -519,7 +708,7 @@ def search_turns(
     sql = (
         "SELECT id, chat_id, chat_title, task_group_id, turn_hash, "
         "user_text, assistant_text, ai_summary, media_json, created_ts "
-        f"FROM chat_turns {where_sql} ORDER BY id DESC LIMIT ?"
+        f"FROM chat_turns {where_sql} ORDER BY created_ts DESC, id DESC LIMIT ?"
     )
     params.append(clamped_limit)
 

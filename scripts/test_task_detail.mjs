@@ -11,7 +11,7 @@ const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", 
 
 // Expose the closure only in the VM, leaving the WebView boot handler idle.
 const exposedDetail = detailSource.replace(/\}\)\(\);\s*$/, `
-  return { catchUpChat, state, renderSidebar, renderMain, renderLoadingSkeleton, prepareTaskSwitch, applyLive, fetchLiveFileDiff };
+  return { catchUpChat, loadOlderChat, state, renderSidebar, renderMain, renderLoadingSkeleton, prepareTaskSwitch, applyLive, fetchLiveFileDiff };
 })();`);
 
 function makeNode() {
@@ -677,4 +677,192 @@ test("chat catch-up requires eligibility and saved turns show a normal count", (
   renderSidebar();
   assert.match(chatSub.className, /ok/);
   assert.doesNotMatch(chatSub.textContent, /\+$/);
+});
+
+test("hasMoreHistory renders top continue-recording bar, hides while syncing, and triggers loadOlder", async () => {
+  const timers = [];
+  const { state, window, main, renderMain, loadOlderChat } = fixture({ now: () => 0, schedule(fn, delay) {
+    if (delay === 350) timers.push(fn);
+    return 1;
+  } });
+  const { renderChatView } = window.taskDetailChat;
+  const turns = [{ id: 2, user_text: "later_q", assistant_text: "later_a" }];
+
+  // Top bar renders before turns when hasMoreHistory=true and not syncing, hidden while syncing.
+  const zhHtml = renderChatView(turns, { lang: "zh-CN", hasMoreHistory: true, syncing: false });
+  assert.match(zhHtml, /^<div class="td-unified-stream td-host-chat-stream"><div class="td-chat-load-more td-chat-load-older" data-chat-load-older-bar="1">[\s\S]*data-chat-load-older="1">继续收录<\/button><\/div>[\s\S]*later_q/);
+  const enHtml = renderChatView(turns, { lang: "en", hasMoreHistory: true, syncing: false });
+  assert.match(enHtml, /Continue recording/);
+  assert.doesNotMatch(renderChatView(turns, { lang: "zh-CN", hasMoreHistory: true, syncing: true }), /data-chat-load-older/);
+  assert.doesNotMatch(renderChatView(turns, { lang: "zh-CN", hasMoreHistory: false, syncing: false }), /data-chat-load-older/);
+
+  // Clicking loadOlder dispatches loadOlder: true, hides bar while queued, and refreshes on poll completion.
+  state.taskId = "ops_a";
+  state.card.chatId = "a";
+  state.selectedView = "chat";
+  state.chatTurns = turns;
+  state.chatSyncState = { enabled: true, status: "done", hasMoreHistory: true, revision: 5 };
+  const payloads = [];
+  window.GBUiCommon = { ...window.GBUiCommon, dispatch: async (op, payload) => {
+    assert.equal(op, "ops.detail");
+    payloads.push({ ...payload });
+    if (payload.loadOlder) {
+      return { ok: true, data: {
+        chatTurns: turns,
+        chatSyncState: { enabled: true, status: "queued", hasMoreHistory: true, revision: 6 },
+      } };
+    }
+    return { ok: true, data: {
+      chatTurns: [{ id: 1, user_text: "earlier_q", assistant_text: "earlier_a" }, ...turns],
+      chatSyncState: { enabled: true, status: "done", hasMoreHistory: false, revision: 8 },
+    } };
+  } };
+  renderMain();
+  assert.match(main.innerHTML, /data-chat-load-older="1"/);
+  await loadOlderChat();
+  assert.deepEqual(payloads[0], { groupId: "ops_a", chatId: "a", chatOnly: true, loadOlder: true, includeDiffs: false });
+  assert.equal(state.chatSyncState.status, "queued");
+  assert.doesNotMatch(main.innerHTML, /data-chat-load-older/);
+  assert.equal(timers.length, 1);
+  await timers[0]();
+  assert.equal(state.chatSyncState.hasMoreHistory, false);
+  assert.match(main.innerHTML, /earlier_q[\s\S]*later_q/);
+  assert.doesNotMatch(main.innerHTML, /data-chat-load-older/);
+});
+
+test("disabled sync hides chat actions and blocks concurrent loadOlder + catchUp clicks", async () => {
+  const { state, window, main, renderMain, loadOlderChat, catchUpChat } = fixture();
+  state.taskId = "ops_a";
+  state.card.chatId = "a";
+  state.selectedView = "chat";
+  state.chatTurns = [{ id: 1, user_text: "q1", assistant_text: "a1" }];
+
+  // P2-06: enabled=false hides both buttons and suppresses dispatches.
+  const calls = [];
+  let releaseFirst;
+  window.GBUiCommon = { ...window.GBUiCommon, dispatch: (op, payload) => {
+    calls.push({ op, ...payload });
+    return new Promise((resolve) => { releaseFirst = resolve; });
+  } };
+  state.chatSyncState = { enabled: false, status: "partial", hasMoreHistory: true, canCatchUp: true, revision: 1 };
+  renderMain();
+  assert.doesNotMatch(main.innerHTML, /data-chat-load-older/);
+  assert.doesNotMatch(main.innerHTML, /data-chat-catch-up/);
+  await loadOlderChat();
+  await catchUpChat();
+  assert.equal(calls.length, 0);
+
+  // Busy state also blocks catchUp.
+  state.chatSyncState = { enabled: true, status: "syncing", hasMoreHistory: true, canCatchUp: true, revision: 2 };
+  await catchUpChat();
+  assert.equal(calls.length, 0);
+
+  // P2-07: clicking loadOlder and immediately clicking catchUp on the same card only dispatches once.
+  state.chatSyncState = { enabled: true, status: "partial", hasMoreHistory: true, canCatchUp: true, revision: 3 };
+  const p1 = loadOlderChat();
+  const p2 = catchUpChat();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].loadOlder, true);
+  releaseFirst({ ok: true, data: {
+    chatTurns: state.chatTurns,
+    chatSyncState: { enabled: true, status: "queued", hasMoreHistory: true, canCatchUp: false, revision: 4 },
+  } });
+  await Promise.all([p1, p2]);
+  assert.equal(calls.length, 1);
+});
+
+test("chat poll backs off after 30s, keeps polling past 90s up to 285s, refreshes on completion, and stops past 285s", async () => {
+  let clock = 0;
+  let id = 0;
+  const window = {};
+  const timers = new Map();
+  const delays = [];
+  runInNewContext(chatSource, {
+    window,
+    performance: { now: () => clock },
+    setTimeout: (fn, delay) => {
+      delays.push({ at: clock, delay });
+      timers.set(++id, { fn, delay });
+      return id;
+    },
+    clearTimeout: (key) => timers.delete(key),
+  });
+
+  // 1. Deep load_older completing at 240s (>90s) continues polling with 500ms -> 1500ms backoff and refreshes.
+  let renders = 0;
+  let doneRenders = 0;
+  const state = {
+    taskId: "ops_20",
+    card: { chatId: "deep_c" },
+    chatTurns: [{ id: 10, user_text: "latest" }],
+    chatSyncState: { enabled: true, status: "syncing", hasMoreHistory: true, revision: 1 },
+  };
+  const poller = window.taskDetailChat.createChatPoller(state, async () => {
+    if (clock >= 240000) {
+      return {
+        ok: true,
+        data: {
+          chatTurns: [{ id: 9, user_text: "older" }, { id: 10, user_text: "latest" }],
+          chatSyncState: { enabled: true, status: "done", hasMoreHistory: false, revision: 2 },
+        },
+      };
+    }
+    return {
+      ok: true,
+      data: {
+        chatTurns: state.chatTurns,
+        chatSyncState: { enabled: true, status: "syncing", hasMoreHistory: true, revision: 1 },
+      },
+    };
+  }, () => {
+    renders++;
+    if (state.chatSyncState?.status === "done") doneRenders++;
+  });
+
+  poller.start();
+  assert.equal(delays[0].delay, 350);
+  let steps = 0;
+  while (timers.size > 0 && steps < 400) {
+    const [key, entry] = timers.entries().next().value;
+    timers.delete(key);
+    clock += entry.delay;
+    await entry.fn();
+    steps++;
+  }
+  assert.ok(clock >= 240000 && clock < 250000, `expected completion around 240s, got ${clock}ms`);
+  assert.equal(state.chatSyncState.status, "done");
+  assert.equal(state.chatSyncState.hasMoreHistory, false);
+  assert.equal(state.chatTurns.length, 2);
+  assert.ok(renders >= 1);
+  assert.equal(doneRenders, 1);
+  assert.equal(timers.size, 0);
+  assert.ok(delays.some((d) => d.at > 0 && d.at < 30000 && d.delay === 500));
+  assert.ok(delays.some((d) => d.at >= 30000 && d.delay === 1500));
+  assert.ok(delays.some((d) => d.at >= 120000 && d.delay === 1500));
+
+  // 2. Perpetual syncing keeps polling through 280s and stops once wall clock exceeds 285s.
+  clock = 0;
+  delays.length = 0;
+  const stuckState = {
+    taskId: "ops_21",
+    card: { chatId: "stuck_c" },
+    chatTurns: [],
+    chatSyncState: { enabled: true, status: "syncing", hasMoreHistory: true, revision: 1 },
+  };
+  const stuckPoller = window.taskDetailChat.createChatPoller(stuckState, async () => ({
+    ok: true,
+    data: { chatTurns: [], chatSyncState: { enabled: true, status: "syncing", hasMoreHistory: true, revision: 1 } },
+  }), () => {});
+  stuckPoller.start();
+  let stuckSteps = 0;
+  while (timers.size > 0 && stuckSteps < 400) {
+    const [key, entry] = timers.entries().next().value;
+    timers.delete(key);
+    clock += entry.delay;
+    await entry.fn();
+    stuckSteps++;
+  }
+  assert.equal(timers.size, 0);
+  assert.ok(delays.some((d) => d.at >= 280000), `expected active polling at >=280s, max was ${delays.at(-1)?.at}`);
+  assert.ok(clock > 285000 && clock <= 288000, `expected stop right after 285s, stopped at ${clock}ms`);
 });

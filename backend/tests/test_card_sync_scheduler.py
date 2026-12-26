@@ -51,8 +51,15 @@ class CardSyncSchedulerTests(unittest.TestCase):
 
     def test_card_status_and_catch_up_are_independent(self):
         self.write("ops_2", "B")
-        for card, status in zip(("ops_1", "ops_2", "ops_3"), ("syncing", "done", "error")):
-            transcripts.record_sync_status(self.base, task_group_id=card, chat_id="c", status=status)
+        store.queue_card(self.base, "c", "ops_1", "A")
+        store.queue_card(self.base, "c", "ops_2", "B")
+        store.queue_card(self.base, "c", "ops_3", "C")
+        jobs = {
+            j["card_id"]: j
+            for _ in range(2)
+            for j in store.claim_batch(self.base, 9e12, lambda *_: "")
+        }
+        store.finish_attempt(self.base, jobs["ops_3"], reason="boom", retry_delays=())
         cards = [{"chatId": "c", "id": f"ops_{n}"} for n in range(1, 4)]
         hub_chat_ops._annotate_chat_catch_up(self.base, cards)
         self.assertEqual([card["id"] for card in cards if card.get("chatCanCatchUp")], ["ops_3"])
@@ -157,8 +164,6 @@ class CardSyncSchedulerTests(unittest.TestCase):
         self.assertEqual(done["status"], "done")
         revision = transcripts.get_chat_revision(self.base)
         self.assertFalse(store.finish_attempt(self.base, old, reason="timeout"))
-        transcripts.record_sync_status(self.base, chat_id="c", task_group_id="ops_1",
-                                       status="error", attempt_id=old["attempt_id"])
         self.assertEqual(self.state("ops_1"), done)
         self.assertEqual(transcripts.get_chat_revision(self.base), revision)
 
@@ -187,11 +192,13 @@ class CardSyncSchedulerTests(unittest.TestCase):
         self.assertEqual(self.state("ops_1")["attempt_count"], 0)
         self.assertEqual(self.state("ops_2")["status"], "retrying")
         self.snapshot.return_value = {"turnId": "A", "awaitingConsent": True}
-        scheduler.run_due_once(self.base, now=self.state("ops_1")["next_attempt_at"])
+        wake_at = self.state("ops_1")["next_attempt_at"]
+        scheduler.run_due_once(self.base, now=wake_at)
+        scheduler.run_due_once(self.base, now=wake_at)
         self.assertEqual(self.state("ops_1")["reason"], "awaiting_consent")
-        self.snapshot.return_value = {"turnId": "A", "replySettled": True}
+        self.snapshot.return_value = {"turnId": "A"}
         self.wake.reset_mock()
-        host_chat_sync.notify_turn_settled(self.base, chat_id="c")
+        scheduler.enqueue_card_sync(self.base, chat_id="c", settled=True)
         self.wake.assert_called_once_with(self.base)
         self.assertEqual(self.state("ops_1")["status"], "queued")
         self.collect.side_effect = lambda *_: self.write("ops_1", "A")
@@ -232,8 +239,8 @@ class CardSyncSchedulerTests(unittest.TestCase):
                 self.assertTrue(sleeping.wait(2))
                 self.assertEqual(self.state("ops_1")["status"], "waiting")
                 self.collect.assert_not_called()
-                self.snapshot.return_value = {"turnId": "A", "replySettled": True}
-                host_chat_sync.notify_turn_settled(self.base, chat_id="c")
+                self.snapshot.return_value = {"turnId": "A"}
+                scheduler.enqueue_card_sync(self.base, chat_id="c", settled=True)
                 worker.join(2)
                 self.assertFalse(worker.is_alive())
                 self.assertEqual(self.state("ops_1")["status"], "done")
@@ -328,3 +335,56 @@ class CardSyncSchedulerTests(unittest.TestCase):
             )
         )
         self.assertEqual(missing.get("turn:A@2", ""), "")
+
+    def test_hidden_ops_actions_excluded_from_card_id_alignment(self):
+        from gemini_bridge.gembridge_ext import gemini_chat_probe
+
+        cid = "hidden_chat"
+        tid = gemini_chat_probe.compute_turn_id(cid, "check files")
+        with closing(sqlite3.connect(self.base / "control.sqlite3")) as conn:
+            conn.executescript("""
+                DROP TABLE activity;
+                CREATE TABLE activity(seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT, action TEXT);
+            """)
+            conn.executemany(
+                "INSERT INTO activity VALUES (?,?,?,?,?)",
+                [
+                    (10, cid, tid, "check files", "policy.save"),
+                    (11, cid, tid, "check files", "policy.update"),
+                    (12, cid, tid, "check files", "read_file"),
+                ],
+            )
+            conn.commit()
+            self.assertEqual(hub_chat_ops._recent_chat_groups(conn, cid), {"ops_12"})
+        self.assertEqual(scheduler._target(self.base, cid, "", tid), ("ops_12", tid))
+        turns = [{"user_text": "check files", "assistant_text": "done"}]
+        host_chat_sync._assign_turn_groups(self.base, cid, turns)
+        self.assertEqual(turns[0]["task_group_id"], "ops_12")
+
+    def test_wait_reason_blocks_on_active_tool_calls_and_ambiguous_generation(self):
+        with closing(sqlite3.connect(self.base / "control.sqlite3")) as conn:
+            conn.executescript("""
+                DROP TABLE active_tool_calls;
+                CREATE TABLE active_tool_calls(observed_chat_id TEXT, chat_path TEXT, turn_id TEXT);
+                INSERT INTO active_tool_calls VALUES ('c', '/u/0/app/c', 'A');
+            """)
+            conn.commit()
+        self.enqueue("ops_1")
+        self.assertEqual(scheduler.run_due_once(self.base), 0)
+        st = self.state("ops_1")
+        self.assertEqual((st["status"], st["reason"]), ("waiting", "tool_running"))
+
+        # Clearing active_tool_calls still waits when snapshot is generating without a confirmed later turn.
+        with closing(sqlite3.connect(self.base / "control.sqlite3")) as conn:
+            conn.execute("DELETE FROM active_tool_calls")
+            conn.commit()
+        self.snapshot.return_value = {"turnId": "", "isGenerating": True}
+        self.assertEqual(scheduler.run_due_once(self.base, now=st["next_attempt_at"]), 0)
+        st2 = self.state("ops_1")
+        self.assertEqual((st2["status"], st2["reason"]), ("waiting", "generating"))
+
+        # Once idle, collection proceeds normally.
+        self.snapshot.return_value = {"turnId": "A", "isGenerating": False}
+        self.collect.side_effect = lambda *_: self.write("ops_1", "A")
+        self.assertEqual(scheduler.run_due_once(self.base, now=st2["next_attempt_at"]), 1)
+        self.assertEqual(self.state("ops_1")["status"], "done")

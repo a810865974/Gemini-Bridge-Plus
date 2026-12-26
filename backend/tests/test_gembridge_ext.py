@@ -55,9 +55,9 @@ class TestGemBridgeExt(unittest.TestCase):
         # No cache mutation, no label propagation without identity.
         for extra in ([], [{**polls[0], "status": "denied"}],
                       [{**polls[0], "action": "agent_job_cancel"}],
-                      [{**polls[0], "startedAt": "2026-01-01T00:03:40Z"}],
+                      [{**polls[0], "startedAt": "2026-01-01T00:11:00Z"}],
                       [polls[0], {**polls[1], "chatId": "other"}]):
-            cards = build_ops_groups([], [root, *extra, later])["items"]
+            cards = build_ops_groups([], [root, *extra, {**later, "createdAt": "2026-01-01T00:15:00Z"}])["items"]
             old = next(g for g in cards if g["id"] == "ops_949")
             self.assertEqual((old["chatId"], old["chatTitle"], old["turnPrompt"]), ("", "", ""))
         original = {**root, **chat}
@@ -85,9 +85,9 @@ class TestGemBridgeExt(unittest.TestCase):
             probe.set_cached_gemini_chat("newer")
             release.set()
             self.assertEqual(pending.result()["chatId"], "newer")
+        probe.set_cached_gemini_chat()
         with patch.object(probe, "_is_test_or_disabled", return_value=False), \
                 patch.object(probe, "probe_gemini_chat_uia", return_value={"chatId": "fresh"}) as fetch:
-            probe.set_cached_gemini_chat()
             with patch.object(probe, "_CACHE_TS", probe.time.monotonic() - .5):
                 self.assertEqual(probe.get_active_gemini_chat()["chatId"], "fresh")
                 self.assertEqual(probe.get_active_gemini_chat()["chatId"], "fresh")
@@ -1814,7 +1814,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 "chatId": "chat_bbb",
                 "chatTitle": "对话 B",
             },
-            # 2. Same chatId chains within 10m, then soft-seals on git commit
+            # 2. Same chatId chains within 10m, including Git commits
             {
                 "id": "3",
                 "action": "git_exec",
@@ -1826,7 +1826,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 "chatId": "chat_bbb",
                 "chatTitle": "对话 B",
             },
-            # 3. 120s (>90s post-seal) later in same chatId -> splits into new task card
+            # 3. 120s later in the same chat stays in the legacy card
             {
                 "id": "4",
                 "action": "read_file",
@@ -1840,13 +1840,12 @@ class TestGemBridgeExt(unittest.TestCase):
             },
         ]
         grouped = build_ops_groups([], acts, limit=20)
-        self.assertEqual(grouped["count"], 3)
+        self.assertEqual(grouped["count"], 2)
         items = grouped["items"]
-        # Newest first: ops_4 (new task after seal), ops_2 (chat_bbb first task), ops_1 (chat_aaa)
-        self.assertEqual([g["id"] for g in items], ["ops_4", "ops_2", "ops_1"])
-        self.assertEqual(len(items[1]["steps"]), 2)
-        self.assertEqual(items[1]["chatId"], "chat_bbb")
-        self.assertEqual(items[2]["chatId"], "chat_aaa")
+        self.assertEqual([g["id"] for g in items], ["ops_2", "ops_1"])
+        self.assertEqual(len(items[0]["steps"]), 3)
+        self.assertEqual(items[0]["chatId"], "chat_bbb")
+        self.assertEqual(items[1]["chatId"], "chat_aaa")
 
         # 4. End-to-end native_host dispatch for ops.groups and ops.detail with checkpoints
         with tempfile.TemporaryDirectory() as tmp:
@@ -2261,12 +2260,12 @@ class TestGemBridgeExt(unittest.TestCase):
         self.assertEqual(res_close["count"], 1)
         self.assertEqual(res_close["items"][0]["stepCount"], 3)
 
-        # Even if the mid-turn unattributed step was >60s after the previous step, same-turn steps still rejoin
+        # An unattributed step within the legacy idle gap still joins the card.
         acts_far = [dict(acts[0]), {**acts[1], "createdAt": "2026-12-12T13:54:00Z"}, acts[2]]
         res_far = build_ops_groups([], acts_far, limit=10)
         self.assertEqual([g["turnId"] for g in res_far["items"]].count("turn_1"), 1)
         turn_card = next(g for g in res_far["items"] if g["turnId"] == "turn_1")
-        self.assertEqual(turn_card["stepCount"], 2)
+        self.assertEqual(turn_card["stepCount"], 3)
 
     def test_ops_display_count_merges_commands_and_new_action_types(self) -> None:
         from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups

@@ -2056,18 +2056,17 @@ html.td-kbd-nav .td-head-actions .btn:focus-visible {
   background: var(--card-bg, var(--bg));
 }
 .td-chat-load-more {
-  display: flex; justify-content: center;
+  display: flex; align-items: center; justify-content: center; gap: 10px;
   padding: 4px 8px; margin-bottom: 8px; border-radius: 8px;
   border: 1px dashed color-mix(in srgb, #f59e0b 48%, var(--border));
-  background: color-mix(in srgb, #f59e0b 8%, var(--card-bg, var(--bg)));
-  font-size: 12px; color: var(--muted);
+  background: color-mix(in srgb, #f59e0b 8%, var(--card-bg, var(--bg))); font-size: 12px; color: var(--muted);
 }
+.td-chat-load-older { justify-content: space-between; padding: 6px 10px; }
+.td-chat-load-more-tip { min-width: 0; color: var(--muted); }
 .td-chat-load-more-btn {
   flex-shrink: 0; padding: 4px 10px; border-radius: 7px; font-size: 12px; font-weight: 500;
   border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 45%, var(--border));
   background: var(--card-bg, var(--bg)); color: var(--accent, #2563eb); cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease;
 }
-.td-chat-load-more-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent, #2563eb) 10%, var(--card-bg, var(--bg)));
-}
+.td-chat-load-more-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent, #2563eb) 10%, var(--card-bg, var(--bg))); }

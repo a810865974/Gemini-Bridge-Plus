@@ -11,9 +11,9 @@ import time
 from typing import Any
 
 from . import hud_org, live_file_index, multi_engine, ops_groups, task_progress
-from .chat_sync_scheduler import enqueue_card_sync, resume_pending
+from .chat_sync_scheduler import resume_pending
 from .chat_transcripts import get_chat_revision
-from .hub_chat_ops import _annotate_chat_catch_up, _chat_sync_enabled, _detail_chat_payload
+from .hub_chat_ops import _annotate_chat_catch_up, _detail_chat_payload, _handle_detail_chat_action
 from .checkpoints import CheckpointStore
 from .desktop_prefs import load_hud_max_items
 from .multi_engine.common import LIVE_PREVIEW_CHARS, QUOTA_CACHE_FILENAME
@@ -32,14 +32,12 @@ def _hud_read(read, *args, **kwargs):
         return None
 
 
-def _active_chat_for_hud(*, probe: bool = True, store=None) -> ops_groups.ChatSnapshots:
+def _active_chat_for_hud(*, probe: bool = True) -> ops_groups.ChatSnapshots:
     try:
         from .gemini_chat_probe import get_active_gemini_chat, peek_cached_gemini_chat
         from .gemini_client_state import list_chat_snapshots
 
-        busy_fn = getattr(store, "has_active_turn_work", None)
-        busy = busy_fn if callable(busy_fn) else False
-        active = get_active_gemini_chat(max_age=1.5, busy=busy) if probe else peek_cached_gemini_chat(max_age=5.0)
+        active = get_active_gemini_chat(max_age=1.5) if probe else peek_cached_gemini_chat(max_age=5.0)
         # Bound stale Stop indicators when a background tab disappears without a final observation.
         cutoff = time.time() - 180.0
         background = [
@@ -660,7 +658,7 @@ def hud_batch(
     store = _hud_read(get_store, ctrl_path, note_instance=instance or "") if _hud_read(ctrl_path.is_file) else None
 
     _hud_read(resume_pending, directory)
-    active_chat = _active_chat_for_hud(store=store)
+    active_chat = _active_chat_for_hud()
     current_ver = _hud_state_version(
         directory,
         request,
@@ -978,8 +976,7 @@ def read_ops(
         card = {"id": str(request.get("groupId") or "").strip(), "chatId": str(request.get("chatId") or "").strip()}
         if not card["id"] or not card["chatId"]:
             raise ValueError("missing chat scope")
-        if request.get("catchUp") is True and _chat_sync_enabled(directory):
-            enqueue_card_sync(directory, chat_id=card["chatId"], card_id=card["id"], manual=True)
+        _handle_detail_chat_action(directory, card, request)
         return _detail_chat_payload(directory, card)
 
     ops_act = ops_activity_fn or _ops_activity
@@ -1011,7 +1008,7 @@ def read_ops(
         return _query_ops_group_cards(
             directory, store, request,
             active_calls=active_calls, checkpoints=cps, org=org, limit=limit, max_items=max_items,
-            active_chat=_active_chat_for_hud(store=store), ops_act=ops_act, groups_fn=groups_fn, cards_fn=cards_fn,
+            active_chat=_active_chat_for_hud(), ops_act=ops_act, groups_fn=groups_fn, cards_fn=cards_fn,
         )
     if op == "hud.archive.list":
         arch_chats = {str(k).strip() for k in (org.get("archivedChats") or []) if str(k or "").strip()}
@@ -1044,7 +1041,7 @@ def read_ops(
         }
 
     group_id = str(request.get("groupId") or "").strip()
-    active_chat_cached = _active_chat_for_hud(probe=False, store=store)
+    active_chat_cached = _active_chat_for_hud(probe=False)
     from contextlib import nullcontext
     snap_ctx = store.read_snapshot() if (store is not None and hasattr(store, "read_snapshot")) else nullcontext(None)
     with snap_ctx as detail_snap:
