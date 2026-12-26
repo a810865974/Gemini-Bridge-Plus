@@ -23,7 +23,7 @@ from .host_chat_media import materialize_canvas_files, materialize_turn_media
 logger = logging.getLogger(__name__)
 
 _DEFAULT_HOST_PORT = 9223
-_HARD_TIMEOUT_SEC = 15.0
+_HARD_TIMEOUT_SEC = 45.0
 _FIRST_RENDER_TIMEOUT_SEC = 8.0
 _SUMMARY_LOCK = threading.Lock()
 _SUMMARY_QUEUE: deque[tuple[Path, list[int]]] = deque(maxlen=32)
@@ -452,7 +452,7 @@ async def _save_attachments(base, cid, title, turns, sess, live, port, url, dead
             image_turns.append(t)
         if canvas and not any(m.get("kind") == "file" for m in items):
             canvas_turns.append(t)
-    for capture, budget in (("images", 6.0), ("canvas", 5.0)):
+    for capture, budget in (("images", 30.0), ("canvas", 30.0)):
         now = loop.time()
         remaining = min(budget, deadline - now)
         if remaining <= 0.5:

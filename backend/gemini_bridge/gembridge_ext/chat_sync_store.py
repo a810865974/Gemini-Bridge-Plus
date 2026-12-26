@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from .redactor import redact_text
 
-LEASE_SECONDS = 45.0
+LEASE_SECONDS = 90.0
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS chat_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO chat_meta VALUES ('chat_revision', '0');

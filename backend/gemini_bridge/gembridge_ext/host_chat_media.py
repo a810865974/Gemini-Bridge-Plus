@@ -205,9 +205,10 @@ async def _fetch_https_image(sess: CdpSession, src: str, timeout: float) -> tupl
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
+            per_try = min(12.0, remaining)
             try:
                 fetched = await asyncio.wait_for(
-                    _fetch_https_image_once(client, sess, candidate, remaining), remaining,
+                    _fetch_https_image_once(client, sess, candidate, per_try), per_try,
                 )
             except Exception:
                 continue
@@ -253,7 +254,7 @@ async def materialize_turn_media(
                     continue
                 fetched += 1
                 try:
-                    timeout = max(0.5, min(2.5, deadline - loop.time()))
+                    timeout = max(0.5, min(30.0, deadline - loop.time()))
                     lower_src = src.lower()
                     if lower_src.startswith("https://"):
                         decoded = await _fetch_https_image(sess, src, timeout)
