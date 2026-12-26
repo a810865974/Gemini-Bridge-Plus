@@ -206,9 +206,10 @@
       const waiting = () => state.chatSyncState?.enabled && !state.chatTurns?.length &&
         state.chatSyncState?.status === "idle" && state.selectedView === "chat";
       if (!id || !chatId || !(waiting() || state.chatSyncState?.status === "syncing")) return stop();
-      if (active === id) return;
+      const key = `${id}:${chatId}`;
+      if (active === key) return;
       stop();
-      active = id;
+      active = key;
       remaining = 48;
       let grace = 8;
       const token = generation;
