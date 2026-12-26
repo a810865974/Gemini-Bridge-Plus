@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 from typing import Any
@@ -17,6 +18,11 @@ from .redactor import redact_text
 _DB_FILENAME = "chat_transcripts.sqlite3"
 _MEDIA_DIRNAME = "chat_media"
 _MAX_MEDIA_BYTES = 2_000_000
+_MAX_FILE_BYTES = 10_000_000
+_ALLOWED_FILE_EXTS = frozenset({"html", "md", "txt", "json", "csv", "css", "svg", "pdf", "docx", "xlsx", "pptx", "py", "js", "ts"})
+_ATTACHMENT_REL_RE = re.compile(
+    r"^chat_media/[0-9a-f]{32}\.(?:webp|png|jpe?g|html|md|txt|json|csv|css|svg|pdf|docx|xlsx|pptx|py|js|ts)$"
+)
 _ALLOWED_MEDIA_EXTS = frozenset({"webp", "png", "jpg", "jpeg"})
 _MEDIA_REL_RE = re.compile(r"^chat_media/[0-9a-f]{32}\.(?:webp|png|jpe?g)$")
 _LOCKS_GUARD = threading.Lock()
@@ -27,6 +33,10 @@ _SYNC_ACTIVE_TTL_SEC = 20.0
 _SYNC_ERROR_TTL_SEC = 120.0
 _VALID_SYNC_STATUSES = frozenset({"syncing", "done", "error", "idle"})
 _NEWLINE_RE = re.compile(r"\r\n?")
+_HASH_MENTION_RE = re.compile(
+    r"^(?:\s*@?(?:ArcPilot|LocalPilot|Gemini\s+Bridge(?:\s+Plus)?)(?=$|[\s,，:：、\u4e00-\u9fff])[\s,，:：、]*)+",
+    re.IGNORECASE,
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS chat_turns (
@@ -101,7 +111,7 @@ def compute_turn_hash(
     if not already_redacted:
         u_raw = redact_text(u_raw, state_dir=state_dir)
         a_raw = redact_text(a_raw, state_dir=state_dir)
-    u_norm = " ".join(u_raw.split())
+    u_norm = " ".join(_HASH_MENTION_RE.sub("", u_raw).split()) or " ".join(u_raw.split())
     a_norm = " ".join(a_raw.split())
     payload = f"{u_norm}\0{a_norm}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:32]
@@ -139,6 +149,29 @@ def save_chat_media_bytes(state_dir: Path, data: bytes, *, ext: str = "webp") ->
     return f"{_MEDIA_DIRNAME}/{digest}.{clean_ext}"
 
 
+def save_chat_file_bytes(state_dir: Path, data: bytes, ext: str) -> str:
+    if ext not in _ALLOWED_FILE_EXTS:
+        raise ValueError("unsupported attachment extension")
+    if not isinstance(data, bytes) or not 0 < len(data) <= _MAX_FILE_BYTES:
+        raise ValueError("invalid attachment data or size")
+    base = Path(state_dir).resolve()
+    folder = base / _MEDIA_DIRNAME
+    folder.mkdir(parents=True, exist_ok=True)
+    if folder.resolve() != folder:
+        raise ValueError("invalid attachment directory")
+    name = f"{hashlib.md5(data, usedforsecurity=False).hexdigest()}.{ext}"
+    target = folder / name
+    if not target.is_file() or target.is_symlink():
+        tmp = tempfile.NamedTemporaryFile(dir=folder, delete=False)
+        try:
+            with tmp:
+                tmp.write(data)
+            os.replace(tmp.name, target)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    return f"{_MEDIA_DIRNAME}/{name}"
+
+
 def _sanitize_media_items(items: Any, *, state_dir: Path | None = None) -> list[dict[str, Any]]:
     if not isinstance(items, list):
         return []
@@ -150,8 +183,11 @@ def _sanitize_media_items(items: Any, *, state_dir: Path | None = None) -> list[
         role = str(item.get("role") or "").strip().lower()
         if role not in ("user", "assistant"):
             continue
-        rel_path = str(item.get("path") or "").strip()
-        if not _MEDIA_REL_RE.fullmatch(rel_path):
+        is_file = item.get("kind") == "file"
+        rel_path = str(item.get("path") or "")
+        if not is_file:
+            rel_path = rel_path.strip()
+        if not (_ATTACHMENT_REL_RE if is_file else _MEDIA_REL_RE).fullmatch(rel_path):
             continue
         key = (role, rel_path)
         if key in seen:
@@ -160,6 +196,10 @@ def _sanitize_media_items(items: Any, *, state_dir: Path | None = None) -> list[
         raw_alt = str(item.get("alt") or "")
         safe_alt = _normalize_text(redact_text(raw_alt, state_dir=state_dir))[:200] if raw_alt else ""
         entry: dict[str, Any] = {"role": role, "path": rel_path, "alt": safe_alt}
+        if is_file:
+            entry.update(kind="file", ext=rel_path.rsplit(".", 1)[1])
+            cleaned.append(entry)
+            continue
         for dim in ("width", "height"):
             val = item.get(dim)
             if isinstance(val, bool) or val is None:
@@ -318,6 +358,11 @@ def upsert_turns(
                 turn_hash = compute_turn_hash("", " ".join(m["path"] for m in safe_media), already_redacted=True)
             else:
                 turn_hash = known.get(turn_hash, turn_hash)
+            raw_ts = item.get("created_ts")
+            try:
+                turn_ts = float(raw_ts) if raw_ts is not None and float(raw_ts) > 0 else time.time()
+            except (TypeError, ValueError):
+                turn_ts = time.time()
             media_json = json.dumps(safe_media, ensure_ascii=False, separators=(",", ":"))
             cur = conn.execute(
                 """
@@ -335,7 +380,7 @@ def upsert_turns(
                     redacted_assistant,
                     safe_summary,
                     media_json,
-                    time.time(),
+                    turn_ts,
                 ),
             )
             if cur.rowcount > 0:
@@ -346,12 +391,18 @@ def upsert_turns(
                 skipped += 1
                 if not group and not safe_media:
                     continue
-                row = conn.execute("SELECT id,task_group_id FROM chat_turns WHERE chat_id=? AND turn_hash=?",
+                row = conn.execute("SELECT id,task_group_id,media_json FROM chat_turns WHERE chat_id=? AND turn_hash=?",
                                    (clean_chat_id, turn_hash)).fetchone()
                 own_id = row["id"]
+                media_json = row["media_json"]
+                if safe_media:
+                    existing = _parse_media_json(media_json)
+                    seen = {(m["role"], m["path"]) for m in existing}
+                    existing.extend(m for m in safe_media if (m["role"], m["path"]) not in seen)
+                    media_json = json.dumps(existing, ensure_ascii=False, separators=(",", ":"))
                 conn.execute("""
                     UPDATE chat_turns SET task_group_id=COALESCE(NULLIF(task_group_id,''),?),
-                        media_json=CASE WHEN media_json='[]' THEN ? ELSE media_json END WHERE id=?
+                        media_json=? WHERE id=?
                 """, (group, media_json, own_id))
                 if row["task_group_id"]:
                     continue
@@ -487,7 +538,7 @@ def list_turns_for_card(state_dir: Path, *, task_group_id: str, chat_id: str = "
         return []
     with closing(_reader(db)) as conn:
         rows = conn.execute(
-            "SELECT * FROM chat_turns WHERE task_group_id=? AND (?='' OR chat_id=?) ORDER BY id",
+            "SELECT * FROM chat_turns WHERE task_group_id=? AND (?='' OR chat_id=?) ORDER BY created_ts ASC, id ASC",
             (group, cid, cid),
         ).fetchall()
     return [_row_to_dict(row) for row in rows]
@@ -527,6 +578,8 @@ def get_sync_status(
     key = str(Path(state_dir).resolve())
     with _SYNC_STATUS_GUARD:
         entry = dict(_SYNC_STATUS_BY_DIR.get(key) or {})
+    q_group = str(task_group_id or "").strip()
+    q_chat = str(chat_id or "").strip()
     if not entry:
         return {"status": "idle", "reason": "", "taskGroupId": "", "chatId": "", "ts": 0.0}
     age = max(0.0, time.time() - float(entry.get("ts") or 0.0))
@@ -534,8 +587,6 @@ def get_sync_status(
     if age > (_SYNC_ACTIVE_TTL_SEC if status == "syncing" else _SYNC_ERROR_TTL_SEC):
         return {"status": "idle", "reason": "", "taskGroupId": "", "chatId": "", "ts": 0.0}
 
-    q_group = str(task_group_id or "").strip()
-    q_chat = str(chat_id or "").strip()
     rec_group = str(entry.get("taskGroupId") or "").strip()
     rec_chat = str(entry.get("chatId") or "").strip()
     if ((q_group and rec_group and q_group != rec_group) or

@@ -7,7 +7,7 @@ import sys
 from typing import Any, Callable
 
 from ..settings import read_json
-from . import hub_diagnostics, hub_hud_ops, hub_runtime, hud_ai_summary, hud_org, multi_engine, task_progress
+from . import hub_chat_ops, hub_diagnostics, hub_hud_ops, hub_runtime, hud_ai_summary, hud_org, multi_engine, task_progress
 from .ai_reviewer import get_public_review_config, save_review_config, test_review_connection
 from .builtin_plugins import (
     get_builtin_plugin_settings,
@@ -653,6 +653,7 @@ NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
     # Ops & HUD Org
     "ops.groups": _make_read_ops_handler("ops.groups"),
     "ops.detail": _make_read_ops_handler("ops.detail"),
+    "ops.chat.open_file": hub_chat_ops.open_chat_file,
     "ops.live": _op_ops_live,
     "ops.live.file_diff": _op_ops_live_file_diff,
     "hud.batch": _op_hud_batch,

@@ -765,6 +765,17 @@ class Permissions:
                 self.store.finish(db, approval, approval_status, summary, receipt, log, **context)
             if call is not None and not background:
                 self.store.close_tool_call(db, call, status)
+        if call is not None and not background:
+            try:
+                from .gembridge_ext.host_chat_sync import trigger_host_chat_sync_async
+                trigger_host_chat_sync_async(
+                    self.store.path.parent,
+                    chat_id=str(call["chat_id"] or ""),
+                    delay_sec=3.5,
+                    skip_if_recorded=True,
+                )
+            except Exception:
+                pass
 
     async def _invoke_tool(self, tool, cid, name, args, scope, revision, signature, session=None):
         stamps = {path: stamp for path, stamp, *_ in signature} if scope.window_identity is None else {}

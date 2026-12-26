@@ -1639,11 +1639,26 @@ class ApprovalWatcher:
         except OSError:
             proj_mtime = 0
         from .gembridge_ext.multi_engine.common import QUOTA_CACHE_FILENAME
+        from .gembridge_ext.chat_transcripts import get_sync_status
         quota_path = self.directory / QUOTA_CACHE_FILENAME
         try:
             quota_mtime = quota_path.stat().st_mtime_ns if quota_path.is_file() else 0
         except OSError:
             quota_mtime = 0
+        chat_db = self.directory / "chat_transcripts.sqlite3"
+        chat_wal = self.directory / "chat_transcripts.sqlite3-wal"
+        try:
+            st_db = chat_db.stat() if chat_db.is_file() else None
+            st_wal = chat_wal.stat() if chat_wal.is_file() else None
+            chat_sync = get_sync_status(self.directory)
+            chat_sig = (
+                (st_db.st_mtime_ns, st_db.st_size) if st_db else (0, 0),
+                (st_wal.st_mtime_ns, st_wal.st_size) if st_wal else (0, 0),
+                chat_sync.get("status", ""),
+                chat_sync.get("chatId", ""),
+            )
+        except Exception:
+            chat_sig = ((0, 0), (0, 0), "", "")
         if not db_path.is_file():
             self._close_ro_conn()
             current: set[str] = set()
@@ -1665,6 +1680,7 @@ class ApprovalWatcher:
                         and proj_mtime == self._last_proj_mtime
                         and quota_mtime == self._last_quota_mtime
                         and file_revision == getattr(self, "_last_file_revision", -1)
+                        and chat_sig == getattr(self, "_last_chat_sig", None)
                         and not self._seen_pending
                     ):
                         self._update_backoff(changed=False, active=bool(self._last_active_calls))
@@ -1696,12 +1712,13 @@ class ApprovalWatcher:
                                 except sqlite3.Error:
                                     usage_engines = []
                             state_sig = (
-                                rev_token, act_cnt, len(rows), usage_id, proj_mtime, quota_mtime, file_revision,
+                                rev_token, act_cnt, len(rows), usage_id, proj_mtime, quota_mtime, file_revision, chat_sig,
                             )
                         except sqlite3.Error:
                             state_sig = None
                     if self.on_state_change is None or state_sig is not None:
                         self._last_file_revision = file_revision
+                        self._last_chat_sig = chat_sig
                         self._last_data_version = data_version
                         self._last_proj_mtime = proj_mtime
                     if self.on_state_change is None:

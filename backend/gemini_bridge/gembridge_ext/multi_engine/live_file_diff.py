@@ -206,8 +206,10 @@ def build_live_file_diff(
             "removed": 0,
             "truncated": False,
         }
-    before_lines = before_text.splitlines(keepends=True)
-    after_lines = after_text.splitlines(keepends=True)
+    before_norm = before_text.replace("\r\n", "\n").replace("\r", "\n")
+    after_norm = after_text.replace("\r\n", "\n").replace("\r", "\n")
+    before_lines = before_norm.splitlines(keepends=True)
+    after_lines = after_norm.splitlines(keepends=True)
     if max(len(before_lines), len(after_lines)) > MAX_LIVE_DIFF_LINES:
         return {
             "path": rel,
@@ -217,7 +219,7 @@ def build_live_file_diff(
             "removed": 0,
             "truncated": True,
         }
-    added, removed = compute_line_stats(before_text, after_text)
+    added, removed = compute_line_stats(before_norm, after_norm)
     diff_iter = difflib.unified_diff(
         before_lines,
         after_lines,
@@ -226,9 +228,10 @@ def build_live_file_diff(
         n=3,
     )
     diff_text = "".join(diff_iter)
-    truncated = len(diff_text) > MAX_DIFF_CHARS
+    cap = max(MAX_DIFF_CHARS, 2_000_000)
+    truncated = len(diff_text) > cap
     if truncated:
-        diff_text = diff_text[:MAX_DIFF_CHARS]
+        diff_text = diff_text[:cap]
     return {
         "path": rel,
         "status": status,

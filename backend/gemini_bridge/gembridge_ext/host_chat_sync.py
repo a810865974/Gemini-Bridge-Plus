@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import closing
 import logging
 from pathlib import Path
@@ -12,24 +13,26 @@ from typing import Any, Callable
 from urllib.parse import urljoin
 
 from .chat_transcripts import (
-    bind_late_groups, compute_turn_hash, pending_turns, recent_turn_hashes, record_sync_status, upsert_turns,
+    bind_late_groups, compute_turn_hash, pending_turns, recent_turn_hashes,
+    record_sync_status, upsert_turns,
 )
 from . import gemini_chat_probe
 from .gemini_web.cdp_client import CdpSession, close_tab, create_tab, is_gemini_page_url, list_targets
-from .host_chat_media import materialize_turn_media
+from .host_chat_media import materialize_canvas_files, materialize_turn_media
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_HOST_PORT = 9223
-_HARD_TIMEOUT_SEC = 10.0
-_MAX_SCROLL_SCREENS = 5
-_COLD_START_MAX_TURNS = 2
+_HARD_TIMEOUT_SEC = 15.0
+_FIRST_RENDER_TIMEOUT_SEC = 8.0
+_SUMMARY_LOCK = threading.Lock()
+_SUMMARY_QUEUE: deque[tuple[Path, list[int]]] = deque(maxlen=32)
 _SUMMARY_MIN_CHARS = 360
 _SUMMARY_MAX_TURNS = 3
 _GEMINI_ORIGIN = "https://gemini.google.com"
 
 _HOST_CHAT_SYNC_LOCK = threading.Lock()
-_PENDING: dict[str, dict[str, tuple[str, str, str, float]]] = {}
+_PENDING: dict[str, dict[str, tuple[str, str, str, float, bool]]] = {}
 _HOST_CHAT_SYNC_HOOK: Callable[[Path, str], Any] | None = None
 
 _ACTIVE_CHAT_JS = r"""
@@ -219,7 +222,7 @@ _EXTRACT_TURNS_JS = r"""
         } else {
             const body = readModel(node);
             const images = readImages(node, 'assistant');
-            pairs.push({ user_text: user, assistant_text: body, raw_media: [...media, ...images],
+            pairs.push({ responseIndex: pairs.length, user_text: user, assistant_text: body, raw_media: [...media, ...images],
                 pending: isPendingModel(node, body, images) });
             user = '';
             media = [];
@@ -229,9 +232,7 @@ _EXTRACT_TURNS_JS = r"""
     if (pageGenerating && pairs.length > 0) {
         pairs[pairs.length - 1].pending = true;
     }
-    const settled = pairs
-        .filter(p => !p.pending)
-        .map(p => ({ user_text: p.user_text, assistant_text: p.assistant_text, raw_media: p.raw_media || [] }));
+    const settled = pairs.filter(p => !p.pending).map(({pending, ...turn}) => turn);
 
     const title = (document.title || '').replace(/\s*-\s*Google Gemini\s*$/i, '').trim();
     return {
@@ -240,22 +241,6 @@ _EXTRACT_TURNS_JS = r"""
         title,
         turns: settled,
     };
-})()
-"""
-
-_SCROLL_UP_JS = r"""
-(() => {
-    const candidates = [
-        ...document.querySelectorAll('infinite-scroller, .chat-history, [data-test-id="chat-history-container"], main, [role="main"]'),
-        document.scrollingElement,
-    ].filter(Boolean);
-    const scroller = candidates.find(el => el.scrollHeight > el.clientHeight + 20) || document.scrollingElement;
-    if (!scroller) return { before: 0, after: 0, moved: false };
-    const before = scroller.scrollTop || 0;
-    const step = Math.max(Math.floor((scroller.clientHeight || 800) * 0.85), 500);
-    scroller.scrollTop = Math.max(0, before - step);
-    const after = scroller.scrollTop || 0;
-    return { before, after, moved: after < before };
 })()
 """
 
@@ -340,7 +325,7 @@ async def _resolve_target_chat(
 
 def _slice_new_turns(state_dir: Path, turns: list[dict[str, Any]], anchors: set[str]):
     if not anchors:
-        return turns[-_COLD_START_MAX_TURNS:], False
+        return list(turns), False
     for idx in range(len(turns) - 1, -1, -1):
         turn = turns[idx]
         key = turn.get("image_key") or compute_turn_hash(
@@ -369,13 +354,13 @@ async def _collect_turns_from_tab(
     anchors: set[str],
     chat_id: str,
     deadline: float,
-) -> tuple[list[dict[str, Any]], str]:
+) -> tuple[list[dict[str, Any]], str, bool]:
     loop = asyncio.get_running_loop()
     turns: list[dict[str, Any]] = []
     page_title = ""
 
-    # Wait briefly for initial DOM render.
-    render_deadline = min(deadline - 0.1, loop.time() + 3.5)
+    # Wait briefly for initial DOM render (tight cap so dead pages fail fast).
+    render_deadline = min(deadline - 0.1, loop.time() + _FIRST_RENDER_TIMEOUT_SEC)
     while loop.time() < render_deadline:
         snap = await sess.eval(_EXTRACT_TURNS_JS, timeout=max(0.5, min(2.0, deadline - loop.time())))
         if isinstance(snap, dict):
@@ -386,32 +371,11 @@ async def _collect_turns_from_tab(
                     break
         await asyncio.sleep(0.25)
 
-    new_turns, found_anchor = _slice_new_turns(state_dir, turns, anchors)
     if not turns:
         raise TimeoutError("no_settled_reply")
-    if found_anchor or (not anchors and len(new_turns) >= _COLD_START_MAX_TURNS):
-        return new_turns, page_title
 
-    for _ in range(_MAX_SCROLL_SCREENS):
-        if loop.time() >= deadline - 0.8:
-            break
-        scroll_res = await sess.eval(_SCROLL_UP_JS, timeout=max(0.5, min(1.5, deadline - loop.time())))
-        if not isinstance(scroll_res, dict) or not scroll_res.get("moved"):
-            break
-        await asyncio.sleep(0.35)
-        if loop.time() >= deadline - 0.5:
-            break
-        snap = await sess.eval(_EXTRACT_TURNS_JS, timeout=max(0.5, min(2.0, deadline - loop.time())))
-        if isinstance(snap, dict) and isinstance(snap.get("turns"), list):
-            older = _snapshot_turns(snap, chat_id)
-            if not older or older[-1] != turns[-1]:
-                break  # A virtualized window must not displace the latest replies.
-            turns = older
-            new_turns, found_anchor = _slice_new_turns(state_dir, turns, anchors)
-            if found_anchor:
-                break
-
-    return new_turns, page_title
+    new_turns, found_anchor = _slice_new_turns(state_dir, turns, anchors)
+    return new_turns, page_title, found_anchor
 
 
 def _assign_turn_groups(state_dir: Path, chat_id: str, turns: list[dict[str, Any]]) -> None:
@@ -474,6 +438,148 @@ async def _summarize_inserted_turns(state_dir: Path, inserted_ids: list[int]) ->
                 break
 
 
+async def _find_live_chat_ws(port: int, chat_id: str, timeout_s: float) -> str:
+    try:
+        targets = await list_targets(port, timeout=max(0.2, min(2.0, timeout_s)))
+    except Exception:
+        return ""
+    for target in targets:
+        if not isinstance(target, dict) or target.get("type") != "page":
+            continue
+        url = str(target.get("url") or "")
+        ws = str(target.get("webSocketDebuggerUrl") or "")
+        if ws and is_gemini_page_url(url) and gemini_chat_probe.parse_gemini_chat_url(url) == chat_id:
+            return ws
+    return ""
+
+
+async def _try_collect_live_tab(
+    port: int,
+    state_dir: Path,
+    anchors: set[str],
+    chat_id: str,
+    deadline: float,
+) -> tuple[CdpSession, list[dict[str, Any]], str] | None:
+    loop = asyncio.get_running_loop()
+    ws_url = await _find_live_chat_ws(port, chat_id, max(0.2, deadline - loop.time()))
+    if not ws_url:
+        return None
+    sess = CdpSession(ws_url)
+    try:
+        await sess.connect(timeout=max(0.1, min(2.0, deadline - loop.time())))
+        turns: list[dict[str, Any]] = []
+        page_title = ""
+        wait_until = min(deadline - 0.5, loop.time() + 3.5)
+        while True:
+            snap = await sess.eval(_EXTRACT_TURNS_JS, timeout=max(0.5, min(2.0, deadline - loop.time())))
+            if isinstance(snap, dict):
+                page_title = str(snap.get("title") or "").strip() or page_title
+                if snap.get("turns"):
+                    turns = _snapshot_turns(snap, chat_id)
+                if not snap.get("generating"):
+                    break
+            if loop.time() >= wait_until:
+                break
+            await asyncio.sleep(0.35)
+        if not turns:
+            await sess.close()
+            return None
+        new_turns, found_anchor = _slice_new_turns(state_dir, turns, anchors)
+        if found_anchor or not anchors:
+            return sess, new_turns, page_title
+        # Anchor not in live viewport; close session and fall back to background tab.
+        await sess.close()
+        return None
+    except Exception:
+        try:
+            await asyncio.wait_for(sess.close(), 1)
+        except Exception:
+            pass
+        return None
+
+
+def _summary_worker() -> None:
+    while True:
+        with _SUMMARY_LOCK:
+            base, ids = _SUMMARY_QUEUE[0]
+        try:
+            asyncio.run(asyncio.wait_for(_summarize_inserted_turns(base, ids), 20.0))
+        except Exception as exc:
+            logger.debug("chat summary skipped: %s", type(exc).__name__)
+        with _SUMMARY_LOCK:
+            _SUMMARY_QUEUE.popleft()
+            if not _SUMMARY_QUEUE:
+                return
+
+
+def _trigger_chat_summary_async(state_dir: Path, inserted_ids: list[int]) -> None:
+    with _SUMMARY_LOCK:
+        pending = {tid for base, batch in _SUMMARY_QUEUE if base == state_dir for tid in batch}
+        ids = [tid for tid in dict.fromkeys(inserted_ids) if tid not in pending]
+        if not ids:
+            return
+        if len(_SUMMARY_QUEUE) > 1 and _SUMMARY_QUEUE[-1][0] == state_dir and len(_SUMMARY_QUEUE[-1][1]) + len(ids) <= _SUMMARY_MAX_TURNS:
+            _SUMMARY_QUEUE[-1][1].extend(ids)
+        elif len(_SUMMARY_QUEUE) < (_SUMMARY_QUEUE.maxlen or 32):
+            _SUMMARY_QUEUE.append((state_dir, ids))
+            if len(_SUMMARY_QUEUE) == 1:
+                try:
+                    threading.Thread(target=_summary_worker, name="host-chat-summary", daemon=True).start()
+                except Exception as exc:
+                    _SUMMARY_QUEUE.clear()
+                    logger.debug("chat summary thread start failed: %s", type(exc).__name__)
+
+
+def _has_unrecorded_task_groups(state_dir: Path, chat_id: str, *, lookback: int = 20) -> bool:
+    """Return True if any recent completed task card (ops_<first_seq>) for chat_id is missing from chat_turns."""
+    cid = str(chat_id or "").strip()
+    if not cid:
+        return True
+    ctrl = state_dir / "control.sqlite3"
+    if not ctrl.is_file():
+        return True
+    try:
+        with closing(sqlite3.connect(f"{ctrl.as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
+            has_active = conn.execute(
+                """
+                SELECT 1 FROM active_tool_calls WHERE turn_id IS NOT NULL
+                AND turn_id IN (SELECT DISTINCT turn_id FROM activity WHERE chat_id = ? AND turn_id != '') LIMIT 1
+                """,
+                (cid,),
+            ).fetchone()
+            if has_active is not None:
+                return False
+            rows = conn.execute(
+                """
+                SELECT MIN(seq) AS first_seq FROM activity WHERE chat_id = ? AND turn_id != ''
+                  AND turn_id NOT IN (SELECT turn_id FROM active_tool_calls WHERE turn_id IS NOT NULL)
+                GROUP BY turn_id ORDER BY first_seq DESC LIMIT ?
+                """,
+                (cid, max(1, int(lookback))),
+            ).fetchall()
+    except Exception:
+        return True
+    expected = {f"ops_{int(r[0])}" for r in rows if r and r[0] is not None}
+    if not expected:
+        return False
+    transcript_db = state_dir / "chat_transcripts.sqlite3"
+    if not transcript_db.is_file():
+        return True
+    try:
+        with closing(sqlite3.connect(f"{transcript_db.as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
+            have = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT DISTINCT task_group_id FROM chat_turns WHERE chat_id = ? AND task_group_id != ''",
+                    (cid,),
+                ).fetchall()
+                if r and r[0]
+            }
+    except Exception:
+        return True
+    return not expected.issubset(have)
+
+
 async def _sync_host_chat_impl(
     state_dir: Path,
     *,
@@ -482,10 +588,10 @@ async def _sync_host_chat_impl(
     timeout_s: float,
     chat_id: str = "",
     chat_title: str = "",
+    skip_if_recorded: bool = False,
 ) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
-    record_sync_status(state_dir, status="syncing", task_group_id=task_group_id, chat_id=chat_id)
 
     target = await asyncio.wait_for(
         _resolve_target_chat(port, chat_id=chat_id, chat_title=chat_title, timeout_s=min(3.0, timeout_s)),
@@ -495,33 +601,50 @@ async def _sync_host_chat_impl(
         record_sync_status(state_dir, status="error", task_group_id=task_group_id, chat_id=chat_id, reason="no_active_chat")
         return {"ok": False, "reason": "no_active_chat"}
     chat_id, chat_url, target_title = target
+    if skip_if_recorded and not await asyncio.to_thread(_has_unrecorded_task_groups, state_dir, chat_id):
+        return {"ok": True, "skipped": "already_recorded", "chat_id": chat_id, "chat_title": target_title,
+                "task_group_id": task_group_id, "inserted": 0, "updated": 0}
     record_sync_status(state_dir, status="syncing", task_group_id=task_group_id, chat_id=chat_id)
     created_tab_id = ""
     tab_sess = None
     try:
         anchors = await asyncio.to_thread(recent_turn_hashes, state_dir, chat_id)
-        created = await create_tab(chat_url, port=port, background=True, timeout=min(3.5, max(.1, deadline-loop.time())))
-        created_tab_id = str(created.get("id") or "")
-        ws_url = str(created.get("webSocketDebuggerUrl") or "")
-        if not ws_url or not created_tab_id:
-            raise ValueError("missing_tab_identity")
-        tab_sess = CdpSession(ws_url)
-        await tab_sess.connect(timeout=max(0.1, min(2.5, deadline - loop.time())))
-        turns, title = await asyncio.wait_for(
-            _collect_turns_from_tab(tab_sess, state_dir, anchors, chat_id, deadline),
-            timeout=max(.1, deadline - loop.time()),
-        )
+        live = await _try_collect_live_tab(port, state_dir, anchors, chat_id, deadline)
+        if live is not None:
+            tab_sess, turns, title = live
+        else:
+            created = await create_tab(
+                chat_url, port=port, background=True, timeout=min(3.5, max(0.1, deadline - loop.time())),
+            )
+            created_tab_id = str(created.get("id") or "")
+            ws_url = str(created.get("webSocketDebuggerUrl") or "")
+            if not ws_url or not created_tab_id:
+                raise ValueError("missing_tab_identity")
+            tab_sess = CdpSession(ws_url)
+            await tab_sess.connect(timeout=max(0.1, min(2.5, deadline - loop.time())))
+            turns, title, _found_anchor = await asyncio.wait_for(
+                _collect_turns_from_tab(tab_sess, state_dir, anchors, chat_id, deadline),
+                timeout=max(0.1, deadline - loop.time()),
+            )
         final_title = target_title or title
         await asyncio.to_thread(_assign_turn_groups, state_dir, chat_id, turns)
         if task_group_id and len(turns) == 1 and not turns[0].get("task_group_id"):
             turns[0].update(task_group_id=task_group_id, bind_pending=True)
         effective_group_id = turns[-1].get("task_group_id", "") if turns else task_group_id
         stats = await asyncio.to_thread(upsert_turns, state_dir, chat_id=chat_id, chat_title=final_title, turns=turns)
-        if any(t.get("raw_media") for t in turns):
-            try:
-                await asyncio.wait_for(materialize_turn_media(tab_sess, state_dir, turns, loop.time()+3), 3)
-            except Exception as exc:
-                logger.debug("chat media skipped: %s", type(exc).__name__)
+        if turns:
+            captures = [(materialize_turn_media, 6.0)]
+            if live is None:
+                captures.append((materialize_canvas_files, 5.0))
+            for capture, budget in captures:
+                now = loop.time()
+                remaining = min(budget, deadline - now)
+                if remaining <= 0.5:
+                    break
+                try:
+                    await asyncio.wait_for(capture(tab_sess, state_dir, turns, now + remaining), remaining)
+                except Exception as exc:
+                    logger.debug("chat media skipped: %s", type(exc).__name__)
             try:
                 media = [t for t in turns if t.get("media")]
                 if media:
@@ -544,14 +667,16 @@ async def _sync_host_chat_impl(
             except Exception as exc:
                 logger.debug("chat tab close failed: %s", type(exc).__name__)
 
-    if stats["inserted_ids"]:
-        record_sync_status(state_dir, status="syncing", task_group_id=effective_group_id, chat_id=chat_id)
-        try:
-            await asyncio.wait_for(_summarize_inserted_turns(state_dir, stats["inserted_ids"]), 8)
-        except Exception as exc:
-            logger.debug("chat summary skipped: %s", type(exc).__name__)
     record_sync_status(state_dir, status="done", task_group_id=effective_group_id, chat_id=chat_id)
-    return {"ok": True, "chat_id": chat_id, "chat_title": final_title, "task_group_id": effective_group_id, **stats}
+    if stats["inserted_ids"]:
+        _trigger_chat_summary_async(state_dir, stats["inserted_ids"])
+    return {
+        "ok": True,
+        "chat_id": chat_id,
+        "chat_title": final_title,
+        "task_group_id": effective_group_id,
+        **stats,
+    }
 
 
 async def sync_host_chat_once(
@@ -561,6 +686,7 @@ async def sync_host_chat_once(
     chat_id: str = "",
     chat_title: str = "",
     timeout_s: float = _HARD_TIMEOUT_SEC,
+    skip_if_recorded: bool = False,
 ) -> dict[str, Any]:
     """Run a single background, focus-free sync of the active host chat."""
     base = Path(state_dir).resolve()
@@ -571,7 +697,7 @@ async def sync_host_chat_once(
     try:
         return await _sync_host_chat_impl(
             base, port=port, task_group_id=task_group_id, timeout_s=hard_timeout,
-            chat_id=chat_id, chat_title=chat_title,
+            chat_id=chat_id, chat_title=chat_title, skip_if_recorded=skip_if_recorded,
         )
     except Exception as exc:
         record_sync_status(base, status="error", task_group_id=task_group_id, chat_id=chat_id, reason=type(exc).__name__)
@@ -579,13 +705,26 @@ async def sync_host_chat_once(
 
 
 def _run_host_chat_sync(
-    base: Path, *, task_group_id: str, chat_id: str = "", chat_title: str = ""
+    base: Path,
+    *,
+    task_group_id: str,
+    chat_id: str = "",
+    chat_title: str = "",
+    skip_if_recorded: bool = False,
 ) -> None:
     hook = _HOST_CHAT_SYNC_HOOK
     if hook is not None:
         hook(base, task_group_id)
         return
-    asyncio.run(sync_host_chat_once(base, task_group_id=task_group_id, chat_id=chat_id, chat_title=chat_title))
+    asyncio.run(
+        sync_host_chat_once(
+            base,
+            task_group_id=task_group_id,
+            chat_id=chat_id,
+            chat_title=chat_title,
+            skip_if_recorded=skip_if_recorded,
+        )
+    )
 
 
 def trigger_host_chat_sync_async(
@@ -595,6 +734,7 @@ def trigger_host_chat_sync_async(
     chat_id: str = "",
     chat_title: str = "",
     delay_sec: float = 0.0,
+    skip_if_recorded: bool = False,
 ) -> bool:
     """Non-blocking single-flight trigger for background host chat transcript sync."""
     if state_dir is None:
@@ -611,15 +751,21 @@ def trigger_host_chat_sync_async(
     cached = gemini_chat_probe.peek_cached_chat_id() if not chat_id else ""
     cid = chat_id.strip()
     due = time.monotonic() + max(0.0, min(30.0, float(delay_sec or 0.0)))
-    first = (task_group_id, cid, chat_title, due)
+    first = (task_group_id, cid, chat_title, due, bool(skip_if_recorded))
 
     def _worker() -> None:
         job = first
         while True:
-            group, target, title, when = job
+            group, target, title, when, skip_rec = job
             try:
                 time.sleep(max(0.0, when - time.monotonic()))
-                _run_host_chat_sync(base, task_group_id=group, chat_id=target, chat_title=title)
+                _run_host_chat_sync(
+                    base,
+                    task_group_id=group,
+                    chat_id=target,
+                    chat_title=title,
+                    skip_if_recorded=skip_rec,
+                )
             except Exception as exc:
                 logger.debug("host chat sync failed: %s", type(exc).__name__)
             with _HOST_CHAT_SYNC_LOCK:
@@ -634,8 +780,14 @@ def trigger_host_chat_sync_async(
             queue = _PENDING[dir_key]
             key = cid or cached or task_group_id
             previous = queue.get(key)
-            if not previous or (cid and not previous[1]) or (bool(cid) == bool(previous[1]) and previous[3] <= due):
+            if not previous:
                 queue[key] = first
+            else:
+                merged_skip = bool(previous[4] and skip_if_recorded)
+                if (cid and not previous[1]) or (bool(cid) == bool(previous[1]) and previous[3] <= due):
+                    queue[key] = (task_group_id, cid, chat_title, due, merged_skip)
+                elif previous[4] != merged_skip:
+                    queue[key] = (previous[0], previous[1], previous[2], previous[3], merged_skip)
             return False
         _PENDING[dir_key] = {}
         try:

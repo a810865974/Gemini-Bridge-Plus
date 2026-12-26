@@ -11,6 +11,8 @@ import time
 from typing import Any
 
 from . import hud_org, live_file_index, multi_engine, ops_groups, task_progress
+from .chat_transcripts import get_sync_status
+from .hub_chat_ops import _annotate_chat_catch_up, _chat_sync_enabled, _detail_chat_payload
 from .checkpoints import CheckpointStore
 from .desktop_prefs import load_hud_max_items
 from .multi_engine.common import LIVE_PREVIEW_CHARS, QUOTA_CACHE_FILENAME
@@ -148,7 +150,7 @@ def _hash_hud_state_version(
     chat_sig: Any,
     db_sig: tuple[Any, ...],
     live_jobs_sig: list[tuple[str, str, str]],
-    file_sigs: list[tuple[int, int]],
+    file_sigs: list[tuple[Any, Any]],
 ) -> str:
     payload = json.dumps(
         [
@@ -211,7 +213,11 @@ def _hud_state_version(
 
     live_jobs_sig = _live_jobs_state_sig(directory, get_multi_engine_manager)
 
+    sync = get_sync_status(directory)
     file_sigs = [
+        _stat_sig(directory / "chat_transcripts.sqlite3"),
+        _stat_sig(directory / "chat_transcripts.sqlite3-wal"),
+        (sync.get("chatId"), sync["status"]),
         _stat_sig(directory / "projects.json"),
         _stat_sig(directory / "desktop_prefs.json"),
         _stat_sig(directory / "hud_org.json"),
@@ -612,7 +618,7 @@ def _query_ops_group_cards(
         include_heavy_previews=False,
         active_chat=active_chat,
     )
-    return _build_group_cards(
+    result = _build_group_cards(
         cards_fn,
         grouped,
         org,
@@ -622,6 +628,8 @@ def _query_ops_group_cards(
         per_chat=per_chat,
         chat_limits=chat_limits,
     )
+    _annotate_chat_catch_up(directory, result.get("items") or [])
+    return result
 
 
 def hud_batch(
@@ -948,26 +956,6 @@ def _build_ops_detail_query(
     return None
 
 
-def _detail_chat_payload(directory: Path, card: dict[str, Any] | None) -> dict[str, Any]:
-    from .chat_transcripts import get_sync_status, list_turns_for_card
-    from .multi_engine.config import get_multi_engine_config
-
-    group = str((card or {}).get("id") or "").strip()
-    chat = str((card or {}).get("chatId") or "").strip()
-    enabled = False
-    turns = []
-    try:
-        cfg = get_multi_engine_config(directory, include_env=False)
-        enabled = bool(cfg.get("geminiWeb2Enabled") and cfg.get("hostChatSyncEnabled"))
-        turns = list_turns_for_card(directory, task_group_id=group, chat_id=chat)
-        st = get_sync_status(directory, task_group_id=group, chat_id=chat)
-    except Exception as exc:
-        st = {"status": "error", "reason": type(exc).__name__}
-    return {"chatTurns": turns, "chatSyncState": {
-        "enabled": enabled, "status": st["status"], "reason": st["reason"],
-    }}
-
-
 def read_ops(
     op: str,
     request: dict[str, Any],
@@ -987,6 +975,12 @@ def read_ops(
         card = {"id": str(request.get("groupId") or "").strip(), "chatId": str(request.get("chatId") or "").strip()}
         if not card["id"] or not card["chatId"]:
             raise ValueError("missing chat scope")
+        if request.get("catchUp") is True and _chat_sync_enabled(directory):
+            from .chat_transcripts import record_sync_status
+            from .host_chat_sync import trigger_host_chat_sync_async
+
+            record_sync_status(directory, status="syncing", task_group_id=card["id"], chat_id=card["chatId"])
+            trigger_host_chat_sync_async(directory, task_group_id=card["id"], chat_id=card["chatId"], skip_if_recorded=False)
         return _detail_chat_payload(directory, card)
 
     ops_act = ops_activity_fn or _ops_activity

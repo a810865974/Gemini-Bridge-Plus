@@ -8,11 +8,11 @@ import logging
 from pathlib import Path
 import re
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
 
-from .chat_transcripts import _MAX_MEDIA_BYTES, save_chat_media_bytes
+from .chat_transcripts import _MAX_FILE_BYTES, _MAX_MEDIA_BYTES, save_chat_file_bytes, save_chat_media_bytes
 from .gemini_web.cdp_client import CdpSession
 
 logger = logging.getLogger(__name__)
@@ -22,6 +22,7 @@ _MAX_MEDIA_EDGE_PX = 1280
 _GEMINI_REFERER = "https://gemini.google.com/"
 _ALLOWED_MEDIA_HOST_SUFFIXES = ("googleusercontent.com", "google.com", "gstatic.com")
 _DATA_URL_RE = re.compile(r"^data:image/(webp|png|jpeg|jpg);base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
+_GOOGLE_IMG_SIZE_RE = re.compile(r"=(?:[swh]\d+)(?:-[a-z0-9]+)*$", re.IGNORECASE)
 
 _FETCH_IMAGE_DATA_URL_JS = r"""
 async (src, maxEdge) => {
@@ -114,10 +115,8 @@ def _detect_image_ext(raw: bytes) -> str | None:
     return None
 
 
-async def _fetch_https_image(sess: CdpSession, src: str, timeout: float) -> tuple[bytes, str] | None:
-    if not _is_allowed_media_https_url(src):
-        return None
-    cookie_res = await sess.send("Network.getCookies", {"urls": [src]}, timeout=min(1.5, timeout))
+async def _cookie_header_for_url(sess: CdpSession, url: str, timeout: float) -> dict[str, str]:
+    cookie_res = await sess.send("Network.getCookies", {"urls": [url]}, timeout=min(1.5, timeout))
     cookies = cookie_res.get("cookies") if isinstance(cookie_res, dict) else None
     cookie_parts: list[str] = []
     if isinstance(cookies, list):
@@ -131,18 +130,86 @@ async def _fetch_https_image(sess: CdpSession, src: str, timeout: float) -> tupl
     headers = {"Referer": _GEMINI_REFERER}
     if cookie_parts:
         headers["Cookie"] = "; ".join(cookie_parts)
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=True) as client:
-        async with client.stream("GET", src, headers=headers) as resp:
-            if resp.status_code != 200 or int(resp.headers.get("content-length", 0)) > _MAX_MEDIA_BYTES:
+    return headers
+
+
+def _high_res_media_candidates(src: str) -> list[str]:
+    """Upgrade Google thumbnail suffixes (e.g. =s512, =w512-h384) to full/high-res with original fallback."""
+    try:
+        parsed = urlparse(src)
+    except ValueError:
+        return [src]
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not (host == "googleusercontent.com" or host.endswith(".googleusercontent.com")):
+        return [src]
+    path = parsed.path or ""
+    m = _GOOGLE_IMG_SIZE_RE.search(path)
+    if not m:
+        return [src]
+    suffix = m.group(0).lower()
+    if suffix == "=s0" or suffix.startswith("=s0-"):
+        return [src]
+    prefix = path[: m.start()]
+    out: list[str] = []
+    for target in ("=s0", "=s2048"):
+        candidate = urlunparse(parsed._replace(path=f"{prefix}{target}"))
+        if candidate != src and candidate not in out:
+            out.append(candidate)
+    out.append(src)
+    return out
+
+
+async def _fetch_https_image_once(
+    client: httpx.AsyncClient, sess: CdpSession, src: str, timeout: float
+) -> tuple[bytes, str] | None:
+    cur_url = src
+    for _ in range(4):
+        if not _is_allowed_media_https_url(cur_url):
+            return None
+        headers = await _cookie_header_for_url(sess, cur_url, timeout)
+        async with client.stream("GET", cur_url, headers=headers) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = str(resp.headers.get("location") or "").strip()
+                if not loc:
+                    return None
+                cur_url = urljoin(cur_url, loc)
+                continue
+            try:
+                clen = int(resp.headers.get("content-length") or 0)
+            except ValueError:
+                clen = 0
+            if resp.status_code != 200 or clen > _MAX_MEDIA_BYTES:
                 return None
             content = bytearray()
             async for chunk in resp.aiter_bytes(chunk_size=65536):
                 if len(content) + len(chunk) > _MAX_MEDIA_BYTES:
                     return None
                 content.extend(chunk)
-    raw = bytes(content)
-    ext = _detect_image_ext(raw)
-    return (raw, ext) if ext else None
+            raw = bytes(content)
+            ext = _detect_image_ext(raw)
+            return (raw, ext) if ext else None
+    return None
+
+
+async def _fetch_https_image(sess: CdpSession, src: str, timeout: float) -> tuple[bytes, str] | None:
+    if not _is_allowed_media_https_url(src):
+        return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=True) as client:
+        for candidate in _high_res_media_candidates(src):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                fetched = await asyncio.wait_for(
+                    _fetch_https_image_once(client, sess, candidate, remaining), remaining,
+                )
+            except Exception:
+                continue
+            if fetched is not None:
+                return fetched
+    return None
 
 
 async def _fetch_inpage_image(sess: CdpSession, src: str, timeout: float) -> tuple[bytes, str] | None:
@@ -207,3 +274,116 @@ async def materialize_turn_media(
             )
         if saved_items:
             turn["media"] = saved_items
+
+
+_CANVAS_EXPORT_JS = r"""
+async (indices, budget, maxBytes) => {
+    const end = performance.now() + budget;
+    const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+    const label = el => [el.innerText, el.title, el.getAttribute('aria-label')].filter(Boolean).join(' ');
+    const find = (root, selector, pattern) => [...root.querySelectorAll(selector)]
+        .find(el => visible(el) && !el.disabled && pattern.test(label(el)));
+    const buttons = 'button,[role="button"]';
+    const exportButton = () => find(document, buttons, /导出|\bExport\b/i);
+    const menuItems = '[role="menuitem"],.mat-mdc-menu-item,[role="menu"] button,.cdk-overlay-pane button,[role="option"]';
+    const wait = async (probe, ms) => {
+        const until = Math.min(end, performance.now() + ms);
+        while (performance.now() < until) {
+            const value = probe();
+            if (value) return value;
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+    };
+    const roots = [...document.querySelectorAll('model-response')];
+    const sel = '[data-message-author-role="model"],[data-test-id*="model-response"]';
+    if (!roots.length) roots.push(...[...document.querySelectorAll(sel)].filter(n => !n.parentElement?.closest(sel)));
+    const targets = [];
+    for (let i = indices.length - 1; i >= 0; i--) {
+        const root = roots[indices[i] ?? roots.length - indices.length + i];
+        if (!root) continue;
+        const card = root.querySelector('immersive-entry-chip,canvas-entry-chip,[data-test-id*="canvas-card"],.canvas-card')
+            || find(root, buttons, /\bCanvas\b|画布/i);
+        if (card) targets.push([i, card.querySelector(buttons) || card]);
+    }
+    const results = [];
+    for (const [index, card] of targets) {
+        if (performance.now() >= end - 300) break;
+        card.click();
+        await new Promise(resolve => setTimeout(resolve, 180));
+        const button = await wait(exportButton, 1300);
+        if (!button) continue;
+        const proto = HTMLAnchorElement.prototype;
+        const ownClick = Object.getOwnPropertyDescriptor(proto, 'click');
+        const create = URL.createObjectURL, click = proto.click;
+        const blobs = new Map();
+        let capture;
+        function hookCreate(blob) {
+            const url = create.call(this, blob);
+            if (blob instanceof Blob) blobs.set(url, blob);
+            return url;
+        }
+        function hookClick(...args) {
+            const blob = blobs.get(this.href);
+            if (!blob || !this.hasAttribute('download')) return click.apply(this, args);
+            capture = {blob, name: this.download};
+        }
+        try {
+            URL.createObjectURL = hookCreate;
+            proto.click = hookClick;
+            if (proto.click !== hookClick || URL.createObjectURL !== hookCreate) break;
+            const existing = new Set([...document.querySelectorAll(buttons)].filter(visible));
+            button.click();
+            const item = await wait(() => capture || find(document, menuItems, /下载代码|\bDownload\b/i)
+                || [...document.querySelectorAll(buttons)].find(el => !existing.has(el) && visible(el)
+                    && /下载代码|\bDownload\b/i.test(label(el))), 850);
+            if (!item) break;
+            if (!capture) item.click();
+            if (!await wait(() => capture, 1700)) break;
+        } finally {
+            if (URL.createObjectURL === hookCreate) URL.createObjectURL = create;
+            if (proto.click === hookClick) {
+                if (ownClick) Object.defineProperty(proto, 'click', ownClick);
+                else delete proto.click;
+            }
+        }
+        if (!capture.blob.size || capture.blob.size > maxBytes) continue;
+        const data = await new Promise(resolve => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(reader.result);
+            reader.readAsDataURL(capture.blob);
+        });
+        if (data) results.push({index, name: capture.name, data: data.split(',').pop()});
+    }
+    return results;
+}
+"""
+
+
+async def materialize_canvas_files(
+    sess: CdpSession, state_dir: Path, turns: list[dict[str, Any]], deadline: float,
+) -> None:
+    remaining = deadline - asyncio.get_running_loop().time()
+    if not turns or remaining <= 0.5:
+        return
+    indices = json.dumps([turn.get("responseIndex") for turn in turns])
+    expr = f"({_CANVAS_EXPORT_JS})({indices}, {int(remaining * 1000) - 450}, {_MAX_FILE_BYTES})"
+    results = await sess.eval(expr, await_promise=True, timeout=remaining)
+    if not isinstance(results, list):
+        return
+    for result in results:
+        try:
+            index = result["index"]
+            if not 0 <= index < len(turns):
+                continue
+            data = base64.b64decode(result["data"], validate=True)
+            name = re.split(r"[/\\]", result["name"])[-1].strip()
+            ext = Path(name).suffix.lower().lstrip(".")
+            if not ext and data[:256].removeprefix(b"\xef\xbb\xbf").lstrip().lower().startswith((b"<!doctype html", b"<html")):
+                ext = "html"
+                name = (name or "Canvas") + ".html"
+            path = save_chat_file_bytes(state_dir, data, ext)
+            turns[index].setdefault("media", []).append(
+                {"role": "assistant", "kind": "file", "path": path, "alt": name, "ext": ext}
+            )
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            logger.debug("canvas file skipped: %s", type(exc).__name__)

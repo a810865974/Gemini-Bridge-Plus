@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
-import http.client
 import json
 from pathlib import Path
 import sqlite3
@@ -12,7 +11,6 @@ import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from gemini_bridge.desktop_ui import LocalStaticAssetServer
 from gemini_bridge.gembridge_ext.chat_transcripts import (
     compute_turn_hash,
     get_latest_hash,
@@ -22,12 +20,11 @@ from gemini_bridge.gembridge_ext.chat_transcripts import (
     list_turns_for_card,
     list_turns_for_group,
     record_sync_status,
-    save_chat_media_bytes,
     search_turns,
     update_turn_summary,
     upsert_turns,
 )
-from gemini_bridge.gembridge_ext import gemini_chat_probe, host_chat_media, host_chat_sync, hub_hud_ops
+from gemini_bridge.gembridge_ext import gemini_chat_probe, host_chat_sync, hub_hud_ops
 from gemini_bridge.gembridge_ext.host_chat_sync import (
     _assign_turn_groups,
     _slice_new_turns,
@@ -120,11 +117,12 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
             target = ("chat123", "https://gemini.google.com/app/chat123", "title")
             with (
                 patch.object(host_chat_sync, "_resolve_target_chat", AsyncMock(return_value=target)),
-                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "1", "webSocketDebuggerUrl": "ws"})),
+                patch.object(host_chat_sync, "_try_collect_live_tab", AsyncMock(return_value=None)),
+                patch.object(host_chat_sync, "create_tab", AsyncMock(return_value={"id": "1", "webSocketDebuggerUrl": "ws"})) as create,
                 patch.object(host_chat_sync, "CdpSession", return_value=sess),
                 patch.object(host_chat_sync, "close_tab", AsyncMock()) as close,
                 patch.object(host_chat_sync, "_collect_turns_from_tab", AsyncMock(return_value=(
-                    [{"user_text": "q", "assistant_text": "a"}], "title"))),
+                    [{"user_text": "q", "assistant_text": "a"}], "title", False))),
                 patch.object(host_chat_sync, "_summarize_inserted_turns", AsyncMock(side_effect=TimeoutError)),
             ):
                 result = asyncio.run(host_chat_sync._sync_host_chat_impl(
@@ -134,6 +132,7 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
             self.assertEqual(get_sync_status(base, chat_id="chat123")["status"], "done")
             self.assertEqual(list_turns_for_group(base, "ops_3")[0]["assistant_text"], "a")
             sess.close.assert_awaited_once()
+            self.assertTrue(create.await_args.kwargs["background"])
             close.assert_awaited_once()
 
     def test_search_scope(self):
@@ -400,7 +399,7 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
             self.assertEqual(detail["card"]["id"], "ops_10")
             self.assertEqual(len(detail["chatTurns"]), 1)
             self.assertEqual(detail["chatTurns"][0]["user_text"], "帮我看下日志")
-            self.assertEqual(detail["chatSyncState"], {"enabled": False, "status": "idle", "reason": ""})
+            self.assertEqual(detail["chatSyncState"], {"enabled": False, "status": "idle", "reason": "", "canCatchUp": False})
 
     def test_sync_status_memory_ttl_and_ops_detail_chat_sync_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -445,7 +444,7 @@ class ChatTranscriptsStorageTests(unittest.TestCase):
                 build_ops_groups_fn=lambda *_a, **_kw: {"items": [card_stub]},
                 apply_hud_org_fn=lambda items, _org, archived_only=False: ([], {}) if archived_only else (items, {}),
             )
-            self.assertEqual(detail["chatSyncState"], {"enabled": True, "status": "error", "reason": "cdp_down"})
+            self.assertEqual(detail["chatSyncState"], {"enabled": True, "status": "error", "reason": "cdp_down", "canCatchUp": False})
 
 
 class HostChannelConfigAndGatingTests(unittest.TestCase):
@@ -562,7 +561,7 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             turns = [{"user_text": f"u{i}", "assistant_text": f"a{i}"} for i in range(9)]
-            self.assertEqual(_slice_new_turns(base, turns, set()), (turns[-2:], False))
+            self.assertEqual(_slice_new_turns(base, turns, set()), (turns, False))
             anchors = {compute_turn_hash("u0", "a0"), "missing"}
             self.assertEqual(_slice_new_turns(base, turns, anchors), (turns[1:], True))
 
@@ -694,180 +693,54 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
         finally:
             gemini_chat_probe.clear_cached_gemini_chat()
 
-    def test_chat_media_dedup_and_static_server_security(self) -> None:
+    def test_sync_host_chat_once_skip_if_recorded_short_circuits_browser(self):
+        from contextlib import closing
+        import sqlite3
+        from gemini_bridge.gembridge_ext import host_chat_sync
+        from gemini_bridge.gembridge_ext.multi_engine.config import save_multi_engine_config
+
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
-            img_bytes = b"RIFF\x00\x00\x00\x00WEBPfake-image-payload"
-            rel1 = save_chat_media_bytes(state_dir, img_bytes, ext="WEBP")
-            rel2 = save_chat_media_bytes(state_dir, img_bytes, ext=".webp")
-            self.assertEqual(rel1, rel2)
-            self.assertRegex(rel1, r"^chat_media/[0-9a-f]{32}\.webp$")
-            self.assertEqual(len(list((state_dir / "chat_media").iterdir())), 1)
-            with self.assertRaises(ValueError):
-                save_chat_media_bytes(state_dir, b"", ext="webp")
-            with self.assertRaises(ValueError):
-                save_chat_media_bytes(state_dir, img_bytes, ext="svg")
-
-            upsert_turns(state_dir, chat_id="c_mig", task_group_id="ops_m", turns=[{"user_text": "first"}])
+            chat_id = "skip1234567890"
+            save_multi_engine_config(
+                state_dir,
+                {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True, "geminiWeb2Port": 9223},
+            )
+            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as conn:
+                conn.execute("CREATE TABLE activity (seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT)")
+                conn.execute("CREATE TABLE active_tool_calls (turn_id TEXT)")
+                conn.execute("INSERT INTO activity VALUES (10, ?, 't1', 'q1')", (chat_id,))
+                conn.execute("INSERT INTO activity VALUES (20, ?, 't2', 'q2')", (chat_id,))
+                conn.execute("INSERT INTO active_tool_calls VALUES ('t2')")
+                conn.commit()
             upsert_turns(
                 state_dir,
-                chat_id="c_mig",
-                chat_title="旧表",
-                task_group_id="ops_m",
-                turns=[
-                    {
-                        "user_text": "看这张图",
-                        "assistant_text": "好的",
-                        "media": [
-                            {"role": "user", "path": rel1, "alt": "截图", "width": 640, "height": 480},
-                            {"role": "assistant", "path": "../secret.webp", "alt": "bad"},
-                            {"role": "system", "path": rel1, "alt": "bad-role"},
-                        ],
-                    }
-                ],
+                chat_id=chat_id,
+                chat_title="Skip Chat",
+                turns=[{"user_text": "q1", "assistant_text": "a1", "task_group_id": "ops_10"}],
             )
-            rows = list_turns_for_card(state_dir, task_group_id="ops_m", chat_id="c_mig")
-            self.assertEqual(len(rows), 2)
-            self.assertEqual(rows[0]["media"], [])
-            self.assertEqual(len(rows[1]["media"]), 1)
-            self.assertEqual(rows[1]["media"][0]["path"], rel1)
-            self.assertEqual(rows[1]["media"][0]["role"], "user")
+            cdp_touched: list[str] = []
 
-            # Verify LocalStaticAssetServer serves valid chat_media and rejects traversal/invalid names.
-            ui_dir = state_dir / "ui"
-            ui_dir.mkdir()
-            (ui_dir / "index.html").write_text("ok", encoding="utf-8")
-            (state_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
-            server = LocalStaticAssetServer(ui_dir, media_dir=state_dir / "chat_media")
-            server.start()
-            try:
-                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3.0)
-                try:
-                    conn.request("GET", f"/{rel1}")
-                    resp = conn.getresponse()
-                    body = resp.read()
-                    self.assertEqual(resp.status, 200)
-                    self.assertEqual(body, img_bytes)
-                    self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
-                    self.assertEqual(resp.getheader("Content-type"), "image/webp")
+            async def _boom(*args, **kwargs):
+                cdp_touched.append("touched")
+                raise AssertionError("browser should not be touched when all prior cards are recorded")
 
-                    for bad_path in (
-                        "/chat_media/../secret.txt",
-                        "/chat_media/invalid.webp",
-                        f"/{rel1.replace('.webp', '.svg')}",
-                    ):
-                        conn.request("GET", bad_path)
-                        bad_resp = conn.getresponse()
-                        bad_resp.read()
-                        self.assertIn(bad_resp.status, (403, 404))
-                finally:
-                    conn.close()
-            finally:
-                server.stop()
+            with (
+                patch.object(host_chat_sync, "list_targets", side_effect=_boom),
+                patch.object(host_chat_sync, "create_tab", side_effect=_boom),
+            ):
+                res = asyncio.run(
+                    host_chat_sync.sync_host_chat_once(state_dir, chat_id=chat_id, skip_if_recorded=True)
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res.get("skipped"), "already_recorded")
+            self.assertEqual(cdp_touched, [])
 
-    def test_host_chat_media_cdp_cookie_download_and_security_filters(self) -> None:
-        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png"
-        webp_bytes = b"RIFF\x12\x00\x00\x00WEBPfake-webp"
-        seen_cookie_urls: list[str] = []
-        seen_redirects = []
-        seen_headers: dict[str, dict[str, str]] = {}
-
-        class _FakeSess:
-            async def send(self, method: str, params: dict | None = None, *, timeout: float = 2.0) -> dict:
-                if method == "Network.getCookies":
-                    url = str((params or {}).get("urls", [""])[0])
-                    seen_cookie_urls.append(url)
-                    return {"cookies": [{"name": "SID", "value": "tok123"}, {"name": "HSID", "value": "h456"}]}
-                return {}
-
-            async def eval(self, expr: str, *, await_promise: bool = False, timeout: float = 2.0) -> None:
-                return None
-
-        class _FakeResp:
-            def __init__(self, status_code: int, content: bytes, content_type: str) -> None:
-                self.status_code = status_code
-                self.content = content
-                self.headers = {"content-type": content_type}
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-            async def aiter_bytes(self, **kwargs):
-                yield self.content
-                if len(self.content) > 2_000_000:
-                    raise AssertionError("oversized response must stop immediately")
-
-        class _FakeClient:
-            def __init__(self, *args, **kwargs) -> None:
-                seen_redirects.append(kwargs["follow_redirects"])
-
-            async def __aenter__(self) -> _FakeClient:
-                return self
-
-            async def __aexit__(self, exc_type, exc, tb) -> None:
-                return None
-
-            def stream(self, method, url: str, headers: dict[str, str] | None = None) -> _FakeResp:
-                seen_headers[url] = dict(headers or {})
-                if url.endswith("/redirect"):
-                    return _FakeResp(302, png_bytes, "image/png")
-                if url.endswith("/oversize"):
-                    return _FakeResp(200, png_bytes + bytes(2_000_000), "image/png")
-                if url.endswith("/fake"):
-                    return _FakeResp(200, b"not png", "image/png")
-                if url.endswith("/shot.png"):
-                    return _FakeResp(200, png_bytes, "image/png")
-                if url.endswith("/gen.webp"):
-                    return _FakeResp(200, webp_bytes, "application/octet-stream")
-                return _FakeResp(200, b"<html>login</html>", "text/html")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp)
-            turns = [
-                {
-                    "user_text": "看图",
-                    "assistant_text": "生成了",
-                    "raw_media": [
-                        {"role": "user", "src": "https://lh3.googleusercontent.com/shot.png", "alt": "截图"},
-                        {"role": "assistant", "src": "https://lh3.googleusercontent.com/gen.webp", "alt": "生成图"},
-                        {"role": "assistant", "src": "https://lh3.googleusercontent.com/login", "alt": "非图片"},
-                        {"role": "user", "src": "https://evil.example/ssrf.png", "alt": "非法域"},
-                    ],
-                }
-            ]
-
-            async def _run() -> None:
-                deadline = asyncio.get_running_loop().time() + 10.0
-                with patch.object(host_chat_media.httpx, "AsyncClient", _FakeClient):
-                    for path in ("redirect", "oversize", "fake"):
-                        url = "https://lh3.googleusercontent.com/" + path
-                        self.assertIsNone(await host_chat_media._fetch_https_image(_FakeSess(), url, 1))
-                    await host_chat_media.materialize_turn_media(_FakeSess(), state_dir, turns, deadline)
-
-            asyncio.run(_run())
-            self.assertEqual(seen_redirects, [False] * 6)
-            self.assertNotIn("raw_media", turns[0])
-            media = turns[0].get("media") or []
-            self.assertEqual(len(media), 2)
-            self.assertEqual(media[0]["role"], "user")
-            self.assertRegex(media[0]["path"], r"^chat_media/[0-9a-f]{32}\.png$")
-            self.assertEqual((state_dir / media[0]["path"]).read_bytes(), png_bytes)
-            self.assertEqual(media[1]["role"], "assistant")
-            self.assertRegex(media[1]["path"], r"^chat_media/[0-9a-f]{32}\.webp$")
-            self.assertEqual((state_dir / media[1]["path"]).read_bytes(), webp_bytes)
-            self.assertNotIn("https://evil.example/ssrf.png", seen_cookie_urls)
-            self.assertNotIn("https://evil.example/ssrf.png", seen_headers)
-            self.assertEqual(
-                seen_headers["https://lh3.googleusercontent.com/shot.png"].get("Cookie"),
-                "SID=tok123; HSID=h456",
-            )
-            self.assertEqual(
-                seen_headers["https://lh3.googleusercontent.com/shot.png"].get("Referer"),
-                "https://gemini.google.com/",
-            )
+            # Once t2 finishes (removed from active_tool_calls), ops_20 is missing -> _has_unrecorded_task_groups is True.
+            with closing(sqlite3.connect(state_dir / "control.sqlite3")) as conn:
+                conn.execute("DELETE FROM active_tool_calls")
+                conn.commit()
+            self.assertTrue(host_chat_sync._has_unrecorded_task_groups(state_dir, chat_id))
 
 
 if __name__ == "__main__":

@@ -224,7 +224,7 @@ class CopilotWebDriverTests(unittest.TestCase):
             result = asyncio.run(drv.ask("测试提问", model=""))
         self.assertEqual(result.status, "error")
         self.assertIn("深度思考", result.error)
-        self.assertEqual(attempt.await_count, 2)
+        self.assertEqual(attempt.await_count, 3)
         submit.assert_not_awaited()
 
     def test_copilot_driver_fast_retry_and_multi_loop_lock(self) -> None:

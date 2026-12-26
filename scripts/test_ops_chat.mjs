@@ -527,9 +527,9 @@ test("HUD shows newest first with the same chronological numbers as task detail"
       opsGroups: [{ id: "task", title: "Task", steps: mergedFixture }],
     },
     esc: escapeHtml,
-    t: (key, vars) => key === "hud.opsCountBadge" ? `${vars.count} 次操作` : key,
+    t: (key, vars) => key === "hud.stepsBadge" ? `${vars.count}步` : key,
   }).renderOpsGroups();
-  assert.match(list.innerHTML, /3 次操作/);
+  assert.match(list.innerHTML, /3步/);
   assert.deepEqual([...list.innerHTML.matchAll(/ops-step-idx">(\d+)\./g)].map((match) => match[1]), ["3", "2", "1"]);
   assert.ok(list.innerHTML.indexOf("执行 Git 操作 · 3 次") < list.innerHTML.indexOf("运行本地命令 · 2 次"));
   assert.match(list.innerHTML, /执行 Git 操作 · 3 次/);
@@ -635,15 +635,22 @@ test("HUD status pill distinguishes normal and model-assisted completed/error ta
         opsGroups: [{ id: "g1", title: "Task", steps: [{ action: "read_file", status: "ok", summary: "Read" }], ...group }],
       },
       esc: escapeHtml,
-      t: (key) => ({ "hud.statusDone": "已完成", "hud.opsFailed": "含异常" }[key] || key),
+      t: (key, vars) => ({
+        "hud.statusDone": "已完成", "hud.opsFailed": "含异常", "hud.statusRunning": "执行中",
+        "hud.stepsBadge": `${vars?.count}步`, "hud.filesBadge": `${vars?.count}文件`, "hud.chatMissingBadge": "待补录",
+      }[key] || key),
     }).renderOpsGroups();
     return list.innerHTML;
   };
-  assert.match(renderPill({ hasError: false }), /class="pill ok">已完成<\/span>/);
-  assert.match(renderPill({ hasError: true }), /class="pill warn">含异常<\/span>/);
-  assert.match(renderPill({ hasError: false, usageSummary: { byEngine: { codex: { totalTokens: 10 } } } }), /class="pill model-done">已完成<\/span>/);
-  assert.match(renderPill({ hasError: true, usageSummary: { byEngine: { codex: { totalTokens: 10 } } } }), /class="pill model-warn">含异常<\/span>/);
-  assert.match(renderPill({ hasError: true, steps: [{ action: "agent_consult", engine: "agy", status: "error" }] }), /class="pill model-warn">含异常<\/span>/);
+  assert.match(renderPill({ hasError: false }), /class="pill ok hud-steps-pill" title="已完成"><svg class="hud-st-svg"[^>]*>.*<\/svg><span>1步<\/span><\/span>/);
+  assert.match(renderPill({ hasError: true }), /class="pill warn hud-steps-pill" title="含异常"><svg class="hud-st-svg"[^>]*>.*<\/svg><span>1步<\/span><\/span>/);
+  assert.match(renderPill({ hasError: false, usageSummary: { byEngine: { codex: { totalTokens: 10 } } } }), /class="pill model-done hud-steps-pill" title="已完成"><svg class="hud-st-svg"[^>]*>.*<\/svg><span>1步<\/span><\/span>/);
+  assert.match(renderPill({ hasError: true, usageSummary: { byEngine: { codex: { totalTokens: 10 } } } }), /class="pill model-warn hud-steps-pill" title="含异常"><svg class="hud-st-svg"[^>]*>.*<\/svg><span>1步<\/span><\/span>/);
+  assert.match(renderPill({ hasError: true, steps: [{ action: "agent_consult", engine: "agy", status: "error" }] }), /class="pill model-warn hud-steps-pill" title="含异常"><svg class="hud-st-svg"[^>]*>.*<\/svg><span>1步<\/span><\/span>/);
+  assert.match(renderPill({ isActive: true }), /class="pill warn hud-steps-pill" title="执行中"><svg class="hud-st-svg"[^>]*>.*hud-dot-1.*<\/svg><span>1步<\/span><\/span>/);
+  assert.doesNotMatch(renderPill({ chatCanCatchUp: false }), /hud-chat-missing-pill/);
+  assert.match(renderPill({ fileCount: 2, chatCanCatchUp: true }),
+    /class="pill hud-files-pill">2文件<\/span>\s*<span class="pill warn hud-chat-missing-pill" title="待补录">待补录<\/span>/);
 });
 
 test("Gemini request bubble folds original prompt when promptUiSummary is present and respects localStorage", () => {
@@ -921,9 +928,9 @@ test("Codex/AGY bubbles also render relative changedFiles and HUD highlights gem
       ],
     },
     esc: escapeHtml,
-    t: (key) => ({ "hud.statusDone": "已完成", "hud.opsCountBadge": "1 次操作" }[key] || key),
+    t: (key) => ({ "hud.statusDone": "已完成", "hud.stepsBadge": "1步" }[key] || key),
   }).renderOpsGroups();
-  assert.match(list.innerHTML, /class="pill model-done">已完成<\/span>/);
+  assert.match(list.innerHTML, /class="pill model-done hud-steps-pill" title="已完成"><svg class="hud-st-svg"[^>]*>.*<\/svg><span>1步<\/span><\/span>/);
   assert.match(list.innerHTML, /4 Neon 高/);
   assert.match(list.innerHTML, /Gemini(?: Web)? \(4 Neon 高\)/);
 });
@@ -1228,7 +1235,7 @@ test("extended mergeActions, empty projectId, running steps, and soft_miss vs re
       opsGroups: [{ id: "g_mix", title: "Mix", steps }],
     },
     esc: escapeHtml,
-    t: (key, vars) => key === "hud.opsCountBadge" ? `${vars.count} 次操作` : key,
+    t: (key, vars) => key === "hud.stepsBadge" ? `${vars.count}步` : key,
   }).renderOpsGroups();
   assert.match(list.innerHTML, /td-group-err-badge">含 1 项异常<\/span>/);
   assert.equal((list.innerHTML.match(/td-group-err-badge/g) || []).length, 1);

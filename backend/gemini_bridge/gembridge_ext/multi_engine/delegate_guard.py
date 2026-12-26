@@ -598,7 +598,7 @@ HOST_SELF_AUDIT_HINT = (
 EXTERNAL_REVIEW_CHECKLIST_HINT = f"[代码审查附加核查] {REVIEW_CHECKLIST_ITEMS}"
 TURN_DISPATCH_REMINDER = (
     "[REMINDER] 识别到任务(含宿主只读/方案确认)文末必附引用块，仅纯聊天问答省略（每项一行，6全角空格分隔，无·/冒号/理由/额度）："
-    "> `任务名`　　　　　　低/中/高难度　　　　　　<执行方>编写/只读　　　　　　<审核模型+档位>审核或无审核（去_web、Copilot省deep；含待批方案/分批规划时须逐行列拟派各批，禁只写本轮调研，禁写待定，执行后对齐实测）"
+    "> `任务名`　　　　　　低/中/高难度　　　　　　<执行方>编写/只读　　　　　　<审核模型+档位>审核或无审核（去_web、Copilot省deep；凡含方案规划或询问要不要改时，必另起行列拟执行项，禁只写本轮调研，禁写待定，执行后对齐实测）"
 )
 _SEEN_REMINDER_LOCK = threading.Lock()
 _SEEN_REMINDER_KEYS: OrderedDict[str, bool] = OrderedDict()
@@ -723,11 +723,6 @@ def attach_turn_first_call_reminder(
     if not _claim_turn_slot(_SEEN_REMINDER_KEYS, True, turn_key=key):
         return raw
     if state_dir is not None:
-        try:
-            from ..host_chat_sync import trigger_host_chat_sync_async
-            trigger_host_chat_sync_async(state_dir)
-        except Exception:
-            pass
         trigger_host_quota_refresh_async(state_dir)
     if isinstance(raw, str):
         return f"{raw}\n{TURN_DISPATCH_REMINDER}"

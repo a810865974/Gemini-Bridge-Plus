@@ -308,7 +308,6 @@
         }
       }
     }
-
     return `
       <table class="gh-diff-table">
         <colgroup>
@@ -371,7 +370,6 @@
         }
       }
     }
-
     return `
       <table class="sbs-table">
         <thead>

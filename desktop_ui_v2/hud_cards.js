@@ -397,15 +397,21 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         || (g.steps || []).some((step) => WEB_ENGINES.has(step.engine) || WEB_ENGINES.has(step.jobRef?.engine)
           || (["agent_consult", "agent_delegate"].includes(step.action)
             && ["codex", "agy"].includes(step.engine || step.jobRef?.engine)));
+      const countText = esc(t("hud.stepsBadge", { count: entries.length }));
+      const statusTitle = esc(t(active ? "hud.statusRunning" : g.hasError ? "hud.opsFailed" : "hud.statusDone"));
+      const iconDone = '<svg class="hud-st-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8.4l3.1 3.2L13 4.8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      const iconRun = '<svg class="hud-st-svg" viewBox="0 0 16 16" aria-hidden="true"><circle class="hud-dot hud-dot-1" cx="3.5" cy="8" r="1.8" fill="currentColor"/><circle class="hud-dot hud-dot-2" cx="8" cy="8" r="1.8" fill="currentColor"/><circle class="hud-dot hud-dot-3" cx="12.5" cy="8" r="1.8" fill="currentColor"/></svg>';
+      const iconWarn = '<svg class="hud-st-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v6" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><circle cx="8" cy="12.4" r="1.5" fill="currentColor"/></svg>';
       const statusPill = active
-        ? `<span class="pill warn">🔄 ${esc(t("hud.statusRunning"))}</span>`
+        ? `<span class="pill warn hud-steps-pill" title="${statusTitle}">${iconRun}<span>${entries.length ? countText : statusTitle}</span></span>`
         : g.hasError
-          ? `<span class="pill ${hasEngine ? "model-warn" : "warn"}">${esc(t("hud.opsFailed"))}</span>`
-          : `<span class="pill ${hasEngine ? "model-done" : "ok"}">${esc(t("hud.statusDone"))}</span>`;
-      const countPill = `<span class="pill">${esc(t("hud.opsCountBadge", { count: entries.length }))}</span>`;
+          ? `<span class="pill ${hasEngine ? "model-warn" : "warn"} hud-steps-pill" title="${statusTitle}">${iconWarn}<span>${countText}</span></span>`
+          : `<span class="pill ${hasEngine ? "model-done" : "ok"} hud-steps-pill" title="${statusTitle}">${iconDone}<span>${countText}</span></span>`;
       const filesPill = g.fileCount
-        ? `<span class="pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
+        ? `<span class="pill hud-files-pill">${esc(t("hud.filesBadge", { count: g.fileCount }))}</span>`
         : "";
+      const missing = g.chatCanCatchUp ? esc(t("hud.chatMissingBadge")) : "";
+      const chatPill = missing ? `<span class="pill warn hud-chat-missing-pill" title="${missing}">${missing}</span>` : "";
 
       const cardStepKey = g.id || g.turnId || g.orgKey || "";
       const hadSeenCard = Boolean(expanded && cardStepKey && seenOpsStepsByCard.has(cardStepKey));
@@ -532,8 +538,8 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         </div>
         <div class="tl-card-badges">
           ${statusPill}
-          ${countPill}
           ${filesPill}
+          ${chatPill}
           <span class="tl-card-inline-actions">
             <button type="button" class="btn btn-secondary btn-xs" data-ops-detail="${esc(g.id)}">${esc(t("hud.detailShort"))}</button>
           </span>
@@ -556,7 +562,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         const uSig = u && typeof u === "object"
           ? `${u.totalTokens ?? ""}/${u.inputTokens ?? ""}/${u.outputTokens ?? ""}/${u.cachedTokens ?? ""}/${u.engine ?? ""}/${_quotaSig(u.quotaAfter)}`
           : "";
-        out += `\n${tr.id || ""}\x1f${tr.orgKey || ""}\x1f${tr.turnId || ""}\x1f${tr.chatId || ""}\x1f${tr.status || ""}\x1f${tr.active || tr.isActive ? 1 : 0}\x1f${tr.hasError ? 1 : 0}\x1f${tr.fileCount || 0}\x1f${tr.updatedAt || ""}\x1f${tr.title || ""}\x1f${tr.turnPrompt || ""}\x1f${tr.summary || ""}\x1f${tr.uiSummary || ""}\x1f${uSig}\x1f${steps.length}\x1f${cpLen}`;
+        out += `\n${tr.id || ""}\x1f${tr.orgKey || ""}\x1f${tr.turnId || ""}\x1f${tr.chatId || ""}\x1f${tr.status || ""}\x1f${tr.active || tr.isActive ? 1 : 0}\x1f${tr.hasError ? 1 : 0}\x1f${tr.chatCanCatchUp ? 1 : 0}\x1f${tr.fileCount || 0}\x1f${tr.updatedAt || ""}\x1f${tr.title || ""}\x1f${tr.turnPrompt || ""}\x1f${tr.summary || ""}\x1f${tr.uiSummary || ""}\x1f${uSig}\x1f${steps.length}\x1f${cpLen}`;
         for (let j = 0; j < steps.length; j++) {
           const s = steps[j];
           if (!s) continue;

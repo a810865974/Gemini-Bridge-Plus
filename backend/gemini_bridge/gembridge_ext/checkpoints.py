@@ -653,7 +653,7 @@ class CheckpointStore:
             out["residual_files"] = residual_files
         return out
 
-    def diff_checkpoints_batch(self, cp_ids: list[str], *, max_chars_per_file: int = 24_000) -> dict[str, Any]:
+    def diff_checkpoints_batch(self, cp_ids: list[str], *, max_chars_per_file: int = 2_000_000) -> dict[str, Any]:
         """Compute per-file diffs from the earliest pre-task snapshot to current disk."""
         records: list[dict[str, Any]] = []
         for cid in cp_ids:
@@ -678,8 +678,10 @@ class CheckpointStore:
             after_bytes = p.read_bytes() if exists_now else b""
             if existed_before == exists_now and before_bytes == after_bytes:
                 continue
-            before_text = before_bytes.decode("utf-8", "replace").splitlines(keepends=True)
-            after_text = after_bytes.decode("utf-8", "replace").splitlines(keepends=True)
+            before_norm = before_bytes.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            after_norm = after_bytes.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            before_text = before_norm.splitlines(keepends=True)
+            after_text = after_norm.splitlines(keepends=True)
             diff_lines = list(difflib.unified_diff(
                 before_text,
                 after_text,
@@ -687,12 +689,16 @@ class CheckpointStore:
                 tofile=f"current/{p.name}",
                 n=3,
             ))
+            added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+            removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
             status = "added" if (not existed_before and exists_now) else "deleted" if (existed_before and not exists_now) else "modified"
             diff_str = "".join(diff_lines)
             diffs.append({
                 "path": path_str,
                 "name": p.name,
                 "status": status,
+                "added": added,
+                "removed": removed,
                 "diff": diff_str[:max_chars_per_file],
                 "truncated": len(diff_str) > max_chars_per_file,
             })

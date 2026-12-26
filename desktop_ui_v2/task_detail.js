@@ -51,7 +51,6 @@
       "td.statusNew": "新增",
       "td.statusDeleted": "已删除",
       "td.fileEditing": "编辑中",
-      "td.fileEdited": "已修改",
       "td.confirmTitle": "确认回滚任务",
       "td.confirmRestore": "确认将「{title}」涉及的 {count} 个文件回滚到任务开始前的状态？\n\n回滚前会自动生成一份防悔撤销快照。",
       "td.conflictTitle": "检测到外部修改冲突",
@@ -64,6 +63,7 @@
       "td.restoreFail": "回滚失败",
       "td.refreshed": "任务详情已刷新",
       "td.bridgeNotReady": "桌面桥接未就绪",
+      "td.fileOpenFail": "无法打开附件",
       "td.stop": "停止",
       "td.stopping": "停止中…",
       "td.stopRequested": "已请求停止任务",
@@ -114,7 +114,6 @@
       "td.statusNew": "Created",
       "td.statusDeleted": "Deleted",
       "td.fileEditing": "Editing",
-      "td.fileEdited": "Edited",
       "td.confirmTitle": "Confirm Task Rollback",
       "td.confirmRestore": "Roll back {count} file(s) from \"{title}\" to their pre-task state?\n\nAn undo snapshot will be saved automatically.",
       "td.conflictTitle": "External Modification Detected",
@@ -127,6 +126,7 @@
       "td.restoreFail": "Rollback failed",
       "td.refreshed": "Task details refreshed",
       "td.bridgeNotReady": "Desktop bridge unavailable",
+      "td.fileOpenFail": "Unable to open attachment",
       "td.stop": "Stop",
       "td.stopping": "Stopping…",
       "td.stopRequested": "Stop requested",
@@ -421,15 +421,15 @@
     const liveList = Array.isArray(liveFiles) ? liveFiles : collectLiveChangedFiles(state.card);
     const entries = [];
     const matchedDiffIdx = new Set();
+    const diffStats = (d) => (Number.isFinite(d?.added) && Number.isFinite(d?.removed)
+      ? { added: Number(d.added) || 0, removed: Number(d.removed) || 0 } : countDiffLines(d?.diff));
     liveList.forEach((liveItem, liveIdx) => {
       const diffIdx = state.diffs.findIndex((d, i) => !matchedDiffIdx.has(i) && sameFilePath(d.path || d.name, liveItem.path));
       const fallbackDiff = diffIdx >= 0 ? state.diffs[diffIdx] : null;
       if (!liveItem.running && fallbackDiff) return;
       if (diffIdx >= 0) matchedDiffIdx.add(diffIdx);
       const hasLiveStats = Number.isFinite(liveItem.added) || Number.isFinite(liveItem.removed);
-      const fallbackCounts = computeCounts && !hasLiveStats && fallbackDiff
-        ? countDiffLines(fallbackDiff.diff)
-        : { added: 0, removed: 0 };
+      const fallbackCounts = computeCounts && !hasLiveStats && fallbackDiff ? diffStats(fallbackDiff) : { added: 0, removed: 0 };
       entries.push({
         kind: "live",
         key: `livefile:${liveIdx}`,
@@ -442,7 +442,7 @@
     });
     state.diffs.forEach((diffEntry, diffIdx) => {
       if (matchedDiffIdx.has(diffIdx)) return;
-      const { added, removed } = computeCounts ? countDiffLines(diffEntry.diff) : { added: 0, removed: 0 };
+      const { added, removed } = computeCounts ? diffStats(diffEntry) : { added: 0, removed: 0 };
       entries.push({
         kind: "diff",
         key: `file:${diffIdx}`,
@@ -520,7 +520,6 @@
       return;
     }
 
-    const spinSvg = '<svg class="td-spin-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.7h-2.7"/></svg>';
     const pencilSvg = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.6 2.4a1.6 1.6 0 0 1 2.2 2.2L5.5 12.9l-3 .8.8-3 8.3-8.3Z"/></svg>';
     let totalAdded = 0;
     let totalRemoved = 0;
@@ -550,7 +549,7 @@
             <button type="button" class="td-nav-item td-file-live${active ? " active" : ""}" data-view="${entry.key}" data-file-path="${esc(fKey)}" title="${esc(entry.path)}">
               <div class="td-nav-main">
                 <span class="td-nav-name td-nav-name-with-icon">
-                  <span class="td-file-prefix-icon ${isEditing ? "is-editing" : "is-edited"}" title="${esc(t(isEditing ? "td.fileEditing" : "td.fileEdited"))}">${isEditing ? spinSvg : pencilSvg}</span>
+                  ${isEditing ? `<span class="td-file-prefix-icon is-editing" title="${esc(t("td.fileEditing"))}">${pencilSvg}</span>` : ""}
                   <span class="td-nav-name-text">${esc(entry.name)}</span>
                 </span>
               </div>
@@ -625,7 +624,8 @@
       Boolean(entry.truncated),
     ];
     if (diffViewSig && sig.every((value, i) => value === diffViewSig[i])) return;
-    const { added, removed } = countDiffLines(entry.diff);
+    const { added, removed } = Number.isFinite(entry.added) && Number.isFinite(entry.removed)
+      ? { added: Number(entry.added) || 0, removed: Number(entry.removed) || 0 } : countDiffLines(entry.diff);
     const filePath = entry.path || entry.name || "";
     const isSplit = state.diffMode === "split";
     const copySvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"></path><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"></path></svg>';
@@ -696,6 +696,7 @@
         ? window.taskDetailChat.renderChatView(state.chatTurns, {
           lang: state.lang, t, esc, formatTime: formatLocalTime,
           chatTitle: state.card.chatTitleFull || state.card.chatTitle || "",
+          canCatchUp: Boolean(!state.card?.isActive && state.chatSyncState?.canCatchUp && state.chatSyncState?.status !== "syncing"),
         })
         : `<div class="td-empty">${esc(t("td.chatEmpty"))}</div>`;
       window.opsChat.replaceCard(mainEl, chatTaskId, html, { skipUnchanged: true });
@@ -1159,6 +1160,30 @@
     else fallbackEl?.blur?.();
   }
 
+  async function catchUpChat() {
+    const cid = state.card?.chatId;
+    const previous = state.chatSyncState;
+    if (!state.taskId || !cid || state.card?.isActive || !previous?.canCatchUp || previous.status === "syncing") return;
+    chatPoll?.stop();
+    const pending = { ...previous, status: "syncing", canCatchUp: false };
+    state.chatSyncState = pending;
+    renderSidebar();
+    renderMain();
+    const res = await dispatch("ops.detail", {
+      groupId: state.taskId, chatId: cid, chatOnly: true, catchUp: true, includeDiffs: false,
+    }).catch(() => null);
+    if (state.chatSyncState !== pending) return;
+    if (res?.ok && res.data?.chatSyncState) {
+      if (Array.isArray(res.data.chatTurns)) state.chatTurns = res.data.chatTurns;
+      state.chatSyncState = res.data.chatSyncState;
+    } else {
+      state.chatSyncState = previous;
+    }
+    renderSidebar();
+    if (state.selectedView === "chat") renderMain();
+    chatPoll?.start();
+  }
+
   function bindEvents() {
     let lastTabNavAt = -Infinity;
     const now = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
@@ -1192,6 +1217,15 @@
     document.getElementById("btn-td-restore").addEventListener("click", handleRollback);
 
     document.body.addEventListener("click", (e) => {
+      const fileBtn = e.target.closest("[data-chat-file-path]");
+      if (fileBtn) {
+        dispatch("ops.chat.open_file", { path: fileBtn.dataset.chatFilePath })
+          .then(res => {
+            if (!res.ok || res.data?.ok === false) toast(t("td.fileOpenFail"), true);
+          })
+          .catch(() => toast(t("td.fileOpenFail"), true));
+        return;
+      }
       const mediaBtn = e.target.closest(".td-chat-media-thumb[data-chat-media-src]");
       if (mediaBtn) {
         window.taskDetailChat?.openMediaLightbox?.(mediaBtn.dataset.chatMediaSrc, mediaBtn.dataset.chatMediaAlt, esc);
@@ -1227,6 +1261,10 @@
           resetStopBtn();
           toast(t("td.stopFail"), true);
         });
+        return;
+      }
+      if (e.target.closest("[data-chat-catch-up]")) {
+        void catchUpChat();
         return;
       }
       const modeBtn = e.target.closest("[data-diff-mode]");

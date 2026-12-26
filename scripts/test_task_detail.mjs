@@ -11,7 +11,7 @@ const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", 
 
 // Expose the closure only in the VM, leaving the WebView boot handler idle.
 const exposedDetail = detailSource.replace(/\}\)\(\);\s*$/, `
-  return { state, renderSidebar, renderMain, renderLoadingSkeleton, prepareTaskSwitch, applyLive, fetchLiveFileDiff };
+  return { catchUpChat, state, renderSidebar, renderMain, renderLoadingSkeleton, prepareTaskSwitch, applyLive, fetchLiveFileDiff };
 })();`);
 
 function makeNode() {
@@ -298,7 +298,7 @@ test("live changed files render clickable prefix icons, per-file +/- stats, and 
   renderSidebar();
   assert.match(list.innerHTML, /<button[^>]+data-view="livefile:0"/);
   assert.match(list.innerHTML, /td-file-prefix-icon is-editing/);
-  assert.match(list.innerHTML, /td-file-prefix-icon is-edited/);
+  assert.doesNotMatch(list.innerHTML, /td-file-prefix-icon is-edited/);
   assert.ok(!list.innerHTML.includes("td-live-badge"));
   assert.match(list.innerHTML, /\+3/);
   assert.match(list.innerHTML, /-2/);
@@ -478,6 +478,7 @@ test("task_detail_chat renders valid user/assistant media thumbs and filters inv
   const { renderChatView } = window.taskDetailChat;
   const userImg = "chat_media/0123456789abcdef0123456789abcdef.webp";
   const modelImg = "chat_media/fedcba9876543210fedcba9876543210.png";
+  const filePath = modelImg.replace(".png", ".html");
   const html = renderChatView([
     {
       id: 1,
@@ -486,6 +487,9 @@ test("task_detail_chat renders valid user/assistant media thumbs and filters inv
       media: [
         { role: "user", path: userImg, alt: "用户截图" },
         { role: "assistant", path: modelImg, alt: "模型配图" },
+        { role: "assistant", kind: "file", path: filePath, alt: 'demo<1>".html' },
+        { role: "assistant", kind: "file", path: "../" + filePath, alt: "bad-path" },
+        { role: "assistant", kind: "file", path: filePath.replace(".html", ".exe"), alt: "bad-ext" },
         { role: "user", path: "../secret.png", alt: "非法穿越" },
         { role: "assistant", path: "https://evil.example/a.png", alt: "外链" },
         { role: "assistant", path: "chat_media/short.webp", alt: "非法长度" },
@@ -495,6 +499,10 @@ test("task_detail_chat renders valid user/assistant media thumbs and filters inv
   assert.match(html, new RegExp(`data-chat-media-src="/${userImg}"`));
   assert.match(html, new RegExp(`<img src="/${userImg}" alt="用户截图" loading="lazy" />`));
   assert.match(html, new RegExp(`data-chat-media-src="/${modelImg}"`));
+  assert.ok(html.includes(`class="td-chat-file-chip" data-chat-file-path="${filePath}"`));
+  assert.match(html, /td-chat-file-ext">HTML<\/span>/);
+  assert.ok(html.includes('td-chat-file-name">demo&lt;1&gt;&quot;.html</span>'));
+  assert.doesNotMatch(html, /bad-path|bad-ext/);
   assert.match(html, new RegExp(`<img src="/${modelImg}" alt="模型配图" loading="lazy" />`));
   assert.match(
     html,
@@ -594,4 +602,54 @@ test("a failed group diff retries without another revision", async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls, 2);
   assert.equal(state.liveDiffs.get("ops_a:src/a.js").diff, "+retried");
+});
+
+test("catch-up dispatch hides the button until the poll returns", async () => {
+  const timers = [];
+  const { state, window, main, renderMain, catchUpChat } = fixture({ now: () => 0, schedule(fn, delay) {
+    if (delay === 350) timers.push(fn);
+    return 1;
+  } });
+  state.taskId = "ops_a";
+  state.card.chatId = "a";
+  state.selectedView = "chat";
+  state.chatSyncState = { enabled: true, canCatchUp: true, status: "idle" };
+  window.GBUiCommon = { ...window.GBUiCommon, dispatch: async (op, payload) => {
+    assert.equal(op, "ops.detail");
+    assert.deepEqual({ ...payload }, { groupId: "ops_a", chatId: "a", chatOnly: true, includeDiffs: false,
+      ...(payload.catchUp ? { catchUp: true } : {}) });
+    return { ok: true, data: {
+      chatTurns: payload.catchUp ? [] : [{ user_text: "recorded" }],
+      chatSyncState: { enabled: true, status: payload.catchUp ? "syncing" : "done", canCatchUp: false },
+    } };
+  } };
+  renderMain();
+  assert.match(main.innerHTML, /td-host-chat-empty.*data-chat-catch-up/);
+  await catchUpChat();
+  assert.doesNotMatch(main.innerHTML, /data-chat-catch-up/);
+  assert.equal(timers.length, 1);
+  await timers[0]();
+  assert.match(main.innerHTML, /recorded/);
+  assert.doesNotMatch(main.innerHTML, /data-chat-catch-up/);
+});
+
+test("chat catch-up requires eligibility and saved turns show a normal count", () => {
+  const { window, state, chatSub, renderSidebar } = fixture();
+  const { renderChatView } = window.taskDetailChat;
+  const turns = [{ id: 1, user_text: "q1", assistant_text: "a1" }];
+  const html = renderChatView(turns, { lang: "zh-CN", canCatchUp: true });
+  assert.match(html, /class="td-chat-load-more"/);
+  assert.equal(html.match(/data-chat-catch-up="1"/g).length, 1);
+  assert.match(html, /补录对话/);
+  assert.match(renderChatView([], { lang: "en", canCatchUp: true }), /Catch up chat/);
+  for (const list of [[], turns]) {
+    assert.doesNotMatch(renderChatView(list, { canCatchUp: false }), /data-chat-catch-up/);
+    assert.doesNotMatch(renderChatView(list, { canCatchUp: true, syncing: true }), /data-chat-catch-up/);
+  }
+
+  state.chatTurns = turns;
+  state.chatSyncState = { enabled: true, status: "done", reason: "" };
+  renderSidebar();
+  assert.match(chatSub.className, /ok/);
+  assert.doesNotMatch(chatSub.textContent, /\+$/);
 });

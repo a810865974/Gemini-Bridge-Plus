@@ -803,8 +803,10 @@ class CopilotWebDriver:
             await cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=focus_timeout)
         except Exception:
             pass
-        for _ in range(2):
+        for attempt in range(3):
             if cancel_event is not None and cancel_event.is_set():
+                return current_label
+            if attempt > 0 and await _sleep_or_cancel(_model_timeout(deadline, 1.0), cancel_event):
                 return current_label
             after = await self._select_model_once(cdp, keywords, cancel_event=cancel_event, deadline=deadline)
             if cancel_event is not None and cancel_event.is_set():

@@ -31,7 +31,7 @@ _CHAT_URL_RE = re.compile(r"gemini\.google\.com/(?:u/\d+/)?app/([A-Za-z0-9_-]{4,
 _CHAT_PATH_RE = re.compile(r"/(?:u/\d+/)?app/([A-Za-z0-9_-]{4,160})", re.IGNORECASE)
 _SUFFIX_RE = re.compile(r"\s*[-–—]\s*Google\s+Gemini\s*$", re.IGNORECASE)
 _LEADING_MENTION_RE = re.compile(
-    r"^(?:\s*@(?:Gemini\s+Bridge(?:\s+Plus)?|[A-Za-z][A-Za-z0-9_-]{1,39})(?=$|[\s,，:：、\u4e00-\u9fff])[\s,，:：、]*)+",
+    r"^(?:\s*(?:@?(?:ArcPilot|LocalPilot|Gemini\s+Bridge(?:\s+Plus)?)|@[A-Za-z][A-Za-z0-9_-]{1,39})(?=$|[\s,，:：、\u4e00-\u9fff])[\s,，:：、]*)+",
     re.IGNORECASE,
 )
 _TRAILING_MENTION_RE = re.compile(

@@ -39,6 +39,7 @@
   }
 
   const MEDIA_PATH_RE = /^chat_media\/[0-9a-f]{32}\.(?:webp|png|jpe?g)$/;
+  const ATTACHMENT_PATH_RE = /^chat_media\/[0-9a-f]{32}\.(?:webp|png|jpe?g|html|md|txt|json|csv|css|svg|pdf|docx|xlsx|pptx|py|js|ts)$/;
   const AI_SPARKLE_SVG = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.6 1.8l1.45 4.05L13.1 7.3l-4.05 1.45L7.6 12.8l-1.45-4.05L2.1 7.3l4.05-1.45L7.6 1.8z"/><path d="M12.6 1.4l.55 1.45L14.6 3.4l-1.45.55-.55 1.45-.55-1.45L10.6 3.4l1.45-.55.55-1.45z" opacity="0.72"/></svg>';
   const FOLD_CARET_HTML = '<span class="td-usage-chat-caret" aria-hidden="true"><svg viewBox="0 0 12 12" data-collapse-caret><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>';
 
@@ -47,7 +48,16 @@
     const items = [];
     for (const m of mediaList) {
       if (!m || m.role !== role) continue;
-      const p = String(m.path || "").trim();
+      const p = m.kind === "file" ? String(m.path || "") : String(m.path || "").trim();
+      if (m.kind === "file") {
+        if (!ATTACHMENT_PATH_RE.test(p)) continue;
+        const ext = p.split(".").pop();
+        const alt = String(m.alt || "").trim() || p.split("/").pop();
+        items.push(
+          `<button type="button" class="td-chat-file-chip" data-chat-file-path="${esc(p)}" title="${esc(alt)}"><span class="td-chat-file-ext">${esc(ext.toUpperCase())}</span><span class="td-chat-file-name">${esc(alt)}</span></button>`
+        );
+        continue;
+      }
       if (!MEDIA_PATH_RE.test(p)) continue;
       const alt = String(m.alt || "").trim() || (en ? "Chat image" : "对话图片");
       items.push(
@@ -63,7 +73,11 @@
     const en = options.lang === "en";
     const list = Array.isArray(turns) ? turns : [];
 
+    const catchUp = options.canCatchUp && !options.syncing
+      ? `<button type="button" class="td-chat-load-more-btn" data-chat-catch-up="1">${en ? "Catch up chat" : "补录对话"}</button>`
+      : "";
     const empty = () => {
+      if (catchUp) return `<div class="td-empty td-host-chat-empty">${catchUp}</div>`;
       const msg = options.t?.("td.chatEmpty") || (en
         ? 'No conversation transcript yet. Enable recording under Host Browser Channel.'
         : '暂无本轮对话记录。可在主控浏览器通道开启「对话原文自动收集」。');
@@ -157,7 +171,8 @@
     }
 
     if (!parts.length) return empty();
-    return `<div class="td-unified-stream td-host-chat-stream">${parts.join("")}</div>`;
+    const loadMoreHtml = catchUp ? `<div class="td-chat-load-more">${catchUp}</div>` : "";
+    return `<div class="td-unified-stream td-host-chat-stream">${loadMoreHtml}${parts.join("")}</div>`;
   }
 
   function renderChatNavPill(chatSub, { turns, syncState, t, esc, spinSvg }) {
@@ -244,7 +259,10 @@
     chatBtn.classList.toggle("hidden", !isOps);
     chatBtn.classList.toggle("active", isOps && state.selectedView === "chat");
     const pillKey = state.chatSyncState?.status === "syncing"
-      ? "syncing" : state.chatTurns.length || (state.chatSyncState?.status === "error" ? "error" : state.chatSyncState?.enabled ? "pending" : "off");
+      ? "syncing"
+      : (state.chatTurns.length
+        ? state.chatTurns.length
+        : (state.chatSyncState?.status === "error" ? "error" : state.chatSyncState?.enabled ? "pending" : "off"));
     if (animBaseline.chatPill !== pillKey || chatSub?.lang !== state.lang) {
       if (chatSub) chatSub.lang = state.lang;
       renderChatNavPill(chatSub, { turns: state.chatTurns, syncState: state.chatSyncState, t, esc, spinSvg });
