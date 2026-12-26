@@ -144,13 +144,14 @@ def _high_res_media_candidates(src: str) -> list[str]:
     if not _GOOGLE_IMG_HOST_RE.match(host):
         return [src]
     path = parsed.path or ""
+    tail = path.rsplit("/", 1)[-1]
     m = _GOOGLE_IMG_SIZE_RE.search(path)
     if m:
         suffix = m.group(0).lower()
         if suffix == "=s0" or suffix.startswith("=s0-"):
             return [src]
         prefix = path[: m.start()]
-    elif path.startswith(("/gg/", "/gg-dl/")) and "=" not in path.rsplit("/", 1)[-1]:
+    elif path.startswith(("/gg/", "/gg-dl/")) and tail and "=" not in tail:
         prefix = path
     else:
         return [src]
@@ -254,7 +255,7 @@ async def materialize_turn_media(
                     continue
                 fetched += 1
                 try:
-                    timeout = max(0.5, min(30.0, deadline - loop.time()))
+                    timeout = max(0.5, min(18.0, deadline - loop.time()))
                     lower_src = src.lower()
                     if lower_src.startswith("https://"):
                         decoded = await _fetch_https_image(sess, src, timeout)

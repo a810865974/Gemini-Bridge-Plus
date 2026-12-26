@@ -775,9 +775,6 @@ class Permissions:
         if call is None:
             return ("", "")
         try:
-            keys = set(call.keys()) if hasattr(call, "keys") else set()
-            if "chat_id" in keys:
-                return (str(call["chat_id"] or ""), str(call["turn_id"] or "") if "turn_id" in keys else "")
             chat_id, _title, turn_id, _prompt = self.store._call_context(call)
             return (str(chat_id or ""), str(turn_id or ""))
         except Exception:

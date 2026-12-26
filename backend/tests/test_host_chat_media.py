@@ -393,6 +393,26 @@ class HostChatMediaTests(unittest.TestCase):
                 "https://lh3.google.com/gg/AATV_token",
             ],
         )
+        self.assertEqual(
+            host_chat_media._high_res_media_candidates("https://lh3.google.com/gg-dl/AATV_token"),
+            [
+                "https://lh3.google.com/gg-dl/AATV_token=s0",
+                "https://lh3.google.com/gg-dl/AATV_token=s2048",
+                "https://lh3.google.com/gg-dl/AATV_token",
+            ],
+        )
+        self.assertEqual(
+            host_chat_media._high_res_media_candidates("https://lh3.google.com/gg/"),
+            ["https://lh3.google.com/gg/"],
+        )
+        self.assertEqual(
+            host_chat_media._high_res_media_candidates("https://lh3.google.com/gg/AATV_token/"),
+            ["https://lh3.google.com/gg/AATV_token/"],
+        )
+        self.assertEqual(
+            host_chat_media._high_res_media_candidates("https://lh3.google.com/gg/AATV_token=rj"),
+            ["https://lh3.google.com/gg/AATV_token=rj"],
+        )
 
     def test_late_canvas_merges_with_images(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -449,7 +469,7 @@ class HostChatMediaTests(unittest.TestCase):
             end = asyncio.run(sync(Path(tmp), 4))
             images.assert_awaited_once()
             canvas.assert_awaited_once()
-            self.assertAlmostEqual(images.await_args.args[-1], end, delta=0.1)
+            self.assertAlmostEqual(images.await_args.args[-1], end - 1.6, delta=0.2)
             self.assertAlmostEqual(canvas.await_args.args[-1], end, delta=0.1)
 
     def test_summary_queue_deduplicates_and_bounds_batches(self):

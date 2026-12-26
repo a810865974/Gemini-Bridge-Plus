@@ -106,6 +106,8 @@ def _start_turn(turn: _Turn, base: str, explicit: str, live: bool) -> None:
         turn.seen.pop(next(iter(turn.seen)))
     turn.settled = False
     turn.idle_since = None
+    turn.seq = None
+    turn.tab = ""
     turn.live = live
 
 
@@ -247,7 +249,7 @@ def notify_turn_tool_start(
     global _REVISION
     cid = str(chat_id or "").strip()
     explicit = str(turn_id or "").strip()
-    base = compute_turn_id(cid, turn_prompt)
+    base = compute_turn_id(cid, turn_prompt) or (explicit.partition("@")[0] if explicit else "")
     if not cid:
         return explicit or base
     with _LOCK:
@@ -259,7 +261,7 @@ def notify_turn_tool_start(
             _start_turn(turn, base, explicit, live=True)
         elif base and turn.base != base:
             _start_turn(turn, base, explicit, live=True)
-        elif turn.settled and not busy:
+        elif turn.settled and not busy and turn.base:
             _start_turn(turn, turn.base, "", live=True)
         turn.live = True
         turn.settled = False

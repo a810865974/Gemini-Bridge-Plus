@@ -187,11 +187,16 @@ class GeminiClientStateTests(unittest.TestCase):
         self.assertFalse(any(g["isActive"] for g in cards))
 
     def test_terminal_tools_notify_original_chat_after_completion(self):
+        from gemini_bridge.control_store import Store
         from gemini_bridge.permission_engine import Permissions
 
         permissions = Permissions.__new__(Permissions)
         permissions.store = MagicMock(path=Path("fixture/control.sqlite3"))
-        permissions.store.tool_call.return_value = {"chat_id": "chat_a", "turn_id": "turn_a"}
+        permissions.store._call_context = Store._call_context
+        permissions.store.tool_call.return_value = {
+            "chat_path": "/app/chat_a", "observed_chat_id": None,
+            "chat_title": "", "turn_id": "turn_a", "turn_prompt": "",
+        }
         permissions.store.requested_stops.return_value = []
         permissions.instance = "instance"
         permissions.local_jobs = {"job": (None, lambda: "succeeded")}
@@ -254,3 +259,27 @@ class GeminiClientStateTests(unittest.TestCase):
         self.assertTrue(first["turnId"].startswith(f"{base}@"))
         self.assertTrue(second["turnId"].startswith(f"{base}@"))
         self.assertNotEqual(first["turnId"], second["turnId"])
+
+    def test_tool_start_before_observation_reuses_turn_and_does_not_split_on_seq(self):
+        # Tool starts with no prior page snapshot -> initializes _Turn without KeyError and reuses it.
+        tid1 = state.notify_turn_tool_start("chat_early", "新问题")
+        self.assertTrue(tid1.startswith(f"{probe.compute_turn_id('chat_early', '新问题')}@"))
+        self.assertEqual(state.notify_turn_tool_start("chat_early", "新问题"), tid1)
+        # Prior turn had tab/seq; tool starts a new prompt turn before page observation arrives with higher seq.
+        state.publish_observation(
+            "chat_race", turn_prompt="旧问题", is_generating=False, reply_settled=True,
+            dom_turn_seq=5, tab_instance_id="t1", now=10.0,
+        )
+        tid_new = state.notify_turn_tool_start("chat_race", "新问题")
+        snap = state.publish_observation(
+            "chat_race", turn_prompt="新问题", is_generating=True,
+            dom_turn_seq=6, tab_instance_id="t1", now=11.0,
+        )
+        self.assertEqual(snap["turnId"], tid_new)
+        # Explicit turn_id without prompt never mints an empty-base '@suffix'.
+        tid_exp = state.notify_turn_tool_start("chat_exp", "", turn_id="explicit_1@abc")
+        self.assertEqual(tid_exp, "explicit_1@abc")
+        state.publish_observation("chat_exp", turn_id="explicit_1@abc", is_generating=False, reply_settled=True, now=20.0)
+        tid_next = state.notify_turn_tool_start("chat_exp", "", busy=False)
+        self.assertTrue(tid_next.startswith("explicit_1@"))
+        self.assertNotEqual(tid_next, tid_exp)
