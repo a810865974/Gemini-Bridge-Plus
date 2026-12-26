@@ -653,9 +653,11 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
                     "chat_edge", "边沿测试", turn_prompt="帮我写代码",
                     is_generating=False, reply_settled=True, now=22.0,
                 )
+                first_tid = gemini_chat_probe.peek_cached_gemini_chat()["turnId"]
+                self.assertTrue(first_tid.startswith(f"{gemini_chat_probe.compute_turn_id('chat_edge', '帮我写代码')}@"))
                 mock_notify.assert_called_once_with(
                     directory, chat_id="chat_edge", chat_title="边沿测试", settled=True,
-                    target_turn_id=gemini_chat_probe.compute_turn_id("chat_edge", "帮我写代码"),
+                    target_turn_id=first_tid,
                 )
 
                 # Repeated reply_settled=True does not re-trigger.
@@ -680,9 +682,11 @@ class HostChannelConfigAndGatingTests(unittest.TestCase):
                     is_generating=False, reply_settled=False, now=36.0,
                 )
                 self.assertEqual(mock_notify.call_count, 2)
+                second_tid = gemini_chat_probe.peek_cached_gemini_chat()["turnId"]
+                self.assertTrue(second_tid.startswith(f"{gemini_chat_probe.compute_turn_id('chat_edge', '第二轮问题')}@"))
                 mock_notify.assert_called_with(
                     directory, chat_id="chat_edge", chat_title="边沿测试", settled=True,
-                    target_turn_id=gemini_chat_probe.compute_turn_id("chat_edge", "第二轮问题"),
+                    target_turn_id=second_tid,
                 )
                 gemini_chat_probe.set_cached_gemini_chat(
                     "chat_edge", "边沿测试", turn_prompt="第二轮问题",

@@ -121,9 +121,10 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         self.assertIn("cp_late", res["items"][0]["checkpointIds"])
 
     def test_repeated_short_prompt_splits_after_4s_idle_settle(self) -> None:
+        base = probe.compute_turn_id("chat_short", "好的")
         probe.set_cached_gemini_chat("chat_short", turn_prompt="好的", is_generating=True, now=100.0)
         tid1 = probe.get_active_gemini_chat()["turnId"]
-        self.assertEqual(tid1, probe.compute_turn_id("chat_short", "好的"))
+        self.assertTrue(tid1.startswith(f"{base}@"))
 
         # Reply finishes: first idle observation at t=105.0 (< 4s -> not settled yet)
         probe.set_cached_gemini_chat("chat_short", turn_prompt="好的", is_generating=False, now=105.0)
@@ -139,7 +140,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         probe.set_cached_gemini_chat("chat_short", turn_prompt="好的", is_generating=True, now=115.0)
         tid2 = probe.get_active_gemini_chat()["turnId"]
         self.assertNotEqual(tid2, tid1)
-        self.assertTrue(tid2.startswith(f"{tid1}@"))
+        self.assertTrue(tid2.startswith(f"{base}@"))
 
         # Verify ops_groups renders them as 2 distinct cards even if only 5s apart
         base_ts = 1_760_000_000.0
@@ -153,6 +154,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         self.assertEqual(res["count"], 2)
 
     def test_non_consecutive_repeated_short_prompt_mints_new_turn_id(self) -> None:
+        base = probe.compute_turn_id("chat_gap", "好的")
         probe.set_cached_gemini_chat("chat_gap", turn_prompt="好的", is_generating=True, now=100.0)
         tid1 = probe.get_active_gemini_chat()["turnId"]
         probe.set_cached_gemini_chat("chat_gap", turn_prompt="好的", is_generating=False, reply_settled=True, now=105.0)
@@ -162,7 +164,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         probe.set_cached_gemini_chat("chat_gap", turn_prompt="好的", is_generating=True, now=140.0)
         tid2 = probe.get_active_gemini_chat()["turnId"]
         self.assertNotEqual(tid2, tid1)
-        self.assertTrue(tid2.startswith(f"{tid1}@"))
+        self.assertTrue(tid2.startswith(f"{base}@"))
 
         base_ts = 1_760_000_000.0
         res = build_ops_groups(
@@ -206,7 +208,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         )
         tid2 = probe.get_active_gemini_chat()["turnId"]
         self.assertNotEqual(tid2, tid1)
-        self.assertTrue(tid2.startswith(f"{tid1}@"))
+        self.assertTrue(tid2.startswith(f"{tid1.partition('@')[0]}@"))
 
     def test_dom_turn_seq_multi_tab_reload_and_busy_do_not_false_split(self) -> None:
         probe.set_cached_gemini_chat(
@@ -238,7 +240,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         )
         tid2 = probe.get_active_gemini_chat()["turnId"]
         self.assertNotEqual(tid2, tid1)
-        self.assertTrue(tid2.startswith(f"{tid1}@"))
+        self.assertTrue(tid2.startswith(f"{tid1.partition('@')[0]}@"))
 
     def test_same_tab_same_dom_turn_seq_does_not_idle_split(self) -> None:
         probe.set_cached_gemini_chat(
@@ -259,7 +261,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         )
         tid2 = probe.get_active_gemini_chat()["turnId"]
         self.assertNotEqual(tid2, tid1)
-        self.assertTrue(tid2.startswith(f"{tid1}@"))
+        self.assertTrue(tid2.startswith(f"{tid1.partition('@')[0]}@"))
 
     def test_same_tab_same_dom_turn_seq_does_not_split_on_subagent_reply_settled_flicker(self) -> None:
         probe.set_cached_gemini_chat(
@@ -361,7 +363,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
                     row2 = Store.tool_call(db, "inst1", call_id_2)
                 self.assertIsNotNone(row2)
                 self.assertNotEqual(row2["turn_id"], tid1)
-                self.assertTrue(str(row2["turn_id"]).startswith(f"{tid1}@"))
+                self.assertTrue(str(row2["turn_id"]).startswith(f"{tid1.partition('@')[0]}@"))
             finally:
                 store.close()
 
@@ -399,7 +401,8 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
             self.assertEqual(snap1["chatId"], "chat_nh")
             self.assertTrue(snap1["isGenerating"])
             tid1 = snap1["turnId"]
-            self.assertEqual(tid1, probe.compute_turn_id("chat_nh", "继续"))
+            base_nh = probe.compute_turn_id("chat_nh", "继续")
+            self.assertTrue(tid1.startswith(f"{base_nh}@"))
 
             # Next turn with same prompt + same tabInstanceId + incremented domTurnSeq -> new turnId immediately
             ok2 = native_host.dispatch(
@@ -421,7 +424,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
             self.assertTrue(ok2["ok"])
             snap2 = probe.get_active_gemini_chat()
             self.assertNotEqual(snap2["turnId"], tid1)
-            self.assertTrue(snap2["turnId"].startswith(f"{tid1}@"))
+            self.assertTrue(snap2["turnId"].startswith(f"{base_nh}@"))
 
     def test_cross_process_ext_chat_state_file_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -455,7 +458,8 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
                 self.assertEqual(snap1["chatId"], "chat_xproc")
                 self.assertTrue(snap1["isGenerating"])
                 tid1 = snap1["turnId"]
-                self.assertEqual(tid1, probe.compute_turn_id("chat_xproc", "继续"))
+                base_xp = probe.compute_turn_id("chat_xproc", "继续")
+                self.assertTrue(tid1.startswith(f"{base_xp}@"))
 
                 # Simulate native_host writing domTurnSeq=2 to disk without touching Process B memory
                 probe.persist_extension_chat_state(
@@ -472,7 +476,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
                 )
                 snap2 = probe.get_active_gemini_chat()
                 self.assertNotEqual(snap2["turnId"], tid1)
-                self.assertTrue(snap2["turnId"].startswith(f"{tid1}@"))
+                self.assertTrue(snap2["turnId"].startswith(f"{base_xp}@"))
 
     def test_store_guard_chat_isolation_and_fail_closed_on_db_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:

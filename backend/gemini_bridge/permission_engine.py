@@ -765,11 +765,24 @@ class Permissions:
             if call is not None and not background:
                 self.store.close_tool_call(db, call, status)
         # Keep the original identity across tab changes and deletion of the active call row.
-        identity = (str(call["chat_id"] or ""), str(call["turn_id"] or "")) if call is not None else ("", "")
+        identity = self._call_sync_identity(call)
         if background:
             self.background_jobs[call_id] = identity
         elif call is not None:
             self._notify_tool_finished(identity)
+
+    def _call_sync_identity(self, call):
+        if call is None:
+            return ("", "")
+        try:
+            keys = set(call.keys()) if hasattr(call, "keys") else set()
+            if "chat_id" in keys:
+                return (str(call["chat_id"] or ""), str(call["turn_id"] or "") if "turn_id" in keys else "")
+            chat_id, _title, turn_id, _prompt = self.store._call_context(call)
+            return (str(chat_id or ""), str(turn_id or ""))
+        except Exception:
+            logger.debug("Could not resolve tool call sync identity", exc_info=True)
+            return ("", "")
 
     def _notify_tool_finished(self, identity):
         try:

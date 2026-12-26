@@ -87,7 +87,7 @@ def _next_id(base: str, previous: str) -> str:
     global _LAST_EPOCH_INT
     alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
     while True:
-        _LAST_EPOCH_INT = max(int(time.time()), _LAST_EPOCH_INT + 1)
+        _LAST_EPOCH_INT = max(time.time_ns(), _LAST_EPOCH_INT + 1)
         n, suffix = _LAST_EPOCH_INT, ""
         while n:
             n, rem = divmod(n, 36)
@@ -98,9 +98,9 @@ def _next_id(base: str, previous: str) -> str:
 
 
 def _start_turn(turn: _Turn, base: str, explicit: str, live: bool) -> None:
-    previous = turn.seen.get(base)
+    previous = turn.seen.get(base) or ""
     turn.base = base
-    turn.tid = explicit or (_next_id(base, previous) if previous else base)
+    turn.tid = explicit or _next_id(base, previous)
     turn.seen[base] = turn.tid
     if len(turn.seen) > 128:
         turn.seen.pop(next(iter(turn.seen)))
@@ -246,20 +246,29 @@ def notify_turn_tool_start(
 
     global _REVISION
     cid = str(chat_id or "").strip()
+    explicit = str(turn_id or "").strip()
     base = compute_turn_id(cid, turn_prompt)
+    if not cid:
+        return explicit or base
     with _LOCK:
         turn = _TURNS.get(cid)
-        if not turn or (base and turn.base != base):
-            return str(turn_id or "").strip() or base
-        if turn.settled and not busy:
+        if turn is None:
+            if not (explicit or base):
+                return ""
+            turn = _TURNS.setdefault(cid, _Turn())
+            _start_turn(turn, base, explicit, live=True)
+        elif base and turn.base != base:
+            _start_turn(turn, base, explicit, live=True)
+        elif turn.settled and not busy:
             _start_turn(turn, turn.base, "", live=True)
         turn.live = True
         turn.settled = False
         turn.idle_since = None
-        snap = _STATES_BY_CHAT[cid]
-        _REVISION += 1
-        _STATES_BY_CHAT[cid] = {
-            **snap, "turnId": turn.tid, "replySettled": False, "revision": _REVISION,
-            "phase": _phase(cid, snap["isGenerating"], snap["awaitingConsent"], False),
-        }
+        snap = _STATES_BY_CHAT.get(cid)
+        if snap is not None:
+            _REVISION += 1
+            _STATES_BY_CHAT[cid] = {
+                **snap, "turnId": turn.tid, "replySettled": False, "revision": _REVISION,
+                "phase": _phase(cid, snap["isGenerating"], snap["awaitingConsent"], False),
+            }
         return turn.tid

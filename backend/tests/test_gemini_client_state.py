@@ -218,3 +218,39 @@ class GeminiClientStateTests(unittest.TestCase):
         with patch.object(chat_sync_scheduler, "enqueue_card_sync") as enqueue:
             host_chat_sync.notify_tool_finished(Path("fixture"), chat_id="chat_a", turn_id="turn_a")
             enqueue.assert_called_once_with(Path("fixture"), chat_id="chat_a", target_turn_id="turn_a")
+
+    def test_permission_engine_resolves_real_sqlite_row_without_chat_id_column(self):
+        import sqlite3
+        from gemini_bridge.control_store import Store
+        from gemini_bridge.permission_engine import Permissions
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT '/app/chat_real' AS chat_path, NULL AS observed_chat_id, "
+            "'Title' AS chat_title, 'turn_real' AS turn_id, 'Prompt' AS turn_prompt"
+        ).fetchone()
+        conn.close()
+
+        permissions = Permissions.__new__(Permissions)
+        permissions.store = MagicMock(path=Path("fixture/control.sqlite3"))
+        permissions.store._call_context = Store._call_context
+        permissions.store.tool_call.return_value = row
+        permissions.instance = "instance"
+        permissions.local_jobs = {}
+        permissions.background_jobs = {}
+        with patch.object(host_chat_sync, "notify_tool_finished") as notify:
+            permissions._record_execution(
+                "connection", "read_file", {}, Mock(project="project"), None, "call_1",
+                "succeeded", "succeeded", None, None, None, background=False,
+            )
+            notify.assert_called_once_with(Path("fixture"), chat_id="chat_real", turn_id="turn_real")
+
+    def test_cross_restart_repeated_prompt_mints_distinct_epoch_turn_id(self):
+        base = probe.compute_turn_id("chat_restart", "继续")
+        first = state.publish_observation("chat_restart", turn_prompt="继续", is_generating=True)
+        state.reset_turn_epoch_state(clear_snapshots=True)
+        second = state.publish_observation("chat_restart", turn_prompt="继续", is_generating=True)
+        self.assertTrue(first["turnId"].startswith(f"{base}@"))
+        self.assertTrue(second["turnId"].startswith(f"{base}@"))
+        self.assertNotEqual(first["turnId"], second["turnId"])
