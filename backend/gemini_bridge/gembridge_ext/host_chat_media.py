@@ -22,6 +22,7 @@ _MAX_MEDIA_EDGE_PX = 1280
 _GEMINI_REFERER = "https://gemini.google.com/"
 _ALLOWED_MEDIA_HOST_SUFFIXES = ("googleusercontent.com", "google.com", "gstatic.com")
 _DATA_URL_RE = re.compile(r"^data:image/(webp|png|jpeg|jpg);base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
+_GOOGLE_IMG_HOST_RE = re.compile(r"^(?:.+\.)?googleusercontent\.com$|^lh\d+\.google\.com$", re.IGNORECASE)
 _GOOGLE_IMG_SIZE_RE = re.compile(r"=(?:[swh]\d+)(?:-[a-z0-9]+)*$", re.IGNORECASE)
 
 _FETCH_IMAGE_DATA_URL_JS = r"""
@@ -134,22 +135,25 @@ async def _cookie_header_for_url(sess: CdpSession, url: str, timeout: float) -> 
 
 
 def _high_res_media_candidates(src: str) -> list[str]:
-    """Upgrade Google thumbnail suffixes (e.g. =s512, =w512-h384) to full/high-res with original fallback."""
+    """Upgrade Google thumbnail URLs (suffix replacement or bare /gg/ paths) to full/high-res with fallback."""
     try:
         parsed = urlparse(src)
     except ValueError:
         return [src]
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not (host == "googleusercontent.com" or host.endswith(".googleusercontent.com")):
+    if not _GOOGLE_IMG_HOST_RE.match(host):
         return [src]
     path = parsed.path or ""
     m = _GOOGLE_IMG_SIZE_RE.search(path)
-    if not m:
+    if m:
+        suffix = m.group(0).lower()
+        if suffix == "=s0" or suffix.startswith("=s0-"):
+            return [src]
+        prefix = path[: m.start()]
+    elif path.startswith(("/gg/", "/gg-dl/")) and "=" not in path.rsplit("/", 1)[-1]:
+        prefix = path
+    else:
         return [src]
-    suffix = m.group(0).lower()
-    if suffix == "=s0" or suffix.startswith("=s0-"):
-        return [src]
-    prefix = path[: m.start()]
     out: list[str] = []
     for target in ("=s0", "=s2048"):
         candidate = urlunparse(parsed._replace(path=f"{prefix}{target}"))

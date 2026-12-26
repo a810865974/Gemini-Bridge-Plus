@@ -385,6 +385,14 @@ class HostChatMediaTests(unittest.TestCase):
             host_chat_media._high_res_media_candidates("https://gemini.google.com/foo=s512"),
             ["https://gemini.google.com/foo=s512"],
         )
+        self.assertEqual(
+            host_chat_media._high_res_media_candidates("https://lh3.google.com/gg/AATV_token"),
+            [
+                "https://lh3.google.com/gg/AATV_token=s0",
+                "https://lh3.google.com/gg/AATV_token=s2048",
+                "https://lh3.google.com/gg/AATV_token",
+            ],
+        )
 
     def test_late_canvas_merges_with_images(self):
         with tempfile.TemporaryDirectory() as tmp:
