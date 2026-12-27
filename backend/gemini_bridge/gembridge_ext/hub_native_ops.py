@@ -21,6 +21,7 @@ from .hud_org import mark_hud_deleted, rename_hud_item, set_hud_archived
 from .hud_support import estimate_tokens
 from .mcp_discovery import resolve_launch_argv
 from .multi_engine import get_multi_engine_config, save_multi_engine_config
+from .project_memory_ops import MEMORY_OP_HANDLERS
 from .task_progress import TaskProgressStore
 from .workspace_memory import WorkspaceMemoryStore
 
@@ -639,6 +640,7 @@ def _op_hub_probe(request: dict[str, Any], directory: Path) -> dict[str, Any]:
 
 
 NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
+    **MEMORY_OP_HANDLERS,
     # MCP Hub
     "hub.status": _op_hub_status,
     "hub.server_tools": _op_hub_server_tools,

@@ -127,6 +127,7 @@ _READ_ONLY_ACTIONS = {
     "git_read",
     "checkpoints_list",
     "workspace_memory_read",
+    "project_memory",
     "mcp_hub_search",
 }
 

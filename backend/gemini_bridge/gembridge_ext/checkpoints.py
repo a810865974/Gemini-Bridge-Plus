@@ -17,9 +17,9 @@ from typing import Any, Iterable
 import uuid
 
 from ..settings import state_dir
-from . import config
+from . import config, desktop_prefs
 
-MAX_CHECKPOINTS = 80
+MAX_CHECKPOINTS = desktop_prefs.DEFAULT_CHECKPOINT_MAX_COUNT
 MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 MiB per file snapshot
 _LOCK = threading.Lock()
 
@@ -85,7 +85,7 @@ class CheckpointStore:
         self.root = (root if root is not None else state_dir() / "checkpoints").resolve()
         self._summary_lock = threading.Lock()
         self._summary_cache: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
-        self._list_cache_sig: tuple[int, int] | None = None
+        self._list_cache_sig: tuple[int, tuple[tuple[str, int, int], ...]] | None = None
         self._list_cache_items: list[dict[str, Any]] | None = None
 
     def _ensure_dir(self) -> Path:
@@ -193,9 +193,17 @@ class CheckpointStore:
         self._prune_locked(self.root)
         return cp_id
 
+    def _max_checkpoints(self) -> int:
+        if MAX_CHECKPOINTS != desktop_prefs.DEFAULT_CHECKPOINT_MAX_COUNT:
+            return MAX_CHECKPOINTS
+        return desktop_prefs.get_checkpoint_max_count(self.root.parent)
+
     def _prune_locked(self, d: Path) -> None:
+        max_cp = self._max_checkpoints()
+        if max_cp <= 0:
+            return
         items = sorted(d.glob("cp_*.json"), key=lambda p: p.name)
-        for old in items[:-MAX_CHECKPOINTS]:
+        for old in items[:-max_cp]:
             try:
                 old.unlink(missing_ok=True)
                 self._discard_summary(old)
@@ -368,7 +376,8 @@ class CheckpointStore:
         copy: bool = True,
     ) -> list[dict[str, Any]]:
         """List checkpoint summaries; pass copy=False only for read-only callers that do not mutate entries."""
-        cap = max(1, min(limit, MAX_CHECKPOINTS))
+        max_cp = self._max_checkpoints()
+        cap = max(1, min(limit, max_cp)) if max_cp > 0 else max(1, limit)
         try:
             dir_mtime_ns = int(self.root.stat().st_mtime_ns)
             cp_entries: list[tuple[str, int, int]] = []
@@ -383,7 +392,9 @@ class CheckpointStore:
                 self._list_cache_sig = None
                 self._list_cache_items = None
             return []
-        dir_sig = (dir_mtime_ns, tuple(cp_entries[:MAX_CHECKPOINTS]))
+        if max_cp > 0:
+            cp_entries = cp_entries[:max_cp]
+        dir_sig = (dir_mtime_ns, tuple(cp_entries))
         with self._summary_lock:
             cached = self._list_cache_items if self._list_cache_sig == dir_sig else None
         if cached is None:
@@ -392,7 +403,7 @@ class CheckpointStore:
                 for stale in self._summary_cache.keys() - set(files):
                     del self._summary_cache[stale]
             built: list[dict[str, Any]] = []
-            for p in files[:MAX_CHECKPOINTS]:
+            for p in files:
                 try:
                     built.append(self._checkpoint_summary(p))
                 except Exception:

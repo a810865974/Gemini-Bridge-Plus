@@ -32,6 +32,7 @@
     mcp_hub_search: "检索本地 MCP",
     mcp_hub_call: "调用本地 MCP",
     workspace_memory_read: "读取工作区记忆",
+    project_memory: "读取项目记忆",
     workspace_memory_update: "更新工作区记忆",
     ctl_todo: "更新任务清单",
     ctl_report: "上报任务进度",

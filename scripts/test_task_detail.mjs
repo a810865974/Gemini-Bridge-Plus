@@ -11,7 +11,8 @@ const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", 
 
 // Expose the closure only in the VM, leaving the WebView boot handler idle.
 const exposedDetail = detailSource.replace(/\}\)\(\);\s*$/, `
-  return { catchUpChat, loadOlderChat, state, renderSidebar, renderMain, renderLoadingSkeleton, prepareTaskSwitch, applyLive, fetchLiveFileDiff };
+  return { catchUpChat, loadOlderChat, state, renderSidebar, renderMain, renderLoadingSkeleton, prepareTaskSwitch, applyLive, fetchLiveFileDiff,
+    selectView, selectedHistoryPath, restoreHistorySelection };
 })();`);
 
 function makeNode() {
@@ -73,6 +74,7 @@ function fixture(clock = null) {
   const header = getElementById("td-header-usage");
   return {
     ...detail, window: context.window, entry, main, list: getElementById("td-file-list"),
+    fileCount: getElementById("td-files-count"),
     ovSub: getElementById("nav-overview-sub"),
     chatBtn: getElementById("nav-chat"), chatSub: getElementById("nav-chat-sub"),
     counts: () => [header.writes, main.writes, mainCalls],
@@ -103,6 +105,54 @@ test("sidebarFilesSig invalidates each input independently, including same-lengt
     [entry, "status", "added"],
     [entry, "diff", entry.diff.replace("new", "alt")],
   ]);
+});
+
+test("pruned snapshots leave clickable history records after loading", () => {
+  const { state, list, fileCount, main, renderSidebar, selectView } = fixture();
+  state.diffs = [];
+  state.diffsLoading = true;
+  state.selectedView = "overview";
+  state.card.checkpointIds = ["cp"];
+  state.card.steps = [{
+    changedFiles: ["src/a.js", "", null],
+    jobRef: { changedFiles: ["SRC\\a.js", "src/b.js"] },
+  }];
+  renderSidebar();
+  assert.doesNotMatch(list.innerHTML, /histfile:/);
+  state.diffsLoading = false;
+  renderSidebar();
+  assert.equal(fileCount.textContent, "2");
+  assert.match(list.innerHTML, /a\.js[\s\S]*b\.js/);
+  assert.doesNotMatch(list.innerHTML, /td-diff-stats|\+0|-0/);
+  const views = [...list.innerHTML.matchAll(/data-view="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(views, ["histfile:0", "histfile:1"]);
+  selectView(views[1]);
+  assert.match(main.innerHTML, /src\/b\.js/);
+  assert.match(main.innerHTML, /该任务的改前快照已过期或已被清理，仅保留历史变更文件记录。/);
+  state.card.steps[0].changedFiles[0] = "src/c.js";
+  renderSidebar();
+  assert.match(list.innerHTML, /c\.js/);
+});
+
+test("live files and snapshots take precedence and history selection follows the path", () => {
+  const { state, list, fileCount, renderSidebar, selectView, selectedHistoryPath, restoreHistorySelection } = fixture();
+  state.card.changedFiles = ["C:/repo/src/a.js", "src/b.js", "src/c.js"];
+  state.card.liveChangedFiles = [{ path: "src/c.js" }];
+  renderSidebar();
+  assert.equal(fileCount.textContent, "3");
+  assert.match(list.innerHTML, /data-view="file:0"/);
+  assert.match(list.innerHTML, /data-view="livefile:0"/);
+  assert.deepEqual(list.innerHTML.match(/histfile:\d+/g), ["histfile:1"]);
+  selectView("histfile:1");
+  const path = selectedHistoryPath();
+  state.card.changedFiles = ["src/b.js"];
+  restoreHistorySelection(path);
+  assert.equal(state.selectedView, "histfile:0");
+  state.diffs.push({ path: "C:/repo/src/b.js", name: "b.js" });
+  restoreHistorySelection(path);
+  assert.equal(state.selectedView, "file:1");
+  renderSidebar();
+  assert.doesNotMatch(list.innerHTML, /histfile:/);
 });
 
 test("diffViewSig tracks mode, language, content and truncation", () => {
@@ -865,4 +915,20 @@ test("chat poll backs off after 30s, keeps polling past 90s up to 285s, refreshe
   assert.equal(timers.size, 0);
   assert.ok(delays.some((d) => d.at >= 280000), `expected active polling at >=280s, max was ${delays.at(-1)?.at}`);
   assert.ok(clock > 285000 && clock <= 288000, `expected stop right after 285s, stopped at ${clock}ms`);
+});
+
+test("distinct relative paths with shared suffixes are not falsely deduplicated", () => {
+  const { state, list, fileCount, renderSidebar } = fixture();
+  state.diffs = [];
+  state.card.changedFiles = ["a.py", "src/a.py", "README.md", "docs/README.md"];
+  renderSidebar();
+  assert.equal(fileCount.textContent, "4");
+  const views = [...list.innerHTML.matchAll(/data-view="(histfile:\d+)"/g)].map((m) => m[1]);
+  assert.deepEqual(views, ["histfile:0", "histfile:1", "histfile:2", "histfile:3"]);
+  state.diffs = [{ path: "C:/repo/src/a.py", name: "a.py", status: "modified", diff: "" }];
+  state.card.changedFiles = ["src/a.py", "README.md", "docs/README.md"];
+  renderSidebar();
+  assert.equal(fileCount.textContent, "3");
+  assert.match(list.innerHTML, /data-view="file:0"/);
+  assert.deepEqual(list.innerHTML.match(/histfile:\d+/g), ["histfile:1", "histfile:2"]);
 });

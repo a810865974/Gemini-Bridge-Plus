@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from gemini_bridge.gembridge_ext import checkpoints
+from gemini_bridge.gembridge_ext import checkpoints, desktop_prefs
 from gemini_bridge.gembridge_ext.checkpoints import CheckpointStore
 
 
@@ -24,6 +24,30 @@ class CheckpointRestoreTransactionTests(unittest.TestCase):
         proj.mkdir(parents=True, exist_ok=True)
         store = CheckpointStore(root / "checkpoints")
         return store, proj
+
+    def test_checkpoint_retention_and_list_cache_follow_preferences(self) -> None:
+        store, _ = self._new_env("retention")
+        store.root.mkdir()
+        ids = [f"cp_{i:04d}" for i in range(502)]
+        for cid in ids:
+            (store.root / f"{cid}.json").write_text(json.dumps({"id": cid}), encoding="utf-8")
+        ids.reverse()
+
+        for count in (0, 500, 100):
+            with self.subTest(count=count):
+                desktop_prefs.update_desktop_pref(store.root.parent, "checkpointMaxCount", count)
+                expected = ids[:count] if count else ids
+                listed = store.list_checkpoints(limit=600)
+                self.assertEqual([item["id"] for item in listed], expected)
+                self.assertEqual(len(store.list_checkpoints(limit=17)), 17)
+                store._prune_locked(store.root)
+                remaining = sorted((p.stem for p in store.root.glob("cp_*.json")), reverse=True)
+                self.assertEqual(remaining, expected)
+
+        with patch.object(checkpoints, "MAX_CHECKPOINTS", 2):
+            self.assertEqual(len(store.list_checkpoints()), 2)
+            store._prune_locked(store.root)
+        self.assertEqual([item["id"] for item in store.list_checkpoints()], ids[:2])
 
     @staticmethod
     def _set_checkpoint_ts(store: CheckpointStore, cp_id: str, ts: float) -> None:

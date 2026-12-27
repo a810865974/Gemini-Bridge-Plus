@@ -7,6 +7,7 @@
   <title data-app-title></title>
   <link rel="icon" href="icons/icon-32.png" />
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="panel_memory.css">
 </head>
 <body>
   <div class="shell">
@@ -35,6 +36,7 @@
         <button type="button" class="nav-item" data-view="projects">
           <span class="nav-label" data-i18n="nav.projects">项目与权限</span>
         </button>
+        <button type="button" class="nav-item" data-view="memory"><span class="nav-label" data-i18n="nav.memory">记忆树</span></button>
         <button type="button" class="nav-item" data-view="plugins">
           <span class="nav-label" data-i18n="nav.plugins">插件与 MCP</span>
         </button>
@@ -184,6 +186,7 @@
       </section>
 
       <!-- PROJECTS & PERMISSIONS -->
+        <section class="view" id="view-memory"></section>
       <section class="view" id="view-projects">
         <header class="view-head">
           <div>
@@ -361,6 +364,14 @@
                             <option value="3:1">3 : 1</option>
                             <option value="3.5:1">3.5 : 1</option>
                             <option value="4:1">4 : 1</option>
+                          </select>
+                        </label>
+                        <label class="me-gw-field" data-i18n-title="settings.checkpointMaxCountDesc">
+                          <span data-i18n="settings.checkpointMaxCount">快照保留上限</span>
+                          <select class="input input-sm" id="set-checkpoint-max-count">
+                            <option value="100" data-i18n="settings.checkpoint100">100 份</option>
+                            <option value="500" data-i18n="settings.checkpoint500">500 份</option>
+                            <option value="0" data-i18n="settings.checkpointUnlimited">无限</option>
                           </select>
                         </label>
                       </div>

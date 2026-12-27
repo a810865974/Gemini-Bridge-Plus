@@ -38,7 +38,7 @@ from .visual_inspector import inspect_visual_impl
 from .workspace_memory import WorkspaceMemoryStore
 
 CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
-MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update"}
+MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update", "project_memory"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
 POWER_PACK_ACTIONS = {"project_inspect", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab", "chat_log_search"}
 GIT_SHIP_ACTIONS = {"git_ship"}
@@ -414,8 +414,8 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
 
     def resolve_memory(resolver, cid, action, arguments):
         project_id, _, _ = resolver.projects.select(arguments.get("project"), None)
-        if action == "workspace_memory_read":
-            return Scope(project_id, ("read",), [], "workspace_memory_read")
+        if action in ("workspace_memory_read", "project_memory"):
+            return Scope(project_id, ("read",), [], action)
         sec = str(arguments.get("section") or "").strip()
         return Scope(project_id, ("write",), [sec], f"workspace_memory_update · {sec}")
 
@@ -824,6 +824,25 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         )
 
 
+def _register_project_memory(ctx, state: Path) -> None:
+    from .project_memory_ops import read_project_memory
+
+    @ctx.mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    def project_memory(
+        action: str = "overview", project: str | None = None, module_id: str | None = None,
+        query: str = "", path_prefix: str = "", exact_path: bool = False, day: str = "",
+        cycle_id: str = "", starred_only: bool = False, include_removed: bool = False,
+        sync: bool = False, limit: int = 30, offset: int = 0,
+    ) -> dict[str, Any]:
+        """Read one project's memory. Use overview, module (module_id), day (YYYY-MM-DD,
+        defaults to today), search or detail (cycle_id). Set sync to refresh local facts first."""
+        pid, _, _ = ctx.projects.select(project, None)
+        request = dict(moduleId=module_id, query=query, pathPrefix=path_prefix, exactPath=exact_path,
+                       day=day, cycleId=cycle_id, starredOnly=starred_only, includeRemoved=include_removed,
+                       limit=limit, offset=offset)
+        return read_project_memory(state, pid, action, request, sync=sync)
+
+
 def _register_chat_log_tools(ctx, state: Path) -> None:
     mcp = ctx.mcp
 
@@ -1205,6 +1224,7 @@ def register_extensions(
     me_mgr = (get_multi_engine_manager_fn or get_multi_engine_manager)(state)
 
     _register_core_tools(ctx, state, hub, cp_store, mem_store, task_store)
+    _register_project_memory(ctx, state)
     _register_chat_log_tools(ctx, state)
     _register_multi_engine_tools(ctx, cp_store, me_mgr)
     _register_scope_resolvers(ctx, cp_store, me_mgr)

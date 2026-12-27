@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-from . import hud_card_marks, hud_org, live_file_index, multi_engine, ops_groups, task_progress
+from . import hud_card_marks, hud_org, live_file_index, multi_engine, ops_groups, project_memory_distiller, task_progress
 from .chat_sync_scheduler import resume_pending
 from .chat_transcripts import get_chat_revision
 from .hub_chat_ops import _annotate_chat_catch_up, _detail_chat_payload, _handle_detail_chat_action
@@ -222,6 +222,7 @@ def _hud_state_version(
         _stat_sig(directory / "desktop_prefs.json"),
         _stat_sig(directory / "hud_org.json"),
         hud_card_marks.marks_state_sig(directory),
+        project_memory_distiller.digests_state_sig(directory),
         _stat_sig(directory / QUOTA_CACHE_FILENAME),
         _stat_sig(directory / "checkpoints"),
     ]
@@ -631,6 +632,7 @@ def _query_ops_group_cards(
     )
     _annotate_chat_catch_up(directory, result.get("items") or [])
     hud_card_marks.annotate_cards(directory, result.get("items") or [])
+    project_memory_distiller.annotate_card_digests(directory, result.get("items") or [])
     return result
 
 

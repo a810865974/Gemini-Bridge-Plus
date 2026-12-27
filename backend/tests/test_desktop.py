@@ -970,6 +970,25 @@ class PortFallbackTests(unittest.TestCase):
             for invalid in (None, 3, ["dark"]):
                 self.assertEqual(sanitize_desktop_prefs({"theme": invalid})["theme"], "light")
 
+    def test_console_settings_checkpoint_max_count(self):
+        key = "checkpointMaxCount"
+        self.assertEqual(sanitize_desktop_prefs({})[key], 100)
+        for raw, expected in (
+            ("100", 100), ("500", 500), ("0", 0), ("unlimited", 0),
+            (250, 100), (350, 500), (-1, 100), ("invalid", 100), (False, 100),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(sanitize_desktop_prefs({key: raw})[key], expected)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            api = DesktopBridgeApi(directory)
+            self.assertEqual(api.get_console_settings()[key], 100)
+            for count in (500, 0, 100):
+                with self.subTest(count=count):
+                    self.assertEqual(api.save_console_settings({key: count})[key], count)
+                    self.assertEqual(DesktopBridgeApi(directory).get_console_settings()[key], count)
+
     def test_console_settings_hud_max_items_and_split_ratio(self):
         defaults = sanitize_desktop_prefs({})
         self.assertEqual(defaults["hudMaxItems"], 20)
@@ -1078,6 +1097,32 @@ class PortFallbackTests(unittest.TestCase):
             self.assertEqual(notices, [])
             self.assertTrue(api.dispatch(request)["ok"])
             self.assertEqual(notices, [{"reason": "state"}])
+
+    def test_coalescer_merges_memory_with_state_and_quota_reasons(self):
+        from gemini_bridge.desktop_ui import StateBroadcastCoalescer
+
+        m1 = StateBroadcastCoalescer._merge_payload({"reason": "memory"}, {"reason": "state"})
+        self.assertEqual(m1, {"reason": "state", "reasons": ["memory", "state"]})
+        m2 = StateBroadcastCoalescer._merge_payload({"reason": "quota", "engine": "codex"}, {"reason": "memory"})
+        self.assertEqual(m2, {"reason": "quota", "engine": "codex", "reasons": ["quota", "memory"]})
+        m3 = StateBroadcastCoalescer._merge_payload(m2, {"reason": "state"})
+        self.assertEqual(m3, {"reason": "quota", "engine": "codex", "reasons": ["quota", "memory", "state"]})
+
+    def test_dispatch_memory_broadcast_filters_failures_and_cache_hits(self):
+        api = DesktopBridgeApi(Path("state"), skill_dir=Path("skills"))
+        notices = []
+        api.attach_hud_hooks({"notify_state_change": notices.append})
+        cases = [
+            ({"op": "hud.card.star", "key": "k1", "starred": True}, {"ok": True, "data": {"ok": True}}),
+            ({"op": "hud.card.note", "key": "k1", "note": "n"}, {"ok": True, "data": {"ok": True}}),
+            ({"op": "memory.module.create", "name": "X"}, {"ok": True, "data": {"ok": False}}),
+            ({"op": "hud.ai_summary", "scope": "card", "mode": "generate"}, {"ok": True, "data": {"ok": True, "cached": True}}),
+            ({"op": "hud.ai_summary", "scope": "card", "mode": "generate"}, {"ok": True, "data": {"ok": True, "cached": False}}),
+        ]
+        with patch("gemini_bridge.desktop_ui.native_host.dispatch", side_effect=[r for _, r in cases]):
+            for req, _ in cases:
+                api.dispatch(req)
+        self.assertEqual(notices, [{"reason": "memory"}] * 3)
 
 
 if __name__ == "__main__":

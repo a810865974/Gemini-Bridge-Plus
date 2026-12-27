@@ -27,6 +27,7 @@ from urllib.parse import quote, urlsplit
 from . import native_host
 from .gembridge_ext.desktop_prefs import (
     CONSOLE_SETTING_KEYS,
+    DEFAULT_CHECKPOINT_MAX_COUNT,
     DEFAULT_DESKTOP_PREFS as DEFAULT_DESKTOP_PREFS,
     DEFAULT_HUD_MAX_ITEMS,
     DEFAULT_HUD_SPLIT_RATIO,
@@ -931,6 +932,18 @@ class DesktopBridgeApi:
     def attach_hud_hooks(self, hooks: dict) -> None:
         self._hud_hooks = dict(hooks or {})
 
+    def open_console_memory(self, project_id="") -> dict:
+        try:
+            self._hud_hooks["show_console"]()
+            if self._window is not None:
+                arg = json.dumps(str(project_id or ""), ensure_ascii=True)
+                self._window.evaluate_js(
+                    f"window.__geminiBridgeDesktopFocusMemory && window.__geminiBridgeDesktopFocusMemory({arg})"
+                )
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def open_hud(self) -> dict:
         fn = self._hud_hooks.get("open")
         return fn() if callable(fn) else {"ok": False, "error": "伴随侧窗未初始化"}
@@ -1010,6 +1023,15 @@ class DesktopBridgeApi:
         reply = native_host.dispatch(request, directory=self._directory)
         if isinstance(request, dict) and reply.get("ok"):
             op = request.get("op")
+            data = reply.get("data") if isinstance(reply.get("data"), dict) else {}
+            if (
+                (isinstance(op, str) and op.startswith("memory.") and op not in (
+                    "memory.overview", "memory.timeline", "memory.day", "memory.detail", "memory.backfill.status",
+                ))
+                or (op == "hud.ai_summary" and request.get("scope") == "card" and request.get("mode") != "view")
+                or op in ("hud.card.star", "hud.card.note")
+            ) and data.get("ok") is not False and not data.get("cached"):
+                self._notify_state_changed("memory")
             if op == "tasks.clear":
                 notify = self._hud_hooks.get("notify_state_change")
                 if callable(notify):
@@ -1265,6 +1287,7 @@ class DesktopBridgeApi:
         return {
             "ok": True,
             "hudMaxItems": int(prefs.get("hudMaxItems", DEFAULT_HUD_MAX_ITEMS)),
+            "checkpointMaxCount": int(prefs.get("checkpointMaxCount", DEFAULT_CHECKPOINT_MAX_COUNT)),
             "hudMaxSplitRatio": str(prefs.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO),
             "hudSplitRatioOptions": list(HUD_SPLIT_RATIOS),
             "skipSessionTicket": bool(prefs.get("skipSessionTicket", False)),
@@ -1292,6 +1315,7 @@ class DesktopBridgeApi:
         return {
             "ok": True,
             "hudMaxItems": int(saved.get("hudMaxItems", DEFAULT_HUD_MAX_ITEMS)),
+            "checkpointMaxCount": int(saved.get("checkpointMaxCount", DEFAULT_CHECKPOINT_MAX_COUNT)),
             "hudMaxSplitRatio": str(saved.get("hudMaxSplitRatio") or DEFAULT_HUD_SPLIT_RATIO),
             "hudSplitRatioOptions": list(HUD_SPLIT_RATIOS),
             "skipSessionTicket": bool(saved.get("skipSessionTicket", False)),
@@ -1471,19 +1495,23 @@ class StateBroadcastCoalescer:
     def _merge_payload(prev: dict | None, incoming: dict) -> dict:
         if prev is None:
             return dict(incoming)
+        p_raw = prev.get("reasons") if isinstance(prev.get("reasons"), list) else ([prev["reason"]] if prev.get("reason") else [])
+        n_raw = incoming.get("reasons") if isinstance(incoming.get("reasons"), list) else ([incoming["reason"]] if incoming.get("reason") else [])
+        p_reasons = [str(r) for r in p_raw if r]
+        n_reasons = [str(r) for r in n_raw if r]
+        reasons = list(dict.fromkeys([*p_reasons, *n_reasons]))
         merged = dict(incoming)
-        prev_is_quota = prev.get("reason") == "quota"
-        in_is_quota = incoming.get("reason") == "quota"
+        if reasons:
+            merged["reasons"] = reasons
+        prev_is_quota, in_is_quota = "quota" in p_reasons, "quota" in n_reasons
         if prev_is_quota or in_is_quota:
             merged["reason"] = "quota"
             p_eng = str(prev.get("engine") or "").strip().lower() if prev_is_quota else ""
             n_eng = str(incoming.get("engine") or "").strip().lower() if in_is_quota else ""
             if (prev_is_quota and not p_eng) or (in_is_quota and not n_eng) or (p_eng and n_eng and p_eng != n_eng):
                 merged.pop("engine", None)
-            elif n_eng:
-                merged["engine"] = n_eng
-            elif p_eng:
-                merged["engine"] = p_eng
+            elif n_eng or p_eng:
+                merged["engine"] = n_eng or p_eng
         return merged
 
     def submit(self, payload: dict) -> None:
@@ -1543,6 +1571,7 @@ class ApprovalWatcher:
         self._seen_pending: set[str] = set()
         self._had_pending = False
         self._last_state_sig: tuple | None = None
+        self._last_memory_sig = None
         self._last_usage_id: int | None = None
         self._last_quota_mtime: int | None = None
         self._last_proj_mtime: int | None = None
@@ -1628,11 +1657,26 @@ class ApprovalWatcher:
             if self._idle_rounds >= 10:
                 self._current_interval = min(1.5, max(self.interval, 1.5))
 
+    def _poll_memory(self) -> bool:
+        if self.on_state_change is None:
+            return False
+        from .gembridge_ext.project_memory_distiller import digests_state_sig
+        previous = self._last_memory_sig
+        self._last_memory_sig = digests_state_sig(self.directory)
+        if previous is None or previous == self._last_memory_sig:
+            return False
+        self._update_backoff(changed=True, active=False)
+        try:
+            self.on_state_change({"reason": "memory"})
+        except Exception:
+            pass
+        return True
+
     def poll_once(self) -> set[str]:
         db_path = self.directory / "control.sqlite3"
         state_sig: tuple | None = None
         usage_id: int = 0
-        changed = False
+        changed = self._poll_memory()
         proj_path = self.directory / "projects.json"
         try:
             proj_mtime = proj_path.stat().st_mtime_ns if proj_path.is_file() else 0
@@ -1673,7 +1717,7 @@ class ApprovalWatcher:
                         and chat_sig == getattr(self, "_last_chat_sig", None)
                         and not self._seen_pending
                     ):
-                        self._update_backoff(changed=False, active=bool(self._last_active_calls))
+                        self._update_backoff(changed=changed, active=bool(self._last_active_calls))
                         return set()
                     rows = conn.execute(
                         "SELECT id FROM approvals WHERE status='pending' AND expires>?",
@@ -2040,6 +2084,37 @@ def _reuse_task_detail_window(dw, assets, tid: str, open_seq: int) -> dict:
     return {"ok": True, "created": False}
 
 
+def _bind_state_broadcasting(runtime, exiting: threading.Event):
+    from .gembridge_ext.project_memory_distiller import set_memory_change_notifier
+
+    state_broadcaster = StateBroadcastCoalescer(
+        runtime.collect_broadcast_targets,
+        exiting=exiting,
+    )
+
+    def broadcast_state_change(payload: dict) -> None:
+        state_broadcaster.submit(payload)
+
+    runtime.set_state_notifier(broadcast_state_change)
+    set_memory_change_notifier(lambda: broadcast_state_change({"reason": "memory"}))
+    return state_broadcaster, broadcast_state_change, set_memory_change_notifier
+
+
+def _prewarm_hub_status_once(api: DesktopBridgeApi, directory: Path, exiting: threading.Event) -> None:
+    if exiting.is_set():
+        return
+    try:
+        api._hub_status(refresh=True)
+    except Exception:
+        pass
+    try:
+        from .gembridge_ext.hub_hud_ops import _hud_checkpoint_store
+
+        _hud_checkpoint_store((directory / "checkpoints").resolve()).list_checkpoints(limit=100, copy=False)
+    except Exception:
+        pass
+
+
 def run_desktop_companion(
     directory: Path,
     *,
@@ -2296,6 +2371,7 @@ def run_desktop_companion(
             return {"ok": True, "created": True}
 
     api.attach_hud_hooks({
+        "show_console": lambda: show_window(),
         "open": open_hud_window,
         "close": close_hud_window,
         "set_dock": hud_set_dock_pref,
@@ -2345,10 +2421,14 @@ def run_desktop_companion(
                 pass
         return runtime.main_visible
 
+    set_memory_change_notifier = None
+
     def shutdown_all():
         if exiting.is_set():
             return
         exiting.set()
+        if set_memory_change_notifier is not None:
+            set_memory_change_notifier(None)
         auto_mention_rt["stop"]()
         dock_follower.stop()
         watcher.stop()
@@ -2443,15 +2523,7 @@ def run_desktop_companion(
         except Exception:
             pass
 
-    state_broadcaster = StateBroadcastCoalescer(
-        runtime.collect_broadcast_targets,
-        exiting=exiting,
-    )
-
-    def broadcast_state_change(payload: dict) -> None:
-        state_broadcaster.submit(payload)
-
-    runtime.set_state_notifier(broadcast_state_change)
+    state_broadcaster, broadcast_state_change, set_memory_change_notifier = _bind_state_broadcasting(runtime, exiting)
 
     watcher = ApprovalWatcher(
         directory,
@@ -2540,21 +2612,7 @@ def run_desktop_companion(
         runtime.set_tray_icon(icon)
         threading.Thread(target=icon.run, daemon=True).start()
 
-    def _prewarm_hub_status():
-        if exiting.is_set():
-            return
-        try:
-            api._hub_status(refresh=True)
-        except Exception:
-            pass
-        try:
-            from .gembridge_ext.hub_hud_ops import _hud_checkpoint_store
-
-            _hud_checkpoint_store((directory / "checkpoints").resolve()).list_checkpoints(limit=100, copy=False)
-        except Exception:
-            pass
-
-    hub_prewarm_timer = threading.Timer(0.5, _prewarm_hub_status)
+    hub_prewarm_timer = threading.Timer(0.5, _prewarm_hub_status_once, args=(api, directory, exiting))
     hub_prewarm_timer.daemon = True
     detail_prewarm_timer = threading.Timer(
         2.5,
@@ -2591,6 +2649,8 @@ def run_desktop_companion(
         )
     finally:
         exiting.set()
+        if set_memory_change_notifier is not None:
+            set_memory_change_notifier(None)
         cleanup_desktop()
         auto_mention_rt["stop"]()
         dock_follower.stop()

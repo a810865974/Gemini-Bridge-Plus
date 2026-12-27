@@ -75,6 +75,7 @@ ACTION_ZH: dict[str, str] = {
     "mcp_hub_search": "检索本地 MCP",
     "mcp_hub_call": "调用本地 MCP",
     "workspace_memory_read": "读取工作区记忆",
+    "project_memory": "读取项目记忆",
     "workspace_memory_update": "更新工作区记忆",
     "ctl_todo": "更新任务清单",
     "ctl_report": "上报任务进度",
@@ -1284,6 +1285,57 @@ def _group_steps_into_turns(
     return groups
 
 
+def _norm_file_key(raw: Any) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lower()
+
+
+def _is_abs_file_key(k: str) -> bool:
+    return k.startswith("/") or (len(k) >= 3 and k[0].isalpha() and k[1] == ":" and k[2] == "/")
+
+
+def _same_file_key(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    abs_a, abs_b = _is_abs_file_key(a), _is_abs_file_key(b)
+    if abs_a == abs_b:
+        return False
+    return a.endswith("/" + b) if abs_a else b.endswith("/" + a)
+
+
+def _collect_group_files(g: dict[str, Any]) -> list[str]:
+    seen_files: list[str] = []
+    seen_keys: list[str] = []
+
+    def _add(raw: Any) -> None:
+        p = str(raw or "").strip()
+        if not p:
+            return
+        k = _norm_file_key(p)
+        if not k or any(_same_file_key(k, ek) for ek in seen_keys):
+            return
+        seen_files.append(p)
+        seen_keys.append(k)
+
+    for cp in g.get("checkpoints") or []:
+        for f in cp.get("files") or []:
+            _add(f.get("path") if isinstance(f, dict) else f)
+    for st in g.get("steps") or []:
+        if not isinstance(st, dict):
+            continue
+        for item in st.get("changedFiles") or []:
+            _add(item)
+        job_ref = st.get("jobRef")
+        if isinstance(job_ref, dict):
+            for item in job_ref.get("changedFiles") or []:
+                _add(item)
+        for item in _extract_step_changed_files(st):
+            _add(item)
+    return seen_files
+
+
 def _finalize_ops_groups(
     groups: list[dict[str, Any]],
     engine_matches: dict[int, dict[str, Any]],
@@ -1327,12 +1379,7 @@ def _finalize_ops_groups(
                 break
 
     for g in groups:
-        seen_files: list[str] = []
-        for cp in g["checkpoints"]:
-            for f in cp.get("files") or []:
-                p = str(f.get("path") if isinstance(f, dict) else f)
-                if p and p not in seen_files:
-                    seen_files.append(p)
+        seen_files = _collect_group_files(g)
         g["files"] = seen_files
         g["fileCount"] = len(seen_files)
         g["checkpointIds"] = [str(cp["id"]) for cp in g["checkpoints"] if cp.get("id")]

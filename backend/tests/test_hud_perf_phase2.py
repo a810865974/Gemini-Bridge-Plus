@@ -143,33 +143,33 @@ class TestHudPerfPhase2(unittest.TestCase):
             {"reason": "state"},
             {"reason": "quota", "engine": "codex"},
         )
-        self.assertEqual(merged_single, {"reason": "quota", "engine": "codex"})
+        self.assertEqual(merged_single, {"reason": "quota", "engine": "codex", "reasons": ["state", "quota"]})
 
         merged_same = desktop_ui.StateBroadcastCoalescer._merge_payload(
             {"reason": "quota", "engine": "codex"},
             {"reason": "state"},
         )
-        self.assertEqual(merged_same, {"reason": "quota", "engine": "codex"})
+        self.assertEqual(merged_same, {"reason": "quota", "engine": "codex", "reasons": ["quota", "state"]})
 
         merged_diff = desktop_ui.StateBroadcastCoalescer._merge_payload(
             {"reason": "quota", "engine": "codex"},
             {"reason": "quota", "engine": "agy"},
         )
-        self.assertEqual(merged_diff, {"reason": "quota"})
+        self.assertEqual(merged_diff, {"reason": "quota", "reasons": ["quota"]})
 
         # A subsequent single-engine quota event must NOT narrow an already-wildcarded quota payload
         merged_after_wildcard = desktop_ui.StateBroadcastCoalescer._merge_payload(
             merged_diff,
             {"reason": "quota", "engine": "codex"},
         )
-        self.assertEqual(merged_after_wildcard, {"reason": "quota"})
+        self.assertEqual(merged_after_wildcard, {"reason": "quota", "reasons": ["quota"]})
 
         # Incoming wildcard quota event also widens a single-engine pending quota payload
         merged_in_wildcard = desktop_ui.StateBroadcastCoalescer._merge_payload(
             {"reason": "quota", "engine": "codex"},
             {"reason": "quota"},
         )
-        self.assertEqual(merged_in_wildcard, {"reason": "quota"})
+        self.assertEqual(merged_in_wildcard, {"reason": "quota", "reasons": ["quota"]})
 
         # 2. Non-blocking submit dispatches identical lightweight payload to all windows
         main_calls: list[str] = []

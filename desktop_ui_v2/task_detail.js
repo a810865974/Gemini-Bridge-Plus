@@ -17,6 +17,7 @@
       "td.stepsAndReports": "步骤与进度播报",
       "td.changedFiles": "变更文件",
       "td.noFiles": "暂无文件改动",
+      "td.historyOnly": "该任务的改前快照已过期或已被清理，仅保留历史变更文件记录。",
       "td.noSteps": "该任务未通过 ctl_todo 上报步骤清单（由连续文件改动自动聚合）。",
       "td.noReports": "暂无进度播报记录。",
       "td.statusRunning": "执行中",
@@ -83,6 +84,7 @@
       "td.stepsAndReports": "Steps & Reports",
       "td.changedFiles": "Changed Files",
       "td.noFiles": "No file changes",
+      "td.historyOnly": "Pre-edit snapshot expired or pruned; only the changed-file record is retained.",
       "td.noSteps": "No explicit step checklist reported (auto-grouped from consecutive file edits).",
       "td.noReports": "No progress reports recorded.",
       "td.statusRunning": "Running",
@@ -151,7 +153,7 @@
     liveDiffs: new Map(),
     liveDiffLoadingKey: "",
     selectedLivePath: "",
-    selectedView: "overview", // "overview", "file:<idx>", or "livefile:<idx>"
+    selectedView: "overview", // overview, chat, file:<idx>, livefile:<idx>, histfile:<idx>
   };
 
   function t(key, vars = {}) {
@@ -378,11 +380,16 @@
     return [entry.path, entry.name, entry.status, diff.length, hash];
   }
 
-  const normFilePath = (p) => String(p || "").replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  const normFilePath = (p) => String(p || "").replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").toLowerCase();
+  const isAbsFilePath = (p) => p.startsWith("/") || /^[a-z]:\//.test(p);
   const sameFilePath = (a, b) => {
     const na = normFilePath(a);
     const nb = normFilePath(b);
-    return Boolean(na && nb) && (na === nb || na.endsWith("/" + nb) || nb.endsWith("/" + na));
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    const absA = isAbsFilePath(na);
+    const absB = isAbsFilePath(nb);
+    return absA !== absB && (absA ? na.endsWith("/" + nb) : nb.endsWith("/" + na));
   };
 
   function collectLiveChangedFiles(card) {
@@ -423,7 +430,39 @@
     return [...byPath.values()];
   }
 
-  function buildSidebarFiles({ computeCounts = false, liveFiles = null } = {}) {
+  function collectPersistedChangedFiles(card) {
+    const paths = [];
+    function append(list) {
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        const path = typeof item === "string" ? item.trim() : "";
+        if (path && !paths.some(p => sameFilePath(p, path))) paths.push(path);
+      }
+    }
+    append(card?.changedFiles);
+    append(card?.files);
+    for (const step of card?.steps || []) {
+      append(step.changedFiles);
+      append(step.jobRef?.changedFiles);
+    }
+    return paths;
+  }
+
+  function historyPaths() {
+    return state.diffsLoading && state.card?.checkpointIds?.length ? [] : collectPersistedChangedFiles(state.card);
+  }
+
+  function selectedHistoryPath() {
+    return state.selectedView.startsWith("histfile:") ? historyPaths()[Number(state.selectedView.slice(9))] : undefined;
+  }
+
+  function restoreHistorySelection(path) {
+    const match = buildSidebarFiles().find(entry => sameFilePath(entry.path, path));
+    state.selectedView = match?.key || "overview";
+    state.selectedLivePath = match?.kind === "live" ? match.path : "";
+  }
+
+  function buildSidebarFiles({ computeCounts = false, liveFiles = null, history = historyPaths() } = {}) {
     const liveList = Array.isArray(liveFiles) ? liveFiles : collectLiveChangedFiles(state.card);
     const entries = [];
     const matchedDiffIdx = new Set();
@@ -458,6 +497,10 @@
         added,
         removed,
       });
+    });
+    history.forEach((path, idx) => {
+      if (entries.some(entry => sameFilePath(entry.path, path))) return;
+      entries.push({ kind: "history", key: `histfile:${idx}`, path, name: shortFileName(path), added: 0, removed: 0 });
     });
     return entries;
   }
@@ -506,14 +549,15 @@
     window.taskDetailChat?.syncChatNav?.(state, animBaseline, { t, esc, spinSvg: SYNC_SPIN_SVG, pulseAnim });
 
     const liveFiles = collectLiveChangedFiles(state.card);
+    const history = historyPaths();
     const sig = JSON.stringify([
-      state.lang, state.diffsLoading, state.selectedView, state.card?.fileCount,
+      state.lang, state.diffsLoading, state.selectedView, state.card?.fileCount, history,
       state.diffs.map(fileSignature),
       liveFiles.map((item) => [item.path, item.state, item.running ? 1 : 0, item.added ?? "", item.removed ?? "", item.rev || 0]),
     ]);
     if (sidebarFilesSig === sig) return;
     sidebarFilesSig = sig;
-    const entries = buildSidebarFiles({ computeCounts: true, liveFiles });
+    const entries = buildSidebarFiles({ computeCounts: true, liveFiles, history });
     const nextFileCount = String(entries.length || (state.diffsLoading ? (state.card?.fileCount || 0) : 0));
     countEl.textContent = nextFileCount;
     if (animBaseline.fileCount !== null && animBaseline.fileCount !== nextFileCount) pulseAnim(countEl, "td-pill-morph");
@@ -562,6 +606,11 @@
               ${statsHtml}
             </button>
           `;
+        }
+        if (entry.kind === "history") {
+          return `<button type="button" class="td-nav-item${active ? " active" : ""}" data-view="${entry.key}" data-file-path="${esc(fKey)}" title="${esc(entry.path)} — ${esc(t("td.historyOnly"))}">
+            <div class="td-nav-main"><span class="td-nav-name">${esc(entry.name)}</span></div>
+          </button>`;
         }
         const stNorm = String(entry.diffEntry.status || "").toLowerCase();
         const isAdded = stNorm === "created" || stNorm === "new" || stNorm === "added";
@@ -683,16 +732,38 @@
     state.selectedLivePath = "";
   }
 
+  function selectView(view) {
+    state.selectedView = view;
+    chatPoll?.start();
+    if (view.startsWith("livefile:")) {
+      const liveItem = collectLiveChangedFiles(state.card)[parseInt(view.slice(9), 10)];
+      state.selectedLivePath = liveItem?.path || "";
+      if (liveItem) fetchLiveFileDiff(liveItem, { force: true });
+    } else {
+      state.selectedLivePath = "";
+    }
+    renderSidebar();
+    renderMain();
+  }
+
   function renderMain() {
     const mainEl = document.getElementById("td-main");
     const fileIndex = state.selectedView.startsWith("file:") ? parseInt(state.selectedView.slice(5), 10) : -1;
-    const isDiffView = Boolean(state.diffs[fileIndex]) || state.selectedView.startsWith("livefile:");
+    const historyPath = selectedHistoryPath();
+    const isDiffView = Boolean(historyPath || state.diffs[fileIndex]) || state.selectedView.startsWith("livefile:");
     const isChatView = state.selectedView === "chat";
     const chatTaskId = state.card?.kind === "ops" && !isDiffView ? (isChatView ? `chat:${state.taskId}` : state.taskId) : null;
     if (window.opsChat.deferRefresh(mainEl, chatTaskId, renderMain)) return;
     if (!state.card) {
       diffViewSig = null;
       mainEl.innerHTML = `<div class="td-empty">${esc(t("td.notFound"))}</div>`;
+      return;
+    }
+    if (historyPath) {
+      diffViewSig = null;
+      mainEl.classList.toggle("td-main-stream", false);
+      mainEl.innerHTML = `<div class="td-empty"><div style="overflow-wrap:anywhere">${esc(historyPath)}<br>${esc(t("td.historyOnly"))}</div></div>`;
+      animBaseline.lastView = state.selectedView;
       return;
     }
     if (isChatView) {
@@ -905,6 +976,7 @@
 
   function applyLive(jobs, payload = {}, handoff = false) {
     if (!state.card) return;
+    const historyPath = state.selectedView.startsWith("histfile:") ? selectedHistoryPath() : "";
     let changed = Boolean(typeof window !== "undefined" && window.taskDetailLive?.applyLiveFilesPayload?.(
       state, payload, handoff, { collectLiveChangedFiles, sameFilePath, mapLiveSelectionToDiffs },
     ));
@@ -938,9 +1010,10 @@
       }
     }
     if (!changed) return;
+    if (historyPath) restoreHistorySelection(historyPath);
     renderHeader();
     renderSidebar();
-    if (state.selectedView === "overview" || state.selectedView.startsWith("livefile:")) renderMain();
+    if (historyPath || state.selectedView === "overview" || state.selectedView.startsWith("livefile:")) renderMain();
   }
 
   function renderLoadingSkeleton() {
@@ -1029,6 +1102,7 @@
       const selectedDiff = keepSelection && state.selectedView.startsWith("file:")
         ? state.diffs[parseInt(state.selectedView.slice(5), 10)]
         : null;
+      const historyPath = keepSelection && state.selectedView.startsWith("histfile:") ? selectedHistoryPath() : "";
       state.card = (opsRes.ok && opsRes.data && opsRes.data.card) || null;
       if (finalizing && previous?.pendingFiles?.length && state.card) {
         state.card.pendingFiles = previous.pendingFiles;
@@ -1047,6 +1121,8 @@
       }
       if (!keepSelection) {
         state.selectedView = "overview";
+      } else if (state.selectedView.startsWith("histfile:")) {
+        restoreHistorySelection(historyPath);
       } else if (state.selectedView.startsWith("livefile:")) {
         mapLiveSelectionToDiffs();
       } else if (state.selectedView.startsWith("file:")) {
@@ -1098,6 +1174,7 @@
       if (!isCurrent()) return;
       if (diffRes.ok && diffRes.data) diffs = diffRes.data.diffs || [];
     }
+    const historyPath = keepSelection && state.selectedView.startsWith("histfile:") ? selectedHistoryPath() : "";
     state.taskId = found?.id || taskId;
     state.card = found;
     state.diffs = diffs;
@@ -1105,6 +1182,8 @@
     state.chatSyncState = null;
     if (!keepSelection) {
       state.selectedView = diffs.length ? "file:0" : "overview";
+    } else if (state.selectedView.startsWith("histfile:")) {
+      restoreHistorySelection(historyPath);
     } else if (state.selectedView.startsWith("file:")) {
       const idx = parseInt(state.selectedView.slice(5), 10);
       if (!diffs[idx]) state.selectedView = diffs.length ? "file:0" : "overview";
@@ -1314,19 +1393,7 @@
         return;
       }
       const nav = e.target.closest("[data-view]");
-      if (nav) {
-        state.selectedView = nav.dataset.view;
-        chatPoll?.start();
-        if (state.selectedView.startsWith("livefile:")) {
-          const liveItem = collectLiveChangedFiles(state.card)[parseInt(state.selectedView.slice(9), 10)];
-          state.selectedLivePath = liveItem?.path || "";
-          if (liveItem) fetchLiveFileDiff(liveItem, { force: true });
-        } else {
-          state.selectedLivePath = "";
-        }
-        renderSidebar();
-        renderMain();
-      }
+      if (nav) selectView(nav.dataset.view);
     });
 
     window.tdContextMenu?.bind({ api, state, esc, toast, loadTask });

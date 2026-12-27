@@ -7,6 +7,7 @@ import { createHubPanel } from "./panel_hub.js";
 import { createTranslator } from "./panel_i18n.js";
 import { createOverviewPanel } from "./panel_overview.js";
 import { createProjectsPanel } from "./panel_projects.js";
+import { createMemoryPanel } from "./panel_memory.js";
 
 const state = {
   view: "overview",
@@ -82,6 +83,7 @@ const hub = createHubPanel({
 const { refreshHub, renderBuiltinPlugins, renderHub } = hub;
 const projects = createProjectsPanel({ state, api, dispatch, t, toast, esc, refreshAll });
 const { renderProjects } = projects;
+const memory = createMemoryPanel({ state, api, dispatch, t, toast, esc });
 const overview = createOverviewPanel({
   state, api, dispatch, dispatchBackground, t, toast, esc, formatLocalTime, refreshAll, switchView,
   getViewSignal: () => _viewController.signal,
@@ -161,6 +163,7 @@ function applyLanguage(lang) {
   renderNotifyButton();
   renderAiConfigStatus();
   renderProjects();
+  if (state.view === "memory") memory.refreshLive();
   renderHub();
   renderCheckpoints();
   renderActivity();
@@ -213,6 +216,7 @@ function switchView(view) {
   document.querySelectorAll(".view").forEach((sec) => {
     sec.classList.toggle("active", sec.id === `view-${view}`);
   });
+  if (view === "memory") return memory.refresh();
   afterViewPaint().then(() => {
     if (seq !== _viewSwitchSeq || state.view !== view) return;
     renderActiveView(view);
@@ -280,6 +284,10 @@ async function loadConsoleSettings({ applySavedTheme = false } = {}) {
     const amPillEl = document.getElementById("set-auto-mention-pill");
     const amAllEl = document.getElementById("set-auto-mention-all");
     const amPrefixEl = document.getElementById("set-auto-mention-prefix");
+    const checkpointEl = document.getElementById("set-checkpoint-max-count");
+    if (checkpointEl && document.activeElement !== checkpointEl && res.checkpointMaxCount !== undefined) {
+      checkpointEl.value = String(res.checkpointMaxCount);
+    }
     if (maxEl && document.activeElement !== maxEl) {
       maxEl.value = String(res.hudMaxItems);
     }
@@ -322,6 +330,10 @@ async function saveConsoleSettings(patch) {
     const amPillEl = document.getElementById("set-auto-mention-pill");
     const amAllEl = document.getElementById("set-auto-mention-all");
     const amPrefixEl = document.getElementById("set-auto-mention-prefix");
+    const checkpointEl = document.getElementById("set-checkpoint-max-count");
+    if (checkpointEl && "checkpointMaxCount" in patch && res.checkpointMaxCount !== undefined) {
+      checkpointEl.value = String(res.checkpointMaxCount);
+    }
     if (maxEl && "hudMaxItems" in patch && res.hudMaxItems !== undefined) {
       maxEl.value = String(res.hudMaxItems);
     }
@@ -338,6 +350,11 @@ async function saveConsoleSettings(patch) {
 }
 
 // Desktop callbacks invoked by Python desktop_ui.py
+window.__geminiBridgeDesktopFocusMemory = (projectId) => {
+  memory.selectProject(projectId);
+  if (state.view === "memory") return memory.refresh();
+  switchView("memory");
+};
 window.__geminiBridgeDesktopFocusApprovals = () => {
   switchView("approvals");
   refreshAll();
@@ -520,6 +537,11 @@ function bindEvents() {
     });
   }
 
+  const checkpointSelect = document.getElementById("set-checkpoint-max-count");
+  checkpointSelect?.addEventListener("change", () => {
+    saveConsoleSettings({ checkpointMaxCount: Number(checkpointSelect.value) });
+  });
+
   const maxItemsSelect = document.getElementById("set-hud-max-items");
   maxItemsSelect?.addEventListener("change", () => {
     saveConsoleSettings({ hudMaxItems: Number(maxItemsSelect.value) });
@@ -637,8 +659,22 @@ function bindEvents() {
 }
 
 let _panelPushTimer = null;
-window.__gbOnStateChanged = () => {
-  if (_panelPushTimer) return;
+let memoryPushTimer;
+window.__gbOnStateChanged = (payload) => {
+  const reasons = Array.isArray(payload?.reasons) && payload.reasons.length
+    ? payload.reasons
+    : (payload?.reason ? [payload.reason] : []);
+  const hasMemory = reasons.includes("memory");
+  const hasOther = !reasons.length || reasons.some((r) => r !== "memory");
+  if (hasMemory) {
+    clearTimeout(memoryPushTimer);
+    if (!document.hidden && state.view === "memory") {
+      memoryPushTimer = setTimeout(() => {
+        if (!document.hidden && state.view === "memory") memory.refreshLive();
+      }, 80);
+    }
+  }
+  if (!hasOther || _panelPushTimer) return;
   _panelPushTimer = setTimeout(() => {
     _panelPushTimer = null;
     if (!document.hidden) {

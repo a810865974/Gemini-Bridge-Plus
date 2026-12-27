@@ -1,5 +1,7 @@
 // Static I18N dictionary and translator factory for desktop_ui_v2/panel.js
 
+import { MEMORY_I18N } from "./panel_memory_i18n.js";
+
 const { ENGINE_META, PLUGIN_LABELS } = window.gbLabels;
 const { codex, agy } = ENGINE_META;
 
@@ -336,6 +338,7 @@ export const I18N = {
     "nav.overview": "总览",
     "nav.approvals": "审批队列",
     "nav.projects": "项目与权限",
+    ...MEMORY_I18N["zh-CN"],
     "nav.plugins": "插件与 MCP",
     "nav.checkpoints": "快照与活动",
     "nav.settings": "设置",
@@ -346,6 +349,11 @@ export const I18N = {
     "settings.hudTitle": "伴随侧窗 (Sidecar HUD)",
     "settings.hudTurnsBadge": "{count} 轮",
     "settings.hudMaxItems": "显示轮数",
+    "settings.checkpointMaxCount": "快照保留上限",
+    "settings.checkpointMaxCountDesc": "设置最多保留多少份改前快照。选择无限可能占用更多磁盘空间。",
+    "settings.checkpoint100": "100 份",
+    "settings.checkpoint500": "500 份",
+    "settings.checkpointUnlimited": "无限",
     "settings.hudMaxItemsDesc": "侧窗中每个对话默认展示的最近历史轮次数量（20/50/100 轮），各对话独立计算、互不挤占，超出部分可按对话展开加载更多",
     "settings.unlimited": "无限",
     "settings.hudMaxRatio": "分屏比例",
@@ -915,6 +923,7 @@ export const I18N = {
     "nav.overview": "Overview",
     "nav.approvals": "Approvals",
     "nav.projects": "Projects & Perms",
+    ...MEMORY_I18N.en,
     "nav.plugins": "Plugins & MCP",
     "nav.checkpoints": "Checkpoints",
     "nav.settings": "Settings",
@@ -925,6 +934,11 @@ export const I18N = {
     "settings.hudTitle": "Sidecar HUD",
     "settings.hudTurnsBadge": "{count} turns",
     "settings.hudMaxItems": "Visible Turns",
+    "settings.checkpointMaxCount": "Snapshot Retention Limit",
+    "settings.checkpointMaxCountDesc": "Maximum number of pre-edit snapshots to keep. Unlimited retention may use more disk space.",
+    "settings.checkpoint100": "100",
+    "settings.checkpoint500": "500",
+    "settings.checkpointUnlimited": "Unlimited",
     "settings.hudMaxItemsDesc": "Default number of recent history turns shown per conversation in Sidecar HUD (20/50/100); each conversation loads more independently.",
     "settings.unlimited": "Unlimited",
     "settings.hudMaxRatio": "Split Ratio",

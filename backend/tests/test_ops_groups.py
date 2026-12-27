@@ -162,6 +162,62 @@ class OpsGroupsPerfTests(unittest.TestCase):
         self.assertEqual(len(steps), 1)
         self.assertEqual(steps[0].get("changedFiles"), ["src/a.py", "src/b.py", "src/c.py"])
         self.assertEqual(len(steps[0].get("subSteps") or []), 2)
+        self.assertEqual(res["items"][0]["fileCount"], 3)
+        self.assertEqual(res["items"][0]["files"], ["src/a.py", "src/b.py", "src/c.py"])
+
+    def test_file_count_survives_pruned_checkpoints_and_dedups_against_existing(self):
+        act_delegate = {
+            "id": 1, "action": "agent_delegate", "status": "ok",
+            "projectId": "proj1", "chatId": "c1", "turnId": "t1",
+            "createdAt": "2026-04-01T10:00:00Z", "summary": "Codex · me_1700000000000_abcdef",
+            "log": "job_id=me_1700000000000_abcdef",
+        }
+        act_direct = {
+            "id": 2, "action": "apply_patch", "status": "ok",
+            "projectId": "proj1", "chatId": "c1", "turnId": "t1",
+            "createdAt": "2026-04-01T10:00:05Z", "summary": "apply_patch · src/host.py",
+        }
+        usage = [{
+            "jobId": "me_1700000000000_abcdef", "action": "agent_delegate", "engine": "codex", "projectId": "proj1",
+            "status": "completed", "startedTs": 1775037600.0, "finishedTs": 1775037604.0,
+            "changedFiles": ["src/a.py", "src/b.py"],
+        }]
+        # Pruned checkpoints: fileCount still populated from DB usage + host direct edit
+        pruned = ops_groups.build_ops_groups([], [act_delegate, act_direct], checkpoints=[], engine_usage=usage, limit=10)
+        card_pruned = pruned["items"][0]
+        self.assertEqual(card_pruned["fileCount"], 3)
+        self.assertEqual(card_pruned["files"], ["src/a.py", "src/b.py", "src/host.py"])
+        self.assertFalse(card_pruned["canRollback"])
+
+        # Intact checkpoint with absolute path deduplicates against relative changedFiles
+        cps = [{
+            "id": "cp_1", "action": "agent_delegate", "project": "proj1",
+            "chatId": "c1", "turnId": "t1", "createdAt": "2026-04-01T10:00:02Z",
+            "files": [{"path": "E:\\repo\\src\\a.py"}],
+        }]
+        intact = ops_groups.build_ops_groups([], [act_delegate, act_direct], checkpoints=cps, engine_usage=usage, limit=10)
+        card_intact = intact["items"][0]
+        self.assertEqual(card_intact["fileCount"], 3)
+        self.assertEqual(card_intact["files"], ["E:\\repo\\src\\a.py", "src/b.py", "src/host.py"])
+        self.assertTrue(card_intact["canRollback"])
+
+    def test_collect_group_files_keeps_distinct_relative_paths(self):
+        g = {
+            "checkpoints": [{"files": [{"path": "E:\\repo\\src\\a.py"}]}],
+            "steps": [{
+                "changedFiles": ["a.py", "src/a.py", "README.md", "docs/README.md"],
+                "jobRef": {"changedFiles": ["E:\\repo\\x\\m.py", "E:\\repo\\y\\m.py", "src\\a.py"]},
+            }],
+        }
+        files = ops_groups._collect_group_files(g)
+        self.assertEqual(
+            files,
+            ["E:\\repo\\src\\a.py", "README.md", "docs/README.md", "E:\\repo\\x\\m.py", "E:\\repo\\y\\m.py"],
+        )
+        rel_only = ops_groups._collect_group_files({
+            "steps": [{"changedFiles": ["a.py", "src/a.py", "README.md", "docs/README.md"]}]
+        })
+        self.assertEqual(rel_only, ["a.py", "src/a.py", "README.md", "docs/README.md"])
 
 
 if __name__ == "__main__":

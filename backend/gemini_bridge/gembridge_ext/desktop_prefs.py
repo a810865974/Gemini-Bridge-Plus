@@ -13,12 +13,14 @@ DESKTOP_PREFS_FILE = "desktop_prefs.json"
 HUD_SPLIT_RATIOS = ("3:1", "3.5:1", "4:1")
 HUD_PAGE_SIZES = (20, 50, 100)
 DEFAULT_HUD_MAX_ITEMS = 20
+DEFAULT_CHECKPOINT_MAX_COUNT = 100
 DEFAULT_HUD_SPLIT_RATIO = "3:1"
 DEFAULT_MENTION_PREFIX = "ArcPilot"
 
 CONSOLE_SETTING_KEYS = (
     "theme",
     "hudMaxItems",
+    "checkpointMaxCount",
     "hudMaxSplitRatio",
     "skipSessionTicket",
     "desktopNotify",
@@ -39,6 +41,7 @@ DEFAULT_DESKTOP_PREFS: dict[str, Any] = {
     "hudDockEnabled": True,
     "hudFollowMinimize": True,
     "hudMaxItems": DEFAULT_HUD_MAX_ITEMS,
+    "checkpointMaxCount": DEFAULT_CHECKPOINT_MAX_COUNT,
     "hudMaxSplitRatio": DEFAULT_HUD_SPLIT_RATIO,
     "skipSessionTicket": False,
     "theme": "light",
@@ -47,6 +50,7 @@ DEFAULT_DESKTOP_PREFS: dict[str, Any] = {
     "autoMentionPrefix": DEFAULT_MENTION_PREFIX,
 }
 
+ALLOWED_KEYS = frozenset(DEFAULT_DESKTOP_PREFS)
 _PREFS_LOCK = threading.RLock()
 
 
@@ -64,6 +68,22 @@ def normalize_hud_page_size(value: Any, *, default: int = DEFAULT_HUD_MAX_ITEMS)
     if val <= 75:
         return 50
     return 100
+
+
+def normalize_checkpoint_max_count(val: Any, default: int = DEFAULT_CHECKPOINT_MAX_COUNT) -> int:
+    if isinstance(val, str) and val.strip().lower() == "unlimited":
+        return 0
+    if isinstance(val, bool) or not isinstance(val, (str, int)):
+        return default
+    try:
+        count = int(val)
+    except ValueError:
+        return default
+    if count < 0:
+        return default
+    if count == 0:
+        return 0
+    return 100 if count <= 300 else 500
 
 
 def sanitize_desktop_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -101,6 +121,7 @@ def sanitize_desktop_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
         "hudDockEnabled": bool(src.get("hudDockEnabled", True)),
         "hudFollowMinimize": bool(src.get("hudFollowMinimize", True)),
         "hudMaxItems": hud_max_items,
+        "checkpointMaxCount": normalize_checkpoint_max_count(src.get("checkpointMaxCount")),
         "hudMaxSplitRatio": hud_max_split_ratio,
         "skipSessionTicket": bool(src.get("skipSessionTicket", False)),
         "theme": theme if theme in ("light", "sage", "dark") else DEFAULT_DESKTOP_PREFS["theme"],
@@ -142,11 +163,15 @@ def update_desktop_prefs(
     src = updates if isinstance(updates, dict) else {}
     with _PREFS_LOCK:
         prefs = load_desktop_prefs(directory)
-        keys = allowed_keys if allowed_keys is not None else tuple(src.keys())
+        keys = allowed_keys if allowed_keys is not None else ALLOWED_KEYS
         for key in keys:
             if key in src:
                 prefs[key] = src[key]
         return save_desktop_prefs(directory, prefs)
+
+
+def get_checkpoint_max_count(directory: Path) -> int:
+    return int(load_desktop_prefs(directory)["checkpointMaxCount"])
 
 
 def load_hud_max_items(directory: Path) -> int:

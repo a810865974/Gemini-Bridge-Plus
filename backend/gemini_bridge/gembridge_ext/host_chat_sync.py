@@ -131,6 +131,12 @@ def _summary_worker() -> None:
             asyncio.run(asyncio.wait_for(_summarize_inserted_turns(base, ids), 20.0))
         except Exception as exc:
             logger.debug("chat summary skipped: %s", type(exc).__name__)
+        try:
+            from .project_memory_distiller import trigger_auto_distill_for_turns
+
+            trigger_auto_distill_for_turns(base, ids)
+        except Exception as exc:
+            logger.debug("auto distillation skipped: %s", type(exc).__name__)
         with _SUMMARY_LOCK:
             _SUMMARY_QUEUE.popleft()
             if not _SUMMARY_QUEUE:

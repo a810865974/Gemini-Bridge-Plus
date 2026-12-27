@@ -25,6 +25,7 @@
       "hud.noOps": "暂无本地操作记录。Gemini 调用本地工具后会自动按任务归组显示。",
       "hud.noOpsChanges": "暂无包含文件改动的记录。",
       "hud.opsRefreshed": "执行动态已刷新（共 {count} 条）",
+      "hud.memory": "记忆树",
       "hud.openFolder": "打开目录",
       "hud.openFolderTitle": "在资源管理器中打开当前项目文件夹",
       "hud.openFolderFail": "无法打开项目文件夹",
@@ -36,18 +37,21 @@
       "hud.ctxDeleteChat": "删除整个对话",
       "hud.ctxViewArchive": "查看归档…",
       "hud.ctxAiSummary": "AI 总结摘要",
+      "hud.aiGenerate": "生成 AI 摘要",
+      "hud.aiView": "查看 AI 摘要",
+      "hud.aiReading": "正在读取已保存的摘要…",
+      "hud.aiRegenerate": "重新生成",
       "hud.aiSummaryTitle": "AI 总结摘要",
+      "hud.feature": "所属功能", "hud.unassigned": "未归属", "hud.pendingFeature": "推荐",
+      "hud.reassign": "点击修改归属", "hud.createFeature": "新建并归属", "hud.toDocs": "归入文档",
+      "hud.conclusion": "卡片总结", "hud.decisions": "关键决策", "hud.discussion": "讨论思路",
+      "hud.assigned": "已归属至「{name}」", "hud.assignFail": "功能归属失败", "hud.docs": "文档",
       "hud.aiSummaryLoading": "正在调用轻量小模型生成总结摘要...",
-      "hud.aiSummaryCopy": "一键复制",
-      "hud.aiSummaryAppend": "追加到工作区记忆",
-      "hud.aiSummaryAppended": "已追加到记忆",
+      "hud.aiSummaryCopy": "复制摘要",
       "hud.close": "关闭",
       "hud.aiSummaryCopyOk": "已复制 AI 总结摘要（约 {tokens} tokens）",
-      "hud.aiSummaryAppendOk": "已追加到工作区记忆（{section}）",
-      "hud.aiSummaryAppendFail": "追加到工作区记忆失败",
       "hud.aiSummaryFail": "生成 AI 总结摘要失败",
       "hud.aiSummaryNotReady": "需先在控制台配置并测通 AI 小模型后才能使用此功能",
-      "hud.aiSummaryNoProject": "当前未选定工作区项目，无法追加到记忆",
       "hud.aiSummaryMeta": "{model} · {turns} 轮 · 约 {tokens} tok",
       "hud.viewArchivedBtn": "查看已归档 ({count})",
       "hud.renamePromptPlaceholder": "留空则恢复默认自动标题",
@@ -113,6 +117,7 @@
       "hud.noOps": "No local tool operations yet. Calls are grouped by task automatically.",
       "hud.noOpsChanges": "No operations with file changes yet.",
       "hud.opsRefreshed": "Activity refreshed ({count} items)",
+      "hud.memory": "Tree",
       "hud.openFolder": "Folder",
       "hud.openFolderTitle": "Open current project folder in file explorer",
       "hud.openFolderFail": "Failed to open project folder",
@@ -124,18 +129,21 @@
       "hud.ctxDeleteChat": "Delete Conversation",
       "hud.ctxViewArchive": "View Archive…",
       "hud.ctxAiSummary": "AI Summary Digest",
+      "hud.aiGenerate": "Generate AI Summary",
+      "hud.aiView": "View AI Summary",
+      "hud.aiReading": "Loading saved summary…",
+      "hud.aiRegenerate": "Regenerate",
       "hud.aiSummaryTitle": "AI Summary Digest",
+      "hud.feature": "Feature", "hud.unassigned": "Unassigned", "hud.pendingFeature": "Suggested",
+      "hud.reassign": "Click to reassign", "hud.createFeature": "Create and assign", "hud.toDocs": "To Docs",
+      "hud.conclusion": "Card summary", "hud.decisions": "Key decisions", "hud.discussion": "Discussion",
+      "hud.assigned": "Assigned to “{name}”", "hud.assignFail": "Assignment failed", "hud.docs": "Docs",
       "hud.aiSummaryLoading": "Generating AI summary digest...",
-      "hud.aiSummaryCopy": "Copy",
-      "hud.aiSummaryAppend": "Append to Memory",
-      "hud.aiSummaryAppended": "Appended",
+      "hud.aiSummaryCopy": "Copy summary",
       "hud.close": "Close",
       "hud.aiSummaryCopyOk": "Copied AI summary digest (~{tokens} tokens)",
-      "hud.aiSummaryAppendOk": "Appended to workspace memory ({section})",
-      "hud.aiSummaryAppendFail": "Failed to append to workspace memory",
       "hud.aiSummaryFail": "Failed to generate AI summary digest",
       "hud.aiSummaryNotReady": "Please configure and test the AI model in the Console first",
-      "hud.aiSummaryNoProject": "No workspace project selected",
       "hud.aiSummaryMeta": "{model} · {turns} turns · ~{tokens} tok",
       "hud.viewArchivedBtn": "View Archived ({count})",
       "hud.renamePromptPlaceholder": "Leave blank to restore auto title",
@@ -224,6 +232,12 @@
       onLocalMutation: () => { _hudStateEpoch += 1; },
     })
     : null;
+  const aiSummary = window.createHudAiSummaryController
+    ? window.createHudAiSummaryController({
+      state, t, esc, fmtTok, api, dispatch, toast, renderOpsGroups,
+      bumpEpoch: () => { _hudStateEpoch += 1; },
+    })
+    : null;
 
   function t(key, vars = {}) {
     const dict = HUD_I18N[state.lang] || HUD_I18N["zh-CN"];
@@ -236,6 +250,7 @@
 
   function applyHudLanguage(lang) {
     state.lang = lang === "en" ? "en" : "zh-CN";
+    aiSummary?.syncLanguage();
     state.lastHudBatchVersion = "";
     const wasLoadingMore = state.opsLoadingMoreChats || Boolean(state.opsChatLoadingMore?.size);
     state.opsLoadingMoreChats = false;
@@ -446,7 +461,81 @@
     }
   }
 
+  async function openModuleDialog({ confirmModuleKey: id, confirmModuleChat: chatId, confirmModuleProject: proj }) {
+    const findGroup = () => state.opsGroups.find(g => g.id === id && (g.chatId || "") === chatId
+      && (g.projectId || g.project || "") === proj);
+    const group = findGroup();
+    if (!group?.needsModuleConfirm || document.querySelector(".hud-module-dialog")) return;
+    const en = state.lang === "en";
+    const dialog = document.createElement("dialog");
+    dialog.className = "hud-module-dialog";
+    dialog.setAttribute("aria-label", en ? "Assign feature" : "功能归属");
+    dialog.textContent = en ? "Loading…" : "加载中…";
+    document.body.appendChild(dialog);
+    dialog.onclose = () => dialog.remove();
+    dialog.showModal();
+    const failure = en ? "Assignment failed" : "功能归属失败";
+    try {
+      const options = (await aiSummary?.featureOptions(proj)) || [];
+      if (!dialog.open) return;
+      const aliases = group.suggestedModules || [];
+      const startFresh = !options.length;
+      dialog.innerHTML = `<form>
+        <nav><button type="button" aria-pressed="${!startFresh}">${en ? "Match existing" : "匹配现有功能"}</button>
+          <button type="button" aria-pressed="${startFresh}">${en ? "Use new" : "使用新功能"}</button></nav>
+        <section${startFresh ? " hidden" : ""}>${options.length ? `<select size="5" aria-label="${en ? "Features" : "现有功能"}">${options.map(m => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("")}</select>`
+          : en ? "No features yet. Use new or file under Docs." : "暂无现有功能，可切换到「使用新功能」或点左下角「归入文档」。"}</section>
+        <section${startFresh ? "" : " hidden"}>${aliases.map(name => `<button type="button" class="hud-module-rec-btn" value="${esc(name)}">${en ? "Suggested: " : "推荐："}${esc(name)}</button>`).join("")}
+          <input class="hud-modal-input" placeholder="${en ? "Feature name" : "功能名称"}"></section>
+        <footer><button type="submit" class="btn btn-primary">${t("hud.confirm")}</button>
+          <button type="button">${t("hud.cancel")}</button><button type="submit" value="doc">${en ? "To Docs" : "归入文档"}</button></footer>
+        <output role="alert"></output></form>`;
+      const form = dialog.querySelector("form");
+      const [match, create] = form.querySelectorAll("nav button");
+      const [existing, fresh] = form.querySelectorAll("section");
+      const [confirm, cancel, doc] = form.querySelectorAll("footer button");
+      const input = form.querySelector("input"), list = form.querySelector("select");
+      const validate = () => { confirm.disabled = fresh.hidden ? !list?.value : !input.value.trim(); };
+      form.oninput = form.onchange = validate;
+      match.onclick = create.onclick = e => {
+        existing.hidden = e.currentTarget === create;
+        fresh.hidden = !existing.hidden;
+        match.setAttribute("aria-pressed", fresh.hidden);
+        create.setAttribute("aria-pressed", existing.hidden);
+        validate();
+      };
+      fresh.querySelectorAll("button").forEach(btn => {
+        btn.onclick = () => { input.value = btn.value; input.focus(); validate(); };
+      });
+      cancel.onclick = () => dialog.close();
+      validate();
+      form.onsubmit = async e => {
+        e.preventDefault();
+        const choice = e.submitter === doc ? { action: "doc" } : fresh.hidden
+          ? { action: "match", moduleId: list.value, aliases } : { action: "create", name: input.value.trim() };
+        form.inert = true;
+        try {
+          const result = await dispatch("memory.card.confirm_module", { projectId: proj, cardId: group.id,
+            cardKey: group.orgKey || group.id, turnId: group.turnId || "", chatId, ...choice });
+          if (!result.ok || result.data?.ok === false) throw new Error(result.error?.message || result.data?.error?.message || failure);
+          Object.assign(findGroup() || group, { needsModuleConfirm: false, suggestedModules: [] });
+          _hudStateEpoch += 1;
+          renderOpsGroups();
+          dialog.close();
+          toast(en ? "Feature assigned" : "已确认功能归属");
+        } catch (err) { form.querySelector("output").textContent = err.message; form.inert = false; }
+      };
+    } catch (err) { dialog.close(); toast(err.message, true); }
+  }
   function bindEvents() {
+    document.getElementById("btn-hud-memory").addEventListener("click", async () => {
+      try {
+        const result = await api().open_console_memory(state.selectedProjectId || "");
+        if (!result.ok) toast(result.error, true);
+      } catch (err) {
+        toast(String(err), true);
+      }
+    });
     document.querySelectorAll("[data-ops-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const next = btn.dataset.opsFilter === "changes" ? "changes" : "all";
@@ -512,129 +601,7 @@
     }
 
     // AI Summary modal state & controls
-    const aiSummaryModal = document.getElementById("hud-ai-summary-modal");
-    const aiSummaryTitleEl = document.getElementById("hud-ai-summary-title");
-    const aiSummaryMetaEl = document.getElementById("hud-ai-summary-meta");
-    const aiSummaryBodyEl = document.getElementById("hud-ai-summary-body");
-    const aiSummaryCopyBtn = document.getElementById("hud-ai-summary-copy");
-    const aiSummaryAppendBtn = document.getElementById("hud-ai-summary-append");
-    const aiSummaryCloseBtn = document.getElementById("hud-ai-summary-close");
-    const aiSummaryState = {
-      reqSeq: 0,
-      markdown: "",
-      projectId: "",
-      title: "",
-      estimatedTokens: 0,
-      appended: false,
-    };
-    const closeAiSummaryModal = () => {
-      aiSummaryState.reqSeq += 1;
-      if (aiSummaryModal) aiSummaryModal.classList.add("hidden");
-    };
-    const openAiSummaryModal = async (target) => {
-      if (!aiSummaryModal || !aiSummaryBodyEl) return;
-      const seq = ++aiSummaryState.reqSeq;
-      const proj = target.projectId || state.selectedProjectId || "";
-      aiSummaryState.markdown = "";
-      aiSummaryState.projectId = proj;
-      aiSummaryState.title = target.title || "";
-      aiSummaryState.estimatedTokens = 0;
-      aiSummaryState.appended = false;
-
-      if (aiSummaryTitleEl) {
-        aiSummaryTitleEl.textContent = target.title
-          ? `${t("hud.aiSummaryTitle")} · ${target.title}`
-          : t("hud.aiSummaryTitle");
-      }
-      if (aiSummaryMetaEl) {
-        aiSummaryMetaEl.textContent = "";
-        aiSummaryMetaEl.classList.add("hidden");
-      }
-      aiSummaryBodyEl.innerHTML = `<div class="hud-ai-summary-status">${esc(t("hud.aiSummaryLoading"))}</div>`;
-      if (aiSummaryCopyBtn) aiSummaryCopyBtn.disabled = true;
-      if (aiSummaryAppendBtn) {
-        aiSummaryAppendBtn.disabled = true;
-        aiSummaryAppendBtn.textContent = t("hud.aiSummaryAppend");
-        aiSummaryAppendBtn.removeAttribute("title");
-      }
-      aiSummaryModal.classList.remove("hidden");
-
-      const res = await dispatch("hud.ai_summary", {
-        scope: target.scope,
-        key: target.key,
-        cardId: target.cardId || "",
-        chatId: target.chatId || "",
-        title: target.title || "",
-        projectId: proj,
-        lang: state.lang,
-      });
-      if (seq !== aiSummaryState.reqSeq || aiSummaryModal.classList.contains("hidden")) return;
-
-      const data = res.ok ? res.data : null;
-      if (data && data.ok && data.markdown) {
-        aiSummaryState.markdown = String(data.markdown);
-        aiSummaryState.estimatedTokens = Number(data.estimatedTokens || 0);
-        aiSummaryBodyEl.innerHTML = `<pre class="hud-ai-summary-pre">${esc(aiSummaryState.markdown)}</pre>`;
-        if (aiSummaryMetaEl) {
-          const modelLabel = data.model
-            ? (window.formatModelLabel ? window.formatModelLabel({ model: data.model, lang: state.lang }) : String(data.model))
-            : "AI";
-          aiSummaryMetaEl.textContent = t("hud.aiSummaryMeta", {
-            model: modelLabel,
-            turns: Number(data.turnCount || 1),
-            tokens: fmtTok(aiSummaryState.estimatedTokens),
-          });
-          aiSummaryMetaEl.classList.remove("hidden");
-        }
-        if (aiSummaryCopyBtn) aiSummaryCopyBtn.disabled = false;
-        if (aiSummaryAppendBtn) {
-          if (aiSummaryState.projectId) {
-            aiSummaryAppendBtn.disabled = false;
-          } else {
-            aiSummaryAppendBtn.disabled = true;
-            aiSummaryAppendBtn.title = t("hud.aiSummaryNoProject");
-          }
-        }
-      } else {
-        const errCode = data?.error?.code || res.error?.code || "";
-        const errMsg = data?.error?.message
-          || res.error?.message
-          || (errCode === "ai_model_not_ready" ? t("hud.aiSummaryNotReady") : t("hud.aiSummaryFail"));
-        aiSummaryBodyEl.innerHTML = `<div class="hud-ai-summary-status is-error">${esc(errMsg)}</div>`;
-      }
-    };
-
-    aiSummaryCloseBtn?.addEventListener("click", closeAiSummaryModal);
-    aiSummaryModal?.addEventListener("click", (e) => {
-      if (e.target === aiSummaryModal) closeAiSummaryModal();
-    });
-    aiSummaryCopyBtn?.addEventListener("click", async () => {
-      if (!aiSummaryState.markdown) return;
-      const bridge = api();
-      const copyRes = bridge?.copy_text ? await bridge.copy_text(aiSummaryState.markdown) : null;
-      if (copyRes && copyRes.ok) {
-        toast(t("hud.aiSummaryCopyOk", { tokens: fmtTok(aiSummaryState.estimatedTokens) }));
-      } else {
-        toast(t("hud.copyFail"), true);
-      }
-    });
-    aiSummaryAppendBtn?.addEventListener("click", async () => {
-      if (!aiSummaryState.markdown || !aiSummaryState.projectId || aiSummaryState.appended) return;
-      aiSummaryAppendBtn.disabled = true;
-      const res = await dispatch("hud.ai_summary.append_memory", {
-        projectId: aiSummaryState.projectId,
-        markdown: aiSummaryState.markdown,
-        title: aiSummaryState.title || "",
-      });
-      if (res.ok && res.data && res.data.ok !== false) {
-        aiSummaryState.appended = true;
-        aiSummaryAppendBtn.textContent = t("hud.aiSummaryAppended");
-        toast(t("hud.aiSummaryAppendOk", { section: res.data.section || "已定决策" }));
-      } else {
-        aiSummaryAppendBtn.disabled = false;
-        toast(res.data?.error?.message || res.error?.message || t("hud.aiSummaryAppendFail"), true);
-      }
-    });
+    aiSummary?.bindEvents();
 
     // Custom right-click context menu for Level-1 chat headers, Level-2 cards, and empty list area
     const ctxMenu = document.getElementById("hud-ctx-menu");
@@ -666,12 +633,13 @@
       if (cardEl) {
         ctxTarget = {
           scope: "card",
+          mode: cardEl.dataset.hasAiSummary === "1" ? "view" : "generate",
           key: cardEl.dataset.ctxCardKey || "",
           cardId: cardEl.dataset.ctxCardId || "",
           title: cardEl.dataset.ctxCardTitle || "",
           turnId: cardEl.dataset.ctxTurnId || "",
           chatId: cardEl.dataset.ctxChatId || "",
-          projectId: cardEl.dataset.ctxProjectId || state.selectedProjectId || "",
+          projectId: cardEl.dataset.ctxProjectId || "",
           actIds: (cardEl.dataset.ctxActIds || "").split(",").filter(Boolean),
           cpIds: (cardEl.dataset.ctxCpIds || "").split(",").filter(Boolean),
           note: cardEl.dataset.cardNote || "",
@@ -683,7 +651,7 @@
           e.clientX,
           e.clientY,
           `
-          <button type="button" class="hud-ctx-item" data-ctx-action="ai-summary">${esc(t("hud.ctxAiSummary"))}</button>
+          <button type="button" class="hud-ctx-item" data-ctx-action="ai-summary">${esc(t(ctxTarget.mode === "view" ? "hud.aiView" : "hud.aiGenerate"))}</button>
           <div class="hud-ctx-sep"></div>
           <button type="button" class="hud-ctx-item" data-ctx-action="note">${esc(noteLabel)}</button>
           <button type="button" class="hud-ctx-item" data-ctx-action="rename">${esc(t("hud.ctxRenameCard"))}</button>
@@ -729,12 +697,17 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (aiSummary?.closeOwner()) {
+          e.preventDefault();
+          aiSummary.focusOwnerButton();
+          return;
+        }
         hideCtxMenu();
         if (cardMarks && cardMarks.isNoteModalOpen && cardMarks.isNoteModalOpen()) {
           cardMarks.closeNoteModal();
         }
-        if (aiSummaryModal && !aiSummaryModal.classList.contains("hidden")) {
-          closeAiSummaryModal();
+        if (aiSummary?.isOpen()) {
+          aiSummary.close();
         }
       }
     });
@@ -754,7 +727,7 @@
           return;
         }
         if (action === "ai-summary") {
-          openAiSummaryModal(target);
+          aiSummary?.open(target);
           return;
         }
         if (action === "handoff") {
@@ -845,6 +818,8 @@
 
     document.body.addEventListener("click", async (e) => {
       if (!e.target.closest("#hud-ctx-menu")) hideCtxMenu();
+      const bubble = e.target.closest(".hud-module-bubble");
+      if (bubble) { e.stopPropagation(); return openModuleDialog(bubble.dataset); }
       const openArchBtn = e.target.closest("[data-open-archive]");
       if (openArchBtn) {
         await openArchiveViewer();

@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from ..settings import read_json
-from . import ai_reviewer
+from . import ai_reviewer, project_memory_distiller
 from .config import redact_secrets
 from .hub_hud_ops import _hud_checkpoint_store
 from .hud_org import apply_hud_org, load_hud_org
@@ -307,29 +307,26 @@ def _hud_ai_summary(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
     def failure(code: str, message: str) -> dict[str, Any]:
         return {"ok": False, "error": {"code": code, "message": message}}
 
+    scope = str(request.get("scope") or "").strip()
+    key = str(request.get("key") or "").strip()
+    if scope == "card":
+        return project_memory_distiller.distill_card_memory(
+            directory, str(request.get("projectId") or "").strip() or project_memory_distiller.UNASSIGNED,
+            key, str(request.get("chatId") or "").strip(),
+            card_id=str(request.get("cardId") or "").strip(), turn_id=str(request.get("turnId") or "").strip(),
+            mode=request.get("mode") or "generate", force=request.get("force") is True,
+        )
     ready, cfg, _ = ai_reviewer.is_flash_model_ready(directory)
     if not ready or cfg is None:
         return failure("ai_model_not_ready", "请先在控制台配置并测通轻量小模型。")
-    scope = str(request.get("scope") or "").strip()
-    key = str(request.get("key") or "").strip()
-    if scope not in ("chat", "card") or not key:
+    if scope != "chat" or not key:
         return failure("invalid_request", "请选择要总结的对话或卡片。")
     lang = str(request.get("lang") or "zh-CN")
     cards, by_job, links = _hud_ai_cards(directory, lang)
     chat_id = str(request.get("chatId") or "").strip()
     if chat_id:
         cards = [card for card in cards if card.get("chatId") == chat_id]
-    if scope == "chat":
-        selected = [card for card in cards if card.get("chatKey") == key]
-    else:
-        card_id = str(request.get("cardId") or key).strip()
-        selected = [card for card in cards if card["id"] == card_id]
-        if not selected:
-            selected = [card for card in cards if card.get("orgKey") == key]
-        if len(selected) > 1 and request.get("projectId"):
-            selected = [card for card in selected if (card.get("projectId") or card.get("project")) == request["projectId"]]
-        if len(selected) != 1:
-            selected = []
+    selected = [card for card in cards if card.get("chatKey") == key]
     if not selected:
         return failure("summary_scope_not_found", "找不到要总结的对话或卡片。")
 
