@@ -117,15 +117,17 @@ class CardSyncSchedulerTests(unittest.TestCase):
         self.assertTrue(store.finish_attempt(self.base, job))
         self.assertEqual(self.state("ops_1")["status"], "partial")
 
-    def test_conversation_epoch_requires_exact_turn_not_history(self):
-        self.write("", "A")
-        store.queue_card(self.base, "c", "turn:A@2", "A@2")
+    def test_conversation_rid_requires_exact_turn_not_history(self):
+        rid1 = "1111000000000001"
+        rid2 = "1111000000000002"
+        self.write("", rid1)
+        store.queue_card(self.base, "c", f"turn:{rid2}", rid2)
         scheduler.run_due_once(self.base)
         self.collect.assert_called_once()
-        self.assertEqual(self.state("turn:A@2")["status"], "retrying")
-        self.collect.side_effect = lambda *_: self.write("", "A@2")
-        scheduler.run_due_once(self.base, now=self.state("turn:A@2")["next_attempt_at"])
-        self.assertEqual(self.state("turn:A@2")["status"], "done")
+        self.assertEqual(self.state(f"turn:{rid2}")["status"], "retrying")
+        self.collect.side_effect = lambda *_: self.write("", rid2)
+        scheduler.run_due_once(self.base, now=self.state(f"turn:{rid2}")["next_attempt_at"])
+        self.assertEqual(self.state(f"turn:{rid2}")["status"], "done")
 
     def test_failed_capture_retries_even_with_stored_body(self):
         self.enqueue("ops_1")
@@ -196,7 +198,7 @@ class CardSyncSchedulerTests(unittest.TestCase):
         scheduler.run_due_once(self.base, now=wake_at)
         scheduler.run_due_once(self.base, now=wake_at)
         self.assertEqual(self.state("ops_1")["reason"], "awaiting_consent")
-        self.snapshot.return_value = {"turnId": "A"}
+        self.snapshot.return_value = {"turnId": "A", "identityStatus": "confirmed"}
         self.wake.reset_mock()
         scheduler.enqueue_card_sync(self.base, chat_id="c", settled=True)
         self.wake.assert_called_once_with(self.base)
@@ -239,7 +241,7 @@ class CardSyncSchedulerTests(unittest.TestCase):
                 self.assertTrue(sleeping.wait(2))
                 self.assertEqual(self.state("ops_1")["status"], "waiting")
                 self.collect.assert_not_called()
-                self.snapshot.return_value = {"turnId": "A"}
+                self.snapshot.return_value = {"turnId": "A", "identityStatus": "confirmed"}
                 scheduler.enqueue_card_sync(self.base, chat_id="c", settled=True)
                 worker.join(2)
                 self.assertFalse(worker.is_alive())
@@ -250,33 +252,33 @@ class CardSyncSchedulerTests(unittest.TestCase):
                     signal.set()
                     worker.join(2)
 
-    def test_identical_prompt_and_reply_preserve_distinct_epochs(self):
+    def test_identical_prompt_and_reply_preserve_distinct_rids(self):
+        rid1 = "2222000000000001"
+        rid2 = "2222000000000002"
         first = transcripts.upsert_turns(
             self.base, chat_id="c",
-            turns=[{"turn_id": "A", "user_text": "ping", "assistant_text": "pong"}],
+            turns=[{"rid": rid1, "user_text": "ping", "assistant_text": "pong"}],
         )
         second = transcripts.upsert_turns(
             self.base, chat_id="c",
-            turns=[{"turn_id": "A@2", "user_text": "ping", "assistant_text": "pong"}],
+            turns=[{"rid": rid2, "user_text": "ping", "assistant_text": "pong"}],
         )
         dup = transcripts.upsert_turns(
             self.base, chat_id="c",
-            turns=[{"turn_id": "A@2", "user_text": "ping", "assistant_text": "pong"}],
+            turns=[{"rid": rid2, "user_text": "ping", "assistant_text": "pong"}],
         )
         self.assertEqual(first["inserted"], 1)
         self.assertEqual(second["inserted"], 1)
         self.assertEqual(dup["inserted"], 0)
         with closing(sqlite3.connect(self.base / "chat_transcripts.sqlite3")) as conn:
-            tids = [r[0] for r in conn.execute("SELECT turn_id FROM chat_turns WHERE chat_id='c' ORDER BY id")]
-        self.assertEqual(tids, ["A", "A@2"])
+            rids = [r[0] for r in conn.execute("SELECT rid FROM chat_turns WHERE chat_id='c' ORDER BY id")]
+        self.assertEqual(rids, [rid1, rid2])
 
-    def test_targeted_retry_collects_epoch_virtual_turn(self):
+    def test_targeted_retry_collects_native_rid_virtual_turn(self):
         import asyncio
-        from backend.gemini_bridge.gembridge_ext import gemini_chat_probe
 
-        base_tid = gemini_chat_probe.compute_turn_id("c", "ping")
-        epoch_tid = f"{base_tid}@2"
-        fake_turns = [{"user_text": "ping", "assistant_text": "pong"}]
+        rid = "3333000000000001"
+        fake_turns = [{"rid": rid, "user_text": "ping", "assistant_text": "pong", "turn_status": "settled"}]
 
         async def fake_wait(*_args, **_kwargs):
             return list(fake_turns), "Title"
@@ -285,23 +287,21 @@ class CardSyncSchedulerTests(unittest.TestCase):
             turns, title, found = asyncio.run(
                 host_chat_sync._collect_turns_from_tab(
                     None, self.base, set(), "c", 9999999999.0,
-                    targeted=True, cards=(f"turn:{epoch_tid}",), target_ids=(epoch_tid,),
+                    targeted=True, cards=(f"turn:{rid}",), target_ids=(rid,),
                 )
             )
         self.assertEqual(title, "Title")
         self.assertFalse(found)
         self.assertEqual(len(turns), 1)
-        self.assertEqual(turns[0]["turn_id"], epoch_tid)
+        self.assertEqual(turns[0]["rid"], rid)
 
-    def test_targeted_retry_collects_multiple_epochs_same_prompt(self):
+    def test_targeted_retry_collects_multiple_rids_same_prompt(self):
         import asyncio
-        from backend.gemini_bridge.gembridge_ext import gemini_chat_probe
 
-        base_tid = gemini_chat_probe.compute_turn_id("c", "ping")
-        ep2, ep3 = f"{base_tid}@t7u2p0", f"{base_tid}@t7u2p1"
+        rid1, rid2 = "3333000000000002", "3333000000000003"
         fake_turns = [
-            {"user_text": "ping", "assistant_text": "r1"},
-            {"user_text": "ping", "assistant_text": "r2"},
+            {"rid": rid1, "user_text": "ping", "assistant_text": "r1", "turn_status": "settled"},
+            {"rid": rid2, "user_text": "ping", "assistant_text": "r2", "turn_status": "settled"},
         ]
 
         async def fake_wait(*_args, **_kwargs):
@@ -311,17 +311,18 @@ class CardSyncSchedulerTests(unittest.TestCase):
             turns, _, _ = asyncio.run(
                 host_chat_sync._collect_turns_from_tab(
                     None, self.base, set(), "c", 9999999999.0,
-                    targeted=True, cards=(f"turn:{ep3}", f"turn:{ep2}"), target_ids=(ep3, ep2),
+                    targeted=True, cards=(f"turn:{rid2}", f"turn:{rid1}"), target_ids=(rid2, rid1),
                 )
             )
-        self.assertEqual([t["turn_id"] for t in turns], [ep2, ep3])
+        self.assertEqual([t["rid"] for t in turns], [rid1, rid2])
 
-    def test_epoch_turn_attachments_match_saved_media(self):
+    def test_rid_turn_attachments_match_saved_media(self):
         import asyncio
 
+        rid = "4444000000000001"
         rel_path = transcripts.save_chat_media_bytes(self.base, b"\x89PNG\r\n\x1a\n", ext="png")
         turn = {
-            "turn_id": "A@2",
+            "rid": rid,
             "user_text": "ping",
             "assistant_text": "pong",
             "raw_media": [{"role": "assistant", "url": "https://example.com/a.png"}],
@@ -334,13 +335,13 @@ class CardSyncSchedulerTests(unittest.TestCase):
                 9999999999.0, {},
             )
         )
-        self.assertEqual(missing.get("turn:A@2", ""), "")
+        self.assertEqual(missing.get(f"turn:{rid}", ""), "")
 
     def test_hidden_ops_actions_excluded_from_card_id_alignment(self):
-        from gemini_bridge.gembridge_ext import gemini_chat_probe
+        from gemini_bridge.gembridge_ext import host_chat_grouping
 
         cid = "hidden_chat"
-        tid = gemini_chat_probe.compute_turn_id(cid, "check files")
+        rid = "5555000000000001"
         with closing(sqlite3.connect(self.base / "control.sqlite3")) as conn:
             conn.executescript("""
                 DROP TABLE activity;
@@ -349,16 +350,16 @@ class CardSyncSchedulerTests(unittest.TestCase):
             conn.executemany(
                 "INSERT INTO activity VALUES (?,?,?,?,?)",
                 [
-                    (10, cid, tid, "check files", "policy.save"),
-                    (11, cid, tid, "check files", "policy.update"),
-                    (12, cid, tid, "check files", "read_file"),
+                    (10, cid, rid, "check files", "policy.save"),
+                    (11, cid, rid, "check files", "policy.update"),
+                    (12, cid, rid, "check files", "read_file"),
                 ],
             )
             conn.commit()
             self.assertEqual(hub_chat_ops._recent_chat_groups(conn, cid), {"ops_12"})
-        self.assertEqual(scheduler._target(self.base, cid, "", tid), ("ops_12", tid))
-        turns = [{"user_text": "check files", "assistant_text": "done"}]
-        host_chat_sync._assign_turn_groups(self.base, cid, turns)
+        self.assertEqual(scheduler._target(self.base, cid, "", rid), ("ops_12", rid))
+        turns = [{"rid": rid, "user_text": "check files", "assistant_text": "done"}]
+        host_chat_grouping.assign_turn_ownership_and_batches(self.base, cid, turns)
         self.assertEqual(turns[0]["task_group_id"], "ops_12")
 
     def test_wait_reason_blocks_on_active_tool_calls_and_ambiguous_generation(self):

@@ -1,6 +1,6 @@
 "use strict";
 
-window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispatch, api, toast }) {
+window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispatch, api, toast, onBeforeDomUpdate }) {
   const { ENGINE_META } = window.gbLabels;
   const uiCommon = (typeof window !== "undefined" && window.GBUiCommon) || {};
   const fmtTokDetail = uiCommon.fmtTokDetail || (() => "");
@@ -295,6 +295,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const footerHtml = buildWaterfallFooterHtml();
       const emptySig = `empty|${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}|${state.opsHasMoreChats ? 1 : 0}|${state.opsLoadingMoreChats ? 1 : 0}|${state.hudPageSize || 20}`;
       if (hudListSignatures.get(list) === emptySig) return;
+      if (typeof onBeforeDomUpdate === "function") onBeforeDomUpdate();
       const archBtn = state.opsArchivedCount > 0
         ? `<div style="margin-top:8px;"><button type="button" class="btn btn-secondary btn-xs" data-open-archive="1">${esc(t("hud.viewArchivedBtn", { count: state.opsArchivedCount }))}</button></div>`
         : "";
@@ -527,12 +528,22 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       const usageTip = buildTurnUsageTooltip(g.usageSummary);
       const baseTitleTip = g.turnPrompt || g.title;
       const titleTooltip = usageTip ? `${baseTitleTip}\n${usageTip}` : baseTitleTip;
-      const orgKey = g.orgKey;
+      const orgKey = g.orgKey || g.turnId || g.id || "";
+      const starred = Boolean(g.starred);
+      const note = String(g.note || "").trim();
+      const starTitle = state.lang === "en"
+        ? (starred ? "Remove star" : "Star card")
+        : (starred ? "取消收藏" : "收藏任务");
+      const noteCornerLabel = state.lang === "en" ? "Edit note" : "查看或编辑备注";
+      const starSvg = '<svg class="tl-star-svg" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l1.98 4.02 4.44.64-3.21 3.13.76 4.42L8 11.62l-3.97 2.09.76-4.42L1.58 6.16l4.44-.64L8 1.5z" stroke-linejoin="round" stroke-linecap="round"/></svg>';
+      const noteCornerHtml = note
+        ? `<button type="button" class="tl-card-note-corner" data-card-note-corner="${esc(orgKey)}" aria-label="${esc(noteCornerLabel)}"><svg viewBox="0 0 17 17" aria-hidden="true"><path d="M17 0 L17 10 A7 7 0 0 1 10 17 L0 17 Z" fill="currentColor"/></svg></button>`
+        : "";
       const actIds = (g.steps || []).map((s) => s.id).filter(Boolean).join(",");
       const cpIds = (g.checkpointIds || []).join(",");
 
       return `
-      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ops-toggle="${esc(g.id)}" data-ops-default-open="${defaultOpen ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(g.id)}" data-ctx-card-title="${esc(g.title)}" data-ctx-turn-id="${esc(g.turnId || "")}" data-ctx-chat-id="${esc(g.chatId || "")}" data-ctx-act-ids="${esc(actIds)}" data-ctx-cp-ids="${esc(cpIds)}">
+      <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ops-toggle="${esc(g.id)}" data-ops-default-open="${defaultOpen ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(g.id)}" data-ctx-card-title="${esc(g.title)}" data-ctx-turn-id="${esc(g.turnId || "")}" data-ctx-chat-id="${esc(g.chatId || "")}" data-ctx-act-ids="${esc(actIds)}" data-ctx-cp-ids="${esc(cpIds)}"${note ? ` data-card-note="${esc(note)}"` : ""}>
         <div class="tl-card-head">
           <span class="tl-card-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
           <div class="tl-card-title" title="${esc(titleTooltip)}">${esc(g.title)}</div>
@@ -543,11 +554,13 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
           ${filesPill}
           ${chatPill}
           <span class="tl-card-inline-actions">
+            <button type="button" class="tl-card-star-btn${starred ? " is-starred" : ""}" data-card-star="${esc(orgKey)}" aria-pressed="${starred ? "true" : "false"}" aria-label="${esc(starTitle)}" title="${esc(starTitle)}">${starSvg}</button>
             <button type="button" class="btn btn-secondary btn-xs" data-ops-detail="${esc(g.id)}">${esc(t("hud.detailShort"))}</button>
           </span>
         </div>
         <div class="collapse-slot" data-collapse-body>${expandedBody}</div>
         ${collapsedPreview}
+        ${noteCornerHtml}
       </div>`;
     };
 
@@ -565,7 +578,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         const uSig = u && typeof u === "object"
           ? `${u.totalTokens ?? ""}/${u.inputTokens ?? ""}/${u.outputTokens ?? ""}/${u.cachedTokens ?? ""}/${u.engine ?? ""}/${_quotaSig(u.quotaAfter)}`
           : "";
-        out += `\n${tr.id || ""}\x1f${tr.orgKey || ""}\x1f${tr.turnId || ""}\x1f${tr.chatId || ""}\x1f${tr.status || ""}\x1f${tr.active || tr.isActive ? 1 : 0}\x1f${tr.hasError ? 1 : 0}\x1f${tr.chatCanCatchUp ? 1 : 0}\x1f${tr.fileCount || 0}\x1f${tr.updatedAt || ""}\x1f${tr.title || ""}\x1f${tr.turnPrompt || ""}\x1f${tr.summary || ""}\x1f${tr.uiSummary || ""}\x1f${uSig}\x1f${steps.length}\x1f${cpLen}`;
+        out += `\n${tr.id || ""}\x1f${tr.orgKey || ""}\x1f${tr.turnId || ""}\x1f${tr.chatId || ""}\x1f${tr.status || ""}\x1f${tr.active || tr.isActive ? 1 : 0}\x1f${tr.hasError ? 1 : 0}\x1f${tr.chatCanCatchUp ? 1 : 0}\x1f${tr.fileCount || 0}\x1f${tr.updatedAt || ""}\x1f${tr.title || ""}\x1f${tr.turnPrompt || ""}\x1f${tr.summary || ""}\x1f${tr.uiSummary || ""}\x1f${tr.starred ? 1 : 0}\x1f${tr.note || ""}\x1f${uSig}\x1f${steps.length}\x1f${cpLen}`;
         for (let j = 0; j < steps.length; j++) {
           const s = steps[j];
           if (!s) continue;
@@ -630,6 +643,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
     const footerHtml = buildWaterfallFooterHtml();
     const listSignature = `${state.lang}|${filterMode}|${state.opsArchivedCount}|${allGroups.length}|${changedGroups.length}|${state.opsHasMoreChats ? 1 : 0}|${state.opsLoadingMoreChats ? 1 : 0}|${state.hudPageSize || 20}\n${bucketItems.map((item) => item.sig).join("\n")}`;
     if (hudListSignatures.get(list) === listSignature) return;
+    if (typeof onBeforeDomUpdate === "function") onBeforeDomUpdate();
 
     if (canReconcileDom(list)) {
       reconcileHudBuckets(list, bucketItems, listSignature, footerHtml);

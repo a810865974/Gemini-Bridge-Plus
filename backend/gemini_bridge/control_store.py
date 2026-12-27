@@ -21,6 +21,7 @@ from .command_policy import command_allow_options, command_prefix, valid_prefixe
 from .control_store_usage import (
     compact_sub_steps_json, fetch_rows_by_job_ids, is_stale_gemini_web_row, usage_row_to_dict,
 )
+from .gembridge_ext import turn_binding
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .note_routing import NoteRouting, Problem, stamp
 from .settings import read_json
@@ -176,6 +177,7 @@ class Store(NoteRouting):
         return holder
 
     def close(self) -> None:
+        turn_binding.detach_store(self)
         with self._conn_lock:
             self._closed = True
             self._pool_epoch += 1
@@ -421,6 +423,8 @@ class Store(NoteRouting):
                     PRAGMA user_version = 2;
                     COMMIT;
                 """)
+                turn_binding.ensure_tables(db)
+                db.commit()
                 usage_cols = {
                     row[1] for row in db.execute("PRAGMA table_info(engine_usage_records)").fetchall()
                 }
@@ -449,18 +453,24 @@ class Store(NoteRouting):
 
     @contextmanager
     def tx(self):
-        with self._borrow_conn(readonly=False) as db:
-            deadline = time.monotonic() + self._TX_BEGIN_MAX_ELAPSED
-            for delay in (*self._TX_BEGIN_BACKOFFS, None):
-                try:
-                    db.execute("BEGIN IMMEDIATE")
-                    break
-                except sqlite3.OperationalError as exc:
-                    if not _is_sqlite_busy(exc) or delay is None or time.monotonic() >= deadline:
-                        raise
-                    time.sleep(delay)
-            with db:
-                yield db
+        committed = False
+        turn_binding.enter_tx(self)
+        try:
+            with self._borrow_conn(readonly=False) as db:
+                deadline = time.monotonic() + self._TX_BEGIN_MAX_ELAPSED
+                for delay in (*self._TX_BEGIN_BACKOFFS, None):
+                    try:
+                        db.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_sqlite_busy(exc) or delay is None or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(delay)
+                with db:
+                    yield db
+                committed = True
+        finally:
+            turn_binding.exit_tx(self, committed=committed)
 
     def read_tx(self):
         return self.read_snapshot()
@@ -494,6 +504,9 @@ class Store(NoteRouting):
     def _promote_draft_calls(db, instance, draft_path, path):
         # Reconcile the provisional UIA sample in the same transaction as the ticket.
         chat_id = path.rsplit("/", 1)[-1]
+        turn_binding.clear_draft_conflict_pending(
+            db, instance=instance, draft_path=draft_path, target_chat_id=chat_id,
+        )
         db.execute(
             """UPDATE active_tool_calls SET chat_title=NULL, turn_id=NULL, turn_prompt=NULL
                WHERE instance=? AND chat_path=? AND observed_chat_id IS NOT NULL AND observed_chat_id<>?""",
@@ -1011,13 +1024,22 @@ class Store(NoteRouting):
     ):
         if call is not None:
             chat_id, chat_title, turn_id, turn_prompt = Store._call_context(call)
-        db.execute(
+        elif call_id and not (chat_id and turn_id):
+            row = db.execute("SELECT * FROM active_tool_calls WHERE id=? LIMIT 1", (call_id,)).fetchone()
+            if row is not None:
+                c_chat, c_title, c_turn, c_prompt = Store._call_context(row)
+                chat_id, chat_title = chat_id or c_chat, chat_title or c_title
+                turn_id = turn_id if turn_id is not None else c_turn
+                turn_prompt = turn_prompt or c_prompt
+        cur = db.execute(
             """INSERT INTO activity(aid,cid,project,action,status,created,summary,log,
                chat_id,chat_title,turn_id,turn_prompt,call_id,started,job_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (aid, cid, project, action, status, time.time(), summary, log, chat_id, chat_title,
              turn_id, turn_prompt, call_id, call["started"] if call is not None else None,
              call["job_id"] if call is not None and "job_id" in call.keys() else None),
         )
+        if chat_id and turn_id and cur.lastrowid:
+            turn_binding.on_activity_inserted(db, chat_id=chat_id, turn_id=turn_id, action=action, seq=cur.lastrowid)
 
     @staticmethod
     def _approval_chat_id(db, *, session_token=None, snapshot=None) -> str | None:
@@ -1329,43 +1351,9 @@ class Store(NoteRouting):
         chat_path=None, chat_title=None, turn_id=None, turn_prompt=None,
         connection_id=None, job_id=None,
     ):
-        provisional = not chat_path or chat_path.startswith("draft:")
-        observed = None
-        if provisional or not (chat_title and turn_id and turn_prompt):
-            try:
-                from .gembridge_ext.gemini_chat_probe import (
-                    get_active_gemini_chat,
-                    notify_turn_tool_start,
-                    parse_gemini_chat_url,
-                )
-
-                ctx = get_active_gemini_chat(max_age=0.25)
-                cid = ctx.get("chatId") or ""
-                if (not cid or (not provisional and parse_gemini_chat_url(chat_path) != cid)
-                        or (turn_id and ctx.get("turnId") != turn_id)
-                        or (turn_prompt and ctx.get("turnPrompt") != turn_prompt)):
-                    ctx = {}
-                elif not chat_path:
-                    chat_path = f"/app/{cid}"
-                elif provisional:
-                    # Keep the draft key for the authoritative chat_ticket UPDATE.
-                    observed = cid
-                if chat_title is None:
-                    chat_title = ctx.get("chatTitle") or None
-                if turn_prompt is None:
-                    turn_prompt = ctx.get("turnPrompt") or None
-                if cid and ctx:
-                    resolved_tid = notify_turn_tool_start(
-                        cid,
-                        turn_prompt or ctx.get("turnPrompt") or "",
-                        turn_id=turn_id or ctx.get("turnId") or "",
-                    )
-                    if turn_id is None and resolved_tid:
-                        turn_id = resolved_tid
-                elif turn_id is None:
-                    turn_id = ctx.get("turnId") or None
-            except Exception:
-                pass
+        chat_path, chat_title, turn_id, turn_prompt, observed, pending_meta = turn_binding.resolve_tool_start(
+            chat_path=chat_path, chat_title=chat_title, turn_id=turn_id, turn_prompt=turn_prompt,
+        )
         call_id = uuid.uuid4().hex
         db.execute(
             """INSERT INTO active_tool_calls(instance,id,project,action,started,summary,chat_path,
@@ -1374,6 +1362,8 @@ class Store(NoteRouting):
             (instance, call_id, project, action, time.time(), summary, chat_path, chat_title,
              turn_id, turn_prompt, connection_id, job_id, observed),
         )
+        if pending_meta and not turn_id:
+            turn_binding.record_pending_call(db, call_id=call_id, store=self, **pending_meta)
         return call_id
 
     def bind_local_job(self, instance, call_id, approval_id, cid):

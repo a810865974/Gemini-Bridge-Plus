@@ -118,25 +118,30 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         self.assertIn("cp_late", res["items"][0]["checkpointIds"])
 
     def test_long_thinking_pause_without_sequence_keeps_card(self) -> None:
-        probe.set_cached_gemini_chat("chat_short", turn_prompt="好的", is_generating=True, now=100)
+        rid = "00000000000000aa"
+        probe.set_cached_gemini_chat("chat_short", turn_id=rid, turn_prompt="好的", is_generating=True, now=100)
         first = probe.get_active_gemini_chat()["turnId"]
+        self.assertEqual(first, rid)
         probe.set_cached_gemini_chat("chat_short", now=101)
         probe.set_cached_gemini_chat("chat_short", now=126)
         self.assertEqual(probe.notify_turn_tool_start("chat_short", "好的"), first)
-        probe.set_cached_gemini_chat("chat_short", turn_prompt="好的", is_generating=True, now=127)
+        probe.set_cached_gemini_chat("chat_short", turn_id=rid, turn_prompt="好的", is_generating=True, now=127)
         self.assertEqual(probe.get_active_gemini_chat()["turnId"], first)
 
     def test_non_consecutive_repeated_short_prompt_mints_new_turn_id(self) -> None:
-        base = probe.compute_turn_id("chat_gap", "好的")
-        probe.set_cached_gemini_chat("chat_gap", turn_prompt="好的", is_generating=True, now=100.0)
+        rid1 = "1111111111111101"
+        rid_mid = "1111111111111102"
+        rid2 = "1111111111111103"
+        probe.set_cached_gemini_chat("chat_gap", turn_id=rid1, turn_prompt="好的", is_generating=True, now=100.0)
         tid1 = probe.get_active_gemini_chat()["turnId"]
-        probe.set_cached_gemini_chat("chat_gap", turn_prompt="好的", is_generating=False, now=105.0)
-        probe.set_cached_gemini_chat("chat_gap", turn_prompt="刚刚缓存有接上么", is_generating=False, now=120.0)
-        # Later turn repeats "好的" -> must mint a new epoch turnId instead of reusing tid1
-        probe.set_cached_gemini_chat("chat_gap", turn_prompt="好的", is_generating=True, now=140.0)
+        probe.set_cached_gemini_chat("chat_gap", turn_id=rid1, turn_prompt="好的", is_generating=False, now=105.0)
+        probe.set_cached_gemini_chat("chat_gap", turn_id=rid_mid, turn_prompt="刚刚缓存有接上么", is_generating=False, now=120.0)
+        # Later turn repeats "好的" with a new native RID -> distinct turnId without @epoch
+        probe.set_cached_gemini_chat("chat_gap", turn_id=rid2, turn_prompt="好的", is_generating=True, now=140.0)
         tid2 = probe.get_active_gemini_chat()["turnId"]
-        self.assertNotEqual(tid2, tid1)
-        self.assertTrue(tid2.startswith(f"{base}@"))
+        self.assertEqual(tid1, rid1)
+        self.assertEqual(tid2, rid2)
+        self.assertNotIn("@", tid2)
 
         base_ts = 1_760_000_000.0
         res = build_ops_groups(
@@ -149,64 +154,87 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
         self.assertEqual(res["count"], 2)
 
     def test_dom_turn_seq_change_splits_immediately_with_zero_delay(self) -> None:
+        rid1 = "2222222222222201"
+        rid2 = "2222222222222202"
         probe.set_cached_gemini_chat(
-            "chat_dom", turn_prompt="好的", is_generating=True, dom_turn_seq=1, tab_instance_id="tab_dom", now=300.0
+            "chat_dom", turn_id=rid1, turn_prompt="好的", is_generating=True,
+            dom_turn_seq=1, tab_instance_id="tab_dom", now=300.0,
         )
         tid1 = probe.get_active_gemini_chat()["turnId"]
+        self.assertEqual(tid1, rid1)
 
-        # Same prompt, same tabInstanceId, strictly increasing dom_turn_seq -> new turnId immediately
+        # Same prompt, same tabInstanceId, strictly increasing dom_turn_seq without RID -> enters pending immediately
         probe.set_cached_gemini_chat(
-            "chat_dom", turn_prompt="好的", is_generating=True, dom_turn_seq=2, tab_instance_id="tab_dom", now=300.0
+            "chat_dom", turn_prompt="好的", is_generating=True,
+            dom_turn_seq=2, tab_instance_id="tab_dom", now=300.0,
+        )
+        pending = probe.get_active_gemini_chat()
+        self.assertEqual(pending["turnId"], "")
+        self.assertEqual(pending["identityStatus"], "pending")
+
+        # Native RID confirmation completes the new turn with zero @epoch
+        probe.set_cached_gemini_chat(
+            "chat_dom", turn_id=rid2, turn_prompt="好的", is_generating=True,
+            dom_turn_seq=2, tab_instance_id="tab_dom", now=300.1,
         )
         tid2 = probe.get_active_gemini_chat()["turnId"]
+        self.assertEqual(tid2, rid2)
         self.assertNotEqual(tid2, tid1)
-        self.assertTrue(tid2.startswith(f"{tid1.partition('@')[0]}@"))
 
     def test_dom_turn_seq_rebases_after_tab_switch_and_reload(self) -> None:
+        rid1 = "3333333333333301"
+        rid2 = "3333333333333302"
         probe.set_cached_gemini_chat(
-            "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=1, tab_instance_id="tab_a", now=310.0
+            "chat_mt", turn_id=rid1, turn_prompt="好的", is_generating=True,
+            dom_turn_seq=1, tab_instance_id="tab_a", now=310.0,
         )
         tid1 = probe.get_active_gemini_chat()["turnId"]
 
-        # Different tabInstanceId -> must only update recorded (tab, seq), never split
+        # Different tabInstanceId with same RID -> never splits
         probe.set_cached_gemini_chat(
-            "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=5, tab_instance_id="tab_b", now=311.0
+            "chat_mt", turn_id=rid1, turn_prompt="好的", is_generating=True,
+            dom_turn_seq=5, tab_instance_id="tab_b", now=311.0,
         )
         self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
 
-        # Sequence reset/decrease on same tab -> never split
+        # Sequence reset/decrease on same tab with same RID -> never splits
         probe.set_cached_gemini_chat(
-            "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=1, tab_instance_id="tab_b", now=312.0
+            "chat_mt", turn_id=rid1, turn_prompt="好的", is_generating=True,
+            dom_turn_seq=1, tab_instance_id="tab_b", now=312.0,
         )
         self.assertEqual(probe.get_active_gemini_chat()["turnId"], tid1)
 
+        # Next turn advances seq and confirms with new native RID
         probe.set_cached_gemini_chat(
-            "chat_mt", turn_prompt="好的", is_generating=True, dom_turn_seq=2, tab_instance_id="tab_b", now=313.0
+            "chat_mt", turn_id=rid2, turn_prompt="好的", is_generating=True,
+            dom_turn_seq=2, tab_instance_id="tab_b", now=313.0,
         )
         tid2 = probe.get_active_gemini_chat()["turnId"]
+        self.assertEqual(tid2, rid2)
         self.assertNotEqual(tid2, tid1)
-        self.assertTrue(tid2.startswith(f"{tid1.partition('@')[0]}@"))
 
     def test_same_tab_same_dom_turn_seq_does_not_idle_split(self) -> None:
+        rid1 = "4444444444444401"
+        rid2 = "4444444444444402"
         probe.set_cached_gemini_chat(
-            "chat_seq_hold", turn_prompt="胶囊不变，算了", is_generating=True,
+            "chat_seq_hold", turn_id=rid1, turn_prompt="胶囊不变，算了", is_generating=True,
             dom_turn_seq=10, tab_instance_id="uia-desktop", now=500.0,
         )
         tid1 = probe.get_active_gemini_chat()["turnId"]
         probe.set_cached_gemini_chat("chat_seq_hold", is_generating=False, now=500.5)
         probe.set_cached_gemini_chat(
-            "chat_seq_hold", turn_prompt="胶囊不变，算了", is_generating=False,
+            "chat_seq_hold", turn_id=rid1, turn_prompt="胶囊不变，算了", is_generating=False,
             dom_turn_seq=10, tab_instance_id="uia-desktop", now=525.0,
         )
         self.assertEqual(probe.notify_turn_tool_start("chat_seq_hold", "胶囊不变，算了"), tid1)
-        # Once dom_turn_seq advances to 11, it splits immediately
+        # Once dom_turn_seq advances to 11 with new RID, it splits immediately
         probe.set_cached_gemini_chat(
-            "chat_seq_hold", turn_prompt="胶囊不变，算了", is_generating=True,
+            "chat_seq_hold", turn_id=rid2, turn_prompt="胶囊不变，算了", is_generating=True,
             dom_turn_seq=11, tab_instance_id="uia-desktop", now=530.0,
         )
         tid2 = probe.get_active_gemini_chat()["turnId"]
+        self.assertEqual(tid2, rid2)
         self.assertNotEqual(tid2, tid1)
-        self.assertTrue(tid2.startswith(f"{tid1.partition('@')[0]}@"))
 
     def test_late_completed_agent_job_status_does_not_bump_old_card_to_top(self) -> None:
         base_ts = 1_760_000_000.0
@@ -256,7 +284,8 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
             try:
                 def start(seq):
                     probe.set_cached_gemini_chat(
-                        "chat_store", turn_prompt="好的", dom_turn_seq=seq, tab_instance_id="tab",
+                        "chat_store", turn_id=f"555555555555550{seq}", turn_prompt="好的",
+                        dom_turn_seq=seq, tab_instance_id="tab",
                     )
                     with store.tx() as db:
                         key = store.start_tool_call(db, "inst1", "proj_a", "read_file", chat_path="/app/chat_store")
@@ -271,7 +300,7 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_dashboard_does_not_overwrite_desktop_observation(self) -> None:
+    def test_dashboard_rejects_chat_state_and_preserves_desktop_observation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             probe.set_cached_gemini_chat("desktop", turn_prompt="继续")
             before = probe.peek_cached_gemini_chat()
@@ -279,7 +308,13 @@ class TestTurnEpochAndGrouping(unittest.TestCase):
                 {"v": 1, "op": "dashboard.get", "chatPath": "/app/other", "chatState": {"chatId": "other"}},
                 directory=Path(td),
             )
-            self.assertTrue(reply["ok"])
+            self.assertFalse(reply["ok"])
+            self.assertEqual(reply["error"]["code"], "invalid_request")
+            ok_reply = native_host.dispatch(
+                {"v": 1, "op": "dashboard.get", "chatPath": "/app/other"},
+                directory=Path(td),
+            )
+            self.assertTrue(ok_reply["ok"])
             self.assertEqual(probe.peek_cached_gemini_chat(), before)
 
     def test_store_events_without_call_do_not_inherit_foreground(self) -> None:

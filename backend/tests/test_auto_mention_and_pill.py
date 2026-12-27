@@ -37,6 +37,10 @@ def _blank_focused_snap(
     editor_text: str = "",
     has_mention: bool = False,
     is_generating: bool = False,
+    turn_id: str = "",
+    dom_turn_seq: int | None = None,
+    tab_instance_id: str = "",
+    submission_seq: int = 0,
 ) -> EditorProbeSnapshot:
     return EditorProbeSnapshot(
         chat_key=chat_key,
@@ -47,6 +51,10 @@ def _blank_focused_snap(
         has_mention=has_mention,
         is_generating=is_generating,
         window_foreground=foreground,
+        turn_id=turn_id,
+        dom_turn_seq=dom_turn_seq,
+        tab_instance_id=tab_instance_id,
+        submission_seq=submission_seq,
     )
 
 
@@ -142,34 +150,78 @@ class TestAutoMentionStateMachine(unittest.TestCase):
                 now=10.5,
             )
         )
-        # 3. User backspaces '@ArcPilot ' without sending -> suddenly blank -> suppressed!
-        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=13.0))
-        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=20.0))
+        # 3. User deletes '@ArcPilot ' (even quickly or while generating/backspacing) -> stays suppressed for this turn!
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="@ArcP"), now=10.7))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="@A"), now=10.8))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=10.9))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=20.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=False), now=25.0))
 
-        # 4a. Sending clears backoff but injection waits for generation to stop.
-        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=22.0))
-        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=22.2))
+        # 4a. Flickering is_generating during active tool calls does NOT re-inject in the same turn.
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), has_active_calls=True, now=26.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=False), has_active_calls=True, now=27.0))
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), has_active_calls=True, now=28.0))
+
+        # 4b. User types real body text and sends -> pre-injects immediately ONCE, and delayed pending/RID arrival binds without double-injecting.
+        r1 = "a1b2c3d4e5f60001"
+        r2 = "a1b2c3d4e5f60002"
+        r3 = "a1b2c3d4e5f60003"
+        r4 = "a1b2c3d4e5f60004"
+        r5 = "a1b2c3d4e5f60005"
         self.assertFalse(
-            sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="@ArcPilot ", has_mention=True), now=22.5)
+            sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="next question", dom_turn_seq=1, tab_instance_id="t1", turn_id=r1, submission_seq=1), now=30.0)
         )
-        # Trigger suppression again
-        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=25.0))
-        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=28.0))
-
-        # 4b. Recovery via switching chat and coming back
-        sm.evaluate(_blank_focused_snap("/app/other_chat"), now=33.0)
-        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=36.0))
-
-        # Trigger suppression again
-        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=39.0))
-        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=42.0))
-
-        # 4c. Recovery via manual mention button
-        sm.mark_manual_mention(chat, now=43.0)
+        self.assertTrue(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=1, tab_instance_id="t1", turn_id=r1, submission_seq=1), now=30.3)
+        )
+        # User deletes @ArcPilot at 0.3s -> delayed submission_seq=2/dom_turn_seq=2 arrives (pending then confirmed) -> must NOT inject again!
         self.assertFalse(
-            sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="@ArcPilot hi"), now=43.5)
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=2, tab_instance_id="t1", turn_id="", submission_seq=2), now=30.5)
         )
-        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=46.0))
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=2, tab_instance_id="t1", turn_id=r2, submission_seq=2), now=30.6)
+        )
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=False, dom_turn_seq=2, tab_instance_id="t1", turn_id=r2, submission_seq=2), now=35.0)
+        )
+
+        # 4c. Next turn with identical prompt text (submission_seq 2 -> 3, pending -> confirmed) unlocks ONCE on pending and NEVER re-triggers on RID arrival.
+        self.assertTrue(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=3, tab_instance_id="t1", turn_id="", submission_seq=3), now=40.0)
+        )
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=3, tab_instance_id="t1", turn_id=r3, submission_seq=3), now=42.5)
+        )
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=False, dom_turn_seq=3, tab_instance_id="t1", turn_id=r3, submission_seq=3), now=45.0)
+        )
+
+        # 4d. Failed SendInput rolls back consumption so retry succeeds after cooldown.
+        self.assertTrue(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=4, tab_instance_id="t1", turn_id=r4, submission_seq=4), now=50.0)
+        )
+        sm.rollback_failed_inject(chat)
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, dom_turn_seq=4, tab_instance_id="t1", turn_id=r4, submission_seq=4), now=51.0))
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat, dom_turn_seq=4, tab_instance_id="t1", turn_id=r4, submission_seq=4), now=52.0))
+
+        # 4e. Direct new confirmed RID with submission_seq advance unlocks cleanly once.
+        self.assertTrue(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=5, tab_instance_id="t1", turn_id=r5, submission_seq=5), now=55.0)
+        )
+
+        # 4f. Once submission_seq tracking is active, turn_id/dom_seq fluctuations without submission_seq advance NEVER reset consumption.
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=5, tab_instance_id="t1", turn_id="", submission_seq=5), now=57.0)
+        )
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=6, tab_instance_id="t1", turn_id=r4, submission_seq=5), now=59.0)
+        )
+        self.assertFalse(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=False, dom_turn_seq=6, tab_instance_id="t1", turn_id=r5, submission_seq=0), now=61.0)
+        )
+        self.assertTrue(
+            sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=6, tab_instance_id="t1", turn_id="", submission_seq=6), now=63.0)
+        )
 
     def test_gating_cooldown_generating_approvals_unfocused(self) -> None:
         sm = AutoMentionStateMachine(enabled=True, all_chats=True, cooldown_sec=1.8)
@@ -182,11 +234,11 @@ class TestAutoMentionStateMachine(unittest.TestCase):
             sm.evaluate(_blank_focused_snap(chat, editor_blank=True, has_mention=True), now=10.0)
         )
 
-        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True), now=10.0))
-        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=10.5))
-        sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="draft"), now=11.0)
-        self.assertFalse(sm.evaluate(_blank_focused_snap(chat), now=11.5))
-        self.assertTrue(sm.evaluate(_blank_focused_snap(chat), now=12.4))
+        # Injects immediately even while generating, then respects cooldown on next turn.
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=1, tab_instance_id="t1"), now=10.0))
+        sm.evaluate(_blank_focused_snap(chat, editor_blank=False, editor_text="draft", dom_turn_seq=1, tab_instance_id="t1"), now=10.5)
+        self.assertFalse(sm.evaluate(_blank_focused_snap(chat, is_generating=True, dom_turn_seq=2, tab_instance_id="t1"), now=11.0))
+        self.assertTrue(sm.evaluate(_blank_focused_snap(chat, dom_turn_seq=2, tab_instance_id="t1"), now=12.0))
 
     def test_persistence_round_trip_and_max_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

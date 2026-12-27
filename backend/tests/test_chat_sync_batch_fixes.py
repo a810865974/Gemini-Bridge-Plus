@@ -17,10 +17,13 @@ from gemini_bridge.gembridge_ext import (
     chat_sync_scheduler as scheduler,
     chat_sync_store as store,
     chat_transcripts as transcripts,
+    chat_turn_store as turn_store,
     gemini_chat_probe as probe,
     gemini_client_state as client_state,
+    host_chat_grouping as grouping,
     host_chat_sync,
     hub_chat_ops,
+    turn_binding,
 )
 from gemini_bridge.gembridge_ext.multi_engine.config import save_multi_engine_config
 from gemini_bridge.gembridge_ext.ops_groups import build_ops_groups
@@ -62,23 +65,9 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             self.assertIn(transcripts.compute_turn_hash("p2", "ap2", already_redacted=True), recent)
             self.assertIn(transcripts.compute_turn_hash("t50", "a50", already_redacted=True), recent)
 
-            floor, pending = transcripts.pending_turns(base, cid)
-            self.assertEqual(floor, 50)
-            self.assertEqual([r["user_text"] for r in pending], ["p1", "p2"])
-
-            transcripts.upsert_turns(
-                base,
-                chat_id=cid,
-                turns=[
-                    {
-                        "user_text": "t80",
-                        "assistant_text": "a80",
-                        "task_group_id": "ops_80",
-                        "created_ts": 250.0,
-                        "bind_pending": True,
-                    }
-                ],
-            )
+            t80 = [{"user_text": "t80", "assistant_text": "a80", "task_group_id": "ops_80", "created_ts": 250.0}]
+            transcripts.upsert_turns(base, chat_id=cid, turns=t80)
+            turn_store.sync_card_turn_members(base, chat_id=cid, memberships={"ops_80": t80}, include_prior_pure_chat=True)
             bound = [t["user_text"] for t in transcripts.list_turns_for_card(base, task_group_id="ops_80", chat_id=cid)]
             self.assertEqual(bound, ["p1", "p2", "t80"])
 
@@ -97,44 +86,40 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             self.assertTrue(all(100.0 < ts < 100.002 for ts in stamped))
             self.assertEqual(stamped, sorted(stamped))
 
-            # R2 P1-01: targeted catch-up of a completely missing older card (ops_5) must not swallow latest pending.
+            # R2 P1-01: targeted catch-up of a completely missing older card (ops_5) must not swallow latest pure-chat tail.
             base2 = Path(tmp).resolve() / "missing_old"
             base2.mkdir()
-            t5 = probe.compute_turn_id(cid, "tool_5")
-            t20 = probe.compute_turn_id(cid, "tool_20")
+            rid5, rid20 = "aa01000000000005", "aa01000000000020"
             with closing(sqlite3.connect(base2 / "control.sqlite3")) as conn:
                 conn.executescript("""
                     CREATE TABLE activity(seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT, action TEXT);
                     CREATE TABLE active_tool_calls(turn_id TEXT);
                 """)
-                conn.executemany(
-                    "INSERT INTO activity VALUES (?,?,?,?,?)",
-                    [(5, cid, t5, "tool_5", "read_file"), (20, cid, t20, "tool_20", "read_file")],
-                )
+                turn_binding.ensure_tables(conn)
+                turn_binding.register_card_seq(conn, chat_id=cid, rid=rid5, seq=5)
+                turn_binding.register_card_seq(conn, chat_id=cid, rid=rid20, seq=20)
                 conn.commit()
             transcripts.upsert_turns(
                 base2,
                 chat_id=cid,
                 turns=[
-                    {"user_text": "tool_20", "assistant_text": "a20", "task_group_id": "ops_20", "turn_id": t20, "created_ts": 200.0},
-                    {"user_text": "tail_1", "assistant_text": "at1", "created_ts": 210.0},
-                    {"user_text": "tail_2", "assistant_text": "at2", "created_ts": 220.0},
+                    {"rid": rid20, "user_text": "tool_20", "assistant_text": "a20", "task_group_id": "ops_20", "created_ts": 200.0},
+                    {"rid": "aa01000000000021", "user_text": "tail_1", "assistant_text": "at1", "created_ts": 210.0},
+                    {"rid": "aa01000000000022", "user_text": "tail_2", "assistant_text": "at2", "created_ts": 220.0},
                 ],
             )
             latest_tail = transcripts.get_latest_hash(base2, cid)
             older_dom = [
-                {"user_text": "chat_before_5", "assistant_text": "acb5"},
-                {"user_text": "tool_5", "assistant_text": "a5"},
+                {"rid": "aa01000000000004", "user_text": "chat_before_5", "assistant_text": "acb5"},
+                {"rid": rid5, "user_text": "tool_5", "assistant_text": "a5"},
             ]
-            host_chat_sync._assign_turn_groups(base2, cid, older_dom, targeted=True)
-            self.assertTrue(all(not t.get("bind_pending") for t in older_dom))
+            own2 = grouping.load_chat_turn_ownership(base2, cid)
+            mems2 = grouping.assign_turn_ownership_and_batches(base2, cid, older_dom, ownership=own2)
             host_chat_sync._stamp_older_timestamps(base2, cid, older_dom)
             self.assertTrue(all(t["created_ts"] < 200.0 for t in older_dom))
             transcripts.upsert_turns(base2, chat_id=cid, turns=older_dom)
+            turn_store.sync_card_turn_members(base2, chat_id=cid, memberships=mems2, barrier_rids=own2["barrier_rids"])
             self.assertEqual(transcripts.get_latest_hash(base2, cid), latest_tail)
-            floor2, pending2 = transcripts.pending_turns(base2, cid)
-            self.assertEqual(floor2, 20)
-            self.assertEqual([r["user_text"] for r in pending2], ["tail_1", "tail_2"])
             self.assertEqual(
                 [t["user_text"] for t in transcripts.list_turns_for_card(base2, task_group_id="ops_5", chat_id=cid)],
                 ["chat_before_5", "tool_5"],
@@ -144,53 +129,43 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             cid = "chat_pending_same_text"
-            t5 = probe.compute_turn_id(cid, "tool_5")
-            t20 = probe.compute_turn_id(cid, "tool_20")
-            ep_tail = f"{probe.compute_turn_id(cid, '继续')}@tail1"
+            rid5, rid20 = "aa02000000000005", "aa02000000000020"
+            rid_old_chat, rid_tail = "aa02000000000004", "aa02000000000021"
             with closing(sqlite3.connect(base / "control.sqlite3")) as conn:
                 conn.executescript("""
                     CREATE TABLE activity(seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT, action TEXT);
                     CREATE TABLE active_tool_calls(turn_id TEXT);
                 """)
-                conn.executemany(
-                    "INSERT INTO activity VALUES (?,?,?,?,?)",
-                    [(5, cid, t5, "tool_5", "read_file"), (20, cid, t20, "tool_20", "read_file")],
-                )
+                turn_binding.ensure_tables(conn)
+                turn_binding.register_card_seq(conn, chat_id=cid, rid=rid5, seq=5)
+                turn_binding.register_card_seq(conn, chat_id=cid, rid=rid20, seq=20)
                 conn.commit()
             transcripts.upsert_turns(
                 base,
                 chat_id=cid,
                 turns=[
-                    {"user_text": "tool_20", "assistant_text": "a20", "task_group_id": "ops_20", "turn_id": t20, "created_ts": 200.0},
-                    {"user_text": "继续", "assistant_text": "好的", "turn_id": ep_tail, "created_ts": 210.0},
+                    {"rid": rid20, "user_text": "tool_20", "assistant_text": "a20", "task_group_id": "ops_20", "created_ts": 200.0},
+                    {"rid": rid_tail, "user_text": "继续", "assistant_text": "好的", "created_ts": 210.0},
                 ],
             )
-            with closing(sqlite3.connect(base / "chat_transcripts.sqlite3")) as conn:
-                conn.row_factory = sqlite3.Row
-                before_pending = dict(conn.execute(
-                    "SELECT turn_hash, task_group_id, turn_id, created_ts FROM chat_turns WHERE chat_id=? AND task_group_id=''",
-                    (cid,),
-                ).fetchone())
-
             older_dom = [
-                {"user_text": "继续", "assistant_text": "好的"},
-                {"user_text": "tool_5", "assistant_text": "a5"},
+                {"rid": rid_old_chat, "user_text": "继续", "assistant_text": "好的"},
+                {"rid": rid5, "user_text": "tool_5", "assistant_text": "a5"},
             ]
-            host_chat_sync._assign_turn_groups(base, cid, older_dom, targeted=True)
-            self.assertNotIn("_recorded_hash", older_dom[0])
+            own = grouping.load_chat_turn_ownership(base, cid)
+            mems = grouping.assign_turn_ownership_and_batches(base, cid, older_dom, ownership=own)
             host_chat_sync._stamp_older_timestamps(base, cid, older_dom)
             transcripts.upsert_turns(base, chat_id=cid, turns=older_dom)
+            turn_store.sync_card_turn_members(base, chat_id=cid, memberships=mems, barrier_rids=own["barrier_rids"])
 
             with closing(sqlite3.connect(base / "chat_transcripts.sqlite3")) as conn:
-                conn.row_factory = sqlite3.Row
-                after_pending = dict(conn.execute(
-                    "SELECT turn_hash, task_group_id, turn_id, created_ts FROM chat_turns WHERE chat_id=? AND turn_hash=?",
-                    (cid, before_pending["turn_hash"]),
-                ).fetchone())
-            self.assertEqual(after_pending, before_pending)
+                tail_row = conn.execute(
+                    "SELECT task_group_id, created_ts FROM chat_turns WHERE chat_id=? AND rid=?",
+                    (cid, rid_tail),
+                ).fetchone()
+            self.assertEqual(tail_row, ("", 210.0))
             ops5_turns = transcripts.list_turns_for_card(base, task_group_id="ops_5", chat_id=cid)
-            self.assertEqual([t["user_text"] for t in ops5_turns], ["继续", "tool_5"])
-            self.assertNotEqual(ops5_turns[0]["turn_hash"], before_pending["turn_hash"])
+            self.assertEqual([t["rid"] for t in ops5_turns], [rid_old_chat, rid5])
             self.assertLess(ops5_turns[0]["created_ts"], 200.0)
 
     def test_p1_02_load_older_skips_recorded_batches_across_multiple_clicks(self) -> None:
@@ -199,27 +174,29 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             cid = "chat_6batches"
             url = f"https://gemini.google.com/u/0/app/{cid}"
             save_multi_engine_config(base, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
-            t_last = probe.compute_turn_id(cid, "tool_end")
+            t_last = "aa03000000000020"
             with closing(sqlite3.connect(base / "control.sqlite3")) as conn:
                 conn.executescript("""
                     CREATE TABLE activity(seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT, action TEXT);
                     CREATE TABLE active_tool_calls(turn_id TEXT);
                 """)
                 conn.execute("INSERT INTO activity VALUES (20,?,?,?,?)", (cid, t_last, "tool_end", "read_file"))
+                turn_binding.ensure_tables(conn)
+                turn_binding.register_card_seq(conn, chat_id=cid, rid=t_last, seq=20)
                 conn.commit()
             transcripts.upsert_turns(
                 base,
                 chat_id=cid,
-                turns=[{"user_text": "tool_end", "assistant_text": "done", "task_group_id": "ops_20", "turn_id": t_last}],
+                turns=[{"rid": t_last, "user_text": "tool_end", "assistant_text": "done", "task_group_id": "ops_20"}],
             )
             store.set_card_has_more_history(base, cid, "ops_20", True)
 
             def make_snap(start_idx: int, *, at_top: bool) -> dict:
                 turns = [
-                    {"user_text": f"b_{i}", "assistant_text": f"ab_{i}", "has_feedback": True, "responseIndex": idx}
+                    {"rid": f"aa0300000000000{i}", "user_text": f"b_{i}", "assistant_text": f"ab_{i}", "turn_status": "settled", "responseIndex": idx}
                     for idx, i in enumerate(range(start_idx, 6))
-                ] + [{"user_text": "tool_end", "assistant_text": "done", "has_feedback": True, "responseIndex": 6 - start_idx}]
-                return {"url": url, "title": "MultiBatch", "turns": turns, "at_top": at_top}
+                ] + [{"rid": t_last, "user_text": "tool_end", "assistant_text": "done", "turn_status": "settled", "responseIndex": 6 - start_idx}]
+                return {"url": url, "title": "MultiBatch", "turns": turns, "at_top": at_top, "hydrated": True}
 
             scroll_ok = {"scrolled": True, "atTop": False, "beforeTop": 500, "scrollTop": 0, "scrollHeight": 1500}
             # Click 1: collects b_5, b_4, b_3 (3 new batches), still has more history.
@@ -272,7 +249,7 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             base_long = Path(tmp).resolve()
             cid = "chat_28batches"
             url = f"https://gemini.google.com/u/0/app/{cid}"
-            t_last = probe.compute_turn_id(cid, "tool_end")
+            t_last = "aa04000000000020"
             scroll_ok = {"scrolled": True, "atTop": False, "beforeTop": 500, "scrollTop": 0, "scrollHeight": 1500}
             save_multi_engine_config(base_long, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
             with closing(sqlite3.connect(base_long / "control.sqlite3")) as conn:
@@ -281,15 +258,15 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
                     CREATE TABLE active_tool_calls(turn_id TEXT);
                 """)
                 conn.execute("INSERT INTO activity VALUES (20,?,?,?,?)", (cid, t_last, "tool_end", "read_file"))
+                turn_binding.ensure_tables(conn)
+                turn_binding.register_card_seq(conn, chat_id=cid, rid=t_last, seq=20)
                 conn.commit()
-            transcripts.upsert_turns(
-                base_long,
-                chat_id=cid,
-                turns=[
-                    {"user_text": f"hist_{i}", "assistant_text": f"ah_{i}", "task_group_id": "ops_20", "created_ts": 100.0 + i}
-                    for i in range(4, 30)
-                ] + [{"user_text": "tool_end", "assistant_text": "done", "task_group_id": "ops_20", "turn_id": t_last, "created_ts": 200.0}],
-            )
+            hist_turns = [
+                {"rid": f"aa04000000001{i:03x}", "user_text": f"hist_{i}", "assistant_text": f"ah_{i}", "created_ts": 100.0 + i}
+                for i in range(4, 30)
+            ] + [{"rid": t_last, "user_text": "tool_end", "assistant_text": "done", "task_group_id": "ops_20", "created_ts": 200.0}]
+            transcripts.upsert_turns(base_long, chat_id=cid, turns=hist_turns)
+            turn_store.sync_card_turn_members(base_long, chat_id=cid, memberships={"ops_20": hist_turns})
             store.set_card_has_more_history(base_long, cid, "ops_20", True)
             step = {"start": 30}
 
@@ -300,10 +277,10 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
                     step["start"] -= 1
                     return scroll_ok
                 turns = [
-                    {"user_text": f"hist_{i}", "assistant_text": f"ah_{i}", "has_feedback": True, "responseIndex": idx}
+                    {"rid": f"aa04000000001{i:03x}", "user_text": f"hist_{i}", "assistant_text": f"ah_{i}", "turn_status": "settled", "responseIndex": idx}
                     for idx, i in enumerate(range(step["start"], 30))
-                ] + [{"user_text": "tool_end", "assistant_text": "done", "has_feedback": True, "responseIndex": 30 - step["start"]}]
-                return {"url": url, "title": "Long28", "turns": turns, "at_top": False}
+                ] + [{"rid": t_last, "user_text": "tool_end", "assistant_text": "done", "turn_status": "settled", "responseIndex": 30 - step["start"]}]
+                return {"url": url, "title": "Long28", "turns": turns, "at_top": False, "hydrated": True}
 
             sess_long = AsyncMock()
             sess_long.eval.side_effect = long_eval
@@ -324,8 +301,12 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             base = Path(tmp).resolve()
             save_multi_engine_config(base, {"geminiWeb2Enabled": True, "hostChatSyncEnabled": True})
             t0 = time.time()
-            old_snap = client_state.publish_observation("c_old", turn_prompt="old_q", is_generating=True, observed_at=t0)
-            client_state.publish_observation("c_new", turn_prompt="new_q", observed_at=t0 + 1.0)
+            old_snap = client_state.publish_observation(
+                "c_old", turn_id="aa05000000000001", turn_prompt="old_q", is_generating=True, observed_at=t0,
+            )
+            client_state.publish_observation(
+                "c_new", turn_id="aa05000000000002", turn_prompt="new_q", observed_at=t0 + 1.0,
+            )
             store.queue_card(base, "c_old", f"turn:{old_snap['turnId']}", old_snap["turnId"], settled=True)
 
             with patch.object(scheduler, "_collect", return_value={"ok": True}) as mock_collect:
@@ -338,181 +319,76 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
                 self.assertEqual(scheduler.run_due_once(base, now=st_wait["next_attempt_at"]), 1)
                 mock_collect.assert_called_once()
 
-    def test_p1_04_and_p2_01_turn_transitions_avoid_split_and_fake_epoch_and_emit_prompt_switch(self) -> None:
+    def test_p1_04_and_p2_01_native_rid_transitions_and_pending_submission(self) -> None:
         events: list[dict] = []
         self.addCleanup(client_state.subscribe_state_events(events.append))
 
-        # 1. Forward P1-04 + P2-01: prompt changes with seq=None -> emits A, next frame (B, 11) keeps same B epoch.
-        a = client_state.publish_observation("c1", turn_prompt="A", dom_turn_seq=10, tab_instance_id="t1")
-        b1 = client_state.publish_observation("c1", turn_prompt="B")
-        self.assertNotEqual(b1["turnId"], a["turnId"])
-        self.assertEqual([e["turnId"] for e in events], [a["turnId"]])
+        r_a, r_b1, r_b2 = "aa06000000000001", "aa06000000000002", "aa06000000000003"
+        a = client_state.publish_observation("c1", turn_id=r_a, turn_prompt="A", dom_turn_seq=10, tab_instance_id="t1")
+        b_pend = client_state.publish_observation("c1", turn_prompt="B", dom_turn_seq=11, tab_instance_id="t1")
+        self.assertEqual((b_pend["identityStatus"], b_pend["turnId"]), ("pending", ""))
+        self.assertEqual([e["turnId"] for e in events if e["type"] == "turn_settled"], [a["turnId"]])
 
-        b2 = client_state.publish_observation("c1", turn_prompt="B", dom_turn_seq=11, tab_instance_id="t1")
-        self.assertEqual(b2["turnId"], b1["turnId"])
-        self.assertEqual(len(events), 1)
+        b1 = client_state.publish_observation("c1", turn_id=r_b1, turn_prompt="B", dom_turn_seq=11, tab_instance_id="t1")
+        self.assertEqual((b1["identityStatus"], b1["turnId"]), ("confirmed", r_b1))
 
-        # Next genuine seq advance with repeated prompt splits properly.
-        b3 = client_state.publish_observation("c1", turn_prompt="B", dom_turn_seq=12, tab_instance_id="t1")
-        self.assertNotEqual(b3["turnId"], b2["turnId"])
-        self.assertEqual([e["turnId"] for e in events], [a["turnId"], b2["turnId"]])
+        # Repeated prompt with next native RID emits previous settled and never appends @epoch.
+        b2 = client_state.publish_observation("c1", turn_id=r_b2, turn_prompt="B", dom_turn_seq=12, tab_instance_id="t1")
+        self.assertEqual(b2["turnId"], r_b2)
+        self.assertNotIn("@", b2["turnId"])
+        self.assertEqual([e["turnId"] for e in events if e["type"] == "turn_settled"], [r_a, r_b1])
 
-        # 2. Reverse P1-04: seq advances before prompt arrives -> no fake epoch using old prompt.
-        events.clear()
-        empty_adv = client_state.publish_observation("c1", dom_turn_seq=13, tab_instance_id="t1")
-        self.assertEqual(empty_adv["turnId"], "")
-        self.assertEqual(empty_adv["turnPrompt"], "")
-        self.assertEqual([e["turnId"] for e in events], [b3["turnId"]])
-
-        c_turn = client_state.publish_observation("c1", turn_prompt="C", dom_turn_seq=13, tab_instance_id="t1")
-        self.assertTrue(c_turn["turnId"].startswith(f"{probe.compute_turn_id('c1', 'C')}@"))
-        self.assertEqual(len(events), 1)
-
-        # 3. Pure prompt change with unchanged seq emits previous turn settled,
-        # and subsequent seq bump (A/10 -> B/10 -> B/11) confirms B without splitting epoch (R2 P1-04).
-        d_turn = client_state.publish_observation("c1", turn_prompt="D", dom_turn_seq=13, tab_instance_id="t1")
-        self.assertNotEqual(d_turn["turnId"], c_turn["turnId"])
-        self.assertEqual([e["turnId"] for e in events], [b3["turnId"], c_turn["turnId"]])
-
-        d_confirmed = client_state.publish_observation("c1", turn_prompt="D", dom_turn_seq=14, tab_instance_id="t1")
-        self.assertEqual(d_confirmed["turnId"], d_turn["turnId"])
-        self.assertEqual(len(events), 2)
-
-        d_repeat = client_state.publish_observation("c1", turn_prompt="D", dom_turn_seq=15, tab_instance_id="t1")
-        self.assertNotEqual(d_repeat["turnId"], d_confirmed["turnId"])
-        self.assertEqual([e["turnId"] for e in events], [b3["turnId"], c_turn["turnId"], d_confirmed["turnId"]])
-
-    def test_r3_p2_01_seq_pending_confirm_clears_on_settle_rewind_and_tab_change(self) -> None:
-        # 1. After A/10 -> B/10 settles (>1.5s), a subsequent B/11 must mint a new epoch.
-        client_state.publish_observation("c_life", turn_prompt="A", dom_turn_seq=10, tab_instance_id="t1", now=0.0)
-        b_start = client_state.publish_observation(
-            "c_life", turn_prompt="B", is_generating=True, dom_turn_seq=10, tab_instance_id="t1", now=0.1,
-        )
-        client_state.publish_observation("c_life", turn_prompt="B", dom_turn_seq=10, tab_instance_id="t1", now=1.0)
-        client_state.publish_observation("c_life", turn_prompt="B", dom_turn_seq=10, tab_instance_id="t1", now=2.6)
-        b_next = client_state.publish_observation("c_life", turn_prompt="B", dom_turn_seq=11, tab_instance_id="t1", now=3.0)
-        self.assertNotEqual(b_next["turnId"], b_start["turnId"])
-
-        # 2. Sequence rewind clears pending confirmation so a later increment splits properly.
-        client_state.publish_observation("c_rew", turn_prompt="A", dom_turn_seq=10, tab_instance_id="t1", now=10.0)
-        b_rew = client_state.publish_observation("c_rew", turn_prompt="B", dom_turn_seq=10, tab_instance_id="t1", now=10.1)
-        client_state.publish_observation("c_rew", turn_prompt="B", dom_turn_seq=5, tab_instance_id="t1", now=10.2)
-        b_after_rew = client_state.publish_observation("c_rew", turn_prompt="B", dom_turn_seq=6, tab_instance_id="t1", now=10.3)
-        self.assertNotEqual(b_after_rew["turnId"], b_rew["turnId"])
-
-        # 3. Tab change clears pending confirmation.
-        client_state.publish_observation("c_tab", turn_prompt="A", dom_turn_seq=10, tab_instance_id="t1", now=20.0)
-        b_tab = client_state.publish_observation("c_tab", turn_prompt="B", dom_turn_seq=10, tab_instance_id="t1", now=20.1)
-        client_state.publish_observation("c_tab", turn_prompt="B", dom_turn_seq=10, tab_instance_id="t2", now=20.2)
-        b_tab_next = client_state.publish_observation("c_tab", turn_prompt="B", dom_turn_seq=11, tab_instance_id="t2", now=20.3)
-        self.assertNotEqual(b_tab_next["turnId"], b_tab["turnId"])
-
-    def test_p1_05_targeted_restore_keeps_epoch_hash_beyond_10_and_avoids_repeat_misbind(self) -> None:
+    def test_p1_05_same_content_rids_coexist_and_isolate_card_batches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
-            cid = "chat_epoch_dedup"
-            t10 = probe.compute_turn_id(cid, "tool_10")
-            t50 = probe.compute_turn_id(cid, "tool_50")
-            ep_old = f"{probe.compute_turn_id(cid, '继续')}@ep1"
-            ep_new = f"{probe.compute_turn_id(cid, '继续')}@ep2"
+            cid = "chat_rid_dedup"
+            r10, r50 = "aa07000000000010", "aa07000000000050"
+            r_old, r_new = "aa07000000000009", "aa07000000000049"
             with closing(sqlite3.connect(base / "control.sqlite3")) as conn:
                 conn.executescript("""
                     CREATE TABLE activity(seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT, action TEXT);
                     CREATE TABLE active_tool_calls(turn_id TEXT);
                 """)
-                conn.executemany(
-                    "INSERT INTO activity VALUES (?,?,?,?,?)",
-                    [(10, cid, t10, "tool_10", "read_file"), (50, cid, t50, "tool_50", "read_file")],
-                )
+                turn_binding.ensure_tables(conn)
+                turn_binding.register_card_seq(conn, chat_id=cid, rid=r10, seq=10)
+                turn_binding.register_card_seq(conn, chat_id=cid, rid=r50, seq=50)
                 conn.commit()
-
-            seed = [
-                {"user_text": "继续", "assistant_text": "好的", "task_group_id": "ops_10", "turn_id": ep_old, "created_ts": 100.0},
-                {"user_text": "tool_10", "assistant_text": "res_10", "task_group_id": "ops_10", "turn_id": t10, "created_ts": 101.0},
-            ] + [
-                {"user_text": f"pad_{i}", "assistant_text": f"apad_{i}", "task_group_id": "ops_50", "created_ts": 110.0 + i}
-                for i in range(12)
-            ] + [
-                {"user_text": "继续", "assistant_text": "好的", "task_group_id": "ops_50", "turn_id": ep_new, "created_ts": 130.0},
-                {"user_text": "tool_50", "assistant_text": "res_50", "task_group_id": "ops_50", "turn_id": t50, "created_ts": 131.0},
-            ]
-            transcripts.upsert_turns(base, chat_id=cid, turns=seed)
-
             dom = [
-                {"user_text": "继续", "assistant_text": "好的"},
-                {"user_text": "tool_10", "assistant_text": "res_10"},
-                {"user_text": "继续", "assistant_text": "好的"},
-                {"user_text": "tool_50", "assistant_text": "res_50"},
+                {"rid": r_old, "user_text": "继续", "assistant_text": "好的"},
+                {"rid": r10, "user_text": "tool_10", "assistant_text": "res_10"},
+                {"rid": r_new, "user_text": "继续", "assistant_text": "好的"},
+                {"rid": r50, "user_text": "tool_50", "assistant_text": "res_50"},
             ]
-            host_chat_sync._assign_turn_groups(base, cid, dom, targeted=True)
-            self.assertEqual([d["task_group_id"] for d in dom], ["ops_10", "ops_10", "ops_50", "ops_50"])
-            self.assertEqual(dom[0]["turn_id"], ep_old)
-            self.assertEqual(dom[2]["turn_id"], ep_new)
+            own = grouping.load_chat_turn_ownership(base, cid)
+            mems = grouping.assign_turn_ownership_and_batches(base, cid, dom, ownership=own)
             res = transcripts.upsert_turns(base, chat_id=cid, turns=dom)
-            self.assertEqual(res["inserted"], 0)
-
-            # A brand-new repeat turn right before ops_50 (without ops_10 in DOM) must not be stolen by ops_10.
-            base2 = Path(tmp).resolve() / "fresh"
-            base2.mkdir()
-            with closing(sqlite3.connect(base2 / "control.sqlite3")) as conn:
-                conn.executescript("""
-                    CREATE TABLE activity(seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT, action TEXT);
-                    CREATE TABLE active_tool_calls(turn_id TEXT);
-                """)
-                conn.executemany(
-                    "INSERT INTO activity VALUES (?,?,?,?,?)",
-                    [(10, cid, t10, "tool_10", "read_file"), (50, cid, t50, "tool_50", "read_file")],
-                )
-                conn.commit()
-            transcripts.upsert_turns(
-                base2,
-                chat_id=cid,
-                turns=[
-                    {"user_text": "继续", "assistant_text": "好的", "task_group_id": "ops_10", "turn_id": ep_old, "created_ts": 100.0},
-                    {"user_text": "tool_10", "assistant_text": "res_10", "task_group_id": "ops_10", "turn_id": t10, "created_ts": 101.0},
-                ],
-            )
-            slice_50 = [
-                {"user_text": "继续", "assistant_text": "好的"},
-                {"user_text": "tool_50", "assistant_text": "res_50"},
-            ]
-            host_chat_sync._assign_turn_groups(base2, cid, slice_50, targeted=True)
-            self.assertEqual([d["task_group_id"] for d in slice_50], ["ops_50", "ops_50"])
-            # R2 P1-02: persisting duplicate content into ops_50 must keep both ops_10 and ops_50 intact.
-            res50 = transcripts.upsert_turns(base2, chat_id=cid, turns=slice_50)
-            self.assertEqual(res50["inserted"], 2)
-            self.assertEqual(
-                [t["user_text"] for t in transcripts.list_turns_for_card(base2, task_group_id="ops_10", chat_id=cid)],
-                ["继续", "tool_10"],
-            )
-            self.assertEqual(
-                [t["user_text"] for t in transcripts.list_turns_for_card(base2, task_group_id="ops_50", chat_id=cid)],
-                ["继续", "tool_50"],
-            )
+            self.assertEqual(res["inserted"], 4)
+            turn_store.sync_card_turn_members(base, chat_id=cid, memberships=mems, barrier_rids=own["barrier_rids"])
+            self.assertEqual([t["rid"] for t in transcripts.list_turns_for_card(base, task_group_id="ops_10", chat_id=cid)], [r_old, r10])
+            self.assertEqual([t["rid"] for t in transcripts.list_turns_for_card(base, task_group_id="ops_50", chat_id=cid)], [r_new, r50])
+            # Re-upserting identical native RIDs is completely idempotent.
+            self.assertEqual(transcripts.upsert_turns(base, chat_id=cid, turns=dom)["inserted"], 0)
 
     def test_r3_p1_02_duplicate_content_cards_isolate_storage_hash_and_attachments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
             cid = "chat_dup_media"
+            rid10, rid50 = "aa08000000000010", "aa08000000000050"
             img_10 = transcripts.save_chat_media_bytes(base, b"\x89PNG\r\n\x1a\nimg10", ext="png")
             file_50 = transcripts.save_chat_file_bytes(base, b"<html>card50</html>", "html")
 
             t10 = {
-                "user_text": "相同正文", "assistant_text": "相同回复", "task_group_id": "ops_10",
+                "rid": rid10, "user_text": "相同正文", "assistant_text": "相同回复", "task_group_id": "ops_10",
                 "created_ts": 100.0, "has_canvas": True,
                 "media": [{"role": "assistant", "path": img_10, "alt": "img10"}],
             }
             transcripts.upsert_turns(base, chat_id=cid, turns=[t10])
             t50 = {
-                "user_text": "相同正文", "assistant_text": "相同回复", "task_group_id": "ops_50",
+                "rid": rid50, "user_text": "相同正文", "assistant_text": "相同回复", "task_group_id": "ops_50",
                 "created_ts": 200.0, "has_canvas": True,
                 "media": [{"role": "assistant", "kind": "file", "path": file_50, "alt": "c50.html"}],
             }
             transcripts.upsert_turns(base, chat_id=cid, turns=[t50])
-
-            self.assertTrue(t10.get("_storage_hash"))
-            self.assertTrue(t50.get("_storage_hash"))
-            self.assertNotEqual(t10["_storage_hash"], t50["_storage_hash"])
 
             with patch.object(host_chat_sync, "materialize_canvas_files", AsyncMock()):
                 miss_10 = asyncio.run(host_chat_sync._save_attachments(
@@ -521,7 +397,7 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
                 miss_50 = asyncio.run(host_chat_sync._save_attachments(
                     base, cid, "Title", [t50], None, False, 9223, f"https://gemini.google.com/u/0/app/{cid}", 9e12, {},
                 ))
-            self.assertEqual(miss_10["ops_10"], f"canvas:{t10['_storage_hash'][:12]}")
+            self.assertEqual(miss_10["ops_10"], f"canvas:{rid10[:12]}")
             self.assertEqual(miss_50["ops_50"], "")
             rows_10 = transcripts.list_turns_for_card(base, task_group_id="ops_10", chat_id=cid)
             rows_50 = transcripts.list_turns_for_card(base, task_group_id="ops_50", chat_id=cid)
@@ -552,7 +428,7 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             ])
 
             # Grouping: approval without turnId must not merge into a tagged turn or shift ops_101 to ops_100.
-            t1 = probe.compute_turn_id("chat_a", "run build")
+            t1 = "aa09000000000001"
             activity = [
                 {
                     "id": "100", "action": "run_command", "status": "pending",
@@ -579,7 +455,7 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
     def test_p1_07_load_older_timeout_never_forces_at_top_when_dom_says_false(self) -> None:
         cid = "chat_slow"
         url = f"https://gemini.google.com/u/0/app/{cid}"
-        initial = [{"user_text": "q1", "assistant_text": "a1", "has_feedback": True, "responseIndex": 0}]
+        initial = [{"rid": "aa0a000000000001", "user_text": "q1", "assistant_text": "a1", "turn_status": "settled", "responseIndex": 0}]
 
         async def run_case(dom_at_top: bool, deadline_offset: float) -> dict:
             async def fake_eval(expr: str, **_kwargs):
@@ -643,23 +519,22 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
                 conn.executescript("""
                     CREATE TABLE activity(seq INTEGER PRIMARY KEY, chat_id TEXT, turn_id TEXT, turn_prompt TEXT);
                     CREATE TABLE active_tool_calls(observed_chat_id TEXT, chat_path TEXT, turn_id TEXT);
-                    INSERT INTO activity VALUES (1,'c','T1@1','q1'), (2,'c','T2@2','q2'), (3,'c','T3@3','q3');
-                    INSERT INTO active_tool_calls VALUES ('c', '/app/c', 'T2@2');
+                    INSERT INTO activity VALUES (1,'c','aa0b000000000001','q1'), (2,'c','aa0b000000000002','q2'), (3,'c','aa0b000000000003','q3');
+                    INSERT INTO active_tool_calls VALUES ('c', '/app/c', 'aa0b000000000002');
                 """)
                 conn.commit()
-            self.assertFalse(scheduler._has_active_tool_call(base, "c", "T1@1"))
-            self.assertTrue(scheduler._has_active_tool_call(base, "c", "T2@2"))
-            self.assertTrue(scheduler._has_active_tool_call(base, "c", "T2"))
+            self.assertFalse(scheduler._has_active_tool_call(base, "c", "aa0b000000000001"))
+            self.assertTrue(scheduler._has_active_tool_call(base, "c", "aa0b000000000002"))
 
             with closing(sqlite3.connect(base / "control.sqlite3")) as conn:
                 conn.execute("INSERT INTO active_tool_calls VALUES ('c', '/app/c', '')")
                 conn.commit()
-            self.assertTrue(scheduler._has_active_tool_call(base, "c", "T1@1"))
+            self.assertTrue(scheduler._has_active_tool_call(base, "c", "aa0b000000000001"))
 
             # P2-05: auto, manual, and load_older jobs are claimed in separate batches.
-            store.queue_card(base, "c", "ops_1", "T1@1", manual=True)
-            store.queue_card(base, "c", "ops_2", "T2@2", manual=False)
-            store.queue_card(base, "c", "ops_3", "T3@3", manual=True, load_older=True)
+            store.queue_card(base, "c", "ops_1", "aa0b000000000001", manual=True)
+            store.queue_card(base, "c", "ops_2", "aa0b000000000002", manual=False)
+            store.queue_card(base, "c", "ops_3", "aa0b000000000003", manual=True, load_older=True)
             b1 = store.claim_batch(base, 9e12, lambda *_: "")
             b2 = store.claim_batch(base, 9e12, lambda *_: "")
             b3 = store.claim_batch(base, 9e12, lambda *_: "")
@@ -674,10 +549,10 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             transcripts.upsert_turns(
                 base_split,
                 chat_id="c",
-                turns=[{"user_text": "u2", "assistant_text": "a2", "task_group_id": "ops_2", "turn_id": "T2@2"}],
+                turns=[{"rid": "aa0b000000000002", "user_text": "u2", "assistant_text": "a2", "task_group_id": "ops_2"}],
             )
-            store.queue_card(base_split, "c", "ops_1", "T1@1", manual=False)
-            store.queue_card(base_split, "c", "ops_3", "T3@3", manual=False)
+            store.queue_card(base_split, "c", "ops_1", "aa0b000000000001", manual=False)
+            store.queue_card(base_split, "c", "ops_3", "aa0b000000000003", manual=False)
             sb1 = store.claim_batch(base_split, 9e12, lambda *_: "")
             sb2 = store.claim_batch(base_split, 9e12, lambda *_: "")
             self.assertEqual([j["card_id"] for j in sb1], ["ops_1"])
@@ -906,17 +781,16 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
             base = Path(tmp).resolve()
             cid = "chat_img_only_iso"
             img = transcripts.save_chat_media_bytes(base, b"\x89PNG\r\n\x1a\nimgonly", ext="png")
-            t20 = {"user_text": "画图", "assistant_text": "", "image_key": "img_dup_k1", "task_group_id": "ops_20", "created_ts": 200.0, "media": [{"role": "assistant", "path": img}]}
-            pend = {"user_text": "画图2", "assistant_text": "", "image_key": "img_pend_k2", "created_ts": 260.0, "media": [{"role": "assistant", "path": img}]}
+            r20, r_pend, r50, r5 = (f"aa0c0000000000{n:02x}" for n in (20, 26, 50, 5))
+            t20 = {"rid": r20, "user_text": "画图", "assistant_text": "", "image_key": "img_dup_k1", "task_group_id": "ops_20", "created_ts": 200.0, "media": [{"role": "assistant", "path": img}]}
+            pend = {"rid": r_pend, "user_text": "画图2", "assistant_text": "", "image_key": "img_pend_k2", "created_ts": 260.0, "media": [{"role": "assistant", "path": img}]}
             transcripts.upsert_turns(base, chat_id=cid, turns=[t20, pend])
-            t50 = {"user_text": "画图", "assistant_text": "", "image_key": "img_dup_k1", "task_group_id": "ops_50", "created_ts": 250.0, "media": [{"role": "assistant", "path": img}]}
-            t5 = {"user_text": "画图2", "assistant_text": "", "image_key": "img_pend_k2", "task_group_id": "ops_5", "created_ts": 199.0, "media": [{"role": "assistant", "path": img}]}
+            t50 = {"rid": r50, "user_text": "画图", "assistant_text": "", "image_key": "img_dup_k1", "task_group_id": "ops_50", "created_ts": 250.0, "media": [{"role": "assistant", "path": img}]}
+            t5 = {"rid": r5, "user_text": "画图2", "assistant_text": "", "image_key": "img_pend_k2", "task_group_id": "ops_5", "created_ts": 199.0, "media": [{"role": "assistant", "path": img}]}
             self.assertEqual(transcripts.upsert_turns(base, chat_id=cid, turns=[t50])["inserted"], 1)
             self.assertEqual(transcripts.upsert_turns(base, chat_id=cid, turns=[t5])["inserted"], 1)
-            self.assertNotEqual(t20["_storage_hash"], t50["_storage_hash"])
-            self.assertNotEqual(pend["_storage_hash"], t5["_storage_hash"])
             with closing(sqlite3.connect(base / "chat_transcripts.sqlite3")) as conn:
-                row = conn.execute("SELECT task_group_id, created_ts FROM chat_turns WHERE chat_id=? AND turn_hash=?", (cid, pend["_storage_hash"])).fetchone()
+                row = conn.execute("SELECT task_group_id, created_ts FROM chat_turns WHERE chat_id=? AND rid=?", (cid, r_pend)).fetchone()
             self.assertEqual(row, ("", 260.0))
 
     def test_r4_p2_01_and_p2_02_partial_merges_tags_and_fail_closed_on_db_error(self) -> None:
@@ -943,7 +817,7 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
         from types import SimpleNamespace
 
         cid, url = "chat_slow_deep", "https://gemini.google.com/u/0/app/chat_slow_deep"
-        initial = [{"user_text": "end", "assistant_text": "a_end", "has_feedback": True, "responseIndex": 0}]
+        initial = [{"rid": "aa0d00000000ffff", "user_text": "end", "assistant_text": "a_end", "turn_status": "settled", "responseIndex": 0}]
 
         async def run_sim(recorded_batches: int) -> tuple[list[dict], dict]:
             clock, step = [1000.0], [recorded_batches + 1]
@@ -955,10 +829,10 @@ class ChatSyncBatchFixesTests(unittest.TestCase):
                     step[0] -= 1
                     return {"scrolled": True, "atTop": False}
                 turns = [
-                    {"user_text": f"r_{i}" if i >= 1 else "new_unrec", "assistant_text": f"a_{i}", "has_feedback": True, "responseIndex": idx}
+                    {"rid": f"aa0d00000000{i:04x}", "user_text": f"r_{i}" if i >= 1 else "new_unrec", "assistant_text": f"a_{i}", "turn_status": "settled", "responseIndex": idx}
                     for idx, i in enumerate(range(step[0], recorded_batches + 1))
-                ] + [{"user_text": "end", "assistant_text": "a_end", "has_feedback": True, "responseIndex": recorded_batches + 1 - step[0]}]
-                return {"url": url, "title": "DeepSlow", "turns": turns, "at_top": False}
+                ] + [{"rid": "aa0d00000000ffff", "user_text": "end", "assistant_text": "a_end", "turn_status": "settled", "responseIndex": recorded_batches + 1 - step[0]}]
+                return {"url": url, "title": "DeepSlow", "turns": turns, "at_top": False, "hydrated": True}
 
             sess, meta = AsyncMock(), {}
             sess.eval.side_effect = fake_eval

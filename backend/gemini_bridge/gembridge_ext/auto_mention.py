@@ -110,6 +110,15 @@ def is_mention_only_text(text: str | None, prefix: str = DEFAULT_MENTION_PREFIX)
     return cleaned.casefold() == f"@{pref}".casefold()
 
 
+def _is_mention_prefix_fragment(text: str | None, prefix: str = DEFAULT_MENTION_PREFIX) -> bool:
+    """Return True if editor text is a partial or full '@<prefix>' (e.g. while backspacing)."""
+    cleaned = _clean_editor_text(text)
+    if not cleaned:
+        return False
+    target = f"@{sanitize_mention_prefix(prefix)}".casefold()
+    return target.startswith(cleaned.casefold())
+
+
 @dataclass(frozen=True)
 class EditorProbeSnapshot:
     chat_key: str = ""
@@ -120,6 +129,21 @@ class EditorProbeSnapshot:
     has_mention: bool = False
     is_generating: bool = False
     window_foreground: bool = False
+    turn_id: str = ""
+    dom_turn_seq: int | None = None
+    tab_instance_id: str = ""
+    submission_seq: int = 0
+
+
+@dataclass
+class _ChatTurnState:
+    consumed: bool = False
+    injected_while_pending_send: bool = False
+    last_turn_id: str = ""
+    last_dom_seq: int | None = None
+    last_tab_id: str = ""
+    last_submission_seq: int = 0
+    saw_draft: bool = False
 
 
 class AutoMentionStateMachine:
@@ -143,9 +167,9 @@ class AutoMentionStateMachine:
         self.max_chats = max(1, int(max_chats))
         self._activated_chats: list[str] = []
         self._ephemeral_app_active: bool = False
-        self._suppressed_chats: set[str] = set()
         self._opted_out_chats: set[str] = set()
-        self._last_chat_key, self._was_mention_only_chat, self._last_inject_ts = "", "", -1e9
+        self._turn_states: dict[str, _ChatTurnState] = {}
+        self._last_chat_key, self._last_inject_ts = "", -1e9
         self._lock = threading.RLock()
         if self._state_path is not None:
             self.load()
@@ -211,7 +235,11 @@ class AutoMentionStateMachine:
         with self._lock:
             self._opted_out_chats.discard(key)
             if clear_suppression:
-                self._suppressed_chats.discard(key)
+                st = self._turn_states.get(key)
+                if st is not None:
+                    st.consumed = False
+                    st.injected_while_pending_send = False
+                    st.saw_draft = False
             if key == "/app":
                 self._ephemeral_app_active = True
                 return True
@@ -238,9 +266,7 @@ class AutoMentionStateMachine:
                     self._activated_chats.remove(key)
                     changed = True
             if key:
-                self._suppressed_chats.discard(key)
-            if self._was_mention_only_chat == key:
-                self._was_mention_only_chat = ""
+                self._turn_states.pop(key, None)
         if changed:
             self.save()
 
@@ -273,16 +299,20 @@ class AutoMentionStateMachine:
     def rollback_failed_inject(self, chat_key: str | None) -> None:
         key = normalize_chat_key(chat_key)
         with self._lock:
-            if key and self._was_mention_only_chat == key:
-                self._was_mention_only_chat = ""
+            st = self._turn_states.get(key) if key else None
+            if st is not None:
+                st.consumed = False
+                st.injected_while_pending_send = False
 
     def mark_manual_mention(self, chat_key: str | None, *, now: float | None = None) -> None:
         key = normalize_chat_key(chat_key) or self.current_chat_key
         ts = time.monotonic() if now is None else float(now)
         with self._lock:
             if key:
-                self._suppressed_chats.discard(key)
-                self._was_mention_only_chat = key
+                st = self._turn_states.setdefault(key, _ChatTurnState())
+                st.consumed = True
+                st.injected_while_pending_send = False
+                st.saw_draft = False
             self._last_inject_ts = ts
 
     def evaluate(
@@ -304,10 +334,6 @@ class AutoMentionStateMachine:
                     self._activated_chats.append(chat_key)
                     self._activated_chats = self._activated_chats[-self.max_chats :]
                     need_save = True
-                if prev_key:
-                    self._suppressed_chats.discard(prev_key)
-                self._suppressed_chats.discard(chat_key)
-                self._was_mention_only_chat = ""
                 self._last_chat_key = chat_key
 
             if has_active_calls and is_persistent_chat_key(chat_key) and chat_key not in self._opted_out_chats:
@@ -315,40 +341,65 @@ class AutoMentionStateMachine:
                     self._activated_chats.append(chat_key)
                     self._activated_chats = self._activated_chats[-self.max_chats :]
                     need_save = True
-                self._suppressed_chats.discard(chat_key)
-                self._was_mention_only_chat = ""
 
-            if snapshot.is_generating:
-                if chat_key:
-                    self._suppressed_chats.discard(chat_key)
-                self._was_mention_only_chat = ""
-
-            if snapshot.editor_found and not snapshot.editor_blank:
-                if is_mention_only_text(snapshot.editor_text, self.prefix):
-                    if chat_key:
-                        self._was_mention_only_chat = chat_key
+            st = self._turn_states.setdefault(chat_key, _ChatTurnState()) if chat_key else None
+            pending_send_inject = False
+            if st is not None:
+                sub_seq = max(0, int(snapshot.submission_seq or 0))
+                seq = snapshot.dom_turn_seq
+                tab = str(snapshot.tab_instance_id or "").strip()
+                tid = str(snapshot.turn_id or "").strip()
+                same_tab = not (tab and st.last_tab_id and tab != st.last_tab_id)
+                has_sub_tracking = bool(sub_seq > 0 or st.last_submission_seq > 0)
+                sub_advanced = bool(sub_seq > 0 and sub_seq > st.last_submission_seq)
+                seq_advanced = bool(same_tab and seq is not None and st.last_dom_seq is not None and seq > st.last_dom_seq)
+                if has_sub_tracking:
+                    # Once valid submission_seq tracking is active, consume only its advancement.
+                    turn_advanced = sub_advanced
                 else:
-                    if chat_key:
-                        self._suppressed_chats.discard(chat_key)
-                    self._was_mention_only_chat = ""
-            elif (
-                snapshot.editor_found and snapshot.editor_blank and not snapshot.is_generating
-                and not has_active_calls and chat_key and self._was_mention_only_chat == chat_key
-                and (ts - self._last_inject_ts) >= 0.8
-            ):
-                # User manually deleted the freshly injected '@Prefix' without sending a message.
-                self._suppressed_chats.add(chat_key)
-                self._was_mention_only_chat = ""
+                    tid_advanced = bool(tid and st.last_turn_id and tid != st.last_turn_id)
+                    turn_advanced = bool(seq_advanced or tid_advanced)
+                if turn_advanced:
+                    if st.injected_while_pending_send and not st.saw_draft:
+                        st.injected_while_pending_send = False
+                    else:
+                        st.consumed = False
+                        st.injected_while_pending_send = False
+                        st.saw_draft = False
+                    if not tid:
+                        st.last_turn_id = ""
+                if sub_seq > 0:
+                    st.last_submission_seq = sub_seq
+                if seq is not None:
+                    st.last_dom_seq = seq
+                if tab:
+                    st.last_tab_id = tab
+                if tid:
+                    st.last_turn_id = tid
+
+                if snapshot.editor_found and not snapshot.editor_blank:
+                    if not _is_mention_prefix_fragment(snapshot.editor_text, self.prefix):
+                        st.saw_draft = True
+                elif snapshot.editor_found and snapshot.editor_blank:
+                    if st.saw_draft and snapshot.is_generating:
+                        st.consumed = False
+                        st.saw_draft = False
+                        pending_send_inject = True
+                    elif st.saw_draft and not snapshot.is_generating:
+                        st.saw_draft = False
 
             should_inject = (
-                self.enabled and bool(chat_key) and self.is_chat_active(chat_key)
-                and chat_key not in self._suppressed_chats and snapshot.window_foreground
+                self.enabled and bool(chat_key) and st is not None and not st.consumed
+                and self.is_chat_active(chat_key) and snapshot.window_foreground
                 and snapshot.editor_found and snapshot.editor_focused and snapshot.editor_blank
-                and not snapshot.is_generating and not snapshot.has_mention and not has_pending_approvals
+                and not snapshot.has_mention and not has_pending_approvals
                 and (ts - self._last_inject_ts) >= self.cooldown_sec
             )
-            if should_inject:
-                self._last_inject_ts, self._was_mention_only_chat = ts, chat_key
+            if should_inject and st is not None:
+                self._last_inject_ts = ts
+                st.consumed = True
+                st.injected_while_pending_send = pending_send_inject
+                st.saw_draft = False
         if need_save:
             self.save()
         return should_inject
@@ -522,6 +573,7 @@ def probe_gemini_editor_uia(
             if editor_blank:
                 editor_text = ""
             has_mention = text_has_mention(editor_text, connector_name)
+            client_snap = gemini_client_state.get_chat_snapshot(chat_key[5:]) if chat_key.startswith("/app/") else None
             is_generating = False
             if win_fg and doc_el.value and (editor_blank or not editor_focused):
                 is_generating = _editor_is_generating(chat_key, ctypes, uia, doc_el, _vt, _release, _bstr_prop)
@@ -535,6 +587,10 @@ def probe_gemini_editor_uia(
                 has_mention=has_mention,
                 is_generating=is_generating,
                 window_foreground=win_fg,
+                turn_id=str(client_snap.get("turnId") or "") if client_snap else "",
+                dom_turn_seq=client_snap.get("domTurnSeq") if client_snap else None,
+                tab_instance_id=str(client_snap.get("tabInstanceId") or "") if client_snap else "",
+                submission_seq=int(client_snap.get("submissionSeq") or 0) if client_snap else 0,
             )
         finally:
             for ptr in (focused, doc_el, arr, cond, root, uia):

@@ -1,12 +1,15 @@
-"""Durable per-card work and transcript revisions in the same SQLite database."""
+"""Durable card-level history state and unified sync store over turn_sync_jobs + card_sync."""
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
 import time
+from typing import Any
 from uuid import uuid4
 
+from . import chat_turn_jobs as turn_jobs
+from .chat_dom_identity import normalize_rid
 from .redactor import redact_text
 
 LEASE_SECONDS = 90.0
@@ -56,7 +59,7 @@ def bump_revision(conn: sqlite3.Connection) -> int:
 
 @contextmanager
 def _write(directory):
-    from .chat_transcripts import _connect, _db_path, _get_lock
+    from .chat_turn_store import _connect, _db_path, _get_lock
 
     db = _db_path(directory)
     with _get_lock(db), closing(_connect(db)) as conn, conn:
@@ -65,7 +68,7 @@ def _write(directory):
 
 
 def _read(directory, sql, params=()):
-    from .chat_transcripts import _db_path, _reader
+    from .chat_turn_store import _db_path, _reader
 
     db = _db_path(directory)
     if not db.is_file():
@@ -77,26 +80,73 @@ def _read(directory, sql, params=()):
 
 
 def saved_media(directory, chat_id, keys):
-    from .chat_transcripts import _parse_media_json
+    from .chat_turn_store import _db_path, _parse_media_json, _reader
 
-    if not keys:
+    clean_keys = [str(k) for k in (keys or ()) if k]
+    if not clean_keys:
         return {}
-    placeholders = ",".join("?" for _ in keys)
-    rows = _read(directory, f"""
-        SELECT turn_hash,media_json FROM chat_turns WHERE chat_id=? AND turn_hash IN ({placeholders})
-    """, (chat_id, *keys))
-    return {r["turn_hash"]: _parse_media_json(r["media_json"]) for r in rows}
+    db = _db_path(directory)
+    if not db.is_file():
+        return {}
+    key_set = set(clean_keys)
+    placeholders = ",".join("?" for _ in clean_keys)
+    with closing(_reader(db)) as conn:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(chat_turns)")}
+        if "rid" in cols:
+            rows = conn.execute(
+                f"SELECT rid, turn_hash, media_json FROM chat_turns "  # noqa: S608
+                f"WHERE chat_id=? AND (rid IN ({placeholders}) OR turn_hash IN ({placeholders}))",
+                (chat_id, *clean_keys, *clean_keys),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT '' AS rid, turn_hash, media_json FROM chat_turns "  # noqa: S608
+                f"WHERE chat_id=? AND turn_hash IN ({placeholders})",
+                (chat_id, *clean_keys),
+            ).fetchall()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        items = _parse_media_json(row["media_json"])
+        rid = str(row["rid"] or "")
+        thash = str(row["turn_hash"] or "")
+        if rid and rid in key_set:
+            out[rid] = items
+        if thash and thash in key_set and (not rid or thash not in out):
+            out[thash] = items
+    return out
 
 
 def saved_media_for_card(directory, chat_id, card_id):
-    from .chat_transcripts import _parse_media_json
+    from .chat_turn_store import _db_path, _parse_media_json, _reader, _table_exists
 
-    rows = _read(
-        directory,
-        "SELECT turn_hash,media_json FROM chat_turns WHERE chat_id=? AND task_group_id=?",
-        (chat_id, card_id),
-    )
-    return {r["turn_hash"]: _parse_media_json(r["media_json"]) for r in rows}
+    db = _db_path(directory)
+    if not db.is_file():
+        return {}
+    out: dict[str, list[dict[str, Any]]] = {}
+    with closing(_reader(db)) as conn:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(chat_turns)")}
+        rid_sel = "t.rid" if "rid" in cols else "'' AS rid"
+        if _table_exists(conn, "card_turn_members"):
+            mrows = conn.execute(
+                f"SELECT {rid_sel}, t.turn_hash, t.media_json FROM card_turn_members m "  # noqa: S608
+                "JOIN chat_turns t ON t.id = m.turn_row_id WHERE m.chat_id=? AND m.card_id=?",
+                (chat_id, card_id),
+            ).fetchall()
+            for row in mrows:
+                key = str(row["rid"] or "") or str(row["turn_hash"] or "")
+                if key:
+                    out[key] = _parse_media_json(row["media_json"])
+        rid_sel_plain = "rid" if "rid" in cols else "'' AS rid"
+        rows = conn.execute(
+            f"SELECT {rid_sel_plain}, turn_hash, media_json FROM chat_turns "  # noqa: S608
+            "WHERE chat_id=? AND task_group_id=?",
+            (chat_id, card_id),
+        ).fetchall()
+        for row in rows:
+            key = str(row["rid"] or "") or str(row["turn_hash"] or "")
+            if key:
+                out.setdefault(key, _parse_media_json(row["media_json"]))
+    return out
 
 
 def _merge_media_tags(*groups) -> list[str]:
@@ -165,24 +215,138 @@ def get_chat_revision(state_dir: Path) -> int:
     return int(rows[0]["value"]) if rows else 0
 
 
+def _control_card_to_rid(state_dir: Path, chat_id: str) -> dict[str, str]:
+    ctrl = Path(state_dir).resolve() / "control.sqlite3"
+    if not chat_id or not ctrl.is_file():
+        return {}
+    from . import turn_binding
+
+    out: dict[str, str] = {}
+    try:
+        with closing(sqlite3.connect(f"{ctrl.as_uri()}?mode=ro", uri=True, timeout=0.2)) as conn:
+            for rid, info in turn_binding.get_chat_card_mappings(conn, chat_id).items():
+                cid = str(info.get("card_id") or "")
+                if cid and rid:
+                    out[cid] = rid
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity'").fetchone():
+                hide_sql, hide_params = hidden_ops_actions_sql(conn)
+                rows = conn.execute(
+                    f"SELECT 'ops_' || MIN(seq) AS card, turn_id FROM activity "  # noqa: S608
+                    f"WHERE chat_id=? AND turn_id!='' {hide_sql} GROUP BY turn_id",
+                    (chat_id, *hide_params),
+                ).fetchall()
+                for card, tid in rows:
+                    if card and tid:
+                        out.setdefault(str(card), str(tid))
+    except (OSError, sqlite3.Error):
+        return {}
+    return out
+
+
+def _merge_card_and_turn_state(card_row: dict[str, Any] | None, turn_row: dict[str, Any] | None,
+                               chat_id: str, card_id: str) -> dict[str, Any]:
+    if card_row is None and turn_row is None:
+        return {
+            "chat_id": chat_id, "card_id": card_id, "status": "missing", "reason": "",
+            "target_turn_id": "", "attempt_id": "", "attempt_count": 0, "next_attempt_at": 0,
+            "lease_until": 0, "revision": 0, "updated_ts": 0, "manual": 0,
+            "has_more_history": 0, "load_older": 0, "pending_attachments": "",
+        }
+    if turn_row is None:
+        return dict(card_row)
+    if card_row is None:
+        return {k: v for k, v in turn_row.items() if k != "_source"} | {"card_id": card_id}
+    if card_row.get("status") == "error" and str(card_row.get("reason") or "") == "card_attach_conflict":
+        card_target = turn_jobs.normalize_job_rid(card_row.get("target_turn_id"), chat_id=chat_id)
+        turn_rid = turn_jobs.normalize_job_rid(turn_row.get("rid") or turn_row.get("target_turn_id"), chat_id=chat_id)
+        turn_card = str(turn_row.get("card_id") or "").strip()
+        same_card = (not turn_card) or (turn_card == card_id)
+        superseded = (
+            same_card
+            and bool(turn_rid)
+            and bool(card_target)
+            and turn_rid != card_target
+            and turn_row.get("status") in ("done", "partial", "queued", "syncing", "retrying", "waiting")
+            and float(turn_row.get("updated_ts") or 0) >= float(card_row.get("updated_ts") or 0)
+        )
+        if not superseded:
+            return dict(card_row)
+    card_older_active = bool(
+        card_row.get("load_older")
+        and card_row.get("status") in ("queued", "syncing", "retrying", "waiting")
+    ) or (
+        card_row.get("status") == "error"
+        and "load_older" in str(card_row.get("reason") or "")
+        and turn_row.get("status") not in ("syncing", "queued")
+        and int(card_row.get("revision") or 0) >= int(turn_row.get("revision") or 0)
+    )
+    primary = card_row if card_older_active else turn_row
+    merged = {k: v for k, v in primary.items() if k != "_source"}
+    merged["card_id"] = card_id
+    merged["target_turn_id"] = str(turn_row.get("rid") or card_row.get("target_turn_id") or "")
+    merged["has_more_history"] = int(bool(card_row.get("has_more_history")))
+    merged["load_older"] = int(bool(card_row.get("load_older")))
+    merged["revision"] = max(int(card_row.get("revision") or 0), int(turn_row.get("revision") or 0))
+    return merged
+
+
 def list_card_sync_states(state_dir: Path, chat_id: str, card_ids=None) -> list[dict]:
-    sql = "SELECT * FROM card_sync WHERE chat_id=?"
-    ids = tuple(card_ids or ())
+    cid = str(chat_id or "").strip()
+    if card_ids is not None and not tuple(card_ids):
+        return []
+    card_rows = {r["card_id"]: r for r in _read(state_dir, "SELECT * FROM card_sync WHERE chat_id=?", (cid,))}
+    tjobs = turn_jobs.read_turn_jobs(state_dir, cid)
+    by_rid = {j["rid"]: j for j in tjobs if j.get("rid")}
+    by_card = {j["card_id"]: j for j in tjobs if j.get("card_id")}
+    ctrl_map: dict[str, str] | None = None
+
+    def find_turn_job(card: str, c_row: dict[str, Any] | None) -> dict[str, Any] | None:
+        nonlocal ctrl_map
+        if card.startswith("turn:"):
+            return by_rid.get(turn_jobs.normalize_job_rid(card[5:], chat_id=cid))
+        if card in by_card:
+            return by_card[card]
+        clean_card = str(card or "").strip()
+
+        def _compatible(hit: dict[str, Any] | None) -> dict[str, Any] | None:
+            if hit is None:
+                return None
+            hit_card = str(hit.get("card_id") or "").strip()
+            if hit_card and not hit_card.startswith("turn:") and clean_card and hit_card != clean_card:
+                return None
+            return hit
+
+        if c_row and c_row.get("target_turn_id"):
+            hit = _compatible(by_rid.get(turn_jobs.normalize_job_rid(c_row["target_turn_id"], chat_id=cid)))
+            if hit is not None:
+                return hit
+        if by_rid:
+            if ctrl_map is None:
+                ctrl_map = _control_card_to_rid(state_dir, cid)
+            mapped_rid = ctrl_map.get(card, "")
+            if mapped_rid:
+                return _compatible(by_rid.get(turn_jobs.normalize_job_rid(mapped_rid, chat_id=cid)))
+        return None
+
     if card_ids is not None:
-        if not ids:
-            return []
-        sql += " AND card_id IN (" + ",".join("?" for _ in ids) + ")"
-    return _read(state_dir, sql, (chat_id, *ids))
+        result = []
+        for card in card_ids:
+            c_row = card_rows.get(card)
+            t_row = find_turn_job(card, c_row)
+            if c_row is not None or t_row is not None:
+                result.append(_merge_card_and_turn_state(c_row, t_row, cid, card))
+        return result
+
+    all_cards = list(dict.fromkeys([*card_rows.keys(), *by_card.keys()]))
+    return [_merge_card_and_turn_state(card_rows.get(c), find_turn_job(c, card_rows.get(c)), cid, c) for c in all_cards]
+
+
+get_chat_sync_states = list_card_sync_states
 
 
 def get_card_sync_state(state_dir: Path, chat_id: str, card_id: str) -> dict:
     rows = list_card_sync_states(state_dir, chat_id, [card_id])
-    return rows[0] if rows else {
-        "chat_id": chat_id, "card_id": card_id, "status": "missing", "reason": "",
-        "target_turn_id": "", "attempt_id": "", "attempt_count": 0, "next_attempt_at": 0,
-        "lease_until": 0, "revision": 0, "updated_ts": 0, "manual": 0,
-        "has_more_history": 0, "load_older": 0, "pending_attachments": "",
-    }
+    return rows[0] if rows else _merge_card_and_turn_state(None, None, chat_id, card_id)
 
 
 def _lookup(conn, chat_id, card_id):
@@ -200,7 +364,6 @@ def _row_str(row, name: str) -> str:
 def _save(conn, chat_id, card_id, status, now, *, target="", reason="", count=0, due=0,
           lease=0, token="", manual=False, has_more=False, load_older=False,
           pending_attachments="", expected=None):
-    # BEGIN IMMEDIATE serializes the revision increment with the guarded write.
     revision = bump_revision(conn)
     values = (
         target, status, reason, count, due, lease, token, revision, now,
@@ -225,18 +388,60 @@ def _save(conn, chat_id, card_id, status, now, *, target="", reason="", count=0,
             raise RuntimeError("lost_card_sync_attempt")
 
 
+def _upsert_card_has_more_in_tx(
+    conn: sqlite3.Connection, chat_id: str, card_id: str, has_more: bool, now: float, *, target: str = "",
+) -> None:
+    row = _lookup(conn, chat_id, card_id)
+    if row is not None:
+        if row["status"] == "syncing" or _row_flag(row, "has_more_history") == has_more:
+            return
+        conn.execute(
+            "UPDATE card_sync SET has_more_history=?, updated_ts=?, target_turn_id=COALESCE(NULLIF(target_turn_id,''),?) "
+            "WHERE chat_id=? AND card_id=?",
+            (int(has_more), now, target, chat_id, card_id),
+        )
+        return
+    if not has_more:
+        return
+    revision = bump_revision(conn)
+    conn.execute(
+        """
+        INSERT INTO card_sync(target_turn_id,status,reason,attempt_count,next_attempt_at,lease_until,
+                              attempt_id,revision,updated_ts,manual,has_more_history,load_older,
+                              pending_attachments,chat_id,card_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (target, "done", "", 0, 0, 0, "", revision, now, 0, 1, 0, "", chat_id, card_id),
+    )
+
+
 def queue_card(directory, chat_id, card_id, target, *, manual=False, load_older=False, delay=0.0, settled=False, chat_title=""):
+    clean_target = str(target or "").strip()
+    if clean_target and not load_older:
+        turn_jobs.queue_turn_job(
+            directory, chat_id, clean_target,
+            card_id=card_id, manual=bool(manual), delay=delay, settled=settled, chat_title=chat_title,
+        )
+        if card_id and (manual or settled):
+            with _write(directory) as conn:
+                crow = _lookup(conn, chat_id, card_id)
+                if crow and crow["status"] == "error" and "load_older" in str(crow["reason"] or ""):
+                    if _row_flag(crow, "has_more_history"):
+                        _save(
+                            conn, chat_id, card_id, "done", time.time(),
+                            target=clean_target or crow["target_turn_id"],
+                            has_more=True, load_older=False,
+                            pending_attachments=_row_str(crow, "pending_attachments"),
+                            expected=crow["attempt_id"],
+                        )
+                    else:
+                        conn.execute("DELETE FROM card_sync WHERE chat_id=? AND card_id=?", (chat_id, card_id))
+                        bump_revision(conn)
+        return
     now = time.time()
     title = redact_text(chat_title, state_dir=directory) if chat_title else ""
     is_manual = bool(manual or load_older)
     with _write(directory) as conn:
-        if settled and target and card_id == f"turn:{target}":
-            waiting = conn.execute("""
-                SELECT card_id FROM card_sync WHERE chat_id=? AND target_turn_id=?
-                AND status IN ('waiting','retrying','queued') ORDER BY revision DESC LIMIT 1
-            """, (chat_id, target)).fetchone()
-            if waiting:
-                card_id = waiting["card_id"]
         row = _lookup(conn, chat_id, card_id)
         if row:
             if row["status"] == "syncing":
@@ -245,13 +450,17 @@ def queue_card(directory, chat_id, card_id, target, *, manual=False, load_older=
                 return
             if not (is_manual or settled) and row["status"] in ("retrying", "waiting"):
                 return
-            target = target or row["target_turn_id"]
+            clean_target = clean_target or row["target_turn_id"]
             if row["status"] == "queued":
                 delay = min(delay, row["next_attempt_at"] - now)
         pending_att = _row_str(row, "pending_attachments") or (
             row["reason"] if row and row["status"] == "partial" else ""
         )
-        _save(conn, chat_id, card_id, "queued", now, target=target, due=now + delay,
+        if not pending_att and clean_target:
+            trow = turn_jobs._lookup_job(conn, chat_id, turn_jobs.normalize_job_rid(clean_target, chat_id=chat_id))
+            if trow is not None:
+                pending_att = str(trow["pending_attachments"] or "")
+        _save(conn, chat_id, card_id, "queued", now, target=clean_target, due=now + delay,
               reason=row["reason"] if row and row["status"] in ("partial", "queued") else "",
               manual=is_manual or bool(row and row["manual"]),
               has_more=_row_flag(row, "has_more_history"),
@@ -263,8 +472,11 @@ def queue_card(directory, chat_id, card_id, target, *, manual=False, load_older=
             conn.execute("UPDATE card_sync SET chat_title=? WHERE chat_id=? AND card_id=?", (title, chat_id, card_id))
 
 
-def mark_card_partial(state_dir: Path, chat_id: str, card_id: str, reason: str):
-    """Record missing attachments found while collecting another card."""
+def mark_card_partial(state_dir: Path, chat_id: str, card_id: str, reason: str, *, rid: str = ""):
+    """Record missing attachments on the owning turn_sync_jobs row or card_sync fallback."""
+    target_rid = rid or (card_id[5:] if card_id.startswith("turn:") else "")
+    if turn_jobs.mark_turn_partial(state_dir, chat_id, target_rid, reason, card_id=card_id):
+        return
     with _write(state_dir) as conn:
         row = _lookup(conn, chat_id, card_id)
         if row and row["status"] == "syncing":
@@ -284,8 +496,8 @@ def mark_card_partial(state_dir: Path, chat_id: str, card_id: str, reason: str):
 
 
 def set_card_has_more_history(state_dir: Path, chat_id: str, card_id: str, has_more: bool) -> None:
-    """Persist has_more_history flag for a card outside the currently leased batch."""
-    if not chat_id or not card_id:
+    """Persist has_more_history flag for a card without disturbing active turn jobs."""
+    if not chat_id or not card_id or card_id.startswith("turn:"):
         return
     flag = bool(has_more)
     with _write(state_dir) as conn:
@@ -310,11 +522,23 @@ def set_card_has_more_history(state_dir: Path, chat_id: str, card_id: str, has_m
 
 
 def next_due(directory) -> float | None:
-    rows = _read(directory, """
-        SELECT MIN(CASE WHEN status='syncing' THEN lease_until ELSE next_attempt_at END) AS due
-        FROM card_sync WHERE status IN ('queued','retrying','waiting','syncing')
-    """)
-    return rows[0]["due"] if rows else None
+    from .chat_turn_store import _db_path, _reader, _table_exists
+
+    db = _db_path(directory)
+    if not db.is_file():
+        return None
+    dues: list[float] = []
+    with closing(_reader(db)) as conn:
+        for table in ("card_sync", "turn_sync_jobs"):
+            if not _table_exists(conn, table):
+                continue
+            row = conn.execute(
+                f"SELECT MIN(CASE WHEN status='syncing' THEN lease_until ELSE next_attempt_at END) AS due "  # noqa: S608
+                f"FROM {table} WHERE status IN ('queued','retrying','waiting','syncing')"
+            ).fetchone()
+            if row is not None and row["due"] is not None:
+                dues.append(float(row["due"]))
+    return min(dues) if dues else None
 
 
 def _call_wait_reason(wait_reason, row, directory, now):
@@ -327,28 +551,79 @@ def _call_wait_reason(wait_reason, row, directory, now):
             return wait_reason(row)
 
 
+def _recorded(conn, row):
+    target = str(row["target_turn_id"] or "")
+    norm_rid = normalize_rid(target, chat_id=str(row["chat_id"] or ""))
+    if norm_rid:
+        if conn.execute(
+            "SELECT 1 FROM chat_turns WHERE chat_id=? AND rid=? LIMIT 1", (row["chat_id"], norm_rid)
+        ).fetchone():
+            return True
+    if row["card_id"].startswith("turn:") and target:
+        return conn.execute(
+            "SELECT 1 FROM chat_turns WHERE chat_id=? AND turn_id=? LIMIT 1", (row["chat_id"], target)
+        ).fetchone()
+    return conn.execute("""
+        SELECT 1 FROM chat_turns WHERE chat_id=? AND task_group_id=? AND (?='' OR turn_id=?) LIMIT 1
+    """, (row["chat_id"], row["card_id"], target, target)).fetchone()
+
+
 def claim_batch(directory, now, wait_reason, *, fallback=30.0) -> list[dict]:
-    """Lease one conversation, leaving unrelated cards and active leases intact."""
-    batch = []
+    """Lease one conversation batch across turn_sync_jobs and card_sync, keeping batch modes isolated."""
+    batch: list[dict[str, Any]] = []
     batch_key: tuple[str, bool, bool] | None = None
     with _write(directory) as conn:
-        rows = conn.execute("""
-            SELECT * FROM card_sync WHERE
-                (status IN ('queued','retrying','waiting') AND next_attempt_at<=?)
-                OR (status='syncing' AND lease_until<=?)
-            ORDER BY next_attempt_at,revision
-        """, (now, now)).fetchall()
-        for row in rows:
-            cid, card = row["chat_id"], row["card_id"]
+        t_rows = [
+            ("turn_job", float(r["next_attempt_at"]), int(r["revision"]), r)
+            for r in conn.execute(
+                """
+                SELECT * FROM turn_sync_jobs WHERE
+                    (status IN ('queued','retrying','waiting') AND next_attempt_at<=?)
+                    OR (status='syncing' AND lease_until<=?)
+                """,
+                (now, now),
+            ).fetchall()
+        ]
+        c_rows = [
+            ("card_sync", float(r["next_attempt_at"]), int(r["revision"]), r)
+            for r in conn.execute(
+                """
+                SELECT * FROM card_sync WHERE
+                    (status IN ('queued','retrying','waiting') AND next_attempt_at<=?)
+                    OR (status='syncing' AND lease_until<=?)
+                """,
+                (now, now),
+            ).fetchall()
+        ]
+        candidates = sorted([*t_rows, *c_rows], key=lambda item: (item[1], item[2]))
+        for source, _, _, row in candidates:
+            cid = str(row["chat_id"])
+            if source == "turn_job":
+                card = str(row["card_id"] or "")
+                want_older = False
+                later = False if (row["manual"] or row["status"] == "retrying") else turn_jobs.has_later_card(conn, cid, card)
+                want_targeted = bool(row["manual"] or row["status"] == "retrying" or later)
+                row_key = (cid, want_older, want_targeted)
+                if batch_key is not None and row_key != batch_key:
+                    continue
+                job = turn_jobs.claim_turn_job_row(
+                    conn, directory, row, now, wait_reason, fallback=fallback, has_later=later,
+                )
+                if job is not None:
+                    batch.append(job)
+                    batch_key = row_key
+                continue
+
+            card = str(row["card_id"])
             want_older = _row_flag(row, "load_older")
-            want_targeted = bool(row["manual"] or row["status"] == "retrying" or _has_later_card(conn, cid, card))
+            want_targeted = bool(row["manual"] or row["status"] == "retrying" or turn_jobs.has_later_card(conn, cid, card))
             row_key = (cid, want_older, want_targeted)
             if batch_key is not None and row_key != batch_key:
                 continue
             reason = "" if row["manual"] else _call_wait_reason(wait_reason, row, directory, now)
-            count = row["attempt_count"]
+            count = int(row["attempt_count"] or 0)
             if row["status"] == "syncing":
-                count = max(0, count - 1)  # replace the interrupted attempt
+                count = max(0, count - 1)
             has_more = _row_flag(row, "has_more_history")
             pending_att = _row_str(row, "pending_attachments")
             lease_sec = LOAD_OLDER_LEASE_SECONDS if want_older else LEASE_SECONDS
@@ -361,7 +636,7 @@ def claim_batch(directory, now, wait_reason, *, fallback=30.0) -> list[dict]:
                   pending_attachments=pending_att, expected=row["attempt_id"])
             if not reason:
                 job = dict(_lookup(conn, cid, card))
-                # Only a missing body or a completed wait can be resolved by stored text.
+                job["_source"] = "card_sync"
                 can_skip = (not job["manual"] and row["status"] != "partial" and not pending_att
                             and row["reason"] in ("", "target_turn_missing", "generating", "awaiting_consent", "tool_running"))
                 if can_skip and _recorded(conn, job):
@@ -369,35 +644,20 @@ def claim_batch(directory, now, wait_reason, *, fallback=30.0) -> list[dict]:
                           count=count, token=job["attempt_id"], has_more=has_more, load_older=False,
                           pending_attachments="", expected=job["attempt_id"])
                 else:
-                    # A later recorded activity can hide this card behind the newest DOM anchor.
                     job["targeted"] = want_targeted
                     batch.append(job)
                     batch_key = row_key
     return batch
 
 
-def _has_later_card(conn, cid, card):
-    if not card.startswith("ops_") or not card[4:].isdecimal():
-        return False
-    return bool(conn.execute("""
-        SELECT 1 FROM chat_turns WHERE chat_id=? AND task_group_id GLOB 'ops_[0-9]*'
-        AND CAST(substr(task_group_id,5) AS INTEGER) >= ? LIMIT 1
-    """, (cid, int(card[4:]))).fetchone())
-
-
-def _recorded(conn, row):
-    target = row["target_turn_id"]
-    if row["card_id"].startswith("turn:") and target:
-        # A settled conversation turn must match its exact turn_id (including @epoch) so history cannot short-circuit a repeat prompt.
-        return conn.execute("SELECT 1 FROM chat_turns WHERE chat_id=? AND turn_id=? LIMIT 1",
-                            (row["chat_id"], target)).fetchone()
-    return conn.execute("""
-        SELECT 1 FROM chat_turns WHERE chat_id=? AND task_group_id=? AND (?='' OR turn_id=?) LIMIT 1
-    """, (row["chat_id"], row["card_id"], target, target)).fetchone()
-
-
-def finish_attempt(directory, job, *, reason="", missing=None, has_more_history=None,
-                   retry_delays=(2.0, 5.0, 12.0), now=None) -> bool:
+def finish_attempt(directory, job, *, reason="", per_rid_error="", missing=None, has_more_history=None,
+                   defer_preceding=False, retry_delays=(2.0, 5.0, 12.0), now=None) -> bool:
+    if job.get("_source") == "turn_job":
+        return turn_jobs.finish_turn_job(
+            directory, job, reason=reason, per_rid_error=per_rid_error, missing=missing,
+            has_more_history=has_more_history, defer_preceding=defer_preceding,
+            retry_delays=retry_delays, now=now,
+        )
     now = time.time() if now is None else now
     cid, card = job["chat_id"], job["card_id"]
     with _write(directory) as conn:
@@ -410,8 +670,9 @@ def finish_attempt(directory, job, *, reason="", missing=None, has_more_history=
         next_older = False
         prev_pending = _row_str(row, "pending_attachments")
         next_pending = prev_pending
-        if not reason and _recorded(conn, row):
-            # A failed re-read of a partial card cannot certify its existing body as complete.
+        is_recorded = bool(_recorded(conn, row))
+        eff_reason = reason or (per_rid_error if (per_rid_error and (row["manual"] or prev_pending or not is_recorded)) else "")
+        if not eff_reason and is_recorded:
             if missing is None:
                 next_pending = prev_pending or (row["reason"] if row["status"] == "partial" else "")
                 reason = redact_text(next_pending, state_dir=directory)[:160] if next_pending else row["reason"]
@@ -422,7 +683,7 @@ def finish_attempt(directory, job, *, reason="", missing=None, has_more_history=
             if has_more_history is not None:
                 next_more = bool(has_more_history)
         else:
-            reason = redact_text(reason or "target_turn_missing", state_dir=directory)[:160]
+            reason = redact_text(eff_reason or "target_turn_missing", state_dir=directory)[:160]
             if 0 < count <= len(retry_delays):
                 status, due = "retrying", now + retry_delays[count - 1]
                 next_older = _row_flag(row, "load_older")

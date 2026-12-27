@@ -121,8 +121,6 @@ def dispatch(request, directory=None):
         if op == "dashboard.get":
             if "chatPath" in request:
                 fields[op].add("chatPath")
-            if "chatState" in request:
-                fields[op].add("chatState")
         if op == "path.reveal" and "projectId" in request:
             fields[op].add("projectId")
         if op == "projects.add":
@@ -142,10 +140,6 @@ def dispatch(request, directory=None):
             chat_path = request.get("chatPath")
             if "chatPath" in request and (not isinstance(chat_path, str) or not chat_path.startswith("/")):
                 return error("invalid_request", t("native.invalid_fields", directory=directory))
-            if "chatState" in request:
-                chat_state = request.get("chatState")
-                if not isinstance(chat_state, dict):
-                    return error("invalid_request", t("native.invalid_fields", directory=directory))
             data = dashboard(directory, store, instance, service, chat_path=chat_path)
         elif op == "prefs.setLanguage":
             try:

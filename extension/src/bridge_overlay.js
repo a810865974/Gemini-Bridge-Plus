@@ -6,15 +6,15 @@
 
 import {
   MENTION_CHIP_SELECTOR, TICKET_MARKER, activateGeminiConnector, deactivateGeminiConnector,
-  extractGeminiChatState, extractTicketTokens, fillChatTicketDraft, findComposerEditor, formatTicketMarker,
+  extractTicketTokens, fillChatTicketDraft, findComposerEditor, formatTicketMarker,
   getEditorPlainText, hasConnectorMentionInEditor, isGeminiGeneratingInDoc, isNonConnectorMenuText,
   isVisibleRect, matchesMentionChip, normalizeConnectorName,
 } from "./mention_injector.js";
 export {
   BUILTIN_GEMINI_APPS, activateGeminiConnector, deactivateGeminiConnector, dismissFloatingMenus,
-  extractConnectorMenuCandidates, extractGeminiChatState, extractTicketTokens, fillChatTicketDraft,
+  extractConnectorMenuCandidates, extractTicketTokens, fillChatTicketDraft,
   findComposerEditor, formatTicketMarker, hasConnectorMentionInEditor, isGeminiGeneratingInDoc,
-  moveCaretToStart, parseMentionMenuItem, resetDomTurnSeqTracker,
+  moveCaretToStart, parseMentionMenuItem,
 } from "./mention_injector.js";
 import { scanGeminiConsentCards } from "./consent_detector.js";
 import { ICON_PATHS, actionIconName, setiFileIcon, svgIcon } from "./overlay_icons.js";
@@ -7063,17 +7063,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       do {
         chatPath = location.pathname || "/";
         projectWriteVersion = state.sessionProjectWriteVersion;
-        const chatState = isHomeUrlPath(chatPath)
-          ? null
-          : extractGeminiChatState(document, {
-              pathname: chatPath,
-              title: document.title || "",
-              awaitingConsent: state.detectedConsentCards.length > 0,
-            });
-        dash = await transport.getDashboard(
-          isHomeUrlPath(chatPath) ? undefined : chatPath,
-          chatState ? { chatState } : undefined
-        );
+        dash = await transport.getDashboard(isHomeUrlPath(chatPath) ? undefined : chatPath);
         if (destroyed || seq !== refreshSeq) return;
       } while (chatPath !== (location.pathname || "/") || projectWriteVersion !== state.sessionProjectWriteVersion);
       state.dashboard = dash;

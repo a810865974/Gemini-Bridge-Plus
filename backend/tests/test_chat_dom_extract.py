@@ -15,61 +15,67 @@ from gemini_bridge.gembridge_ext import (
     chat_sync_scheduler as scheduler,
     chat_sync_store as store,
     chat_transcripts as transcripts,
-    gemini_chat_probe,
     host_chat_sync as sync,
     hub_chat_ops,
+    turn_binding,
 )
 from gemini_bridge.gembridge_ext.multi_engine.config import save_multi_engine_config
 
 CID = "chat123"
 URL = f"https://gemini.google.com/u/0/app/{CID}"
+RIDS = {ch: f"{i:016x}" for i, ch in enumerate("ABCD", 1)}
 
 
 def reply(prompt, index=0, **fields):
-    return dict(user_text=prompt, assistant_text=f"answer {prompt}", responseIndex=index,
-                has_feedback=True, **fields)
+    rid = fields.pop("rid", RIDS.get(prompt, f"999900000000{index + 1:04x}"))
+    turn_status = fields.pop("turn_status", "settled")
+    return dict(
+        rid=rid, user_text=prompt, assistant_text=f"answer {prompt}",
+        responseIndex=index, turn_status=turn_status, **fields,
+    )
 
 
 def snapshot(*turns):
-    return {"url": URL, "turns": list(turns)}
+    return {"url": URL, "hydrated": True, "at_top": True, "turns": list(turns)}
 
 
 class CompletionTests(unittest.IsolatedAsyncioTestCase):
     def test_local_dom_signals(self):
         script = dom._EXTRACT_TURNS_JS
-        for token in ("STOP_SEL", "stop-button", "Stop response", "停止回答", "pageGenerating"):
+        for token in ("STOP_SEL", "stop-button", "Stop response", "停止回答", "pageGenerating",
+                      "has_feedback", "答得好", "答得不好", "good response", "bad response",
+                      "thumbs up", "thumbs down"):
             self.assertNotIn(token, script)
         for token in ("thinking-header:not(.done)", "previousElementSibling", "nextElementSibling",
                       "mat-mdc-button-disabled", "disabled", "修改", "edit", "SPIN_SEL", "some(visible)",
-                      "答得好", "答得不好", "good response", "bad response", "thumbs up", "thumbs down",
+                      "extractNativeRid", "data-turn-status", "turn_status",
                       "followed", "has_canvas", "immersive-entry-chip", "canvas-entry-chip", "canvas-card", "画布"):
             self.assertIn(token, script)
 
-    async def test_feedback_confirms_target_while_later_response_is_pending(self):
+    async def test_settled_status_confirms_target_while_later_response_is_streaming(self):
         session = AsyncMock()
         target = reply("B")
-        session.eval.return_value = snapshot(target, reply("C", 1, pending=True))
+        session.eval.return_value = snapshot(target, reply("C", 1, turn_status="streaming", pending=True))
         turns, _ = await dom.wait_for_turns(session, CID, asyncio.get_running_loop().time() + 3,
-                                            target_ids=[gemini_chat_probe.compute_turn_id(CID, "B")])
+                                            target_ids=[RIDS["B"]])
         self.assertEqual(turns, [target])
         session.eval.assert_awaited_once()
 
-    async def test_pending_repeat_does_not_reset_match_and_truncated_prompt_can_finish(self):
-        target = reply("B")
-        for prompt, turns in (("B", [target, reply("B", 1, pending=True)]), ("B…", [target])):
-            with self.subTest(prompt=prompt):
-                session = AsyncMock()
-                session.eval.side_effect = [snapshot(*turns)]
-                result, _ = await dom.wait_for_turns(
-                    session, CID, asyncio.get_running_loop().time() + 3,
-                    target_ids=[gemini_chat_probe.compute_turn_id(CID, prompt)],
-                )
-                self.assertEqual(result, [target])
-                session.eval.assert_awaited_once()
+    async def test_streaming_repeat_prompt_with_distinct_rid_does_not_block_settled_target(self):
+        target = reply("B", 0, rid=RIDS["B"])
+        later_same_prompt = reply("B", 1, rid="aaaa000000009999", turn_status="streaming", pending=True)
+        session = AsyncMock()
+        session.eval.side_effect = [snapshot(target, later_same_prompt)]
+        result, _ = await dom.wait_for_turns(
+            session, CID, asyncio.get_running_loop().time() + 3,
+            target_ids=[RIDS["B"]],
+        )
+        self.assertEqual(result, [target])
+        session.eval.assert_awaited_once()
 
     async def test_stability_resets_on_blocked_changed_or_reindexed_response(self):
         session = AsyncMock()
-        turn = dict(reply("B"), has_feedback=False)
+        turn = dict(reply("B", rid="", turn_status=""))
         final = dict(turn, responseIndex=1, followed=True, raw_media=[{"src": "blob:1"}])
         session.eval.side_effect = [snapshot(t) for t in (
             dict(turn, assistant_text="streaming"), turn, dict(turn, pending=True),
@@ -93,9 +99,12 @@ class TargetedSyncTests(unittest.TestCase):
                 CREATE TABLE active_tool_calls(turn_id TEXT);
             """)
             conn.executemany("INSERT INTO activity VALUES (?,?,?,?)", [
-                (i, CID, gemini_chat_probe.compute_turn_id(CID, prompt), prompt)
+                (i, CID, RIDS[prompt], prompt)
                 for i, prompt in enumerate("ABCD", 1)
             ])
+            turn_binding.ensure_tables(conn)
+            for i, prompt in enumerate("ABCD", 1):
+                turn_binding.register_card_seq(conn, chat_id=CID, rid=RIDS[prompt], seq=i)
             conn.commit()
         self.live = AsyncMock()
         self.background = AsyncMock()
@@ -123,7 +132,8 @@ class TargetedSyncTests(unittest.TestCase):
             dict(turns[i], task_group_id=f"ops_{i + 1}") for i in (2, 3)
         ])
         anchors = transcripts.recent_turn_hashes(self.base, CID)
-        self.assertEqual(sync._slice_new_turns(self.base, turns, anchors), ([], True))
+        anchor_rids = transcripts.recent_turn_rids(self.base, CID)
+        self.assertEqual(sync._slice_new_turns(self.base, turns, anchors, anchor_rids=anchor_rids), ([], True))
         self.live.eval.return_value = snapshot(*turns)
         self.assertEqual(self.collect()["status"], "done")
         self.assertEqual([t["assistant_text"] for t in self.recorded()], ["answer B"])
@@ -168,7 +178,7 @@ class TargetedSyncTests(unittest.TestCase):
         with patch.object(sync, "materialize_turn_media", side_effect=TimeoutError):
             self.assertEqual(self.collect()["status"], "partial")
         self.assertEqual(self.recorded()[0]["assistant_text"], "answer B")
-        store.queue_card(self.base, CID, "ops_1", gemini_chat_probe.compute_turn_id(CID, "A"))
+        store.queue_card(self.base, CID, "ops_1", RIDS["A"])
         with patch.object(sync, "_try_collect_live_tab", return_value=(
             self.live, [dict(reply("A", has_canvas=True), task_group_id="ops_1")], "",
         )):

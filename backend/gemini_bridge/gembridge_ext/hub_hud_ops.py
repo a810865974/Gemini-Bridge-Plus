@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any
 
-from . import hud_org, live_file_index, multi_engine, ops_groups, task_progress
+from . import hud_card_marks, hud_org, live_file_index, multi_engine, ops_groups, task_progress
 from .chat_sync_scheduler import resume_pending
 from .chat_transcripts import get_chat_revision
 from .hub_chat_ops import _annotate_chat_catch_up, _detail_chat_payload, _handle_detail_chat_action
@@ -221,6 +221,7 @@ def _hud_state_version(
         _stat_sig(directory / "projects.json"),
         _stat_sig(directory / "desktop_prefs.json"),
         _stat_sig(directory / "hud_org.json"),
+        hud_card_marks.marks_state_sig(directory),
         _stat_sig(directory / QUOTA_CACHE_FILENAME),
         _stat_sig(directory / "checkpoints"),
     ]
@@ -616,7 +617,7 @@ def _query_ops_group_cards(
         limit=0,
         lang=str(request.get("lang") or "zh-CN"),
         include_heavy_previews=False,
-        active_chat=active_chat,
+        active_chat=active_chat, control_db=directory / "control.sqlite3",
     )
     result = _build_group_cards(
         cards_fn,
@@ -629,6 +630,7 @@ def _query_ops_group_cards(
         chat_limits=chat_limits,
     )
     _annotate_chat_catch_up(directory, result.get("items") or [])
+    hud_card_marks.annotate_cards(directory, result.get("items") or [])
     return result
 
 
@@ -1029,7 +1031,7 @@ def read_ops(
             recent_activity, engine_usage = ops_act(
                 directory, store, include_heavy=False, max_items=max_items, card_limit=0, org=None,
             )
-        grouped = groups_fn(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang, include_heavy_previews=False)
+        grouped = groups_fn(active_calls, recent_activity, checkpoints=cps, engine_usage=engine_usage, limit=120, lang=lang, include_heavy_previews=False, control_db=directory / "control.sqlite3")
         arch_ops, _ = apply_org(grouped.get("items") or [], org, archived_only=True)
         raw_tl = timeline_fn(directory, None, limit=120, checkpoints=cps)
         arch_tl, _ = apply_org(raw_tl.get("items") or [], org, archived_only=True)
@@ -1060,7 +1062,7 @@ def read_ops(
             )
             grouped = groups_fn(
                 active_calls, activity, checkpoints=cps, engine_usage=usage,
-                limit=0, lang=lang, active_chat=active_chat_cached,
+                limit=0, lang=lang, active_chat=active_chat_cached, control_db=directory / "control.sqlite3",
             )
             items = grouped.get("items") or []
             active, _ = apply_org(items, org, archived_only=False)

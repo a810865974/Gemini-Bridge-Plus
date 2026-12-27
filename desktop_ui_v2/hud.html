@@ -124,6 +124,22 @@
     </div>
   </div>
 
+  <!-- Card personal note editor modal -->
+  <div class="hud-modal-backdrop hidden" id="hud-note-modal" role="dialog" aria-modal="true">
+    <div class="hud-modal-card hud-note-card">
+      <div class="hud-modal-title" id="hud-note-title">添加备注</div>
+      <div class="hud-note-sub hidden" id="hud-note-sub"></div>
+      <textarea class="input hud-note-textarea" id="hud-note-textarea" rows="5" maxlength="2000"></textarea>
+      <div class="hud-modal-actions hud-note-actions">
+        <button type="button" class="btn btn-danger-soft btn-xs hidden" id="hud-note-clear">清空</button>
+        <div class="hud-note-actions-right">
+          <button type="button" class="btn btn-secondary btn-xs" id="hud-note-cancel">取消</button>
+          <button type="button" class="btn btn-primary btn-xs" id="hud-note-save">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- AI Summary preview/copy/append-memory modal -->
   <div class="hud-modal-backdrop hidden" id="hud-ai-summary-modal" role="dialog" aria-modal="true">
     <div class="hud-modal-card hud-ai-summary-card">
@@ -152,6 +168,7 @@
   <script src="hud_quota.js"></script>
   <script src="ops_chat.js"></script>
   <script src="hud_cards.js"></script>
+  <script src="hud_card_marks.js"></script>
   <script src="hud.js"></script>
 </body>
 </html>

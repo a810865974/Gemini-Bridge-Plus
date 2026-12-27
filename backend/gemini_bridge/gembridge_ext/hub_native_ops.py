@@ -16,6 +16,7 @@ from .builtin_plugins import (
 )
 from .checkpoints import CheckpointStore
 from .config import get_token_policy, save_token_policy
+from .hud_card_marks import set_card_note, set_card_starred
 from .hud_org import mark_hud_deleted, rename_hud_item, set_hud_archived
 from .hud_support import estimate_tokens
 from .mcp_discovery import resolve_launch_argv
@@ -102,6 +103,25 @@ def _op_hud_ai_summary(request: dict[str, Any], directory: Path) -> dict[str, An
 
 def _op_hud_ai_summary_append_memory(request: dict[str, Any], directory: Path) -> dict[str, Any]:
     return hud_ai_summary._append_hud_ai_summary(directory, request)
+
+
+def _op_hud_card_star(request: dict[str, Any], directory: Path) -> dict[str, Any]:
+    raw_starred = request.get("starred")
+    if not isinstance(raw_starred, bool):
+        raise ValueError("Invalid starred: expected boolean")
+    return set_card_starred(
+        directory,
+        card_key=str(request.get("key") or request.get("cardKey") or ""),
+        starred=raw_starred,
+    )
+
+
+def _op_hud_card_note(request: dict[str, Any], directory: Path) -> dict[str, Any]:
+    return set_card_note(
+        directory,
+        card_key=str(request.get("key") or request.get("cardKey") or ""),
+        note=str(request.get("note") or ""),
+    )
 
 
 def _op_hud_org_rename(request: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -660,6 +680,8 @@ NATIVE_OP_HANDLERS: dict[str, NativeOpHandler] = {
     "hud.org.rename": _op_hud_org_rename,
     "hud.org.archive": _op_hud_org_archive,
     "hud.org.delete": _op_hud_org_delete,
+    "hud.card.star": _op_hud_card_star,
+    "hud.card.note": _op_hud_card_note,
     "hud.archive.list": _make_read_ops_handler("hud.archive.list"),
     "hud.open_project_folder": _op_hud_open_project_folder,
     # Built-in Plugins & Token Policy

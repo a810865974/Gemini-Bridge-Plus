@@ -114,8 +114,11 @@ class HostChatMediaTests(unittest.TestCase):
     def test_initial_batch_without_scrolling(self):
         with tempfile.TemporaryDirectory() as tmp:
             sess = AsyncMock()
-            turns = [{"user_text": str(i), "assistant_text": "answer", "has_feedback": True} for i in range(9)]
-            sess.eval.return_value = {"url": "https://gemini.google.com/app/livechat123", "turns": turns}
+            turns = [
+                {"rid": f"{i + 1:016x}", "user_text": str(i), "assistant_text": "answer", "turn_status": "settled"}
+                for i in range(9)
+            ]
+            sess.eval.return_value = {"url": "https://gemini.google.com/app/livechat123", "hydrated": True, "turns": turns}
 
             async def collect():
                 return await host_chat_sync._collect_turns_from_tab(

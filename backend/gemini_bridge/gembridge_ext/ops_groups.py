@@ -27,6 +27,7 @@ from .gemini_chat_probe import (
     summarize_turn_prompt,
 )
 
+from .host_chat_grouping import load_card_id_map
 from .multi_engine.common import HUD_SUMMARY_FIELDS as _UI_SUMMARY_FIELDS
 from .multi_engine.common import HUD_SUMMARY_GROUPS as _UI_SUMMARY_GROUPS
 from .multi_engine.common import is_gemini_web_engine as _is_gemini_web_engine
@@ -1192,6 +1193,7 @@ def _group_steps_into_turns(
     *,
     lang: str,
     active_chat: ChatSnapshots,
+    card_mappings: dict[tuple[str, str], str] | None = None,
 ) -> list[dict[str, Any]]:
     """Stage 3: Group by observed turn, with an idle gap for legacy steps."""
     grouped_followups: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
@@ -1243,9 +1245,9 @@ def _group_steps_into_turns(
                 cur["isActive"] = True
             _merge_step_context(cur, item)
         else:
-            first_key = item["id"] or str(int(item["ts"] * 1000))
+            mapped_id = (card_mappings or {}).get((item["chatId"], item["turnId"])) if item["chatId"] and item["turnId"] else None
             cur = {
-                "id": f"ops_{first_key}",
+                "id": mapped_id or f"ops_{item['id'] or int(item['ts'] * 1000)}",
                 "kind": "ops",
                 "projectId": item["projectId"],
                 "connectionId": item["connectionId"],
@@ -1363,11 +1365,16 @@ def build_ops_groups(
     lang: str = "zh-CN",
     include_heavy_previews: bool = True,
     active_chat: ChatSnapshots = None,
+    control_db: Any = None,
+    card_mappings: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Group active calls & completed activity into task cards (Scheme A)."""
     steps, source = _prepare_ops_steps(active_calls, recent_activity)
     engine_matches, followups_by_root, attached_ids = _match_and_attribute_engine_steps(steps, source, engine_usage)
-    groups = _group_steps_into_turns(steps, followups_by_root, attached_ids, lang=lang, active_chat=active_chat)
+    resolved_cards = load_card_id_map(steps, control_db=control_db, card_mappings=card_mappings)
+    groups = _group_steps_into_turns(
+        steps, followups_by_root, attached_ids, lang=lang, active_chat=active_chat, card_mappings=resolved_cards,
+    )
     return _finalize_ops_groups(
         groups, engine_matches, checkpoints, limit=limit, include_heavy_previews=include_heavy_previews,
     )

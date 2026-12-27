@@ -69,7 +69,7 @@ class OpsGroupsPerfTests(unittest.TestCase):
             "connectionId": "conn1",
             "chatId": "chat_restored",
             "chatTitle": "Restored Chat",
-            "turnId": ops_groups.compute_turn_id("chat_restored", "Run restored task"),
+            "turnId": "aabbccdd00112233",
             "turnPrompt": "Run restored task",
             "jobId": "job_restore99",
             "summary": "status job_restore99",

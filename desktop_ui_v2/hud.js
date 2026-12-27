@@ -209,11 +209,21 @@
   const dispatch = (op, payload = {}) => window.GBUiCommon.dispatch(op, payload, t("hud.bridgeNotReady"));
   const toast = (msg, isErr = false) => window.GBUiCommon.toast(msg, isErr, 3200);
 
-  const { createQuota, createCards } = window.GeminiBridgeHud;
+  const { createQuota, createCards, createCardMarks } = window.GeminiBridgeHud;
   const { bindQuotaEvents, loadDualQuota, refreshQuotaIfStale } = createQuota({ dispatch });
+  let cardMarks = null;
   const {
     renderOpsGroups, openOpsDetail, showOpsStep,
-  } = createCards({ state, t, esc, dispatch, api, toast });
+  } = createCards({
+    state, t, esc, dispatch, api, toast,
+    onBeforeDomUpdate: () => cardMarks?.hideNotePreview?.(),
+  });
+  cardMarks = createCardMarks
+    ? createCardMarks({
+      state, dispatch, toast, renderOpsGroups, pollLoop,
+      onLocalMutation: () => { _hudStateEpoch += 1; },
+    })
+    : null;
 
   function t(key, vars = {}) {
     const dict = HUD_I18N[state.lang] || HUD_I18N["zh-CN"];
@@ -664,13 +674,18 @@
           projectId: cardEl.dataset.ctxProjectId || state.selectedProjectId || "",
           actIds: (cardEl.dataset.ctxActIds || "").split(",").filter(Boolean),
           cpIds: (cardEl.dataset.ctxCpIds || "").split(",").filter(Boolean),
+          note: cardEl.dataset.cardNote || "",
         };
+        const noteLabel = cardMarks
+          ? cardMarks.getNoteMenuLabel(Boolean(ctxTarget.note))
+          : (ctxTarget.note ? "编辑备注" : "添加备注");
         showCtxMenu(
           e.clientX,
           e.clientY,
           `
           <button type="button" class="hud-ctx-item" data-ctx-action="ai-summary">${esc(t("hud.ctxAiSummary"))}</button>
           <div class="hud-ctx-sep"></div>
+          <button type="button" class="hud-ctx-item" data-ctx-action="note">${esc(noteLabel)}</button>
           <button type="button" class="hud-ctx-item" data-ctx-action="rename">${esc(t("hud.ctxRenameCard"))}</button>
           <button type="button" class="hud-ctx-item" data-ctx-action="archive">${esc(t("hud.ctxArchiveCard"))}</button>
           <button type="button" class="hud-ctx-item danger" data-ctx-action="delete">${esc(t("hud.ctxDeleteCard"))}</button>
@@ -715,6 +730,9 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         hideCtxMenu();
+        if (cardMarks && cardMarks.isNoteModalOpen && cardMarks.isNoteModalOpen()) {
+          cardMarks.closeNoteModal();
+        }
         if (aiSummaryModal && !aiSummaryModal.classList.contains("hidden")) {
           closeAiSummaryModal();
         }
@@ -731,6 +749,10 @@
         const target = { ...ctxTarget };
         hideCtxMenu();
 
+        if (action === "note") {
+          cardMarks?.openNoteModal(target);
+          return;
+        }
         if (action === "ai-summary") {
           openAiSummaryModal(target);
           return;
@@ -1153,6 +1175,7 @@
     syncSavedTheme();
     bindEvents();
     bindQuotaEvents();
+    cardMarks?.bindEvents();
     applyHudLanguage(state.lang);
     window.addEventListener("storage", (e) => {
       if (e.key === "gb_plus_lang") applyHudLanguage(e.newValue || "zh-CN");

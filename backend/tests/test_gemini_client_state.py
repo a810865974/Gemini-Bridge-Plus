@@ -21,9 +21,16 @@ class GeminiClientStateTests(unittest.TestCase):
         self.events = []
         self.addCleanup(state.subscribe_state_events(self.events.append))
 
+    def _settled_events(self):
+        return [e for e in self.events if e["type"] == "turn_settled"]
+
     def test_switching_chats_preserves_independent_snapshots(self):
-        first = state.publish_observation("chat_a", "Alpha", "/app/chat_a", turn_prompt="One", is_generating=True)
-        second = state.publish_observation("chat_b", "Beta", turn_prompt="Two")
+        first = state.publish_observation(
+            "chat_a", "Alpha", "/app/chat_a", turn_id="0000000000000001", turn_prompt="One", is_generating=True,
+        )
+        second = state.publish_observation(
+            "chat_b", "Beta", turn_id="0000000000000002", turn_prompt="Two",
+        )
         self.assertGreater(second["revision"], first["revision"])
         self.assertEqual(state.get_active_snapshot(), second)
         self.assertEqual(state.get_chat_snapshot("chat_a"), first)
@@ -38,7 +45,10 @@ class GeminiClientStateTests(unittest.TestCase):
         self.assertEqual({s["chatId"] for s in state.list_chat_snapshots()}, {"chat_a", "chat_b"})
 
     def test_reads_are_detached_and_do_not_probe_or_publish(self):
-        published = state.publish_observation("chat_a", turn_prompt="One", is_generating=True)
+        published = state.publish_observation(
+            "chat_a", turn_id="0000000000000001", turn_prompt="One", is_generating=True,
+        )
+        self.events.clear()
         revision = state.get_snapshot_revision()
         with patch.object(probe, "probe_gemini_chat_uia") as uia:
             for snap in (
@@ -54,24 +64,29 @@ class GeminiClientStateTests(unittest.TestCase):
             uia.assert_not_called()
 
     def test_stale_uia_cannot_settle_or_advance_an_epoch(self):
-        first = state.publish_observation("chat_a", turn_prompt="One", is_generating=True)
+        first = state.publish_observation(
+            "chat_a", turn_id="0000000000000001", turn_prompt="One", is_generating=True,
+        )
 
         def slow_probe():
-            state.publish_observation("chat_b", turn_prompt="Two")
-            return {"chatId": "chat_a", "turnPrompt": "Late"}
+            state.publish_observation("chat_b", turn_id="0000000000000002", turn_prompt="Two")
+            return {"chatId": "chat_a", "turnId": "0000000000000009", "identityStatus": "confirmed", "turnPrompt": "Late"}
 
         with patch.object(probe, "probe_gemini_chat_uia", side_effect=slow_probe):
             latest = probe.get_active_gemini_chat(force=True)
         self.assertEqual(latest["chatId"], "chat_b")
         self.assertEqual(state.get_snapshot_revision(), first["revision"] + 1)
         self.assertEqual(state.get_chat_snapshot("chat_a"), first)
-        self.assertEqual(self.events, [{"type": "turn_settled", **first}])
-        resumed = state.publish_observation("chat_a", turn_prompt="One", is_generating=True)
+        self.assertEqual(self._settled_events(), [{"type": "turn_settled", **first}])
+        resumed = state.publish_observation(
+            "chat_a", turn_id="0000000000000001", turn_prompt="One", is_generating=True,
+        )
         self.assertEqual(resumed["turnId"], first["turnId"])
 
     def test_uia_flags_and_effective_phase(self):
         raw = {
-            "chatId": "chat_a", "turnPrompt": "One",
+            "chatId": "chat_a", "turnId": "0000000000000001", "identityStatus": "confirmed",
+            "turnPrompt": "One",
             "awaitingConsent": True, "domTurnSeq": 0, "tabInstanceId": "uia-desktop",
         }
         with patch.object(probe, "probe_gemini_chat_uia", return_value=raw):
@@ -80,26 +95,29 @@ class GeminiClientStateTests(unittest.TestCase):
             self.assertEqual(snap[key], value)
         self.assertEqual(snap["phase"], "waiting_consent")
         self.assertEqual(snap["source"], "uia")
-        self.assertEqual(self.events, [])
+        self.assertEqual(self._settled_events(), [])
         self.assertEqual(state.publish_observation("chat_a")["phase"], "idle")
-        self.assertEqual(self.events, [])
+        self.assertEqual(self._settled_events(), [])
         self.assertEqual(state.publish_observation()["phase"], "unknown")
 
     def test_fast_replies_and_chat_switch_emit_previous_snapshot(self):
-        def observe(seq):
+        def observe(seq, rid):
             return state.publish_observation(
-                "chat_a", turn_prompt="继续", dom_turn_seq=seq, tab_instance_id="tab",
+                "chat_a", turn_id=rid, identity_status="confirmed",
+                turn_prompt="继续", dom_turn_seq=seq, tab_instance_id="tab",
             )
 
-        first = observe(1)
-        second = observe(2)
+        first = observe(1, "0000000000000001")
+        second = observe(2, "0000000000000002")
         self.assertNotEqual(first["turnId"], second["turnId"])
-        latest = observe(2)
+        latest = observe(2, "0000000000000002")
         self.assertEqual(second["turnId"], latest["turnId"])
-        bg = state.publish_observation("chat_b", turn_prompt="后台", activate=False)
-        self.assertEqual(self.events, [{"type": "turn_settled", **first}])
-        state.publish_observation("chat_b", turn_prompt="新问题")
-        self.assertEqual(self.events, [
+        bg = state.publish_observation(
+            "chat_b", turn_id="0000000000000003", turn_prompt="后台", activate=False,
+        )
+        self.assertEqual(self._settled_events(), [{"type": "turn_settled", **first}])
+        state.publish_observation("chat_b", turn_id="0000000000000004", turn_prompt="新问题")
+        self.assertEqual(self._settled_events(), [
             {"type": "turn_settled", **first},
             {"type": "turn_settled", **latest},
             {"type": "turn_settled", **bg},
@@ -110,7 +128,8 @@ class GeminiClientStateTests(unittest.TestCase):
         received = []
 
         def consume(event):
-            received.append(state.get_chat_snapshot(event["chatId"]))
+            if event["type"] == "turn_settled":
+                received.append(state.get_chat_snapshot(event["chatId"]))
             event["turnId"] = "modified"
 
         self.addCleanup(state.subscribe_state_events(consume))
@@ -121,7 +140,7 @@ class GeminiClientStateTests(unittest.TestCase):
         state.publish_observation("chat_a", is_generating=True, now=8)
         state.publish_observation("chat_a", now=9)
         state.publish_observation("chat_a", now=10.49)
-        self.assertEqual(self.events, [])
+        self.assertEqual(self._settled_events(), [])
         idle = state.publish_observation("chat_a", now=10.5)
         self.assertEqual(received, [idle])
         self.assertEqual(idle["turnId"], "first")
@@ -129,19 +148,28 @@ class GeminiClientStateTests(unittest.TestCase):
         state.publish_observation("chat_a", now=34)
         resumed = state.publish_observation("chat_a", is_generating=True, now=35)
         self.assertEqual(resumed["turnId"], "first")
-        self.assertEqual(self.events, [{"type": "turn_settled", **idle}])
+        self.assertEqual(self._settled_events(), [{"type": "turn_settled", **idle}])
 
     def test_sequence_without_tab_wakes_sync_without_splitting_card(self):
-        first = state.publish_observation("chat_a", turn_prompt="继续", dom_turn_seq=1)
-        second = state.publish_observation("chat_a", turn_prompt="继续", dom_turn_seq=2)
+        first = state.publish_observation(
+            "chat_a", turn_id="0000000000000001", turn_prompt="继续", dom_turn_seq=1,
+        )
+        second = state.publish_observation(
+            "chat_a", turn_id="0000000000000001", turn_prompt="继续", dom_turn_seq=2,
+        )
         self.assertEqual(second["turnId"], first["turnId"])
-        self.assertEqual(self.events, [{"type": "turn_settled", **first}])
+        self.assertEqual(self._settled_events(), [])
 
     def test_stale_observation_cannot_trigger_sync(self):
-        first = state.publish_observation("chat_a", turn_prompt="新", observed_at=10,
-                                          dom_turn_seq=1, tab_instance_id="tab")
-        self.assertIsNone(state.publish_observation("chat_a", turn_prompt="旧", observed_at=9,
-                                                   dom_turn_seq=2, tab_instance_id="tab"))
+        first = state.publish_observation(
+            "chat_a", turn_id="0000000000000001", turn_prompt="新", observed_at=10,
+            dom_turn_seq=1, tab_instance_id="tab",
+        )
+        self.events.clear()
+        self.assertIsNone(state.publish_observation(
+            "chat_a", turn_id="0000000000000002", turn_prompt="旧", observed_at=9,
+            dom_turn_seq=2, tab_instance_id="tab",
+        ))
         self.assertEqual(state.get_chat_snapshot("chat_a"), first)
         self.assertEqual(self.events, [])
 
@@ -160,8 +188,8 @@ class GeminiClientStateTests(unittest.TestCase):
         snap = auto_mention.EditorProbeSnapshot(
             chat_key="/app/chat_a", editor_found=True, editor_focused=True, window_foreground=True, is_generating=True,
         )
-        self.assertFalse(sm.evaluate(snap, now=10))
-        self.assertTrue(sm.evaluate(replace(snap, is_generating=False), now=10.1))
+        self.assertTrue(sm.evaluate(snap, now=10))
+        self.assertFalse(sm.evaluate(replace(snap, is_generating=False), now=10.1))
 
     def test_uia_wide_reply_reaches_prompt_and_skips_permission(self):
         import ctypes
@@ -281,24 +309,33 @@ class GeminiClientStateTests(unittest.TestCase):
             )
             notify.assert_called_once_with(Path("fixture"), chat_id="chat_real", turn_id="turn_real")
 
-    def test_cross_restart_repeated_prompt_mints_distinct_epoch_turn_id(self):
-        base = probe.compute_turn_id("chat_restart", "继续")
-        first = state.publish_observation("chat_restart", turn_prompt="继续", is_generating=True)
+    def test_cross_restart_repeated_prompt_uses_native_rid_without_epoch(self):
+        first = state.publish_observation(
+            "chat_restart", turn_id="aaaa1111bbbb2222", turn_prompt="继续", is_generating=True,
+        )
         state.reset_turn_epoch_state(clear_snapshots=True)
-        second = state.publish_observation("chat_restart", turn_prompt="继续", is_generating=True)
-        self.assertTrue(first["turnId"].startswith(f"{base}@"))
-        self.assertTrue(second["turnId"].startswith(f"{base}@"))
+        second = state.publish_observation(
+            "chat_restart", turn_id="cccc3333dddd4444", turn_prompt="继续", is_generating=True,
+        )
+        self.assertEqual(first["turnId"], "aaaa1111bbbb2222")
+        self.assertEqual(second["turnId"], "cccc3333dddd4444")
+        self.assertNotIn("@", first["turnId"])
+        self.assertNotIn("@", second["turnId"])
         self.assertNotEqual(first["turnId"], second["turnId"])
 
-    def test_tool_start_preserves_sequence_and_explicit_id(self):
-        early = state.notify_turn_tool_start("chat_early", "新问题")
-        self.assertTrue(early.startswith(f"{probe.compute_turn_id('chat_early', '新问题')}@"))
-        self.assertEqual(state.notify_turn_tool_start("chat_early", "新问题"), early)
-        state.publish_observation("chat_a", turn_prompt="旧问题", dom_turn_seq=5, tab_instance_id="t1")
-        current = state.notify_turn_tool_start("chat_a", "新问题")
-        self.assertEqual(state.publish_observation("chat_a")["turnId"], current)
-        advanced = state.publish_observation("chat_a", turn_prompt="新问题", dom_turn_seq=6, tab_instance_id="t1")
-        self.assertNotEqual(advanced["turnId"], current)
-        self.assertEqual(state.notify_turn_tool_start("chat_a", turn_id="explicit@abc"), "explicit@abc")
-        self.assertEqual(state.publish_observation("chat_a")["turnId"], "explicit@abc")
-        self.assertEqual(state.notify_turn_tool_start("chat_a"), "explicit@abc")
+    def test_tool_start_preserves_confirmed_rid_and_returns_empty_while_pending(self):
+        # Without confirmed RID, tool start never hashes prompt text.
+        self.assertEqual(state.notify_turn_tool_start("chat_early", "新问题"), "")
+        state.publish_observation(
+            "chat_a", turn_id="1111222233334444", turn_prompt="旧问题", dom_turn_seq=5, tab_instance_id="t1",
+        )
+        self.assertEqual(state.notify_turn_tool_start("chat_a", "新问题"), "1111222233334444")
+        # Advancing dom_turn_seq without RID enters pending and clears turnId.
+        pending = state.publish_observation("chat_a", turn_prompt="新问题", dom_turn_seq=6, tab_instance_id="t1")
+        self.assertEqual(pending["turnId"], "")
+        self.assertEqual(pending["identityStatus"], "pending")
+        self.assertEqual(state.notify_turn_tool_start("chat_a", "新问题"), "")
+        # Explicit RID confirmation sticks.
+        self.assertEqual(state.notify_turn_tool_start("chat_a", turn_id="5555666677778888"), "5555666677778888")
+        self.assertEqual(state.publish_observation("chat_a")["turnId"], "5555666677778888")
+        self.assertEqual(state.notify_turn_tool_start("chat_a"), "5555666677778888")

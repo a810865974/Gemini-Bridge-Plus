@@ -96,7 +96,9 @@ def _hud_ai_cards(
     for row in (*live, *usage):
         by_job.setdefault(row["jobId"], {}).update(row)
     cps = _hud_checkpoint_store(directory / "checkpoints").list_checkpoints(limit=10_000)
-    ops = build_ops_groups(active, activity, checkpoints=cps, engine_usage=[*live, *usage], limit=0, lang=lang)
+    ops = build_ops_groups(
+        active, activity, checkpoints=cps, engine_usage=[*live, *usage], limit=0, lang=lang, control_db=ctrl_path,
+    )
     timeline = build_unified_timeline(directory, None, checkpoints=cps, limit=None)
     cards = [*ops["items"], *timeline["items"]]
     org = load_hud_org(directory)

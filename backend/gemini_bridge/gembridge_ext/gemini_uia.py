@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
 
 # COM CLSID / IID and UIA property / control-type constants
 CLSID_CUIAUTOMATION = "{FF48DBA4-60EF-4201-AA87-54103EEF594E}"
@@ -23,6 +26,10 @@ UIA_TEXT_PATTERN_ID = 10014
 # Shared Gemini DOM/UIA semantic labels and regexes
 EDIT_PROMPT_LABELS = frozenset({"修改", "edit", "edit prompt"})
 USER_QUERY_AID_RE = re.compile(r"^user-query-content-(\d+)$")
+MODEL_RESPONSE_RID_RE = re.compile(
+    r"^(?:model-response-message-contentr_|message-content-id-r_)([0-9a-f]{16})$",
+    re.IGNORECASE,
+)
 USER_PROMPT_PREFIXES = ("你说 ", "You said ", "你说:", "你说：")
 AWAITING_CONSENT_RE = re.compile(r"正在等待你输入|waiting for your input", re.IGNORECASE)
 
@@ -37,8 +44,14 @@ def is_generating_node(name: str, class_name: str) -> bool:
 
 def parse_user_query_turn_seq(automation_id: str) -> int | None:
     """Extract numeric turn sequence from a Gemini user-query-content-<N> AutomationId."""
-    match = USER_QUERY_AID_RE.match(automation_id.strip())
+    match = USER_QUERY_AID_RE.match(str(automation_id or "").strip())
     return int(match.group(1)) if match else None
+
+
+def parse_model_response_rid(automation_id: str) -> str:
+    """Extract normalized 16-hex Gemini model response RID from a strict response AutomationId."""
+    match = MODEL_RESPONSE_RID_RE.match(str(automation_id or "").strip())
+    return match.group(1).lower() if match else ""
 
 
 def is_user_prompt_name(name: str) -> bool:
@@ -168,8 +181,8 @@ def uia_reverse_walk(
     *,
     max_visited: int = 4096,
     timeout: float = 1.0,
-) -> None:
-    """Reverse DFS tail-walk using ControlViewWalker; stops early when visitor(elem, visited) returns True."""
+) -> bool:
+    """Reverse DFS tail-walk using ControlViewWalker; returns False on timeout, cap, or COM error."""
     walker = ctypes_mod.c_void_p()
     try:
         if (
@@ -179,18 +192,21 @@ def uia_reverse_walk(
             != 0
             or not walker.value
         ):
-            return
+            return False
         get_last = vt_fn(walker, 5, ctypes_mod.c_long, ctypes_mod.c_void_p, ctypes_mod.POINTER(ctypes_mod.c_void_p))
         get_prev = vt_fn(walker, 7, ctypes_mod.c_long, ctypes_mod.c_void_p, ctypes_mod.POINTER(ctypes_mod.c_void_p))
         # Fetch one sibling at a time so wide replies cannot hide the prompt.
         deadline = time.monotonic() + timeout
         stack = [root_el]
         visited = 0
+        stopped_by_visitor = False
+        exhausted = False
         try:
             while stack and visited < max_visited and time.monotonic() < deadline:
                 cur = stack[-1]
                 visited += 1
                 if visitor(cur, visited):
+                    stopped_by_visitor = True
                     break
                 child = ctypes_mod.c_void_p()
                 get_last(walker, cur, ctypes_mod.byref(child))
@@ -205,12 +221,14 @@ def uia_reverse_walk(
                         stack.append(sibling)
                         break
                 else:
+                    exhausted = True
                     break
         finally:
             for ptr in stack[1:]:
                 release_fn(ptr)
+        return stopped_by_visitor or exhausted
     except Exception:
-        return
+        return False
     finally:
         release_fn(walker)
 
@@ -238,6 +256,112 @@ def uia_is_generating(
     return generating
 
 
+def uia_extract_latest_turn_sample(
+    ctypes_mod: Any,
+    uia: Any,
+    doc_el: Any,
+    vt_fn: Callable[..., Any],
+    release_fn: Callable[[Any], None],
+    bstr_prop_fn: Callable[[Any, int], str],
+    *,
+    is_permission_choice: Callable[[str], Any] | None = None,
+    max_visited: int = 4096,
+    timeout: float = 1.0,
+) -> dict[str, Any]:
+    """Read latest turn prompt, sequence, native RID, and tri-state identity with strict reverse boundary."""
+    found_raw = ""
+    is_generating = awaiting_consent = False
+    dom_turn_seq: int | None = None
+    tentative_seq: int | None = None
+    current_rids: set[str] = set()
+    approval_rids: set[str] = set()
+    saw_approval = False
+    boundary_closed = False
+
+    def _visit(cur: Any, _visited: int) -> bool:
+        nonlocal found_raw, is_generating, awaiting_consent, dom_turn_seq
+        nonlocal tentative_seq, saw_approval, boundary_closed
+        nm = bstr_prop_fn(cur, UIA_NAME_PROP).strip()
+        aid = bstr_prop_fn(cur, UIA_AUTOMATION_ID_PROP)
+        seq = parse_user_query_turn_seq(aid)
+        rid = parse_model_response_rid(aid)
+
+        if rid and not boundary_closed and tentative_seq is None:
+            current_rids.add(rid)
+
+        if is_user_prompt_name(nm):
+            if found_raw or boundary_closed:
+                return True
+            if is_permission_choice and is_permission_choice(nm):
+                # Isolate approval region strictly from the real user turn; never reopen a closed boundary.
+                saw_approval = True
+                approval_rids.update(current_rids)
+                current_rids.clear()
+                tentative_seq = None
+                return False
+            found_raw = nm
+            boundary_closed = True
+            if tentative_seq is not None:
+                dom_turn_seq = tentative_seq
+                tentative_seq = None
+
+        if seq is not None:
+            if boundary_closed:
+                if dom_turn_seq is None:
+                    dom_turn_seq = seq
+                return True
+            if tentative_seq is not None and seq != tentative_seq:
+                dom_turn_seq = tentative_seq
+                tentative_seq = None
+                boundary_closed = True
+                return True
+            tentative_seq = seq
+
+        if not found_raw:
+            if not is_generating:
+                is_generating = is_generating_node(nm, bstr_prop_fn(cur, UIA_CLASS_NAME_PROP))
+            awaiting_consent |= is_awaiting_consent_name(nm)
+        return bool(found_raw and dom_turn_seq is not None)
+
+    walk_ok = uia_reverse_walk(
+        ctypes_mod,
+        uia,
+        doc_el,
+        vt_fn,
+        release_fn,
+        _visit,
+        max_visited=max_visited,
+        timeout=timeout,
+    )
+    if dom_turn_seq is None and tentative_seq is not None:
+        dom_turn_seq = tentative_seq
+
+    if not walk_ok or dom_turn_seq is None:
+        identity_status, resolved_rid = "unknown", ""
+    elif saw_approval and (approval_rids - current_rids):
+        logger.debug(
+            "Ambiguous approval-region Gemini RIDs for seq=%s (turn=%s approval=%s)",
+            dom_turn_seq, sorted(current_rids), sorted(approval_rids),
+        )
+        identity_status, resolved_rid = "unknown", ""
+    elif len(current_rids) == 1:
+        identity_status, resolved_rid = "confirmed", next(iter(current_rids))
+    elif not current_rids:
+        identity_status, resolved_rid = "pending", ""
+    else:
+        logger.debug("Conflicting Gemini RIDs before turn boundary seq=%s: %s", dom_turn_seq, sorted(current_rids))
+        identity_status, resolved_rid = "unknown", ""
+
+    return {
+        "raw_prompt": found_raw,
+        "dom_turn_seq": dom_turn_seq,
+        "rid": resolved_rid,
+        "identity_status": identity_status,
+        "is_generating": is_generating,
+        "awaiting_consent": awaiting_consent,
+    }
+
+
 def uia_extract_latest_turn_info(
     ctypes_mod: Any,
     uia: Any,
@@ -249,31 +373,21 @@ def uia_extract_latest_turn_info(
     is_permission_choice: Callable[[str], Any] | None = None,
 ) -> tuple[str, bool, bool, int | None]:
     """Read the latest user prompt, generation and consent flags, and DOM sequence."""
-    found_raw = ""
-    is_generating = awaiting_consent = False
-    dom_turn_seq: int | None = None
-
-    def _visit(cur: Any, _visited: int) -> bool:
-        nonlocal found_raw, is_generating, awaiting_consent, dom_turn_seq
-        nm = bstr_prop_fn(cur, UIA_NAME_PROP).strip()
-        seq = parse_user_query_turn_seq(bstr_prop_fn(cur, UIA_AUTOMATION_ID_PROP))
-        if is_user_prompt_name(nm):
-            if found_raw:
-                return True
-            if is_permission_choice and is_permission_choice(nm):
-                dom_turn_seq = None
-                return False
-            found_raw = nm
-        if seq is not None:
-            dom_turn_seq = seq
-        if not found_raw:
-            if not is_generating:
-                is_generating = is_generating_node(nm, bstr_prop_fn(cur, UIA_CLASS_NAME_PROP))
-            awaiting_consent |= is_awaiting_consent_name(nm)
-        return bool(found_raw and dom_turn_seq is not None)
-
-    uia_reverse_walk(ctypes_mod, uia, doc_el, vt_fn, release_fn, _visit)
-    return found_raw, is_generating, awaiting_consent, dom_turn_seq
+    sample = uia_extract_latest_turn_sample(
+        ctypes_mod,
+        uia,
+        doc_el,
+        vt_fn,
+        release_fn,
+        bstr_prop_fn,
+        is_permission_choice=is_permission_choice,
+    )
+    return (
+        sample["raw_prompt"],
+        sample["is_generating"],
+        sample["awaiting_consent"],
+        sample["dom_turn_seq"],
+    )
 
 
 def uia_find_document_array(

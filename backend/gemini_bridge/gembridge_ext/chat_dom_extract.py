@@ -3,9 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from typing import Any
 
 from . import gemini_chat_probe
+from .chat_dom_identity import (
+    _DOM_IDENTITY_JS,
+    is_turn_settled,
+    normalize_rid,
+    normalize_turn_status,
+    resolve_turn_identity_key,
+    turn_fingerprint,
+)
 from .chat_transcripts import compute_turn_hash
 from .gemini_web.cdp_client import is_gemini_page_url
 
@@ -42,7 +51,7 @@ _DOM_SHARED_JS = r"""
     ));
 """
 
-_EXTRACT_TURNS_JS = "(() => {\n" + _DOM_SHARED_JS + r"""
+_EXTRACT_TURNS_JS = "(() => {\n" + _DOM_SHARED_JS + _DOM_IDENTITY_JS + r"""
     const isThought = el => !!(el && el.closest && el.closest('model-thoughts, .thoughts-container, [data-test-id*="thought"]'));
 
     const SKIP_SEL = 'button, mat-icon, [aria-hidden="true"], model-thoughts, .thoughts-container, [data-test-id*="thought"], style, script, svg';
@@ -159,13 +168,14 @@ _EXTRACT_TURNS_JS = "(() => {\n" + _DOM_SHARED_JS + r"""
         .some(b => labels(b).some(s => pattern.test(s)) && test(b));
     const thinking = '.thinking-header:not(.done),thinking-header:not(.done)';
     const unfinished = el => el && (el.matches(thinking) || el.querySelector(thinking));
+    const reactSel = '[data-message-author-role="user"], [data-message-author-role="model"], '
+        + '[data-test-id*="user-query"], [data-test-id*="model-response"]';
     const blocked = (el, query) => Boolean(el.querySelector(thinking)
         || [el.previousElementSibling, el.nextElementSibling].some(n =>
             n && !n.matches('model-response,user-query,' + reactSel) && unfinished(n))
         || hasButton(query, /^(修改|edit|edit prompt)$/, b => b.disabled || b.hasAttribute('disabled')
             || b.classList.contains('mat-mdc-button-disabled'))
         || [...el.querySelectorAll(SPIN_SEL)].some(visible));
-    const feedback = /^(答得好|答得不好|good response|bad response|thumbs up|thumbs down)$/;
     const canvas = 'immersive-entry-chip,canvas-entry-chip,[data-test-id*="canvas-card"],.canvas-card';
 
     const AVATAR_RE = /\b(avatar|profile|user-icon|bard-avatar)\b/i;
@@ -207,10 +217,25 @@ _EXTRACT_TURNS_JS = "(() => {\n" + _DOM_SHARED_JS + r"""
         return out;
     };
 
+    const readResponseId = el => {
+        if (!el) return '';
+        const attrs = ['data-response-id', 'data-candidate-id', 'data-draft-id'];
+        for (const attr of attrs) {
+            const own = (el.getAttribute(attr) || '').trim();
+            if (own) return own;
+        }
+        const child = el.querySelector('[data-response-id], [data-candidate-id], [data-draft-id]');
+        if (child) {
+            for (const attr of attrs) {
+                const val = (child.getAttribute(attr) || '').trim();
+                if (val) return val;
+            }
+        }
+        return '';
+    };
+
     const pairs = [];
     const legacyNodes = [...document.querySelectorAll('user-query, model-response')];
-    const reactSel = '[data-message-author-role="user"], [data-message-author-role="model"], '
-        + '[data-test-id*="user-query"], [data-test-id*="model-response"]';
     const nodes = legacyNodes.length ? legacyNodes : [...document.querySelectorAll(reactSel)]
         .filter(n => !n.parentElement?.closest(reactSel));
     let user = '', media = [], query = null;
@@ -228,10 +253,20 @@ _EXTRACT_TURNS_JS = "(() => {\n" + _DOM_SHARED_JS + r"""
             const body = readModel(node);
             const images = readImages(node, 'assistant');
             const has_canvas = !!node.querySelector(canvas) || hasButton(node, /\bcanvas\b|画布/i);
+            const rid = extractNativeRid(query, node);
+            const turn_status = readTurnStatus(node);
+            const response_id = readResponseId(node);
             pairs.push({
-                responseIndex: pairs.length, user_text: user, assistant_text: body, raw_media: [...media, ...images],
-                pending: blocked(node, query) || (!body && !images.length && !has_canvas),
-                has_feedback: hasButton(node, feedback), followed: false, has_canvas,
+                rid,
+                response_id,
+                responseIndex: pairs.length,
+                user_text: user,
+                assistant_text: body,
+                raw_media: [...media, ...images],
+                has_canvas,
+                turn_status,
+                pending: turn_status === 'streaming' || blocked(node, query) || (!body && !images.length && !has_canvas),
+                followed: false,
             });
             user = '';
             media = [];
@@ -240,8 +275,15 @@ _EXTRACT_TURNS_JS = "(() => {\n" + _DOM_SHARED_JS + r"""
     }
     const scroller = findScroller(nodes[0]);
     const canScrollUp = !!(scroller && scroller.scrollHeight > scroller.clientHeight + 4 && scroller.scrollTop > 2);
+    const hydrated = Boolean(
+        nodes.length
+        || document.querySelector(
+            'infinite-scroller.chat-history, [data-test-id="chat-history-container"], '
+            + '.chat-history-scroll-container, rich-textarea, [contenteditable="true"]'
+        )
+    );
     const title = (document.title || '').replace(/\s*-\s*Google Gemini\s*$/i, '').trim();
-    return {url: location.href, title, turns: pairs, at_top: !canScrollUp && !hasTopLoader(scroller)};
+    return {url: location.href, title, turns: pairs, at_top: !canScrollUp && !hasTopLoader(scroller), hydrated};
 })()
 """
 
@@ -271,68 +313,152 @@ def _snapshot_turns(snap: dict[str, Any], chat_id: str) -> list[dict[str, Any]]:
     if not is_gemini_page_url(url) or gemini_chat_probe.parse_gemini_chat_url(url) != chat_id:
         raise ValueError("chat_identity_mismatch")
     turns = [t for t in snap.get("turns", []) if isinstance(t, dict)]
+    snap_ts = time.time()
     for turn in turns:
+        if not turn.get("sampled_ts"):
+            turn["sampled_ts"] = snap_ts
+        norm_rid = normalize_rid(turn.get("rid"), chat_id=chat_id)
+        if norm_rid:
+            turn["rid"] = norm_rid
+            if not turn.get("turn_id"):
+                turn["turn_id"] = norm_rid
+        elif "rid" in turn:
+            turn["rid"] = ""
+        if "turn_status" in turn:
+            turn["turn_status"] = normalize_turn_status(turn.get("turn_status"))
         if not turn.get("assistant_text") and turn.get("raw_media"):
             sources = [str(m.get("src") or "").partition("?")[0] for m in turn["raw_media"]]
             turn["image_key"] = compute_turn_hash(turn.get("user_text", ""), " ".join(sources), already_redacted=True)
     return turns
 
 
-def _fingerprint(turn, index):
-    return (
-        turn.get("responseIndex", index), hash(turn.get("assistant_text", "")),
-        len(turn.get("raw_media") or []), bool(turn.get("has_feedback")),
-        bool(turn.get("followed")), bool(turn.get("has_canvas")),
-    )
+def _turn_slot_key(turn: dict[str, Any], index: int, chat_id: str) -> Any:
+    rid = normalize_rid(turn.get("rid"), chat_id=chat_id)
+    if rid:
+        return ("rid", rid)
+    return ("idx", turn.get("responseIndex", index), turn.get("user_text", ""))
+
+
+def _normalize_target_ids(target_ids: Any, chat_id: str) -> set[str]:
+    out: set[str] = set()
+    for raw in target_ids or ():
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        out.add(normalize_rid(text, chat_id=chat_id) or text)
+    return out
+
+
+def _compute_per_rid_errors(
+    wanted: set[str],
+    settled_ids: set[str],
+    visible_by_id: dict[str, list[dict[str, Any]]],
+) -> dict[str, str]:
+    errors: dict[str, str] = {}
+    for tid in sorted(wanted):
+        if tid in settled_ids:
+            continue
+        errors[tid] = "turn_still_streaming" if tid in visible_by_id else "target_rid_not_visible"
+    return errors
 
 
 async def wait_for_turns(sess, chat_id, deadline, *, target_ids=(), canvas_only=False, meta=None):
-    """Confirm each response independently, even during a later generation."""
+    """Confirm each response independently using native RID, data-turn-status, or fingerprint stability."""
     loop = asyncio.get_running_loop()
-    previous = {}
+    previous: dict[Any, tuple[Any, ...]] = {}
     title = ""
-    wanted = {tid.partition("@")[0] for tid in target_ids if tid}
-    settled = []
+    wanted = _normalize_target_ids(target_ids, chat_id)
+    settled: list[dict[str, Any]] = []
+    last_settled: list[dict[str, Any]] = []
+    last_settled_ids: set[str] = set()
+    last_visible_by_id: dict[str, list[dict[str, Any]]] = {}
     at_top = True
+    saw_hydrated = False
+    last_target_streaming = False
+    last_target_visible = False
+    ready = False
+
     while (remaining := deadline - loop.time()) > 0:
         snap = await sess.eval(_EXTRACT_TURNS_JS, timeout=min(2.0, remaining))
-        current = {}
+        current: dict[Any, tuple[Any, ...]] = {}
         settled = []
-        if isinstance(snap, dict) and snap.get("turns"):
-            at_top = bool(snap.get("at_top", True))
-            turns = _snapshot_turns(snap, chat_id)
-            title = str(snap.get("title") or "").strip() or title
-            matched = {}
-            for index, turn in enumerate(turns):
+        if isinstance(snap, dict):
+            turns_raw = snap.get("turns") or []
+            if snap.get("hydrated") or turns_raw:
+                saw_hydrated = True
+            if turns_raw:
+                at_top = bool(snap.get("at_top", True))
+                turns = _snapshot_turns(snap, chat_id)
+                title = str(snap.get("title") or "").strip() or title
+                visible_by_id: dict[str, list[dict[str, Any]]] = {}
+                settled_ids: set[str] = set()
+                for index, turn in enumerate(turns):
+                    tid = resolve_turn_identity_key(turn, chat_id=chat_id)
+                    if tid:
+                        visible_by_id.setdefault(tid, []).append(turn)
+                    status = normalize_turn_status(turn.get("turn_status"))
+                    if status == "streaming" or (status != "settled" and turn.get("pending")):
+                        continue
+                    if canvas_only and not turn.get("has_canvas"):
+                        continue
+                    key = _turn_slot_key(turn, index, chat_id)
+                    fp = turn_fingerprint(turn, index)
+                    current[key] = fp
+                    if is_turn_settled(turn, prev_fp=previous.get(key), curr_fp=fp, canvas_only=canvas_only):
+                        settled.append(turn)
+                        if tid:
+                            settled_ids.add(tid)
+                last_settled = list(settled)
+                last_settled_ids = set(settled_ids)
+                last_visible_by_id = visible_by_id
                 if wanted:
-                    tid = gemini_chat_probe.compute_turn_id(chat_id, turn.get("user_text"))
-                    matched.setdefault(tid, False)
-                if turn.get("pending") or (canvas_only and not turn.get("has_canvas")):
-                    continue
-                key = (turn.get("responseIndex", index), turn.get("user_text", ""))
-                current[key] = _fingerprint(turn, index)
-                if turn.get("has_feedback") or previous.get(key) == current[key]:
-                    settled.append(turn)
-                    if wanted:
-                        matched[tid] = True
-            if len(settled) == len(turns):
-                ready = True
-            elif wanted:
-                ready = all(matched.get(tid) for tid in wanted)
-            else:
-                ready = len(settled) == len(current) and all(t.get("followed") for t in settled)
-            if settled and ready:
-                break
+                    last_target_visible = all(tid in visible_by_id for tid in wanted)
+                    last_target_streaming = any(
+                        normalize_turn_status(t.get("turn_status")) == "streaming" or bool(t.get("pending"))
+                        for tid in wanted
+                        for t in visible_by_id.get(tid, ())
+                    )
+                    ready = all(tid in settled_ids for tid in wanted)
+                else:
+                    ready = bool(settled) and (
+                        len(settled) == len(turns)
+                        or (len(settled) == len(current) and all(t.get("followed") for t in settled))
+                    )
+                if settled and ready:
+                    break
         previous = current
-        await asyncio.sleep(max(0, min(0.25, deadline - loop.time())))
-    if not settled:
-        raise TimeoutError("no_settled_reply")
+        await asyncio.sleep(max(0.0, min(0.25, deadline - loop.time())))
+
+    per_rid_errors = _compute_per_rid_errors(wanted, last_settled_ids, last_visible_by_id) if wanted else {}
+    if not ready and wanted and last_settled and (wanted & last_settled_ids):
+        if isinstance(meta, dict):
+            meta.update(at_top=at_top, hydrated=saw_hydrated, per_rid_errors=per_rid_errors)
+        return last_settled, title
+
+    if not ready or not settled:
+        if not saw_hydrated:
+            err = "page_not_hydrated"
+        elif wanted and last_target_streaming:
+            err = "target_rid_streaming"
+        elif wanted and not last_target_visible:
+            err = "target_rid_not_visible"
+        else:
+            err = "no_settled_reply"
+        if isinstance(meta, dict):
+            meta.update(at_top=at_top, hydrated=saw_hydrated, error=err, per_rid_errors=per_rid_errors)
+        raise TimeoutError(err)
+
     if isinstance(meta, dict):
         meta["at_top"] = at_top
+        meta["hydrated"] = saw_hydrated
+        meta["per_rid_errors"] = {}
     return settled, title
 
 
 def _turn_merge_key(turn: dict[str, Any]) -> str:
+    rid = normalize_rid(turn.get("rid"))
+    if rid:
+        return f"rid:{rid}"
     return str(turn.get("image_key") or compute_turn_hash(
         turn.get("user_text", ""), turn.get("assistant_text", ""), already_redacted=True,
     ))
@@ -409,6 +535,25 @@ def compute_load_older_budgets(recorded_count: int, *, base_timeout_s: float = 6
     return total_timeout, locate_budget
 
 
+def _filter_settled_older_turns(
+    turns: list[dict[str, Any]],
+    chat_id: str,
+    previous: dict[Any, tuple[Any, ...]],
+) -> tuple[list[dict[str, Any]], dict[Any, tuple[Any, ...]]]:
+    current: dict[Any, tuple[Any, ...]] = {}
+    settled: list[dict[str, Any]] = []
+    for idx, turn in enumerate(turns):
+        status = normalize_turn_status(turn.get("turn_status"))
+        if status == "streaming" or (status != "settled" and turn.get("pending")):
+            continue
+        key = _turn_slot_key(turn, idx, chat_id)
+        fp = turn_fingerprint(turn, idx)
+        current[key] = fp
+        if is_turn_settled(turn, prev_fp=previous.get(key), curr_fp=fp):
+            settled.append(turn)
+    return settled, current
+
+
 async def load_older_batches(
     sess, chat_id: str, initial_turns: list[dict[str, Any]], deadline: float,
     *, max_batches: int = 3, max_total_scrolls: int = 24,
@@ -430,12 +575,11 @@ async def load_older_batches(
     scroll_cap = max(target_new, int(max_total_scrolls))
     while not hit_boundary and new_batches < target_new and batches_scrolled < scroll_cap:
         if locate_deadline is not None and new_batches == 0:
-            eff_locate = (
+            phase_deadline = (
                 min(deadline, max(locate_deadline, deadline - min_collect_sec))
                 if made_scroll_progress
                 else min(deadline, locate_deadline)
             )
-            phase_deadline = eff_locate
         else:
             phase_deadline = deadline
         remaining = phase_deadline - loop.time()
@@ -454,12 +598,13 @@ async def load_older_batches(
         truncated_by_deadline = poll_until < ideal_until - 0.05
         batch_grew = False
         last_snap_at_top: bool | None = None
+        prev_fps: dict[Any, tuple[Any, ...]] = {}
         while (rem := poll_until - loop.time()) > 0:
             snap = await sess.eval(_EXTRACT_TURNS_JS, timeout=min(2.0, rem))
             if isinstance(snap, dict) and snap.get("turns"):
                 if "at_top" in snap:
                     last_snap_at_top = bool(snap["at_top"])
-                turns = [t for t in _snapshot_turns(snap, chat_id) if not t.get("pending")]
+                turns, prev_fps = _filter_settled_older_turns(_snapshot_turns(snap, chat_id), chat_id, prev_fps)
                 candidate, grew = merge_turn_batches(turns, merged)
                 if grew:
                     added = candidate[: len(candidate) - len(merged)]
@@ -482,11 +627,9 @@ async def load_older_batches(
             break
     no_progress = new_batches == 0 and not at_top and not hit_boundary
     if isinstance(meta, dict):
-        meta["at_top"] = at_top
-        meta["hit_boundary"] = hit_boundary
-        meta["timed_out"] = timed_out
-        meta["timeout_phase"] = timeout_phase
-        meta["no_progress"] = no_progress
-        meta["batches_scrolled"] = batches_scrolled
-        meta["new_batches"] = new_batches
+        meta.update(
+            at_top=at_top, hit_boundary=hit_boundary, timed_out=timed_out,
+            timeout_phase=timeout_phase, no_progress=no_progress,
+            batches_scrolled=batches_scrolled, new_batches=new_batches,
+        )
     return merged

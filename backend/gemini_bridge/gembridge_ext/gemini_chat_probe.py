@@ -20,7 +20,7 @@ from .gemini_uia import (
     IID_IUIAUTOMATION,
     UIA_NAME_PROP,
     UIA_VALUE_PROP,
-    uia_extract_latest_turn_info,
+    uia_extract_latest_turn_sample,
     uia_find_document_array,
     uia_make_helpers,
 )
@@ -93,7 +93,8 @@ def _truncate_display_width(text: str, max_width: int) -> str:
 _UIA_TAB_INSTANCE_ID = "uia-desktop"
 
 _EMPTY_CHAT: dict[str, Any] = {
-    "chatId": "", "chatTitle": "", "turnId": "", "turnPrompt": "",
+    "chatId": "", "chatTitle": "", "turnId": "", "identityStatus": "unknown",
+    "submissionSeq": 0, "turnPrompt": "",
     "turnTitle": "", "url": "", "isGenerating": False,
     "awaitingConsent": False, "domTurnSeq": None, "tabInstanceId": "",
 }
@@ -183,12 +184,12 @@ def summarize_turn_prompt(raw_prompt: str | None, *, max_len: int = 20, max_widt
 
 
 def compute_turn_id(chat_id: str | None, raw_prompt: str | None) -> str:
-    """Deterministic per-turn fingerprint from chatId + cleaned prompt text."""
+    """Deprecated: legacy prompt-hash turn fingerprint kept only for legacy unit-test compatibility (no production callers)."""
     p = clean_turn_prompt(raw_prompt, max_len=240)
     if not p:
         return ""
     c = str(chat_id or "").strip()
-    return hashlib.sha1(f"{c}\n{p}".encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha1(f"{c}\n{p}".encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
 def reset_turn_epoch_state() -> None:
@@ -204,6 +205,8 @@ def _publish_sample(sample: dict[str, Any], **options):
     cid = str(sample.get("chatId") or "").strip()
     return client_state.publish_observation(
         cid, sample.get("chatTitle", ""), sample.get("url", ""),
+        turn_id=sample.get("turnId", ""),
+        identity_status=sample.get("identityStatus", ""),
         turn_prompt=sample.get("turnPrompt", ""), is_generating=sample.get("isGenerating", False),
         awaiting_consent=sample.get("awaitingConsent", False),
         dom_turn_seq=sample.get("domTurnSeq"), tab_instance_id=sample.get("tabInstanceId", ""),
@@ -289,19 +292,23 @@ def probe_gemini_chat_uia(hwnd: int = 0) -> dict[str, Any]:
                     if "gemini.google.com" in url.lower():
                         cid = parse_gemini_chat_url(url)
                         title = clean_gemini_chat_title(name, max_len=80)
-                        raw_prompt, is_generating, awaiting_consent, dom_turn_seq = uia_extract_latest_turn_info(
+                        sample = uia_extract_latest_turn_sample(
                             ctypes, uia, el, _vt, _release, _bstr_prop, is_permission_choice=permission_choice
                         )
-                        turn_prompt = clean_turn_prompt(raw_prompt)
+                        turn_prompt = clean_turn_prompt(sample["raw_prompt"])
+                        identity_status = str(sample.get("identity_status") or "unknown")
+                        dom_turn_seq = sample.get("dom_turn_seq")
+                        rid = str(sample.get("rid") or "") if identity_status == "confirmed" else ""
                         res = {
                             "chatId": cid,
                             "chatTitle": title,
-                            "turnId": compute_turn_id(cid, turn_prompt),
+                            "turnId": rid,
+                            "identityStatus": identity_status,
                             "turnPrompt": turn_prompt,
                             "turnTitle": summarize_turn_prompt(turn_prompt),
                             "url": url,
-                            "isGenerating": bool(is_generating),
-                            "awaitingConsent": bool(awaiting_consent),
+                            "isGenerating": bool(sample.get("is_generating")),
+                            "awaitingConsent": bool(sample.get("awaiting_consent")),
                             "domTurnSeq": dom_turn_seq,
                             "tabInstanceId": _UIA_TAB_INSTANCE_ID if dom_turn_seq is not None else "",
                         }
@@ -329,6 +336,7 @@ def set_cached_gemini_chat(
     url: str = "",
     *,
     turn_id: str = "",
+    identity_status: str = "",
     turn_prompt: str = "",
     is_generating: bool = False,
     awaiting_consent: bool = False,
@@ -339,7 +347,8 @@ def set_cached_gemini_chat(
     global _CACHE_TS
     cid = str(chat_id or "").strip()
     client_state.publish_observation(
-        cid, chat_title, url, turn_id=turn_id, turn_prompt=turn_prompt,
+        cid, chat_title, url, turn_id=turn_id, identity_status=identity_status,
+        turn_prompt=turn_prompt,
         is_generating=is_generating, awaiting_consent=awaiting_consent,
         dom_turn_seq=dom_turn_seq, tab_instance_id=tab_instance_id, now=now,
     )

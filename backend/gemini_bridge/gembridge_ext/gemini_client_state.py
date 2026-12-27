@@ -1,29 +1,35 @@
-"""Process-local Gemini client observations. All public reads return detached snapshots."""
+"""Process-local Gemini client observations with native 16-hex RID tri-state identity."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import logging
 import threading
 import time
 from typing import Any, Callable, Literal
+
+logger = logging.getLogger(__name__)
 
 _SYNC_DEBOUNCE_SECONDS = 1.5
 _LOCK = threading.Lock()
 _STATES_BY_CHAT: dict[str, dict[str, Any]] = {}
 _ACTIVE_CHAT_KEY = ""
 _REVISION = 0
-_LAST_EPOCH_INT = 0
 _SUBSCRIBERS: list[Callable[[dict[str, Any]], None]] = []
+
+IdentityStatus = Literal["confirmed", "pending", "unknown"]
 
 
 @dataclass
 class _Turn:
-    base: str = ""
     tid: str = ""
+    identity_status: str = "unknown"
     seq: int | None = None
     tab: str = ""
-    seq_pending_confirm: bool = False
-    pending_since: float | None = None
+    submission_seq: int = 0
+    submission_confirmed: bool = False
     has_live_activity: bool = False
+    pending_saw_generating: bool = False
+    settled_rids: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -99,75 +105,14 @@ def subscribe_state_events(callback: Callable[[dict[str, Any]], None]) -> Callab
 
 
 def reset_turn_epoch_state(*, clear_snapshots: bool = False) -> None:
-    global _ACTIVE_CHAT_KEY, _REVISION, _LAST_EPOCH_INT
+    global _ACTIVE_CHAT_KEY, _REVISION
     with _LOCK:
         _TURNS.clear()
         _SYNC_EDGES.clear()
-        _LAST_EPOCH_INT = 0
         if clear_snapshots:
             _STATES_BY_CHAT.clear()
             _ACTIVE_CHAT_KEY = ""
         _REVISION += 1
-
-
-def _next_id(base: str, previous: str) -> str:
-    global _LAST_EPOCH_INT
-    alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
-    while True:
-        _LAST_EPOCH_INT = max(time.time_ns(), _LAST_EPOCH_INT + 1)
-        n, suffix = _LAST_EPOCH_INT, ""
-        while n:
-            n, rem = divmod(n, 36)
-            suffix = alphabet[rem] + suffix
-        tid = f"{base}@{suffix}"
-        if tid != previous:
-            return tid
-
-
-def _clear_pending_confirm(turn: _Turn | None) -> None:
-    if turn is not None:
-        turn.seq_pending_confirm = False
-        turn.pending_since = None
-
-
-def _start_turn(turn: _Turn, base: str, explicit: str) -> None:
-    turn.base = base
-    turn.tid = explicit or _next_id(base, turn.tid)
-    _clear_pending_confirm(turn)
-
-
-def _observe_turn(
-    turn: _Turn, base: str, explicit: str, seq: int | None, tab: str, *, tick: float | None = None,
-) -> bool:
-    """Return whether this tab advanced, including turns without tool calls."""
-    if tab and turn.tab and tab != turn.tab:
-        _clear_pending_confirm(turn)
-    elif tab and tab == turn.tab and seq is not None and turn.seq is not None and seq < turn.seq:
-        _clear_pending_confirm(turn)
-    seq_advanced = bool(tab and tab == turn.tab and seq is not None and turn.seq is not None and seq > turn.seq)
-    if seq_advanced and not explicit and base and base == turn.base and turn.seq_pending_confirm:
-        turn.seq, turn.tab = seq, tab
-        _clear_pending_confirm(turn)
-        return False
-    advanced = seq_advanced
-    if explicit:
-        _start_turn(turn, base, explicit)
-    elif base and (base != turn.base or not turn.tid or advanced):
-        prompt_changed = bool(turn.base and base != turn.base)
-        same_stale_seq = bool(
-            prompt_changed and not advanced and seq is not None and turn.seq is not None
-            and tab and tab == turn.tab and seq == turn.seq
-        )
-        _start_turn(turn, base, "")
-        if prompt_changed and seq is None:
-            turn.seq = None
-        elif same_stale_seq:
-            turn.seq_pending_confirm = True
-            turn.pending_since = tick
-    # A reload may rewind the sequence. Keep the new baseline across incomplete probes.
-    if seq is not None and tab:
-        turn.seq, turn.tab = seq, tab
-    return advanced
 
 
 def _phase(cid: str, generating: bool, consent: bool) -> str:
@@ -178,11 +123,228 @@ def _phase(cid: str, generating: bool, consent: bool) -> str:
     return "idle" if cid else "unknown"
 
 
+def _resolve_obs_status(
+    status_in: str,
+    explicit: str,
+    seq_advanced: bool,
+    turn: _Turn,
+    old_status: str,
+    raw_prompt: str,
+    seq: int | None,
+    *,
+    generating: bool = False,
+    consent: bool = False,
+) -> tuple[str, str]:
+    if status_in == "confirmed":
+        return ("confirmed", explicit) if explicit else ("unknown", "")
+    if status_in == "pending":
+        return ("pending", "")
+    if status_in == "unknown":
+        return ("unknown", "")
+    if explicit:
+        return ("confirmed", explicit)
+    if seq_advanced:
+        return ("pending", "")
+    if old_status == "unknown":
+        return ("unknown", "")
+    if turn.identity_status in ("confirmed", "pending"):
+        return ("inherit", turn.tid)
+    if (generating or consent) and (raw_prompt or seq is not None):
+        return ("pending", "")
+    return ("unknown", "")
+
+
+def _apply_confirmed_observation(
+    cid: str,
+    turn: _Turn,
+    old: dict[str, Any],
+    explicit: str,
+    raw_prompt: str,
+    seq: int | None,
+    tab: str,
+    generating: bool,
+    consent: bool,
+    tick: float,
+    seq_advanced: bool,
+    unqualified_seq_advanced: bool,
+) -> tuple[str, str, str, int | None, str, list[tuple[str, dict[str, Any]]], bool, bool, bool]:
+    pre_events: list[tuple[str, dict[str, Any]]] = []
+    if turn.identity_status == "confirmed" and explicit == turn.tid:
+        # Same confirmed RID: update display prompt/seq only, never split or re-emit.
+        prompt = raw_prompt or str(old.get("turnPrompt") or "")
+        if seq is not None:
+            turn.seq = seq
+        if tab:
+            turn.tab = tab
+        if generating:
+            turn.settled_rids.discard(turn.tid)
+        if generating or consent:
+            turn.has_live_activity = True
+        ready = _SYNC_EDGES.setdefault(cid, _SyncEdge()).observe(generating, consent, tick)
+        if ready:
+            turn.has_live_activity = False
+            if turn.tid in turn.settled_rids:
+                ready = False
+            else:
+                turn.settled_rids.add(turn.tid)
+        return turn.tid, "confirmed", prompt, turn.seq, turn.tab, pre_events, False, False, ready
+
+    emit_sub = False
+    carry_armed = False
+    if turn.identity_status == "pending" and not turn.tid:
+        if seq_advanced or unqualified_seq_advanced:
+            turn.submission_seq += 1
+            emit_sub = True
+        else:
+            carry_armed = turn.pending_saw_generating
+        prompt = raw_prompt or str(old.get("turnPrompt") or "")
+        turn.has_live_activity = bool(generating or consent or turn.submission_seq > 0)
+    elif turn.tid and explicit != turn.tid:
+        if old and turn.tid not in turn.settled_rids:
+            turn.settled_rids.add(turn.tid)
+            pre_events.append(("turn_settled", old))
+        if seq_advanced or unqualified_seq_advanced or (turn.seq is None or seq is None):
+            turn.submission_seq += 1
+            emit_sub = True
+        prompt = raw_prompt
+        turn.has_live_activity = True
+    else:
+        # Cold-start confirmed turn.
+        prompt = raw_prompt
+        turn.has_live_activity = bool(generating or consent)
+
+    turn.tid = explicit
+    turn.identity_status = "confirmed"
+    turn.submission_confirmed = True
+    turn.pending_saw_generating = False
+    if generating:
+        turn.settled_rids.discard(explicit)
+    if seq is not None:
+        turn.seq = seq
+    if tab:
+        turn.tab = tab
+    edge = _SyncEdge(armed=carry_armed)
+    _SYNC_EDGES[cid] = edge
+    ready = edge.observe(generating, consent, tick)
+    if ready:
+        turn.has_live_activity = False
+        if turn.tid in turn.settled_rids:
+            ready = False
+        else:
+            turn.settled_rids.add(turn.tid)
+    return turn.tid, "confirmed", prompt, turn.seq, turn.tab, pre_events, emit_sub, True, ready
+
+
+def _apply_chat_observation(
+    cid: str,
+    turn: _Turn,
+    old: dict[str, Any],
+    obs_status: str,
+    explicit: str,
+    raw_prompt: str,
+    seq: int | None,
+    tab: str,
+    generating: bool,
+    consent: bool,
+    tick: float,
+) -> tuple[str, str, str, int | None, str, list[tuple[str, dict[str, Any]]], bool, bool, bool]:
+    pre_events: list[tuple[str, dict[str, Any]]] = []
+    same_tab = bool(tab and turn.tab and tab == turn.tab)
+    seq_advanced = bool(same_tab and seq is not None and turn.seq is not None and seq > turn.seq)
+    unqualified_seq_advanced = bool(
+        not tab and not turn.tab and seq is not None and turn.seq is not None and seq > turn.seq
+    )
+
+    if obs_status == "pending" and turn.identity_status == "confirmed" and turn.tid:
+        # Guard against transient RID disappearance on the same turn without new-submission evidence.
+        has_new_sub_evidence = bool(
+            seq_advanced or unqualified_seq_advanced or (turn.seq is None and seq is not None)
+        )
+        if not has_new_sub_evidence:
+            obs_status = "unknown"
+
+    if obs_status == "unknown":
+        # Preserve historical metadata, mark identityStatus="unknown", never split or settle.
+        tid = str(old.get("turnId") or "")
+        prompt = str(old.get("turnPrompt") or "") or raw_prompt
+        resolved_seq = old.get("domTurnSeq") if old else seq
+        resolved_tab = str(old.get("tabInstanceId") or "") or tab
+        return tid, "unknown", prompt, resolved_seq, resolved_tab, pre_events, False, False, False
+
+    if obs_status == "inherit":
+        tid = turn.tid
+        resolved_status = turn.identity_status
+        prompt = raw_prompt or str(old.get("turnPrompt") or "")
+        if seq is not None:
+            turn.seq = seq
+        if tab:
+            turn.tab = tab
+        emit_sub = False
+        if resolved_status == "pending" and turn.submission_seq == 0 and (generating or consent):
+            turn.submission_seq += 1
+            turn.submission_confirmed = False
+            emit_sub = True
+        if resolved_status == "pending" and generating:
+            turn.pending_saw_generating = True
+        if resolved_status == "confirmed" and tid and generating:
+            turn.settled_rids.discard(tid)
+        if generating or consent:
+            turn.has_live_activity = True
+        ready = False
+        if resolved_status == "confirmed" and tid:
+            ready = _SYNC_EDGES.setdefault(cid, _SyncEdge()).observe(generating, consent, tick)
+            if ready:
+                turn.has_live_activity = False
+                if tid in turn.settled_rids:
+                    ready = False
+                else:
+                    turn.settled_rids.add(tid)
+        return tid, resolved_status, prompt, turn.seq, turn.tab, pre_events, emit_sub, False, ready
+
+    if obs_status == "pending":
+        was_confirmed = bool(turn.identity_status == "confirmed" and turn.tid)
+        cold_active = bool(turn.submission_seq == 0 and (generating or consent))
+        is_new_sub = bool(seq_advanced or unqualified_seq_advanced or was_confirmed or cold_active)
+        if is_new_sub:
+            if old and turn.tid and turn.tid not in turn.settled_rids:
+                turn.settled_rids.add(turn.tid)
+                pre_events.append(("turn_settled", old))
+            _SYNC_EDGES.pop(cid, None)
+            turn.tid = ""
+            turn.identity_status = "pending"
+            turn.submission_seq += 1
+            turn.submission_confirmed = False
+            turn.has_live_activity = True
+            turn.pending_saw_generating = bool(generating)
+            prompt = raw_prompt
+            emit_sub = True
+        else:
+            turn.tid = ""
+            turn.identity_status = "pending"
+            if generating:
+                turn.pending_saw_generating = True
+            if generating or consent:
+                turn.has_live_activity = True
+            prompt = raw_prompt or str(old.get("turnPrompt") or "")
+            emit_sub = False
+        if seq is not None:
+            turn.seq = seq
+        if tab:
+            turn.tab = tab
+        return "", "pending", prompt, turn.seq, turn.tab, pre_events, emit_sub, False, False
+
+    return _apply_confirmed_observation(
+        cid, turn, old, explicit, raw_prompt, seq, tab, generating, consent, tick,
+        seq_advanced, unqualified_seq_advanced,
+    )
+
+
 def publish_observation(
     chat_id: str = "", chat_title: str = "", url: str = "", *,
     turn_id: str = "", turn_prompt: str = "", is_generating: bool = False,
     awaiting_consent: bool = False,
     dom_turn_seq: int | None = None, tab_instance_id: str = "",
+    identity_status: str = "",
     source: Literal["uia", "manual"] = "manual",
     observed_at: float | None = None, expected_revision: int | None = None,
     activate: bool = True, now: float | None = None,
@@ -191,16 +353,18 @@ def publish_observation(
 
     now overrides the monotonic sync timer for deterministic replay.
     """
-    from .gemini_chat_probe import clean_gemini_chat_title, clean_turn_prompt, compute_turn_id, summarize_turn_prompt
+    from .gemini_chat_probe import clean_gemini_chat_title, clean_turn_prompt, summarize_turn_prompt
 
     global _ACTIVE_CHAT_KEY, _REVISION
     cid = str(chat_id or "").strip()
     title = clean_gemini_chat_title(chat_title, max_len=80)
-    prompt = clean_turn_prompt(turn_prompt)
+    raw_prompt = clean_turn_prompt(turn_prompt)
     explicit = str(turn_id or "").strip()
+    status_in = str(identity_status or "").strip().lower()
     seq = dom_turn_seq if type(dom_turn_seq) is int and dom_turn_seq >= 0 else None
     tab = str(tab_instance_id or "").strip()
     generating, consent = bool(is_generating), bool(awaiting_consent)
+
     with _LOCK:
         if expected_revision is not None and _REVISION != expected_revision:
             return None
@@ -208,128 +372,133 @@ def publish_observation(
         stamp = time.time() if observed_at is None else float(observed_at)
         if observed_at is not None and old and stamp <= old["observedAt"]:
             return None
+
+        events: list[tuple[str, dict[str, Any]]] = []
         active = _STATES_BY_CHAT.get(_ACTIVE_CHAT_KEY)
-        events = []
         if activate and active and _ACTIVE_CHAT_KEY and _ACTIVE_CHAT_KEY != cid:
             prev_turn = _TURNS.get(_ACTIVE_CHAT_KEY)
             prev_edge = _SYNC_EDGES.pop(_ACTIVE_CHAT_KEY, None)
-            if (prev_turn and prev_turn.has_live_activity) or (prev_edge and prev_edge.armed):
-                events.append(active)
+            active_tid = str(active.get("turnId") or "")
+            if (
+                active_tid
+                and (prev_turn is None or active_tid not in prev_turn.settled_rids)
+                and ((prev_turn and prev_turn.has_live_activity) or (prev_edge and prev_edge.armed))
+            ):
+                if prev_turn is not None:
+                    prev_turn.settled_rids.add(active_tid)
+                events.append(("turn_settled", active))
             if prev_turn is not None:
                 prev_turn.has_live_activity = False
-            _clear_pending_confirm(prev_turn)
 
-        raw_prompt = prompt
-        tid = explicit
-        ready = False
+        emit_sub = emit_confirmed = ready = False
+        sub_seq = 0
         if cid:
             turn = _TURNS.setdefault(cid, _Turn())
             tick = time.monotonic() if now is None else float(now)
             if observed_at is not None and now is None:
                 tick -= time.time() - stamp
-            if (
-                turn.seq_pending_confirm
-                and turn.pending_since is not None
-                and tick - turn.pending_since >= _SYNC_DEBOUNCE_SECONDS
-            ):
-                _clear_pending_confirm(turn)
-            seq_advanced = bool(tab and tab == turn.tab and seq is not None and turn.seq is not None and seq > turn.seq)
-            if seq_advanced and not raw_prompt and not explicit:
-                prompt = ""
-                turn.base = ""
-                turn.tid = ""
-                _clear_pending_confirm(turn)
-                turn.seq, turn.tab = seq, tab
-                advanced = True
-                tid = ""
-            else:
-                prompt = raw_prompt or old.get("turnPrompt", "")
-                fingerprint = compute_turn_id(cid, prompt)
-                base = fingerprint or explicit.partition("@")[0] or turn.base
-                advanced = _observe_turn(turn, base, explicit, seq, tab, tick=None if (generating or consent) else tick)
-                tid = turn.tid
-            prev_seq, old_tid = old.get("domTurnSeq"), str(old.get("turnId") or "")
-            turn_changed = bool(old_tid and tid != old_tid)
-            turn_progressed = bool(old and (
-                advanced or turn_changed or (not tab and prev_seq is not None and seq is not None and seq > prev_seq)
-            ))
-            if old and old_tid and turn_progressed:
-                events.append(old)
-            if advanced or turn_changed:
-                _SYNC_EDGES.pop(cid, None)
-            if generating or consent or turn_progressed:
-                turn.has_live_activity = True
-            ready = _SYNC_EDGES.setdefault(cid, _SyncEdge()).observe(generating, consent, tick)
-            if ready:
-                turn.has_live_activity = False
-                _clear_pending_confirm(turn)
-            elif turn.seq_pending_confirm:
-                if generating or consent:
-                    turn.pending_since = None
-                elif turn.pending_since is None:
-                    turn.pending_since = tick
-                elif tick - turn.pending_since >= _SYNC_DEBOUNCE_SECONDS:
-                    _clear_pending_confirm(turn)
+            same_tab = bool(tab and turn.tab and tab == turn.tab)
+            seq_advanced = bool(same_tab and seq is not None and turn.seq is not None and seq > turn.seq)
+            obs_status, resolved_explicit = _resolve_obs_status(
+                status_in, explicit, seq_advanced, turn, str(old.get("identityStatus") or ""), raw_prompt, seq,
+                generating=generating, consent=consent,
+            )
+            (
+                tid, resolved_status, prompt, resolved_seq, resolved_tab,
+                pre_events, emit_sub, emit_confirmed, ready,
+            ) = _apply_chat_observation(
+                cid, turn, old, obs_status, resolved_explicit, raw_prompt,
+                seq, tab, generating, consent, tick,
+            )
+            events.extend(pre_events)
+            sub_seq = turn.submission_seq
         else:
-            prompt = raw_prompt or old.get("turnPrompt", "")
-            tid = explicit or compute_turn_id(cid, prompt)
+            tid = explicit
+            resolved_status = "confirmed" if explicit else "unknown"
+            prompt = raw_prompt or str(old.get("turnPrompt") or "")
+            resolved_seq = seq
+            resolved_tab = tab
 
         _REVISION += 1
         snapshot = {
-            "chatId": cid, "chatTitle": title or old.get("chatTitle", ""),
+            "chatId": cid,
+            "chatTitle": title or old.get("chatTitle", ""),
             "url": str(url or "").strip() or old.get("url", ""),
-            "turnId": tid, "turnPrompt": prompt, "turnTitle": summarize_turn_prompt(prompt),
-            "domTurnSeq": seq, "tabInstanceId": tab, "isGenerating": generating,
+            "turnId": tid,
+            "identityStatus": resolved_status,
+            "submissionSeq": sub_seq,
+            "turnPrompt": prompt,
+            "turnTitle": summarize_turn_prompt(prompt),
+            "domTurnSeq": resolved_seq,
+            "tabInstanceId": resolved_tab,
+            "isGenerating": generating,
             "awaitingConsent": consent,
             "phase": _phase(cid, generating, consent),
-            "source": source, "observedAt": stamp, "revision": _REVISION,
+            "source": source,
+            "observedAt": stamp,
+            "revision": _REVISION,
         }
         _STATES_BY_CHAT[cid] = snapshot
         if activate:
             _ACTIVE_CHAT_KEY = cid
-        if ready:
-            events.append(snapshot)
+        if emit_sub:
+            events.append(("submission_started", snapshot))
+        if emit_confirmed and tid:
+            events.append(("turn_confirmed", snapshot))
+        if ready and tid:
+            events.append(("turn_settled", snapshot))
         subscribers = tuple(_SUBSCRIBERS) if events else ()
 
-    for event in events:
+    for event_type, payload in events:
         for callback in subscribers:
             try:
-                callback({"type": "turn_settled", **event})
-            except Exception:
-                continue
+                callback({"type": event_type, **payload})
+            except Exception as exc:
+                logger.debug("state event subscriber failed (%s): %s", event_type, exc)
     return dict(snapshot)
 
 
 def notify_turn_tool_start(
     chat_id: str | None, turn_prompt: str | None = "", *, turn_id: str = "",
 ) -> str:
-    """Bind a tool to the observed turn without changing focus or UIA freshness."""
-    from .gemini_chat_probe import clean_turn_prompt, compute_turn_id, summarize_turn_prompt
+    """Return confirmed native RID for a tool call, or '' while pending (never hashes prompt)."""
+    from .gemini_chat_probe import clean_turn_prompt, summarize_turn_prompt
 
     global _REVISION
     cid = str(chat_id or "").strip()
     explicit = str(turn_id or "").strip()
     prompt = clean_turn_prompt(turn_prompt)
-    base = compute_turn_id(cid, prompt)
     if not cid:
-        return explicit or base
+        return explicit
     with _LOCK:
         turn = _TURNS.setdefault(cid, _Turn())
         turn.has_live_activity = True
-        if explicit:
-            if explicit == turn.tid:
-                return turn.tid
-            _start_turn(turn, base or explicit.partition("@")[0], explicit)
-        elif base and (base != turn.base or not turn.tid):
-            _start_turn(turn, base, "")
-        else:
-            return turn.tid
-        _SYNC_EDGES.pop(cid, None)
-        _REVISION += 1
         snap = _STATES_BY_CHAT.get(cid)
-        if snap is not None:
-            _STATES_BY_CHAT[cid] = {
-                **snap, "turnId": turn.tid, "turnPrompt": prompt,
-                "turnTitle": summarize_turn_prompt(prompt), "revision": _REVISION,
-            }
-        return turn.tid
+        if explicit:
+            if explicit == turn.tid and turn.identity_status == "confirmed":
+                if snap is None or snap.get("identityStatus") == "confirmed":
+                    return turn.tid
+            turn.tid = explicit
+            turn.identity_status = "confirmed"
+            turn.submission_confirmed = True
+            turn.pending_saw_generating = False
+            _SYNC_EDGES.pop(cid, None)
+            _REVISION += 1
+            if snap is not None:
+                next_prompt = prompt or str(snap.get("turnPrompt") or "")
+                _STATES_BY_CHAT[cid] = {
+                    **snap,
+                    "turnId": turn.tid,
+                    "identityStatus": "confirmed",
+                    "turnPrompt": next_prompt,
+                    "turnTitle": summarize_turn_prompt(next_prompt),
+                    "revision": _REVISION,
+                }
+            return turn.tid
+        if (
+            turn.identity_status == "confirmed"
+            and turn.tid
+            and (snap is None or snap.get("identityStatus") == "confirmed")
+        ):
+            return turn.tid
+        return ""
