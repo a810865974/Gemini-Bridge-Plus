@@ -67,6 +67,7 @@ ACTION_ZH: dict[str, str] = {
     "run_checks": "并发验证",
     "run_task": "运行项目任务",
     "project_inspect": "复合项目探针",
+    "project_scout": "小模型项目侦察",
     "permission_confirm": "权限确认",
     "parse_doc": "解析本地文档",
     "inspect_visual": "视觉精读图片/图纸",
@@ -416,7 +417,7 @@ def _step_recovers_failure(failed_step: dict[str, Any], later_step: dict[str, An
 
 _READ_ONLY_PROBE_ACTIONS = frozenset({
     "read_file", "read_lines", "read_project_files", "search_files",
-    "list_directory", "project_inspect", "git_read", "file_access_scope",
+    "list_directory", "project_inspect", "project_scout", "git_read", "file_access_scope",
 })
 _SOFT_MISS_RE = re.compile(r"not found|no such file|not exist|不存在|未找到|no matches|无匹配", re.IGNORECASE)
 _HARD_ERR_STATUS_RE = re.compile(r"deny|denied|cancel|expired|interrupted|timed_out|timeout", re.IGNORECASE)
@@ -905,7 +906,7 @@ def _fold_job_status_polls(groups: list[dict[str, Any]]) -> None:
 
 
 _MERGE_DISPLAY_ACTIONS = {
-    "project_inspect", "git_exec", "read_file", "read_lines", "read_project_files",
+    "project_inspect", "project_scout", "git_exec", "read_file", "read_lines", "read_project_files",
     "search_files", "list_directory", "git_read", "apply_patch", "patch_project_files",
     "write_file", "write_project_files", "run_command", "run_task",
     "file_access_scope", "delete_file", "move_file", "create_directory", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab",
@@ -960,7 +961,7 @@ def _attach_grouped_followups(
 
 
 _CLONE_SUBSTEP_ACTIONS = frozenset({
-    "read_lines", "read_file", "read_project_files", "project_inspect",
+    "read_lines", "read_file", "read_project_files", "project_inspect", "project_scout",
     "search_files", "list_directory", "git_read", "parse_doc",
     "inspect_visual", "browser_list_tabs", "browser_read_tab", "file_access_scope",
 })

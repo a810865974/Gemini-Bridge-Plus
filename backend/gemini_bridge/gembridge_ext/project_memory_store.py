@@ -40,7 +40,8 @@ CREATE INDEX IF NOT EXISTS by_source_time ON cycle_sources(occurred_at,cycle_id)
 CREATE TABLE IF NOT EXISTS cycle_digests(
  cycle_id TEXT PRIMARY KEY REFERENCES memory_cycles ON DELETE CASCADE, status TEXT DEFAULT 'pending',
  digest_json TEXT, input_mode TEXT, source_hash TEXT, source_turn_count INTEGER, used_turn_count INTEGER,
- model TEXT, generated_at REAL, error_code TEXT, schema_version INTEGER DEFAULT 1, manual INTEGER DEFAULT 0);
+ model TEXT, generated_at REAL, error_code TEXT, schema_version INTEGER DEFAULT 1, manual INTEGER DEFAULT 0,
+ total_tokens INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_digest_ready ON cycle_digests(cycle_id) WHERE status='ready';
 CREATE TABLE IF NOT EXISTS cycle_modules(
  cycle_id TEXT REFERENCES memory_cycles ON DELETE CASCADE, module_id TEXT REFERENCES modules,
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS cycle_modules(
 CREATE INDEX IF NOT EXISTS by_module ON cycle_modules(module_id,cycle_id);
 CREATE TABLE IF NOT EXISTS event_files(
  cycle_id TEXT REFERENCES memory_cycles ON DELETE CASCADE, source_id TEXT, path TEXT COLLATE NOCASE,
+ change_kind TEXT NOT NULL DEFAULT '',
  PRIMARY KEY(cycle_id,source_id,path));
 CREATE INDEX IF NOT EXISTS by_path ON event_files(path,cycle_id);
 """
@@ -70,6 +72,21 @@ def resolve_scope(state_dir, project_id):
 
 def _path(value):
     return str(value).replace("\\", "/").removeprefix("./")
+
+
+_KIND_RANK = {"": 0, "modified": 1, "added": 2, "deleted": 3}
+
+
+def merge_file_kind(current, incoming):
+    inc = incoming if incoming in ("added", "modified", "deleted") else ""
+    return inc if _KIND_RANK.get(inc, 0) > _KIND_RANK.get(current, 0) else current
+
+
+def tally_file_counts(path_kinds):
+    counts = {"modified": 0, "added": 0, "deleted": 0}
+    for kind in path_kinds.values():
+        counts[kind if kind in counts else "modified"] += 1
+    return counts
 
 
 def _json(value):
@@ -107,6 +124,12 @@ class ProjectMemoryStore:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
+            ef_cols = {r[1] for r in db.execute("PRAGMA table_info(event_files)").fetchall()}
+            if "change_kind" not in ef_cols:
+                db.execute("ALTER TABLE event_files ADD COLUMN change_kind TEXT NOT NULL DEFAULT ''")
+            digest_cols = {r[1] for r in db.execute("PRAGMA table_info(cycle_digests)")}
+            if "total_tokens" not in digest_cols:
+                db.execute("ALTER TABLE cycle_digests ADD COLUMN total_tokens INTEGER NOT NULL DEFAULT 0")
             db.execute("INSERT OR IGNORE INTO scope_identity VALUES(1,?,?)", (project_id, self.workspace_key))
             self._identity(db)
             self._create_fts(db)
@@ -299,8 +322,13 @@ class ProjectMemoryStore:
         for pos, src in enumerate(fact["sources"]):
             db.execute("INSERT INTO cycle_sources VALUES(?,?,?,?,?,?)",
                        (cid, pos, src["type"], src["id"], src["at"], _json(src)))
-            db.executemany("INSERT OR IGNORE INTO event_files VALUES(?,?,?)",
-                           [(cid, src["id"], _path(path)) for path in src.get("changed_files", [])])
+            raw_kinds = src.get("file_kinds") if isinstance(src.get("file_kinds"), dict) else {}
+            norm_kinds = {_path(k).casefold(): str(v or "").strip().lower() for k, v in raw_kinds.items()}
+            db.executemany(
+                "INSERT OR IGNORE INTO event_files(cycle_id,source_id,path,change_kind) VALUES(?,?,?,?)",
+                [(cid, src["id"], p, norm_kinds.get(p.casefold(), ""))
+                 for raw in src.get("changed_files", []) if (p := _path(raw))],
+            )
         db.execute("""UPDATE cycle_digests SET status='pending' WHERE cycle_id=?
             AND (digest_json IS NULL OR trim(digest_json)='')""", (cid,))
         if not old:
@@ -326,22 +354,39 @@ class ProjectMemoryStore:
         return self._complete(db, self._marked(rows))
 
     @staticmethod
-    def _complete(db, items, *, include_files=True, include_modules=True):
+    def _complete(db, items, *, include_files=True, include_modules=True, include_file_kinds=False):
         for item in items:
             if isinstance(item.get("kind_flags"), str):
                 item["kind_flags"] = json.loads(item["kind_flags"])
             if include_files:
                 item["changed_files"] = []
+                item["file_counts"] = {"modified": 0, "added": 0, "deleted": 0}
+                if include_file_kinds:
+                    item["_file_kinds"] = {}
             if include_modules:
                 item["module_ids"] = []
         ids = {r["cycle_id"]: r for r in items}
         keys = list(ids)
+        has_kind = include_files and any(r[1] == "change_kind" for r in db.execute("PRAGMA table_info(event_files)"))
         for start in range(0, len(keys), 400):
             batch = _json(keys[start:start + 400])
             if include_files:
-                for cid, path in db.execute("SELECT DISTINCT cycle_id,path FROM event_files WHERE cycle_id IN "
-                                            "(SELECT value FROM json_each(?)) ORDER BY path", (batch,)):
-                    ids[cid]["changed_files"].append(path)
+                by_cycle = defaultdict(dict)
+                names_by_cycle = defaultdict(dict)
+                sql = ("SELECT cycle_id,path,change_kind FROM event_files WHERE cycle_id IN "
+                       "(SELECT value FROM json_each(?)) ORDER BY path"
+                       if has_kind else
+                       "SELECT cycle_id,path,'' FROM event_files WHERE cycle_id IN "
+                       "(SELECT value FROM json_each(?)) ORDER BY path")
+                for cid, path, kind in db.execute(sql, (batch,)):
+                    low = path.casefold()
+                    names_by_cycle[cid].setdefault(low, path)
+                    by_cycle[cid][low] = merge_file_kind(by_cycle[cid].get(low, ""), str(kind or "").strip().lower())
+                for cid, kind_map in by_cycle.items():
+                    ids[cid]["changed_files"] = sorted(names_by_cycle[cid].values())
+                    ids[cid]["file_counts"] = tally_file_counts(kind_map)
+                    if include_file_kinds:
+                        ids[cid]["_file_kinds"] = kind_map
             if include_modules:
                 for cid, mid in db.execute("SELECT cycle_id,module_id FROM cycle_modules WHERE cycle_id IN "
                                            "(SELECT value FROM json_each(?)) ORDER BY module_id", (batch,)):
@@ -473,11 +518,22 @@ class ProjectMemoryStore:
             counts = defaultdict(int)
             for item in items:
                 sources = events[item["cycle_id"]]
-                files = {p for s in sources for p in s.get("changed_files", [])}
+                files, kind_map = {}, {}
+                for s in sources:
+                    rk = s.get("file_kinds") if isinstance(s.get("file_kinds"), dict) else {}
+                    nk = {_path(k).casefold(): str(v or "").strip().lower() for k, v in rk.items()}
+                    for raw in s.get("changed_files", []):
+                        p = _path(raw)
+                        if not p:
+                            continue
+                        low = p.casefold()
+                        files.setdefault(low, p)
+                        kind_map[low] = merge_file_kind(kind_map.get(low, ""), nk.get(low, ""))
                 if view == "catalog":
                     item["changedFilesCount"] = len(files)
                 else:
-                    item["changed_files"] = sorted(files)
+                    item["changed_files"] = sorted(files.values())
+                    item["file_counts"] = tally_file_counts(kind_map)
                 if view == "full":
                     item["sources"] = sources
                 if view == "full" or (view == "catalog" and not summarized_only):

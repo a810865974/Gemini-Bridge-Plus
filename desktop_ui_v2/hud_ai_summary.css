@@ -62,8 +62,7 @@
   gap: var(--pill-gap, 6px);
 }
 .hud-ai-digest strong { flex-basis: 100%; font-size: 13px; line-height: 1.35; }
-.hud-ai-digest summary { color: var(--text-2); font-size: 11px; }
-.hud-ai-digest summary { cursor: pointer; font-weight: 600; }
+.hud-ai-digest summary { color: var(--text-2); font-size: 11px; cursor: pointer; font-weight: 600; }
 .hud-ai-digest p { margin: 3px 0 0; white-space: pre-wrap; }
 .hud-ai-digest ul { margin: 3px 0 0; padding-inline-start: 17px; }
 .hud-ai-digest li::marker { color: var(--accent); }
@@ -92,13 +91,9 @@
 .hud-ai-owner-pill[data-tone="pending"] { --tone: #e48212; }
 .hud-ai-owner-pill[data-tone="empty"] { --tone: var(--text-2); }
 .hud-ai-owner-pill:is(:hover, [aria-expanded="true"]) { border-color: var(--tone); }
-.hud-ai-tag[data-tag="新增"] { --tone: #16975d; }
-.hud-ai-tag[data-tag="修复"] { --tone: #de851b; }
-.hud-ai-tag[data-tag="优化"] { --tone: #3983e8; }
-.hud-ai-tag[data-tag="重构"] { --tone: #9460df; }
-.hud-ai-tag[data-tag="UI调整"] { --tone: #d354a2; }
-.hud-ai-tag[data-tag="删除"] { --tone: #df4848; }
 .hud-ai-tag[data-tag="审核"] { --tone: #139ca6; }
+.hud-ai-tag[data-tag="提交"] { --tone: #16975d; }
+.hud-ai-tag[data-tag="UI调整"] { --tone: #d354a2; }
 .hud-ai-assignment {
   position: absolute;
   z-index: 2;

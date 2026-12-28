@@ -26,7 +26,7 @@ class Stage4Tests(unittest.TestCase):
         (self.state / "projects.json").write_text(json.dumps({"projects": projects}), encoding="utf-8")
         self.store = ProjectMemoryStore(self.state, "A")
         self.answer = json.dumps(dict(title="Summary", conclusion="DigestNeedle", decisions=["Keep"],
-                                      modules=[dict(domain="HUD", feature="Cards")], tags=["新增"]))
+                                      modules=[dict(domain="HUD", feature="Cards")]))
         ready = patch.object(distiller.ai_reviewer, "is_flash_model_ready", return_value=(True, {"model": "stub"}, None))
         self.ready = ready.start()
         self.addCleanup(ready.stop)
@@ -107,7 +107,7 @@ class Stage4Tests(unittest.TestCase):
                       kind_flags=["change"], excerpt="followup", changed_files=["a.py", "b.py"])
         second = _fact("A", "multi", "multi", [source], "anchor")
         self.store.upsert_cycle(second)
-        digest = dict(json.loads(self.answer), conclusion="长" * 121, discussion={"summary": "why"})
+        digest = dict(json.loads(self.answer), tags=[], conclusion="长" * 121, discussion={"summary": "why"})
         with self.store.connection(write=True) as db:
             for cid in (first, second["cycle_id"], other):
                 db.execute("INSERT INTO cycle_digests(cycle_id,status,digest_json) VALUES(?,'ready',?)",

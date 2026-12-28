@@ -116,14 +116,15 @@ class ProjectMemoryStage3Tests(unittest.TestCase):
         mid = self.create("Manual")
         self.call("card.assign", cardKey="one", chatId="one", moduleIds=[mid])
         digest = dict(title="标题", conclusion="DigestNeedle", decisions=["缓存"],
-                      modules=[dict(domain="HUD", feature="Cards")], tags=["新增"])
+                      modules=[dict(domain="HUD", feature="Cards")])
+        expected = {**digest, "tags": []}
         ai = project_memory_distiller.ai_reviewer
         with patch.object(ai, "is_flash_model_ready", return_value=(True, {"model": "flash-test"}, None)), \
                 patch.object(ai, "_call_llm", return_value=json.dumps(digest)):
             self.call("card.distill", cardKey="one", chatId="one", force=True)
         item, = self.call("timeline", moduleId=mid, query="DigestNeedle")["items"]
         self.assertEqual(item["moduleNames"], ["Manual"])
-        self.assertEqual(item["digest"], dict(status="ready", digest=digest, inputMode="full", model="flash-test"))
+        self.assertEqual(item["digest"], dict(status="ready", digest=expected, inputMode="full", model="flash-test"))
         summary = self.call("day", day=date.fromtimestamp(1_770_000_000).isoformat(), moduleId=mid)
         self.assertEqual(summary["counts"]["change"], 1)
         event, = summary["cycles"]

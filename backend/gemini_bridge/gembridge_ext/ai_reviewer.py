@@ -128,6 +128,7 @@ _READ_ONLY_ACTIONS = {
     "checkpoints_list",
     "workspace_memory_read",
     "project_memory",
+    "project_scout",
     "mcp_hub_search",
 }
 
@@ -536,6 +537,16 @@ def _read_http_error_detail(exc: urllib.error.HTTPError) -> str:
     return redact_secrets(detail)[:240]
 
 
+def call_llm_with_usage(
+    cfg: dict[str, Any], system_prompt: str, user_prompt: str, *, max_tokens: int | None = 400,
+) -> tuple[str, dict[str, int]]:
+    from . import flash_tool_client
+
+    flash_tool_client.reset_last_llm_usage()
+    text = _call_llm(cfg, system_prompt, user_prompt, max_tokens=max_tokens)
+    return text, flash_tool_client.get_last_llm_usage()
+
+
 def _call_llm(
     cfg: dict[str, Any],
     system_prompt: str,
@@ -543,75 +554,17 @@ def _call_llm(
     *,
     max_tokens: int | None = 400,
 ) -> str:
-    from .config import redact_secrets
+    from . import flash_tool_client
 
-    user_prompt = redact_secrets(user_prompt)
-    provider = cfg["provider"]
-    base_url = cfg["baseUrl"].rstrip("/")
-    model = cfg["model"]
-    api_key = cfg["apiKey"]
-    timeout = resolve_llm_timeout(cfg)
-
-    if provider == "gemini":
-        url = f"{base_url}/models/{urllib.parse.quote(model, safe='')}:generateContent"
-        if api_key:
-            sep = "&" if "?" in url else "?"
-            url = f"{url}{sep}key={urllib.parse.quote(api_key, safe='')}"
-        body = {
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {
-                "temperature": 0.1,
-                "responseMimeType": "application/json",
-                **({"maxOutputTokens": int(max_tokens)} if max_tokens is not None else {}),
-            },
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "Gemini-Bridge-Plus-Reviewer/1.0",
-        }
-    else:
-        url = f"{base_url}/chat/completions" if not base_url.endswith("/chat/completions") else base_url
-        body = {
-            "model": model,
-            "temperature": 0.1,
-            **({"max_tokens": int(max_tokens)} if max_tokens is not None else {}),
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "Gemini-Bridge-Plus-Reviewer/1.0",
-        }
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-        headers=headers,
+    return flash_tool_client.post_llm_completion(
+        cfg,
+        system_prompt,
+        user_prompt,
+        max_tokens=max_tokens,
+        timeout=resolve_llm_timeout(cfg),
+        error_cls=LlmHttpError,
+        read_error=_read_http_error_detail,
     )
-    urlopen_kwargs: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
-    try:
-        with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
-            payload = json.loads(resp.read(128 * 1024).decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        raise LlmHttpError(exc.code, _read_http_error_detail(exc)) from exc
-
-    if provider == "gemini":
-        candidates = payload.get("candidates") or []
-        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-        return "".join(str(p.get("text") or "") for p in parts).strip()
-
-    choices = payload.get("choices") or []
-    msg = (choices[0].get("message") or {}) if choices else {}
-    content = msg.get("content")
-    if isinstance(content, list):
-        return "".join(str(item.get("text") or "") for item in content if isinstance(item, dict)).strip()
-    return str(content or "").strip()
 
 
 def _is_connection_reply(raw: str) -> bool:

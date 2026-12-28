@@ -24,6 +24,7 @@
     run_checks: "并发验证",
     run_task: "运行项目任务",
     project_inspect: "复合项目探针",
+    project_scout: "小模型项目侦察",
     permission_confirm: "权限确认",
     parse_doc: "解析本地文档",
     inspect_visual: "视觉精读图片/图纸",

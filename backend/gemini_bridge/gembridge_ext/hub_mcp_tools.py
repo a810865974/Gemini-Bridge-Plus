@@ -40,7 +40,7 @@ from .workspace_memory import WorkspaceMemoryStore
 CHECKPOINT_ACTIONS = {"checkpoints_list", "checkpoints_restore"}
 MEMORY_ACTIONS = {"workspace_memory_read", "workspace_memory_update", "project_memory"}
 TASK_ACTIONS = {"ctl_todo", "ctl_report"}
-POWER_PACK_ACTIONS = {"project_inspect", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab", "chat_log_search"}
+POWER_PACK_ACTIONS = {"project_inspect", "project_scout", "parse_doc", "inspect_visual", "browser_list_tabs", "browser_read_tab", "chat_log_search"}
 GIT_SHIP_ACTIONS = {"git_ship"}
 
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
@@ -425,8 +425,13 @@ def _register_scope_resolvers(ctx, cp_store: CheckpointStore, me_mgr) -> None:
 
     def resolve_power_pack(resolver, cid, action, arguments):
         project_id, _, root = resolver.projects.select(
-            arguments.get("project"), arguments.get("worktree") if action == "project_inspect" else None
+            arguments.get("project"), arguments.get("worktree") if action in ("project_inspect", "project_scout") else None
         )
+        if action == "project_scout":
+            if scout_id := arguments.get("scout_id"):
+                return Scope(project_id, ("read",), [], f"project_scout · poll {scout_id}"[:160])
+            question = arguments.get("question") or (arguments.get("questions") or [""])[0]
+            return Scope(project_id, ("read",), [], f"project_scout · {question}"[:160])
         if action == "project_inspect":
             raw_targets: list[str] = []
             for key in ("read_items", "read_symbols"):
@@ -631,6 +636,12 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         """Report current execution progress or milestone (with optional task title) to the Sidecar HUD and Overview. Batch with substantive tools instead of spending a solo turn."""
         return task_store.report_progress(message, phase=phase, progress=progress, title=title, project=project or "")
 
+    _register_doc_tools(ctx, state, pdf_visual_dir)
+    _register_visual_and_browser_tools(ctx, state, pdf_visual_dir)
+
+
+def _register_doc_tools(ctx, state: Path, pdf_visual_dir: Path) -> None:
+    mcp = ctx.mcp
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def project_inspect(
         list_dirs: list[str] | None = None,
@@ -680,10 +691,10 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         end_page: int | None = None,
         max_pages: int = 40,
         ocr: bool = True,
-        visual_pages: list[int] | None = None,
+        visual_pages: list[int] | None = None, question: str = "",
         project: str | None = None,
     ) -> list:
-        """Extract text, Markdown tables, and OCR from .pdf/.docx/.xlsx/.pptx. 1-based start_page/end_page (<=max_pages; scanned PDFs: 5-10 pages/call, resume via ocr_next_page if ocr_truncated). Image/diagram/low-OCR PDF pages return inline JPEG + visual_pages_downloads URLs; set visual_pages=[] for text-only or visual_pages=[79,80] for specific pages."""
+        """Extract text, Markdown tables, and OCR from .pdf/.docx/.xlsx/.pptx. 1-based start_page/end_page (<=max_pages; scanned PDFs: 5-10 pages/call, resume via ocr_next_page if ocr_truncated). Optional `question` filters up to 120K chars via Flash LLM (skips auto visual pages unless visual_pages is set). Image/diagram/low-OCR PDF pages return inline JPEG + visual_pages_downloads URLs; set visual_pages=[] for text-only or visual_pages=[79,80] for specific pages."""
         _, _, root = ctx.projects.select(project, None)
         collected_images: list[dict[str, Any]] = []
         result = await asyncio.to_thread(
@@ -699,7 +710,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             max_pages=max_pages,
             ocr=ocr,
             visual_pages=visual_pages,
-            collect_images=collected_images,
+            collect_images=collected_images, question=question, state_dir=state,
         )
         auth = getattr(ctx, "auth", None)
         issuer = getattr(auth, "issuer", None)
@@ -754,6 +765,8 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             out.append(Image(data=img["data"], format="jpeg"))
         return out
 
+def _register_visual_and_browser_tools(ctx, state: Path, pdf_visual_dir: Path) -> None:
+    mcp = ctx.mcp
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def inspect_visual(
         path: str,
@@ -805,7 +818,7 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
         port: int | None = None,
         project: str | None = None,
     ) -> dict[str, Any]:
-        """Read an open local Chrome CDP tab without stealing focus or switching desktops. mode='text' extracts visible text (Shadow DOM, skips passwords/sensitive hosts); mode='visual' takes a silent screenshot and queries the VLM with `question`."""
+        """Read an open local Chrome CDP tab without stealing focus or switching desktops. mode='text' extracts visible text (Shadow DOM, skips passwords/sensitive hosts; optional `question` filters up to 120K chars via Flash LLM); mode='visual' takes a silent screenshot and queries the VLM with `question`."""
         ctx.projects.select(project, None)
         auth = getattr(ctx, "auth", None)
         return await read_browser_tab_impl(
@@ -821,6 +834,34 @@ def _register_core_tools(ctx, state: Path, hub, cp_store: CheckpointStore, mem_s
             write_bytes_fn=getattr(ctx, "write_bytes", None),
             issuer=getattr(auth, "issuer", None),
             create_download_ticket=getattr(auth, "create_download_ticket", None),
+        )
+
+
+def _register_scout_tools(ctx, state: Path) -> None:
+    from .project_scout import (
+        DEFAULT_MAX_CALLS, DEFAULT_MAX_ROUNDS, DEFAULT_TIMEOUT_SEC, DEFAULT_WAIT_SEC,
+        MAX_SCOUT_CONCURRENCY, project_scout_impl,
+    )
+
+    @ctx.mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    async def project_scout(
+        question: str = "", questions: list[str] | None = None,
+        project: str | None = None, worktree: str | None = None,
+        max_rounds: int = DEFAULT_MAX_ROUNDS, max_calls: int = DEFAULT_MAX_CALLS,
+        timeout_sec: float = DEFAULT_TIMEOUT_SEC, max_concurrency: int = MAX_SCOUT_CONCURRENCY,
+        include_evidence: bool = False,
+        scout_id: str = "", wait_sec: int = DEFAULT_WAIT_SEC,
+    ) -> dict[str, Any]:
+        """用已验证的小模型只读侦察项目，向配置的网关发送脱敏片段，最多并发回答 10 个问题并引用证据。
+        默认等待 40s，完成即直出。超时自动转后台并返回 scoutId，再传 scout_id 继续等待。
+        """
+        pid, _, root = ctx.projects.select(project, worktree)
+        return await asyncio.to_thread(
+            project_scout_impl, root, state, pid, question=question, questions=questions,
+            blocked_roots=(state.resolve(),),
+            scout_id=scout_id, wait_sec=wait_sec,
+            max_rounds=max_rounds, max_calls=max_calls, timeout_sec=timeout_sec,
+            max_concurrency=max_concurrency, include_evidence=include_evidence,
         )
 
 
@@ -1231,6 +1272,7 @@ def register_extensions(
 
     _register_core_tools(ctx, state, hub, cp_store, mem_store, task_store)
     _register_project_memory(ctx, state)
+    _register_scout_tools(ctx, state)
     _register_chat_log_tools(ctx, state)
     _register_multi_engine_tools(ctx, cp_store, me_mgr)
     _register_scope_resolvers(ctx, cp_store, me_mgr)

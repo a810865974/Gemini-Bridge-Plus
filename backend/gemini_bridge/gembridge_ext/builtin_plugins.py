@@ -29,7 +29,7 @@ BUILTIN_PLUGIN_META: dict[str, dict[str, Any]] = {
         "risk": "normal",
     },
     "builtin_project_inspect": {
-        "actions": {"project_inspect"},
+        "actions": {"project_inspect", "project_scout"},
         "name": "复合项目探针",
         "description": "1 步同时完成目录列举、文件名搜索、正文检索（最多 6 条，优先 ripgrep）与批量按行号读代码，大幅减少多轮对话步数。",
         "permissionKey": "read",

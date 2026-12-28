@@ -29,6 +29,8 @@ CONSOLE_SETTING_KEYS = (
     "autoMentionPillVisible",
     "autoMentionAllChats",
     "autoMentionPrefix",
+    "taskDetailFileFilter",
+    "taskDetailDiffMode",
 )
 
 DEFAULT_DESKTOP_PREFS: dict[str, Any] = {
@@ -48,6 +50,8 @@ DEFAULT_DESKTOP_PREFS: dict[str, Any] = {
     "autoMentionPillVisible": True,
     "autoMentionAllChats": False,
     "autoMentionPrefix": DEFAULT_MENTION_PREFIX,
+    "taskDetailFileFilter": {"prod": True, "test": True},
+    "taskDetailDiffMode": "unified",
 }
 
 ALLOWED_KEYS = frozenset(DEFAULT_DESKTOP_PREFS)
@@ -111,6 +115,13 @@ def sanitize_desktop_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
     mention_prefix = (
         str(src.get("autoMentionPrefix") or "").strip().lstrip("@").strip()[:48] or DEFAULT_MENTION_PREFIX
     )
+    raw_filter = src.get("taskDetailFileFilter")
+    file_filter = (
+        {"prod": bool(raw_filter.get("prod", True)), "test": bool(raw_filter.get("test", True))}
+        if isinstance(raw_filter, dict)
+        else {"prod": True, "test": True}
+    )
+    diff_mode = "split" if src.get("taskDetailDiffMode") == "split" else "unified"
     return {
         "mode": mode,
         "authMode": auth_mode,
@@ -128,6 +139,8 @@ def sanitize_desktop_prefs(raw: dict[str, Any] | None) -> dict[str, Any]:
         "autoMentionPillVisible": bool(src.get("autoMentionPillVisible", True)),
         "autoMentionAllChats": bool(src.get("autoMentionAllChats", False)),
         "autoMentionPrefix": mention_prefix,
+        "taskDetailFileFilter": file_filter,
+        "taskDetailDiffMode": diff_mode,
     }
 
 

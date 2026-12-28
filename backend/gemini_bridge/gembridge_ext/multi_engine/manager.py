@@ -647,6 +647,7 @@ class MultiEngineManager:
                     "model": job.get("model") or "",
                     "effort": job.get("effort") or "",
                     "readonly": bool(job.get("readonly", True)),
+                    "isReview": bool(job.get("isReview")),
                     "status": job.get("status") or "completed",
                     "tokenUsage": job.get("tokenUsage"),
                     "quotaAfter": job.get("quotaAfter"),

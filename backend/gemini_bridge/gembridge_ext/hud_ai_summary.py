@@ -349,7 +349,7 @@ def _hud_ai_summary(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
 
     language = "English" if lang.lower().startswith("en") else "简体中文"
     try:
-        raw = ai_reviewer._call_llm(
+        raw, usage = ai_reviewer.call_llm_with_usage(
             ai_reviewer.with_min_timeout(cfg, 45.0),
             _hud_ai_system_prompt(scope, language),
             context,
@@ -368,6 +368,7 @@ def _hud_ai_summary(directory: Path, request: dict[str, Any]) -> dict[str, Any]:
         "model": cfg["model"],
         "scope": scope,
         "turnCount": len(turns),
+        "totalTokens": int(usage.get("total_tokens") or 0),
         "estimatedTokens": estimate_tokens(len(markdown)),
     }
 

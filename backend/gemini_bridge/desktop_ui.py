@@ -1296,6 +1296,8 @@ class DesktopBridgeApi:
             "autoMentionPillVisible": bool(prefs.get("autoMentionPillVisible", True)),
             "autoMentionAllChats": bool(prefs.get("autoMentionAllChats", False)),
             "autoMentionPrefix": str(prefs.get("autoMentionPrefix") or "ArcPilot"),
+            "taskDetailFileFilter": dict(prefs.get("taskDetailFileFilter") or {"prod": True, "test": True}),
+            "taskDetailDiffMode": str(prefs.get("taskDetailDiffMode") or "unified"),
         }
 
     def save_console_settings(self, settings: dict | None = None) -> dict:
@@ -1324,6 +1326,8 @@ class DesktopBridgeApi:
             "autoMentionPillVisible": bool(saved.get("autoMentionPillVisible", True)),
             "autoMentionAllChats": bool(saved.get("autoMentionAllChats", False)),
             "autoMentionPrefix": str(saved.get("autoMentionPrefix") or "ArcPilot"),
+            "taskDetailFileFilter": dict(saved.get("taskDetailFileFilter") or {"prod": True, "test": True}),
+            "taskDetailDiffMode": str(saved.get("taskDetailDiffMode") or "unified"),
         }
 
     def set_always_on_top(self, enabled: bool) -> dict:

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from . import hud_card_marks
 from .ops_groups import _looks_like_file_path, _parse_iso_ts
-from .project_memory_store import ProjectMemoryStore, UNASSIGNED
+from .project_memory_store import ProjectMemoryStore, UNASSIGNED, merge_file_kind
 from .redactor import redact_text
 
 SPAN = 12 * 3600
@@ -23,6 +23,14 @@ _FILE_ACTIONS = {
 _WRITE_ACTIONS = _FILE_ACTIONS | {"git_ship", "checkpoints_restore"}
 _FAILED = {"error", "failed", "denied", "rejected", "cancelled", "timeout"}
 _MEDIA_TAG = re.compile(r"!\[[^\]]*\]\([^)]*\)|\[(?:image|img|file|attachment|图片|附件)[^\]]*\]", re.IGNORECASE)
+_REVIEW_ACTION_RE = re.compile(r"(?:^|[_.-])review(?:$|[_.-])", re.IGNORECASE)
+_GIT_COMMIT_RE = re.compile(
+    r"^[ \t]*(?:(?:run_command|git_exec|command|cmd|命令)[ \t:：]+)?(?:[$>][ \t]*)?"
+    r"git(?:\.exe)?[ \t]+commit(?=[ \t]|$)", re.IGNORECASE | re.MULTILINE,
+)
+_COMMIT_ACTION_RE = re.compile(r"^(?:git_exec[\s:：]+)?commit(?:\s+-|$)", re.IGNORECASE)
+_DIFF_ADDED_RE = re.compile(r"\[A(?:\b|\s|[+\-\d])")
+_DIFF_DELETED_RE = re.compile(r"\[D(?:\b|\s|[+\-\d])")
 
 
 def _snapshot(path, tables):
@@ -108,13 +116,23 @@ def _checkpoint_meta(path):
     try:
         cp = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(cp, dict) and cp.get("action") not in ("pre-restore", "agent_delegate"):
+            cp_action = _text(cp, "action")
             ts = float(cp.get("ts") or _parse_iso_ts(cp.get("createdAt")))
-            files = []
+            files, file_kinds = [], {}
             if isinstance(cp.get("files"), list):
                 for item in cp["files"]:
                     value = item.get("path") if isinstance(item, dict) else item
                     if isinstance(value, str) and value.strip():
                         files.append(value)
+                        if isinstance(item, dict) and (item.get("deleted") or cp_action == "delete_file"):
+                            kind = "deleted"
+                        elif isinstance(item, dict) and item.get("existed") is False:
+                            kind = "added"
+                        elif not isinstance(item, dict) and cp_action == "delete_file":
+                            kind = "deleted"
+                        else:
+                            kind = "modified"
+                        file_kinds[value] = merge_file_kind(file_kinds.get(value, ""), kind)
             meta = {
                 "project": _text(cp, "project"),
                 "chatId": _text(cp, "chatId") or _text(cp, "chat_id"),
@@ -123,6 +141,7 @@ def _checkpoint_meta(path):
                 "turn_id": _text(cp, "turn_id") or _text(cp, "turnId"),
                 "ts": ts,
                 "files": files,
+                "file_kinds": file_kinds,
             }
     except (OSError, ValueError, TypeError, OverflowError):
         meta = None
@@ -142,24 +161,35 @@ def _host_changes(state, activities):
     except (OSError, ValueError, KeyError, TypeError):
         projects = {}
     paths = defaultdict(list)
+    cp_kinds = defaultdict(dict)
     for path in (state / "checkpoints").glob("*.json"):
         meta = _checkpoint_meta(path)
         if not meta or not meta["files"]:
             continue
         candidates = [(rank, r["seq"]) for r in writes if (rank := _checkpoint_rank(meta, r, meta["ts"]))]
         if candidates:
-            paths[max(candidates)[1]].extend(meta["files"])
+            seq = max(candidates)[1]
+            paths[seq].extend(meta["files"])
+            for value, kind in (meta.get("file_kinds") or {}).items():
+                cp_kinds[seq][value] = merge_file_kind(cp_kinds[seq].get(value, ""), kind)
     for row in writes:
         project = projects.get(row.get("project")) if isinstance(projects, dict) else None
         root = (_text(project, "root") or _text(project, "path")).replace("\\", "/").rstrip("/") if isinstance(project, dict) else ""
+        seq_kinds = cp_kinds[row["seq"]]
         files = paths[row["seq"]] or _activity_paths(row, root)
-        unique = {}
+        row_action = _text(row, "action")
+        unique, kinds = {}, {}
         for value in files:
             name = value.strip().replace("\\", "/").removeprefix("./")
             if root and name.casefold().startswith(root.casefold() + "/"):
                 name = name[len(root) + 1:]
-            unique.setdefault(name.casefold(), _clean(state, name))
+            cleaned = _clean(state, name)
+            unique.setdefault(name.casefold(), cleaned)
+            kind = "deleted" if row_action == "delete_file" else seq_kinds.get(value, "modified")
+            key = unique[name.casefold()]
+            kinds[key] = merge_file_kind(kinds.get(key, ""), kind)
         row["host_files"] = sorted(unique.values())
+        row["host_file_kinds"] = kinds
 
 
 def _changed(state, job):
@@ -179,10 +209,60 @@ def _changed(state, job):
     return sorted(paths)
 
 
-def _evidence(state, activity, job, conflict):
+def _has_valid_ui_review(raw):
+    text = str(raw or "").strip()
+    if not text or text in ("{}", "[]", "null"):
+        return False
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return False
+    if isinstance(parsed, dict):
+        if not parsed or str(parsed.get("status") or "").strip().lower() in _FAILED | _RUNNING:
+            return False
+        return not (parsed.get("error") and len(parsed) <= 2)
+    return isinstance(parsed, list) and bool(parsed)
+
+
+def _is_commit_activity(action, status, summary, log=""):
+    if status.lower() in _FAILED | _RUNNING:
+        return False
+    if action == "git_ship":
+        return True
+    if action == "git_exec" and _COMMIT_ACTION_RE.match(summary.strip()):
+        return True
+    if action in ("git_exec", "run_command"):
+        return bool(_GIT_COMMIT_RE.search(f"{summary}\n{log}"))
+    return False
+
+
+def _job_file_kinds(job, files):
+    if not files:
+        return {}
+    text = f"{_text(job, 'summary_preview')}\n{_text(job, 'ui_summary')}"
+    lines = text.replace("\\", "/").splitlines()
+    kinds = {}
+    for path in files:
+        low = path.casefold()
+        base = low.rsplit("/", 1)[-1]
+        kinds[path] = "modified"
+        for candidate in dict.fromkeys((low, base)):
+            pattern = re.compile(r"(?<![\w./-])" + re.escape(candidate) + r"(?![\w./-])", re.IGNORECASE)
+            matches = [line for line in lines if pattern.search(line)]
+            if matches:
+                if any(_DIFF_DELETED_RE.search(line) for line in matches):
+                    kinds[path] = "deleted"
+                elif any(_DIFF_ADDED_RE.search(line) for line in matches):
+                    kinds[path] = "added"
+                break
+    return kinds
+
+
+def _evidence(state, activity, job, conflict, *, extra_activities=()):
     jid = _text(job, "job_id")
     status = _text(job, "status") or _text(activity, "status")
-    if status.lower() in _RUNNING:
+    status_low = status.lower()
+    if status_low in _RUNNING:
         return None
     finished = job.get("finished_ts")
     at = float(finished or activity.get("created") or job.get("started_ts") or 0)
@@ -190,23 +270,44 @@ def _evidence(state, activity, job, conflict):
         return None
     files = _changed(state, job)
     action = _text(activity, "action")
-    direct_write = not conflict and action in _WRITE_ACTIONS and status.lower() not in _FAILED
+    direct_write = not conflict and action in _WRITE_ACTIONS and status_low not in _FAILED
+    file_kinds = {}
     if direct_write and not files:
         files = activity.get("host_files", [])
+        raw_kinds = activity.get("host_file_kinds") or {}
+        default_kind = "deleted" if action == "delete_file" else "modified"
+        file_kinds = {p: raw_kinds.get(p, default_kind) for p in files}
+    elif files:
+        file_kinds = _job_file_kinds(job, files)
     flags = ["change"] if (files or direct_write) else []
-    if "review" in action.lower() or _text(job, "ui_review_json") not in ("", "{}", "null"):
-        flags.append("review")
+    merged_acts = [] if conflict else [r for r in (activity, *extra_activities) if r]
+    if not conflict and status_low not in _FAILED:
+        has_act_review = any(
+            _REVIEW_ACTION_RE.search(_text(r, "action")) and _text(r, "status").lower() not in _FAILED | _RUNNING
+            for r in merged_acts
+        )
+        if bool(job.get("is_review")) or _has_valid_ui_review(job.get("ui_review_json")) or has_act_review:
+            flags.append("review")
+    if not conflict and any(
+        _is_commit_activity(_text(r, "action"), _text(r, "status") or status, _text(r, "summary"), _text(r, "log"))
+        for r in merged_acts
+    ):
+        flags.append("commit")
     excerpt = _text(job, "ui_summary") or _text(job, "summary_preview")
     prompt = ""
     if not conflict:
         excerpt = excerpt or _text(activity, "summary")
         if job.get("prompt_preview"):
             prompt = _clean(state, _text(job, "prompt_preview"))
+    engine = _text(job, "engine")
     return {"type": "job" if jid else "activity", "id": jid or str(activity["seq"]), "at": at,
             "time_source": "finished_ts" if finished else "activity.created" if activity.get("created") else "started_ts",
             "status": status, "readonly": bool(job.get("readonly", 1)), "action": "" if conflict else action,
             "changed_files": files, "kind_flags": flags or ["discussion"], "excerpt": _clean(state, excerpt),
-            "steps": _clean(state, job.get("sub_steps_json")), **({"prompt": prompt} if prompt else {})}
+            "steps": _clean(state, job.get("sub_steps_json")),
+            **({"file_kinds": file_kinds} if file_kinds else {}),
+            **({"engine": engine} if engine else {}),
+            **({"prompt": prompt} if prompt else {})}
 
 
 def _work(state, control):
@@ -228,24 +329,25 @@ def _work(state, control):
             linked[jid].append(row)
             if chat and jobs[jid].get("project_id"):
                 history[chat].add(_text(jobs[jid], "project_id"))
-    pairs = [(r, {}) for r in activities if _text(r, "job_id") not in jobs]
+    pairs = [(r, {}, ()) for r in activities if _text(r, "job_id") not in jobs]
     for jid, job in jobs.items():
         records = linked[jid]
         # Avoid attaching ambiguous jobs to an arbitrary chat or turn.
         anchors = {(_text(r, "chat_id"), _text(r, "turn_id")) for r in records if r.get("chat_id")}
         if len(anchors) > 1:
-            pairs.extend((r, {}) for r in records)
-            pairs.append(({}, job))
+            pairs.extend((r, {}, ()) for r in records)
+            pairs.append(({}, job, ()))
         else:
             best = next((r for r in reversed(records) if r.get("chat_id")), records[-1] if records else {})
-            pairs.append((best, job))
+            extras = tuple(r for r in records if r is not best)
+            pairs.append((best, job, extras))
     work = defaultdict(list)
-    for row, job in pairs:
+    for row, job, extras in pairs:
         chat, tid = _text(row, "chat_id"), _text(row, "turn_id")
         jp, ap = _text(job, "project_id"), _text(row, "project")
         conflict = bool(jp and ap and jp != ap)
         pid = jp or ap or UNASSIGNED
-        source = _evidence(state, row, job, conflict)
+        source = _evidence(state, row, job, conflict, extra_activities=extras)
         anchor = tid or ("job:" + _text(job, "job_id") if job else f"activity:{row['seq']}")
         if conflict:
             work[chat, anchor].append((ap, None))
@@ -312,7 +414,11 @@ def _previous(db):
         FROM memory_cycles c JOIN cycle_sources s USING(cycle_id)
         LEFT JOIN cycle_digests d USING(cycle_id) WHERE visible
         AND (boundary='anchor' OR manual=1 OR (boundary='work' AND EXISTS(
-            SELECT 1 FROM json_each(c.kind_flags) WHERE value='change'))) ORDER BY c.cycle_id,s.position""")
+            SELECT 1 FROM json_each(c.kind_flags) WHERE value='change')
+            AND (d.status='ready' OR EXISTS(
+                SELECT 1 FROM cycle_sources t WHERE t.cycle_id=c.cycle_id
+                AND t.source_type='turn' AND coalesce(json_extract(t.payload,'$.origin'),'card')='card'))))
+        ORDER BY c.cycle_id,s.position""")
     for cid, chat, card, boundary, kind, ref, is_manual, origin, shared, end, flags in rows:
         if is_manual:
             manual.add((chat, card))
@@ -452,8 +558,8 @@ def sync_project_memory_facts(state_dir, project_id):
     state = store.state
     control = _snapshot(state / "control.sqlite3", {
         "activity": "seq project action status created summary log aid call_id job_id chat_id turn_id",
-        "engine_usage_records": "job_id project_id started_ts finished_ts readonly status changed_files_json "
-                                "sub_steps_json ui_summary summary_preview ui_review_json prompt_preview",
+        "engine_usage_records": "job_id project_id engine is_review started_ts finished_ts readonly status "
+                                "changed_files_json sub_steps_json ui_summary summary_preview ui_review_json prompt_preview",
         "chat_sessions": "chat_path project",
     })
     transcript = _snapshot(state / "chat_transcripts.sqlite3", {

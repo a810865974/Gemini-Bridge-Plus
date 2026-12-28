@@ -21,8 +21,8 @@ class ProjectMemoryStage2Tests(unittest.TestCase):
             "projects": {"A": {"root": str(self.state / "root")}, "B": {"root": str(self.state / "other")}}
         }), encoding="utf-8")
         self.cfg = {"model": "flash-test", "timeoutSeconds": 0.0}
-        self.digest = {"title": "项目摘要", "conclusion": "已完成 DigestNeedle", "decisions": ["保留缓存"],
-                       "modules": [{"domain": "HUD", "feature": "Cards"}], "tags": ["新增"]}
+        self.digest = {"title": "修复项目摘要", "conclusion": "已完成 DigestNeedle", "decisions": ["保留缓存"],
+                       "modules": [{"domain": "HUD", "feature": "Cards"}]}
         ready = patch.object(memory.ai_reviewer, "is_flash_model_ready", return_value=(True, self.cfg, None))
         self.ready = ready.start()
         self.addCleanup(ready.stop)
@@ -61,7 +61,8 @@ class ProjectMemoryStage2Tests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertFalse(result["cached"])
         self.assertEqual(result["changedFiles"], ["hud.js"])
-        self.assertEqual(result["digest"], self.digest)
+        expected = {**self.digest, "tags": []}
+        self.assertEqual(result["digest"], expected)
         self.assertEqual(self.llm.call_args_list[0].args[0]["timeoutSeconds"], 120.0)
         self.assertEqual(self.cfg["timeoutSeconds"], 0.0)
         self.assertNotEqual(before, memory.digests_state_sig(self.state))
@@ -70,13 +71,13 @@ class ProjectMemoryStage2Tests(unittest.TestCase):
         with store.connection() as db:
             row = db.execute("SELECT * FROM cycle_digests").fetchone()
             self.assertEqual((row["status"], row["input_mode"], row["manual"], row["schema_version"]),
-                             ("ready", "full", 1, 1))
+                             ("ready", "full", 1, memory.SCHEMA_VERSION))
             self.assertEqual((row["source_turn_count"], row["used_turn_count"], row["error_code"]), (3, 3, ""))
             self.assertEqual(
                 row["source_hash"],
                 db.execute("SELECT source_hash FROM memory_cycles WHERE cycle_id=?", (row["cycle_id"],)).fetchone()[0],
             )
-            self.assertEqual(json.loads(row["digest_json"]), self.digest)
+            self.assertEqual(json.loads(row["digest_json"]), expected)
         self.ready.reset_mock()
         self.llm.reset_mock()
         for cached in (self.generate(), self.generate(mode="view", force=True),
@@ -84,6 +85,37 @@ class ProjectMemoryStage2Tests(unittest.TestCase):
             self.assertTrue(cached["cached"])
             self.assertEqual(cached["markdown"], result["markdown"])
         self.ready.assert_not_called()
+        self.llm.assert_not_called()
+
+    def test_retry_usage_persisted_and_cached(self):
+        self.seed()
+        responses = [("{}", {"total_tokens": 11}), (json.dumps(self.digest), {"total_tokens": 31})]
+        with patch.object(memory.ai_reviewer, "call_llm_with_usage", side_effect=responses) as llm:
+            result = self.generate()
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["totalTokens"], 42)
+            cached = self.generate()
+            self.assertTrue(cached["cached"])
+            self.assertEqual(cached["totalTokens"], 42)
+            self.assertEqual(llm.call_count, 2)
+        with ProjectMemoryStore(self.state, "A").connection() as db:
+            self.assertEqual(db.execute("SELECT total_tokens FROM cycle_digests").fetchone()[0], 42)
+
+    def test_legacy_digest_readonly_then_migration(self):
+        self.seed()
+        result = self.generate()
+        self.assertTrue(result["ok"], result)
+        store = ProjectMemoryStore(self.state, "A")
+        with store.connection(write=True) as db:
+            db.execute("ALTER TABLE cycle_digests DROP COLUMN total_tokens")
+        self.llm.reset_mock()
+        cached = self.generate(mode="view")
+        self.assertEqual(cached["totalTokens"], 0)
+        self.assertEqual(cached["markdown"], result["markdown"])
+        with store.connection() as db:
+            self.assertNotIn("total_tokens", {r[1] for r in db.execute("PRAGMA table_info(cycle_digests)")})
+        with ProjectMemoryStore(self.state, "A").connection() as db:
+            self.assertEqual(db.execute("SELECT total_tokens FROM cycle_digests").fetchone()[0], 0)
         self.llm.assert_not_called()
 
     def test_retry_uses_last_ten_turns(self):
@@ -128,8 +160,8 @@ class ProjectMemoryStage2Tests(unittest.TestCase):
 
     def test_file_tag_routes_to_doc_except_unassigned(self):
         self.seed()
-        self.llm.return_value = json.dumps({**self.digest, "tags": [" [文件修改] "]})
-        self.assertIn("[文件修改]", self.generate()["markdown"])
+        self.llm.return_value = json.dumps({**self.digest, "modules": [{"domain": "文档", "feature": ""}]})
+        self.assertTrue(self.generate()["ok"])
         doc, = ProjectMemoryStore(self.state, "A").query_overview()
         self.assertEqual((doc["name"], doc["status"], doc["card_count"]), ("文档", "active", 1))
         self.seed("unknown", pid="")
@@ -205,5 +237,44 @@ class ProjectMemoryStage2Tests(unittest.TestCase):
         self.assertFalse(item["hasDiscussionSummary"])
         self.assertEqual(item["aiSummaryTitle"], self.digest["title"])
         self.assertEqual(item["aiSummaryModules"], self.digest["modules"])
-        self.assertEqual(item["aiSummaryTags"], self.digest["tags"])
+        self.assertEqual(item["aiSummaryTags"], [])
         self.assertFalse(other["hasAiSummary"])
+
+
+class CallLlmUsageTests(unittest.TestCase):
+    def test_call_llm_with_usage(self):
+        cfg = {"baseUrl": "https://example.invalid", "model": "small", "apiKey": ""}
+        cases = [
+            ("openai", {"choices": [{"message": {"content": "ok"}}],
+                        "usage": {"prompt_tokens": 7, "completion_tokens": 3}}, 10),
+            ("gemini", {"candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                        "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3,
+                                          "totalTokenCount": 14}}, 14),
+        ]
+        for provider, payload, total in cases:
+            with self.subTest(provider=provider), patch("urllib.request.urlopen") as http:
+                http.return_value.__enter__.return_value.read.return_value = json.dumps(payload).encode("utf-8")
+                text, usage = memory.ai_reviewer.call_llm_with_usage(
+                    {**cfg, "provider": provider}, "system", "user",
+                )
+                self.assertEqual(text, "ok")
+                self.assertEqual(usage, {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": total})
+        with patch.object(memory.ai_reviewer, "_call_llm", return_value="mock"):
+            self.assertEqual(memory.ai_reviewer.call_llm_with_usage(cfg, "system", "user"), ("mock", {}))
+
+    def test_hud_ai_summary_chat_total_tokens(self):
+        from gemini_bridge.gembridge_ext import hud_ai_summary
+
+        cfg = {"provider": "openai", "baseUrl": "https://example.invalid", "model": "small", "apiKey": ""}
+        cards = [{"chatKey": "c1", "chatId": "chat-1", "id": "t1"}]
+        md = "## 总结\n已完成"
+        with (
+            patch.object(hud_ai_summary.ai_reviewer, "is_flash_model_ready", return_value=(True, cfg, "")),
+            patch.object(hud_ai_summary, "_hud_ai_cards", return_value=(cards, {}, {})),
+            patch.object(hud_ai_summary, "_hud_ai_turns", return_value=(["[T01/1] 核对"], 0)),
+            patch.object(hud_ai_summary.ai_reviewer, "call_llm_with_usage",
+                         return_value=(json.dumps({"markdown": md}), {"total_tokens": 456})),
+        ):
+            res = hud_ai_summary._hud_ai_summary(Path("."), {"scope": "chat", "key": "c1", "chatId": "chat-1"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["totalTokens"], 456)

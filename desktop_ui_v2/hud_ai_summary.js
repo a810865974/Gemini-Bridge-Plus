@@ -105,7 +105,7 @@
       return { needsModuleConfirm: false, suggestedModules: [], assignedModules };
     }
 
-    const aiSummaryState = { reqSeq: 0, markdown: "", estimatedTokens: 0, refresh: null };
+    const aiSummaryState = { reqSeq: 0, markdown: "", refresh: null };
     let confirmTimer;
     let copyTimer;
     let closeTimer;
@@ -228,7 +228,6 @@
       }
       aiSummaryState.markdown = "";
       aiSummaryState.refresh = null;
-      aiSummaryState.estimatedTokens = 0;
 
       if (titleEl) {
         titleEl.textContent = !card && target.title
@@ -293,7 +292,6 @@
           }
         }
         aiSummaryState.markdown = String(data.markdown || "");
-        aiSummaryState.estimatedTokens = Number(data.estimatedTokens || 0);
         const renderDigest = () => {
           bodyEl.innerHTML = digestHtml(data);
           if (!card || !proj || proj === "__unassigned__") return;
@@ -361,11 +359,11 @@
           const modelLabel = data.model
             ? (window.formatModelLabel ? window.formatModelLabel({ model: data.model, lang: state.lang }) : String(data.model))
             : "AI";
-          setSummaryTip(titleEl, t("hud.aiSummaryMeta", {
-            model: modelLabel,
-            turns: Number(data.turnCount || 1),
-            tokens: fmtTok(aiSummaryState.estimatedTokens),
-          }));
+          const totalTokens = Number(data.totalTokens || 0);
+          const meta = { model: modelLabel, turns: Number(data.turnCount || 1) };
+          setSummaryTip(titleEl, totalTokens > 0
+            ? t("hud.aiSummaryMeta", { ...meta, tokens: fmtTok(totalTokens) })
+            : t("hud.aiSummaryMetaNoTok", meta));
         }
         if (copyBtn) copyBtn.disabled = false;
       } else {
@@ -393,7 +391,7 @@
           const res = await refresh().catch(() => null);
           if (seq !== aiSummaryState.reqSeq || refresh !== aiSummaryState.refresh) return;
           if (!res?.ok || !res.data?.markdown) return toast(t("hud.aiSummaryFail"), true);
-          Object.assign(aiSummaryState, { refresh: null, markdown: res.data.markdown, estimatedTokens: res.data.estimatedTokens });
+          Object.assign(aiSummaryState, { refresh: null, markdown: res.data.markdown });
         }
         if (!aiSummaryState.markdown) return;
         const copySeq = aiSummaryState.reqSeq;
@@ -404,7 +402,7 @@
           clearTimeout(copyTimer);
           copyBtn.classList.add("is-copied");
           copyTimer = setTimeout(() => copyBtn.classList.remove("is-copied"), 1200);
-          toast(t("hud.aiSummaryCopyOk", { tokens: fmtTok(aiSummaryState.estimatedTokens) }));
+          toast(t("hud.aiSummaryCopyOk"));
         } else {
           toast(t("hud.copyFail"), true);
         }

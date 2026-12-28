@@ -48,13 +48,9 @@ button.mem-pill { cursor: pointer; color: var(--info-text); }
   border-color: transparent;
   font-weight: 600;
 }
-.mem-pill[data-tag="新增"] { --tag: #16975d; }
-.mem-pill[data-tag="删除"] { --tag: #df4848; }
-.mem-pill[data-tag="修复"] { --tag: #de851b; }
-.mem-pill[data-tag="优化"] { --tag: #3983e8; }
-.mem-pill[data-tag="重构"] { --tag: #9460df; }
-.mem-pill[data-tag="UI调整"] { --tag: #d354a2; }
 .mem-pill[data-tag="审核"] { --tag: #139ca6; }
+.mem-pill[data-tag="提交"] { --tag: #16975d; }
+.mem-pill[data-tag="UI调整"] { --tag: #d354a2; }
 .mem-star { color: var(--warn-dot); white-space: nowrap; }
 .mem-menu {
   position: fixed; inset: auto; margin: 0; padding: 5px; min-width: 134px; background: var(--card-bg);
@@ -107,8 +103,16 @@ button.mem-pill { cursor: pointer; color: var(--info-text); }
   font-size: var(--pill-font-size, 11.5px); line-height: var(--pill-line-height, 1.35);
   box-sizing: border-box;
 }
+.mem-detail-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.mem-detail-btn span { display: inline-block; min-width: 2ch; text-align: right; }
+.mem-detail-btn.has-thinking {
+  background: var(--info-bg); border-color: var(--info-border); color: var(--info-text);
+}
+.mem-detail-btn.has-thinking:hover { border-color: var(--info-text); }
 .mem-actions time { margin-left: 4px; min-width: 3.1em; text-align: right; font-variant-numeric: tabular-nums; }
-.mem-timeline [data-action="thinking"] { background: var(--info-bg); border-color: var(--info-border); color: var(--info-text); }
 .mem-card time { font-size: 11.5px; color: var(--text-2); }
 .mem-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 16px; line-height: 1.65; overflow-wrap: anywhere; }
 .mem-body section div, .mem-body > strong { white-space: pre-line; }

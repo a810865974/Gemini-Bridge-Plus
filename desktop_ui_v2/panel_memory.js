@@ -210,20 +210,45 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
   const discussionOf = item => item.hasDiscussionSummary && item.digest.digest.discussion;
   const timestamp = item => `<time>${esc(time(item.occurred_at))}</time>`;
 
+  const FILE_ICON = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>';
+
   function badges(item) {
-    const n = item.changed_files?.length || 0;
     const tags = (item.digest.digest.tags || []).map(tag => tag.trim().replace(/^#+\s*/, "")).filter(Boolean);
     return tags.map(tag => `<span class="mem-pill" data-tag="${esc(tag)}">${esc(tag)}</span>`).join("") +
-      `<span class="mem-pill">${tr(n === 1 ? "oneFile" : "files", { n })}</span>` +
       (item.starred ? '<span class="mem-star">★</span>' : "");
+  }
+
+  function fileTooltip(item, hasThinking) {
+    const n = item.changed_files?.length || 0;
+    const fc = item.file_counts || {};
+    const modified = Number(fc.modified || 0);
+    const added = Number(fc.added || 0);
+    const deleted = Number(fc.deleted || 0);
+    const parts = [];
+    if (modified > 0) parts.push(tr("filesModified", { n: modified }));
+    if (added > 0) parts.push(tr("filesAdded", { n: added }));
+    if (deleted > 0) parts.push(tr("filesDeleted", { n: deleted }));
+    const filePart = parts.length
+      ? parts.join(state.lang === "en" ? ", " : "、")
+      : (n > 0 ? tr("filesModified", { n }) : tr("noChangedFiles"));
+    return filePart + " · " + tr(hasThinking ? "clickDetailThinking" : "clickDetail");
+  }
+
+  function actionPill(item) {
+    const n = item.changed_files?.length || 0;
+    const hasThinking = Boolean(discussionOf(item));
+    const tip = fileTooltip(item, hasThinking);
+    const cls = "btn btn-secondary btn-xs mem-detail-btn" + (hasThinking ? " has-thinking" : "");
+    return `<button type="button" class="${cls}" data-action="detail" title="${esc(tip)}" aria-label="${esc(tip)}">${FILE_ICON}<span>${n}</span></button>`;
   }
 
   function card(item, index) {
     const title = esc(item.digest.digest.title);
+    const badgeHtml = badges(item);
     return `<article class="mem-card mem-entry" data-index="${index}">
       <div class="mem-row mem-main"><strong title="${title}">${title}</strong>
-        <span class="mem-row">${badges(item)}</span></div>
-      <div class="mem-row mem-actions">${discussionOf(item) ? button("thinking") : ""}${button("detail")}
+        ${badgeHtml ? `<span class="mem-row">${badgeHtml}</span>` : ""}</div>
+      <div class="mem-row mem-actions">${actionPill(item)}
         <time title="${esc(time(item.occurred_at))}">${esc(hhmm(item.occurred_at))}</time></div></article>`;
   }
 

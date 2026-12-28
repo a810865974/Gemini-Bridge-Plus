@@ -15,9 +15,10 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 import uuid
 
-from . import ai_reviewer, visual_inspector
+from . import ai_reviewer, redactor, visual_inspector
 from .gemini_web.cdp_client import DEFAULT_CDP_PORT, CdpError, CdpSession, list_targets
 from .multi_engine.config import get_multi_engine_config
+from .text_question_filter import filter_text_by_question
 
 _BLOCKED_SCHEMES = frozenset({"chrome", "chrome-extension", "edge", "about", "devtools", "file", "view-source"})
 _BLOCKED_HOST_SUFFIXES = (
@@ -181,6 +182,85 @@ async def list_browser_tabs_impl(
     }
 
 
+def _persist_visual_preview(
+    *,
+    clean_id: str,
+    jpeg_bytes: bytes,
+    cache_dir: Path,
+    cleanup_fn: Callable[[Path], None] | None,
+    write_bytes_fn: Callable[[Path, bytes, bool], None] | None,
+    issuer: str,
+    create_download_ticket: Callable[..., str],
+) -> dict[str, Any]:
+    if callable(cleanup_fn):
+        cleanup_fn(cache_dir)
+    cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out_file = cache_dir / f"tab-{clean_id[:8]}-{uuid.uuid4().hex[:8]}.jpg"
+    if callable(write_bytes_fn):
+        write_bytes_fn(out_file, jpeg_bytes, False)
+    else:
+        out_file.write_bytes(jpeg_bytes)
+    try:
+        ticket = create_download_ticket(str(out_file), 900, max_uses=3)
+        actual_uses = 3
+    except TypeError:
+        ticket = create_download_ticket(str(out_file), 900)
+        actual_uses = 1
+    dl_url = f"{issuer}/download/{ticket}"
+    return {
+        "download_url": dl_url,
+        "expires_in_seconds": 900,
+        "max_uses": actual_uses,
+        "example_curl": f"curl -fsSL -o tab_shot.jpg {shlex.quote(dl_url)}",
+    }
+
+
+async def _build_text_tab_response(
+    *,
+    full_text: str,
+    page_title: str,
+    actual_url: str,
+    cdp_port: int,
+    clean_id: str,
+    clean_q: str,
+    start_char: int,
+    max_chars: int,
+    state_dir: Path | None,
+) -> dict[str, Any]:
+    sc = max(0, int(start_char or 0))
+    mc = max(500, min(100_000, int(max_chars or 24_000)))
+    base = {
+        "ok": True,
+        "mode": "text",
+        "port": cdp_port,
+        "tab_id": clean_id,
+        "title": page_title,
+        "url": actual_url,
+    }
+    if not clean_q:
+        sliced = full_text[sc : sc + mc]
+        truncated = (sc + mc) < len(full_text)
+        return {
+            **base,
+            "total_chars": len(full_text),
+            "start_char": sc,
+            "next_char": (sc + len(sliced)) if truncated else None,
+            "truncated": truncated,
+            "content": sliced,
+        }
+    filtered = await asyncio.to_thread(
+        filter_text_by_question,
+        full_text,
+        question=clean_q,
+        state_dir=state_dir,
+        start_char=sc,
+        max_return_chars=mc,
+        raw_fallback_chars=mc,
+        source_label=page_title or actual_url,
+    )
+    return {**base, **filtered}
+
+
 async def read_browser_tab_impl(
     tab_id: str,
     *,
@@ -203,7 +283,8 @@ async def read_browser_tab_impl(
     clean_mode = str(mode or "text").strip().lower()
     if clean_mode not in ("text", "visual"):
         raise ValueError("mode must be 'text' or 'visual'.")
-    if clean_mode == "visual" and not str(question or "").strip():
+    clean_q = str(question or "").strip()
+    if clean_mode == "visual" and not clean_q:
         raise ValueError("question is required when mode='visual'.")
 
     cdp_port = _resolve_cdp_port(port, state_dir)
@@ -220,6 +301,7 @@ async def read_browser_tab_impl(
     if not ws_url:
         raise CdpError(f"Tab {clean_id} has no WebSocket debugger URL.")
 
+    text_payload: tuple[str, str, str] | None = None
     sess = CdpSession(ws_url)
     await sess.connect(timeout=min(5.0, timeout))
     try:
@@ -231,63 +313,65 @@ async def read_browser_tab_impl(
             allowed2, reason2 = check_url_read_allowed(actual_url)
             if not allowed2:
                 raise PermissionError(f"Reading this page is blocked for privacy/security ({reason2}): {actual_url}")
-            full_text = str(data.get("text") or "")
-            sc = max(0, int(start_char or 0))
-            mc = max(500, min(100_000, int(max_chars or 24_000)))
-            sliced = full_text[sc : sc + mc]
-            truncated = (sc + mc) < len(full_text)
-            return {
-                "ok": True,
-                "mode": "text",
-                "port": cdp_port,
-                "tab_id": clean_id,
-                "title": str(data.get("title") or target.get("title") or ""),
-                "url": actual_url,
-                "total_chars": len(full_text),
-                "start_char": sc,
-                "next_char": (sc + len(sliced)) if truncated else None,
-                "truncated": truncated,
-                "content": sliced,
-            }
-
-        # mode == "visual": silent CDP screenshot -> Flash VLM
-        if state_dir is None:
-            raise RuntimeError("state_dir is required for visual browser inspection.")
-        ready, cfg, vlm_reason = ai_reviewer.is_flash_model_ready(state_dir)
-        if not ready or cfg is None:
-            raise RuntimeError(f"请先在控制台配置并测通轻量小模型（当前状态: {vlm_reason or 'not_ready'}）。")
-
-        async def _verify_live_page() -> tuple[str, str]:
-            meta = await sess.eval("({url: location.href, title: document.title})", timeout=min(3.0, timeout))
-            if not isinstance(meta, dict):
-                raise CdpError("Failed to verify live browser tab URL for visual inspection.")
-            live_url = str(meta.get("url") or "").strip()
-            if not live_url:
-                raise CdpError("Browser tab returned empty URL for visual inspection.")
-            ok_live, reason_live = check_url_read_allowed(live_url)
-            if not ok_live:
-                raise PermissionError(f"Reading this page is blocked for privacy/security ({reason_live}): {live_url}")
-            return live_url, str(meta.get("title") or "")
-
-        before_url, _ = await _verify_live_page()
-        shot = await sess.send("Page.captureScreenshot", {"format": "jpeg", "quality": 85}, timeout=timeout)
-        raw_b64 = str((shot or {}).get("data") or "")
-        if not raw_b64:
-            raise CdpError("Page.captureScreenshot returned empty image data.")
-        actual_url, actual_title = await _verify_live_page()
-        if actual_url != before_url:
-            raise PermissionError(
-                f"Browser tab navigated during visual capture ({before_url} -> {actual_url}); screenshot discarded."
+            text_payload = (
+                str(data.get("text") or ""),
+                str(data.get("title") or target.get("title") or ""),
+                actual_url,
             )
-        jpeg_bytes = base64.b64decode(raw_b64)
+        else:
+            # mode == "visual": silent CDP screenshot -> Flash VLM
+            if state_dir is None:
+                raise RuntimeError("state_dir is required for visual browser inspection.")
+            ready, cfg, vlm_reason = ai_reviewer.is_flash_model_ready(state_dir)
+            if not ready or cfg is None:
+                raise RuntimeError(f"请先在控制台配置并测通轻量小模型（当前状态: {vlm_reason or 'not_ready'}）。")
+
+            async def _verify_live_page() -> tuple[str, str]:
+                meta = await sess.eval("({url: location.href, title: document.title})", timeout=min(3.0, timeout))
+                if not isinstance(meta, dict):
+                    raise CdpError("Failed to verify live browser tab URL for visual inspection.")
+                live_url = str(meta.get("url") or "").strip()
+                if not live_url:
+                    raise CdpError("Browser tab returned empty URL for visual inspection.")
+                ok_live, reason_live = check_url_read_allowed(live_url)
+                if not ok_live:
+                    raise PermissionError(f"Reading this page is blocked for privacy/security ({reason_live}): {live_url}")
+                return live_url, str(meta.get("title") or "")
+
+            before_url, _ = await _verify_live_page()
+            shot = await sess.send("Page.captureScreenshot", {"format": "jpeg", "quality": 85}, timeout=timeout)
+            raw_b64 = str((shot or {}).get("data") or "")
+            if not raw_b64:
+                raise CdpError("Page.captureScreenshot returned empty image data.")
+            actual_url, actual_title = await _verify_live_page()
+            if actual_url != before_url:
+                raise PermissionError(
+                    f"Browser tab navigated during visual capture ({before_url} -> {actual_url}); screenshot discarded."
+                )
+            jpeg_bytes = base64.b64decode(raw_b64)
     finally:
         await sess.close()
 
+    if text_payload is not None:
+        full_text, page_title, actual_url = text_payload
+        return await _build_text_tab_response(
+            full_text=full_text,
+            page_title=page_title,
+            actual_url=actual_url,
+            cdp_port=cdp_port,
+            clean_id=clean_id,
+            clean_q=clean_q,
+            start_char=start_char,
+            max_chars=max_chars,
+            state_dir=state_dir,
+        )
+
+    safe_visual_q = redactor.redact_text(clean_q, state_dir=state_dir)
     answer, usage, elapsed_ms = await asyncio.to_thread(
         visual_inspector._call_flash_vlm,
         cfg,
         jpeg_bytes=jpeg_bytes,
-        question=str(question).strip(),
+        question=safe_visual_q,
     )
     out: dict[str, Any] = {
         "ok": True,
@@ -303,31 +387,19 @@ async def read_browser_tab_impl(
         "answer": answer,
     }
     if cache_dir is not None and issuer and callable(create_download_ticket):
-        def _persist_preview() -> dict[str, Any]:
-            if callable(cleanup_fn):
-                cleanup_fn(cache_dir)
-            cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            out_file = cache_dir / f"tab-{clean_id[:8]}-{uuid.uuid4().hex[:8]}.jpg"
-            if callable(write_bytes_fn):
-                write_bytes_fn(out_file, jpeg_bytes, False)
-            else:
-                out_file.write_bytes(jpeg_bytes)
-            try:
-                ticket = create_download_ticket(str(out_file), 900, max_uses=3)
-                actual_uses = 3
-            except TypeError:
-                ticket = create_download_ticket(str(out_file), 900)
-                actual_uses = 1
-            dl_url = f"{issuer}/download/{ticket}"
-            return {
-                "download_url": dl_url,
-                "expires_in_seconds": 900,
-                "max_uses": actual_uses,
-                "example_curl": f"curl -fsSL -o tab_shot.jpg {shlex.quote(dl_url)}",
-            }
-
         try:
-            out.update(await asyncio.to_thread(_persist_preview))
+            out.update(
+                await asyncio.to_thread(
+                    _persist_visual_preview,
+                    clean_id=clean_id,
+                    jpeg_bytes=jpeg_bytes,
+                    cache_dir=cache_dir,
+                    cleanup_fn=cleanup_fn,
+                    write_bytes_fn=write_bytes_fn,
+                    issuer=issuer,
+                    create_download_ticket=create_download_ticket,
+                )
+            )
         except Exception:
             logging.getLogger(__name__).warning("Failed to persist browser_read_tab preview", exc_info=True)
     return out

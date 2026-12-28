@@ -1009,6 +1009,8 @@ def parse_doc_impl(
     ocr: bool = True,
     visual_pages: list[int] | None = None,
     collect_images: list[dict[str, Any]] | None = None,
+    question: str = "",
+    state_dir: Path | None = None,
 ) -> dict[str, Any]:
     # Import only at call time so power_pack can re-export this module.
     from .power_pack import _is_blocked_path, _safe_resolve_in_root
@@ -1044,7 +1046,8 @@ def parse_doc_impl(
         raise ValueError(f"Document exceeds {MAX_DOC_BYTES // (1024 * 1024)} MiB limit.")
 
     offset = max(0, int(start_char))
-    effective_visual_pages = [] if (offset > 0 and visual_pages is None) else visual_pages
+    clean_q = str(question or "").strip()
+    effective_visual_pages = [] if ((offset > 0 or clean_q) and visual_pages is None) else visual_pages
     if ext == ".pdf":
         full_text, meta = _extract_pdf(
             target,
@@ -1063,6 +1066,19 @@ def parse_doc_impl(
         full_text, meta = _extract_pptx(target, max_slides=max_pages, start_page=start_page, end_page=end_page)
 
     limit = max(1000, min(int(max_chars), 60_000))
+    if clean_q:
+        from .text_question_filter import filter_text_by_question
+
+        filtered = filter_text_by_question(
+            full_text,
+            question=clean_q,
+            state_dir=state_dir,
+            start_char=offset,
+            max_return_chars=limit,
+            raw_fallback_chars=limit,
+            source_label=target.name,
+        )
+        return {"ok": True, "path": str(target), "bytes": fsize, **meta, **filtered}
     chunk = full_text[offset : offset + limit]
     has_more = (offset + len(chunk)) < len(full_text)
     return {

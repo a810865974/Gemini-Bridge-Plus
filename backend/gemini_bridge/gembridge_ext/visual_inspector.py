@@ -22,8 +22,8 @@ import uuid
 from . import ai_reviewer
 
 _SUPPORTED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"})
-_VISUAL_MAX_DIM = 1800
-_VISUAL_MAX_BYTES = 2 * 1024 * 1024
+_VISUAL_MAX_DIM = 3840
+_VISUAL_MAX_BYTES = 8 * 1024 * 1024
 _VISUAL_MAX_INPUT_BYTES = 50 * 1024 * 1024
 _VISUAL_MAX_IMAGE_PIXELS = 40_000_000
 _VISUAL_DEFAULT_FULL_DPI = 150
@@ -252,7 +252,7 @@ def _call_flash_vlm(
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    timeout_s = max(30.0, min(60.0, float(cfg.get("timeoutSeconds") or 30.0)))
+    timeout_s = ai_reviewer.resolve_llm_timeout(cfg)
 
     def _post(include_thinking_flag: bool) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -267,13 +267,15 @@ def _call_flash_vlm(
                     ],
                 },
             ],
-            "max_tokens": int(max_tokens),
             "temperature": 0,
         }
+        if max_tokens is not None and int(max_tokens) > 0:
+            payload["max_tokens"] = int(max_tokens)
         if include_thinking_flag:
             payload["enable_thinking"] = False
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        open_kwargs: dict[str, Any] = {"timeout": timeout_s} if timeout_s is not None else {}
+        with urllib.request.urlopen(req, **open_kwargs) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
     def _read_http_error(exc: urllib.error.HTTPError) -> str:

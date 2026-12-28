@@ -94,6 +94,27 @@ class DesktopPrefsSsotTests(unittest.TestCase):
             self.assertEqual(live["theme"], "light")
             self.assertFalse(live["autoMentionPillVisible"])
 
+    def test_task_detail_filter_and_diff_mode_persisted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sd = Path(tmp)
+            updated = update_desktop_prefs(
+                sd,
+                {"taskDetailFileFilter": {"prod": True, "test": False}, "taskDetailDiffMode": "split"},
+                allowed_keys=CONSOLE_SETTING_KEYS,
+            )
+            self.assertEqual(updated["taskDetailFileFilter"], {"prod": True, "test": False})
+            self.assertEqual(updated["taskDetailDiffMode"], "split")
+            reloaded = load_desktop_prefs(sd)
+            self.assertEqual(reloaded["taskDetailFileFilter"], {"prod": True, "test": False})
+            self.assertEqual(reloaded["taskDetailDiffMode"], "split")
+            fallback = update_desktop_prefs(
+                sd,
+                {"taskDetailFileFilter": "bad", "taskDetailDiffMode": "invalid"},
+                allowed_keys=CONSOLE_SETTING_KEYS,
+            )
+            self.assertEqual(fallback["taskDetailFileFilter"], {"prod": True, "test": True})
+            self.assertEqual(fallback["taskDetailDiffMode"], "unified")
+
 
 class DesktopRuntimeTests(unittest.TestCase):
     def test_window_handles_excludes_broadcasts_and_watcher_queries(self) -> None:

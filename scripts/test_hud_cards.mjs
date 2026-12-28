@@ -37,14 +37,14 @@ test("card digest keeps escaped summary content separate from assignment control
     markdown: "# 原始标题\n## 改动文件\n**old.js**",
     digest: {
       title: "更新 <索引>", conclusion: "完成 & 验证", decisions: ["保留索引"],
-      tags: ["优化"], modules: [{ feature: "旧归属" }],
+      tags: ["审核"], modules: [{ feature: "旧归属" }],
       discussion: { summary: "方案", points: ["先验证"] },
     },
     assignedModules: [{ moduleId: "db", label: "数据库系统", locked: true }],
     suggestedModules: ["推荐功能"],
   }, "p");
   assert.match(html, /更新 &lt;索引&gt;/);
-  assert.match(html, /data-tag="优化"/);
+  assert.match(html, /data-tag="审核"/);
   assert.doesNotMatch(html, /hud-ai-owner|<form|数据库系统|改归属/);
   assert.match(html, /<li>保留索引<\/li>/);
   assert.match(html, /<details><summary>讨论思路<\/summary>.*先验证/);

@@ -23,7 +23,7 @@ class Stage5Tests(unittest.TestCase):
         registry = {"projects": {"A": {"root": str(self.state / "root")}}}
         (self.state / "projects.json").write_text(json.dumps(registry), encoding="utf-8")
         self.card = dict(title="整理记忆", conclusion="按卡片归组", decisions=["保留来源"],
-                         modules=[dict(domain="记忆系统", feature="")], tags=["重构", "审核"])
+                         modules=[dict(domain="记忆系统", feature="")])
         self.discussion = dict(summary="比较方案", points=["去重", " 去重 "])
         self.ready = self.enter_patch("is_flash_model_ready", (True, {"model": "stub"}, None))
         self.model = self.enter_patch("_call_llm", json.dumps(self.card))
@@ -257,13 +257,12 @@ class Stage5Tests(unittest.TestCase):
     def test_document_domain_and_file_tag_share_root(self):
         self.turn("implement", 0, "one.py")
         store = ProjectMemoryStore(self.state, "A")
-        for changes in (dict(modules=[dict(domain="文档", feature="")]), dict(tags=["[文件修改]"])):
-            self.model.return_value = json.dumps({**self.card, **changes})
-            result = self.generate(force=True)
-            self.assertTrue(result["ok"], result)
-            self.assertFalse(result["needsModuleConfirm"])
-            doc, = store.query_overview()
-            self.assertEqual((doc["name"], doc["status"], doc["card_count"]), ("文档", "active", 1))
+        self.model.return_value = json.dumps({**self.card, "modules": [dict(domain="文档", feature="")]})
+        result = self.generate(force=True)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["needsModuleConfirm"])
+        doc, = store.query_overview()
+        self.assertEqual((doc["name"], doc["status"], doc["card_count"]), ("文档", "active", 1))
         confirmed = self.native("card.confirm_module", action="doc", cardKey="work")
         self.assertEqual(confirmed["moduleId"], doc["module_id"])
 

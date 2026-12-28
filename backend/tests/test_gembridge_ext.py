@@ -1630,7 +1630,7 @@ class TestGemBridgeExt(unittest.TestCase):
                 chat = native_host.dispatch(request, directory=state)["data"]
                 self.assertEqual(chat, {
                     "ok": True, "scope": "chat", "markdown": markdown, "model": "small",
-                    "turnCount": 2, "estimatedTokens": chat["estimatedTokens"],
+                    "turnCount": 2, "estimatedTokens": chat["estimatedTokens"], "totalTokens": 0,
                 })
                 self.assertGreater(chat["estimatedTokens"], 0)
                 system, evidence = llm.call_args.args[1:3]
@@ -1657,6 +1657,8 @@ class TestGemBridgeExt(unittest.TestCase):
                 self.assertIn("第二轮完成", card_evidence)
                 self.assertNotIn("首轮完成", card_evidence)
                 self.assertEqual(llm.call_count, 2)
+            with patch.object(ai_reviewer, "call_llm_with_usage", return_value=(markdown, {"total_tokens": 123})):
+                self.assertEqual(native_host.dispatch(request, directory=state)["data"]["totalTokens"], 123)
             legacy = handle_native_op("hud.handoff", {}, state)
             self.assertIn("新对话上下文交接摘要", legacy["markdown"])
 

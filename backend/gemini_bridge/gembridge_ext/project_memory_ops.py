@@ -9,7 +9,7 @@ from ..settings import read_json
 from . import chat_sync_store, hud_card_marks, project_memory_backfill as maintenance, project_memory_distiller
 from .project_memory_cycles import sync_project_memory_facts
 from .project_memory_search import parse_digest
-from .project_memory_store import ProjectMemoryStore, UNASSIGNED, resolve_scope
+from .project_memory_store import ProjectMemoryStore, UNASSIGNED, merge_file_kind, resolve_scope, tally_file_counts
 
 
 _MAINTENANCE = {
@@ -58,7 +58,10 @@ def _overview(directory, store, removed, summarized_only):
 def _digest(row):
     if row is None:
         return None
-    return dict(status=row["status"], digest=parse_digest(row["digest_json"]),
+    parsed = parse_digest(row["digest_json"])
+    if isinstance(parsed, dict):
+        parsed.setdefault("tags", [])
+    return dict(status=row["status"], digest=parsed,
                 inputMode=row["input_mode"], model=row["model"])
 
 
@@ -146,6 +149,11 @@ def _group_cards(items):
         for field in ("changed_files", "module_ids", "moduleNames", "kind_flags"):
             if field in card:
                 card[field] = list(dict.fromkeys(card[field] + item[field]))
+        if "_file_kinds" in card and "_file_kinds" in item:
+            merged = card["_file_kinds"]
+            for path_key, kind in item["_file_kinds"].items():
+                merged[path_key] = merge_file_kind(merged.get(path_key, ""), kind)
+            card["file_counts"] = tally_file_counts(merged)
         for field in ("starred", "note", "hasDiscussionSummary", "detailTaskId"):
             if field in card:
                 card[field] = card[field] or item[field]
@@ -154,10 +162,18 @@ def _group_cards(items):
             card["digest"] = item["digest"]
             if item["digest"] and item["digest"]["status"] == "ready" and item["cycle_id"] != card["cycle_id"]:
                 card["digestCycleId"] = item["cycle_id"]
+    for card in cards.values():
+        if "changed_files" in card:
+            paths = {}
+            for path in card["changed_files"]:
+                paths.setdefault(path.casefold(), path)
+            card["changed_files"] = list(paths.values())
+        card.pop("_file_kinds", None)
     return list(cards.values())
 
 
 def _project(item, view):
+    item.pop("_file_kinds", None)
     if view == "full":
         return item
     if view == "timeline":
@@ -180,12 +196,13 @@ def _project(item, view):
     return result
 
 
-def _complete_page(store, groups, view, *, digest_rows=None):
+def _complete_page(store, groups, view, *, digest_rows=None, grouped=False):
     items = [item for group in groups for item in group]
     if not items:
         return items
     with store.connection() as db:
-        store._complete(db, items, include_files=view != "catalog")
+        store._complete(db, items, include_files=view != "catalog",
+                        include_file_kinds=grouped and view != "catalog")
         if view == "catalog":
             positions = {item["cycle_id"]: i for i, group in enumerate(groups) for item in group}
             counts = dict(db.execute("""
@@ -237,7 +254,7 @@ def _read(op, directory, store, req):
     else:
         page = [[item] for item in items]
     more = limit > 0 and len(page) > limit
-    items = _complete_page(store, page[:limit], view, digest_rows=digest_rows)
+    items = _complete_page(store, page[:limit], view, digest_rows=digest_rows, grouped=grouped)
     if grouped:
         items = _group_cards(items)
     return dict(items=[_project(item, view) for item in items], hasMore=more,

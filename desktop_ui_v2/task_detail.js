@@ -159,8 +159,49 @@
       return { prod: typeof p?.prod === "boolean" ? p.prod : true, test: typeof p?.test === "boolean" ? p.test : true };
     } catch { return { prod: true, test: true }; }
   }
-  function saveFileFilter(f) {
-    try { localStorage.setItem(FILE_FILTER_STORAGE_KEY, JSON.stringify({ prod: Boolean(f?.prod), test: Boolean(f?.test) })); } catch {}
+  function saveFileFilter(f, { persist = true } = {}) {
+    const clean = { prod: Boolean(f?.prod), test: Boolean(f?.test) };
+    try { localStorage.setItem(FILE_FILTER_STORAGE_KEY, JSON.stringify(clean)); } catch {}
+    if (persist) {
+      try { Promise.resolve(api()?.save_console_settings?.({ taskDetailFileFilter: clean })).catch(() => {}); } catch {}
+    }
+  }
+  function saveDiffMode(mode, { persist = true } = {}) {
+    const clean = mode === "split" ? "split" : "unified";
+    try { localStorage.setItem("gb_plus_diff_mode", clean); } catch {}
+    if (persist) {
+      try { Promise.resolve(api()?.save_console_settings?.({ taskDetailDiffMode: clean })).catch(() => {}); } catch {}
+    }
+  }
+  async function syncSavedTaskDetailPrefs() {
+    try {
+      const snapFilter = localStorage.getItem(FILE_FILTER_STORAGE_KEY);
+      const snapDiff = localStorage.getItem("gb_plus_diff_mode");
+      const settings = await api()?.get_console_settings?.();
+      if (!settings?.ok) return;
+      if (settings.taskDetailFileFilter && typeof settings.taskDetailFileFilter === "object"
+          && snapFilter === localStorage.getItem(FILE_FILTER_STORAGE_KEY)) {
+        const next = {
+          prod: settings.taskDetailFileFilter.prod !== false,
+          test: settings.taskDetailFileFilter.test !== false,
+        };
+        const changed = next.prod !== state.fileFilter.prod || next.test !== state.fileFilter.test;
+        state.fileFilter = next;
+        saveFileFilter(next, { persist: false });
+        if (!state.card) syncFileFilterControls();
+        else if (changed) renderSidebar();
+      }
+      if ((settings.taskDetailDiffMode === "split" || settings.taskDetailDiffMode === "unified")
+          && snapDiff === localStorage.getItem("gb_plus_diff_mode")) {
+        const nextMode = settings.taskDetailDiffMode;
+        const changed = nextMode !== state.diffMode;
+        state.diffMode = nextMode;
+        saveDiffMode(nextMode, { persist: false });
+        if (changed && (state.selectedView.startsWith("file:") || state.selectedView.startsWith("livefile:"))) {
+          renderMain();
+        }
+      }
+    } catch {}
   }
 
   const state = {
@@ -544,6 +585,16 @@
     el.classList.toggle("hidden", !(added || removed));
   }
 
+  function syncFileFilterControls() {
+    const tagEl = document.getElementById("td-file-filter-tag");
+    const prodCb = document.getElementById("td-filter-prod");
+    const testCb = document.getElementById("td-filter-test");
+    if (prodCb) prodCb.checked = Boolean(state.fileFilter.prod);
+    if (testCb) testCb.checked = Boolean(state.fileFilter.test);
+    if (tagEl) tagEl.textContent = state.fileFilter.prod && state.fileFilter.test ? t("td.filterAll")
+      : state.fileFilter.prod ? t("td.filterProd") : state.fileFilter.test ? t("td.filterTest") : t("td.filterNone");
+  }
+
   function renderSidebar() {
     const ovBtn = document.getElementById("nav-overview");
     const ovSub = document.getElementById("nav-overview-sub");
@@ -579,14 +630,7 @@
     }
     window.taskDetailChat?.syncChatNav?.(state, animBaseline, { t, esc, spinSvg: SYNC_SPIN_SVG, pulseAnim });
 
-    const tagEl = document.getElementById("td-file-filter-tag");
-    const prodCb = document.getElementById("td-filter-prod");
-    const testCb = document.getElementById("td-filter-test");
-    if (prodCb) prodCb.checked = Boolean(state.fileFilter.prod);
-    if (testCb) testCb.checked = Boolean(state.fileFilter.test);
-    if (tagEl) tagEl.textContent = state.fileFilter.prod && state.fileFilter.test ? t("td.filterAll")
-      : state.fileFilter.prod ? t("td.filterProd") : state.fileFilter.test ? t("td.filterTest") : t("td.filterNone");
-
+    syncFileFilterControls();
     const liveFiles = collectLiveChangedFiles(state.card);
     const history = historyPaths();
     const sig = JSON.stringify([
@@ -1428,7 +1472,7 @@
         const nextMode = modeBtn.dataset.diffMode === "split" ? "split" : "unified";
         if (state.diffMode !== nextMode) {
           state.diffMode = nextMode;
-          localStorage.setItem("gb_plus_diff_mode", nextMode);
+          saveDiffMode(nextMode);
           renderMain();
         }
         return;
@@ -1479,6 +1523,10 @@
     window.addEventListener("storage", (e) => {
       if (e.key === "gb_plus_theme") applyTheme();
       if (e.key === "gb_plus_lang") applyLanguage(e.newValue || "zh-CN");
+      if (e.key === FILE_FILTER_STORAGE_KEY) {
+        state.fileFilter = loadSavedFileFilter();
+        renderSidebar();
+      }
       if (e.key === "gb_plus_diff_mode") {
         state.diffMode = e.newValue === "split" ? "split" : "unified";
         if (state.selectedView.startsWith("file:") || state.selectedView.startsWith("livefile:")) renderMain();
@@ -1515,6 +1563,7 @@
   async function boot() {
     applyTheme();
     syncSavedTheme();
+    syncSavedTaskDetailPrefs();
     bindEvents();
     applyLanguage(state.lang, { render: false });
     const isPrewarm = new URLSearchParams(window.location.search).get("prewarm") === "1";
