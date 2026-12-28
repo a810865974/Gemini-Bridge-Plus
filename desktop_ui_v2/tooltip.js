@@ -15,6 +15,9 @@
     tipEl = document.createElement("div");
     tipEl.className = "gb-tooltip";
     tipEl.setAttribute("role", "tooltip");
+    if (typeof tipEl.showPopover === "function") {
+      tipEl.setAttribute("popover", "manual");
+    }
     document.body.appendChild(tipEl);
     return tipEl;
   }
@@ -79,7 +82,17 @@
     }
     activeTarget = null;
     if (tipEl) {
+      const wasOpen = tipEl.classList.contains("visible");
       tipEl.classList.remove("visible");
+      if (typeof tipEl.hidePopover === "function") {
+        try {
+          let open = wasOpen;
+          if (!open) {
+            try { open = Boolean(tipEl.matches?.(":popover-open")); } catch {}
+          }
+          if (open) tipEl.hidePopover();
+        } catch {}
+      }
     }
   }
 
@@ -89,6 +102,7 @@
     lastX = x;
     lastY = y;
     const text = (target.getAttribute("data-gb-tip") || "").trim();
+    const kind = target.getAttribute("data-gb-tip-kind");
     if (!text) {
       hideTip();
       return;
@@ -96,9 +110,24 @@
     showTimer = setTimeout(() => {
       if (activeTarget !== target || !target.isConnected) return;
       const el = ensureEl();
-      el.textContent = text;
+      const render = kind && window.__gbTooltipRenderers?.get(kind);
+      const html = render && render(target);
+      const rich = typeof html === "string" && !!html.trim();
+      el.classList.toggle("is-rich", rich);
+      if (rich) el.innerHTML = html;
+      else el.textContent = text;
       el.style.left = "-9999px";
       el.style.top = "-9999px";
+      if (typeof el.showPopover === "function") {
+        try {
+          if (typeof el.hidePopover === "function") {
+            let open = false;
+            try { open = Boolean(el.matches?.(":popover-open")); } catch {}
+            if (open) el.hidePopover();
+          }
+          el.showPopover();
+        } catch {}
+      }
       el.classList.add("visible");
       positionTip(el, target, lastX, lastY);
     }, 240);

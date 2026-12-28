@@ -23,9 +23,9 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
     `<option value="${esc(value)}" ${selected ? "selected" : ""}>${esc(name)}</option>`;
   const editable = () => projectId !== UNASSIGNED;
   const cache = new Map();
-  let projectId, overview, nodes, revision = 0;
+  let projectId, overview, nodes, loadingTree, revision = 0;
   let renderedProject, renderedLang, timelineLang;
-  let filter, items, offset, request = 0;
+  let filter, items, offset, lastSig, request = 0;
   let view = "list", activeCardId, listSubject, listScroll = 0, hasMore = false;
   let treeRequest = 0, treePending = false, feedPending = false, feedDirty = false;
   const projectName = id => id === UNASSIGNED ? tr("unassigned") :
@@ -79,9 +79,11 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
     const nextId = id || state.selectedProjectId || state.dashboard?.projects?.[0]?.id || UNASSIGNED;
     if (nextId === projectId) return;
     projectId = nextId;
+    lastSig = null;
     revision++;
     resetDialogs();
     renderedProject = null;
+    loadingTree = null;
   }
 
   async function call(op, params = {}) {
@@ -127,43 +129,51 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
     return true;
   }
 
-  async function refresh() {
+  function refresh() {
     if (!projectId) selectProject();
     if (renderedProject === projectId && root.querySelector(".mem-map")) return refreshLive();
-    if (root.querySelector(".mem-loading") && renderedProject === projectId) return;
+    if (loadingTree && renderedProject === projectId) return loadingTree;
     const seq = revision;
     const query = renderedProject === projectId ? root.querySelector('[name="query"]')?.value || "" : "";
     renderedProject = projectId;
     treePending = false;
     const cached = cache.get(projectId);
-    try {
-      if (cached) {
-        overview = cached;
-        nodes = flatten(cached.tree);
-      } else {
-        root.innerHTML = `<p class="mem-loading">${tr("loading")}</p>`;
-        if (!await readTree()) return;
+    let done = false;
+    const task = (async () => {
+      try {
+        if (cached) {
+          overview = cached;
+          nodes = flatten(cached.tree);
+        } else {
+          root.innerHTML = `<p class="mem-loading">${tr("loading")}</p>`;
+          if (!await readTree()) return;
+        }
+        renderedLang = state.lang;
+        root.innerHTML = toolbar(overview.projects, query) +
+          `<div class="mem-map mem-enter">${treeHtml()}</div><div class="mem-menu" popover></div>
+          <dialog class="card mem-dialog mem-timeline" aria-labelledby="mem-heading">
+            <header class="card-head"></header>
+            <div class="mem-feed" aria-live="polite"></div></dialog>`;
+        const tlDialog = root.querySelector(".mem-timeline");
+        tlDialog.addEventListener("cancel", event => {
+          event.preventDefault();
+          leaveTimeline(tlDialog);
+        });
+        tlDialog.querySelector(".mem-feed").addEventListener("scroll", () => syncHeaderDay(tlDialog), { passive: true });
+        if (cached || treePending) refreshLive();
+      } catch (err) {
+        if (seq !== revision) return;
+        const ids = (state.dashboard?.projects || []).map(p => p.id);
+        root.innerHTML = toolbar([...new Set([projectId, ...ids, UNASSIGNED])], query) + esc(err.message);
+        root.querySelector("form").remove();
+        root.querySelector('[data-action="domain"]')?.remove();
+      } finally {
+        done = true;
+        if (loadingTree === task) loadingTree = null;
       }
-      renderedLang = state.lang;
-      root.innerHTML = toolbar(overview.projects, query) +
-        `<div class="mem-map mem-enter">${treeHtml()}</div><div class="mem-menu" popover></div>
-        <dialog class="card mem-dialog mem-timeline" aria-labelledby="mem-heading">
-          <header class="card-head"></header>
-          <div class="mem-feed" aria-live="polite"></div></dialog>`;
-      const tlDialog = root.querySelector(".mem-timeline");
-      tlDialog.addEventListener("cancel", event => {
-        event.preventDefault();
-        leaveTimeline(tlDialog);
-      });
-      tlDialog.querySelector(".mem-feed").addEventListener("scroll", () => syncHeaderDay(tlDialog), { passive: true });
-      if (cached || treePending) refreshLive();
-    } catch (err) {
-      if (seq !== revision) return;
-      const ids = (state.dashboard?.projects || []).map(p => p.id);
-      root.innerHTML = toolbar([...new Set([projectId, ...ids, UNASSIGNED])], query) + esc(err.message);
-      root.querySelector("form").remove();
-      root.querySelector('[data-action="domain"]')?.remove();
-    }
+    })();
+    if (!done) loadingTree = task;
+    return task;
   }
 
   async function refreshLive() {
@@ -217,8 +227,11 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
         <time title="${esc(time(item.occurred_at))}">${esc(hhmm(item.occurred_at))}</time></div></article>`;
   }
 
+  const isSearching = () => Boolean(filter?.query?.trim());
+
   function groupedListHtml() {
     if (!items.length) return tr("empty");
+    if (isSearching()) return items.map((item, i) => card(item, i)).join("");
     const groups = [];
     for (let i = 0; i < items.length; i++) {
       const day = dateOf(items[i].occurred_at) || "—";
@@ -274,7 +287,7 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
         ${files.length ? `<div class="mem-row">${files.map(f =>
           `<button class="mem-pill" data-file="${esc(f)}">${esc(f)}</button>`).join("")}</div>` : ""}
         <div class="mem-row">${button("regenerate")}${editable() ? button("assign") : ""}
-          ${item.card_key ? button("openDetail") : ""}</div>`}
+          ${item.detailTaskId ? button("openDetail") : ""}</div>`}
       </article>`;
   }
 
@@ -296,7 +309,10 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
     dialog.querySelector("header").innerHTML = `<div class="mem-head-title">
       <h2 id="mem-heading" title="${esc(heading)}">${esc(heading)}</h2>
       ${!item ? '<span class="mem-head-day" hidden></span>' : ""}</div>
-      ${discussion ? shortcut : ""}${button("close")}`;
+      ${discussion ? shortcut : ""}
+      <button type="button" class="btn btn-ghost btn-xs mem-close-btn" data-action="close" aria-label="${esc(tr("close"))}" data-gb-tip="${esc(tr("close"))}">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>`;
     if (loading) feed.textContent = tr("loading");
     else {
       timelineLang = state.lang;
@@ -307,7 +323,33 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
     if (!item && !loading) syncHeaderDay(dialog);
   }
 
-  async function timeline(params, title, live = false) {
+  async function locate(target) {
+    if (!projectId) selectProject();
+    const seq = revision;
+    if (renderedProject !== projectId || !root.querySelector(".mem-map")) await refresh();
+    if (seq !== revision || !root.querySelector(".mem-timeline")) return;
+    let node = target?.moduleId ? nodes.find(n => n.module_id === target.moduleId) : null;
+    if (target?.moduleId && !node) {
+      await refreshLive();
+      if (seq !== revision || !root.querySelector(".mem-timeline")) return;
+      node = nodes.find(n => n.module_id === target.moduleId);
+    }
+    return timeline(node ? { moduleId: node.module_id } : {}, node?.name, false, target);
+  }
+
+  function highlightEntry(dialog, index) {
+    const el = dialog.querySelector(`.mem-entry[data-index="${index}"]`);
+    if (!el) return;
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({ block: "center", behavior: reduced ? "instant" : "smooth" });
+    syncHeaderDay(dialog);
+    el.classList.add("is-located");
+    const clear = () => el.classList.remove("is-located");
+    if (reduced) setTimeout(clear, 2200);
+    else el.addEventListener("animationend", clear, { once: true });
+  }
+
+  async function timeline(params, title, live = false, locateTarget = null) {
     if (live && feedPending) {
       feedDirty = true;
       return;
@@ -320,6 +362,7 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
       dialog._closeSeq = (dialog._closeSeq || 0) + 1;
       dialog.inert = false;
       filter = params;
+      lastSig = null;
       items = [];
       offset = 0;
       listSubject = (params.moduleId || params.pathPrefix || params.query) ? title : null;
@@ -347,17 +390,30 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
     try {
       let start = live ? 0 : offset, more;
       const next = live ? [] : items.slice();
+      const keys = [locateTarget?.cardKey, locateTarget?.cardId, locateTarget?.turnId].filter(Boolean);
+      const matches = item => (keys.includes(item.card_key) || keys.includes(item.cycle_id))
+        && (!locateTarget.chatId || !item.chat_id || item.chat_id === locateTarget.chatId);
+      let found;
       do {
-        const data = await call("timeline", { ...filter, summarizedOnly: true, groupByCard: true, limit: PAGE, offset: start });
+        const data = await call("timeline", {
+          ...filter, view: "timeline", summarizedOnly: true, groupByCard: true, limit: PAGE, offset: start
+        });
         if (!current()) return;
-        start += data.items.length;
-        more = data.items.length === PAGE;
-        next.push(...data.items.filter(x => x.digest?.status === "ready" && x.digest.digest));
-      } while (more && (start < offset || (live && activeCardId && !next.some(x => cardId(x) === activeCardId))));
-      const pinned = x => Number(Boolean(x.starred || x.note));
-      next.sort((a, b) => pinned(b) - pinned(a) || b.occurred_at - a.occurred_at);
+        start = data.nextOffset ?? (start + data.items.length);
+        more = data.hasMore ?? (data.items.length === PAGE);
+        const batch = data.items.filter(x => x.digest?.status === "ready" && x.digest.digest);
+        next.push(...batch);
+        if (keys.length) found = batch.find(matches);
+      } while (more && (keys.length ? !found && start < PAGE * 20
+        : start < offset || (live && activeCardId && !next.some(x => cardId(x) === activeCardId))));
+      if (!isSearching()) {
+        const pinned = x => Number(Boolean(x.starred || x.note));
+        next.sort((a, b) => pinned(b) - pinned(a) || b.occurred_at - a.occurred_at);
+      }
+      const sig = JSON.stringify(next);
       if (live && timelineLang === state.lang && offset > 0 && start === offset && more === hasMore
-          && JSON.stringify(next) === JSON.stringify(items)) return;
+          && sig === lastSig) return;
+      lastSig = sig;
       offset = start;
       hasMore = more;
       items = next;
@@ -367,6 +423,7 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
         showDialog(dialog);
         syncHeaderDay(dialog);
       }
+      if (found) highlightEntry(dialog, items.indexOf(found));
     } catch (err) {
       if (!current()) return;
       if (live) return console.warn("memory.timeline", err);
@@ -386,14 +443,18 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
   }
 
   function assignmentFields(item, choices) {
+    const selected = new Set(item.module_ids);
+    for (const node of choices) {
+      if (selected.has(node.module_id)) selected.delete(node.parent_id);
+    }
     const names = new Set((item.digest?.digest?.modules || []).map(m =>
       [m.domain?.trim(), m.feature?.trim()].filter(Boolean).join(" / ")).filter(Boolean));
     return `<strong>${tr("assign")}</strong>
       <nav class="mem-row">${choices.map(n => `<button type="button" class="mem-pill" name="match"
-        value="${esc(n.module_id)}" aria-pressed="${!!item.module_ids?.includes(n.module_id)}">${esc(n.label || n.name)}</button>`).join("")}</nav>
+        value="${esc(n.module_id)}" aria-pressed="${selected.has(n.module_id)}">${esc(n.label || n.name)}</button>`).join("")}</nav>
       <div class="mem-row">${[...names].map(name => `<button type="button" class="mem-pill" name="suggest"
         value="${esc(name)}">${esc(tr("suggested", { name }))}</button>`).join("")}</div>
-      <label>${tr("createFeature")}<input class="input" required autofocus></label>`;
+      <label>${tr("createFeature")}<input class="input" autofocus></label>`;
   }
 
   function ask(action, choices, node) {
@@ -420,6 +481,14 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
     root.append(dialog);
     return new Promise(resolve => {
       const input = dialog.querySelector(".input");
+      const submit = dialog.querySelector('[type="submit"]');
+      const selected = () => [...dialog.querySelectorAll('[name="match"][aria-pressed="true"]')].map(b => b.value);
+      const names = () => input.value.split(/[,，、]/).map(n => n.trim()).filter(Boolean);
+      const validate = () => { submit.disabled = !selected().length && !names().length; };
+      if (assign) {
+        dialog.oninput = validate;
+        validate();
+      }
       let result;
       const save = value => {
         result = value;
@@ -433,18 +502,27 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
         const btn = event.target.closest("button");
         if (!btn) return;
         if (btn.name === "cancel") closeDialog(dialog);
-        if (btn.name === "match") save({ action: "match", moduleId: btn.value });
+        if (btn.name === "match") {
+          btn.setAttribute("aria-pressed", btn.getAttribute("aria-pressed") !== "true");
+          validate();
+        }
         if (btn.name === "doc") save({ action: "doc" });
         if (btn.name === "suggest") {
-          input.value = btn.value;
+          const current = names();
+          if (!current.includes(btn.value)) input.value = [...current, btn.value].join(state.lang === "en" ? ", " : "、");
+          validate();
           input.focus();
         }
       };
       dialog.onsubmit = event => {
         event.preventDefault();
         if (remove) return save(true);
+        if (assign) {
+          if (!submit.disabled) save({ action: "set", moduleIds: selected(), names: names() });
+          return;
+        }
         const name = input.value.trim();
-        if (name) save(assign ? { action: "create", name } : name);
+        if (name) save(name);
       };
       dialog.onclose = () => {
         dialog.remove();
@@ -469,7 +547,8 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
       const item = items[row.dataset.index];
       const key = { cardKey: item.card_key, chatId: item.chat_id };
       if (action === "openDetail") {
-        const result = await api()?.open_task_detail?.(item.card_key);
+        if (!item.detailTaskId) return;
+        const result = await api()?.open_task_detail?.(item.detailTaskId);
         if (!result?.ok) toast(result?.error?.message || result?.error || tr("detailFailed"), true);
         return;
       }
@@ -557,5 +636,5 @@ export function createMemoryPanel({ state, api, dispatch, t, toast, esc }) {
     selectProject(target.value);
     refresh();
   });
-  return { refresh, refreshLive, selectProject };
+  return { refresh, refreshLive, selectProject, locate };
 }

@@ -411,7 +411,9 @@ def _ops_activity_for_detail(
     directory: Path, store, detail_query: dict[str, Any], *, mgr_fn, include_heavy: bool, meta: dict[str, Any] | None, snapshot=None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
     in_active = bool(detail_query.get("inActiveCalls"))
-    has_anchor = detail_query.get("seq") is not None or bool(detail_query.get("turnId")) or bool(detail_query.get("callId"))
+    has_anchor = detail_query.get("seq") is not None or any(
+        detail_query.get(key) for key in ("turnId", "callId", "jobId")
+    )
     if in_active and detail_query.get("seq") is None and not detail_query.get("turnId"):
         detail_activity, ts_window = [], None
     elif has_anchor:
@@ -419,7 +421,7 @@ def _ops_activity_for_detail(
             lambda: store.activity_for_detail(
                 seq=detail_query.get("seq"), turn_id=detail_query.get("turnId"),
                 chat_id=detail_query.get("chatId"), call_id=detail_query.get("callId"),
-                include_log=include_heavy, snapshot=snapshot,
+                job_id=detail_query.get("jobId"), include_log=include_heavy, snapshot=snapshot,
             )
         )
         if not (isinstance(detail_res, tuple) and len(detail_res) == 2):
@@ -428,6 +430,8 @@ def _ops_activity_for_detail(
     else:
         return None
     if not detail_activity and not in_active:
+        if detail_query.get("jobId"):
+            return [], []
         return None
     job_ids: set[str] = set(_split_job_ids(detail_query.get("jobIds")))
     for row in detail_activity:
@@ -893,6 +897,23 @@ def _find_ops_detail_card(
     request: dict[str, Any],
 ) -> dict[str, Any] | None:
     found = next((x for x in items if x.get("id") == group_id), None)
+    if found is None and group_id and (group_id.startswith("ops_turn:") or not group_id.startswith("ops_")):
+        if group_id.startswith("activity:") and group_id[9:].isdigit():
+            step_id = group_id[9:]
+            return next((item for item in items if any(
+                str(step.get("id") or "") == step_id or step_id in step.get("aliases", ())
+                for step in item["steps"]
+            )), None)
+        chat_id = request.get("chatId")
+        matches = (item for item in items if not chat_id or item.get("chatId") == chat_id)
+        if group_id.startswith("job:"):
+            jid = group_id[4:].strip()
+            return next((item for item in matches if jid and any(
+                jid in _split_job_ids([step.get("jobId"), (step.get("jobRef") or {}).get("jobId")])
+                for step in item["steps"]
+            )), None)
+        target_turn = group_id.removeprefix("ops_turn:").strip()
+        return next((item for item in matches if target_turn and item.get("turnId") == target_turn), None)
     if found is None and group_id.startswith("ops_") and group_id != "ops_":
         step_id = group_id.removeprefix("ops_")
         call_id = step_id.removeprefix("live_")
@@ -956,8 +977,20 @@ def _build_ops_detail_query(
             "inActiveCalls": in_active,
             "jobIds": q_jobs,
         }
-    if seq_val is not None or q_turn:
-        return {"seq": seq_val, "turnId": q_turn or None, "chatId": q_chat or None, "jobIds": q_jobs}
+    q_job = ""
+    if group_id.startswith("ops_turn:"):
+        q_turn = q_turn or group_id.removeprefix("ops_turn:").strip()
+    elif group_id.startswith("activity:") and group_id[9:].isdigit():
+        seq_val = int(group_id[9:])
+    elif group_id.startswith("job:"):
+        q_job = group_id[4:].strip()
+        if q_job and q_job not in q_jobs:
+            q_jobs.append(q_job)
+    elif not q_turn and not group_id.startswith(("ops_", "chat_turn:", "activity:")):
+        q_turn = group_id
+    if seq_val is not None or q_turn or q_job:
+        return {"seq": seq_val, "turnId": q_turn or None, "chatId": q_chat or None,
+                "jobId": q_job or None, "jobIds": q_jobs}
     return None
 
 

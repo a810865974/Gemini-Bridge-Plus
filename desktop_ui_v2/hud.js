@@ -41,6 +41,8 @@
       "hud.aiView": "查看 AI 摘要",
       "hud.aiReading": "正在读取已保存的摘要…",
       "hud.aiRegenerate": "重新生成",
+      "hud.aiRegenerateConfirm": "确认重生成？",
+      "hud.aiJumpMemory": "记忆树定位",
       "hud.aiSummaryTitle": "AI 总结摘要",
       "hud.feature": "所属功能", "hud.unassigned": "未归属", "hud.pendingFeature": "推荐",
       "hud.reassign": "点击修改归属", "hud.createFeature": "新建并归属", "hud.toDocs": "归入文档",
@@ -133,6 +135,8 @@
       "hud.aiView": "View AI Summary",
       "hud.aiReading": "Loading saved summary…",
       "hud.aiRegenerate": "Regenerate",
+      "hud.aiRegenerateConfirm": "Confirm?",
+      "hud.aiJumpMemory": "Locate in Tree",
       "hud.aiSummaryTitle": "AI Summary Digest",
       "hud.feature": "Feature", "hud.unassigned": "Unassigned", "hud.pendingFeature": "Suggested",
       "hud.reassign": "Click to reassign", "hud.createFeature": "Create and assign", "hud.toDocs": "To Docs",
@@ -356,9 +360,11 @@
       };
       const onKey = (ev) => {
         if (ev.key === "Enter") {
+          if (ev.isComposing || ev.keyCode === 229) return;
           ev.preventDefault();
           onOk();
         } else if (ev.key === "Escape") {
+          if (ev.isComposing || ev.keyCode === 229) return;
           ev.preventDefault();
           onCancel();
         }
@@ -461,71 +467,82 @@
     }
   }
 
+  let _moduleDialogOpening = null;
   async function openModuleDialog({ confirmModuleKey: id, confirmModuleChat: chatId, confirmModuleProject: proj }) {
+    if (!proj || proj === "__unassigned__") return;
     const findGroup = () => state.opsGroups.find(g => g.id === id && (g.chatId || "") === chatId
       && (g.projectId || g.project || "") === proj);
     const group = findGroup();
-    if (!group?.needsModuleConfirm || document.querySelector(".hud-module-dialog")) return;
+    if (!group || _moduleDialogOpening || document.querySelector(".hud-module-dialog")) return;
     const en = state.lang === "en";
     const dialog = document.createElement("dialog");
     dialog.className = "hud-module-dialog";
     dialog.setAttribute("aria-label", en ? "Assign feature" : "功能归属");
-    dialog.textContent = en ? "Loading…" : "加载中…";
-    document.body.appendChild(dialog);
-    dialog.onclose = () => dialog.remove();
-    dialog.showModal();
+    let loadTimer, closing = false;
+    const duration = (key, fallback) => {
+      const ms = parseFloat(getComputedStyle(document.body).getPropertyValue("--anim-" + key));
+      return Number.isFinite(ms) ? ms : fallback;
+    };
+    const showDialog = () => {
+      if (dialog.open || closing) return;
+      document.body.appendChild(dialog);
+      dialog.showModal();
+      void dialog.offsetWidth;
+      dialog.classList.add("is-open");
+    };
+    const release = () => {
+      if (_moduleDialogOpening === dialog) _moduleDialogOpening = null;
+    };
+    const closeDialog = () => {
+      if (closing) return;
+      closing = true;
+      release();
+      dialog.classList.remove("is-open");
+      if (!dialog.open) return dialog.remove();
+      const delay = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 :
+        Math.max(duration("fast", 140), duration("drawer", 320));
+      if (delay) setTimeout(() => dialog.close(), delay);
+      else dialog.close();
+    };
+    dialog.onclose = () => { closing = true; release(); dialog.remove(); };
+    dialog.onclick = e => { if (e.target === dialog) closeDialog(); };
+    dialog.addEventListener("cancel", e => { e.preventDefault(); closeDialog(); });
     const failure = en ? "Assignment failed" : "功能归属失败";
+    _moduleDialogOpening = dialog;
     try {
-      const options = (await aiSummary?.featureOptions(proj)) || [];
-      if (!dialog.open) return;
-      const aliases = group.suggestedModules || [];
-      const startFresh = !options.length;
-      dialog.innerHTML = `<form>
-        <nav><button type="button" aria-pressed="${!startFresh}">${en ? "Match existing" : "匹配现有功能"}</button>
-          <button type="button" aria-pressed="${startFresh}">${en ? "Use new" : "使用新功能"}</button></nav>
-        <section${startFresh ? " hidden" : ""}>${options.length ? `<select size="5" aria-label="${en ? "Features" : "现有功能"}">${options.map(m => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join("")}</select>`
-          : en ? "No features yet. Use new or file under Docs." : "暂无现有功能，可切换到「使用新功能」或点左下角「归入文档」。"}</section>
-        <section${startFresh ? "" : " hidden"}>${aliases.map(name => `<button type="button" class="hud-module-rec-btn" value="${esc(name)}">${en ? "Suggested: " : "推荐："}${esc(name)}</button>`).join("")}
-          <input class="hud-modal-input" placeholder="${en ? "Feature name" : "功能名称"}"></section>
-        <footer><button type="submit" class="btn btn-primary">${t("hud.confirm")}</button>
-          <button type="button">${t("hud.cancel")}</button><button type="submit" value="doc">${en ? "To Docs" : "归入文档"}</button></footer>
+      const pending = aiSummary?.featureOptions(proj);
+      loadTimer = setTimeout(() => {
+        dialog.textContent = en ? "Loading…" : "加载中…";
+        showDialog();
+      }, duration("load-delay", 150));
+      const options = (await pending) || [];
+      clearTimeout(loadTimer);
+      if (closing) return;
+      dialog.innerHTML = `<form>${aiSummary.assignmentHtml(group, options, true)}
         <output role="alert"></output></form>`;
       const form = dialog.querySelector("form");
-      const [match, create] = form.querySelectorAll("nav button");
-      const [existing, fresh] = form.querySelectorAll("section");
-      const [confirm, cancel, doc] = form.querySelectorAll("footer button");
-      const input = form.querySelector("input"), list = form.querySelector("select");
-      const validate = () => { confirm.disabled = fresh.hidden ? !list?.value : !input.value.trim(); };
-      form.oninput = form.onchange = validate;
-      match.onclick = create.onclick = e => {
-        existing.hidden = e.currentTarget === create;
-        fresh.hidden = !existing.hidden;
-        match.setAttribute("aria-pressed", fresh.hidden);
-        create.setAttribute("aria-pressed", existing.hidden);
-        validate();
-      };
-      fresh.querySelectorAll("button").forEach(btn => {
-        btn.onclick = () => { input.value = btn.value; input.focus(); validate(); };
-      });
-      cancel.onclick = () => dialog.close();
-      validate();
-      form.onsubmit = async e => {
-        e.preventDefault();
-        const choice = e.submitter === doc ? { action: "doc" } : fresh.hidden
-          ? { action: "match", moduleId: list.value, aliases } : { action: "create", name: input.value.trim() };
+      form.querySelector('[name="cancel"]').onclick = closeDialog;
+      aiSummary.bindAssignment(form, async choice => {
+        if (closing || form.inert) return;
         form.inert = true;
         try {
           const result = await dispatch("memory.card.confirm_module", { projectId: proj, cardId: group.id,
             cardKey: group.orgKey || group.id, turnId: group.turnId || "", chatId, ...choice });
           if (!result.ok || result.data?.ok === false) throw new Error(result.error?.message || result.data?.error?.message || failure);
-          Object.assign(findGroup() || group, { needsModuleConfirm: false, suggestedModules: [] });
+          Object.assign(findGroup() || group, aiSummary.confirmedAssignment(result.data, choice));
           _hudStateEpoch += 1;
           renderOpsGroups();
-          dialog.close();
+          closeDialog();
           toast(en ? "Feature assigned" : "已确认功能归属");
         } catch (err) { form.querySelector("output").textContent = err.message; form.inert = false; }
-      };
-    } catch (err) { dialog.close(); toast(err.message, true); }
+      }, group.needsModuleConfirm ? group.suggestedModules || [] : []);
+      showDialog();
+    } catch (err) {
+      if (!closing) { closeDialog(); toast(err.message, true); }
+    } finally {
+      clearTimeout(loadTimer);
+      release();
+    }
   }
   function bindEvents() {
     document.getElementById("btn-hud-memory").addEventListener("click", async () => {

@@ -686,6 +686,8 @@ button, input, select, textarea { font-family: inherit; }
 /* Shared rounded floating tooltip (replaces sharp native OS title tooltips) */
 .gb-tooltip {
   position: fixed;
+  inset: auto;
+  margin: 0;
   z-index: 9999;
   pointer-events: none;
   max-width: min(520px, calc(100vw - 16px));
@@ -705,6 +707,8 @@ button, input, select, textarea { font-family: inherit; }
   transform: translateY(3px);
   transition: opacity 0.13s ease, transform 0.13s ease;
 }
+
+.gb-tooltip.is-rich { width: max-content; max-height: calc(100vh - 20px); }
 
 .gb-tooltip.visible {
   opacity: 1;

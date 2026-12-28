@@ -12,8 +12,23 @@ const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", 
 // Expose the closure only in the VM, leaving the WebView boot handler idle.
 const exposedDetail = detailSource.replace(/\}\)\(\);\s*$/, `
   return { catchUpChat, loadOlderChat, state, renderSidebar, renderMain, renderLoadingSkeleton, prepareTaskSwitch, applyLive, fetchLiveFileDiff,
-    selectView, selectedHistoryPath, restoreHistorySelection };
+    selectView, selectedHistoryPath, restoreHistorySelection, loadFull };
 })();`);
+
+test("memory detail IDs route to ops.detail and ordinary IDs use timeline.get", async () => {
+  for (const taskId of ["ops_turn:abc123", "activity:42", "job:me_1", "missing", "task_1"]) {
+    const { window, loadFull, state } = fixture();
+    state.taskId = taskId;
+    const calls = [];
+    window.GBUiCommon = { ...window.GBUiCommon, dispatch: async (op, payload) => {
+      calls.push([op, payload.groupId ?? payload.taskId]);
+      return { ok: false };
+    } };
+    await loadFull(taskId, { keepSelection: false, isCurrent: () => calls.length === 0 });
+    const expected = ["missing", "task_1"].includes(taskId) ? "timeline.get" : "ops.detail";
+    assert.deepEqual(calls, [[expected, taskId]]);
+  }
+});
 
 function makeNode() {
   let html = "";

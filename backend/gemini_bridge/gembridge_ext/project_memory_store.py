@@ -11,6 +11,7 @@ import sqlite3
 import uuid
 
 from . import hud_card_marks
+from .project_memory_search import _literal, build_recall, fallback_bigrams, rank_candidates, split_query
 from .workspace_memory import _workspace_key
 
 UNASSIGNED = "__unassigned__"
@@ -40,6 +41,7 @@ CREATE TABLE IF NOT EXISTS cycle_digests(
  cycle_id TEXT PRIMARY KEY REFERENCES memory_cycles ON DELETE CASCADE, status TEXT DEFAULT 'pending',
  digest_json TEXT, input_mode TEXT, source_hash TEXT, source_turn_count INTEGER, used_turn_count INTEGER,
  model TEXT, generated_at REAL, error_code TEXT, schema_version INTEGER DEFAULT 1, manual INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_digest_ready ON cycle_digests(cycle_id) WHERE status='ready';
 CREATE TABLE IF NOT EXISTS cycle_modules(
  cycle_id TEXT REFERENCES memory_cycles ON DELETE CASCADE, module_id TEXT REFERENCES modules,
  locked INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL DEFAULT 'auto', PRIMARY KEY(cycle_id,module_id));
@@ -64,10 +66,6 @@ def resolve_scope(state_dir, project_id):
         raise ValueError("Unknown project or invalid workspace")
     key = _workspace_key(root)
     return hashlib.sha256(f"{project_id}\0{key}".encode()).hexdigest(), key
-
-
-def _literal(value):
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _path(value):
@@ -316,58 +314,117 @@ class ProjectMemoryStore:
         with self.connection(write=True) as db:
             return self.write_cycle(db, fact)
 
-    def _read(self, db, rows, starred_only=False):
+    def _marked(self, rows, starred_only=False):
         items = [dict(r) for r in rows]
         marks = hud_card_marks.get_marks_map(self.state, [r["card_key"] for r in items if not r["shared"]])
         for item in items:
             mark = {} if item["shared"] else marks.get(item["card_key"], {})
             item.update(starred=bool(mark.get("starred")), note=mark.get("note", ""))
-            item["kind_flags"] = json.loads(item["kind_flags"])
-            item.update(changed_files=[], module_ids=[])
-        items = [r for r in items if not starred_only or r["starred"]]
+        return [r for r in items if r["starred"]] if starred_only else items
+
+    def _read(self, db, rows):
+        return self._complete(db, self._marked(rows))
+
+    @staticmethod
+    def _complete(db, items, *, include_files=True, include_modules=True):
+        for item in items:
+            if isinstance(item.get("kind_flags"), str):
+                item["kind_flags"] = json.loads(item["kind_flags"])
+            if include_files:
+                item["changed_files"] = []
+            if include_modules:
+                item["module_ids"] = []
         ids = {r["cycle_id"]: r for r in items}
         keys = list(ids)
         for start in range(0, len(keys), 400):
             batch = _json(keys[start:start + 400])
-            for cid, path in db.execute("SELECT DISTINCT cycle_id,path FROM event_files WHERE cycle_id IN "
-                                        "(SELECT value FROM json_each(?)) ORDER BY path", (batch,)):
-                ids[cid]["changed_files"].append(path)
-            for cid, mid in db.execute("SELECT cycle_id,module_id FROM cycle_modules WHERE cycle_id IN "
-                                       "(SELECT value FROM json_each(?)) ORDER BY module_id", (batch,)):
-                ids[cid]["module_ids"].append(mid)
+            if include_files:
+                for cid, path in db.execute("SELECT DISTINCT cycle_id,path FROM event_files WHERE cycle_id IN "
+                                            "(SELECT value FROM json_each(?)) ORDER BY path", (batch,)):
+                    ids[cid]["changed_files"].append(path)
+            if include_modules:
+                for cid, mid in db.execute("SELECT cycle_id,module_id FROM cycle_modules WHERE cycle_id IN "
+                                           "(SELECT value FROM json_each(?)) ORDER BY module_id", (batch,)):
+                    ids[cid]["module_ids"].append(mid)
+        return items
+
+    @staticmethod
+    def _select_cycles(summarized_only, include_excerpt, ranked=False):
+        columns = "c.*" if include_excerpt else (
+            "c.cycle_id,c.card_key,c.chat_id,c.started_at,c.occurred_at,c.time_source,"
+            "c.kind_flags,c.source_hash,c.boundary,c.visible,c.shared")
+        join = ""
+        if summarized_only:
+            columns += ", d.status AS _d_status, d.digest_json AS _d_json, d.input_mode AS _d_input_mode, d.model AS _d_model"
+            join = " INNER JOIN cycle_digests d ON d.cycle_id=c.cycle_id AND d.status='ready'"
+        elif ranked:
+            columns += ", d.digest_json"
+            join = " LEFT JOIN cycle_digests d ON d.cycle_id=c.cycle_id AND d.status='ready'"
+        return "SELECT " + columns + " FROM memory_cycles c" + join + " WHERE "  # noqa: S608
+
+    @staticmethod
+    def _take_digests(items, digest_rows):
+        for item in items:
+            row = dict(status=item.pop("_d_status"), digest_json=item.pop("_d_json"),
+                       input_mode=item.pop("_d_input_mode"), model=item.pop("_d_model"))
+            if digest_rows is not None:
+                digest_rows[item["cycle_id"]] = row
+
+    def _ranked(self, db, sql, args, plan, starred_only, *, include_excerpt):
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE name='memory_fts'").fetchone()[0]
+
+        def search(terms, *, relax):
+            clause, params = build_recall(terms, has_trigram="trigram" in schema, literal_only=plan.literal_only)
+            rows = self._marked(db.execute(sql + " AND " + clause, args + params), starred_only)
+            for row in rows:
+                if "_d_json" in row:
+                    row["digest_json"] = row["_d_json"]
+            return rank_candidates(rows, terms, allow_relaxation=relax, include_excerpt=include_excerpt)
+
+        items = search(plan.terms, relax=True)
+        if not items:
+            grams = fallback_bigrams(plan.terms, plan.literal_only)
+            if grams:
+                return search(grams, relax=False)
         return items
 
     def search_memory(self, query="", *, module_id=None, path_prefix="", starred_only=False,
-                      limit=100, offset=0, exact_path=False, summarized_only=False):
+                      limit=100, offset=0, exact_path=False, summarized_only=False,
+                      include_excerpt: bool = True, search_scope: str | None = None, hydrate: bool = True,
+                      digest_rows=None):
+        if search_scope not in (None, "summary", "all"):
+            raise ValueError("Expected search_scope summary or all")
+        scope = search_scope or ("summary" if summarized_only else "all")
         with self.connection() as db:
-            where, args = ["visible=1"], []
-            if summarized_only:
-                where.append("cycle_id IN (SELECT cycle_id FROM cycle_digests WHERE status='ready')")
+            plan = split_query(query or "")
+            where, args = ["c.visible=1"], []
             if module_id:
-                where.append("cycle_id IN (SELECT cycle_id FROM cycle_modules WHERE module_id IN "
+                where.append("c.cycle_id IN (SELECT cycle_id FROM cycle_modules WHERE module_id IN "
                              "(SELECT value FROM json_each(?)))")
                 args.append(_json(_module_ids(db, module_id)))
             if path_prefix:
                 path = _path(path_prefix)
                 op = "path=?" if exact_path else "path LIKE ? ESCAPE '\\'"
-                where.append("cycle_id IN (SELECT cycle_id FROM event_files WHERE " + op + ")")
+                where.append("c.cycle_id IN (SELECT cycle_id FROM event_files WHERE " + op + ")")
                 args.append(path if exact_path else _literal(path) + "%")
-            if query:
-                trigram = db.execute("SELECT sql FROM sqlite_master WHERE name='memory_fts'").fetchone()[0]
-                if len(query) >= 3 and query.isalnum() and "trigram" in trigram:
-                    where.append("rowid IN (SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?)")
-                    args.append('"' + query + '"')
-                else:
-                    where.append("rowid IN (SELECT rowid FROM memory_fts WHERE body LIKE ? ESCAPE '\\')")
-                    args.append("%" + _literal(query) + "%")
-            sql = "SELECT * FROM memory_cycles WHERE " + " AND ".join(where) + " ORDER BY occurred_at DESC,cycle_id"
-            if not starred_only and limit is not None:
-                sql += " LIMIT ? OFFSET ?"
-                args.extend([max(0, limit), max(0, offset)])
-            items = self._read(db, db.execute(sql, args), starred_only)
-            if starred_only and limit is not None:
-                return items[max(0, offset):max(0, offset) + max(0, limit)]
-            return items
+            sql = self._select_cycles(summarized_only, include_excerpt or (bool(plan.terms) and scope == "all"), bool(plan.terms))
+            sql += " AND ".join(where)
+            if plan.terms:
+                items = self._ranked(db, sql, args, plan, starred_only, include_excerpt=scope == "all")
+            else:
+                sql += " ORDER BY c.occurred_at DESC,c.cycle_id"
+                if not starred_only and limit is not None:
+                    sql += " LIMIT ? OFFSET ?"
+                    args.extend([max(0, limit), max(0, offset)])
+                items = self._marked(db.execute(sql, args), starred_only)
+            if (plan.terms or starred_only) and limit is not None:
+                items = items[max(0, offset):max(0, offset) + max(0, limit)]
+            if summarized_only:
+                self._take_digests(items, digest_rows)
+            if not include_excerpt:
+                for item in items:
+                    item.pop("excerpt", None)
+            return self._complete(db, items) if hydrate else items
 
     def query_by_file_path(self, path, **kwargs):
         if not path:
@@ -394,26 +451,38 @@ class ProjectMemoryStore:
             item["digest"] = dict(digest) if digest else None
             return item
 
-    def query_day_summary(self, day, *, module_id=None):
+    def query_day_summary(self, day, *, module_id=None, summarized_only=False, view="full", digest_rows=None):
         day = date.fromisoformat(day) if isinstance(day, str) else day
         start, end = (datetime.combine(d, datetime.min.time()).timestamp() for d in (day, day + timedelta(days=1)))
         with self.connection() as db:
             ids = _json(_module_ids(db, module_id)) if module_id else None
-            rows = db.execute("""SELECT c.* FROM memory_cycles c WHERE visible AND cycle_id IN
+            sql = self._select_cycles(summarized_only, False)
+            rows = db.execute(sql + """c.visible AND c.cycle_id IN
                 (SELECT cycle_id FROM cycle_sources WHERE occurred_at>=? AND occurred_at<?)
-                AND (? IS NULL OR cycle_id IN (SELECT cycle_id FROM cycle_modules WHERE module_id IN
-                (SELECT value FROM json_each(?)))) ORDER BY occurred_at,cycle_id""", (start, end, ids, ids))
-            items = self._read(db, rows)
+                AND (? IS NULL OR c.cycle_id IN (SELECT cycle_id FROM cycle_modules WHERE module_id IN
+                (SELECT value FROM json_each(?)))) ORDER BY c.occurred_at,c.cycle_id""", (start, end, ids, ids))
+            items = self._complete(db, self._marked(rows), include_files=False)
+            if summarized_only:
+                self._take_digests(items, digest_rows)
             events = defaultdict(list)
+            selected = {item["cycle_id"] for item in items}
             for cid, payload in db.execute("SELECT cycle_id,payload FROM cycle_sources WHERE occurred_at>=? "
                                            "AND occurred_at<? ORDER BY occurred_at,position", (start, end)):
-                events[cid].append(json.loads(payload))
+                if cid in selected:
+                    events[cid].append(json.loads(payload))
             counts = defaultdict(int)
             for item in items:
                 sources = events[item["cycle_id"]]
-                item.update(sources=sources, occurred_at=sources[-1]["at"], started_at=sources[0]["at"],
-                            excerpt="\n".join(s["excerpt"] for s in sources if s.get("excerpt")),
-                            changed_files=sorted({p for s in sources for p in s.get("changed_files", [])}),
+                files = {p for s in sources for p in s.get("changed_files", [])}
+                if view == "catalog":
+                    item["changedFilesCount"] = len(files)
+                else:
+                    item["changed_files"] = sorted(files)
+                if view == "full":
+                    item["sources"] = sources
+                if view == "full" or (view == "catalog" and not summarized_only):
+                    item["excerpt"] = "\n".join(s["excerpt"] for s in sources if s.get("excerpt"))
+                item.update(occurred_at=sources[-1]["at"], started_at=sources[0]["at"],
                             kind_flags=sorted({k for s in sources for k in s["kind_flags"]}))
                 for s in sources:
                     for kind in s["kind_flags"]:

@@ -202,7 +202,7 @@ function renderActiveView(view) {
   }
 }
 
-function switchView(view) {
+function switchView(view, locate) {
   const seq = ++_viewSwitchSeq;
   if (state.view !== view) {
     _viewController.abort();
@@ -216,7 +216,7 @@ function switchView(view) {
   document.querySelectorAll(".view").forEach((sec) => {
     sec.classList.toggle("active", sec.id === `view-${view}`);
   });
-  if (view === "memory") return memory.refresh();
+  if (view === "memory") return locate && typeof locate === "object" ? memory.locate(locate) : memory.refresh();
   afterViewPaint().then(() => {
     if (seq !== _viewSwitchSeq || state.view !== view) return;
     renderActiveView(view);
@@ -350,10 +350,9 @@ async function saveConsoleSettings(patch) {
 }
 
 // Desktop callbacks invoked by Python desktop_ui.py
-window.__geminiBridgeDesktopFocusMemory = (projectId) => {
+window.__geminiBridgeDesktopFocusMemory = (projectId, locate) => {
   memory.selectProject(projectId);
-  if (state.view === "memory") return memory.refresh();
-  switchView("memory");
+  return switchView("memory", locate);
 };
 window.__geminiBridgeDesktopFocusApprovals = () => {
   switchView("approvals");
@@ -611,6 +610,7 @@ function bindEvents() {
     amPrefixInput.addEventListener("change", commitPrefix);
     amPrefixInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
+        if (e.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         amPrefixInput.blur();
       }

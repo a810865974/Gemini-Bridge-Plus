@@ -1650,6 +1650,7 @@ class Store(NoteRouting):
         turn_id: str | None = None,
         chat_id: str | None = None,
         call_id: str | None = None,
+        job_id: str | None = None,
         snapshot=None,
         include_log: bool = True,
     ) -> tuple[list[dict], tuple[float, float] | None]:
@@ -1657,7 +1658,8 @@ class Store(NoteRouting):
         if snapshot is None:
             with self.read_snapshot() as db:
                 return self.activity_for_detail(
-                    seq=seq, turn_id=turn_id, chat_id=chat_id, call_id=call_id, snapshot=db, include_log=include_log,
+                    seq=seq, turn_id=turn_id, chat_id=chat_id, call_id=call_id, job_id=job_id,
+                    snapshot=db, include_log=include_log,
                 )
         cols = self._activity_select_cols(include_log)
         resolved_turn = str(turn_id or "").strip()
@@ -1671,6 +1673,22 @@ class Store(NoteRouting):
                 seq = int(anchor["seq"])
                 if not resolved_turn and anchor["turn_id"]:
                     resolved_turn = str(anchor["turn_id"]).strip()
+        resolved_job = str(job_id or "").strip()
+        if seq is None and not resolved_turn and resolved_job:
+            anchor = snapshot.execute(
+                "SELECT seq, turn_id, chat_id FROM activity WHERE job_id=? ORDER BY seq DESC LIMIT 1",
+                (resolved_job,),
+            ).fetchone()
+            if anchor is None:
+                anchor = snapshot.execute(
+                    "SELECT seq, turn_id, chat_id FROM activity "
+                    "WHERE instr(',' || replace(coalesce(job_id, ''), ' ', '') || ',', ',' || ? || ',') > 0 "
+                    "ORDER BY seq DESC LIMIT 1",
+                    (resolved_job,),
+                ).fetchone()
+            if anchor is not None:
+                seq = int(anchor["seq"])
+                resolved_turn = str(anchor["turn_id"] or "").strip()
         if seq is not None and not resolved_turn:
             anchor = snapshot.execute(
                 "SELECT seq, turn_id, chat_id, created, started FROM activity WHERE seq=?",

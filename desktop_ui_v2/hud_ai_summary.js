@@ -29,10 +29,37 @@
       <form id="hud-ai-assignment" class="hud-ai-assignment" hidden></form>`;
     }
 
+    const splitNames = value => value.split(/[,，、]/).map(n => n.trim()).filter(Boolean);
+
     function fillSuggestion(form, value) {
       const input = form.querySelector("input");
-      input.value = value;
+      const names = splitNames(input.value);
+      if (!names.includes(value)) input.value = [...names, value].join(state.lang === "en" ? ", " : "、");
       input.focus();
+    }
+
+    function bindAssignment(form, assign, aliases = []) {
+      const submit = form.querySelector('[type="submit"]');
+      const selected = () => [...form.querySelectorAll('[aria-pressed="true"]')].map(btn => btn.value);
+      const names = () => splitNames(form.querySelector("input").value);
+      const validate = () => { submit.disabled = !selected().length && !names().length; };
+      form.oninput = validate;
+      form.onclick = e => {
+        const btn = e.target.closest('button[type="button"]');
+        if (!btn) return;
+        if (btn.name === "doc") return assign({ action: "doc" });
+        if (btn.name === "suggest") fillSuggestion(form, btn.value);
+        if (btn.name === "match") btn.setAttribute("aria-pressed", btn.getAttribute("aria-pressed") !== "true");
+        validate();
+      };
+      form.onsubmit = e => {
+        e.preventDefault();
+        const choice = { action: "set", moduleIds: selected(), names: names() };
+        if (!choice.moduleIds.length && !choice.names.length) return;
+        if (choice.moduleIds.length === 1 && !choice.names.length && aliases.length) choice.aliases = aliases;
+        assign(choice);
+      };
+      validate();
     }
 
     function digestHtml({ digest: d }) {
@@ -47,16 +74,19 @@
     </article>`;
     }
 
-    function assignmentHtml(data, options) {
+    function assignmentHtml(data, options, dialog = false) {
       const selected = new Set(data.assignedModules?.map(m => m.moduleId));
       const direct = (data.suggestedModules || []).map(s => s.trim()).filter(Boolean);
       const names = new Set(direct.length ? direct : (data.digest?.modules || []).map(m =>
         [m.domain?.trim(), m.feature?.trim()].filter(Boolean).join(" / ")).filter(Boolean));
       const prefix = state.lang === "en" ? "Suggested: " : "推荐：";
-      return `<nav>${options.map(m => `<button type="button" value="${esc(m.id)}" aria-pressed="${selected.has(m.id)}">${esc(m.name)}</button>`).join("")}</nav>
+      return `<nav>${options.map(m => `<button type="button" name="match" value="${esc(m.id)}" aria-pressed="${selected.has(m.id)}">${esc(m.name)}</button>`).join("")}</nav>
       <nav>${[...names].map(name => `<button type="button" name="suggest" value="${esc(name)}">${prefix}${esc(name)}</button>`).join("")}</nav>
-      <input required placeholder="${esc(t("hud.createFeature"))}" aria-label="${esc(t("hud.createFeature"))}">
-      <button type="submit">${esc(t("hud.confirm"))}</button><button type="button" name="doc">${esc(t("hud.toDocs"))}</button>`;
+      <input class="hud-modal-input" placeholder="${esc(t("hud.createFeature"))}" aria-label="${esc(t("hud.createFeature"))}">
+      ${dialog ? "<footer>" : ""}
+      <button type="submit" class="btn btn-primary"${options.some(m => selected.has(m.id)) ? "" : " disabled"}>${esc(t("hud.confirm"))}</button>
+      ${dialog ? `<button type="button" name="cancel">${esc(t("hud.cancel"))}</button>` : ""}
+      <button type="button" name="doc">${esc(t("hud.toDocs"))}</button>${dialog ? "</footer>" : ""}`;
     }
 
     async function featureOptions(projectId) {
@@ -68,9 +98,18 @@
       ]);
     }
 
+    function confirmedAssignment({ moduleId, moduleName: label, assignedModules: modules }, choice) {
+      const full = String(label || "");
+      const assignedModules = Array.isArray(modules) ? modules : choice.action === "doc" ? [] :
+        [{ moduleId, label: full, name: full.split(" / ").at(-1), locked: true }];
+      return { needsModuleConfirm: false, suggestedModules: [], assignedModules };
+    }
+
     const aiSummaryState = { reqSeq: 0, markdown: "", estimatedTokens: 0, refresh: null };
+    let confirmTimer;
     let copyTimer;
     let closeTimer;
+    let ownerLoadTimer, ownerCloseTimer, ownerOpenSeq = 0;
 
     const els = () => ({
       modal: document.getElementById("hud-ai-summary-modal"),
@@ -80,6 +119,7 @@
       copyBtn: document.getElementById("hud-ai-summary-copy"),
       closeBtn: document.getElementById("hud-ai-summary-close"),
       regenerateBtn: document.getElementById("hud-ai-summary-regenerate"),
+      jumpBtn: document.getElementById("hud-ai-summary-jump"),
     });
 
     const duration = (modal, key, fallback) => {
@@ -87,12 +127,25 @@
       return Number.isFinite(ms) ? ms : fallback;
     };
 
-    const closeOwner = () => {
-      const { ownerWrap } = els();
+    const closeOwner = ({ immediate = false } = {}) => {
+      ++ownerOpenSeq;
+      clearTimeout(ownerLoadTimer);
+      const { modal, ownerWrap } = els();
       const form = ownerWrap?.querySelector("form");
-      if (!form || form.hidden) return false;
-      form.hidden = true;
-      ownerWrap.querySelector("button").setAttribute("aria-expanded", "false");
+      const toggle = ownerWrap?.querySelector("button");
+      if (toggle && !form?.inert) toggle.disabled = false;
+      if (!form || !form.classList.contains("is-open")) {
+        if (immediate) {
+          clearTimeout(ownerCloseTimer);
+          if (form) form.hidden = true;
+        }
+        return false;
+      }
+      clearTimeout(ownerCloseTimer);
+      toggle.setAttribute("aria-expanded", "false");
+      form.classList.remove("is-open");
+      if (immediate || matchMedia("(prefers-reduced-motion: reduce)").matches) form.hidden = true;
+      else ownerCloseTimer = setTimeout(() => { form.hidden = true; }, duration(modal, "fast", 140));
       return true;
     };
 
@@ -106,12 +159,21 @@
     };
 
     const syncLanguage = () => {
-      const copy = document.getElementById("hud-ai-summary-copy");
-      if (copy) {
-        setSummaryTip(copy, t("hud.aiSummaryCopy"));
-        copy.setAttribute("aria-label", t("hud.aiSummaryCopy"));
+      const { copyBtn, regenerateBtn, closeBtn } = els();
+      const key = regenerateBtn?.classList.contains("is-confirming") ? "hud.aiRegenerateConfirm" : "hud.aiRegenerate";
+      for (const [btn, label] of [[copyBtn, t("hud.aiSummaryCopy")], [regenerateBtn, t(key)], [closeBtn, t("hud.close")]]) {
+        if (!btn) continue;
+        setSummaryTip(btn, label);
+        btn.setAttribute("aria-label", label);
       }
     };
+
+    function resetConfirm() {
+      if (!els().regenerateBtn?.classList.contains("is-confirming")) return;
+      clearTimeout(confirmTimer);
+      els().regenerateBtn?.classList.remove("is-confirming");
+      syncLanguage();
+    }
 
     const showSummary = () => {
       const { modal } = els();
@@ -122,8 +184,9 @@
     };
 
     const close = () => {
+      resetConfirm();
       const { modal } = els();
-      closeOwner();
+      closeOwner({ immediate: true });
       aiSummaryState.reqSeq += 1;
       if (!modal?.classList.contains("is-open")) return;
       modal.classList.remove("is-open");
@@ -133,11 +196,17 @@
     };
 
     const open = async (target) => {
-      const { modal, titleEl, ownerWrap, bodyEl, copyBtn, regenerateBtn } = els();
+      const { modal, titleEl, ownerWrap, bodyEl, copyBtn, regenerateBtn, jumpBtn } = els();
       if (!modal || !bodyEl) return;
+      resetConfirm();
+      if (jumpBtn) {
+        jumpBtn.classList.add("hidden");
+        jumpBtn.disabled = true;
+        jumpBtn.onclick = null;
+      }
       const seq = ++aiSummaryState.reqSeq;
       clearTimeout(closeTimer);
-      closeOwner();
+      closeOwner({ immediate: true });
       ownerWrap.hidden = true;
       ownerWrap.replaceChildren();
       clearTimeout(copyTimer);
@@ -147,7 +216,15 @@
       if (regenerateBtn) {
         regenerateBtn.classList.toggle("hidden", !card);
         regenerateBtn.disabled = true;
-        regenerateBtn.onclick = card ? () => open({ ...target, mode: "regenerate" }) : null;
+        regenerateBtn.onclick = card ? () => {
+          if (regenerateBtn.classList.contains("is-confirming")) {
+            resetConfirm();
+            return open({ ...target, mode: "regenerate" });
+          }
+          regenerateBtn.classList.add("is-confirming");
+          syncLanguage();
+          confirmTimer = setTimeout(resetConfirm, 3000);
+        } : null;
       }
       aiSummaryState.markdown = "";
       aiSummaryState.refresh = null;
@@ -187,9 +264,27 @@
           && (g.projectId || g.project || "") === proj);
         if (card) {
           const group = findGroup();
+          if (jumpBtn) {
+            jumpBtn.classList.remove("hidden");
+            jumpBtn.disabled = false;
+            jumpBtn.onclick = async () => {
+              const locateTarget = {
+                moduleId: data.assignedModules?.[0]?.moduleId || "",
+                cardKey: group?.orgKey || target.key || "",
+                cardId: target.cardId || "",
+                turnId: group?.turnId || target.turnId || "",
+                chatId: target.chatId || "",
+              };
+              try {
+                const result = await api().open_console_memory(proj, locateTarget);
+                if (!result.ok) toast(result.error, true);
+              } catch (err) { toast(String(err), true); }
+            };
+          }
           if (group) {
             bumpEpoch?.();
             group.hasAiSummary = true;
+            group.assignedModules = data.assignedModules || [];
             group.needsModuleConfirm = Boolean(data.needsModuleConfirm);
             group.suggestedModules = Array.isArray(data.suggestedModules) ? data.suggestedModules : [];
             group.hasDiscussionSummary = Boolean(data.hasDiscussionSummary);
@@ -201,22 +296,44 @@
         aiSummaryState.estimatedTokens = Number(data.estimatedTokens || 0);
         const renderDigest = () => {
           bodyEl.innerHTML = digestHtml(data);
-          if (!card || !proj) return;
+          if (!card || !proj || proj === "__unassigned__") return;
           ownerWrap.innerHTML = ownerHtml(data);
           ownerWrap.hidden = false;
           const toggle = ownerWrap.querySelector("button"), form = ownerWrap.querySelector("form");
+          const showOwnerForm = () => {
+            form.hidden = false;
+            void form.offsetWidth;
+            form.classList.add("is-open");
+            toggle.setAttribute("aria-expanded", "true");
+          };
           toggle.onclick = async () => {
-            form.hidden = !form.hidden;
-            toggle.setAttribute("aria-expanded", String(!form.hidden));
-            if (form.hidden) return;
+            if (!form.hidden && form.classList.contains("is-open")) return closeOwner();
+            clearTimeout(ownerCloseTimer);
+            form.hidden = true;
+            const openSeq = ++ownerOpenSeq;
+            const current = () => seq === aiSummaryState.reqSeq && openSeq === ownerOpenSeq && form.isConnected;
             toggle.disabled = true;
-            form.textContent = t("hud.aiReading");
+            let loadTimer;
             try {
-              const options = await featureOptions(proj);
-              if (seq !== aiSummaryState.reqSeq || !form.isConnected) return;
+              const pending = featureOptions(proj);
+              loadTimer = ownerLoadTimer = setTimeout(() => {
+                if (!current()) return;
+                form.textContent = t("hud.aiReading");
+                showOwnerForm();
+              }, duration(modal, "load-delay", 150));
+              const options = await pending;
+              if (!current()) return;
               form.innerHTML = assignmentHtml(data, options);
-            } catch (err) { form.textContent = err.message; }
-            finally { toggle.disabled = false; }
+              bindAssignment(form, assign, data.needsModuleConfirm ? data.suggestedModules || [] : []);
+              showOwnerForm();
+            } catch (err) {
+              if (!current()) return;
+              form.textContent = err.message;
+              showOwnerForm();
+            } finally {
+              clearTimeout(loadTimer);
+              if (openSeq === ownerOpenSeq && toggle.isConnected && !form.inert) toggle.disabled = false;
+            }
           };
           const assign = async choice => {
             if (form.inert) return;
@@ -225,27 +342,17 @@
               const result = await dispatch("memory.card.confirm_module", { projectId: proj, cardId: target.cardId,
                 cardKey: target.key || target.cardId, turnId: target.turnId || "", chatId: request.chatId, ...choice });
               if (!result.ok || result.data?.ok === false) throw new Error(result.error?.message || result.data?.error?.message || t("hud.assignFail"));
-              const { moduleId, moduleName: name = t("hud.docs") } = result.data;
-              const confirmed = { needsModuleConfirm: false, suggestedModules: [] };
+              const confirmed = confirmedAssignment(result.data, choice);
               Object.assign(findGroup() || {}, confirmed);
               bumpEpoch?.();
               renderOpsGroups();
-              toast(t("hud.assigned", { name }));
+              const names = confirmed.assignedModules.map(m => m.label || m.name).join(state.lang === "en" ? ", " : "、");
+              toast(t("hud.assigned", { name: names || result.data.moduleName || t("hud.docs") }));
               if (seq !== aiSummaryState.reqSeq) return;
-              Object.assign(data, confirmed, { assignedModules: [{ moduleId, name, locked: true }] });
+              Object.assign(data, confirmed);
               renderDigest();
               aiSummaryState.refresh = () => dispatch("hud.ai_summary", { ...request, mode: "view" });
             } catch (err) { toast(err.message, true); form.inert = toggle.disabled = false; }
-          };
-          form.onclick = e => {
-            const btn = e.target.closest('button[type="button"]');
-            if (btn?.name === "suggest") return fillSuggestion(form, btn.value);
-            if (btn) assign(btn.name === "doc" ? { action: "doc" } : { action: "match", moduleId: btn.value });
-          };
-          form.onsubmit = e => {
-            e.preventDefault();
-            const name = form.querySelector("input").value.trim();
-            if (name) assign({ action: "create", name });
           };
         };
         if (card && data.digest) renderDigest();
@@ -272,9 +379,10 @@
     };
 
     function bindEvents() {
-      const { modal, ownerWrap, copyBtn, closeBtn } = els();
+      const { modal, ownerWrap, copyBtn, closeBtn, regenerateBtn } = els();
       closeBtn?.addEventListener("click", close);
       modal?.addEventListener("click", (e) => {
+        if (!regenerateBtn?.contains(e.target)) resetConfirm();
         if (!ownerWrap.contains(e.target) && closeOwner() && e.target === modal) return;
         if (e.target === modal) close();
       });
@@ -312,11 +420,13 @@
       isOpen,
       syncLanguage,
       featureOptions,
+      confirmedAssignment,
       setSummaryTip,
       ownerHtml,
       fillSuggestion,
       digestHtml,
       assignmentHtml,
+      bindAssignment,
     };
   };
 })();

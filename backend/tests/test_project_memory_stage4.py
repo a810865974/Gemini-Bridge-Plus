@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from gemini_bridge.gembridge_ext import hub_mcp_tools, hud_card_marks
+from gemini_bridge.gembridge_ext import hub_mcp_tools, hud_card_marks, project_memory_ops
 from gemini_bridge.gembridge_ext import project_memory_backfill as jobs
 from gemini_bridge.gembridge_ext import project_memory_distiller as distiller
 from gemini_bridge.gembridge_ext.hub_native_ops import handle_native_op
@@ -48,7 +48,7 @@ class Stage4Tests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         return result
 
-    def test_project_memory(self):
+    def memory_tool(self):
         ctx = Mock()
         ctx.projects.select.side_effect = lambda project, _: (project or "A", None, None)
         tools, scopes = {}, {}
@@ -60,6 +60,10 @@ class Stage4Tests(unittest.TestCase):
         self.assertTrue(ctx.mcp.tool.call_args.kwargs["annotations"].readOnlyHint)
         self.assertEqual(scopes["project_memory"](ctx, "", "project_memory", {"project": "B"}),
                          Scope("B", ("read",), [], "project_memory"))
+        return read
+
+    def test_project_memory(self):
+        read = self.memory_tool()
         other = self.state / "project_memory" / resolve_scope(self.state, "B")[0]
         self.assertFalse(other.exists())
         self.assertEqual(read(project="B")["tree"], [])
@@ -68,24 +72,112 @@ class Stage4Tests(unittest.TestCase):
         self.seed("private", pid="B")
         mid = self.store.create_module("Domain")
         self.store.assign_card("alpha", [mid])
-        overview = read(sync=True)
+        overview = read(sync=True, summarized_only=False)
+        self.assertEqual(read()["stats"]["totalCards"], 0)
+        self.assertEqual(read("search")["items"], [])
         native_overview = self.native("overview")
         self.assertEqual(native_overview["stats"]["totalCards"], 0)
         self.assertEqual([(n["module_id"], n["card_count"]) for n in native_overview["tree"]], [(mid, 0)])
         self.assertEqual(overview["stats"]["totalCards"], 1)
         self.assertNotIn("projects", overview)
         self.assertEqual(overview["tree"][0]["module_id"], mid)
-        self.assertEqual(read("module", module_id=mid)["items"][0]["cycle_id"], cid)
+        self.assertEqual(read("module", module_id=mid, summarized_only=False)["items"][0]["cycle_id"], cid)
         self.assertEqual(read("day")["day"], date.today().isoformat())
         day = datetime.fromtimestamp(1770000000).date().isoformat()
-        self.assertEqual(read("day", day=day)["cycles"][0]["card_key"], "alpha")
-        self.assertEqual(read("search", query="alpha", path_prefix="one.py", exact_path=True)["items"][0]["cycle_id"], cid)
+        cycle, = read("day", day=day, summarized_only=False, view="full")["cycles"]
+        self.assertEqual(cycle["card_key"], "alpha")
+        self.assertTrue(cycle["sources"])
+        self.assertIn("alpha", cycle["excerpt"])
+        hit, = read("search", query="alpha", path_prefix="one.py", exact_path=True, summarized_only=False)["items"]
+        self.assertEqual(hit["cycle_id"], cid)
+        self.assertIn("alpha", hit["excerpt"])
+        self.assertNotIn("excerptTruncated", hit)
         self.assertEqual(read("detail", cycle_id=cid)["detail"]["card_key"], "alpha")
-        self.assertEqual(read("search", query="private")["items"], [])
-        self.assertEqual(read("search", project="B", query="alpha")["items"], [])
+        self.assertEqual(read("search", query="private", summarized_only=False)["items"], [])
+        self.assertEqual(read("search", project="B", query="alpha", summarized_only=False)["items"], [])
         self.assertFalse(read("detail", project="B", cycle_id=cid)["ok"])
         self.assertFalse(read("module", project="B", module_id=mid)["ok"])
         self.assertEqual(read("bootstrap")["error"]["code"], "invalid_action")
+
+    def test_memory_catalog_pages_and_detail(self):
+        read = self.memory_tool()
+        other = self.seed("other", 0, "other.py")
+        first = self.seed("multi", 1, "a.py")
+        source = dict(type="turn", id="second", at=1770000002, time_source="created_ts",
+                      kind_flags=["change"], excerpt="followup", changed_files=["a.py", "b.py"])
+        second = _fact("A", "multi", "multi", [source], "anchor")
+        self.store.upsert_cycle(second)
+        digest = dict(json.loads(self.answer), conclusion="长" * 121, discussion={"summary": "why"})
+        with self.store.connection(write=True) as db:
+            for cid in (first, second["cycle_id"], other):
+                db.execute("INSERT INTO cycle_digests(cycle_id,status,digest_json) VALUES(?,'ready',?)",
+                           (cid, json.dumps(digest)))
+                self.store._index(db, cid)
+        with patch.object(project_memory_ops, "_resolve_detail_task_ids") as resolve, patch.object(
+                ProjectMemoryStore, "_complete", wraps=ProjectMemoryStore._complete) as complete:
+            page = read("search", limit=1)
+            resolve.assert_not_called()
+            complete.assert_called_once()
+            self.assertFalse(complete.call_args.kwargs["include_files"])
+            self.assertEqual([r["cycle_id"] for r in complete.call_args.args[1]], [second["cycle_id"], first])
+        self.assertEqual((page["hasMore"], page["nextOffset"]), (True, 1))
+        card, = page["items"]
+        self.assertEqual(set(card), {"cycle_id", "card_key", "chat_id", "occurred_at", "moduleNames",
+                                     "starred", "note", "hasDiscussionSummary", "changedFilesCount",
+                                     "title", "tags", "conclusion"})
+        self.assertEqual(card["changedFilesCount"], 2)
+        self.assertEqual(card["conclusion"], "长" * 120 + "…")
+        self.assertTrue(card["hasDiscussionSummary"])
+        last = read("search", limit=1, offset=page["nextOffset"])
+        self.assertEqual((last["hasMore"], last["nextOffset"]), (False, None))
+        self.assertEqual([r["cycle_id"] for r in last["items"]], [other])
+        cycles = read("search", group_by_card=False, limit=2)
+        self.assertEqual((cycles["hasMore"], cycles["nextOffset"]), (True, 2))
+        self.assertEqual([r["cycle_id"] for r in cycles["items"]], [second["cycle_id"], first])
+        self.assertFalse(read("search", view="invalid")["ok"])
+        self.assertEqual(read("search", query="followup")["items"], [])
+        timeline, = read("search", query="followup", search_scope="all", view="timeline")["items"]
+        self.assertNotIn("excerpt", timeline)
+        self.assertEqual(timeline["digest"]["digest"], digest)
+        self.assertEqual(timeline["changed_files"], ["a.py", "b.py"])
+        self.assertTrue({"detailTaskId", "module_ids", "kind_flags", "started_at"} <= timeline.keys())
+        with self.store.connection(write=True) as db:
+            db.execute("DELETE FROM cycle_digests WHERE cycle_id=?", (second["cycle_id"],))
+            self.store._index(db, second["cycle_id"])
+        for view in ("catalog", "timeline", "full"):
+            hit, = read("search", summarized_only=False, limit=1, view=view)["items"]
+            self.assertEqual((hit["cycle_id"], hit["digestCycleId"]), (second["cycle_id"], first))
+            self.assertEqual("excerpt" in hit, view == "full")
+        detail = read("detail", cycle_id=hit["digestCycleId"])["detail"]
+        self.assertTrue(detail["sources"])
+        self.assertIn("multi", detail["excerpt"])
+        self.assertEqual(detail["digest"]["digest"], digest)
+
+    def test_memory_day_views(self):
+        read = self.memory_tool()
+        self.seed("ready", path="one.py")
+        self.assertEqual(self.native("bootstrap")["succeeded"], 1)
+        self.seed("raw", 1)
+        day = datetime.fromtimestamp(1770000000).date().isoformat()
+        for view in ("catalog", "timeline", "full"):
+            result = read("day", day=day, view=view)
+            self.assertEqual(result["day"], day)
+            self.assertEqual(result["counts"], {"change": 1})
+            cycle, = result["cycles"]
+            self.assertEqual("sources" in cycle, view == "full")
+            self.assertEqual("excerpt" in cycle, view == "full")
+            self.assertEqual("digest" in cycle, view != "catalog")
+            if view == "catalog":
+                self.assertEqual((cycle["title"], cycle["changedFilesCount"]), ("Summary", 1))
+        source = dict(type="turn", id="long", at=1770000002, time_source="created_ts",
+                      kind_flags=["discussion"], excerpt="文" * 201, changed_files=[])
+        self.store.upsert_cycle(_fact("A", "long", "long", [source], "anchor"))
+        result = read("day", day=day, summarized_only=False)
+        self.assertEqual(result["counts"], {"change": 1, "discussion": 2})
+        preview = result["cycles"][-1]
+        self.assertEqual(preview["excerpt"], "文" * 200)
+        self.assertTrue(preview["excerptTruncated"])
+        self.assertNotIn("sources", preview)
 
     def test_bootstrap(self):
         self.seed("star")

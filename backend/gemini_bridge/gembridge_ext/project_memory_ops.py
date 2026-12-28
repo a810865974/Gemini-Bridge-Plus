@@ -1,12 +1,14 @@
 """Project-scoped native operations for the desktop memory panel."""
+from contextlib import closing
 from datetime import date
 from functools import partial
 import json
 import sqlite3
 
 from ..settings import read_json
-from . import hud_card_marks, project_memory_backfill as maintenance, project_memory_distiller
+from . import chat_sync_store, hud_card_marks, project_memory_backfill as maintenance, project_memory_distiller
 from .project_memory_cycles import sync_project_memory_facts
+from .project_memory_search import parse_digest
 from .project_memory_store import ProjectMemoryStore, UNASSIGNED, resolve_scope
 
 
@@ -56,44 +58,154 @@ def _overview(directory, store, removed, summarized_only):
 def _digest(row):
     if row is None:
         return None
-    return dict(status=row["status"], digest=json.loads(row["digest_json"] or "null"),
+    return dict(status=row["status"], digest=parse_digest(row["digest_json"]),
                 inputMode=row["input_mode"], model=row["model"])
 
 
-def _annotate(store, items):
-    if not items:
+def _resolve_detail_task_ids(directory, items):
+    targets = {}
+    for item in items:
+        item["detailTaskId"] = ""
+        key = str(item.get("card_key") or "").strip()
+        if not key or key.startswith("chat_turn:"):
+            continue
+        if key.startswith("ops_") and key[4:].isascii() and key[4:].isdigit():
+            targets[key] = ("seq", int(key[4:]), key)
+        elif key.startswith("activity:") and key[9:].isascii() and key[9:].isdigit():
+            targets[key] = ("seq", int(key[9:]), key)
+        elif key.startswith("job:"):
+            if jid := key[4:].strip():
+                targets[key] = ("job_id", jid, key)
+        else:
+            targets[key] = ("turn_id", key, f"ops_turn:{key}")
+    ctrl = directory / "control.sqlite3"
+    if not targets or not ctrl.is_file():
         return
-    with store.connection() as db:
-        names = dict(db.execute("SELECT module_id,name FROM modules"))
-        digests = {row["cycle_id"]: _digest(row) for row in db.execute(
+    visible = set()
+    try:
+        with closing(sqlite3.connect(ctrl.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)) as conn:
+            hidden_sql, params = chat_sync_store.hidden_ops_actions_sql(conn)
+            for column in ("seq", "job_id", "turn_id"):
+                values = {value for field, value, _ in targets.values() if field == column}
+                if not values:
+                    continue
+                rows = conn.execute(
+                    f"SELECT {column} FROM activity WHERE {column} IN (SELECT value FROM json_each(?)){hidden_sql}",  # noqa: S608
+                    (json.dumps(list(values)), *params),
+                )
+                visible.update((column, value) for value, in rows)
+                if column == "job_id":
+                    missing = {value for value in values if ("job_id", value) not in visible}
+                    if missing:
+                        rows = conn.execute(
+                            f"SELECT job_id FROM activity WHERE instr(job_id, ',') > 0{hidden_sql}",  # noqa: S608
+                            params,
+                        )
+                        for raw, in rows:
+                            for part in str(raw or "").split(","):
+                                jid = part.strip()
+                                if jid in missing:
+                                    visible.add(("job_id", jid))
+    except sqlite3.Error:
+        return
+    for item in items:
+        target = targets.get(str(item.get("card_key") or "").strip())
+        if target and target[:2] in visible:
+            item["detailTaskId"] = target[2]
+
+
+def _annotate_with_db(db, items, *, digest_rows=None):
+    names = dict(db.execute("SELECT module_id,name FROM modules"))
+    if digest_rows is None:
+        digest_rows = {row["cycle_id"]: row for row in db.execute(
             "SELECT * FROM cycle_digests WHERE cycle_id IN (SELECT value FROM json_each(?))",
             (json.dumps([item["cycle_id"] for item in items]),))}
     for item in items:
-        item["digest"] = digests.get(item["cycle_id"])
+        item["digest"] = _digest(digest_rows.get(item["cycle_id"]))
         info = item["digest"] or {}
         item["hasDiscussionSummary"] = info.get("status") == "ready" and bool((info["digest"] or {}).get("discussion"))
-        item["moduleNames"] = [names[mid] for mid in item["module_ids"]]
+        item["moduleNames"] = [names[mid] for mid in item["module_ids"] if mid in names]
+
+
+def _annotate(store, items, *, view="full", digest_rows=None):
+    if not items:
+        return
+    with store.connection() as db:
+        _annotate_with_db(db, items, digest_rows=digest_rows)
+    if view != "catalog":
+        _resolve_detail_task_ids(store.state, items)
 
 
 def _group_cards(items):
-    # Search returns newest first. Keep its cycle_id for detail navigation.
+    # Keep the first cycle_id for detail navigation: most relevant for queries, newest otherwise.
     cards = {}
     for item in items:
         card = cards.setdefault((item["chat_id"], item["card_key"]), item)
         if card is item:
             continue
         for field in ("changed_files", "module_ids", "moduleNames", "kind_flags"):
-            card[field] = list(dict.fromkeys(card[field] + item[field]))
-        for field in ("starred", "note", "hasDiscussionSummary"):
-            card[field] = card[field] or item[field]
+            if field in card:
+                card[field] = list(dict.fromkeys(card[field] + item[field]))
+        for field in ("starred", "note", "hasDiscussionSummary", "detailTaskId"):
+            if field in card:
+                card[field] = card[field] or item[field]
         card["started_at"] = min(card["started_at"], item["started_at"])
         if not card["digest"] or (card["digest"]["status"] != "ready" and item["digest"]):
             card["digest"] = item["digest"]
+            if item["digest"] and item["digest"]["status"] == "ready" and item["cycle_id"] != card["cycle_id"]:
+                card["digestCycleId"] = item["cycle_id"]
     return list(cards.values())
+
+
+def _project(item, view):
+    if view == "full":
+        return item
+    if view == "timeline":
+        item.pop("excerpt", None)
+        return item
+    result = {key: item[key] for key in (
+        "cycle_id", "card_key", "chat_id", "occurred_at", "moduleNames", "starred", "note",
+        "hasDiscussionSummary", "changedFilesCount", "digestCycleId") if key in item}
+    info = item["digest"] or {}
+    if info.get("status") == "ready":
+        digest = info["digest"] or {}
+        conclusion = str(digest.get("conclusion") or "")
+        result.update(title=digest.get("title", ""), tags=digest.get("tags", []),
+                      conclusion=conclusion[:120] + ("…" if len(conclusion) > 120 else ""))
+    else:
+        excerpt = item.get("excerpt", "")
+        result["excerpt"] = excerpt[:200]
+        if len(excerpt) > 200:
+            result["excerptTruncated"] = True
+    return result
+
+
+def _complete_page(store, groups, view, *, digest_rows=None):
+    items = [item for group in groups for item in group]
+    if not items:
+        return items
+    with store.connection() as db:
+        store._complete(db, items, include_files=view != "catalog")
+        if view == "catalog":
+            positions = {item["cycle_id"]: i for i, group in enumerate(groups) for item in group}
+            counts = dict(db.execute("""
+                SELECT page.value, count(DISTINCT f.path) FROM json_each(?) page
+                JOIN event_files f ON f.cycle_id=page.key GROUP BY page.value""", (json.dumps(positions),)))
+            for i, group in enumerate(groups):
+                group[0]["changedFilesCount"] = counts.get(i, 0)
+        _annotate_with_db(db, items, digest_rows=digest_rows)
+    if view != "catalog":
+        _resolve_detail_task_ids(store.state, items)
+    return items
 
 
 def _read(op, directory, store, req):
     module = req.get("moduleId")
+    view = req.get("view", "full")
+    if view not in ("catalog", "timeline", "full"):
+        raise ValueError("Expected view catalog, timeline or full")
+    summarized = bool(req.get("summarizedOnly"))
+    digest_rows = {} if summarized else None
     if op == "overview":
         return _overview(directory, store, bool(req.get("includeRemoved")), bool(req.get("summarizedOnly")))
     if op == "detail":
@@ -103,21 +215,33 @@ def _read(op, directory, store, req):
         detail["digest"] = _digest(detail["digest"])
         return {"detail": detail}
     if op == "day":
-        summary = (store.query_day_summary(req["day"], module_id=module) if store else
+        summary = (store.query_day_summary(req["day"], module_id=module, summarized_only=summarized,
+                                           view=view, digest_rows=digest_rows) if store else
                    dict(day=req["day"], counts={}, cycles=[]))
-        _annotate(store, summary["cycles"])
+        _annotate(store, summary["cycles"], view=view, digest_rows=digest_rows)
+        summary["cycles"] = [_project(item, view) for item in summary["cycles"]]
         return summary
     grouped = bool(req.get("groupByCard"))
     limit, offset = max(0, int(req.get("limit", 100))), max(0, int(req.get("offset", 0)))
     items = store.search_memory(
         req.get("query") or "", module_id=module, path_prefix=req.get("pathPrefix") or "",
         starred_only=bool(req.get("starredOnly")), exact_path=bool(req.get("exactPath")),
-        summarized_only=bool(req.get("summarizedOnly")),
-        limit=None if grouped else limit, offset=0 if grouped else offset) if store else []
-    _annotate(store, items)
+        summarized_only=summarized, search_scope=req.get("searchScope"), hydrate=False, digest_rows=digest_rows,
+        include_excerpt=view == "full" or (view == "catalog" and not summarized),
+        limit=None if grouped else limit + 1, offset=0 if grouped else offset) if store else []
     if grouped:
-        items = _group_cards(items)[offset:offset + limit]
-    return {"items": items}
+        groups = {}
+        for item in items:
+            groups.setdefault((item["chat_id"], item["card_key"]), []).append(item)
+        page = list(groups.values())[offset:offset + limit + 1]
+    else:
+        page = [[item] for item in items]
+    more = limit > 0 and len(page) > limit
+    items = _complete_page(store, page[:limit], view, digest_rows=digest_rows)
+    if grouped:
+        items = _group_cards(items)
+    return dict(items=[_project(item, view) for item in items], hasMore=more,
+                nextOffset=offset + len(items) if more else None)
 
 
 def read_project_memory(directory, pid, action, req, *, sync=False):
@@ -164,6 +288,24 @@ def _ensure_user_module(store, name, parent_id=None, *, status="active", reuse_l
     return store.create_module(clean, parent_id, status=status)
 
 
+def _named_target(store, name, parent=None):
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Expected a module name")
+    name = name.strip()
+    if parent:
+        root = store.get_module(parent)
+        if root["status"] == "removed" or root["parent_id"]:
+            raise ValueError("Select a live root module")
+        parent = root["module_id"]
+    elif " / " in name:
+        domain, name = (part.strip() for part in name.split(" / ", 1))
+        if not domain or not name:
+            raise ValueError("Expected a module name")
+        parent = _ensure_user_module(store, domain, reuse_live=True)
+    mid = _ensure_user_module(store, name, parent or None, reuse_live=True)
+    return store.get_module(mid)
+
+
 def _confirm_module(store, req):
     keys = (req.get("cardId"), req.get("cardKey"), req.get("turnId"))
     chat, action = req.get("chatId") or None, req["action"]
@@ -172,44 +314,39 @@ def _confirm_module(store, req):
         if not rows:
             raise ValueError("Missing or ambiguous card")
         key, chat = rows[0]["card_key"], rows[0]["chat_id"]
-    parent = None
+    targets = []
     aliases = []
-    if action == "match":
-        module = store.get_module(req["moduleId"])
-        if module["status"] == "removed":
-            raise ValueError("Select a live module")
-        mid, parent = module["module_id"], module["parent_id"]
-        if parent and store.get_module(parent)["status"] == "removed":
-            raise ValueError("Select a live module")
+    if action in ("match", "set"):
+        ids = [req["moduleId"]] if action == "match" else req.get("moduleIds", [])
         aliases = req.get("aliases", [])
         if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
             raise ValueError("Expected aliases array of strings")
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+            raise ValueError("Expected moduleIds array of strings")
+        for module_id in dict.fromkeys(ids):
+            module = store.get_module(module_id)
+            parent = module["parent_id"]
+            if module["status"] == "removed" or (parent and store.get_module(parent)["status"] == "removed"):
+                raise ValueError("Select a live module")
+            targets.append(module)
+        if action == "set":
+            names = req.get("names", [req.get("name", "")])
+            if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                raise ValueError("Expected names array of strings")
+            targets.extend(_named_target(store, n) for n in names if n.strip())
     elif action == "doc":
-        mid = _ensure_user_module(store, project_memory_distiller.DOC_MODULE, None, status="active", reuse_live=True)
+        targets.append(_named_target(store, project_memory_distiller.DOC_MODULE))
     elif action == "create":
-        raw_name = req["name"]
-        if not isinstance(raw_name, str) or not raw_name.strip():
-            raise ValueError("Expected a module name")
-        clean_name = raw_name.strip()
-        if req.get("parentId"):
-            root = store.get_module(req["parentId"])
-            if root["status"] == "removed" or root["parent_id"]:
-                raise ValueError("Select a live root module")
-            parent = root["module_id"]
-            mid = _ensure_user_module(store, clean_name, parent, status="active", reuse_live=True)
-        elif " / " in clean_name:
-            domain, feature = [part.strip() for part in clean_name.split(" / ", 1)]
-            if not domain or not feature:
-                raise ValueError("Expected a module name")
-            parent = _ensure_user_module(store, domain, None, status="active", reuse_live=True)
-            mid = _ensure_user_module(store, feature, parent, status="active", reuse_live=True)
-        else:
-            mid = _ensure_user_module(store, clean_name, None, status="active", reuse_live=True)
+        targets.append(_named_target(store, req["name"], req.get("parentId")))
     else:
-        raise ValueError("Expected match, create or doc")
-    mod = store.get_module(mid)
+        raise ValueError("Expected match, create, doc or set")
+    if not targets:
+        raise ValueError("Select or enter at least one module")
+    mod = targets[0]
+    mid, parent = mod["module_id"], mod["parent_id"]
     name = f"{store.get_module(parent)['name']} / {mod['name']}" if parent else mod["name"]
-    store.assign_card(key, [parent, mid] if parent else [mid], chat_id=chat, locked=True)
+    all_ids = dict.fromkeys(i for m in targets for i in (m["parent_id"], m["module_id"]) if i)
+    store.assign_card(key, list(all_ids), chat_id=chat, locked=True)
     if aliases:
         with store.connection(write=True) as db:
             taken = {value.casefold() for row in db.execute("""SELECT name,alias FROM modules
@@ -217,7 +354,10 @@ def _confirm_module(store, req):
                      for value in row if value}
             db.executemany("INSERT OR IGNORE INTO module_aliases(module_id,alias) VALUES(?,?)",
                            [(mid, a) for a in map(str.strip, aliases) if a and a.casefold() not in taken])
-    return {"moduleId": mid, "moduleName": name, "needsModuleConfirm": False}
+    with store.connection() as db:
+        details = project_memory_distiller._assigned_module_details(db, rows)
+    return {"moduleId": mid, "moduleName": name, "needsModuleConfirm": False,
+            "assignedModules": details["assignedModules"]}
 
 
 def _edit(op, store, req):

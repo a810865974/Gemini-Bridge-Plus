@@ -154,13 +154,21 @@
               <path class="copy-check" d="m4 12 5 5L20 6"/>
             </svg>
           </button>
+          <button type="button" class="btn btn-ghost btn-xs hidden" id="hud-ai-summary-regenerate" disabled aria-label="重新生成" data-gb-tip="重新生成">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 4v6h-6M3 20v-6h6M21 10a9 9 0 0 0-17-2M3 14a9 9 0 0 0 17 2"/>
+            </svg>
+            <span data-i18n="hud.aiRegenerateConfirm">确认重生成？</span>
+          </button>
         </div>
-        <button type="button" class="btn btn-secondary btn-xs" id="hud-ai-summary-close" data-i18n="hud.close">关闭</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="hud-ai-summary-close" aria-label="关闭" data-gb-tip="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
       </div>
       <div class="hud-ai-summary-body" id="hud-ai-summary-body"></div>
       <div class="hud-modal-actions hud-ai-summary-actions">
         <div id="hud-ai-summary-owner-wrap" hidden></div>
-        <button type="button" class="btn btn-secondary btn-xs hidden" id="hud-ai-summary-regenerate" data-i18n="hud.aiRegenerate">重新生成</button>
+        <button type="button" class="btn btn-secondary btn-xs hidden" id="hud-ai-summary-jump" data-i18n="hud.aiJumpMemory" disabled>记忆树定位</button>
       </div>
     </div>
   </div>

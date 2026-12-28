@@ -932,13 +932,14 @@ class DesktopBridgeApi:
     def attach_hud_hooks(self, hooks: dict) -> None:
         self._hud_hooks = dict(hooks or {})
 
-    def open_console_memory(self, project_id="") -> dict:
+    def open_console_memory(self, project_id="", locate=None) -> dict:
         try:
             self._hud_hooks["show_console"]()
             if self._window is not None:
                 arg = json.dumps(str(project_id or ""), ensure_ascii=True)
+                target = json.dumps(locate, ensure_ascii=True)
                 self._window.evaluate_js(
-                    f"window.__geminiBridgeDesktopFocusMemory && window.__geminiBridgeDesktopFocusMemory({arg})"
+                    f"window.__geminiBridgeDesktopFocusMemory && window.__geminiBridgeDesktopFocusMemory({arg}, {target})"
                 )
             return {"ok": True}
         except Exception as exc:

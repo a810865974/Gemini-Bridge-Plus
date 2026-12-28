@@ -833,13 +833,19 @@ def _register_project_memory(ctx, state: Path) -> None:
         query: str = "", path_prefix: str = "", exact_path: bool = False, day: str = "",
         cycle_id: str = "", starred_only: bool = False, include_removed: bool = False,
         sync: bool = False, limit: int = 30, offset: int = 0,
+        summarized_only: bool = True, group_by_card: bool = True, view: str = "catalog",
+        search_scope: str | None = None,
     ) -> dict[str, Any]:
-        """Read one project's memory. Use overview, module (module_id), day (YYYY-MM-DD,
-        defaults to today), search or detail (cycle_id). Set sync to refresh local facts first."""
+        """Read summarized cards by default (view="catalog") via overview, module (module_id),
+        day (YYYY-MM-DD, default today) or search. Use view="timeline" for detailed summaries
+        and action="detail" with digestCycleId or cycle_id as cycle_id for original sources.
+        Set summarized_only=False only to include unsummarized history. Use search_scope="all"
+        to match excerpts too, or "summary" for summaries only. Set sync to refresh facts first."""
         pid, _, _ = ctx.projects.select(project, None)
         request = dict(moduleId=module_id, query=query, pathPrefix=path_prefix, exactPath=exact_path,
                        day=day, cycleId=cycle_id, starredOnly=starred_only, includeRemoved=include_removed,
-                       limit=limit, offset=offset)
+                       limit=limit, offset=offset, summarizedOnly=summarized_only, groupByCard=group_by_card,
+                       view=view, searchScope=search_scope)
         return read_project_memory(state, pid, action, request, sync=sync)
 
 

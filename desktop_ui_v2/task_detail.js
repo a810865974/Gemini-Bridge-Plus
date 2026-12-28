@@ -1087,7 +1087,7 @@
       prepareTaskSwitch(taskId);
     }
     const mainEl = document.getElementById("td-main");
-    if (String(taskId || "").startsWith("ops_")) {
+    if (/^(?:ops_|activity:\d+$|job:.+)/.test(String(taskId || ""))) {
       const previous = keepSelection ? state.card : null;
       const jobIds = [...new Set((previous?.steps || [])
         .map((step) => step.jobId || step.jobRef?.jobId).filter(Boolean))];

@@ -82,6 +82,19 @@ test("suggestion fills and focuses the custom assignment input", () => {
   createDigestRenderer("zh-CN", "fillSuggestion")(form, "搜索 / 索引");
   assert.equal(input.value, "搜索 / 索引");
   assert.equal(input.focused, true);
+  const fill = createDigestRenderer("zh-CN", "fillSuggestion");
+  fill(form, "日志");
+  fill(form, "搜索 / 索引");
+  assert.equal(input.value, "搜索 / 索引、日志");
+});
+
+test("confirmed assignment prefers all returned modules over the primary label", () => {
+  const confirm = createDigestRenderer("zh-CN", "confirmedAssignment");
+  const assignedModules = [{ moduleId: "a", label: "搜索" }, { moduleId: "b", label: "日志" }];
+  const result = confirm({ moduleId: "a", moduleName: "搜索", assignedModules }, { action: "set" });
+  assert.deepEqual(result.assignedModules, assignedModules);
+  assert.equal(result.needsModuleConfirm, false);
+  assert.equal(confirm({ moduleId: "a", moduleName: "搜索" }, { action: "match" }).assignedModules[0].label, "搜索");
 });
 
 test("assignment popover separates selected modules and escaped AI suggestions", () => {
@@ -93,10 +106,12 @@ test("assignment popover separates selected modules and escaped AI suggestions",
   assert.match(html, /name="suggest" value="&lt;树&gt;">推荐：&lt;树&gt;/);
   assert.equal(html.match(/name="suggest"/g).length, 1);
   assert.doesNotMatch(html, /索引|<树>/);
-  assert.match(html, /<input required.*新建并归属.*type="submit".*name="doc">归入文档/s);
+  assert.doesNotMatch(html, /required|disabled/);
+  assert.match(html, /<input .*新建并归属.*type="submit".*name="doc">归入文档/s);
   const fallback = createDigestRenderer("en", "assignmentHtml")({ digest, suggestedModules: [] }, []);
   assert.match(fallback, /Suggested: 搜索 \/ 索引/);
   assert.match(fallback, /Suggested: 日志/);
+  assert.match(fallback, /type="submit"[^>]* disabled/);
   assert.equal(fallback.match(/name="suggest"/g).length, 2);
 });
 
@@ -127,10 +142,68 @@ function createCardHarness(initialGroups, lang = "zh-CN") {
       "hud.statusDone": "已完成",
       "hud.turnsBadge": `${vars?.count} 轮`,
       "hud.otherChatGroup": "其他",
+      "hud.unassigned": "未归属",
+      "hud.reassign": "点击修改归属",
     }[key] || key),
   });
-  return { state, list, cards };
+  return { state, list, cards, renderTip: window.__gbTooltipRenderers.get("hud-card") };
 }
+
+test("AGY tooltip groups embedded efforts under one translated model label", () => {
+  const agy = { models: ["gemini-4-neon-medium"], runs: 1 };
+  const group = { id: "turn", chatId: "chat", projectId: "p", usageSummary: { byEngine: { agy } } };
+  const { renderTip } = createCardHarness([group]);
+  const dataset = { ctxCardId: "turn", ctxChatId: "chat", ctxProjectId: "p" };
+  const target = { closest: () => ({ dataset }) };
+  assert.match(renderTip(target), /gemini 4 neon 中/);
+  agy.models.push("gemini-4-neon-high");
+  agy.efforts = ["high", "medium"];
+  const html = renderTip(target);
+  assert.match(html, /gemini 4 neon 中\/高/);
+  assert.doesNotMatch(html, /medium|high|中\/高\//i);
+});
+
+test("card tooltip shows escaped title and prompt, then up to four ordered role badges without quota", () => {
+  const group = {
+    id: "turn", chatId: "chat", projectId: "project", title: "<完整标题>", turnPrompt: "原话 & 提问",
+    steps: [
+      { engine: "codex", action: "agent_delegate" },
+      { engine: "agy", action: "agent_consult" },
+      { engine: "gemini_web", action: "agent_consult" },
+      { engine: "gemini_web_2", action: "agent_consult" },
+      { engine: "gemini_web_2", action: "agent_delegate" },
+    ],
+    usageSummary: {
+      quotaAfter: { remaining: 98765 },
+      byEngine: {
+        copilot_web: { runs: 99 }, gemini_web_2: { runs: 1 }, gemini_web: { runs: 2, totalTokens: 0 },
+        agy: { runs: 1 }, codex: { models: ["gpt-5"], totalTokens: 123, cacheHitPct: 0 },
+      },
+    },
+  };
+  const { state, renderTip, cards, list } = createCardHarness([group]);
+  cards.renderOpsGroups();
+  assert.match(list.innerHTML, /class="tl-card-title" title="&lt;完整标题&gt;\n原话 &amp; 提问" data-gb-tip-kind="hud-card"/);
+  const dataset = { ctxCardId: "turn", ctxChatId: "chat", ctxProjectId: "project" };
+  const target = { closest: () => ({ dataset }) };
+  const html = renderTip(target);
+  assert.ok(html.startsWith('<div class="gb-tip-title">&lt;完整标题&gt;</div><div class="gb-tip-prompt">原话 &amp; 提问</div>'));
+  assert.match(html, /编写.*eng-codex.*只读.*eng-agy.*审核.*×2.*协作/s);
+  assert.equal(html.match(/class="ops-engine-tag [^>]+><img src="[^"]+"/g)?.length, 4);
+  assert.match(html, /123 tok · 命中 0%/);
+  assert.doesNotMatch(html, /剩余|额度|quota|98765|×99|\b0 tok|<完整标题>/i);
+
+  state.lang = "en";
+  group.title = "  原话 & 提问 ";
+  const english = renderTip(target);
+  assert.doesNotMatch(english, /gb-tip-title/);
+  assert.match(english, /Edit.*0% cache.*Read.*Review.*Collab/s);
+  group.steps = [];
+  delete group.usageSummary.byEngine.gemini_web;
+  assert.match(renderTip(target), /Collab.*Collab.*Review.*Review.*×99/s);
+  dataset.ctxProjectId = "other";
+  assert.equal(renderTip(target), "");
+});
 
 test("discussion changes refresh the AI status without changing the step count", () => {
   const group = {
@@ -173,7 +246,11 @@ test("star button sits directly before Details and corner badge renders only wit
 
   assert.match(
     list.innerHTML,
-    /<span class="tl-card-inline-actions">\s*<button type="button" class="tl-card-star-btn" data-card-star="turn_1" aria-pressed="false"[^>]*><svg class="tl-star-svg"[\s\S]*?<\/svg><\/button>\s*<button type="button" class="btn btn-secondary btn-xs" data-ops-detail="ops_1">详情<\/button>/,
+    /<div class="tl-card-title"[^>]*>[^<]*<\/div>\s*<button type="button" class="tl-card-star-btn" data-card-star="turn_1" aria-pressed="false"[^>]*><svg class="tl-star-svg"[\s\S]*?<\/svg><\/button>\s*<span class="tl-card-time">/,
+  );
+  assert.match(
+    list.innerHTML,
+    /<span class="tl-card-inline-actions">\s*<button type="button" class="btn btn-secondary btn-xs" data-ops-detail="ops_1">详情<\/button>/,
   );
   assert.match(
     list.innerHTML,
@@ -192,7 +269,7 @@ test("star button sits directly before Details and corner badge renders only wit
 
 test("module confirmation and suggestion changes invalidate the card fingerprint", () => {
   const card = {
-    id: "ops_module", title: "Task", needsModuleConfirm: false, suggestedModules: ["记忆系统"],
+    id: "ops_module", projectId: "p", title: "Task", needsModuleConfirm: false, suggestedModules: ["记忆系统"],
     steps: [{ action: "read_file", status: "ok" }],
   };
   const { list, cards } = createCardHarness([card]);
@@ -204,10 +281,39 @@ test("module confirmation and suggestion changes invalidate the card fingerprint
   card.suggestedModules = ["搜索"];
   cards.renderOpsGroups();
   assert.match(list.innerHTML, /title="待归属 · 推荐：搜索"/);
+  card.projectId = "__unassigned__";
+  cards.renderOpsGroups();
+  assert.doesNotMatch(list.innerHTML, /hud-module-bubble/);
+  card.projectId = "";
+  cards.renderOpsGroups();
+  assert.doesNotMatch(list.innerHTML, /hud-module-bubble/);
+  card.projectId = "p";
   card.needsModuleConfirm = false;
   cards.renderOpsGroups();
   assert.doesNotMatch(list.innerHTML, /hud-module-bubble/);
   card.needsModuleConfirm = true;
+  card.isActive = true;
+  cards.renderOpsGroups();
+  assert.doesNotMatch(list.innerHTML, /hud-module-bubble/);
+});
+
+test("assignment changes redraw the pill with a short leaf and full paths", () => {
+  const card = { id: "ops_owner", projectId: "p", title: "Task", hasAiSummary: true, steps: [{ action: "read_file", status: "ok" }] };
+  const { list, cards } = createCardHarness([card]);
+  cards.renderOpsGroups();
+  assert.match(list.innerHTML, /hud-module-dot[^>]*><\/span><span>未归属<\/span>/);
+  card.assignedModules = [{ moduleId: "a", label: "系统 / 🔍搜索与索引", locked: true }];
+  cards.renderOpsGroups();
+  assert.match(list.innerHTML, /class="pill hud-module-bubble is-assigned"[^>]*><span>🔍搜索与索…<\/span>/);
+  assert.doesNotMatch(list.innerHTML, /hud-module-dot/);
+  card.assignedModules.push({ moduleId: "b", label: "系统 / 日志" });
+  cards.renderOpsGroups();
+  assert.match(list.innerHTML, /hud-module-bubble is-assigned is-multi"/);
+  assert.match(list.innerHTML, /title="系统 \/ 🔍搜索与索引 🔒 · 系统 \/ 日志 · 点击修改归属"/);
+  assert.doesNotMatch(list.innerHTML, /hud-module-dot|\+1/);
+  card.assignedModules[0].name = "索引";
+  cards.renderOpsGroups();
+  assert.match(list.innerHTML, /<span>索引<\/span>/);
   card.isActive = true;
   cards.renderOpsGroups();
   assert.doesNotMatch(list.innerHTML, /hud-module-bubble/);
@@ -270,6 +376,7 @@ function makeEl(tag, { id = "", classes = [], attrs = {}, parent = null, rect = 
     set className(v) { classSet.clear(); String(v).split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c)); },
     getAttribute: (k) => (attrMap.has(k) ? attrMap.get(k) : null),
     setAttribute: (k, v) => attrMap.set(k, String(v)),
+    removeAttribute: (k) => attrMap.delete(k),
     appendChild(child) { child.parentElement = el; child.isConnected = true; children.push(child); return child; },
     contains(other) {
       let cur = other;
@@ -311,6 +418,79 @@ function makeEl(tag, { id = "", classes = [], attrs = {}, parent = null, rect = 
   if (parent) parent.appendChild(el);
   return el;
 }
+
+test("summary attribution skips fast loading, animates dismissal and ignores late options", async () => {
+  const wrap = makeEl("div");
+  wrap.replaceChildren = () => { wrap.children.length = 0; };
+  const elements = {
+    "hud-ai-summary-modal": makeEl("div", { classes: ["hidden"] }),
+    "hud-ai-summary-body": makeEl("div"),
+    "hud-ai-summary-owner-wrap": wrap,
+  };
+  const timers = new Map();
+  const sandbox = {
+    window: {},
+    document: { getElementById: id => elements[id] },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    matchMedia: () => ({ matches: false }),
+    setTimeout(fn, delay) { timers.set(fn, delay); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  };
+  const fire = delay => {
+    assert.deepEqual([...timers.values()], [delay]);
+    const [fn] = timers.keys();
+    timers.delete(fn);
+    fn();
+  };
+  runInNewContext(readFileSync(new URL("../desktop_ui_v2/hud_ai_summary.js", import.meta.url), "utf8"), sandbox);
+  let resolveOptions;
+  const summary = sandbox.window.createHudAiSummaryController({
+    state: { lang: "en", opsGroups: [] }, esc, t: key => key,
+    dispatch: action => action === "hud.ai_summary"
+      ? { ok: true, data: { ok: true, digest: { title: "Example" } } }
+      : new Promise(resolve => { resolveOptions = resolve; }),
+  });
+  const toggle = makeEl("button"), form = makeEl("form");
+  Object.defineProperty(wrap, "innerHTML", { set(html) {
+    wrap.appendChild(toggle);
+    wrap.appendChild(form);
+    form.hidden = /<form[^>]* hidden/.test(html);
+  } });
+  form.querySelectorAll = () => [];
+  form.querySelector = sel => sel === "input" ? makeEl("input") : makeEl("button");
+  await summary.open({ scope: "card", mode: "view", projectId: "p" });
+  const fast = toggle.onclick();
+  assert.equal(form.hidden, true);
+  assert.equal(toggle.disabled, true);
+  assert.deepEqual([...timers.values()], [150]);
+  resolveOptions({ ok: true, data: { tree: [{ module_id: "db", name: "Storage" }] } });
+  await fast;
+  assert.equal(timers.size, 0);
+  assert.equal(form.textContent, "");
+  assert.match(form.innerHTML, /value="db"[^>]*>Storage/);
+  assert.equal(typeof form.onsubmit, "function");
+  assert.equal(form.hidden, false);
+  assert.equal(form.classList.contains("is-open"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(summary.closeOwner(), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(form.classList.contains("is-open"), false);
+  assert.equal(form.hidden, false);
+  fire(140);
+  assert.equal(form.hidden, true);
+
+  const slow = toggle.onclick();
+  fire(150);
+  assert.equal(form.textContent, "hud.aiReading");
+  assert.equal(form.classList.contains("is-open"), true);
+  summary.closeOwner();
+  resolveOptions({ ok: true, data: { tree: [] } });
+  await slow;
+  assert.equal(toggle.disabled, false);
+  assert.equal(form.classList.contains("is-open"), false);
+  fire(140);
+  assert.equal(form.hidden, true);
+});
 
 test("hud_card_marks handles star toggle, note modal save/clear, and 240ms hover preview without overlapping corner", async () => {
   const timers = new Map();
@@ -554,4 +734,250 @@ test("hud_card_marks handles star toggle, note modal save/clear, and 240ms hover
   const sharedB = state.opsGroups.find((g) => g.orgKey === "turn_shared_b");
   assert.equal(sharedA.starred, true);
   assert.equal(sharedB.starred, false, "Canonical orgKey matching must not mutate sibling card with shared id");
+});
+
+test("summary controller guards unassigned, aliases, sync throw recovery, close animation, turnId, and resetConfirm", async () => {
+  const modal = makeEl("div", { classes: ["hidden"] });
+  const bodyEl = makeEl("div", { parent: modal });
+  const ownerWrap = makeEl("div", { parent: modal });
+  ownerWrap.replaceChildren = () => { ownerWrap.children.length = 0; };
+  const regenerateBtn = makeEl("button", { parent: modal });
+  const jumpBtn = makeEl("button", { classes: ["hidden"], parent: modal });
+  const elements = {
+    "hud-ai-summary-modal": modal,
+    "hud-ai-summary-body": bodyEl,
+    "hud-ai-summary-owner-wrap": ownerWrap,
+    "hud-ai-summary-regenerate": regenerateBtn,
+    "hud-ai-summary-jump": jumpBtn,
+  };
+  const timers = new Map();
+  const sandbox = {
+    window: {},
+    document: { getElementById: id => elements[id] || null },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    matchMedia: () => ({ matches: false }),
+    setTimeout(fn, delay) { timers.set(fn, delay); return fn; },
+    clearTimeout(fn) { timers.delete(fn); },
+  };
+  runInNewContext(readFileSync(new URL("../desktop_ui_v2/hud_ai_summary.js", import.meta.url), "utf8"), sandbox);
+  let summaryData = { ok: true, digest: { title: "T" }, needsModuleConfirm: false, suggestedModules: ["AliasA"] };
+  let overviewThrow = false;
+  const confirmCalls = [];
+  const openedMemory = [];
+  const summary = sandbox.window.createHudAiSummaryController({
+    state: { lang: "en", opsGroups: [] },
+    esc, t: k => k, fmtTok: String, toast() {}, renderOpsGroups() {},
+    api: () => ({ open_console_memory: async (p, loc) => { openedMemory.push([p, loc]); return { ok: true }; } }),
+    dispatch(op, payload) {
+      if (op === "hud.ai_summary") return { ok: true, data: { ...summaryData } };
+      if (op === "memory.overview") {
+        if (overviewThrow) throw new Error("sync boom");
+        return { ok: true, data: { ok: true, tree: [{ module_id: "db", name: "Storage" }] } };
+      }
+      if (op === "memory.card.confirm_module") {
+        confirmCalls.push(payload);
+        return { ok: true, data: { ok: true, moduleId: "db", moduleName: "Storage" } };
+      }
+      return { ok: true, data: { ok: true } };
+    },
+  });
+  summary.bindEvents();
+  const toggle = makeEl("button"), form = makeEl("form");
+  const selectedBtn = makeEl("button", { attrs: { "aria-pressed": "true" } });
+  selectedBtn.value = "db";
+  const input = makeEl("input");
+  const submitBtn = makeEl("button");
+  Object.defineProperty(ownerWrap, "innerHTML", { set(html) {
+    ownerWrap.children.length = 0;
+    form.inert = false;
+    toggle.disabled = false;
+    form.classList.remove("is-open");
+    ownerWrap.appendChild(toggle);
+    ownerWrap.appendChild(form);
+    form.hidden = /<form[^>]* hidden/.test(html);
+  } });
+  form.querySelectorAll = () => [selectedBtn];
+  form.querySelector = sel => sel === "input" ? input : submitBtn;
+
+  // P1-2: __unassigned__ suppresses owner pill
+  await summary.open({ scope: "card", mode: "view", projectId: "__unassigned__", cardId: "c1", key: "k1", turnId: "t1", chatId: "ch1" });
+  assert.equal(ownerWrap.hidden, true);
+  assert.equal(ownerWrap.children.length, 0);
+
+  // P2-2: jumpBtn forwards turnId; P1-1: aliases omitted when needsModuleConfirm=false
+  await summary.open({ scope: "card", mode: "view", projectId: "p", cardId: "c1", key: "k1", turnId: "t1", chatId: "ch1" });
+  await jumpBtn.onclick();
+  assert.equal(openedMemory[0][1].turnId, "t1");
+  await toggle.onclick();
+  form.onsubmit({ preventDefault() {} });
+  assert.equal("aliases" in confirmCalls[0], false);
+
+  // P1-1: aliases sent when needsModuleConfirm=true
+  summaryData = { ok: true, digest: { title: "T" }, needsModuleConfirm: true, suggestedModules: ["AliasA"] };
+  await summary.open({ scope: "card", mode: "view", projectId: "p", cardId: "c1", key: "k1", turnId: "t1", chatId: "ch1" });
+  await toggle.onclick();
+  form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(confirmCalls[1].aliases, ["AliasA"]);
+
+  // P2-6: clicking backdrop during owner close animation does not swallow modal close
+  summaryData = { ok: true, digest: { title: "T" }, needsModuleConfirm: false, suggestedModules: [] };
+  await summary.open({ scope: "card", mode: "view", projectId: "p", cardId: "c1", key: "k1", turnId: "t1", chatId: "ch1" });
+  await toggle.onclick();
+  assert.equal(summary.closeOwner(), true);
+  assert.equal(form.hidden, false);
+  assert.equal(form.classList.contains("is-open"), false);
+  modal.emit("click", { target: modal });
+  assert.equal(modal.classList.contains("is-open"), false);
+  assert.equal(form.hidden, true);
+
+  // Copilot P2-01: sync throw in featureOptions unlocks toggle and shows error
+  await summary.open({ scope: "card", mode: "view", projectId: "p", cardId: "c1", key: "k1", turnId: "t1", chatId: "ch1" });
+  overviewThrow = true;
+  await toggle.onclick();
+  assert.equal(toggle.disabled, false);
+  assert.equal(form.textContent, "sync boom");
+  assert.equal(form.classList.contains("is-open"), true);
+
+  // Item 12: resetConfirm skips redundant DOM writes when not confirming
+  let attrWrites = 0;
+  const origSetAttr = regenerateBtn.setAttribute;
+  regenerateBtn.setAttribute = (...a) => { attrWrites += 1; return origSetAttr(...a); };
+  modal.emit("click", { target: bodyEl });
+  assert.equal(attrWrites, 0);
+});
+
+test("tooltip uses manual popover top-layer when supported and degrades cleanly without it", () => {
+  const tooltipSource = readFileSync(new URL("../desktop_ui_v2/tooltip.js", import.meta.url), "utf8");
+  for (const withPopover of [true, false]) {
+    const docListeners = new Map();
+    const timers = [];
+    const created = [];
+    const body = makeEl("body");
+    const target = makeEl("button", { attrs: { title: "Tip Text" }, parent: body });
+    const document = {
+      body,
+      documentElement: { clientWidth: 400, clientHeight: 600 },
+      createElement(tag) {
+        const el = makeEl(tag);
+        if (withPopover) {
+          el._popOpen = false;
+          el.showCalls = 0;
+          el.hideCalls = 0;
+          el.showPopover = () => { el.showCalls += 1; el._popOpen = true; };
+          el.hidePopover = () => { el.hideCalls += 1; el._popOpen = false; };
+          const origMatches = el.matches;
+          el.matches = sel => sel === ":popover-open" ? el._popOpen : origMatches(sel);
+        }
+        created.push(el);
+        return el;
+      },
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+    };
+    const window = { innerWidth: 400, innerHeight: 600, addEventListener() {} };
+    runInNewContext(tooltipSource, {
+      window, document,
+      setTimeout(fn) { timers.push(fn); return timers.length; },
+      clearTimeout() { timers.length = 0; },
+    });
+    const fire = (type, ev) => (docListeners.get(type) || []).forEach(fn => fn(ev));
+    fire("mouseover", { target, clientX: 20, clientY: 20 });
+    timers.shift()();
+    const tip = created[0];
+    assert.equal(tip.classList.contains("visible"), true);
+    if (withPopover) {
+      assert.equal(tip.getAttribute("popover"), "manual");
+      assert.equal(tip.showCalls, 1);
+    } else {
+      assert.equal(tip.getAttribute("popover"), null);
+    }
+    fire("mouseout", { target, relatedTarget: body });
+    assert.equal(tip.classList.contains("visible"), false);
+    if (withPopover) assert.equal(tip.hideCalls, 1);
+  }
+});
+
+test("panel_memory shares controlled refresh promise for concurrent locate and matches turnId", async () => {
+  const panelSource = readFileSync(new URL("../desktop_ui_v2/panel_memory.js", import.meta.url), "utf8");
+  const root = makeEl("div", { id: "view-memory" });
+  let mapEl = null, dialogEl = null, formEl = null, entryEl = null;
+  let lastHtml = "";
+  Object.defineProperty(root, "innerHTML", {
+    get: () => lastHtml,
+    set(html) {
+      lastHtml = html;
+      mapEl = html.includes("mem-map") ? makeEl("div", { classes: ["mem-map"] }) : null;
+      if (html.includes("mem-timeline")) {
+        dialogEl = makeEl("dialog", { classes: ["mem-timeline"] });
+        dialogEl.open = false;
+        dialogEl.showModal = () => { dialogEl.open = true; };
+        dialogEl.close = () => { dialogEl.open = false; };
+        dialogEl.getAnimations = () => [];
+        const header = makeEl("header", { parent: dialogEl });
+        const feed = makeEl("div", { classes: ["mem-feed"], parent: dialogEl });
+        feed.scrollTop = 0;
+        Object.defineProperty(feed, "innerHTML", {
+          set(fh) {
+            entryEl = fh.includes('data-index="0"') ? makeEl("article", { classes: ["mem-entry"], parent: feed }) : null;
+            if (entryEl) entryEl.scrollIntoView = () => {};
+          },
+        });
+        dialogEl.querySelector = sel => sel === "header" ? header : sel === ".mem-feed" ? feed
+          : sel === '.mem-entry[data-index="0"]' ? entryEl : null;
+      } else {
+        dialogEl = null;
+      }
+      formEl = html.includes("<form") ? { remove() {} } : null;
+    },
+  });
+  root.querySelector = sel => sel === ".mem-map" ? mapEl : sel === ".mem-timeline" ? dialogEl
+    : sel === "form" ? formEl : null;
+  root.querySelectorAll = () => dialogEl ? [dialogEl] : [];
+  const sandbox = {
+    document: { getElementById: id => id === "view-memory" ? root : null },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: fn => fn(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    console,
+  };
+  const createMemoryPanel = runInNewContext(panelSource.replace(/^export\s+/m, "") + "\ncreateMemoryPanel;", sandbox);
+
+  let overviewCalls = 0, resolveOverview, rejectOverview;
+  const panel = createMemoryPanel({
+    state: { lang: "en", selectedProjectId: "p1", dashboard: { projects: [{ id: "p1", name: "P1" }, { id: "p2", name: "P2" }] } },
+    api: () => ({}), t: k => k, toast() {}, esc,
+    dispatch(op) {
+      if (op === "memory.overview") {
+        overviewCalls += 1;
+        return new Promise((res, rej) => { resolveOverview = res; rejectOverview = rej; });
+      }
+      if (op === "memory.timeline") {
+        return Promise.resolve({ ok: true, data: { ok: true, hasMore: false, nextOffset: null, items: [{
+          cycle_id: "cy1", card_key: "t_9", chat_id: "c1", occurred_at: 1700000000, changed_files: [],
+          digest: { status: "ready", digest: { title: "Located", tags: [] } },
+        }] } });
+      }
+      return Promise.resolve({ ok: true, data: { ok: true } });
+    },
+  });
+
+  const r1 = panel.refresh();
+  const r2 = panel.locate({ turnId: "t_9", chatId: "c1" });
+  assert.equal(overviewCalls, 1);
+  resolveOverview({ ok: true, data: { ok: true, projects: ["p1"], tree: [], stats: { totalCards: 1 } } });
+  await Promise.all([r1, r2]);
+  assert.equal(dialogEl.open, true);
+  assert.equal(entryEl.classList.contains("is-located"), true);
+
+  // Rejection during refresh must be handled cleanly by concurrent locate()
+  panel.selectProject("p2");
+  const e1 = panel.refresh();
+  const e2 = panel.locate({ turnId: "t_x" });
+  rejectOverview(new Error("net fail"));
+  await Promise.all([e1, e2]);
+  assert.match(root.innerHTML, /net fail/);
 });

@@ -27,9 +27,17 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#hud-ai-summary-copy { display: inline-flex; padding: 3px; flex: none; }
+#hud-ai-summary-copy, #hud-ai-summary-regenerate:not(.hidden) { display: inline-flex; padding: 3px; flex: none; }
+#hud-ai-summary-regenerate:not(.is-confirming) span { display: none; }
+#hud-ai-summary-regenerate.is-confirming {
+  gap: 4px;
+  padding: 3px 7px;
+  border-color: #d99033;
+  background: rgb(217 144 51 / 12%);
+  white-space: nowrap;
+}
 #hud-ai-summary-copy:not(.is-copied) .copy-check, #hud-ai-summary-copy.is-copied g { display: none; }
-#hud-ai-summary-close { flex: none; }
+#hud-ai-summary-close { display: inline-flex; flex: none; padding: 3px; }
 
 .hud-ai-summary-body {
   min-width: 0;
@@ -102,11 +110,15 @@
   background: var(--card-bg);
   box-shadow: var(--shadow-md, 0 8px 24px rgba(0,0,0,.2));
   font-size: 12px;
+  opacity: 0;
+  transform: translateY(6px) scale(.98);
+  transition: opacity var(--anim-fast, 140ms) var(--anim-ease), transform var(--anim-fast, 140ms) var(--anim-ease);
 }
-@media (prefers-reduced-motion: no-preference) {
-  .hud-ai-assignment:not([hidden]) { animation: hudAssignmentIn var(--anim-fast, 140ms) ease-out; }
+.hud-ai-assignment.is-open { opacity: 1; transform: none; }
+.hud-ai-assignment:not(.is-open) { pointer-events: none; }
+@media (prefers-reduced-motion: reduce) {
+  .hud-ai-assignment { transition: none; }
 }
-@keyframes hudAssignmentIn { from { opacity: 0; } to { opacity: 1; } }
 .hud-ai-assignment :is(button, input) {
   border: 1px solid var(--card-border, var(--border));
   border-radius: var(--radius-sm);
@@ -122,6 +134,7 @@
 .hud-ai-assignment input { flex: 1 1 90px; }
 .hud-ai-assignment nav { flex-basis: 100%; }
 .hud-ai-assignment nav:empty { display: none; }
+.hud-ai-assignment button:disabled { opacity: .5; cursor: default; }
 .hud-ai-assignment nav button { border-radius: 999px; }
 .hud-ai-assignment button[name="suggest"] { color: var(--accent); background: var(--accent-soft); }
 .hud-ai-assignment button:is(:hover, [aria-pressed="true"], [aria-expanded="true"], [type="submit"]) {
@@ -172,4 +185,4 @@
   gap: 6px;
 }
 #hud-ai-summary-owner-wrap { min-width: 0; max-width: 70%; }
-#hud-ai-summary-regenerate { margin-left: auto; flex: none; }
+#hud-ai-summary-jump { margin-left: auto; flex: none; }

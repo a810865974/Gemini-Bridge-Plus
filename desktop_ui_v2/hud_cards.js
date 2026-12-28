@@ -12,6 +12,62 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
   const bucketNodeMaps = new WeakMap();
   const footerNodeCache = new WeakMap();
   const seenOpsStepsByCard = new Map();
+  const engines = ["codex", "agy", "gemini_web", "gemini_web_2", "copilot_web"];
+  const WEB_ENGINES = new Set(engines.slice(2));
+
+  function engineTag(engine, label) {
+    const { avatar, color, background } = ENGINE_META[engine]
+      || { avatar: "icons/avatar-gemini.png", color: "#7c3aed", background: "rgba(124, 58, 237, 0.14)" };
+    const key = engine.startsWith("gemini_web") ? "gemini" : engine;
+    const text = esc(label);
+    return `<span class="ops-engine-tag eng-${esc(key)}" style="color:${esc(color)};background:${esc(background)}" title="${text}" aria-label="${text}"><img src="${esc(avatar)}" alt="" /><span>${text}</span></span>`;
+  }
+
+  function engineRole(steps, engine, en) {
+    const edit = steps.some(s => s.action === "agent_delegate");
+    const consult = steps.filter(s => s.action === "agent_consult");
+    if (edit && !consult.length) return en ? "Edit" : "编写";
+    if (!edit && (WEB_ENGINES.has(engine) || consult.some(s => /审|review/i.test(s.summary)))) return en ? "Review" : "审核";
+    if (!edit && consult.length) return en ? "Read" : "只读";
+    return en ? "Collab" : "协作";
+  }
+
+  function titleParts(g) {
+    const title = String(g.title || "").trim();
+    const prompt = String(g.turnPrompt || "").trim();
+    return [title === prompt ? "" : title, prompt];
+  }
+
+  function renderCardTip(target) {
+    const ctx = target.closest("[data-ctx-card-id]")?.dataset;
+    const g = ctx && state.opsGroups?.find(item => String(item.id) === ctx.ctxCardId
+      && String(item.chatId || "") === ctx.ctxChatId && String(item.projectId || item.project || "") === ctx.ctxProjectId);
+    if (!g) return "";
+    const [title, prompt] = titleParts(g);
+    let html = title ? `<div class="gb-tip-title">${esc(title)}</div>` : "";
+    if (prompt) html += `<div class="gb-tip-prompt">${esc(prompt)}</div>`;
+    const en = state.lang === "en";
+    const byEngine = g.usageSummary?.byEngine || {};
+    for (const engine of engines.filter(key => byEngine[key]).slice(0, 4)) {
+      const eb = byEngine[engine];
+      const steps = (g.steps || []).filter(s => String(s.engine || s.jobRef?.engine || "").toLowerCase() === engine);
+      const role = engineRole(steps, engine, en);
+      const step = steps[0];
+      const label = window.formatModelLabel({
+        engine, lang: state.lang, models: eb.models, efforts: eb.efforts,
+        model: step?.model || step?.jobRef?.model, effort: step?.effort || step?.jobRef?.effort,
+      }) || ENGINE_META[engine]?.shortName || engine;
+      let metrics = eb.runs > 1 ? `×${eb.runs}` : "";
+      if (eb.totalTokens > 0) {
+        metrics = `${uiCommon.fmtTok(eb.totalTokens)} tok`;
+        if (eb.cacheHitPct != null) metrics += en ? ` · ${eb.cacheHitPct}% cache` : ` · 命中 ${eb.cacheHitPct}%`;
+      }
+      html += `<div class="gb-tip-row"><span class="gb-tip-role" lang="${en ? "en" : "zh"}">${esc(role)}</span>${engineTag(engine, label)}<span class="gb-tip-metrics">${esc(metrics)}</span></div>`;
+    }
+    return html;
+  }
+
+  (window.__gbTooltipRenderers ??= new Map()).set("hud-card", renderCardTip);
 
   function captureFocusAction(list) {
     const focused = document.activeElement;
@@ -331,30 +387,6 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       b.turns.push(g);
     }
 
-    const buildTurnUsageTooltip = (u) => {
-      if (!u || typeof u !== "object") return "";
-      const lines = [];
-      const byEng = u.byEngine || {};
-      const engKeys = Object.keys(byEng);
-      for (const ek of engKeys) {
-        const eb = byEng[ek];
-        if (!eb) continue;
-        const engine = ENGINE_META[ek]?.shortName || ek.toUpperCase();
-        const models = eb.models?.map((model) => window.formatModelLabel({ model, lang: state.lang })).filter(Boolean);
-        const efforts = eb.efforts?.map((effort) => window.formatModelLabel({ effort, lang: state.lang })).filter(Boolean);
-        const config = [models?.join("/"), efforts?.join("/")].filter(Boolean).join(" ");
-        const label = config ? `${engine} (${config})` : engine;
-        const tLine = fmtTokDetail(eb);
-        lines.push(tLine ? `${label}：${tLine}` : label);
-      }
-      if (!lines.length) {
-        const tLine = fmtTokDetail(u);
-        if (tLine) lines.push(`Token：${tLine}`);
-      }
-      const qLine = fmtQuota(u.quotaAfter);
-      if (qLine) lines.push(qLine);
-      return lines.join("\n");
-    };
 
     const buildStepTooltip = (st) => {
       const lines = [];
@@ -388,13 +420,34 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
       return lines.join("\n");
     };
 
+    function moduleBubbleHtml(g) {
+      const proj = g.projectId || g.project || "";
+      if (!proj || proj === "__unassigned__") return "";
+      const modules = g.assignedModules || [];
+      if (!modules.length && !g.needsModuleConfirm && !g.hasAiSummary) return "";
+      const en = state.lang === "en";
+      let style = "", label, title;
+      if (modules.length && !g.needsModuleConfirm) {
+        const first = modules[0];
+        const chars = Array.from(String(first.name || String(first.label || "").split(" / ").at(-1)));
+        label = chars.slice(0, 5).join("") + (chars.length > 5 ? "…" : "");
+        style = " is-assigned" + (modules.length > 1 ? " is-multi" : "");
+        title = modules.map(m => (m.label || m.name) + (m.locked ? " 🔒" : "")).join(" · ") + " · " + t("hud.reassign");
+      } else {
+        label = g.needsModuleConfirm ? (en ? "Assign" : "待归属") : t("hud.unassigned");
+        const suggestions = (g.suggestedModules || []).join(en ? ", " : "、");
+        title = label + (suggestions ? (en ? " · Suggested: " : " · 推荐：") + suggestions : "");
+      }
+      const dot = style ? "" : '<span class="hud-module-dot" aria-hidden="true"></span>';
+      return `<button class="pill hud-module-bubble${style}" type="button" data-confirm-module-key="${esc(g.id)}" data-confirm-module-chat="${esc(g.chatId || "")}" data-confirm-module-project="${esc(proj)}" title="${esc(title)}">${dot}<span>${esc(label)}</span></button>`;
+    }
+
     const renderTurnCard = (g, isLatestTurn = false) => {
       const active = Boolean(g.isActive);
       const defaultOpen = active || Boolean(isLatestTurn);
       const expanded = state.opsCardExpansion.get(g.id) ?? defaultOpen;
       const entries = window.opsChat.displayEntries(g.steps || []);
-      const WEB_ENGINES = new Set(["gemini_web", "gemini_web_2", "copilot_web"]);
-      const hasEngine = ["codex", "agy", "gemini_web", "gemini_web_2", "copilot_web"].some((engine) => g.usageSummary?.byEngine?.[engine])
+      const hasEngine = engines.some((engine) => g.usageSummary?.byEngine?.[engine])
         || (g.steps || []).some((step) => WEB_ENGINES.has(step.engine) || WEB_ENGINES.has(step.jobRef?.engine)
           || (["agent_consult", "agent_delegate"].includes(step.action)
             && ["codex", "agy"].includes(step.engine || step.jobRef?.engine)));
@@ -480,10 +533,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
                   effort: nonAuto(st.effort) || nonAuto(ref.effort) || st.effort || ref.effort,
                   engine: badgeEngine, lang: state.lang,
                 });
-                const meta = ENGINE_META[badgeEngine]
-                  || { avatar: "icons/avatar-gemini.png", color: "#7c3aed", background: "rgba(124, 58, 237, 0.14)" };
-                const { avatar, color, background } = meta;
-                labelHtml = `<span class="ops-engine-tag eng-${isGeminiWebStep ? "gemini" : badgeEngine}" style="color:${color};background:${background}" title="${esc(modelTip)}" aria-label="${esc(modelTip)}"><img src="${avatar}" alt="" /><span>${esc(modelTip)}</span></span><span class="ops-step-brief">${esc(isGeminiWebStep ? (state.lang === "en" ? (ENGINE_META[badgeEngine]?.shortName || "Gemini Web") : "分身协同") : actionLabel)}</span>`;
+                labelHtml = `${engineTag(badgeEngine, modelTip)}<span class="ops-step-brief">${esc(isGeminiWebStep ? (state.lang === "en" ? (ENGINE_META[badgeEngine]?.shortName || "Gemini Web") : "分身协同") : actionLabel)}</span>`;
               } else {
                 let cleanSummary = rawSummary.trim();
                 if (actionLabel && cleanSummary.startsWith(actionLabel)) {
@@ -532,9 +582,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
             )}</div>`)
         : "";
 
-      const usageTip = buildTurnUsageTooltip(g.usageSummary);
-      const baseTitleTip = g.turnPrompt || g.title;
-      const titleTooltip = usageTip ? `${baseTitleTip}\n${usageTip}` : baseTitleTip;
+      const titleTooltip = titleParts(g).filter(Boolean).join("\n");
       const orgKey = g.orgKey || g.turnId || g.id || "";
       const starred = Boolean(g.starred);
       const note = String(g.note || "").trim();
@@ -548,29 +596,21 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         : "";
       const actIds = (g.steps || []).map((s) => s.id).filter(Boolean).join(",");
       const cpIds = (g.checkpointIds || []).join(",");
-      const bubbleLabel = state.lang === "en" ? "Assign" : "待归属";
-      const suggestions = (g.suggestedModules || []).join(state.lang === "en" ? ", " : "、");
-      const bubbleTitle = suggestions
-        ? bubbleLabel + (state.lang === "en" ? " · Suggested: " : " · 推荐：") + suggestions
-        : bubbleLabel;
-      const moduleBubble = !active && g.needsModuleConfirm
-        ? `<button class="pill hud-module-bubble" type="button" data-confirm-module-key="${esc(g.id)}" data-confirm-module-chat="${esc(g.chatId || "")}" data-confirm-module-project="${esc(g.projectId || g.project || "")}" title="${esc(bubbleTitle)}"><span class="hud-module-dot" aria-hidden="true"></span><span>${esc(bubbleLabel)}</span></button>`
-        : "";
 
       return `
       <div class="tl-card${active ? " is-active" : ""}${expanded ? " is-expanded" : ""}" data-ctx-project-id="${esc(g.projectId || g.project || "")}"${g.hasAiSummary ? ' data-has-ai-summary="1"' : ""}${hasDiscussion ? ' data-has-discussion-summary="1"' : ""} data-ops-toggle="${esc(g.id)}" data-ops-default-open="${defaultOpen ? "1" : "0"}" data-ctx-card-key="${esc(orgKey)}" data-ctx-card-id="${esc(g.id)}" data-ctx-card-title="${esc(g.title)}" data-ctx-turn-id="${esc(g.turnId || "")}" data-ctx-chat-id="${esc(g.chatId || "")}" data-ctx-act-ids="${esc(actIds)}" data-ctx-cp-ids="${esc(cpIds)}"${note ? ` data-card-note="${esc(note)}"` : ""}>
         <div class="tl-card-head">
           <span class="tl-card-chevron" aria-hidden="true" data-collapse-caret><svg viewBox="0 0 12 12"><path d="M3 1.8 L10 6 L3 10.2 Z" fill="currentColor"/></svg></span>
-          <div class="tl-card-title" title="${esc(titleTooltip)}">${esc(g.title)}</div>
+          <div class="tl-card-title" title="${esc(titleTooltip)}" data-gb-tip-kind="hud-card">${esc(g.title)}</div>
+          <button type="button" class="tl-card-star-btn${starred ? " is-starred" : ""}" data-card-star="${esc(orgKey)}" aria-pressed="${starred ? "true" : "false"}" aria-label="${esc(starTitle)}" title="${esc(starTitle)}">${starSvg}</button>
           <span class="tl-card-time">${esc(formatLocalTime(g.updatedAt))}</span>
         </div>
         <div class="tl-card-badges">
           ${statusPill}
           ${filesPill}
-          ${moduleBubble}
+          ${active ? "" : moduleBubbleHtml(g)}
           ${chatPill}
           <span class="tl-card-inline-actions">
-            <button type="button" class="tl-card-star-btn${starred ? " is-starred" : ""}" data-card-star="${esc(orgKey)}" aria-pressed="${starred ? "true" : "false"}" aria-label="${esc(starTitle)}" title="${esc(starTitle)}">${starSvg}</button>
             <button type="button" class="btn btn-secondary btn-xs" data-ops-detail="${esc(g.id)}">${esc(t("hud.detailShort"))}</button>
           </span>
         </div>
@@ -590,6 +630,7 @@ window.GeminiBridgeHud.createCards = function createCards({ state, t, esc, dispa
         const steps = Array.isArray(tr.steps) ? tr.steps : [];
         const cpLen = Array.isArray(tr.checkpointIds) ? tr.checkpointIds.length : 0;
         out += `\x1f${tr.needsModuleConfirm ? 1 : 0}\x1f${(tr.suggestedModules || []).join(",")}`;
+        out += "\x1f" + JSON.stringify(tr.assignedModules || []);
         out += `\x1f${tr.chatSyncState?.status || ""}\x1f${tr.chatSyncState?.revision ?? 0}\x1f${tr.chatSyncState?.hasMoreHistory ? 1 : 0}`;
         const u = tr.usageSummary;
         const uSig = u && typeof u === "object"

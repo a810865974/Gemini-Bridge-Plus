@@ -8,9 +8,10 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from gemini_bridge.gembridge_ext import project_memory_distiller as memory
+from gemini_bridge.control_store import Store
+from gemini_bridge.gembridge_ext import hub_hud_ops, project_memory_distiller as memory
 from gemini_bridge.gembridge_ext.project_memory_cycles import _clean, _evidence
-from gemini_bridge.gembridge_ext.project_memory_ops import MEMORY_OP_HANDLERS
+from gemini_bridge.gembridge_ext.project_memory_ops import MEMORY_OP_HANDLERS, read_project_memory
 from gemini_bridge.gembridge_ext.project_memory_store import ProjectMemoryStore
 
 
@@ -59,6 +60,49 @@ class Stage5Tests(unittest.TestCase):
         result = MEMORY_OP_HANDLERS["memory." + op](dict(projectId="A", **params), self.state)
         self.assertTrue(result["ok"], result)
         return result
+
+    def detail_store(self):
+        store = Store(self.state / "control.sqlite3", persistent_pool=False)
+        with store.tx() as db:
+            db.execute("INSERT INTO connections(id,label) VALUES('c','test')")
+            db.executemany("""INSERT INTO activity(seq,cid,project,chat_id,turn_id,job_id,action,
+                status,created,summary,log) VALUES(?,'c','A','chat',?,?,?,'completed',?,'done','')""", [
+                (42, "abc@1", "me_1", "project_inspect", self.now),
+                (43, "hidden", "me_hidden", "policy.save", self.now + 1),
+            ])
+        store.record_engine_usage(dict(jobId="me_old", projectId="A", status="done",
+                                       startedTs=self.now, finishedTs=self.now + 1))
+        return store
+
+    def test_module_detail_ids_require_visible_activity(self):
+        self.detail_store()
+        mid = self.native("module.create", name="记忆系统")["moduleId"]
+        expected = {
+            "ops_42": "ops_42", "activity:42": "activity:42", "abc@1": "ops_turn:abc@1",
+            "job:me_1": "job:me_1", "job:me_old": "", "chat_turn:abc@1": "",
+            "ops_43": "", "activity:43": "", "hidden": "", "job:me_hidden": "", "": "",
+        }
+        items = [dict(card_key=key, cycle_id=str(i), module_ids=[], chat_id="chat")
+                 for i, key in enumerate(expected)]
+        with patch.object(ProjectMemoryStore, "search_memory", return_value=items):
+            result = read_project_memory(self.state, "A", "module", dict(moduleId=mid, groupByCard=True))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual({item["card_key"]: item["detailTaskId"] for item in result["items"]}, expected)
+
+    def test_ops_detail_memory_anchors(self):
+        store = self.detail_store()
+        rows, _ = store.activity_for_detail(job_id="me_1")
+        self.assertIn("42", [row["id"] for row in rows])
+        with patch.object(hub_hud_ops.multi_engine, "get_multi_engine_manager") as manager, \
+                patch.object(hub_hud_ops, "_detail_chat_payload", return_value={}):
+            manager.return_value.list_jobs.return_value = []
+            for key in ("ops_42", "ops_turn:abc@1", "abc@1", "activity:42", "job:me_1"):
+                with self.subTest(key=key):
+                    card = hub_hud_ops.read_ops("ops.detail", {"groupId": key}, self.state)["card"]
+                    self.assertIsNotNone(card)
+                    self.assertEqual(card["turnId"], "abc@1")
+            result = hub_hud_ops.read_ops("ops.detail", {"groupId": "job:me_old"}, self.state)
+            self.assertIsNone(result["card"])
 
     def test_job_prompt_redaction_and_conflict(self):
         self.turn("edit", 0, "one.py")
@@ -165,6 +209,30 @@ class Stage5Tests(unittest.TestCase):
         self.assertFalse(self.generate(mode="view")["needsModuleConfirm"])
         memory.annotate_card_digests(self.state, [item])
         self.assertFalse(item["needsModuleConfirm"])
+
+    def test_set_multiple_existing_and_new_modules(self):
+        self.turn("implement", 0, "one.py")
+        self.generate()
+        ids = [self.native("module.create", name=n)["moduleId"] for n in ("搜索", "侧栏")]
+        params = dict(action="set", cardKey="work", chatId="chat")
+        result = self.native("card.confirm_module", **params, moduleIds=[*ids, ids[0]])
+        self.assertEqual(result["moduleId"], ids[0])
+        self.assertCountEqual([m["moduleId"] for m in result["assignedModules"]], ids)
+        result = self.native("card.confirm_module", **params, moduleIds=ids[:1],
+                             names=["认证 / 登录", "日志", " ", "日志"])
+        self.assertFalse(result["needsModuleConfirm"])
+        modules = result["assignedModules"]
+        self.assertCountEqual([m["label"] for m in modules], ["搜索", "认证 / 登录", "日志"])
+        self.assertTrue(all(m["locked"] for m in modules))
+        self.assertEqual(modules, self.generate(mode="view")["assignedModules"])
+
+    def test_set_rejects_empty_assignment(self):
+        self.turn("implement", 0, "one.py")
+        self.generate()
+        result = MEMORY_OP_HANDLERS["memory.card.confirm_module"](
+            dict(projectId="A", cardKey="work", action="set", moduleIds=[], names=["", " "]), self.state)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["message"], "Select or enter at least one module")
 
     def test_match_learns_alias_for_next_card(self):
         self.turn("implement", 0, "one.py")
@@ -474,3 +542,45 @@ class Stage5Tests(unittest.TestCase):
             from gemini_bridge.gembridge_ext import project_memory_cycles as cycles
             meta = cycles._checkpoint_meta(cp_file)
             self.assertEqual(meta["files"], [str(self.state / "root" / "src" / "bom.py")])
+
+    def test_detail_task_ids_ascii_digits_uri_and_comma_job_ids(self):
+        from gemini_bridge.gembridge_ext import project_memory_ops
+
+        hash_dir = self.state / "dir#hash"
+        hash_dir.mkdir()
+        store = Store(hash_dir / "control.sqlite3", persistent_pool=False)
+        with store.tx() as db:
+            db.execute("INSERT INTO connections(id,label) VALUES('c','test')")
+            db.executemany("""INSERT INTO activity(seq,cid,project,chat_id,turn_id,job_id,action,
+                status,created,summary,log) VALUES(?,'c','A','chat',?,?,?,'completed',?,'done','')""", [
+                (42, "t1", "me_a,me_b", "project_inspect", self.now),
+                (43, "t2", "me_c, me_d", "project_inspect", self.now + 1),
+                (44, "t3", "me_h1,me_h2", "policy.save", self.now + 2),
+            ])
+        expected = {
+            "ops_42": "ops_42", "activity:42": "activity:42",
+            "ops_\u0664\u0662": "", "activity:\u0664\u0662": "",
+            "job:me_a": "job:me_a", "job:me_b": "job:me_b", "job:me_d": "job:me_d",
+            "job:me_": "", "job:me_h2": "",
+        }
+        items = [dict(card_key=k) for k in expected]
+        project_memory_ops._resolve_detail_task_ids(hash_dir, items)
+        self.assertEqual({item["card_key"]: item["detailTaskId"] for item in items}, expected)
+
+        rows_b, _ = store.activity_for_detail(job_id="me_b")
+        rows_d, _ = store.activity_for_detail(job_id="me_d")
+        rows_partial, _ = store.activity_for_detail(job_id="me_")
+        self.assertIn("42", [row["id"] for row in rows_b])
+        self.assertIn("43", [row["id"] for row in rows_d])
+        self.assertEqual(rows_partial, [])
+
+        matched = hub_hud_ops._find_ops_detail_card(
+            [{"id": "g1", "turnId": "t1", "steps": [{"jobId": "me_a, me_b"}]}], "job:me_b", {}
+        )
+        self.assertEqual(matched["id"], "g1")
+        with patch.object(hub_hud_ops.multi_engine, "get_multi_engine_manager") as manager, \
+                patch.object(hub_hud_ops, "_detail_chat_payload", return_value={}):
+            manager.return_value.list_jobs.return_value = []
+            card = hub_hud_ops.read_ops("ops.detail", {"groupId": "job:me_b"}, hash_dir)["card"]
+            self.assertIsNotNone(card)
+            self.assertEqual(card["turnId"], "t1")

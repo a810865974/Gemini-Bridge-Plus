@@ -64,6 +64,7 @@ button.mem-pill { cursor: pointer; color: var(--info-text); }
 .mem-dialog .input { margin: 8px 0 14px; }
 .mem-dialog.mem-timeline[open] { display: flex; flex-direction: column; width: min(680px, 92vw); height: min(600px, 78vh); max-height: 82vh; }
 .mem-dialog.mem-timeline { background: var(--bg); }
+.mem-timeline .mem-close-btn { display: inline-flex; flex: none; padding: 3px; }
 .mem-timeline .card-head { gap: 8px; flex-wrap: wrap; }
 .mem-head-title { display: flex; align-items: center; gap: 8px; flex: 1 1 8em; min-width: 0; }
 .mem-head-day {
@@ -83,6 +84,13 @@ button.mem-pill { cursor: pointer; color: var(--info-text); }
   background: color-mix(in srgb, var(--card-bg) 65%, var(--bg));
 }
 .mem-entry { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; }
+.mem-entry.is-located { animation: memLocatePulse 1.8s ease-in-out 2; }
+@keyframes memLocatePulse {
+  50% { border-color: var(--info-text); background-color: var(--info-bg); box-shadow: 0 0 0 2px var(--info-border); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mem-entry.is-located { animation: none; border-color: var(--info-border); background-color: var(--info-bg); }
+}
 .mem-entry .mem-row { gap: 5px; }
 .mem-main { flex: 1 1 220px; min-width: 0; flex-wrap: nowrap; }
 .mem-main strong { min-width: 0; }
@@ -118,6 +126,7 @@ button.mem-pill { cursor: pointer; color: var(--info-text); }
 .mem-dialog.mem-assign { width: min(460px, 92vw); }
 .mem-assign nav { max-height: 28vh; overflow-y: auto; margin: 12px 0; }
 .mem-assign nav:empty { display: none; }
+.mem-assign button[type="submit"]:disabled { opacity: .5; cursor: default; }
 .mem-assign .mem-pill[aria-pressed="true"], .mem-owner .mem-pill {
   background: var(--info-bg); border-color: var(--info-text); color: var(--info-text);
 }
