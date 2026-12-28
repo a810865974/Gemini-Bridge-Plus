@@ -29,7 +29,8 @@
   --pill-radius: 999px;
   --pill-font-size: 11.5px;
   --pill-font-weight: 550;
-  --pill-line-height: 1;
+  --pill-line-height: 1.35;
+  --pill-gap: 6px;
   --text: #09090b;
   --text-2: #3f3f46;
   --muted: #71717a;
@@ -296,7 +297,7 @@ button, input, select, textarea { font-family: inherit; }
 .pairing-row { display: flex; gap: 8px; margin-top: 10px; }
 
 .pill {
-  display: inline-flex; align-items: center; justify-content: center;
+  display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box;
   height: var(--pill-height); padding: var(--pill-padding); border-radius: var(--pill-radius);
   font-family: var(--pill-font-family); font-size: var(--pill-font-size);
   font-weight: var(--pill-font-weight); line-height: var(--pill-line-height);

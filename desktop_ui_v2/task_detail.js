@@ -17,6 +17,11 @@
       "td.stepsAndReports": "步骤与进度播报",
       "td.changedFiles": "变更文件",
       "td.noFiles": "暂无文件改动",
+      "td.noFilteredFiles": "当前筛选下无匹配文件",
+      "td.filterAll": "全部",
+      "td.filterProd": "正式文件",
+      "td.filterTest": "测试文件",
+      "td.filterNone": "未选",
       "td.historyOnly": "该任务的改前快照已过期或已被清理，仅保留历史变更文件记录。",
       "td.noSteps": "该任务未通过 ctl_todo 上报步骤清单（由连续文件改动自动聚合）。",
       "td.noReports": "暂无进度播报记录。",
@@ -84,6 +89,11 @@
       "td.stepsAndReports": "Steps & Reports",
       "td.changedFiles": "Changed Files",
       "td.noFiles": "No file changes",
+      "td.noFilteredFiles": "No files match filter",
+      "td.filterAll": "All",
+      "td.filterProd": "Source",
+      "td.filterTest": "Tests",
+      "td.filterNone": "None",
       "td.historyOnly": "Pre-edit snapshot expired or pruned; only the changed-file record is retained.",
       "td.noSteps": "No explicit step checklist reported (auto-grouped from consecutive file edits).",
       "td.noReports": "No progress reports recorded.",
@@ -142,12 +152,25 @@
     },
   };
 
+  const FILE_FILTER_STORAGE_KEY = "gb_plus_td_file_filter";
+  function loadSavedFileFilter() {
+    try {
+      const p = JSON.parse(localStorage.getItem(FILE_FILTER_STORAGE_KEY) || "null");
+      return { prod: typeof p?.prod === "boolean" ? p.prod : true, test: typeof p?.test === "boolean" ? p.test : true };
+    } catch { return { prod: true, test: true }; }
+  }
+  function saveFileFilter(f) {
+    try { localStorage.setItem(FILE_FILTER_STORAGE_KEY, JSON.stringify({ prod: Boolean(f?.prod), test: Boolean(f?.test) })); } catch {}
+  }
+
   const state = {
     lang: localStorage.getItem("gb_plus_lang") === "en" ? "en" : "zh-CN",
     diffMode: localStorage.getItem("gb_plus_diff_mode") === "split" ? "split" : "unified",
     taskId: new URLSearchParams(window.location.search).get("taskId") || "",
     card: null,
     diffs: [],
+    loadedCheckpointIds: [],
+    fileFilter: loadSavedFileFilter(),
     chatTurns: [],
     chatSyncState: null,
     liveDiffs: new Map(),
@@ -382,6 +405,16 @@
 
   const normFilePath = (p) => String(p || "").replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").toLowerCase();
   const isAbsFilePath = (p) => p.startsWith("/") || /^[a-z]:\//.test(p);
+  function isTestFilePath(raw) {
+    const norm = normFilePath(raw);
+    if (!norm) return false;
+    const name = norm.slice(norm.lastIndexOf("/") + 1);
+    if (/^(?:pytest\.ini|vitest\.config\.[^/]+|jest\.config\.[^/]+)$/.test(name)) return false;
+    if (/(?:^|\/)(?:tests?|__tests__|specs?|e2e|(?:unit|integration)_tests)\//.test(norm)) return true;
+    return /^(?:test_|spec_)/.test(name) || /(?:[._-]test|[._-]spec)\.[a-z0-9]+$/.test(name)
+      || /tests?\.(?:java|kt|cs|swift)$/.test(name) || name === "conftest.py";
+  }
+  const isTaskRunning = (c) => Boolean(c?.isActive || c?.filesActive || c?.status === "in_progress" || runningJobIds(c).length > 0);
   const sameFilePath = (a, b) => {
     const na = normFilePath(a);
     const nb = normFilePath(b);
@@ -410,12 +443,13 @@
           const path = typeof item === "string" ? item.trim() : String(item?.path || "").trim();
           if (!path) continue;
           const st = typeof item === "object" && item?.state === "editing" ? "editing" : "edited";
+          const fileStatus = typeof item === "object" && typeof item?.fileStatus === "string" ? item.fileStatus : "";
           const added = typeof item === "object" && Number.isFinite(item?.added) ? item.added : undefined;
           const removed = typeof item === "object" && Number.isFinite(item?.removed) ? item.removed : undefined;
           const rev = typeof item === "object" && Number.isFinite(item?.rev) ? item.rev : undefined;
           const prev = byPath.get(path);
           const next = {
-            path, state: st, jobId: jid || prev?.jobId || "",
+            path, state: st, fileStatus: fileStatus || prev?.fileStatus || "", jobId: jid || prev?.jobId || "",
             running: Boolean(prev?.running || status === "running"),
             added: added !== undefined ? added : prev?.added,
             removed: removed !== undefined ? removed : prev?.removed,
@@ -423,7 +457,7 @@
           };
           byPath.set(path, !prev || st === "editing" || prev.state !== "editing"
             ? next
-            : { ...prev, jobId: next.jobId, running: next.running, added: next.added, removed: next.removed, rev: next.rev });
+            : { ...prev, fileStatus: next.fileStatus, jobId: next.jobId, running: next.running, added: next.added, removed: next.removed, rev: next.rev });
         }
       }
     }
@@ -440,7 +474,6 @@
       }
     }
     append(card?.changedFiles);
-    append(card?.files);
     for (const step of card?.steps || []) {
       append(step.changedFiles);
       append(step.jobRef?.changedFiles);
@@ -449,7 +482,12 @@
   }
 
   function historyPaths() {
-    return state.diffsLoading && state.card?.checkpointIds?.length ? [] : collectPersistedChangedFiles(state.card);
+    const c = state.card;
+    if (!c || isTaskRunning(c)) return [];
+    const cpIds = c.checkpointIds || [];
+    if (state.diffsLoading && cpIds.length) return [];
+    if (cpIds.length && state.loadedCheckpointIds.length >= cpIds.length) return [];
+    return collectPersistedChangedFiles(c);
   }
 
   function selectedHistoryPath() {
@@ -476,32 +514,25 @@
       const hasLiveStats = Number.isFinite(liveItem.added) || Number.isFinite(liveItem.removed);
       const fallbackCounts = computeCounts && !hasLiveStats && fallbackDiff ? diffStats(fallbackDiff) : { added: 0, removed: 0 };
       entries.push({
-        kind: "live",
-        key: `livefile:${liveIdx}`,
-        liveItem,
-        path: liveItem.path,
-        name: shortFileName(liveItem.path),
+        kind: "live", key: `livefile:${liveIdx}`, liveItem, path: liveItem.path, name: shortFileName(liveItem.path),
         added: hasLiveStats ? (Number(liveItem.added) || 0) : fallbackCounts.added,
         removed: hasLiveStats ? (Number(liveItem.removed) || 0) : fallbackCounts.removed,
+        _g: 0, _ed: liveItem.state === "editing" ? 1 : 0, _rev: Number(liveItem.rev) || 0, _i: liveIdx,
       });
     });
     state.diffs.forEach((diffEntry, diffIdx) => {
       if (matchedDiffIdx.has(diffIdx)) return;
       const { added, removed } = computeCounts ? diffStats(diffEntry) : { added: 0, removed: 0 };
       entries.push({
-        kind: "diff",
-        key: `file:${diffIdx}`,
-        diffEntry,
-        path: diffEntry.path || diffEntry.name || "",
-        name: diffEntry.name || shortFileName(diffEntry.path),
-        added,
-        removed,
+        kind: "diff", key: `file:${diffIdx}`, diffEntry, path: diffEntry.path || diffEntry.name || "",
+        name: diffEntry.name || shortFileName(diffEntry.path), added, removed, _g: 1, _i: diffIdx,
       });
     });
     history.forEach((path, idx) => {
       if (entries.some(entry => sameFilePath(entry.path, path))) return;
-      entries.push({ kind: "history", key: `histfile:${idx}`, path, name: shortFileName(path), added: 0, removed: 0 });
+      entries.push({ kind: "history", key: `histfile:${idx}`, path, name: shortFileName(path), added: 0, removed: 0, _g: 2, _i: idx });
     });
+    entries.sort((a, b) => (a._g - b._g) || (a._g === 0 ? ((b._ed - a._ed) || (b._rev - a._rev) || (b._i - a._i)) : a._g === 1 ? (a._i - b._i) : (b._i - a._i)));
     return entries;
   }
 
@@ -548,25 +579,43 @@
     }
     window.taskDetailChat?.syncChatNav?.(state, animBaseline, { t, esc, spinSvg: SYNC_SPIN_SVG, pulseAnim });
 
+    const tagEl = document.getElementById("td-file-filter-tag");
+    const prodCb = document.getElementById("td-filter-prod");
+    const testCb = document.getElementById("td-filter-test");
+    if (prodCb) prodCb.checked = Boolean(state.fileFilter.prod);
+    if (testCb) testCb.checked = Boolean(state.fileFilter.test);
+    if (tagEl) tagEl.textContent = state.fileFilter.prod && state.fileFilter.test ? t("td.filterAll")
+      : state.fileFilter.prod ? t("td.filterProd") : state.fileFilter.test ? t("td.filterTest") : t("td.filterNone");
+
     const liveFiles = collectLiveChangedFiles(state.card);
     const history = historyPaths();
     const sig = JSON.stringify([
       state.lang, state.diffsLoading, state.selectedView, state.card?.fileCount, history,
+      state.loadedCheckpointIds.length, state.fileFilter.prod ? 1 : 0, state.fileFilter.test ? 1 : 0,
       state.diffs.map(fileSignature),
-      liveFiles.map((item) => [item.path, item.state, item.running ? 1 : 0, item.added ?? "", item.removed ?? "", item.rev || 0]),
+      liveFiles.map((item) => [item.path, item.state, item.fileStatus || "", item.running ? 1 : 0, item.added ?? "", item.removed ?? "", item.rev || 0]),
     ]);
     if (sidebarFilesSig === sig) return;
     sidebarFilesSig = sig;
-    const entries = buildSidebarFiles({ computeCounts: true, liveFiles, history });
-    const nextFileCount = String(entries.length || (state.diffsLoading ? (state.card?.fileCount || 0) : 0));
+    const allEntries = buildSidebarFiles({ computeCounts: true, liveFiles, history });
+    const allFilterOn = state.fileFilter.prod && state.fileFilter.test;
+    const entries = allFilterOn ? allEntries : allEntries.filter((e) => (isTestFilePath(e.path || e.name) ? state.fileFilter.test : state.fileFilter.prod));
+    const nextFileCount = allEntries.length
+      ? (allFilterOn ? String(entries.length) : `${entries.length}/${allEntries.length}`)
+      : String(state.diffsLoading && !isTaskRunning(state.card) ? (state.card?.fileCount || 0) : 0);
     countEl.textContent = nextFileCount;
     if (animBaseline.fileCount !== null && animBaseline.fileCount !== nextFileCount) pulseAnim(countEl, "td-pill-morph");
     animBaseline.fileCount = nextFileCount;
+    const prevSeenFiles = animBaseline.seenFiles;
+    const nextSeenFiles = new Set(prevSeenFiles || []);
+    for (const e of allEntries) { const k = normFilePath(e.path || e.name); if (k) nextSeenFiles.add(k); }
     if (!entries.length) {
       updateTotalDiffEl(totalDiffEl, 0, 0);
       animBaseline.diffTotal = "0:0";
-      if (!state.diffsLoading && !animBaseline.seenFiles) animBaseline.seenFiles = new Set();
-      listEl.innerHTML = state.diffsLoading ? "" : `<div class="td-side-empty">${esc(t("td.noFiles"))}</div>`;
+      if (!state.diffsLoading || allEntries.length) animBaseline.seenFiles = nextSeenFiles;
+      listEl.innerHTML = allEntries.length
+        ? `<div class="td-side-empty">${esc(t("td.noFilteredFiles"))}</div>`
+        : (state.diffsLoading ? "" : `<div class="td-side-empty">${esc(t("td.noFiles"))}</div>`);
       return;
     }
 
@@ -584,8 +633,6 @@
     }
     animBaseline.diffTotal = nextDiffTotal;
 
-    const prevSeenFiles = animBaseline.seenFiles;
-    const nextSeenFiles = new Set(prevSeenFiles || []);
     listEl.innerHTML = entries
       .map((entry) => {
         const active = state.selectedView === entry.key;
@@ -595,17 +642,12 @@
           : "";
         if (entry.kind === "live") {
           const isEditing = entry.liveItem.state === "editing";
-          return `
-            <button type="button" class="td-nav-item td-file-live${active ? " active" : ""}" data-view="${entry.key}" data-file-path="${esc(fKey)}" title="${esc(entry.path)}">
-              <div class="td-nav-main">
-                <span class="td-nav-name td-nav-name-with-icon">
-                  ${isEditing ? `<span class="td-file-prefix-icon is-editing" title="${esc(t("td.fileEditing"))}">${pencilSvg}</span>` : ""}
-                  <span class="td-nav-name-text">${esc(entry.name)}</span>
-                </span>
-              </div>
-              ${statsHtml}
-            </button>
-          `;
+          const stNorm = isEditing ? "" : String(entry.liveItem.fileStatus || "").toLowerCase();
+          const isAdded = stNorm === "created" || stNorm === "new" || stNorm === "added";
+          const isDeleted = stNorm === "deleted" || stNorm === "removed";
+          const statusCls = isEditing ? " td-file-editing" : isAdded ? " td-file-added" : isDeleted ? " td-file-deleted" : "";
+          const prefix = isEditing ? "" : isAdded ? "+ " : isDeleted ? "- " : "";
+          return `<button type="button" class="td-nav-item td-file-live${active ? " active" : ""}${statusCls}" data-view="${entry.key}" data-file-path="${esc(fKey)}" title="${esc(entry.path)}"><div class="td-nav-main"><span class="td-nav-name td-nav-name-with-icon">${isEditing ? `<span class="td-file-prefix-icon is-editing" title="${esc(t("td.fileEditing"))}">${pencilSvg}</span>` : ""}<span class="td-nav-name-text">${esc(prefix + entry.name)}</span></span></div>${statsHtml}</button>`;
         }
         if (entry.kind === "history") {
           return `<button type="button" class="td-nav-item${active ? " active" : ""}" data-view="${entry.key}" data-file-path="${esc(fKey)}" title="${esc(entry.path)} — ${esc(t("td.historyOnly"))}">
@@ -1071,6 +1113,10 @@
     state.taskId = taskId || "";
     state.card = null;
     state.diffs = [];
+    state.loadedCheckpointIds = [];
+    state.fileFilter = loadSavedFileFilter();
+    document.getElementById("td-file-filter-menu")?.classList?.add("hidden");
+    document.getElementById("td-file-filter-btn")?.setAttribute?.("aria-expanded", "false");
     state.chatTurns = [];
     state.chatSyncState = null;
     state.liveDiffs.clear();
@@ -1113,6 +1159,9 @@
       diffReqSeq++;
       const myDiffSeq = diffReqSeq;
       state.diffs = needAsyncDiffs ? [] : ((opsRes.ok && opsRes.data && opsRes.data.diffs) || []);
+      if (Array.isArray(opsRes.data?.checkpointIds)) state.loadedCheckpointIds = opsRes.data.checkpointIds;
+      else if (!needAsyncDiffs && Array.isArray(opsRes.data?.diffs) && state.diffs.length) state.loadedCheckpointIds = [...(state.card?.checkpointIds || [])];
+      else if (needAsyncDiffs || !keepSelection) state.loadedCheckpointIds = [];
       state.diffsLoading = needAsyncDiffs;
       state.taskId = state.card?.id || taskId;
       chatPoll?.start();
@@ -1148,6 +1197,7 @@
           if (myDiffSeq !== diffReqSeq || !isCurrent() || state.taskId !== targetCardId) return;
           state.diffsLoading = false;
           state.diffs = (diffRes.ok && diffRes.data && diffRes.data.diffs) || [];
+          state.loadedCheckpointIds = (diffRes.ok && Array.isArray(diffRes.data?.checkpointIds)) ? diffRes.data.checkpointIds : [];
           mapLiveSelectionToDiffs();
           renderSidebar();
           if (state.selectedView.startsWith("file:") || state.selectedView === "overview") {
@@ -1169,15 +1219,20 @@
     const items = (tlRes.ok && tlRes.data && tlRes.data.items) || [];
     const found = (taskId ? items.find((c) => c.id === taskId) : items[0]) || null;
     let diffs = [];
+    let loadedCpIds = [];
     if (found?.checkpointIds?.length) {
       const diffRes = await dispatch("timeline.diff", { checkpointIds: found.checkpointIds });
       if (!isCurrent()) return;
-      if (diffRes.ok && diffRes.data) diffs = diffRes.data.diffs || [];
+      if (diffRes.ok && diffRes.data) {
+        diffs = diffRes.data.diffs || [];
+        loadedCpIds = Array.isArray(diffRes.data.checkpointIds) ? diffRes.data.checkpointIds : [];
+      }
     }
     const historyPath = keepSelection && state.selectedView.startsWith("histfile:") ? selectedHistoryPath() : "";
     state.taskId = found?.id || taskId;
     state.card = found;
     state.diffs = diffs;
+    state.loadedCheckpointIds = loadedCpIds;
     state.chatTurns = [];
     state.chatSyncState = null;
     if (!keepSelection) {
@@ -1217,7 +1272,7 @@
     if (!card || card.id !== state.taskId || !card.checkpointIds?.length) return;
     const ok1 = await showConfirmModal({
       title: t("td.confirmTitle"),
-      body: t("td.confirmRestore", { title: card.title || card.id, count: card.fileCount || card.checkpointIds.length }),
+      body: t("td.confirmRestore", { title: card.title || card.id, count: state.diffs.length || card.fileCount || card.checkpointIds.length }),
       okLabel: t("td.confirm"),
     });
     if (!ok1 || state.card !== card || card.id !== state.taskId) return;
@@ -1271,8 +1326,26 @@
   function bindEvents() {
     let lastTabNavAt = -Infinity;
     const now = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+    const closeFilterMenu = () => {
+      document.getElementById("td-file-filter-menu")?.classList?.add("hidden");
+      document.getElementById("td-file-filter-btn")?.setAttribute?.("aria-expanded", "false");
+    };
+    document.getElementById("td-file-filter-btn")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const menu = document.getElementById("td-file-filter-menu");
+      if (!menu) return;
+      const open = menu.classList.toggle("hidden") === false;
+      e.currentTarget.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    for (const [id, key] of [["td-filter-prod", "prod"], ["td-filter-test", "test"]]) {
+      document.getElementById(id)?.addEventListener("change", (e) => {
+        state.fileFilter[key] = Boolean(e.target.checked);
+        saveFileFilter(state.fileFilter);
+        renderSidebar();
+      });
+    }
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") window.taskDetailChat?.closeMediaLightbox?.();
+      if (e.key === "Escape") { window.taskDetailChat?.closeMediaLightbox?.(); closeFilterMenu(); }
       if (e.key === "Tab" && !e.altKey && !e.ctrlKey && !e.metaKey) {
         lastTabNavAt = now();
         document.documentElement.classList.add("td-kbd-nav");
@@ -1301,6 +1374,7 @@
     document.getElementById("btn-td-restore").addEventListener("click", handleRollback);
 
     document.body.addEventListener("click", (e) => {
+      if (!e.target.closest("#td-file-filter-wrap")) closeFilterMenu();
       const fileBtn = e.target.closest("[data-chat-file-path]");
       if (fileBtn) {
         dispatch("ops.chat.open_file", { path: fileBtn.dataset.chatFilePath })
@@ -1379,6 +1453,10 @@
           const matched = entries.find((entry) => normFilePath(entry.path || entry.name) === normFilePath(target))
             || entries.find((entry) => sameFilePath(entry.path || entry.name, target));
           if (matched) {
+            const isTest = isTestFilePath(matched.path || matched.name);
+            if ((isTest && !state.fileFilter.test) || (!isTest && !state.fileFilter.prod)) {
+              state.fileFilter = { prod: true, test: true };
+            }
             state.selectedView = matched.key;
             if (matched.kind === "live") {
               state.selectedLivePath = matched.path;

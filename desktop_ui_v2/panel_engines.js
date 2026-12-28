@@ -4,7 +4,7 @@ const engineNames = [codex.shortName, agy.shortName].join(" / ");
 const AUTO_SAVE_IDS = new Set([
   "me-codex-enabled", "me-codex-effort", "me-codex-auto-call",
   "me-agy-enabled", "me-agy-effort", "me-agy-auto-call",
-  "me-prompt-hygiene", "me-inject-repo-map",
+  "me-git-auto-commit", "me-prompt-hygiene", "me-inject-repo-map",
   "me-gw-enabled", "me-gw2-enabled", "me-host-quota-enabled", "me-host-chat-sync-enabled",
   "me-cw-enabled", "me-cw-mode", "me-cw-closed-loop",
   "me-gw-window-mode", "me-gw-model", "me-gw-effort", "me-gw-closed-loop",
@@ -110,8 +110,10 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       el.className = `pill ${on ? "ok" : ""}`;
       el.textContent = on ? t("plugins.loaded") : t("plugins.closed");
     };
+    const gitCommitEl = document.getElementById("me-git-auto-commit");
     const hygEl = document.getElementById("me-prompt-hygiene");
     const mapEl = document.getElementById("me-inject-repo-map");
+    const gitCommitOn = gitCommitEl ? Boolean(gitCommitEl.checked) : cfg.gitAutoCommit === true;
     const hygOn = hygEl ? Boolean(hygEl.checked) : Boolean(cfg.promptHygiene);
     const mapOn = mapEl ? Boolean(mapEl.checked) : cfg.injectRepoMap !== false;
     document.getElementById("me-row-codex")?.classList.toggle("me-row-disabled", !cOn);
@@ -130,6 +132,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     syncStatusPill("me-status-gw", gwOn);
     syncStatusPill("me-status-cw", cwOn);
     syncStatusPill("me-status-gw2", gw2On);
+    syncStatusPill("me-status-git-commit", gitCommitOn);
     syncStatusPill("me-status-hygiene", hygOn);
     syncStatusPill("me-status-repo-map", mapOn);
     if (!pill) return;
@@ -296,6 +299,8 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
     if (cEn) cEn.checked = cfg.codexEnabled !== false;
     const aEn = document.getElementById("me-agy-enabled");
     if (aEn) aEn.checked = cfg.agyEnabled !== false;
+    const gitCommit = document.getElementById("me-git-auto-commit");
+    if (gitCommit) gitCommit.checked = cfg.gitAutoCommit === true;
     const pHyg = document.getElementById("me-prompt-hygiene");
     if (pHyg) pHyg.checked = Boolean(cfg.promptHygiene);
     const repoMap = document.getElementById("me-inject-repo-map");
@@ -488,6 +493,7 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
       agyEffortPolicy: document.getElementById("me-agy-effort")?.value || "auto",
       promptHygiene: Boolean(document.getElementById("me-prompt-hygiene")?.checked),
       injectRepoMap: document.getElementById("me-inject-repo-map") ? Boolean(document.getElementById("me-inject-repo-map").checked) : (prev.injectRepoMap !== false),
+      gitAutoCommit: document.getElementById("me-git-auto-commit") ? Boolean(document.getElementById("me-git-auto-commit").checked) : (prev.gitAutoCommit === true),
       maxAutoRetryRounds: prev.maxAutoRetryRounds || DEFAULT_COLLAB_ROUNDS,
       geminiWebEnabled: document.getElementById("me-gw-enabled") ? Boolean(document.getElementById("me-gw-enabled").checked) : (prev.geminiWebEnabled !== false),
       geminiWeb2Enabled: document.getElementById("me-gw2-enabled") ? Boolean(document.getElementById("me-gw2-enabled").checked) : (prev.geminiWeb2Enabled === true),
@@ -948,6 +954,19 @@ export function createEnginesPanel({ state, dispatch, dispatchBackground, getVie
                   </div>
                 </div>
               </details>
+              <div class="tp-sub-row">
+                <div class="tp-sub-main" data-gb-tip="${esc(t("eng.gitAutoCommitTip"))}">
+                  <div class="tp-sub-title">
+                    <span>${esc(t("eng.gitAutoCommit"))}</span>
+                    ${statusPill("me-status-git-commit", state.meConfig?.gitAutoCommit === true)}
+                    <span class="pill pill-muted">${esc(t("eng.gitAutoCommitScope"))}</span>
+                  </div>
+                </div>
+                <label class="toggle-switch toggle-switch-sm" title="${esc(t("eng.toggleGitAutoCommit"))}">
+                  <input type="checkbox" id="me-git-auto-commit" ${state.meConfig?.gitAutoCommit === true ? "checked" : ""} />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
               <div class="tp-sub-row">
                 <div class="tp-sub-main" data-gb-tip="${esc(t("eng.hygieneTip"))}">
                   <div class="tp-sub-title">

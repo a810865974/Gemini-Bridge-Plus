@@ -22,7 +22,7 @@ _workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="live-files")
 _jobs = {}
 _groups = OrderedDict()
 _host = OrderedDict()
-_HOST_ACTIONS = {"apply_patch", "patch_project_files", "write_file", "write_project_files"}
+_HOST_ACTIONS = {"apply_patch", "patch_project_files", "write_file", "write_project_files", "delete_file"}
 
 
 def files_rev():
@@ -44,6 +44,8 @@ class _File:
     digest: bytes | None = None
     rev: int = 0
     stats: tuple | None = None
+    file_status: str = ""
+    saved_rev: int = 0
 
 
 def _stamp(path):
@@ -166,15 +168,25 @@ class TaskFileIndex:
                 return
             f = self._files.setdefault(rel, _File())
             editing = state == "editing"
-            if editing != f.editing:
+            changed_editing = editing != f.editing
+            if changed_editing:
                 f.editing = editing
-                if editing and not f.rev:
+                if editing:
+                    f.saved_rev = f.rev
                     f.rev = _bump()
-                self._publish()
             if not editing:
+                prev_digest = f.digest
+                saved_rev = f.saved_rev
+                f.saved_rev = 0
                 f.stamp = None
                 self._retry.pop(rel, None)
                 self._check(path, rel, f)
+                if state == "failed" and saved_rev and f.digest == prev_digest and f.rev != saved_rev:
+                    f.rev = saved_rev
+                    self._publish()
+                    changed_editing = False
+            if changed_editing:
+                self._publish()
 
     def _check(self, path, rel, f):
         try:
@@ -214,9 +226,14 @@ class TaskFileIndex:
                 raw is not None and state == "present" and raw == before.encode("utf-8"))
         f.stamp = stamp
         new_digest = None if unchanged else digest
-        if new_digest == f.digest:
+        new_status = "" if unchanged else (
+            "created" if (state == "missing" and raw is not None)
+            else "deleted" if (state == "present" and raw is None)
+            else "modified"
+        )
+        if new_digest == f.digest and new_status == f.file_status:
             return
-        f.digest, f.stats = new_digest, None
+        f.digest, f.stats, f.file_status = new_digest, None, new_status
         f.rev = _bump()
         self._publish()
         after = diff._decode_text_bytes(raw or b"")
@@ -234,12 +251,16 @@ class TaskFileIndex:
                 return
             if baseline[1] == "unknown":
                 self._retry[rel] = time.monotonic() + 10
+                self._publish()
                 return
             self.cache.setdefault(rel, baseline)
             f = self._files.get(rel)
             if f is not None:
+                prev_rev = f.rev
                 f.stamp = None
                 self._check(path, rel, f)
+                if f.rev == prev_rev:
+                    self._publish()
 
     def _stats(self, f, rev, before, after):
         if max(len(before.splitlines()), len(after.splitlines())) > diff.MAX_LIVE_DIFF_LINES:
@@ -269,8 +290,10 @@ class TaskFileIndex:
         with self._lock:
             result = []
             for rel, f in self._files.items():
-                if f.editing or f.digest is not None:
+                if f.editing or f.digest is not None or rel in self._loading:
                     item = dict(path=rel, state="editing" if f.editing else "edited", rev=f.rev)
+                    if f.file_status:
+                        item["fileStatus"] = f.file_status
                     if f.stats is not None:
                         item.update(added=f.stats[0], removed=f.stats[1])
                     result.append(item)

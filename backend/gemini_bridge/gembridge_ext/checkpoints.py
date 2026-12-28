@@ -543,17 +543,19 @@ class CheckpointStore:
                     if p.is_file():
                         with p.open("rb") as source:
                             after_hash = hashlib.file_digest(source, "sha256").hexdigest()
+                        edited_at_ns = int(p.stat().st_mtime_ns)
                     elif p.exists() or (not f["existed"] and p not in original_paths):
                         continue
                     else:
                         after_hash = None
+                        edited_at_ns = time.time_ns()
                 except OSError:
                     if p in original_paths:
                         files.append(f)
                     continue
                 if prune_unchanged and after_hash == f.get("sha256"):
                     continue
-                files.append({**f, "after_sha256": after_hash})
+                files.append({**f, "after_sha256": after_hash, "edited_at_ns": edited_at_ns})
             if rec is None:
                 if not files:
                     return None
@@ -674,14 +676,26 @@ class CheckpointStore:
                 continue
         records.sort(key=lambda r: (str(r.get("createdAt") or ""), r.get("ts") or 0))
         earliest_by_path: dict[str, dict[str, Any]] = {}
+        latest_order_by_path: dict[str, tuple[float, int, int]] = {}
+        seq = 0
         for rec in records:
+            rec_ts = float(rec.get("ts") or 0.0)
             for f in rec.get("files", []):
                 p = str(f.get("path") or "")
-                if p and p not in earliest_by_path:
+                if not p:
+                    continue
+                if p not in earliest_by_path:
                     earliest_by_path[p] = f
+                seq += 1
+                latest_order_by_path[p] = (rec_ts, int(f.get("edited_at_ns") or 0), seq)
 
+        ordered_items = sorted(
+            earliest_by_path.items(),
+            key=lambda kv: latest_order_by_path.get(kv[0], (0.0, 0, 0)),
+            reverse=True,
+        )
         diffs: list[dict[str, Any]] = []
-        for path_str, f in earliest_by_path.items():
+        for path_str, f in ordered_items:
             p = Path(path_str)
             existed_before = bool(f.get("existed", True))
             exists_now = p.is_file()

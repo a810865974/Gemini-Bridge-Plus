@@ -467,83 +467,6 @@
     }
   }
 
-  let _moduleDialogOpening = null;
-  async function openModuleDialog({ confirmModuleKey: id, confirmModuleChat: chatId, confirmModuleProject: proj }) {
-    if (!proj || proj === "__unassigned__") return;
-    const findGroup = () => state.opsGroups.find(g => g.id === id && (g.chatId || "") === chatId
-      && (g.projectId || g.project || "") === proj);
-    const group = findGroup();
-    if (!group || _moduleDialogOpening || document.querySelector(".hud-module-dialog")) return;
-    const en = state.lang === "en";
-    const dialog = document.createElement("dialog");
-    dialog.className = "hud-module-dialog";
-    dialog.setAttribute("aria-label", en ? "Assign feature" : "功能归属");
-    let loadTimer, closing = false;
-    const duration = (key, fallback) => {
-      const ms = parseFloat(getComputedStyle(document.body).getPropertyValue("--anim-" + key));
-      return Number.isFinite(ms) ? ms : fallback;
-    };
-    const showDialog = () => {
-      if (dialog.open || closing) return;
-      document.body.appendChild(dialog);
-      dialog.showModal();
-      void dialog.offsetWidth;
-      dialog.classList.add("is-open");
-    };
-    const release = () => {
-      if (_moduleDialogOpening === dialog) _moduleDialogOpening = null;
-    };
-    const closeDialog = () => {
-      if (closing) return;
-      closing = true;
-      release();
-      dialog.classList.remove("is-open");
-      if (!dialog.open) return dialog.remove();
-      const delay = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 :
-        Math.max(duration("fast", 140), duration("drawer", 320));
-      if (delay) setTimeout(() => dialog.close(), delay);
-      else dialog.close();
-    };
-    dialog.onclose = () => { closing = true; release(); dialog.remove(); };
-    dialog.onclick = e => { if (e.target === dialog) closeDialog(); };
-    dialog.addEventListener("cancel", e => { e.preventDefault(); closeDialog(); });
-    const failure = en ? "Assignment failed" : "功能归属失败";
-    _moduleDialogOpening = dialog;
-    try {
-      const pending = aiSummary?.featureOptions(proj);
-      loadTimer = setTimeout(() => {
-        dialog.textContent = en ? "Loading…" : "加载中…";
-        showDialog();
-      }, duration("load-delay", 150));
-      const options = (await pending) || [];
-      clearTimeout(loadTimer);
-      if (closing) return;
-      dialog.innerHTML = `<form>${aiSummary.assignmentHtml(group, options, true)}
-        <output role="alert"></output></form>`;
-      const form = dialog.querySelector("form");
-      form.querySelector('[name="cancel"]').onclick = closeDialog;
-      aiSummary.bindAssignment(form, async choice => {
-        if (closing || form.inert) return;
-        form.inert = true;
-        try {
-          const result = await dispatch("memory.card.confirm_module", { projectId: proj, cardId: group.id,
-            cardKey: group.orgKey || group.id, turnId: group.turnId || "", chatId, ...choice });
-          if (!result.ok || result.data?.ok === false) throw new Error(result.error?.message || result.data?.error?.message || failure);
-          Object.assign(findGroup() || group, aiSummary.confirmedAssignment(result.data, choice));
-          _hudStateEpoch += 1;
-          renderOpsGroups();
-          closeDialog();
-          toast(en ? "Feature assigned" : "已确认功能归属");
-        } catch (err) { form.querySelector("output").textContent = err.message; form.inert = false; }
-      }, group.needsModuleConfirm ? group.suggestedModules || [] : []);
-      showDialog();
-    } catch (err) {
-      if (!closing) { closeDialog(); toast(err.message, true); }
-    } finally {
-      clearTimeout(loadTimer);
-      release();
-    }
-  }
   function bindEvents() {
     document.getElementById("btn-hud-memory").addEventListener("click", async () => {
       try {
@@ -836,7 +759,23 @@
     document.body.addEventListener("click", async (e) => {
       if (!e.target.closest("#hud-ctx-menu")) hideCtxMenu();
       const bubble = e.target.closest(".hud-module-bubble");
-      if (bubble) { e.stopPropagation(); return openModuleDialog(bubble.dataset); }
+      if (bubble) {
+        e.stopPropagation();
+        const cardEl = bubble.closest(".tl-card");
+        if (cardEl) {
+          aiSummary?.open({
+            scope: "card",
+            mode: cardEl.dataset.hasAiSummary === "1" ? "view" : "generate",
+            key: cardEl.dataset.ctxCardKey || "",
+            cardId: cardEl.dataset.ctxCardId || "",
+            title: cardEl.dataset.ctxCardTitle || "",
+            turnId: cardEl.dataset.ctxTurnId || "",
+            chatId: cardEl.dataset.ctxChatId || "",
+            projectId: cardEl.dataset.ctxProjectId || "",
+          });
+        }
+        return;
+      }
       const openArchBtn = e.target.closest("[data-open-archive]");
       if (openArchBtn) {
         await openArchiveViewer();

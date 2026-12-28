@@ -12,7 +12,7 @@ const diffSource = readFileSync(new URL("../desktop_ui_v2/task_detail_diff.js", 
 // Expose the closure only in the VM, leaving the WebView boot handler idle.
 const exposedDetail = detailSource.replace(/\}\)\(\);\s*$/, `
   return { catchUpChat, loadOlderChat, state, renderSidebar, renderMain, renderLoadingSkeleton, prepareTaskSwitch, applyLive, fetchLiveFileDiff,
-    selectView, selectedHistoryPath, restoreHistorySelection, loadFull };
+    selectView, selectedHistoryPath, restoreHistorySelection, loadFull, isTestFilePath, buildSidebarFiles };
 })();`);
 
 test("memory detail IDs route to ops.detail and ordinary IDs use timeline.get", async () => {
@@ -137,11 +137,11 @@ test("pruned snapshots leave clickable history records after loading", () => {
   state.diffsLoading = false;
   renderSidebar();
   assert.equal(fileCount.textContent, "2");
-  assert.match(list.innerHTML, /a\.js[\s\S]*b\.js/);
+  assert.match(list.innerHTML, /b\.js[\s\S]*a\.js/);
   assert.doesNotMatch(list.innerHTML, /td-diff-stats|\+0|-0/);
   const views = [...list.innerHTML.matchAll(/data-view="([^"]+)"/g)].map(m => m[1]);
-  assert.deepEqual(views, ["histfile:0", "histfile:1"]);
-  selectView(views[1]);
+  assert.deepEqual(views, ["histfile:1", "histfile:0"]);
+  selectView(views[0]);
   assert.match(main.innerHTML, /src\/b\.js/);
   assert.match(main.innerHTML, /该任务的改前快照已过期或已被清理，仅保留历史变更文件记录。/);
   state.card.steps[0].changedFiles[0] = "src/c.js";
@@ -939,11 +939,50 @@ test("distinct relative paths with shared suffixes are not falsely deduplicated"
   renderSidebar();
   assert.equal(fileCount.textContent, "4");
   const views = [...list.innerHTML.matchAll(/data-view="(histfile:\d+)"/g)].map((m) => m[1]);
-  assert.deepEqual(views, ["histfile:0", "histfile:1", "histfile:2", "histfile:3"]);
+  assert.deepEqual(views, ["histfile:3", "histfile:2", "histfile:1", "histfile:0"]);
   state.diffs = [{ path: "C:/repo/src/a.py", name: "a.py", status: "modified", diff: "" }];
   state.card.changedFiles = ["src/a.py", "README.md", "docs/README.md"];
   renderSidebar();
   assert.equal(fileCount.textContent, "3");
   assert.match(list.innerHTML, /data-view="file:0"/);
-  assert.deepEqual(list.innerHTML.match(/histfile:\d+/g), ["histfile:1", "histfile:2"]);
+  assert.deepEqual(list.innerHTML.match(/histfile:\d+/g), ["histfile:2", "histfile:1"]);
+});
+
+test("no card.files leak, reverse live order, live fileStatus, and prod/test filter linkage", () => {
+  const { state, list, fileCount, renderSidebar, isTestFilePath } = fixture();
+  assert.equal(isTestFilePath("backend/tests/test_a.py"), true);
+  assert.equal(isTestFilePath("extension/test_frontend.mjs"), true);
+  assert.equal(isTestFilePath("src/foo.spec.ts"), true);
+  assert.equal(isTestFilePath("pytest.ini"), false);
+  assert.equal(isTestFilePath("vitest.config.ts"), false);
+  assert.equal(isTestFilePath("src/app.py"), false);
+  // Running task suppresses history fallback & card.files never leaks.
+  state.diffs = [];
+  state.card = { id: "ops_r", kind: "ops", isActive: true, fileCount: 9, files: ["a.py"], changedFiles: ["b.py"], steps: [] };
+  renderSidebar();
+  assert.equal(fileCount.textContent, "0");
+  assert.doesNotMatch(list.innerHTML, /a\.py|b\.py/);
+  // Completed with complete snapshots suppresses history fallback even if diffs is empty.
+  state.card = { id: "ops_c", kind: "ops", isActive: false, checkpointIds: ["cp1"], files: ["a.py"], changedFiles: ["b.py"], steps: [] };
+  state.loadedCheckpointIds = ["cp1"];
+  renderSidebar();
+  assert.equal(fileCount.textContent, "0");
+  // Live sorting (editing first, rev desc) + live fileStatus + filter counts.
+  state.card = {
+    id: "ops_l", kind: "ops", isActive: true, steps: [],
+    liveChangedFiles: [
+      { path: "src/old.py", state: "edited", fileStatus: "deleted", rev: 2, added: 0, removed: 5 },
+      { path: "backend/tests/test_x.py", state: "editing", fileStatus: "created", rev: 1, added: 4, removed: 0 },
+      { path: "src/new.py", state: "edited", fileStatus: "created", rev: 5, added: 10, removed: 0 },
+    ],
+  };
+  renderSidebar();
+  assert.deepEqual([...list.innerHTML.matchAll(/data-view="(livefile:\d+)"/g)].map(m => m[1]), ["livefile:1", "livefile:2", "livefile:0"]);
+  assert.match(list.innerHTML, /td-file-editing[\s\S]*test_x\.py/);
+  assert.match(list.innerHTML, /td-file-added[\s\S]*\+ new\.py/);
+  assert.match(list.innerHTML, /td-file-deleted[\s\S]*- old\.py/);
+  state.fileFilter = { prod: true, test: false };
+  renderSidebar();
+  assert.equal(fileCount.textContent, "2/3");
+  assert.doesNotMatch(list.innerHTML, /test_x\.py/);
 });

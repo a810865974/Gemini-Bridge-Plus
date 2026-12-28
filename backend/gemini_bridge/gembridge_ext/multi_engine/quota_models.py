@@ -230,18 +230,17 @@ class QuotaModelsManager:
                 return False
 
     def get_pilot_guard_watermark(self, cfg: dict[str, Any] | None = None) -> str:
-        active_cfg = cfg if isinstance(cfg, dict) else get_multi_engine_config(self._state)
-        quotas = self._mgr._get_latest_5h_quotas() if self._mgr is not None else self.get_latest_5h_quotas()
-        web_any_on = bool(active_cfg.get("geminiWebEnabled", True) or active_cfg.get("geminiWeb2Enabled", False))
+        c = cfg if isinstance(cfg, dict) else get_multi_engine_config(self._state)
+        q = self._mgr._get_latest_5h_quotas() if self._mgr is not None else self.get_latest_5h_quotas()
         return format_pilot_guard_watermark(
-            codex_5h=quotas.get("codex"),
-            agy_5h=quotas.get("agy"),
-            codex_enabled=bool(active_cfg.get("codexEnabled", True)),
-            agy_enabled=bool(active_cfg.get("agyEnabled", True)),
-            gemini_web_enabled=web_any_on,
-            copilot_web_enabled=bool(active_cfg.get("copilotWebEnabled", True)),
-            closed_loop_review=active_cfg.get("geminiWebClosedLoopReview", "smart"),
-            copilot_closed_loop_review=active_cfg.get("copilotWebClosedLoopReview", "smart"),
+            codex_5h=q.get("codex"), agy_5h=q.get("agy"),
+            codex_enabled=bool(c.get("codexEnabled", True)), agy_enabled=bool(c.get("agyEnabled", True)),
+            gemini_web_enabled=bool(c.get("geminiWebEnabled", True) or c.get("geminiWeb2Enabled", False)),
+            copilot_web_enabled=bool(c.get("copilotWebEnabled", True)),
+            closed_loop_review=c.get("geminiWebClosedLoopReview", "smart"),
+            copilot_closed_loop_review=c.get("copilotWebClosedLoopReview", "smart"),
+            codex_auto_call=bool(c.get("codexAutoCall", True)), agy_auto_call=bool(c.get("agyAutoCall", True)),
+            git_auto_commit=bool(c.get("gitAutoCommit", False)),
         )
 
     def merge_quota_snapshot(

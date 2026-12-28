@@ -92,16 +92,30 @@ class ProjectTrash:
                         "instruction":"Show the exact path; only trash after the user confirms this file."}
             if record[4] != digest:
                 raise ValueError("File content no longer matches the preview.")
-            if (state_dir := getattr(self.projects, "state_dir", None)) is not None:
-                from .gembridge_ext.checkpoints import record_before_edit
+            cid = None
+            state_dir = getattr(self.projects, "state_dir", None)
+            if state_dir is not None:
+                from .gembridge_ext.checkpoints import CheckpointStore, record_before_edit
+                from .gembridge_ext.live_file_index import host_finish
 
-                record_before_edit(
+                cid = record_before_edit(
                     [path],
                     action="delete_file",
                     project=project_id,
                     directory=state_dir,
                 )
-            self.trash(path,parent)
+            try:
+                self.trash(path, parent)
+            except Exception:
+                if cid:
+                    host_finish(cid, path, state="failed")
+                raise
+            if cid:
+                host_finish(cid, path, state="edited")
+                try:
+                    CheckpointStore(Path(state_dir) / "checkpoints").record_after_edit(cid)
+                except Exception:
+                    pass
             return {**info, "state":"trashed","recovery":"Restore from the owner's desktop Trash."}
 
 

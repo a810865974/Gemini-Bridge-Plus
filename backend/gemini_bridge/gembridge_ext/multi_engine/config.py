@@ -148,6 +148,7 @@ def _sanitize_config(raw: dict[str, Any] | None, existing: dict[str, Any] | None
         "geminiWebChromePath": _web_path("geminiWebChromePath"),
         "promptHygiene": _bool("promptHygiene"),
         "injectRepoMap": _bool("injectRepoMap"),
+        "gitAutoCommit": _bool("gitAutoCommit"),
         "maxAutoRetryRounds": max_auto_retry,
     }
 

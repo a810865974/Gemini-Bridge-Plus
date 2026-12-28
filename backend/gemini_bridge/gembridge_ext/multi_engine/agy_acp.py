@@ -243,7 +243,23 @@ def _choose_permission_outcome(params: dict[str, Any], *, readonly: bool) -> dic
     return {"outcome": {"outcome": "cancelled"}} if readonly else {"outcome": {"outcome": "selected", "optionId": parsed[0][0] if parsed else "allow_once"}}
 
 
-def _collect_acp_file_paths(args: dict[str, Any], locations: list[str], content: Any) -> list[str]:
+def _is_agy_file_tool_name(name: str) -> bool:
+    raw = str(name or "").strip().lower()
+    if not raw:
+        return False
+    head = raw.split("(", 1)[0].strip().rsplit("/", 1)[-1].rsplit(":", 1)[-1].strip()
+    stripped = re.sub(r"^mcp_+(?:[^_]+_+)?", "", head)
+    if raw in _AGY_FILE_TOOLS or head in _AGY_FILE_TOOLS or stripped in _AGY_FILE_TOOLS:
+        return True
+    if stripped.startswith("fast_") and stripped[5:] in _AGY_FILE_TOOLS:
+        return True
+    return any(stripped.endswith("_" + t) or stripped.endswith("__" + t) for t in (
+        "apply_edits", "write_file", "edit_file", "write_to_file", "replace_file_content",
+        "multi_replace_file_content", "apply_patch", "delete_file", "move_file",
+    ))
+
+
+def _collect_acp_file_paths(args: dict[str, Any], locations: list[str], content: Any, out_dict: dict[str, Any] | None = None) -> list[str]:
     paths = list(_extract_agy_file_paths(args))
     for loc in locations:
         if loc and loc not in paths:
@@ -251,12 +267,15 @@ def _collect_acp_file_paths(args: dict[str, Any], locations: list[str], content:
     for item in (content if isinstance(content, list) else ()):
         if isinstance(item, dict) and item.get("type") == "diff" and (p := str(item.get("path") or "").strip()) and p not in paths:
             paths.append(p)
+    for p in (_extract_agy_file_paths(out_dict) if isinstance(out_dict, dict) and out_dict else ()):
+        if p not in paths:
+            paths.append(p)
     return paths
 
 
 def _handle_acp_tool_call(turn: TurnRuntime, update: dict[str, Any], kind: str, tool_calls: dict[str, dict[str, Any]]) -> bool:
     tc_id = str(update.get("toolCallId") or update.get("id") or "").strip()
-    default_state = {"name": "", "kind": "", "args": {}, "locations": [], "started": False}
+    default_state = {"name": "", "kind": "", "args": {}, "locations": [], "paths": [], "started": False}
     state = tool_calls.setdefault(tc_id, default_state) if tc_id else default_state
     meta = update.get("_meta") if isinstance(update.get("_meta"), dict) else {}
     raw_name = update.get("toolName") or update.get("name") or meta.get("toolName") or update.get("title")
@@ -265,12 +284,12 @@ def _handle_acp_tool_call(turn: TurnRuntime, update: dict[str, Any], kind: str, 
     if raw_kind := str(update.get("kind") or "").strip().lower():
         state["kind"] = raw_kind
     raw_input = update.get("rawInput") if "rawInput" in update else update.get("input")
-    if isinstance(raw_input, dict):
-        state["args"] = raw_input
+    if isinstance(raw_input, dict) and raw_input:
+        state["args"] = {**state["args"], **raw_input}
     elif isinstance(raw_input, str) and raw_input.strip().startswith("{"):
         try:
-            if isinstance(parsed_in := json.loads(raw_input), dict):
-                state["args"] = parsed_in
+            if isinstance(parsed_in := json.loads(raw_input), dict) and parsed_in:
+                state["args"] = {**state["args"], **parsed_in}
         except json.JSONDecodeError:
             pass
     for item in (update.get("locations") if isinstance(update.get("locations"), list) else ()):
@@ -282,9 +301,11 @@ def _handle_acp_tool_call(turn: TurnRuntime, update: dict[str, Any], kind: str, 
     args = state["args"] if isinstance(state["args"], dict) else {}
     status = str(update.get("status") or ("in_progress" if kind == "tool_call" else "")).strip().lower()
     completed, failed = status in ("completed", "done", "finished", "success"), status in ("failed", "error", "cancelled", "canceled")
+    raw_content = update.get("content")
+    has_diff_content = isinstance(raw_content, list) and any(isinstance(i, dict) and i.get("type") == "diff" for i in raw_content)
+    is_file_tool = _is_agy_file_tool_name(name) or tc_kind in ("edit", "delete", "move") or has_diff_content
     cmd = args.get("CommandLine") or args.get("command") or args.get("command_line") or args.get("cmd")
-    is_cmd = tc_kind == "execute" or bool(cmd) or name.lower() in _ACP_CMD_TOOLS
-    is_file_tool = name.lower() in _AGY_FILE_TOOLS or tc_kind in ("edit", "delete", "move")
+    is_cmd = not is_file_tool and (tc_kind == "execute" or bool(cmd) or name.lower() in _ACP_CMD_TOOLS)
     raw_out = update.get("rawOutput") if "rawOutput" in update else update.get("output")
     out_dict = raw_out if isinstance(raw_out, dict) else {}
     content_text = _extract_content_text(update)
@@ -315,7 +336,10 @@ def _handle_acp_tool_call(turn: TurnRuntime, update: dict[str, Any], kind: str, 
             progress("command", command=cmd or name, name=name, started=started)
         return True
 
-    tool_paths = _collect_acp_file_paths(args, state["locations"], update.get("content"))
+    for p in _collect_acp_file_paths(args, state["locations"], raw_content, out_dict):
+        if p not in state["paths"]:
+            state["paths"].append(p)
+    tool_paths = list(state["paths"])
     if is_file_tool:
         fstate = "failed" if (failed or error_val) else ("edited" if completed else "editing")
         for path in tool_paths:

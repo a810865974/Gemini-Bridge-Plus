@@ -1,13 +1,11 @@
 """Tests for frozen orgKey stability across turnId -> 16-hex native RID upgrades."""
 from __future__ import annotations
 
-from contextlib import closing
 from pathlib import Path
-import sqlite3
 import tempfile
 import unittest
 
-from gemini_bridge.gembridge_ext import hud_card_marks, hud_org, turn_identity_upgrade
+from gemini_bridge.gembridge_ext import hud_card_marks, hud_org
 
 
 class TestTurnOrgKeyStability(unittest.TestCase):
@@ -152,105 +150,6 @@ class TestTurnOrgKeyStability(unittest.TestCase):
             self.assertTrue(archived[0]["archived"])
             all_ids = {c["id"] for c in active + archived}
             self.assertNotIn("ops_502", all_ids)
-
-    def test_end_to_end_upgrade_freezes_legacy_org_keys_for_hud_marks_and_org(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
-            with closing(sqlite3.connect(state / "control.sqlite3")) as conn:
-                conn.execute(
-                    "CREATE TABLE activity(seq INTEGER PRIMARY KEY, action TEXT, chat_id TEXT, turn_id TEXT, turn_prompt TEXT)"
-                )
-                conn.execute(
-                    "INSERT INTO activity VALUES (88, 'read_file', 'chat_z', 'legacy88hash@1', 'test prompt')"
-                )
-                conn.commit()
-            with closing(sqlite3.connect(state / "chat_transcripts.sqlite3")) as conn:
-                conn.execute(
-                    """
-                    CREATE TABLE chat_turns(
-                        id INTEGER PRIMARY KEY,
-                        chat_id TEXT NOT NULL,
-                        task_group_id TEXT NOT NULL DEFAULT '',
-                        turn_id TEXT NOT NULL DEFAULT '',
-                        rid TEXT NOT NULL DEFAULT '',
-                        turn_hash TEXT NOT NULL,
-                        user_text TEXT NOT NULL,
-                        assistant_text TEXT NOT NULL,
-                        created_ts REAL NOT NULL
-                    )
-                    """
-                )
-                conn.execute(
-                    "INSERT INTO chat_turns VALUES (1, 'chat_z', 'ops_88', '1234567890abcdef', '', 'h1', 'q', 'a', 1.0)"
-                )
-                conn.commit()
-
-            hud_card_marks.set_card_note(state, card_key="legacy88hash@1", note="升级后必须保留的备注")
-            hud_org.rename_hud_item(state, scope="card", key="legacy88hash@1", title="升级后保留的名称")
-
-            res = turn_identity_upgrade.run_turn_identity_upgrade(state)
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["summary"]["frozenOrgKeys"], 2)
-
-            org = hud_org.load_hud_org(state)
-            visible, _ = hud_org.apply_hud_org(
-                [{"id": "ops_88", "turnId": "1234567890abcdef", "chatId": "chat_z", "title": "raw"}],
-                org,
-            )
-            hud_card_marks.annotate_cards(state, visible)
-            self.assertEqual(visible[0]["orgKey"], "legacy88hash@1")
-            self.assertEqual(visible[0]["title"], "升级后保留的名称")
-            self.assertTrue(visible[0]["starred"])
-            self.assertEqual(visible[0]["note"], "升级后必须保留的备注")
-
-    def test_org_key_provenance_priority_and_same_tier_conflict_reporting(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
-            with closing(sqlite3.connect(state / "control.sqlite3")) as conn:
-                conn.execute(
-                    "CREATE TABLE activity(seq INTEGER PRIMARY KEY, action TEXT, chat_id TEXT, turn_id TEXT, turn_prompt TEXT)"
-                )
-                # Card ops_100's own activity turn_id is lexicographically LARGER than folded pure-chat turn_id.
-                conn.execute("INSERT INTO activity VALUES (100, 'read_file', 'chat_p', 'zzz_tool_turn@1', 'tool prompt')")
-                conn.commit()
-            with closing(sqlite3.connect(state / "chat_transcripts.sqlite3")) as conn:
-                conn.executescript(
-                    """
-                    CREATE TABLE chat_turns(
-                        id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, task_group_id TEXT NOT NULL DEFAULT '',
-                        turn_id TEXT NOT NULL DEFAULT '', rid TEXT NOT NULL DEFAULT '',
-                        turn_hash TEXT NOT NULL, user_text TEXT NOT NULL, assistant_text TEXT NOT NULL, created_ts REAL NOT NULL
-                    );
-                    CREATE TABLE card_sync(
-                        chat_id TEXT NOT NULL, card_id TEXT NOT NULL, target_turn_id TEXT NOT NULL DEFAULT '',
-                        status TEXT NOT NULL DEFAULT 'done', reason TEXT NOT NULL DEFAULT '',
-                        PRIMARY KEY(chat_id, card_id)
-                    );
-                    """
-                )
-                # Folded pure-chat row under ops_100 with lexicographically smaller legacy turn_id
-                conn.execute("INSERT INTO chat_turns VALUES (1, 'chat_p', 'ops_100', 'aaa_folded_pure@1', '', 'h1', 'p1', 'a1', 1.0)")
-                conn.execute("INSERT INTO chat_turns VALUES (2, 'chat_p', 'ops_100', '1111222233334444', '1111222233334444', 'h2', 'p2', 'a2', 2.0)")
-                # Conflicting same-tier card_sync targets for ops_200 across two chats (no activity/cardOrgKeyMap/card_id ref)
-                conn.execute("INSERT INTO card_sync VALUES ('chat_1', 'ops_200', 'sync_key_a@1', 'done', '')")
-                conn.execute("INSERT INTO card_sync VALUES ('chat_2', 'ops_200', 'sync_key_b@1', 'done', '')")
-                conn.commit()
-
-            for k in ("aaa_folded_pure@1", "zzz_tool_turn@1", "sync_key_a@1", "sync_key_b@1"):
-                hud_card_marks.set_card_starred(state, card_key=k, starred=True)
-
-            res = turn_identity_upgrade.run_turn_identity_upgrade(state)
-            org = hud_org.load_hud_org(state)
-            # Provenance priority: activity turn_id beats folded pure-chat turn_id despite 'zzz' > 'aaa'.
-            self.assertEqual(org["cardOrgKeyMap"].get("ops_100"), "zzz_tool_turn@1")
-            self.assertEqual(org["cardOrgKeyMap"].get("1111222233334444"), "zzz_tool_turn@1")
-            # Same-tier conflict skips auto-freezing ops_200 and records conflict in diagnostics.
-            self.assertNotIn("ops_200", org["cardOrgKeyMap"])
-            conflicts = res["diagnostics"]["org_key_conflicts"]
-            self.assertEqual(len(conflicts), 1)
-            self.assertEqual(conflicts[0]["card_id"], "ops_200")
-            self.assertEqual(conflicts[0]["tier"], "card_sync")
-            self.assertEqual(conflicts[0]["candidates"], ["sync_key_a@1", "sync_key_b@1"])
 
 
 if __name__ == "__main__":

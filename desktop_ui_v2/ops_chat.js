@@ -863,14 +863,18 @@
           const p = typeof item === "string" ? item.trim() : String(item?.path || "").trim();
           if (!p) continue;
           const st = typeof item === "object" && item?.state === "editing" ? "editing" : "edited";
+          const fs = typeof item === "object" && typeof item?.fileStatus === "string" ? item.fileStatus.trim().toLowerCase() : "";
           const key = normalizedPath(p);
           const prev = byPath.get(key);
-          if (!prev) byPath.set(key, { path: p, state: st });
-          else if (st === "editing") prev.state = "editing";
+          if (!prev) byPath.set(key, { path: p, state: st, fileStatus: fs });
+          else {
+            if (st === "editing") prev.state = "editing";
+            if (fs) prev.fileStatus = fs;
+          }
         }
         return [...byPath.values()];
       })();
-      const spinIconHtml = '<svg class="td-spin-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/><path d="M13.5 2.5v2.7h-2.7"/></svg>';
+      const pencilIconHtml = '<svg class="td-file-pill-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.6 2.4a1.6 1.6 0 0 1 2.2 2.2L5.5 12.9l-3 .8.8-3 8.3-8.3Z"/></svg>';
       const changedFilesHtml = changedFiles.length
         ? (() => {
           const rows = changedFiles.every(absolutePath)
@@ -907,13 +911,17 @@
             const rows = liveChangedFiles.map((entry) => {
               const norm = normalizedPath(entry.path);
               const lastSlash = norm.lastIndexOf("/");
-              return { full: entry.path, directory: norm.slice(0, lastSlash + 1), name: norm.slice(lastSlash + 1), state: entry.state };
+              return { full: entry.path, directory: norm.slice(0, lastSlash + 1), name: norm.slice(lastSlash + 1), state: entry.state, fileStatus: entry.fileStatus || "" };
             });
             const title = en ? `Editing files (${rows.length})` : `正在修改（${rows.length}）`;
             const pills = rows.map((row) => {
               const isEditing = row.state === "editing";
-              const cls = isEditing ? " td-file-pill-editing" : " td-file-pill-edited";
-              return `<span class="td-file-pill${cls}" title="${esc(row.full)}">${isEditing ? spinIconHtml : ""}<span>${esc(row.name)}</span></span>`;
+              const st = isEditing ? "" : (row.fileStatus || lookupFileStatus(row.full));
+              const isAdd = st === "created" || st === "new" || st === "added";
+              const isDel = st === "deleted" || st === "removed";
+              const cls = isEditing ? " td-file-pill-editing" : isAdd ? " td-file-pill-added" : isDel ? " td-file-pill-deleted" : "";
+              const prefix = isEditing ? "" : isAdd ? "+ " : isDel ? "- " : "";
+              return `<button type="button" class="td-file-pill${cls}" data-jump-file="${esc(row.full)}" title="${esc(row.full)}">${isEditing ? pencilIconHtml : ""}<span>${esc(prefix + row.name)}</span></button>`;
             }).join("");
             return `<div class="td-chat-changed-files">
               <div class="td-chat-changed-files-head td-chat-meta">${esc(title)}</div>

@@ -32,26 +32,29 @@
 }
 .mem-node:hover, button.mem-pill:hover { border-color: var(--info-text); }
 .mem-pill {
-  display: inline-block; max-width: 100%; border-radius: 14px; padding: 3px 8px;
-  border: 1px solid var(--border); background: var(--subtle-bg); color: var(--text-2);
-  font: 500 11.5px/1.4 var(--font-sans); overflow-wrap: anywhere;
+  display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box;
+  min-height: var(--pill-height, 22px); max-width: 100%; border-radius: var(--pill-radius, 999px);
+  padding: var(--pill-padding, 0 9px); border: 1px solid var(--border);
+  background: var(--subtle-bg); color: var(--text-2);
+  font: 500 var(--pill-font-size, 11.5px)/var(--pill-line-height, 1.35) var(--font-sans);
+  overflow-wrap: anywhere;
 }
 button.mem-pill { cursor: pointer; color: var(--info-text); }
 .mem-timeline .btn[data-action="thinking"]:hover { border-color: var(--info-text); }
 .mem-pill[data-tag] {
   --tag: var(--muted);
-  color: color-mix(in srgb, var(--tag) 58%, var(--text));
+  color: color-mix(in srgb, var(--tag) 48%, var(--text));
   background: color-mix(in srgb, var(--tag) 13%, transparent);
-  border-color: color-mix(in srgb, var(--tag) 32%, transparent);
+  border-color: transparent;
   font-weight: 600;
 }
-.mem-pill[data-tag="新增"] { --tag: var(--ok-dot); }
-.mem-pill[data-tag="删除"] { --tag: var(--err-dot); }
-.mem-pill[data-tag="修复"] { --tag: #f97316; }
-.mem-pill[data-tag="优化"] { --tag: #3b82f6; }
-.mem-pill[data-tag="重构"] { --tag: #a855f7; }
-.mem-pill[data-tag="UI调整"] { --tag: #06b6d4; }
-.mem-pill[data-tag="审核"] { --tag: #daa000; }
+.mem-pill[data-tag="新增"] { --tag: #16975d; }
+.mem-pill[data-tag="删除"] { --tag: #df4848; }
+.mem-pill[data-tag="修复"] { --tag: #de851b; }
+.mem-pill[data-tag="优化"] { --tag: #3983e8; }
+.mem-pill[data-tag="重构"] { --tag: #9460df; }
+.mem-pill[data-tag="UI调整"] { --tag: #d354a2; }
+.mem-pill[data-tag="审核"] { --tag: #139ca6; }
 .mem-star { color: var(--warn-dot); white-space: nowrap; }
 .mem-menu {
   position: fixed; inset: auto; margin: 0; padding: 5px; min-width: 134px; background: var(--card-bg);
@@ -68,7 +71,9 @@ button.mem-pill { cursor: pointer; color: var(--info-text); }
 .mem-timeline .card-head { gap: 8px; flex-wrap: wrap; }
 .mem-head-title { display: flex; align-items: center; gap: 8px; flex: 1 1 8em; min-width: 0; }
 .mem-head-day {
-  flex: none; padding: 2px 8px; border-radius: 12px; font-size: 11.5px; font-weight: 600;
+  display: inline-flex; align-items: center; justify-content: center; flex: none; box-sizing: border-box;
+  height: var(--pill-height, 22px); padding: var(--pill-padding, 0 9px); border-radius: var(--pill-radius, 999px);
+  font-size: var(--pill-font-size, 11.5px); font-weight: 600; line-height: var(--pill-line-height, 1.35);
   color: var(--text-2); background: var(--subtle-bg); border: 1px solid var(--border);
   font-variant-numeric: tabular-nums;
 }
@@ -91,12 +96,17 @@ button.mem-pill { cursor: pointer; color: var(--info-text); }
 @media (prefers-reduced-motion: reduce) {
   .mem-entry.is-located { animation: none; border-color: var(--info-border); background-color: var(--info-bg); }
 }
-.mem-entry .mem-row { gap: 5px; }
+.mem-entry .mem-row { gap: var(--pill-gap, 6px); }
 .mem-main { flex: 1 1 220px; min-width: 0; flex-wrap: nowrap; }
 .mem-main strong { min-width: 0; }
 .mem-main > span { flex: none; max-width: calc(65% - 5px); }
-.mem-main .mem-pill { padding: 2px 6px; }
+.mem-main .mem-pill { height: var(--pill-height, 22px); padding: var(--pill-padding, 0 9px); white-space: nowrap; }
 .mem-actions { margin-left: auto; }
+.mem-actions .btn-xs {
+  height: var(--pill-height, 22px); padding: var(--pill-padding, 0 9px);
+  font-size: var(--pill-font-size, 11.5px); line-height: var(--pill-line-height, 1.35);
+  box-sizing: border-box;
+}
 .mem-actions time { margin-left: 4px; min-width: 3.1em; text-align: right; font-variant-numeric: tabular-nums; }
 .mem-timeline [data-action="thinking"] { background: var(--info-bg); border-color: var(--info-border); color: var(--info-text); }
 .mem-card time { font-size: 11.5px; color: var(--text-2); }
@@ -127,9 +137,90 @@ button.mem-pill { cursor: pointer; color: var(--info-text); }
 .mem-assign nav { max-height: 28vh; overflow-y: auto; margin: 12px 0; }
 .mem-assign nav:empty { display: none; }
 .mem-assign button[type="submit"]:disabled { opacity: .5; cursor: default; }
-.mem-assign .mem-pill[aria-pressed="true"], .mem-owner .mem-pill {
+.mem-owner .mem-pill {
   background: var(--info-bg); border-color: var(--info-text); color: var(--info-text);
 }
-.mem-assign .mem-pill { white-space: normal; overflow-wrap: anywhere; }
+.mem-assign .mem-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: var(--card-bg);
+  border-color: var(--border);
+  color: var(--text-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.mem-assign .mem-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--hover-bg);
+  color: var(--text);
+}
+.mem-assign .mem-pill[name="suggest"] {
+  background: var(--subtle-bg);
+  border-style: dashed;
+  border-color: var(--border-strong);
+  color: var(--text-2);
+}
+.mem-assign .mem-pill[name="suggest"]:hover {
+  border-color: var(--border-strong);
+  background: var(--hover-bg);
+  color: var(--text);
+}
+.mem-assign .mem-pill[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--accent) 68%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+.mem-assign .mem-pill[aria-pressed="true"]::before {
+  content: "✓";
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+.mem-assign .mem-pill[aria-pressed="true"]:hover {
+  background: color-mix(in srgb, var(--accent) 22%, var(--card-bg));
+  border-color: var(--accent);
+  color: var(--text);
+}
+.mem-assign form > .mem-row:last-child { gap: 6px; }
+.mem-assign form > .mem-row:last-child .btn {
+  height: 26px;
+  padding: 0 12px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+.mem-assign form > .mem-row:last-child :is([type="submit"], [name="cancel"]) { min-width: 54px; }
+.mem-assign form > .mem-row:last-child [type="submit"] {
+  background: color-mix(in srgb, var(--ok-text) 14%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--ok-text) 42%, transparent);
+  color: var(--ok-text);
+  font-weight: 600;
+}
+.mem-assign form > .mem-row:last-child [type="submit"]:hover:enabled {
+  background: color-mix(in srgb, var(--ok-text) 21%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--ok-text) 62%, transparent);
+  color: var(--ok-text);
+}
+.mem-assign form > .mem-row:last-child [name="doc"] {
+  order: -1;
+  margin-right: auto;
+  padding: 0 9px;
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-2);
+}
+.mem-assign form > .mem-row:last-child [name="doc"]:hover {
+  background: var(--hover-bg);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
 .mem-assign label { display: block; margin-top: 14px; }
 .mem-dialog form { overflow-wrap: anywhere; }

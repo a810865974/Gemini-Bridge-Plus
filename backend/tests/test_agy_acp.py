@@ -646,6 +646,67 @@ class TestAgyAcpFallbacks(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_extract_agy_paths_and_acp_mcp_variants_empty_raw_input(self) -> None:
+        from gemini_bridge.gembridge_ext.multi_engine.agy_runner import _extract_agy_file_paths
+        from gemini_bridge.gembridge_ext.multi_engine.runtime import TurnRuntime
+
+        paths = _extract_agy_file_paths({
+            "cwd": "E:/repo/sub",
+            "edits": [{"path": "a.py"}],
+            "files": [{"path": "b.py"}],
+            "paths": ["c.py"],
+            "source": "old.py",
+            "destination": "new.py",
+        })
+        norm = [p.replace("\\", "/") for p in paths]
+        for expected in ("E:/repo/sub/a.py", "E:/repo/sub/b.py", "E:/repo/sub/c.py", "E:/repo/sub/old.py", "E:/repo/sub/new.py"):
+            self.assertIn(expected, norm)
+
+        file_events: list[dict] = []
+        turn = TurnRuntime(
+            "agy", "sid", "gemini-4-neon",
+            on_text=None, on_progress=None, on_event=None, on_token_usage=None,
+            on_file_changed=file_events.append,
+        )
+        tool_calls: dict[str, dict] = {}
+        # 1) MCP variant name + initial rawInput, then completed frame with empty rawInput: {}
+        agy_acp._handle_acp_tool_call(turn, {
+            "toolCallId": "tc1",
+            "toolName": "agy-fast_fast/apply_edits",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {"edits": [{"path": "src/app.py"}]},
+        }, "tool_call", tool_calls)
+        agy_acp._handle_acp_tool_call(turn, {
+            "toolCallId": "tc1",
+            "status": "completed",
+            "rawInput": {},
+        }, "tool_call_update", tool_calls)
+        # 2) Double-underscore MCP name + rawOutput path fallback
+        agy_acp._handle_acp_tool_call(turn, {
+            "toolCallId": "tc2",
+            "toolName": "mcp__agy-fast__fast_apply_edits",
+            "status": "completed",
+            "rawInput": {},
+            "rawOutput": {"files": [{"path": "src/out.py"}]},
+        }, "tool_call_update", tool_calls)
+        # 3) Unknown tool name but diff content triggers file_changed
+        agy_acp._handle_acp_tool_call(turn, {
+            "toolCallId": "tc3",
+            "toolName": "custom_tool",
+            "status": "completed",
+            "content": [{"type": "diff", "path": "src/diff.py"}],
+        }, "tool_call_update", tool_calls)
+        self.assertEqual(
+            [(e["path"], e["state"]) for e in file_events],
+            [
+                ("src/app.py", "editing"),
+                ("src/app.py", "edited"),
+                ("src/out.py", "edited"),
+                ("src/diff.py", "edited"),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

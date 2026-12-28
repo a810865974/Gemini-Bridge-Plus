@@ -850,7 +850,7 @@ class Permissions:
         _REDACT_EXEMPT_TOOLS = frozenset({
             "read_file", "project_inspect", "list_directory", "git_read",
             "read_image", "parse_doc", "apply_patch", "patch_project_files",
-            "write_file", "write_project_files",
+            "write_file", "write_project_files", "delete_file",
         })
         should_redact = name not in _REDACT_EXEMPT_TOOLS
         if should_redact and isinstance(raw, (dict, list, tuple, str)):

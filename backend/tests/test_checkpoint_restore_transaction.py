@@ -424,6 +424,40 @@ class CheckpointRestoreTransactionTests(unittest.TestCase):
             with self.subTest(failure_contract=mode):
                 self._assert_failure_contract(store, proj, cid, f_mod, f_new, raw_new, mode)
 
+    def test_diff_checkpoints_batch_orders_latest_edited_first(self) -> None:
+        import os
+
+        store, proj = self._new_env("diff_order")
+        fa = proj / "a.py"
+        fb = proj / "b.py"
+        fc = proj / "c.py"
+        fa.write_text("a0\n", encoding="utf-8")
+        fb.write_text("b0\n", encoding="utf-8")
+        fc.write_text("c0\n", encoding="utf-8")
+
+        cp1 = str(store.capture([fa, fb], action="edit", project="demo"))
+        fa.write_text("a1\n", encoding="utf-8")
+        fb.write_text("b1\n", encoding="utf-8")
+        os.utime(fa, ns=(1_700_000_001_000_000_000, 1_700_000_001_000_000_000))
+        os.utime(fb, ns=(1_700_000_002_000_000_000, 1_700_000_002_000_000_000))
+        store.record_after_edit(cp1)
+
+        cp2 = str(store.capture([fc, fa], action="edit", project="demo"))
+        fc.write_text("c1\n", encoding="utf-8")
+        fa.write_text("a2\n", encoding="utf-8")
+        os.utime(fc, ns=(1_700_000_003_000_000_000, 1_700_000_003_000_000_000))
+        os.utime(fa, ns=(1_700_000_004_000_000_000, 1_700_000_004_000_000_000))
+        store.record_after_edit(cp2)
+
+        res = store.diff_checkpoints_batch([cp1, cp2])
+        self.assertEqual([d["name"] for d in res["diffs"]], ["a.py", "c.py", "b.py"])
+        # Restore still uses earliest pre-image (a0, b0, c0).
+        restored = store.restore_checkpoints_batch([cp1, cp2], allowed_root=proj)
+        self.assertTrue(restored["ok"])
+        self.assertEqual(fa.read_text(encoding="utf-8"), "a0\n")
+        self.assertEqual(fb.read_text(encoding="utf-8"), "b0\n")
+        self.assertEqual(fc.read_text(encoding="utf-8"), "c0\n")
+
 
 if __name__ == "__main__":
     unittest.main()

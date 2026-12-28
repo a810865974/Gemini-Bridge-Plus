@@ -59,7 +59,7 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: var(--pill-gap, 6px);
 }
 .hud-ai-digest strong { flex-basis: 100%; font-size: 13px; line-height: 1.35; }
 .hud-ai-digest summary { color: var(--text-2); font-size: 11px; }
@@ -69,19 +69,23 @@
 .hud-ai-digest li::marker { color: var(--accent); }
 .hud-ai-tag, .hud-ai-owner-pill {
   --tone: var(--accent);
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--pill-height, 22px);
+  box-sizing: border-box;
+  font-size: var(--pill-font-size, 11.5px);
   font-weight: 600;
-  border-radius: 999px;
-  padding: 1px 8px;
+  line-height: var(--pill-line-height, 1.35);
+  border-radius: var(--pill-radius, 999px);
+  padding: var(--pill-padding, 0 9px);
   background: color-mix(in srgb, var(--tone) 13%, transparent);
   color: color-mix(in srgb, var(--tone) 48%, var(--text));
+  white-space: nowrap;
 }
 .hud-ai-owner-pill {
-  display: flex;
-  align-items: center;
   gap: 4px;
   max-width: 100%;
-  padding: 3px 9px;
   border: 1px solid color-mix(in srgb, var(--tone) 35%, transparent);
   cursor: pointer;
 }
@@ -135,12 +139,61 @@
 .hud-ai-assignment nav { flex-basis: 100%; }
 .hud-ai-assignment nav:empty { display: none; }
 .hud-ai-assignment button:disabled { opacity: .5; cursor: default; }
-.hud-ai-assignment nav button { border-radius: 999px; }
-.hud-ai-assignment button[name="suggest"] { color: var(--accent); background: var(--accent-soft); }
-.hud-ai-assignment button:is(:hover, [aria-pressed="true"], [aria-expanded="true"], [type="submit"]) {
-  color: var(--accent);
-  background: var(--accent-soft);
+.hud-ai-assignment nav button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 999px;
+  border-color: var(--border);
+  background: var(--card-bg);
+  color: var(--text-2);
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.hud-ai-assignment button:hover:not(:disabled),
+.hud-ai-assignment button[aria-expanded="true"] {
+  border-color: var(--border-strong);
+  background: var(--hover-bg);
+  color: var(--text);
+}
+.hud-ai-assignment button[name="suggest"] {
+  background: var(--subtle-bg);
+  border-style: dashed;
+  border-color: var(--border-strong);
+  color: var(--text-2);
+}
+.hud-ai-assignment nav button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--accent) 68%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+.hud-ai-assignment nav button[aria-pressed="true"]::before {
+  content: "✓";
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+.hud-ai-assignment nav button[aria-pressed="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 22%, var(--card-bg));
   border-color: var(--accent);
+  color: var(--text);
+}
+.hud-ai-assignment button[name="doc"] {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-2);
+}
+.hud-ai-assignment button[type="submit"] {
+  background: color-mix(in srgb, var(--ok-text) 14%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--ok-text) 42%, transparent);
+  color: var(--ok-text);
+  font-weight: 600;
+  padding: 4px 10px;
+}
+.hud-ai-assignment button[type="submit"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ok-text) 21%, var(--card-bg));
+  border-color: color-mix(in srgb, var(--ok-text) 62%, transparent);
+  color: var(--ok-text);
 }
 
 .hud-ai-summary-status {
@@ -185,4 +238,12 @@
   gap: 6px;
 }
 #hud-ai-summary-owner-wrap { min-width: 0; max-width: 70%; }
-#hud-ai-summary-jump { margin-left: auto; flex: none; }
+#hud-ai-summary-jump {
+  margin-left: auto;
+  flex: none;
+  height: var(--pill-height, 22px);
+  padding: var(--pill-padding, 0 9px);
+  font-size: var(--pill-font-size, 11.5px);
+  line-height: var(--pill-line-height, 1.35);
+  box-sizing: border-box;
+}

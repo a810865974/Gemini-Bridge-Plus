@@ -1111,8 +1111,12 @@ def read_ops(
     if card and card.get("id"):
         live_file_index.register_group(cp_store, card)
     diffs: list[dict[str, Any]] = []
+    extra: dict[str, Any] = {}
     include_diffs = request.get("includeDiffs") is not False
     if include_diffs and card and card.get("checkpointIds"):
         diff_res = cp_store.diff_checkpoints_batch(card["checkpointIds"])
-        diffs = (diff_res.get("diffs") or []) if isinstance(diff_res, dict) else []
-    return {"card": card, "diffs": diffs, **_detail_chat_payload(directory, card)}
+        if isinstance(diff_res, dict):
+            diffs = diff_res.get("diffs") or []
+            if isinstance(diff_res.get("checkpointIds"), list):
+                extra["checkpointIds"] = diff_res["checkpointIds"]
+    return {"card": card, "diffs": diffs, **extra, **_detail_chat_payload(directory, card)}

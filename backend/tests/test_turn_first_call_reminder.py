@@ -26,7 +26,8 @@ class TestTurnFirstCallReminder(unittest.TestCase):
             ):
                 r1 = dg.attach_turn_first_call_reminder(state, raw={"ok": True})
                 r2 = dg.attach_turn_first_call_reminder(state, raw={"ok": True})
-            self.assertEqual(r1.get("dispatchReminder"), dg.TURN_DISPATCH_REMINDER)
+            self.assertTrue(str(r1.get("dispatchReminder") or "").startswith(dg.TURN_DISPATCH_REMINDER))
+            self.assertIn("[POLICY]", str(r1.get("dispatchReminder") or ""))
             self.assertIn("[PILOT_GUARD |", str(r1.get("pilotGuard") or ""))
             self.assertNotIn("dispatchReminder", r2)
             self.assertNotIn("pilotGuard", r2)
@@ -36,7 +37,7 @@ class TestTurnFirstCallReminder(unittest.TestCase):
                 return_value={"chatId": "chat-1", "turnId": "turn-b"},
             ):
                 r3 = dg.attach_turn_first_call_reminder(state, raw={"ok": True})
-            self.assertEqual(r3.get("dispatchReminder"), dg.TURN_DISPATCH_REMINDER)
+            self.assertTrue(str(r3.get("dispatchReminder") or "").startswith(dg.TURN_DISPATCH_REMINDER))
 
     def test_falls_back_to_session_token_when_turn_id_unavailable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -56,13 +57,17 @@ class TestTurnFirstCallReminder(unittest.TestCase):
             state = Path(tmp)
             self.assertEqual(dg.attach_turn_first_call_reminder(state, raw=[1, 2], turn_key="k0"), [1, 2])
             self.assertEqual(
-                dg.attach_turn_first_call_reminder(state, raw="plain", turn_key="k1"),
+                dg.attach_turn_first_call_reminder(None, raw="plain", turn_key="k1-none"),
                 f"plain\n{dg.TURN_DISPATCH_REMINDER}",
             )
+            plain_out = dg.attach_turn_first_call_reminder(state, raw="plain", turn_key="k1")
+            self.assertIn(dg.TURN_DISPATCH_REMINDER, plain_out)
+            self.assertIn("[POLICY]", plain_out)
+            self.assertIn("[PILOT_GUARD |", plain_out)
             raw = {"ok": True, "pilotGuard": "[PILOT_GUARD | custom]"}
             out = dg.attach_turn_first_call_reminder(state, raw=raw, turn_key="k2")
             self.assertEqual(out["pilotGuard"], "[PILOT_GUARD | custom]")
-            self.assertEqual(out["dispatchReminder"], dg.TURN_DISPATCH_REMINDER)
+            self.assertTrue(str(out["dispatchReminder"]).startswith(dg.TURN_DISPATCH_REMINDER))
             self.assertNotIn("dispatchReminder", raw)
 
     def test_cross_session_isolation_probe_error_combo_and_concurrency(self) -> None:

@@ -163,3 +163,71 @@ class LiveFileIndexTests(unittest.TestCase):
         result = live.get_group(self.state, card["id"]).file_diff(str(self.path))
         self.assertIn("-initial", result["diff"])
         self.assertIn("+two", result["diff"])
+
+    def test_file_status_second_edit_rev_and_loading_no_blink(self):
+        new_f = self.root / "created.py"
+        other_f = self.root / "other.py"
+        other_f.write_bytes(b"o1")
+        self.index.track([self.path, new_f, other_f])
+        new_f.write_bytes(b"hello\n")
+        self.index.hint(new_f, "edited")
+        snap = {i["path"]: i for i in self.index.snapshot()}
+        self.assertEqual(snap["created.py"]["fileStatus"], "created")
+        other_f.write_bytes(b"o2")
+        self.index.hint(other_f, "edited")
+        rev_other = {i["path"]: i for i in self.index.snapshot()}["other.py"]["rev"]
+        self.index.hint(new_f, "editing")
+        rev_reedit = {i["path"]: i for i in self.index.snapshot()}["created.py"]["rev"]
+        self.assertGreater(rev_reedit, rev_other)
+        self.index.hint(new_f, "edited")
+        self.path.unlink()
+        self.index.refresh()
+        snap2 = {i["path"]: i for i in self.index.snapshot()}
+        self.assertEqual(snap2["a.txt"]["fileStatus"], "deleted")
+        new_f.unlink()
+        self.index.refresh()
+        self.assertNotIn("created.py", {i["path"] for i in self.index.snapshot()})
+        # While async baseline is loading, file stays in snapshot without blinking away.
+        self.index._files["pending.py"] = live._File(editing=False, digest=None)
+        self.index._loading.add("pending.py")
+        self.assertIn("pending.py", {i["path"] for i in self.index.snapshot()})
+
+    def test_delete_file_trash_host_finish_and_after_edit(self):
+        from gemini_bridge.project_trash import ProjectTrash
+
+        class _FakeProjects:
+            def __init__(self, root, state_dir):
+                self._root = root
+                self.state_dir = state_dir
+            def select(self, project, worktree):
+                return ("p", None, self._root)
+            def path(self, checkout, value):
+                return (checkout / value).resolve()
+
+        self.assertIn("delete_file", live._HOST_ACTIONS)
+        store = CheckpointStore(self.state / "checkpoints")
+        trash_ok = ProjectTrash(_FakeProjects(self.root, self.state), trash=lambda p, _par: p.unlink())
+        prev = trash_ok.run("a.txt", "preview", None, "p", None)
+        res = trash_ok.run("a.txt", "trash", prev["confirmation_token"], "p", None)
+        self.assertEqual(res["state"], "trashed")
+        cps = store.list_checkpoints()
+        self.assertEqual(cps[0]["action"], "delete_file")
+        meta = store.get_checkpoint_meta(cps[0]["id"])
+        self.assertIsNone(meta["files"][0]["after_sha256"])
+        self.assertGreater(meta["files"][0]["edited_at_ns"], 0)
+        card = dict(id="ops_del", steps=[], isActive=True, checkpointIds=[cps[0]["id"]], checkpoints=cps)
+        live.register_group(store, card)
+        self.assertEqual(card["liveChangedFiles"][0]["state"], "edited")
+        self.assertEqual(card["liveChangedFiles"][0]["fileStatus"], "deleted")
+
+        b_path = self.root / "b.txt"
+        b_path.write_bytes(b"keep")
+        def _boom(_p, _par):
+            raise OSError("locked")
+        trash_fail = ProjectTrash(_FakeProjects(self.root, self.state), trash=_boom)
+        prev2 = trash_fail.run("b.txt", "preview", None, "p", None)
+        with self.assertRaises(OSError):
+            trash_fail.run("b.txt", "trash", prev2["confirmation_token"], "p", None)
+        cps2 = store.list_checkpoints()
+        fail_cid = next(c["id"] for c in cps2 if c["id"] != cps[0]["id"])
+        self.assertEqual(live._host[fail_cid][b_path].snapshot(), [])

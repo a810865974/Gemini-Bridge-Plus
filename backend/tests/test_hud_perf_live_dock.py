@@ -366,6 +366,23 @@ class TestLiveChangedFilesPipeline(unittest.TestCase):
                     root, {"jobId": "me_diff", "path": "../escape.py"}, get_multi_engine_manager=lambda _d: reg,
                 )
 
+    def test_delete_file_exempt_from_redaction_and_live_file_status(self) -> None:
+        from gemini_bridge.gembridge_ext.live_file_index import TaskFileIndex
+
+        # Ensure permission_engine exempts delete_file so confirmation_token is never masked.
+        src = (Path(__file__).resolve().parents[1] / "gemini_bridge" / "permission_engine.py").read_text(encoding="utf-8")
+        self.assertIn('"delete_file"', src[src.index("_REDACT_EXEMPT_TOOLS"):src.index("should_redact")])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            idx = TaskFileIndex(root)
+            self.addCleanup(idx.close)
+            f = root / "fresh.py"
+            idx.track([f])
+            f.write_text("x = 1\n", encoding="utf-8")
+            idx.hint(f, "edited")
+            snap = idx.snapshot()
+            self.assertEqual(snap[0]["fileStatus"], "created")
+
 
 class TestWin32DockMainWindowFilter(unittest.TestCase):
     def test_filters_popups_dialogs_and_prefers_foreground_over_larger_bg(self) -> None:

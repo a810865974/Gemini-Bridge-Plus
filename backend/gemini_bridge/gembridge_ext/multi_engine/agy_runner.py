@@ -105,23 +105,54 @@ _AGY_FILE_TOOLS = {
     "write_to_file", "replace_file_content", "multi_replace_file_content",
     "write_file", "edit_file", "create_file", "write", "edit", "multi_edit",
     "apply_edits", "fast_apply_edits", "mcp_agy-fast_fast_apply_edits",
+    "apply_patch", "patch_file", "patch_project_files", "write_project_files",
+    "delete_file", "remove_file", "move_file", "rename_file",
 }
+_AGY_SINGLE_PATH_KEYS = (
+    "TargetFile", "file_path", "path", "Path", "FilePath", "filePath", "target_file",
+    "source", "destination", "old_path", "new_path",
+)
+_AGY_ITEM_PATH_KEYS = (
+    "path", "Path", "file_path", "FilePath", "filePath", "TargetFile", "target_file",
+    "source", "destination", "old_path", "new_path",
+)
 
 
 def _extract_agy_file_paths(args: dict[str, Any]) -> list[str]:
+    if not isinstance(args, dict):
+        return []
     paths: list[str] = []
-    for key in ("TargetFile", "file_path", "path", "Path", "FilePath", "filePath", "target_file"):
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            paths.append(val.strip())
-            break
-    edits = args.get("edits")
-    if isinstance(edits, list):
-        for item in edits:
-            if isinstance(item, dict):
-                p = item.get("path") or item.get("file_path") or item.get("TargetFile")
-                if isinstance(p, str) and p.strip() and p.strip() not in paths:
-                    paths.append(p.strip())
+    raw_cwd = args.get("cwd")
+    base_cwd = Path(raw_cwd.strip()) if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+
+    def _add(val: Any) -> None:
+        if not isinstance(val, str):
+            return
+        s = val.strip()
+        if not s:
+            return
+        if base_cwd is not None and not Path(s).is_absolute():
+            s = str(base_cwd / s)
+        if s not in paths:
+            paths.append(s)
+
+    for key in _AGY_SINGLE_PATH_KEYS:
+        _add(args.get(key))
+    for list_key in ("edits", "files", "paths"):
+        seq = args.get(list_key)
+        if isinstance(seq, str) and seq.strip().startswith("["):
+            try:
+                seq = json.loads(seq)
+            except json.JSONDecodeError:
+                seq = None
+        if not isinstance(seq, list):
+            continue
+        for item in seq:
+            if isinstance(item, str):
+                _add(item)
+            elif isinstance(item, dict):
+                for ikey in _AGY_ITEM_PATH_KEYS:
+                    _add(item.get(ikey))
     return paths
 
 

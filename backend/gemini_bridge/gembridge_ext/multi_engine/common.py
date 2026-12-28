@@ -149,6 +149,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "copilotWebClosedLoopReview": "smart",
     "promptHygiene": False,
     "injectRepoMap": True,
+    "gitAutoCommit": False,
     "maxAutoRetryRounds": "2",
 }
 

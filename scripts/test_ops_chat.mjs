@@ -962,7 +962,7 @@ test("Codex/AGY bubbles also render relative changedFiles and HUD highlights gem
   }).renderOpsGroups();
   assert.match(list.innerHTML, /class="pill model-done hud-steps-pill" title="已完成"><svg class="hud-st-svg"[^>]*>.*<\/svg><span>1步<\/span><\/span>/);
   assert.match(list.innerHTML, /4 Neon 高/);
-  assert.match(list.innerHTML, /Gemini(?: Web)? \(4 Neon 高\)/);
+  assert.match(list.innerHTML, /class="ops-engine-tag eng-gemini"[^>]*><img src="icons\/avatar-gemini\.png"[^>]*><span>4 Neon 高<\/span><\/span>/);
 });
 
 test("applyLive merges promptUiSummary non-destructively during running jobs", () => {
@@ -2135,4 +2135,29 @@ test("opsChat folds historical embedded raw git diff while preserving Verify and
     jobRef: { jobId: "me_cap_1", engine: "agy", status: "completed", summaryPreview: cappedSummary },
   }], opts).entriesHtml;
   assert.match(cappedHtml, /已完成。[\s\S]*\.\.\. \[L0 digest capped\][\s\S]*rawdiff:me_cap_1/);
+});
+
+test("running bubble liveChangedFiles uses pencil icon for editing, normal/added/deleted styles for edited, and jump buttons", () => {
+  const window = { localStorage: { getItem: () => null, setItem() {} } };
+  runInNewContext([labelsSource, modelSource, source].join("\n"), { window });
+  const html = window.opsChat.render([{
+    id: "st_live_pills", action: "agent_delegate", engine: "agy", jobId: "me_live_1", status: "running",
+    jobRef: {
+      jobId: "me_live_1", engine: "agy", status: "running",
+      liveChangedFiles: [
+        { path: "src/editing_new.py", state: "editing", fileStatus: "created" },
+        { path: "src/created.py", state: "edited", fileStatus: "created" },
+        { path: "src/deleted.py", state: "edited", fileStatus: "deleted" },
+        { path: "src/mod.py", state: "edited", fileStatus: "modified" },
+      ],
+    },
+  }], {
+    unifiedStream: true, compactFilePills: true, lang: "zh-CN", esc: escapeHtml,
+    formatTime: () => "", formatAction: (a) => a, formatStatus: (s) => s, renderStep: () => "",
+  }).entriesHtml;
+  assert.doesNotMatch(html, /td-spin-icon/);
+  assert.match(html, /<button type="button" class="td-file-pill td-file-pill-editing" data-jump-file="src\/editing_new\.py"[\s\S]*td-file-pill-icon[\s\S]*<span>editing_new\.py<\/span><\/button>/);
+  assert.match(html, /<button type="button" class="td-file-pill td-file-pill-added" data-jump-file="src\/created\.py"[^>]*><span>\+ created\.py<\/span><\/button>/);
+  assert.match(html, /<button type="button" class="td-file-pill td-file-pill-deleted" data-jump-file="src\/deleted\.py"[^>]*><span>- deleted\.py<\/span><\/button>/);
+  assert.match(html, /<button type="button" class="td-file-pill" data-jump-file="src\/mod\.py"[^>]*><span>mod\.py<\/span><\/button>/);
 });

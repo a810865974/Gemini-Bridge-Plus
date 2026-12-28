@@ -41,8 +41,18 @@
       </div>
 
       <div class="td-side-group td-side-files-group">
-        <div class="td-side-label">
-          <span data-i18n="td.changedFiles">变更文件</span>
+        <div class="td-side-label td-side-files-head">
+          <div class="td-file-filter-wrap" id="td-file-filter-wrap">
+            <button type="button" class="td-file-filter-btn" id="td-file-filter-btn" aria-haspopup="true" aria-expanded="false">
+              <span data-i18n="td.changedFiles">变更文件</span>
+              <span class="td-file-filter-tag" id="td-file-filter-tag">全部</span>
+              <svg class="td-file-filter-caret" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg>
+            </button>
+            <div class="td-file-filter-menu hidden" id="td-file-filter-menu" role="menu">
+              <label class="td-file-filter-opt"><input type="checkbox" id="td-filter-prod" checked /><span data-i18n="td.filterProd">正式文件</span></label>
+              <label class="td-file-filter-opt"><input type="checkbox" id="td-filter-test" checked /><span data-i18n="td.filterTest">测试文件</span></label>
+            </div>
+          </div>
           <span class="td-side-files-meta">
             <span class="td-diff-stats td-side-diff-total hidden" id="td-files-diff-total"></span>
             <span class="td-count-pill" id="td-files-count">0</span>
